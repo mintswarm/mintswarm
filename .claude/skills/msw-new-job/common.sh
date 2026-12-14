@@ -151,6 +151,23 @@ msw_job_base() {
         msw_fail "cannot read the base from $1/inputs/vcs.json"
 }
 
+# msw_hold JOB REPO ISSUE BRANCH: the job's holder record JOB/holder.json, naming the session that
+#   holds the job (CLAUDE_CODE_HOST_SESSION_ID when set, else CLAUDE_CODE_SESSION_ID) for the
+#   session plugin's watch set. With neither set it writes nothing and prints a line saying so.
+msw_hold() {
+    local session="${CLAUDE_CODE_HOST_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}"
+    if [ -z "$session" ]; then
+        echo "#$3: no session id is set, so no holder record is written"
+        return 0
+    fi
+    python3 -I -c 'import json, sys
+session, repository, issue, branch, path = sys.argv[1:]
+with open(path, "w", encoding="utf-8") as f:
+    json.dump({"session": session, "repository": repository, "issue": int(issue), "branch": branch}, f)
+    f.write("\n")' "$session" "$2" "$3" "$4" "$1/holder.json" ||
+        msw_fail "cannot write the holder record $1/holder.json"
+}
+
 # msw_components JOB: the issue's components from inputs/issue.md, comma-separated, no spaces.
 msw_components() {
     sed -n 's/^- \*\*Components\{0,1\}:\*\* //p' "$1/inputs/issue.md" | head -1 | tr -d ' '

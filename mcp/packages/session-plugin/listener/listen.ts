@@ -22,6 +22,7 @@ import type {
   ProjectFactsResponseJson,
   StatusResponseJson,
 } from "@gen/mintswarm/runner/local/v1/job_tools_pb";
+import type { HolderRecord } from "./holders";
 import { silenceMs, type Options } from "./options";
 import type { RunnerReading } from "./runner";
 
@@ -29,6 +30,7 @@ import type { RunnerReading } from "./runner";
 export type Line =
   | { readonly runner: StatusResponseJson }
   | { readonly facts: ProjectFactsResponseJson }
+  | { readonly holders: readonly HolderRecord[] }
   | { readonly server: GetServerInfoResponseJson }
   | { readonly event: WatchEventJson }
   | { readonly mark: MarkJson }
@@ -67,6 +69,13 @@ export interface Dependencies {
    * subscribes only once the facts are read; without it, the listener reads no runner.
    */
   readonly readRunner?: () => Promise<RunnerReading>;
+  /**
+   * Reads the holder records. When given, a `holders` line follows every `facts` line, and each
+   * heartbeat tick writes one again when the records changed; without it, the listener reads none.
+   */
+  readonly readHolders?: () => Promise<readonly HolderRecord[]>;
+  /** Reports what the listener cannot say in a line, such as a failed read of the holder records. */
+  readonly log?: (message: string) => void;
 }
 
 /** The codes that stop the listener: retrying cannot help without a new session or request. */
@@ -170,9 +179,42 @@ export async function listen(options: Options, dependencies: Dependencies): Prom
       end(0);
     }
   };
+  // The holder records last written, as JSON; undefined before the first `holders` line.
+  let holders: string | undefined;
+  // Whether the last read of the holder records failed and was reported.
+  let holdersFailed = false;
+  const writeHolders = async (always: boolean): Promise<void> => {
+    const read = dependencies.readHolders;
+    if (read === undefined) {
+      return;
+    }
+    // A failed read counts as no records, so every event is delivered; it is reported once
+    // until a read succeeds again.
+    const records = await read().then(
+      (records) => {
+        holdersFailed = false;
+        return records;
+      },
+      (error: unknown): readonly HolderRecord[] => {
+        if (!holdersFailed) {
+          holdersFailed = true;
+          dependencies.log?.(
+            `could not read the holder records, so every event is delivered: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        return [];
+      },
+    );
+    const text = JSON.stringify(records);
+    if (!ended() && (always || (holders !== undefined && text !== holders))) {
+      holders = text;
+      write({ holders: records });
+    }
+  };
   let parentTimer: unknown;
   const tick = (): void => {
     checkParent();
+    void writeHolders(false);
     if (!stop.signal.aborted) {
       parentTimer = clock.setTimeout(tick, heartbeatMs);
     }
@@ -206,6 +248,10 @@ export async function listen(options: Options, dependencies: Dependencies): Prom
           continue;
         }
         write({ facts: reading.facts });
+        await writeHolders(true);
+        if (ended()) {
+          break;
+        }
       }
       const outcome = await attempt({
         dependencies,
