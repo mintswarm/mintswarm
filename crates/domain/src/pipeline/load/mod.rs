@@ -46,8 +46,10 @@ mod assignment;
 mod driver;
 mod expand;
 mod graph;
+mod kind_schemas;
 mod kinds;
 mod origins;
+mod outcomes;
 mod params;
 mod parse;
 mod program;
@@ -72,6 +74,7 @@ pub use driver::{
 };
 pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
+pub use kind_schemas::KindSchema;
 pub use program::{
     CompiledProgram, FileOrigin, ProgramCall, ProgramEntry, ProgramFile, ProgramFrame,
     ProgramFrameKey, ProgramGuard, ProgramPipeline, ProgramPlace, ProgramVerdict,
@@ -86,6 +89,7 @@ pub use walk::{LimitLevel, Reach};
 
 use super::document::{PackName, PackWord, SemVer};
 use super::refs::CallPath;
+use super::schema::SchemaReference;
 
 /// Where a file comes from: the project's definitions location, or a given pipeline pack.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -238,8 +242,16 @@ pub enum LoadErrorCode {
     DuplicateName,
     /// A call or a reference to a name nothing defines.
     MissingName,
-    /// A file reference absent from its listing.
+    /// A file reference absent from its listing, or a listed kind schema whose bytes the input
+    /// does not hold.
     MissingFile,
+    /// A listed file whose bytes do not hash to the sha256 its listing gives.
+    DigestMismatch,
+    /// A kind schema that is not a valid JSON Schema 2020-12 document: not JSON, another
+    /// dialect, refused by the meta-schema, or failing to build.
+    InvalidSchema,
+    /// A `$ref` or `$dynamicRef` of a kind schema that does not start with `#`.
+    ExternalRef,
     /// An import or a pack reference no given pack satisfies.
     MissingPack,
     /// Two given packs for one import, or two imports of one pack with different tags.
@@ -339,6 +351,23 @@ pub enum LoadErrorCode {
     DuplicateTrigger,
     /// A credential-bearing provider bound, directly or through inputs, to a `command` action.
     CredentialUnderCommand,
+    /// A kind's `outcome` field without an enum of strings at `properties.<field>.enum` of its
+    /// schema, or a kind with an `outcome` field and no schema frontmatter.
+    OutcomeEnum,
+    /// A value of a kind's outcome enum that an agent or command action outputting the kind does
+    /// not declare as an outcome.
+    UndeclaredOutcome,
+    /// An action with more than one required output whose kind has an outcome field.
+    OutcomeOutputs,
+    /// An `evidence` subject that names neither an input of the action nor a provider.
+    EvidenceSubject,
+    /// An `evidence` subject of none of the kinds the rule binds: an artefact, `pr_diff` or
+    /// `review_result`.
+    EvidenceKind,
+    /// An `evidence` `pass` outcome the action does not declare.
+    EvidenceOutcome,
+    /// An action output of a provided kind, which the plane supplies and no action writes.
+    ProvidedOutput,
 }
 
 impl LoadErrorCode {
@@ -353,6 +382,9 @@ impl LoadErrorCode {
             LoadErrorCode::DuplicateName => "duplicate_name",
             LoadErrorCode::MissingName => "missing_name",
             LoadErrorCode::MissingFile => "missing_file",
+            LoadErrorCode::DigestMismatch => "digest_mismatch",
+            LoadErrorCode::InvalidSchema => "invalid_schema",
+            LoadErrorCode::ExternalRef => "external_ref",
             LoadErrorCode::MissingPack => "missing_pack",
             LoadErrorCode::DuplicatePack => "duplicate_pack",
             LoadErrorCode::TagMismatch => "tag_mismatch",
@@ -399,6 +431,13 @@ impl LoadErrorCode {
             LoadErrorCode::AmbiguousTrigger => "ambiguous_trigger",
             LoadErrorCode::DuplicateTrigger => "duplicate_trigger",
             LoadErrorCode::CredentialUnderCommand => "credential_under_command",
+            LoadErrorCode::OutcomeEnum => "outcome_enum",
+            LoadErrorCode::UndeclaredOutcome => "undeclared_outcome",
+            LoadErrorCode::OutcomeOutputs => "outcome_outputs",
+            LoadErrorCode::EvidenceSubject => "evidence_subject",
+            LoadErrorCode::EvidenceKind => "evidence_kind",
+            LoadErrorCode::EvidenceOutcome => "evidence_outcome",
+            LoadErrorCode::ProvidedOutput => "provided_output",
         }
     }
 }
@@ -486,6 +525,8 @@ pub struct LoadError {
     pub call_path: CallPath,
     /// The other places it concerns, such as the other definitions of a duplicate name.
     pub related: Vec<(SourceFile, CallPath)>,
+    /// The schema reference it concerns: set on an `external_ref`, `None` on every other error.
+    pub reference: Option<SchemaReference>,
     /// What is wrong.
     pub message: String,
 }
@@ -499,6 +540,7 @@ impl LoadError {
             entry: None,
             call_path: CallPath(Vec::new()),
             related: Vec::new(),
+            reference: None,
             message: message.into(),
         }
     }
@@ -520,6 +562,12 @@ impl LoadError {
         self.related = related;
         self
     }
+
+    /// The error, about the schema reference `reference`.
+    pub fn with_reference(mut self, reference: SchemaReference) -> LoadError {
+        self.reference = Some(reference);
+        self
+    }
 }
 
 impl fmt::Display for LoadError {
@@ -532,6 +580,9 @@ impl fmt::Display for LoadError {
             write!(f, ": at {}", self.call_path)?;
         }
         write!(f, ": {}: {}", self.code, self.message)?;
+        if let Some(reference) = &self.reference {
+            write!(f, ": reference {reference}")?;
+        }
         for (file, path) in &self.related {
             if path.0.is_empty() {
                 write!(f, "; see {file}")?;

@@ -5,6 +5,7 @@ use std::fmt;
 
 use super::assignment::AssignmentTable;
 use super::expand::{self, CallTable};
+use super::kind_schemas::KindSchema;
 use super::program::ProgramFile;
 use super::report::LoadReport;
 use super::routing::RoutingTable;
@@ -29,7 +30,8 @@ pub struct Phase(pub u32);
 impl Phase {
     /// Phase 1: parse every document entry by entry.
     pub const PARSE: Phase = Phase(1);
-    /// Phase 2: refuse reserved names, merge the namespace and resolve names, files and imports.
+    /// Phase 2: refuse reserved names, merge the namespace, resolve names, files and imports, and
+    /// compile the kind schemas.
     pub const RESOLVE: Phase = Phase(2);
     /// Phase 3: check load-time values, refuse sequence-nesting cycles and expand call paths.
     pub const EXPAND: Phase = Phase(3);
@@ -194,6 +196,9 @@ pub struct Ir {
     /// Every file the merged namespace references and its listing serves, by the reference as
     /// the namespace writes it; filled by phase 2.
     pub files: BTreeMap<String, ProgramFile>,
+    /// Each namespace kind whose `frontmatter.schema` compiled, by kind name, with the schema
+    /// file and its parsed value; filled by phase 2.
+    pub schemas: BTreeMap<Name, KindSchema>,
 }
 
 impl Ir {
@@ -212,6 +217,7 @@ impl Ir {
             assignment: AssignmentTable::default(),
             reports: BTreeMap::new(),
             files: BTreeMap::new(),
+            schemas: BTreeMap::new(),
         }
     }
 }

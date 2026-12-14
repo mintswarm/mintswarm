@@ -685,8 +685,14 @@ fn worked_example_context() -> LoadContext {
     LoadContext::default().with_tracker_actions(actions.keys().cloned())
 }
 
+/// The merge triage kind's schema, which the worked example's pack serves.
+const MERGE_TRIAGE_SCHEMA: &str = include_str!("fixtures/pipelines/merge_triage.schema.json");
+
+/// The pack path of [`MERGE_TRIAGE_SCHEMA`].
+const MERGE_TRIAGE_SCHEMA_PATH: &str = "kinds/merge_triage.schema.json";
+
 /// The input of the worked example `definitions`, with a pack `@mintswarm/pipeline` that holds
-/// every file it references and an empty document.
+/// every file it references, the merge triage schema with its real bytes, and an empty document.
 fn worked_example_input(definitions: &str) -> LoadInput {
     let project = DocumentSet {
         documents: vec![(
@@ -699,6 +705,15 @@ fn worked_example_input(definitions: &str) -> LoadInput {
     let mut listing: BTreeMap<String, String> =
         ["pack.yaml", "definitions.yaml"].map(listed).into();
     listing.extend(pack_paths(definitions).iter().map(|path| listed(path)));
+    listing.insert(
+        MERGE_TRIAGE_SCHEMA_PATH.to_owned(),
+        sha256_hex(MERGE_TRIAGE_SCHEMA.as_bytes()),
+    );
+    let contents = [(
+        MERGE_TRIAGE_SCHEMA_PATH.to_owned(),
+        MERGE_TRIAGE_SCHEMA.as_bytes().to_vec(),
+    )]
+    .into();
     let pack = PackInput {
         owner: PackWord::parse("mintswarm").unwrap(),
         manifest: parse_yaml(PACK_YAML).unwrap(),
@@ -707,7 +722,7 @@ fn worked_example_input(definitions: &str) -> LoadInput {
             serde_json::json!({ "version": 1 }),
         )],
         listing,
-        contents: Default::default(),
+        contents,
     };
     LoadInput {
         project,
@@ -2042,7 +2057,12 @@ fn the_manifest_lists_every_referenced_file() {
         .into_iter()
         .filter(|path| !checks.contains(path))
         .map(|path| {
-            let file = ProgramFile::new(origin.clone(), path.as_str(), listed(&path).1);
+            let sha256 = if path == MERGE_TRIAGE_SCHEMA_PATH {
+                sha256_hex(MERGE_TRIAGE_SCHEMA.as_bytes())
+            } else {
+                listed(&path).1
+            };
+            let file = ProgramFile::new(origin.clone(), path.as_str(), sha256);
             (format!("@mintswarm/pipeline/{path}"), file)
         })
         .collect();

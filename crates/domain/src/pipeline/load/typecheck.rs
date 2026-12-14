@@ -17,6 +17,8 @@
 //! value a cut call gives, literal or `$setting`, is checked against the built-in parameter types
 //! its parameter reaches, directly or by forwarding.
 //!
+//! The outcome-field and evidence rules run once per definition too ([`outcomes`]).
+//!
 //! Findings fold into errors: a `kind_mismatch` on its code, called action, input and declared
 //! kinds, naming each call path with the kind bound there; any other finding on its code, called
 //! action, input or output and offending value, naming each call path. The error sits at the first
@@ -28,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::driver::{Ir, Namespace};
 use super::kinds::{KindResolver, Source, Wanted, data_only, sources_text};
 use super::origins::Origins;
+use super::outcomes;
 use super::params;
 use super::resolve::{site_chains, site_name};
 use super::settings::{self, Argument, Problem, VerdictCall};
@@ -66,7 +69,9 @@ pub(super) fn typecheck(ir: &mut Ir, context: &LoadContext) -> Vec<LoadError> {
         (checker.findings, checker.verdicts)
     };
     ir.verdicts = verdicts;
-    fold(findings)
+    let mut errors = fold(findings);
+    errors.extend(outcomes::check(ir, &KindResolver::new(&ir.namespace)));
+    errors
 }
 
 /// One finding: its code, the key it folds on, where it is, and what is wrong.

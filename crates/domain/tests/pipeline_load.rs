@@ -384,16 +384,26 @@ fn the_manifest_holds_each_file_position() {
     listing.extend(["templates/note.md", "pipelines/unused.md"]);
     listing.extend(overrides);
     let packed = ["agents/shared.md", "agents/lib.md", "agents/over.md"];
+    let schema = br#"{ "type": "object" }"#;
+    let mut definitions = project(vec![("pipelines/a.yaml", own)], &listing);
+    definitions
+        .listing
+        .insert("schemas/note.json".to_owned(), sha256_hex(schema));
+    definitions
+        .contents
+        .insert("schemas/note.json".to_owned(), schema.to_vec());
     let ir = run(
-        project(vec![("pipelines/a.yaml", own)], &listing),
+        definitions,
         vec![lib(base, &[&packed[..], &["kinds/note.md"]].concat())],
     )
     .unwrap_or_else(|failure| panic!("{failure}"));
+    let schema_file =
+        ProgramFile::new(FileOrigin::Project, "schemas/note.json", sha256_hex(schema));
     let expected: BTreeMap<String, ProgramFile> = [
         ("agents/w.md", project_file("agents/w.md")),
         ("@acme/lib/agents/shared.md", lib_file("agents/shared.md")),
         ("agents/act.md", project_file("agents/act.md")),
-        ("schemas/note.json", project_file("schemas/note.json")),
+        ("schemas/note.json", schema_file),
         ("templates/note.md", project_file("templates/note.md")),
         ("@acme/lib/kinds/note.md", project_file(overrides[0])),
         ("@acme/lib/agents/lib.md", lib_file("agents/lib.md")),
