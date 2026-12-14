@@ -155,7 +155,8 @@ message ItemChanged {}
 // with the keeper's login. One event is appended per posted refusal comment,
 // so a refusal the keeper does not post again is not sent again.
 message MergeRefused {
-  // The refused head commit, 40 lower-case hex digits.
+  // The refused head commit, 40 lower-case hex digits; empty when the head is
+  // not of that form.
   string head_sha = 1;
   // The keeper's reason names, for example `NotMergeable` or
   // `HeadNotApproved`: a closed set, never free text.
