@@ -12,10 +12,13 @@
 //!
 //! [`merge_refused::event`] turns a merge refusal the keeper posted into a `plane.merge_refused`
 //! plane event, which the keeper's evaluation appends through an [`appender`]'s
-//! [`PlaneEvents`]. [`directive_pending::event`] turns a runner job an assigner pass raised a
-//! `capacity` job for, and that the offer rule accepts, into a `plane.directive_pending` plane
-//! event, which the [`Assigner`](crate::assigner::Assigner) appends through the same kind of
-//! [`PlaneEvents`] after the pass commits.
+//! [`PlaneEvents`]. `plane.item_changed` and `plane.pull_changed` ([`ITEM_CHANGED_KIND`],
+//! [`PULL_CHANGED_KIND`]) tell that the work-item DAG's own state of an item or a pull request
+//! changed: the reconcile handlers append them in their locked transaction, one per row whose
+//! version rose or that was inserted. [`directive_pending::event`] turns a runner job an
+//! assigner pass raised a `capacity` job for, and that the offer rule accepts, into a
+//! `plane.directive_pending` plane event, which the [`Assigner`](crate::assigner::Assigner)
+//! appends through the same kind of [`PlaneEvents`] after the pass commits.
 //!
 //! An id is a UUIDv7 that increases in commit order: a store calls [`next_id`] while it holds
 //! its append lock. Byte order is id order, both in Rust (`Uuid`'s `Ord`) and in Postgres (a
@@ -49,9 +52,10 @@ pub mod directive_pending;
 mod filter;
 mod github;
 mod ingest;
+pub(crate) mod item_events;
 mod memory;
 pub mod merge_refused;
-mod postgres;
+pub(crate) mod postgres;
 mod service;
 mod store;
 mod subscribe;
@@ -64,6 +68,7 @@ pub use github::{
     untrusted,
 };
 pub use ingest::{APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, HandOff, Ingest, IngestError};
+pub use item_events::{ITEM_CHANGED_KIND, PULL_CHANGED_KIND};
 pub use memory::MemoryWatchLog;
 pub use merge_refused::{MERGE_REFUSED_KIND, PlaneEvent, PlaneEvents, appender};
 pub use postgres::{

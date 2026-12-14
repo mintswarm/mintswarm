@@ -1,6 +1,7 @@
 //! The `reconcile` handler against Postgres: the work-item DAG row, edges and stubs it writes from
 //! a [`FakeTracker`], the `replan` jobs it coalesces in the same transaction, the pull rows its
-//! writes link and unlink, and the `replan` stub handler.
+//! writes link and unlink, the `plane.item_changed` and `plane.pull_changed` events it appends
+//! in that transaction, and the `replan` stub handler.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -28,7 +29,8 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::FakeTracker;
 use mintswarm_core::watch::{
-    AdmissionSettings, ProjectAdmission, ProjectSenders, Senders, TRANSIENT_RETRY_MIN,
+    AdmissionSettings, ITEM_CHANGED_KIND, PULL_CHANGED_KIND, ProjectAdmission, ProjectSenders,
+    Senders, TRANSIENT_RETRY_MIN,
 };
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, JobId, PrNumber, ProjectId, RevId};
@@ -47,6 +49,8 @@ use mintswarm_proto::job::queue::{
 };
 use mintswarm_proto::job::v1::{Executor, JobKind, WorkItemKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
+use mintswarm_proto::watch::v1::{WatchEvent, watch_event};
+use prost::Message;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
@@ -387,6 +391,29 @@ impl Fixture {
             .await
             .expect("the test store answers")
             .get(0)
+    }
+
+    /// Every event in the watch log, in log order, as its kind, its subject's number and, for a
+    /// `plane.pull_changed`, the number of the linked item it names.
+    async fn events(&self) -> Vec<(String, u64, Option<u64>)> {
+        self.admin
+            .query("SELECT envelope FROM mintswarm.watch_log ORDER BY id", &[])
+            .await
+            .expect("the test store answers")
+            .iter()
+            .map(|row| {
+                let event =
+                    WatchEvent::decode(row.get::<_, &[u8]>(0)).expect("a stored envelope decodes");
+                let number = event.subject.as_ref().map_or(0, |subject| subject.number);
+                let item = match &event.body {
+                    Some(watch_event::Body::PlanePullChanged(body)) => {
+                        body.item.as_ref().map(|item| item.number)
+                    }
+                    _ => None,
+                };
+                (event.kind, number, item)
+            })
+            .collect()
     }
 
     /// Every node row and edge, as text, for comparing the DAG before and after.
@@ -967,6 +994,8 @@ async fn failure_before_commit_leaves_dag_and_queue_unchanged() {
     assert_eq!(fx.count("item_dag_nodes").await, 0);
     assert_eq!(fx.count("item_dag_edges").await, 0);
     assert!(fx.replans().await.is_empty());
+    // The events were appended before the refused upsert, and rolled back with it.
+    assert_eq!(fx.count("watch_log").await, 0);
 
     // A tracker read that fails before the transaction changes nothing either.
     let fx = Fixture::new().await;
@@ -1788,4 +1817,91 @@ async fn without_priority_reads_a_reconcile_marks_nothing() {
     fx.tracker.add_issue(trusted(1));
     fx.run(1).await.unwrap();
     assert_eq!(priority_read_row(&fx).await, None);
+}
+
+fn item_changed(number: u64) -> (String, u64, Option<u64>) {
+    (ITEM_CHANGED_KIND.to_owned(), number, None)
+}
+
+fn pull_changed(number: u64, item: Option<u64>) -> (String, u64, Option<u64>) {
+    (PULL_CHANGED_KIND.to_owned(), number, item)
+}
+
+#[tokio::test]
+async fn a_raised_item_version_appends_one_item_changed_for_it() {
+    let fx = Fixture::new().await;
+    let mut blocked = trusted(1);
+    blocked.blocked_by = 1;
+    fx.tracker.add_issue(blocked.clone());
+    fx.tracker.set_dependencies(
+        &IssueNumber(1),
+        Direction::BlockedBy,
+        vec![dependency(REPO, 2, true)],
+    );
+    fx.run(1).await.unwrap();
+    assert_eq!(
+        fx.events().await,
+        [item_changed(1), item_changed(2)],
+        "the insert and the stub it created"
+    );
+
+    blocked.labels = vec!["extra".to_owned()];
+    fx.tracker.add_issue(blocked);
+    fx.run(1).await.unwrap();
+    assert_eq!(
+        fx.events().await,
+        [item_changed(1), item_changed(2), item_changed(1)]
+    );
+}
+
+#[tokio::test]
+async fn an_item_write_that_links_a_pull_appends_its_pull_changed() {
+    let fx = Fixture::new().await;
+    let named = pull_row(40, "feat/12-x");
+    let mut tx = fx.dag.begin().await.expect("the test store answers");
+    tx.write_pull(PullWrite {
+        key: named.key.clone(),
+        row: PullRowWrite::Insert(named),
+        expected: None,
+        phase_since: Mark::Now,
+        ready_at: Mark::Now,
+    })
+    .await
+    .expect("the pull row is written");
+    tx.commit().await.expect("the test store answers");
+
+    fx.tracker.add_issue(trusted(12));
+    fx.run(12).await.unwrap();
+    assert_eq!(
+        fx.events().await,
+        [item_changed(12), pull_changed(40, Some(12))]
+    );
+
+    fx.tracker.add_issue(untrusted(12));
+    fx.run(12).await.unwrap();
+    assert_eq!(
+        fx.events().await,
+        [
+            item_changed(12),
+            pull_changed(40, Some(12)),
+            pull_changed(40, None)
+        ],
+        "the deleted row gets no event, and its unlinked pull one"
+    );
+}
+
+#[tokio::test]
+async fn an_unchanged_reconcile_appends_no_event() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(trusted(1));
+    fx.run(1).await.unwrap();
+    let before = fx.events().await;
+    assert_eq!(before, [item_changed(1)]);
+    fx.run(1).await.unwrap();
+    assert_eq!(fx.events().await, before);
+
+    // An untrusted issue no row points at writes nothing, and appends nothing.
+    fx.tracker.add_issue(untrusted(3));
+    fx.run(3).await.unwrap();
+    assert_eq!(fx.events().await, before);
 }

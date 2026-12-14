@@ -15,14 +15,17 @@
 //! 3. **Write, under the lock.** One `LockedTx` of the job queue: it reads the stored pull row
 //!    and the node row of the head branch's item in the project's tracker repository, links the
 //!    row when that node row is full, applies [`pull_diff`] and writes the row by version, or
-//!    deletes it.
+//!    deletes it. A write that raised the row's version, or inserted it, appends one
+//!    `plane.pull_changed` naming the row's linked item to the watch log in the same
+//!    transaction, taking the watch log's lock after the queue's; a write that only stamped the
+//!    row, a deletion and an absent row append nothing.
 //!
 //! It plans no job. A job that runs out of retries is re-opened [`PENDING_RETRY`] later.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::pull::{self, PullFacts, PullKey, PullRow, pull_diff};
@@ -44,6 +47,7 @@ use crate::item_dag::{Mark, PullWrite, TrackedItems, TrackedItemsError};
 use crate::queue::PgJobQueue;
 use crate::state_sync::queue::PENDING_RETRY;
 use crate::tracker::{ReadFailure, ReadFailureKind};
+use crate::watch::item_events::Changes;
 use crate::watch::{AdmissionLookup, AdmissionSettings, ProjectAdmission, TRANSIENT_RETRY_MIN};
 
 /// The tracker reads a `reconcile_pull` run makes, for the code repository it names, with the
@@ -292,15 +296,25 @@ async fn write(
         pull::PullRowWrite::Update(_) => "updated",
         pull::PullRowWrite::Unchanged => "unchanged",
     };
+    let linked = match &change.row {
+        pull::PullRowWrite::Insert(row) | pull::PullRowWrite::Update(row) => row.item.clone(),
+        pull::PullRowWrite::Unchanged => stored.as_ref().and_then(|stored| stored.row.item.clone()),
+    };
+    let expected = stored.map(|stored| stored.version);
     let mark = |now: bool| if now { Mark::Now } else { Mark::Keep };
-    items
+    let version = items
         .write_pull(PullWrite {
             key: key.clone(),
             row: change.row,
-            expected: stored.map(|stored| stored.version),
+            expected,
             phase_since: mark(change.phase_since),
             ready_at: mark(change.ready_at),
         })
+        .await?;
+    let mut changes = Changes::default();
+    changes.pull_written(key, expected, version, linked.as_ref());
+    items
+        .append_events(changes.events(), SystemTime::now())
         .await?;
     Ok(outcome)
 }

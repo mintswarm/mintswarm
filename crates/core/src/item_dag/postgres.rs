@@ -5,6 +5,9 @@
 //!   [`PgTrackedItems`] works over one its caller holds, so a caller can write the DAG and the
 //!   job queue in one transaction under one lock. A write is possible only through a
 //!   `LockedTx`, whose `begin` takes `JOB_QUEUE_LOCK_KEY` first.
+//! - [`TrackedItems::append_events`] appends to the watch log on the `LockedTx`'s connection:
+//!   `WATCH_LOG_LOCK_KEY` in a statement of its own, after the queue's lock and under its lock
+//!   wait, then the latest-id read and the insert, held to the commit.
 //! - The read functions run on a connection and serve both the locked reads, on the
 //!   transaction's connection, and the lock-free reads, in a [`Snapshot`], the pooled
 //!   read-only snapshot the job queue's lock-free reads share, which takes no lock. A snapshot
@@ -29,6 +32,7 @@ use mintswarm_domain::item_dag::{
     TrackerFields,
 };
 use mintswarm_domain::tracker::{Assignee, Login};
+use mintswarm_proto::watch::v1::WatchEvent;
 use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -42,6 +46,8 @@ use super::{
 };
 use crate::queue::{LockBounds, LockedTx, Snapshot};
 use crate::store::RowVersion;
+use crate::watch::PgWatchLogError;
+use crate::watch::postgres::append_locked;
 
 /// A Postgres error as a [`TrackedItemsError`]: [`TrackedItemsError::Lock`] for a lock wait
 /// that ran out.
@@ -257,6 +263,22 @@ async fn read_pull_stamps(
         .collect::<Result<Vec<_>, TrackedItemsError>>()?;
     stamps.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(stamps)
+}
+
+/// The keys of the pull rows of `project` in `rows`, each `repository, number`.
+fn pull_keys(project: &ProjectId, rows: Vec<Row>) -> Result<BTreeSet<PullKey>, TrackedItemsError> {
+    rows.iter()
+        .map(|row| {
+            let number: i64 = get(row, 1)?;
+            let number = u64::try_from(number)
+                .map_err(|_| TrackedItemsError::OutOfRange(format!("pull {number}")))?;
+            Ok(PullKey::new(
+                project.clone(),
+                get::<String>(row, 0)?,
+                PrNumber(number),
+            ))
+        })
+        .collect()
 }
 
 /// The `$1`–`$3` key parameters of a pull row.
@@ -933,11 +955,11 @@ impl<'a> PgTrackedItems<'a> {
             }
         };
 
+        let mut written = Written::default();
         if super::written_row(&write).is_some_and(|row| row.depth == Depth::Full) {
-            tx.execute(sql::LINK_PULLS, &at).await?;
+            written.linked = pull_keys(key.project(), tx.query(sql::LINK_PULLS, &at).await?)?;
         }
 
-        let mut written = Written::default();
         let mut candidates = Vec::new();
         if let Some(edges) = &write.edges {
             candidates = self.take_outgoing(&at).await?;
@@ -999,10 +1021,12 @@ impl<'a> PgTrackedItems<'a> {
         let repository = key.repository();
         let issue = issue_bigint(key)?;
         let at: [&(dyn ToSql + Sync); 3] = [&project, &repository, &issue];
-        tx.execute(sql::UNLINK_PULLS, &at).await?;
+        let mut written = Written {
+            unlinked: pull_keys(key.project(), tx.query(sql::UNLINK_PULLS, &at).await?)?,
+            ..Written::default()
+        };
         let candidates = self.take_outgoing(&at).await?;
         let pointed_at: bool = get(&tx.query_one(sql::POINTED_AT, &at).await?, 0)?;
-        let mut written = Written::default();
         if pointed_at {
             let rows = tx
                 .query(
@@ -1147,6 +1171,30 @@ impl TrackedItems for PgTrackedItems<'_> {
     async fn delete_pull(&mut self, key: &PullKey) -> Result<bool, TrackedItemsError> {
         self.delete_pull_in(key).await
     }
+
+    async fn append_events(
+        &mut self,
+        events: Vec<WatchEvent>,
+        at: SystemTime,
+    ) -> Result<(), TrackedItemsError> {
+        for event in events {
+            append_locked(self.tx.client(), event, Vec::new(), None, at)
+                .await
+                .map_err(watch_error)?;
+        }
+        Ok(())
+    }
+}
+
+/// A watch log error of an append in a locked transaction as a [`TrackedItemsError`].
+fn watch_error(error: PgWatchLogError) -> TrackedItemsError {
+    match error {
+        PgWatchLogError::Lock(error) => TrackedItemsError::Lock(error),
+        PgWatchLogError::Postgres(error) => TrackedItemsError::Postgres(error),
+        PgWatchLogError::Pool(error) => TrackedItemsError::Pool(error),
+        PgWatchLogError::Watch(error) => TrackedItemsError::OutOfRange(error.to_string()),
+        error => TrackedItemsError::Invalid(error.to_string()),
+    }
 }
 
 /// The work-item DAG in Postgres, taking a connection from its pool for each transaction or
@@ -1252,6 +1300,17 @@ impl TrackedItems for PgLockedItems {
 
     async fn delete_pull(&mut self, key: &PullKey) -> Result<bool, TrackedItemsError> {
         let result = PgTrackedItems::new(&self.tx).delete_pull(key).await;
+        self.noted(result)
+    }
+
+    async fn append_events(
+        &mut self,
+        events: Vec<WatchEvent>,
+        at: SystemTime,
+    ) -> Result<(), TrackedItemsError> {
+        let result = PgTrackedItems::new(&self.tx)
+            .append_events(events, at)
+            .await;
         self.noted(result)
     }
 }
