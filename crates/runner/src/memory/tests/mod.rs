@@ -240,7 +240,7 @@ pub(crate) async fn plane(memory_store: Option<String>) -> RunningFakePlane {
 }
 
 /// A session with the plane at `url`, with a backoff of tens of milliseconds, logging to `log`.
-pub(super) fn session(url: &str, log: &Log) -> Session {
+pub(crate) fn session(url: &str, log: &Log) -> Session {
     let mut config = SessionConfig::new(url);
     config.backoff = Backoff::new(Duration::from_millis(20), Duration::from_millis(100));
     Session::spawn(config, log.clone())
