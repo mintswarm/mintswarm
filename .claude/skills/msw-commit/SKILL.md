@@ -12,7 +12,7 @@ Run:
 bash .claude/skills/msw-commit/commit.sh ISSUE SLUG [-m MSG]... -- PATHS...
 ```
 
-Runs `tool commit` in the job's worktree, which formats the staged paths with the configured formatters and commits them as the bee (Session procedure, step 15). Stage conflict resolutions by name and leave out `-m` to conclude a merge with git's message.
+Runs `tool commit` in the job's worktree, which formats the staged paths with the configured formatters and commits them as the bee (Session procedure, step 15). It reads the project setup at `origin/<work branch>`, never the job's own copy, so a job that adds a setup key still commits. Stage conflict resolutions by name and leave out `-m` to conclude a merge with git's message.
 
 **Refusals:** `no-job-dir`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 

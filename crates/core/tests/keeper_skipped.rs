@@ -128,6 +128,7 @@ async fn run_with(fake: &FakeTracker, bees: &[Login]) -> Evaluation {
         &settings(),
         PrNumber(PR),
         &master(),
+        &["gates".to_owned()],
         bees,
         Duration::ZERO,
     )

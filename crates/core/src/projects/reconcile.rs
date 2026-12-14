@@ -369,6 +369,7 @@ type Rows = BTreeMap<String, Vec<Value>>;
 enum Value {
     Text(Option<String>),
     Number(Option<i64>),
+    List(Option<Vec<String>>),
 }
 
 impl Value {
@@ -380,6 +381,7 @@ impl Value {
         match self {
             Self::Text(text) => text,
             Self::Number(number) => number,
+            Self::List(list) => list,
         }
     }
 }
@@ -391,13 +393,21 @@ struct Table {
     key: &'static str,
     columns: &'static [&'static str],
     numbers: &'static [&'static str],
+    lists: &'static [&'static str],
 }
 
 const REPOSITORIES: Table = Table {
     name: "project_repositories",
     key: "repo_key",
-    columns: &["host", "repository", "installation_id", "work_branch"],
+    columns: &[
+        "host",
+        "repository",
+        "installation_id",
+        "work_branch",
+        "required_ci",
+    ],
     numbers: &["installation_id"],
+    lists: &["required_ci"],
 };
 
 const TRACKERS: Table = Table {
@@ -413,6 +423,7 @@ const TRACKERS: Table = Table {
         "target_tracker_key",
     ],
     numbers: &["installation_id"],
+    lists: &[],
 };
 
 const LOCATIONS: Table = Table {
@@ -427,6 +438,7 @@ const LOCATIONS: Table = Table {
         "backend",
     ],
     numbers: &["installation_id"],
+    lists: &[],
 };
 
 const TABLES: [&Table; 3] = [&REPOSITORIES, &TRACKERS, &LOCATIONS];
@@ -450,6 +462,8 @@ impl Table {
             for (index, column) in self.columns.iter().enumerate() {
                 values.push(if self.numbers.contains(column) {
                     Value::Number(row.try_get(index + 1)?)
+                } else if self.lists.contains(column) {
+                    Value::List(row.try_get(index + 1)?)
                 } else {
                     Value::Text(row.try_get(index + 1)?)
                 });
@@ -518,6 +532,7 @@ impl Children {
                         Value::text(&repository.repository),
                         installation(&repository.installation_id),
                         Value::text(&repository.setup.work_branch.0),
+                        Value::List(repository.setup.required_ci.clone()),
                     ],
                 )
             })

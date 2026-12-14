@@ -14,7 +14,7 @@ use mintswarm_core::watch::{Retention, WatchError};
 use mintswarm_core::{migrations, plane};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{
-    CheckRunState, GITHUB_API, GITHUB_WEB, KeyStore, KeyStoreEnv, RetryPolicy, Tools,
+    CheckRunState, Clock, GITHUB_API, GITHUB_WEB, KeyStore, KeyStoreEnv, RetryPolicy, Tools,
 };
 use mintswarm_rules::command::PackageKind;
 use mintswarm_rules::render;
@@ -30,6 +30,7 @@ use mintswarm_server::reclassify;
 use mintswarm_server::review;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::setup;
+use mintswarm_server::setup_landing;
 use mintswarm_server::setup_memories;
 use mintswarm_server::state_sync;
 use mintswarm_server::token;
@@ -504,6 +505,34 @@ enum SetupAction {
     /// refused, a missing envoy installation, administration write or repository, or a differing
     /// ruleset), 1 for any other failure
     Memories(SetupMemoriesArgs),
+    /// Require mintswarm/landing from the keeper App and each of the repository's `required_ci`
+    /// checks from github-actions on its work branch, through the ruleset mintswarm-landing made
+    /// as the envoy's signed-in user. First the bootstrap check, with a keeper read token: each
+    /// check must have a run by its App completed within the last seven days on a pull request
+    /// into the work branch. Print a bootstrap line per check, the sign-in line, then the
+    /// ruleset. Needs the plane's skipped poster running. Exit 0 when done, 2 when refused before
+    /// anything is written (a setup or config error, an unknown repository, a mint refused before
+    /// GitHub is reached, a failed bootstrap check, the device flow refused, a missing envoy
+    /// installation, administration write or repository, or a differing ruleset), 1 for any
+    /// other failure
+    Landing(SetupLandingArgs),
+}
+
+/// The `project setup landing` options.
+#[derive(Debug, Args)]
+struct SetupLandingArgs {
+    /// The project setup file the repository's entry is read from
+    #[arg(long, value_name = "FILE")]
+    setup: PathBuf,
+    /// The repository whose work branch gets the ruleset, as its setup entry names it
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// GitHub's REST API
+    #[arg(long, value_name = "URL", default_value = GITHUB_API)]
+    github_api: String,
+    /// GitHub's web host, which serves the device flow
+    #[arg(long, value_name = "URL", default_value = GITHUB_WEB)]
+    github_web: String,
 }
 
 /// The `project setup memories` options.
@@ -1127,6 +1156,12 @@ fn main() -> ExitCode {
                     action: SetupAction::Memories(args),
                 }),
         }) => run_project_setup_memories(args),
+        Command::Project(ProjectArgs {
+            action:
+                ProjectAction::Setup(SetupArgs {
+                    action: SetupAction::Landing(args),
+                }),
+        }) => run_project_setup_landing(args),
         Command::Reclassify(ReclassifyArgs { action }) => run_reclassify(action),
         Command::Cla(ClaArgs { action }) => run_cla(action),
         Command::Tool(ToolArgs {
@@ -1400,6 +1435,36 @@ fn run_project_setup_memories(args: SetupMemoriesArgs) -> ExitCode {
     let code = runtime.block_on(setup_memories::run(
         &request,
         &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `project setup landing` against the GitHub API and web host given, with the process's
+/// environment and the system clock: exit 0 when done, with its lines on stdout, or one line on
+/// stderr and exit 2 or 1 as the subcommand's help says.
+fn run_project_setup_landing(args: SetupLandingArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server project setup landing: cannot start the runtime");
+        return ExitCode::from(setup_landing::REFUSED);
+    };
+    let request = setup_landing::Request {
+        setup: args.setup,
+        repo: args.repo,
+        web_base: args.github_web,
+    };
+    let source = MintSource {
+        api_base: args.github_api,
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(setup_landing::run(
+        &request,
+        &source,
+        &Clock::system(),
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),

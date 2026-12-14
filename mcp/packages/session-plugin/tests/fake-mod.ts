@@ -335,6 +335,10 @@ export class FakeEngine {
   readonly opened: string[] = [];
   /** What `ui.invalidate` throws, when set. */
   invalidateError: Error | undefined;
+  /** The texts `ui.status` was called with, in order; `undefined` clears the pin. */
+  readonly statuses: (string | undefined)[] = [];
+  /** What `ui.status` throws, when set. */
+  statusError: Error | undefined;
   /** What `ui.open` answers; by default the pane is placed. */
   openAnswer: () => Promise<unknown> = () => Promise.resolve({ isPlaced: true });
   private readonly handles = new Map<string, Child>();
@@ -425,6 +429,12 @@ export class FakeEngine {
         },
       },
       ui: {
+        status: (text) => {
+          if (this.statusError !== undefined) {
+            throw this.statusError;
+          }
+          this.statuses.push(text);
+        },
         toast: (text) => {
           host.toast(text);
         },

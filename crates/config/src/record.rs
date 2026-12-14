@@ -65,6 +65,32 @@ pub(crate) fn branch(value: &Value, path: &Path) -> Result<BranchName, Error> {
     Ok(BranchName(name.to_owned()))
 }
 
+/// `required_ci` of the repository entry `map` at `path`, `None` when absent: a list, possibly
+/// empty, of non-empty check names. A value that is not a list is refused at `required_ci`, then
+/// each item in order at `required_ci[i]`, when it is not a string or is empty.
+pub(crate) fn required_ci(
+    map: &Map<String, Value>,
+    path: &Path,
+) -> Result<Option<Vec<String>>, Error> {
+    let Some(value) = map.get("required_ci") else {
+        return Ok(None);
+    };
+    let list_path = path.key("required_ci");
+    let items = value
+        .as_array()
+        .ok_or_else(|| Error::schema(&list_path, "must be a list"))?;
+    let mut names = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let item_path = list_path.index(i);
+        let name = string(item, &item_path)?;
+        if name.is_empty() {
+            return Err(Error::schema(&item_path, "must not be empty"));
+        }
+        names.push(name.to_owned());
+    }
+    Ok(Some(names))
+}
+
 /// `value` as a repository locator, `owner/name`.
 pub(crate) fn owner_and_name(value: &Value, path: &Path) -> Result<String, Error> {
     let repo = string(value, path)?;

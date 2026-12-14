@@ -1,7 +1,8 @@
 //! The keeper's merge-ready check against the land operation's shared refusals and the approval
 //! rule of the 2026-11-27 answers: one passing world, changed one thing per case. The check
-//! guard requires the CI aggregate check `gates` by `github-actions`, as #725's design section 11
-//! amends #741, and reads no gate selection. Cases check reason classes only, never wording.
+//! guard requires each of the repository's required CI checks by `github-actions`, `gates` by
+//! default as #725's design section 11 amends #741, and reads no gate selection. Cases check
+//! reason classes only, never wording.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -14,6 +15,7 @@ use mintswarm_core::keeper::checks::{
 use mintswarm_domain::approval::{ApprovalGroup, Eligibility, GroupKey};
 use mintswarm_domain::codeowners::Owner;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::{
     CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, Login, PullDetail, RepoRole,
     RequestedReviewers, Review, ReviewThread,
@@ -52,6 +54,7 @@ fn old() -> RevId {
 struct World {
     repo: String,
     base: BranchName,
+    required_ci: Vec<String>,
     pull: PullDetail,
     issue: Option<Issue>,
     state: Option<String>,
@@ -142,6 +145,9 @@ fn passing() -> World {
     World {
         repo: REPO.to_owned(),
         base: BranchName("master".to_owned()),
+        required_ci: ProjectSetup::new(BranchName("master".to_owned()))
+            .expect("a setup")
+            .required_ci(),
         pull: PullDetail {
             number: PrNumber(700),
             url: PR_URL.to_owned(),
@@ -231,6 +237,7 @@ fn facts(world: &World) -> Facts<'_> {
     Facts {
         repo: &world.repo,
         base: &world.base,
+        required_ci: &world.required_ci,
         pull: &world.pull,
         linked: world.issue.as_ref().map(|issue| LinkedIssue {
             issue,
@@ -352,12 +359,12 @@ fn land_py_refusals() {
         (
             "no gates check run (formerly: no gates-matrix check run)",
             |w| w.runs.retain(|run| run.name != "gates"),
-            &[Reason::NoGatesCheck],
+            &[Reason::NoRequiredCiCheck],
         ),
         (
             "a gates run created by another App (formerly: a gates-matrix run by another App)",
             |w| run_mut(w, 1).app = Some("impostor".to_owned()),
-            &[Reason::NoGatesCheck],
+            &[Reason::NoRequiredCiCheck],
         ),
         (
             "only gates-matrix has run, its suite still running",
@@ -367,7 +374,7 @@ fn land_py_refusals() {
                 w.suites[0].conclusion = None;
                 w.suites[0].latest_check_runs_count = 1;
             },
-            &[Reason::NoGatesCheck, Reason::SuiteNotSucceeded],
+            &[Reason::NoRequiredCiCheck, Reason::SuiteNotSucceeded],
         ),
         (
             "gates-matrix alone, even in a completed suite",
@@ -375,7 +382,7 @@ fn land_py_refusals() {
                 w.runs.retain(|run| run.id == 2);
                 w.suites[0].latest_check_runs_count = 1;
             },
-            &[Reason::NoGatesCheck],
+            &[Reason::NoRequiredCiCheck],
         ),
         (
             "a check suite that concluded failure",
@@ -385,17 +392,17 @@ fn land_py_refusals() {
         (
             "the gates run's check suite is missing",
             |w| w.suites[0].id = 8,
-            &[Reason::SuiteMissing],
+            &[Reason::RequiredCiSuiteMissing],
         ),
         (
             "a gates run with no check suite",
             |w| run_mut(w, 1).suite = None,
-            &[Reason::SuiteMissing],
+            &[Reason::RequiredCiSuiteMissing],
         ),
         (
             "no check suites at all",
             |w| w.suites.clear(),
-            &[Reason::SuiteMissing],
+            &[Reason::RequiredCiSuiteMissing],
         ),
         (
             "another App's check suite still running",
@@ -410,7 +417,7 @@ fn land_py_refusals() {
         (
             "a gate run in the gates suite created by another App",
             |w| run_mut(w, 3).app = Some("impostor".to_owned()),
-            &[Reason::ForeignGateRun],
+            &[Reason::ForeignRequiredCiRun],
         ),
         (
             "an unresolved review thread",
@@ -1107,4 +1114,176 @@ fn a_non_keeper_suite_that_did_not_succeed_is_still_flagged() {
         ));
     });
     assert_eq!(outcome.reasons, [Reason::SuiteNotSucceeded]);
+}
+
+/// `names` as a required CI list.
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+/// [`passing`] requiring `[ci, gates]`, with a passing `ci` run in its own suite 11.
+fn with_ci(world: &mut World) {
+    world.required_ci = names(&["ci", "gates"]);
+    world.runs.push(run(30, "ci", Some(11)));
+    world.suites.push(suite(11, "github-actions", 1));
+}
+
+#[test]
+fn the_default_required_ci_is_gates() {
+    assert_eq!(passing().required_ci, ["gates"]);
+}
+
+#[test]
+fn each_listed_required_ci_check_must_succeed() {
+    assert_ready(&outcome(with_ci));
+    let missing = outcome(|w| {
+        with_ci(w);
+        w.runs.retain(|run| run.name != "ci");
+        w.suites.retain(|suite| suite.id != 11);
+    });
+    assert_eq!(missing.reasons, [Reason::NoRequiredCiCheck]);
+    let failed = outcome(|w| {
+        with_ci(w);
+        run_mut(w, 30).conclusion = Some("failure".to_owned());
+    });
+    assert_eq!(failed.reasons, [Reason::RunNotSucceeded]);
+    let by_another_app = outcome(|w| {
+        with_ci(w);
+        run_mut(w, 30).app = Some("impostor".to_owned());
+    });
+    assert_refused(&by_another_app, &[Reason::NoRequiredCiCheck]);
+}
+
+#[test]
+fn a_skipped_run_fails_in_any_required_ci_checks_suite() {
+    let skipped_in = |suite_id: u64| {
+        outcome(move |w| {
+            with_ci(w);
+            let mut skipped = run(31, "release build", Some(suite_id));
+            skipped.conclusion = Some("skipped".to_owned());
+            w.runs.push(skipped);
+            if suite_id == 12 {
+                w.suites.push(suite(12, "github-actions", 1));
+            }
+        })
+    };
+    assert_eq!(skipped_in(11).reasons, [Reason::RunNotSucceeded]);
+    assert_eq!(skipped_in(7).reasons, [Reason::RunNotSucceeded]);
+    assert_ready(&skipped_in(12));
+}
+
+#[test]
+fn a_foreign_run_in_a_required_ci_checks_suite_is_flagged() {
+    let outcome = outcome(|w| {
+        with_ci(w);
+        w.runs.push(app_run(
+            32,
+            "impostor-check",
+            Some("impostor"),
+            11,
+            "completed",
+            Some("success"),
+        ));
+    });
+    assert_eq!(outcome.reasons, [Reason::ForeignRequiredCiRun]);
+}
+
+#[test]
+fn a_listed_check_alone_passes_without_gates() {
+    assert_ready(&outcome(|w| {
+        w.required_ci = names(&["ci"]);
+        w.runs = vec![run(30, "ci", Some(11))];
+        w.suites = vec![suite(11, "github-actions", 1)];
+    }));
+    let gates_only = outcome(|w| w.required_ci = names(&["ci"]));
+    assert_eq!(gates_only.reasons, [Reason::NoRequiredCiCheck]);
+}
+
+#[test]
+fn presence_comes_before_suites_whatever_the_list_order() {
+    // `ci` is missing and the `gates` run's suite is not among the commit's.
+    let ci_missing = outcome(|w| {
+        w.required_ci = names(&["ci", "gates"]);
+        w.suites[0].id = 8;
+    });
+    assert_eq!(
+        ci_missing.reasons,
+        [Reason::NoRequiredCiCheck, Reason::RequiredCiSuiteMissing]
+    );
+    // `gates` is missing and the `ci` run's suite is not among the commit's.
+    let gates_missing = outcome(|w| {
+        w.required_ci = names(&["gates", "ci"]);
+        w.runs.retain(|run| run.name != "gates");
+        w.runs.push(run(30, "ci", Some(11)));
+    });
+    assert_eq!(
+        gates_missing.reasons,
+        [Reason::NoRequiredCiCheck, Reason::RequiredCiSuiteMissing]
+    );
+}
+
+#[test]
+fn with_the_default_a_skipped_run_fails_beside_a_gates_run_of_a_missing_suite() {
+    let no_suite = outcome(|w| {
+        run_mut(w, 1).suite = None;
+        let mut skipped = run(5, "release build", None);
+        skipped.conclusion = Some("skipped".to_owned());
+        w.runs.push(skipped);
+    });
+    assert_eq!(
+        no_suite.reasons,
+        [Reason::RequiredCiSuiteMissing, Reason::RunNotSucceeded]
+    );
+    let missing_suite = outcome(|w| {
+        w.suites[0].id = 8;
+        let mut skipped = run(5, "release build", Some(7));
+        skipped.conclusion = Some("skipped".to_owned());
+        w.runs.push(skipped);
+    });
+    assert_eq!(
+        missing_suite.reasons,
+        [Reason::RequiredCiSuiteMissing, Reason::RunNotSucceeded]
+    );
+}
+
+#[test]
+fn an_empty_required_ci_requires_no_check_but_judges_every_present_one() {
+    let none = |change: fn(&mut World)| {
+        outcome(move |w| {
+            w.required_ci = Vec::new();
+            change(w);
+        })
+    };
+    assert_ready(&none(|w| {
+        w.runs.clear();
+        w.suites.clear();
+    }));
+    assert_ready(&none(|_| {}));
+    assert_eq!(
+        none(|w| run_mut(w, 1).conclusion = Some("failure".to_owned())).reasons,
+        [Reason::RunNotSucceeded]
+    );
+    assert_eq!(
+        none(|w| {
+            w.suites[0].status = Some("in_progress".to_owned());
+            w.suites[0].conclusion = None;
+        })
+        .reasons,
+        [Reason::SuiteNotSucceeded]
+    );
+    assert_ready(&none(|w| {
+        run_mut(w, 3).conclusion = Some("skipped".to_owned());
+        w.suites[0].conclusion = Some("skipped".to_owned());
+    }));
+    assert_ready(&none(|w| {
+        w.runs.push(app_run(
+            20,
+            "mintswarm/review",
+            Some(KEEPER_APP),
+            20,
+            "in_progress",
+            None,
+        ));
+        w.suites.push(keeper_suite(20, 1));
+    }));
 }

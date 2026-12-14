@@ -34,8 +34,8 @@
 //!    base branch's current tip over the changed files), each approver's role, and the check runs,
 //!    the check suites and the statuses at the head, through the reader [`read`] shares. Only the
 //!    base config is kept from the
-//!    caller (the repository, the base branch, `tracker.ingest` and the `approve_pr` and
-//!    `merge` rows) with the empty `same_shape`. [`evaluate`] runs again on those fresh facts; its
+//!    caller (the repository, the base branch, its required CI checks, `tracker.ingest` and the
+//!    `approve_pr` and `merge` rows) with the empty `same_shape`. [`evaluate`] runs again on those fresh facts; its
 //!    reasons, and [`Reason::ChangedDuringChecks`] when a field of the pull request the land
 //!    operation compares changed or the base branch's tip is no longer [`Request::base_rev`], are
 //!    refused as [`Outcome::Refused`]. The keeper bypasses the
@@ -66,7 +66,8 @@
 //! latest merge refusal at that head, the last of [`Facts::comments`] in host order, already has
 //! that body, compared with CRLF read as LF and trailing whitespace trimmed. The one exception is
 //! the repeat after a lifted loop bound (step 4), posted again with the same body. Each reason is
-//! listed as its [`Reason::summary`].
+//! listed as its [`Reason::summary`]; a missing required CI check's summary is followed by the
+//! missing names, `a required CI check is missing: <name>, <name>`.
 //!
 //! The job table (`mintswarm_proto::job::table`, from the `ReviewPr` wait) takes the outcome so:
 //!
@@ -347,16 +348,27 @@ impl<T: MergeTracker> Writer<'_, T> {
         Ok(())
     }
 
-    /// Posts the merge refusal at `head` for `reasons`, unless `own`'s latest refusal at that
-    /// head already has its body and `force` does not hold; whether it was posted.
+    /// Posts the merge refusal at `head` for `reasons`, the missing required CI check names
+    /// `missing_ci` after the summary of [`Reason::NoRequiredCiCheck`], unless `own`'s latest
+    /// refusal at that head already has its body and `force` does not hold; whether it was posted.
     async fn refuse(
         &mut self,
         own: &[&Comment],
         head: &RevId,
         reasons: &[Reason],
+        missing_ci: &[String],
         force: bool,
     ) -> Result<bool, MergeError<T::Error>> {
-        let texts: Vec<&str> = reasons.iter().map(|reason| reason.summary()).collect();
+        let texts: Vec<String> = reasons
+            .iter()
+            .map(|reason| match reason {
+                Reason::NoRequiredCiCheck if !missing_ci.is_empty() => {
+                    format!("{}: {}", reason.summary(), missing_ci.join(", "))
+                }
+                _ => reason.summary().to_owned(),
+            })
+            .collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         let Some(body) = merge_refused(head, &texts) else {
             return Ok(false);
         };
@@ -372,14 +384,17 @@ impl<T: MergeTracker> Writer<'_, T> {
     }
 }
 
-/// The base config a [`Read`] is judged against: the repository, the base branch,
-/// `tracker.ingest` and the `approve_pr` and `merge` rows of `tracker.actions`.
+/// The base config a [`Read`] is judged against: the repository, the base branch, the
+/// repository's required CI checks, `tracker.ingest` and the `approve_pr` and `merge` rows of
+/// `tracker.actions`.
 #[derive(Clone, Copy, Debug)]
 pub struct Config<'a> {
     /// The repository the plane serves, in `owner/name` form.
     pub repo: &'a str,
     /// The branch factory pull requests merge into.
     pub base: &'a BranchName,
+    /// The repository's required CI check names, which guard 5 requires from `github-actions`.
+    pub required_ci: &'a [String],
     /// `tracker.ingest`, which the linked issue must pass.
     pub ingest: &'a Trust,
     /// The `approve_pr` row of `tracker.actions`.
@@ -394,6 +409,7 @@ impl<'a> Config<'a> {
         Self {
             repo: facts.repo,
             base: facts.base,
+            required_ci: facts.required_ci,
             ingest: facts.ingest,
             approve_pr: facts.approve_pr,
             merge: facts.merge,
@@ -438,6 +454,7 @@ impl Read {
         Facts {
             repo: config.repo,
             base: config.base,
+            required_ci: config.required_ci,
             pull: &self.pull,
             linked: self.linked.as_ref().map(|(issue, state)| LinkedIssue {
                 issue,
@@ -723,7 +740,10 @@ where
                 review.state == "APPROVED"
                     && !(review.author_is_bot || is_bot(&review.author.0, None))
             });
-        let refused = in_play && writer.refuse(own, head, &first.reasons, false).await?;
+        let refused = in_play
+            && writer
+                .refuse(own, head, &first.reasons, &first.missing_ci, false)
+                .await?;
         return Ok(Outcome::NotReady {
             reasons: first.reasons.clone(),
             refused,
@@ -763,7 +783,7 @@ where
         .map_err(tracker_error)?;
     if &fresh.head != head {
         writer
-            .refuse(own, head, &[Reason::HeadNotApproved], false)
+            .refuse(own, head, &[Reason::HeadNotApproved], &[], false)
             .await?;
         return Ok(Outcome::HeadMoved {
             head: head.clone(),
@@ -785,7 +805,9 @@ where
         reasons.push(Reason::ChangedDuringChecks);
     }
     if !reasons.is_empty() {
-        writer.refuse(own, head, &reasons, false).await?;
+        writer
+            .refuse(own, head, &reasons, &again.missing_ci, false)
+            .await?;
         return Ok(Outcome::Refused {
             head: head.clone(),
             reasons,
@@ -843,7 +865,7 @@ where
         Squashed::LandingNotPosted { for_good: true, .. } => {
             *landing = Some("not_posted");
             let reasons = vec![Reason::LandingCheckNotPosted];
-            writer.refuse(own, head, &reasons, lifted).await?;
+            writer.refuse(own, head, &reasons, &[], lifted).await?;
             Ok(Outcome::Refused {
                 head: head.clone(),
                 reasons,
@@ -852,7 +874,7 @@ where
         }
         Squashed::HeadMoved => {
             writer
-                .refuse(own, head, &[Reason::HeadNotApproved], false)
+                .refuse(own, head, &[Reason::HeadNotApproved], &[], false)
                 .await?;
             Ok(Outcome::HeadMoved {
                 head: head.clone(),
@@ -861,7 +883,7 @@ where
         }
         Squashed::NotMergeable => {
             let reasons = vec![Reason::NotMergeable];
-            writer.refuse(own, head, &reasons, lifted).await?;
+            writer.refuse(own, head, &reasons, &[], lifted).await?;
             Ok(Outcome::Refused {
                 head: head.clone(),
                 reasons,

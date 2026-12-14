@@ -3,7 +3,8 @@
 //! sends one squash `PUT` authorised by the keeper's merge token, a dry run sends no `PUT` and
 //! no mutation, a refusal prints one `refused:` line per refusal, and every usage and config
 //! refusal exits 2 with nothing sent. No token or key reaches the output. The merge row read at
-//! `--base` reaches the check guard: a keeper run outside its `required_checks` passes. After a
+//! `--base` reaches the check guard: a keeper run outside its `required_checks` passes. The
+//! setup file's `required_ci` names the CI checks the guard requires, `gates` when absent. After a
 //! merge the head branch is read with a read-only repository token and printed as `deleted`,
 //! `kept at SHA` or `unknown (...)`, a refused read never counting as a deletion. Right before
 //! the `PUT`, after the merge token's mint, a pipeline pull request's head gets
@@ -110,12 +111,18 @@ fn repository() -> Repository {
 }
 
 fn setup_file(home: &Home) -> PathBuf {
-    let path = home.path().join("project-setup.yaml");
+    setup_file_named(home, "project-setup.yaml", "")
+}
+
+/// The setup file with `extra` appended to the repository entry, as `, key: value`, written to
+/// `name` in the home.
+fn setup_file_named(home: &Home, name: &str, extra: &str) -> PathBuf {
+    let path = home.path().join(name);
     std::fs::write(
         &path,
         format!(
             "project: widgets\n\
-             repositories:\n  - {{ repo_key: widgets, repo: {REPO}, work_branch: develop }}\n\
+             repositories:\n  - {{ repo_key: widgets, repo: {REPO}, work_branch: develop{extra} }}\n\
              trackers:\n  - {{ tracker_key: issues, repo: {REPO}, mapping: default }}\n\
              locations:\n  definitions: {{ repo: {REPO}, ref: develop, path: \".mintswarm\" }}\n  \
              settings: {{ repo: {REPO}, ref: develop, path: \".mintswarm\" }}\n\
@@ -1198,6 +1205,80 @@ async fn a_landing_skips_keeper_runs_outside_required_checks_at_base() {
     assert!(outcome.puts().is_empty());
 }
 
+/// A request whose setup file requires the CI check `ci` alone.
+fn ci_request(home: &Home, repository: &Repository) -> land::Request {
+    land::Request {
+        setup: setup_file_named(home, "ci-project-setup.yaml", ", required_ci: [ci]"),
+        ..request(home, repository)
+    }
+}
+
+/// The one refused line and the not-merged line of a refusal for a missing `ci` run.
+fn assert_ci_missing(outcome: &Outcome) {
+    assert_eq!(outcome.code, FAILED, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.stdout, "");
+    let lines: Vec<&str> = outcome.stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].starts_with(&format!("{PREFIX}refused: ")) && lines[0].contains("no ci check run"),
+        "{lines:?}"
+    );
+    assert_eq!(lines[1], format!("{PREFIX}#{PR} was not merged"));
+    assert!(outcome.puts().is_empty());
+}
+
+#[tokio::test]
+async fn a_setup_requiring_ci_refuses_a_gates_only_head() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_passing(&server, SHA);
+    let outcome = run(&home, &server, &ci_request(&home, &repository)).await;
+    assert_ci_missing(&outcome);
+}
+
+#[tokio::test]
+async fn a_setup_requiring_ci_lands_on_a_passing_ci_run_without_gates() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let runs = serde_json::json!({"total_count": 1, "check_runs": [
+        {"id": 1, "name": "ci", "status": "completed", "conclusion": "success",
+         "app": {"slug": "github-actions"}, "check_suite": {"id": 70}},
+    ]})
+    .to_string();
+    let suites = serde_json::json!({"total_count": 1, "check_suites": [
+        {"id": 70, "app": {"slug": "github-actions"}, "status": "completed",
+         "conclusion": "success", "latest_check_runs_count": 1},
+    ]})
+    .to_string();
+    let server = Responder::start().await;
+    script_mint(&server, READ_TOKEN);
+    server.reply(200, pull(false));
+    server.reply(200, NO_THREADS);
+    server.reply(200, runs);
+    server.reply(200, suites);
+    server.reply(200, STATUSES);
+    server.reply(200, NO_THREADS);
+    script_mint(&server, ISSUES_TOKEN);
+    server.reply(200, issue());
+    server.reply(200, comments(SHA));
+    server.reply(200, "[]");
+    server.reply(200, "[]");
+    let request = land::Request {
+        dry_run: true,
+        ..ci_request(&home, &repository)
+    };
+    let outcome = run(&home, &server, &request).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        format!("#{PR} at {SHA} passes every check; nothing merged (--dry-run)\n")
+    );
+    assert!(outcome.puts().is_empty());
+}
+
 // --- judged ---------------------------------------------------------------------------------
 
 const RECORD: u64 = 9;
@@ -1645,6 +1726,23 @@ fn the_binary_refuses_judged_without_issue_or_with_glossary() {
         assert!(output.stdout.is_empty(), "{args:?}");
     }
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_judged_landing_requiring_ci_refuses_a_gates_only_head_and_writes_nothing() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_judged_checks(&server, &landing_record(&[], 92, &[]));
+    let request = land::Request {
+        judged: Some(RECORD),
+        ..ci_request(&home, &repository)
+    };
+    let outcome = run(&home, &server, &request).await;
+    assert_ci_missing(&outcome);
+    assert_eq!(writes(&outcome), Vec::<String>::new());
+    assert_eq!(outcome.summary(), judged_check_requests());
 }
 
 #[tokio::test]

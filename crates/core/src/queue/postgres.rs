@@ -18,9 +18,9 @@ use mintswarm_config::PrioritySettings;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::plane::Fence;
-use mintswarm_domain::priority::{EntryCandidate, Priority, ShareState};
+use mintswarm_domain::priority::{EntryCandidate, ShareState};
 use mintswarm_domain::queue::{Retries, RetryDecision};
-use mintswarm_proto::job::assignment::{self, Candidate, StatsTable, capacity_key};
+use mintswarm_proto::job::assignment::{self, Candidate, RunnerPresence, StatsTable, capacity_key};
 use mintswarm_proto::job::claim_order::{
     self, ClaimCandidate, ClaimClass, PHASE_TWO_KINDS, classify, level_of,
 };
@@ -220,6 +220,7 @@ impl std::fmt::Debug for PgJobQueue {
 /// The bound values of one runner's take.
 struct Claim<'a> {
     runner: &'a String,
+    project: &'a ProjectId,
     default: i64,
     kinds: &'a Vec<String>,
     maxima: &'a Vec<i64>,
@@ -505,14 +506,14 @@ impl PgJobQueue {
     /// nothing, giving `None`, when the runner is revoked. A revocation therefore commits either
     /// before the take reads the row, and nothing is taken, or after the take commits.
     ///
-    /// A runner's take serves its assignments in the claim order: it stamps `phase2_ready_at`,
-    /// ranks every ready runner job of the projects of its ready assignments with
-    /// [`claim_order::ranked`], project by project, merges the projects' lists with
-    /// [`claim_order::merged`], admits up to the limit of those assigned to it, grants them, and
-    /// charges each admitted phase-2 entry to its level in the project's stride schedule, saved
-    /// in the same transaction. A take that admits no entry leaves the schedule as stored. The
-    /// grants come back in claim order. A plane take goes by priority, then age in the open
-    /// list.
+    /// A runner's take serves its assignments in its own project's claim order. The project is
+    /// the one the runner's row names, so a runner with no registration takes nothing. The take
+    /// stamps `phase2_ready_at` on that project's entries, reads only that project's ready
+    /// runner jobs and ranks them with [`claim_order::ranked`], with no grouping or merge by
+    /// project. It admits up to the limit of those assigned to it, grants them, and charges each
+    /// admitted phase-2 entry to its level in the project's stride schedule, saved in the same
+    /// transaction. A take that admits no entry leaves the schedule as stored. The grants come
+    /// back in claim order. A plane take goes by priority, then age in the open list.
     pub async fn take_unless_revoked(
         &self,
         filter: TakeFilter,
@@ -557,12 +558,19 @@ impl PgJobQueue {
         let rows = self
             .locked(async |tx| {
                 if let Some(runner) = &runner {
-                    let revoked = tx.query(sql::SHARE_RUNNER, &[runner]).await?;
-                    if revoked.first().map(|row| get::<bool>(row, 0)).transpose()? == Some(true) {
+                    let registered = tx.query(sql::SHARE_RUNNER, &[runner]).await?;
+                    let Some(row) = registered.first() else {
+                        return Ok(Some(Vec::new()));
+                    };
+                    if get::<bool>(row, 0)? {
                         return Ok(None);
                     }
+                    let Some(project) = get::<Option<String>>(row, 1)?.map(ProjectId) else {
+                        return Ok(Some(Vec::new()));
+                    };
                     let claim = Claim {
                         runner,
+                        project: &project,
                         default,
                         kinds: &kinds,
                         maxima: &maxima,
@@ -625,7 +633,9 @@ impl PgJobQueue {
     }
 
     /// A runner's take in the locked transaction `tx`, as [`PgJobQueue::take_unless_revoked`]
-    /// describes it: the granted rows, in claim order.
+    /// describes it: the granted rows, in claim order. It stamps, reads, ranks and charges only
+    /// the ready runner jobs of the runner's own project, `claim.project`, in one list under one
+    /// stride schedule.
     async fn claim_in(
         &self,
         tx: &LockedTx,
@@ -635,14 +645,20 @@ impl PgJobQueue {
         let now = kept_clock(tx).await?;
         tx.execute(
             sql::STAMP_PHASE2_READY,
-            &[&claim.default, claim.kinds, claim.maxima, &implement],
+            &[
+                &claim.default,
+                claim.kinds,
+                claim.maxima,
+                &implement,
+                &Some(claim.project.0.as_str()),
+            ],
         )
         .await?;
         let rows = tx
             .query(
                 sql::TAKE_CANDIDATES,
                 &[
-                    claim.runner,
+                    &claim.project.0,
                     &claim.default,
                     claim.kinds,
                     claim.maxima,
@@ -654,53 +670,31 @@ impl PgJobQueue {
             .await?;
         let mut keys = HashMap::new();
         let mut assigned = HashMap::new();
-        let mut by_project: BTreeMap<ProjectId, Vec<ClaimCandidate>> = BTreeMap::new();
+        let mut candidates = Vec::with_capacity(rows.len());
         for row in &rows {
             let (key, candidate, runner) = rows::take_candidate(row)?;
-            let Some(project) = candidate.project.clone() else {
-                continue;
-            };
             keys.insert(candidate.job.clone(), key);
             assigned.insert(candidate.job.clone(), runner);
-            by_project.entry(project).or_default().push(candidate);
+            candidates.push(candidate);
         }
         let mine = |candidate: &ClaimCandidate| {
             assigned
                 .get(&candidate.job)
                 .is_some_and(|runner| runner.as_ref().map(|r| r.0.as_str()) == Some(claim.runner))
         };
-        let mut states = BTreeMap::new();
-        for (project, candidates) in &by_project {
-            let settings = self.settings_of(project);
-            let state = observed_share(tx, project, &settings, candidates).await?;
-            states.insert(project.clone(), (state, settings.phase2_guard));
-        }
-        let order = merged_order(&by_project, &states, now);
+        let settings = self.settings_of(claim.project);
+        let mut state = observed_share(tx, claim.project, &settings, &candidates).await?;
+        let order = claim_order::ranked(&candidates, &state, settings.phase2_guard, now);
         let limit = usize::try_from(claim.limit).unwrap_or(usize::MAX);
         let admitted = claim_order::admit(&order, mine, |_| true, limit);
-        let mut charged: BTreeMap<ProjectId, Vec<Priority>> = BTreeMap::new();
-        for job in &admitted.jobs {
-            if let Some(candidate) = order.iter().find(|c| &c.job == job)
-                && candidate.class == ClaimClass::Entry
-                && let Some(project) = &candidate.project
-            {
-                charged
-                    .entry(project.clone())
-                    .or_default()
-                    .push(candidate.level);
+        if !admitted.charges.is_empty() {
+            for level in &admitted.charges {
+                state.charge(*level, 1);
             }
-        }
-        for (project, levels) in charged {
-            let Some((state, _)) = states.get_mut(&project) else {
-                continue;
-            };
-            for level in levels {
-                state.charge(level, 1);
-            }
-            let (names, passes, active) = rows::share_arrays(state)?;
+            let (names, passes, active) = rows::share_arrays(&state)?;
             tx.execute(
                 sql::SAVE_PRIORITY_SHARE,
-                &[&project.0, &names, &passes, &active],
+                &[&claim.project.0, &names, &passes, &active],
             )
             .await?;
         }
@@ -1131,63 +1125,37 @@ async fn candidates_in(
     .collect()
 }
 
-/// The assigner's candidates in the claim order: each project's ranked under its settings in
-/// `priority` and its stored stride schedule at `now`, and the projects' lists merged with
-/// [`claim_order::merged`]; the schedules are read and not changed. Candidates with no project follow, in the order read.
-async fn claim_ordered(
+/// One project's candidates of an assigner pass in its claim order: ranked with
+/// [`claim_order::ranked`] under `settings` and the project's stored stride schedule at `now`.
+/// The schedule is read and not changed.
+async fn project_ranked(
     tx: &LockedTx,
+    project: &ProjectId,
     read: Vec<(Candidate, ClaimCandidate)>,
-    priority: &BTreeMap<ProjectId, PrioritySettings>,
+    settings: &PrioritySettings,
     now: SystemTime,
 ) -> Result<Vec<Candidate>, PgJobQueueError> {
-    let mut by_project: BTreeMap<ProjectId, Vec<ClaimCandidate>> = BTreeMap::new();
-    let mut jobs: HashMap<JobId, Candidate> = HashMap::new();
-    let mut unscoped = Vec::new();
+    let mut jobs: HashMap<JobId, Candidate> = HashMap::with_capacity(read.len());
+    let mut claims = Vec::with_capacity(read.len());
     for (candidate, claim) in read {
-        match &candidate.project {
-            Some(project) => {
-                by_project.entry(project.clone()).or_default().push(claim);
-                jobs.insert(candidate.job.id.clone(), candidate);
-            }
-            None => unscoped.push(candidate),
-        }
+        jobs.insert(candidate.job.id.clone(), candidate);
+        claims.push(claim);
     }
-    let mut states = BTreeMap::new();
-    for (project, candidates) in &by_project {
-        let settings = priority.get(project).cloned().unwrap_or_default();
-        let state = observed_share(tx, project, &settings, candidates).await?;
-        states.insert(project.clone(), (state, settings.phase2_guard));
-    }
-    let mut ordered = Vec::with_capacity(jobs.len() + unscoped.len());
-    for claim in merged_order(&by_project, &states, now) {
+    let state = observed_share(tx, project, settings, &claims).await?;
+    let mut ordered = Vec::with_capacity(jobs.len());
+    for claim in claim_order::ranked(&claims, &state, settings.phase2_guard, now) {
         if let Some(candidate) = jobs.remove(&claim.job) {
             ordered.push(candidate);
         }
     }
-    ordered.extend(unscoped);
     Ok(ordered)
 }
 
-/// Each project's candidates ranked under its schedule and guard in `states`, merged across
-/// projects with [`claim_order::merged`], so no project goes first by its id.
-fn merged_order<'a>(
-    by_project: &'a BTreeMap<ProjectId, Vec<ClaimCandidate>>,
-    states: &BTreeMap<ProjectId, (ShareState, Duration)>,
-    now: SystemTime,
-) -> Vec<&'a ClaimCandidate> {
-    let lists = by_project
-        .iter()
-        .filter_map(|(project, candidates)| {
-            let (state, guard) = states.get(project)?;
-            Some((claim_order::ranked(candidates, state, *guard, now), state))
-        })
-        .collect();
-    claim_order::merged(lists, now)
-}
-
-/// One assigner pass in the open transaction: the `phase2_ready_at` stamps, the reads, the
-/// decision over the candidates in the claim order, and the writes. The pass charges no stride
-/// schedule.
+/// One assigner pass in the open transaction: the `phase2_ready_at` stamps of every project,
+/// the read of the candidates, then one decision per project. The candidates are split by
+/// project at once, and each project's are ranked and decided on their own, against that
+/// project's live runners and pending assignments, with [`assign_project`], so no list holds
+/// two projects. The pass charges no stride schedule.
 async fn assign_in(
     tx: &LockedTx,
     params: &AssignParams,
@@ -1200,6 +1168,7 @@ async fn assign_in(
             &params.kinds,
             &params.maxima,
             &params.implement,
+            &None::<&str>,
         ],
     )
     .await?;
@@ -1208,9 +1177,52 @@ async fn assign_in(
         return Ok(Assigned::default());
     }
     let now = kept_clock(tx).await?;
-    let candidates = claim_ordered(tx, read, priority, now).await?;
+    let mut by_project: BTreeMap<Option<ProjectId>, Vec<(Candidate, ClaimCandidate)>> =
+        BTreeMap::new();
+    for (candidate, claim) in read {
+        by_project
+            .entry(candidate.project.clone())
+            .or_default()
+            .push((candidate, claim));
+    }
+    let mut assigned = Assigned::default();
+    for (project, read) in by_project {
+        let decided = assign_project(tx, params, project.as_ref(), read, priority, now).await?;
+        assigned.assigned.extend(decided.assigned);
+        assigned.capacity_raised.extend(decided.capacity_raised);
+        assigned.capacity_deleted.extend(decided.capacity_deleted);
+    }
+    Ok(assigned)
+}
+
+/// The decision and the writes of an assigner pass for the candidates `read` of one `project`,
+/// in the open transaction at the kept clock `now`. The candidates are ranked in the project's
+/// claim order and decided against the project's live runners, their pending assignments and
+/// their statistics. Candidates with no project are decided in the order read, against no
+/// runner, since every registered runner has one.
+async fn assign_project(
+    tx: &LockedTx,
+    params: &AssignParams,
+    project: Option<&ProjectId>,
+    read: Vec<(Candidate, ClaimCandidate)>,
+    priority: &BTreeMap<ProjectId, PrioritySettings>,
+    now: SystemTime,
+) -> Result<Assigned, PgJobQueueError> {
+    let Some(project) = project else {
+        let candidates: Vec<Candidate> = read.into_iter().map(|(candidate, _)| candidate).collect();
+        return decide_and_write(
+            tx,
+            &candidates,
+            &[],
+            &BTreeMap::new(),
+            &StatsTable::default(),
+        )
+        .await;
+    };
+    let settings = priority.get(project).cloned().unwrap_or_default();
+    let candidates = project_ranked(tx, project, read, &settings, now).await?;
     let runners = tx
-        .query(sql::LIVE_RUNNERS, &[&params.liveness])
+        .query(sql::LIVE_RUNNERS, &[&params.liveness, &project.0])
         .await?
         .iter()
         .map(rows::presence)
@@ -1218,7 +1230,7 @@ async fn assign_in(
     let pending = tx
         .query(
             sql::PENDING_ASSIGNMENTS,
-            &[&params.default, &params.kinds, &params.maxima],
+            &[&params.default, &params.kinds, &params.maxima, &project.0],
         )
         .await?
         .iter()
@@ -1240,7 +1252,21 @@ async fn assign_in(
         .iter()
         .map(rows::stats)
         .collect::<Result<_, _>>()?;
-    let decision = assignment::decide(&candidates, &runners, &pending, &stats);
+    decide_and_write(tx, &candidates, &runners, &pending, &stats).await
+}
+
+/// Runs [`assignment::decide`] over one project's `candidates`, in claim order, with its live
+/// `runners`, their `pending` assignments and their `stats`, and writes the decision in the open
+/// transaction: the deleted `capacity` jobs, the assignments with their `reassigned` rows, and
+/// the raised `capacity` jobs.
+async fn decide_and_write(
+    tx: &LockedTx,
+    candidates: &[Candidate],
+    runners: &[RunnerPresence],
+    pending: &BTreeMap<RunnerId, u32>,
+    stats: &StatsTable,
+) -> Result<Assigned, PgJobQueueError> {
+    let decision = assignment::decide(candidates, runners, pending, stats);
     if decision.is_empty() {
         return Ok(Assigned::default());
     }

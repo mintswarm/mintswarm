@@ -12,11 +12,17 @@ record (design #892 §4, §5.7) and is a mapping with six keys, each required,
 checked in this order:
 
     project           a non-empty string
-    repositories      a non-empty list of {repo_key, repo, work_branch}
+    repositories      a non-empty list of {repo_key, repo, work_branch, required_ci}
     trackers          a non-empty list of {tracker_key, repo, role, mapping, target}
     locations         {definitions, settings}, each {repo, ref, path}
     memories          {backend: github-branch, repo, branch}
     decision_tracker  the tracker_key of one of the trackers
+
+A repository's required_ci is optional: the check names github-actions posts
+on every pull request into the work branch, [gates] when absent, and [] when
+no particular CI check is required. After work_branch it is refused when it is
+not a list, then item by item at required_ci[i] when the item is not a string
+or is empty.
 
 A tracker's role (tracking or source, tracking when absent), mapping (a
 mapping name, default when absent) and target (a tracker key) are optional,
@@ -216,6 +222,19 @@ def check_repo(value, path: str) -> str:
     return repo
 
 
+def check_required_ci(entry: dict, at: str) -> None:
+    """The optional `required_ci` of the repository ENTRY at AT: a list of non-empty strings."""
+    if "required_ci" not in entry:
+        return
+    path = f"{at}.required_ci"
+    names = entry["required_ci"]
+    if not isinstance(names, list):
+        raise SetupError(path, "must be a list")
+    for i, name in enumerate(names):
+        if string(name, f"{path}[{i}]") == "":
+            raise SetupError(f"{path}[{i}]", "must not be empty")
+
+
 def check_tracker_keys(entry: dict, at: str) -> None:
     """A tracker entry's optional `role`, `mapping` and `target`, in that order."""
     if "role" in entry and string(entry["role"], f"{at}.role") not in ("tracking", "source"):
@@ -228,10 +247,10 @@ def check_tracker_keys(entry: dict, at: str) -> None:
 
 def check_entries(value, path: str, key: str, what: str, noun: str, branch_keys: tuple, tracker: bool = False) -> list:
     """The non-empty list at PATH: each entry a mapping of KEY (a WHAT), `repo` and the
-    branch-valued BRANCH_KEYS, with a tracker's optional keys when TRACKER, and neither its
-    KEY nor its `repo` (a NOUN) given before."""
+    branch-valued BRANCH_KEYS, with a tracker's optional keys when TRACKER and a repository's
+    optional `required_ci` otherwise, and neither its KEY nor its `repo` (a NOUN) given before."""
     entries = non_empty_list(value, path)
-    optional = ("role", "mapping", "target") if tracker else ()
+    optional = ("role", "mapping", "target") if tracker else ("required_ci",)
     for i, entry in enumerate(entries):
         at = f"{path}[{i}]"
         mapping(entry, at)
@@ -242,6 +261,8 @@ def check_entries(value, path: str, key: str, what: str, noun: str, branch_keys:
             check_branch(field(entry, at, branch), f"{at}.{branch}")
         if tracker:
             check_tracker_keys(entry, at)
+        else:
+            check_required_ci(entry, at)
         earlier = entries[:i]
         if any(e[key] == entry[key] for e in earlier):
             raise SetupError(f"{at}.{key}", f"is a {what} already given")

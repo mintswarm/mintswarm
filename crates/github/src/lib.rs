@@ -22,8 +22,10 @@
 //! its comments, a login's permission and the body's `lastEditedAt` (a read-only GraphQL query)
 //! as the JSON GitHub sent, for a caller that saves them. [`GitHubReads::list_issue_summaries`] and
 //! [`GitHubReads::list_pulls`] list issues and pull requests as [`IssueSummary`] and
-//! [`PullSummary`], which carry no title, body or login. [`comment_mark`] tells steers and notes
-//! from other comments. For the tracker corpus, [`GitHubReads::list_corpus_items`] lists issues
+//! [`PullSummary`], which carry no title, body or login, and [`GitHubReads::list_pulls_into`]
+//! those into one base branch. [`GitHubReads::read_timed_check_runs`] reads every check run on a
+//! commit as a [`TimedCheckRun`], with its App's id and slug and when it completed.
+//! [`comment_mark`] tells steers and notes from other comments. For the tracker corpus, [`GitHubReads::list_corpus_items`] lists issues
 //! and pull requests since a time, [`GitHubReads::list_corpus_comments`] the repository's
 //! comments since a time, both on every page and outside the ETag cache, and
 //! [`GitHubReads::read_corpus_item`] one item with its comments, as [`CorpusItem`] and
@@ -198,7 +200,7 @@ pub use pull_commits::{MAX_PR_COMMITS, PullCommitReads, PullCommits};
 pub use pull_request::PullRequestReads;
 pub use pull_state::{PullStateWrites, ReopenOutcome};
 pub use pull_writes::{OpenedPull, PullWriteError, PullWrites};
-pub use pulls::{CompareStatus, Comparison, FilePatch, PullState, PullSummary};
+pub use pulls::{CompareStatus, Comparison, FilePatch, PullState, PullSummary, TimedCheckRun};
 pub use reads::{
     GitHubReads, IssueList, IssueQuery, IssueState, IssueSummary, MAX_PAGES, NOTE_MARKER, PER_PAGE,
     ReadError, STEER_MARKER, comment_mark,
