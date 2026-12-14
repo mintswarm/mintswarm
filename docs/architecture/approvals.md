@@ -111,7 +111,7 @@ Guard 5, the check guard `keeper::checks` shares with `tool land`, reads the rep
 
 The merge token is an installation token of the keeper App with `Permissions::merge` only, scoped to the one repository (`GitHubTracker::merge_token`, through `keeper::land::TrackerToken`). Every other write uses the narrower decision-write token.
 
-A merge refusal, `<!-- mintswarm: merge refused <head sha> -->`, lists each reason as its `Reason::summary`. It is posted once per head and reason set: it is skipped only when the keeper's latest refusal at that head already has the same body, so a reason set that comes back after another one is posted again.
+A merge refusal, `<!-- mintswarm: merge refused <head sha> -->`, lists each reason as its `Reason::summary`, a missing required CI check's followed by the missing names (`a required CI check is missing: gates, ci`). It is posted once per head and reason set: it is skipped only when the keeper's latest refusal at that head already has the same body, so a reason set that comes back after another one is posted again.
 
 The outcome maps onto the job table's `ReviewPr` wait:
 

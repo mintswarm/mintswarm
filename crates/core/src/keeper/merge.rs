@@ -48,7 +48,8 @@
 //! A merge refusal is posted once per head and reason set: it is skipped only when the keeper's
 //! latest merge refusal at that head, the last of [`Facts::comments`] in host order, already has
 //! that body, compared with CRLF read as LF and trailing whitespace trimmed. Each reason is
-//! listed as its [`Reason::summary`].
+//! listed as its [`Reason::summary`]; a missing required CI check's summary is followed by the
+//! missing names, `a required CI check is missing: <name>, <name>`.
 //!
 //! The job table (`mintswarm_proto::job::table`, from the `ReviewPr` wait) takes the outcome so:
 //!
@@ -312,15 +313,26 @@ impl<T: MergeTracker> Writer<'_, T> {
         Ok(())
     }
 
-    /// Posts the merge refusal at `head` for `reasons`, unless `own`'s latest refusal at that
-    /// head already has its body; whether it was posted.
+    /// Posts the merge refusal at `head` for `reasons`, the missing required CI check names
+    /// `missing_ci` after the summary of [`Reason::NoRequiredCiCheck`], unless `own`'s latest
+    /// refusal at that head already has its body; whether it was posted.
     async fn refuse(
         &mut self,
         own: &[&Comment],
         head: &RevId,
         reasons: &[Reason],
+        missing_ci: &[String],
     ) -> Result<bool, MergeError<T::Error>> {
-        let texts: Vec<&str> = reasons.iter().map(|reason| reason.summary()).collect();
+        let texts: Vec<String> = reasons
+            .iter()
+            .map(|reason| match reason {
+                Reason::NoRequiredCiCheck if !missing_ci.is_empty() => {
+                    format!("{}: {}", reason.summary(), missing_ci.join(", "))
+                }
+                _ => reason.summary().to_owned(),
+            })
+            .collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         let Some(body) = merge_refused(head, &texts) else {
             return Ok(false);
         };
@@ -661,7 +673,10 @@ where
                 review.state == "APPROVED"
                     && !(review.author_is_bot || is_bot(&review.author.0, None))
             });
-        let refused = in_play && writer.refuse(own, head, &first.reasons).await?;
+        let refused = in_play
+            && writer
+                .refuse(own, head, &first.reasons, &first.missing_ci)
+                .await?;
         return Ok(Outcome::NotReady {
             reasons: first.reasons.clone(),
             refused,
@@ -677,7 +692,9 @@ where
         .await
         .map_err(tracker_error)?;
     if &fresh.head != head {
-        writer.refuse(own, head, &[Reason::HeadNotApproved]).await?;
+        writer
+            .refuse(own, head, &[Reason::HeadNotApproved], &[])
+            .await?;
         return Ok(Outcome::HeadMoved {
             head: head.clone(),
             recorded: false,
@@ -698,7 +715,9 @@ where
         reasons.push(Reason::ChangedDuringChecks);
     }
     if !reasons.is_empty() {
-        writer.refuse(own, head, &reasons).await?;
+        writer
+            .refuse(own, head, &reasons, &again.missing_ci)
+            .await?;
         return Ok(Outcome::Refused {
             head: head.clone(),
             reasons,
@@ -746,7 +765,9 @@ where
     .await?
     {
         Squashed::HeadMoved => {
-            writer.refuse(own, head, &[Reason::HeadNotApproved]).await?;
+            writer
+                .refuse(own, head, &[Reason::HeadNotApproved], &[])
+                .await?;
             Ok(Outcome::HeadMoved {
                 head: head.clone(),
                 recorded: true,
@@ -754,7 +775,7 @@ where
         }
         Squashed::NotMergeable => {
             let reasons = vec![Reason::NotMergeable];
-            writer.refuse(own, head, &reasons).await?;
+            writer.refuse(own, head, &reasons, &[]).await?;
             Ok(Outcome::Refused {
                 head: head.clone(),
                 reasons,

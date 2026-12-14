@@ -785,6 +785,56 @@ async fn refusal_once_per_head_and_reason_set() {
     assert_untouched(&fake, &tokens);
 }
 
+/// The merge refusals posted at `at`, in order.
+fn refusal_bodies(fake: &FakeTracker, at: &RevId) -> Vec<String> {
+    posted(fake)
+        .into_iter()
+        .filter(|body| read(body) == Some(Marker::MergeRefused(at.clone())))
+        .collect()
+}
+
+/// The refusal's line for a missing required CI check: the one carrying its summary.
+fn missing_ci_line(body: &str) -> String {
+    let summary = Reason::NoRequiredCiCheck.summary();
+    let lines: Vec<&str> = body.lines().filter(|line| line.contains(summary)).collect();
+    assert_eq!(lines.len(), 1, "{body}");
+    lines[0].to_owned()
+}
+
+#[tokio::test]
+async fn the_refusal_names_each_missing_required_ci_check() {
+    let mut world = passing();
+    world.required_ci = vec!["build".to_owned(), "gates".to_owned(), "lint".to_owned()];
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert_eq!(
+        report.outcome,
+        Outcome::NotReady {
+            reasons: vec![Reason::NoRequiredCiCheck],
+            refused: true,
+        }
+    );
+    let bodies = refusal_bodies(&fake, &head());
+    assert_eq!(bodies.len(), 1, "{:?}", fake.writes());
+    let line = missing_ci_line(&bodies[0]);
+    assert!(line.contains("build"), "{line}");
+    assert!(line.contains("lint"), "{line}");
+    assert!(!line.contains("gates"), "{line}");
+    assert!(line.find("build") < line.find("lint"), "{line}");
+
+    // Another missing name at the same head is another body, so it is posted again.
+    let mut other = reread(&world, &fake);
+    other.required_ci = vec!["gates".to_owned(), "lint".to_owned()];
+    run_merge(&fake, &tokens, &other).await.unwrap();
+    let bodies = refusal_bodies(&fake, &head());
+    assert_eq!(bodies.len(), 2, "{:?}", fake.writes());
+    let line = missing_ci_line(&bodies[1]);
+    assert!(line.contains("lint"), "{line}");
+    assert!(!line.contains("build"), "{line}");
+    assert_untouched(&fake, &tokens);
+}
+
 #[tokio::test]
 async fn approve_comment_gets_one_hint() {
     let mut world = passing();

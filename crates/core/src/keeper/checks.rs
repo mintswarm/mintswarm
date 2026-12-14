@@ -14,7 +14,8 @@
 //! [`Facts`]; nothing here reads, posts or merges. The [`Outcome`] carries every failing guard
 //! as a [`Reason`] class, each at most once and in guard order, so a reply keyed on the reason
 //! set does not depend on how the guards are written. [`Reason::summary`] is the reason set's
-//! rendered key: the text a merge refusal lists for each reason. The approvals are collected by the
+//! rendered key: the text a merge refusal lists for each reason, with
+//! [`Outcome::missing_ci`] naming the missing required CI checks. The approvals are collected by the
 //! private `approvals` module, which states when an approval stands.
 
 use std::collections::BTreeMap;
@@ -224,7 +225,8 @@ pub enum Reason {
 
 impl Reason {
     /// The reason as one short sentence without a closing full stop: the text a merge refusal
-    /// lists, and so the key of the reason set it was posted for.
+    /// lists (followed by the missing names for [`Reason::NoRequiredCiCheck`]), and so the key
+    /// of the reason set it was posted for.
     pub fn summary(self) -> &'static str {
         match self {
             Reason::NoLinkedIssue => "the branch links no issue",
@@ -323,6 +325,9 @@ pub struct Outcome {
     pub merge_ready: bool,
     /// Every failing guard's class, each at most once, in guard order.
     pub reasons: Vec<Reason>,
+    /// The required CI check names with no run by `github-actions`, in `required_ci` order:
+    /// the names behind [`Reason::NoRequiredCiCheck`].
+    pub missing_ci: Vec<String>,
     /// The pull request's head.
     pub head: RevId,
     /// The approving reviews that count, in host order.
@@ -349,6 +354,7 @@ pub fn linked_issue(branch: &BranchName) -> Option<IssueNumber> {
 pub(crate) struct Reasons {
     reasons: Vec<Reason>,
     refusals: Vec<Refusal>,
+    missing_ci: Vec<String>,
 }
 
 impl Reasons {
@@ -432,6 +438,7 @@ pub fn evaluate(facts: &Facts<'_>) -> Outcome {
     Outcome {
         merge_ready: reasons.reasons.is_empty(),
         reasons: reasons.reasons,
+        missing_ci: reasons.missing_ci,
         head: facts.pull.head.clone(),
         approvals: collected.approvals,
         cover: collected.cover,
@@ -579,6 +586,7 @@ pub(crate) fn check_runs(
                 Reason::NoRequiredCiCheck,
                 format!("no {name} check run by {ACTIONS_APP}"),
             );
+            reasons.missing_ci.push(name.clone());
         }
     }
     let protected_suites: Vec<Option<u64>> = named.iter().map(|run| run.suite).collect();
