@@ -1,0 +1,30 @@
+# A check_verdict call site whose mode and threshold are read through `$setting` references to
+# the approval.plan knob. It imports nothing.
+version: 1
+
+agents:
+  writer: { model: m1 }
+  assessor: { model: m2 }
+
+artefacts:
+  plan: {}
+
+actions:
+  write:
+    impl: { kind: agent, agent: writer }
+    outputs: { plan: plan }
+  assess:
+    impl: { kind: agent, agent: assessor }
+    outputs: { verdict: verdict }
+
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: write
+      - call: check_verdict
+        params:
+          assessment: assess
+          mode: $setting.approval.plan.mode
+          threshold: $setting.approval.plan.threshold
