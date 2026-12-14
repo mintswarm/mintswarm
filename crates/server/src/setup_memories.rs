@@ -43,8 +43,9 @@ use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
     ActorType, AppConfig, BotIdentity, BypassActor, BypassMode, ClientError, Clock, Conditions,
     ConfigError, ContentLimiter, Enforcement, EnvoyConfig, EnvoyConfigError, GitDataError,
-    GitDataWrites, KeyStoreEnv, KeyStoreError, PullRequestRule, RefNameCondition, Rule, Ruleset,
-    RulesetClient, RulesetError, RulesetTarget, Token,
+    GitDataWrites, KeyStoreEnv, KeyStoreError, PullRequestRule, RefNameCondition,
+    RequiredStatusChecksRule, Rule, Ruleset, RulesetClient, RulesetError, RulesetTarget,
+    StatusCheck, Token,
 };
 use serde::Serialize;
 
@@ -221,8 +222,10 @@ fn conditions(include: String) -> Conditions {
 
 /// Each way `actual` differs from `expected`, named: the target, the enforcement, the include
 /// and exclude patterns as sets, the rule types as a set, the `pull_request` parameters field by
-/// field, and the bypass actors as a set of id, type and mode. The order of rules, patterns and
-/// actors does not count, nor does the name, nor any parameter this crate does not read.
+/// field, the `required_status_checks` checks as a set of context and integration id and its
+/// other parameters field by field, and the bypass actors as a set of id, type and mode. The
+/// order of rules, patterns, checks and actors does not count, nor does the name, nor any
+/// parameter this crate does not read.
 pub fn differences(expected: &Ruleset, actual: &Ruleset) -> Vec<String> {
     let mut found = Vec::new();
     if expected.target != actual.target {
@@ -286,6 +289,35 @@ pub fn differences(expected: &Ruleset, actual: &Ruleset) -> Vec<String> {
             }
         }
     }
+    if let (Some(want), Some(have)) = (status_checks(expected), status_checks(actual)) {
+        let want_checks: BTreeSet<String> = want.required_status_checks.iter().map(check).collect();
+        let have_checks: BTreeSet<String> = have.required_status_checks.iter().map(check).collect();
+        for missing in want_checks.difference(&have_checks) {
+            found.push(format!("required_status_checks check {missing}: missing"));
+        }
+        for extra in have_checks.difference(&want_checks) {
+            found.push(format!("required_status_checks check {extra}: unexpected"));
+        }
+        let fields = [
+            (
+                "strict_required_status_checks_policy",
+                want.strict_required_status_checks_policy,
+                have.strict_required_status_checks_policy,
+            ),
+            (
+                "do_not_enforce_on_create",
+                want.do_not_enforce_on_create,
+                have.do_not_enforce_on_create,
+            ),
+        ];
+        for (field, want, have) in fields {
+            if want != have {
+                found.push(format!(
+                    "required_status_checks.{field}: expected {want}, found {have}"
+                ));
+            }
+        }
+    }
     let want_actors: BTreeSet<String> = expected.bypass_actors.iter().map(actor).collect();
     let have_actors: BTreeSet<String> = actual.bypass_actors.iter().map(actor).collect();
     for missing in want_actors.difference(&have_actors) {
@@ -314,6 +346,23 @@ fn pull_request(ruleset: &Ruleset) -> Option<&PullRequestRule> {
         Rule::PullRequest(parameters) => Some(parameters),
         _ => None,
     })
+}
+
+/// The first `required_status_checks` rule's parameters.
+fn status_checks(ruleset: &Ruleset) -> Option<&RequiredStatusChecksRule> {
+    ruleset.rules.iter().find_map(|rule| match rule {
+        Rule::RequiredStatusChecks(parameters) => Some(parameters),
+        _ => None,
+    })
+}
+
+/// A required check as its context and integration id, such as `gates (15368)`, or `gates (any)`
+/// when any source may post it.
+fn check(check: &StatusCheck) -> String {
+    let id = check
+        .integration_id
+        .map_or_else(|| "any".to_owned(), |id| id.to_string());
+    format!("{} ({id})", check.context)
 }
 
 /// A rule's type, as GitHub names it.
@@ -558,7 +607,8 @@ mod tests {
     use mintswarm_domain::vcs::BranchName;
     use mintswarm_github::{
         ActorType, BypassActor, BypassMode, ClientError, GitDataError, PullRequestRule, ReadError,
-        Rule, RulesetError, TokenError, UserTokenError,
+        RequiredStatusChecksRule, Rule, Ruleset, RulesetError, StatusCheck, TokenError,
+        UserTokenError,
     };
 
     use super::{FAILED, REFUSED, StepError, differences, expected_change, expected_store};
@@ -650,6 +700,76 @@ mod tests {
         let mut actual = change.clone();
         actual.rules.push(Rule::Deletion);
         assert_eq!(differences(&change, &actual), ["rule deletion: unexpected"]);
+    }
+
+    /// A ruleset holding one `required_status_checks` rule with `checks`.
+    fn status_ruleset(checks: &[(&str, Option<u64>)]) -> Ruleset {
+        let mut ruleset = expected_change(1);
+        ruleset.rules = vec![Rule::RequiredStatusChecks(RequiredStatusChecksRule {
+            required_status_checks: checks
+                .iter()
+                .map(|(context, integration_id)| StatusCheck {
+                    context: (*context).to_owned(),
+                    integration_id: *integration_id,
+                })
+                .collect(),
+            strict_required_status_checks_policy: false,
+            do_not_enforce_on_create: false,
+        })];
+        ruleset
+    }
+
+    fn status_parameters(ruleset: &mut Ruleset) -> &mut RequiredStatusChecksRule {
+        match &mut ruleset.rules[0] {
+            Rule::RequiredStatusChecks(parameters) => parameters,
+            _ => unreachable!("status_ruleset holds one required_status_checks rule"),
+        }
+    }
+
+    #[test]
+    fn required_checks_in_another_order_have_no_difference() {
+        let expected = status_ruleset(&[("mintswarm/landing", Some(2)), ("gates", Some(15368))]);
+        let actual = status_ruleset(&[("gates", Some(15368)), ("mintswarm/landing", Some(2))]);
+        assert!(differences(&expected, &actual).is_empty());
+    }
+
+    #[test]
+    fn each_required_check_difference_is_named() {
+        let expected = status_ruleset(&[("mintswarm/landing", Some(2)), ("gates", Some(15368))]);
+
+        let actual = status_ruleset(&[("mintswarm/landing", Some(2)), ("gate", Some(15368))]);
+        assert_eq!(
+            differences(&expected, &actual),
+            [
+                "required_status_checks check gates (15368): missing",
+                "required_status_checks check gate (15368): unexpected",
+            ]
+        );
+
+        let actual = status_ruleset(&[("mintswarm/landing", Some(2)), ("gates", None)]);
+        assert_eq!(
+            differences(&expected, &actual),
+            [
+                "required_status_checks check gates (15368): missing",
+                "required_status_checks check gates (any): unexpected",
+            ]
+        );
+
+        let mut actual = expected.clone();
+        status_parameters(&mut actual).strict_required_status_checks_policy = true;
+        assert_eq!(
+            differences(&expected, &actual),
+            [
+                "required_status_checks.strict_required_status_checks_policy: expected false, found true"
+            ]
+        );
+
+        let mut actual = expected.clone();
+        status_parameters(&mut actual).do_not_enforce_on_create = true;
+        assert_eq!(
+            differences(&expected, &actual),
+            ["required_status_checks.do_not_enforce_on_create: expected false, found true"]
+        );
     }
 
     #[test]
