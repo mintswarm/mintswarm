@@ -19,9 +19,9 @@ use mintswarm_proto::watch::v1::{
     ActionRef, Actor, ActorClass, ActorType, AttributeMatch, Forwarding, GapReason,
     GetServerInfoRequest, GetServerInfoResponse, GitHubWebhook, IssueDependency, ItemChanged,
     ItemKind, ItemRef, LinkChanged, ListWatchEventsRequest, ListWatchEventsResponse, Mark,
-    MarkKind, MergeRefused, Party, PartyMatch, Retention, RoleChanged, StartAt, Subject, SubscribeRequest,
-    SubscribeResponse, UntrustedText, Verdict, WatchEvent, WatchFilter, subscribe_request,
-    watch_event, watch_service_client, watch_service_server,
+    MarkKind, MergeRefused, Party, PartyMatch, Retention, RoleChanged, StartAt, Subject,
+    SubscribeRequest, SubscribeResponse, UntrustedText, Verdict, WatchEvent, WatchFilter,
+    subscribe_request, watch_event, watch_service_client, watch_service_server,
 };
 use prost::Message;
 use prost_reflect::{
