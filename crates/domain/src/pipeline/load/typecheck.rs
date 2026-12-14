@@ -17,6 +17,10 @@
 //! value a cut call gives, literal or `$setting`, is checked against the built-in parameter types
 //! its parameter reaches, directly or by forwarding.
 //!
+//! A `{ provided: origin_run }` read in a pipeline with no opening run, one triggered by a `pr`
+//! trigger holding a lifecycle or check event or by a `comment` trigger on a PR, is
+//! `no_opening_run`, and its ref is not checked against candidate origins.
+//!
 //! The outcome-field and evidence rules run once per definition too ([`outcomes`]).
 //!
 //! Findings fold into errors: a `kind_mismatch` on its code, called action, input and declared
@@ -46,6 +50,7 @@ use crate::pipeline::refs::{
     CallPath, CrossRunRef, InputBinding, ParamArg, ParamValue, SettingRef,
 };
 use crate::pipeline::scalar::Name;
+use crate::pipeline::trigger::{CommentSubject, PrEventClass, TriggerOn};
 
 /// Phase 4: returns every error the type check finds, folded.
 pub(super) fn typecheck(ir: &mut Ir, context: &LoadContext) -> Vec<LoadError> {
@@ -806,7 +811,24 @@ impl Checker<'_> {
                         None
                     }
                     (ProviderKind::ByRef, Some(reference)) => {
-                        self.cross_run(o, label, input, wanted, name, reference);
+                        let openingless = (name == "origin_run")
+                            .then(|| self.openingless(o.pipeline))
+                            .flatten();
+                        if let Some(form) = openingless {
+                            self.at(
+                                o,
+                                LoadErrorCode::NoOpeningRun,
+                                &[label, input, name],
+                                format!(
+                                    "`{}` is triggered by {form}, which has no opening run, so \
+                                     `{name}` provides nothing there",
+                                    o.pipeline
+                                ),
+                                None,
+                            );
+                        } else {
+                            self.cross_run(o, label, input, wanted, name, reference);
+                        }
                         None
                     }
                 }
@@ -814,6 +836,28 @@ impl Checker<'_> {
             InputBinding::Template(_) => Some(vec![Source::Template]),
             // Phase 3 substitutes every `$param.<name>` binding.
             InputBinding::Param(_) => None,
+        }
+    }
+
+    /// The trigger form of `pipeline` when it has no opening run: a `pr` trigger holding a
+    /// lifecycle or check event, or a `comment` trigger on a PR; `None` otherwise.
+    fn openingless(&self, pipeline: &Name) -> Option<&'static str> {
+        let trigger = &self.namespace.pipelines.get(pipeline)?.value.trigger;
+        match &trigger.on {
+            TriggerOn::Pr(pr) => {
+                let classes: BTreeSet<PrEventClass> = pr.events.iter().map(|e| e.class()).collect();
+                if classes.contains(&PrEventClass::Check) {
+                    Some("a pr trigger on check events")
+                } else if classes.contains(&PrEventClass::Lifecycle) {
+                    Some("a pr trigger on lifecycle events")
+                } else {
+                    None
+                }
+            }
+            TriggerOn::Comment(comment) if matches!(comment.subject, CommentSubject::Pr(_)) => {
+                Some("a comment trigger on a PR")
+            }
+            TriggerOn::Comment(_) | TriggerOn::Issue(_) => None,
         }
     }
 

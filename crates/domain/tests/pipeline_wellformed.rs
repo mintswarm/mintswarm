@@ -1,7 +1,9 @@
 //! The pipeline loader's phase 8: every call site reachable from the pipeline's entries, an
 //! action's own chains counted only where its call's routing picks them; a way out of every
 //! human call; every required sequence output assigned on `done`, `required_when` read at the
-//! call site; and unambiguous issue triggers under §6.8's precedence.
+//! call site; unambiguous issue triggers under §6.8's precedence; and `pr` triggers whose keys
+//! stand together and whose `check` names a check a call outside the check-event pipelines
+//! carries.
 //!
 //! These tests load through `Driver::through(Phase::WELL_FORMED)`, so that later phases never
 //! judge them.
@@ -17,6 +19,9 @@ use mintswarm_domain::pipeline::{Name, TriggerOn};
 use serde_json::{Value, json};
 
 const FILE: &str = "pipelines/a.yaml";
+
+/// The title template of every fixture `check` key, listed beside [`FILE`].
+const TITLE: &str = "checks/title.md";
 
 /// An agent action with `fields` beside its `impl`.
 fn agent(fields: Value) -> Value {
@@ -55,6 +60,11 @@ fn base_actions() -> Value {
 
 /// Loads `actions`, beside [`base_actions`], and `pipelines` through phase 8.
 fn run(actions: Value, pipelines: Value) -> Result<Ir, LoadFailure> {
+    run_with(Driver::through(Phase::WELL_FORMED), actions, pipelines)
+}
+
+/// Loads `actions`, beside [`base_actions`], and `pipelines` with `driver`.
+fn run_with(driver: Driver, actions: Value, pipelines: Value) -> Result<Ir, LoadFailure> {
     let mut all = base_actions();
     for (name, action) in actions.as_object().unwrap() {
         all[name] = action.clone();
@@ -66,11 +76,15 @@ fn run(actions: Value, pipelines: Value) -> Result<Ir, LoadFailure> {
         "actions": all,
         "pipelines": pipelines,
     });
-    Driver::through(Phase::WELL_FORMED).run(
+    driver.run(
         LoadInput {
             project: DocumentSet {
                 documents: vec![(FILE.to_owned(), document)],
-                listing: [(FILE.to_owned(), "0".repeat(64))].into(),
+                listing: [
+                    (FILE.to_owned(), "0".repeat(64)),
+                    (TITLE.to_owned(), "0".repeat(64)),
+                ]
+                .into(),
                 contents: Default::default(),
             },
             packs: Vec::new(),
@@ -483,4 +497,169 @@ fn equal_issue_triggers_fail() {
     let nested =
         json!({ "p": triggered(&["a"], None), "q": triggered(&["a", "b"], Some("trusted")) });
     loads(json!({}), nested);
+}
+
+/// A call site's `check` key naming `name`.
+fn check(name: &str) -> Value {
+    json!({ "name": name, "title": TITLE, "conclusions": { "default": "success" } })
+}
+
+/// A Task pipeline whose one call carries the check `mintswarm/gates`.
+fn carrier() -> Value {
+    pipeline(json!([{ "call": "a", "check": check("mintswarm/gates") }]))
+}
+
+/// A pipeline on the `pr` trigger `pr`, running `b`.
+fn on_pr(pr: Value) -> Value {
+    json!({ "trigger": { "pr": pr }, "calls": [{ "call": "b" }] })
+}
+
+/// The `pr` trigger on both check events of `mintswarm/gates`, its `action` and `sender` given.
+fn check_events() -> Value {
+    json!({
+        "events": ["requested_action", "rerequested"],
+        "check": "mintswarm/gates",
+        "action": "rerun",
+        "sender": [{ "action": "approve_pr" }],
+    })
+}
+
+/// `check_events()` with `changes` written over it, a null removing its key.
+fn changed(changes: Value) -> Value {
+    let mut pr = check_events();
+    for (key, value) in changes.as_object().unwrap() {
+        if value.is_null() {
+            pr.as_object_mut().unwrap().remove(key);
+        } else {
+            pr[key] = value.clone();
+        }
+    }
+    pr
+}
+
+/// The `pr` trigger `pr` beside [`carrier`] fails with one `trigger_keys` at the pipeline `r`.
+fn keys_fail(pr: Value) {
+    let errors = fails(
+        json!({}),
+        json!({ "c": carrier(), "r": on_pr(pr.clone()) }),
+        LoadErrorCode::TriggerKeys,
+    );
+    assert_eq!(paths(&errors), ["r"], "{pr}");
+    assert_eq!(
+        errors[0].entry.as_ref().unwrap().to_string(),
+        "pipeline r",
+        "{pr}"
+    );
+}
+
+#[test]
+fn a_check_event_trigger_loads() {
+    let pipelines = json!({ "c": carrier(), "r": on_pr(check_events()) });
+    loads(json!({}), pipelines.clone());
+
+    // Through every phase, each pipeline with a state.
+    let mut stated = pipelines;
+    for name in ["c", "r"] {
+        stated[name]["state"] = json!("implementing");
+    }
+    run_with(Driver::standard(), json!({}), stated).unwrap_or_else(|failure| panic!("{failure}"));
+}
+
+#[test]
+fn mixed_event_classes_fail() {
+    keys_fail(changed(
+        json!({ "events": ["requested_action", "checks_failed"] }),
+    ));
+    keys_fail(changed(
+        json!({ "events": ["rerequested", "synchronize"], "action": null }),
+    ));
+    keys_fail(json!({ "events": ["checks_failed", "opened"] }));
+}
+
+#[test]
+fn check_follows_check_events() {
+    keys_fail(changed(
+        json!({ "events": ["rerequested"], "check": null, "action": null }),
+    ));
+    keys_fail(json!({ "events": ["synchronize"], "check": "mintswarm/gates" }));
+}
+
+#[test]
+fn action_follows_requested_action() {
+    keys_fail(changed(
+        json!({ "events": ["requested_action"], "action": null }),
+    ));
+    for action in ["continue", "accept"] {
+        keys_fail(changed(json!({ "action": action })));
+    }
+    keys_fail(changed(json!({ "events": ["rerequested"] })));
+    let rerequested = changed(json!({ "events": ["rerequested"], "action": null }));
+    loads(
+        json!({}),
+        json!({ "c": carrier(), "r": on_pr(rerequested) }),
+    );
+}
+
+#[test]
+fn check_events_need_a_human_sender() {
+    keys_fail(changed(json!({ "sender": null })));
+    keys_fail(changed(
+        json!({ "sender": ["keeper", { "action": "approve_pr" }] }),
+    ));
+}
+
+#[test]
+fn unknown_check_reads_calls_outside_check_event_pipelines() {
+    let unknown = |actions: Value, pipelines: Value| {
+        let errors = fails(actions, pipelines, LoadErrorCode::UnknownCheck);
+        assert_eq!(paths(&errors), ["r"]);
+    };
+    let carrying = |calls: Value| sequence(calls, json!({}));
+
+    // No call site carries the name.
+    let other = pipeline(json!([{ "call": "a", "check": check("mintswarm/other") }]));
+    unknown(json!({}), json!({ "c": other, "r": on_pr(check_events()) }));
+
+    // Only a sequence that nothing calls carries it.
+    let uncalled =
+        json!({ "s": carrying(json!([{ "call": "a", "check": check("mintswarm/gates") }])) });
+    unknown(
+        uncalled,
+        json!({ "c": pipeline(json!([{ "call": "a" }])), "r": on_pr(check_events()) }),
+    );
+
+    // Only the check-event pipeline's own call site carries it.
+    let own = json!({
+        "trigger": { "pr": check_events() },
+        "calls": [{ "call": "b", "check": check("mintswarm/gates") }],
+    });
+    unknown(
+        json!({}),
+        json!({ "c": pipeline(json!([{ "call": "a" }])), "r": own }),
+    );
+
+    // A call-list site of a called sequence, a call in an `outcome` chain and an `after` hook
+    // each carry it.
+    let called =
+        json!({ "s": carrying(json!([{ "call": "a", "check": check("mintswarm/gates") }])) });
+    loads(
+        called,
+        json!({ "c": pipeline(json!([{ "call": "s" }])), "r": on_pr(check_events()) }),
+    );
+    let chained = pipeline(json!([{
+        "call": "two",
+        "outcome": { "ok": [{ "call": "a", "check": check("mintswarm/gates") }] },
+    }]));
+    loads(
+        json!({}),
+        json!({ "c": chained, "r": on_pr(check_events()) }),
+    );
+    let hooked = pipeline(json!([{
+        "call": "a",
+        "after": [{ "call": "b", "check": check("mintswarm/gates") }],
+    }]));
+    loads(
+        json!({}),
+        json!({ "c": hooked, "r": on_pr(check_events()) }),
+    );
 }

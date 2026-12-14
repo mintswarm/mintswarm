@@ -342,6 +342,21 @@ $defs:
         required:
           - reset
         type: object
+  CheckAction:
+    description: |-
+      A `pr.action` value: the identifier of the keeper check run's button a `requested_action`
+      event clicked. Only `rerun` may start a pipeline; `continue` and `accept` answer the review
+      cap's human call, and the loader refuses them here.
+    oneOf:
+      - const: rerun
+        description: "`rerun`: run the check's pipeline again."
+        type: string
+      - const: continue
+        description: "`continue`: grant the capped review loop more rounds."
+        type: string
+      - const: accept
+        description: "`accept`: accept the capped review as it stands."
+        type: string
   CheckConclusion:
     description: "A check run's conclusion, or `in_progress` for a run left open."
     oneOf:
@@ -856,7 +871,7 @@ $defs:
       - calls
     type: object
   PrEvent:
-    description: "A `pr` trigger's event: a refusal event or a lifecycle event."
+    description: "A `pr` trigger's event: a refusal event, a lifecycle event or a check event."
     oneOf:
       - const: checks_failed
         description: "Refusal: required checks failed."
@@ -882,6 +897,14 @@ $defs:
       - const: labeled
         description: "Lifecycle: a label was added."
         type: string
+      - const: requested_action
+        description: "Check: a button of the named keeper check run was clicked (`check_run.requested_action`)."
+        type: string
+      - const: rerequested
+        description: |-
+          Check: GitHub's re-run link of the named keeper check run was used
+          (`check_run.rerequested`).
+        type: string
   PrSource:
     description: "Where a PR's head is."
     oneOf:
@@ -902,12 +925,20 @@ $defs:
         type: string
   PrTrigger:
     additionalProperties: false
-    description: "`pr: { events, head, source, base, label, sender }`: matches an event on a PR."
+    description: |-
+      `pr: { events, head, source, base, label, check, action, sender }`: matches an event on a PR,
+      or, with check events, on the PR's keeper check run named `check`.
     properties:
+      action:
+        $ref: "#/$defs/CheckAction"
+        description: "The button a `requested_action` event clicked; with `requested_action` only."
       base:
         $ref: "#/$defs/NonEmptyString"
         default: ~
         description: "The PR's target branch, a name or a glob; the work branch when absent."
+      check:
+        $ref: "#/$defs/CheckName"
+        description: The keeper check run whose check events it matches; with check events only.
       events:
         description: "The events it matches, never empty."
         items:
@@ -923,7 +954,7 @@ $defs:
         default: ~
         description: "The label a `labeled` event added."
       sender:
-        description: Who may have added the label.
+        description: "Who may have added the label, or clicked the check run's button or re-run link."
         items:
           $ref: "#/$defs/Sender"
         type: array
