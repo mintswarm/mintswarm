@@ -13,7 +13,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use mintswarm_config::{ESCALATED, load_repo_config};
+use mintswarm_config::{DONE, ESCALATED, IMPLEMENTING, load_repo_config};
 use mintswarm_core::state_sync::rule::{
     BlockerChange, BlockerChangeKind, Cause, Children, Facts, decide, open_blockers,
 };
@@ -348,8 +348,10 @@ fn check_config(text: &str) -> Vec<Finding> {
 }
 
 /// Why the state rule does not reach a fixed point in one step from `name`, if it does not: with
-/// no children facts and with each mix of no or one open child and no or one completed child,
-/// the state a decision puts the issue in applied before the rule decides again.
+/// no children facts and, for the values an evaluation reads a decomposed parent's children for
+/// (`implementing`, and `done` when closed), with each mix of no or one open child and no or
+/// one completed child, the state a decision puts the issue in applied before the rule decides
+/// again.
 fn fixpoint_break(name: &str) -> Option<String> {
     let changed = Cause::Triggered {
         blocker_changes: vec![BlockerChange {
@@ -374,6 +376,12 @@ fn fixpoint_break(name: &str) -> Option<String> {
     for closed in [false, true] {
         for blockers in blocker_counts {
             for children in children_facts {
+                // One evaluation reads the children only of a parent in `implementing`, or
+                // closed in `implementing` or `done`, and keeps those facts for its decision.
+                let read = name == IMPLEMENTING || (closed && name == DONE);
+                if children.is_some() && !read {
+                    continue;
+                }
                 for cause in &causes {
                     let first = decide(facts(name, closed, blockers, children), cause);
                     if first.next.is_none() && first.issue.is_none() {

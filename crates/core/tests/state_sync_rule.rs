@@ -490,6 +490,15 @@ fn open_blockers_counts_unlisted_as_open() {
     );
 }
 
+/// Whether an evaluation reads the children of a decomposed parent in `current`, as the
+/// evaluation's guard has it: open in `implementing`, or closed in `implementing` or `done`.
+fn reads_children(closed: bool, current: &str) -> bool {
+    current == IMPLEMENTING || (closed && current == DONE)
+}
+
+/// The rule reaches a fixed point in one step: from the facts one evaluation reads, applying a
+/// decision's value and state and deciding again changes nothing. Children facts go only with
+/// the values the evaluation reads them for.
 #[test]
 fn decide_is_a_fixpoint() {
     let names = names();
@@ -499,6 +508,11 @@ fn decide_is_a_fixpoint() {
         for closed in [false, true] {
             for &blockers in &blocker_counts {
                 for children in children_facts() {
+                    // One evaluation reads the children only of a parent in `implementing`, or
+                    // closed in `implementing` or `done`, and keeps those facts for its decision.
+                    if children.is_some() && !reads_children(closed, name) {
+                        continue;
+                    }
                     for cause in &causes {
                         let first = decide(
                             Facts {
