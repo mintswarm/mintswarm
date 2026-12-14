@@ -23,6 +23,7 @@ use mintswarm_core::keeper::judged::{
     Policy, PolicyError, Report, Request, approve_judged, steer_body,
 };
 use mintswarm_core::keeper::land::{HeldToken, LandError, Outcome};
+use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::testing::tracker::{FakeChange, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
@@ -30,7 +31,7 @@ use mintswarm_domain::tracker::{
     PullDetail, ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::Token;
+use mintswarm_github::{CheckRunState, Token};
 use serde_json::{Value, json};
 
 const REPO: &str = "mintswarm/mintswarm";
@@ -1153,4 +1154,41 @@ fn every_retired_case_has_its_test() {
             "{case}: no test {test} in keeper_judged.rs"
         );
     }
+}
+
+/// The keeper's own `mintswarm/landing` run on the head, completed with `conclusion`.
+fn keeper_landing(conclusion: &str) -> CheckRun {
+    CheckRun {
+        id: 40,
+        name: LANDING_CHECK.to_owned(),
+        status: "completed".to_owned(),
+        conclusion: Some(conclusion.to_owned()),
+        app: Some("mintswarm-dev-keeper".to_owned()),
+        suite: Some(41),
+    }
+}
+
+#[tokio::test]
+async fn a_judged_landing_on_a_head_with_keeper_success_posts_nothing() {
+    let mut spec = passing();
+    spec.runs.push(keeper_landing("success"));
+    let (result, fake) = run_spec(&spec).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert!(fake.posted_check_runs().is_empty());
+}
+
+#[tokio::test]
+async fn a_judged_landing_without_a_keeper_run_posts_success_before_the_merge() {
+    let (result, fake) = run_spec(&passing()).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    let posts = fake.posted_check_runs();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].state, CheckRunState::Success);
+    assert_eq!(posts[0].name, LANDING_CHECK);
+    let merge = fake
+        .writes()
+        .iter()
+        .position(|write| matches!(write, FakeWrite::Merge { .. }))
+        .expect("a merge call");
+    assert!(posts[0].writes_before <= merge);
 }
