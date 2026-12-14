@@ -161,7 +161,7 @@ The steps, in order, with the names the record and the `step <name>: ` lines on 
 
 Steps 7 and 8 run only with `--local-gates`; without it they complete at once and the gates are left to CI.
 
-**Exits.** 0 when every step completed; 1 only for a failing verdict, which stops the run before the push; 2 for any other failure, the composed tools' refusals included. The failing step is named on stderr as `ship: stopped at step <name> (exit N)`.
+**Exits.** 0 when every step completed; 1 only for a failing verdict, which stops the run before the push; 2 for any other failure, the composed tools' refusals included, among them step 3's refusal of a document titled with another round and a failed `threads` step. The failing step is named on stderr as `ship: stopped at step <name> (exit N)`.
 
 **Resume.** A rerun with HEAD unchanged and nothing staged resumes at the failed step, so a run that failed on authentication is rerun with a freshly minted token and picks up there. A rerun with staged work, for example a fix after a failing verdict, drops the record and starts from the first step, committing the fix. A completed run leaves no record. Every step is safe to repeat.
 
@@ -187,23 +187,24 @@ The steps, in order, with the names the record and the `step <name>: ` lines on 
 
 1. `worktree`: the same refusal as ship's.
 2. `commit`: commits the staged work as the bot with `tool commit`, the title and the Refs line; with nothing staged it does nothing.
-3. `address`: saves the address document to `outputs/address.md`, a transcript's with its result record, only once it reads as an address document with its `responses` list; otherwise the run stops and nothing is written there.
+3. `address`: saves the address document to `outputs/address.md`, a transcript's with its result record, only once it reads as an address document with its `responses` list; otherwise the run stops and nothing is written there. A document that answers a finding `fixed` must be titled `# Address round N:` with this round's N: one titled with another round, or with none, stops the run here, before anything is written.
 4. `base-config`: writes the project config's source document at `origin/<work branch>` to `inputs/base-config.yaml`, and the config's `pipeline.gates.run` to `inputs/gates.json`.
 5. `gates`: `report-gates --clean`, `run-gates`, the verdict, and `report-gates --config` with the base config.
 6. `keep-gates`: writes `outputs/gates.md` from the CTRF report and keeps the round under `--rounds` as the next `gates-K` at HEAD.
 7. `vcs-json`: writes `inputs/vcs.json` with the merge base of HEAD and `origin/<work branch>`.
 8. `push`: `tool push` of the branch, with `--force-with-lease=SHA` when it is given, and no force otherwise.
-9. `address-artefact`: publishes the address document as the issue's `address` artefact through `tool artefact`'s core, from its result record when step 3 saved one and with its kind given otherwise, its round counted per issue and kind, and prints the binding line in its step summary.
-10. `review-inputs`: writes `inputs/diff.patch` from `msw-vcs diff --job`, and copies the address document to `inputs/address.md`.
-11. `state`: `tool field state set "in review"`.
+9. `threads`: when the address document answers a finding `fixed`, reads the bee's login from its App config (`MSW_APP_CONFIG`, else `$HOME/.config/mintswarm/bee-app.json`), finds the branch's open pull request and its review threads, and replies `Fixed in SHA (address round N).` to each open bee thread of round N whose finding is answered `fixed`, then resolves it; SHA is the response's `commit`, else HEAD. Threads of disputed and left findings stay open with no reply. With nothing fixed, or no open pull request, it sends nothing more.
+10. `address-artefact`: publishes the address document as the issue's `address` artefact through `tool artefact`'s core, from its result record when step 3 saved one and with its kind given otherwise, its round counted per issue and kind, and prints the binding line in its step summary.
+11. `review-inputs`: writes `inputs/diff.patch` from `msw-vcs diff --job`, and copies the address document to `inputs/address.md`.
+12. `state`: `tool field state set "in review"`.
 
 Steps 5 and 6 run only with `--local-gates`; without it they complete at once and the gates are left to CI. Address never fetches: steps 4 and 7 read the local `origin/<work branch>`, which the caller fetches first. It never rebases either; a rebase is a separate round.
 
-**Exits.** 0 when every step completed; 1 only for a failing verdict, which stops the run before the push; 2 for any other failure, the composed tools' refusals included. The failing step is named on stderr as `address-N: stopped at step <name> (exit N)`.
+**Exits.** 0 when every step completed; 1 only for a failing verdict, which stops the run before the push; 2 for any other failure, the composed tools' refusals included, among them step 3's refusal of a document titled with another round and a failed `threads` step. The failing step is named on stderr as `address-N: stopped at step <name> (exit N)`.
 
-**Resume.** Each round has its own record, independent of ship's and of other rounds'. A rerun of round N with HEAD unchanged and nothing staged resumes at the failed step, so a round that failed on authentication is rerun with a freshly minted token and picks up there. A rerun with staged work, for example a fix after a failing verdict, drops `address-N.json` and starts from `worktree`, committing the fix. A completed round leaves no record. Every step is safe to repeat.
+**Resume.** Each round has its own record, independent of ship's and of other rounds'. A rerun of round N with HEAD unchanged and nothing staged resumes at the failed step, so a round that failed on authentication is rerun with a freshly minted token and picks up there. A rerun with staged work, for example a fix after a failing verdict, drops `address-N.json` and starts from `worktree`, committing the fix. A document refused for its title round is corrected and the round rerun, which resumes at step 3. A rerun at `threads` never replies twice: a resolved thread is skipped, and one whose reply is posted but that is still open is only resolved. A completed round leaves no record. Every step is safe to repeat.
 
-**Token.** One `MSW_TOKEN`, a bee installation token with `contents`, `pull_requests` and `issues` write, plus `workflows` with `--workflows-write`, serves every network step. Address never mints one.
+**Token.** One `MSW_TOKEN`, a bee installation token with `contents`, `pull_requests` and `issues` write, plus `workflows` with `--workflows-write`, serves every network step; its `contents` write also covers resolving the review threads at step 9. Address never mints one.
 
 **Force.** After a separate rebase round the caller gives `--force-with-lease=<sha the branch has on GitHub>`, and the push succeeds only while the branch on GitHub is still at that commit; without it, address never forces. This is a recorded departure from #152 §8, which never force-pushes a job branch after its first push, for the dogfood tools only: the maintainer's Q&A record "force-pushes on job branches" on #839 selected "Allow force-with-lease" (https://github.com/mintswarm/mintswarm/issues/839#issuecomment-7288237262).
 
