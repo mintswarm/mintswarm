@@ -1,4 +1,4 @@
-import type { JsonValue } from "@bufbuild/protobuf";
+import type { JsonObject, JsonValue } from "@bufbuild/protobuf";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   CallToolRequestSchema,
@@ -6,58 +6,101 @@ import {
   type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
 import manifest from "../package.json" with { type: "json" };
-import { errorLine } from "./errors.js";
-import { ArgumentsError, findTool, TOOLS, type ObserveClient } from "./tools.js";
+import { DIRECTIVE_TOOLS, findDirectiveTool, type DirectiveContext } from "./directives.js";
+import { errorLine, failedResult } from "./errors.js";
+import { SessionRecord, type ProcessIdentity } from "./identity.js";
+import { Leases, type Scheduler } from "./leases.js";
+import type { Limits } from "./limits.js";
+import type { Clients } from "./plane.js";
+import { ArgumentsError, findTool, TOOLS } from "./tools.js";
 
 /** A successful result of one text block. */
-export function textResult(text: string): CallToolResult {
+function textResult(text: string): CallToolResult {
   return { content: [{ type: "text", text }] };
 }
 
-/** A failed result: one `isError` line. */
-export function failedResult(line: string): CallToolResult {
-  return { content: [{ type: "text", text: line }], isError: true };
+/** The result of a thrown value: an argument failure or a call's failure, as one line. */
+function thrownResult(error: unknown): CallToolResult {
+  if (error instanceof ArgumentsError) {
+    return failedResult(errorLine({ kind: "arguments", message: error.message }));
+  }
+  return failedResult(errorLine({ kind: "thrown", error }));
 }
 
-/** Runs the tool `name` with `args`; every failure, a thrown one included, is one `isError` line. */
+/** Runs the tool `name` with `args`; every thrown failure is one `isError` line. */
 async function callTool(
-  client: ObserveClient,
+  context: DirectiveContext,
   name: string,
   args: Record<string, unknown>,
 ): Promise<CallToolResult> {
-  const tool = findTool(name);
-  if (tool === undefined) {
-    return failedResult(errorLine({ kind: "unknown-tool", name }));
-  }
   try {
-    // The arguments came from JSON, so they are JSON.
-    const answer = await tool.call(client, args as JsonValue);
+    const directive = findDirectiveTool(name);
+    if (directive !== undefined) {
+      // The arguments came from JSON, so they are JSON.
+      return await directive.call(context, args as JsonObject);
+    }
+    const tool = findTool(name);
+    if (tool === undefined) {
+      return failedResult(errorLine({ kind: "unknown-tool", name }));
+    }
+    const answer = await tool.call(context.clients.observe, args as JsonValue);
     return textResult(JSON.stringify(answer, null, 2));
   } catch (error) {
-    if (error instanceof ArgumentsError) {
-      return failedResult(errorLine({ kind: "arguments", message: error.message }));
-    }
-    return failedResult(errorLine({ kind: "thrown", error }));
+    return thrownResult(error);
   }
 }
 
+/** The values the console MCP is composed from. */
+export interface ConsoleOptions {
+  /** The checkout the session record lives under, in `build/console-mcp/sessions/`. */
+  readonly root: string;
+  /** The process this server runs under, or undefined when it could not be read. */
+  readonly identity: ProcessIdentity | undefined;
+  readonly scheduler: Scheduler;
+  readonly clients: Clients;
+  /** The hold limits, or null when `tool wall-clock` could not be read. */
+  readonly limits: Limits | null;
+}
+
+/** The composed console MCP. */
+export interface Console {
+  /** The server, to connect to a transport. */
+  readonly mcp: McpServer;
+  /** The leases, to start once the server is connected. */
+  readonly leases: Leases;
+  /** The session's UUID, its `session:` holder. */
+  readonly session: string;
+}
+
 /**
- * The console MCP server over `client`. It serves the observe tools through its own `tools/list`
- * and `tools/call` handlers, so an argument failure is one line too, as a Control API error is.
+ * Composes the console MCP: loads or creates the session record, builds the leases, and the
+ * server serving the observe tools and the directive tools through its own `tools/list` and
+ * `tools/call` handlers, so an argument failure is one line too, as a Control API error is. The
+ * caller connects `mcp` and then awaits `leases.start()`.
  */
-export function createServer(client: ObserveClient): McpServer {
+export function startConsole(options: ConsoleOptions): Console {
+  const record = SessionRecord.open(options.root, options.identity);
+  const session = record.session;
+  const leases = new Leases({
+    session,
+    record,
+    scheduler: options.scheduler,
+    clients: options.clients,
+    limits: options.limits,
+  });
+  const context: DirectiveContext = { clients: options.clients, session, leases };
   // No tools capability in the options and no registerTool: the SDK then installs no tool handlers.
   const mcp = new McpServer({ name: manifest.name, version: manifest.version });
   mcp.server.registerCapabilities({ tools: {} });
   mcp.server.setRequestHandler(ListToolsRequestSchema, () => ({
-    tools: Object.entries(TOOLS).map(([name, tool]) => ({
+    tools: [...Object.entries(TOOLS), ...Object.entries(DIRECTIVE_TOOLS)].map(([name, tool]) => ({
       name,
       description: tool.description,
       inputSchema: tool.inputSchema,
     })),
   }));
   mcp.server.setRequestHandler(CallToolRequestSchema, (request) =>
-    callTool(client, request.params.name, request.params.arguments ?? {}),
+    callTool(context, request.params.name, request.params.arguments ?? {}),
   );
-  return mcp;
+  return { mcp, leases, session };
 }

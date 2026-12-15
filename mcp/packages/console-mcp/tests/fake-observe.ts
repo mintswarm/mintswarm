@@ -4,18 +4,24 @@ import { create, type DescMessage, type Message, type MessageShape } from "@bufb
 import { Code, ConnectError, type ConnectRouter } from "@connectrpc/connect";
 import { connectNodeAdapter } from "@connectrpc/connect-node";
 import { ErrorInfoSchema } from "@gen/google/rpc/error_details_pb";
+import { ControlService } from "@gen/mintswarm/control/v1/control_pb";
 import { ObserveService } from "@gen/mintswarm/control/v1/observe_pb";
 
-/** The name of an `ObserveService` method, such as `listProjects`. */
-export type Method = keyof typeof ObserveService.method;
+/** The name of an `ObserveService` or `ControlService` method, such as `listProjects`. */
+export type Method = keyof typeof ObserveService.method | keyof typeof ControlService.method;
 
 /** A scripted answer to one method: a value, or an error the fake answers with. */
-export type Scripted = { readonly value: Message } | { readonly error: ConnectError };
+export type Answer = { readonly value: Message } | { readonly error: ConnectError };
+
+/** A scripted answer, or a promise of one the test settles. */
+export type Scripted = Answer | Promise<Answer>;
 
 /** One call the fake received. */
 export interface RecordedCall {
   readonly method: Method;
   readonly request: Message;
+  /** The call's `x-mintswarm-client` header, or null when it had none. */
+  readonly client: string | null;
 }
 
 /** A Control API error as the plane sends it: a code, and an `ErrorInfo` with its reason. */
@@ -26,15 +32,18 @@ export function planeError(code: Code, reason: string, message: string): Connect
 }
 
 /**
- * A scripted `ObserveService` on a loopback port, served with `connectNodeAdapter` (gRPC) over
- * `node:http2`. It answers each method with its scripted answer, an empty response when none is
- * scripted, and records every call with its request.
+ * A scripted plane, `ObserveService` and `ControlService` on one loopback port, served with
+ * `connectNodeAdapter` (gRPC) over `node:http2`. It answers each method with the next answer
+ * queued for it, else its standing answer, else an empty response, and records every call with
+ * its request and client header.
  */
 export class FakeObserve {
   /** The calls received since the last `reset`. */
   readonly calls: RecordedCall[] = [];
-  /** The answers, by method. */
-  readonly answers = new Map<Method, Scripted>();
+  /** The standing answers, by method. */
+  readonly answers = new Map<Method, Answer>();
+  /** The queued answers, by method, each answered once in order before the standing one. */
+  readonly queues = new Map<Method, Scripted[]>();
 
   private server: Http2Server | undefined;
   private readonly sessions = new Set<ServerHttp2Session>();
@@ -49,6 +58,17 @@ export class FakeObserve {
   reset(): void {
     this.calls.length = 0;
     this.answers.clear();
+    this.queues.clear();
+  }
+
+  /** Queues `answers` for `method`, after any already queued. */
+  queue(method: Method, ...answers: Scripted[]): void {
+    this.queues.set(method, [...(this.queues.get(method) ?? []), ...answers]);
+  }
+
+  /** The recorded calls of `method`. */
+  callsOf(method: Method): RecordedCall[] {
+    return this.calls.filter((call) => call.method === method);
   }
 
   /** Starts serving on a free loopback port. */
@@ -105,37 +125,80 @@ export class FakeObserve {
   }
 
   private routes(router: ConnectRouter): void {
-    const methods = ObserveService.method;
+    const observe = ObserveService.method;
+    const control = ControlService.method;
     router.service(ObserveService, {
-      listProjects: (request) => this.answer("listProjects", request, methods.listProjects.output),
-      listItems: (request) => this.answer("listItems", request, methods.listItems.output),
-      getItem: (request) => this.answer("getItem", request, methods.getItem.output),
-      listPulls: (request) => this.answer("listPulls", request, methods.listPulls.output),
-      getPull: (request) => this.answer("getPull", request, methods.getPull.output),
-      listJobs: (request) => this.answer("listJobs", request, methods.listJobs.output),
-      getJob: (request) => this.answer("getJob", request, methods.getJob.output),
-      listStageRuns: (request) =>
-        this.answer("listStageRuns", request, methods.listStageRuns.output),
+      listProjects: (request, context) =>
+        this.answer("listProjects", request, context.requestHeader, observe.listProjects.output),
+      listItems: (request, context) =>
+        this.answer("listItems", request, context.requestHeader, observe.listItems.output),
+      getItem: (request, context) =>
+        this.answer("getItem", request, context.requestHeader, observe.getItem.output),
+      listPulls: (request, context) =>
+        this.answer("listPulls", request, context.requestHeader, observe.listPulls.output),
+      getPull: (request, context) =>
+        this.answer("getPull", request, context.requestHeader, observe.getPull.output),
+      listJobs: (request, context) =>
+        this.answer("listJobs", request, context.requestHeader, observe.listJobs.output),
+      getJob: (request, context) =>
+        this.answer("getJob", request, context.requestHeader, observe.getJob.output),
+      listStageRuns: (request, context) =>
+        this.answer("listStageRuns", request, context.requestHeader, observe.listStageRuns.output),
+      listDirectives: (request, context) =>
+        this.answer(
+          "listDirectives",
+          request,
+          context.requestHeader,
+          observe.listDirectives.output,
+        ),
+    });
+    router.service(ControlService, {
+      acknowledgeDirective: (request, context) =>
+        this.answer(
+          "acknowledgeDirective",
+          request,
+          context.requestHeader,
+          control.acknowledgeDirective.output,
+        ),
+      renewDirectives: (request, context) =>
+        this.answer(
+          "renewDirectives",
+          request,
+          context.requestHeader,
+          control.renewDirectives.output,
+        ),
+      releaseDirective: (request, context) =>
+        this.answer(
+          "releaseDirective",
+          request,
+          context.requestHeader,
+          control.releaseDirective.output,
+        ),
     });
   }
 
-  /** Records the call and answers its script, or an empty `output` when none is scripted. */
-  private answer<D extends DescMessage>(
+  /**
+   * Records the call and answers its next queued answer, else its standing one, or an empty
+   * `output` when none is scripted.
+   */
+  private async answer<D extends DescMessage>(
     method: Method,
     request: Message,
+    header: Headers,
     output: D,
-  ): MessageShape<D> {
-    this.calls.push({ method, request });
-    const scripted = this.answers.get(method);
+  ): Promise<MessageShape<D>> {
+    this.calls.push({ method, request, client: header.get("x-mintswarm-client") });
+    const scripted = this.queues.get(method)?.shift() ?? this.answers.get(method);
     if (scripted === undefined) {
       return create(output);
     }
-    if ("error" in scripted) {
-      throw scripted.error;
+    const settled = await scripted;
+    if ("error" in settled) {
+      throw settled.error;
     }
-    if (scripted.value.$typeName !== output.typeName) {
-      throw new Error(`${method} is scripted with a ${scripted.value.$typeName}`);
+    if (settled.value.$typeName !== output.typeName) {
+      throw new Error(`${method} is scripted with a ${settled.value.$typeName}`);
     }
-    return scripted.value as MessageShape<D>;
+    return settled.value as MessageShape<D>;
   }
 }

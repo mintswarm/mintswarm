@@ -20,13 +20,28 @@ import { ItemSchema, JobSchema, PullSchema } from "@gen/mintswarm/control/v1/res
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { createObserveClient } from "../src/plane.js";
-import { createServer } from "../src/server.js";
-import { FakeObserve, planeError, type Method } from "./fake-observe.js";
+import { createClients } from "../src/plane.js";
+import { startConsole } from "../src/server.js";
+import { FakeObserve, planeError } from "./fake-observe.js";
+import { LIMITS, ManualScheduler, temporaryRoot } from "./harness.js";
+
+/** The directive tools, served beside the observe tools. */
+const DIRECTIVE_TOOL_NAMES = ["directive_acknowledge", "directive_list", "directive_release"];
+
+/** The console MCP over the plane at `url`, composed by `startConsole` with no parent identity. */
+function composed(url: URL): ReturnType<typeof startConsole> {
+  return startConsole({
+    root: temporaryRoot(),
+    identity: undefined,
+    scheduler: new ManualScheduler(),
+    clients: createClients(url),
+    limits: LIMITS,
+  });
+}
 
 /** One tool's case: its RPC, the arguments it is called with, and the answer the fake gives. */
 interface ToolCase {
-  readonly method: Method;
+  readonly method: keyof typeof ObserveService.method;
   readonly args: JsonObject;
   readonly answer: { readonly value: Message };
 }
@@ -130,7 +145,7 @@ describe("the console MCP against a scripted ObserveService", () => {
   beforeAll(async () => {
     await fake.start();
     const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
-    await createServer(createObserveClient(fake.url)).connect(serverSide);
+    await composed(fake.url).mcp.connect(serverSide);
     await client.connect(clientSide);
   });
 
@@ -143,14 +158,25 @@ describe("the console MCP against a scripted ObserveService", () => {
     fake.reset();
   });
 
-  it("lists exactly the eight observe tools, each with an object input schema", async () => {
+  it("lists the eight observe tools and the three directive tools, each with an object input schema", async () => {
     const { tools } = await client.listTools();
-    expect(tools.map((tool) => tool.name).sort()).toEqual(Object.keys(CASES).sort());
+    expect(tools.map((tool) => tool.name).sort()).toEqual(
+      [...Object.keys(CASES), ...DIRECTIVE_TOOL_NAMES].sort(),
+    );
     for (const tool of tools) {
       expect(tool.inputSchema.type).toBe("object");
       expect(tool.inputSchema["additionalProperties"]).toBe(false);
-      expect(tool.description).toContain("ObserveService.");
+      expect(tool.description).toMatch(
+        DIRECTIVE_TOOL_NAMES.includes(tool.name)
+          ? /(Observe|Control)Service\./
+          : /ObserveService\./,
+      );
     }
+  });
+
+  it("names itself console-mcp on every call", async () => {
+    await call("list_projects");
+    expect(fake.calls.map((recorded) => recorded.client)).toEqual(["console-mcp"]);
   });
 
   it.each(Object.entries(CASES))(
@@ -224,7 +250,7 @@ describe("the console MCP with the plane gone", () => {
     await fake.close();
     const client = new Client({ name: "server-test", version: "0.0.0" });
     const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
-    await createServer(createObserveClient(url)).connect(serverSide);
+    await composed(url).mcp.connect(serverSide);
     await client.connect(clientSide);
     try {
       const result = await client.callTool({ name: "list_projects", arguments: {} });
