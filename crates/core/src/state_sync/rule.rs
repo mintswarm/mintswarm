@@ -134,8 +134,8 @@ fn class(name: &str) -> Class {
 /// rows, first match wins: the two decomposed-parent rows, then the seven rows of design §4
 /// (B2, B14, B15, B17).
 ///
-/// 1. Closed, with children facts, `implementing` or `done`, and an open child: reopen, and
-///    `implementing` when it is `done`.
+/// 1. Closed, with children facts and an open child: reopen, and `implementing` when it is not
+///    `implementing` already.
 /// 2. Open, with children facts, `implementing`, no open child and a completed one: close as
 ///    completed, and `done`.
 /// 3. Closed and not `done`: `done`.
@@ -147,12 +147,9 @@ fn class(name: &str) -> Class {
 /// 9. Anything else: unchanged, not reported.
 pub fn decide(facts: Facts<'_>, cause: &Cause) -> Decision {
     if let Some(children) = facts.children {
-        if facts.closed
-            && children.open > 0
-            && (facts.current == IMPLEMENTING || facts.current == DONE)
-        {
+        if facts.closed && children.open > 0 {
             return Decision {
-                next: (facts.current == DONE).then_some(IMPLEMENTING),
+                next: (facts.current != IMPLEMENTING).then_some(IMPLEMENTING),
                 report: false,
                 issue: Some(IssueState::Open),
             };

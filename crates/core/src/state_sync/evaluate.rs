@@ -7,8 +7,8 @@
 //! 2. For an open issue, read its blockers; unlisted ones count as open (B17).
 //! 3. Read the `msw-state` value; an unset field is `none`, and an unconfigured value is logged
 //!    and not written. For a decomposed parent, read its sub-issues for the children facts: a
-//!    plan with sub-issues, open in `implementing`, or closed in `implementing` or `done` on its
-//!    own close or under the children mark.
+//!    plan with sub-issues, open in `implementing`, or closed as completed, whatever its value,
+//!    on its own close or under the children mark.
 //! 4. Apply the [`rule`](super::rule). Under the children mark alone, a closed issue without
 //!    children facts, or whose decision neither reopens it nor makes it `done`, is skipped with
 //!    [`CLOSED`].
@@ -364,8 +364,8 @@ struct Marks {
 }
 
 /// Whether the issue is a decomposed parent whose children the evaluation reads: a plan with
-/// sub-issues, open in `implementing`, or closed in `implementing` or `done` on its own close or
-/// under the children mark.
+/// sub-issues, open in `implementing`, or closed, whatever its value, on its own close or under
+/// the children mark. A plan closed as not planned or as a duplicate is skipped before this.
 fn reads_children(
     kind: Option<IssueType>,
     sub_issues: u64,
@@ -377,7 +377,7 @@ fn reads_children(
         return false;
     }
     if closed {
-        (current == IMPLEMENTING || current == DONE) && (marks.own_close || marks.children)
+        marks.own_close || marks.children
     } else {
         current == IMPLEMENTING
     }

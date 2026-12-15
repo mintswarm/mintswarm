@@ -13,7 +13,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use mintswarm_config::{DONE, ESCALATED, IMPLEMENTING, load_repo_config};
+use mintswarm_config::{ESCALATED, IMPLEMENTING, load_repo_config};
 use mintswarm_core::state_sync::rule::{
     BlockerChange, BlockerChangeKind, Cause, Children, Facts, decide, open_blockers,
 };
@@ -347,11 +347,10 @@ fn check_config(text: &str) -> Vec<Finding> {
     findings
 }
 
-/// Why the state rule does not reach a fixed point in one step from `name`, if it does not: with
-/// no children facts and, for the values an evaluation reads a decomposed parent's children for
-/// (`implementing`, and `done` when closed), with each mix of no or one open child and no or
-/// one completed child, the state a decision puts the issue in applied before the rule decides
-/// again.
+/// Why the state rule does not reach a fixed point in one step from `name`, if it does not: for
+/// an issue that is no decomposed parent, and for a parent with each mix of no or one open child
+/// and no or one completed child, the state a decision puts the issue in is applied, and the
+/// rule decides again on the children facts an evaluation of the new value and state reads.
 fn fixpoint_break(name: &str) -> Option<String> {
     let changed = Cause::Triggered {
         blocker_changes: vec![BlockerChange {
@@ -367,21 +366,9 @@ fn fixpoint_break(name: &str) -> Option<String> {
     let blocker_counts = [0, 1, 2, 3, open_blockers(&[], 1)];
     let some = |open, completed| Some(Children { open, completed });
     let children_facts = [None, some(0, 0), some(0, 1), some(1, 0), some(1, 1)];
-    let facts = |current, closed, open_blockers, children| Facts {
-        closed,
-        open_blockers,
-        current,
-        children,
-    };
     for closed in [false, true] {
         for blockers in blocker_counts {
             for children in children_facts {
-                // One evaluation reads the children only of a parent in `implementing`, or
-                // closed in `implementing` or `done`, and keeps those facts for its decision.
-                let read = name == IMPLEMENTING || (closed && name == DONE);
-                if children.is_some() && !read {
-                    continue;
-                }
                 for cause in &causes {
                     let first = decide(facts(name, closed, blockers, children), cause);
                     if first.next.is_none() && first.issue.is_none() {
@@ -407,6 +394,18 @@ fn fixpoint_break(name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The facts an evaluation of `current` reads, with a parent's real `children` counts: it reads
+/// them when the parent is open in `implementing`, or closed in any value, since a closed issue
+/// is evaluated only on its own close or under the children mark.
+fn facts(current: &str, closed: bool, open_blockers: u64, children: Option<Children>) -> Facts<'_> {
+    Facts {
+        closed,
+        open_blockers,
+        current,
+        children: children.filter(|_| closed || current == IMPLEMENTING),
+    }
 }
 
 /// The manifest's `default_events` are [`KEEPER_SUBSCRIBED`], in order.

@@ -1286,3 +1286,23 @@ async fn a_parent_closed_by_hand_with_an_open_child_is_reopened_by_its_own_close
     assert_eq!(evaluation.outcome, Outcome::Skipped);
     assert!(fake.writes().is_empty());
 }
+
+#[tokio::test]
+async fn a_parent_closed_in_another_value_with_an_open_child_is_reopened_in_one_evaluation() {
+    let settings = settings(StatusMode::Off);
+    let fake = tracker();
+    seed_parent(&fake, 7, IssueType::Plan, false, BLOCKED, &[Child::Open], 1);
+    let evaluation = evaluate(&fake, &settings, IssueNumber(7), &no_change(), true, false).await;
+    assert_eq!(evaluation.outcome, Outcome::Written);
+    assert_eq!(evaluation.issue_state, Some(IssueState::Open));
+    // `implementing` is written before the reopen, and `done` never is.
+    assert_eq!(
+        parent_writes(&fake.writes(), 7),
+        [IMPLEMENTING.to_owned(), "Open".to_owned()]
+    );
+    // The reopen's own evaluation finds the parent open and `implementing`, and leaves it.
+    let writes = fake.writes().len();
+    let own = evaluate(&fake, &settings, IssueNumber(7), &no_change(), true, false).await;
+    assert_eq!(own.outcome, Outcome::Unchanged);
+    assert_eq!(fake.writes().len(), writes);
+}

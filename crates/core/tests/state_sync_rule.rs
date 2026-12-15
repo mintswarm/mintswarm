@@ -95,12 +95,8 @@ fn rows() -> [Row; 9] {
     [
         Row {
             number: 1,
-            matches: |f, _| {
-                f.closed
-                    && open_children(f).is_some_and(|open| open > 0)
-                    && (f.current == IMPLEMENTING || f.current == DONE)
-            },
-            next: |f| (f.current == DONE).then_some(IMPLEMENTING),
+            matches: |f, _| f.closed && open_children(f).is_some_and(|open| open > 0),
+            next: |f| (f.current != IMPLEMENTING).then_some(IMPLEMENTING),
             report: false,
             issue: Some(IssueState::Open),
         },
@@ -426,6 +422,19 @@ fn pin_parent_cases() {
             issue: Some(IssueState::Open),
         }
     );
+    // A parent closed in any other value with an open child is reopened as `implementing` in
+    // one step, never made `done` first.
+    for name in [BLOCKED, NONE, QUEUED, PLANNING, ESCALATED] {
+        assert_eq!(
+            decide(parent(name, true, 1, 0), &Cause::Sweep),
+            Decision {
+                next: Some(IMPLEMENTING),
+                report: false,
+                issue: Some(IssueState::Open),
+            },
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -490,15 +499,17 @@ fn open_blockers_counts_unlisted_as_open() {
     );
 }
 
-/// Whether an evaluation reads the children of a decomposed parent in `current`, as the
-/// evaluation's guard has it: open in `implementing`, or closed in `implementing` or `done`.
-fn reads_children(closed: bool, current: &str) -> bool {
-    current == IMPLEMENTING || (closed && current == DONE)
+/// The children facts an evaluation of a parent with `children` reads in `current`, as the
+/// evaluation's guard has it: open in `implementing`, or closed in any value (a closed issue is
+/// evaluated only on its own close or under the children mark); `None` otherwise.
+fn read_children(children: Option<Children>, closed: bool, current: &str) -> Option<Children> {
+    children.filter(|_| closed || current == IMPLEMENTING)
 }
 
 /// The rule reaches a fixed point in one step: from the facts one evaluation reads, applying a
-/// decision's value and state and deciding again changes nothing. Children facts go only with
-/// the values the evaluation reads them for.
+/// decision's value and state and deciding again, on the facts an evaluation of the new value
+/// and state reads, changes nothing. `children` is the parent's real counts, `None` for an
+/// issue that is not a decomposed parent.
 #[test]
 fn decide_is_a_fixpoint() {
     let names = names();
@@ -508,15 +519,10 @@ fn decide_is_a_fixpoint() {
         for closed in [false, true] {
             for &blockers in &blocker_counts {
                 for children in children_facts() {
-                    // One evaluation reads the children only of a parent in `implementing`, or
-                    // closed in `implementing` or `done`, and keeps those facts for its decision.
-                    if children.is_some() && !reads_children(closed, name) {
-                        continue;
-                    }
                     for cause in &causes {
                         let first = decide(
                             Facts {
-                                children,
+                                children: read_children(children, closed, name),
                                 ..facts(name, closed, blockers)
                             },
                             cause,
@@ -528,7 +534,7 @@ fn decide_is_a_fixpoint() {
                         let closed_now = closed_after(closed, &first);
                         let again = decide(
                             Facts {
-                                children,
+                                children: read_children(children, closed_now, next),
                                 ..facts(next, closed_now, blockers)
                             },
                             cause,
