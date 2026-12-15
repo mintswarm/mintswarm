@@ -25,8 +25,9 @@
 //!   project's claim order with `claim_order::ranked` under its stride schedule, observed with
 //!   the offered entries as a take observes them, and numbered 1 to n; then the runner jobs the
 //!   request's console session leases, by ascending id. A held directive carries its lease's
-//!   attempt id, epoch and grant time, and `continued` is false for every directive until
-//!   releases grant jobs (#1798). The session is matched in its canonical text, the lower-case
+//!   attempt id, epoch and grant time. A listing serves `continued` false for every directive:
+//!   it is true only in the answer of the release that grants the job (#1799), which builds the
+//!   directive with `continued` set. The session is matched in its canonical text, the lower-case
 //!   hyphenated UUID; a session that is not a UUID is `FILTER_INVALID`. A page after a pending
 //!   directive resumes after that directive's job in the new snapshot's ranking, or from its
 //!   rank once the job is no longer pending, so one directive taken between two pages skips
@@ -534,11 +535,18 @@ fn job_proto(listed: &ListedJob, retries: &RetrySettings, now: SystemTime) -> pb
 /// The directive of `row` in `state`, of `rank` (0 for a held one), with the `model` its
 /// requirements name: its job as `GetJob` serves it, judged under `retries` at `now`, and its
 /// item's URL on `git`. Only a held directive carries its lease's attempt, epoch and grant time.
+/// `continued` says whether the directive is served in the answer that granted it as a continued
+/// grant; every other answer passes false.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one field or setting the directive is built from"
+)]
 pub(crate) fn directive_resource(
     row: &DirectiveRow,
     state: pb::DirectiveState,
     rank: u32,
     model: Option<String>,
+    continued: bool,
     retries: &RetrySettings,
     git: &GitHost,
     now: SystemTime,
@@ -566,7 +574,7 @@ pub(crate) fn directive_resource(
             0
         },
         granted_at: row.granted_at.filter(|_| held).map(timestamp),
-        continued: false,
+        continued,
     }
 }
 
@@ -873,7 +881,16 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         model: Option<String>,
         now: SystemTime,
     ) -> pb::Directive {
-        directive_resource(row, state, rank, model, &self.retries, &self.git, now)
+        directive_resource(
+            row,
+            state,
+            rank,
+            model,
+            false,
+            &self.retries,
+            &self.git,
+            now,
+        )
     }
 
     /// `ListProjects`: a page of the projects, by id.
@@ -1466,5 +1483,87 @@ where
         request: Request<pb::ListDirectivesRequest>,
     ) -> Result<Response<pb::ListDirectivesResponse>, Status> {
         Self::list_directives(self, request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use mintswarm_domain::hosting::GitHost;
+    use mintswarm_domain::ids::{
+        AttemptId, ConsoleSessionId, IssueNumber, JobId, LeaseEpoch, ProjectId, WorkItemId,
+    };
+    use mintswarm_proto::control::v1 as pb;
+    use mintswarm_proto::job::kind::Kind;
+    use mintswarm_proto::job::queue::{Holder, Job, JobScope, Lease, RetrySettings};
+    use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
+    use serde_json::json;
+
+    use super::directive_resource;
+    use crate::queue::{DirectiveRow, ListedJob};
+
+    /// A plan job of issue 7 that console session `s` holds under `attempt-1`, epoch 2.
+    fn held_row(now: SystemTime) -> DirectiveRow {
+        let at = now - Duration::from_secs(60);
+        DirectiveRow {
+            listed: ListedJob {
+                job: Job {
+                    id: JobId("11".to_owned()),
+                    scope: JobScope::Item(WorkItemId("3".to_owned())),
+                    kind: Kind::Job(JobKind::Plan),
+                    executor: Executor::Runner,
+                    status: JobStatus::Leased,
+                    requirements: json!({}),
+                    payload: json!({}),
+                    priority: 0,
+                    not_before: at,
+                    open_since: at,
+                    created_at: at,
+                    attempts: 0,
+                    gate_rounds: 0,
+                    coalesce_key: None,
+                    rerun: false,
+                    assigned_runner: None,
+                    assigned_at: None,
+                    last_executor: None,
+                    lease: Some(Lease {
+                        holder: Holder::Session(ConsoleSessionId("s".to_owned())),
+                        attempt: AttemptId("attempt-1".to_owned()),
+                        expires_at: now + Duration::from_secs(60),
+                    }),
+                    lease_epoch: LeaseEpoch(2),
+                    refused_at: None,
+                },
+                project: Some(ProjectId("p".to_owned())),
+                issue: Some(IssueNumber(7)),
+                paused: false,
+                blocked_by: Vec::new(),
+                tracker_repository: "o/r".to_owned(),
+                pull_phase: None,
+            },
+            capacity: None,
+            other_edges: 0,
+            phase2_ready_at: None,
+            item_started: false,
+            granted_at: Some(at),
+        }
+    }
+
+    #[test]
+    fn a_continued_grant_is_served_held_with_continued_and_its_lease() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let row = held_row(now);
+        let retries = RetrySettings::default();
+        let git = GitHost::default();
+        let held = pb::DirectiveState::Held;
+        let continued = directive_resource(&row, held, 0, None, true, &retries, &git, now);
+        assert!(continued.continued);
+        assert_eq!(continued.state(), held);
+        assert_eq!(continued.attempt, "attempt-1");
+        assert_eq!(continued.lease_epoch, 2);
+        assert!(continued.granted_at.is_some());
+        let listed = directive_resource(&row, held, 0, None, false, &retries, &git, now);
+        assert!(!listed.continued);
     }
 }
