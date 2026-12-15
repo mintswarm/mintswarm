@@ -70,7 +70,7 @@ The `Directive` resource, in `resources.proto`:
 | `attempt` | the held lease's attempt id, which with the job and `lease_epoch` forms the fence; empty while pending. The attempt count is `job.attempts` |
 | `lease_epoch` | the held lease's epoch; 0 while pending |
 | `granted_at` | when the held lease was granted; unset while pending |
-| `continued` | true when a release granted the job rather than an acknowledgement; false for every directive until [#1798](https://github.com/mintswarm/mintswarm/issues/1798) grants jobs on release |
+| `continued` | true only in the answer of the release that granted the job, rather than an acknowledgement; a listing serves every directive false. Releases grant jobs once published releases do ([#1799](https://github.com/mintswarm/mintswarm/issues/1799)) |
 
 **`ListDirectives`** reads one snapshot of the queue. It ranks the pending directives with `claim_order::ranked` under the project's stride schedule and phase-2 guard, observed with the offered entries as a take observes them but not charged, and numbers them from 1; the held directives of `session` follow, by ascending job id. `session` is matched in its canonical text, the lower-case hyphenated UUID: one that is not a UUID is `INVALID_ARGUMENT` with `FILTER_INVALID`. With no `session`, no held directive is listed. `states` narrows to pending or held. A page token after a pending directive serves the pending ones ranked after its job in the next page's ranking, or from its rank on once that job is no longer pending, then the held ones; one after a held directive serves the held ones after its job. So one directive taken between two pages makes none skipped. When more changes happen ahead of the cursor in the same gap, such as a second take or a new offer ranked ahead of it, a page may skip or repeat a pending directive. The ranks a page serves are those of its own snapshot.
 
@@ -80,7 +80,7 @@ The `ControlService` calls, each `POST` with `body: "*"`:
 | --- | --- | --- | --- |
 | `AcknowledgeDirective` | `POST /v1/directives/{job}:acknowledge` | `job`, `session`, `request_id` | the held `Directive` |
 | `RenewDirectives` | `POST /v1/directives:renew` | `session`, `fences` (`DirectiveFence`: `job`, `attempt`, `lease_epoch`) | `leases`, one `LeaseState` per fence (`renewed` with `expires_at`, or `revoked`); `held`, the fences of every lease the session holds; `plane_time`; `renew_after_seconds` |
-| `ReleaseDirective` | `POST /v1/directives/{job}:release` | `job`, `session`, the fence (`attempt`, `lease_epoch`), `request_id`, and one `result` | `directive`, the directive after the release, and `granted`, the directives the release granted to the session, empty until [#1798](https://github.com/mintswarm/mintswarm/issues/1798) |
+| `ReleaseDirective` | `POST /v1/directives/{job}:release` | `job`, `session`, the fence (`attempt`, `lease_epoch`), `request_id`, and one `result` | `directive`, the directive after the release, and `granted`, the directives the release granted to the session, empty until published releases grant jobs ([#1799](https://github.com/mintswarm/mintswarm/issues/1799)) |
 
 A release's `result` is one of `published`, a `Published` with exactly one of `artefacts` (a `PublishedArtefacts` holding each published artefact's per-issue `number` and canonical `sha256`), `head` (the full commit id the session pushed) or `outcome` (only for `prepare` and `commit`, which leave nothing on the tracker); `abandoned`; or `timed_out`.
 
