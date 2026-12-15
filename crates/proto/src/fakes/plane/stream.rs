@@ -531,7 +531,9 @@ impl Session {
                     detail: String::new(),
                 }));
             }),
-            Body::Capabilities(_) | Body::Telemetry(_) => self.checked(|_| {}),
+            Body::Capabilities(_) | Body::Telemetry(_) | Body::PermissionRequest(_) => {
+                self.checked(|_| {})
+            }
         }
     }
 

@@ -17,6 +17,9 @@ use crate::runner::v1::{ArtefactKind, Assignment, Lease, StageJob, StepJob, assi
 /// The full commit id the fake's jobs start from when the test names none.
 const FAKE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
+/// The sha256 of the fake's pinned policy blob, which it never serves.
+const FAKE_POLICY_SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 /// The dispatch side of the plane's state.
 #[derive(Debug, Default)]
 pub(super) struct Dispatch {
@@ -64,6 +67,8 @@ pub(super) fn default_stage_job(job_id: &str, attempt_id: &str) -> StageJob {
         artefact: ArtefactKind::Plan.into(),
         round: 1,
         inputs: Vec::new(),
+        policy_sha256: FAKE_POLICY_SHA256.to_owned(),
+        item_rules: Vec::new(),
     }
 }
 

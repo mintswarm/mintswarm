@@ -810,6 +810,8 @@ impl Shared {
             | Body::ClaimResult(_)
             | Body::CredentialResponse(_)
             | Body::HeadRecorded(_)
+            | Body::PermissionAcknowledgement(_)
+            | Body::PermissionAnswered(_)
             | Body::GoAway(_) => {}
         }
         false

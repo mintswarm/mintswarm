@@ -559,6 +559,8 @@ impl<L: PlaneLink<Error = LinkError>> ConformanceTarget for InMemoryTarget<L> {
                 artefact: wire::ArtefactKind::Handoff.into(),
                 round: 1,
                 inputs: Vec::new(),
+                policy_sha256: "cd".repeat(32),
+                item_rules: Vec::new(),
             })),
             lease: Some(wire::Lease {
                 epoch,

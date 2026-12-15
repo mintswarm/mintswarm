@@ -1,5 +1,5 @@
 //! The `mintswarm.runner.local.v1` code: `JobToolsService` has exactly the
-//! design's seven unary methods, its messages carry the design's fields, the
+//! design's nine unary methods, its messages carry the design's fields, the
 //! package imports nothing, the binding metadata is documented, and the tonic
 //! client and server are exported.
 //!
@@ -11,12 +11,14 @@
 use std::collections::BTreeSet;
 
 use mintswarm_proto::runner::local::v1::{
-    BindStageRequest, BindStageResponse, ComponentScope, EndJobRequest, EndJobResponse,
-    MemoryRefusalReason, MemoryRefused, MemoryScope, PlaneConnectionState, ProjectFactsRequest,
+    BindStageRequest, BindStageResponse, ComponentScope, DecidePermissionRequest,
+    DecidePermissionResponse, EndJobRequest, EndJobResponse, MemoryRefusalReason, MemoryRefused,
+    MemoryScope, PermissionDeny, PermissionReject, PlaneConnectionState, ProjectFactsRequest,
     ProjectFactsResponse, ProjectRepository, ProjectScope, RecallMatch, RecallRequest,
-    RecallResponse, ReportPushRequest, ReportPushResponse, SaveMemoryRequest, SaveMemoryResponse,
-    StageScope, StatusRequest, StatusResponse, job_tools_service_client, job_tools_service_server,
-    memory_scope, save_memory_response,
+    RecallResponse, ReportPushRequest, ReportPushResponse, RequestPermissionRequest,
+    RequestPermissionResponse, SaveMemoryRequest, SaveMemoryResponse, StageScope, StatusRequest,
+    StatusResponse, decide_permission_response, job_tools_service_client, job_tools_service_server,
+    memory_scope, request_permission_response, save_memory_response,
 };
 use prost::Message;
 use prost_reflect::{DescriptorPool, FileDescriptor, Kind, MessageDescriptor};
@@ -27,8 +29,8 @@ const PACKAGE: &str = "mintswarm.runner.local.v1";
 /// The package's file, by its name in the descriptor set.
 const JOB_TOOLS_PROTO: &str = "mintswarm/runner/local/v1/job_tools.proto";
 
-/// The service's seven methods.
-const METHODS: [&str; 7] = [
+/// The service's nine methods.
+const METHODS: [&str; 9] = [
     "SaveMemory",
     "Recall",
     "BindStage",
@@ -36,10 +38,12 @@ const METHODS: [&str; 7] = [
     "ProjectFacts",
     "Status",
     "ReportPush",
+    "DecidePermission",
+    "RequestPermission",
 ];
 
 #[test]
-fn service_has_exactly_seven_unary_methods() {
+fn service_has_exactly_nine_unary_methods() {
     let file = file(JOB_TOOLS_PROTO);
     assert_eq!(file.package_name(), PACKAGE);
     let services: Vec<_> = file.services().collect();
@@ -333,14 +337,108 @@ fn report_push_carries_the_pushed_head() {
 }
 
 #[test]
+fn decide_permission_answers_allow_deny_or_ask() {
+    assert_eq!(
+        field_names(&message(&format!("{PACKAGE}.DecidePermissionRequest"))),
+        names(&["tool_name", "tool_input"])
+    );
+    assert_oneof(
+        &format!("{PACKAGE}.DecidePermissionResponse"),
+        "decision",
+        &["allow", "deny", "ask"],
+    );
+    assert_eq!(
+        field_names(&message(&format!("{PACKAGE}.PermissionDeny"))),
+        names(&["trace"])
+    );
+    for empty in ["PermissionAllow", "PermissionAsk"] {
+        assert_eq!(
+            field_names(&message(&format!("{PACKAGE}.{empty}"))),
+            names(&[]),
+            "{empty} has no fields"
+        );
+    }
+    let method = comment(&format!("{PACKAGE}.JobToolsService.DecidePermission"));
+    assert_says(&method, "`INVALID_ARGUMENT`");
+    assert_says(&method, "`FAILED_PRECONDITION`");
+
+    let answer = DecidePermissionResponse {
+        decision: Some(decide_permission_response::Decision::Deny(PermissionDeny {
+            trace: "the ceiling denies `git push`".to_owned(),
+        })),
+    };
+    let back =
+        DecidePermissionResponse::decode(answer.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(back, answer);
+    let DecidePermissionRequest {
+        tool_name,
+        tool_input,
+    } = DecidePermissionRequest::default();
+    let _: (String, String) = (tool_name, tool_input);
+}
+
+#[test]
+fn request_permission_answers_or_suspends() {
+    let request = message(&format!("{PACKAGE}.RequestPermissionRequest"));
+    assert_eq!(
+        field_names(&request),
+        names(&["tool_name", "tool_input", "call_id", "suggestions"])
+    );
+    assert_oneof(
+        &format!("{PACKAGE}.RequestPermissionResponse"),
+        "outcome",
+        &["allow", "reject", "suspend"],
+    );
+    let reject = message(&format!("{PACKAGE}.PermissionReject"));
+    assert_eq!(field_names(&reject), names(&["message"]));
+    assert!(
+        field(&reject, "message")
+            .field_descriptor_proto()
+            .proto3_optional(),
+        "message is proto3 optional"
+    );
+    assert_eq!(
+        field_names(&message(&format!("{PACKAGE}.PermissionSuspend"))),
+        names(&[])
+    );
+    let method = comment(&format!("{PACKAGE}.JobToolsService.RequestPermission"));
+    assert_says(&method, "`PermissionRequest`");
+    assert_says(&method, "`UNAVAILABLE`");
+
+    let answer = RequestPermissionResponse {
+        outcome: Some(request_permission_response::Outcome::Reject(
+            PermissionReject {
+                message: Some("use the gates".to_owned()),
+            },
+        )),
+    };
+    let back =
+        RequestPermissionResponse::decode(answer.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(back, answer);
+    let RequestPermissionRequest {
+        tool_name,
+        tool_input,
+        call_id,
+        suggestions,
+    } = RequestPermissionRequest::default();
+    let _: (String, String, String, String) = (tool_name, tool_input, call_id, suggestions);
+}
+
+#[test]
 fn binding_metadata_is_documented() {
     let service = comment(&format!("{PACKAGE}.JobToolsService"));
     for phrase in [
         "`x-mintswarm-job",
         "`x-mintswarm-step",
         "`RepoKey`",
-        "applies to `SaveMemory` and `Recall` only",
+        "applies to `SaveMemory`, `Recall`, `DecidePermission` and `RequestPermission`",
         "`BindStage`, `EndJob`, `ProjectFacts`, `Status` and `ReportPush` ignore it",
+        "`DecidePermission` and `RequestPermission` refuse an unbound call with `INVALID_ARGUMENT`",
+        "Planned (#1870)",
+        "the bound attempt's `StageJob`",
+        "The harness is `StageJob.harness`",
+        "the agent is the one the pinned definitions give `StageJob.stage`",
+        "a bound step that differs from `StageJob.stage`, is refused with `FAILED_PRECONDITION`",
         "step without a job",
         "`INVALID_ARGUMENT`",
         "`FAILED_PRECONDITION`",
@@ -386,7 +484,7 @@ fn client_and_server_are_exported() {
     let _ = server.max_decoding_message_size(1024 * 1024);
 }
 
-/// A server that answers nothing. It implements exactly the seven unary RPCs, so
+/// A server that answers nothing. It implements exactly the nine unary RPCs, so
 /// a missing or extra RPC, or a streaming one, fails to compile.
 struct Unimplemented;
 
@@ -439,6 +537,20 @@ impl job_tools_service_server::JobToolsService for Unimplemented {
         _: tonic::Request<ReportPushRequest>,
     ) -> Result<tonic::Response<ReportPushResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("report_push"))
+    }
+
+    async fn decide_permission(
+        &self,
+        _: tonic::Request<DecidePermissionRequest>,
+    ) -> Result<tonic::Response<DecidePermissionResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("decide_permission"))
+    }
+
+    async fn request_permission(
+        &self,
+        _: tonic::Request<RequestPermissionRequest>,
+    ) -> Result<tonic::Response<RequestPermissionResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("request_permission"))
     }
 }
 
