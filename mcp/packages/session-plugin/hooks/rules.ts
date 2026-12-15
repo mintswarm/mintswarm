@@ -5,6 +5,7 @@ import type { Delivery, Outcome, ProjectFacts, WatchEventJson } from "./api";
 
 /** The rules' names, in their order. */
 export const RULE_NAMES = [
+  "directive-pending",
   "merge-refused",
   "maintainer-comment",
   "ci-finished",
@@ -80,11 +81,20 @@ function workBranchOf(event: WatchEventJson, facts: ProjectFacts): string | unde
 /** The kind of the plane event the keeper's posted merge refusal gives. */
 export const MERGE_REFUSED_KIND = "plane.merge_refused";
 
+/** The kind of the plane event an offered directive gives. */
+export const DIRECTIVE_PENDING_KIND = "plane.directive_pending";
+
 /**
  * Decides what `event` becomes, by the first rule that matches. Only `github.webhook` events and
- * the plane's `plane.merge_refused` events match a rule; every other kind is `unmatched`.
+ * the plane's `plane.directive_pending` and `plane.merge_refused` events match a rule; every
+ * other kind is `unmatched`.
  */
 export function decide(event: WatchEventJson, facts: ProjectFacts): Decision {
+  if (event.kind === DIRECTIVE_PENDING_KIND) {
+    return actorClass(event) === "ACTOR_CLASS_PLANE"
+      ? { rule: "directive-pending", outcome: "prompt" }
+      : { rule: "unmatched", outcome: "nothing" };
+  }
   if (event.kind === MERGE_REFUSED_KIND) {
     return actorClass(event) === "ACTOR_CLASS_PLANE" && attribute(event, "head_sha") !== undefined
       ? { rule: "merge-refused", outcome: "prompt" }
@@ -132,12 +142,23 @@ export function decide(event: WatchEventJson, facts: ProjectFacts): Decision {
   return { rule: "unmatched", outcome: "nothing" };
 }
 
-/**
- * The opt-in table: how an outcome is delivered under the session's settings. A prompt outcome
- * is a prompt when prompts are on, and a toast too when toasts are on; with toasts on alone it is
- * a toast. A toast outcome is a toast when toasts are on. Nothing is ever delivered with both off.
- */
-export function deliver(outcome: Outcome, toasts: boolean, prompts: boolean): Delivery {
+/** The session's three settings, as the opt-in table reads them. */
+export interface Settings {
+  readonly toasts: boolean;
+  readonly prompts: boolean;
+  readonly directives: boolean;
+}
+
+/** The rules that give toasts, not prompts, in a session that takes directives. */
+const PIPELINE_RULES: ReadonlySet<RuleName> = new Set([
+  "ci-finished",
+  "work-branch-push",
+  "issue-state",
+  "dependency-change",
+]);
+
+/** How an outcome is delivered under the toasts and prompts settings alone. */
+function byOutcome(outcome: Outcome, toasts: boolean, prompts: boolean): Delivery {
   switch (outcome) {
     case "prompt":
       return { toast: toasts, prompt: prompts };
@@ -150,4 +171,23 @@ export function deliver(outcome: Outcome, toasts: boolean, prompts: boolean): De
       throw new Error(`Unhandled outcome: ${String(unreachable)}`);
     }
   }
+}
+
+/**
+ * The opt-in table: how a decision is delivered under the session's settings. A prompt outcome
+ * is a prompt when prompts are on, and a toast too when toasts are on; with toasts on alone it is
+ * a toast. A toast outcome is a toast when toasts are on. Nothing is ever delivered with all
+ * three off. `directive-pending` is delivered only with directives on, as a prompt, and a toast
+ * too when toasts are on. With directives on, the pipeline rules (`ci-finished`,
+ * `work-branch-push`, `issue-state` and `dependency-change`) give toasts, not prompts.
+ */
+export function deliver(decision: Decision, settings: Settings): Delivery {
+  const { toasts, prompts, directives } = settings;
+  if (decision.rule === "directive-pending") {
+    return directives ? { toast: toasts, prompt: true } : { toast: false, prompt: false };
+  }
+  if (directives && PIPELINE_RULES.has(decision.rule)) {
+    return byOutcome(decision.outcome === "prompt" ? "toast" : decision.outcome, toasts, prompts);
+  }
+  return byOutcome(decision.outcome, toasts, prompts);
 }
