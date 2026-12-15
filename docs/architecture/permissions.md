@@ -159,7 +159,7 @@ The policy for agent X is the pinned policy blob ([The pinned policy](#the-pinne
 - **Always denied:** direct calls to `mcp__mintswarm-job__permission_prompt`; `Task`, `WebFetch`, `WebSearch` and `NotebookEdit`; other MCP servers' tools; and any tool name missing from the harness's tool-name table.
 - **Capability tools:** denied with "no capability" when X lacks the capability, and otherwise judged as below.
 
-**Harness inputs.** `Policy::decide` takes three inputs from the harness: its tool-name table, its output directories and its credential files. The harness experiments ([#1866](https://github.com/mintswarm/mintswarm/issues/1866)) record their values, and interception ([#1870](https://github.com/mintswarm/mintswarm/issues/1870)) passes them in.
+**Harness inputs.** `Policy::decide` takes three inputs from the harness: its tool-name table, its output directories and its credential files. The harness experiments record their values, and interception passes them in (planned, [#1866](https://github.com/mintswarm/mintswarm/issues/1866) and [#1870](https://github.com/mintswarm/mintswarm/issues/1870)).
 
 **Path uses.** The path is first resolved: made absolute from the worktree root, lexically normalised, then realpath on its longest existing prefix with the rest appended. `Policy::decide` stays pure and judges the resolved path; the runner resolves it before it asks (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870)). Then, in order:
 
