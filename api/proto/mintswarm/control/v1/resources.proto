@@ -391,6 +391,7 @@ message Directive {
   google.protobuf.Timestamp granted_at = 8;
   // True only in the answer of the release that granted the job to the
   // session, rather than an acknowledgement; a listing serves every
-  // directive false. Releases grant jobs once published releases do (#1799).
+  // directive false. Only a published release grants jobs, which #1799
+  // adds; until then every directive is served false.
   bool continued = 9;
 }
