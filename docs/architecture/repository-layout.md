@@ -143,6 +143,7 @@ mintswarm/
 │   │   ├── job-queue.md          # the job DAG model
 │   │   ├── job-tools.md          # the runner's local job tools service
 │   │   ├── metrics.md            # factory metrics and facts
+│   │   ├── permissions.md        # agent permissions and ceiling
 │   │   ├── pipelines.md          # pipeline definition language
 │   │   ├── project-trackers.md   # tracker roles and mappings
 │   │   ├── projects.md           # project record and routing
