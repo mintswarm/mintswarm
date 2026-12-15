@@ -53,8 +53,3 @@ export function createClients(url: URL): Clients {
     control: createClient(ControlService, shared),
   };
 }
-
-/** A Connect client for the Control API's `ObserveService`, over gRPC at `url`. */
-export function createObserveClient(url: URL): Client<typeof ObserveService> {
-  return createClient(ObserveService, transport(url));
-}
