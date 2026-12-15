@@ -34,8 +34,13 @@
 //! [`shape`] is the approved shape's push-time record: each pushed head of a job branch, its
 //! previous head and whether it kept that head's shape, and the chain of kept heads back from a
 //! pull request's head that [`evaluate`] passes to the checks as `same_shape`.
+//!
+//! [`close_issue`] is the keeper's issue close: on a keeper steer that records the decision, it
+//! closes an open work issue as completed when a merged pull request delivered it, or as not
+//! planned when another issue replaced it, with a keyed note citing both.
 
 pub mod checks;
+pub mod close_issue;
 pub mod evaluate;
 pub mod judged;
 pub mod land;

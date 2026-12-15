@@ -59,7 +59,8 @@
 //! comment or review whenever it was made, takes the PR to the maintainer.
 //!
 //! [`keeper_tracker`] builds the GitHub tracker the operation runs on as the keeper, checking the
-//! keeper's App config before anything is minted.
+//! keeper's App config before anything is minted. [`keeper_issue_tracker`] builds the same
+//! tracker without the bee's login, for the keeper's issue operations.
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -890,6 +891,58 @@ pub fn keeper_tracker(
     }
     let bee = bee.bot_login();
     let keeper = config.bot_login();
+    Ok(KeeperTracker {
+        tracker: github_tracker(owner, repo, source, tokens, &config, &keeper)?,
+        slug: config.slug.clone(),
+        keeper,
+        bee,
+    })
+}
+
+/// The keeper's GitHub tracker for issue operations, such as
+/// [`close_issue`](super::close_issue::close_issue), with the keeper's bot login.
+#[derive(Debug)]
+pub struct KeeperIssueTracker {
+    /// The tracker, minting each call's token from the keeper's checked App config.
+    pub tracker: GitHubTracker<TokenClient>,
+    /// The keeper's bot login.
+    pub keeper: Login,
+}
+
+/// The keeper's GitHub tracker for `owner/repo`, on GitHub at `source`, as [`keeper_tracker`]
+/// builds it but with no bee config read: the keeper's App config is checked as
+/// [`KeeperClient::new`](crate::keeper_client::KeeperClient::new) checks it, with `lookup`
+/// reading the environment and `key_env` the key store's, and nothing is minted until a call
+/// needs a token.
+///
+/// # Errors
+///
+/// [`KeeperTrackerError::Mint`] or [`KeeperTrackerError::Client`], before any request.
+pub fn keeper_issue_tracker(
+    owner: &str,
+    repo: &str,
+    source: &MintSource,
+    lookup: impl Fn(&str) -> Option<OsString>,
+    key_env: Result<KeyStoreEnv, KeyStoreError>,
+) -> Result<KeeperIssueTracker, KeeperTrackerError> {
+    let (tokens, config) = keeper_token_client(source, &lookup, key_env)?;
+    let keeper = config.bot_login();
+    Ok(KeeperIssueTracker {
+        tracker: github_tracker(owner, repo, source, tokens, &config, &keeper)?,
+        keeper,
+    })
+}
+
+/// The GitHub tracker for `owner/repo` on GitHub at `source`, with `tokens` minted from the
+/// keeper's App `config` and its clients acting as `keeper`.
+fn github_tracker(
+    owner: &str,
+    repo: &str,
+    source: &MintSource,
+    tokens: TokenClient,
+    config: &AppConfig,
+    keeper: &Login,
+) -> Result<GitHubTracker<TokenClient>, ClientError> {
     let api = source.api_base.as_str();
     let clock = Clock::system();
     let limiter = Arc::new(ContentLimiter::new(clock.clone()));
@@ -922,10 +975,5 @@ pub fn keeper_tracker(
         checks: CheckRunWrites::new(api, owner, repo, config.app_id, limiter)?
             .with_retry(source.retry),
     };
-    Ok(KeeperTracker {
-        tracker: GitHubTracker::new(api, owner, repo, tokens, clients),
-        slug: config.slug.clone(),
-        keeper,
-        bee,
-    })
+    Ok(GitHubTracker::new(api, owner, repo, tokens, clients))
 }

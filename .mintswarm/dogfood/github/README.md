@@ -582,6 +582,8 @@ For each record it copies the one document the record lists, checked against the
 
     A call the tool denies is reported to the maintainer and changes nothing on the tracker; the maintainer can dismiss a stale item in the `msw-attention` pane.
 
+22. **Close as delivered or replaced:** after the session posts a keeper Q&A record (step 5) whose answer closes a work issue as delivered by a merged PR, which landed without a closing reference, or as superseded by another issue, it runs `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> tool close-issue <issue> --repo <repo> --setup <work-branch checkout>/.mintswarm/dogfood/project-setup.yaml --record-url <the record's URL>` with `--delivered-by <PR>` or `--superseded-by <issue>`, run as in step 5. The keeper checks the record and the PR or issue, posts its closing note and closes the issue, as completed or as not planned (`crates/server/README.md`). Exit 0 needs nothing more, since the plane sets `done` on a completed close; exit 1 or 2 is reported to the maintainer and not retried. A Decision issue is never closed this way.
+
 A full URL is the `https://github.com/…` URL GitHub returned for the artifact or comment (its `html_url`), never `#N` or a relative link. `<base commit>` is the job's base commit, the one plan approval reads the config at; without `--base`, `assign-approvers.py assign` reads the local `origin/<work branch>`, which the session does not fetch. `mintswarm-server release` removes every assignment the keeper's or a bee's bot made on the item, whatever its reason, and leaves those a person made.
 
 Each Bash call in the session is a fresh shell, so the scripts mint a token per call; that stays far inside the rate limits below.
