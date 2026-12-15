@@ -1,0 +1,477 @@
+//! Every SQL text [`PgRuns`](super::PgRuns) sends of its own, and nowhere else. The locked
+//! transaction's control (`BEGIN`, the lock, the clock reading, `NOTIFY`, `COMMIT` and
+//! `ROLLBACK`) and the snapshot's are the job queue's, in `crate::queue`.
+//!
+//! - A write stamps `admitted_at`, `ended_at`, `granted_at`, `recorded_at` or `created_at` with
+//!   the clock the locked transaction kept, read back as `clock!()`, never with a bound time.
+//!   Outside a locked transaction the setting is unset or empty, so a stamping statement sent
+//!   there fails.
+//! - Every write a run makes is fenced: one statement whose `owner` CTE, `run_fence!()`, finds
+//!   the `work_item_owner` row of the ownership key `$1` to `$4` naming run `$5` at lease epoch
+//!   `$6`; whose `target` CTE finds the row written and checks the run may write it; and whose
+//!   `written` CTE writes only when both hold. It returns the three as `fenced_flags!()`, so a
+//!   stale fence is told apart from a missing row.
+//! - Jsonb values are bound as text and read back as text, so the plane never interprets them.
+//!
+//! Every statement names its tables in full, since pool connections do not set `search_path`.
+
+/// The clock a locked transaction keeps, as `crate::queue`'s `CLOCK` statement writes it: whole
+/// microseconds since the Unix epoch.
+macro_rules! clock {
+    () => {
+        concat!(
+            "(timestamptz 'epoch' + ",
+            "current_setting('mintswarm.clock')::bigint * interval '1 microsecond')"
+        )
+    };
+}
+
+/// The fence of a run's write: the owner row of key `$1` to `$4` names run `$5` at epoch `$6`.
+macro_rules! run_fence {
+    () => {
+        concat!(
+            "WITH owner AS (SELECT 1 FROM mintswarm.work_item_owner o ",
+            "WHERE o.project_id = $1::text AND o.subject_kind = $2::text ",
+            "AND o.subject_number = $3::bigint AND o.group_name = $4::text ",
+            "AND o.run_id = $5::uuid AND o.lease_epoch = $6::bigint)"
+        )
+    };
+}
+
+/// A fenced write's result: whether the owner matched, the target was found and the row was
+/// written.
+macro_rules! fenced_flags {
+    () => {
+        concat!(
+            " SELECT EXISTS (SELECT 1 FROM owner), EXISTS (SELECT 1 FROM target), ",
+            "EXISTS (SELECT 1 FROM written)"
+        )
+    };
+}
+
+/// Whether frame `$n` is a frame of the fenced run `$5`, or null.
+macro_rules! frame_of_run {
+    ($param:literal) => {
+        concat!(
+            "($",
+            $param,
+            "::uuid IS NULL OR EXISTS (SELECT 1 FROM mintswarm.run_frames f ",
+            "WHERE f.frame_id = $",
+            $param,
+            "::uuid AND f.run_id = $5::uuid))"
+        )
+    };
+}
+
+/// Inserts run `$5` of the project `$1` and issue `$6`, when the ownership key `$1` to `$4` has
+/// no owning run: `$7` the pipeline, `$8` the definitions digest, `$9` the program's sha256,
+/// `$10` the trigger kind, `$11` the trigger subject, `$12` the lineage, `$13` the origin run
+/// and `$14` the home runner. Returns its id when it wrote.
+pub(super) const INSERT_RUN: &str = concat!(
+    "INSERT INTO mintswarm.pipeline_runs \
+     (run_id, project_id, issue, pipeline, definitions_digest, program_sha256, trigger_kind, \
+     trigger_subject, lineage, origin_run, home_runner, status, admitted_at) \
+     SELECT $5::uuid, $1::text, $6::bigint, $7::text, $8::text, $9::text, $10::text, \
+     $11::text::jsonb, $12::uuid[], $13::uuid, $14::text, 'active', ",
+    clock!(),
+    " WHERE NOT EXISTS (SELECT 1 FROM mintswarm.work_item_owner o \
+     WHERE o.project_id = $1::text AND o.subject_kind = $2::text \
+     AND o.subject_number = $3::bigint AND o.group_name = $4::text AND o.run_id IS NOT NULL) \
+     RETURNING run_id"
+);
+
+/// Grants the ownership key `$1` to `$4` to run `$5` when no run owns it: a new row at epoch 1,
+/// or the kept row with its epoch raised by one. Returns the granted epoch.
+pub(super) const GRANT: &str = concat!(
+    "INSERT INTO mintswarm.work_item_owner AS o \
+     (project_id, subject_kind, subject_number, group_name, run_id, lease_epoch, granted_at) \
+     VALUES ($1::text, $2::text, $3::bigint, $4::text, $5::uuid, 1, ",
+    clock!(),
+    ") ON CONFLICT (project_id, subject_kind, subject_number, group_name) DO UPDATE SET \
+     run_id = EXCLUDED.run_id, lease_epoch = o.lease_epoch + 1, granted_at = EXCLUDED.granted_at \
+     WHERE o.run_id IS NULL \
+     RETURNING lease_epoch"
+);
+
+/// Raises the runs admitted under the limit key `$1` to `$4` by one.
+pub(super) const RAISE_LIMIT: &str = "INSERT INTO mintswarm.run_limits AS l \
+     (project_id, subject_kind, subject_number, group_name, admitted) \
+     VALUES ($1::text, $2::text, $3::bigint, $4::text, 1) \
+     ON CONFLICT (project_id, subject_kind, subject_number, group_name) DO UPDATE SET \
+     admitted = l.admitted + 1";
+
+/// Releases the fenced ownership: the owner row keeps its epoch and names no run.
+pub(super) const RELEASE: &str = concat!(
+    run_fence!(),
+    ", target AS (SELECT 1 FROM owner), \
+     written AS (UPDATE mintswarm.work_item_owner o SET run_id = NULL \
+     WHERE o.project_id = $1::text AND o.subject_kind = $2::text \
+     AND o.subject_number = $3::bigint AND o.group_name = $4::text \
+     AND o.run_id = $5::uuid AND o.lease_epoch = $6::bigint RETURNING 1)",
+    fenced_flags!()
+);
+
+/// Sets the fenced run's home runner to `$7` and, when `$8` is not null, ends it with the
+/// outcome `$8`.
+pub(super) const UPDATE_RUN: &str = concat!(
+    run_fence!(),
+    ", target AS (SELECT 1 FROM mintswarm.pipeline_runs r WHERE r.run_id = $5::uuid), \
+     written AS (UPDATE mintswarm.pipeline_runs r SET home_runner = $7::text, \
+     outcome = coalesce($8::text, r.outcome), \
+     status = CASE WHEN $8::text IS NULL THEN r.status ELSE 'ended' END, \
+     ended_at = CASE WHEN $8::text IS NULL THEN r.ended_at ELSE ",
+    clock!(),
+    " END WHERE r.run_id = $5::uuid AND EXISTS (SELECT 1 FROM owner) RETURNING 1)",
+    fenced_flags!()
+);
+
+/// Inserts frame `$7` of the fenced run, under parent frame `$8` of the run or none: `$9` the
+/// call path, `$10` the position, `$11` the pass, `$12` the pass targets, `$13` the status and
+/// `$14` the held resets.
+pub(super) const INSERT_FRAME: &str = concat!(
+    run_fence!(),
+    ", target AS (SELECT r.run_id FROM mintswarm.pipeline_runs r WHERE r.run_id = $5::uuid AND ",
+    frame_of_run!("8"),
+    "), written AS (INSERT INTO mintswarm.run_frames \
+     (frame_id, run_id, parent_frame, call_path, position, pass, pass_targets, status, \
+     held_resets) \
+     SELECT $7::uuid, t.run_id, $8::uuid, $9::text, $10::integer, $11::integer, \
+     $12::integer[], $13::text, $14::text::jsonb \
+     FROM target t WHERE EXISTS (SELECT 1 FROM owner) RETURNING 1)",
+    fenced_flags!()
+);
+
+/// Sets the state of frame `$7` of the fenced run: `$8` the position, `$9` the pass, `$10` the
+/// pass targets, `$11` the status and `$12` the held resets.
+pub(super) const UPDATE_FRAME: &str = concat!(
+    run_fence!(),
+    ", target AS (SELECT 1 FROM mintswarm.run_frames f \
+     WHERE f.frame_id = $7::uuid AND f.run_id = $5::uuid), \
+     written AS (UPDATE mintswarm.run_frames f SET position = $8::integer, pass = $9::integer, \
+     pass_targets = $10::integer[], status = $11::text, held_resets = $12::text::jsonb \
+     WHERE f.frame_id = $7::uuid AND f.run_id = $5::uuid AND EXISTS (SELECT 1 FROM owner) \
+     RETURNING 1)",
+    fenced_flags!()
+);
+
+/// Sets the counter of frame `$7` of the fenced run for guarded call `$8` and `from` `$9` to
+/// `$10`.
+pub(super) const SET_COUNTER: &str = concat!(
+    run_fence!(),
+    ", target AS (SELECT f.frame_id FROM mintswarm.run_frames f \
+     WHERE f.frame_id = $7::uuid AND f.run_id = $5::uuid), \
+     written AS (INSERT INTO mintswarm.frame_counters (frame_id, guarded_call, from_call, count) \
+     SELECT t.frame_id, $8::text, $9::text, $10::integer \
+     FROM target t WHERE EXISTS (SELECT 1 FROM owner) \
+     ON CONFLICT (frame_id, guarded_call, from_call) DO UPDATE SET count = EXCLUDED.count \
+     RETURNING 1)",
+    fenced_flags!()
+);
+
+/// Inserts a revision of the fenced run in its frame `$7`: `$8` the call path, `$9` the
+/// output, `$10` the pass, `$11` the kind, `$12` the sha256 and `$13` the validity.
+pub(super) const INSERT_REVISION: &str = concat!(
+    run_fence!(),
+    ", target AS (SELECT f.run_id, f.frame_id FROM mintswarm.run_frames f \
+     WHERE f.frame_id = $7::uuid AND f.run_id = $5::uuid), \
+     written AS (INSERT INTO mintswarm.run_revisions \
+     (run_id, frame_id, call_path, output, pass, kind, sha256, validity, recorded_at) \
+     SELECT t.run_id, t.frame_id, $8::text, $9::text, $10::integer, $11::text, $12::text, \
+     $13::text, ",
+    clock!(),
+    " FROM target t WHERE EXISTS (SELECT 1 FROM owner) RETURNING 1)",
+    fenced_flags!()
+);
+
+/// Sets the validity of the fenced run's revision in frame `$7` with call path `$8`, output
+/// `$9` and pass `$10` to `$11`.
+pub(super) const SET_VALIDITY: &str = concat!(
+    run_fence!(),
+    ", target AS (SELECT 1 FROM mintswarm.run_revisions v \
+     WHERE v.run_id = $5::uuid AND v.frame_id = $7::uuid AND v.call_path = $8::text \
+     AND v.output = $9::text AND v.pass = $10::integer), \
+     written AS (UPDATE mintswarm.run_revisions v SET validity = $11::text \
+     WHERE v.run_id = $5::uuid AND v.frame_id = $7::uuid AND v.call_path = $8::text \
+     AND v.output = $9::text AND v.pass = $10::integer AND EXISTS (SELECT 1 FROM owner) \
+     RETURNING 1)",
+    fenced_flags!()
+);
+
+/// Inserts resource `$7` of the fenced run, on its work item: `$8` the effect, `$9` the
+/// resource, and its owner, `$10` the kind, `$11` a frame of the run and `$12` an interaction
+/// job.
+pub(super) const INSERT_RESOURCE: &str = concat!(
+    run_fence!(),
+    ", target AS (SELECT r.project_id, r.issue FROM mintswarm.pipeline_runs r \
+     WHERE r.run_id = $5::uuid AND ",
+    frame_of_run!("11"),
+    "), written AS (INSERT INTO mintswarm.run_resources \
+     (resource_id, project_id, issue, run_id, effect, resource, owner_kind, owner_frame, \
+     owner_interaction, created_at) \
+     SELECT $7::uuid, t.project_id, t.issue, $5::uuid, $8::text, $9::text::jsonb, $10::text, \
+     $11::uuid, $12::bigint, ",
+    clock!(),
+    " FROM target t WHERE EXISTS (SELECT 1 FROM owner) RETURNING 1)",
+    fenced_flags!()
+);
+
+/// Moves resource `$7` to the owner of kind `$8`: frame `$9` of the fenced run, interaction job
+/// `$10`, or the work item. It moves only when a frame of the run owns it, or the run's work
+/// item does.
+pub(super) const MOVE_RESOURCE: &str = concat!(
+    run_fence!(),
+    ", target AS (SELECT s.resource_id FROM mintswarm.run_resources s \
+     JOIN mintswarm.pipeline_runs r ON r.run_id = $5::uuid \
+     WHERE s.resource_id = $7::uuid \
+     AND ((s.owner_kind = 'frame' AND EXISTS (SELECT 1 FROM mintswarm.run_frames g \
+     WHERE g.frame_id = s.owner_frame AND g.run_id = $5::uuid)) \
+     OR (s.owner_kind = 'work_item' AND s.project_id = r.project_id AND s.issue = r.issue)) \
+     AND ",
+    frame_of_run!("9"),
+    "), written AS (UPDATE mintswarm.run_resources s SET owner_kind = $8::text, \
+     owner_frame = $9::uuid, owner_interaction = $10::bigint \
+     FROM target t WHERE s.resource_id = t.resource_id AND EXISTS (SELECT 1 FROM owner) \
+     RETURNING 1)",
+    fenced_flags!()
+);
+
+/// The newest pending event's id, of any key.
+pub(super) const NEWEST_PENDING: &str =
+    "SELECT event_id FROM mintswarm.pending_events ORDER BY event_id DESC LIMIT 1";
+
+/// Records pending event `$5` for the ownership key `$1` to `$4`: `$6` the pipeline, `$7` the
+/// trigger kind and `$8` the event.
+pub(super) const INSERT_PENDING: &str = concat!(
+    "INSERT INTO mintswarm.pending_events \
+     (event_id, project_id, subject_kind, subject_number, group_name, pipeline, trigger_kind, \
+     event, recorded_at) \
+     VALUES ($5::uuid, $1::text, $2::text, $3::bigint, $4::text, $6::text, $7::text, \
+     $8::text::jsonb, ",
+    clock!(),
+    ")"
+);
+
+/// Deletes the pending events `$5` of the ownership key `$1` to `$4`.
+pub(super) const DROP_PENDING: &str = "DELETE FROM mintswarm.pending_events \
+     WHERE project_id = $1::text AND subject_kind = $2::text \
+     AND subject_number = $3::bigint AND group_name = $4::text AND event_id = ANY($5::uuid[])";
+
+/// A run.
+pub(super) const RUN: &str = "SELECT run_id, project_id, issue, pipeline, definitions_digest, \
+     program_sha256, trigger_kind, trigger_subject::text, lineage, origin_run, home_runner, \
+     outcome, admitted_at, ended_at \
+     FROM mintswarm.pipeline_runs WHERE run_id = $1::uuid";
+
+/// A run's frames, by id.
+pub(super) const FRAMES: &str = "SELECT frame_id, run_id, parent_frame, call_path, position, \
+     pass, pass_targets, status, held_resets::text \
+     FROM mintswarm.run_frames WHERE run_id = $1::uuid ORDER BY frame_id";
+
+/// A frame's counters, by guarded call and then `from`, compared byte by byte.
+pub(super) const COUNTERS: &str = "SELECT guarded_call, from_call, count \
+     FROM mintswarm.frame_counters WHERE frame_id = $1::uuid \
+     ORDER BY guarded_call COLLATE \"C\", from_call COLLATE \"C\"";
+
+/// A run's revisions, by frame, call path, output and pass.
+pub(super) const REVISIONS: &str = "SELECT frame_id, call_path, output, pass, kind, sha256, \
+     validity, recorded_at \
+     FROM mintswarm.run_revisions WHERE run_id = $1::uuid \
+     ORDER BY frame_id, call_path COLLATE \"C\", output COLLATE \"C\", pass";
+
+/// A work item's resources, by id.
+pub(super) const RESOURCES: &str = "SELECT resource_id, run_id, effect, resource::text, \
+     owner_kind, owner_frame, owner_interaction, created_at \
+     FROM mintswarm.run_resources WHERE project_id = $1::text AND issue = $2::bigint \
+     ORDER BY resource_id";
+
+/// The runs admitted under the limit key `$1` to `$4`.
+pub(super) const ADMITTED: &str = "SELECT admitted FROM mintswarm.run_limits \
+     WHERE project_id = $1::text AND subject_kind = $2::text \
+     AND subject_number = $3::bigint AND group_name = $4::text";
+
+/// The owner row of the ownership key `$1` to `$4`.
+pub(super) const OWNER: &str = "SELECT run_id, lease_epoch, granted_at \
+     FROM mintswarm.work_item_owner \
+     WHERE project_id = $1::text AND subject_kind = $2::text \
+     AND subject_number = $3::bigint AND group_name = $4::text";
+
+/// The pending events of the ownership key `$1` to `$4`, oldest first.
+pub(super) const PENDING: &str = "SELECT event_id, pipeline, trigger_kind, event::text, \
+     recorded_at FROM mintswarm.pending_events \
+     WHERE project_id = $1::text AND subject_kind = $2::text \
+     AND subject_number = $3::bigint AND group_name = $4::text ORDER BY event_id";
+
+/// Every SQL text above, for the checks below.
+#[cfg(test)]
+const ALL: &[&str] = &[
+    INSERT_RUN,
+    GRANT,
+    RAISE_LIMIT,
+    RELEASE,
+    UPDATE_RUN,
+    INSERT_FRAME,
+    UPDATE_FRAME,
+    SET_COUNTER,
+    INSERT_REVISION,
+    SET_VALIDITY,
+    INSERT_RESOURCE,
+    MOVE_RESOURCE,
+    NEWEST_PENDING,
+    INSERT_PENDING,
+    DROP_PENDING,
+    RUN,
+    FRAMES,
+    COUNTERS,
+    REVISIONS,
+    RESOURCES,
+    ADMITTED,
+    OWNER,
+    PENDING,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ALL, DROP_PENDING, GRANT, INSERT_FRAME, INSERT_PENDING, INSERT_RESOURCE, INSERT_REVISION,
+        INSERT_RUN, MOVE_RESOURCE, RAISE_LIMIT, RELEASE, SET_COUNTER, SET_VALIDITY, UPDATE_FRAME,
+        UPDATE_RUN,
+    };
+
+    /// The statements that stamp a row.
+    const STAMPING: &[&str] = &[
+        INSERT_RUN,
+        GRANT,
+        UPDATE_RUN,
+        INSERT_REVISION,
+        INSERT_RESOURCE,
+        INSERT_PENDING,
+    ];
+
+    /// The columns a write stamps.
+    const STAMPS: &[&str] = &[
+        "admitted_at",
+        "ended_at",
+        "granted_at",
+        "recorded_at",
+        "created_at",
+    ];
+
+    /// The writes a run makes, each fenced.
+    const FENCED: &[&str] = &[
+        RELEASE,
+        UPDATE_RUN,
+        INSERT_FRAME,
+        UPDATE_FRAME,
+        SET_COUNTER,
+        INSERT_REVISION,
+        SET_VALIDITY,
+        INSERT_RESOURCE,
+        MOVE_RESOURCE,
+    ];
+
+    /// The writes made for no run yet, or for the subject rather than a run.
+    const UNFENCED: &[&str] = &[INSERT_RUN, GRANT, RAISE_LIMIT, INSERT_PENDING, DROP_PENDING];
+
+    /// Whether `text` writes a row.
+    fn writes(text: &str) -> bool {
+        ["INSERT ", "UPDATE ", "DELETE "]
+            .iter()
+            .any(|word| text.contains(word))
+    }
+
+    #[test]
+    fn every_stamp_is_the_kept_clock() {
+        for text in STAMPING {
+            assert!(text.contains(clock!()), "{text}");
+        }
+        for text in ALL {
+            assert!(!text.contains("::timestamptz"), "{text} binds a time");
+            if text.contains(clock!()) {
+                assert!(STAMPING.contains(text), "{text} reads the clock unlisted");
+            }
+            if writes(text) && STAMPS.iter().any(|stamp| text.contains(stamp)) {
+                assert!(STAMPING.contains(text), "{text} writes a stamp unstamped");
+            }
+        }
+    }
+
+    #[test]
+    fn no_statement_reads_another_clock() {
+        for text in ALL {
+            let lower = text.to_ascii_lowercase();
+            for other in ["now()", "statement_timestamp()", "clock_timestamp()"] {
+                assert!(!lower.contains(other), "{text} reads {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_write_a_run_makes_is_fenced() {
+        for text in FENCED {
+            assert!(text.starts_with(run_fence!()), "{text}");
+            assert!(text.ends_with(fenced_flags!()), "{text}");
+            assert!(text.contains("written AS ("), "{text}");
+            assert!(text.contains("target AS ("), "{text}");
+        }
+        for text in ALL {
+            if writes(text) {
+                assert!(
+                    FENCED.contains(text) || UNFENCED.contains(text),
+                    "{text} writes unlisted"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_statement_names_its_tables_in_full() {
+        for text in ALL {
+            for table in [
+                "pipeline_runs",
+                "run_frames",
+                "frame_counters",
+                "run_revisions",
+                "run_resources",
+                "run_limits",
+                "work_item_owner",
+                "pending_events",
+            ] {
+                for (at, _) in text.match_indices(table) {
+                    assert!(
+                        text[..at].ends_with("mintswarm."),
+                        "{text} names {table} without its schema"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "pg-tests"))]
+mod prepare_tests {
+    use tokio_postgres::NoTls;
+
+    use super::ALL;
+    use crate::migrations;
+    use crate::testing::pg;
+
+    /// Every text prepares on a migrated database: its tables, columns and parameter types all
+    /// resolve.
+    #[tokio::test]
+    async fn every_text_prepares() {
+        let (db, _) = pg::migrated_database(migrations::embedded())
+            .await
+            .expect("the test database is migrated");
+        let (client, connection) = db
+            .config()
+            .connect(NoTls)
+            .await
+            .expect("the test database accepts connections");
+        tokio::spawn(connection);
+        for sql in ALL {
+            if let Err(error) = client.prepare(sql).await {
+                panic!("{sql} does not prepare: {error:?}");
+            }
+        }
+    }
+}

@@ -1700,6 +1700,7 @@ mod tests {
             include_str!("../assigner.rs"),
             include_str!("../pins.rs"),
             include_str!("../pins/github.rs"),
+            include_str!("../runs.rs"),
             include_str!("../executor/pin.rs"),
             include_str!("../field_maps.rs"),
             include_str!("../field_maps/postgres.rs"),

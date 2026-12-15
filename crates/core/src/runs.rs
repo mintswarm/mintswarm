@@ -1,0 +1,1215 @@
+//! The pipeline engine's state in Postgres (design #952 §8.3): its runs, their frames, the
+//! frames' counters, the runs' revisions, the resources they hold, the PR limits, the
+//! subjects' ownership and the events pending on an owned subject. Nothing reads these tables
+//! live yet; the engine puts them into use.
+//!
+//! - **The lock.** Every write of [`PgRuns`] is one locked transaction of the job queue, under
+//!   `JOB_QUEUE_LOCK_KEY`, and stamps its times with the plane's clock the transaction kept.
+//!   Every read is one read-only snapshot without the lock. Every statement is in
+//!   `runs/sql.rs`.
+//! - **Ids.** Run, frame and resource ids are UUIDv7s minted here. A pending event's id is
+//!   [`watch::next_id`] of the newest stored one, read in the same locked transaction, so
+//!   pending events sort oldest first by id even when the clock steps back.
+//! - **Ownership.** A subject's group ([`OwnerKey`]) is owned by at most one run. [`PgRuns::admit`]
+//!   inserts a run and grants it the free owner row, raising the row's lease epoch by one; the
+//!   row is kept across [`PgRuns::release`], so the epoch only grows.
+//! - **The fence.** A [`RunFence`] is a run's ownership fence: the owner key, the run and its
+//!   epoch. Every write a run makes carries one, checked in the write's own statement: a fence
+//!   the owner row no longer matches is [`PgRunsError::Fenced`], and a row the run may not
+//!   write or that is not there is [`PgRunsError::NotFound`]. Either rolls back.
+//! - **Resources.** A run writes the resources a frame of it owns, and those its work item
+//!   owns, whichever run created them, and moves them to a frame of it, an interaction job or
+//!   the work item. Writes from outside any run, the cancel path's rewind and an interaction's
+//!   release, are the engine's (#1250, #1253).
+//! - **Uninterpreted values.** Held resets, a run's trigger subject, a resource and a pending
+//!   event are JSON the store keeps as it was given.
+//!
+//! The limit check against a group's `max`, ownership yield and hand-back, and pruning are not
+//! here.
+
+mod sql;
+
+use std::time::SystemTime;
+
+use deadpool_postgres::PoolError;
+use mintswarm_domain::ids::{IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
+use serde_json::Value;
+use tokio_postgres::Row;
+use tokio_postgres::types::ToSql;
+use uuid::Uuid;
+
+use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, Snapshot, TxError, TxFailure};
+use crate::watch;
+
+/// A pipeline run's id, a UUIDv7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RunId(pub Uuid);
+
+/// A frame's id, a UUIDv7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FrameId(pub Uuid);
+
+/// A resource's id, a UUIDv7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ResourceId(pub Uuid);
+
+/// The kind of subject a run owns or a limit counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SubjectKind {
+    /// A work item, by its issue number.
+    WorkItem,
+    /// A pull request, by its number.
+    Pr,
+}
+
+/// What admitted a run, or what a pending event would admit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TriggerKind {
+    /// An issue trigger.
+    Issue,
+    /// A comment trigger.
+    Comment,
+    /// A pull request trigger.
+    Pr,
+}
+
+/// An ownership key: a subject and its ownership group, the empty group by default.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OwnerKey {
+    /// The subject's project.
+    pub project: ProjectId,
+    /// The kind of subject.
+    pub kind: SubjectKind,
+    /// The subject's number: an issue's or a pull request's.
+    pub number: u64,
+    /// The ownership group; empty for the default.
+    pub group: String,
+}
+
+/// A limit's key: a subject and the limit's own group, which is never empty.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LimitKey {
+    /// The subject's project.
+    pub project: ProjectId,
+    /// The kind of subject.
+    pub kind: SubjectKind,
+    /// The subject's number.
+    pub number: u64,
+    /// The limit's group.
+    pub group: String,
+}
+
+/// A run's ownership fence: the owner key it was granted, the run and the lease epoch of the
+/// grant. Every write the run makes carries it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RunFence {
+    /// The owner key granted.
+    pub owner: OwnerKey,
+    /// The owning run.
+    pub run: RunId,
+    /// The epoch of the grant.
+    pub epoch: LeaseEpoch,
+}
+
+/// A run to admit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewRun {
+    /// The work item's project.
+    pub project: ProjectId,
+    /// The work item's issue.
+    pub issue: IssueNumber,
+    /// The pipeline's name.
+    pub pipeline: String,
+    /// The pinned definitions' content digest, 64 lower-case hex characters.
+    pub definitions_digest: String,
+    /// The compiled program's sha256, 64 lower-case hex characters.
+    pub program_sha256: String,
+    /// What admitted it.
+    pub trigger_kind: TriggerKind,
+    /// The trigger's subject, kept as given.
+    pub trigger_subject: Value,
+    /// The runs it rematched from, oldest first.
+    pub lineage: Vec<RunId>,
+    /// The run a recovery run originates from.
+    pub origin: Option<RunId>,
+    /// The runner the run is homed on.
+    pub home_runner: Option<RunnerId>,
+}
+
+/// A stored run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunRow {
+    /// Its id.
+    pub id: RunId,
+    /// What it was admitted with.
+    pub run: NewRun,
+    /// Its final outcome, once ended.
+    pub outcome: Option<String>,
+    /// When it was admitted.
+    pub admitted_at: SystemTime,
+    /// When it ended.
+    pub ended_at: Option<SystemTime>,
+}
+
+/// A frame's status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrameStatus {
+    /// Running.
+    Active,
+    /// Left through its end.
+    Left,
+    /// Abandoned by a transfer or a rematch.
+    Abandoned,
+}
+
+/// A frame's state, which a run sets as it goes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameState {
+    /// The current call index.
+    pub position: u32,
+    /// The current pass, from 1.
+    pub pass: u32,
+    /// The target position that started each pass after the first, one fewer than `pass`.
+    pub pass_targets: Vec<u32>,
+    /// Its status.
+    pub status: FrameStatus,
+    /// The resets held for an `exceeded` chain, kept as given.
+    pub held_resets: Option<Value>,
+}
+
+/// A frame to insert.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewFrame {
+    /// The parent frame, a frame of the same run; `None` for the run's root frame.
+    pub parent: Option<FrameId>,
+    /// The call path of the entering call site.
+    pub call_path: String,
+    /// Its first state.
+    pub state: FrameState,
+}
+
+/// A stored frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameRow {
+    /// Its id.
+    pub id: FrameId,
+    /// Its run.
+    pub run: RunId,
+    /// Its parent frame.
+    pub parent: Option<FrameId>,
+    /// The call path of the entering call site.
+    pub call_path: String,
+    /// Its state.
+    pub state: FrameState,
+}
+
+/// A frame's guard counter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Counter {
+    /// The guarded call.
+    pub guarded_call: String,
+    /// The `from` of the guard.
+    pub from: String,
+    /// The count.
+    pub count: u32,
+}
+
+/// A revision's validity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Validity {
+    /// Current.
+    Valid,
+    /// Replaced by a later revision.
+    Superseded,
+    /// Made stale by a backward transfer.
+    Invalidated,
+}
+
+/// The key of a revision within its run.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RevisionKey {
+    /// The frame it was recorded in.
+    pub frame: FrameId,
+    /// The call path of its call site.
+    pub call_path: String,
+    /// The output's name.
+    pub output: String,
+    /// The pass, from 1.
+    pub pass: u32,
+}
+
+/// A revision to record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewRevision {
+    /// Its key.
+    pub key: RevisionKey,
+    /// Its kind.
+    pub kind: String,
+    /// The sha256 of its content, 64 lower-case hex characters.
+    pub sha256: String,
+    /// Its validity.
+    pub validity: Validity,
+}
+
+/// A stored revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevisionRow {
+    /// What was recorded.
+    pub revision: NewRevision,
+    /// When it was recorded.
+    pub recorded_at: SystemTime,
+}
+
+/// A resource's current owner.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ResourceOwner {
+    /// A frame of the run.
+    Frame(FrameId),
+    /// An interaction job.
+    Interaction(JobId),
+    /// The run's work item.
+    WorkItem,
+}
+
+/// A resource effect to record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewResource {
+    /// The effect's name.
+    pub effect: String,
+    /// The resource, kept as given.
+    pub resource: Value,
+    /// Its first owner.
+    pub owner: ResourceOwner,
+}
+
+/// A stored resource.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResourceRow {
+    /// Its id.
+    pub id: ResourceId,
+    /// The work item's project.
+    pub project: ProjectId,
+    /// The work item's issue.
+    pub issue: IssueNumber,
+    /// The run that created it.
+    pub run: RunId,
+    /// The effect's name.
+    pub effect: String,
+    /// The resource.
+    pub resource: Value,
+    /// Its current owner.
+    pub owner: ResourceOwner,
+    /// When it was created.
+    pub created_at: SystemTime,
+}
+
+/// A stored owner row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerRow {
+    /// The owning run; `None` once released.
+    pub run: Option<RunId>,
+    /// The epoch of the latest grant.
+    pub epoch: LeaseEpoch,
+    /// When it was last granted.
+    pub granted_at: SystemTime,
+}
+
+/// A pending event to record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewPendingEvent {
+    /// The pipeline it would admit.
+    pub pipeline: String,
+    /// Its trigger's kind.
+    pub trigger_kind: TriggerKind,
+    /// The event, kept as given.
+    pub event: Value,
+}
+
+/// A stored pending event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingEvent {
+    /// Its id, a UUIDv7 that sorts after every event recorded before it.
+    pub id: Uuid,
+    /// What was recorded.
+    pub event: NewPendingEvent,
+    /// When it was recorded.
+    pub recorded_at: SystemTime,
+}
+
+/// Why a [`PgRuns`] call failed.
+#[derive(Debug, thiserror::Error)]
+pub enum PgRunsError {
+    /// No connection could be taken from the pool.
+    #[error("no connection to the runs' database")]
+    Pool(#[source] PoolError),
+    /// The database refused a statement, or the connection failed.
+    #[error("the runs' database failed")]
+    Postgres(#[source] tokio_postgres::Error),
+    /// The job queue's lock wait ran out; the call can be retried.
+    #[error("the job queue's lock was not granted in time")]
+    Lock(#[source] tokio_postgres::Error),
+    /// The locked transaction could not begin.
+    #[error("the job queue failed")]
+    Queue(#[source] PgJobQueueError),
+    /// A value does not fit its column, or a stored one is not of its type.
+    #[error("a run value is out of range: {0}")]
+    OutOfRange(String),
+    /// The fence's run does not own its key at its epoch.
+    #[error("the run's ownership fence is stale")]
+    Fenced,
+    /// The row written is not there, or is not the fenced run's to write.
+    #[error("the row written is not there or not the run's")]
+    NotFound,
+    /// No pending event id follows the newest one.
+    #[error("cannot make a pending event id: {0}")]
+    Id(String),
+}
+
+impl From<TxError> for PgRunsError {
+    fn from(error: TxError) -> Self {
+        match error {
+            TxError::Pool(error) => Self::Pool(error),
+            TxError::Postgres(error) => Self::Postgres(error),
+            TxError::Lock(error) => Self::Lock(error),
+        }
+    }
+}
+
+impl TxFailure for PgRunsError {
+    fn keeps_session(&self) -> bool {
+        match self {
+            Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
+            Self::Pool(_) | Self::Queue(_) => false,
+            Self::OutOfRange(_) | Self::Fenced | Self::NotFound | Self::Id(_) => true,
+        }
+    }
+}
+
+/// A value out of its column's range.
+fn out_of_range(what: impl Into<String>) -> PgRunsError {
+    PgRunsError::OutOfRange(what.into())
+}
+
+/// Column `index` of `row`.
+fn get<'a, T: tokio_postgres::types::FromSql<'a>>(
+    row: &'a Row,
+    index: usize,
+) -> Result<T, PgRunsError> {
+    row.try_get(index).map_err(PgRunsError::Postgres)
+}
+
+/// `value` as a `bigint`.
+fn bigint(value: u64, what: &str) -> Result<i64, PgRunsError> {
+    i64::try_from(value).map_err(|_| out_of_range(format!("{what} {value}")))
+}
+
+/// A stored `bigint` as a `u64`.
+fn unsigned(value: i64, what: &str) -> Result<u64, PgRunsError> {
+    u64::try_from(value).map_err(|_| out_of_range(format!("{what} {value}")))
+}
+
+/// `value` as an `integer`.
+fn integer(value: u32, what: &str) -> Result<i32, PgRunsError> {
+    i32::try_from(value).map_err(|_| out_of_range(format!("{what} {value}")))
+}
+
+/// A stored `integer` as a `u32`.
+fn natural(value: i32, what: &str) -> Result<u32, PgRunsError> {
+    u32::try_from(value).map_err(|_| out_of_range(format!("{what} {value}")))
+}
+
+/// JSON as the text a jsonb column is bound with.
+fn json_text(value: &Value) -> String {
+    value.to_string()
+}
+
+/// A jsonb column read as text.
+fn json_value(text: &str, what: &str) -> Result<Value, PgRunsError> {
+    serde_json::from_str(text).map_err(|_| out_of_range(format!("{what} is not JSON")))
+}
+
+/// The stored name of a subject kind.
+fn subject_name(kind: SubjectKind) -> &'static str {
+    match kind {
+        SubjectKind::WorkItem => "work_item",
+        SubjectKind::Pr => "pr",
+    }
+}
+
+/// The trigger kind's stored name.
+fn trigger_name(kind: TriggerKind) -> &'static str {
+    match kind {
+        TriggerKind::Issue => "issue",
+        TriggerKind::Comment => "comment",
+        TriggerKind::Pr => "pr",
+    }
+}
+
+/// The trigger kind of a stored name.
+fn trigger_kind(name: &str) -> Result<TriggerKind, PgRunsError> {
+    match name {
+        "issue" => Ok(TriggerKind::Issue),
+        "comment" => Ok(TriggerKind::Comment),
+        "pr" => Ok(TriggerKind::Pr),
+        other => Err(out_of_range(format!("trigger kind {other:?}"))),
+    }
+}
+
+/// The stored name of a frame status.
+fn status_name(status: FrameStatus) -> &'static str {
+    match status {
+        FrameStatus::Active => "active",
+        FrameStatus::Left => "left",
+        FrameStatus::Abandoned => "abandoned",
+    }
+}
+
+/// The frame status of a stored name.
+fn frame_status(name: &str) -> Result<FrameStatus, PgRunsError> {
+    match name {
+        "active" => Ok(FrameStatus::Active),
+        "left" => Ok(FrameStatus::Left),
+        "abandoned" => Ok(FrameStatus::Abandoned),
+        other => Err(out_of_range(format!("frame status {other:?}"))),
+    }
+}
+
+/// The stored name of a validity.
+fn validity_name(validity: Validity) -> &'static str {
+    match validity {
+        Validity::Valid => "valid",
+        Validity::Superseded => "superseded",
+        Validity::Invalidated => "invalidated",
+    }
+}
+
+/// The validity of a stored name.
+fn validity(name: &str) -> Result<Validity, PgRunsError> {
+    match name {
+        "valid" => Ok(Validity::Valid),
+        "superseded" => Ok(Validity::Superseded),
+        "invalidated" => Ok(Validity::Invalidated),
+        other => Err(out_of_range(format!("validity {other:?}"))),
+    }
+}
+
+/// A resource owner as its stored kind, frame and interaction job.
+fn owner_columns(
+    owner: &ResourceOwner,
+) -> Result<(&'static str, Option<Uuid>, Option<i64>), PgRunsError> {
+    Ok(match owner {
+        ResourceOwner::Frame(frame) => ("frame", Some(frame.0), None),
+        ResourceOwner::Interaction(job) => {
+            let key = job
+                .0
+                .parse()
+                .map_err(|_| out_of_range(format!("interaction job {:?}", job.0)))?;
+            ("interaction", None, Some(key))
+        }
+        ResourceOwner::WorkItem => ("work_item", None, None),
+    })
+}
+
+/// The resource owner of a stored kind, frame and interaction job.
+fn resource_owner(
+    kind: &str,
+    frame: Option<Uuid>,
+    interaction: Option<i64>,
+) -> Result<ResourceOwner, PgRunsError> {
+    match (kind, frame, interaction) {
+        ("frame", Some(frame), None) => Ok(ResourceOwner::Frame(FrameId(frame))),
+        ("interaction", None, Some(job)) => Ok(ResourceOwner::Interaction(JobId(job.to_string()))),
+        ("work_item", None, None) => Ok(ResourceOwner::WorkItem),
+        (other, ..) => Err(out_of_range(format!("resource owner {other:?}"))),
+    }
+}
+
+/// A frame state's bound columns: position, pass, pass targets, status and held resets.
+struct StateColumns {
+    position: i32,
+    pass: i32,
+    pass_targets: Vec<i32>,
+    status: &'static str,
+    held_resets: Option<String>,
+}
+
+impl StateColumns {
+    fn of(state: &FrameState) -> Result<Self, PgRunsError> {
+        Ok(Self {
+            position: integer(state.position, "position")?,
+            pass: integer(state.pass, "pass")?,
+            pass_targets: state
+                .pass_targets
+                .iter()
+                .map(|target| integer(*target, "pass target"))
+                .collect::<Result<_, _>>()?,
+            status: status_name(state.status),
+            held_resets: state.held_resets.as_ref().map(json_text),
+        })
+    }
+}
+
+/// A subject key's bound columns: project, kind, number and group, `$1` to `$4` of every
+/// statement keyed on a subject.
+struct KeyColumns<'a> {
+    project: &'a str,
+    kind: &'static str,
+    number: i64,
+    group: &'a str,
+}
+
+impl<'a> KeyColumns<'a> {
+    fn of(
+        project: &'a ProjectId,
+        kind: SubjectKind,
+        number: u64,
+        group: &'a str,
+    ) -> Result<Self, PgRunsError> {
+        Ok(Self {
+            project: &project.0,
+            kind: subject_name(kind),
+            number: bigint(number, "subject number")?,
+            group,
+        })
+    }
+
+    fn owner(key: &'a OwnerKey) -> Result<Self, PgRunsError> {
+        Self::of(&key.project, key.kind, key.number, &key.group)
+    }
+
+    fn limit(key: &'a LimitKey) -> Result<Self, PgRunsError> {
+        if key.group.is_empty() {
+            return Err(out_of_range("a limit's group is empty"));
+        }
+        Self::of(&key.project, key.kind, key.number, &key.group)
+    }
+
+    fn params(&self) -> [&(dyn ToSql + Sync); 4] {
+        [&self.project, &self.kind, &self.number, &self.group]
+    }
+}
+
+/// A fence's bound columns, `$1` to `$6` of every fenced write.
+struct FenceColumns<'a> {
+    key: KeyColumns<'a>,
+    run: Uuid,
+    epoch: i64,
+}
+
+impl<'a> FenceColumns<'a> {
+    fn of(fence: &'a RunFence) -> Result<Self, PgRunsError> {
+        Ok(Self {
+            key: KeyColumns::owner(&fence.owner)?,
+            run: fence.run.0,
+            epoch: bigint(fence.epoch.0, "lease epoch")?,
+        })
+    }
+
+    /// The fence's parameters followed by `rest`.
+    fn with<'p>(&'p self, rest: &[&'p (dyn ToSql + Sync)]) -> Vec<&'p (dyn ToSql + Sync)> {
+        let mut params: Vec<&(dyn ToSql + Sync)> = self.key.params().to_vec();
+        params.push(&self.run);
+        params.push(&self.epoch);
+        params.extend_from_slice(rest);
+        params
+    }
+}
+
+/// Runs the fenced write `text` in `tx`: [`PgRunsError::Fenced`] when the owner did not match,
+/// [`PgRunsError::NotFound`] when the target was not found or not written.
+async fn fenced(
+    tx: &LockedTx,
+    text: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> Result<(), PgRunsError> {
+    let row = tx.query_one(text, params).await?;
+    let owner: bool = get(&row, 0)?;
+    let target: bool = get(&row, 1)?;
+    let written: bool = get(&row, 2)?;
+    if !owner {
+        Err(PgRunsError::Fenced)
+    } else if target && written {
+        Ok(())
+    } else {
+        Err(PgRunsError::NotFound)
+    }
+}
+
+/// A stored frame.
+fn frame_row(row: &Row) -> Result<FrameRow, PgRunsError> {
+    let held: Option<String> = get(row, 8)?;
+    Ok(FrameRow {
+        id: FrameId(get(row, 0)?),
+        run: RunId(get(row, 1)?),
+        parent: get::<Option<Uuid>>(row, 2)?.map(FrameId),
+        call_path: get(row, 3)?,
+        state: FrameState {
+            position: natural(get(row, 4)?, "position")?,
+            pass: natural(get(row, 5)?, "pass")?,
+            pass_targets: get::<Vec<i32>>(row, 6)?
+                .into_iter()
+                .map(|target| natural(target, "pass target"))
+                .collect::<Result<_, _>>()?,
+            status: frame_status(get(row, 7)?)?,
+            held_resets: held
+                .as_deref()
+                .map(|text| json_value(text, "held resets"))
+                .transpose()?,
+        },
+    })
+}
+
+/// A stored run.
+fn run_row(row: &Row) -> Result<RunRow, PgRunsError> {
+    let issue: i64 = get(row, 2)?;
+    let subject: String = get(row, 7)?;
+    Ok(RunRow {
+        id: RunId(get(row, 0)?),
+        run: NewRun {
+            project: ProjectId(get(row, 1)?),
+            issue: IssueNumber(unsigned(issue, "issue")?),
+            pipeline: get(row, 3)?,
+            definitions_digest: get(row, 4)?,
+            program_sha256: get(row, 5)?,
+            trigger_kind: trigger_kind(get(row, 6)?)?,
+            trigger_subject: json_value(&subject, "trigger subject")?,
+            lineage: get::<Vec<Uuid>>(row, 8)?.into_iter().map(RunId).collect(),
+            origin: get::<Option<Uuid>>(row, 9)?.map(RunId),
+            home_runner: get::<Option<String>>(row, 10)?.map(RunnerId),
+        },
+        outcome: get(row, 11)?,
+        admitted_at: get(row, 12)?,
+        ended_at: get(row, 13)?,
+    })
+}
+
+/// The engine's state in Postgres, written under the job queue's lock. Every statement is in
+/// `runs/sql.rs`.
+#[derive(Clone, Debug)]
+pub struct PgRuns {
+    queue: PgJobQueue,
+}
+
+impl PgRuns {
+    /// The engine's state in the database of `queue`, written in its locked transactions.
+    pub fn new(queue: PgJobQueue) -> Self {
+        Self { queue }
+    }
+
+    /// Runs `body` in one locked transaction of the queue.
+    async fn locked<T>(
+        &self,
+        body: impl AsyncFnOnce(&LockedTx) -> Result<T, PgRunsError>,
+    ) -> Result<T, PgRunsError> {
+        let tx = self
+            .queue
+            .begin_locked()
+            .await
+            .map_err(PgRunsError::Queue)?;
+        let result = body(&tx).await;
+        tx.finish(result).await
+    }
+
+    /// Runs `body` in one read-only snapshot without the lock.
+    async fn snapshot<T>(
+        &self,
+        body: impl AsyncFnOnce(&Snapshot) -> Result<T, PgRunsError>,
+    ) -> Result<T, PgRunsError> {
+        let snapshot = Snapshot::begin(self.queue.pool()).await?;
+        let result = body(&snapshot).await;
+        snapshot.end(result).await
+    }
+
+    /// Admits `run` under ownership key `owner`, whose project must be the run's, in one locked
+    /// transaction: inserts the run, grants it the owner row, at epoch 1 for a new row or the
+    /// kept row's epoch raised by one, and raises the admitted runs of `limit` by one when
+    /// given. Returns the run's id and fence, or `None` with nothing written when another run
+    /// owns the key.
+    pub async fn admit(
+        &self,
+        run: &NewRun,
+        owner: &OwnerKey,
+        limit: Option<&LimitKey>,
+    ) -> Result<Option<(RunId, RunFence)>, PgRunsError> {
+        if run.project != owner.project {
+            return Err(out_of_range("the owner key's project is not the run's"));
+        }
+        let key = KeyColumns::owner(owner)?;
+        let limit = limit.map(KeyColumns::limit).transpose()?;
+        let id = Uuid::now_v7();
+        let issue = bigint(run.issue.0, "issue")?;
+        let trigger_kind = trigger_name(run.trigger_kind);
+        let subject = json_text(&run.trigger_subject);
+        let lineage: Vec<Uuid> = run.lineage.iter().map(|run| run.0).collect();
+        let origin = run.origin.map(|run| run.0);
+        let home = run.home_runner.as_ref().map(|runner| runner.0.as_str());
+        self.locked(async |tx| {
+            let [project, kind, number, group] = key.params();
+            let inserted = tx
+                .query_opt(
+                    sql::INSERT_RUN,
+                    &[
+                        project,
+                        kind,
+                        number,
+                        group,
+                        &id,
+                        &issue,
+                        &run.pipeline,
+                        &run.definitions_digest,
+                        &run.program_sha256,
+                        &trigger_kind,
+                        &subject,
+                        &lineage,
+                        &origin,
+                        &home,
+                    ],
+                )
+                .await?;
+            if inserted.is_none() {
+                return Ok(None);
+            }
+            let granted = tx
+                .query_one(sql::GRANT, &[project, kind, number, group, &id])
+                .await?;
+            let epoch: i64 = get(&granted, 0)?;
+            if let Some(limit) = &limit {
+                tx.execute(sql::RAISE_LIMIT, &limit.params()).await?;
+            }
+            Ok(Some((
+                RunId(id),
+                RunFence {
+                    owner: owner.clone(),
+                    run: RunId(id),
+                    epoch: LeaseEpoch(unsigned(epoch, "lease epoch")?),
+                },
+            )))
+        })
+        .await
+    }
+
+    /// Releases the ownership `fence` holds; the owner row keeps its epoch.
+    pub async fn release(&self, fence: &RunFence) -> Result<(), PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        self.locked(async |tx| fenced(tx, sql::RELEASE, &columns.with(&[])).await)
+            .await
+    }
+
+    /// The owner row of `key`, or `None` when it was never granted.
+    pub async fn owner(&self, key: &OwnerKey) -> Result<Option<OwnerRow>, PgRunsError> {
+        let key = KeyColumns::owner(key)?;
+        self.snapshot(async |snapshot| {
+            let Some(row) = snapshot
+                .client()
+                .query_opt(sql::OWNER, &key.params())
+                .await
+                .map_err(PgRunsError::Postgres)?
+            else {
+                return Ok(None);
+            };
+            let epoch: i64 = get(&row, 1)?;
+            Ok(Some(OwnerRow {
+                run: get::<Option<Uuid>>(&row, 0)?.map(RunId),
+                epoch: LeaseEpoch(unsigned(epoch, "lease epoch")?),
+                granted_at: get(&row, 2)?,
+            }))
+        })
+        .await
+    }
+
+    /// Sets the fenced run's home runner to `home_runner` and, given an `outcome`, ends it.
+    pub async fn update_run(
+        &self,
+        fence: &RunFence,
+        home_runner: Option<&RunnerId>,
+        outcome: Option<&str>,
+    ) -> Result<(), PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        let home = home_runner.map(|runner| runner.0.as_str());
+        self.locked(async |tx| fenced(tx, sql::UPDATE_RUN, &columns.with(&[&home, &outcome])).await)
+            .await
+    }
+
+    /// Run `run`, or `None` when there is none.
+    pub async fn run(&self, run: RunId) -> Result<Option<RunRow>, PgRunsError> {
+        self.snapshot(async |snapshot| {
+            snapshot
+                .client()
+                .query_opt(sql::RUN, &[&run.0])
+                .await
+                .map_err(PgRunsError::Postgres)?
+                .as_ref()
+                .map(run_row)
+                .transpose()
+        })
+        .await
+    }
+
+    /// Inserts `frame` into the fenced run; its parent must be a frame of the run.
+    pub async fn insert_frame(
+        &self,
+        fence: &RunFence,
+        frame: &NewFrame,
+    ) -> Result<FrameId, PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        let state = StateColumns::of(&frame.state)?;
+        let id = Uuid::now_v7();
+        let parent = frame.parent.map(|parent| parent.0);
+        self.locked(async |tx| {
+            fenced(
+                tx,
+                sql::INSERT_FRAME,
+                &columns.with(&[
+                    &id,
+                    &parent,
+                    &frame.call_path,
+                    &state.position,
+                    &state.pass,
+                    &state.pass_targets,
+                    &state.status,
+                    &state.held_resets,
+                ]),
+            )
+            .await
+        })
+        .await?;
+        Ok(FrameId(id))
+    }
+
+    /// Sets the state of `frame`, a frame of the fenced run.
+    pub async fn update_frame(
+        &self,
+        fence: &RunFence,
+        frame: FrameId,
+        state: &FrameState,
+    ) -> Result<(), PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        let state = StateColumns::of(state)?;
+        self.locked(async |tx| {
+            fenced(
+                tx,
+                sql::UPDATE_FRAME,
+                &columns.with(&[
+                    &frame.0,
+                    &state.position,
+                    &state.pass,
+                    &state.pass_targets,
+                    &state.status,
+                    &state.held_resets,
+                ]),
+            )
+            .await
+        })
+        .await
+    }
+
+    /// The frames of `run`, by id.
+    pub async fn frames(&self, run: RunId) -> Result<Vec<FrameRow>, PgRunsError> {
+        self.snapshot(async |snapshot| {
+            snapshot
+                .client()
+                .query(sql::FRAMES, &[&run.0])
+                .await
+                .map_err(PgRunsError::Postgres)?
+                .iter()
+                .map(frame_row)
+                .collect()
+        })
+        .await
+    }
+
+    /// Sets the counter of `frame`, a frame of the fenced run, for `guarded_call` and `from` to
+    /// `count`.
+    pub async fn set_counter(
+        &self,
+        fence: &RunFence,
+        frame: FrameId,
+        guarded_call: &str,
+        from: &str,
+        count: u32,
+    ) -> Result<(), PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        let count = integer(count, "count")?;
+        self.locked(async |tx| {
+            fenced(
+                tx,
+                sql::SET_COUNTER,
+                &columns.with(&[&frame.0, &guarded_call, &from, &count]),
+            )
+            .await
+        })
+        .await
+    }
+
+    /// The counters of `frame`, by guarded call and then `from`; a missing one is zero.
+    pub async fn counters(&self, frame: FrameId) -> Result<Vec<Counter>, PgRunsError> {
+        self.snapshot(async |snapshot| {
+            snapshot
+                .client()
+                .query(sql::COUNTERS, &[&frame.0])
+                .await
+                .map_err(PgRunsError::Postgres)?
+                .iter()
+                .map(|row| {
+                    Ok(Counter {
+                        guarded_call: get(row, 0)?,
+                        from: get(row, 1)?,
+                        count: natural(get(row, 2)?, "count")?,
+                    })
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// Records `revision` of the fenced run, in a frame of it.
+    pub async fn insert_revision(
+        &self,
+        fence: &RunFence,
+        revision: &NewRevision,
+    ) -> Result<(), PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        let key = &revision.key;
+        let pass = integer(key.pass, "pass")?;
+        let validity = validity_name(revision.validity);
+        self.locked(async |tx| {
+            fenced(
+                tx,
+                sql::INSERT_REVISION,
+                &columns.with(&[
+                    &key.frame.0,
+                    &key.call_path,
+                    &key.output,
+                    &pass,
+                    &revision.kind,
+                    &revision.sha256,
+                    &validity,
+                ]),
+            )
+            .await
+        })
+        .await
+    }
+
+    /// Sets the validity of the fenced run's revision `key`.
+    pub async fn set_validity(
+        &self,
+        fence: &RunFence,
+        key: &RevisionKey,
+        validity: Validity,
+    ) -> Result<(), PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        let pass = integer(key.pass, "pass")?;
+        let validity = validity_name(validity);
+        self.locked(async |tx| {
+            fenced(
+                tx,
+                sql::SET_VALIDITY,
+                &columns.with(&[&key.frame.0, &key.call_path, &key.output, &pass, &validity]),
+            )
+            .await
+        })
+        .await
+    }
+
+    /// The revisions of `run`, by frame, call path, output and pass.
+    pub async fn revisions(&self, run: RunId) -> Result<Vec<RevisionRow>, PgRunsError> {
+        self.snapshot(async |snapshot| {
+            snapshot
+                .client()
+                .query(sql::REVISIONS, &[&run.0])
+                .await
+                .map_err(PgRunsError::Postgres)?
+                .iter()
+                .map(|row| {
+                    Ok(RevisionRow {
+                        revision: NewRevision {
+                            key: RevisionKey {
+                                frame: FrameId(get(row, 0)?),
+                                call_path: get(row, 1)?,
+                                output: get(row, 2)?,
+                                pass: natural(get(row, 3)?, "pass")?,
+                            },
+                            kind: get(row, 4)?,
+                            sha256: get(row, 5)?,
+                            validity: validity(get(row, 6)?)?,
+                        },
+                        recorded_at: get(row, 7)?,
+                    })
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// Records `resource` of the fenced run on its work item; a frame owner must be a frame of
+    /// the run.
+    pub async fn insert_resource(
+        &self,
+        fence: &RunFence,
+        resource: &NewResource,
+    ) -> Result<ResourceId, PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        let (kind, frame, interaction) = owner_columns(&resource.owner)?;
+        let value = json_text(&resource.resource);
+        let id = Uuid::now_v7();
+        self.locked(async |tx| {
+            fenced(
+                tx,
+                sql::INSERT_RESOURCE,
+                &columns.with(&[&id, &resource.effect, &value, &kind, &frame, &interaction]),
+            )
+            .await
+        })
+        .await?;
+        Ok(ResourceId(id))
+    }
+
+    /// Moves `resource` to `owner`, when a frame of the fenced run or the run's work item owns
+    /// it; a frame owner must be a frame of the run.
+    pub async fn move_resource(
+        &self,
+        fence: &RunFence,
+        resource: ResourceId,
+        owner: &ResourceOwner,
+    ) -> Result<(), PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        let (kind, frame, interaction) = owner_columns(owner)?;
+        self.locked(async |tx| {
+            fenced(
+                tx,
+                sql::MOVE_RESOURCE,
+                &columns.with(&[&resource.0, &kind, &frame, &interaction]),
+            )
+            .await
+        })
+        .await
+    }
+
+    /// The resources of the work item of `project` and `issue`, by id.
+    pub async fn resources(
+        &self,
+        project: &ProjectId,
+        issue: IssueNumber,
+    ) -> Result<Vec<ResourceRow>, PgRunsError> {
+        let number = bigint(issue.0, "issue")?;
+        self.snapshot(async |snapshot| {
+            snapshot
+                .client()
+                .query(sql::RESOURCES, &[&project.0, &number])
+                .await
+                .map_err(PgRunsError::Postgres)?
+                .iter()
+                .map(|row| {
+                    let value: String = get(row, 3)?;
+                    let kind: String = get(row, 4)?;
+                    Ok(ResourceRow {
+                        id: ResourceId(get(row, 0)?),
+                        project: project.clone(),
+                        issue: issue.clone(),
+                        run: RunId(get(row, 1)?),
+                        effect: get(row, 2)?,
+                        resource: json_value(&value, "resource")?,
+                        owner: resource_owner(&kind, get(row, 5)?, get(row, 6)?)?,
+                        created_at: get(row, 7)?,
+                    })
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// The runs admitted under `limit`; zero when none was.
+    pub async fn admitted(&self, limit: &LimitKey) -> Result<u32, PgRunsError> {
+        let key = KeyColumns::limit(limit)?;
+        self.snapshot(async |snapshot| {
+            match snapshot
+                .client()
+                .query_opt(sql::ADMITTED, &key.params())
+                .await
+                .map_err(PgRunsError::Postgres)?
+            {
+                Some(row) => natural(get(&row, 0)?, "admitted"),
+                None => Ok(0),
+            }
+        })
+        .await
+    }
+
+    /// Records `event` as pending on `key`, with an id after every stored event's. Returns its
+    /// id.
+    pub async fn record_pending(
+        &self,
+        key: &OwnerKey,
+        event: &NewPendingEvent,
+    ) -> Result<Uuid, PgRunsError> {
+        let columns = KeyColumns::owner(key)?;
+        let trigger_kind = trigger_name(event.trigger_kind);
+        let body = json_text(&event.event);
+        self.locked(async |tx| {
+            let newest = tx
+                .query_opt(sql::NEWEST_PENDING, &[])
+                .await?
+                .map(|row| get::<Uuid>(&row, 0))
+                .transpose()?;
+            let id = watch::next_id(newest).map_err(|error| PgRunsError::Id(error.to_string()))?;
+            let [project, kind, number, group] = columns.params();
+            tx.execute(
+                sql::INSERT_PENDING,
+                &[
+                    project,
+                    kind,
+                    number,
+                    group,
+                    &id,
+                    &event.pipeline,
+                    &trigger_kind,
+                    &body,
+                ],
+            )
+            .await?;
+            Ok(id)
+        })
+        .await
+    }
+
+    /// The pending events of `key`, oldest first.
+    pub async fn pending(&self, key: &OwnerKey) -> Result<Vec<PendingEvent>, PgRunsError> {
+        let columns = KeyColumns::owner(key)?;
+        self.snapshot(async |snapshot| {
+            snapshot
+                .client()
+                .query(sql::PENDING, &columns.params())
+                .await
+                .map_err(PgRunsError::Postgres)?
+                .iter()
+                .map(|row| {
+                    let body: String = get(row, 3)?;
+                    Ok(PendingEvent {
+                        id: get(row, 0)?,
+                        event: NewPendingEvent {
+                            pipeline: get(row, 1)?,
+                            trigger_kind: trigger_kind(get(row, 2)?)?,
+                            event: json_value(&body, "pending event")?,
+                        },
+                        recorded_at: get(row, 4)?,
+                    })
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// Deletes the pending events `ids` of `key`. Returns how many it deleted.
+    pub async fn drop_pending(&self, key: &OwnerKey, ids: &[Uuid]) -> Result<u64, PgRunsError> {
+        let columns = KeyColumns::owner(key)?;
+        let ids = ids.to_vec();
+        self.locked(async |tx| {
+            let [project, kind, number, group] = columns.params();
+            Ok(tx
+                .execute(sql::DROP_PENDING, &[project, kind, number, group, &ids])
+                .await?)
+        })
+        .await
+    }
+}
