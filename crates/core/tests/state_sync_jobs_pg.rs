@@ -1632,6 +1632,7 @@ impl World {
                 LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                 Value::Null,
                 Successors::default(),
+                None,
             )
             .await
             .expect("the completion answers");

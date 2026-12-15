@@ -827,6 +827,7 @@ async fn carry_matches(taken: Value, current: Value, base: Value, repeat: bool) 
                 carry: Some(carry),
                 ..Successors::default()
             },
+            None,
         )
         .await
         .expect("the queue answers");

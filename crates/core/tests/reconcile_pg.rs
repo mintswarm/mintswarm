@@ -330,6 +330,7 @@ impl Fixture {
                 LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                 done.usage,
                 done.successors,
+                None,
             )
             .await
             .expect("the test store answers");
