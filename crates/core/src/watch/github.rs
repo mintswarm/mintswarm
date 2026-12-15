@@ -8,11 +8,14 @@
 //! repositories. A completed `check_suite` names its pull requests by number in the `detail`
 //! key `pull_requests`, since it has no subject number.
 //!
-//! Beside `event` and `action`, the attributes carry six facts that [`normalise`] validates
+//! Beside `event` and `action`, the attributes carry seven facts that [`normalise`] validates
 //! against a closed set or a fixed form, each set only when its value passes: `conclusion`,
-//! `head_sha`, `pull_requests`, `review_state`, `app` and `check_name`. The rest of the GitHub-written text stays in
-//! `detail` as untrusted text, the branch names `head_branch` and `ref` included, which are only
-//! form-checked.
+//! `head_sha`, `pull_requests`, `review_state`, `app`, `check_name` and `action_identifier`. A
+//! `check_run` click, a `requested_action` or `rerequested` delivery, carries `app`,
+//! `check_name`, `head_sha` and `pull_requests`, and a `requested_action` also its button's
+//! `action_identifier`; its `external_id` stays in `detail`. The rest of the GitHub-written text
+//! stays in `detail` as untrusted text, the branch names `head_branch` and `ref` included, which
+//! are only form-checked.
 //!
 //! [`Senders`] says who the sender is, and [`ProjectSenders`] says it per project, resolving the
 //! event's repository to its project through the [`ProjectRoutes`].
@@ -24,6 +27,7 @@ use mintswarm_config::Trust;
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::tracker::{Login, is_bot};
+use mintswarm_github::CHECK_RUN_ACTIONS;
 use mintswarm_proto::watch::v1;
 use serde_json::{Map, Value};
 
@@ -430,7 +434,7 @@ fn body_source<'a>(
     }
 }
 
-/// The eight detail values, each set only when the payload has it: `review_state`, for a
+/// The nine detail values, each set only when the payload has it: `review_state`, for a
 /// `pull_request_review`; `merged`, for a closed `pull_request`; `label`, for a `labeled` or
 /// `unlabeled` action; `check_conclusion`, for a completed `check_suite` or `check_run`;
 /// `pull_requests`, for a completed `check_suite`: the decimal numbers of
@@ -438,8 +442,9 @@ fn body_source<'a>(
 /// `head_branch`, for any `check_suite`: `check_suite.head_branch` when it passes
 /// [`branch_form`]; and `ref`, for a `push` whose `ref` is `refs/heads/<name>`: `<name>` when it
 /// passes [`branch_form`]; and `base_changed`, `true`, for a `pull_request` `edited` whose
-/// payload has `changes.base`, a retarget. The branch names are form-checked only and stay
-/// untrusted text.
+/// payload has `changes.base`, a retarget; and `external_id`, for a `check_run` click (a
+/// `requested_action` or `rerequested`): `check_run.external_id` as given, when it is a string,
+/// the poster's text. The branch names are form-checked only and stay untrusted text.
 fn detail(
     event: &str,
     action: &str,
@@ -480,9 +485,17 @@ fn detail(
     if event == "check_suite" && action == "completed" {
         set(
             "pull_requests",
-            pull_request_numbers(payload)
+            pull_request_numbers(payload.get("check_suite"))
                 .as_ref()
                 .map(|(joined, _)| joined.as_str()),
+        );
+    }
+    if is_click(event, action) {
+        set(
+            "external_id",
+            payload
+                .get("check_run")
+                .and_then(|run| text_at(run.get("external_id"))),
         );
     }
     if event == "check_suite" {
@@ -516,12 +529,11 @@ fn detail(
 /// is left out.
 const PULL_REQUESTS_LIMIT: usize = 64;
 
-/// The decimal numbers of `check_suite.pull_requests[].number` that are unsigned integers,
-/// joined by `,`, with how many there are; `None` when there is none.
-fn pull_request_numbers(payload: &Map<String, Value>) -> Option<(String, usize)> {
-    let numbers: Vec<String> = payload
-        .get("check_suite")
-        .and_then(|suite| suite.get("pull_requests")?.as_array())
+/// The decimal numbers of the check object's `pull_requests[].number` that are unsigned
+/// integers, joined by `,`, with how many there are; `None` when there is none.
+fn pull_request_numbers(object: Option<&Value>) -> Option<(String, usize)> {
+    let numbers: Vec<String> = object
+        .and_then(|object| object.get("pull_requests")?.as_array())
         .into_iter()
         .flatten()
         .filter_map(|pr| pr.get("number")?.as_u64())
@@ -550,6 +562,21 @@ const REVIEW_STATES: &[&str] = &["approved", "changes_requested", "commented", "
 /// folding.
 fn closed_set<'a>(value: &'a str, set: &[&str]) -> &'a str {
     if set.contains(&value) { value } else { "other" }
+}
+
+/// Whether a delivery is a `check_run` click: a button's `requested_action` or a re-run's
+/// `rerequested`.
+fn is_click(event: &str, action: &str) -> bool {
+    event == "check_run" && matches!(action, "requested_action" | "rerequested")
+}
+
+/// `identifier` when it is exactly one of the identifiers of [`CHECK_RUN_ACTIONS`], matched with
+/// no case folding and no trimming; `None` otherwise, never `other`.
+fn known_action(identifier: &str) -> Option<&str> {
+    CHECK_RUN_ACTIONS
+        .iter()
+        .any(|action| action.identifier == identifier)
+        .then_some(identifier)
 }
 
 /// `value` when it is exactly 40 characters, each `0`-`9` or `a`-`f`.
@@ -590,15 +617,19 @@ fn check_name_form(name: &str) -> Option<&str> {
 /// - `conclusion`, for a completed `check_suite` or `check_run`: its `conclusion` through
 ///   [`closed_set`] with [`CONCLUSIONS`], when it is a string;
 /// - `head_sha`, for a `push` that deletes nothing (neither `deleted: true` nor an all-zero
-///   `after`): its `after`, and for any `check_suite`: its `head_sha`, both through [`sha40`];
-/// - `pull_requests`, for a completed `check_suite`: the decimal numbers of
-///   `check_suite.pull_requests[].number` that are unsigned integers, joined by `,`, when there
-///   are from one to [`PULL_REQUESTS_LIMIT`] of them;
+///   `after`): its `after`, and for any `check_suite` and a `check_run` click (a
+///   `requested_action` or `rerequested`): its `head_sha`, all through [`sha40`];
+/// - `pull_requests`, for a completed `check_suite` and a `check_run` click: the decimal numbers
+///   of the suite's or run's `pull_requests[].number` that are unsigned integers, joined by `,`,
+///   when there are from one to [`PULL_REQUESTS_LIMIT`] of them;
 /// - `review_state`, for a submitted `pull_request_review`: its `review.state` through
 ///   [`closed_set`] with [`REVIEW_STATES`], when it is a string;
-/// - `app`, for a completed `check_suite` or `check_run`: the delivering App's slug, its
-///   `app.slug`, through [`slug_form`];
-/// - `check_name`, for a completed `check_run`: the run's `name` through [`check_name_form`].
+/// - `app`, for a completed `check_suite` or `check_run` and a `check_run` click: the
+///   delivering App's slug, its `app.slug`, through [`slug_form`];
+/// - `check_name`, for a completed `check_run` and a `check_run` click: the run's `name` through
+///   [`check_name_form`];
+/// - `action_identifier`, for a `check_run` `requested_action`: the clicked button's
+///   `requested_action.identifier` through [`known_action`].
 fn facts(event: &str, action: &str, payload: &Map<String, Value>) -> HashMap<String, String> {
     let mut facts = HashMap::new();
     let mut set = |key: &str, value: Option<&str>| {
@@ -649,10 +680,44 @@ fn facts(event: &str, action: &str, payload: &Map<String, Value>) -> HashMap<Str
         if completed {
             set(
                 "pull_requests",
-                pull_request_numbers(payload)
+                pull_request_numbers(suite)
                     .as_ref()
                     .filter(|(_, count)| *count <= PULL_REQUESTS_LIMIT)
                     .map(|(joined, _)| joined.as_str()),
+            );
+        }
+    }
+    if is_click(event, action) {
+        let run = payload.get("check_run");
+        set(
+            "app",
+            run.and_then(|r| r.get("app"))
+                .and_then(|a| text_at(a.get("slug")))
+                .and_then(slug_form),
+        );
+        set(
+            "check_name",
+            run.and_then(|r| text_at(r.get("name")))
+                .and_then(check_name_form),
+        );
+        set(
+            "head_sha",
+            run.and_then(|r| text_at(r.get("head_sha"))).and_then(sha40),
+        );
+        set(
+            "pull_requests",
+            pull_request_numbers(run)
+                .as_ref()
+                .filter(|(_, count)| *count <= PULL_REQUESTS_LIMIT)
+                .map(|(joined, _)| joined.as_str()),
+        );
+        if action == "requested_action" {
+            set(
+                "action_identifier",
+                payload
+                    .get("requested_action")
+                    .and_then(|r| text_at(r.get("identifier")))
+                    .and_then(known_action),
             );
         }
     }
