@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log, serves that log to watch clients and keeps each issue's `msw-state` in step from them, judges the approvals given on the tracker and merges the factory pull requests a person approved; `state-sync` applies the `msw-state` rule once to the issues it is given, through a running `serve`; `approvals` judges the approvals of the issues and the pull requests it is given once, through a running `serve`, and `approvals commands` prints a package's Commands section; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper and `tool land` landing a pull request as the keeper through the keeper's land operation; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user; and `project setup landing` requires `mintswarm/landing` and the always-run CI checks on a repository's work branch through a ruleset made as the envoy's signed-in user.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log, serves that log to watch clients and keeps each issue's `msw-state` in step from them, judges the approvals given on the tracker and merges the factory pull requests a person approved; `state-sync` applies the `msw-state` rule once to the issues it is given, through a running `serve`; `approvals` judges the approvals of the issues and the pull requests it is given once, through a running `serve`, and `approvals commands` prints a package's Commands section; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper, `tool land` landing a pull request as the keeper through the keeper's land operation, and `tool close-issue` closing an issue a merged pull request delivered, or another issue replaced, as the keeper; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user; and `project setup landing` requires `mintswarm/landing` and the always-run CI checks on a repository's work branch through a ruleset made as the envoy's signed-in user.
 
 ## Running the control plane
 
@@ -667,6 +667,53 @@ Exit codes:
 - `0`: merged, or a dry run passed.
 - `1`: a guard refused, GitHub refused the merge call (the keeper removed from the ruleset's bypass list, the kill switch, among them), or reaching GitHub failed.
 - `2`: a bad argument, an unusable setup file, a refused keeper config or no bee config, a `--base` whose `.mintswarm/config.yaml` cannot be read or does not load, a keeper slug not in its merge.apps, or any other refusal before GitHub is reached. Nothing is minted.
+
+### Closing a delivered or replaced issue as the keeper: `tool close-issue`
+
+```sh
+mintswarm-server tool close-issue N --repo OWNER/NAME --setup FILE --record-url URL --delivered-by PR
+mintswarm-server tool close-issue N --repo OWNER/NAME --setup FILE --record-url URL --superseded-by M
+```
+
+It runs the keeper's issue close (`mintswarm_core::keeper::close_issue`) on issue `N`, as the keeper of the config `MSW_KEEPER_CONFIG` names. The session runs it after it posts a keeper Q&A record whose answer closes a work issue as delivered by a merged pull request, which landed without a closing reference, or as replaced by another issue.
+
+- `N`: the issue to close, 1 or more.
+- `--repo OWNER/NAME`: the repository the issue is in.
+- `--setup FILE`: the project setup file the work branch of `OWNER/NAME` is read from, as for `tool land`.
+- `--record-url URL`: the keeper's Q&A record that decided the close, `https://github.com/OWNER/NAME/issues/M#issuecomment-ID` or `https://github.com/OWNER/NAME/pull/M#issuecomment-ID`, in `OWNER/NAME`, on `N` or on another item.
+- `--delivered-by PR`: close as completed, citing the merged pull request `PR`.
+- `--superseded-by M`: close as not planned, citing issue `M` of `OWNER/NAME`, which replaced `N`.
+
+Exactly one of `--delivered-by` and `--superseded-by` is given. Before anything is minted it checks the arguments, reads the work branch, and refuses the keeper's config as the other keeper subcommands do; no bee config is read. It then checks, in this order, and writes nothing until every check holds:
+
+1. The issue: one already closed is left alone and reported.
+2. The record: the comment of the URL's id must be at that URL, by the keeper, with the steer marker on a line of its own.
+3. With `--delivered-by`, the pull request must be merged, with the work branch as its base. With `--superseded-by`, issue `M` must exist and must not be `N`.
+
+It then posts a keeper note on `N`, keyed by `<!-- mintswarm: issue closed -->` after the note marker, citing the pull request and its merge commit or the replacing issue, and the record; and closes `N` with one PATCH, as `completed` or as `not_planned`. A note the keeper already posted on `N` with the same text, left by a run whose close failed, is reused, so a rerun closes the issue without a second note. The not-planned close is a work issue's: it is not a decision's superseded state, which closes as a duplicate, and a Decision issue is never closed this way.
+
+It prints:
+
+```text
+closed: #N as completed|not_planned
+comment: <the note's URL>
+```
+
+or, for an issue already closed, `already closed: #N (REASON)`, `REASON` being the issue's state reason or `none`.
+
+The tokens are minted in process from the keeper's config, and an inherited `MSW_TOKEN` is never read:
+
+- the issue, record and replacing-issue reads mint the issues-read set: `issues` and `metadata` read (`GitHubTracker::issue_read_permissions`);
+- the note and the close mint the decision-write set: `issues` and `pull_requests` write, `metadata` read;
+- the pull request read mints the read-only set: `pull_requests`, `contents`, `checks`, `statuses` and `metadata` read.
+
+Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
+
+- `0`: closed, or already closed.
+- `1`: a check refused, one `mintswarm-server tool close-issue: refused: ` line on stderr, or reaching GitHub failed or GitHub refused.
+- `2`: a bad argument, an unusable setup file, a repository the setup file does not name, or a keeper config refused before any request. Nothing is sent.
+
+Every exit but `0` prints nothing on stdout and one `mintswarm-server tool close-issue: ` line on stderr.
 
 ## Proposing the settings location and writing the default repository settings
 
