@@ -62,7 +62,7 @@ async function main(): Promise<void> {
   } catch (error) {
     const { code, message } = refusalOf(error);
     warn(
-      `console-mcp: the start renewal failed, so no held lease was re-adopted: ${code}: ${message}`,
+      `console-mcp: the start renewal failed, so held leases are re-adopted once a renewal answers: ${code}: ${message}`,
     );
   }
 }
