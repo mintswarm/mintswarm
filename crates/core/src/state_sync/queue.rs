@@ -38,8 +38,9 @@
 //! the approvals line asks for a `retry` (its check and store of an approval's listed artefacts
 //! failed in a way that may clear), so the queue retries it, and otherwise completes. After a fresh triggered evaluation the job
 //! re-opens [`SETTLE`] later for its settle repeat: its payload becomes the settle marker
-//! `triggered: {repeat, due}`, with `due` on the plane's clock, and `settle_fan_out` when the
-//! fan-out failed, so the repeat reads the blocked issues again. A run that finds the marker not
+//! `triggered: {repeat, due}`, with `due` on the plane's clock, `settle_fan_out` when the
+//! fan-out failed, so the repeat reads the blocked issues again, and `settle_children` when the
+//! entry carried the children mark, so the repeat reads a decomposed parent's children again. A run that finds the marker not
 //! yet due evaluates only the other causes, and puts the marker back for the time left. A job
 //! that runs out of retries is re-opened [`PENDING_RETRY`] later, since no escalation can be
 //! raised for it. A pull request's cause runs the keeper's evaluation once
@@ -128,6 +129,10 @@ const PULL: &str = "pull";
 const FAN_OUT: &str = "fan_out";
 /// The payload key of the fan-out mark a failed fan-out keeps for the settle repeat.
 const SETTLE_FAN_OUT: &str = "settle_fan_out";
+/// The payload key of the children mark.
+const CHILDREN: &str = "children";
+/// The payload key of the children mark the settle repeat keeps.
+const SETTLE_CHILDREN: &str = "settle_children";
 /// The prefix of a blocker change's payload key.
 const BLOCKER: &str = "blocker:";
 
@@ -156,6 +161,10 @@ pub struct Entry {
     /// state read at fan-out time gives it. It is also the one evaluation that may write to the
     /// issue when it reads closed.
     pub fan_out: bool,
+    /// Set when the issue's children changed: a child closed or reopened, or a sub-issue was
+    /// added or removed. State-sync then reads the children of a decomposed parent even when
+    /// the parent reads closed, to reopen it or to finish its close.
+    pub children: bool,
     /// Whether this is the settle repeat of a triggered evaluation, which is never repeated.
     pub repeat: bool,
 }
@@ -202,6 +211,15 @@ impl Entry {
         }
     }
 
+    /// The entry of a decomposed parent whose children changed: a triggered cause with no
+    /// blocker change, and the children mark.
+    pub fn children() -> Self {
+        Self {
+            children: true,
+            ..Self::triggered(Vec::new())
+        }
+    }
+
     /// An entry with the PR cause only.
     pub fn pull() -> Self {
         Self {
@@ -218,20 +236,25 @@ impl Entry {
             label: None,
             pull: false,
             fan_out: false,
+            children: false,
             repeat: false,
         }
     }
 
     /// Whether the entry gives no evaluator anything to do and plans nothing.
     pub fn is_empty(&self) -> bool {
-        self.cause.is_none() && self.approvals.is_none() && !self.pull && !self.fan_out
+        self.cause.is_none()
+            && self.approvals.is_none()
+            && !self.pull
+            && !self.fan_out
+            && !self.children
     }
 
     /// Absorbs `other` into this entry.
     ///
     /// A side without a state-sync cause leaves the other's. Blocker changes are a set union by
     /// blocker, repository and change, kept in arrival order. A triggered cause absorbs a
-    /// sweep. A fan-out mark survives. The merged entry is a repeat when either side is one and
+    /// sweep. A fan-out mark and a children mark survive. The merged entry is a repeat when either side is one and
     /// neither is a triggered non-repeat, so a repeat absorbed by a sweep stays a repeat. The
     /// approvals cause is the stronger of the two, and the PR cause is kept when either side has
     /// it. The label's sender is `other`'s when it has one, else this entry's, so the later label
@@ -248,6 +271,7 @@ impl Entry {
         self.label = other.label.or_else(|| self.label.take());
         self.pull = self.pull || other.pull;
         self.fan_out = self.fan_out || other.fan_out;
+        self.children = self.children || other.children;
         self.repeat = repeat;
     }
 
@@ -255,12 +279,13 @@ impl Entry {
     /// with the value `{"id": hand_off}`: `sweep` or `triggered` for the state-sync cause, plus
     /// one `blocker:<repository>#<number>:<change>` key per blocker change, the repository in
     /// ASCII lower case, whose value also holds the repository as given; `approvals_triggered`
-    /// or `approvals_opened`; `label`, whose value also holds the sender; `pull`; and `fan_out`.
+    /// or `approvals_opened`; `label`, whose value also holds the sender; `pull`; `fan_out`; and
+    /// `children`.
     ///
     /// `hand_off` is the id of the hand-off that plans the entry, fresh for each one, so the
     /// carry rule tells a cause set again from one already handled. The payload is a hand-off's,
     /// never a settle repeat's: `repeat` is not written, and the settle marker and its
-    /// `settle_fan_out` mark come only from [`settle_marker`].
+    /// `settle_fan_out` and `settle_children` marks come only from [`settle_marker`].
     pub fn to_payload(&self, hand_off: &str) -> Value {
         let id = || json!({ "id": hand_off });
         let mut payload = Map::new();
@@ -305,6 +330,9 @@ impl Entry {
         if self.fan_out {
             payload.insert(FAN_OUT.to_owned(), id());
         }
+        if self.children {
+            payload.insert(CHILDREN.to_owned(), id());
+        }
         Value::Object(payload)
     }
 
@@ -314,9 +342,10 @@ impl Entry {
     ///   blocker change is present, or when the settle marker is due; otherwise `sweep` gives the
     ///   sweep cause. A due marker with no blocker change gives the settle repeat.
     /// - `settle_fan_out` gives the fan-out mark when the marker is due, or when `triggered`
-    ///   holds a hand-off's id, which has overwritten the marker.
-    /// - A marker not yet due is set aside with any `settle_fan_out`, in [`Decoded::aside`], so
-    ///   the run evaluates only the other causes.
+    ///   holds a hand-off's id, which has overwritten the marker; `settle_children` gives the
+    ///   children mark the same way.
+    /// - A marker not yet due is set aside with any `settle_fan_out` and `settle_children`, in
+    ///   [`Decoded::aside`], so the run evaluates only the other causes.
     /// - The approvals cause is the strongest present; a key the payload lacks or cannot read
     ///   gives nothing.
     pub fn from_payload(payload: &Value, now: SystemTime) -> Decoded {
@@ -325,6 +354,7 @@ impl Entry {
         let marker = map.get(TRIGGERED).and_then(marker_due);
         let fresh = map.get(TRIGGERED).is_some() && marker.is_none();
         let settle_fan_out = map.contains_key(SETTLE_FAN_OUT);
+        let settle_children = map.contains_key(SETTLE_CHILDREN);
         let mut aside = None;
         let due = match marker {
             Some(due) if due <= now => true,
@@ -333,6 +363,7 @@ impl Entry {
                     due,
                     marker: map.get(TRIGGERED).cloned().unwrap_or(Value::Null),
                     settle_fan_out,
+                    settle_children,
                 });
                 false
             }
@@ -375,6 +406,7 @@ impl Entry {
                 label,
                 pull: map.contains_key(PULL),
                 fan_out: map.contains_key(FAN_OUT) || (settle_fan_out && (due || fresh)),
+                children: map.contains_key(CHILDREN) || (settle_children && (due || fresh)),
                 repeat,
             },
             aside,
@@ -400,24 +432,30 @@ pub struct Aside {
     pub marker: Value,
     /// Whether the payload held the `settle_fan_out` mark.
     pub settle_fan_out: bool,
+    /// Whether the payload held the `settle_children` mark.
+    pub settle_children: bool,
 }
 
 impl Aside {
-    /// The payload that puts the marker and its mark back unchanged.
+    /// The payload that puts the marker and its marks back unchanged.
     pub fn payload(&self) -> Value {
         let mut payload = Map::new();
         payload.insert(TRIGGERED.to_owned(), self.marker.clone());
         if self.settle_fan_out {
             payload.insert(SETTLE_FAN_OUT.to_owned(), Value::Bool(true));
         }
+        if self.settle_children {
+            payload.insert(SETTLE_CHILDREN.to_owned(), Value::Bool(true));
+        }
         Value::Object(payload)
     }
 }
 
 /// The payload of a settle repeat due at `due` on the plane's clock: the marker
-/// `triggered: {repeat: true, due}`, with `due` in microseconds since the Unix epoch, and the
-/// `settle_fan_out` mark when `fan_out` is set.
-pub fn settle_marker(due: SystemTime, fan_out: bool) -> Value {
+/// `triggered: {repeat: true, due}`, with `due` in microseconds since the Unix epoch, the
+/// `settle_fan_out` mark when `fan_out` is set, and the `settle_children` mark when `children`
+/// is set.
+pub fn settle_marker(due: SystemTime, fan_out: bool, children: bool) -> Value {
     let micros = due
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| {
@@ -431,6 +469,9 @@ pub fn settle_marker(due: SystemTime, fan_out: bool) -> Value {
     if fan_out {
         payload.insert(SETTLE_FAN_OUT.to_owned(), Value::Bool(true));
     }
+    if children {
+        payload.insert(SETTLE_CHILDREN.to_owned(), Value::Bool(true));
+    }
     Value::Object(payload)
 }
 
@@ -438,7 +479,8 @@ pub fn settle_marker(due: SystemTime, fan_out: bool) -> Value {
 /// before the job re-opens, with `settle` the settle delay.
 ///
 /// - After a fresh triggered evaluation, `need` is set: a new settle marker due `settle` from
-///   `now`, with the `settle_fan_out` mark when the fan-out failed, re-opening after `settle`.
+///   `now`, with the `settle_fan_out` mark when the fan-out failed and the `settle_children`
+///   mark when the entry carried the children mark, re-opening after `settle`.
 /// - Otherwise, when a marker not yet due was set aside, that marker and its mark unchanged,
 ///   re-opening when it is due.
 /// - Otherwise an empty base and no repeat: the job is deleted unless it is to run again.
@@ -450,7 +492,7 @@ pub fn completion(
 ) -> (Value, Option<Duration>) {
     match (need, aside) {
         (Some(need), _) => (
-            settle_marker(now + settle, need.fan_out_failed),
+            settle_marker(now + settle, need.fan_out_failed, need.children),
             Some(settle),
         ),
         (None, Some(aside)) => (
@@ -886,6 +928,8 @@ pub struct Evaluated {
 pub struct SettleNeed {
     /// Whether the fan-out failed, so the repeat fans out again.
     pub fan_out_failed: bool,
+    /// Whether the entry carried the children mark, so the repeat reads the children again.
+    pub children: bool,
 }
 
 /// The keeper's evaluation of one pull request, set by [`Evaluator::with_keeper`]: a closure
@@ -1085,41 +1129,66 @@ where
     }
 
     /// Fans out, evaluates and logs one state-sync cause, and records whether it is tried again
-    /// and whether it needs a settle repeat.
+    /// and whether it needs a settle repeat. When the evaluation closed or reopened the issue,
+    /// or made a closed parent `done` under the children mark, it fans out again after the
+    /// write, so the issues it blocks and its parent read the new state; the line's
+    /// `fan_out_after` says how that went.
     async fn sync(&self, issue: IssueNumber, entry: &Entry, cause: &Cause, out: &mut Evaluated) {
         let fan_out = if entry.fan_out {
             Some(self.fan_out(&issue).await)
         } else {
             None
         };
-        let mut evaluation =
-            evaluate(&*self.tracker, &self.settings, issue, cause, entry.fan_out).await;
-        evaluation.line["fan_out"] = match &fan_out {
-            None => Value::Null,
-            Some(Ok(_)) => "done".into(),
-            Some(Err(_)) => "failed".into(),
+        let mut evaluation = evaluate(
+            &*self.tracker,
+            &self.settings,
+            issue.clone(),
+            cause,
+            entry.fan_out,
+            entry.children,
+        )
+        .await;
+        let after = if evaluation.fan_out_after {
+            Some(self.fan_out(&issue).await)
+        } else {
+            None
         };
-        if let Some(Err(error)) = &fan_out {
-            evaluation.line["fan_out_error"] = error.as_str().into();
+        for (key, fanned) in [("fan_out", &fan_out), ("fan_out_after", &after)] {
+            evaluation.line[key] = match fanned {
+                None => Value::Null,
+                Some(Ok(_)) => "done".into(),
+                Some(Err(_)) => "failed".into(),
+            };
+            if let Some(Err(error)) = fanned {
+                evaluation.line[format!("{key}_error")] = error.as_str().into();
+            }
         }
         evaluation.line["repeat"] = entry.repeat.into();
         (self.sink)(&evaluation.line.to_string());
 
-        let fan_out_failed = matches!(fan_out, Some(Err(_)));
-        if let Some(Ok(entries)) = fan_out {
-            out.fan_out = entries;
-        }
+        let fan_out_failed = matches!(fan_out, Some(Err(_))) || matches!(after, Some(Err(_)));
+        let entries = [fan_out, after]
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .flatten();
+        out.fan_out = merged(entries);
         let outcome = evaluation.outcome;
         out.retry = matches!(outcome, Outcome::Failed | Outcome::Deferred);
         if outcome != Outcome::Deferred && matches!(cause, Cause::Triggered { .. }) && !entry.repeat
         {
-            out.settle = Some(SettleNeed { fan_out_failed });
+            out.settle = Some(SettleNeed {
+                fan_out_failed,
+                children: entry.children,
+            });
         }
     }
 
     /// The entries of every issue `issue` blocks in the same repository, with the close or reopen
     /// of `issue` as its cause: `Reopened` when the issue reads open now, `Closed` otherwise, so
-    /// deliveries out of order give the change the facts show.
+    /// deliveries out of order give the change the facts show; and the entry of `issue`'s
+    /// parent, by its number in the same repository, with the children mark
+    /// ([`Entry::children`]).
     async fn fan_out(&self, issue: &IssueNumber) -> Result<Vec<(IssueNumber, Entry)>, String> {
         let read = self
             .tracker
@@ -1136,7 +1205,12 @@ where
             .read_dependencies(issue.clone(), Direction::Blocking)
             .await
             .map_err(|error| error.to_string())?;
-        Ok(blocked
+        let parent = self
+            .tracker
+            .read_parent(issue.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let blocked = blocked
             .into_iter()
             .filter(|dependency| {
                 dependency
@@ -1150,7 +1224,9 @@ where
                     change,
                 }];
                 (dependency.number, Entry::triggered(cause))
-            })
+            });
+        Ok(blocked
+            .chain(parent.map(|parent| (parent.number, Entry::children())))
             .collect())
     }
 }

@@ -1,6 +1,6 @@
 //! Reads of one repository's issues, comments, links, dependencies and artifacts as the runner
 //! App, design §9 "Reads and writes": an issue with its comments, the issues that block it or that
-//! it blocks, and a listing of issues by state, update time, labels and creator, which drops pull
+//! it blocks, its sub-issues with their states, and a listing of issues by state, update time, labels and creator, which drops pull
 //! requests and gives GitHub's clock at its first reply. It also reads an issue's parent and a
 //! login's role on the repository. For callers that save GitHub's own replies, the raw-reply
 //! reads give an issue's parent, the issue, one page of its comments, a login's permission and
@@ -33,7 +33,7 @@ use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::retry::{Exhausted, RetryPolicy};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactSummary, Assignee, Comment, CommentMark, Cursor, Dependency, Direction,
-    Issue, IssueRead, Kinds, Link, LinkKind, Login, ParentIssue, RepoRole, is_bot,
+    Issue, IssueRead, Kinds, Link, LinkKind, Login, ParentIssue, RepoRole, SubIssue, is_bot,
 };
 
 use crate::etag::{ETAG_CACHE_LIMIT, EtagCache};
@@ -519,6 +519,23 @@ impl GitHubReads {
             });
         }
         Ok(links)
+    }
+
+    /// `issue`'s sub-issues from `sub_issues`, open and closed, each with its repository, read
+    /// from its `repository_url` as a dependency's is, whether it is open, and its
+    /// `state_reason`. A sub-issue may be in another repository.
+    pub async fn read_sub_issues(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+    ) -> Result<Vec<SubIssue>, ReadError> {
+        let path = format!("{}/sub_issues", self.issue_path(issue.0));
+        let endpoint = format!("GET {path}");
+        self.get_paged(token, &path, None)
+            .await?
+            .iter()
+            .map(|sub| map_sub_issue(sub, &endpoint))
+            .collect()
     }
 
     /// `issue`'s parent issue and its author, or `None` for a top-level issue, which GitHub
@@ -1028,17 +1045,33 @@ impl GitHubReads {
 /// One entry of `GET issues/{n}/dependencies/blocked_by` or `/blocking`: an issue, with its
 /// repository read from the `owner/name` after `/repos/` in its `repository_url`.
 fn map_dependency(body: &Value, endpoint: &str) -> Result<Dependency, ReadError> {
+    Ok(Dependency {
+        repository: repository_at(body, endpoint)?,
+        number: IssueNumber(u64_at(body, "number", endpoint)?),
+        open: str_at(body, "state", endpoint)? == "open",
+    })
+}
+
+/// One entry of `GET issues/{n}/sub_issues`: an issue, with its repository read as
+/// [`map_dependency`] reads it, and its `state_reason`, `None` for `null` or a missing key.
+fn map_sub_issue(body: &Value, endpoint: &str) -> Result<SubIssue, ReadError> {
+    Ok(SubIssue {
+        repository: repository_at(body, endpoint)?,
+        number: IssueNumber(u64_at(body, "number", endpoint)?),
+        open: str_at(body, "state", endpoint)? == "open",
+        state_reason: opt_str_at(body, "state_reason", endpoint)?,
+    })
+}
+
+/// The `owner/name` after `/repos/` in an issue's `repository_url`.
+fn repository_at(body: &Value, endpoint: &str) -> Result<String, ReadError> {
     let url = str_at(body, "repository_url", endpoint)?;
     let (owner, name) = url
         .split_once("/repos/")
         .and_then(|(_, repository)| repository.split_once('/'))
         .filter(|(owner, name)| check_names(owner, name).is_ok())
         .ok_or_else(|| unexpected(endpoint))?;
-    Ok(Dependency {
-        repository: format!("{owner}/{name}"),
-        number: IssueNumber(u64_at(body, "number", endpoint)?),
-        open: str_at(body, "state", endpoint)? == "open",
-    })
+    Ok(format!("{owner}/{name}"))
 }
 
 /// One entry of an issue listing as an [`IssueSummary`].

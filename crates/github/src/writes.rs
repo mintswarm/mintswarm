@@ -1,12 +1,13 @@
 //! Writes to issue content as an App's installation, design §6.3–§6.4: a `+1` reaction on a
 //! comment, a comment's edited body, an artifact created or its body updated, an issue created
 //! with its type and labels ([`IssueWrites::create_issue`]), an issue's assignees added or
-//! removed, an issue's type set, and an issue's links added: a blocker
+//! removed, an issue's type set, an issue closed or reopened ([`IssueWrites::set_issue_state`]),
+//! and an issue's links added: a blocker
 //! ([`IssueWrites::add_blocked_by`]) and a sub-issue ([`IssueWrites::add_sub_issue`]).
 //!
 //! Every write but a create is safe to repeat: GitHub answers a repeated `+1` with the reaction
 //! it already holds, an edit or an update sets the body whatever it held, setting a type sets it
-//! whatever it was, and adding a login
+//! whatever it was, setting an issue's state sets it whatever it was, and adding a login
 //! already assigned or removing one no longer assigned leaves the assignees as they are. So
 //! those writes are retried as idempotent requests. A create repeated after it landed would make
 //! a second artifact, so it is sent as a create with a probe: after an attempt that may have
@@ -40,7 +41,7 @@ use serde_json::Value;
 
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
-use mintswarm_domain::tracker::{Artifact, Comment, Login};
+use mintswarm_domain::tracker::{Artifact, CloseReason, Comment, IssueState, Login};
 
 use crate::assignees::assignee_logins;
 use crate::limit::ContentLimiter;
@@ -104,6 +105,21 @@ pub enum LinkWrite {
     Added,
     /// GitHub refused the write with a 422, and the link was there when the probe read it.
     Present,
+}
+
+/// The body of the PATCH that puts an issue in `state`.
+fn state_body(state: IssueState) -> Value {
+    match state {
+        IssueState::Open => serde_json::json!({ "state": "open" }),
+        IssueState::Closed(reason) => {
+            let reason = match reason {
+                CloseReason::Completed => "completed",
+                CloseReason::NotPlanned => "not_planned",
+                CloseReason::Duplicate => "duplicate",
+            };
+            serde_json::json!({ "state": "closed", "state_reason": reason })
+        }
+    }
 }
 
 /// The waits between the reads of an issue create's probe: it reads its creator's listing, then
@@ -389,6 +405,22 @@ impl IssueWrites {
                 .map(|found| Some(found.to_owned()))
                 .ok_or_else(|| unexpected(&reply)),
         }
+    }
+
+    /// Puts `issue` in `state`, with one PATCH to the issue: `{"state": "open"}` to reopen it,
+    /// or `{"state": "closed", "state_reason": reason}` to close it, the reason `completed`,
+    /// `not_planned` or `duplicate`. An issue already in that state is answered as a change.
+    pub async fn set_issue_state(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+        state: IssueState,
+    ) -> Result<(), WriteError> {
+        let path = format!("{}/issues/{}", self.repo_path(), issue.0);
+        // Idempotent: the PATCH sets the state whatever it was, so a retried attempt sets it
+        // again.
+        self.patch_json(token, &path, &state_body(state)).await?;
+        Ok(())
     }
 
     /// Creates the issue `issue` once, with its type and labels, as a create whose probe finds it

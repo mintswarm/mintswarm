@@ -356,7 +356,9 @@ fn each_sub_issues_action_names_both_sides() {
         let delivery = delivered("sub_issues", &sub_issues(action, REPO, 5, None, 9, None));
         let targets = reduce(&delivery, REPO, None);
         assert_eq!(items(&targets), [item(REPO, 5), item(REPO, 9)], "{action}");
-        assert!(targets.iter().all(|target| target.entry.is_none()));
+        // The parent gets the children mark; the child keeps its reconcile alone.
+        assert_eq!(targets[0].entry, Some(Entry::children()), "{action}");
+        assert_eq!(targets[1].entry, None, "{action}");
     }
     let unlisted = delivered(
         "sub_issues",
@@ -371,10 +373,10 @@ fn a_parent_in_another_repository_is_named_in_its_own() {
         "sub_issues",
         &sub_issues("sub_issue_added", REPO, 5, Some(OTHER), 9, Some(REPO)),
     );
-    assert_eq!(
-        items(&reduce(&delivery, REPO, None)),
-        [item(OTHER, 5), item(REPO, 9)]
-    );
+    let targets = reduce(&delivery, REPO, None);
+    assert_eq!(items(&targets), [item(OTHER, 5), item(REPO, 9)]);
+    // A parent in another repository gets no entry here, and the child none either.
+    assert!(targets.iter().all(|target| target.entry.is_none()));
     // The same link delivered to the parent's repository names both too.
     let delivery = delivered(
         "sub_issues",

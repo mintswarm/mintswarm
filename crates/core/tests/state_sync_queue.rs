@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{
-    AWAITING_APPROVAL, AWAITING_MERGE, Action, ActionTable, ActionTrust, BLOCKED, DONE, PLANNING,
-    People, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    AWAITING_APPROVAL, AWAITING_MERGE, Action, ActionTable, ActionTrust, BLOCKED, DONE,
+    IMPLEMENTING, PLANNING, People, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings,
+    StatusMode, Trust, TrustMatch,
 };
 use mintswarm_core::approvals::trigger::{ApprovalCause, Sender, reduce as approvals_reduce};
 use mintswarm_core::blob::{BlobStore, MemoryBlobs};
@@ -38,9 +39,9 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
     CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
-    Direction, FieldHistory, Fields, Issue, IssueRead, IssueType, Issues, Link, LinkKind, Links,
-    Login, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, ReviewThread,
-    Statuses, SubItem, TrackerBase,
+    Direction, FieldHistory, Fields, Issue, IssueRead, IssueState, IssueType, Issues, Link,
+    LinkKind, Links, Login, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers,
+    Review, ReviewThread, Statuses, SubIssue, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::CheckRunState;
@@ -438,7 +439,7 @@ fn sender(login: &str) -> Sender {
 /// The payload a hand-off writes for `entry`; a settle repeat's is its marker, due now.
 fn payload_of(entry: &Entry, hand_off: &str) -> Value {
     if entry.repeat {
-        settle_marker(now(), entry.fan_out)
+        settle_marker(now(), entry.fan_out, entry.children)
     } else {
         entry.to_payload(hand_off)
     }
@@ -498,6 +499,7 @@ fn hand_offs() -> Vec<Entry> {
         Entry::labeled(sender("second")),
         Entry::pull(),
         Entry::swept(),
+        Entry::children(),
         close_and_comment,
     ]
 }
@@ -599,13 +601,13 @@ fn a_hand_off_payload_round_trips() {
 fn a_due_marker_gives_the_repeat_with_its_mark() {
     let past = now() - Duration::from_secs(1);
     for fan_out in [false, true] {
-        let decoded = Entry::from_payload(&settle_marker(past, fan_out), now());
+        let decoded = Entry::from_payload(&settle_marker(past, fan_out, false), now());
         assert_eq!(decoded.entry, repeat(fan_out));
         assert_eq!(decoded.aside, None);
     }
     // Due exactly now counts as due.
     assert_eq!(
-        Entry::from_payload(&settle_marker(now(), false), now()).entry,
+        Entry::from_payload(&settle_marker(now(), false, false), now()).entry,
         repeat(false)
     );
 }
@@ -614,7 +616,7 @@ fn a_due_marker_gives_the_repeat_with_its_mark() {
 fn a_marker_not_yet_due_is_set_aside_with_its_mark() {
     let due = now() + Duration::from_secs(30);
     for fan_out in [false, true] {
-        let marker = settle_marker(due, fan_out);
+        let marker = settle_marker(due, fan_out, false);
         let with_comment = shallow(
             &marker,
             &Entry::approvals(ApprovalCause::Triggered).to_payload("c"),
@@ -632,7 +634,7 @@ fn a_marker_not_yet_due_is_set_aside_with_its_mark() {
     }
     // A sweep beside a marker not yet due is evaluated as a sweep.
     let with_sweep = shallow(
-        &settle_marker(due, true),
+        &settle_marker(due, true, false),
         &Entry::of(Cause::Sweep).to_payload("s"),
     );
     let decoded = Entry::from_payload(&with_sweep, now());
@@ -643,8 +645,16 @@ fn a_marker_not_yet_due_is_set_aside_with_its_mark() {
 #[test]
 fn completion_sets_a_new_marker_after_a_fresh_evaluation_and_nothing_otherwise() {
     for fan_out_failed in [false, true] {
-        let (base, after) = completion(Some(SettleNeed { fan_out_failed }), None, now(), SETTLE);
-        assert_eq!(base, settle_marker(now() + SETTLE, fan_out_failed));
+        let (base, after) = completion(
+            Some(SettleNeed {
+                fan_out_failed,
+                children: false,
+            }),
+            None,
+            now(),
+            SETTLE,
+        );
+        assert_eq!(base, settle_marker(now() + SETTLE, fan_out_failed, false));
         assert_eq!(after, Some(SETTLE));
     }
     assert_eq!(
@@ -663,6 +673,7 @@ fn a_cause_arriving_during_the_attempt_survives_the_carry() {
     let (base, _) = completion(
         Some(SettleNeed {
             fan_out_failed: false,
+            children: false,
         }),
         None,
         now(),
@@ -687,7 +698,7 @@ fn a_cause_arriving_during_the_attempt_survives_the_carry() {
     );
     let carried = Carry {
         taken,
-        base: settle_marker(now() + SETTLE, false),
+        base: settle_marker(now() + SETTLE, false, false),
     }
     .payload(&current);
     assert_eq!(
@@ -827,7 +838,8 @@ async fn two_deliveries_for_one_issue_make_one_evaluation() {
             retry: false,
             fan_out: Vec::new(),
             settle: Some(SettleNeed {
-                fan_out_failed: false
+                fan_out_failed: false,
+                children: false,
             }),
         }
     );
@@ -859,7 +871,8 @@ async fn a_close_fans_out_to_the_blocked_issues_in_the_repository() {
     assert_eq!(
         evaluated.settle,
         Some(SettleNeed {
-            fan_out_failed: false
+            fan_out_failed: false,
+            children: false,
         })
     );
     assert_eq!(rig.lines()[0]["fan_out"], "done");
@@ -957,6 +970,14 @@ impl Issues for FailFirstBlocking {
     async fn set_issue_type(&self, issue: IssueNumber, kind: IssueType) -> Result<(), Self::Error> {
         self.inner.set_issue_type(issue, kind).await
     }
+
+    async fn set_issue_state(
+        &self,
+        issue: IssueNumber,
+        state: IssueState,
+    ) -> Result<(), Self::Error> {
+        self.inner.set_issue_state(issue, state).await
+    }
 }
 
 impl Links for FailFirstBlocking {
@@ -989,6 +1010,10 @@ impl Links for FailFirstBlocking {
             return Err(FakeTrackerError::Unreadable { issue });
         }
         self.inner.read_dependencies(issue, direction).await
+    }
+
+    async fn read_sub_issues(&self, issue: IssueNumber) -> Result<Vec<SubIssue>, Self::Error> {
+        self.inner.read_sub_issues(issue).await
     }
 }
 
@@ -1144,7 +1169,8 @@ async fn a_failed_fan_out_keeps_its_mark_for_the_settle_repeat() {
     assert_eq!(
         evaluated.settle,
         Some(SettleNeed {
-            fan_out_failed: true
+            fan_out_failed: true,
+            children: false,
         })
     );
     assert_eq!(rig.lines()[0]["fan_out"], "failed");
@@ -1158,6 +1184,286 @@ async fn a_failed_fan_out_keeps_its_mark_for_the_settle_repeat() {
     assert_eq!(again.settle, None);
     assert_eq!(rig.lines()[1]["repeat"], true);
     assert_eq!(rig.lines()[1]["fan_out"], "done");
+}
+
+// The children mark.
+
+#[test]
+fn the_children_mark_merges_as_an_or_and_is_not_empty() {
+    let children = Entry::children();
+    assert_eq!(children.cause, Some(triggered(&[])));
+    assert!(children.children && !children.fan_out && !children.repeat);
+    assert!(!children.is_empty());
+    let mut alone = Entry::none();
+    alone.children = true;
+    assert!(!alone.is_empty(), "the mark alone plans the number");
+    let mut merged = entry(triggered(&[(3, BlockerChangeKind::Closed)]), true);
+    merged.merge(Entry::children());
+    assert!(merged.children && merged.fan_out);
+    assert_eq!(
+        merged.cause,
+        Some(triggered(&[(3, BlockerChangeKind::Closed)]))
+    );
+    let mut kept = Entry::children();
+    kept.merge(Entry::of(Cause::Sweep));
+    assert!(kept.children);
+    assert_eq!(
+        Entry::children().to_payload("h")["children"],
+        json!({ "id": "h" })
+    );
+}
+
+#[test]
+fn the_settle_repeat_keeps_the_children_mark() {
+    let (base, after) = completion(
+        Some(SettleNeed {
+            fan_out_failed: false,
+            children: true,
+        }),
+        None,
+        now(),
+        SETTLE,
+    );
+    assert_eq!(base, settle_marker(now() + SETTLE, false, true));
+    assert_eq!(base["settle_children"], true);
+    assert_eq!(after, Some(SETTLE));
+    // Due: the repeat carries the mark.
+    let due = Entry::from_payload(&base, now() + SETTLE).entry;
+    let mut expected = repeat(false);
+    expected.children = true;
+    assert_eq!(due, expected);
+    // Not yet due: the mark is set aside with the marker and comes back unchanged.
+    let early = Entry::from_payload(&base, now());
+    assert!(!early.entry.children, "the mark gives nothing yet");
+    let aside = early.aside.expect("the marker is set aside");
+    assert!(aside.settle_children && !aside.settle_fan_out);
+    assert_eq!(aside.payload(), base);
+    // A fresh trigger that overwrote the marker keeps the mark.
+    let overwritten = shallow(&base, &entry(triggered(&[]), false).to_payload("f"));
+    assert!(Entry::from_payload(&overwritten, now()).entry.children);
+}
+
+/// A tracker in [`REPO`], so a close or reopen updates the dependencies [`seed`] lists.
+fn parent_tracker() -> FakeTracker {
+    tracker().with_repository(REPO)
+}
+
+/// Seeds the plan `number` with `value` and `children` as its sub-issues, each linked back.
+fn seed_parent(fake: &FakeTracker, number: u64, open: bool, value: &str, children: &[u64]) {
+    seed(fake, number, open, value, &[]);
+    let read = issue_of(fake, number);
+    fake.add_issue(Issue {
+        issue_type: Some(IssueType::Plan),
+        sub_issues: children.len() as u64,
+        state_reason: (!open).then(|| "completed".to_owned()),
+        ..read
+    });
+    fake.set_links(
+        &IssueNumber(number),
+        children
+            .iter()
+            .map(|child| Link {
+                kind: LinkKind::SubItem,
+                number: *child,
+            })
+            .collect(),
+    );
+    for child in children {
+        fake.set_links(
+            &IssueNumber(*child),
+            vec![Link {
+                kind: LinkKind::Parent,
+                number,
+            }],
+        );
+    }
+}
+
+/// Seeds the child `number` with `value`, closed as completed when not `open`.
+fn seed_child(fake: &FakeTracker, number: u64, open: bool, value: &str) {
+    seed(fake, number, open, value, &[]);
+    if !open {
+        let read = issue_of(fake, number);
+        fake.add_issue(Issue {
+            state_reason: Some("completed".to_owned()),
+            ..read
+        });
+    }
+}
+
+/// The fake's issue `number`, read without a cursor.
+fn issue_of(fake: &FakeTracker, number: u64) -> Issue {
+    block_on(fake.read_issue(IssueNumber(number), None))
+        .unwrap()
+        .issue
+}
+
+/// Polls `future` to its end on the current thread; the fake never waits.
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut future = std::pin::pin!(future);
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(output) => output,
+        std::task::Poll::Pending => panic!("the fake never waits"),
+    }
+}
+
+/// The issue-state and value writes of `number`, in order, by name.
+fn parent_writes(writes: &[FakeWrite], number: u64) -> Vec<String> {
+    writes
+        .iter()
+        .filter_map(|write| match write {
+            FakeWrite::SetIssueState { issue, state } if issue.0 == number => {
+                Some(format!("{state:?}"))
+            }
+            FakeWrite::SetField { issue, option, .. } if issue.0 == number => {
+                Some(option.clone().unwrap_or_default())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+const CLOSED_COMPLETED: &str = "Closed(Completed)";
+
+#[tokio::test]
+async fn a_childs_close_plans_its_parent_which_closes() {
+    let fake = parent_tracker();
+    seed_child(&fake, 8, false, IMPLEMENTING);
+    seed_parent(&fake, 7, true, IMPLEMENTING, &[8]);
+    let rig = rig(fake);
+    let child = rig
+        .evaluator
+        .run(IssueNumber(8), &delivered(&[issues_event("closed", 8)], 8))
+        .await;
+    assert!(!child.retry);
+    assert_eq!(child.fan_out, vec![(IssueNumber(7), Entry::children())]);
+    let parent = rig.evaluator.run(IssueNumber(7), &Entry::children()).await;
+    assert!(!parent.retry);
+    assert_eq!(
+        parent_writes(&rig.fake.writes(), 7),
+        [CLOSED_COMPLETED, DONE]
+    );
+    let line = rig.lines().pop().unwrap();
+    assert_eq!(line["issue_state"], "closed");
+    assert_eq!(line["children"], json!({ "open": 0, "completed": 1 }));
+    assert_eq!(line["fan_out_after"], "done");
+    assert_eq!(
+        parent.settle,
+        Some(SettleNeed {
+            fan_out_failed: false,
+            children: true,
+        })
+    );
+    // The settle repeat finds the parent closed and `done`, and writes nothing more.
+    let (base, _) = completion(parent.settle, None, now(), SETTLE);
+    let again = Entry::from_payload(&base, now() + SETTLE).entry;
+    assert!(again.children);
+    let writes = rig.fake.writes().len();
+    let repeated = rig.evaluator.run(IssueNumber(7), &again).await;
+    assert!(!repeated.retry);
+    assert_eq!(rig.fake.writes().len(), writes);
+}
+
+#[tokio::test]
+async fn closing_the_parent_releases_the_issue_it_alone_blocks() {
+    let fake = parent_tracker();
+    seed_child(&fake, 8, false, IMPLEMENTING);
+    seed_parent(&fake, 7, true, IMPLEMENTING, &[8]);
+    seed(&fake, 9, true, BLOCKED, &[(7, true)]);
+    fake.set_dependencies(
+        &IssueNumber(7),
+        Direction::Blocking,
+        vec![dependency(REPO, 9, true)],
+    );
+    let rig = rig(fake);
+    let child = rig
+        .evaluator
+        .run(IssueNumber(8), &delivered(&[issues_event("closed", 8)], 8))
+        .await;
+    let (parent_number, parent_entry) = child.fan_out[0].clone();
+    let parent = rig.evaluator.run(parent_number, &parent_entry).await;
+    let released = entry(triggered(&[(7, BlockerChangeKind::Closed)]), false);
+    assert_eq!(parent.fan_out, vec![(IssueNumber(9), released.clone())]);
+    let blocked = rig.evaluator.run(IssueNumber(9), &released).await;
+    assert!(!blocked.retry);
+    assert_eq!(
+        rig.fake.field(&IssueNumber(9), &field_source()).as_deref(),
+        Some(QUEUED)
+    );
+}
+
+#[tokio::test]
+async fn a_failed_done_write_after_the_close_finishes_on_retry() {
+    let fake = parent_tracker();
+    seed_child(&fake, 8, false, DONE);
+    seed_parent(&fake, 7, true, IMPLEMENTING, &[8]);
+    seed(&fake, 9, true, BLOCKED, &[(7, true)]);
+    fake.set_dependencies(
+        &IssueNumber(7),
+        Direction::Blocking,
+        vec![dependency(REPO, 9, true)],
+    );
+    fake.fail_next_field_write(&IssueNumber(7), FieldError::Transport("down".to_owned()));
+    let rig = rig(fake);
+    let first = rig.evaluator.run(IssueNumber(7), &Entry::children()).await;
+    assert!(first.retry);
+    assert!(
+        first.fan_out.is_empty(),
+        "a failed attempt fans out nothing"
+    );
+    assert_eq!(parent_writes(&rig.fake.writes(), 7), [CLOSED_COMPLETED]);
+    assert_eq!(rig.lines()[0]["outcome"], "failed");
+
+    // The queue retries the same entry: the parent reads closed, and `done` is written.
+    let retried = rig.evaluator.run(IssueNumber(7), &Entry::children()).await;
+    assert!(!retried.retry);
+    assert_eq!(
+        parent_writes(&rig.fake.writes(), 7),
+        [CLOSED_COMPLETED, DONE]
+    );
+    assert_eq!(
+        retried.fan_out,
+        vec![(
+            IssueNumber(9),
+            entry(triggered(&[(7, BlockerChangeKind::Closed)]), false)
+        )]
+    );
+    assert_eq!(rig.lines()[1]["fan_out_after"], "done");
+}
+
+#[tokio::test]
+async fn a_reopened_child_plans_its_closed_parent_which_reopens() {
+    let fake = parent_tracker();
+    seed_child(&fake, 8, true, DONE);
+    seed_parent(&fake, 7, false, DONE, &[8]);
+    let rig = rig(fake);
+    let child = rig
+        .evaluator
+        .run(
+            IssueNumber(8),
+            &delivered(&[issues_event("reopened", 8)], 8),
+        )
+        .await;
+    assert_eq!(child.fan_out, vec![(IssueNumber(7), Entry::children())]);
+    let parent = rig.evaluator.run(IssueNumber(7), &Entry::children()).await;
+    assert!(!parent.retry);
+    assert_eq!(parent_writes(&rig.fake.writes(), 7), [IMPLEMENTING, "Open"]);
+    assert_eq!(issue_of(&rig.fake, 7).state, "open");
+    assert_eq!(rig.lines().pop().unwrap()["issue_state"], "reopened");
+    // The reopen's own delivery finds an active value and leaves it.
+    let writes = rig.fake.writes().len();
+    rig.evaluator
+        .run(
+            IssueNumber(7),
+            &delivered(&[issues_event("reopened", 7)], 7),
+        )
+        .await;
+    assert_eq!(rig.fake.writes().len(), writes);
+    assert_eq!(
+        rig.fake.field(&IssueNumber(7), &field_source()).as_deref(),
+        Some(IMPLEMENTING)
+    );
 }
 
 /// The plan's body on every issue with a plan package.

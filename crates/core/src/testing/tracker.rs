@@ -72,6 +72,13 @@
 //! after the writes before it landed (a create counts as a create and then a link), and keep each
 //! filed issue out of the next listings with [`FakeTracker::lag_listings`], as GitHub's listing
 //! lags behind a create while reads of the issue see it at once.
+//!
+//! [`Links::read_sub_issues`] lists the seeded issues an issue's sub-issue links name, each with
+//! its state and reason; a linked child that was not seeded is left out, as a child the listing
+//! does not show. [`Issues::set_issue_state`] closes or reopens an issue: it sets its `state`,
+//! `state_reason` and `closed_at`, and the `open` flag of every dependency that names it, and
+//! records [`FakeWrite::SetIssueState`]. [`FakeTracker::fail_next_field_write`] fails the next
+//! [`Fields::set_field`] of an issue once, and no read.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
@@ -85,16 +92,18 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckSuite, CodeOwners, Collaborators, CombinedStatus,
     Comment, CommentEdits, Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead,
-    IssueType, Issues, Link, LinkKind, Links, Login, MergeOutcome, Merged, Merges, ParentIssue,
-    PullDetail, Reactions, RepoRole, RequestedReviewers, Review, ReviewComment, ReviewThread,
-    Reviews, Statuses, SubItem, TrackerBase, is_bot,
+    IssueState, IssueType, Issues, Link, LinkKind, Links, Login, MergeOutcome, Merged, Merges,
+    ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, ReviewComment,
+    ReviewThread, Reviews, Statuses, SubIssue, SubItem, TrackerBase, is_bot,
 };
-use mintswarm_domain::tracker::{ArtifactReads, Assignee, AssignmentReason, Assignments};
+use mintswarm_domain::tracker::{
+    ArtifactReads, Assignee, AssignmentReason, Assignments, CloseReason,
+};
 use mintswarm_domain::tracker::{CommentReads, FieldHistory, ReviewApprovals, ThreadWrites};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    AssignedEvent, CheckRunContent, CheckRunState, IssueList, IssueQuery, IssueState, PullState,
-    PullSummary, Token, is_commit_id, releasable,
+    AssignedEvent, CheckRunContent, CheckRunState, IssueList, IssueQuery, PullState, PullSummary,
+    Token, is_commit_id, releasable,
 };
 
 use crate::executor::reconcile::NamedFieldReads;
@@ -165,6 +174,11 @@ pub enum FakeWrite {
     LinkSubItem {
         parent: IssueNumber,
         child: IssueNumber,
+    },
+    /// [`Issues::set_issue_state`].
+    SetIssueState {
+        issue: IssueNumber,
+        state: IssueState,
     },
     /// [`Links::link_dependency`]: `issue` is blocked by `blocker`.
     LinkBlockedBy {
@@ -366,6 +380,8 @@ struct State {
     /// The issues whose reads hit a rate limit, with the host's wait.
     rate_limited: HashMap<IssueNumber, Option<Duration>>,
     field_errors: HashMap<IssueNumber, FieldError>,
+    /// The issues whose next field write fails, once, with the error it fails with.
+    failing_field_writes: HashMap<IssueNumber, FieldError>,
     /// The labels conflicts a role's field reads as, until it is written.
     conflicts: HashMap<(IssueNumber, FieldSource), Vec<String>>,
     /// The scripted value changes, applied one after each read of the field; `None` clears.
@@ -715,6 +731,7 @@ impl FakeTracker {
                 unreadable: HashSet::new(),
                 rate_limited: HashMap::new(),
                 field_errors: HashMap::new(),
+                failing_field_writes: HashMap::new(),
                 conflicts: HashMap::new(),
                 field_changes: HashMap::new(),
                 field_histories: HashMap::new(),
@@ -779,6 +796,15 @@ impl FakeTracker {
     #[must_use]
     pub fn with_statuses<'a>(self, names: impl IntoIterator<Item = &'a str>) -> Self {
         self.state().known_statuses = Some(names.into_iter().map(str::to_owned).collect());
+        self
+    }
+
+    /// The tracker naming `repository` (`owner/name`) as its own, in place of
+    /// [`FAKE_REPOSITORY`]: the repository of the dependencies it links and of the sub-issues it
+    /// lists, and the one whose dependencies a close or reopen updates.
+    #[must_use]
+    pub fn with_repository(self, repository: &str) -> Self {
+        self.state().repository = repository.to_owned();
         self
     }
 
@@ -871,6 +897,14 @@ impl FakeTracker {
     /// Makes every read of `issue` hit a rate limit, with the host's `wait`.
     pub fn rate_limited(&self, issue: &IssueNumber, wait: Duration) {
         self.state().rate_limited.insert(issue.clone(), Some(wait));
+    }
+
+    /// Makes the next [`Fields::set_field`] of `issue` fail with `error`, once; reads and later
+    /// writes are served.
+    pub fn fail_next_field_write(&self, issue: &IssueNumber, error: FieldError) {
+        self.state()
+            .failing_field_writes
+            .insert(issue.clone(), error);
     }
 
     /// Makes every field read and write of `issue` fail with `error`.
@@ -1335,7 +1369,8 @@ impl Listing for FakeTracker {
                     .is_none_or(|(since, updated)| updated >= since)
             })
             .filter(|issue| {
-                query.state == IssueState::All || issue.state.eq_ignore_ascii_case("open")
+                query.state == mintswarm_github::IssueState::All
+                    || issue.state.eq_ignore_ascii_case("open")
             })
             .filter(|issue| {
                 query.labels.iter().all(|wanted| {
@@ -1494,6 +1529,42 @@ impl Issues for FakeTracker {
             operation: "set_issue_type",
         })
     }
+
+    /// Closes or reopens `issue`: its `state`, its `state_reason` (`reopened` on a reopen, as
+    /// GitHub gives it) and its `closed_at`, and the `open` flag of every dependency that names
+    /// it; records the write even when the issue was already in the state.
+    async fn set_issue_state(&self, issue: IssueNumber, to: IssueState) -> Result<(), Self::Error> {
+        let mut state = self.state();
+        state.issue(&issue)?;
+        let now = state.now.clone();
+        let (open, reason) = match to {
+            IssueState::Open => (true, "reopened"),
+            IssueState::Closed(CloseReason::Completed) => (false, "completed"),
+            IssueState::Closed(CloseReason::NotPlanned) => (false, "not_planned"),
+            IssueState::Closed(CloseReason::Duplicate) => (false, "duplicate"),
+        };
+        if let Some((held, _)) = state.issues.get_mut(&issue) {
+            held.state = if open { "open" } else { "closed" }.to_owned();
+            held.state_reason = Some(reason.to_owned());
+            held.closed_at = (!open).then(|| now.clone());
+        }
+        let repository = state.repository.clone();
+        let held = &mut *state;
+        for dependency in held
+            .blocked_by
+            .values_mut()
+            .chain(held.blocking.values_mut())
+            .flatten()
+            .filter(|d| d.number == issue && d.repository.eq_ignore_ascii_case(&repository))
+        {
+            dependency.open = open;
+        }
+        state.updated.insert(issue.clone(), now);
+        state
+            .writes
+            .push(FakeWrite::SetIssueState { issue, state: to });
+        Ok(())
+    }
 }
 
 impl Links for FakeTracker {
@@ -1581,6 +1652,27 @@ impl Links for FakeTracker {
             .get(&issue)
             .cloned()
             .unwrap_or_default())
+    }
+
+    /// The seeded issues `issue`'s sub-issue links name, in link order, each in the fake's
+    /// repository; a linked child that was not seeded is left out.
+    async fn read_sub_issues(&self, issue: IssueNumber) -> Result<Vec<SubIssue>, Self::Error> {
+        let state = self.state();
+        state.issue(&issue)?;
+        Ok(state
+            .links
+            .get(&issue)
+            .into_iter()
+            .flatten()
+            .filter(|link| link.kind == LinkKind::SubItem)
+            .filter_map(|link| state.issues.get(&IssueNumber(link.number)))
+            .map(|(child, _)| SubIssue {
+                repository: state.repository.clone(),
+                number: child.number.clone(),
+                open: child.state.eq_ignore_ascii_case("open"),
+                state_reason: child.state_reason.clone(),
+            })
+            .collect())
     }
 }
 
@@ -1903,6 +1995,9 @@ impl Fields for FakeTracker {
     ) -> Result<(), FieldError> {
         let mut state = self.state();
         state.field_check(&issue)?;
+        if let Some(error) = state.failing_field_writes.remove(&issue) {
+            return Err(error);
+        }
         if let Some(name) = option
             && !field.options.iter().any(|known| known == name)
         {

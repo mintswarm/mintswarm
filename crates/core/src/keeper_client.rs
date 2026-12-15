@@ -29,8 +29,9 @@
 //!
 //! For filing a decomposition's children it is the tracker the `file_tickets` built-in runs on:
 //! [`Issues`] (an issue read, a child created with its type and labels, read back and linked
-//! under its parent, and a type set), [`Links`] (links and dependencies read, an existing issue
-//! linked as a sub-issue, and a blocker added), [`ArtifactReads`] and the sweep's [`Listing`].
+//! under its parent, a type set, and an issue closed or reopened), [`Links`] (links,
+//! dependencies and sub-issues with their states read, an existing issue linked as a sub-issue,
+//! and a blocker added), [`ArtifactReads`] and the sweep's [`Listing`].
 //! The issue types come from the kinds [`KeeperClient::with_kinds`] gives; without them an issue
 //! read has no type and a create is refused before any request. Every one of these calls mints a
 //! token for [`write_permissions`](KeeperClient::write_permissions), which every filing write
@@ -47,8 +48,8 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::project::Location;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
-    Comment, Cursor, Dependency, Direction, Issue, IssueRead, IssueType, Issues, Link, Links,
-    Login, ParentIssue, RepoRole, SubItem, TrackerBase,
+    Comment, Cursor, Dependency, Direction, Issue, IssueRead, IssueState, IssueType, Issues, Link,
+    Links, Login, ParentIssue, RepoRole, SubIssue, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
@@ -715,6 +716,19 @@ impl Issues for KeeperClient {
             .await
             .map_err(KeeperError::Tracker)
     }
+
+    /// Closes or reopens `issue` as the keeper, with one PATCH of its state.
+    async fn set_issue_state(
+        &self,
+        issue: IssueNumber,
+        state: IssueState,
+    ) -> Result<(), Self::Error> {
+        let token = self.write_token().await?;
+        self.writes
+            .set_issue_state(&token, issue, state)
+            .await
+            .map_err(tracker)
+    }
 }
 
 impl Links for KeeperClient {
@@ -762,6 +776,14 @@ impl Links for KeeperClient {
         let token = self.write_token().await?;
         self.reads
             .read_dependencies(&token, issue, direction)
+            .await
+            .map_err(tracker)
+    }
+
+    async fn read_sub_issues(&self, issue: IssueNumber) -> Result<Vec<SubIssue>, Self::Error> {
+        let token = self.write_token().await?;
+        self.reads
+            .read_sub_issues(&token, issue)
             .await
             .map_err(tracker)
     }

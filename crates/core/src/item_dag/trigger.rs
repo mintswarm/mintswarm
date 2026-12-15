@@ -13,7 +13,9 @@
 //!   fan-out, so its evaluation reads the issues it blocks. A dependency change gives the blocked
 //!   issue, with the blocker, its repository and the change as its cause, so a blocker in
 //!   another repository is named as one too. Only blocked issues in the plane's own repository
-//!   get one.
+//!   get one. A sub-issue change gives the parent, when it is in the plane's own repository,
+//!   the children mark, so its evaluation reads a decomposed parent's children even when the
+//!   parent is closed; the child keeps its reconcile alone.
 //! - **The pick-up.** The write that sets an issue to `queued`, by anyone but the keeper, gives
 //!   that issue an entry, merged into the target its delivery already names, which the rule then
 //!   evaluates with no step of the session's own; it reads the raw payload for a field's name and
@@ -131,7 +133,9 @@ pub struct PickUp<'a> {
 /// State-sync's entries are merged into their numbers' targets in `repository`: a close or
 /// reopen of the issue, marked for fan-out, with a triggered cause that carries no blocker
 /// change; a dependency change on a blocked issue in `repository`, with the blocking issue added
-/// or removed as its cause, named with its own repository; and, with `pick_up` given, the
+/// or removed as its cause, named with its own repository; a `sub_issues` delivery on its
+/// parent side in `repository`, with [`Entry::children`], while the child side gets no entry;
+/// and, with `pick_up` given, the
 /// write that sets an issue to `queued`, whose `field_added` or `labeled` already names the
 /// issue's target.
 pub fn reduce(delivery: &Normalised, repository: &str, pick_up: Option<PickUp<'_>>) -> Vec<Target> {
@@ -173,7 +177,15 @@ pub fn reduce(delivery: &Normalised, repository: &str, pick_up: Option<PickUp<'_
                 .subject
                 .as_ref()
                 .map_or("", |subject| subject.repository.as_str());
-            targets.sides(repository, sub_issue_sides(&delivery.payload, given));
+            let [parent, child] = sub_issue_sides(&delivery.payload, given);
+            let parent_here = parent
+                .as_ref()
+                .filter(|(named, number)| *number != 0 && named.eq_ignore_ascii_case(repository))
+                .map(|(_, number)| IssueNumber(*number));
+            targets.sides(repository, [parent, child]);
+            if let Some(parent) = parent_here {
+                targets.merge(ItemRef::new(repository, parent), Entry::children());
+            }
         }
         _ => {}
     }

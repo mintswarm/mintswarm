@@ -344,6 +344,51 @@ pub struct Dependency {
     pub open: bool,
 }
 
+/// The state [`Issues::set_issue_state`] puts an issue in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueState {
+    /// Open, or reopened when it was closed.
+    Open,
+    /// Closed, for the reason given.
+    Closed(CloseReason),
+}
+
+/// Why an issue is closed, as [`IssueState::Closed`] gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseReason {
+    /// Its work is done.
+    Completed,
+    /// It will not be done: the tracker's [`NOT_PLANNED`].
+    NotPlanned,
+    /// Another issue holds it: the tracker's [`DUPLICATE`].
+    Duplicate,
+}
+
+/// A sub-issue of an issue, as [`Links::read_sub_issues`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubIssue {
+    /// The sub-issue's repository, in `owner/name` form.
+    pub repository: String,
+    pub number: IssueNumber,
+    /// Whether the sub-issue is still open.
+    pub open: bool,
+    /// Why the sub-issue is in its state, as [`Issue::state_reason`] holds it.
+    pub state_reason: Option<String>,
+}
+
+impl SubIssue {
+    /// Whether the sub-issue is closed with its work done: closed, and not as [`NOT_PLANNED`]
+    /// or [`DUPLICATE`], as [`Issue::closed_without_completion`] reads a closed issue.
+    pub fn completed(&self) -> bool {
+        !self.open
+            && !self.state_reason.as_deref().is_some_and(|reason| {
+                reason.eq_ignore_ascii_case(NOT_PLANNED) || reason.eq_ignore_ascii_case(DUPLICATE)
+            })
+    }
+}
+
 /// The error every tracker capability but [`Fields`] shares, so a [`Tracker`] has one error.
 pub trait TrackerBase: Send + Sync {
     type Error: std::error::Error + Send + Sync + 'static;
@@ -375,6 +420,14 @@ pub trait Issues: TrackerBase {
         issue: IssueNumber,
         kind: IssueType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Puts `issue` in `state`: closes it for the reason given, or reopens it. An issue already
+    /// in that state succeeds.
+    fn set_issue_state(
+        &self,
+        issue: IssueNumber,
+        state: IssueState,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
 /// An issue's links to other issues and its dependencies.
@@ -405,6 +458,12 @@ pub trait Links: TrackerBase {
         issue: IssueNumber,
         direction: Direction,
     ) -> impl Future<Output = Result<Vec<Dependency>, Self::Error>> + Send;
+
+    /// The sub-issues of `issue`, open and closed, each with its state.
+    fn read_sub_issues(
+        &self,
+        issue: IssueNumber,
+    ) -> impl Future<Output = Result<Vec<SubIssue>, Self::Error>> + Send;
 }
 
 /// Linking pull requests to issues.

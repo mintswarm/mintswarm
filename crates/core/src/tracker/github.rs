@@ -33,6 +33,8 @@
 //! written. An error for which [`FieldError::should_resolve_again`] holds makes the tracker forget
 //! the id it used, so the next call resolves it again.
 //!
+//! An issue is closed or reopened with one PATCH of its state, under the same token.
+//!
 //! An issue is typed by [`write_issue_type`]: the kind's issue type, from the reads' [`Kinds`],
 //! set with one PATCH and checked against GitHub's answer. A kind the mapping does not name, and
 //! kinds read from labels, are refused before any request.
@@ -54,9 +56,10 @@ use mintswarm_domain::retry::{Exhausted, Failure};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
     CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
-    Direction, Fields, Issue, IssueRead, IssueType, Issues, KindSource, Kinds, Link, Links, Login,
-    MergeOutcome, Merges, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review,
-    ReviewComment, ReviewThread, Reviews, Statuses, SubItem, TrackerBase,
+    Direction, Fields, Issue, IssueRead, IssueState, IssueType, Issues, KindSource, Kinds, Link,
+    Links, Login, MergeOutcome, Merges, ParentIssue, PullDetail, Reactions, RepoRole,
+    RequestedReviewers, Review, ReviewComment, ReviewThread, Reviews, Statuses, SubIssue, SubItem,
+    TrackerBase,
 };
 use mintswarm_domain::tracker::{CommentReads, FieldHistory, ReviewApprovals, ThreadWrites};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
@@ -454,6 +457,20 @@ impl<T: InstallationTokens> Issues for GitHubTracker<T> {
         let token = self.token().await?;
         write_issue_type(&self.clients.writes, &token, issue, name).await
     }
+
+    /// Closes or reopens `issue` with one PATCH, under the decision-write token.
+    async fn set_issue_state(
+        &self,
+        issue: IssueNumber,
+        state: IssueState,
+    ) -> Result<(), Self::Error> {
+        let token = self.token().await?;
+        Ok(self
+            .clients
+            .writes
+            .set_issue_state(&token, issue, state)
+            .await?)
+    }
 }
 
 impl<T: InstallationTokens> Links for GitHubTracker<T> {
@@ -493,6 +510,11 @@ impl<T: InstallationTokens> Links for GitHubTracker<T> {
             .reads
             .read_dependencies(&token, issue, direction)
             .await?)
+    }
+
+    async fn read_sub_issues(&self, issue: IssueNumber) -> Result<Vec<SubIssue>, Self::Error> {
+        let token = self.token().await?;
+        Ok(self.clients.reads.read_sub_issues(&token, issue).await?)
     }
 }
 
