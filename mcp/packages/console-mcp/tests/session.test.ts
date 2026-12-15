@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { create } from "@bufbuild/protobuf";
+import { Code, ConnectError } from "@connectrpc/connect";
 import {
   ReleaseDirectiveResponseSchema,
   type AcknowledgeDirectiveRequest,
@@ -122,6 +123,43 @@ describe("the session identity and restarts", () => {
     expect(on.scheduler.delay("hold-limit")).toBe(
       holdLimitSeconds(LIMITS, "JOB_KIND_REVIEW") * 1000,
     );
+  });
+
+  it("a failed start renewal is retried every interval until one answers", async () => {
+    const root = temporaryRoot();
+    const first = await session({ fake, root, identity: PARENT });
+    await acknowledgeImplement(first);
+    await first.close();
+
+    fake.reset();
+    const unavailable = { error: new ConnectError("the plane is down", Code.Unavailable) };
+    fake.queue("renewDirectives", unavailable, unavailable, {
+      value: renewal({ held: [fence("1", "a1", 1n)] }),
+    });
+    const second = await session({ fake, root, identity: PARENT, start: false });
+    await expect(second.console.leases.start()).rejects.toThrow();
+    expect(second.scheduler.delay("renewal")).toBe(20_000);
+    expect(second.scheduler.delay("hold-limit")).toBeUndefined();
+
+    await second.scheduler.fire("renewal");
+    expect(second.scheduler.delay("renewal")).toBe(20_000);
+    expect(second.console.leases.fence("1")).toBeUndefined();
+
+    await second.scheduler.fire("renewal");
+    expect(second.console.leases.fence("1")).toEqual({ job: "1", attempt: "a1", leaseEpoch: 1n });
+    expect(second.scheduler.delay("hold-limit")).toBeDefined();
+    const sent = fake
+      .callsOf("renewDirectives")
+      .map((call) => (call.request as RenewDirectivesRequest).fences.length);
+    expect(sent).toEqual([0, 0, 0]);
+    const slots = new Set(second.scheduler.events.map((event) => event.slot));
+    expect([...slots].sort()).toEqual(["hold-limit", "renewal"]);
+  });
+
+  it("a start renewal that answers with nothing held leaves no timer armed", async () => {
+    const on = await session({ fake, root: temporaryRoot(), identity: PARENT });
+    expect(on.scheduler.delay("renewal")).toBeUndefined();
+    expect(on.scheduler.delay("hold-limit")).toBeUndefined();
   });
 
   it("a restart does not re-adopt a given-up fence", async () => {

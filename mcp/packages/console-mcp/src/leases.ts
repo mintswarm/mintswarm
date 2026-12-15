@@ -28,6 +28,12 @@ export interface Scheduler {
   disarm(slot: Slot): void;
 }
 
+/**
+ * The longest delay a Node timer takes, 2^31 - 1 ms: a longer one would fire at once. A capped
+ * timer fires early, and the slot's owner arms it again for what is left.
+ */
+const MAX_DELAY_MS = 2_147_483_647;
+
 /** The scheduler over the system clock; its timers do not keep the process alive. */
 export const systemScheduler: Scheduler = (() => {
   const timers = new Map<Slot, NodeJS.Timeout>();
@@ -40,7 +46,7 @@ export const systemScheduler: Scheduler = (() => {
           timers.delete(slot);
           void run();
         },
-        Math.max(0, delayMs),
+        Math.min(MAX_DELAY_MS, Math.max(0, delayMs)),
       );
       timer.unref();
       timers.set(slot, timer);
@@ -153,6 +159,8 @@ export class Leases {
   /** The deadline the hold-limit slot is armed for, or undefined when it is not armed. */
   private holdLimitAt: number | undefined;
   private stopped = false;
+  /** Whether the start renewal failed and no renewal has answered since. */
+  private startPending = false;
 
   constructor(options: LeasesOptions) {
     this.session = options.session;
@@ -180,7 +188,21 @@ export class Leases {
    * up, then arms the timers. Throws when the plane does not answer.
    */
   async start(): Promise<void> {
-    const answer = await this.renew([]);
+    let answer: RenewDirectivesResponse;
+    try {
+      answer = await this.renew([]);
+    } catch (error) {
+      // The renewal slot retries it every interval until a renewal answers.
+      this.startPending = true;
+      this.rearm();
+      throw error;
+    }
+    this.started(answer);
+  }
+
+  /** Ends the start once a renewal answers: drops the record's holds the plane does not list. */
+  private started(answer: RenewDirectivesResponse): void {
+    this.startPending = false;
     const listed = new Set(answer.held.map((fence) => fence.job));
     for (const job of this.record.holds().keys()) {
       if (!listed.has(job) && !this.held.has(job)) {
@@ -402,7 +424,7 @@ export class Leases {
     if (this.stopped) {
       return;
     }
-    if (this.held.size === 0) {
+    if (this.held.size === 0 && !this.startPending) {
       this.scheduler.disarm("renewal");
       this.scheduler.disarm("hold-limit");
       this.renewalArmed = false;
@@ -414,6 +436,9 @@ export class Leases {
       const intervalMs = (this.renewAfterSeconds ?? DEFAULT_RENEW_AFTER_SECONDS) * 1000;
       this.renewalArmed = true;
       this.scheduler.arm("renewal", intervalMs, () => this.tick());
+    }
+    if (this.held.size === 0) {
+      return;
     }
     const next = Math.min(...[...this.held.values()].map((held) => held.deadline));
     if (next !== this.holdLimitAt) {
@@ -435,7 +460,10 @@ export class Leases {
     const fences = [...this.held.values()].map((held) => held.fence);
     let answered = true;
     try {
-      await this.renew(fences);
+      const answer = await this.renew(fences);
+      if (this.startPending) {
+        this.started(answer);
+      }
     } catch {
       answered = false;
     }
@@ -455,12 +483,16 @@ export class Leases {
   /** Gives up every fence past its deadline. */
   private expireDue(): void {
     const now = this.scheduler.now();
-    for (const held of [...this.held.values()]) {
-      if (held.deadline <= now) {
-        this.expire(held.fence);
-      }
+    const due = [...this.held.values()].filter((held) => held.deadline <= now);
+    for (const held of due) {
+      this.expire(held.fence);
     }
     this.rearm();
+    if (due.length > 0) {
+      // A release waiting on a fence just given up reads its hold-limit release now, before a
+      // renewal can prune it.
+      this.wake({ answered: false });
+    }
   }
 
   /** Gives `fence` up and starts its `timed_out` release. */

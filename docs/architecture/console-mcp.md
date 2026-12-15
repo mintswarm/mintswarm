@@ -5,7 +5,7 @@ The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a per
 ## Where it lives
 
 - [`mcp/packages/console-mcp/src/main.ts`](../../mcp/packages/console-mcp/src/main.ts): the launch, which gathers the process's values, composes the server with `startConsole`, connects it on stdio and starts the leases.
-- [`mcp/packages/console-mcp/src/plane.ts`](../../mcp/packages/console-mcp/src/plane.ts): `planeUrl`, the address check, and `createClients`, the `ObserveService` and `ControlService` clients over one gRPC transport; `createObserveClient` gives the observe client alone.
+- [`mcp/packages/console-mcp/src/plane.ts`](../../mcp/packages/console-mcp/src/plane.ts): `planeUrl`, the address check, and `createClients`, the `ObserveService` and `ControlService` clients over one gRPC transport.
 - [`mcp/packages/console-mcp/src/tools.ts`](../../mcp/packages/console-mcp/src/tools.ts): the observe tool table and `inputSchema`, which derives each tool's input schema from its request message.
 - [`mcp/packages/console-mcp/src/directives.ts`](../../mcp/packages/console-mcp/src/directives.ts): the directive tools, with their own schemas, retries and reports.
 - [`mcp/packages/console-mcp/src/leases.ts`](../../mcp/packages/console-mcp/src/leases.ts): `Leases`, the held fences with renewal, adoption, the given-up set and the hold limit, and the `Scheduler` with its two timers.
@@ -28,9 +28,9 @@ Otherwise it takes its working directory as the root and, in order:
 1. reads the hold limits by running `mintswarm-runner --work-dir build/runner tool wall-clock`, the binary found through `MSW_BIN_DIR` (see [Hold limit](#hold-limit));
 2. reads its parent process and loads or creates its identity record (see [Session identity](#session-identity));
 3. connects on stdio;
-4. makes one `RenewDirectives` call with no fences, which re-adopts the leases the plane says it holds (see [Renewal](#renewal)).
+4. makes one `RenewDirectives` call with no fences, which re-adopts the leases the plane says it holds (see [Renewal](#renewal)); when it fails, the renewal timer tries it again every interval until a renewal answers.
 
-A failure of any of these after the address check is one line on stderr, and the server goes on: without hold limits it takes no directive, without a parent identity it keeps no record, and a failed start renewal re-adopts nothing.
+A failure of any of these after the address check is one line on stderr, and the server goes on: without hold limits it takes no directive, without a parent identity it keeps no record, and a failed start renewal re-adopts nothing until a later renewal answers.
 
 ## Observe tools
 
@@ -101,7 +101,7 @@ A failed renewal keeps the fences and is tried again an interval later. A freshl
 
 A fence is given up when a release of it succeeds or when its hold limit passes. A given-up fence is never renewed or adopted again, also after a restart; it leaves the given-up set once a renewal's `held` no longer lists it.
 
-The console MCP runs exactly two timers, renewal and the hold limit, through its `Scheduler`. It has no polling loop: every tool answers from calls made for that call.
+The console MCP runs exactly two timers, renewal and the hold limit, through its `Scheduler`; a delay past 2^31 - 1 ms is capped, and the timer is armed again for what is left. It has no polling loop: every tool answers from calls made for that call.
 
 ## Hold limit
 

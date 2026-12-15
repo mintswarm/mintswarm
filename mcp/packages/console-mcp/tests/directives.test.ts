@@ -18,6 +18,7 @@ import { DirectiveSchema, DirectiveState } from "@gen/mintswarm/control/v1/resou
 import { JobKind } from "@gen/mintswarm/job/v1/job_pb";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Fence } from "../src/identity.js";
+import { systemScheduler } from "../src/leases.js";
 import { readLimits, type Limits } from "../src/limits.js";
 import { FakeObserve, planeError, type Answer } from "./fake-observe.js";
 import {
@@ -371,6 +372,34 @@ describe("the directive tools", () => {
     expect(timedOut.result.case).toBe("timedOut");
   });
 
+  it("a release whose fence the hold limit took reports it while another fence is held", async () => {
+    const on = await session();
+    const implement = fence("1", "a1", 1n);
+    const review = fence("2", "a2", 1n);
+    await acknowledge(on, implement, JobKind.IMPLEMENT);
+    await acknowledge(on, review, JobKind.REVIEW);
+    fake.queue("releaseDirective", UNAVAILABLE, {
+      value: create(ReleaseDirectiveResponseSchema, {
+        directive: create(DirectiveSchema, { job: { job: "1" } }),
+      }),
+    });
+    const pending = on.call("directive_release", { job: "1", abandoned: {} });
+    await until(() => fake.callsOf("releaseDirective").length === 1);
+    on.scheduler.time += 30_000;
+    await on.scheduler.fire("hold-limit");
+    // The next renewal no longer lists the given-up fence, so it prunes it.
+    fake.queue("renewDirectives", { value: renewal({ renewed: [review], held: [review] }) });
+    await on.scheduler.fire("renewal");
+    const result = await pending;
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.text)).toEqual({
+      hold_limit: { released: true, directive: { job: { job: "1" } } },
+      lease: "unknown",
+    });
+    expect(fake.callsOf("releaseDirective")).toHaveLength(2);
+    expect(on.console.leases.fence("2")).toEqual(fenceOf(review));
+  });
+
   it("renewal runs every renew_after_seconds and drops a revoked fence", async () => {
     const on = await session();
     const first = fence("1", "a1", 1n);
@@ -494,6 +523,18 @@ describe("the directive tools", () => {
     await on.console.leases.releasing(fenceOf(first));
     const slots = new Set(on.scheduler.events.map((event) => event.slot));
     expect([...slots].sort()).toEqual(["hold-limit", "renewal"]);
+  });
+
+  it("systemScheduler caps a delay past what a Node timer takes", async () => {
+    let fired = false;
+    systemScheduler.arm("hold-limit", 3_000_000_000, () => {
+      fired = true;
+      return Promise.resolve();
+    });
+    await settle();
+    await settle();
+    systemScheduler.disarm("hold-limit");
+    expect(fired).toBe(false);
   });
 
   it("src has no timer outside the scheduler", () => {
