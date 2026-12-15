@@ -258,6 +258,14 @@ An early adopter installs it from the release's plugin archive instead, as secti
 3. Ask Claude to call the tool, for example "call the mintswarm-session runner_status tool", and check that it answers. `runner_status` is a tool of the server, not a slash command.
 4. After a rebuild of the bundle, reconnect the server from `/mcp`.
 
+### Event delivery
+
+Events reach the session only through the `mintswarm-session` plugin.
+
+- A session opts in with `/msw-events toasts|prompts on|off`, or with `MSW_SESSION_EVENTS` in headless and SDK runs.
+- The plugin's rules decide what each event becomes, a toast for the person, a prompt for the agent or nothing. `docs/architecture/session-plugin.md` describes the rules.
+- A gap notice, a toast for the person and, with prompts on, a prompt line for the agent, means events were lost. The session then sweeps GitHub for the period the notice names.
+
 ### Job agents
 
 A stage agent reaches the memory tools of its own job and step through a per-job agent, `.claude/agents/msw-job-<job id>--<stage>.md`, which `tool job-agent` writes under the directory its `--worktree` names. The file is git-ignored, and `tool render-agents` and `tool check sync` leave it alone. Render the committed agents with the Rust `tool render-agents` while a job is bound: `render-agents.py` would report the per-job files as orphans, or delete them.
