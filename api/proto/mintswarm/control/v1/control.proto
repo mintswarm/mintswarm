@@ -232,6 +232,6 @@ message ReleaseDirectiveResponse {
   // state and with no lease fields.
   Directive directive = 1;
   // The directives the release granted to the session. It stays empty until
-  // releases grant jobs (#1798).
+  // published releases grant jobs (#1799).
   repeated Directive granted = 2;
 }
