@@ -1,0 +1,442 @@
+# Permissions
+
+Each pipeline agent declares agent capabilities within a ceiling that the maintainers own at the definitions location. Permission grants refine those capabilities, one file per rule, at the settings location. The runner decides every tool call against the policy built from them. A shell use that no rule settles becomes a permission request, an interaction job that suspends the attempt until a person answers it. mintswarm changes a location only through PRs bound to a person: the keeper reports the advisory settings check on every PR into a branch that holds a location, and never merges its own PRs while that check fails, so mintswarm cannot change the ceiling. People's own merges are never blocked. This document describes the homes, agent capabilities, the ceiling, permission grants and their matchers, the effective policy, the pinned policy, interception for Claude Code and Codex, permission requests, change authorisations and the two change flows, the settings check, the keeper's merge rule, the post-merge check and protection. The design is [#630](https://github.com/mintswarm/mintswarm/issues/630), §§1–13; the locations themselves are described in [The project record](projects.md#the-record) and [The project's trackers](project-trackers.md#the-settings-location), and the loader in [Pipelines](pipelines.md).
+
+**Status.** The four capability names, the `capabilities` key of a stage file's frontmatter and the runner's mapping of capabilities to Claude Code tools are built, in [`crates/runner/src/harness/render.rs`](../../crates/runner/src/harness/render.rs) and [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs). Everything else is planned, and each section names the issue that builds it.
+
+## Where it lives
+
+Built:
+
+- [`crates/runner/src/harness/render.rs`](../../crates/runner/src/harness/render.rs): `Capability` and the stage frontmatter reader.
+- [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs): `tools`, the mapping of each capability to Claude Code tools.
+
+Planned:
+
+- `domain::permissions` in `crates/domain`: `Capability`, moved there, the shell lexer, matchers, canonical forms, cover and rule file names ([#1857](https://github.com/mintswarm/mintswarm/issues/1857)); the ceiling, rule and policy types, `build_policy` and `Policy::decide` ([#1858](https://github.com/mintswarm/mintswarm/issues/1858)).
+- The schemas under `api/schemas/permissions/v1/` ([#1858](https://github.com/mintswarm/mintswarm/issues/1858)).
+- The stage frontmatter reader, moved into `crates/config` ([#1860](https://github.com/mintswarm/mintswarm/issues/1860)).
+- The ceiling and permission tree homes in `crates/config/src/homes.rs`, and `LocationReader::list` ([#1859](https://github.com/mintswarm/mintswarm/issues/1859)).
+- The policy build at pin, and `--settings` on the gate ([#1861](https://github.com/mintswarm/mintswarm/issues/1861)).
+- `domain::permissions::settings_check`, with its fact gathering beside `crates/core/src/keeper/checks.rs` ([#1862](https://github.com/mintswarm/mintswarm/issues/1862)).
+- The answer table, narrowing, the raw-allow test, `scrub_tokens` and `item_permission_rules` ([#1869](https://github.com/mintswarm/mintswarm/issues/1869)).
+- `mintswarm-runner tool permission-hook` and the job MCP's `permission_prompt` ([#1870](https://github.com/mintswarm/mintswarm/issues/1870)).
+- The change authorisation type in `crates/domain` ([#1872](https://github.com/mintswarm/mintswarm/issues/1872)).
+
+## Homes
+
+**Status** (planned, [#1859](https://github.com/mintswarm/mintswarm/issues/1859)).
+
+| Content | Location | Path under the location | Owner (CODEOWNERS) |
+| --- | --- | --- | --- |
+| The ceiling | definitions | `ceiling.yaml` | maintainers only |
+| Agent capabilities (planned, [#1585](https://github.com/mintswarm/mintswarm/issues/1585); the interim stage-file source, [#1860](https://github.com/mintswarm/mintswarm/issues/1860)) | definitions | `pipelines/**` (agent `capabilities`), a pipeline pack, or until [#1415](https://github.com/mintswarm/mintswarm/issues/1415) `stages.md` and `stages/**` | as those files |
+| Permission grants | settings | `permissions/<agent>/<capability>/<name>.yaml` | maintainers |
+| Other factory settings | settings | `settings.yaml`, `mappings/`, `trust.yaml`, `repository-settings/`; for this project the transitional `config.yaml` | as those files |
+
+**The ceiling's home.** `crates/config/src/homes.rs` has `DocumentKind::Ceiling`, one of the seven entries of `ALL`: its template is `ceiling.yaml`, its location `Definitions`, its scope `Project` and its prefix `["ceiling"]`, with the rows `ceiling.version`, `ceiling.capabilities`, `ceiling.deny`, `ceiling.credentials` and `ceiling.network`. The ceiling is a loader document: `load_project_config` loads it as an `OptionalDocument`, and `pin_item` records it in `job_config` like every other document. A `ceiling:` block anywhere else is refused, and the error names its home. `split` and `Transitional::new` refuse a `ceiling` or a `permissions` key in the transitional `config.yaml`.
+
+**The permission tree** is not a loader document. It is a file-tree home in `TREE_HOMES`, `("permissions", LocationKind::Settings, "permissions/<agent>/<capability>/<name>.yaml")`. Only the policy build reads it ([The pinned policy](#the-pinned-policy)), and it is not recorded in `job_config`. A `permissions` key in any document is refused.
+
+**Listing.** `LocationReader::list(location, commit, dir) -> Vec<RepoPath>` lists a directory at a commit:
+
+| Implementor | Where | How it lists |
+| --- | --- | --- |
+| `GitLocationReader` | `crates/runner/src/exec/git/location.rs` | `git ls-tree -r` |
+| `WorkingTreeReader` | `crates/runner/src/tool/project_setup/working_tree.rs` | a directory walk |
+| `KeeperLocations` | `crates/core/src/keeper_client.rs` | `list_tree_at`, beside `read_file_at` |
+| `HostedLocations` | `crates/core/src/pins.rs` | through `PinHost::list_files` |
+| `PinnedLocations` | `crates/core/src/field_maps.rs` | the recorded rows' paths, which hold no grants |
+| Test fakes | `crates/config/tests/project_config.rs`, `crates/runner/src/harness/tests/mod.rs`, `crates/server/tests/setup.rs`, `crates/server/tests/keeper_external.rs` | their own files |
+
+On GitHub, listing the permission tree reads only the `permissions/` subtree, recursively; when the result is truncated, it walks the tree's three fixed levels instead.
+
+**This project** keeps both locations at `.mintswarm` on `master`, so its ceiling is `.mintswarm/ceiling.yaml` and its permission grants are under `.mintswarm/permissions/`. Elsewhere the separate settings location stays the default, and onboarding offers it.
+
+## Agent capabilities
+
+**Status.** The four capability names `read`, `search`, `shell` and `edit` are built. A pipeline agent declares them in its stage file's frontmatter `capabilities`, a `[ ]` list that the reader refuses when it is not a list, is empty or names an unknown capability. The runner maps each capability to Claude Code's tools: `read` to `Read`, `search` to `Grep` and `Glob`, `shell` to `Bash`, and `edit` to `Edit` and `Write`. The rest of this section is planned, each part with its issue.
+
+| Capability | Claude Code tools | Codex |
+| --- | --- | --- |
+| `read` | `Read` | known-safe read commands ([Codex](#codex)) |
+| `search` | `Grep`, `Glob` | known-safe search commands ([Codex](#codex)) |
+| `shell` | `Bash`, `BashOutput`, `KillShell` | every command |
+| `edit` | `Edit`, `Write`, `MultiEdit` | `apply_patch` file changes |
+
+The tools `BashOutput`, `KillShell` and `MultiEdit` are planned with [#1870](https://github.com/mintswarm/mintswarm/issues/1870), and the Codex column with [#1871](https://github.com/mintswarm/mintswarm/issues/1871). On Codex, `read` and `search` are always in effect.
+
+- **The agent key** (planned, [#1585](https://github.com/mintswarm/mintswarm/issues/1585)). `agents.<name>.capabilities` is a list of capability names, empty when absent; an unknown name or a duplicate is a phase 1 schema error. Once [#1415](https://github.com/mintswarm/mintswarm/issues/1415) lands, the agent key is the only source, and the policy switches to it.
+- **The interim source** (planned, [#1860](https://github.com/mintswarm/mintswarm/issues/1860)). Until then, the policy takes an agent's capabilities from its stage file's frontmatter, with the stage name as the agent name. The reader moves into `crates/config` with its rules kept, and goes away with `STAGE_FILES`.
+- **One type** (planned, [#1857](https://github.com/mintswarm/mintswarm/issues/1857)). `Capability` moves into `domain::permissions`.
+- **The policy** (planned, [#1858](https://github.com/mintswarm/mintswarm/issues/1858)) gives each agent only the tools of the capabilities it declares, within the ceiling ([The effective policy](#the-effective-policy)).
+
+## The ceiling
+
+**Status** (planned, [#1858](https://github.com/mintswarm/mintswarm/issues/1858)).
+
+The ceiling, `ceiling.yaml` at the definitions location, holds the capabilities any agent may declare, the denies that win over every permission grant and item rule, the credential targets stages may reach, and the network grant. The example below is illustrative, and is no project's ceiling:
+
+```yaml
+version: 1
+capabilities: [read, search, shell, edit]   # what any agent may declare; all four when absent
+deny:                                        # per capability, in its matcher form
+  shell: ["git push", "ssh"]
+  edit: [".mintswarm/ceiling.yaml", ".mintswarm/permissions/**"]
+  read: ["**/.env"]
+credentials: []                              # credential targets stages may reach
+network: { hosts: ["index.crates.io", "static.crates.io"] }   # the network grant
+```
+
+- Every key is optional, and an absent ceiling is open.
+- The edit denies cover `agents` paths on purpose: the keeper never merges job PRs that change them ([The keeper's merge rule](#the-keepers-merge-rule)).
+- The credential targets and the network grant are enforced by [#550](https://github.com/mintswarm/mintswarm/issues/550).
+- The schemas `api/schemas/permissions/v1/ceiling.schema.yaml`, `rule.schema.yaml` and `policy.schema.yaml` are generated from the serde types, and the `schemas-drift` gate keeps them equal to the types.
+
+## Permission grants
+
+**Status** (planned, [#1858](https://github.com/mintswarm/mintswarm/issues/1858)).
+
+A permission grant is one file at `permissions/<agent>/<capability>/<name>.yaml` at the settings location, and its path is its identity. It refines a capability its agent declares; a capability needs no grant.
+
+```yaml
+version: 1
+effect: allow          # allow | deny; read, search and edit take deny only
+match: "cargo test"    # one matcher, in the capability's language
+exact: false           # shell only: true matches the whole command, not a prefix
+note: "gates run unit tests"
+```
+
+Deny wins: a deny from the ceiling, a deny grant or a deny item rule settles a use before any allow is considered.
+
+## Matchers
+
+**Status** (planned, [#1857](https://github.com/mintswarm/mintswarm/issues/1857)).
+
+**File names.** A grant's file name is `<slug>--<hash>.yaml`:
+
+- the slug is the canonical matcher, lower-cased, with each run of characters outside `[a-z0-9]` replaced by `-`, the ends trimmed, and cut to 48 characters;
+- the hash is the first 12 hex digits of the sha256 of the canonical matcher, prefixed `=` when exact.
+
+A file whose name does not match its matcher is refused. An allow and a deny for one matcher share a path.
+
+**The shell lexer** in `domain::permissions` reads a command as bash and zsh do, from POSIX Shell Command Language §2.3 and §2.10, and returns either simple commands or `Unclassified`:
+
+- **continuations:** a backslash-newline is removed first;
+- **quoting:** single quotes, double quotes and backslash, with a quoted flag per character;
+- **operators:** `;`, `&`, `|`, `&&`, `||` and newline split simple commands;
+- **redirections:** `<`, `>`, `>>`, `<&`, `>&`, `<>` and `>|`, each with an optional fd, are recorded per command;
+- **`Unclassified`** covers any unquoted or double-quoted `$` and backticks; `&>`, `&>>`, `|&`, `<(`, `>(` and `=(`; here-documents; `(`, `)`, `{`, `}`, `[[`, `]]` and `((`; brace expansion in a word; an unquoted `!`, and `~` or `#` at a word's start; a reserved word in command position and a leading assignment; an argv[0] containing `/`; a wrapper as argv[0] (`env`, `command`, `exec`, `builtin`, `eval`, `nohup`, `nice`, `time`, `timeout`, `xargs`, `sudo`, `doas`, or `sh`, `bash`, `zsh` or `dash` with `-c`); and anything the lexer cannot parse.
+
+**Shell matching.**
+
+- Matcher tokens are literal. A token that would need an unquoted glob character is a `BadMatcher`.
+- A command word with an unquoted `*`, `?` or `[` equals no token.
+- A prefix matcher matches one simple command, without redirections, whose argv starts with its tokens. An exact matcher matches one such command whose argv equals its tokens.
+- A deny matches when any simple command matches. It never matches an `Unclassified` command, and grants never allow one.
+
+**Path globs** (`read`, `search`, `edit`) are relative to the worktree root. `**` is a whole segment matching zero or more segments, and `*` and `?` match within one segment. There are no classes, braces, `.` or `..` segments, or leading `/`. Path grants are deny only. In tree, the permission tree's own files match `<L>/permissions/**/*.yaml`, where `<L>` is the location path.
+
+**Canonical forms.**
+
+- **Shell tokens:** a token is written bare when every character is in `[A-Za-z0-9_@%+=:,./-]`; otherwise it is single-quoted, with `'` written `'\''`, and an empty token is `''`. Tokens are joined by single spaces.
+- **Globs:** repeated `**` segments collapse into one.
+- **Hashing:** a policy, a ceiling or a grant set is hashed in its RFC 8785 form.
+
+**Cover.** A covers B when every use B matches is matched by A. For prefixes, A's tokens are a prefix of B's; an exact matcher is covered by every prefix of its tokens; two prefixes overlap when one covers the other. For globs, B's language is included in A's, decided on their automata over characters with `/` as the separator.
+
+**What a shell allow grants.** An allow for `cargo test` runs whatever `cargo test` executes. A deny stops only the forms it names: `git -C . push` gets past a deny on `git push`. Containment is [#550](https://github.com/mintswarm/mintswarm/issues/550)'s.
+
+## The effective policy
+
+**Status** (planned, [#1858](https://github.com/mintswarm/mintswarm/issues/1858)).
+
+The policy for agent X is the pinned policy blob ([The pinned policy](#the-pinned-policy)) plus the work item's item rules for X. `Policy::decide` judges each call in the order below, and every decision carries a trace. The runner and the plane decide only through `Policy::decide`.
+
+**Tool classes.**
+
+- **Always allowed:** the job MCP's tools other than `permission_prompt` (`save_memory`, `recall`, and the ask tools of [#360](https://github.com/mintswarm/mintswarm/issues/360) and [#926](https://github.com/mintswarm/mintswarm/issues/926)); Claude Code's `TodoWrite`; and `BashOutput` and `KillShell` for an agent with `shell`.
+- **Always denied:** direct calls to `mcp__mintswarm-job__permission_prompt`; `Task`, `WebFetch`, `WebSearch` and `NotebookEdit`; other MCP servers' tools; and any tool name missing from the harness's tool-name table.
+- **Capability tools:** denied with "no capability" when X lacks the capability, and otherwise judged as below.
+
+**Path uses.** The path is first resolved: made absolute from the worktree root, lexically normalised, then realpath on its longest existing prefix with the rest appended. Then, in order:
+
+1. The harness output directories that the harness experiments name are readable and never editable. The harness's credential files are denied: Claude Code's `.credentials.json` and Codex's `auth.json`.
+2. Anything else outside the worktree is denied, the main repository's git directory included.
+3. `edit` on `.git` or `.git/**` is denied.
+4. A path matched by a ceiling deny or a deny grant is denied.
+5. Otherwise the use is allowed.
+
+Path capabilities never ask.
+
+**Search uses** (`Grep`, `Glob`). The search root is judged as a read path. A `Glob` pattern, or a `Grep` `glob`, containing `..` or a leading `/` is denied. Read denies do not filter search results.
+
+**Shell uses**, in order:
+
+1. A ceiling deny, a deny grant or a deny item rule denies the command; a raw deny matches by digest.
+2. A raw allow item rule allows the command by digest.
+3. An `Unclassified` command is asked.
+4. An allow grant, or a prefix or exact allow item rule, allows the command.
+5. Otherwise the command is asked, as a [permission request](#permission-requests).
+
+**Denies are not a security boundary.** A shell allow runs whatever the program executes, and read denies do not filter search results. The boundary for credentials and the network is [#550](https://github.com/mintswarm/mintswarm/issues/550)'s.
+
+## The pinned policy
+
+**Status** (planned, [#1861](https://github.com/mintswarm/mintswarm/issues/1861)).
+
+Phase 9 of the loader keeps its checks on the definitions, `CapabilityBeyondCeiling` and `BadCeiling` among them ([The `check` tool](pipelines.md#the-check-tool)), and the compiled program stays definitions-only. The policy build, `domain::permissions::build_policy(capabilities, ceiling, grants)`, is not part of compilation. It runs at pin, in the gate when given `--settings`, and in the settings check. Its errors name the file and the agent:
+
+| Error | When |
+| --- | --- |
+| `CapabilityBeyondCeiling` | a capability from any source, the interim stage files included, is outside `ceiling.capabilities` |
+| `UnknownAgent`, `UnknownCapability` | a grant names an agent or a capability that does not exist |
+| `UndeclaredCapability` | a grant names a capability its agent does not declare |
+| `BadMatcher` | a matcher does not parse |
+| `MisnamedRule` | a file name does not match its matcher |
+| `PathAllow` | an allow for a path capability |
+| `DenyShadowed` | an allow is covered by a ceiling deny or a deny grant |
+| `DenyOverlap` | an allow overlaps a deny without being covered by it, such as `git` against `git push` |
+| `Redundant` | an allow covered by another allow, or a deny covered by a ceiling deny |
+
+**Tolerated grant errors** are any allow error, and a deny that is `UnknownAgent`, `UnknownCapability`, `UndeclaredCapability`, `MisnamedRule` or `Redundant`.
+
+**Severity.** C, D and P are the settings check's path classes ([The settings check](#the-settings-check)).
+
+- **The gate** has no diff, so tolerated grant errors are warnings there. Every other error is an error.
+- **The settings check** has the diff. Tolerated grant errors are errors on a PR that changes P, and warnings on a PR that changes only C or D. A merged C or D change that leaves them raises a [clean-up proposal](#clean-up-proposals).
+- **At pin:** `CapabilityBeyondCeiling` fails the pin permanently. Tolerated allows, and tolerated denies for unknown agents and capabilities, are dropped, each with a `grant_dropped` job-log event. `MisnamedRule` and `Redundant` denies are kept, and only a `BadMatcher` deny fails the pin. A merge that the settings check did not pass reaches the pin under these same rules.
+
+**The policy blob.** `pin_item` loads the definitions and the ceiling through `load_project_config`, reads the permission tree at the settings commit, and builds the policy. It stores the policy in `mintswarm.blobs` under its RFC 8785 sha256, recorded with the item's pins. The policy has a `version`, and holds per agent its capabilities; its denies and allows, each with its source path and blob, the ceiling's citing its `job_config` row; and the ceiling's network grant and credential targets. The plane and the runner read the policy from this blob, which is the only pinned form of the grants.
+
+**The gate.** The `check` tool's command line is in [The `check` tool](pipelines.md#the-check-tool). For this project the `pipelines-check` gate passes `--settings .mintswarm`, so the policy build runs on the permission tree.
+
+## Interception
+
+**Status** (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870)).
+
+**Invariant.** `Policy::decide` decides every tool call before it runs, except Codex's known-safe commands ([Codex](#codex)).
+
+**The hook.** A `PreToolUse` hook for Claude Code, or the approval handler for Codex, runs `mintswarm-runner tool permission-hook --job <id> --step <step> --socket <runner dir>/run/tools.sock`. It calls the daemon method `DecidePermission`, and returns `allow`, `deny` with the trace, or `ask`. An unreachable socket means `deny`. The daemon methods and the suspension's wire messages are in [The runner protocol](runner-protocol.md) (planned, [#1856](https://github.com/mintswarm/mintswarm/issues/1856)).
+
+**The Claude Code launch.**
+
+- `--permission-mode default`;
+- `--settings <attempt>/settings.json`, holding the hook and no `permissions.allow`, with setting sources limited to that file;
+- no `--allowedTools`, no `--dangerously-skip-permissions`, and `disableBypassPermissionsMode`;
+- `--mcp-config <attempt>/mcp.json --strict-mcp-config`, for the job MCP only;
+- `--permission-prompt-tool mcp__mintswarm-job__permission_prompt`, a tool left out of the agent's tool list;
+- `--agents` with the agent inline, and `--append-system-prompt` with the project instructions.
+
+Per-attempt launches come with [#1019](https://github.com/mintswarm/mintswarm/issues/1019). Until then, this project's per-job subagents run inside the maintainer's session, under its own settings.
+
+**Asking and suspending.** `permission_prompt` is a job-MCP tool. It receives only asks, and calls the daemon method `RequestPermission`, which sends the [permission request](#permission-requests) and waits for the plane's acknowledgement.
+
+- **An immediate answer** from an item rule is returned to the prompt tool, and the attempt goes on.
+- **"Job opened"** makes the runner suspend, as for blocking questions ([#360](https://github.com/mintswarm/mintswarm/issues/360)): it answers the prompt tool with a suspend outcome that ends the turn, ends the session, and sends `AttemptSuspended` (`needs_input`) with its `Checkpoint`.
+- The runner keeps the unredacted pending command in the Checkpoint's job-directory files. It never goes through the plane.
+
+**Resuming.** On resume, on any runner, the resume input gives the agent the pending command from those files, and the answer: the allow, the reject with its message, or the allow similar with its rule. The agent re-issues the command if it still needs it, and the new item rule settles it at once. A kept worker (`suspended_kept`) may hold the prompt call open for up to 10 minutes after "job opened", then falls back to suspending. An allow returns without `updatedPermissions`, and a reject returns its message.
+
+**Suggestions.** Only shell prefixes map: Claude Code's `Bash(<prefix>:*)` in `addRules`, and Codex's command-prefix amendments.
+
+**The request.** The runner builds the permission request from the lexer's result (one simple command's argv, a compound command's simple commands and redirections, or an `Unclassified` command's raw text), the raw command's sha256, the mapped suggestion and the trace, with the attempt and the agent. A span-returning scrubber, `scrub_tokens`, shared with `crates/runner/src/memory/check.rs` and limited to its token rules (GitHub tokens, AWS keys and private keys), redacts what the plane receives: matches become `[redacted]`, and the environment is never sent. The runner computes digests and exact argvs from the unredacted command, and the plane stores and matches only those, never the redacted text.
+
+**Harness experiments** ([#1866](https://github.com/mintswarm/mintswarm/issues/1866)) confirm, per harness version:
+
+- the tool-name table;
+- that every call reaches the hook or an approval request, apart from the pinned known-safe list;
+- the suspend outcome and the resume input;
+- that `ask` reaches the prompt tool in headless mode, and that the prompt tool resolves for the inline agent;
+- that no outside setting source or MCP server loads, while the agent and the instructions do;
+- the harness output directories and credential files;
+- Codex's file-change asks, writable roots and `apply_patch` switch.
+
+### Codex
+
+**Status** (planned, [#1871](https://github.com/mintswarm/mintswarm/issues/1871)). The Codex adapter is [#197](https://github.com/mintswarm/mintswarm/issues/197).
+
+**The Codex launch.**
+
+- `approval_policy = "untrusted"` and `sandbox_mode = "workspace-write"`.
+- Extra writable roots: the worktree's git admin and common directories, and the repository's `build/`. `CARGO_HOME` is per attempt.
+- `item/commandExecution/requestApproval` goes through `DecidePermission`, and its asks through `RequestPermission`. An allow is answered `accept`, never a session-wide accept, and the command runs in the same sandbox.
+- `item/fileChange/requestApproval` goes through `DecidePermission` only, answered `accept` or `decline`.
+- `apply_patch` is disabled for agents without `edit`. If it cannot be disabled, Codex runs no such agent.
+- Exec-policy amendments are suggestions only.
+
+**Known exceptions**, accepted because denies are not a boundary:
+
+- **Known-safe commands.** Codex runs its built-in known-safe read commands (`ls`, `cat`, `rg`, `head`, `git status` and others) without asking. They are recorded from the event stream as observed, and a deny that matches one is reported at launch as unenforced for Codex. Every Codex agent therefore has `read` and `search` in effect.
+- **File changes.** If file changes do not ask under `workspace-write`, edit denies are reported as unenforced for Codex.
+- **Anything else** that runs without asking means the Codex adapter gives no agent `shell` or `edit` until a Codex setting or an upstream change closes the gap.
+
+## Permission requests
+
+**Status** (planned, [#1869](https://github.com/mintswarm/mintswarm/issues/1869)).
+
+**The interaction kind.** A permission request that the plane does not answer at once is an interaction job in the item's DAG, of the kind `INTERACTION_KIND_PERMISSION` on [#926](https://github.com/mintswarm/mintswarm/issues/926)'s interaction job, which [The runner protocol](runner-protocol.md) describes (planned, [#1856](https://github.com/mintswarm/mintswarm/issues/1856)). A person answers it in the UI or the console MCP. The request's contents and its redaction are in [Interception](#interception) (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870)).
+
+**The plane's answer.** The plane first checks the item rules added since the attempt's assignment, and answers at once when one matches. Otherwise it opens the interaction job and acknowledges "job opened".
+
+An answer is `{decision: allow | reject | allow_similar, message?, rule?}`. Each answer becomes an item rule for the work item and the asking agent:
+
+| Answer | One simple command, no redirections, no unquoted glob word, nothing redacted | Any other command |
+| --- | --- | --- |
+| allow | exact allow of the argv | raw allow of the sha256 |
+| reject | exact deny of the argv | raw deny of the sha256 |
+| allow similar | allow with the narrowed prefix | not offered |
+
+**The raw-allow test.** The plane deletes quote characters and backslashes from the raw text, then splits it on whitespace into words. If any ceiling deny's tokens occur as a contiguous run of those words, a raw allow is refused, and only reject is offered:
+
+- `bash -c "git push"` gives `bash`, `-c`, `git`, `push`, so a ceiling deny of `git push` refuses it;
+- `bash -c "g'it' push"` also gives `bash`, `-c`, `git`, `push`, and is refused too.
+
+**Narrowing.** A narrowed prefix must be covered by the suggestion, cover the request, and pass `DenyShadowed` and `DenyOverlap` against the item's policy.
+
+**Storage.** Item rules live in `item_permission_rules`: the work item and the agent; the capability, always `shell`; the kind, `prefix`, `exact` or `raw`; the matcher or digest, and the effect; and the interaction job, the person and the time.
+
+**Lifecycle.** Item rules travel with each job assignment. They end when the item closes, and a reopened item starts with none. A revocation stops the plane's answers at once, and takes effect in launches from the next attempt. A wider scope than the work item goes through a [promotion](#promotion-of-item-rules); the harness never persists a rule itself.
+
+## Change authorisations
+
+**Status** (planned, [#1872](https://github.com/mintswarm/mintswarm/issues/1872)).
+
+A change authorisation is a plane row. It holds:
+
+- its id, a UUIDv7;
+- the project, the location and the kind: `permission`, `settings` or `onboarding`;
+- the change, as a list of (path, base blob or none, new content sha256 or delete);
+- the person's GitHub login and mintswarm identity;
+- the time and the source;
+- the state: open, merged, withdrawn or superseded.
+
+Any person with write access to the location's repository may authorise a `permission` or a `settings` change; the keeper's merge still needs cover ([The settings check](#the-settings-check)). An `onboarding` authorisation names the initial commit's tree of a new location branch, and is accepted only from a repository admin ([Protection](#protection)) (planned, [#1876](https://github.com/mintswarm/mintswarm/issues/1876)).
+
+### The permission-change flow
+
+**Status** (planned, [#1872](https://github.com/mintswarm/mintswarm/issues/1872)).
+
+1. The plane records the change authorisation and orders a runner.
+2. The runner, as the bee, renders the files from the record onto the branch's head as `mintswarm-permission-change/<id>`, and opens the permission-change PR, titled `(permissions change) authorised by @user`. Runners never hold a user token.
+3. The person approves, in the plane, which submits their review with their own token only when they ask ([#634](https://github.com/mintswarm/mintswarm/issues/634)), or on GitHub.
+4. The keeper merges once the settings check passes on the current base ([The keeper's merge rule](#the-keepers-merge-rule)).
+
+**Rules for both flows:**
+
+- **Revocation** of a permission grant is a permission-change PR that deletes its file.
+- **Compare-and-swap:** an edit whose path's blob has moved is refused.
+- **Re-render:** a stale PR is rendered again from its record on the current head, in place. If a re-render finds a recorded blob has moved, the change authorisation is superseded, the PR is closed, and the person gets an attention item to edit again. A person is asked again only when what they approved has changed.
+- **One open PR per path**, counting change PRs only. When a job PR and a change PR touch one path, the second to merge is handled as usual: re-render and compare-and-swap for the change PR, a landing conflict for the job PR.
+
+### The settings-change flow
+
+**Status** (planned, [#1873](https://github.com/mintswarm/mintswarm/issues/1873)).
+
+A factory settings edit made in the UI or the console follows the permission-change flow with the keeper as author: the keeper opens the settings-change PR on `mintswarm-settings-change/<id>`, titled `(settings change) authorised by @user`, under the same rules.
+
+### Promotion of item rules
+
+**Status** (planned, [#1873](https://github.com/mintswarm/mintswarm/issues/1873)).
+
+A `prefix` or `exact` item rule has a permission grant's form. Promoting it creates a change authorisation and a permission-change PR, which adds the grant and deletes the allow grants of the same agent and capability that the new grant covers. Raw rules cannot be promoted.
+
+### Clean-up proposals
+
+**Status** (planned, [#1874](https://github.com/mintswarm/mintswarm/issues/1874)).
+
+When a merged change to the ceiling or the definitions leaves tolerated grant errors ([The pinned policy](#the-pinned-policy)), the plane raises a proposal: an attention item to the owners of those grants' paths, carrying the computed change that deletes them. The first owner who accepts it creates the `permission` change authorisation as its person, and the permission-change flow follows.
+
+## The settings check
+
+**Status** (planned, [#1863](https://github.com/mintswarm/mintswarm/issues/1863)).
+
+The settings check, `mintswarm/settings-check`, is advisory. The keeper App reports it from the control plane on every PR into a branch that holds a project location.
+
+- No ruleset requires `mintswarm/settings-check` on any branch, this repository's `master` included.
+- The keeper never merges its own PRs while the check fails. That is how mintswarm stays unable to change the ceiling.
+- People's own merges are not blocked by the check. A merge into a location branch that the check did not pass raises an attention item ([The post-merge check](#the-post-merge-check)).
+
+**Path classes.** Paths are classified under the location path L:
+
+| Class | Paths | Mintswarm-authored PR | Person's PR |
+| --- | --- | --- | --- |
+| C, ceiling | `L/ceiling.yaml` (definitions) | refused | cover; phase 9 and the policy build against the settings head |
+| D, definitions | `L/pipelines/**`, pack imports, and until [#1415](https://github.com/mintswarm/mintswarm/issues/1415) `L/stages.md` and `L/stages/**` | phase 9 and the policy build against the settings head; out of tree, also a covering person's approval | the same; out of tree, also cover |
+| P, permissions | `L/permissions/**` (settings) | only as a permission-change PR: an open change authorisation approved by its person, a diff equal to the record, and cover; then the policy build against the definitions head | cover; the policy build |
+| S, settings | the other settings documents, and for this project `L/config.yaml` as a whole until [#917](https://github.com/mintswarm/mintswarm/issues/917) | a settings-change PR held to its change authorisation, as for P; in tree, also a `mintswarm/*` job PR whose head a person owning the paths approved, never counting the keeper; then the home check and schemas | cover; the home check and schemas |
+| O, ownership | `.github/CODEOWNERS`, `CODEOWNERS`, `docs/CODEOWNERS` at the location repository's root | only with an approving review from a repository admin | the same; self-cover only for an admin author |
+
+**Out of tree, every path is guarded.** Cover applies to every changed path. Mintswarm-authored PRs are judged by path class, not by location, also when both locations are one branch: P and S paths pass only as change PRs held to their change authorisation; C is refused; O needs an approving review from a repository admin; and every other definitions path (the glossary, tenets and D) passes once a person who covers the changed paths has approved the head, never counting the keeper. Glossary PRs follow this rule.
+
+**In tree,** paths outside these classes are code, and the check passes them.
+
+**Mintswarm-authored** means any of:
+
+- the PR was opened by the bee, the keeper or the envoy;
+- its `performed_via_github_app` names one of them;
+- any of its commits has as author or committer an App's bot identity (`<slug>[bot]`, `<id>+<slug>[bot]@users.noreply.github.com`) or the runner's `mintswarm-runner <mintswarm-runner@noreply.invalid>`.
+
+The envoy only submits a person's review.
+
+**Cover.** Approvals must cover, per approval group, the CODEOWNERS owners of every guarded changed path at the base, using the approval groups of `crates/core/src/keeper/checks.rs`.
+
+- **Self-cover:** on a person's own PR, the author covers each group they belong to, directly or through a team, except on class O.
+- **Carried approvals** (planned, [#1875](https://github.com/mintswarm/mintswarm/issues/1875)): on a change PR, every approval of an earlier head counts while the diff still equals the record.
+
+The comparison of a change PR with its change authorisation, the open authorisation approved by its person and the diff equal to the record, is planned with [#1875](https://github.com/mintswarm/mintswarm/issues/1875).
+
+**Re-checks.** When a location branch's head moves, the keeper re-runs the check on the open PRs that touch C, D or P in either location.
+
+## The keeper's merge rule
+
+**Status** (planned, [#1864](https://github.com/mintswarm/mintswarm/issues/1864)).
+
+mintswarm merges only through the keeper; the plane never uses the bee or the envoy to merge. The keeper merges a PR into a location branch only when it has re-run the settings check on that PR's head against the branch's current head, and that run passed.
+
+- The merge call passes the expected head sha, so a head that moved in between fails the merge.
+- The rule applies to every PR the keeper merges: change PRs, job PRs and glossary PRs.
+- The keeper merges one PR at a time.
+- In tree, the keeper withholds its own approval on `master`, or dismisses it, while the check fails, so `master`'s review requirement still holds as a GitHub-side layer.
+
+## The post-merge check
+
+**Status** (planned, [#1865](https://github.com/mintswarm/mintswarm/issues/1865)).
+
+When a location branch's head moves by a merge with no passing run of the settings check on that exact head and base, the keeper evaluates the merged change. This applies whoever merged: a person, an App, or a merge during a plane outage or a race. If the change fails, the keeper raises an attention item to the owners of the failing paths, naming the PR, its author class, its merger and the failed rules. A merge by an App, the keeper's included, is marked as an incident.
+
+A person may merge any PR; the check never blocks them. What merged reaches pins under [The pinned policy](#the-pinned-policy)'s rules: grants are dropped or kept, and a `CapabilityBeyondCeiling` or a `BadMatcher` deny fails the pin.
+
+**Guarantees for mintswarm-authored changes:**
+
+- **No direct writes.** No App writes a location branch except by a merged PR. Location branches require a PR, with no bypass for the Apps ([Protection](#protection)), and this project's `master` requires one.
+- **Merge discipline.** mintswarm merges only through the keeper, and only after a passing run on the exact head and base. So mintswarm never merges a change to C, merges a change to P or S only with its change authorisation and cover, and merges a change to O only with an admin's approval.
+- **No GitHub-side block against an App.** Nothing on GitHub blocks an App's merge, because runners hold the bee's token. Until [#550](https://github.com/mintswarm/mintswarm/issues/550), the ceiling guarantee rests on the keeper's merge rule plus detection: the post-merge check raises any App merge that the check did not pass as an incident.
+- **People decide their own merges.** A merge past a failing check is theirs, and the post-merge check reports it.
+
+## Protection
+
+**Status** (planned, [#1876](https://github.com/mintswarm/mintswarm/issues/1876)).
+
+**Out of tree.** The rulesets are created as the envoy's signed-in user, and none of them requires `mintswarm/settings-check`:
+
+- **The location ruleset** requires a PR, with `deletion` and `non_fast_forward` rules and no bypass. Stale-approval dismissal is off. GitHub's code-owner rule is offered only when every guarded path has two or more owners.
+- **`mintswarm-permission-change-branches`** restricts creating `mintswarm-permission-change/*`. Only the bee bypasses it.
+- **`mintswarm-settings-change-branches`** does the same for `mintswarm-settings-change/*`. Only the keeper bypasses it.
+
+**In tree.** The work branch's protection is left as it is, and only the change-branch rulesets are added. This project's `master` requires an approving review and dismisses stale ones on push. After a re-render, the keeper re-approves the new head once the carried cover holds and the check passes (planned, [#1875](https://github.com/mintswarm/mintswarm/issues/1875)). The keeper's approval never counts towards cover.
+
+**CODEOWNERS** gives `L/ceiling.yaml` and `L/permissions/` to the maintainers, which feeds the settings check's cover. A CODEOWNERS change needs an admin's approval for mintswarm's merges, and branch protection needs an admin, by GitHub's design.
+
+**Onboarding** ([#62](https://github.com/mintswarm/mintswarm/issues/62), [#1184](https://github.com/mintswarm/mintswarm/issues/1184)) offers the separate settings location. If a repository admin accepts, onboarding records an `onboarding` change authorisation naming the initial commit's tree, which holds the proposed CODEOWNERS and the first ceiling; creates the orphan branch with that commit, as the bee; and adds the rulesets above. The onboarding report shows the change authorisation and the admin check, and a non-admin cannot accept. In tree, onboarding proposes the ceiling and the CODEOWNERS lines for a maintainer's own PR. It never adds the settings check to any ruleset. It detects rulesets that would block it, and reports the free-plan gap.
+
+**Known gaps.** Private repositories on GitHub's free plan have no rulesets, and admins can bypass every ruleset.
+
+**This project.**
+
+- `.github/CODEOWNERS` gives `/.mintswarm/ceiling.yaml` and `/.mintswarm/permissions/` to the maintainers, and the `agents` component's paths include `.mintswarm/ceiling.yaml` and `.mintswarm/permissions/**` (planned, [#1863](https://github.com/mintswarm/mintswarm/issues/1863)).
+- The first ceiling and the per-agent permission grants come from the maintainer's own PR (planned, [#1868](https://github.com/mintswarm/mintswarm/issues/1868)).
+
+## Surfaces
+
+The web and console MCP views of permission requests, permission grants, effective policies, item rules and change authorisations are planned with [#1877](https://github.com/mintswarm/mintswarm/issues/1877).
