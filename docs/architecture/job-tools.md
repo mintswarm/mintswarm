@@ -1,11 +1,11 @@
 # Job tools service
 
-The job tools service is the runner's local gRPC service, `JobToolsService` in [`api/proto/mintswarm/runner/local/v1/job_tools.proto`](../../api/proto/mintswarm/runner/local/v1/job_tools.proto). The runner daemon, `mintswarm-runner run`, serves it on a Unix socket in its runner directory. The job MCP calls it to save and recall memories for one job's stage, the session MCP calls it for the dogfood session, the session plugin's session listener reads the project's facts and the runner's state from it, `tool job-agent` binds and ends each job's stages through it, and `tool push` reports each pushed head of a job branch through it. The design is §6 of [#1106](https://github.com/mintswarm/mintswarm/issues/1106).
+The job tools service is the runner's local gRPC service, `JobToolsService` in [`api/proto/mintswarm/runner/local/v1/job_tools.proto`](../../api/proto/mintswarm/runner/local/v1/job_tools.proto). The runner daemon, `mintswarm-runner run`, serves it on a Unix socket in its runner directory. The job MCP calls it to save and recall memories for one job's stage, the session MCP calls it for the dogfood session, the session plugin's session listener reads the project's facts and the runner's state from it, `tool job-agent` binds and ends each job's stages through it, `tool push` reports each pushed head of a job branch through it, and a stage's permission hook and prompt tool decide and request its permissions through it (planned). The design is §6 of [#1106](https://github.com/mintswarm/mintswarm/issues/1106).
 
 ## Where it lives
 
 - [`crates/runner/src/daemon.rs`](../../crates/runner/src/daemon.rs): `start`, which opens the runner directory, the memory store's clone and the job records, binds the socket and serves the service, `Daemon::shutdown`, `SHUTDOWN_GRACE` and `DaemonError`.
-- [`crates/runner/src/daemon/job_tools.rs`](../../crates/runner/src/daemon/job_tools.rs): `JobTools`, the seven methods, the binding metadata, and `ToolsServer`, which binds, serves and removes the socket.
+- [`crates/runner/src/daemon/job_tools.rs`](../../crates/runner/src/daemon/job_tools.rs): `JobTools`, the nine methods, the binding metadata, and `ToolsServer`, which binds, serves and removes the socket.
 - [`crates/runner/src/daemon/job_records.rs`](../../crates/runner/src/daemon/job_records.rs): `JobRecords`, the job records and their lock.
 - [`crates/runner/src/memory/save.rs`](../../crates/runner/src/memory/save.rs): `save`, the save path, and `PullRequestHost`, where its pull requests are opened.
 - [`crates/runner/src/main.rs`](../../crates/runner/src/main.rs): `run`, which stops the daemon on SIGINT and SIGTERM.
@@ -26,7 +26,7 @@ On SIGINT or SIGTERM, `run` stops the server. It signals a graceful shutdown and
 
 ## The binding metadata
 
-A bound call carries the gRPC metadata `x-mintswarm-job: <job id>` and `x-mintswarm-step: <step>`. The binding applies to `SaveMemory` and `Recall` only; `BindStage`, `EndJob`, `ProjectFacts`, `Status` and `ReportPush` ignore it, and `BindStage` and `EndJob` take the job in their requests.
+A bound call carries the gRPC metadata `x-mintswarm-job: <job id>` and `x-mintswarm-step: <step>`. The binding applies to `SaveMemory`, `Recall`, `DecidePermission` and `RequestPermission`; `BindStage`, `EndJob`, `ProjectFacts`, `Status` and `ReportPush` ignore it, and `BindStage` and `EndJob` take the job in their requests. `DecidePermission` and `RequestPermission` refuse an unbound call with `INVALID_ARGUMENT`.
 
 - Each value must be visible ASCII and one path component under the `RepoKey` rules: not empty, not starting with `.`, and with no `/` or NUL.
 - A call carries both keys or neither. A call with neither is unbound.
@@ -101,6 +101,13 @@ Every failure after a successful push, a denied or malformed `open_pull_request`
 **`Status`** returns the runner's version and whether its `Connect` stream with the plane is open, used by the session MCP and the session listener. Errors: none of its own.
 
 **`ReportPush`** reports a pushed head of a job branch, used by `tool push` on its runner directory's socket: the repository's `owner/name`, the branch, the previous and the new head, and whether the new head kept the shape ([The approved shape](approvals.md#the-approved-shape)). The daemon maps the `owner/name` to the repo key of the repository whose remote names it in the latest `HelloAccepted`, as `ProjectFacts` reads it and compared in any letter case, sends the report on its `Connect` stream as `HeadPushed`, and answers once the plane's `HeadRecorded` comes back. Errors: `NOT_FOUND` when no repository of the project is that `owner/name`; `UNAVAILABLE`, with the plane's detail, until the daemon has a `HelloAccepted`, when its stream is not open or closes before the answer, and when the plane did not record the report.
+
+**`DecidePermission`** and **`RequestPermission`** decide and request a stage's permissions ([#630 design](https://github.com/mintswarm/mintswarm/issues/630/artifacts/5) §9). Planned: #1870 builds them for Claude Code and #1871 uses them for Codex; until then both answer `UNIMPLEMENTED`.
+
+- **`DecidePermission`** takes one tool call as the harness gives it, its `tool_name` and its `tool_input` as JSON text, used by `tool permission-hook`. The daemon, not the hook, reads the call under the pinned policy and the item rules, and answers `allow`, `deny` with the trace, or `ask`. The hook reads an unreachable socket as `deny`.
+- **`RequestPermission`** takes a call the policy asks about, its `tool_name`, `tool_input`, the harness's `call_id` and its raw `suggestions` as JSON text, used by the job MCP's `permission_prompt` tool. The daemon sends a permission request on its `Connect` stream and waits for the plane's acknowledgement ([Permission requests](runner-protocol.md#permission-requests)): an immediate answer is returned as `allow`, an allow similar included, or `reject` with the person's message, and "job opened" as `suspend`, unless a kept worker gets the later answer first.
+- **The harness and the agent** come from the bound attempt's `StageJob`, which #1870 records beside the job record: the harness is `StageJob.harness`, and the agent is the one the pinned definitions give `StageJob.stage`. A bound job with no recorded stage job, or a bound step other than `StageJob.stage`, is refused with `FAILED_PRECONDITION`.
+- Errors: `INVALID_ARGUMENT` for an unbound call or a tool input that is not JSON; `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `INTERNAL` for the binding metadata and the job's record; and, for `RequestPermission`, `UNAVAILABLE` when the daemon is not connected to the plane.
 
 ## The job MCP
 
