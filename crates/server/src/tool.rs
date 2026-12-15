@@ -5,5 +5,9 @@
 //!
 //! - [`file_tickets`]: `tool file-tickets`, the `file_tickets` built-in for one parent: an
 //!   approved decomposition's children filed as the keeper.
+//! - [`close_issue`]: `tool close-issue`, the keeper's issue close for one issue: closed as
+//!   completed when a merged pull request delivered it, or as not planned when another issue
+//!   replaced it, on the keeper's Q&A record of that decision.
 
+pub mod close_issue;
 pub mod file_tickets;

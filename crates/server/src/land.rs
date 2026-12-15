@@ -188,7 +188,7 @@ impl CommandError {
 }
 
 /// Whether a mint failed before any request reached GitHub, as the keeper subcommands class it.
-fn token_before_request(error: &TokenError) -> bool {
+pub(crate) fn token_before_request(error: &TokenError) -> bool {
     matches!(
         error,
         TokenError::NoPermissions
