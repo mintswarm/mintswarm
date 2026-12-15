@@ -159,7 +159,9 @@ The policy for agent X is the pinned policy blob ([The pinned policy](#the-pinne
 - **Always denied:** direct calls to `mcp__mintswarm-job__permission_prompt`; `Task`, `WebFetch`, `WebSearch` and `NotebookEdit`; other MCP servers' tools; and any tool name missing from the harness's tool-name table.
 - **Capability tools:** denied with "no capability" when X lacks the capability, and otherwise judged as below.
 
-**Path uses.** The path is first resolved: made absolute from the worktree root, lexically normalised, then realpath on its longest existing prefix with the rest appended. Then, in order:
+**Harness inputs.** `Policy::decide` takes three inputs from the harness: its tool-name table, its output directories and its credential files. The harness experiments ([#1866](https://github.com/mintswarm/mintswarm/issues/1866)) record their values, and interception ([#1870](https://github.com/mintswarm/mintswarm/issues/1870)) passes them in.
+
+**Path uses.** The path is first resolved: made absolute from the worktree root, lexically normalised, then realpath on its longest existing prefix with the rest appended. `Policy::decide` stays pure and judges the resolved path; the runner resolves it before it asks (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870)). Then, in order:
 
 1. The harness output directories that the harness experiments name are readable and never editable. The harness's credential files are denied: Claude Code's `.credentials.json` and Codex's `auth.json`.
 2. Anything else outside the worktree is denied, the main repository's git directory included.
@@ -435,7 +437,7 @@ A person may merge any PR; the check never blocks them. What merged reaches pins
 **This project.**
 
 - `.github/CODEOWNERS` gives `/.mintswarm/ceiling.yaml` and `/.mintswarm/permissions/` to the maintainers, and the `agents` component's paths include `.mintswarm/ceiling.yaml` and `.mintswarm/permissions/**` (planned, [#1863](https://github.com/mintswarm/mintswarm/issues/1863)).
-- The first ceiling and the per-agent permission grants come from the maintainer's own PR (planned, [#1868](https://github.com/mintswarm/mintswarm/issues/1868)).
+- The first ceiling and the per-agent permission grants come from the maintainer's own PR, and this repository's two change-branch rulesets from the maintainer's own steps: one lets only the bee create `mintswarm-permission-change/*`, and one lets only the keeper create `mintswarm-settings-change/*`, while `master`'s protection is left as it is (planned, [#1868](https://github.com/mintswarm/mintswarm/issues/1868)).
 
 ## Surfaces
 
