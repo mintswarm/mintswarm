@@ -3,7 +3,7 @@ syntax = "proto3";
 package mintswarm.job.v1;
 
 // The job vocabulary of design §12.2 "Stored job values", shared by the
-// runner's and the plane's stores. It holds ten enums: `WorkItemKind`,
+// runner's and the plane's stores. This file holds ten enums: `WorkItemKind`,
 // `JobState`, `Event`, `EscalationCause`, `AssignReason`, `JobKind`,
 // `InteractionKind`, `Executor`, `JobStatus` and `BlockReason`.
 //
@@ -14,6 +14,8 @@ package mintswarm.job.v1;
 //
 // How one stage attempt ended is `mintswarm.runner.v1.AttemptOutcomeKind`;
 // this package has no copy of it.
+//
+// The permission messages of the same package are in `permission.proto`.
 
 // The kind of a work item, from the issue type per `tracker.kinds` (§6,
 // "States"), or `external` for a blocker outside the factory.
@@ -383,6 +385,8 @@ enum InteractionKind {
   INTERACTION_KIND_CANCELLED = 8;
   // No runner fits a runner job; cleared when one does, or by a person.
   INTERACTION_KIND_CAPACITY = 9;
+  // A stage's permission request waits for a person's answer.
+  INTERACTION_KIND_PERMISSION = 10;
 }
 
 // Who takes a job. Each job has exactly one; together with the job's
