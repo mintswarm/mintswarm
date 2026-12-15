@@ -249,7 +249,7 @@ The build writes `build/mcp/session-plugin/listener.mjs`, beside the console MCP
 
 ### The session MCP
 
-The plugin declares the session MCP as its `mintswarm-session` server, run as `node ${CLAUDE_PLUGIN_ROOT}/launch.mjs ${CLAUDE_PROJECT_DIR}/build/mcp/session-mcp/index.mjs`. The launcher runs the bundle under the plugin's own root when it is there, and otherwise falls back to the checkout's, so in a checkout the build above must have written `build/mcp/session-mcp/index.mjs`. The repository's `.claude/settings.json` registers the `mintswarm` marketplace from GitHub (`mintswarm/mintswarm`) and enables `mintswarm-session@mintswarm` at project scope, so every session started in the main checkout has the plugin once the folder is trusted, with nothing to install by hand. A session that is already running picks it up with `/reload-plugins`.
+The plugin declares the session MCP as its `mintswarm-session` server, run as `node ${CLAUDE_PLUGIN_ROOT}/launch.mjs build/mcp/session-mcp/index.mjs ${CLAUDE_PROJECT_DIR}`, and the console MCP as its `mintswarm-console` server, run the same way with `build/mcp/console-mcp/console-mcp.mjs` and `MSW_PLANE_URL` set to the plugin's `plane_watch_url` option. The launcher runs the bundle at that path under the plugin's own root when it is there, and otherwise falls back to the checkout's, so in a checkout the build above must have written both bundles. The repository's `.claude/settings.json` registers the `mintswarm` marketplace from GitHub (`mintswarm/mintswarm`) and enables `mintswarm-session@mintswarm` at project scope, so every session started in the main checkout has the plugin once the folder is trusted, with nothing to install by hand. A session that is already running picks it up with `/reload-plugins`.
 
 An early adopter installs it from the release's plugin archive instead, as section 7 of the early adopter guide (`docs/guides/early-adopter.md` in mintswarm's repository) describes.
 
@@ -262,7 +262,7 @@ An early adopter installs it from the release's plugin archive instead, as secti
 
 Events reach the session only through the `mintswarm-session` plugin.
 
-- A session opts in with `/msw-events toasts|prompts on|off`, or with `MSW_SESSION_EVENTS` in headless and SDK runs.
+- A session opts in with `/msw-events toasts|prompts|directives on|off`, or with `MSW_SESSION_EVENTS` in headless and SDK runs.
 - The plugin's rules decide what each event becomes, a toast for the person, a prompt for the agent or nothing. `docs/architecture/session-plugin.md` describes the rules.
 - A gap notice, a toast for the person and, with prompts on, a prompt line for the agent, means events were lost. The session then sweeps GitHub for the period the notice names.
 
