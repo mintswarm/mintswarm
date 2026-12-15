@@ -20,6 +20,7 @@ use mintswarm_core::runs::{
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
 use serde_json::{Value, json};
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, NoTls};
 use uuid::{NoContext, Timestamp, Uuid};
 
@@ -959,4 +960,184 @@ async fn pending_events_come_oldest_first() {
         runs.pending(&other).await.expect("the events read").len(),
         4
     );
+}
+
+#[tokio::test]
+async fn admit_refuses_a_key_that_is_not_the_runs() {
+    let (_db, _queue, runs, admin) = setup().await;
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ('q', 'q', 1, 1)",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    let before = dump(&admin).await;
+    let mut other_project = item_key(ISSUE);
+    other_project.project = ProjectId("q".into());
+    let other_issue = item_key(ISSUE + 1);
+    for key in [other_project, other_issue] {
+        assert!(matches!(
+            runs.admit(&new_run(ISSUE, "implement"), &key, None).await,
+            Err(PgRunsError::KeyMismatch)
+        ));
+        assert_eq!(dump(&admin).await, before);
+    }
+    // A PR key names no issue, so any PR number goes with the run's issue.
+    let pr = OwnerKey {
+        project: ProjectId(PROJECT.into()),
+        kind: SubjectKind::Pr,
+        number: 12,
+        group: String::new(),
+    };
+    assert!(
+        runs.admit(&new_run(ISSUE, "recover"), &pr, None)
+            .await
+            .expect("the run is admitted")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn an_ended_run_keeps_its_first_outcome() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let (id, fence) = admitted(&runs, "implement").await;
+    runs.update_run(&fence, None, Some("done"))
+        .await
+        .expect("the run ends");
+    let ended = runs
+        .run(id)
+        .await
+        .expect("the run reads")
+        .expect("it is stored");
+    let before = dump(&admin).await;
+    assert!(matches!(
+        runs.update_run(&fence, None, Some("failed")).await,
+        Err(PgRunsError::NotFound)
+    ));
+    assert_eq!(dump(&admin).await, before);
+    let stored = runs
+        .run(id)
+        .await
+        .expect("the run reads")
+        .expect("it is stored");
+    assert_eq!(stored.outcome.as_deref(), Some("done"));
+    assert_eq!(stored.ended_at, ended.ended_at);
+    // The home runner of an ended run can still be set.
+    let home = RunnerId("r-1".into());
+    runs.update_run(&fence, Some(&home), None)
+        .await
+        .expect("the home runner is set");
+    let stored = runs
+        .run(id)
+        .await
+        .expect("the run reads")
+        .expect("it is stored");
+    assert_eq!(stored.run.home_runner, Some(home));
+    assert_eq!(stored.outcome.as_deref(), Some("done"));
+}
+
+/// Asserts that `result` is a refusal by a foreign key, of deleting `what`.
+fn assert_foreign_key(result: Result<u64, tokio_postgres::Error>, what: &str) {
+    match result {
+        Err(error) => assert_eq!(
+            error.code(),
+            Some(&SqlState::FOREIGN_KEY_VIOLATION),
+            "{what} is refused by a foreign key"
+        ),
+        Ok(_) => panic!("{what} is deleted"),
+    }
+}
+
+#[tokio::test]
+async fn a_project_deletion_removes_every_row() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let limit = LimitKey {
+        project: ProjectId(PROJECT.into()),
+        kind: SubjectKind::Pr,
+        number: 12,
+        group: "recovery".into(),
+    };
+    let (run, fence) = runs
+        .admit(&new_run(ISSUE, "implement"), &item_key(ISSUE), Some(&limit))
+        .await
+        .expect("the run is admitted")
+        .expect("the key is free");
+    let frame = runs
+        .insert_frame(&fence, &root("root"))
+        .await
+        .expect("the frame is inserted");
+    runs.set_counter(&fence, frame, "review", "implement", 1)
+        .await
+        .expect("the counter is set");
+    runs.insert_revision(&fence, &revision(frame, "root/1"))
+        .await
+        .expect("the revision is recorded");
+    for owner in [ResourceOwner::Frame(frame), ResourceOwner::WorkItem] {
+        runs.insert_resource(
+            &fence,
+            &NewResource {
+                effect: "label".into(),
+                resource: json!({"label": "l"}),
+                owner,
+            },
+        )
+        .await
+        .expect("the resource is recorded");
+    }
+    runs.record_pending(
+        &item_key(ISSUE),
+        &NewPendingEvent {
+            pipeline: "comment".into(),
+            trigger_kind: TriggerKind::Comment,
+            event: json!({"comment": 1}),
+        },
+    )
+    .await
+    .expect("the event is recorded");
+    let filled = dump(&admin).await;
+    for table in TABLES {
+        assert!(
+            filled
+                .iter()
+                .any(|row| row.starts_with(&format!("{table} "))),
+            "{table} holds a row"
+        );
+    }
+
+    // The run's frame owns a resource, and the run owns its key: the run is not deleted on its
+    // own.
+    let refused = admin
+        .execute(
+            "DELETE FROM mintswarm.pipeline_runs WHERE run_id = $1",
+            &[&run.0],
+        )
+        .await;
+    assert_foreign_key(refused, "the run");
+    // Nor is the frame, with the owner key released.
+    runs.release(&fence).await.expect("the run releases");
+    let refused = admin
+        .execute(
+            "DELETE FROM mintswarm.run_frames WHERE frame_id = $1",
+            &[&frame.0],
+        )
+        .await;
+    assert_foreign_key(refused, "the frame");
+    let refused = admin
+        .execute(
+            "DELETE FROM mintswarm.pipeline_runs WHERE run_id = $1",
+            &[&run.0],
+        )
+        .await;
+    assert_foreign_key(refused, "the run");
+
+    admin
+        .execute(
+            "DELETE FROM mintswarm.projects WHERE project_id = $1",
+            &[&PROJECT],
+        )
+        .await
+        .expect("the project is deleted");
+    assert_eq!(dump(&admin).await, Vec::<String>::new());
 }

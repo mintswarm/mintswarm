@@ -357,9 +357,14 @@ pub enum PgRunsError {
     /// The fence's run does not own its key at its epoch.
     #[error("the run's ownership fence is stale")]
     Fenced,
-    /// The row written is not there, or is not the fenced run's to write.
+    /// The row written is not there, or is not the fenced run's to write, or the run ended
+    /// already and is ended again.
     #[error("the row written is not there or not the run's")]
     NotFound,
+    /// The owner key given to `admit` is not the run's: another project's, or a work item key
+    /// naming another issue.
+    #[error("the owner key is not the run's subject")]
+    KeyMismatch,
     /// No pending event id follows the newest one.
     #[error("cannot make a pending event id: {0}")]
     Id(String),
@@ -380,7 +385,11 @@ impl TxFailure for PgRunsError {
         match self {
             Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
             Self::Pool(_) | Self::Queue(_) => false,
-            Self::OutOfRange(_) | Self::Fenced | Self::NotFound | Self::Id(_) => true,
+            Self::OutOfRange(_)
+            | Self::Fenced
+            | Self::NotFound
+            | Self::KeyMismatch
+            | Self::Id(_) => true,
         }
     }
 }
@@ -720,10 +729,11 @@ impl PgRuns {
         snapshot.end(result).await
     }
 
-    /// Admits `run` under ownership key `owner`, whose project must be the run's, in one locked
-    /// transaction: inserts the run, grants it the owner row, at epoch 1 for a new row or the
-    /// kept row's epoch raised by one, and raises the admitted runs of `limit` by one when
-    /// given. Returns the run's id and fence, or `None` with nothing written when another run
+    /// Admits `run` under ownership key `owner`, whose project must be the run's, and whose
+    /// number must be the run's issue when it is a work item key ([`PgRunsError::KeyMismatch`]
+    /// otherwise, with nothing written). In one locked transaction it inserts the run, grants
+    /// it the owner row, at epoch 1 for a new row or the kept row's epoch raised by one, and
+    /// raises the admitted runs of `limit` by one when given. Returns the run's id and fence, or `None` with nothing written when another run
     /// owns the key.
     pub async fn admit(
         &self,
@@ -731,8 +741,10 @@ impl PgRuns {
         owner: &OwnerKey,
         limit: Option<&LimitKey>,
     ) -> Result<Option<(RunId, RunFence)>, PgRunsError> {
-        if run.project != owner.project {
-            return Err(out_of_range("the owner key's project is not the run's"));
+        if run.project != owner.project
+            || (owner.kind == SubjectKind::WorkItem && owner.number != run.issue.0)
+        {
+            return Err(PgRunsError::KeyMismatch);
         }
         let key = KeyColumns::owner(owner)?;
         let limit = limit.map(KeyColumns::limit).transpose()?;
@@ -817,7 +829,9 @@ impl PgRuns {
         .await
     }
 
-    /// Sets the fenced run's home runner to `home_runner` and, given an `outcome`, ends it.
+    /// Sets the fenced run's home runner to `home_runner` and, given an `outcome`, ends it. An
+    /// ended run's outcome and end time are final: ending it again is [`PgRunsError::NotFound`]
+    /// and changes nothing.
     pub async fn update_run(
         &self,
         fence: &RunFence,

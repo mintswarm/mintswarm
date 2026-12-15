@@ -112,16 +112,19 @@ pub(super) const RELEASE: &str = concat!(
 );
 
 /// Sets the fenced run's home runner to `$7` and, when `$8` is not null, ends it with the
-/// outcome `$8`.
+/// outcome `$8`. An ended run's outcome is final: ending it again finds no target and writes
+/// nothing.
 pub(super) const UPDATE_RUN: &str = concat!(
     run_fence!(),
-    ", target AS (SELECT 1 FROM mintswarm.pipeline_runs r WHERE r.run_id = $5::uuid), \
+    ", target AS (SELECT 1 FROM mintswarm.pipeline_runs r WHERE r.run_id = $5::uuid \
+     AND ($8::text IS NULL OR r.status = 'active')), \
      written AS (UPDATE mintswarm.pipeline_runs r SET home_runner = $7::text, \
      outcome = coalesce($8::text, r.outcome), \
      status = CASE WHEN $8::text IS NULL THEN r.status ELSE 'ended' END, \
      ended_at = CASE WHEN $8::text IS NULL THEN r.ended_at ELSE ",
     clock!(),
-    " END WHERE r.run_id = $5::uuid AND EXISTS (SELECT 1 FROM owner) RETURNING 1)",
+    " END WHERE r.run_id = $5::uuid AND EXISTS (SELECT 1 FROM owner) \
+     AND EXISTS (SELECT 1 FROM target) RETURNING 1)",
     fenced_flags!()
 );
 
