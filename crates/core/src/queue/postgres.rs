@@ -258,8 +258,8 @@ struct Claim<'a> {
 }
 
 /// A leased job as a fenced primitive reads it.
-struct FencedJob {
-    key: i64,
+pub(super) struct FencedJob {
+    pub(super) key: i64,
     kind: Kind,
     item: Option<WorkItemId>,
     rerun: bool,
@@ -1385,7 +1385,7 @@ async fn raise_in(
 }
 
 /// Adds the edge "`blocked` blocked by `blocker`" in the open transaction, refusing a cycle.
-async fn link_in(
+pub(super) async fn link_in(
     tx: &LockedTx,
     blocked: i64,
     blocker: i64,
@@ -1420,7 +1420,7 @@ async fn link_in(
 /// Deletes the jobs `keys` in the open transaction, with every work item left with no job, and
 /// gives a new `open_since` to every job left with no blocker. Gives the keys of the jobs the
 /// deleted ones blocked, whether or not they are left with no blocker.
-async fn delete_in(tx: &LockedTx, keys: &[i64]) -> Result<Vec<i64>, PgJobQueueError> {
+pub(super) async fn delete_in(tx: &LockedTx, keys: &[i64]) -> Result<Vec<i64>, PgJobQueueError> {
     let keys = keys.to_vec();
     let dependants: Vec<i64> = tx
         .query(sql::DEPENDANTS, &[&keys])
@@ -1441,7 +1441,10 @@ async fn delete_in(tx: &LockedTx, keys: &[i64]) -> Result<Vec<i64>, PgJobQueueEr
 }
 
 /// The leased job `fence` names, or `None` when the fence is not its current one.
-async fn fenced_in(tx: &LockedTx, fence: &Fence) -> Result<Option<FencedJob>, PgJobQueueError> {
+pub(super) async fn fenced_in(
+    tx: &LockedTx,
+    fence: &Fence,
+) -> Result<Option<FencedJob>, PgJobQueueError> {
     let Ok(epoch) = i64::try_from(fence.lease_epoch.0) else {
         return Ok(None);
     };
@@ -1475,7 +1478,7 @@ async fn fenced_in(tx: &LockedTx, fence: &Fence) -> Result<Option<FencedJob>, Pg
 }
 
 /// Logs the end of `job`'s attempt under `fence`, at the plane's clock.
-async fn log_ended_in(
+pub(super) async fn log_ended_in(
     tx: &LockedTx,
     job: &FencedJob,
     fence: &Fence,
