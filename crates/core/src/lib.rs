@@ -27,7 +27,8 @@
 //! `ControlService`, a console session's directive writes over the job queue's locked writes and
 //! the `actions` table. [`runs`] holds the pipeline engine's state tables, its runs, frames,
 //! counters, revisions, resources, limits, ownership and pending events, written under the job
-//! queue's lock with every write of a run fenced by its ownership epoch.
+//! queue's lock with every write of a run fenced by its ownership epoch. [`warnings`] reads the
+//! open warnings, the field drift and GitHub outages the Control API lists.
 
 pub mod approvals;
 pub mod assigner;
@@ -59,4 +60,5 @@ pub mod state_sync;
 pub mod store;
 pub mod testing;
 pub mod tracker;
+pub mod warnings;
 pub mod watch;

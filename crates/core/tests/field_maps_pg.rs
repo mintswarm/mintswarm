@@ -1,8 +1,8 @@
 //! The field maps against a real database, with the fake tracker, the fake host, the blob store
 //! and a recording warnings sink: drift found by passive reads and writes, reported once per
 //! sha256 with one `field_map_drift` event and one warning, fallback by scope, clearing, the
-//! silent reset, the read points and their cache, the ordering and check rules, the stale-sha
-//! guard, the lock wait, and readings that never block.
+//! silent reset, a role turned off and on, the read points and their cache, the ordering and
+//! check rules, the stale-sha guard, the lock wait, and readings that never block.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -12,11 +12,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_core::blob::PgBlobs;
+use mintswarm_core::blob::{BlobStore, PgBlobs, PutError};
 use mintswarm_core::field_maps::{
     DriftWarning, FIELD_MAP_DRIFT, FieldMapKey, FieldMapRow, FieldMapsContext, FieldReading,
-    MapState, Observation, ObservingJob, OperatorWarnings, PgFieldMaps, Recorded, Standing,
-    ValueSource, config_source, observe_write, read_role, resolve,
+    MapState, Observation, ObservingJob, OperatorWarnings, PgFieldMaps, Recorded, ResolveError,
+    Resolved, Standing, ValueSource, config_source, entry_sha256, observe_write, read_role,
+    resolve,
 };
 use mintswarm_core::migrations;
 use mintswarm_core::pins::{PgPins, pin_item};
@@ -46,11 +47,16 @@ const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HEAD_1: &str = "1111111111111111111111111111111111111111";
 const HEAD_2: &str = "2222222222222222222222222222222222222222";
 const HEAD_3: &str = "3333333333333333333333333333333333333333";
+const HEAD_4: &str = "4444444444444444444444444444444444444444";
 const SOURCE: &str = "o/a::mappings/default";
 const OTHER_SHA: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n      limits: { files: 10, lines: 500, new_files: 5 }\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
 const OTHER_SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n      limits: { files: 20, lines: 900, new_files: 5 }\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
+/// A mapping with no `size` entry.
+const ABSENT: &str = "fields: {}\n";
+/// A mapping whose `size` entry is `off`.
+const OFF: &str = "fields:\n  size:\n    source: off\n";
 const REPOSITORY: &str = "components:\n  api:\n    paths: [\"api/**\"]\n";
 
 /// The size entry on the field `field`, with the canonical options.
@@ -1172,4 +1178,288 @@ async fn a_repointed_or_removed_tracker_bypasses_the_head_cache() {
         Some(FieldReading::Unresolved { last_good: None })
     );
     assert_eq!(env.row().await, moved);
+}
+
+/// Resolves role `R` for `item` over `maps` and `blobs`, with the environment's record.
+async fn resolve_over<R: Role, B: BlobStore>(
+    env: &Env,
+    maps: &PgFieldMaps,
+    blobs: &B,
+    item: &WorkItemId,
+) -> Result<Option<Resolved<R::Scale>>, ResolveError> {
+    resolve::<R, _, _>(
+        maps,
+        &env.pins,
+        &env.host,
+        blobs,
+        &env.record,
+        &env.tracker_key,
+        item,
+    )
+    .await
+}
+
+/// Resolves the pinned `size` role for `entered`.
+async fn resolve_pinned(env: &Env, entered: &Entered) -> Option<Resolved<Size>> {
+    resolve_over::<SizeRole, _>(env, &env.maps, &env.blobs, &entered.item)
+        .await
+        .expect("the mapping resolves")
+}
+
+/// The sha256 a row tracks for a role that is off.
+fn off_sha() -> String {
+    entry_sha256(&json!("off"))
+}
+
+/// Pins issue `number` at `head` with the settings' mapping document `mapping`.
+async fn pinned_at(env: &Env, number: u64, head: &str, mapping: &str) -> Entered {
+    env.serve(head, SETTINGS, mapping);
+    env.enter(number).await
+}
+
+/// Reads `entered` with `field_missing`, so a mapping that counts gets active drift.
+async fn read_missing(env: &Env, entered: &Entered) -> FieldReading<Size> {
+    env.tracker.fail_fields(
+        &entered.job.issue,
+        FieldError::Field(FieldFinding::FieldMissing),
+    );
+    env.read(entered).await
+}
+
+#[tokio::test]
+async fn an_off_read_no_older_than_the_row_closes_its_drift() {
+    // Every form of off is tracked under the one sha256.
+    for off in [ABSENT, OFF, "{}\n"] {
+        let env = Env::new().await;
+        let seven = env.enter(7).await;
+        read_missing(&env, &seven).await;
+        let drifted = env.row().await;
+        assert_eq!(active(&drifted), [FieldFinding::FieldMissing]);
+        let eight = pinned_at(&env, 8, HEAD_2, off).await;
+        assert_eq!(resolve_pinned(&env, &eight).await, None);
+        let row = env.row().await;
+        assert_eq!(row.config_sha256, off_sha(), "{off}");
+        assert_eq!(row.config_commit, RevId(HEAD_2.into()));
+        assert!(row.config_at > drifted.config_at);
+        assert!(row.revision > drifted.revision);
+        assert_eq!(row.state, MapState::Unverified);
+        assert!(row.drift.is_empty() && row.options.is_empty());
+        // Turning the role off reports nothing.
+        assert_eq!((env.events().await, env.warnings.count()), (1, 1));
+    }
+}
+
+#[tokio::test]
+async fn an_off_read_older_than_a_mapped_row_writes_nothing() {
+    let env = Env::new().await;
+    let off = pinned_at(&env, 7, HEAD_1, OFF).await;
+    let mapped = pinned_at(&env, 8, HEAD_2, &mapping("Effort", "")).await;
+    read_missing(&env, &mapped).await;
+    let tuple = env.tuple().await;
+    assert_eq!(resolve_pinned(&env, &off).await, None);
+    assert_eq!(env.tuple().await, tuple);
+    assert_eq!(active(&env.row().await), [FieldFinding::FieldMissing]);
+}
+
+#[tokio::test]
+async fn an_off_read_under_the_off_row_moves_it_forward_only() {
+    let env = Env::new().await;
+    let seven = env.enter(7).await;
+    env.read(&seven).await;
+    let older = pinned_at(&env, 8, HEAD_2, OFF).await;
+    let first = pinned_at(&env, 9, HEAD_3, OFF).await;
+    let same = env.enter(10).await;
+    let newer = pinned_at(&env, 11, HEAD_4, ABSENT).await;
+    resolve_pinned(&env, &first).await;
+    let tracked = env.row().await;
+    assert_eq!(tracked.config_sha256, off_sha());
+    // At the same commit and source, and at an older one, nothing is written.
+    let tuple = env.tuple().await;
+    resolve_pinned(&env, &same).await;
+    resolve_pinned(&env, &older).await;
+    assert_eq!(env.tuple().await, tuple);
+    // A newer read at another commit moves the commit and the time.
+    resolve_pinned(&env, &newer).await;
+    let moved = env.row().await;
+    assert_eq!(moved.config_sha256, off_sha());
+    assert_eq!(moved.config_commit, RevId(HEAD_4.into()));
+    assert!(moved.config_at > tracked.config_at);
+    // So does one at the same commit from another source.
+    let mut repointed = parts(PROJECT, &[("o/a", "main")], "o/a");
+    repointed.trackers[0].mapping = MappingName::new("other").expect("a mapping name");
+    let repointed = ProjectRecord::new(repointed).expect("a valid record");
+    env.host
+        .put_file("o/a", HEAD_4, "mappings/other.yaml", ABSENT);
+    read_head_with(&env, &seven, &repointed).await;
+    let sourced = env.row().await;
+    assert_eq!(sourced.config_commit, moved.config_commit);
+    assert_eq!(
+        Some(sourced.config_source),
+        config_source(&repointed, &env.tracker_key)
+    );
+}
+
+#[tokio::test]
+async fn an_off_read_with_no_row_writes_nothing() {
+    let env = Env::new().await;
+    let off = pinned_at(&env, 7, HEAD_1, OFF).await;
+    assert_eq!(resolve_pinned(&env, &off).await, None);
+    assert_eq!(resolve_head(&env, &off.item).await, None);
+    let (row, _) = env.maps.get(&env.key(), None).await.unwrap();
+    assert_eq!(row, None);
+}
+
+#[tokio::test]
+async fn a_mapped_read_older_than_the_off_row_reopens_nothing() {
+    let env = Env::new().await;
+    let seven = env.enter(7).await;
+    read_missing(&env, &seven).await;
+    let off = pinned_at(&env, 8, HEAD_2, OFF).await;
+    resolve_pinned(&env, &off).await;
+    let tuple = env.tuple().await;
+    // The item still falls back on its own mapping, and records nothing.
+    assert_eq!(
+        read_missing(&env, &seven).await,
+        fallback(ValueSource::Default, FieldFinding::FieldMissing)
+    );
+    assert_eq!(env.tuple().await, tuple);
+    assert!(env.row().await.drift.is_empty());
+    assert_eq!((env.events().await, env.warnings.count()), (1, 1));
+}
+
+#[tokio::test]
+async fn a_mapped_read_no_older_than_the_off_row_reports_drift_afresh() {
+    let env = Env::new().await;
+    let seven = env.enter(7).await;
+    read_missing(&env, &seven).await;
+    let before = env.row().await;
+    let off = pinned_at(&env, 8, HEAD_2, OFF).await;
+    resolve_pinned(&env, &off).await;
+    let nine = pinned_at(&env, 9, HEAD_3, &mapping("Effort", "")).await;
+    read_missing(&env, &nine).await;
+    let row = env.row().await;
+    assert_eq!(row.config_sha256, before.config_sha256);
+    assert_eq!(row.config_commit, RevId(HEAD_3.into()));
+    assert_eq!(active(&row), [FieldFinding::FieldMissing]);
+    assert!(row.drift[0].opened_at > before.drift[0].opened_at);
+    assert!(row.drift[0].since_revision > before.drift[0].since_revision);
+    assert_eq!((env.events().await, env.warnings.count()), (2, 2));
+}
+
+#[tokio::test]
+async fn a_newer_pin_under_the_same_sha256_moves_the_row_forward() {
+    let env = Env::new().await;
+    let older = env.enter(7).await;
+    let newer = pinned_at(&env, 8, HEAD_2, &mapping("Effort", "")).await;
+    read_missing(&env, &older).await;
+    let before = env.row().await;
+    let resolved = resolve_pinned(&env, &newer).await.expect("size is mapped");
+    assert_eq!(resolved.standing, Standing::Tracked);
+    let moved = env.row().await;
+    assert_eq!(moved.config_sha256, before.config_sha256);
+    assert_eq!(moved.config_commit, RevId(HEAD_2.into()));
+    assert_eq!(moved.config_at, resolved.at);
+    assert!(moved.config_at > before.config_at);
+    assert_eq!(moved.drift, before.drift, "the drift stays open");
+    assert_eq!(moved.state, before.state);
+}
+
+#[tokio::test]
+async fn an_off_read_between_two_mapped_ones_closes_nothing() {
+    let env = Env::new().await;
+    let first = env.enter(7).await;
+    let off = pinned_at(&env, 8, HEAD_2, OFF).await;
+    let last = pinned_at(&env, 9, HEAD_3, &mapping("Effort", "")).await;
+    read_missing(&env, &first).await;
+    resolve_pinned(&env, &last).await;
+    let tracked = env.row().await;
+    assert_eq!(resolve_pinned(&env, &off).await, None);
+    assert_eq!(env.row().await, tracked);
+    assert_eq!(active(&tracked), [FieldFinding::FieldMissing]);
+}
+
+#[tokio::test]
+async fn a_mapped_read_between_two_off_ones_opens_nothing() {
+    let env = Env::new().await;
+    let seven = env.enter(7).await;
+    env.read(&seven).await;
+    let first = pinned_at(&env, 8, HEAD_2, OFF).await;
+    let between = pinned_at(&env, 9, HEAD_3, &mapping("Effort", "")).await;
+    let last = pinned_at(&env, 10, HEAD_4, ABSENT).await;
+    resolve_pinned(&env, &first).await;
+    resolve_pinned(&env, &last).await;
+    let tracked = env.row().await;
+    read_missing(&env, &between).await;
+    assert_eq!(env.row().await, tracked);
+    assert!(tracked.drift.is_empty());
+    assert_eq!((env.events().await, env.warnings.count()), (0, 0));
+}
+
+/// A blob store that fails every call, for reads that must not reach it.
+#[derive(Debug)]
+struct NoBlobs;
+
+impl BlobStore for NoBlobs {
+    type Error = std::io::Error;
+
+    async fn put(&self, _sha256: &str, _bytes: &[u8]) -> Result<(), PutError<Self::Error>> {
+        Err(PutError::Store(std::io::Error::other("no blob is put")))
+    }
+
+    async fn get(&self, _sha256: &str) -> Result<Option<Vec<u8>>, Self::Error> {
+        Err(std::io::Error::other("no blob is read"))
+    }
+
+    async fn contains(&self, _sha256: &str) -> Result<bool, Self::Error> {
+        Err(std::io::Error::other("no blob is looked up"))
+    }
+}
+
+#[tokio::test]
+async fn a_work_head_role_that_is_off_is_cached_without_a_read() {
+    let env = Env::new().await;
+    let seven = env.enter(7).await;
+    env.tracker.fail_fields(
+        &IssueNumber(7),
+        FieldError::Field(FieldFinding::FieldMissing),
+    );
+    resolve_head(&env, &seven.item).await;
+    assert_eq!(active(&env.row().await), [FieldFinding::FieldMissing]);
+    env.serve(HEAD_2, SETTINGS, OFF);
+    assert_eq!(resolve_head(&env, &seven.item).await, None);
+    assert_eq!(env.row().await.config_sha256, off_sha());
+    assert!(env.row().await.drift.is_empty());
+    // At the same head and source: the head only, no file and no blob, and no write.
+    let (calls, tuple) = (env.host.calls(), env.tuple().await);
+    let off = resolve_over::<HeadSize, _>(&env, &env.maps, &NoBlobs, &seven.item).await;
+    assert!(matches!(off, Ok(None)), "{off:?}");
+    assert_eq!(env.host.calls(), calls + 1);
+    assert_eq!(env.tuple().await, tuple);
+    // Mapped again at a later head, it is read again.
+    env.serve(HEAD_3, SETTINGS, &mapping("Effort", ""));
+    assert!(resolve_head(&env, &seven.item).await.is_some());
+    assert_eq!(active(&env.row().await), [FieldFinding::FieldMissing]);
+}
+
+#[tokio::test]
+async fn a_failed_off_write_fails_the_resolve() {
+    let env = Env::new().await;
+    let seven = env.enter(7).await;
+    read_missing(&env, &seven).await;
+    let drifted = env.row().await;
+    let off = pinned_at(&env, 8, HEAD_2, OFF).await;
+    let holder = connect(&env.db).await;
+    holder
+        .batch_execute("BEGIN; SELECT 1 FROM mintswarm.field_maps FOR UPDATE;")
+        .await
+        .unwrap();
+    let maps = env.maps.clone().with_lock_wait(Duration::from_millis(100));
+    let held = resolve_over::<SizeRole, _>(&env, &maps, &env.blobs, &off.item).await;
+    assert!(matches!(held, Err(ResolveError::Store(_))), "{held:?}");
+    assert_eq!(env.row().await, drifted);
+    holder.batch_execute("ROLLBACK").await.unwrap();
+    // Once the lock is released, the same read closes the drift.
+    let freed = resolve_over::<SizeRole, _>(&env, &maps, &env.blobs, &off.item).await;
+    assert!(matches!(freed, Ok(None)), "{freed:?}");
+    assert!(env.row().await.drift.is_empty());
 }

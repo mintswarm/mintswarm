@@ -15,7 +15,8 @@ use mintswarm_proto::control::v1::{
     Budget, GetBudgetRequest, GetItemRequest, GetJobRequest, GetPullRequest, Item, Job,
     ListDirectivesRequest, ListDirectivesResponse, ListItemsRequest, ListItemsResponse,
     ListJobsRequest, ListJobsResponse, ListProjectsRequest, ListProjectsResponse, ListPullsRequest,
-    ListPullsResponse, ListStageRunsRequest, ListStageRunsResponse, Project, Pull, StageRun,
+    ListPullsResponse, ListStageRunsRequest, ListStageRunsResponse, ListWarningsRequest,
+    ListWarningsResponse, Project, Pull, StageRun,
 };
 use prost::Message;
 use tokio::net::TcpListener;
@@ -238,6 +239,13 @@ impl ObserveService for Service {
         _request: Request<ListDirectivesRequest>,
     ) -> Result<Response<ListDirectivesResponse>, Status> {
         Err(Status::unimplemented("the CLI has no directive command"))
+    }
+
+    async fn list_warnings(
+        &self,
+        _request: Request<ListWarningsRequest>,
+    ) -> Result<Response<ListWarningsResponse>, Status> {
+        Err(Status::unimplemented("the CLI has no warning command"))
     }
 }
 
