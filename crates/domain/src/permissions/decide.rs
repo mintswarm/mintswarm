@@ -5,8 +5,8 @@ use std::fmt;
 
 use super::{
     AgentPolicy, Capability, CommandReading, Effect, Harness, ItemRule, ItemRuleTarget, Matcher,
-    Policy, PolicyRule, ResolvedPath, RuleSource, SearchUse, ShellMatcher, ShellUse, ToolCall,
-    ToolInput, Unclassified,
+    Policy, PolicyRule, ResolvedPath, RuleSource, SearchUse, ShellCommands, ShellMatcher, ShellUse,
+    SimpleCommand, ToolCall, ToolInput, Unclassified, Word,
 };
 use crate::names::named_enum;
 
@@ -94,10 +94,13 @@ impl fmt::Display for Trace {
 pub enum AskReason {
     /// The command is not read as simple commands.
     Unclassified(Unclassified),
-    /// The command was redacted, and no rule matches its digest.
+    /// The command was redacted, and no raw rule matches its digest.
     Redacted,
     /// No rule matches the command.
     Unmatched,
+    /// A raw allow matches the command, but so may a deny item rule that the command, as it was
+    /// received, does not let judge.
+    UnjudgedDeny,
 }
 
 impl fmt::Display for AskReason {
@@ -106,6 +109,9 @@ impl fmt::Display for AskReason {
             AskReason::Unclassified(reason) => write!(f, "unclassified command: {reason}"),
             AskReason::Redacted => f.write_str("redacted command"),
             AskReason::Unmatched => f.write_str("no rule matches the command"),
+            AskReason::UnjudgedDeny => {
+                f.write_str("a deny item rule cannot be judged on the received command")
+            }
         }
     }
 }
@@ -231,9 +237,14 @@ impl Policy {
     ///
     /// For a command received in a permission request, the runner has already judged the command
     /// with [`decide`](Policy::decide) against the same policy, and asked. A received reading
-    /// can miss a deny: no matcher matches a redacted command, nor one whose words
+    /// can miss a deny of the policy: no matcher matches a redacted command, nor one whose words
     /// [`received_command`](super::received_command) marks. Such a command is then asked, but a
     /// raw allow of its digest allows it.
+    ///
+    /// The precondition does not cover `item_rules`, which may be newer than those the runner
+    /// had. So a raw allow does not settle a command that a deny item rule may match: a redacted
+    /// one when any prefix or exact deny item rule is given, and one with marked words when such
+    /// a rule matches it without the marks. The command is asked.
     pub fn decide_shell(
         &self,
         agent: &str,
@@ -325,6 +336,21 @@ impl AgentPolicy {
         }
 
         if let Some(rule) = items(Effect::Allow).find(|rule| is_raw(rule)) {
+            let unmarked = commands.and_then(without_marks);
+            let may_deny = |matcher: &ShellMatcher| match &command.reading {
+                CommandReading::Commands(_) => {
+                    unmarked.as_ref().is_some_and(|read| matcher.denies(read))
+                }
+                CommandReading::Unclassified(_) => false,
+                CommandReading::Redacted => true,
+            };
+            let unjudged = items(Effect::Deny).any(|rule| match &rule.target {
+                ItemRuleTarget::Matcher(matcher) => may_deny(matcher),
+                ItemRuleTarget::Raw(_) => false,
+            });
+            if unjudged {
+                return Decision::Ask(AskReason::UnjudgedDeny);
+            }
             return Decision::Allow(Trace::Item(rule.clone()));
         }
         let Some(commands) = commands else {
@@ -342,6 +368,16 @@ impl AgentPolicy {
             None => Decision::Ask(AskReason::Unmatched),
         }
     }
+}
+
+/// The commands with no word marked as holding an unquoted glob character.
+fn without_marks(commands: &ShellCommands) -> Option<ShellCommands> {
+    let commands = commands.as_slice().iter().filter_map(|command| {
+        let words = command.words().iter();
+        let words = words.map(|word| Word::new(word.text(), false)).collect();
+        SimpleCommand::new(words, command.redirections().to_vec())
+    });
+    ShellCommands::new(commands.collect())
 }
 
 /// The first rule whose shell matcher `takes` the command.

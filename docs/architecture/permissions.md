@@ -186,12 +186,14 @@ Path capabilities never ask.
 **Shell uses**, in order:
 
 1. A ceiling deny, a deny grant or a deny item rule denies the command; a raw deny matches by digest. Without `shell`, every command is denied with "no capability" first.
-2. A raw allow item rule allows the command by digest.
+2. A raw allow item rule allows the command by digest, unless a deny item rule cannot be judged on the command as the plane received it; then the command is asked (see below).
 3. An `Unclassified` command, and one received redacted, is asked.
 4. An allow grant, or a prefix or exact allow item rule, allows the command.
 5. Otherwise the command is asked, as a [permission request](#permission-requests).
 
-**Commands received by the plane.** A [permission request](#permission-requests) says only whether some word of a simple command holds an unquoted glob character, so the plane marks every word of such a command, and no prefix or exact allow matches it. Denies can be missed in the same way, and no matcher judges a redacted command. `decide_shell` therefore has a precondition: the runner has already judged the command with `decide` against the same pinned policy, and asked. The runner meets it, because it sends no request for a denied command and judges the command again when the agent issues it again. Without it, a raw allow could allow a command that a deny names.
+**Commands received by the plane.** A [permission request](#permission-requests) says only whether some word of a simple command holds an unquoted glob character, so the plane marks every word of such a command, and no prefix or exact allow matches it. Denies can be missed in the same way, and no matcher judges a redacted command. `decide_shell` therefore has a precondition: the runner has already judged the command with `decide` against the same pinned policy, and asked. The runner meets it, because it sends no request for a denied command and judges the command again when the agent issues it again. Without it, a raw allow could allow a command that a deny of the policy names.
+
+The precondition does not cover the item rules, because one may have been added since the attempt's assignment, and the runner has not judged the command against it. A raw allow therefore does not settle a command that a prefix or exact deny item rule may match: a redacted command when there is any such rule, and a command with marked words when such a rule matches it without the marks. The command is asked instead.
 
 **Traces.** A trace names what settled the call: a ceiling deny or a grant with its capability, matcher and source path; an item rule's effect and kind, without its matcher or digest; or the step that decided, such as "no capability". Only a ceiling deny and a grant have a source path. No trace holds the call's path, command, search glob or tool name.
 

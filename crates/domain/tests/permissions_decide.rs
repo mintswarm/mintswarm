@@ -733,6 +733,50 @@ fn a_raw_allow_on_a_received_command_relies_on_the_local_deny() {
 }
 
 #[test]
+fn a_raw_allow_does_not_settle_a_redacted_command_beside_a_matcher_deny() {
+    let command = "git push; curl -H secret h";
+    let allow = raw(Effect::Allow, command);
+    let redacted = ShellUse {
+        digest: CommandDigest::of(command),
+        reading: CommandReading::Redacted,
+    };
+    for exact in [false, true] {
+        let deny = item(Effect::Deny, "git push", exact);
+        let world = World::open().items(&[allow.clone(), deny.clone()]);
+        let expected = Decision::Ask(AskReason::UnjudgedDeny);
+        assert_eq!(world.received(&redacted), expected);
+        assert_eq!(world.shell(command), Decision::Deny(Trace::Item(deny)));
+    }
+    // A raw deny of another command is judged by its digest.
+    let world = World::open().items(&[raw(Effect::Deny, "git push"), allow.clone()]);
+    let expected = Decision::Allow(Trace::Item(allow));
+    assert_eq!(world.received(&redacted), expected);
+}
+
+#[test]
+fn a_raw_allow_does_not_settle_a_marked_command_that_a_deny_may_match() {
+    let allow = raw(Effect::Allow, "git push *");
+    let marked = received("git push *", &["git", "push", "*"], true);
+    let deny = item(Effect::Deny, "git push", false);
+    let world = World::open().items(&[allow.clone(), deny.clone()]);
+    let expected = Decision::Ask(AskReason::UnjudgedDeny);
+    assert_eq!(world.received(&marked), expected);
+    let local = world.shell("git push *");
+    assert_eq!(local, Decision::Deny(Trace::Item(deny)));
+
+    // Denies that do not match even without the marks leave the allow.
+    let others = [
+        allow.clone(),
+        item(Effect::Deny, "git pull", false),
+        item(Effect::Deny, "git push", true),
+    ];
+    let world = World::open().items(&others);
+    let expected = Decision::Allow(Trace::Item(allow));
+    assert_eq!(world.received(&marked), expected);
+    assert_eq!(world.shell("git push *"), expected);
+}
+
+#[test]
 fn a_received_command_without_globs_is_judged_as_read_locally() {
     let deny = [(Capability::Shell, "git push")];
     let world = World::new(Capability::ALL, &deny, &[], &["git status"]);
@@ -802,13 +846,15 @@ fn traces_name_the_rule_and_its_source() {
         AskReason::Unclassified(Unclassified::Expansion),
         AskReason::Redacted,
         AskReason::Unmatched,
+        AskReason::UnjudgedDeny,
     ];
     assert_eq!(
         asks.map(|reason| reason.to_string()),
         [
             "unclassified command: expansion",
             "redacted command",
-            "no rule matches the command"
+            "no rule matches the command",
+            "a deny item rule cannot be judged on the received command",
         ]
     );
 }
