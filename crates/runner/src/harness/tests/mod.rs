@@ -218,6 +218,85 @@ fn rules_are_checked_in_python_order() {
         parse("plan", source.as_bytes()),
         Err(RenderError::DescriptionCharacters(_))
     ));
+    let source = definition("name: plan\ndescription: d\ncapabilities: x\ntier: x\n");
+    assert!(matches!(
+        parse("plan", source.as_bytes()),
+        Err(RenderError::CapabilitiesNotList)
+    ));
+    let source =
+        definition("name: plan\ndescription: d\ncapabilities: [read]\ntier: x\nincludes: x\n");
+    assert!(matches!(
+        parse("plan", source.as_bytes()),
+        Err(RenderError::UnknownTier(_))
+    ));
+}
+
+#[test]
+fn each_rule_keeps_its_message() {
+    let with = |capabilities: &str, tier: &str| {
+        definition(&format!(
+            "name: plan\ndescription: d\ncapabilities: {capabilities}\ntier: {tier}\n"
+        ))
+        .into_bytes()
+    };
+    let valid_and = |line: &str| definition(&format!("{VALID}{line}\n")).into_bytes();
+    let cases: [(Vec<u8>, &str); 16] = [
+        (
+            b"---\n\xff\n---\n".to_vec(),
+            "the stage definition is not UTF-8",
+        ),
+        (
+            b"# Plan\n".to_vec(),
+            "the stage definition must start with a `---` line",
+        ),
+        (
+            definition("name:plan\n").into_bytes(),
+            "line 2: expected `key: value`",
+        ),
+        (valid_and("model: opus"), "line 6: unknown key \"model\""),
+        (valid_and("tier: light"), "line 6: duplicate key \"tier\""),
+        (
+            format!("---\n{VALID}").into_bytes(),
+            "the frontmatter has no closing `---` line",
+        ),
+        (
+            definition("name: plan\ncapabilities: [read]\n").into_bytes(),
+            "missing keys: description, tier",
+        ),
+        (
+            definition(&VALID.replace("name: plan", "name: other")).into_bytes(),
+            "name \"other\" does not match the file name \"plan\"",
+        ),
+        (
+            definition(&VALID.replace("description: d", "description: a\u{7}b\u{2028}"))
+                .into_bytes(),
+            "the description contains characters that are not allowed: U+0007, U+2028",
+        ),
+        (with("read", "strong"), "capabilities must be a [ ] list"),
+        (with("[]", "strong"), "capabilities must not be empty"),
+        (
+            with("[read, fly, swim]", "strong"),
+            "unknown capabilities: fly, swim",
+        ),
+        (with("[read]", "huge"), "unknown tier \"huge\""),
+        (
+            valid_and("includes: glossary"),
+            "includes must be a [ ] list",
+        ),
+        (
+            valid_and("includes: [../escape]"),
+            "`../escape` is not a fragment name: ASCII lowercase letters, digits and `-`, \
+             starting with a letter or digit",
+        ),
+        (
+            valid_and("includes: [shared, shared]"),
+            "fragment `shared` is included twice",
+        ),
+    ];
+    for (source, message) in cases {
+        let error = parse("plan", &source).unwrap_err();
+        assert_eq!(error.to_string(), message);
+    }
 }
 
 /// This repository's config, as the snapshot the config crate exports.
@@ -516,6 +595,18 @@ fn render_rejects_bad_names_and_missing_files() {
         render(&repo.store, &absent, "plan", &config),
         Err(RenderError::Store { .. })
     ));
+}
+
+#[test]
+fn render_gives_a_definition_error_its_own_text() {
+    let repo = Repo::new();
+    let stage = definition(&VALID.replace("[read, shell]", "[fly]"));
+    let commit = repo.commit(&[
+        (STAGE_FILE, stage.as_bytes()),
+        (CONVENTIONS, b"conventions\n"),
+    ]);
+    let error = render(&repo.store, &commit, "plan", &repository_view()).unwrap_err();
+    assert_eq!(error.to_string(), "unknown capabilities: fly");
 }
 
 /// `names` as owned strings.
