@@ -92,6 +92,7 @@ describe("a hook", () => {
       await host.advance(BATCH_MS);
       expect(engine.madeInHook).toEqual([false]);
       expect(readEntry(host.store.get(KEY), 0)?.pending).toEqual([]);
+      expect(host.children).toHaveLength(1);
     }
   });
 
@@ -134,6 +135,41 @@ describe("a hook", () => {
     await host.advance(BATCH_CAP_MS);
     expect(engine.requests).toHaveLength(1);
     expect(host.children).toHaveLength(1);
+  });
+});
+
+describe("a second session.start", () => {
+  it("that fails leaves the supervisor before it working", async () => {
+    const { engine, hooks, host } = await started();
+    const id = engine.sessionId;
+    const make = engine.engine.bind(engine);
+    let fails = true;
+    engine.engine = () => {
+      const $ = make();
+      return {
+        ...$,
+        session: {
+          ...$.session,
+          id: () => (fails ? Promise.reject(new Error("no id")) : Promise.resolve(id)),
+        },
+      };
+    };
+    await hooks.start({ isInteractive: true });
+    fails = false;
+    expect(host.logs.some((log) => log.includes("no id"))).toBe(true);
+    await hooks.classicStart();
+    const answer = await hooks.command({ args: "toasts on", origin: { kind: "sdk" } });
+    expect(answer.text).toBe("mintswarm: toasts on for this session.");
+    expect(host.children.filter((child) => !child.closed)).toHaveLength(1);
+    host.child().line({ event: maintainerComment({ id: "a" }) });
+    await host.advance(BATCH_MS);
+    expect(host.submissions).toHaveLength(1);
+  });
+
+  it("that works leaves one listener open", async () => {
+    const { hooks, host } = await started();
+    await hooks.start({ isInteractive: true });
+    expect(host.children.map((child) => child.closed)).toEqual([true, false]);
   });
 });
 

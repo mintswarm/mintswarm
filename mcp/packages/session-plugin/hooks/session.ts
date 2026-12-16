@@ -260,9 +260,6 @@ async function registerTool($: Engine, spec: ToolSpec, full: string): Promise<st
 async function start($: Engine, e: StartEvent, returned: Promise<void>): Promise<void> {
   // Clears a status pin an older version left; the attention row is drawn by the StatusLine hook.
   void orNothing(() => $.ui.status(undefined));
-  supervisor?.replace();
-  // The old supervisor's last write lands before the new one reads the entry.
-  await supervisor?.settled();
   const [session, ...aliases] = await sessionIds($);
   const repo = await orNothing(() => $.session.repo());
   const root = repo?.root ?? (await $.session.root());
@@ -284,6 +281,10 @@ async function start($: Engine, e: StartEvent, returned: Promise<void>): Promise
     plane,
     env: await orNothing(() => $.env.get("MSW_SESSION_EVENTS")),
   });
+  // Nothing above can fail any more, so a failed start leaves the old supervisor working. Its last
+  // write lands before the new one reads the entry.
+  supervisor?.replace();
+  await supervisor?.settled();
   supervisor = current;
   const refused: string[] = [];
   try {
