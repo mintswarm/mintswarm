@@ -13,6 +13,7 @@ use mintswarm_config::{
 };
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{RepoKey, RevId};
+use mintswarm_domain::permissions::Capability;
 use mintswarm_domain::project::{Location, ProjectRecord};
 use mintswarm_domain::vcs::{RefOrId, Remote, RepoPath, Vcs};
 use mintswarm_rules::binding::digest;
@@ -20,8 +21,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::render::{
-    Agent, CONVENTIONS, Capability, Frontmatter, RenderError, Tier, body_line, check_fragments,
-    choose_agent, fragment_path, fragment_text, parse, render, splice,
+    Agent, CONVENTIONS, Frontmatter, RenderError, Tier, body_line, check_fragments, choose_agent,
+    fragment_path, fragment_text, parse, render, splice,
 };
 use crate::exec::git::tests::{
     SETUP_LOCATION, fixture_command, git_probe, run_fixture, setup_yaml, text,

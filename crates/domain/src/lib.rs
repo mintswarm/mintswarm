@@ -33,6 +33,7 @@ pub mod landing_kinds;
 pub mod markup;
 pub mod names;
 pub mod ownership;
+pub mod permissions;
 pub mod pipeline;
 pub mod plan;
 pub mod plane;

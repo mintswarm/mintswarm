@@ -14,9 +14,10 @@
 use std::io;
 use std::path::Path;
 
+use mintswarm_domain::permissions::Capability;
 use mintswarm_rules::io_phrase::read_phrase;
 
-use super::render::{Capability, Frontmatter, body_line, fragment_text, splice, tier_model};
+use super::render::{Frontmatter, body_line, fragment_text, splice, tier_model};
 
 /// The generator every agent's header names, the dogfood renderer the agents were first written
 /// by. `tool render-agents` keeps it, so its agents are byte-identical to the script's, and
@@ -273,7 +274,8 @@ mod tests {
     use super::{
         JOB_SERVER, McpServer, claude_agent, claude_job_agent, job_agent_name, job_agent_tools,
     };
-    use crate::harness::render::{Capability, Frontmatter, Tier};
+    use crate::harness::render::{Frontmatter, Tier};
+    use mintswarm_domain::permissions::Capability;
 
     fn stage() -> Frontmatter {
         Frontmatter {
