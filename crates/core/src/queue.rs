@@ -59,7 +59,7 @@ use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
 pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure};
-pub use postgres::{PgJobQueue, PgJobQueueError};
+pub use postgres::{JobRefusal, PgJobQueue, PgJobQueueError};
 pub use presence::{PresenceWritten, StoredPresence};
 pub(crate) use rows::{capabilities_json, holder_text};
 pub(crate) use sql::tracker_repository;

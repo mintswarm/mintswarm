@@ -48,6 +48,31 @@ use super::{
     JobSelect, ListedBudget, ListedDirectives, ListedJobs, ListedRuns, OfferedTake, RunQuery, sql,
 };
 
+/// Why an operation in a caller's locked transaction refused a job or a fence that is in the
+/// wrong state for it. Each is found before the operation's own first write.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum JobRefusal {
+    /// The fence is not its job's current one, or the lease's holder is not the session the
+    /// continued grants go to.
+    #[error("the fence is stale")]
+    Stale,
+    /// The job is not in the queue.
+    #[error("job {} is gone", .0.0)]
+    Gone(JobId),
+    /// The job is leased, and the operation takes only a job without a lease.
+    #[error("job {} is leased", .0.0)]
+    Leased(JobId),
+    /// The job is cancelled, which a person decides on.
+    #[error("job {} is cancelled", .0.0)]
+    Cancelled(JobId),
+    /// An edge still blocks the job that is to end.
+    #[error("job {} is still blocked", .0.0)]
+    Blocked(JobId),
+    /// The job to re-open failed with the never-retry class, so its `refused_at` is set.
+    #[error("job {} is never retried", .0.0)]
+    NeverRetry(JobId),
+}
+
 /// Why a [`PgJobQueue`] call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum PgJobQueueError {
@@ -102,6 +127,10 @@ pub enum PgJobQueueError {
     /// The database does not hold the queue's schema yet: the leader has not migrated it.
     #[error("the job queue's schema is not migrated yet")]
     NotMigrated,
+    /// The job or the fence is in the wrong state for the operation. The transaction has to be
+    /// rolled back, as after every other error.
+    #[error("the job queue refused the change")]
+    Refused(#[source] JobRefusal),
     /// A value is out of the store's or the domain's range.
     #[error("a job queue value is out of range: {0}")]
     OutOfRange(String),
@@ -2305,11 +2334,20 @@ impl JobReads for PgJobQueue {
 mod tests {
     use std::time::Duration;
 
-    use super::{DELAY_MAX, seconds};
+    use mintswarm_domain::ids::JobId;
+
+    use super::{DELAY_MAX, JobRefusal, PgJobQueueError, TxFailure, seconds};
 
     #[test]
     fn delays_are_clamped() {
         assert_eq!(seconds(Duration::from_millis(50)), 0.05);
         assert_eq!(seconds(Duration::MAX), DELAY_MAX.as_secs_f64());
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_session_and_is_not_retried() {
+        let error = PgJobQueueError::Refused(JobRefusal::Gone(JobId("7".to_owned())));
+        assert!(error.keeps_session());
+        assert!(!error.is_retryable());
     }
 }
