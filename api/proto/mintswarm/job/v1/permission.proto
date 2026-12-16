@@ -122,9 +122,11 @@ message PermissionAnswer {
   PermissionDecision decision = 1;
   // The message for the agent; set only on a reject.
   optional string message = 2;
-  // The item rule the answer becomes for the work item and the agent: a
-  // `prefix` rule for an allow similar, and an `exact` or `raw` rule for an
-  // allow or a reject.
+  // The item rule the answer becomes for the work item and the agent:
+  // required on an allow similar, and possibly absent on an allow or a
+  // reject. When present, its kind and effect follow the decision: a `prefix`
+  // allow for an allow similar, an `exact` or `raw` allow for an allow, and an
+  // `exact` or `raw` deny for a reject.
   ItemRule rule = 3;
 }
 

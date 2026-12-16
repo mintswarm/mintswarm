@@ -3283,6 +3283,14 @@ fn a_permission_answer_keeps_its_decision_and_rule() {
         Rule::Exclusive,
     );
     refuses(
+        PermissionAnswer {
+            message: Some(String::new()),
+            ..answer(PermissionDecision::Reject, None)
+        },
+        "message",
+        Rule::Missing,
+    );
+    refuses(
         answer(PermissionDecision::AllowSimilar, None),
         "rule",
         Rule::Missing,

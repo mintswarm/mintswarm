@@ -234,8 +234,11 @@ fn permission_request(at: &At<'_>, m: &PermissionRequest) -> Checked {
 /// the effect the decision gives.
 fn permission_answer(at: &At<'_>, m: &PermissionAnswer) -> Checked {
     let decision = at.required::<PermissionDecision>("decision", m.decision)?;
-    if m.message.is_some() && decision != PermissionDecision::Reject {
-        return Err(at.fail("message", Rule::Exclusive));
+    if let Some(message) = &m.message {
+        if decision != PermissionDecision::Reject {
+            return Err(at.fail("message", Rule::Exclusive));
+        }
+        at.text("message", message)?;
     }
     let rule = match (&m.rule, decision) {
         (None, PermissionDecision::AllowSimilar) => return Err(at.fail("rule", Rule::Missing)),
