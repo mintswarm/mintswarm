@@ -81,8 +81,14 @@ const WITHOUT_FRONTMATTER: &str = "mintswarm.runner.v1.artefact_without_frontmat
 const DATA_ONLY: &str = "mintswarm.runner.v1.artefact_data_only";
 
 fn main() -> ExitCode {
+    // Read at run time: in a shared target, cargo may run a script compiled in another source
+    // folder, which `env!` would name. Cargo reruns it for this folder only if a watched path
+    // starts with `manifest` as given, so never make them all relative or shorten with `parent()`.
     // gate-inputs: api/proto/**
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let Some(manifest) = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
+        eprintln!("CARGO_MANIFEST_DIR is not set");
+        return ExitCode::FAILURE;
+    };
     let root = manifest.join("../../api/proto");
     let fixtures = manifest.join("tests/fixtures");
     for proto in std::iter::once(PROTO).chain(DATA_PROTOS) {
