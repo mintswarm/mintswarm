@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { PendingLine } from "../hooks/api";
 import { ADD_TOOL } from "../hooks/attention";
 import { emptyEntry, readEntry } from "../hooks/entry";
+import { RESUBMIT_NOTE } from "../hooks/render";
 import { register } from "../hooks/session";
 import { BATCH_CAP_MS, BATCH_MS } from "../hooks/supervisor";
 import {
@@ -172,6 +173,27 @@ describe("a hook", () => {
       expect(engine.madeInHook).toEqual([false]);
       expect(readEntry(host.store.get(KEY), 0)?.pending).toEqual([]);
     });
+  });
+
+  it("leaves the may-repeat note on a line in flight when the version check stops the start", async () => {
+    // The line goes out as the hook returns, or through a classic.SessionStart after it.
+    for (const classic of [false, true]) {
+      const engine = new FakeEngine(new FakeHost());
+      const { host } = engine;
+      host.versionText = "2.1.0";
+      const flying = { ...line, submitting: true };
+      host.store.set(KEY, { ...emptyEntry(host.time), prompts: true, pending: [flying] });
+      const hooks = engine.hooks(register);
+      await hooks.start({ isInteractive: true });
+      expect(engine.requests).toEqual([]);
+      if (classic) {
+        engine.sessionId = "session-b";
+        await hooks.classicStart();
+      }
+      await host.advance(BATCH_MS);
+      expect(engine.requests).toHaveLength(1);
+      expect(engine.requests[0]?.text).toContain(`${RESUBMIT_NOTE}\n${line.text}`);
+    }
   });
 
   it("leaves the start to finish when classic.SessionStart comes before it has", async () => {

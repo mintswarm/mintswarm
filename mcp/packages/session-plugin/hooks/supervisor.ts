@@ -400,6 +400,12 @@ export class Supervisor {
         this.options.session,
         ...(this.options.aliases ?? []),
       ]);
+      // Before anything below can stop the start: the lines are submitted even then.
+      for (const line of this.entry.pending) {
+        if (line.submitting === true) {
+          this.resubmit.add(line.id);
+        }
+      }
       const version = await this.host.version();
       if (!atLeast(version, MIN_VERSION)) {
         this.shortfall = `Claude Code ${version} is older than ${MIN_VERSION}, which the session module needs`;
@@ -415,11 +421,6 @@ export class Supervisor {
       this.record(this.shortfall ?? `the session module could not start: ${messageOf(error)}`);
       this.status = "not running";
       return;
-    }
-    for (const line of this.entry.pending) {
-      if (line.submitting === true) {
-        this.resubmit.add(line.id);
-      }
     }
     this.persist();
     if (submits(this.entry) && this.entry.pending.length > 0) {
