@@ -15,6 +15,7 @@
 
 use mintswarm_config::{RepoConfig, RepoView};
 use mintswarm_domain::ids::RevId;
+use mintswarm_domain::permissions::Capability;
 use mintswarm_domain::records::Bound;
 use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_rules::binding::bind;
@@ -38,46 +39,6 @@ pub const FRAGMENTS_DIR: &str = ".mintswarm/stages/fragments";
 /// The path of the fragment `name`.
 pub fn fragment_path(name: &str) -> String {
     format!("{FRAGMENTS_DIR}/{name}.md")
-}
-
-/// What a stage needs from its harness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Capability {
-    /// Read files in the worktree.
-    Read,
-    /// Search file names and contents.
-    Search,
-    /// Run shell commands.
-    Shell,
-    /// Edit and create files in the repository.
-    Edit,
-}
-
-impl Capability {
-    /// Every capability.
-    pub const ALL: [Capability; 4] = [
-        Capability::Read,
-        Capability::Search,
-        Capability::Shell,
-        Capability::Edit,
-    ];
-
-    /// The capability a definition names `name`.
-    pub fn from_name(name: &str) -> Option<Capability> {
-        Capability::ALL
-            .into_iter()
-            .find(|capability| capability.name() == name)
-    }
-
-    /// Its name in a definition.
-    pub fn name(self) -> &'static str {
-        match self {
-            Capability::Read => "read",
-            Capability::Search => "search",
-            Capability::Shell => "shell",
-            Capability::Edit => "edit",
-        }
-    }
 }
 
 /// A stage's default model class, used when the config names no model.
