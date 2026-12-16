@@ -27,7 +27,8 @@
 //! the job queue and then runs the instance's plane executor, on standbys and the leader alike,
 //! which prunes the attempt log, folds the job log's old attempts into summaries, polls GitHub's
 //! status page, runs `reconcile` jobs and completes `replan` jobs, and the instance's assigner
-//! loop, which assigns runner jobs to runners.
+//! loop, which assigns runner jobs to runners, and its job-log follower, which appends a
+//! `plane.job_changed` event for each job-log row that names a plane job.
 //!
 //! State-sync runs from the same process ([`crate::state_sync`]): each project's trust loop
 //! sends the project's id once its settings load, and the executor's task, once the queue
@@ -103,9 +104,10 @@ use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::state_sync::Served;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
-    GitHubTrustSource, Ingest, IngestError, KeeperConfigError, PgWatchLog, ProjectAdmission,
-    ProjectSenders, Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService, appender,
-    bee_configs, follow_head, keeper_config, prune_periodically, trust_loop,
+    GitHubTrustSource, Ingest, IngestError, JOB_LOG_TICK, JobLogFollower, JobLogReport,
+    KeeperConfigError, PgWatchLog, ProjectAdmission, ProjectSenders, Retention, Senders,
+    TrustReport, TrustSource, WatchLog, WatchService, appender, bee_configs, follow_head,
+    keeper_config, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::ProjectId;
@@ -322,6 +324,13 @@ pub enum Report {
         /// pass changed.
         detail: String,
     },
+    /// The job-log follower reported an event.
+    JobLogFollower {
+        /// What happened: `pass_failed` or `listen_failed`.
+        event: &'static str,
+        /// The error, with its sources.
+        error: String,
+    },
     /// The development runner has no bee token client, for this reason, so it refuses every
     /// credential request with `UNAVAILABLE`.
     RunnerTokensUnavailable(String),
@@ -422,6 +431,15 @@ impl Report {
             },
         }
     }
+
+    /// The serve report of the job-log follower's `report`.
+    pub fn job_log_follower(report: &JobLogReport<'_>) -> Self {
+        let (event, error) = match report {
+            JobLogReport::PassFailed(error) => ("pass_failed", chain(*error)),
+            JobLogReport::ListenFailed(error) => ("listen_failed", chain(*error)),
+        };
+        Self::JobLogFollower { event, error }
+    }
 }
 
 /// The watch log `receiver` is given, once it is; it never resolves when the sender is gone
@@ -486,6 +504,14 @@ struct AssignerLine<'a> {
     at: String,
     assigner: &'static str,
     detail: &'a str,
+}
+
+/// A job-log follower line.
+#[derive(Serialize)]
+struct JobLogFollowerLine<'a> {
+    at: String,
+    job_log_follower: &'static str,
+    error: &'a str,
 }
 
 /// A development runner line.
@@ -621,6 +647,11 @@ impl Report {
                 at: format_rfc3339_utc(SystemTime::now()),
                 assigner: event,
                 detail,
+            }),
+            Self::JobLogFollower { event, error } => serde_json::to_string(&JobLogFollowerLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                job_log_follower: event,
+                error,
             }),
             Self::RunnerTokensUnavailable(error) => serde_json::to_string(&RunnerLine {
                 at: format_rfc3339_utc(SystemTime::now()),
@@ -1367,7 +1398,7 @@ pub struct PinSetup<H> {
 }
 
 /// The open of the watch log the plane's own events are appended to: the keeper's merge
-/// refusals and the assigner's directive events.
+/// refusals, the assigner's directive events and the job-log follower's job events.
 pub struct OpenWatchLog(pub Pin<Box<dyn Future<Output = PgWatchLog> + Send>>);
 
 impl std::fmt::Debug for OpenWatchLog {
@@ -1422,8 +1453,9 @@ pub struct HandlerSetup<R, H> {
     /// The setup of state-sync.
     pub state_sync: StateSyncSetup,
     /// The open of the watch log the keeper's posted merge refusals and the assigner's
-    /// `plane.directive_pending` events are appended to as plane events; state-sync's loader
-    /// waits for it before it loads a project. `None` appends none.
+    /// `plane.directive_pending` events are appended to as plane events, and the job-log
+    /// follower's `plane.job_changed` events too; state-sync's loader waits for it before it
+    /// loads a project. `None` appends none and starts no follower.
     pub plane_events: Option<OpenWatchLog>,
 }
 
@@ -1449,8 +1481,10 @@ pub struct HandlerSetup<R, H> {
 /// the instance's [`Assigner`] every [`ASSIGN_TICK`] and on each notification, with
 /// `queue.assignment_timeout`, the default timings' lease as the liveness window and the default
 /// retry settings; the assigner appends `plane.directive_pending` through `handlers.plane_events`
-/// once it opens, with issue addresses on `git`. Dropping the returned set aborts the task and,
-/// with it, the executor and the assigner.
+/// once it opens, with issue addresses on `git`. With `handlers.plane_events` it also runs the
+/// instance's [`JobLogFollower`] every [`JOB_LOG_TICK`] and on each job-log notification, which
+/// appends `plane.job_changed` to the same log. Dropping the returned set aborts the task and,
+/// with it, the executor, the assigner and the follower.
 pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'static>(
     open: impl Future<Output = PgJobQueue> + Send + 'static,
     database: plane::Config,
@@ -1469,7 +1503,7 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
     } = handlers;
     let report = Arc::new(report);
     let mut task = JoinSet::new();
-    let (state_sync_log, directive_events) = match plane_events {
+    let (state_sync_log, directive_events, follower_log) = match plane_events {
         Some(OpenWatchLog(open)) => {
             let (sender, receiver) = tokio::sync::watch::channel(None);
             task.spawn(async move {
@@ -1479,13 +1513,18 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
             });
             let state_sync_log: Pin<Box<dyn Future<Output = PgWatchLog> + Send>> =
                 Box::pin(opened(receiver.clone()));
+            let follower_log = opened(receiver.clone());
             let directive_events = DirectiveEvents {
                 open: Box::pin(async move { appender(Arc::new(opened(receiver).await)) }),
                 git: git.clone(),
             };
-            (Some(state_sync_log), Some(directive_events))
+            (
+                Some(state_sync_log),
+                Some(directive_events),
+                Some(follower_log),
+            )
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     task.spawn(async move {
         let queue = open.await;
@@ -1504,6 +1543,12 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                 move |event: &AssignerReport<'_>| report(&Report::assigner(event))
             },
         );
+        let _follower = follower_log.map(|log| {
+            JobLogFollower::start(log, database.clone(), git.clone(), JOB_LOG_TICK, {
+                let report = Arc::clone(&report);
+                move |event: &JobLogReport<'_>| report(&Report::job_log_follower(event))
+            })
+        });
         let mut handlers = Handlers::new();
         handlers.insert(Kind::Job(JobKind::Replan), Arc::new(Replan));
         let priority = pins
@@ -1720,7 +1765,7 @@ fn start_state_sync(
 /// keeper token client that `reconcile`, `pin` and state-sync use too, and the plane
 /// executor with [`spawn_executor`] once the job queue opens, which prunes the attempt log, folds
 /// the job log's old attempts, polls GitHub's status page and runs `reconcile`,
-/// `reconcile_pull`, `replan` and `pin` jobs, beside the assigner loop under `config.queue`, and holds them until it returns.
+/// `reconcile_pull`, `replan` and `pin` jobs, beside the assigner loop under `config.queue` and the job-log follower, and holds them until it returns.
 /// The development `RunnerService` mints on `config.github.api` too, and derives the remotes it
 /// tells runners on `config.github.git`, the host the registry reads runners' remotes on.
 ///
@@ -1797,7 +1842,7 @@ async fn serve_plane(
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
     })?;
-    // The keeper's plane events' own watch log: the host's open reports the wait already.
+    // The plane events' own watch log: the host's open reports the wait already.
     let open_plane_events = plane::open_watch_log(&database, OPEN_INTERVAL, |_| {})?;
     let open_queue = plane::open_job_queue(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::QueueWaiting(chain(error)));
@@ -2841,6 +2886,7 @@ mod tests {
     fn each_executor_assigner_and_queue_report_is_one_json_line_with_its_keys() {
         use mintswarm_core::assigner::AssignerReport;
         use mintswarm_core::executor::{ExecutorReport, Step};
+        use mintswarm_core::watch::{JobLogReport, PgWatchLogError, WatchError};
         use mintswarm_domain::ids::{JobId, RunnerId};
         use mintswarm_domain::queue::RetryDecision;
         use mintswarm_proto::job::queue::{Assigned, AssignedJob, MoveReason};
@@ -2919,6 +2965,25 @@ mod tests {
                 serde_json::json!({
                     "assigner": "directive_event_failed",
                     "detail": "plane.directive_pending:9:10: the append failed",
+                }),
+            ),
+            (
+                Report::job_log_follower(&JobLogReport::PassFailed(&PgWatchLogError::Watch(
+                    WatchError::Id("no id follows".to_owned()),
+                ))),
+                serde_json::json!({
+                    "job_log_follower": "pass_failed",
+                    "error": "cannot make an id: no id follows",
+                }),
+            ),
+            (
+                Report::JobLogFollower {
+                    event: "listen_failed",
+                    error: "the connection closed".to_owned(),
+                },
+                serde_json::json!({
+                    "job_log_follower": "listen_failed",
+                    "error": "the connection closed",
                 }),
             ),
         ];

@@ -2239,6 +2239,12 @@ const PIPELINE_RUNS_UP: &str =
 const PIPELINE_RUNS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261215093645_pipeline_runs.down.sql");
 
+/// The migration that adds the job-log follower's checkpoint and the attempt log's job index.
+const JOB_LOG_FOLLOWER_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216104722_job_log_follower.up.sql");
+const JOB_LOG_FOLLOWER_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216104722_job_log_follower.down.sql");
+
 /// The migration that admits the priority read among the service kinds of `jobs_service_kind`
 /// and lets `priority_from` name the issue a raised level came from.
 const PRIORITY_READS_UP: &str =
@@ -2341,6 +2347,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        JOB_LOG_FOLLOWER_DOWN,
+        "the job-log follower's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         PIPELINE_RUNS_DOWN,
@@ -2514,8 +2526,40 @@ async fn the_plane_migration_reverts_and_applies_again() {
     )
     .await;
     run_migration(&admin, PIPELINE_RUNS_UP, "the pipeline runs' up migration").await;
+    run_migration(
+        &admin,
+        JOB_LOG_FOLLOWER_UP,
+        "the job-log follower's up migration",
+    )
+    .await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_job_log_follower_table() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        JOB_LOG_FOLLOWER_DOWN,
+        "the job-log follower's down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        JOB_LOG_FOLLOWER_UP,
+        "the job-log follower's up migration",
+    )
+    .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
 }
 
 #[tokio::test]

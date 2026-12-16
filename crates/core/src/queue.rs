@@ -59,6 +59,7 @@ pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure};
 pub use postgres::{PgJobQueue, PgJobQueueError};
 pub use presence::{PresenceWritten, StoredPresence};
 pub(crate) use rows::{capabilities_json, holder_text};
+pub(crate) use sql::tracker_repository;
 
 /// The transaction-level advisory lock of the job queue: `b"mswmjobq"`, distinct from the
 /// leader, migration and watch-log locks.

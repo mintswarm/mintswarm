@@ -378,10 +378,16 @@ impl PlaneExecutor {
         });
         let notify = Arc::new(Notify::new());
         let mut tasks = JoinSet::new();
-        tasks.spawn(listen::listen(listen, Arc::clone(&notify), timings.poll, {
-            let report = Arc::clone(&shared.report);
-            move |error: &tokio_postgres::Error| report(&ExecutorReport::ListenFailed(error))
-        }));
+        tasks.spawn(listen::listen(
+            listen,
+            listen::QUEUE_CHANNEL,
+            Arc::clone(&notify),
+            timings.poll,
+            {
+                let report = Arc::clone(&shared.report);
+                move |error: &tokio_postgres::Error| report(&ExecutorReport::ListenFailed(error))
+            },
+        ));
         tasks.spawn(take_loop(Arc::clone(&shared), Arc::clone(&notify)));
         tasks.spawn(renew_loop(Arc::clone(&shared)));
         tasks.spawn(overdue_loop(Arc::clone(&shared)));

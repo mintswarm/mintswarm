@@ -1380,6 +1380,127 @@ github:
         assert_eq!(projects, ["widgets"]);
     }
 
+    /// Stores a job-log row of the plane job `job`, which the queue does not hold, and gives its
+    /// `item_seq`.
+    async fn append_job_row(db: &pg::TestDatabase, job: i64) -> String {
+        use mintswarm_core::job_log::{NewEvent, PgJobLog, Source};
+
+        let queue =
+            mintswarm_core::plane::open_job_queue(db.config(), Duration::from_millis(50), |_| {})
+                .expect("the pool settings are valid")
+                .await;
+        PgJobLog::new(queue.pool().clone())
+            .append(NewEvent {
+                job_id: Some(job),
+                project_id: None,
+                issue: None,
+                attempt: None,
+                lease_epoch: None,
+                source: Source::Plane { runner: None },
+                at: None,
+                kind: "priority_changed".to_owned(),
+                body: Vec::new(),
+                runner_job: None,
+            })
+            .await
+            .expect("the job log answers")
+            .item_seq()
+            .to_string()
+    }
+
+    /// The `item_seq`s of the stored `plane.job_changed` events of `job`, in log order.
+    async fn job_changes(client: &tokio_postgres::Client, job: i64) -> Vec<String> {
+        use mintswarm_proto::watch::v1::WatchEvent;
+        use mintswarm_proto::watch::v1::watch_event::Body;
+        use prost_reflect::prost::Message;
+
+        client
+            .query(
+                "SELECT envelope FROM mintswarm.watch_log \
+                 WHERE kind = 'plane.job_changed' ORDER BY id",
+                &[],
+            )
+            .await
+            .expect("the watch log reads")
+            .iter()
+            .map(|row| WatchEvent::decode(row.get::<_, &[u8]>(0)).expect("an event"))
+            .filter_map(|event| match event.body {
+                Some(Body::PlaneJobChanged(body)) if body.job_id == job.to_string() => {
+                    Some(body.item_seq)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Waits until the watch log holds `count` changes of `job`, and gives them.
+    async fn wait_job_changes(
+        client: &tokio_postgres::Client,
+        job: i64,
+        count: usize,
+    ) -> Vec<String> {
+        let started = Instant::now();
+        loop {
+            let changes = job_changes(client, job).await;
+            if changes.len() >= count {
+                return changes;
+            }
+            assert!(
+                started.elapsed() < READY_WITHIN,
+                "{count} changes within {READY_WITHIN:?}, not {changes:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_appends_the_job_rows_stored_while_it_was_down_once() {
+        const JOB: i64 = 987_654;
+
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        wait_ready(&mut serving, listen).await;
+        let (client, connection) = db
+            .config()
+            .connect(NoTls)
+            .await
+            .expect("the test database accepts connections");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let first = append_job_row(&db, JOB).await;
+        assert_eq!(
+            wait_job_changes(&client, JOB, 1).await,
+            std::slice::from_ref(&first)
+        );
+        drop(serving.kill());
+        drop(serving);
+
+        let second = append_job_row(&db, JOB).await;
+        assert_eq!(
+            job_changes(&client, JOB).await,
+            std::slice::from_ref(&first),
+            "nothing follows the job log while serve is down"
+        );
+        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        wait_ready(&mut serving, listen).await;
+        assert_eq!(
+            wait_job_changes(&client, JOB, 2).await,
+            [first.clone(), second.clone()]
+        );
+        // A row stored after the restart comes last, so nothing before it was appended twice.
+        let third = append_job_row(&db, JOB).await;
+        assert_eq!(
+            wait_job_changes(&client, JOB, 3).await,
+            [first, second, third]
+        );
+        drop(serving.kill());
+    }
+
     #[tokio::test]
     async fn serve_with_development_runner_answers_register_on_its_port() {
         use mintswarm_proto::runner::v1::RegisterRequest;
