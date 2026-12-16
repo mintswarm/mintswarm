@@ -2061,3 +2061,12 @@ terms:
     kind: "project"
     see: ["ticket", "Control API"]
     refs: ["https://github.com/mintswarm/mintswarm/issues/1653"]
+
+  - term: "job-log follower"
+    definition: >-
+      The control plane's loop, one per instance, that reads the job log's rows after a stored
+      checkpoint and appends a plane.job_changed plane event to the watch log for each row that
+      names a plane job.
+    kind: "project"
+    see: ["job log", "plane event", "watch log"]
+    refs: ["docs/architecture/job-log.md"]
