@@ -340,12 +340,18 @@ fn stage_file(stage: &str, capabilities: &str) -> (String, String) {
 #[test]
 fn stage_capabilities_gives_every_stage_its_declared_list() {
     use Capability::{Edit, Read, Search, Shell};
-    let stages: [(&str, &str, Vec<Capability>); 11] = [
+    let stages: [(&str, &str, Vec<Capability>); 14] = [
         ("analyse", "[read]", vec![Read]),
         ("assess", "[search]", vec![Search]),
         ("assess-decomposition", "[shell]", vec![Shell]),
         ("decompose", "[edit]", vec![Edit]),
+        (
+            "decomposition-review",
+            "[search, shell]",
+            vec![Search, Shell],
+        ),
         ("design", "[read, search]", vec![Read, Search]),
+        ("design-review", "[shell, read]", vec![Shell, Read]),
         ("gates", "[search, read]", vec![Search, Read]),
         (
             "implement",
@@ -355,6 +361,7 @@ fn stage_capabilities_gives_every_stage_its_declared_list() {
         ("landing", "[read, read]", vec![Read, Read]),
         ("merge-triage", "[read, shell]", vec![Read, Shell]),
         ("plan", "[read, search, shell]", vec![Read, Search, Shell]),
+        ("plan-review", "[search, edit]", vec![Search, Edit]),
         ("review", "[edit, shell]", vec![Edit, Shell]),
     ];
     let files: BTreeMap<String, String> = stages
