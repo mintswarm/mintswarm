@@ -7,7 +7,8 @@
 //!   reset times replaced by fixed ones in 2030. [`check`] reads the finished text again, apart
 //!   from the sieve, and the poll's own parser must find the same limits in it.
 //! - **The terminal** shows the files and a summary: fixed words, counts, and the shape of every
-//!   field that is not in the file. A name or a word is shown only when it is made of [`WORDS`].
+//!   field that is not in the file. A name or a word is shown only when it is made of [`WORDS`],
+//!   and the words of a free text only when the harness is not recorded.
 //!
 //! Anything else is a numbered placeholder, the same for the same text within a run.
 
@@ -81,10 +82,28 @@ const WORDS: &str = "a access account active additional after agent agents ai al
     value values verbose version vertex was web week weekly weeks window windows with workload \
     workspace workspaces you your";
 
-/// The fields whose text is shown by its words. A CLI writes these itself; a name of the
-/// account's made of common words would show elsewhere.
-const TOLD: &str = "authMethod apiProvider type subtype status result error message text reason \
-    method";
+/// Those of [`WORDS`] that name a plan. They are shown in field names and kinds only, since a text
+/// with one may tell the account's own.
+const PLANS: &str = "max pro plus team business enterprise edu free personal individual";
+
+/// The fields whose text is shown by its words: those that a CLI fills from a list of its own, and
+/// the free texts, which it writes itself and which are needed only when there is no report.
+const TOLD: &str = "authMethod apiProvider type subtype status method";
+const FREE: &str = "result text message error reason";
+
+/// What a field name holds, in lower case, when it is about money. Neither its size nor that of
+/// the fields inside it is told.
+const MONEY: [&str; 9] = [
+    "extra_usage",
+    "extrausage",
+    "spend",
+    "spent",
+    "cost",
+    "credit",
+    "balance",
+    "amount",
+    "overage",
+];
 
 /// The words of a time.
 const TIME_WORDS: &str = "jan feb mar apr may jun jul aug sep sept oct nov dec january february \
@@ -242,23 +261,44 @@ async fn one(
     Ok((text, lines))
 }
 
-/// The version in the output of a `--version` command: three numbers with dots, and no more.
+/// The version in the output of a `--version` command: three numbers with dots, with
+/// the mark of a pre-release or not, and no more.
 fn version(run: &Run) -> Option<String> {
     let text = String::from_utf8_lossy(&run.raw.stdout);
+    let is_number =
+        |text: &str| (1..=4).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
     let is_version = |word: &&str| {
-        let numbers: Vec<&str> = word.split('.').collect();
-        let is_number =
-            |text: &&str| (1..=4).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
-        numbers.len() == 3 && numbers.iter().all(is_number)
+        let (numbers, mark) = word.split_once('-').unwrap_or((word, "rc"));
+        let number = ["alpha", "beta", "rc"]
+            .iter()
+            .find_map(|name| mark.strip_prefix(name));
+        let is_mark = number.is_some_and(|number| {
+            number.is_empty() || is_number(number.strip_prefix('.').unwrap_or(number))
+        });
+        is_mark && numbers.split('.').count() == 3 && numbers.split('.').all(is_number)
     };
     text.split_whitespace().find(is_version).map(str::to_owned)
 }
 
 /// The text of `harness`'s file, when the report is one to record, and what is told of it. The
-/// first line says which.
+/// first line says which. The words of free texts are told only when nothing is recorded.
 pub fn sift(harness: Harness, report: &Report, masks: &mut Masks) -> (Option<String>, Vec<String>) {
+    let (text, lines) = sift_once(harness, report, masks, false);
+    if text.is_some() {
+        return (text, lines);
+    }
+    sift_once(harness, report, masks, true)
+}
+
+fn sift_once(
+    harness: Harness,
+    report: &Report,
+    masks: &mut Masks,
+    tells_free: bool,
+) -> (Option<String>, Vec<String>) {
     let mut sieve = Sieve {
         masks,
+        tells_free,
         warnings: Vec::new(),
         shapes: Vec::new(),
         seen: BTreeSet::new(),
@@ -416,6 +456,7 @@ fn login_shape(run: &Run, masks: &mut Masks) -> Vec<String> {
     };
     let mut sieve = Sieve {
         masks,
+        tells_free: true,
         warnings: Vec::new(),
         shapes: Vec::new(),
         seen: BTreeSet::new(),
@@ -433,7 +474,7 @@ fn shape(name: &str, stream: &[u8], masks: &mut Masks) -> Vec<String> {
     let text = String::from_utf8_lossy(stream);
     let mut lines = vec![format!("{name} has {} such lines", text.lines().count())];
     for line in text.lines().take(MAX_LINES) {
-        lines.push(format!("{name} line: {}", masks.words(line)));
+        lines.push(format!("{name} line: {}", masks.words(line, false)));
     }
     lines
 }
@@ -473,8 +514,9 @@ impl Masks {
     }
 
     /// The words of `text`, the known ones as they are and the others masked, with the signs
-    /// between them. An address, a path and a long word are masked whole.
-    fn words(&mut self, text: &str) -> String {
+    /// between them. An address, a path and a long word are masked whole. Of the
+    /// known words, those of [`PLANS`] are shown only when `shows_plans` says so.
+    fn words(&mut self, text: &str, shows_plans: bool) -> String {
         let mut shown = Vec::new();
         for word in text.split_whitespace().take(MAX_WORDS) {
             let has_path = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/')
@@ -498,7 +540,8 @@ impl Masks {
                     run.push(c);
                     continue;
                 }
-                if is_word(&run) {
+                let is_plan = parts(&run).iter().any(|part| holds(PLANS, part));
+                if is_word(&run) && (shows_plans || !is_plan) {
                     out.push_str(&run);
                 } else if !run.is_empty() {
                     out.push_str(&self.mask("word", &run));
@@ -522,11 +565,13 @@ fn is_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_lowercase()) && name.split('_').all(is_word)
 }
 
-/// Whether `word`, or each part of it between a small and a capital letter, is in [`WORDS`].
+/// Whether `word`, or each of its [`parts`], is in [`WORDS`].
 fn is_word(word: &str) -> bool {
-    if holds(WORDS, &word.to_lowercase()) {
-        return true;
-    }
+    holds(WORDS, &word.to_lowercase()) || parts(word).iter().all(|part| holds(WORDS, part))
+}
+
+/// `word` in lower case, parted between each small letter and a capital one.
+fn parts(word: &str) -> Vec<String> {
     let mut parts = vec![String::new()];
     let mut last = ' ';
     for c in word.chars() {
@@ -538,7 +583,7 @@ fn is_word(word: &str) -> bool {
         }
         last = c;
     }
-    parts.iter().all(|part| holds(WORDS, part))
+    parts
 }
 
 /// Whether `word` is in `list`, whose words are parted by spaces.
@@ -549,6 +594,8 @@ fn holds(list: &str, word: &str) -> bool {
 /// Builds the kept part of a CLI's lines and tells the shape of the rest.
 struct Sieve<'a> {
     masks: &'a mut Masks,
+    /// Whether the known words of a free text are told, and not only how many it has.
+    tells_free: bool,
     warnings: Vec<String>,
     /// The shapes in the order they were found, each once.
     shapes: Vec<String>,
@@ -616,7 +663,7 @@ impl Sieve<'_> {
                         return Some(value.clone());
                     }
                     let mask = self.masks.mask("name", text);
-                    let words = self.masks.words(text);
+                    let words = self.masks.words(text, name == "kind");
                     let warning = format!("WARNING: {path} {mask} is an unknown name: {words}");
                     if !self.warnings.contains(&warning) {
                         self.warnings.push(warning);
@@ -702,7 +749,12 @@ impl Sieve<'_> {
             Value::Null => "null".to_owned(),
             Value::Bool(value) => value.to_string(),
             Value::Number(number) => number_shape(name, number, path),
-            Value::String(text) if holds(TOLD, name) => format!("text: {}", self.masks.words(text)),
+            Value::String(text) if holds(FREE, name) && !self.tells_free => {
+                format!("text of {} words", text.split_whitespace().count())
+            }
+            Value::String(text) if holds(TOLD, name) || holds(FREE, name) => {
+                format!("text: {}", self.masks.words(text, false))
+            }
             Value::String(text) => match time_pattern(name, text) {
                 Some(pattern) => format!("text like a time: {pattern}"),
                 None => "text".to_owned(),
@@ -763,8 +815,12 @@ fn is_identifier(name: &str) -> bool {
 }
 
 /// Whether a number is whole, and how many digits it has before the point. An error's code is a
-/// constant of the protocol and is told itself.
+/// constant of the protocol and is told itself. Of an amount of money nothing is told.
 fn number_shape(name: &str, number: &Number, path: &str) -> String {
+    let place = format!("{path} {name}").to_lowercase();
+    if MONEY.iter().any(|word| place.contains(word)) {
+        return "number".to_owned();
+    }
     let value = number.as_f64().unwrap_or(f64::MAX);
     if path.ends_with("error.code") && value.fract() == 0.0 && value.abs() < 1e5 {
         return format!("number {value}");

@@ -1211,3 +1211,174 @@ fn marks_in_every_place_are_neither_written_nor_printed() {
         assert!(!all.contains(MARK), "{what}: {all}");
     }
 }
+
+/// What `/usage` may say to a person: the plan, and the names of skills, plugins and servers.
+const PROSE: &str = "You use your Claude Max plan (Team workspace). Current session: 12% \
+    used, resets 5pm (Europe/Berlin). Top skills: code-review 40%, data-agent 9%. \
+    MCP servers: console 12%, zqxserver 3%. ClaudeMax, Pro, plus, BUSINESS, enterprise, edu, \
+    free, personal, individual: for zqx@zqx.com at 17:30";
+
+/// The words of [`PROSE`] that tell the plan.
+const PLAN_WORDS: [&str; 10] = [
+    "max",
+    "pro",
+    "plus",
+    "team",
+    "business",
+    "enterprise",
+    "edu",
+    "free",
+    "personal",
+    "individual",
+];
+
+/// The plain reports with [`PROSE`] in every free text.
+fn reports_with_prose() -> [(Harness, Vec<Value>); 2] {
+    plain_reports().map(|(harness, mut records)| {
+        for record in &mut records {
+            record["result_text"] = json!({
+                "text": PROSE, "error": PROSE, "reason": PROSE, "message": PROSE, "result": PROSE,
+            });
+        }
+        if harness == Harness::Claude {
+            records[1]["message"]["content"][0]["text"] = PROSE.into();
+            records[2]["result"] = PROSE.into();
+        }
+        (harness, records)
+    })
+}
+
+/// Asserts that `told` holds no mark and no plan as a word of its own.
+fn assert_no_plan(told: &str) {
+    let told = told.to_lowercase();
+    assert!(!told.contains(MARK), "{told}");
+    for word in told.split(|c: char| !c.is_alphanumeric()) {
+        assert!(
+            !PLAN_WORDS.contains(&word) && word != "claudemax",
+            "{word}: {told}"
+        );
+    }
+}
+
+#[test]
+fn a_recorded_harness_tells_only_the_length_of_its_prose() {
+    for (harness, records) in reports_with_prose() {
+        let (text, summary) = sifted(harness, &lines(&records));
+        assert!(text.is_some(), "{summary}");
+        let length = PROSE.split_whitespace().count();
+        for field in ["text", "error", "reason", "message", "result"] {
+            let told = format!("result_text.{field} text of {length} words");
+            assert!(summary.contains(&told), "no {told:?} in {summary}");
+        }
+        assert_no_plan(&summary);
+        for word in ["your", "workspace", "skills", "console"] {
+            assert!(!summary.contains(word), "{word}: {summary}");
+        }
+    }
+}
+
+/// Without a record the known words of the same texts are told, on every way out of the CLI, but
+/// never those of the plan.
+#[test]
+fn a_harness_that_is_not_recorded_tells_words_but_no_plan() {
+    for (harness, records) in reports_with_prose() {
+        let stream = format!("{PROSE}\n{}", lines(&records));
+        let outcome = Outcome::Ended(Exit::Status(Some(1)));
+        let (text, summary) = sifted_as(harness, &stream, PROSE, outcome);
+        assert_eq!(text, None);
+        for told in [
+            "result_text.message text: You use your Claude <word:",
+            "stdout line: You use your Claude <word:",
+            "stderr line: You use your Claude <word:",
+        ] {
+            assert!(summary.contains(told), "no {told:?} in {summary}");
+        }
+        assert_no_plan(&summary);
+    }
+}
+
+#[tokio::test]
+async fn a_login_answer_tells_words_but_no_plan() {
+    let world = World::new();
+    world.codex(PROSE, "", "exit 1");
+    let status = json!({"loggedIn": true, "authMethod": PROSE, "message": PROSE});
+    world.claude(&status.to_string(), "");
+    let terminal = world.record().await.terminal;
+    for told in [
+        "codex: stderr line: You use your Claude <word:",
+        "claude: authMethod text: You use your Claude <word:",
+        "claude: message text: You use your Claude <word:",
+    ] {
+        assert!(terminal.contains(told), "no {told:?} in {terminal}");
+    }
+    assert_no_plan(&terminal);
+
+    world.claude(PROSE, "");
+    assert_no_plan(&world.record().await.terminal);
+}
+
+#[test]
+fn a_plan_word_is_still_shown_in_a_field_name_and_a_kind() {
+    let limits = json!([{"kind": "team_yearly", "percent": 1, "team_percent": 2}]);
+    let (_, summary) = sifted(Harness::Claude, &claude_limits(&limits));
+    assert_tells(
+        &summary,
+        &[
+            "is an unknown name: team_<word:",
+            "limits[].team_percent whole number, 1 digits",
+        ],
+    );
+}
+
+#[test]
+fn no_amount_of_money_is_told_by_its_size() {
+    let mut records = plain_reports()[0].1.clone();
+    records[0]["extra_usage"] = json!({"is_enabled": true, "used": 123_456, "items": [-1.5]});
+    records[0]["spend"] = json!({"limit": {"value": 123_456}});
+    records[0]["credits"] = json!({"left": 123_456});
+    for name in [
+        "totalCost",
+        "used_credits",
+        "balance",
+        "amount",
+        "spent",
+        "acme_cost",
+    ] {
+        records[0][name] = 123_456.into();
+    }
+    records[0]["duration"] = 1234.into();
+    let (_, summary) = sifted(Harness::Claude, &lines(&records));
+    assert_tells(
+        &summary,
+        &[
+            "extra_usage.used number\n",
+            "extra_usage.items[] number\n",
+            "spend.limit.value number\n",
+            "credits.left number\n",
+            "totalCost number\n",
+            "used_credits number\n",
+            "balance number\n",
+            "amount number\n",
+            "spent number\n",
+            "> number\n",
+            "duration whole number, 4 digits before the point",
+        ],
+    );
+    assert!(!summary.contains("6 digits"), "{summary}");
+}
+
+#[tokio::test]
+async fn a_version_may_be_that_of_a_pre_release() {
+    for (told, version) in [
+        ("codex-cli 0.172.0-alpha.1", "0.172.0-alpha.1"),
+        ("codex-cli 0.172.0-rc2", "0.172.0-rc2"),
+        ("codex-cli 0.172.0-beta", "0.172.0-beta"),
+        ("codex-cli 0.172.0-planted.1 0.172.0-rc.planted", "not told"),
+    ] {
+        let world = World::new();
+        world.script("claude", "exit 1");
+        world.script("codex", &format!("echo '{told}'"));
+        let recorded = world.record().await;
+        recorded.assert_printed(&format!("codex: version {version}\n"));
+    }
+}
