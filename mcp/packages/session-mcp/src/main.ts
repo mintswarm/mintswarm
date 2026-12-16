@@ -9,13 +9,14 @@ import { createRefusingServer, createServer } from "./server.js";
  * How long the daemon gets to write its ready line, to exit after SIGTERM (its own grace and its
  * runtime's shutdown timeout, 5 s each, with margin), and to answer a lifecycle `Status` call;
  * and how long the binary gets to answer `--version`, which the system may first scan when the
- * binary is new.
+ * binary is new. The lock's limit covers a whole replacement by another server.
  */
 const TIMEOUTS: RunnerTimeouts = {
   startTimeoutMs: 30_000,
   stopTimeoutMs: 15_000,
   statusTimeoutMs: 2_000,
   versionTimeoutMs: 10_000,
+  lockTimeoutMs: 120_000,
 };
 
 /** The signals that end the server. */

@@ -1,11 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { closeSync, openSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { PlaneConnectionState } from "@gen/mintswarm/runner/local/v1/job_tools_pb";
 import { callDaemon, type DaemonOutcome } from "@mintswarm/job-mcp/daemon";
 import {
+  acquireLock,
   binarySha256,
   processIdentity,
   processState,
@@ -22,8 +22,8 @@ const READY_PREFIX = "mintswarm-runner: running in ";
 /** How often a wait on a process or its log looks again. */
 const POLL_MS = 50;
 
-/** How long a failed start waits for another server's daemon, which won the lock, to answer. */
-const OTHER_DAEMON_MS = 1_000;
+/** How long a child whose process cannot be found gets to be reported as ended. */
+const ENDED_MS = 1_000;
 
 /** The paths a session MCP's daemon is started from and called at. */
 export interface RunnerPaths {
@@ -37,7 +37,7 @@ export interface RunnerPaths {
   readonly socket: string;
   /**
    * The daemon's record, `build/session-mcp/runner.json`, apart from the runner directory; the
-   * daemon's log `runner.log` lies beside it.
+   * daemon's log `runner.log` and the lifecycle's lock `runner.lock` lie beside it.
    */
   readonly marker: string;
 }
@@ -52,6 +52,8 @@ export interface RunnerTimeouts {
   readonly statusTimeoutMs: number;
   /** For the binary's `--version` run before a running daemon is replaced. */
   readonly versionTimeoutMs: number;
+  /** For another session MCP's lifecycle step to end. */
+  readonly lockTimeoutMs: number;
 }
 
 /** The daemon's status, as `runner_status`, `runner_start` and `runner_restart` answer it. */
@@ -60,11 +62,9 @@ export interface StatusAnswer {
   readonly plane_connection: string;
 }
 
-/** A process this server spawned and has not recorded: a starting daemon or a `--version` run. */
+/** A process this server spawned and waits for: a starting daemon or a `--version` run. */
 interface Child {
   readonly process: ChildProcess;
-  /** The starting daemon's temporary log. */
-  readonly log: string | undefined;
   spawnError: Error | undefined;
 }
 
@@ -76,9 +76,6 @@ function ended(child: Child): boolean {
     child.process.signalCode !== null
   );
 }
-
-/** Why a replacement did not start its daemon once its mark was gone. */
-const CANCELLED = "another session stopped or replaced it meanwhile";
 
 /** Polls `check` until it holds; false when it does not within `ms`. */
 async function holdsWithin(check: () => boolean, ms: number): Promise<boolean> {
@@ -118,30 +115,26 @@ function planeConnection(state: PlaneConnectionState): string {
   return ((PlaneConnectionState[state] as string | undefined) ?? "UNSPECIFIED").toLowerCase();
 }
 
-/** Whether `record` names the process `identity`. */
-function sameProcess(
-  record: DaemonRecord | undefined,
-  identity: ProcessIdentity,
-): record is DaemonRecord {
-  return record?.pid === identity.pid && record.started === identity.started;
+/** A failed outcome with its `line`. */
+function failed(line: string): { readonly ok: false; readonly line: string } {
+  return { ok: false, line };
 }
 
-/** The failure of a start, for `why`. */
-function notStarted(why: string): { readonly ok: false; readonly line: string } {
-  return { ok: false, line: `the runner did not start: ${why}` };
-}
+/** The refusal of a daemon that answers and is not recorded. */
+const UNRECORDED = failed(
+  "the running daemon is not in build/session-mcp/runner.json, so no session MCP can stop it",
+);
 
 /**
  * The lifecycle of the runner daemon the checkout's sessions share. A daemon is started detached
- * from the checkout's built binary and recorded, by pid, start time, binary path and binary hash,
- * once it has written its ready line, so it holds the runner directory's lock. Any session MCP in
- * the checkout stops, restarts or replaces the recorded daemon, and none stops it on exit. A
- * replacement marks the record before it stops the old daemon, so a later launch finishes one that
- * its server's exit cut off, and a stop cancels it by removing the record. `start`, `stop`,
- * `restart` and `checkAtLaunch` run one at a time.
+ * from the checkout's built binary and recorded, by pid, start time, binary path and binary hash.
+ * Any session MCP in the checkout stops, restarts or replaces the recorded daemon, and none stops
+ * it on exit. `start`, `stop`, `restart` and `checkAtLaunch` each hold the checkout's one lock, so
+ * the daemon and its record change in one server at a time. A replacement marks the record before
+ * it stops the old daemon, so a later launch finishes one that its server's exit cut off.
  */
 export class RunnerProcess {
-  /** The one child that is not recorded, if there is one. */
+  /** The child this server waits for, if there is one. */
   private child: Child | undefined;
   private chain: Promise<unknown> = Promise.resolve();
 
@@ -152,45 +145,48 @@ export class RunnerProcess {
 
   /** Starts the daemon, or answers the status of the running one, whoever started it. */
   start(): Promise<DaemonOutcome<StatusAnswer>> {
-    return this.serialise(() => this.startNow(this.paths.binary));
+    return this.locked(async () => {
+      const running = await this.status();
+      if (running.ok) {
+        return running;
+      }
+      const record = readRecord(this.paths.marker);
+      if (record?.replacing !== undefined) {
+        return this.replace(record, this.paths.binary);
+      }
+      if (record !== undefined && processState(record) !== "gone") {
+        return failed(
+          `the runner did not start: process ${String(record.pid)} is the recorded daemon and does not answer: ${running.line}`,
+        );
+      }
+      return this.launch(this.paths.binary, false);
+    });
   }
 
-  /**
-   * Stops the recorded daemon, and cancels a replacement of it that is under way; a running daemon
-   * that is not recorded is refused. The record is removed first, so the replacement sees it, and
-   * comes back when the daemon does not stop.
-   */
+  /** Stops the recorded daemon and removes its record, and a cut-off replacement's mark with it. */
   stop(): Promise<DaemonOutcome<"stopped">> {
-    return this.serialise(async () => {
+    return this.locked(async () => {
       const record = readRecord(this.paths.marker);
-      const gone = record === undefined || processState(record) === "gone";
-      if (gone && record?.replacing === undefined) {
-        const probe = await this.status();
-        return probe.ok ? this.unrecorded() : probe;
+      const recorded = record !== undefined && processState(record) !== "gone";
+      if (recorded) {
+        this.write(record);
+        const end = await this.stopDaemon(record);
+        if (!end.ok) {
+          return end;
+        }
       }
       rmSync(this.paths.marker, { force: true });
-      const stopped = await this.stopDaemon(record);
-      if (!stopped.ok && readRecord(this.paths.marker) === undefined) {
-        const { pid, started, binary, binary_sha256 } = record;
-        writeRecord(this.paths.marker, { pid, started, binary, binary_sha256 });
+      const probe = await this.status();
+      if (probe.ok) {
+        return UNRECORDED;
       }
-      return stopped;
+      return recorded || record?.replacing !== undefined ? { ok: true, value: "stopped" } : probe;
     });
   }
 
   /** Replaces the recorded daemon with this server's binary, or only starts one when none runs. */
   restart(): Promise<DaemonOutcome<StatusAnswer>> {
-    return this.serialise(async () => {
-      const record = readRecord(this.paths.marker);
-      if (record !== undefined && processState(record) !== "gone") {
-        return this.replace(record);
-      }
-      // A daemon that answers while a mark stands is another server's, about to be recorded.
-      if (record?.replacing === undefined && (await this.status()).ok) {
-        return this.unrecorded();
-      }
-      return this.startNow(this.paths.binary);
-    });
+    return this.locked(() => this.replace(readRecord(this.paths.marker), this.paths.binary));
   }
 
   /**
@@ -200,10 +196,10 @@ export class RunnerProcess {
    * daemon has crashed or the binary cannot be read, it does nothing. A failure is one stderr line.
    */
   async checkAtLaunch(): Promise<void> {
-    const outcome = await this.serialise(async () => {
+    const outcome = await this.locked(async () => {
       const record = readRecord(this.paths.marker);
       if (record?.replacing !== undefined) {
-        return this.finishReplacement(record, record.replacing);
+        return this.replace(record, record.replacing);
       }
       if (record?.binary !== this.paths.binary || processState(record) !== "running") {
         return undefined;
@@ -211,7 +207,7 @@ export class RunnerProcess {
       const sha256 = await binarySha256(this.paths.binary).catch(() => undefined);
       return sha256 === undefined || sha256 === record.binary_sha256
         ? undefined
-        : this.replace(record);
+        : this.replace(record, this.paths.binary);
     });
     if (outcome?.ok === false) {
       process.stderr.write(`${outcome.line}\n`);
@@ -236,82 +232,91 @@ export class RunnerProcess {
   }
 
   /**
-   * The clean-up on the server's exit: sends SIGTERM to a child that is not recorded and removes
-   * its temporary log. A recorded daemon is left running.
+   * The clean-up on the server's exit: sends SIGTERM to a child it still waits for. A daemon that
+   * has written its ready line is left running.
    */
   shutdown(): void {
-    const child = this.child;
-    if (child !== undefined) {
-      child.process.kill("SIGTERM");
-      this.discard(child);
-    }
-  }
-
-  /** Runs `step` after every lifecycle step before it. */
-  private serialise<T>(step: () => Promise<T>): Promise<T> {
-    const run = this.chain.then(step);
-    this.chain = run.catch(() => undefined);
-    return run;
-  }
-
-  /** The refusal of a daemon that answers and is not recorded. */
-  private unrecorded(): { readonly ok: false; readonly line: string } {
-    return {
-      ok: false,
-      line: "the running daemon is not in build/session-mcp/runner.json, so no session MCP can stop it",
-    };
+    this.child?.process.kill("SIGTERM");
   }
 
   /**
-   * Replaces `daemon`, the process its caller has read, once the binary has shown that it runs.
-   * The record is marked before the daemon is signalled. Only `daemon` is ever signalled, so never
-   * one that another server has just started.
+   * Runs `step` after every lifecycle step of this server before it, holding the checkout's lock.
+   * A failure to take the lock, and a thrown one, is the step's failed outcome.
    */
-  private async replace(daemon: ProcessIdentity): Promise<DaemonOutcome<StatusAnswer>> {
-    const left = (why: string) =>
-      ({ ok: false, line: `the runner was left running: ${why}` }) as const;
-    const why = await this.versionFailure();
-    if (why !== undefined) {
-      return left(why);
-    }
-    const record = readRecord(this.paths.marker);
-    if (!sameProcess(record, daemon)) {
-      // Another session has stopped the daemon, or has replaced it, and then the new one answers.
-      const other = await this.status();
-      return other.ok ? other : notStarted(CANCELLED);
-    }
-    // Another server's mark is kept: its replacement may be past the old daemon's exit already.
-    if (record.replacing === undefined) {
+  private locked<T>(
+    step: () => Promise<T>,
+  ): Promise<T | { readonly ok: false; readonly line: string }> {
+    const run = this.chain.then(async () => {
+      let release: (() => void) | undefined;
       try {
-        writeRecord(this.paths.marker, { ...record, replacing: this.paths.binary });
+        release = await acquireLock(
+          join(dirname(this.paths.marker), "runner.lock"),
+          this.timeouts.lockTimeoutMs,
+        );
+        return release === undefined
+          ? failed("another session MCP is still starting or stopping the runner")
+          : await step();
       } catch (error) {
-        return left(`${this.paths.marker} could not be written: ${messageOf(error)}`);
+        return failed(`the session MCP failed to change the runner: ${messageOf(error)}`);
+      } finally {
+        release?.();
       }
-    }
-    return this.finishReplacement(daemon, this.paths.binary);
+    });
+    this.chain = run;
+    return run;
   }
 
-  /** Stops `daemon`, whose record is marked, and starts `binary` in its place. */
-  private async finishReplacement(
-    daemon: ProcessIdentity,
+  /** Writes `record`, marked with the `replacing` binary or with no mark. */
+  private write(record: DaemonRecord, replacing?: string): void {
+    const { pid, started, binary, binary_sha256 } = record;
+    writeRecord(this.paths.marker, {
+      pid,
+      started,
+      binary,
+      binary_sha256,
+      ...(replacing === undefined ? {} : { replacing }),
+    });
+  }
+
+  /**
+   * Starts `binary` in place of the daemon `record` names. While that daemon may still run, the
+   * binary must first show that it runs; then the record is marked and the daemon stopped. The
+   * mark goes when the daemon does not stop, and otherwise when the new one is ready. A daemon
+   * that was already marked may be on its way out, so a binary that fails leaves it the time to go.
+   */
+  private async replace(
+    record: DaemonRecord | undefined,
     binary: string,
   ): Promise<DaemonOutcome<StatusAnswer>> {
-    const stopped = await this.stopDaemon(daemon);
-    return stopped.ok ? this.startNow(binary, daemon) : stopped;
-  }
-
-  /** Whether the mark of the replacement of `daemon` has gone; a plain start has none to lose. */
-  private cancelled(daemon: ProcessIdentity | undefined): boolean {
-    const record = readRecord(this.paths.marker);
-    return daemon !== undefined && !(sameProcess(record, daemon) && record.replacing !== undefined);
+    let marked = record?.replacing !== undefined;
+    if (record !== undefined && processState(record) !== "gone") {
+      const why = await this.versionFailure(binary);
+      if (why !== undefined) {
+        const gone = () => processState(record) === "gone";
+        if (!(await holdsWithin(gone, marked ? this.timeouts.stopTimeoutMs : 0))) {
+          if (marked) {
+            this.write(record);
+          }
+          return failed(`the runner was left running: ${why}`);
+        }
+      }
+      this.write(record, binary);
+      marked = true;
+      const stopped = await this.stopDaemon(record);
+      if (!stopped.ok) {
+        this.write(record);
+        return stopped;
+      }
+    }
+    return (await this.status()).ok ? UNRECORDED : this.launch(binary, marked);
   }
 
   /** Why `<binary> --version` does not exit 0 in time, or undefined when it does. */
-  private async versionFailure(): Promise<string | undefined> {
-    const what = `${this.paths.binary} --version`;
+  private async versionFailure(binary: string): Promise<string | undefined> {
+    const what = `${binary} --version`;
     let child: Child;
     try {
-      child = this.spawnChild(this.paths.binary, ["--version"]);
+      child = this.spawnChild(binary, ["--version"]);
     } catch (error) {
       return `${what}: ${messageOf(error)}`;
     }
@@ -319,7 +324,7 @@ export class RunnerProcess {
     if (!exited) {
       child.process.kill("SIGKILL");
     }
-    this.discard(child);
+    this.child = undefined;
     if (!exited) {
       return `${what} did not exit within ${seconds(this.timeouts.versionTimeoutMs)}`;
     }
@@ -333,107 +338,73 @@ export class RunnerProcess {
   }
 
   /**
-   * Starts `binary` unless a daemon answers, and takes another server's daemon that won the lock.
-   * When it `replaces` a daemon, it starts none once that replacement is cancelled.
+   * Spawns the daemon and records it at once, so whatever becomes of this server, the next one
+   * knows the process. With `marked` the record keeps the mark until the ready line. A daemon that
+   * is ready stays, also when its first `Status` call fails.
    */
-  private async startNow(
-    binary: string,
-    replaces?: ProcessIdentity,
-  ): Promise<DaemonOutcome<StatusAnswer>> {
-    const running = await this.status();
-    if (running.ok) {
-      return running;
-    }
-    const launched = await this.launch(binary, replaces);
-    if (launched.ok) {
-      return launched;
-    }
-    await sleep(OTHER_DAEMON_MS);
-    const other = await this.status();
-    return other.ok ? other : launched;
-  }
-
-  /** Spawns the daemon, records it at its ready line, and confirms it with one `Status` call. */
-  private async launch(
-    binary: string,
-    replaces: ProcessIdentity | undefined,
-  ): Promise<DaemonOutcome<StatusAnswer>> {
-    const directory = dirname(this.paths.marker);
-    const log = join(directory, `runner.${randomUUID()}.log`);
-    let sha256: string;
-    let child: Child;
+  private async launch(binary: string, marked: boolean): Promise<DaemonOutcome<StatusAnswer>> {
+    const log = join(dirname(this.paths.marker), "runner.log");
+    let child: Child | undefined;
     try {
-      sha256 = await binarySha256(binary);
-      mkdirSync(directory, { recursive: true });
-      if (this.cancelled(replaces)) {
-        return notStarted(CANCELLED);
-      }
-      child = this.spawnChild(binary, ["--work-dir", this.paths.runnerDir, "run"], log);
-    } catch (error) {
+      const sha256 = await binarySha256(binary);
       rmSync(log, { force: true });
-      return notStarted(messageOf(error));
-    }
-    const isReady = () => logLines(log).some((line) => line.startsWith(READY_PREFIX));
-    const settled = await holdsWithin(
-      () => ended(child) || isReady(),
-      this.timeouts.startTimeoutMs,
-    );
-    const identity =
-      settled && !ended(child) ? this.record(child, binary, sha256, replaces) : undefined;
-    if (identity === undefined || typeof identity === "string") {
-      const why =
-        identity ??
-        (settled
-          ? (child.spawnError?.message ?? logLines(log).at(-1) ?? "it exited before its ready line")
-          : `no ready line within ${seconds(this.timeouts.startTimeoutMs)}`);
-      await this.terminate(
-        () => (ended(child) ? "gone" : "running"),
-        (signal) => child.process.kill(signal),
-      );
-      this.discard(child);
-      return notStarted(why);
-    }
-    try {
-      renameSync(log, join(directory, "runner.log"));
+      child = this.spawnChild(binary, ["--work-dir", this.paths.runnerDir, "run"], log);
+      const record = { ...(await this.identify(child, log)), binary, binary_sha256: sha256 };
+      this.write(record, marked ? binary : undefined);
+      await this.untilReady(child, log);
+      this.write(record);
     } catch (error) {
-      process.stderr.write(`the runner's log stays at ${log}: ${messageOf(error)}\n`);
-    }
-    const confirmed = await this.status();
-    if (!confirmed.ok) {
-      await this.stopDaemon(identity);
-    }
-    return confirmed;
-  }
-
-  /**
-   * Records the ready `child`, which clears a mark and makes it no longer this server's to stop on
-   * exit. Answers its identity, or why it is not recorded.
-   */
-  private record(
-    child: Child,
-    binary: string,
-    sha256: string,
-    replaces: ProcessIdentity | undefined,
-  ): ProcessIdentity | string {
-    const pid = child.process.pid;
-    const identity = pid === undefined ? undefined : processIdentity(pid);
-    if (identity === undefined) {
-      return "its process could not be identified";
-    }
-    if (this.cancelled(replaces)) {
-      return CANCELLED;
-    }
-    try {
-      writeRecord(this.paths.marker, { ...identity, binary, binary_sha256: sha256 });
-    } catch (error) {
-      return `${this.paths.marker} could not be written: ${messageOf(error)}`;
+      if (child !== undefined) {
+        await this.endChild(child);
+      }
+      this.child = undefined;
+      return failed(`the runner did not start: ${messageOf(error)}`);
     }
     this.child = undefined;
-    return identity;
+    const confirmed = await this.status();
+    return confirmed.ok
+      ? confirmed
+      : failed(`the runner started and keeps running, but does not answer yet: ${confirmed.line}`);
+  }
+
+  /** Ends the starting `child`, whose daemon is not to run. */
+  private async endChild(child: Child): Promise<void> {
+    await this.terminate(
+      () => (ended(child) ? "gone" : "running"),
+      (signal) => child.process.kill(signal),
+    );
+  }
+
+  /** The identity of the just spawned `child`; throws when it has ended or cannot be told. */
+  private async identify(child: Child, log: string): Promise<ProcessIdentity> {
+    const pid = child.process.pid;
+    const identity = pid === undefined ? undefined : processIdentity(pid);
+    if (identity !== undefined) {
+      return identity;
+    }
+    throw (await holdsWithin(() => ended(child), ENDED_MS))
+      ? this.endOf(child, log)
+      : new Error("its process could not be identified");
+  }
+
+  /** Waits for the ready line of `child` in `log`; throws when it ends or takes too long. */
+  private async untilReady(child: Child, log: string): Promise<void> {
+    const isReady = () => logLines(log).some((line) => line.startsWith(READY_PREFIX));
+    if (!(await holdsWithin(() => ended(child) || isReady(), this.timeouts.startTimeoutMs))) {
+      throw new Error(`no ready line within ${seconds(this.timeouts.startTimeoutMs)}`);
+    }
+    if (ended(child)) {
+      throw this.endOf(child, log);
+    }
+  }
+
+  /** Why `child` ended: its failed spawn, or its last line. */
+  private endOf(child: Child, log: string): Error {
+    return child.spawnError ?? new Error(logLines(log).at(-1) ?? "it exited before its ready line");
   }
 
   /**
-   * Spawns `binary` with `args` as this server's unrecorded child. With a `log` it is a daemon:
+   * Spawns `binary` with `args` as this server's child. With a `log` it is a daemon:
    * detached, so it has its own session and process group, with its stderr in the log.
    */
   private spawnChild(binary: string, args: readonly string[], log?: string): Child {
@@ -445,7 +416,7 @@ export class RunnerProcess {
         stdio: ["ignore", "ignore", stderr],
         env: process.env,
       });
-      const child: Child = { process: spawned, log, spawnError: undefined };
+      const child: Child = { process: spawned, spawnError: undefined };
       spawned.on("error", (error) => {
         // A signal that cannot be sent is an error too, and no failed spawn.
         if (spawned.pid === undefined) {
@@ -459,14 +430,6 @@ export class RunnerProcess {
       if (typeof stderr === "number") {
         closeSync(stderr);
       }
-    }
-  }
-
-  /** Forgets the unrecorded `child` and removes its temporary log. */
-  private discard(child: Child): void {
-    this.child = undefined;
-    if (child.log !== undefined) {
-      rmSync(child.log, { force: true });
     }
   }
 

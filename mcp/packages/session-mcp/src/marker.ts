@@ -2,6 +2,8 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
 
 /** A process by its pid and its start time, so a pid reused by another process does not match. */
 export interface ProcessIdentity {
@@ -103,7 +105,10 @@ export interface DaemonRecord extends ProcessIdentity {
   readonly binary: string;
   /** The binary's content at the start. */
   readonly binary_sha256: string;
-  /** The mark of a replacement under way: the path of the binary that replaces the daemon. */
+  /**
+   * The mark of a replacement: the path of the new binary. It stands exactly while the old daemon
+   * has been told to stop and no new one has written its ready line.
+   */
   readonly replacing?: string;
 }
 
@@ -113,6 +118,43 @@ export function writeRecord(path: string, record: DaemonRecord): void {
   const temporary = `${path}.${String(process.pid)}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(record)}\n`);
   renameSync(temporary, path);
+}
+
+/** SQLite's result code for a lock another connection holds. */
+const SQLITE_BUSY = 5;
+
+/** How often a wait for the lock tries again. */
+const LOCK_POLL_MS = 50;
+
+/**
+ * Takes the exclusive lock at `path` between every session MCP of the checkout, and answers its
+ * release, or undefined when another holds it for longer than `ms`. It is SQLite's lock on an
+ * empty database that is never written: the system frees it when its holder dies, and a process
+ * the holder has spawned does not inherit it.
+ */
+export async function acquireLock(path: string, ms: number): Promise<(() => void) | undefined> {
+  mkdirSync(dirname(path), { recursive: true });
+  const deadline = Date.now() + ms;
+  const database = new DatabaseSync(path, { timeout: 0 });
+  const release = () => {
+    database.close();
+  };
+  for (;;) {
+    try {
+      database.exec("BEGIN EXCLUSIVE");
+      return release;
+    } catch (error) {
+      if ((error as { errcode?: number }).errcode !== SQLITE_BUSY) {
+        release();
+        throw error;
+      }
+    }
+    if (Date.now() >= deadline) {
+      release();
+      return undefined;
+    }
+    await sleep(LOCK_POLL_MS);
+  }
 }
 
 /** The record at `path`, whether or not its daemon still runs; a malformed one is none. */

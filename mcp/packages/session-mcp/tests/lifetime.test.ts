@@ -1,4 +1,5 @@
 import { rm } from "node:fs/promises";
+import { dirname } from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   alive,
@@ -6,7 +7,6 @@ import {
   buildFake,
   killFakes,
   launches,
-  logs,
   makeTree,
   readMarker,
   spawnBundle,
@@ -210,11 +210,52 @@ describe("the session MCP's lifetime", () => {
     void mcp.call("runner_start");
     await until(() => starts(main).length === 1, STOP_MS, "the daemon's start");
     const pid = starts(main)[0]?.pid ?? 0;
-    expect(logs(main)).toHaveLength(1);
 
     mcp.child.kill("SIGINT");
     expect(await mcp.exited).toBe(130);
     await until(() => !alive(pid), STOP_MS, "the daemon's exit");
-    expect(logs(main)).toEqual([]);
+  });
+
+  it("finishes a replacement when the next server starts while the cut-off one still winds down", async () => {
+    const main = await tree({ version: "v1" });
+    const first = await spawnBundle(main.root);
+    await startDaemon(first, main);
+    await close(first);
+    writeBinary(main, { version: "v2", readyDelayMs: 60_000, stopDelayMs: 2_000 });
+    const second = await spawnBundle(main.root);
+    await until(() => starts(main).length === 2, STOP_MS, "the new daemon's start");
+    second.child.kill("SIGINT");
+    await second.exited;
+
+    // The cut-off daemon still holds the runner directory's lock.
+    writeBinary(main, { version: "v3" });
+    const third = await spawnBundle(main.root);
+    const started = await third.call("runner_start");
+    expect(JSON.parse(started.text)).toMatchObject({ runner_version: "v3" });
+    expect(alive(starts(main)[1]?.pid ?? 0)).toBe(false);
+    await close(third);
+  });
+
+  it("stops and restarts a new daemon whose replacing server was killed", async () => {
+    const main = await tree({ version: "v1" });
+    const first = await spawnBundle(main.root);
+    await startDaemon(first, main);
+    writeBinary(main, { version: "v2", readyDelayMs: 2_000 });
+    // Never answered: the server is killed first.
+    void first.call("runner_restart");
+    await until(() => readMarker(main)["pid"] === starts(main)[1]?.pid, STOP_MS, "the new record");
+    const other = await spawnBundle(main.root, { MSW_BIN_DIR: dirname(main.binary) });
+    first.child.kill("SIGKILL");
+    await first.exited;
+
+    const restarted = await other.call("runner_restart");
+    expect(restarted.isError, restarted.text).toBe(false);
+    expect(alive(starts(main)[1]?.pid ?? 0)).toBe(false);
+    const last = starts(main).at(-1)?.pid ?? 0;
+    expect(readMarker(main)["pid"]).toBe(last);
+    expect(await other.call("runner_stop")).toEqual({ isError: false, text: "stopped" });
+    expect(alive(last)).toBe(false);
+    expect((await other.call("runner_status")).isError).toBe(true);
+    await close(other);
   });
 });

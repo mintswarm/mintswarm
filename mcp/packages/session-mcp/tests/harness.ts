@@ -257,6 +257,7 @@ export const SHORT_TIMEOUTS = {
   stopTimeoutMs: 3_000,
   statusTimeoutMs: 1_000,
   versionTimeoutMs: 10_000,
+  lockTimeoutMs: 60_000,
 };
 
 /** The text of a tool result with one text block. */

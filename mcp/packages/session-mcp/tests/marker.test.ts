@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  acquireLock,
   binarySha256,
   parseProcStat,
   parsePs,
@@ -63,6 +64,46 @@ describe("the daemon's record", () => {
     const path = join(await temporary(), "runner.json");
     writeFileSync(path, text);
     expect(readRecord(path)).toBeUndefined();
+  });
+});
+
+describe("the lifecycle's lock", () => {
+  it("is held by one at a time, and waits for its release", async () => {
+    const path = join(await temporary(), "session-mcp", "runner.lock");
+    const first = await acquireLock(path, 0);
+    expect(first).toBeDefined();
+    expect(await acquireLock(path, 100)).toBeUndefined();
+    const second = acquireLock(path, 20_000);
+    first?.();
+    const release = await second;
+    expect(release).toBeDefined();
+    release?.();
+  });
+
+  it("is freed when its holder is killed", async () => {
+    const path = join(await temporary(), "runner.lock");
+    const holder = spawn(
+      process.execPath,
+      [
+        "-e",
+        `const { DatabaseSync } = require("node:sqlite");
+         const database = new DatabaseSync(process.argv[1]);
+         database.exec("BEGIN EXCLUSIVE");
+         process.stdout.write("held");
+         setTimeout(() => {}, 60_000);`,
+        path,
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    try {
+      await new Promise((resolve) => holder.stdout.once("data", resolve));
+      expect(await acquireLock(path, 100)).toBeUndefined();
+    } finally {
+      holder.kill("SIGKILL");
+    }
+    const release = await acquireLock(path, 20_000);
+    expect(release).toBeDefined();
+    release?.();
   });
 });
 

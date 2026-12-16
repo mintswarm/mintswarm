@@ -48,7 +48,9 @@ const { values, positionals } = parseArgs({
 /** Records this process in `file` under the state directory `directory`. */
 function recordProcess(directory: string, file: string): void {
   mkdirSync(directory, { recursive: true });
-  appendFileSync(join(directory, file), `${JSON.stringify(processIdentity(process.pid))}\n`);
+  // A test may run the fake where no `ps` is found.
+  const identity = processIdentity(process.pid) ?? { pid: process.pid, started: "" };
+  appendFileSync(join(directory, file), `${JSON.stringify(identity)}\n`);
 }
 
 /** How long a fake runs at most: ten times the tests' timeout. */
