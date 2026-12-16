@@ -7,6 +7,9 @@ import type { Delivery, Outcome, ProjectFacts, WatchEventJson } from "./api";
 export const RULE_NAMES = [
   "directive-pending",
   "merge-refused",
+  "item-changed",
+  "pull-changed",
+  "job-changed",
   "maintainer-comment",
   "ci-finished",
   "work-branch-push",
@@ -84,10 +87,33 @@ export const MERGE_REFUSED_KIND = "plane.merge_refused";
 /** The kind of the plane event an offered directive gives. */
 export const DIRECTIVE_PENDING_KIND = "plane.directive_pending";
 
+/** The kind of the plane event a changed item row gives. */
+export const ITEM_CHANGED_KIND = "plane.item_changed";
+
+/** The kind of the plane event a changed pull request row gives. */
+export const PULL_CHANGED_KIND = "plane.pull_changed";
+
+/** The kind of the plane event a job-log row that names a plane job gives. */
+export const JOB_CHANGED_KIND = "plane.job_changed";
+
+/** The plane's change events, each kind with the rule it matches when its subject names an item. */
+export const CHANGE_RULES: ReadonlyMap<string, RuleName> = new Map([
+  [ITEM_CHANGED_KIND, "item-changed"],
+  [PULL_CHANGED_KIND, "pull-changed"],
+  [JOB_CHANGED_KIND, "job-changed"],
+]);
+
+/** Whether the event's subject names an issue or pull request: a repository and a number above 0. */
+function namesItem(event: WatchEventJson): boolean {
+  const repository = event.subject?.repository ?? "";
+  return repository !== "" && Number.parseInt(event.subject?.number ?? "0", 10) > 0;
+}
+
 /**
  * Decides what `event` becomes, by the first rule that matches. Only `github.webhook` events and
- * the plane's `plane.directive_pending` and `plane.merge_refused` events match a rule; every
- * other kind is `unmatched`.
+ * the plane's `plane.directive_pending`, `plane.merge_refused`, `plane.item_changed`,
+ * `plane.pull_changed` and `plane.job_changed` events match a rule; every other kind is
+ * `unmatched`, as is a `plane.job_changed` event whose subject names no work item.
  */
 export function decide(event: WatchEventJson, facts: ProjectFacts): Decision {
   if (event.kind === DIRECTIVE_PENDING_KIND) {
@@ -98,6 +124,12 @@ export function decide(event: WatchEventJson, facts: ProjectFacts): Decision {
   if (event.kind === MERGE_REFUSED_KIND) {
     return actorClass(event) === "ACTOR_CLASS_PLANE" && attribute(event, "head_sha") !== undefined
       ? { rule: "merge-refused", outcome: "prompt" }
+      : { rule: "unmatched", outcome: "nothing" };
+  }
+  const changeRule = CHANGE_RULES.get(event.kind ?? "");
+  if (changeRule !== undefined) {
+    return actorClass(event) === "ACTOR_CLASS_PLANE" && namesItem(event)
+      ? { rule: changeRule, outcome: "toast" }
       : { rule: "unmatched", outcome: "nothing" };
   }
   if (event.kind !== "github.webhook") {
