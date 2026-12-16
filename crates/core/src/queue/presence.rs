@@ -76,10 +76,12 @@ fn integer(value: u32, what: &str) -> Result<i32, PgJobQueueError> {
 
 impl PgJobQueue {
     /// Writes the presence of the registered runner `info` describes on its `Hello`, held by
-    /// `instance`, without the lock. The row keeps its project, state, throttle, budget and free
-    /// workers, except that its first `Hello` frees every worker, and takes the rest.
-    /// `liveness` is the window a runner must have been seen within to count as live before.
-    /// Gives `None`, having written and notified nothing, for a runner that is not registered
+    /// `instance`, without the lock. The row keeps its project, state and free workers, except
+    /// that its first `Hello` frees every worker, and takes the rest. It keeps its throttle and
+    /// budget while `info` names the account nickname the row holds; a changed nickname, an
+    /// absent or empty one being none, clears both, since they belong to the previous account,
+    /// and the next heartbeat fills them again. `liveness` is the window a runner must have been
+    /// seen within to count as live before. Gives `None`, having written and notified nothing, for a runner that is not registered
     /// and for a revoked one.
     pub async fn hello_presence(
         &self,
@@ -105,6 +107,7 @@ impl PgJobQueue {
                     &workers,
                     &capabilities,
                     &seconds(liveness),
+                    &info.account,
                 ],
             )
             .await

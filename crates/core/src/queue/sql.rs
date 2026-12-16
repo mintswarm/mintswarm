@@ -737,15 +737,17 @@ pub(super) const PRUNE_ATTEMPTS: &str = "WITH pruned AS (\
 
 /// The presence of a registered runner on its `Hello`, without the lock, on its existing row
 /// only: `$1` the runner, `$2` the instance holding its stream, `$3` its mode, `$4` its
-/// workers, `$5` its capabilities as JSON text, `$6` the liveness window in seconds. The row
-/// keeps its project, state, throttle and budget, and its free workers, except on its first
-/// `Hello`, which frees every worker. `last_seen` is stamped `statement_timestamp()`. Gives no
-/// row, writes nothing and notifies no one for a runner that is not registered or is revoked;
-/// otherwise whether an input of `fits` changed or the runner was not live before, and then
-/// notifies `msw_jobs`.
+/// workers, `$5` its capabilities as JSON text, `$6` the liveness window in seconds, `$7` its
+/// account nickname, NULL or empty for none, which is stored as NULL. The row keeps its project
+/// and state, and its free workers, except on its first `Hello`, which frees every worker. It
+/// keeps its throttle and budget while the nickname stays the same; a changed one clears both,
+/// since they belong to the previous account. `last_seen` is stamped `statement_timestamp()`.
+/// Gives no row, writes nothing and notifies no one for a runner that is not registered or is
+/// revoked; otherwise whether an input of `fits` changed, the nickname among them, or the runner
+/// was not live before, and then notifies `msw_jobs`.
 pub(super) const PRESENCE_HELLO: &str = concat!(
     "WITH prior AS (\
-     SELECT r.runner_id, r.connected_instance, r.mode, r.capabilities, ",
+     SELECT r.runner_id, r.connected_instance, r.mode, r.capabilities, r.account_nickname, ",
     runner_live!(statement, "$6"),
     " AS live FROM mintswarm.runners r \
      WHERE r.runner_id = $1::text AND r.revoked_at IS NULL FOR UPDATE), \
@@ -754,12 +756,18 @@ pub(super) const PRESENCE_HELLO: &str = concat!(
      last_seen = statement_timestamp(), workers_total = $4::integer, \
      workers_free = CASE WHEN p.connected_instance IS NULL THEN $4::integer \
      ELSE r.workers_free END, \
-     mode = $3::text, capabilities = $5::text::jsonb \
+     mode = $3::text, capabilities = $5::text::jsonb, \
+     account_nickname = nullif($7::text, ''), \
+     budget = CASE WHEN p.account_nickname IS DISTINCT FROM nullif($7::text, '') \
+     THEN '[]'::jsonb ELSE r.budget END, \
+     throttled_until = CASE WHEN p.account_nickname IS DISTINCT FROM nullif($7::text, '') \
+     THEN NULL ELSE r.throttled_until END \
      FROM prior p WHERE r.runner_id = p.runner_id \
      RETURNING 1), \
      changed AS (\
      SELECT NOT EXISTS (SELECT 1 FROM prior p WHERE p.live \
-     AND p.mode = $3::text AND p.capabilities = $5::text::jsonb) AS changed \
+     AND p.mode = $3::text AND p.capabilities = $5::text::jsonb \
+     AND p.account_nickname IS NOT DISTINCT FROM nullif($7::text, '')) AS changed \
      FROM (SELECT count(*) FROM written) AS w) \
      SELECT c.changed, CASE WHEN c.changed THEN pg_notify('msw_jobs', '') END \
      FROM changed c WHERE EXISTS (SELECT 1 FROM written)"
@@ -916,13 +924,16 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261205134030_assign_reason_names` migrations create it, and as
 /// `20261212105750_reconcile_pull_kind` and `20261213020659_priority_reads` widen it and
 /// `20261214195034_actions` and `20261216104722_job_log_follower` add the Control API's action
-/// records and the job-log follower's checkpoint beside it, is in place: the plane-wide jobs'
-/// `jobs_scope` constraint, the GitHub status table, the job log, the `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
+/// records and the job-log follower's checkpoint beside it and
+/// `20261216115108_runner_account_nickname` the runners' account nickname, is in place: the
+/// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
+/// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL` and `JOB_KIND_PRIORITY_READ`
 /// beside them, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
-/// the pins' `job_config` table, the runners' `revoked_at` column, the records table, the
-/// `field_maps` table, the `job_log_follower` table, the `jobs_status_check` constraint over the
-/// generated `job/v1` names, and the migrations ledger's rows of `20261205103737_attempt_outcome_names` and
+/// the pins' `job_config` table, the runners' `revoked_at` and `account_nickname` columns, the
+/// records table, the `field_maps` table, the `job_log_follower` table, the `jobs_status_check`
+/// constraint over the generated `job/v1` names, and the migrations ledger's rows of
+/// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
 /// migrated.
 ///
@@ -951,6 +962,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND to_regclass('mintswarm.job_config') IS NOT NULL \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.runners') AND attname = 'revoked_at' \
+         AND NOT attisdropped) \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.runners') AND attname = 'account_nickname' \
          AND NOT attisdropped) \
      AND to_regclass('mintswarm.records') IS NOT NULL \
      AND to_regclass('mintswarm.field_maps') IS NOT NULL \
@@ -1817,6 +1831,7 @@ mod tests {
             "'mintswarm.registration_tokens'",
             "'mintswarm.job_config'",
             "'revoked_at'",
+            "'account_nickname'",
             "'mintswarm.records'",
             "'mintswarm.field_maps'",
             "'mintswarm.actions'",
