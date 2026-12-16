@@ -11,14 +11,15 @@
 //! socket gets mode 0600, and only then does the daemon write the ready line
 //! `mintswarm-runner: running in <dir>`. It starts the usage poll of each harness the config
 //! enables ([`crate::harness::usage`]), beside the session and whatever its state, so that a
-//! hanging CLI delays no heartbeat. It spawns the [`session::Session`], which registers once, then authenticates and opens a `Connect` stream with an observer `Hello` on every cycle,
-//! heartbeats with the latest limits the polls read, answers credential requests by their `request_id` and reconnects with backoff, and
-//! last serves [`JobTools`] on the socket. The service's saves open their pull requests on the
-//! runner config's `github.api`, GitHub's API ([`mintswarm_github::GITHUB_API`]) by default, for
-//! the repository the memory store's remote names on its `github.git`
-//! ([`PullRequestHost::from_config`]). The clone fetches and pushes with the credential helper
-//! answering for that git host, trusting its `github.ca_file` for it when one is set
-//! ([`GitHostSettings::from_config`]).
+//! hanging CLI delays no heartbeat. It spawns the [`session::Session`], which registers once, then
+//! authenticates and opens a `Connect` stream with an observer `Hello` on every cycle, heartbeats
+//! with the latest limits the polls read, answers credential requests by their `request_id` and
+//! reconnects with backoff, and last serves [`JobTools`] on the socket. The service's saves open
+//! their pull requests on the runner config's `github.api`, GitHub's API
+//! ([`mintswarm_github::GITHUB_API`]) by default, for the repository the memory store's remote
+//! names on its `github.git` ([`PullRequestHost::from_config`]). The clone fetches and pushes with
+//! the credential helper answering for that git host, trusting its `github.ca_file` for it when one
+//! is set ([`GitHostSettings::from_config`]).
 //!
 //! While the plane's authentication is relaxed behind its development flag, the
 //! handshake is sent with empty values: `Register` and `Authenticate` at their defaults, and
@@ -152,7 +153,8 @@ impl Daemon {
 }
 
 /// Opens the runner directory `dir`, starts the session with the plane and the usage polls of the
-/// config's harnesses, with the CLIs on this process's `PATH`, and serves the job tools socket on the current tokio runtime, logging to `log`, with the default reconnect backoff.
+/// config's harnesses, with the CLIs on this process's `PATH`, and serves the job tools socket on
+/// the current tokio runtime, logging to `log`, with the default reconnect backoff.
 ///
 /// # Errors
 ///

@@ -740,11 +740,13 @@ fn join(dir: &Path) -> Result<Verdict, Unusable> {
 }
 
 /// `mintswarm-runner run`: hold the runner directory, keep a session with the plane, poll the
-/// harness accounts' usage limits and serve the job tools socket, on a current-thread tokio runtime, until SIGINT or SIGTERM.
+/// harness accounts' usage limits and serve the job tools socket, on a current-thread tokio
+/// runtime, until SIGINT or SIGTERM.
 ///
 /// On either signal it stops the job tools server and the usage polls together, at most
-/// [`daemon::SHUTDOWN_GRACE`], and removes the server's socket, then shuts the runtime down, giving handlers and blocking work [`daemon::SHUTDOWN_GRACE`] to end, drops the daemon,
-/// which releases the runner directory's lock, and exits cleanly.
+/// [`daemon::SHUTDOWN_GRACE`], and removes the server's socket, then shuts the runtime down, giving
+/// handlers and blocking work [`daemon::SHUTDOWN_GRACE`] to end, drops the daemon, which releases
+/// the runner directory's lock, and exits cleanly.
 fn run(dir: &Path) -> Result<Verdict, Unusable> {
     use tokio::signal::unix::{SignalKind, signal};
 
