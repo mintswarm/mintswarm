@@ -238,8 +238,13 @@ pub enum ArchiveError {
         name: String,
     },
     /// A pax global header sets a record this reader does not apply.
-    #[error("archive has a pax global header that sets {0:?}")]
-    GlobalHeader(String),
+    #[error("archive has a pax global header {:?} that sets {key:?}", cut(.name))]
+    GlobalHeader {
+        /// The header's own name, with any invalid bytes replaced, or its position without one.
+        name: String,
+        /// The record's key.
+        key: String,
+    },
     /// A member can be read in more than one way.
     #[error("ambiguous archive member {:?}: {why}", cut(.name))]
     Ambiguous {

@@ -224,7 +224,7 @@ fn npm_archive_opens_under_its_integrity() {
     let archive = Archive::open(
         &gzipped,
         &Expected::Integrity(&integrity),
-        Some("package"),
+        None,
         &Limits::default(),
     )
     .unwrap();
@@ -635,11 +635,25 @@ fn pax_global_header_is_skipped_unless_it_sets_a_name_or_size() {
     let gzipped = gz(&tarball(&[comment, dir("pkg/"), file("pkg/a", b"")]));
     assert!(open_gz(&gzipped, None, &limits).is_ok());
 
-    let path = pax(b'g', &[("path", "pkg/evil")]);
-    assert_eq!(
-        open(&[path, dir("pkg/")]).err(),
-        Some(ArchiveError::GlobalHeader("path".to_owned()))
-    );
+    for (key, value) in [
+        ("path", "pkg/evil"),
+        ("linkpath", "pkg/evil"),
+        ("size", "5"),
+    ] {
+        let global = with(pax(b'g', &[(key, value)]), 0, b"global");
+        let error = open(&[global, dir("pkg/")]).unwrap_err();
+        assert_eq!(
+            error,
+            ArchiveError::GlobalHeader {
+                name: "global".to_owned(),
+                key: key.to_owned(),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("archive has a pax global header \"global\" that sets \"{key}\"")
+        );
+    }
 }
 
 #[test]
@@ -735,7 +749,7 @@ fn gunzip_capacity_stays_within_the_bound() {
     assert!(at_bound.capacity() as u64 <= total + 1);
 }
 
-/// `before`, whose last member is an extension header, followed by the file `pkg/short`.
+/// The directory `pkg/`, then `extensions`, then the file `pkg/short` with `data`.
 fn describing(extensions: &[Vec<u8>], data: &[u8]) -> Vec<Vec<u8>> {
     let mut members = vec![dir("pkg/")];
     members.extend_from_slice(extensions);
@@ -1263,6 +1277,22 @@ fn directory_spelled_in_two_ways_is_refused() {
     ] {
         assert_ambiguous(&members, name, Ambiguity::DirectorySpelling);
     }
+    // The same directory twice, in two spellings.
+    for (first, second) in [("Src", "src"), ("\u{e9}", "e\u{301}")] {
+        let members = [
+            dir(&format!("pkg/{first}/")),
+            dir(&format!("pkg/{second}/")),
+        ];
+        for result in [open(&members), open_crate(&members)] {
+            assert_eq!(
+                result.err(),
+                Some(ArchiveError::Collision {
+                    name: format!("pkg/{second}"),
+                    other: first.to_owned(),
+                })
+            );
+        }
+    }
 }
 
 #[test]
@@ -1312,6 +1342,34 @@ fn nul_in_a_pax_path_is_refused() {
 }
 
 #[test]
+fn blank_name_is_refused_under_the_name_the_header_gives() {
+    let path = |value| pax(b'x', &[("path", value)]);
+    for (extension, entry, name, why) in [
+        (path(""), file("pkg/a", b""), "pkg/a", Unsafety::Component),
+        (path(""), dir("pkg/d"), "pkg/d", Unsafety::Component),
+        (path("/"), dir("pkg/d"), "pkg/d", Unsafety::Component),
+        (long_name(b"/"), dir("pkg/d"), "pkg/d", Unsafety::Component),
+        (path("//"), dir("pkg/d"), "pkg/d", Unsafety::Absolute),
+    ] {
+        let members = [dir("pkg/"), extension, entry];
+        for result in [open(&members), open_crate(&members)] {
+            assert_eq!(
+                result.err(),
+                Some(ArchiveError::Unsafe {
+                    name: name.to_owned(),
+                    why,
+                })
+            );
+        }
+    }
+    assert_ambiguous(
+        &[dir("pkg/"), path("/"), file("pkg/a", b"")],
+        "pkg/a",
+        Ambiguity::FileSlash,
+    );
+}
+
+#[test]
 fn lookup_with_a_nul_finds_nothing() {
     let archive = open(&[file("pkg/a/b", b"")]).unwrap();
     assert_eq!(archive.has("a\0b"), Ok(false));
@@ -1344,6 +1402,10 @@ fn a_long_name_is_cut_in_errors() {
         ArchiveError::Ambiguous {
             name: name(),
             why: Ambiguity::FileSlash,
+        },
+        ArchiveError::GlobalHeader {
+            name: name(),
+            key: "size".to_owned(),
         },
         ArchiveError::Unsafe {
             name: name(),

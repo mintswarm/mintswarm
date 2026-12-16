@@ -129,6 +129,12 @@ fn until_nul(bytes: &[u8]) -> &[u8] {
         .map_or(bytes, |end| &bytes[..end])
 }
 
+/// Whether `name` is empty or nothing but slashes, so that it tells no reader which member is
+/// meant.
+fn is_blank(name: &[u8]) -> bool {
+    name.iter().all(|byte| *byte == b'/')
+}
+
 /// The number in a header field: optional spaces, at least one octal digit, then at least one NUL
 /// or space and nothing else to the field's end. Anything else is `None`.
 fn octal(field: &[u8]) -> Option<u64> {
@@ -437,22 +443,21 @@ impl Walk {
         };
         for (key, _) in records {
             if matches!(key, b"path" | b"linkpath" | b"size") {
-                return Err(ArchiveError::GlobalHeader(
-                    String::from_utf8_lossy(key).into_owned(),
-                ));
+                let key = String::from_utf8_lossy(key).into_owned();
+                return Err(ArchiveError::GlobalHeader { name, key });
             }
         }
         Ok(())
     }
 
     /// What an error calls the member whose header is `block`: the name the extension header
-    /// before it gives, else the one the block gives, else the extension header's own, else its
-    /// position. Bytes that are not UTF-8 are replaced.
+    /// before it gives, unless that is blank, else the one the block gives, else the extension
+    /// header's own, else its position. Bytes that are not UTF-8 are replaced.
     fn label(&self, block: &Block<'_>, at: usize) -> String {
         let lossy = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         if let Some(pending) = &self.pending
             && let Ok((Some(name), _)) = pending.read()
-            && !name.is_empty()
+            && !is_blank(name)
         {
             return lossy(name);
         }
@@ -502,11 +507,18 @@ impl Walk {
         if is_dir && name.ends_with('/') {
             name.pop();
         }
+        // A blank name says nothing in an error. It breaks one of the next two rules.
+        let shown = if is_blank(name.as_bytes()) {
+            &label
+        } else {
+            &name
+        };
         // A plain header's name is left to `unsafety`, which refuses the empty component.
         if !is_dir && extended && name.ends_with('/') {
-            return Err(ambiguous(name, Ambiguity::FileSlash));
+            return Err(ambiguous(shown.clone(), Ambiguity::FileSlash));
         }
         if let Some(why) = unsafety(&name, kind) {
+            let name = shown.clone();
             return Err(ArchiveError::Unsafe { name, why });
         }
         if name.split('/').any(|part| part.len() > COMPONENT_CAP) {
