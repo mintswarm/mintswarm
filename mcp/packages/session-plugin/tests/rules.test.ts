@@ -3,7 +3,15 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { Outcome, ProjectFacts, WatchEventJson } from "../hooks/api";
 import { RULE_NAMES, decide, deliver, type Decision, type RuleName } from "../hooks/rules";
-import { directivePending, maintainerComment, webhook } from "./fake-mod";
+import {
+  directivePending,
+  itemChanged,
+  jobChanged,
+  keylessJobChanged,
+  maintainerComment,
+  pullChanged,
+  webhook,
+} from "./fake-mod";
 
 const facts: ProjectFacts = {
   repositories: [
@@ -134,6 +142,45 @@ describe("merge-refused", () => {
   it("is matched by its kind only: a webhook with the same fields is not a refusal", () => {
     expect(rule(mergeRefused({ kind: "github.webhook" }))).not.toBe("merge-refused");
     expect(rule(mergeRefused({ kind: "plane.other" }))).toBe("unmatched");
+  });
+});
+
+describe("the change rules", () => {
+  const changes = [
+    { name: "item-changed", build: itemChanged },
+    { name: "pull-changed", build: pullChanged },
+    { name: "job-changed", build: jobChanged },
+  ] as const;
+
+  it.each(changes)("$name makes the plane's change event a toast", ({ name, build }) => {
+    expect(decide(build(), facts)).toEqual({ rule: name, outcome: "toast" });
+  });
+
+  it.each(changes)("$name does not match by an actor other than the plane", ({ build }) => {
+    expect(rule(build({ actor: {} }))).toBe("unmatched");
+    for (const actorClass of ["ACTOR_CLASS_SELF", "ACTOR_CLASS_MAINTAINER", "ACTOR_CLASS_APP"]) {
+      expect(rule(build({ actor: { class: actorClass as "ACTOR_CLASS_SELF" } }))).toBe("unmatched");
+    }
+  });
+
+  it.each(changes)("$name does not match without a repository or a number", ({ build }) => {
+    const repository = "example/project";
+    for (const subject of [
+      { number: "7" },
+      { repository: "", number: "7" },
+      { repository },
+      { repository, number: "0" },
+    ]) {
+      expect(decide(build({ subject }), facts)).toEqual({ rule: "unmatched", outcome: "nothing" });
+    }
+  });
+
+  it("job-changed matches an item's job without the job kind or the log kind", () => {
+    expect(rule(jobChanged({ attributes: {} }))).toBe("job-changed");
+  });
+
+  it("gives nothing for a job change whose subject names no work item", () => {
+    expect(decide(keylessJobChanged(), facts)).toEqual({ rule: "unmatched", outcome: "nothing" });
   });
 });
 
@@ -369,6 +416,9 @@ describe("the three differences from the spike", () => {
 describe("a rule never matches without an attribute it needs", () => {
   const cases: { name: RuleName; event: WatchEventJson; needs: string[]; detail?: string[] }[] = [
     { name: "merge-refused", event: mergeRefused(), needs: ["head_sha"] },
+    { name: "item-changed", event: itemChanged(), needs: [] },
+    { name: "pull-changed", event: pullChanged(), needs: [] },
+    { name: "job-changed", event: jobChanged(), needs: [] },
     { name: "maintainer-comment", event: maintainerComment(), needs: ["event", "action"] },
     {
       name: "ci-finished",
@@ -435,6 +485,9 @@ describe("the opt-in table", () => {
   /** Every rule but `directive-pending`, with the outcome `decide` gives it. */
   const RULES: readonly Decision[] = [
     decision("merge-refused", "prompt"),
+    decision("item-changed", "toast"),
+    decision("pull-changed", "toast"),
+    decision("job-changed", "toast"),
     decision("maintainer-comment", "prompt"),
     decision("ci-finished", "prompt"),
     decision("work-branch-push", "prompt"),
