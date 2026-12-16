@@ -715,7 +715,7 @@ impl PgJobQueue {
         };
         let payload = json_text(&job.payload);
         let Some(row) = tx.query_opt(sql::COALESCE_FIND, &[&key]).await? else {
-            let ids = insert_in(tx, vec![job], Vec::new()).await?;
+            let ids = insert_in(tx, vec![job.into()], Vec::new()).await?;
             let id = ids
                 .into_iter()
                 .next()
@@ -1175,10 +1175,32 @@ async fn scope_columns(
     }
 }
 
-/// Inserts `jobs` and `edges` in the open transaction and gives the new jobs' ids.
-async fn insert_in(
+/// A job to insert with the failures already counted against its retries; a [`NewJob`] alone
+/// converts into one with none.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChargedJob {
+    /// The job.
+    pub(crate) job: NewJob,
+    /// Its starting `attempts`.
+    pub(crate) attempts: u32,
+}
+
+impl From<NewJob> for ChargedJob {
+    fn from(job: NewJob) -> Self {
+        Self { job, attempts: 0 }
+    }
+}
+
+/// `jobs`, each with no counted failure.
+pub(super) fn uncharged(jobs: Vec<NewJob>) -> Vec<ChargedJob> {
+    jobs.into_iter().map(ChargedJob::from).collect()
+}
+
+/// Inserts `jobs`, each with its starting attempts, and `edges` in the open transaction and
+/// gives the new jobs' ids.
+pub(super) async fn insert_in(
     tx: &LockedTx,
-    jobs: Vec<NewJob>,
+    jobs: Vec<ChargedJob>,
     edges: Vec<NewEdge>,
 ) -> Result<Vec<JobId>, PgJobQueueError> {
     for edge in &edges {
@@ -1191,7 +1213,9 @@ async fn insert_in(
         }
     }
     let mut keys = Vec::with_capacity(jobs.len());
-    for job in &jobs {
+    for ChargedJob { job, attempts } in &jobs {
+        let attempts = i32::try_from(*attempts)
+            .map_err(|_| PgJobQueueError::OutOfRange(format!("attempts {attempts}")))?;
         let (work_item, project, issue) = scope_columns(tx, job).await?;
         let requirements = json_text(&job.requirements);
         let payload = json_text(&job.payload);
@@ -1209,6 +1233,7 @@ async fn insert_in(
                     &job.priority,
                     &seconds(job.delay),
                     &job.coalesce_key,
+                    &attempts,
                 ],
             )
             .await
@@ -1664,6 +1689,7 @@ async fn decide_and_write(
                             &blocked.job.priority,
                             &0.0f64,
                             &Some(key.clone()),
+                            &0i32,
                         ],
                     )
                     .await?;
@@ -1729,7 +1755,7 @@ impl JobQueue for PgJobQueue {
         jobs: Vec<NewJob>,
         edges: Vec<NewEdge>,
     ) -> Result<Vec<JobId>, PgJobQueueError> {
-        self.locked(async |tx| insert_in(tx, jobs, edges).await)
+        self.locked(async |tx| insert_in(tx, uncharged(jobs), edges).await)
             .await
     }
 
@@ -1792,7 +1818,7 @@ impl JobQueue for PgJobQueue {
             {
                 return Ok(Fenced::Stale);
             }
-            let ids = insert_in(tx, successors.jobs, successors.edges).await?;
+            let ids = insert_in(tx, uncharged(successors.jobs), successors.edges).await?;
             let (reopened, unblocked) = match successors.repeat_after {
                 _ if job.rerun => {
                     tx.execute(sql::RERUN, &[&job.key]).await?;

@@ -295,16 +295,17 @@ pub(super) const UPSERT_WORK_ITEM: &str = "WITH inserted AS (\
      SELECT w.id FROM mintswarm.work_items w \
      WHERE w.project_id = $1::text AND w.issue = $2::bigint";
 
-/// Inserts a job, created at the plane's clock; `not_before` is that clock plus `$9` seconds.
+/// Inserts a job with `$11` counted failures, created at the plane's clock; `not_before` is that
+/// clock plus `$9` seconds.
 pub(super) const INSERT_JOB: &str = concat!(
     "INSERT INTO mintswarm.jobs \
      (work_item_id, project_id, issue, kind, executor, requirements, payload, priority, \
-      not_before, coalesce_key, created_at) \
+      not_before, coalesce_key, created_at, attempts) \
      VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, $7::text::jsonb, $8, ",
     clock!(),
     " + make_interval(secs => $9), $10, ",
     clock!(),
-    ") RETURNING id"
+    ", $11) RETURNING id"
 );
 
 /// Whether job `$1` is among the transitive blockers of job `$2`, `$2` itself included: an
