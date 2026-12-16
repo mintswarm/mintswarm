@@ -369,6 +369,7 @@ fn text_glued_to_a_closed_descriptor_is_unclassified() {
     reads("git >&- push", &[&["git", "push"]]);
     reads("git >&-;a", &[&["git"], &["a"]]);
     reads("git 2>&1", &[&["git"]]);
+    reads("git 2>&1 >f", &[&["git"]]);
     reads("git >&\"-\"push", &[&["git"]]);
 }
 
@@ -394,7 +395,12 @@ fn forms_that_bash_and_zsh_read_differently_are_unclassified() {
 
     refused(U::EqualsExpansion, &["=ls", "echo =x", "echo ''=ls"]);
     refused(U::NoCommandWord, &["> f", "a; > f", "> f | b"]);
-    refused(U::AmbiguousDescriptor, &["a 10>f", "a 01<f"]);
+    refused(
+        U::AmbiguousDescriptor,
+        &[
+            "a 10>f", "a 01<f", "a 2>&1>f", "a >&2<f", "a > 2>f", "a >&10>f",
+        ],
+    );
     refused(
         U::NumericGlob,
         &[

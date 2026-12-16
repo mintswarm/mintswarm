@@ -458,9 +458,13 @@ impl<'a> Reader<'a> {
         }
         let symbols = self.word_symbols(start);
         let end = start + symbols.len();
-        // Bash reads the number in `> 2>f` as the second operator's descriptor.
-        if symbols.is_empty() || (!duplicates && self.is_descriptor(symbols, end)) {
+        if symbols.is_empty() {
             return Err(Unclassified::Malformed);
+        }
+        // In `2>&1>f` zsh reads the 1 as the second operator's descriptor, and bash does not.
+        // In `> 2>f` both do.
+        if self.is_descriptor(symbols, end) {
+            return Err(Unclassified::AmbiguousDescriptor);
         }
         if duplicates && symbols.len() > 1 && symbols[0].kind == Plain('-') {
             return Err(Unclassified::ClosedDescriptor);
