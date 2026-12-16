@@ -1970,11 +1970,11 @@ terms:
   - term: "session watch set"
     aliases: ["watch set"]
     definition: >-
-      The items one session watches for GitHub events: the issues, pull requests and
-      mintswarm/<issue>-* branches of the jobs its holder records name, with the pull requests
-      learnt from those branches' check suites, the items on its session attention list, and the
-      items it added by hand. The session plugin keeps from a session the events on items that
-      only other live sessions watch.
+      The items one session watches for watch events, GitHub's and the plane's: the issues, pull
+      requests and mintswarm/<issue>-* branches of the jobs its holder records name, with the
+      pull requests learnt from those branches' check suites, the items on its session attention
+      list, and the items it added by hand. The session plugin keeps from a session the events
+      on items that only other live sessions watch.
     kind: "project"
     see: ["session plugin", "session attention list", "holder record"]
     refs: ["docs/architecture/session-plugin.md"]
