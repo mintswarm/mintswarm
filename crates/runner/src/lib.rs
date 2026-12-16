@@ -4,7 +4,8 @@
 //! locked runner directory, the SQLite database, the blob store, the outbox and leases), the
 //! machine's gate slots and the fair, bounded wait for one, `exec::gate_slots`, the
 //! per-attempt tool directory that serves `msw-vcs` and `msw-tracker` to a stage, `exec::tools`,
-//! the stage definitions rendered from the trusted store, `harness::render`, and the ported
+//! the stage definitions rendered from the trusted store, `harness::render`, the poll of the
+//! harness accounts' usage limits, `harness::usage`, and the ported
 //! dogfood tools behind `mintswarm-runner tool <name>`: [`tool::save_output`], the port of
 //! `save-output.py`, [`tool::msw_vcs`], the port of the `msw-vcs` shim, and [`tool::plan_floor`]
 //! and [`tool::plan_decision`], the ports of `plan-approval/floor.py` and `decision.py`. It also

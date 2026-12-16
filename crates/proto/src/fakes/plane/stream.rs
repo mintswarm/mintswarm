@@ -454,7 +454,7 @@ impl Session {
                 let ack = {
                     let mut state = self.plane.lock();
                     self.plane
-                        .heartbeat(&mut state, &self.runner_id, &self.key, &heartbeat.held)
+                        .heartbeat(&mut state, &self.runner_id, &self.key, heartbeat)
                 };
                 match ack {
                     Ok(ack) => {

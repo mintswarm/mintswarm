@@ -1,5 +1,6 @@
 //! The runner daemon, `mintswarm-runner run`: it holds the runner directory, keeps a session
-//! with the plane and serves the job tools service on the directory's socket.
+//! with the plane, polls the harness accounts' usage limits and serves the job tools service on
+//! the directory's socket.
 //!
 //! [`start`] opens the runner directory with [`runner_dir::open`], which checks the plane
 //! address and the job tools socket's path, takes the directory's lock and makes `run/` with mode
@@ -8,9 +9,10 @@
 //! with [`ToolsServer::bind`]: a socket already there was left by a killed daemon, since the lock
 //! is held, and is removed; any other entry there stops the start and is left in place. The
 //! socket gets mode 0600, and only then does the daemon write the ready line
-//! `mintswarm-runner: running in <dir>`. It spawns the [`session::Session`], which registers
-//! once, then authenticates and opens a `Connect` stream with an observer `Hello` on every cycle,
-//! heartbeats, answers credential requests by their `request_id` and reconnects with backoff, and
+//! `mintswarm-runner: running in <dir>`. It starts the usage poll of each harness the config
+//! enables ([`crate::harness::usage`]), beside the session and whatever its state, so that a
+//! hanging CLI delays no heartbeat. It spawns the [`session::Session`], which registers once, then authenticates and opens a `Connect` stream with an observer `Hello` on every cycle,
+//! heartbeats with the latest limits the polls read, answers credential requests by their `request_id` and reconnects with backoff, and
 //! last serves [`JobTools`] on the socket. The service's saves open their pull requests on the
 //! runner config's `github.api`, GitHub's API ([`mintswarm_github::GITHUB_API`]) by default, for
 //! the repository the memory store's remote names on its `github.git`
@@ -29,9 +31,11 @@
 //! blocking task except a memory store fetch, which runs in the clone's own blocking task; the
 //! clone's fetch lock and git's own lock files guard that fetch.
 //!
-//! [`Daemon::shutdown`] stops the server: it signals a graceful shutdown, waits at most
-//! [`SHUTDOWN_GRACE`] for the serve task, aborts it after that, and removes the socket. Dropping
-//! the daemon aborts the server and removes the socket as well.
+//! [`Daemon::shutdown`] stops the server and the usage polls side by side. It signals both to
+//! end, waits at most [`SHUTDOWN_GRACE`] for the serve task and the poll tasks together, aborts
+//! what is left after that, and removes the socket. A CLI under way is asked to end and killed
+//! when it does not, which takes less than the grace. Dropping the daemon aborts the server and
+//! the polls, which kills such a CLI at once, and removes the socket as well.
 //!
 //! The daemon writes no journal and no step records, and its log names no token.
 
@@ -48,6 +52,7 @@ use mintswarm_config::RunnerConfig;
 
 use crate::exec::git::{GitHostSettings, unknown_git_probe};
 use crate::exec::store::Store;
+use crate::harness::usage::Polls;
 use crate::memory::save::PullRequestHost;
 use crate::memory::store::{StoreClone, StoreCloneError};
 use crate::runner_dir::{self, RunnerDirError, TOOLS_SOCKET};
@@ -55,7 +60,8 @@ use job_records::{JobRecords, RecordError};
 use job_tools::{JobTools, SocketError, ToolsServer};
 use session::{Backoff, DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_CAP, Session, SessionConfig};
 
-/// The longest [`Daemon::shutdown`] waits for the job tools server to stop gracefully.
+/// The longest [`Daemon::shutdown`] waits for the job tools server and the usage polls, side by
+/// side, to stop gracefully.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Why the daemon did not start.
@@ -103,14 +109,15 @@ impl Write for SharedLog {
     }
 }
 
-/// A running daemon: the job tools server, the session, and the store, with it the runner
-/// directory's lock.
+/// A running daemon: the job tools server, the session, the usage polls, and the store, with it
+/// the runner directory's lock.
 #[derive(Debug)]
 pub struct Daemon {
     config: RunnerConfig,
     // Dropped first, so the socket goes before the session and the lock.
     tools: ToolsServer,
     session: Arc<Session>,
+    polls: Polls,
     // Dropped last, so the lock outlives the server and the session.
     _held: Arc<Mutex<Store>>,
 }
@@ -131,17 +138,21 @@ impl Daemon {
         self.tools.path()
     }
 
-    /// Stops the job tools server: signals a graceful shutdown, waits at most
-    /// [`SHUTDOWN_GRACE`] for its serve task to end and aborts it after that, which stops
-    /// accepting, and removes the socket in both cases. Handlers still running on their
-    /// connections' tasks end with the runtime.
+    /// Stops the job tools server and the usage polls side by side: signals both to end, waits
+    /// at most [`SHUTDOWN_GRACE`] for the serve task and the poll tasks together and aborts what
+    /// is left after that, which stops accepting and kills a CLI still running, and removes the
+    /// socket in both cases. Handlers still running on their connections' tasks end with the
+    /// runtime.
     pub async fn shutdown(&mut self) {
-        self.tools.shutdown(SHUTDOWN_GRACE).await;
+        tokio::join!(
+            self.tools.shutdown(SHUTDOWN_GRACE),
+            self.polls.shutdown(SHUTDOWN_GRACE)
+        );
     }
 }
 
-/// Opens the runner directory `dir`, starts the session with the plane and serves the job tools
-/// socket on the current tokio runtime, logging to `log`, with the default reconnect backoff.
+/// Opens the runner directory `dir`, starts the session with the plane and the usage polls of the
+/// config's harnesses, with the CLIs on this process's `PATH`, and serves the job tools socket on the current tokio runtime, logging to `log`, with the default reconnect backoff.
 ///
 /// # Errors
 ///
@@ -187,6 +198,13 @@ pub fn start_with(
     // A log that cannot be written leaves the daemon running.
     let _ = writeln!(log, "mintswarm-runner: running in {}", dir.display());
     let _ = log.flush();
+    let (polls, limits) = Polls::spawn(
+        config.harnesses(),
+        config.usage_poll_interval(),
+        std::env::vars_os().collect(),
+        log.clone(),
+    );
+    session_config.limits = limits;
     let session = Arc::new(Session::spawn(session_config, log));
     let service = JobTools::new(
         Arc::clone(&session),
@@ -200,6 +218,7 @@ pub fn start_with(
         config,
         tools,
         session,
+        polls,
         _held: held,
     })
 }
