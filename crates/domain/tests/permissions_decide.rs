@@ -777,6 +777,24 @@ fn a_raw_allow_does_not_settle_a_marked_command_that_a_deny_may_match() {
 }
 
 #[test]
+fn a_raw_allow_settles_a_command_the_runner_read_itself() {
+    let command = "find . -name *.log";
+    let deny = item(Effect::Deny, "find . -name '*.log'", true);
+    let local = || ToolInput::Shell(ShellUse::read(command));
+    let world = World::open().items(std::slice::from_ref(&deny));
+    let decision = world.call("Bash", local());
+    assert_eq!(decision, Decision::Ask(AskReason::Unmatched));
+
+    let allow = raw(Effect::Allow, command);
+    let world = world.items(&[deny, allow.clone()]);
+    let decision = world.call("Bash", local());
+    assert_eq!(decision, Decision::Allow(Trace::Item(allow)));
+    let marked = received(command, &["find", ".", "-name", "*.log"], true);
+    let expected = Decision::Ask(AskReason::UnjudgedDeny);
+    assert_eq!(world.received(&marked), expected);
+}
+
+#[test]
 fn a_received_command_without_globs_is_judged_as_read_locally() {
     let deny = [(Capability::Shell, "git push")];
     let world = World::new(Capability::ALL, &deny, &[], &["git status"]);

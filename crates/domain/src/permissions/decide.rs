@@ -224,19 +224,19 @@ impl Policy {
                 policy.decide_path(capability, root, worktree, harness)
             }
             (Capability::Shell, ToolInput::Shell(command)) => {
-                policy.decide_command(command, item_rules)
+                policy.decide_command(command, item_rules, false)
             }
             _ => deny(Step::UnfitInput),
         }
     }
 
-    /// Decides a shell command alone, as [`decide`](Policy::decide) does: for the plane, which
-    /// has no worktree and no harness values.
+    /// Decides a shell command received in a permission request, by the rules of
+    /// [`decide`](Policy::decide): for the plane, which has no worktree and no harness values.
     ///
     /// # Precondition
     ///
-    /// For a command received in a permission request, the runner has already judged the command
-    /// with [`decide`](Policy::decide) against the same policy, and asked. A received reading
+    /// The runner has already judged the command with [`decide`](Policy::decide) against the same
+    /// policy, and asked. A received reading
     /// can miss a deny of the policy: no matcher matches a redacted command, nor one whose words
     /// [`received_command`](super::received_command) marks. Such a command is then asked, but a
     /// raw allow of its digest allows it.
@@ -244,7 +244,8 @@ impl Policy {
     /// The precondition does not cover `item_rules`, which may be newer than those the runner
     /// had. So a raw allow does not settle a command that a deny item rule may match: a redacted
     /// one when any prefix or exact deny item rule is given, and one with marked words when such
-    /// a rule matches it without the marks. The command is asked.
+    /// a rule matches it without the marks. The command is asked. In [`decide`](Policy::decide)
+    /// the raw allow settles it, because the runner's own reading leaves no deny in doubt.
     pub fn decide_shell(
         &self,
         agent: &str,
@@ -256,7 +257,7 @@ impl Policy {
             Some(policy) if !policy.capabilities.contains(&Capability::Shell) => {
                 deny(Step::NoCapability)
             }
-            Some(policy) => policy.decide_command(command, item_rules),
+            Some(policy) => policy.decide_command(command, item_rules, true),
         }
     }
 }
@@ -309,8 +310,14 @@ impl AgentPolicy {
         }
     }
 
-    /// Decides a command of an agent that has `shell`.
-    fn decide_command(&self, command: &ShellUse, item_rules: &[ItemRule]) -> Decision {
+    /// Decides a command of an agent that has `shell`. `received` says that the command's marks
+    /// come from [`received_command`](super::received_command), so that they can hide a deny.
+    fn decide_command(
+        &self,
+        command: &ShellUse,
+        item_rules: &[ItemRule],
+        received: bool,
+    ) -> Decision {
         let (commands, unread) = match &command.reading {
             CommandReading::Commands(commands) => (Some(commands), AskReason::Unmatched),
             CommandReading::Unclassified(reason) => (None, AskReason::Unclassified(*reason)),
@@ -339,7 +346,7 @@ impl AgentPolicy {
             let unmarked = commands.and_then(without_marks);
             let may_deny = |matcher: &ShellMatcher| match &command.reading {
                 CommandReading::Commands(_) => {
-                    unmarked.as_ref().is_some_and(|read| matcher.denies(read))
+                    received && unmarked.as_ref().is_some_and(|read| matcher.denies(read))
                 }
                 CommandReading::Unclassified(_) => false,
                 CommandReading::Redacted => true,

@@ -153,7 +153,7 @@ Forms the two shells read differently include text glued to `>&-`, a number of t
 
 ## The effective policy
 
-The policy for agent X is the pinned policy blob ([The pinned policy](#the-pinned-policy)) plus the work item's item rules for X. `Policy::decide` judges each call in the order below, and every decision carries a trace. The runner and the plane decide only through it: the runner calls `decide`, and the plane, which has no worktree and no harness values, calls `decide_shell`, the function that `decide` uses for shell commands.
+The policy for agent X is the pinned policy blob ([The pinned policy](#the-pinned-policy)) plus the work item's item rules for X. `Policy::decide` judges each call in the order below, and every decision carries a trace. The runner and the plane decide only through it: the runner calls `decide`, and the plane, which has no worktree and no harness values, calls `decide_shell`, which judges a received command by the same shell rules.
 
 **Tool classes.**
 
@@ -193,7 +193,7 @@ Path capabilities never ask.
 
 **Commands received by the plane.** A [permission request](#permission-requests) says only whether some word of a simple command holds an unquoted glob character, so the plane marks every word of such a command, and no prefix or exact allow matches it. Denies can be missed in the same way, and no matcher judges a redacted command. `decide_shell` therefore has a precondition: the runner has already judged the command with `decide` against the same pinned policy, and asked. The runner meets it, because it sends no request for a denied command and judges the command again when the agent issues it again. Without it, a raw allow could allow a command that a deny of the policy names.
 
-The precondition does not cover the item rules, because one may have been added since the attempt's assignment, and the runner has not judged the command against it. A raw allow therefore does not settle a command that a prefix or exact deny item rule may match: a redacted command when there is any such rule, and a command with marked words when such a rule matches it without the marks. The command is asked instead.
+The precondition does not cover the item rules, because one may have been added since the attempt's assignment, and the runner has not judged the command against it. A raw allow therefore does not settle a command that a prefix or exact deny item rule may match: a redacted command when there is any such rule, and a command with marked words when such a rule matches it without the marks. `decide_shell` asks for the command instead. In `decide` the raw allow settles it, because the runner reads each word's own marks and has judged every deny.
 
 **Traces.** A trace names what settled the call: a ceiling deny or a grant with its capability, matcher and source path; an item rule's effect and kind, without its matcher or digest; or the step that decided, such as "no capability". Only a ceiling deny and a grant have a source path. No trace holds the call's path, command, search glob or tool name.
 
