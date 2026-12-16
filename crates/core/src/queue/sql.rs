@@ -13,7 +13,7 @@
 //!   stamp, as `now()`, the transaction's start, before the lock wait, would;
 //! - in the lock-free [`RENEW`], [`RENEW_HELD`], [`ANY_EXPIRED`], [`PRUNE_ATTEMPTS`],
 //!   [`ANY_TO_ASSIGN`], the presence writes, [`RUNNER_ROW`] and the Control API's
-//!   [`JOBS_PROJECT`] and [`JOB_ONE`], `statement_timestamp()`, the time that statement began.
+//!   [`JOBS_PROJECT`], [`JOB_ONE`] and [`BUDGET_OF_PROJECT`], `statement_timestamp()`, the time that statement began.
 //!
 //! A window is written `<clock> + make_interval(secs => -$n::double precision) < column`, with
 //! the bound in seconds. A runner-supplied time is read only after `rfc3339!` holds, inside a
@@ -1046,6 +1046,45 @@ pub(super) const JOB_ONE: &str = concat!(
      WHERE j.id = $1"
 );
 
+/// What is left of the harness accounts project `$1`'s runners use, in one statement and so on
+/// one clock, its own: `$2` the liveness window in seconds. The statement starts from the asked
+/// id, so it always gives a row with the clock and whether the project exists; the runner's
+/// columns are NULL when the project is unknown or has no runner that is connected and not
+/// revoked, and the limit's when the runner reported none. Otherwise there is one row per runner
+/// and limit, in the order of the runners' ids and of each report: the runner's id, account
+/// nickname, capabilities, whether it is live, when it was last seen, whether it is throttled and
+/// until when, NULL for an open-ended throttle or none in force; then the limit's name, its used
+/// percentage, NULL when it is not a number, its reset time, NULL when it is absent or not
+/// readable, and whether that time has passed. A budget that is not an array reads as no limits,
+/// and an element with no text name is left out.
+pub(super) const BUDGET_OF_PROJECT: &str = concat!(
+    "SELECT statement_timestamp(), p.project_id IS NOT NULL, r.runner_id, r.account_nickname, \
+     r.capabilities::text, ",
+    runner_live!(statement, "$2"),
+    ", r.last_seen, ",
+    runner_throttled!(statement),
+    ", CASE WHEN ",
+    runner_throttled!(statement),
+    " AND isfinite(r.throttled_until) THEN r.throttled_until END, \
+     l.name, l.used_percent, l.resets_at, \
+     coalesce(l.resets_at <= statement_timestamp(), false) \
+     FROM (SELECT $1::text AS project_id) asked \
+     LEFT JOIN mintswarm.projects p ON p.project_id = asked.project_id \
+     LEFT JOIN mintswarm.runners r ON r.project_id = p.project_id \
+     AND r.connected_instance IS NOT NULL AND r.revoked_at IS NULL \
+     LEFT JOIN LATERAL (\
+     SELECT e.place, e.v ->> 'name' AS name, \
+     CASE WHEN jsonb_typeof(e.v -> 'used_percent') = 'number' \
+     THEN (e.v ->> 'used_percent')::double precision END AS used_percent, \
+     CASE WHEN ",
+    rfc3339!("(e.v ->> 'resets_at')"),
+    " THEN (e.v ->> 'resets_at')::timestamptz END AS resets_at \
+     FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.budget) = 'array' \
+     THEN r.budget ELSE '[]'::jsonb END) WITH ORDINALITY AS e(v, place) \
+     WHERE jsonb_typeof(e.v -> 'name') = 'string') l ON true \
+     ORDER BY r.runner_id, l.place"
+);
+
 /// A page of project `$1`'s stage runs: the leased jobs of the stage kinds `$2` and their
 /// attempt-log rows with an attempt outcome, `$3` the issue number or NULL, `$4` true for
 /// running ones only, false for ended ones only, or NULL, `$5` the end bound in microseconds
@@ -1214,6 +1253,7 @@ pub(super) const ALL: &[&str] = &[
     JOBS_PROJECT,
     JOBS_OF_PROJECT,
     JOB_ONE,
+    BUDGET_OF_PROJECT,
     STAGE_RUNS,
     DIRECTIVES_OF_PROJECT,
     RENEW_HELD,
@@ -1229,9 +1269,9 @@ mod tests {
     use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
     use super::{
-        ALL, ANY_EXPIRED, ANY_TO_ASSIGN, CLOCK, EXPIRE, JOB_ONE, JOBS_PROJECT, LOG_REASSIGNED,
-        PLANE_TIME, PRESENCE_HEARTBEAT, PRESENCE_HELLO, PRUNE_ATTEMPTS, RENEW, RENEW_HELD,
-        RUNNER_ROW, RUNNER_STATS, SCHEMA_READY, STAGE_RUNS,
+        ALL, ANY_EXPIRED, ANY_TO_ASSIGN, BUDGET_OF_PROJECT, CLOCK, EXPIRE, JOB_ONE, JOBS_PROJECT,
+        LOG_REASSIGNED, PLANE_TIME, PRESENCE_HEARTBEAT, PRESENCE_HELLO, PRUNE_ATTEMPTS, RENEW,
+        RENEW_HELD, RUNNER_ROW, RUNNER_STATS, SCHEMA_READY, STAGE_RUNS,
     };
 
     /// The columns only the plane's clock may stamp or be compared with.
@@ -1531,6 +1571,7 @@ mod tests {
                 ANY_TO_ASSIGN,
                 JOBS_PROJECT,
                 JOB_ONE,
+                BUDGET_OF_PROJECT,
             ]
             .contains(&sql);
             assert_eq!(sql.contains(STATEMENT), lock_free || sql == CLOCK, "{sql}");

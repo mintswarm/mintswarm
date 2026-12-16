@@ -28,10 +28,13 @@
 //!   `last_seen` with `statement_timestamp()`, and notify `msw_jobs` only when an input of `fits`
 //!   changed or the runner was not live before.
 //!
-//! - **Lock-free reads.** [`JobReads`] serves the Control API's job and stage-run reads. Each
-//!   call runs in one [`Snapshot`], a read-only snapshot that takes no lock, so it sees one
-//!   committed state of the queue and the attempt log. It stamps nothing and decides nothing:
-//!   the reader applies the queue's own rules, [`Job::ready`] among them, to what it read.
+//! - **Lock-free reads.** [`JobReads`] serves the Control API's job, budget, stage-run and
+//!   directive reads. Each call runs in one [`Snapshot`], a read-only snapshot that takes no
+//!   lock, so it sees one committed state of the queue and the attempt log. It stamps nothing
+//!   and decides nothing: the reader applies the queue's own rules, [`Job::ready`] among them, to what it read.
+//!   [`JobReads::budget`] reads the project's connected runners, the limits and throttles they
+//!   reported and the clock in one statement, so every comparison with the clock is made in SQL
+//!   on the one time the reader serves, by the rules the assigner pass uses.
 //!   [`JobReads::directives`] reads, in one snapshot, what the directive read of design #577,
 //!   §5, judges: the project's open and failed work-item runner jobs and the jobs a console
 //!   session leases, with their edges and claim-order columns and the project's stored stride
@@ -48,7 +51,7 @@ mod sql;
 use std::future::Future;
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, ProjectId};
+use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::item_dag::pull::PullPhase;
 use mintswarm_domain::priority::ShareState;
 use mintswarm_proto::job::queue::{Holder, Job, OfferTake};
@@ -120,6 +123,52 @@ pub struct ListedJob {
     /// For a `reconcile_pull` job, the phase of the pull row its payload's repository and its
     /// number name, `None` while there is no such row; `None` for every other kind.
     pub pull_phase: Option<PullPhase>,
+}
+
+/// What a [`JobReads::budget`] call read, in one statement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedBudget {
+    /// Whether the project exists.
+    pub known: bool,
+    /// The statement's Postgres clock, `statement_timestamp()`, on which the runners' liveness,
+    /// the throttles and the resets were judged.
+    pub now: SystemTime,
+    /// The project's runners that are connected and not revoked, in no particular order.
+    pub rows: Vec<BudgetRow>,
+}
+
+/// What one runner last reported of its harness account.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BudgetRow {
+    /// The runner.
+    pub runner: RunnerId,
+    /// The nickname of the account it uses; `None` when it names none.
+    pub account: Option<String>,
+    /// The ids of its harnesses, in the order it gave them.
+    pub harnesses: Vec<String>,
+    /// Whether it was seen within the liveness window.
+    pub live: bool,
+    /// When it was last seen, which says nothing of when its figures were measured.
+    pub last_seen: SystemTime,
+    /// Whether it is throttled now.
+    pub throttled: bool,
+    /// When its throttle ends; `None` while it is not throttled and for an open-ended throttle.
+    pub throttled_until: Option<SystemTime>,
+    /// The limits it reported, in its order.
+    pub limits: Vec<BudgetLimit>,
+}
+
+/// One usage limit as a runner reported it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BudgetLimit {
+    /// Its name, as the harness gives it.
+    pub name: String,
+    /// The share used, in percent; `None` when the report holds no number.
+    pub used_percent: Option<f64>,
+    /// When it resets; `None` when the report holds no readable time.
+    pub resets_at: Option<SystemTime>,
+    /// Whether that time has passed, so that the figure is out of date.
+    pub reset: bool,
 }
 
 /// Where a page of stage runs starts: after the run with this start, in microseconds since the
@@ -266,6 +315,15 @@ pub trait JobReads: Send + Sync {
         &self,
         select: &JobSelect,
     ) -> impl Future<Output = Result<ListedJobs, PgJobQueueError>> + Send;
+
+    /// What the project's runners that are connected and not revoked last reported of their
+    /// harness accounts, and the clock it was judged on: a runner seen within `liveness` counts
+    /// as live, as the assigner judges it.
+    fn budget(
+        &self,
+        project: &ProjectId,
+        liveness: Duration,
+    ) -> impl Future<Output = Result<ListedBudget, PgJobQueueError>> + Send;
 
     /// A page of the project's stage runs under `query`, newest start first.
     fn stage_runs(

@@ -21,8 +21,8 @@ use mintswarm_core::item_dag::{
 };
 use mintswarm_core::observe::{ERROR_DOMAIN, ObserveService, PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX};
 use mintswarm_core::queue::{
-    DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedDirectives, ListedJob, ListedJobs,
-    ListedRuns, PgJobQueueError, RunQuery, RunRow,
+    DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedBudget, ListedDirectives, ListedJob,
+    ListedJobs, ListedRuns, PgJobQueueError, RunQuery, RunRow,
 };
 use mintswarm_core::testing::item_dag::{PROJECT, full_row, key, project_view};
 use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectAdmission};
@@ -1203,6 +1203,19 @@ impl JobReads for FakeJobs {
             known,
             now: at(NOW),
             rows,
+        })
+    }
+
+    /// No runner reports anything here: `tests/budget.rs` covers the budget read.
+    async fn budget(
+        &self,
+        project: &ProjectId,
+        _liveness: Duration,
+    ) -> Result<ListedBudget, PgJobQueueError> {
+        Ok(ListedBudget {
+            known: self.state.lock().unwrap().0.contains(&project.0),
+            now: at(NOW),
+            rows: Vec::new(),
         })
     }
 
