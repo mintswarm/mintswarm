@@ -59,7 +59,7 @@ pub fn render(document: &Document) -> Result<String, RenderError> {
 
 /// `responses` as the table of the contract above, its header rows included, each line ending
 /// with LF.
-pub(super) fn table(responses: &[FindingResponse]) -> String {
+pub fn table(responses: &[FindingResponse]) -> String {
     let mut out =
         String::from("| Finding | Response | Commit | Detail |\n| --- | --- | --- | --- |\n");
     for answer in responses {
