@@ -171,16 +171,39 @@ pub(super) const SET_COUNTER: &str = concat!(
     fenced_flags!()
 );
 
+/// The newest revision's id, of any run.
+pub(super) const NEWEST_REVISION: &str =
+    "SELECT revision_id FROM mintswarm.run_revisions ORDER BY revision_id DESC LIMIT 1";
+
+/// What a reference to the revision of run `$1` in frame `$2` with call path `$3`, output `$4`
+/// and pass `$5` gives: the revision itself or, when that is a copy, its original, with the facts
+/// a copy or a response takes over. One step is enough, since a stored `refers_to` never names a
+/// copy. A copy is a row that refers to another and has no job.
+pub(super) const REFERRED_REVISION: &str = "SELECT o.revision_id, o.data_kind, o.summary::text, \
+     o.judged_kind, o.judged_revision \
+     FROM mintswarm.run_revisions v JOIN mintswarm.run_revisions o ON o.revision_id = \
+     CASE WHEN v.job_id IS NULL THEN coalesce(v.refers_to, v.revision_id) \
+     ELSE v.revision_id END \
+     WHERE v.run_id = $1::uuid AND v.frame_id = $2::uuid AND v.call_path = $3::text \
+     AND v.output = $4::text AND v.pass = $5::integer";
+
 /// Inserts a revision of the fenced run in its frame `$7`: `$8` the call path, `$9` the
-/// output, `$10` the pass, `$11` the kind, `$12` the sha256 and `$13` the validity.
+/// output, `$10` the pass, `$11` the kind, `$12` the sha256, `$13` the validity and `$14` its id.
+/// `$15` tells that the revision it refers to was found, or that it refers to none; without it
+/// there is no target. Its facts are `$16` the data kind, `$17` the job, `$18` the attempt, `$19`
+/// whether it was made at a review cap, `$20` the kind and `$21` the revision judged, `$22` the
+/// revision referred to and `$23` the summary.
 pub(super) const INSERT_REVISION: &str = concat!(
     run_fence!(),
     ", target AS (SELECT f.run_id, f.frame_id FROM mintswarm.run_frames f \
-     WHERE f.frame_id = $7::uuid AND f.run_id = $5::uuid), \
+     WHERE f.frame_id = $7::uuid AND f.run_id = $5::uuid AND $15::boolean), \
      written AS (INSERT INTO mintswarm.run_revisions \
-     (run_id, frame_id, call_path, output, pass, kind, sha256, validity, recorded_at) \
+     (run_id, frame_id, call_path, output, pass, kind, sha256, validity, revision_id, \
+     data_kind, job_id, attempt, at_review_cap, judged_kind, judged_revision, refers_to, \
+     summary, recorded_at) \
      SELECT t.run_id, t.frame_id, $8::text, $9::text, $10::integer, $11::text, $12::text, \
-     $13::text, ",
+     $13::text, $14::uuid, $16::text, $17::bigint, $18::text, $19::boolean, $20::text, \
+     $21::text, $22::uuid, $23::text::jsonb, ",
     clock!(),
     " FROM target t WHERE EXISTS (SELECT 1 FROM owner) RETURNING 1)",
     fenced_flags!()
@@ -277,7 +300,8 @@ pub(super) const COUNTERS: &str = "SELECT guarded_call, from_call, count \
 
 /// A run's revisions, by frame, call path, output and pass.
 pub(super) const REVISIONS: &str = "SELECT frame_id, call_path, output, pass, kind, sha256, \
-     validity, recorded_at \
+     validity, recorded_at, revision_id, data_kind, job_id, attempt, at_review_cap, \
+     judged_kind, judged_revision, refers_to, summary::text \
      FROM mintswarm.run_revisions WHERE run_id = $1::uuid \
      ORDER BY frame_id, call_path COLLATE \"C\", output COLLATE \"C\", pass";
 
@@ -315,6 +339,8 @@ const ALL: &[&str] = &[
     INSERT_FRAME,
     UPDATE_FRAME,
     SET_COUNTER,
+    NEWEST_REVISION,
+    REFERRED_REVISION,
     INSERT_REVISION,
     SET_VALIDITY,
     INSERT_RESOURCE,
