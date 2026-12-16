@@ -16,13 +16,15 @@ use crate::pipeline::Version;
 /// What each pipeline agent of a project may do, built from the agents' capabilities, the ceiling
 /// and the permission grants.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Policy {
     /// The format version, `1`.
     version: Version,
     /// The agents, by name.
     agents: BTreeMap<String, AgentPolicy>,
 }
+
+read_from_mapping!(Policy);
 
 impl Policy {
     /// The policy of `agents`, by name.
@@ -60,7 +62,7 @@ impl Policy {
 
 /// What one agent may do.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct AgentPolicy {
     /// The capabilities the agent declares, within the ceiling.
     #[serde(deserialize_with = "distinct_capabilities")]
@@ -77,6 +79,8 @@ pub struct AgentPolicy {
     /// The ceiling's network grant.
     pub network: Network,
 }
+
+read_from_mapping!(AgentPolicy);
 
 impl AgentPolicy {
     /// The shell deny that gets in the way of `allow`, among the policy's denies and the prefix
@@ -144,7 +148,7 @@ pub struct PolicyRule {
 
 /// One rule of a policy.
 #[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 #[schemars(rename = "PolicyRule")]
 struct PolicyRuleDocument {
     /// The capability whose uses the matcher covers.
@@ -157,6 +161,8 @@ struct PolicyRuleDocument {
     /// The file the rule came from.
     source: RuleSource,
 }
+
+read_from_mapping!(PolicyRuleDocument);
 
 impl TryFrom<PolicyRuleDocument> for PolicyRule {
     type Error = BadMatcher;

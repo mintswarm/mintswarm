@@ -8,6 +8,47 @@
 //! [`Ceiling`] and the grant files, and [`Policy::decide`] judges one tool call against it.
 //! Nothing here does I/O: the caller reads the documents and resolves the paths.
 
+/// Implements serde for a document type that derives it with `#[serde(remote = "Self")]`, so that
+/// the type is read from a mapping only. A derived reader also takes a list of the fields in
+/// order, which the generated schemas refuse and which would read an empty list as a document
+/// with every default.
+macro_rules! read_from_mapping {
+    ($ty:ident) => {
+        impl<'de> ::serde::Deserialize<'de> for $ty {
+            fn deserialize<D: ::serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Self, D::Error> {
+                struct Mapping;
+
+                impl<'de> ::serde::de::Visitor<'de> for Mapping {
+                    type Value = $ty;
+
+                    fn expecting(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                        f.write_str("a mapping")
+                    }
+
+                    fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                        self,
+                        map: A,
+                    ) -> Result<$ty, A::Error> {
+                        // The derived function, not this trait's.
+                        $ty::deserialize(::serde::de::value::MapAccessDeserializer::new(map))
+                    }
+                }
+
+                deserializer.deserialize_map(Mapping)
+            }
+        }
+
+        impl ::serde::Serialize for $ty {
+            fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                // The derived function, not this trait's.
+                $ty::serialize(self, serializer)
+            }
+        }
+    };
+}
+
 mod build;
 mod call;
 mod ceiling;

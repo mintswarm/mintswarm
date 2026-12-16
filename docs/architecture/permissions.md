@@ -88,7 +88,7 @@ network: { hosts: ["index.crates.io", "static.crates.io"] }   # the network gran
 ```
 
 - Every key is optional, and an absent ceiling is open: all four capabilities, no denies, no credential targets and no network. An empty `capabilities` list allows none.
-- An unknown key, a version other than 1, a capability listed twice, an empty credential target or host, and a key or a file without a value are refused, so a limit is never lost unnoticed. A shell deny is a prefix. A deny whose matcher does not parse is a load error that names the capability and the text.
+- An unknown key, a version other than 1, a capability listed twice, an empty credential target or host, a key or a file without a value, and a list in place of a mapping are refused, so a limit is never lost unnoticed. A shell deny is a prefix. A deny whose matcher does not parse is a load error that names the capability and the text.
 - The edit denies cover `agents` paths on purpose: the keeper never merges job PRs that change them ([The keeper's merge rule](#the-keepers-merge-rule)).
 - The credential targets and the network grant are enforced by [#550](https://github.com/mintswarm/mintswarm/issues/550).
 - The schemas `api/schemas/permissions/v1/ceiling.schema.yaml`, `rule.schema.yaml` and `policy.schema.yaml` are generated from the serde types, and the `schemas-drift` gate keeps them equal to the types.

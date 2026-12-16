@@ -119,6 +119,12 @@ fn a_ceiling_that_may_lose_a_limit_is_refused() {
     for document in [
         // An emptied file, and keys whose lists were commented out.
         json!(null),
+        // Lists of the keys' values in order.
+        json!([]),
+        json!([1]),
+        json!([1, ["read"]]),
+        json!({"network": []}),
+        json!({"network": [["a"]]}),
         json!({"capabilities": null}),
         json!({"deny": null}),
         json!({"deny": {"shell": null}}),
@@ -297,6 +303,9 @@ fn the_derived_schemas_agree_with_the_types() {
         example.clone(),
         &[
             json!(null),
+            json!([]),
+            json!([1, ["read"]]),
+            with(&example, "", "network", json!([])),
             with(&example, "", "other", json!(1)),
             with(&example, "", "version", json!(2)),
             with(&example, "", "capabilities", json!(["read", "read"])),
@@ -310,6 +319,7 @@ fn the_derived_schemas_agree_with_the_types() {
     agree::<Rule>(
         example.clone(),
         &[
+            json!([1, "deny", "git push"]),
             with(&example, "", "other", json!(1)),
             with(&example, "", "version", json!(2)),
             with(&example, "", "effect", json!("ask")),
@@ -322,6 +332,26 @@ fn the_derived_schemas_agree_with_the_types() {
         &[
             with(&example, "", "other", json!(1)),
             with(&example, "", "version", json!(2)),
+            json!([1, {}]),
+            with(
+                &example,
+                "/agents",
+                "merge-triage",
+                json!([[], [], [], [], {}]),
+            ),
+            with(&example, "/agents/merge-triage", "network", json!([])),
+            with(
+                &example,
+                "/agents/merge-triage",
+                "deny",
+                json!([["shell", "git", false, {"kind": "grant", "path": "p", "blob": "b"}]]),
+            ),
+            with(
+                &example,
+                "/agents/merge-triage/allow/0",
+                "source",
+                json!(["grant", "p", "b"]),
+            ),
             with(&example, "/agents/merge-triage", "other", json!(1)),
             with(
                 &example,

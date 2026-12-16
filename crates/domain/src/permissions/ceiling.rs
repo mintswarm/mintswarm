@@ -30,13 +30,15 @@ pub struct Ceiling {
 
 /// The network grant: the hosts stages may reach.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Network {
     /// The host names; none when absent.
     #[serde(default, deserialize_with = "non_empty_strings")]
     #[schemars(inner(length(min = 1)))]
     pub hosts: Vec<String>,
 }
+
+read_from_mapping!(Network);
 
 impl Ceiling {
     /// The ceiling of a project without one: every capability, no denies, no credential targets
@@ -69,7 +71,7 @@ impl Default for Ceiling {
 
 /// The project's hard limit on what any agent may do. Every key is optional.
 #[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 #[schemars(rename = "Ceiling")]
 struct CeilingDocument {
     /// The format version, `1`.
@@ -101,6 +103,8 @@ struct CeilingDocument {
     #[serde(default)]
     network: Network,
 }
+
+read_from_mapping!(CeilingDocument);
 
 impl From<CeilingDocument> for Ceiling {
     fn from(document: CeilingDocument) -> Ceiling {

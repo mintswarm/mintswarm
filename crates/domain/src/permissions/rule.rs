@@ -23,7 +23,7 @@ named_enum! {
 /// A permission grant's document. Its path, `permissions/<agent>/<capability>/<name>.yaml`, says
 /// which agent and capability it is for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Rule {
     /// The format version, `1`.
     pub version: Version,
@@ -39,6 +39,8 @@ pub struct Rule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
+
+read_from_mapping!(Rule);
 
 /// The ceiling with the file it was read from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,7 +88,12 @@ impl GrantFile {
 
 /// The file a policy's rule came from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(
+    remote = "Self",
+    tag = "kind",
+    rename_all = "lowercase",
+    deny_unknown_fields
+)]
 pub enum RuleSource {
     /// A deny of the ceiling.
     Ceiling {
@@ -103,6 +110,8 @@ pub enum RuleSource {
         blob: String,
     },
 }
+
+read_from_mapping!(RuleSource);
 
 impl RuleSource {
     /// The file's path.
