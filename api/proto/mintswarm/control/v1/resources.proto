@@ -8,9 +8,10 @@ import "mintswarm/runner/v1/events.proto";
 import "mintswarm/watch/v1/github.proto";
 
 // The resources of the Control API (design #578, §5 and §6): the projects,
-// their items and pull requests, the plane's jobs and stage runs, and the
-// directives of the session executors (design #577, §5), as the
-// `ObserveService` reads and the `ControlService` calls return them.
+// their items and pull requests, the plane's jobs and stage runs, the
+// directives of the session executors (design #577, §5), and the open
+// warnings (design #1892, §5), as the `ObserveService` reads and the
+// `ControlService` calls return them.
 //
 // Resource names follow `projects/{project}`,
 // `projects/{project}/items/{number}`,
@@ -394,4 +395,99 @@ message Directive {
   // directive false. Only a published release grants jobs, which #1799
   // adds; until then every directive is served false.
   bool continued = 9;
+}
+
+// The condition a warning is about.
+enum WarningKind {
+  // Not set; never sent.
+  WARNING_KIND_UNSPECIFIED = 0;
+  // A tracker field drifted from its mapping, so a field role runs on its
+  // default in the finding's scope.
+  WARNING_KIND_FIELD_DRIFT = 1;
+  // A GitHub component the plane depends on reports a status other than
+  // operational.
+  WARNING_KIND_GITHUB_OUTAGE = 2;
+}
+
+// A warning (design #1892, §5): a condition the plane has noticed and a
+// person should know about. It asks for no answer. It is open from the
+// moment the plane records the condition until it records the end, and only
+// open warnings are listed.
+message Warning {
+  // The warning's id, which names one opening: a condition that ends and
+  // comes back gets a new one.
+  string id = 1;
+  // The condition the warning is about.
+  WarningKind kind = 2;
+  // The project id; empty for a plane-wide warning.
+  string project = 3;
+  // One line of text built from the project's own keys and fixed names. It
+  // never holds text read from a tracker.
+  string summary = 4;
+  // When the warning opened.
+  google.protobuf.Timestamp opened_at = 5;
+  // What the warning's kind adds.
+  oneof details {
+    // The details of a `WARNING_KIND_FIELD_DRIFT` warning.
+    FieldDriftWarning field_drift = 6;
+    // The details of a `WARNING_KIND_GITHUB_OUTAGE` warning.
+    GithubOutageWarning github_outage = 7;
+  }
+}
+
+// How a tracker field drifted from its mapping.
+enum FieldDriftFinding {
+  // Not set; never sent.
+  FIELD_DRIFT_FINDING_UNSPECIFIED = 0;
+  // The field the mapping names is not on the tracker.
+  FIELD_DRIFT_FINDING_FIELD_MISSING = 1;
+  // The field was deleted and created again, under another id.
+  FIELD_DRIFT_FINDING_FIELD_RECREATED = 2;
+  // An option the mapping names is not on the field.
+  FIELD_DRIFT_FINDING_OPTION_MISSING = 3;
+  // An option the mapping names has another name on the field.
+  FIELD_DRIFT_FINDING_OPTION_RENAMED = 4;
+  // An issue holds an option the mapping does not name.
+  FIELD_DRIFT_FINDING_OPTION_UNMAPPED = 5;
+  // An issue carries more than one of the role's labels.
+  FIELD_DRIFT_FINDING_LABELS_CONFLICT = 6;
+  // The tracker refused a write of the field.
+  FIELD_DRIFT_FINDING_WRITE_REJECTED = 7;
+}
+
+// The details of a field drift warning: one open finding on one field role
+// of one of the project's trackers.
+message FieldDriftWarning {
+  // The tracker, by its key in the project record.
+  string tracker = 1;
+  // The field role, by its name, such as `priority`.
+  string role = 2;
+  // What drifted.
+  FieldDriftFinding finding = 3;
+  // The option concerned, by name; unset when the finding names none. It can
+  // come from the tracker.
+  mintswarm.watch.v1.UntrustedText option = 4;
+  // The issue numbers the finding is known to concern, ascending: the issue
+  // of a labels conflict, or the issues read with an option the tracker did
+  // not name. Empty for any other finding.
+  repeated uint64 issues = 5;
+  // When a read, write or operator check of the role was last recorded;
+  // unset before any. It covers the whole role, so it does not say when one
+  // issue was last read.
+  google.protobuf.Timestamp last_checked_at = 6;
+}
+
+// The details of a GitHub outage warning, which is plane-wide.
+message GithubOutageWarning {
+  // The component's name on GitHub's status page.
+  string component = 1;
+  // The component's last known status, such as `major_outage`.
+  string status = 2;
+  // When the last known status began.
+  google.protobuf.Timestamp status_since = 3;
+  // When the plane last polled the component, readable or not.
+  google.protobuf.Timestamp last_polled_at = 4;
+  // Since when the polls have not read the component, so `status` is only
+  // the last known one; unset while they read it.
+  google.protobuf.Timestamp unreachable_since = 5;
 }

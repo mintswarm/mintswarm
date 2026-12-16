@@ -89,6 +89,22 @@ service ObserveService {
   rpc ListDirectives(ListDirectivesRequest) returns (ListDirectivesResponse) {
     option (google.api.http) = {get: "/v1/projects/{project}/directives"};
   }
+
+  // Lists the warnings open now for a project (design #1892, §5), plane-wide
+  // ones included, from one snapshot of the plane's state: newest
+  // `opened_at` first, then by ascending `id`.
+  //
+  // An empty list says that no condition of these kinds is open as far as
+  // the plane's last checks saw. It does not prove that everything is
+  // healthy: a field is checked only when the plane reads or writes it or an
+  // operator check runs, and a status page that has not been read opens no
+  // outage.
+  //
+  // Errors: `INVALID_ARGUMENT` with `FILTER_INVALID` for an unspecified or
+  // unknown kind.
+  rpc ListWarnings(ListWarningsRequest) returns (ListWarningsResponse) {
+    option (google.api.http) = {get: "/v1/projects/{project}/warnings"};
+  }
 }
 
 // How much of an item a read returns.
@@ -314,6 +330,28 @@ message ListDirectivesRequest {
 message ListDirectivesResponse {
   // The directives.
   repeated Directive directives = 1;
+  // The token of the next page; empty on the last page.
+  string next_page_token = 2;
+}
+
+// The request of `ListWarnings`.
+message ListWarningsRequest {
+  // The project id.
+  string project = 1;
+  // Only warnings of one of these kinds.
+  repeated WarningKind kinds = 2;
+  // When set, only plane-wide warnings, or only the project's own.
+  optional bool plane_wide = 3;
+  // The page size; 0 for the default.
+  int32 page_size = 4;
+  // The previous page's `next_page_token`; empty for the first page.
+  string page_token = 5;
+}
+
+// One page of warnings.
+message ListWarningsResponse {
+  // The warnings.
+  repeated Warning warnings = 1;
   // The token of the next page; empty on the last page.
   string next_page_token = 2;
 }

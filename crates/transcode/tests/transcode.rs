@@ -12,7 +12,8 @@ use mintswarm_proto::control::v1::{
     GetItemRequest, GetJobRequest, GetPullRequest, Item, ItemKind, ItemState, Job,
     ListDirectivesRequest, ListDirectivesResponse, ListItemsRequest, ListItemsResponse,
     ListJobsRequest, ListJobsResponse, ListProjectsRequest, ListProjectsResponse, ListPullsRequest,
-    ListPullsResponse, ListStageRunsRequest, ListStageRunsResponse, Pull,
+    ListPullsResponse, ListStageRunsRequest, ListStageRunsResponse, ListWarningsRequest,
+    ListWarningsResponse, Pull,
 };
 use mintswarm_transcode::{ApiInfo, HEALTH_PATHS, OPENAPI_PATH, Transcoder, openapi};
 use prost_reflect::DynamicMessage;
@@ -133,6 +134,13 @@ impl ObserveService for TestObserve {
         &self,
         _request: Request<ListDirectivesRequest>,
     ) -> Result<Response<ListDirectivesResponse>, Status> {
+        Err(Status::unimplemented("not in the test"))
+    }
+
+    async fn list_warnings(
+        &self,
+        _request: Request<ListWarningsRequest>,
+    ) -> Result<Response<ListWarningsResponse>, Status> {
         Err(Status::unimplemented("not in the test"))
     }
 }

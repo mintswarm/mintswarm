@@ -6,7 +6,8 @@
 //! of a plane-wide, unknown or malformed job, and paging. Its directive read over the same
 //! fake: the pending directives in claim order with 1-based ranks, then the session's held
 //! ones, the session's canonical text, the offer rule's exclusions, paging, and `ListStageRuns`
-//! of a run a console session holds.
+//! of a run a console session holds. Its warnings read over the same fake: the order with equal
+//! times, both filters, paging across the two kinds, and the errors.
 
 #![cfg(test)]
 
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{ActionTable, PrioritySettings, Trust, TrustMatch};
+use mintswarm_core::field_maps::DriftEntry;
 use mintswarm_core::item_dag::{
     Bookkeeping, ItemDag, ItemWrite, LockedItems, Mark, MemoryItemDag, ProjectView, PullWrite,
     TrackedItems,
@@ -25,7 +27,9 @@ use mintswarm_core::queue::{
     ListedRuns, PgJobQueueError, RunQuery, RunRow,
 };
 use mintswarm_core::testing::item_dag::{PROJECT, full_row, key, project_view};
+use mintswarm_core::warnings::{OpenDrift, OpenOutage, OpenWarnings, WarningReads, WarningsError};
 use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectAdmission};
+use mintswarm_domain::field::FieldFinding;
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{
     AttemptId, ConsoleSessionId, IssueNumber, JobId, LeaseEpoch, PrNumber, ProjectId, RevId,
@@ -1142,12 +1146,14 @@ fn retries() -> RetrySettings {
 const NOW: u64 = 10_000;
 
 /// A job store of seeded rows: the projects it knows, and the live jobs, each with its project;
-/// the directive rows its directive read selects from; and the stage runs it serves.
+/// the directive rows its directive read selects from; the stage runs it serves; and the
+/// warnings open for every project it knows.
 #[derive(Clone, Default)]
 struct FakeJobs {
     state: Arc<Mutex<(BTreeSet<String>, Vec<ListedJob>)>>,
     directives: Arc<Mutex<Vec<DirectiveRow>>>,
     runs: Arc<Mutex<Vec<RunRow>>>,
+    warnings: Arc<Mutex<OpenWarnings>>,
 }
 
 impl FakeJobs {
@@ -1245,6 +1251,18 @@ impl JobReads for FakeJobs {
             rows,
             share: settings.share_state(),
             guard: settings.phase2_guard,
+        })
+    }
+}
+
+impl WarningReads for FakeJobs {
+    async fn open_warnings(&self, project: &ProjectId) -> Result<OpenWarnings, WarningsError> {
+        if !self.state.lock().unwrap().0.contains(&project.0) {
+            return Ok(OpenWarnings::default());
+        }
+        Ok(OpenWarnings {
+            known: true,
+            ..self.warnings.lock().unwrap().clone()
         })
     }
 }
@@ -2537,4 +2555,242 @@ async fn a_directive_taken_between_pages_skips_no_other() {
         ],
         "the page resumes from the cursor's rank"
     );
+}
+
+/// Open drift of `role` whose field went missing at `seconds`.
+fn open_drift(role: &str, seconds: u64) -> OpenDrift {
+    OpenDrift {
+        tracker: "issues".to_owned(),
+        role: role.to_owned(),
+        config_sha256: "a".repeat(64),
+        checked_at: None,
+        entry: DriftEntry {
+            finding: FieldFinding::FieldMissing,
+            option: None,
+            issue: None,
+            issues: Vec::new(),
+            since_revision: 1,
+            reported_at: at(1),
+            opened_at: at(seconds),
+            cleared_at: None,
+        },
+    }
+}
+
+/// Outage `id`, begun at `seconds`.
+fn open_outage(id: i64, seconds: u64) -> OpenOutage {
+    OpenOutage {
+        id,
+        component: format!("Component {id}"),
+        began_at: at(seconds),
+        status: Some("major_outage".to_owned()),
+        status_since: Some(at(seconds)),
+        last_polled_at: at(NOW),
+        unreachable_since: None,
+    }
+}
+
+/// A service whose store has `drift` and `outages` open for [`PROJECT`].
+fn warnings_service(
+    drift: impl IntoIterator<Item = OpenDrift>,
+    outages: impl IntoIterator<Item = OpenOutage>,
+) -> ObserveService<MemoryItemDag, FakeJobs> {
+    let jobs = FakeJobs::with(&[PROJECT], []);
+    *jobs.warnings.lock().unwrap() = OpenWarnings {
+        known: true,
+        drift: drift.into_iter().collect(),
+        outages: outages.into_iter().collect(),
+    };
+    jobs_service(jobs)
+}
+
+fn warnings_request() -> pb::ListWarningsRequest {
+    pb::ListWarningsRequest {
+        project: PROJECT.to_owned(),
+        ..Default::default()
+    }
+}
+
+async fn list_warnings(
+    service: &ObserveService<MemoryItemDag, FakeJobs>,
+    request: pb::ListWarningsRequest,
+) -> Result<pb::ListWarningsResponse, Status> {
+    service
+        .list_warnings(Request::new(request))
+        .await
+        .map(tonic::Response::into_inner)
+}
+
+/// What each warning listed is about: its role, or its outage's component.
+fn subjects(response: &pb::ListWarningsResponse) -> Vec<String> {
+    response
+        .warnings
+        .iter()
+        .map(|warning| match &warning.details {
+            Some(pb::warning::Details::FieldDrift(drift)) => drift.role.clone(),
+            Some(pb::warning::Details::GithubOutage(outage)) => outage.component.clone(),
+            None => panic!("{warning:?} has no details"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn warnings_go_newest_first_then_by_id_bytewise() {
+    let service = warnings_service(
+        [open_drift("size", 300), open_drift("priority", 100)],
+        [
+            open_outage(9, 200),
+            open_outage(10, 200),
+            open_outage(2, 300),
+        ],
+    );
+    let response = list_warnings(&service, warnings_request()).await.unwrap();
+    // Of equal times, `field_drift:` sorts before `github_outage:`, and 10 before 9.
+    assert_eq!(
+        subjects(&response),
+        [
+            "size",
+            "Component 2",
+            "Component 10",
+            "Component 9",
+            "priority"
+        ]
+    );
+    assert!(response.next_page_token.is_empty());
+    let ids: BTreeSet<&str> = response.warnings.iter().map(|w| w.id.as_str()).collect();
+    assert_eq!(ids.len(), 5, "each warning has an id of its own");
+    assert_eq!(response.warnings[2].id, "github_outage:10");
+}
+
+#[tokio::test]
+async fn each_list_warnings_filter_narrows() {
+    use pb::WarningKind::{FieldDrift, GithubOutage};
+    let service = warnings_service([open_drift("size", 1)], [open_outage(1, 2)]);
+    for (kinds, plane_wide, expected) in [
+        (vec![], None, &["Component 1", "size"][..]),
+        (vec![FieldDrift], None, &["size"][..]),
+        (vec![GithubOutage], None, &["Component 1"][..]),
+        (
+            vec![GithubOutage, FieldDrift, GithubOutage],
+            None,
+            &["Component 1", "size"][..],
+        ),
+        (vec![], Some(true), &["Component 1"][..]),
+        (vec![], Some(false), &["size"][..]),
+        (vec![FieldDrift], Some(true), &[][..]),
+        (vec![GithubOutage], Some(true), &["Component 1"][..]),
+    ] {
+        let request = pb::ListWarningsRequest {
+            kinds: kinds.iter().map(|kind| *kind as i32).collect(),
+            plane_wide,
+            ..warnings_request()
+        };
+        let response = list_warnings(&service, request).await.unwrap();
+        assert_eq!(subjects(&response), expected, "{kinds:?} {plane_wide:?}");
+    }
+}
+
+#[tokio::test]
+async fn warnings_page_across_the_kinds() {
+    let service = warnings_service(
+        [open_drift("size", 30), open_drift("priority", 10)],
+        [open_outage(1, 20), open_outage(2, 10)],
+    );
+    let page = |page_token: String, kinds: Vec<i32>| pb::ListWarningsRequest {
+        page_size: 1,
+        page_token,
+        kinds,
+        ..warnings_request()
+    };
+    let mut seen = Vec::new();
+    let mut token = String::new();
+    loop {
+        let response = list_warnings(&service, page(token, Vec::new()))
+            .await
+            .unwrap();
+        assert_eq!(response.warnings.len(), 1);
+        seen.extend(subjects(&response));
+        token = response.next_page_token;
+        if token.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(seen, ["size", "Component 1", "priority", "Component 2"]);
+    // A token is bound to its read, project and filters.
+    let first = list_warnings(&service, page(String::new(), Vec::new()))
+        .await
+        .unwrap()
+        .next_page_token;
+    let kinds = vec![pb::WarningKind::GithubOutage as i32];
+    assert_status(
+        list_warnings(&service, page(first.clone(), kinds)).await,
+        Code::InvalidArgument,
+        "PAGE_TOKEN_INVALID",
+    );
+    let jobs = service
+        .list_jobs(Request::new(pb::ListJobsRequest {
+            page_token: first,
+            ..jobs_request()
+        }))
+        .await;
+    assert_status(jobs, Code::InvalidArgument, "PAGE_TOKEN_INVALID");
+}
+
+#[tokio::test]
+async fn a_warnings_page_holds_at_most_200() {
+    let service = warnings_service([], (0..=200).map(|id| open_outage(id, 1)));
+    for (page_size, listed) in [(0, PAGE_SIZE_DEFAULT), (1_000, PAGE_SIZE_MAX)] {
+        let request = pb::ListWarningsRequest {
+            page_size,
+            ..warnings_request()
+        };
+        let response = list_warnings(&service, request).await.unwrap();
+        assert_eq!(response.warnings.len(), listed);
+        assert!(!response.next_page_token.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_warnings_request_is_refused() {
+    let service = warnings_service([], [open_outage(1, 1)]);
+    for kind in [pb::WarningKind::Unspecified as i32, 99] {
+        let request = pb::ListWarningsRequest {
+            kinds: vec![kind],
+            ..warnings_request()
+        };
+        let metadata = assert_status(
+            list_warnings(&service, request).await,
+            Code::InvalidArgument,
+            "FILTER_INVALID",
+        );
+        assert_eq!(metadata["field"], "kinds");
+    }
+    let request = pb::ListWarningsRequest {
+        page_size: -1,
+        ..warnings_request()
+    };
+    assert_status(
+        list_warnings(&service, request).await,
+        Code::InvalidArgument,
+        "PAGE_SIZE_INVALID",
+    );
+    let request = pb::ListWarningsRequest {
+        page_token: "nope".to_owned(),
+        ..warnings_request()
+    };
+    assert_status(
+        list_warnings(&service, request).await,
+        Code::InvalidArgument,
+        "PAGE_TOKEN_INVALID",
+    );
+    let request = pb::ListWarningsRequest {
+        project: "elsewhere".to_owned(),
+        ..Default::default()
+    };
+    let metadata = assert_status(
+        list_warnings(&service, request).await,
+        Code::NotFound,
+        "PROJECT_NOT_FOUND",
+    );
+    assert_eq!(metadata["project"], "elsewhere");
 }

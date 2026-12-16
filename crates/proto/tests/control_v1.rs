@@ -1,7 +1,7 @@
 //! The `mintswarm.control.v1` contract (design #578, §6, and design #577,
 //! §5 and §6): `ObserveService`'s RPCs and their HTTP routes, the value sets
 //! of its enums, its request and response shapes, the `Directive` resource,
-//! `ControlService`'s directive calls, their routes, results and error
+//! the `Warning` resource (design #1892, §5.2), `ControlService`'s directive calls, their routes, results and error
 //! reasons, checked against the embedded descriptor set through
 //! `mintswarm_proto::descriptor_pool`; the exported tonic clients and
 //! servers; and the vendored `google.rpc` files, kept out of code
@@ -15,9 +15,10 @@ use mintswarm_proto::control::v1::{
     AcknowledgeDirectiveRequest, Directive, GetItemRequest, GetJobRequest, GetPullRequest, Item,
     Job, ListDirectivesRequest, ListDirectivesResponse, ListItemsRequest, ListItemsResponse,
     ListJobsRequest, ListJobsResponse, ListProjectsRequest, ListProjectsResponse, ListPullsRequest,
-    ListPullsResponse, ListStageRunsRequest, ListStageRunsResponse, Pull, ReleaseDirectiveRequest,
-    ReleaseDirectiveResponse, RenewDirectivesRequest, RenewDirectivesResponse,
-    control_service_client, control_service_server, observe_service_client, observe_service_server,
+    ListPullsResponse, ListStageRunsRequest, ListStageRunsResponse, ListWarningsRequest,
+    ListWarningsResponse, Pull, ReleaseDirectiveRequest, ReleaseDirectiveResponse,
+    RenewDirectivesRequest, RenewDirectivesResponse, control_service_client,
+    control_service_server, observe_service_client, observe_service_server,
 };
 use prost_reflect::{DescriptorPool, Kind, MessageDescriptor, Value};
 
@@ -26,7 +27,7 @@ const PACKAGE: &str = "mintswarm.control.v1";
 
 /// Each of `ObserveService`'s RPCs with the `get` path of its route, as §6
 /// gives them.
-const ROUTES: [(&str, &str); 9] = [
+const ROUTES: &[(&str, &str)] = &[
     ("ListProjects", "/v1/projects"),
     ("ListItems", "/v1/projects/{project}/items"),
     ("GetItem", "/v1/projects/{project}/items/{number}"),
@@ -39,10 +40,11 @@ const ROUTES: [(&str, &str); 9] = [
     ("GetJob", "/v1/jobs/{job}"),
     ("ListStageRuns", "/v1/projects/{project}/runs"),
     ("ListDirectives", "/v1/projects/{project}/directives"),
+    ("ListWarnings", "/v1/projects/{project}/warnings"),
 ];
 
 /// Each request's fields, in number order, from 1.
-const REQUESTS: [(&str, &[&str]); 9] = [
+const REQUESTS: &[(&str, &[&str])] = &[
     ("ListProjectsRequest", &["page_size", "page_token"]),
     (
         "ListItemsRequest",
@@ -110,11 +112,15 @@ const REQUESTS: [(&str, &[&str]); 9] = [
         "ListDirectivesRequest",
         &["project", "session", "states", "page_size", "page_token"],
     ),
+    (
+        "ListWarningsRequest",
+        &["project", "kinds", "plane_wide", "page_size", "page_token"],
+    ),
 ];
 
 /// Each List RPC's request and response, with the response's resource and
 /// the plural it is listed under.
-const LISTS: [(&str, &str, &str, &str); 6] = [
+const LISTS: &[(&str, &str, &str, &str)] = &[
     (
         "ListProjectsRequest",
         "ListProjectsResponse",
@@ -135,6 +141,12 @@ const LISTS: [(&str, &str, &str, &str); 6] = [
         "ListDirectivesResponse",
         "Directive",
         "directives",
+    ),
+    (
+        "ListWarningsRequest",
+        "ListWarningsResponse",
+        "Warning",
+        "warnings",
     ),
 ];
 
@@ -184,7 +196,7 @@ fn expected_values(prefix: &str, names: &[&str]) -> Vec<(String, i32)> {
 }
 
 #[test]
-fn observe_service_declares_exactly_the_nine_reads() {
+fn observe_service_declares_exactly_its_reads() {
     let service = pool()
         .get_service_by_name(&format!("{PACKAGE}.ObserveService"))
         .expect("observe.proto defines ObserveService");
@@ -215,7 +227,7 @@ fn each_read_binds_get_at_its_route() {
     for (name, path) in ROUTES {
         let method = service
             .methods()
-            .find(|method| method.name() == name)
+            .find(|method| method.name() == *name)
             .unwrap_or_else(|| panic!("ObserveService has {name}"));
         let options = method.options();
         assert!(options.has_extension(&http), "{name} has an HTTP rule");
@@ -229,7 +241,7 @@ fn each_read_binds_get_at_its_route() {
             .collect();
         assert_eq!(
             set,
-            [("get".to_owned(), Value::String(path.to_owned()))],
+            [("get".to_owned(), Value::String((*path).to_owned()))],
             "{name}"
         );
     }
@@ -292,6 +304,24 @@ fn the_enums_have_their_values() {
             "JOB_CLASS",
             &["stage", "step", "interaction", "service"][..],
         ),
+        (
+            "WarningKind",
+            "WARNING_KIND",
+            &["field_drift", "github_outage"][..],
+        ),
+        (
+            "FieldDriftFinding",
+            "FIELD_DRIFT_FINDING",
+            &[
+                "field_missing",
+                "field_recreated",
+                "option_missing",
+                "option_renamed",
+                "option_unmapped",
+                "labels_conflict",
+                "write_rejected",
+            ][..],
+        ),
     ] {
         assert_eq!(values(name), expected_values(prefix, names), "{name}");
     }
@@ -330,7 +360,7 @@ fn every_list_pages() {
 
         assert_eq!(
             self::fields(response),
-            [(plural.to_owned(), 1), ("next_page_token".to_owned(), 2)],
+            [((*plural).to_owned(), 1), ("next_page_token".to_owned(), 2)],
             "{response}"
         );
         let listed = message(response)
@@ -371,6 +401,7 @@ fn the_tri_state_filters_are_optional() {
         ("ListPullsRequest", "open"),
         ("ListJobsRequest", "ready"),
         ("ListStageRunsRequest", "running"),
+        ("ListWarningsRequest", "plane_wide"),
     ] {
         let field = message(request)
             .get_field_by_name(name)
@@ -470,6 +501,12 @@ impl observe_service_server::ObserveService for Never {
         &self,
         _: tonic::Request<ListDirectivesRequest>,
     ) -> Result<tonic::Response<ListDirectivesResponse>, tonic::Status> {
+        match *self {}
+    }
+    async fn list_warnings(
+        &self,
+        _: tonic::Request<ListWarningsRequest>,
+    ) -> Result<tonic::Response<ListWarningsResponse>, tonic::Status> {
         match *self {}
     }
 }
@@ -601,6 +638,69 @@ fn directive_has_the_nine_fields() {
     let continued = mintswarm_proto::leading_comment(&format!("{PACKAGE}.Directive.continued"))
         .expect("continued has a comment");
     assert!(continued.contains("#1799"), "{continued}");
+}
+
+#[test]
+fn the_warning_messages_have_their_fields() {
+    const TIMESTAMP: &str = "google.protobuf.Timestamp";
+    for (name, expected) in [
+        (
+            "Warning",
+            &[
+                ("id", "string"),
+                ("kind", "mintswarm.control.v1.WarningKind"),
+                ("project", "string"),
+                ("summary", "string"),
+                ("opened_at", TIMESTAMP),
+                ("field_drift", "mintswarm.control.v1.FieldDriftWarning"),
+                ("github_outage", "mintswarm.control.v1.GithubOutageWarning"),
+            ][..],
+        ),
+        (
+            "FieldDriftWarning",
+            &[
+                ("tracker", "string"),
+                ("role", "string"),
+                ("finding", "mintswarm.control.v1.FieldDriftFinding"),
+                ("option", "mintswarm.watch.v1.UntrustedText"),
+                ("issues", "uint64"),
+                ("last_checked_at", TIMESTAMP),
+            ][..],
+        ),
+        (
+            "GithubOutageWarning",
+            &[
+                ("component", "string"),
+                ("status", "string"),
+                ("status_since", TIMESTAMP),
+                ("last_polled_at", TIMESTAMP),
+                ("unreachable_since", TIMESTAMP),
+            ][..],
+        ),
+    ] {
+        let expected: Vec<(String, u32, String)> = expected
+            .iter()
+            .zip(1..)
+            .map(|((name, kind), number)| ((*name).to_owned(), number, (*kind).to_owned()))
+            .collect();
+        assert_eq!(typed_fields(name), expected, "{name}");
+        for field in message(name).fields() {
+            assert_eq!(field.is_list(), field.name() == "issues", "{name}");
+        }
+    }
+    assert_eq!(
+        oneof_arms("Warning", "details"),
+        [
+            (
+                "field_drift".to_owned(),
+                "mintswarm.control.v1.FieldDriftWarning".to_owned()
+            ),
+            (
+                "github_outage".to_owned(),
+                "mintswarm.control.v1.GithubOutageWarning".to_owned()
+            ),
+        ]
+    );
 }
 
 #[test]
