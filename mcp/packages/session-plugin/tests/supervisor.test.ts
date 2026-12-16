@@ -22,6 +22,7 @@ import {
   FakeEngine,
   FakeHost,
   RUNNER_LINE,
+  begin,
   directivePending,
   flush,
   maintainerComment,
@@ -61,7 +62,7 @@ function make(
 
 async function begun(options: Parameters<typeof make>[0] = {}) {
   const made = make(options);
-  await made.supervisor.begin();
+  await begin(made.supervisor, made.host);
   await flush();
   return made;
 }
@@ -494,7 +495,7 @@ describe("a line refused every time", () => {
     expect(waiting(stored()).pending).toEqual(["bad"]);
   });
 
-  it("holds the lines refused with it, named once by id and URL in one report with one toast", async () => {
+  it("lets the lines refused with it out, having named them once by id and URL in one report with one toast", async () => {
     const { host, stored } = await begun({ stored: { prompts: true, toasts: true } });
     refuses(host);
     await comes(host, "bad", poison);
@@ -502,8 +503,11 @@ describe("a line refused every time", () => {
     const toasts = (): string[] => host.toasts.filter((toast) => toast.includes("refused again"));
     expect(toasts()).toEqual([]);
     await batched(host, "c");
-    await batched(host, "d");
     expect(waiting(stored()).pending).toEqual(["bad", "mate"]);
+    await batched(host, "d");
+    await batched(host, "e");
+    await host.advance(BATCH_MS);
+    expect(waiting(stored()).pending).toEqual(["bad"]);
     expect(toasts()).toHaveLength(1);
     const logs = host.logs.filter((log) => log.includes("refused again"));
     expect(logs).toHaveLength(1);
@@ -515,6 +519,207 @@ describe("a line refused every time", () => {
       expect(report).not.toContain(poison);
       expect(report).not.toContain("a secret plan");
     }
+  });
+});
+
+describe("splitting the refused lines", () => {
+  /** A stopped session with `count` refused lines, `e0` first, whose event `bad` is refused always. */
+  async function backlog(count: number, bad?: number) {
+    const made = await begun({ stored: { prompts: true } });
+    const lift = stop(made.host);
+    for (let n = 0; n < count; n += 1) {
+      await batched(made.host, `e${String(n)}`, n === bad ? "poison" : undefined);
+    }
+    lift();
+    made.host.submissions.length = 0;
+    return made;
+  }
+
+  /** The person writes, and every round that brings on runs. */
+  async function writes({ host, supervisor }: Awaited<ReturnType<typeof backlog>>): Promise<void> {
+    supervisor.personWrote();
+    await host.advance(BATCH_CAP_MS * 10);
+  }
+
+  it("gets every other line out wherever the bad one is, and leaves that one alone", async () => {
+    for (const bad of [0, 3, 7]) {
+      const made = await backlog(8, bad);
+      made.host.refusal = (text) => (text.includes("poison") ? "a hook refused it" : undefined);
+      for (let n = 0; n < 5; n += 1) {
+        await writes(made);
+      }
+      expect(waiting(made.stored()).pending, String(bad)).toEqual([`e${String(bad)}`]);
+      const before = made.host.submissions.length;
+      await batched(made.host, "new");
+      await made.host.advance(BATCH_CAP_MS);
+      expect(sent(made.host).slice(before), String(bad)).toEqual([["new"], [`e${String(bad)}`]]);
+    }
+  });
+
+  it("sends what a later stop refused together, before and apart from a line already alone", async () => {
+    const made = await backlog(2, 0);
+    const refuses = (text: string): string | undefined =>
+      text.includes("poison") ? "a hook refused it" : undefined;
+    made.host.refusal = refuses;
+    for (let n = 0; n < 3; n += 1) {
+      await writes(made);
+    }
+    expect(waiting(made.stored()).pending).toEqual(["e0"]);
+    stop(made.host);
+    await batched(made.host, "x");
+    await batched(made.host, "y");
+    made.host.refusal = refuses;
+    made.host.submissions.length = 0;
+    await writes(made);
+    expect(sent(made.host)).toEqual([["x", "y"], ["e0"]]);
+    expect(waiting(made.stored()).pending).toEqual(["e0"]);
+  });
+
+  it("gets a backlog over a size limit out in smaller prompts", async () => {
+    const made = await backlog(40);
+    // One input for each group refused, of 40, 20, 20 and four of 10, and one for what is left.
+    made.host.refusal = (text) => (text.length > 2000 ? "too long" : undefined);
+    for (let n = 0; n < 8; n += 1) {
+      await writes(made);
+    }
+    expect(made.stored().pending).toEqual([]);
+  });
+
+  it("sends the next half once the one before it is delivered, with no other event", async () => {
+    const made = await backlog(4);
+    made.host.refusal = (text) => (idsIn(text).length > 2 ? "too long" : undefined);
+    await writes(made);
+    expect(sent(made.host)).toEqual([["e0", "e1", "e2", "e3"]]);
+    await writes(made);
+    expect(sent(made.host).slice(1)).toEqual([
+      ["e0", "e1"],
+      ["e2", "e3"],
+    ]);
+  });
+
+  it("keeps the lines together while the session stays stopped", async () => {
+    const made = await backlog(3);
+    const lift = stop(made.host);
+    await made.supervisor.set("prompts", true);
+    await made.host.advance(BATCH_MS);
+    made.supervisor.personWrote();
+    await batched(made.host, "new");
+    expect(sent(made.host)).toEqual([["e0", "e1", "e2"], ["new"], ["e0", "e1", "e2"]]);
+    lift();
+    await writes(made);
+    expect(sent(made.host).at(-1)).toEqual(["e0", "e1", "e2", "new"]);
+    expect(made.stored().pending).toEqual([]);
+  });
+});
+
+describe("a submission made in an earlier session", () => {
+  /** A session whose submission of `a` is in flight when it goes on under the key `s2`. */
+  async function cleared() {
+    const made = await begun({ stored: { prompts: true } });
+    const calls = byHand(made.host);
+    await batched(made.host, "a");
+    made.supervisor.end("clear");
+    await made.supervisor.rekey("s2");
+    const pending = (): string[] =>
+      waiting(readEntry(made.host.store.get("session/s2"), 0) ?? emptyEntry(0)).pending;
+    return { ...made, calls, pending };
+  }
+
+  it("does not hold up the new session when it throws or never answers", async () => {
+    for (const throws of [true, false]) {
+      const { host, supervisor, calls, pending } = await cleared();
+      if (throws) {
+        await calls[0]?.fail("no session is bound");
+      }
+      expect(supervisor.report().suspended).toBeUndefined();
+      await batched(host, "b");
+      expect(sent(host)).toEqual([["a"], ["a", "b"]]);
+      expect(idsIn(calls[1]?.text.split(RESUBMIT_NOTE)[1]?.split("\n\n")[0])).toEqual(["a"]);
+      await calls[1]?.answer(delivered);
+      expect(pending()).toEqual([]);
+      await batched(host, "c");
+      expect(sent(host).at(-1)).toEqual(["c"]);
+    }
+  });
+
+  it("still counts as delivered, so its line is not sent again", async () => {
+    const { host, calls, pending } = await cleared();
+    await calls[0]?.answer(delivered);
+    expect(pending()).toEqual([]);
+    await host.advance(BATCH_CAP_MS);
+    expect(host.submissions).toHaveLength(1);
+  });
+
+  it("leaves the new session's round alone when its answer comes late", async () => {
+    const { host, supervisor, calls, pending } = await cleared();
+    await host.advance(BATCH_MS);
+    expect(sent(host)).toEqual([["a"], ["a"]]);
+    await calls[0]?.answer(dropped);
+    expect(supervisor.report().entry.pending[0]?.submitting).toBe(true);
+    await batched(host, "b");
+    expect(host.submissions).toHaveLength(2);
+    await calls[1]?.answer(delivered);
+    expect(pending()).toEqual(["b"]);
+  });
+});
+
+describe("a suspension", () => {
+  it("ends with the person's next prompt, unless the session ended", async () => {
+    for (const ends of [false, true]) {
+      const { host, supervisor } = await begun({ stored: { prompts: true } });
+      const calls = byHand(host);
+      await batched(host, "a");
+      await calls[0]?.fail("no session is bound");
+      if (ends) {
+        supervisor.end("other");
+      }
+      supervisor.personWrote();
+      await host.advance(BATCH_MS);
+      expect(sent(host)).toEqual(ends ? [["a"]] : [["a"], ["a"]]);
+      expect(supervisor.report().suspended === undefined).toBe(!ends);
+    }
+  });
+});
+
+describe("a replaced supervisor", () => {
+  it("opens no listener, stores nothing and refuses changes, whatever still reaches it", async () => {
+    const { host, supervisor } = await begun({ stored: { prompts: true, toasts: true } });
+    await comes(host, "a");
+    supervisor.replace();
+    await supervisor.settled();
+    const entry = structuredClone(host.store.get(KEY));
+    const url = "https://github.com/example/project/issues/7";
+    await supervisor.rekey("s1");
+    await supervisor.rekey("s2");
+    expect(await supervisor.set("directives", true)).toContain("was not made");
+    expect(await supervisor.mark(url, "approval")).toHaveProperty("refused");
+    supervisor.note("a late note");
+    supervisor.personWrote();
+    await host.advance(BATCH_CAP_MS);
+    expect(host.children).toHaveLength(1);
+    expect(host.submissions).toEqual([]);
+    expect(host.store.get(KEY)).toEqual(entry);
+    expect(host.store.has("session/s2")).toBe(false);
+  });
+
+  it("stores nothing for an event it was still routing", async () => {
+    const { host, supervisor } = await begun({ stored: { prompts: true } });
+    const keys = host.storeKeys.bind(host);
+    let read: () => void = () => undefined;
+    host.storeKeys = () =>
+      new Promise((resolve) => {
+        read = () => {
+          resolve(keys());
+        };
+      });
+    await comes(host, "a");
+    supervisor.replace();
+    await supervisor.settled();
+    const entry = structuredClone(host.store.get(KEY));
+    read();
+    await host.advance(BATCH_CAP_MS);
+    expect(host.store.get(KEY)).toEqual(entry);
+    expect(host.submissions).toEqual([]);
   });
 });
 
@@ -780,7 +985,7 @@ describe("a session gone", () => {
     expect(stored().lastError).toBeUndefined();
     expect(supervisor.report().suspended).toContain(unbound);
     expect(statusText(supervisor.report())).toContain(
-      `- prompt delivery: suspended until the next session start: ${unbound}`,
+      `- prompt delivery: suspended until your next prompt or the next session start: ${unbound}`,
     );
     let released = false;
     void Promise.all(host.held).then(() => {
@@ -805,7 +1010,7 @@ describe("a session gone", () => {
       env: undefined,
       random: () => 0,
     });
-    await next.begin();
+    await begin(next, host);
     await flush();
     expect(host.submissions).toHaveLength(2);
     expect(host.submissions[1]).not.toContain(RESUBMIT_NOTE);
@@ -907,10 +1112,11 @@ describe("the version check", () => {
   });
 
   it("compares versions by their numbers", () => {
-    expect(atLeast("2.1.340", "2.1.340")).toBe(true);
-    expect(atLeast("2.10.0", "2.1.340")).toBe(true);
-    expect(atLeast("2.1.99", "2.1.340")).toBe(false);
-    expect(atLeast("garbage", "2.1.340")).toBe(false);
+    expect(atLeast("2.1.349", MIN_VERSION)).toBe(true);
+    expect(atLeast("2.10.0", MIN_VERSION)).toBe(true);
+    expect(atLeast("2.1.348", MIN_VERSION)).toBe(false);
+    expect(atLeast("2.1.99", MIN_VERSION)).toBe(false);
+    expect(atLeast("garbage", MIN_VERSION)).toBe(false);
   });
 });
 
@@ -1262,7 +1468,7 @@ describe("a setting change during the start", () => {
     const { host, gates } = gated();
     host.store.set("plane", { max_age_ms: 1000, stored_at: 0 });
     const { supervisor, stored } = make({ host, stored: { toasts: false } });
-    const begin = supervisor.begin();
+    const beginning = supervisor.begin();
     await flush();
     let answer: string | undefined = "not answered";
     const change = supervisor.set("prompts", true).then((given) => {
@@ -1272,7 +1478,7 @@ describe("a setting change during the start", () => {
     expect(gates).toHaveLength(1);
     expect(answer).toBe("not answered");
     gates[0]?.();
-    await begin;
+    await beginning;
     await change;
     await supervisor.settled();
     await flush();
@@ -1446,7 +1652,7 @@ describe("the watch set", () => {
       random: () => 0,
       ...options,
     });
-    await supervisor.begin();
+    await begin(supervisor, host);
     await flush();
     if (catchUp) {
       host.child().line(caughtUp);

@@ -49,8 +49,8 @@ import {
   runnerWaitToast,
 } from "./render";
 
-/** The oldest Claude Code the module was checked against: `$.process.open` and command origins. */
-export const MIN_VERSION = "2.1.340";
+/** The oldest Claude Code the module runs on: `wait: false` from a timer was checked live on it. */
+export const MIN_VERSION = "2.1.349";
 
 /** How long the module waits for more prompt lines before it submits a batch. */
 export const BATCH_MS = 2_000;
@@ -66,6 +66,9 @@ export const BATCH_CAP_MS = 10_000;
  * at the latest; 90 s leaves margin over that reading, so a normal reload is never reported.
  */
 export const RUNNER_GRACE_MS = 90_000;
+
+/** Why a replaced supervisor refuses a change. */
+const RELOADING_NOW = "the session module is being reloaded; try again";
 
 /** What the ids of the pending lines about a wait for the runner start with. */
 const RUNNER_LINE_PREFIX = "runner-";
@@ -121,7 +124,7 @@ export interface Report {
   readonly runner?: RunnerState;
   /** The age of that line in milliseconds, when one came. */
   readonly runnerAgeMs?: number;
-  /** Why prompt delivery waits for the next session start, when a submission threw. */
+  /** Why prompt delivery waits for the person's next prompt or the next session start, when a submission threw. */
   readonly suspended?: string;
   /** The issues of the jobs the holder records say this session holds. */
   readonly held: readonly number[];
@@ -152,6 +155,13 @@ function unmarked(line: PendingLine): PendingLine {
  */
 function named(lines: readonly PendingLine[]): string {
   return lines.map((line) => line.text.split("\n", 1)[0] ?? "").join("\n");
+}
+
+/** Refused lines that are sent again together. */
+interface RefusedGroup {
+  readonly ids: readonly string[];
+  /** Whether it was split off a group refused while the session took prompts; others may join it if not. */
+  readonly split: boolean;
 }
 
 /** The delay before retry `attempt`: 1, 2, 4 seconds and so on, up to 30, with a quarter jitter. */
@@ -271,21 +281,32 @@ export class Supervisor {
   /** Set when the batch timer fires during a round, whose end then schedules one batch. */
   private again = false;
   /**
-   * The ids of the lines refused since the module started, kept in memory only. They are sent in a
-   * prompt of their own, so they never hold up a line not refused yet.
+   * The lines refused since the module started, in the groups they are sent again in, the next one
+   * first; kept in memory only. They go apart from the lines not refused yet, so they never hold
+   * one up.
    */
-  private readonly refused = new Set<string>();
+  private refused: readonly RefusedGroup[] = [];
   /** The ids of the refused lines already named in a report of a repeated refusal. */
   private readonly reported = new Set<string>();
   /** Whether the next round sends the refused lines whatever happens to the new ones. */
   private sendRefused = false;
+  /** Whether the session was just seen taking prompts, so a refusal is the refused group's own. */
+  private takesPrompts = false;
   /** Whether a refusal was reported since the last delivery or the last `resend`. */
   private refusalReported = false;
-  /** Set when a new supervisor took the session over, with its stored entry. */
+  /**
+   * Set for good when a new supervisor took the session over, with its stored entry: this one
+   * submits nothing, opens no listener and stores nothing more.
+   */
   private replaced = false;
+  /** Bumped when the session is another one, so a submission made in an older one is told apart. */
+  private epoch = 0;
+  /** Whether the `session.start` work is still running; it submits and opens the listener itself. */
+  private beginning = false;
   /**
    * Set when a submission threw or the session ended: no session takes prompts, so no batch is
-   * scheduled and the pending lines wait for the next session start.
+   * scheduled and the pending lines wait for the next session start, or, after a throw, for the
+   * person's next prompt.
    */
   private gone = false;
   /** Set when the session ended other than by `/clear`, until the next `classic.SessionStart`. */
@@ -339,15 +360,22 @@ export class Supervisor {
   /**
    * The `session.start` work: the version check, the stored entry with `MSW_SESSION_EVENTS`
    * where nothing is stored, housekeeping, pending lines submitted first, then the listener.
-   * A setting change made meanwhile waits for it.
+   * A setting change made meanwhile waits for it. Claude Code refuses a submission made inside a
+   * hook, so the pending lines wait until `returned` says the `session.start` hook has returned.
    */
-  begin(): Promise<void> {
-    this.starting = this.run();
+  begin(returned: Promise<void> = Promise.resolve()): Promise<void> {
+    this.beginning = true;
+    this.starting = this.run(returned).finally(() => {
+      this.beginning = false;
+    });
     return this.starting;
   }
 
-  /** One run of the start work. */
-  private async run(): Promise<void> {
+  /**
+   * One run of the start work. Without `returned` it runs again inside a command or tool hook,
+   * which waits for it, so the pending lines are left to the batch timer.
+   */
+  private async run(returned?: Promise<void>): Promise<void> {
     this.shortfall = undefined;
     try {
       const stored = readEntry(await this.host.storeGet(this.key), this.host.now());
@@ -379,9 +407,18 @@ export class Supervisor {
     }
     this.persist();
     if (submits(this.entry) && this.entry.pending.length > 0) {
-      await this.deliver();
+      if (returned === undefined) {
+        this.resend();
+      } else {
+        await returned;
+        await new Promise<void>((handed) => {
+          this.host.after(0, () => {
+            void this.deliver().finally(handed);
+          });
+        });
+      }
     }
-    if (isOn(this.entry)) {
+    if (isOn(this.entry) && !this.gone) {
       void this.startListener();
     }
   }
@@ -431,6 +468,9 @@ export class Supervisor {
    */
   async set(setting: Setting, on: boolean): Promise<string | undefined> {
     await this.starting;
+    if (this.replaced) {
+      return `mintswarm: ${setting} ${on ? "on" : "off"} was not made: ${RELOADING_NOW}`;
+    }
     if (!this.loaded && !(await this.retryStart())) {
       const message = `the session's stored entry cannot be read, so ${setting} ${on ? "on" : "off"} was not made: ${this.entry.lastError ?? "unknown failure"}`;
       this.record(message);
@@ -445,7 +485,7 @@ export class Supervisor {
       return `mintswarm: ${setting} ${on ? "on" : "off"} was stored, but no listener runs in this session: ${this.shortfall}`;
     }
     if (change.stop) {
-      this.refused.clear();
+      this.refused = [];
       this.reported.clear();
       this.stopListener();
       this.status = "off";
@@ -555,6 +595,9 @@ export class Supervisor {
     matches: (item: { readonly url: string }) => boolean,
   ): Promise<AttentionChange> {
     await this.starting;
+    if (this.replaced) {
+      return { refused: `mintswarm: ${refusal}: ${RELOADING_NOW}` };
+    }
     if (!this.loaded && !(await this.retryStart())) {
       const message = `the session's stored entry cannot be read, so ${refusal}: ${this.entry.lastError ?? "unknown failure"}`;
       this.record(message);
@@ -610,20 +653,32 @@ export class Supervisor {
   }
 
   /**
-   * A new supervisor takes the session over: this one ends, makes no further submission, and
-   * leaves the answer of one in flight alone, since the stored entry is the new one's.
+   * A new supervisor takes the session over: this one ends with its last write, and does nothing
+   * more, whatever hook still reaches it, since the stored entry is the new one's.
    */
   replace(): void {
-    this.replaced = true;
     this.end("reload");
+    this.replaced = true;
+    this.epoch += 1;
   }
 
   /**
-   * The person wrote a prompt, which lifts a stop: the refused lines are sent again. It only arms
-   * the batch timer, and does nothing unless a line was refused or may be by the round running.
+   * The person wrote a prompt, which lifts a stop: the refused lines are sent again. The prompt
+   * entered, so it also ends a suspension, and the lines that waited for it are sent. It only arms
+   * the batch timer, and does nothing unless a line waits or may be refused by the round running.
    */
   personWrote(): void {
-    if (this.submitting || this.entry.pending.some((line) => this.refused.has(line.id))) {
+    const suspended = this.suspended !== undefined && !this.ended;
+    if (suspended) {
+      this.gone = false;
+      this.suspended = undefined;
+    }
+    if (
+      this.submitting ||
+      this.refusedGroups().length > 0 ||
+      (suspended && this.entry.pending.length > 0)
+    ) {
+      this.takesPrompts = true;
       this.resend();
     }
   }
@@ -632,10 +687,16 @@ export class Supervisor {
    * A `classic.SessionStart`: when the session's key changed, its entry moves to the new key
    * with everything in it; then the pending lines are submitted, those refused before too when the
    * key changed or the session was gone, and the listener runs again if a setting is on and it is
-   * not running.
+   * not running. The `session.start` work does both itself while it is still running.
    */
   async rekey(session: string, aliases: readonly string[] = []): Promise<void> {
+    if (this.replaced) {
+      return;
+    }
     const fresh = this.gone || `${SESSION_PREFIX}${session}` !== this.key;
+    if (fresh) {
+      this.abandon();
+    }
     this.gone = false;
     this.ended = false;
     this.suspended = undefined;
@@ -658,6 +719,9 @@ export class Supervisor {
           this.host.log(`could not move the session's entry from ${from}: ${messageOf(error)}`);
         });
       await this.writes;
+    }
+    if (this.beginning) {
+      return;
     }
     if (submits(this.entry) && this.entry.pending.length > 0) {
       if (fresh) {
@@ -697,9 +761,12 @@ export class Supervisor {
     }
   }
 
-  /** Writes the entry, in order behind every earlier write; never before the stored one was read. */
+  /**
+   * Writes the entry, in order behind every earlier write; never before the stored one was read,
+   * nor after a new supervisor took it over.
+   */
   private persist(): void {
-    if (!this.loaded) {
+    if (!this.loaded || this.replaced) {
       return;
     }
     const key = this.key;
@@ -743,6 +810,9 @@ export class Supervisor {
    * listener reads the project facts from the runner itself; its events wait for its `facts` line.
    */
   private async startListener(): Promise<void> {
+    if (this.replaced) {
+      return;
+    }
     this.closeChild();
     this.stopReported = false;
     this.facts = undefined;
@@ -1160,6 +1230,69 @@ export class Supervisor {
     return this.gone || this.replaced || !submits(this.entry);
   }
 
+  /**
+   * Leaves the round running to the session it was made in: the next round need not wait for an
+   * answer that may never come, and sends the lines in flight under the may-repeat note.
+   */
+  private abandon(): void {
+    this.epoch += 1;
+    if (!this.submitting) {
+      return;
+    }
+    this.submitting = false;
+    this.again = false;
+    const flying = this.entry.pending.filter((line) => line.submitting === true);
+    for (const line of flying) {
+      this.resubmit.add(line.id);
+    }
+    this.change(new Set(flying.map((line) => line.id)), unmarked);
+    this.persist();
+  }
+
+  /** The groups of refused lines still pending. */
+  private refusedGroups(): readonly RefusedGroup[] {
+    const pending = new Set(this.entry.pending.map((line) => line.id));
+    this.refused = this.refused
+      .map((group) => ({ ...group, ids: group.ids.filter((id) => pending.has(id)) }))
+      .filter((group) => group.ids.length > 0);
+    return this.refused;
+  }
+
+  /**
+   * Puts lines refused for the first time in the group not split yet, or in a new one, which goes
+   * first: a line refused every time never delays what a later stop refused.
+   */
+  private addRefused(lines: readonly PendingLine[]): void {
+    const ids = lines.map((line) => line.id);
+    const whole = this.refused.find((group) => !group.split);
+    this.refused =
+      whole === undefined
+        ? [{ ids, split: false }, ...this.refused]
+        : this.refused.map((group) =>
+            group === whole ? { ids: [...whole.ids, ...ids], split: false } : group,
+          );
+  }
+
+  /**
+   * The first group was refused by a session that takes prompts: its halves go next, one at a
+   * time, so a line refused every time ends up alone. A line alone goes last, behind the others.
+   */
+  private splitFirst(): void {
+    const [first, ...rest] = this.refusedGroups();
+    if (first === undefined) {
+      return;
+    }
+    const half = Math.ceil(first.ids.length / 2);
+    this.refused =
+      first.ids.length === 1
+        ? [...rest, { ids: first.ids, split: true }]
+        : [
+            { ids: first.ids.slice(0, half), split: true },
+            { ids: first.ids.slice(half), split: true },
+            ...rest,
+          ];
+  }
+
   /** Schedules a batch that sends the refused lines too, and reports their next refusal again. */
   private resend(): void {
     this.sendRefused = true;
@@ -1188,36 +1321,51 @@ export class Supervisor {
   }
 
   /**
-   * One round: the lines not refused yet go as one prompt, then the lines refused before this
-   * round as another. The refused lines go only when the new ones were delivered or `resend` asked
-   * for them, so a stopped session costs one refused submission for each batch of new events. A
-   * refusal alone schedules nothing: a stop lasts until the person acts. `handed` is called once
-   * the first submission is made, and at the round's end at the latest.
+   * One round: the lines not refused yet go as one prompt, then the first group of refused lines
+   * as another. The refused group goes only when the new lines were delivered or `resend` asked
+   * for it, so a stopped session costs one refused submission for each batch of new events. A
+   * delivered group brings on a round for the next one; a refusal alone schedules nothing, since a
+   * stop lasts until the person acts. `handed` is called once the first submission is made, and at
+   * the round's end at the latest.
    */
   private async round(handed: () => void): Promise<void> {
+    const epoch = this.epoch;
     const asked = this.sendRefused;
+    const takes = this.takesPrompts;
     this.sendRefused = false;
-    const before = new Set(this.refused);
+    this.takesPrompts = false;
+    const groups = this.refusedGroups();
+    const refused = new Set(groups.flatMap((group) => group.ids));
+    const group = new Set(groups[0]?.ids);
     try {
-      const first = await this.submit((line) => !before.has(line.id), handed);
-      if (first.went === "refused") {
+      const first = await this.submit(epoch, (line) => !refused.has(line.id), handed);
+      if (first.went === "refused" && first.lines.length > 0) {
+        this.addRefused(first.lines);
         this.reportRefusal(first.lines, first.reason);
       }
       await this.writes;
       if (first.went === "stopped" || (first.went !== "delivered" && !asked)) {
         return;
       }
-      const second = await this.submit((line) => before.has(line.id), handed);
+      const second = await this.submit(epoch, (line) => group.has(line.id), handed);
       if (second.went === "refused") {
+        if (first.went === "delivered" || (takes && first.went === "nothing to send")) {
+          this.splitFirst();
+        }
         this.reportRepeat(second.lines, second.reason);
+      } else if (second.went === "delivered" && this.refusedGroups().length > 0) {
+        this.takesPrompts = true;
+        this.resend();
       }
       await this.writes;
     } finally {
-      this.submitting = false;
       handed();
-      if (this.again) {
-        this.again = false;
-        this.scheduleBatch();
+      if (epoch === this.epoch) {
+        this.submitting = false;
+        if (this.again) {
+          this.again = false;
+          this.scheduleBatch();
+        }
       }
     }
   }
@@ -1225,14 +1373,15 @@ export class Supervisor {
   /**
    * Submits the pending lines `wanted` picks as one prompt, and applies the answer to them. The
    * lines are marked `submitting` in the store first. A delivered line leaves `pending`; a refused
-   * one stays, unmarked. The answer is left alone only when a new supervisor took over; after any
-   * other end it is applied, so a line delivered meanwhile is not sent again.
+   * one stays, unmarked. Once the session is no longer that of `epoch`, only a delivery still
+   * counts, so its lines are not sent again: the next round has the lines otherwise.
    */
   private async submit(
+    epoch: number,
     wanted: (line: PendingLine) => boolean,
     handed: () => void,
   ): Promise<Submission> {
-    if (this.halted()) {
+    if (epoch !== this.epoch || this.halted()) {
       return { went: "stopped" };
     }
     this.dropOldRunnerLines();
@@ -1243,7 +1392,7 @@ export class Supervisor {
     this.change(ids, (line) => ({ ...line, submitting: true }));
     this.persist();
     await this.writes;
-    if (this.isReplaced()) {
+    if (epoch !== this.epoch) {
       return { went: "stopped" };
     }
     if (this.halted()) {
@@ -1268,37 +1417,28 @@ export class Supervisor {
     try {
       given = await answer;
     } catch (error) {
-      if (!this.isReplaced()) {
+      if (epoch === this.epoch) {
         this.suspend(ids, messageOf(error));
       }
       return { went: "stopped" };
     }
-    if (this.isReplaced()) {
-      return { went: "stopped" };
-    }
     if ("dropped" in given) {
-      const kept = this.entry.pending.filter((line) => ids.has(line.id));
-      for (const line of kept) {
-        this.refused.add(line.id);
+      if (epoch !== this.epoch) {
+        return { went: "stopped" };
       }
+      const kept = this.entry.pending.filter((line) => ids.has(line.id));
       this.change(ids, unmarked);
       this.persist();
       return { went: "refused", lines: kept, reason: given.dropped };
     }
     for (const id of ids) {
       this.resubmit.delete(id);
-      this.refused.delete(id);
       this.reported.delete(id);
     }
     this.refusalReported = false;
     this.change(ids, () => undefined);
     this.persist();
-    return { went: "delivered" };
-  }
-
-  /** Whether a new supervisor took over, read again after a wait. */
-  private isReplaced(): boolean {
-    return this.replaced;
+    return { went: epoch === this.epoch ? "delivered" : "stopped" };
   }
 
   /** Changes the pending lines of `ids` in memory; a line changed to nothing leaves `pending`. */
@@ -1329,14 +1469,14 @@ export class Supervisor {
 
   /**
    * A submission threw, as when no session is bound any more. That is not a refusal: the session
-   * is gone, so its lines stay pending, unmarked, for the next session start, and no further batch
-   * is scheduled.
+   * is gone, so its lines stay pending, unmarked, for the person's next prompt or the next session
+   * start, and no further batch is scheduled.
    */
   private suspend(ids: ReadonlySet<string>, message: string): void {
     this.gone = true;
     this.suspended = message;
     this.host.log(
-      `a prompt could not be submitted (${message}); its lines wait for the next session start`,
+      `a prompt could not be submitted (${message}); its lines wait for the person's next prompt or the next session start`,
     );
     this.change(ids, unmarked);
     this.persist();
@@ -1366,7 +1506,7 @@ export class Supervisor {
     for (const line of fresh) {
       this.reported.add(line.id);
     }
-    const message = `waiting lines were refused again (${reason}); they stay pending and hold each other up:\n${named(fresh)}`;
+    const message = `waiting lines were refused again (${reason}); they stay pending:\n${named(fresh)}`;
     this.record(message);
     this.toast(`${TOAST_PREFIX}${message}`);
   }

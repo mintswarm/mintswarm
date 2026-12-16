@@ -230,7 +230,7 @@ export interface Elements {
 }
 
 /**
- * The members of Claude Code's `$` the module calls, as the live check on 2.1.340 found them.
+ * The members of Claude Code's `$` the module calls, as the live checks up to 2.1.349 found them.
  * Claude Code supplies its own types for its `claude-code` module; they are not in this
  * repository, so the used surface is declared here.
  */

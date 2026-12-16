@@ -1,8 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { readEntry } from "../hooks/entry";
+import { ADD_TOOL } from "../hooks/attention";
+import { emptyEntry, readEntry } from "../hooks/entry";
 import { register } from "../hooks/session";
 import { BATCH_CAP_MS, BATCH_MS } from "../hooks/supervisor";
-import { FakeEngine, FakeHost, directivePending, flush, maintainerComment } from "./fake-mod";
+import {
+  FakeEngine,
+  FakeHost,
+  type Hooks,
+  directivePending,
+  flush,
+  maintainerComment,
+} from "./fake-mod";
 
 const KEY = "session/session-a";
 
@@ -58,6 +66,74 @@ describe("a submission", () => {
     expect(pending()).toEqual(["a"]);
     await engine.endTurn();
     expect(pending()).toEqual([]);
+  });
+});
+
+describe("a hook", () => {
+  const line = { id: "p", text: "- p" };
+
+  it("has returned before the pending lines of a start run again in it are submitted", async () => {
+    const url = "https://github.com/example/project/issues/7";
+    const uses: ((hooks: Hooks) => Promise<unknown>)[] = [
+      (hooks) => hooks.tool(ADD_TOOL, { url, why: "approval" }),
+      (hooks) => hooks.command({ args: "toasts on", origin: { kind: "sdk" } }),
+    ];
+    for (const use of uses) {
+      const engine = new FakeEngine(new FakeHost());
+      const { host } = engine;
+      host.store.set(KEY, { ...emptyEntry(host.time), prompts: true, pending: [line] });
+      const get = host.storeGet.bind(host);
+      host.storeGet = () => Promise.reject(new Error("store locked"));
+      const hooks = engine.hooks(register);
+      await hooks.start({ isInteractive: true });
+      host.storeGet = get;
+      await use(hooks);
+      expect(engine.requests).toEqual([]);
+      await host.advance(BATCH_MS);
+      expect(engine.madeInHook).toEqual([false]);
+      expect(readEntry(host.store.get(KEY), 0)?.pending).toEqual([]);
+    }
+  });
+
+  it("has returned before session.start's pending lines are submitted, and then the listener opens", async () => {
+    const engine = new FakeEngine(new FakeHost());
+    const { host } = engine;
+    host.store.set(KEY, { ...emptyEntry(host.time), prompts: true, pending: [line] });
+    let pass: () => void = () => undefined;
+    engine.passing = new Promise((resolve) => {
+      pass = resolve;
+    });
+    const hooks = engine.hooks(register);
+    const starting = hooks.start({ isInteractive: true });
+    await host.advance(BATCH_CAP_MS);
+    expect(engine.requests).toEqual([]);
+    expect(host.children).toEqual([]);
+    pass();
+    await starting;
+    expect(engine.madeInHook).toEqual([false]);
+    expect(host.children).toHaveLength(1);
+    expect(host.calls.indexOf("submit")).toBeLessThan(host.calls.indexOf("open"));
+  });
+
+  it("leaves the start to finish when classic.SessionStart comes before it has", async () => {
+    const engine = new FakeEngine(new FakeHost());
+    const { host } = engine;
+    host.store.set(KEY, { ...emptyEntry(host.time), prompts: true, pending: [line] });
+    let pass: () => void = () => undefined;
+    engine.passing = new Promise((resolve) => {
+      pass = resolve;
+    });
+    const hooks = engine.hooks(register);
+    const starting = hooks.start({ isInteractive: true });
+    await flush();
+    const classic = hooks.classicStart();
+    await flush();
+    expect(host.children).toEqual([]);
+    pass();
+    await Promise.all([starting, classic]);
+    await host.advance(BATCH_CAP_MS);
+    expect(engine.requests).toHaveLength(1);
+    expect(host.children).toHaveLength(1);
   });
 });
 

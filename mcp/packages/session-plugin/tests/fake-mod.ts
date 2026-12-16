@@ -41,6 +41,13 @@ export async function flush(): Promise<void> {
   }
 }
 
+/** Runs a supervisor's start work, whose pending lines are submitted from a timer. */
+export async function begin(supervisor: { begin(): Promise<void> }, host: FakeHost): Promise<void> {
+  const begun = supervisor.begin();
+  await host.advance(0);
+  await begun;
+}
+
 /** A listener child whose chunks the test writes. */
 export class FakeChild implements Child {
   readonly argv: readonly string[];
@@ -124,7 +131,7 @@ export class FakeHost implements Host {
   readonly answers: SubmitAnswer[] = [];
   /** Why a prompt is refused, by its text, once `answers` is used up; nothing delivers it. */
   refusal: (text: string) => string | undefined = () => undefined;
-  versionText = "2.1.340";
+  versionText = "2.1.349";
   bundle = true;
   /** Whether a path exists, path by path; when unset, `bundle` answers for every path. */
   existsAt: ((path: string) => boolean) | undefined;
@@ -356,6 +363,12 @@ export class FakeEngine {
   openAnswer: () => Promise<unknown> = () => Promise.resolve({ isPlaced: true });
   /** Every `$.prompt.submit` request, as it was made, in order. */
   readonly requests: { readonly text: string; readonly wait?: boolean }[] = [];
+  /** For each request, whether one of the module's hooks had not returned yet when it was made. */
+  readonly madeInHook: boolean[] = [];
+  /** What the `next` of a passing hook waits for, as for another plugin's hook. */
+  passing: Promise<void> = Promise.resolve();
+  /** How many of the module's hooks have not returned yet. */
+  private hooksOpen = 0;
   private readonly handles = new Map<string, Child>();
   /** The running turn's waiting submissions: those for its next step, and those for its end. */
   private turn: { readonly step: (() => void)[]; readonly end: (() => void)[] } | undefined;
@@ -472,6 +485,7 @@ export class FakeEngine {
         submit: async (request) => {
           const asked: { readonly text: string; readonly wait?: boolean } = { ...request };
           this.requests.push(asked);
+          this.madeInHook.push(this.hooksOpen > 0);
           const turn = this.turn;
           if (turn !== undefined) {
             await new Promise<void>((resolve) => {
@@ -518,10 +532,22 @@ export class FakeEngine {
     const keyOf = (event: string, matcher?: unknown): string =>
       matcher === undefined ? event : `${event} ${JSON.stringify(matcher)}`;
     const on = ((event: string, second: unknown, third?: unknown) => {
-      found.set(third === undefined ? keyOf(event) : keyOf(event, second), third ?? second);
+      const hook = (third ?? second) as (...args: unknown[]) => Promise<unknown>;
+      const counted = async (...args: unknown[]): Promise<unknown> => {
+        this.hooksOpen += 1;
+        try {
+          return await hook(...args);
+        } finally {
+          this.hooksOpen -= 1;
+        }
+      };
+      found.set(third === undefined ? keyOf(event) : keyOf(event, second), counted);
     }) as On;
     register(on);
-    const pass = (e: unknown): Promise<unknown> => Promise.resolve(e);
+    const pass = async (e: unknown): Promise<unknown> => {
+      await this.passing;
+      return e;
+    };
     type Passing = (
       engine: Engine,
       e: unknown,
@@ -532,7 +558,10 @@ export class FakeEngine {
       await flush();
     };
     return {
-      start: (e) => call("session.start", e),
+      start: async (e) => {
+        await call("session.start", e);
+        await this.host.advance(0);
+      },
       classicStart: () => call("classic.SessionStart", {}),
       end: async (e) => {
         await call("session.end", e);

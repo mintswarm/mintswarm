@@ -253,11 +253,16 @@ async function registerTool($: Engine, spec: ToolSpec, full: string): Promise<st
   }
 }
 
-/** `session.start`: a new supervisor for the session, which loads its entry and starts. */
-async function start($: Engine, e: StartEvent): Promise<void> {
+/**
+ * `session.start`: a new supervisor for the session, which loads its entry and starts. It submits
+ * nothing before `returned`, when the hook has returned.
+ */
+async function start($: Engine, e: StartEvent, returned: Promise<void>): Promise<void> {
   // Clears a status pin an older version left; the attention row is drawn by the StatusLine hook.
   void orNothing(() => $.ui.status(undefined));
   supervisor?.replace();
+  // The old supervisor's last write lands before the new one reads the entry.
+  await supervisor?.settled();
   const [session, ...aliases] = await sessionIds($);
   const repo = await orNothing(() => $.session.repo());
   const root = repo?.root ?? (await $.session.root());
@@ -312,7 +317,7 @@ async function start($: Engine, e: StartEvent): Promise<void> {
     }
   }
   // Not awaited: the hook returns first, so a resubmission never waits on the turn it holds.
-  const begun = current.begin().then(async () => {
+  const begun = current.begin(returned).then(async () => {
     for (const message of refused) {
       current.note(message);
     }
@@ -494,10 +499,18 @@ async function drawStatusLine(
 /** Registers the module's hooks. */
 export function register(on: On): void {
   on("session.start", async ($, e, next) => {
-    await start($, e).catch((error: unknown) => {
+    let leave: () => void = () => undefined;
+    const returned = new Promise<void>((resolve) => {
+      leave = resolve;
+    });
+    await start($, e, returned).catch((error: unknown) => {
       void orNothing(() => $.ui.log(`the session module could not start: ${messageOf(error)}`));
     });
-    return next(e);
+    try {
+      return await next(e);
+    } finally {
+      leave();
+    }
   });
   on("classic.SessionStart", async ($, e, next) => {
     await restart($).catch((error: unknown) => {
