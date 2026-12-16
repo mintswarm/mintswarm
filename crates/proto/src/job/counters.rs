@@ -3,7 +3,7 @@
 
 use crate::job::kind::Step;
 use crate::job::v1::{JobKind, WorkItemKind};
-use mintswarm_domain::records::Mode;
+use mintswarm_domain::records::{Mode, ReviewCaps};
 use serde::{Deserialize, Serialize};
 
 /// The number of failed gate rounds per implement or address step after which the work item
@@ -32,9 +32,9 @@ pub struct ItemCounters {
 }
 
 impl ItemCounters {
-    /// The review cap: `pipeline.review.max_rounds` plus the `continue` extensions.
-    pub const fn review_cap(&self, max_rounds: u32) -> u32 {
-        max_rounds + self.review_cap_extensions
+    /// The review cap in force: the configured `cap` plus the `continue` extensions.
+    pub const fn review_cap(&self, cap: u32) -> u32 {
+        cap.saturating_add(self.review_cap_extensions)
     }
 }
 
@@ -152,12 +152,13 @@ impl WorkItem {
 /// The facts a guard needs that the domain cannot know by itself; the caller evaluates them, and
 /// they are what a planning decision records as its guard inputs (§12).
 ///
-/// There is no default: [`Facts::new`] takes the review cap and both approval modes, so whoever
+/// There is no default: [`Facts::new`] takes the review caps and both approval modes, so whoever
 /// builds the facts reads them from the base config.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Facts {
-    /// `pipeline.review.max_rounds`, read from the base ref.
-    pub review_max_rounds: u32,
+    /// The review cap of each review stage, `pipeline.<stage>.max_rounds`, read from the base ref
+    /// as `RepoConfig::review_caps()`; the code review's guard reads `code`.
+    pub review_caps: ReviewCaps,
     /// `pipeline.plan.approval.mode`, read from the base ref as `RepoConfig::plan_approval().mode`:
     /// which of `plan_floor`, `assessing` and `deciding` the plan goes through.
     pub plan_mode: Mode,
@@ -195,10 +196,10 @@ pub struct Facts {
 }
 
 impl Facts {
-    /// Facts with every flag false, the given review cap and the given plan and landing modes.
-    pub fn new(review_max_rounds: u32, plan_mode: Mode, landing_mode: Mode) -> Self {
+    /// Facts with every flag false, the given review caps and the given plan and landing modes.
+    pub fn new(review_caps: ReviewCaps, plan_mode: Mode, landing_mode: Mode) -> Self {
         Self {
-            review_max_rounds,
+            review_caps,
             plan_mode,
             landing_mode,
             dispatchable: false,

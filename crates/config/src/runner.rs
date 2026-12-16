@@ -25,10 +25,16 @@ pub enum Stage {
     Analyse,
     /// `design`.
     Design,
+    /// `design-review`.
+    DesignReview,
     /// `decompose`.
     Decompose,
+    /// `decomposition-review`.
+    DecompositionReview,
     /// `plan`.
     Plan,
+    /// `plan-review`.
+    PlanReview,
     /// `assess`.
     Assess,
     /// `implement`.
@@ -47,11 +53,14 @@ pub enum Stage {
 
 impl Stage {
     /// Every stage, in pipeline order.
-    pub const ALL: [Stage; 11] = [
+    pub const ALL: [Stage; 14] = [
         Stage::Analyse,
         Stage::Design,
+        Stage::DesignReview,
         Stage::Decompose,
+        Stage::DecompositionReview,
         Stage::Plan,
+        Stage::PlanReview,
         Stage::Assess,
         Stage::Implement,
         Stage::Address,
@@ -66,8 +75,11 @@ impl Stage {
         match self {
             Stage::Analyse => "analyse",
             Stage::Design => "design",
+            Stage::DesignReview => "design-review",
             Stage::Decompose => "decompose",
+            Stage::DecompositionReview => "decomposition-review",
             Stage::Plan => "plan",
+            Stage::PlanReview => "plan-review",
             Stage::Assess => "assess",
             Stage::Implement => "implement",
             Stage::Address => "address",

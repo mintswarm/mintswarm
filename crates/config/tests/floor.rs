@@ -5,7 +5,7 @@
 #![cfg(test)]
 
 use mintswarm_config::{
-    DependencyReview, GatesSummary, Mode, ReviewClear, Stage, load_repo_config,
+    DependencyReview, GatesSummary, Mode, ReviewCaps, ReviewClear, Stage, load_repo_config,
 };
 use serde_json::{Value, json};
 
@@ -678,33 +678,100 @@ fn tracker_verdict_values() {
 }
 
 /// A config with `summary: on`, which yq reads as the string "on" (YAML 1.2), not a bool.
-const SUMMARY_ON: &str = "components: {}\npipeline:\n  plan:\n    approval:\n      mode: human\n      limits: {files: 1, lines: 1, new_files: 1}\n  landing:\n    mode: human\n    footprint: {lines_factor: 1}\n  gates:\n    summary: on\n";
+const SUMMARY_ON: &str = "components: {}\npipeline:\n  plan:\n    approval:\n      mode: human\n      limits: {files: 1, lines: 1, new_files: 1}\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: {lines_factor: 1}\n  gates:\n    summary: on\n";
 
+/// The stages that run review rounds, each with a required `max_rounds`.
+const REVIEW_STAGES: [Stage; 4] = [
+    Stage::PlanReview,
+    Stage::DesignReview,
+    Stage::DecompositionReview,
+    Stage::Review,
+];
+
+/// Each review cap is an integer from 1 to `u32::MAX`, refused at its own path otherwise.
 #[test]
 fn max_rounds_values() {
-    for (name, change) in [
-        ("zero", Some(json!(0))),
-        ("true", Some(json!(true))),
-        ("missing", None),
-    ] {
-        let error = load_repo_config(&variant(|c| match change {
-            Some(value) => set(c, "/pipeline/review", "max_rounds", value),
-            None => remove(c, "/pipeline/review", "max_rounds"),
-        }))
-        .expect_err(name);
-        assert_eq!(
-            error.path(),
-            "pipeline.review.max_rounds",
-            "{name}: {error}"
-        );
+    for stage in REVIEW_STAGES {
+        let name = stage.name();
+        let path = format!("pipeline.{name}.max_rounds");
+        for value in [
+            json!(0),
+            json!(-1),
+            json!(true),
+            json!("3"),
+            json!(1.5),
+            Value::Null,
+            json!(u64::from(u32::MAX) + 1),
+        ] {
+            let error = load_repo_config(&variant(|c| {
+                set(c, &format!("/pipeline/{name}"), "max_rounds", value.clone());
+            }))
+            .expect_err(&path);
+            assert_eq!(error.path(), path, "{value}: {error}");
+        }
+        let highest = variant(|c| {
+            set(
+                c,
+                &format!("/pipeline/{name}"),
+                "max_rounds",
+                json!(u32::MAX),
+            );
+        });
+        load_repo_config(&highest).unwrap_or_else(|e| panic!("{path}: u32::MAX: {e}"));
+        let missing: [(&str, Change); 3] = [
+            (
+                "an absent key",
+                Box::new(move |c| remove(c, &format!("/pipeline/{name}"), "max_rounds")),
+            ),
+            (
+                "a null block",
+                Box::new(move |c| set(c, "/pipeline", name, Value::Null)),
+            ),
+            (
+                "an absent block",
+                Box::new(move |c| remove(c, "/pipeline", name)),
+            ),
+        ];
+        for (case, change) in missing {
+            let error = load_repo_config(&variant(change)).expect_err(case);
+            assert_eq!(error.to_string(), format!("{path}: is missing"), "{case}");
+        }
     }
     let config = load_repo_config(&variant(|_| {})).expect("the real config loads");
-    let recorded = real()["pipeline"]["review"]["max_rounds"].as_u64();
-    assert!(
-        recorded.is_some(),
-        "the snapshot sets pipeline.review.max_rounds"
+    assert_eq!(
+        config.review_caps(),
+        ReviewCaps {
+            plan: 3,
+            design: 3,
+            decomposition: 3,
+            code: 5,
+        }
     );
-    assert_eq!(config.review_max_rounds(), recorded);
+}
+
+/// Each cap is read from its own stage's block.
+#[test]
+fn review_caps_come_from_their_blocks() {
+    let config = load_repo_config(&variant(|c| {
+        for (stage, cap) in REVIEW_STAGES.into_iter().zip([11, 12, 13, 14]) {
+            set(
+                c,
+                &format!("/pipeline/{}", stage.name()),
+                "max_rounds",
+                json!(cap),
+            );
+        }
+    }))
+    .expect("four different caps load");
+    assert_eq!(
+        config.review_caps(),
+        ReviewCaps {
+            plan: 11,
+            design: 12,
+            decomposition: 13,
+            code: 14,
+        }
+    );
 }
 
 /// `pipeline.clear` as the readiness check's `review_config` accepts it: blocker, major,
@@ -730,10 +797,6 @@ fn review_clear_values() {
     assert_eq!(absent.review_clear(), ReviewClear::Major);
     let null = clear(Some(Value::Null)).expect("null loads as absent");
     assert_eq!(null.review_clear(), ReviewClear::Major);
-    // `clear` is a shared key: it does not depend on the review block.
-    let no_review = load_repo_config(&variant(|c| remove(c, "/pipeline", "review")))
-        .expect("no pipeline.review loads");
-    assert_eq!(no_review.review_clear(), ReviewClear::Nit);
     for value in [
         json!("trivial"),
         json!("Nit"),
@@ -923,24 +986,32 @@ fn non_mapping_stage_block_is_refused() {
     }
 }
 
-/// `pipeline.review.max_rounds` is required exactly when `pipeline.review` is present.
+/// `max_rounds` is required in every review block, whatever else the block holds, and an absent
+/// block is refused as one without it.
 #[test]
 fn review_block_needs_max_rounds() {
-    let absent = load_repo_config(&variant(|c| remove(c, "/pipeline", "review")))
-        .expect("no review block loads");
-    assert_eq!(absent.review_max_rounds(), None);
-    for block in [
-        json!({"dependencies": "agent"}),
-        json!({"agent": {"model": "haiku"}}),
-        json!({}),
-    ] {
-        let error = load_repo_config(&variant(|c| set(c, "/pipeline", "review", block.clone())))
+    for stage in REVIEW_STAGES {
+        let name = stage.name();
+        let mut blocks = vec![
+            None,
+            Some(json!({})),
+            Some(json!({"agent": {"model": "haiku"}})),
+        ];
+        if stage == Stage::Review {
+            blocks.push(Some(json!({"dependencies": "agent"})));
+        }
+        for block in blocks {
+            let error = load_repo_config(&variant(|c| match &block {
+                Some(block) => set(c, "/pipeline", name, block.clone()),
+                None => remove(c, "/pipeline", name),
+            }))
             .expect_err("a review block without max_rounds");
-        assert_eq!(
-            error.to_string(),
-            "pipeline.review.max_rounds: is missing",
-            "{block}"
-        );
+            assert_eq!(
+                error.to_string(),
+                format!("pipeline.{name}.max_rounds: is missing"),
+                "{block:?}"
+            );
+        }
     }
 }
 

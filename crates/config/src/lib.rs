@@ -47,10 +47,11 @@ use std::fmt;
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
 pub use cla::{Cla, ClaVersion, document_holds_line};
 pub use documents::{
-    AgentBlock, DefinitionsDocument, DesignSettings, GatesSettings, LandingSettings,
-    MappingDocument, PlanSettings, RepositoryComponent, RepositoryDocument, RepositoryGates,
-    RepositoryPipeline, RepositorySettingsDocument, ReviewSettings, SettingsComponent,
-    SettingsContributions, SettingsDocument, SettingsMetrics, SettingsPipeline, TrustDocument,
+    AgentBlock, ArtefactReviewSettings, DefinitionsDocument, DesignSettings, GatesSettings,
+    LandingSettings, MappingDocument, PlanSettings, RepositoryComponent, RepositoryDocument,
+    RepositoryGates, RepositoryPipeline, RepositorySettingsDocument, ReviewSettings,
+    SettingsComponent, SettingsContributions, SettingsDocument, SettingsMetrics, SettingsPipeline,
+    TrustDocument,
 };
 pub use github::{DEFAULT_GIT_HOST, DEFAULT_GITHUB_API, DEFAULT_GITHUB_WEB, GithubSettings};
 pub use homes::{
@@ -84,8 +85,9 @@ pub use runner::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};
 pub use schema::{
     ApprovalKnob, Component, Crates, DEFAULT_DEADMISSION_GRACE, DependencyReview, Formatter,
     GatesSummary, LIB_PACKAGES, Landing, LimitOverrides, Limits, MIN_CONFIDENCE, Mode, PACKAGES,
-    PlanApproval, RepoConfig, RequireHuman, ReviewClear, RunGate, check_ingest, check_landing,
-    check_plan_approval, check_report, check_review, load_repo_config, load_repo_config_with_roles,
+    PlanApproval, RepoConfig, RequireHuman, ReviewCaps, ReviewClear, RunGate, check_ingest,
+    check_landing, check_plan_approval, check_report, check_review, load_repo_config,
+    load_repo_config_with_roles,
 };
 pub use setup::load_project_setup;
 pub use shlex::{SplitError, shlex_split};

@@ -97,7 +97,7 @@ fn the_grace_is_a_shared_pipeline_key_and_no_stage_block() {
     // Every stage-derived setting reads as it does without the key.
     assert_eq!(with.plan_approval(), plain.plan_approval());
     assert_eq!(with.landing(), plain.landing());
-    assert_eq!(with.review_max_rounds(), plain.review_max_rounds());
+    assert_eq!(with.review_caps(), plain.review_caps());
     assert_eq!(with.gates(), plain.gates());
     assert_eq!(with.retries(), plain.retries());
 

@@ -153,12 +153,33 @@ pub struct SettingsPipeline {
     /// The design stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub design: Option<DesignSettings>,
+    /// The design review stage.
+    #[serde(
+        default,
+        rename = "design-review",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub design_review: Option<ArtefactReviewSettings>,
     /// The decompose stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decompose: Option<AgentBlock>,
+    /// The decomposition review stage.
+    #[serde(
+        default,
+        rename = "decomposition-review",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decomposition_review: Option<ArtefactReviewSettings>,
     /// The plan stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanSettings>,
+    /// The plan review stage.
+    #[serde(
+        default,
+        rename = "plan-review",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plan_review: Option<ArtefactReviewSettings>,
     /// The assess stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assess: Option<AgentBlock>,
@@ -234,6 +255,19 @@ pub struct GatesSettings {
     pub report: Option<Value>,
 }
 
+/// `pipeline.design-review`, `pipeline.decomposition-review` and `pipeline.plan-review` in
+/// `settings.yaml`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArtefactReviewSettings {
+    /// The stage's agent choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Value>,
+    /// The review cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<Value>,
+}
+
 /// `pipeline.review` in `settings.yaml`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -241,7 +275,7 @@ pub struct ReviewSettings {
     /// The stage's agent choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Value>,
-    /// The review round cap.
+    /// The review cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rounds: Option<Value>,
     /// How new or upgraded packages are reviewed.
