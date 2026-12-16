@@ -50,7 +50,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::driver::Ir;
 use super::resolve::site_name;
@@ -65,7 +65,7 @@ use crate::projection::LifecycleState;
 use crate::records::Mode;
 
 /// A safeguard a pipeline can leave out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Safeguard {
@@ -88,7 +88,7 @@ impl Safeguard {
 }
 
 /// A safeguard a pipeline leaves out, with the call paths of the targets reached without it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct LeftOut {
     /// The safeguard.
@@ -98,7 +98,7 @@ pub struct LeftOut {
 }
 
 /// A `check_verdict` call whose resolved mode is `dangerously-auto`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct AutoCall {
     /// Its call path.
@@ -108,7 +108,7 @@ pub struct AutoCall {
 }
 
 /// A non-sequence call occurrence with its resolved lifecycle state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct StatedCall {
     /// Its absolute call path.
@@ -124,7 +124,7 @@ pub struct StatedCall {
 }
 
 /// A pipeline's load report.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct LoadReport {
     /// The safeguards it leaves out, in [`Safeguard`] order.

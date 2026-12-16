@@ -37,11 +37,13 @@
 //! its bytes changes them. The bytes are the program's JSON in the
 //! canonical form ([`canonical_json`]); each list whose order comes from the walk is sorted by its
 //! items' canonical bytes, so input order cannot reach them, while call-list order, chain order
-//! and counter rank, which are meaning, stay as they are.
+//! and counter rank, which are meaning, stay as they are. A program is read back from its
+//! canonical bytes only ([`CompiledProgram::from_canonical_bytes`]).
 
 use std::collections::BTreeMap;
+use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::driver::{Defined, Ir, Target};
@@ -69,7 +71,7 @@ use crate::pipeline::trigger::Trigger;
 use crate::records::Mode;
 
 /// The compiled program of a project's pipeline definitions.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct CompiledProgram {
     /// One entry per call path of the routing table.
@@ -100,17 +102,17 @@ pub struct CompiledProgram {
 }
 
 /// The full name of a data message, such as `mintswarm.runner.v1.PlanData`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct DataMessage(pub String);
 
 /// A lowercase hex sha256.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Sha256(pub String);
 
 /// What checks a custom kind's frontmatter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FrontmatterCheck {
@@ -124,7 +126,7 @@ pub enum FrontmatterCheck {
 }
 
 /// What an output's artefact is checked by.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum KindCheck {
@@ -143,30 +145,30 @@ pub enum KindCheck {
 
 /// The settings a program reads, resolved from the project's settings and repository documents,
 /// each value as written. A key the documents leave out or write as null is absent.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct ResolvedSettings {
     /// `pipeline.agent` of `settings.yaml`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<Value>,
     /// The keys of `pipeline.gates` homed in `settings.yaml`, by key.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gates: BTreeMap<String, Value>,
     /// The keys homed in each repository document, by repository; a repository with none is
     /// absent.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub repositories: BTreeMap<RepoKey, RepositorySettings>,
 }
 
 /// The settings a program reads from one repository document, each value as written.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct RepositorySettings {
     /// `pipeline.non_production`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub non_production: Option<Value>,
     /// The keys of `pipeline.gates` homed in the repository document, by key.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gates: BTreeMap<String, Value>,
 }
 
@@ -178,7 +180,7 @@ impl RepositorySettings {
 }
 
 /// Where a referenced file is served from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FileOrigin {
@@ -195,7 +197,7 @@ pub enum FileOrigin {
 
 /// A file the program references: the origin that serves it, its path there and the sha256 of
 /// its bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct ProgramFile {
     /// Where it is served from: the project for a local reference and for an overridden pack
@@ -219,7 +221,7 @@ impl ProgramFile {
 }
 
 /// The entry of one call path: every occurrence at it, sorted by their canonical bytes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct ProgramEntry {
     /// The occurrences, one per site, reach and limit level.
@@ -227,7 +229,7 @@ pub struct ProgramEntry {
 }
 
 /// One call occurrence at a call path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct ProgramCall {
     /// The call site, substituted: its bindings, params, `rounds`, `timeouts`, `timeout` and
@@ -250,7 +252,7 @@ pub struct ProgramCall {
 
 /// The frame an occurrence runs in: the call list that holds it, directly as a site or through a
 /// chain of a site, as its path and its sequence call site.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct ProgramFrameKey {
     /// The path of the frame in [`CompiledProgram::frames`].
@@ -260,7 +262,7 @@ pub struct ProgramFrameKey {
 }
 
 /// What an occurrence holds in one frame it runs in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct ProgramPlace {
     /// The frame; `None` for a call of a trigger's `limit.exceeded` chain, which runs in no call
@@ -275,7 +277,7 @@ pub struct ProgramPlace {
 }
 
 /// A guard of a call-list site: a `rounds` entry with its counter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct ProgramGuard {
     /// The `from` call site.
@@ -289,7 +291,7 @@ pub struct ProgramGuard {
 }
 
 /// A `check_verdict` call's resolved arguments, each with the reference it was read through.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct ProgramVerdict {
     /// The resolved mode; `None` when the site gives none.
@@ -300,7 +302,7 @@ pub struct ProgramVerdict {
 
 /// A call list: the sequence call that expands it, its substituted sites in order, and its
 /// counters by rank.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct ProgramFrame {
     /// The substituted sequence call site that expands it; `None` for a pipeline's call list.
@@ -312,13 +314,46 @@ pub struct ProgramFrame {
 }
 
 /// A pipeline's trigger and state; its calls are in [`CompiledProgram::frames`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct ProgramPipeline {
     /// What starts a run.
     pub trigger: Trigger,
     /// The state of its call sites.
     pub state: Option<WorkState>,
+}
+
+/// Why bytes are not a compiled program's canonical bytes.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ProgramReadError {
+    /// They are no JSON of a program. A program whose chains nest deeper than the JSON reader's
+    /// limit of 128 levels is refused here too.
+    Json(serde_json::Error),
+    /// They read as a program, whose canonical bytes differ from them.
+    NotCanonical,
+}
+
+impl fmt::Display for ProgramReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProgramReadError::Json(error) => {
+                write!(f, "the bytes are no JSON of a compiled program: {error}")
+            }
+            ProgramReadError::NotCanonical => f.write_str(
+                "the bytes differ from the canonical bytes of the compiled program they hold",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProgramReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ProgramReadError::Json(error) => Some(error),
+            ProgramReadError::NotCanonical => None,
+        }
+    }
 }
 
 /// `path`, then `name`.
@@ -509,6 +544,20 @@ impl CompiledProgram {
     /// whitespace.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         bytes_of(self)
+    }
+
+    /// Reads a program from its canonical bytes, the inverse of
+    /// [`CompiledProgram::canonical_bytes`]. Bytes in any other form of the same program, such as
+    /// with another spacing or an unknown key, are refused, and so is a program whose chains nest
+    /// deeper than the JSON reader's limit of 128 levels.
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<CompiledProgram, ProgramReadError> {
+        let program: CompiledProgram =
+            serde_json::from_slice(bytes).map_err(ProgramReadError::Json)?;
+        if program.canonical_bytes() == bytes {
+            Ok(program)
+        } else {
+            Err(ProgramReadError::NotCanonical)
+        }
     }
 
     /// The sha256 of [`CompiledProgram::canonical_bytes`], in lowercase hex.

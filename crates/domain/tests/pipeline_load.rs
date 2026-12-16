@@ -9,11 +9,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use mintswarm_domain::digest::sha256_hex;
+use mintswarm_domain::digest::{canonical_json, sha256_hex};
 use mintswarm_domain::pipeline::load::{
     Check, CompiledProgram, DocumentSet, Driver, ExpandedCall, FileOrigin, Ir, LoadContext,
     LoadError, LoadErrorCode, LoadFailure, LoadInput, Origin, PackInput, Phase, ProgramFile,
-    SourceFile, Target, compile, cycles, document_set,
+    ProgramReadError, SourceFile, Target, compile, cycles, document_set,
 };
 use mintswarm_domain::pipeline::reserved::{
     self, BUILTIN_ACTIONS, CONTROL_WORDS, PROVIDERS, Reserved,
@@ -1041,6 +1041,75 @@ fn an_empty_parameter_value_leaves_no_segment_and_the_bytes_as_they_were() {
         "a segment of empty text is nowhere in the bytes"
     );
     assert_eq!(with_empty_segments.sha256(), program.sha256());
+}
+
+#[test]
+fn a_program_with_empty_parameter_values_reads_back_equal() {
+    let program = empty_parameter_program();
+    let read = CompiledProgram::from_canonical_bytes(&program.canonical_bytes()).unwrap();
+    assert_eq!(read, program);
+}
+
+#[test]
+fn bytes_that_are_no_program_give_a_json_error() {
+    let bytes = empty_parameter_program().canonical_bytes();
+    let cases: [&[u8]; 6] = [
+        b"",
+        b"\xff\xfe",
+        b"null",
+        b"[]",
+        b"{}",
+        &bytes[..bytes.len() - 1],
+    ];
+    for case in cases {
+        assert!(
+            matches!(
+                CompiledProgram::from_canonical_bytes(case),
+                Err(ProgramReadError::Json(_))
+            ),
+            "{}",
+            String::from_utf8_lossy(case)
+        );
+    }
+}
+
+#[test]
+fn a_program_in_another_form_is_not_canonical() {
+    let bytes = empty_parameter_program().canonical_bytes();
+    let refused = |what: &str, changed: &[u8]| {
+        assert!(
+            matches!(
+                CompiledProgram::from_canonical_bytes(changed),
+                Err(ProgramReadError::NotCanonical)
+            ),
+            "{what}"
+        );
+    };
+    let whole: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(canonical_json(&whole), bytes);
+    let change = |what: &str, edit: &dyn Fn(&mut Value)| {
+        let mut changed = whole.clone();
+        edit(&mut changed);
+        assert_ne!(changed, whole, "{what}");
+        refused(what, &canonical_json(&changed));
+    };
+    change("a list for a struct", &|program| {
+        let entry = &mut program["calls"]["p/only"];
+        *entry = json!([entry["occurrences"].clone()]);
+    });
+    change("an unknown key", &|program| {
+        program["extra"] = json!(1);
+    });
+    change("a null written for a key that is left out", &|program| {
+        program["settings"]["agent"] = Value::Null;
+    });
+    change("a missing optional key", &|program| {
+        let frame = program["frames"]["p"][0].as_object_mut().unwrap();
+        assert_eq!(frame.remove("call"), Some(Value::Null));
+    });
+    let mut spaced = bytes.clone();
+    spaced.push(b' ');
+    refused("an added space", &spaced);
 }
 
 #[test]

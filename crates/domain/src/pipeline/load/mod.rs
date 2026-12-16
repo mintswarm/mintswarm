@@ -83,7 +83,7 @@ pub use kind_schemas::KindSchema;
 pub use program::{
     CompiledProgram, DataMessage, FileOrigin, FrontmatterCheck, KindCheck, ProgramCall,
     ProgramEntry, ProgramFile, ProgramFrame, ProgramFrameKey, ProgramGuard, ProgramPipeline,
-    ProgramPlace, ProgramVerdict, RepositorySettings, ResolvedSettings, Sha256,
+    ProgramPlace, ProgramReadError, ProgramVerdict, RepositorySettings, ResolvedSettings, Sha256,
 };
 pub use report::{AutoCall, LeftOut, LoadReport, Safeguard, StatedCall};
 pub use routing::{Route, RouteSource, RoutedCall, Routing, RoutingTable};
