@@ -112,6 +112,77 @@ pub(super) enum Slot {
     Limit,
 }
 
+impl Slot {
+    /// The reach of a call in this slot of a holder reached as `holder`: an `exceeded` chain's
+    /// calls are reached from it, a call list is a frame of its own, and every other chain keeps
+    /// its holder's reach.
+    pub(super) fn reach(&self, holder: Reach) -> Reach {
+        match self {
+            Slot::Rounds(_) => Reach::Exceeded,
+            Slot::CallList => Reach::Ordinary,
+            Slot::SiteOutcome(_)
+            | Slot::SiteStatus(_)
+            | Slot::SiteBefore
+            | Slot::SiteAfter
+            | Slot::Timeout(_)
+            | Slot::ActionOutcome(_)
+            | Slot::ActionStatus(_)
+            | Slot::ActionBefore
+            | Slot::ActionAfter
+            | Slot::Rewind
+            | Slot::Limit => holder,
+        }
+    }
+}
+
+/// The chains `site` holds, each with its slot, in the walk's order.
+pub(super) fn site_slots(site: &CallSite) -> impl Iterator<Item = (Slot, &Chain)> {
+    let outcomes = site
+        .outcome
+        .iter()
+        .map(|(key, chain)| (Slot::SiteOutcome(key.clone()), chain));
+    let statuses = site
+        .on_status
+        .iter()
+        .map(|(status, chain)| (Slot::SiteStatus(*status), chain));
+    let rounds = site
+        .rounds
+        .iter()
+        .enumerate()
+        .map(|(at, rounds)| (Slot::Rounds(at), &rounds.exceeded));
+    let timeouts = site
+        .timeouts
+        .iter()
+        .enumerate()
+        .map(|(at, step)| (Slot::Timeout(at), &step.then));
+    outcomes
+        .chain(statuses)
+        .chain(rounds)
+        .chain(timeouts)
+        .chain([
+            (Slot::SiteBefore, &site.before),
+            (Slot::SiteAfter, &site.after),
+        ])
+}
+
+/// The chains `action` itself holds, each with its slot, in the walk's order; a sequence's call
+/// list is no chain.
+pub(super) fn action_slots(action: &Action) -> impl Iterator<Item = (Slot, &Chain)> {
+    let outcomes = action
+        .outcome
+        .iter()
+        .map(|(key, chain)| (Slot::ActionOutcome(key.clone()), chain));
+    let statuses = action
+        .on_status
+        .iter()
+        .map(|(status, chain)| (Slot::ActionStatus(*status), chain));
+    outcomes.chain(statuses).chain([
+        (Slot::ActionBefore, &action.before),
+        (Slot::ActionAfter, &action.after),
+        (Slot::Rewind, &action.rewind),
+    ])
+}
+
 /// Where an occurrence is held: its holder's index in the walk's output, the slot and its index
 /// there.
 #[derive(Debug, Clone)]
@@ -136,14 +207,6 @@ impl Tags {
             reach: Reach::Ordinary,
             limit: LimitLevel::Outside,
             state,
-        }
-    }
-
-    /// The tags of the calls in a `rounds` entry's `exceeded` chain.
-    fn exceeded(self) -> Tags {
-        Tags {
-            reach: Reach::Exceeded,
-            ..self
         }
     }
 
@@ -358,22 +421,7 @@ impl<'a> Walk<'a> {
             entry: &own_entry,
             prefix: &call.path,
         };
-        let chains = instance
-            .outcome
-            .iter()
-            .map(|(key, chain)| (Slot::ActionOutcome(key.clone()), chain))
-            .chain(
-                instance
-                    .on_status
-                    .iter()
-                    .map(|(status, chain)| (Slot::ActionStatus(*status), chain)),
-            )
-            .chain([
-                (Slot::ActionBefore, &instance.before),
-                (Slot::ActionAfter, &instance.after),
-                (Slot::Rewind, &instance.rewind),
-            ]);
-        for (slot, chain) in chains {
+        for (slot, chain) in action_slots(instance) {
             self.chain(
                 &own_place,
                 chain,
@@ -400,8 +448,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Visits the chains of `site`, the site of the occurrence at `holder`, at `place`, in
-    /// `frame`: its `rounds` entries' `exceeded` chains reached from an `exceeded` chain, the
-    /// others with `tags`.
+    /// `frame`, with that occurrence's `tags`.
     fn site(
         &mut self,
         place: &Place<'_, 'a>,
@@ -411,39 +458,14 @@ impl<'a> Walk<'a> {
         frame: Frame<'a>,
         tags: Tags,
     ) {
-        let chains = site
-            .outcome
-            .iter()
-            .map(|(key, chain)| (Slot::SiteOutcome(key.clone()), chain, tags))
-            .chain(
-                site.on_status
-                    .iter()
-                    .map(|(status, chain)| (Slot::SiteStatus(*status), chain, tags)),
-            )
-            .chain(
-                site.rounds
-                    .iter()
-                    .enumerate()
-                    .map(|(at, rounds)| (Slot::Rounds(at), &rounds.exceeded, tags.exceeded())),
-            )
-            .chain(
-                site.timeouts
-                    .iter()
-                    .enumerate()
-                    .map(|(at, step)| (Slot::Timeout(at), &step.then, tags)),
-            )
-            .chain([
-                (Slot::SiteBefore, &site.before, tags),
-                (Slot::SiteAfter, &site.after, tags),
-            ]);
-        for (slot, chain, tags) in chains {
+        for (slot, chain) in site_slots(site) {
             self.chain(place, chain, (Some(holder), slot), held, frame, tags);
         }
     }
 
-    /// Visits the calls of `chain`, held `at` its holder and slot, at `place`, in `frame` with
-    /// `tags`: a namespace call as the held call of `held` with its path and site, a built-in
-    /// call as it stands.
+    /// Visits the calls of `chain`, held `at` its holder and slot, at `place`, in `frame`, with the
+    /// holder's `tags` and the reach the slot gives: a namespace call as the held call of `held`
+    /// with its path and site, a built-in call as it stands.
     fn chain(
         &mut self,
         place: &Place<'_, 'a>,
@@ -454,6 +476,10 @@ impl<'a> Walk<'a> {
         tags: Tags,
     ) {
         let (holder, slot) = at;
+        let tags = Tags {
+            reach: slot.reach(tags.reach),
+            ..tags
+        };
         for (link, entry) in chain.0.iter().enumerate() {
             let ChainEntry::Call(site) = entry else {
                 continue;
