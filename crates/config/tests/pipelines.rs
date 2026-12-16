@@ -47,7 +47,7 @@ use mintswarm_config::{
     PipelinesReadError, parse_yaml, read_definitions, read_load_context, read_packs,
 };
 use mintswarm_domain::artefact::ArtefactKind;
-use mintswarm_domain::digest::sha256_hex;
+use mintswarm_domain::digest::{canonical_json, sha256_hex};
 use mintswarm_domain::pipeline::load::{
     CallPlace, CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef,
     ExpandedCall, FileOrigin, FrontmatterCheck, Ir, KindCheck, LimitLevel, LoadContext, LoadError,
@@ -2306,6 +2306,110 @@ fn a_program_nested_deeper_than_the_json_reader_allows_gives_a_typed_error() {
         CompiledProgram::from_canonical_bytes(&nested(60).canonical_bytes()),
         Err(ProgramReadError::Json(_))
     ));
+}
+
+/// Every list of the program `program`, as JSON, that the program writes in an order of its own:
+/// what it lists, and its JSON pointer.
+fn sorted_lists(program: &Value) -> Vec<(&'static str, String)> {
+    let keys = |pointer: &str| -> Vec<String> {
+        let map = program.pointer(pointer).and_then(Value::as_object);
+        map.expect("a mapping")
+            .keys()
+            .map(|key| format!("{pointer}/{}", key.replace('~', "~0").replace('/', "~1")))
+            .collect()
+    };
+    let items = |pointer: &str| -> Vec<String> {
+        let list = program.pointer(pointer).and_then(Value::as_array);
+        (0..list.expect("a list").len())
+            .map(|index| format!("{pointer}/{index}"))
+            .collect()
+    };
+    let mut lists = Vec::new();
+    for frames in keys("/frames") {
+        for frame in items(&frames) {
+            lists.push(("counters", format!("{frame}/counters")));
+        }
+        lists.push(("frames", frames));
+    }
+    for entry in keys("/calls") {
+        let occurrences = format!("{entry}/occurrences");
+        for call in items(&occurrences) {
+            lists.push(("places", format!("{call}/places")));
+        }
+        lists.push(("occurrences", occurrences));
+    }
+    for report in keys("/reports") {
+        lists.push(("states", format!("{report}/states")));
+        lists.push(("dangerously_auto", format!("{report}/dangerously_auto")));
+        let left_out = format!("{report}/left_out");
+        for left in items(&left_out) {
+            lists.push(("reached", format!("{left}/reached")));
+        }
+        lists.push(("left_out", left_out));
+    }
+    lists
+}
+
+#[test]
+fn a_program_with_a_sorted_list_in_another_order_or_with_a_repeat_is_refused() {
+    let auto = "approval: { plan: { mode: dangerously-auto, threshold: 80 } }";
+    let auto = compile(
+        fixture_input("v.yaml", VERDICT_SETTINGS),
+        &verdict_context(auto),
+    )
+    .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let fixture = |text: &str| compile_fixture("f.yaml", text).unwrap_or_else(|e| panic!("{e:#?}"));
+    let programs = [
+        compile_worked_example(DEFINITIONS),
+        fixture(COLLIDING_SEQUENCES),
+        fixture(SHARED_GUARDED_SITE),
+        auto,
+    ];
+    let mut reversed = BTreeSet::new();
+    let mut repeated = BTreeSet::new();
+    for program in &programs {
+        read_back(program);
+        let whole: Value = serde_json::from_slice(&program.canonical_bytes()).unwrap();
+        for (what, pointer) in sorted_lists(&whole) {
+            let length = whole.pointer(&pointer).unwrap().as_array().unwrap().len();
+            let refused = |edit: &dyn Fn(&mut Vec<Value>)| {
+                let mut changed = whole.clone();
+                edit(
+                    changed
+                        .pointer_mut(&pointer)
+                        .unwrap()
+                        .as_array_mut()
+                        .unwrap(),
+                );
+                assert!(
+                    matches!(
+                        CompiledProgram::from_canonical_bytes(&canonical_json(&changed)),
+                        Err(ProgramReadError::NotCanonical)
+                    ),
+                    "{what} at {pointer}"
+                );
+            };
+            // One list of each kind is enough: the worked example has hundreds.
+            if length > 1 && reversed.insert(what) {
+                refused(&|items| items.reverse());
+            }
+            if length > 0 && repeated.insert(what) {
+                refused(&|items| items.push(items[items.len() - 1].clone()));
+            }
+        }
+    }
+    let every = BTreeSet::from([
+        "counters",
+        "dangerously_auto",
+        "frames",
+        "left_out",
+        "occurrences",
+        "places",
+        "reached",
+        "states",
+    ]);
+    assert_eq!(reversed, every);
+    assert_eq!(repeated, every);
 }
 
 /// The place of the call that `steps` lead to from the call-list site `site`, in the first pass.

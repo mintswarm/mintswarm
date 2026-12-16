@@ -384,6 +384,17 @@ fn sort_canonical<T: Serialize>(items: &mut [T]) {
     items.sort_by_cached_key(bytes_of);
 }
 
+/// Whether `items` ascend strictly by their canonical bytes, as [`sort_canonical`] leaves a list
+/// without repeats.
+fn ascends_canonically<T: Serialize>(items: &[T]) -> bool {
+    items.len() < 2 || ascends(&items.iter().map(bytes_of).collect::<Vec<_>>())
+}
+
+/// Whether `items` ascend strictly.
+fn ascends<T: Ord>(items: &[T]) -> bool {
+    items.is_sorted_by(|a, b| a < b)
+}
+
 /// Adds `call` and every call it holds, recursively.
 fn collect_calls<'a>(call: &'a ExpandedCall, calls: &mut Vec<&'a ExpandedCall>) {
     calls.push(call);
@@ -556,16 +567,44 @@ impl CompiledProgram {
 
     /// Reads a program from its canonical bytes, the inverse of
     /// [`CompiledProgram::canonical_bytes`]. Bytes in any other form of the same program, such as
-    /// with another spacing or an unknown key, are refused, and so is a program whose chains nest
-    /// deeper than the JSON reader's limit of 128 levels.
+    /// with another spacing, an unknown key, or a sorted list in another order or with a repeated
+    /// item, are refused, and so is a program whose chains nest deeper than the JSON reader's
+    /// limit of 128 levels.
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<CompiledProgram, ProgramReadError> {
         let program: CompiledProgram =
             serde_json::from_slice(bytes).map_err(ProgramReadError::Json)?;
-        if program.canonical_bytes() == bytes {
+        if program.canonical_bytes() == bytes && program.lists_ascend() {
             Ok(program)
         } else {
             Err(ProgramReadError::NotCanonical)
         }
+    }
+
+    /// Whether every list that [`CompiledProgram::from_ir`] writes in an order of its own stands in
+    /// that order. No such list holds an item twice: each is built without repeats, the frames of
+    /// a path one per call site, and its occurrences one per site, reach and limit level.
+    fn lists_ascend(&self) -> bool {
+        let frames = self.frames.values().all(|at| {
+            let ranked = |frame: &ProgramFrame| {
+                let mut counters = frame.counters.iter().enumerate();
+                counters.all(|(index, counter)| counter.rank == index)
+            };
+            ascends_canonically(at) && at.iter().all(ranked)
+        });
+        let calls = self.calls.values().all(|entry| {
+            let mut occurrences = entry.occurrences.iter();
+            ascends_canonically(&entry.occurrences)
+                && occurrences.all(|call| ascends_canonically(&call.places))
+        });
+        let reports = self.reports.values().all(|report| {
+            ascends_canonically(&report.states)
+                && ascends_canonically(&report.dangerously_auto)
+                && report
+                    .left_out
+                    .is_sorted_by(|a, b| a.safeguard < b.safeguard)
+                && report.left_out.iter().all(|left| ascends(&left.reached))
+        });
+        frames && calls && reports
     }
 
     /// The key of the call list of the pipeline `pipeline`, a run's root frame; `None` when the
