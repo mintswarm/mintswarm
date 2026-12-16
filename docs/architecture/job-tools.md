@@ -26,7 +26,7 @@ On SIGINT or SIGTERM, `run` stops the server. It signals a graceful shutdown and
 
 ## The binding metadata
 
-A bound call carries the gRPC metadata `x-mintswarm-job: <job id>` and `x-mintswarm-step: <step>`. The binding applies to `SaveMemory`, `Recall`, `DecidePermission` and `RequestPermission`; `BindStage`, `EndJob`, `ProjectFacts`, `Status` and `ReportPush` ignore it, and `BindStage` and `EndJob` take the job in their requests. `DecidePermission` and `RequestPermission` refuse an unbound call with `INVALID_ARGUMENT`.
+A bound call carries the gRPC metadata `x-mintswarm-job: <job id>` and `x-mintswarm-step: <step>`. The binding applies to `SaveMemory`, `Recall`, `DecidePermission` and `RequestPermission`; `BindStage`, `EndJob`, `ProjectFacts`, `Status` and `ReportPush` ignore it, and `BindStage` and `EndJob` take the job in their requests. Planned (#1870): `DecidePermission` and `RequestPermission` refuse an unbound call with `INVALID_ARGUMENT`.
 
 - Each value must be visible ASCII and one path component under the `RepoKey` rules: not empty, not starting with `.`, and with no `/` or NUL.
 - A call carries both keys or neither. A call with neither is unbound.
