@@ -18,9 +18,10 @@
 //! - `rules:` the `--stages` file is not UTF-8, or one of [`RULES`] (named by its name),
 //!   [`CONTENT_RULE`] (`content`) or [`EXPECTED_RULE`] (`expected`) is not verbatim in it;
 //! - `stages:` the `--stage-dir` holds no stage (a `*.md` file directly in it, `README.md`
-//!   aside); a stage fails [`parse`], its `name` included; a fragment it includes, read
-//!   from `<stage-dir>/fragments/<name>.md`, cannot be read, fails [`fragment_text`] or
-//!   cannot be spliced in; or a fragment under `<stage-dir>/fragments` is included by no stage;
+//!   aside); a stage fails [`parse_stage_definition`], its `name` included; a fragment
+//!   it includes, read from `<stage-dir>/fragments/<name>.md`, cannot be read, fails
+//!   [`fragment_text`] or cannot be spliced in; or a fragment under `<stage-dir>/fragments` is
+//!   included by no stage;
 //! - `agents:` a stage has no `msw-<stage>.md` under `--agents`, or an `msw-*.md` there has no
 //!   stage; an agent's second line is not `# Generated from <sources> by <generator>; do not
 //!   edit.`, where `<sources>` is `<stage-dir>/<stage>.md` and then each
@@ -68,6 +69,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use mintswarm_config::{StageFrontmatter, parse_stage_definition};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::markdown::{document_lines, scan_fences};
 use mintswarm_rules::output::{CONTENT_RULE, EXPECTED_RULE, RULES};
@@ -77,7 +79,6 @@ use crate::harness::claude::{
     AGENT_PREFIX, FRAGMENTS, HEADER_BY, HEADER_END, HEADER_START, JOB_AGENT_PREFIX, STAGE_README,
     claude_agent, first_difference, markdown_files, sources, spliced,
 };
-use crate::harness::render::{Frontmatter, parse};
 
 /// The usage line, appended to the argument refusals.
 pub const USAGE: &str = "usage: mintswarm-runner tool check sync --stages FILE --stage-dir DIR \
@@ -278,12 +279,12 @@ fn rendering(
     }
     let fragments_dir = stage_dir.join(FRAGMENTS);
     let mut included: BTreeSet<String> = BTreeSet::new();
-    let mut rendered: Vec<(String, Option<(Frontmatter, String)>)> = Vec::new();
+    let mut rendered: Vec<(String, Option<(StageFrontmatter, String)>)> = Vec::new();
     for file in stage_files {
         let stage = file.strip_suffix(".md").unwrap_or(file).to_owned();
         let path = stage_dir.join(file);
         let bytes = read(&path)?;
-        let body = match parse(&stage, &bytes) {
+        let body = match parse_stage_definition(&stage, &bytes) {
             Ok((frontmatter, body)) => {
                 included.extend(frontmatter.includes.iter().cloned());
                 spliced(Path::new(""), &fragments_dir, &bytes, frontmatter, &body)
