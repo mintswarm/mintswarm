@@ -739,6 +739,64 @@ async fn grants_are_judged_last() {
     assert_eq!((blocked.status, blocked.lease), (JobStatus::Open, None));
 }
 
+/// A replacement inserted before its work item's last job goes keeps the item, with its pause
+/// flag, and can be granted; one inserted afterwards gets a new item and is not.
+#[tokio::test]
+async fn a_replacement_is_inserted_before_the_last_job_goes() {
+    for before in [true, false] {
+        let (_db, queue, admin) = setup().await;
+        let (_, fence) = held(&queue, &admin, JobKind::Plan, SESSION).await;
+        let replacement = || vec![runner_job(JobKind::Review).into()];
+
+        let (granted, replaced) = run(&queue, async |tx| {
+            let mut inserted = Vec::new();
+            if before {
+                inserted = PgJobQueue::insert_in(tx, replacement(), Vec::new()).await?;
+            }
+            let session = Some(continue_for(SESSION));
+            let none = Successors::default();
+            let ended =
+                PgJobQueue::end_leased_in(tx, &fence, SUCCEEDED, &Value::Null, none, session)
+                    .await?;
+            if !before {
+                inserted = PgJobQueue::insert_in(tx, replacement(), Vec::new()).await?;
+            }
+            let completed = queue.continue_in(tx, ended, &inserted).await?;
+            Ok((completed.continued.len(), inserted))
+        })
+        .await
+        .expect("the change commits");
+        assert_eq!(granted, usize::from(before));
+
+        admin
+            .batch_execute(
+                "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_OPEN', lease_holder = NULL, \
+                 lease_attempt = NULL, lease_granted_at = NULL, lease_expires_at = NULL; \
+                 UPDATE mintswarm.work_items SET paused = true",
+            )
+            .await
+            .expect("the item is paused");
+        run(&queue, async |tx| {
+            if before {
+                PgJobQueue::insert_in(tx, replacement(), Vec::new()).await?;
+            }
+            PgJobQueue::delete_unleased_in(tx, &replaced).await?;
+            if !before {
+                PgJobQueue::insert_in(tx, replacement(), Vec::new()).await?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("the change commits");
+        let paused: bool = admin
+            .query_one("SELECT paused FROM mintswarm.work_items", &[])
+            .await
+            .expect("one work item")
+            .get(0);
+        assert_eq!(paused, before);
+    }
+}
+
 #[tokio::test]
 async fn rolled_back_grants_leave_nothing() {
     let (_db, queue, admin) = setup().await;

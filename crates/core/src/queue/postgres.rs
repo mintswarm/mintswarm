@@ -598,7 +598,9 @@ impl PgJobQueue {
     /// its change. A fence that is not the job's current one, or a lease whose holder is not the
     /// session of `continue_for`, is [`JobRefusal::Stale`], before anything is written. The
     /// successors are written before the job goes, so a job that both block, such as `release`,
-    /// is never left with no blocker. The caller rolls back on every error.
+    /// is never left with no blocker. A job of the same work item that is not a successor is
+    /// inserted before this call when the item has no other job left: the item otherwise goes
+    /// with its pins and pause flag. The caller rolls back on every error.
     pub(crate) async fn end_leased_in(
         tx: &LockedTx,
         fence: &Fence,

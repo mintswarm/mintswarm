@@ -198,6 +198,10 @@ impl PgJobQueue {
     /// Deletes `jobs`, and with them the `capacity` interactions that block them, as
     /// [`JobQueue::delete`](mintswarm_proto::job::queue::JobQueue::delete) does. An absent job
     /// is ignored. When one of them is leased, it refuses before it deletes any.
+    ///
+    /// A work item left with no job goes too, with its pins and pause flag, so the caller first
+    /// inserts whatever is to stay in it. A job inserted afterwards gets a new work item, which
+    /// the continued grants of a job ended before do not match.
     pub(crate) async fn delete_unleased_in(
         tx: &LockedTx,
         jobs: &[JobId],
