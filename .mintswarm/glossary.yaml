@@ -2045,3 +2045,19 @@ terms:
     kind: "project"
     see: ["stage"]
     refs: [".mintswarm/config.yaml"]
+
+  - term: "ticket"
+    definition: >-
+      An issue in a project's tracker repository, seen as a request for work: what a person or a
+      session drafts, searches for and files through the Control API.
+    kind: "domain"
+    see: ["work item", "ticket draft"]
+
+  - term: "ticket draft"
+    definition: >-
+      A ticket the plane stores before it is filed: its kind, title, body sections, components
+      and links, versioned by an etag, until it is submitted and carries the filed issue's
+      number.
+    kind: "project"
+    see: ["ticket", "Control API"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/1653"]
