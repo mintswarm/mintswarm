@@ -188,10 +188,11 @@ terms:
   - term: "review round"
     aliases: ["round"]
     definition: >-
-      One pass of review findings and the implementer's answers over a change. Rounds are capped
-      per stage kind; at the cap the owner chooses to continue or to accept.
+      One pass of review findings and the author's answers over an artefact or a change. The
+      review cap of the stage that runs the rounds limits them; at the cap the owner chooses to
+      continue or to accept.
     kind: "project"
-    see: ["stage"]
+    see: ["stage", "review cap"]
 
   - term: "gate"
     definition: >-
@@ -1997,3 +1998,20 @@ terms:
     kind: "domain"
     see: ["check run", "keeper check"]
     refs: ["https://docs.github.com/en/rest/guides/using-the-rest-api-to-interact-with-checks"]
+
+  - term: "review cap"
+    aliases: ["round cap"]
+    definition: >-
+      The number of review rounds one review stage may run before the owner is asked to continue
+      or to accept, set as max_rounds in that stage's stage block.
+    kind: "project"
+    see: ["review round", "stage block"]
+    refs: [".mintswarm/config.yaml"]
+
+  - term: "stage block"
+    definition: >-
+      The mapping under pipeline in the repository config that holds one stage's settings, keyed
+      by the stage's name, beside the pipeline keys that all stages share.
+    kind: "project"
+    see: ["stage"]
+    refs: [".mintswarm/config.yaml"]
