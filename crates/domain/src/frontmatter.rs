@@ -24,6 +24,7 @@
 //! its data message alone. [`read_kind`] and [`Frontmatter::from_value`] refuse it with
 //! [`FrontmatterError::DataOnly`], which lists the kinds a stage may return, and [`read_data`]
 //! reads it for a kind the caller supplies into [`DataFrontmatter`], by the same rules.
+//! [`read_data_beside_header`] reads that data where the header's keys may stand beside it.
 //! `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema per kind under
 //! `api/schemas/runner/v1/frontmatter/`, and [`Frontmatter::from_value`] reads a kind's
 //! frontmatter by the same rules: snake_case keys, lower-case enum values, no other key at any
@@ -63,7 +64,7 @@ use crate::work::OutcomeStatus;
 
 mod data_only;
 
-pub use data_only::{DataFrontmatter, read_data};
+pub use data_only::{DataFrontmatter, read_data, read_data_beside_header};
 
 /// The frontmatter header: the proto `StageResult`'s fields but `outputs` and `round`, with the
 /// serde names `StageOutcome` uses.

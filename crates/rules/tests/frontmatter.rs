@@ -19,13 +19,17 @@
 //! absent optional keys as `None.` paragraphs, a backtick and a line break in an inert string
 //! made `'` and a space, and a `|` escaped only inside a related table cell, and the exact forms
 //! of a `glossary_changes` with an entry and a removal, with a multi-line definition and empty,
-//! and of a `design_data`, full and with every list empty.
+//! of a `design_data`, full and with every list empty, and of an `address_data` with every
+//! response and with none. The stored data document reader is checked over both forms: what each
+//! accepts, the header beside the data included, and what each refuses, a `---` line in every
+//! place the YAML parser itself takes one among it.
 
 use mintswarm_domain::records::LayerStatus;
 use mintswarm_domain::{ArtefactKind, FrontmatterError, QuestionViolation};
 use mintswarm_rules::frontmatter::questions::QuestionRule;
 use mintswarm_rules::frontmatter::{
-    Document, ReadError, RenderError, Renderers, read, render, render_with, split,
+    DataForm, Document, ReadError, RenderError, Renderers, read, read_data_document, render,
+    render_with, split,
 };
 use mintswarm_rules::render::comment::{JudgementView, judgement_rows};
 use serde_json::{Value, json};
@@ -1820,4 +1824,222 @@ fn a_design_data_with_every_list_empty_renders_none() {
         ),
         "**Glossary:** None.\n\n**Related:** None.\n"
     );
+}
+
+#[test]
+fn an_address_data_renders_its_responses_as_the_address_table() {
+    let address = read(ADDRESS).expect("the address round reads");
+    let section = render(&address, "responses").expect("it renders");
+    let table = section
+        .strip_prefix("## Responses\n\n")
+        .expect("the section opens with its heading");
+    assert_eq!(
+        data_form(
+            ArtefactKind::AddressData,
+            json!({ "responses": address.value["responses"] }),
+        ),
+        format!("**Responses:**\n\n{table}")
+    );
+    assert_eq!(
+        data_form(ArtefactKind::AddressData, json!({ "responses": [] })),
+        "**Responses:** None.\n"
+    );
+}
+
+/// A `review_result`'s data in block style, with a `---` line indented in a block scalar, which is
+/// text and no marker.
+const BLOCK_STYLE: &str = "verdict: changes_required\n\
+findings:\n\
+\x20 - id: F1\n\
+\x20   severity: major\n\
+\x20   location: a.rs\n\
+\x20   claim: A claim.\n\
+\x20   evidence: >-\n\
+\x20     ---\n\
+\x20   suggested_fix: A fix.\n";
+
+/// A `review_result`'s data in flow style.
+const FLOW_STYLE: &str = "{ verdict: pass, findings: [] }\n";
+
+/// The header's keys, as a custom kind's template writes them.
+const HEADER_KEYS: &str = "status: complete\nartefact: review\nquestions: []\nreason: ''\n\
+commit: 'feat: a title'\npr_title: 'feat: a title'\n";
+
+/// `text` read as a stored `review_result` in `form`.
+fn stored(form: DataForm, text: &str) -> Result<mintswarm_domain::DataFrontmatter, ReadError> {
+    read_data_document(ArtefactKind::ReviewResult, form, text)
+}
+
+/// `block` as the frontmatter block of a document with a body, which holds a `---` line itself.
+fn document(block: &str) -> String {
+    format!("---\n{block}---\n# Review\n\n---\nBody.\n")
+}
+
+#[test]
+fn both_stored_forms_read_in_block_and_flow_style() {
+    for (data, value) in [
+        (
+            BLOCK_STYLE,
+            json!({ "verdict": "changes_required", "findings": [{
+                "id": "F1", "severity": "major", "location": "a.rs", "claim": "A claim.",
+                "evidence": "---", "suggested_fix": "A fix.",
+            }] }),
+        ),
+        (FLOW_STYLE, json!({ "verdict": "pass", "findings": [] })),
+    ] {
+        let expected =
+            mintswarm_domain::read_data(ArtefactKind::ReviewResult, value).expect("the data reads");
+        assert_eq!(stored(DataForm::Bare, data), Ok(expected.clone()), "{data}");
+        assert_eq!(
+            stored(DataForm::Frontmatter, &document(data)),
+            Ok(expected),
+            "{data}"
+        );
+    }
+    let beside = format!("{HEADER_KEYS}{BLOCK_STYLE}");
+    assert_eq!(
+        stored(DataForm::Frontmatter, &document(&beside)),
+        stored(DataForm::Bare, BLOCK_STYLE)
+    );
+}
+
+#[test]
+fn the_frontmatter_form_keeps_a_header_key_the_data_has() {
+    let report = "status: complete\nartefact: gates\nreason: ''\nround: 1\ncommit: abc123\n\
+        verdict: passed\npassed: 0\nfailed: 0\nskipped: 0\n";
+    let read = read_data_document(
+        ArtefactKind::GateReport,
+        DataForm::Frontmatter,
+        &document(report),
+    )
+    .expect("the gate report reads");
+    let mintswarm_domain::DataFrontmatter::GateReport(report) = read else {
+        panic!("a gate_report reads as its own variant");
+    };
+    assert_eq!(report.commit, "abc123");
+}
+
+/// `review_result` data whose YAML holds a `---` line, by what is special about it. Each reads
+/// once its marker is gone.
+const MARKED: [(&str, &str); 8] = [
+    ("a leading marker", "---\nverdict: pass\nfindings: []\n"),
+    (
+        "a marker ending in CR LF",
+        "---\r\nverdict: pass\r\nfindings: []\r\n",
+    ),
+    (
+        "a marker and a space",
+        "--- \nverdict: pass\nfindings: []\n",
+    ),
+    ("a marker and a tab", "---\t\nverdict: pass\nfindings: []\n"),
+    (
+        "data on the marker's line",
+        "--- { verdict: pass, findings: [] }\n",
+    ),
+    ("a later marker", "verdict: pass\nfindings: []\n---\n"),
+    (
+        "a marker between lone CRs",
+        "# a comment\r---\rverdict: pass\nfindings: []\n",
+    ),
+    (
+        "a directive and its marker",
+        "%YAML 1.2\n---\nverdict: pass\nfindings: []\n",
+    ),
+];
+
+#[test]
+fn a_marker_in_the_yaml_is_refused_in_both_forms() {
+    for (name, yaml) in MARKED {
+        let unmarked = yaml.replace("%YAML 1.2\n", "").replace("---", "");
+        assert!(
+            stored(DataForm::Bare, unmarked.trim_start()).is_ok(),
+            "{name}"
+        );
+        assert!(
+            matches!(stored(DataForm::Bare, yaml), Err(ReadError::Yaml(_))),
+            "{name}"
+        );
+    }
+    // `split` itself ends the block at a line that is exactly `---`, so the block's own markers
+    // are the ones it does not take for the closing line.
+    for (name, yaml) in MARKED {
+        if yaml.split('\n').any(|line| line == "---") {
+            continue;
+        }
+        assert!(
+            matches!(
+                stored(DataForm::Frontmatter, &document(yaml)),
+                Err(ReadError::Yaml(_))
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_bare_form_refuses_what_is_not_the_data_alone() {
+    assert!(matches!(
+        stored(DataForm::Bare, ""),
+        Err(ReadError::Yaml(_))
+    ));
+    for text in [
+        format!("status: complete\n{BLOCK_STYLE}"),
+        format!("round: 1\n{BLOCK_STYLE}"),
+    ] {
+        assert!(
+            matches!(
+                stored(DataForm::Bare, &text),
+                Err(ReadError::Schema(FrontmatterError::UnknownKey { .. }))
+            ),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        stored(DataForm::Bare, "- verdict: pass\n"),
+        Err(ReadError::Schema(FrontmatterError::NotMapping))
+    );
+    assert!(matches!(
+        stored(DataForm::Bare, &document(FLOW_STYLE)),
+        Err(ReadError::Yaml(_))
+    ));
+}
+
+#[test]
+fn the_frontmatter_form_refuses_what_is_not_a_block_of_the_data() {
+    assert_eq!(
+        stored(DataForm::Frontmatter, BLOCK_STYLE),
+        Err(ReadError::NoBlock)
+    );
+    assert_eq!(
+        stored(DataForm::Frontmatter, &format!("---\n{BLOCK_STYLE}")),
+        Err(ReadError::Unclosed)
+    );
+    assert_eq!(
+        stored(
+            DataForm::Frontmatter,
+            &document(&format!("{HEADER_KEYS}round: 1\n{BLOCK_STYLE}"))
+        ),
+        Err(ReadError::Schema(FrontmatterError::UnknownKey {
+            key: "round".to_owned()
+        }))
+    );
+    assert!(matches!(
+        stored(DataForm::Frontmatter, "---\n---\n"),
+        Err(ReadError::Yaml(_))
+    ));
+}
+
+#[test]
+fn a_kind_that_is_not_data_only_is_refused_in_both_forms() {
+    let kind = ArtefactKind::Review;
+    for (form, text) in [
+        (DataForm::Bare, "findings: []\n".to_owned()),
+        (DataForm::Frontmatter, document("findings: []\n")),
+    ] {
+        assert_eq!(
+            read_data_document(kind, form, &text),
+            Err(ReadError::Schema(FrontmatterError::NotDataOnly { kind })),
+            "{form:?}"
+        );
+    }
 }

@@ -19,6 +19,9 @@
 //! - the commit is a code span, or `—` when the response names none;
 //! - the response is its serde name, such as `disputed`.
 //!
+//! [`table`] writes the same table without the heading, which the `address_data` canonical form
+//! uses.
+//!
 //! With an empty list, or a failed round that left it out:
 //!
 //! ```text
@@ -30,6 +33,8 @@
 //! A document that is not an address round is refused with [`RenderError::NoResponses`].
 //!
 //! [`inert`]: crate::render::inert
+
+use mintswarm_domain::FindingResponse;
 
 use super::{Document, RenderError, cell};
 
@@ -48,7 +53,15 @@ pub fn render(document: &Document) -> Result<String, RenderError> {
         out.push_str("None.\n");
         return Ok(out);
     }
-    out.push_str("| Finding | Response | Commit | Detail |\n| --- | --- | --- | --- |\n");
+    out.push_str(&table(responses));
+    Ok(out)
+}
+
+/// `responses` as the table of the contract above, its header rows included, each line ending
+/// with LF.
+pub(super) fn table(responses: &[FindingResponse]) -> String {
+    let mut out =
+        String::from("| Finding | Response | Commit | Detail |\n| --- | --- | --- | --- |\n");
     for answer in responses {
         let commit = answer
             .commit
@@ -61,5 +74,5 @@ pub fn render(document: &Document) -> Result<String, RenderError> {
             cell(&answer.detail)
         ));
     }
-    Ok(out)
+    out
 }

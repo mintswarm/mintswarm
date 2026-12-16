@@ -130,8 +130,8 @@ mod tests {
     /// `assumptions`, `access_request`, `gate_report`, `verdict`, `approval_record`,
     /// `approval_package`, `candidate`, `pr_ref`, `refusal`, `steer`, `review_result`,
     /// `floor_record`, `ticket_refs`, `plan_data`, `analysis_data`, `decomposition_data`,
-    /// `glossary_changes` and `design_data`.
-    const NAMES: [&str; 33] = [
+    /// `glossary_changes`, `design_data` and `address_data`.
+    const NAMES: [&str; 34] = [
         "analysis",
         "design",
         "plan",
@@ -165,6 +165,7 @@ mod tests {
         "decomposition_data",
         "glossary_changes",
         "design_data",
+        "address_data",
     ];
 
     #[test]
