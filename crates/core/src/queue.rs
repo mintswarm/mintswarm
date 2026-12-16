@@ -58,7 +58,7 @@ use mintswarm_proto::job::queue::{Holder, Job, OfferTake};
 use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
-pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure};
+pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure, pg as tx_error};
 pub use postgres::{PgJobQueue, PgJobQueueError};
 pub use presence::{PresenceWritten, StoredPresence};
 pub(crate) use rows::{capabilities_json, holder_text};

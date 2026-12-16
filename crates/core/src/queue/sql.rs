@@ -1764,6 +1764,8 @@ mod tests {
             include_str!("../executor/pin.rs"),
             include_str!("../field_maps.rs"),
             include_str!("../field_maps/postgres.rs"),
+            include_str!("../intake.rs"),
+            include_str!("../intake/drafts.rs"),
         ]
         .into_iter()
         .flat_map(string_literals)
