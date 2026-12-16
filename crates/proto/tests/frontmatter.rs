@@ -43,6 +43,12 @@
 //! domain alone refuses, as for a reply that is not failed, a missing `split`, `size`,
 //! `short_title`, `footprint` or `glossary`, a design's `glossary` among them, a bad size name or reason count, a bad short title
 //! and a bad footprint path.
+//!
+//! The data-only `address_data` kind is evidence over the `AddressData` message of the `address`
+//! kind, with its header schema's properties without the header keys. The schema and `read_data`
+//! accept every response and an empty list and refuse the same mutations; the domain alone refuses
+//! an absent or `null` list, a blank or repeated finding and a `disputed` or `left` response
+//! without a detail, as for a reply that is not failed.
 
 #![cfg(test)]
 
@@ -2275,6 +2281,126 @@ fn only_read_data_refuses_the_prose_data_divergences() {
         assert!(
             matches!(read_data(kind, value), Err(FrontmatterError::Data(_))),
             "{kind:?}: the domain accepts {name}"
+        );
+    }
+}
+
+/// The `address_data` sample: an address round's responses, without the header.
+fn address_data_sample() -> Value {
+    yaml(RESPONSES)
+}
+
+#[test]
+fn address_data_is_evidence_over_the_address_message() {
+    let (kind, header) = (ArtefactKind::AddressData, ArtefactKind::Address);
+    assert!(kind.is_data_only());
+    assert!(kind.is_evidence());
+    assert!(!kind.is_approvable());
+    assert_eq!(kind.data_message(), Some("mintswarm.runner.v1.AddressData"));
+    assert_eq!(header.data_message(), kind.data_message());
+    let data = data_schema(kind);
+    let mut properties = header_schema(header)["properties"]
+        .as_object()
+        .expect("properties")
+        .clone();
+    for key in HEADER {
+        properties.remove(key);
+    }
+    assert_eq!(data["properties"], Value::Object(properties));
+    assert_eq!(data["additionalProperties"], false);
+}
+
+#[test]
+fn both_readers_accept_the_address_data_samples() {
+    let kind = ArtefactKind::AddressData;
+    for sample in [
+        address_data_sample(),
+        serde_json::json!({ "responses": [] }),
+    ] {
+        assert_eq!(
+            problems(&sample, &data_schema(kind)),
+            Vec::<String>::new(),
+            "{sample}"
+        );
+        let read = read_data(kind, sample).expect("the address data reads");
+        assert_eq!(read.kind(), kind);
+    }
+}
+
+/// A change to the `address_data` sample, by what it does.
+type AddressMutation = (&'static str, fn(&mut Value));
+
+#[test]
+fn both_readers_refuse_the_address_data_mutations() {
+    let mutations: [AddressMutation; 6] = [
+        ("a header key", |value| {
+            value["status"] = Value::from("complete");
+        }),
+        ("an unknown response", |value| {
+            value["responses"][0]["response"] = Value::from("ignored");
+        }),
+        ("an unknown key in a response", |value| {
+            value["responses"][0]["extra"] = Value::Bool(true);
+        }),
+        ("a response without its finding", |value| {
+            value["responses"][0]
+                .as_object_mut()
+                .expect("a response")
+                .remove("finding");
+        }),
+        ("a line break in a detail", |value| {
+            value["responses"][0]["detail"] = Value::from("one\ntwo");
+        }),
+        ("responses that are no list", |value| {
+            value["responses"] = Value::from("F1");
+        }),
+    ];
+    let kind = ArtefactKind::AddressData;
+    for (name, mutate) in mutations {
+        let mut value = address_data_sample();
+        mutate(&mut value);
+        assert!(
+            !problems(&value, &data_schema(kind)).is_empty(),
+            "the schema accepts {name}"
+        );
+        assert!(read_data(kind, value).is_err(), "the domain accepts {name}");
+    }
+}
+
+#[test]
+fn the_domain_alone_refuses_unusable_address_data() {
+    let mutations: [AddressMutation; 5] = [
+        ("no responses", |value| {
+            value
+                .as_object_mut()
+                .expect("a mapping")
+                .remove("responses");
+        }),
+        ("null responses", |value| {
+            value["responses"] = Value::Null;
+        }),
+        ("a blank finding", |value| {
+            value["responses"][0]["finding"] = Value::from(" ");
+        }),
+        ("a finding answered twice", |value| {
+            value["responses"][1]["finding"] = Value::from("F1");
+        }),
+        ("a left response without a detail", |value| {
+            value["responses"][3]["detail"] = Value::from("");
+        }),
+    ];
+    let kind = ArtefactKind::AddressData;
+    for (name, mutate) in mutations {
+        let mut value = address_data_sample();
+        mutate(&mut value);
+        assert_eq!(
+            problems(&value, &data_schema(kind)),
+            Vec::<String>::new(),
+            "the schema refuses {name}"
+        );
+        assert!(
+            matches!(read_data(kind, value), Err(FrontmatterError::Data(_))),
+            "the domain accepts {name}"
         );
     }
 }

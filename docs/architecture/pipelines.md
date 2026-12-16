@@ -151,7 +151,7 @@ The pipeline language has one list of reserved words, kept in code in [`crates/d
 
 - **Control and state words:** `do_step`, `skip`, `skip_to`, `restart`, `exit`, `stop`, `rematch`, `reset` and `default`. `default` is a routing key and never an outcome.
 - **Built-in actions,** the catalogue of the [#952](https://github.com/mintswarm/mintswarm/issues/952) design, which includes `post_review` ([Built-in actions](#built-in-actions)): `assign`, `await_children`, `build_package`, `check_external_steps`, `check_review`, `check_verdict`, `close_issue`, `commit`, `decomposition_floor`, `escalate`, `file_tickets`, `index_corpus`, `land_glossary`, `landing_floor`, `mark_pr_ready`, `merge`, `merge_work_branch`, `open_draft_pr`, `plan_floor`, `post_comment`, `post_review`, `propose_glossary`, `publish`, `push`, `record_decisions`, `release_assignments`, `request_review`, `resolve_threads` and `set_issue_type`.
-- **Built-in kinds,** the data-only artefact kinds: `access_request`, `analysis_data`, `approval_package`, `approval_record`, `assumptions`, `candidate`, `decomposition_data`, `design_data`, `floor_record`, `gate_report`, `glossary_changes`, `plan_data`, `pr_ref`, `questions`, `refusal`, `result`, `review_result`, `steer`, `ticket_refs` and `verdict`.
+- **Built-in kinds,** the data-only artefact kinds: `access_request`, `address_data`, `analysis_data`, `approval_package`, `approval_record`, `assumptions`, `candidate`, `decomposition_data`, `design_data`, `floor_record`, `gate_report`, `glossary_changes`, `plan_data`, `pr_ref`, `questions`, `refusal`, `result`, `review_result`, `steer`, `ticket_refs` and `verdict`.
 - **Providers** ([6.5](#65-binding-and-definite-assignment)): `issue`, `glossary`, `ancestor_decisions`, `tenets`, `memories`, `corpus_seed`, `memory_index`, `pr_diff`, `pr_delta`, `kept_rounds`, `comment`, `previous_run` and `origin_run`, and `refusal`, which shares its name with the built-in kind listed above.
 - **Provided kinds,** the kinds a provider supplies that no artefact kind registers: `decisions`, which `ancestor_decisions` supplies, and `corpus_seed`, `glossary`, `issue`, `kept_rounds`, `memories`, `memory_index`, `pr_delta`, `pr_diff` and `tenets`, which share their names with their providers.
 
@@ -936,6 +936,7 @@ If every job's executor returns, every automatic execution reaches completion, f
 - **Revision.** Each output of an invocation is a revision.
   - Its content is immutable, kept in the blob store and addressed by sha256.
   - It is identified by run, frame, call path, output name and pass.
+  - The facts stored with it, such as the job that produced it and what it judged, are described with the `run_revisions` table in [job-queue.md](job-queue.md#the-postgres-store). The form of a stored document that holds a built-in kind's data is in [runner-protocol.md](runner-protocol.md#artefact-kinds).
   - Its validity is a stored status: `valid`, `superseded` or `invalidated`.
   - A new revision of the same call path and output in the frame supersedes the previous one.
   - `mark_invalidated` runs when the frame is abandoned with no successor.
