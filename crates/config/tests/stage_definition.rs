@@ -1,9 +1,14 @@
 //! `parse_stage_definition`, one case per rule with its message and the order the rules are checked
-//! in.
+//! in; and `stage_capabilities` over a map of stage files.
 
 #![cfg(test)]
 
-use mintswarm_config::{StageDefinitionError, StageFrontmatter, Tier, parse_stage_definition};
+use std::collections::BTreeMap;
+
+use mintswarm_config::{
+    STAGE_FILES, StageDefinitionError, StageFrontmatter, Tier, parse_stage_definition,
+    stage_capabilities,
+};
 use mintswarm_domain::permissions::Capability;
 
 /// A definition of `plan` with `frontmatter` lines and a body.
@@ -312,4 +317,69 @@ fn each_rule_keeps_its_message() {
         let error = parse_stage_definition("plan", &source).unwrap_err();
         assert_eq!(error.to_string(), message);
     }
+}
+
+/// The capabilities `stage_capabilities` gives for `files`, stage file texts by name.
+fn declared(files: &BTreeMap<String, String>) -> BTreeMap<String, Vec<Capability>> {
+    stage_capabilities(|name| {
+        files
+            .get_key_value(name)
+            .map(|(path, text)| (path.clone(), text.as_bytes()))
+    })
+    .unwrap()
+}
+
+/// A stage file's name and its text, declaring `capabilities`.
+fn stage_file(stage: &str, capabilities: &str) -> (String, String) {
+    let text = definition(&format!(
+        "name: {stage}\ndescription: d\ncapabilities: {capabilities}\ntier: light\n"
+    ));
+    (format!("stages/{stage}.md"), text)
+}
+
+#[test]
+fn stage_capabilities_gives_every_stage_its_declared_list() {
+    use Capability::{Edit, Read, Search, Shell};
+    let stages: [(&str, &str, Vec<Capability>); 11] = [
+        ("analyse", "[read]", vec![Read]),
+        ("assess", "[search]", vec![Search]),
+        ("assess-decomposition", "[shell]", vec![Shell]),
+        ("decompose", "[edit]", vec![Edit]),
+        ("design", "[read, search]", vec![Read, Search]),
+        ("gates", "[search, read]", vec![Search, Read]),
+        (
+            "implement",
+            "[read, search, shell, edit]",
+            vec![Read, Search, Shell, Edit],
+        ),
+        ("landing", "[read, read]", vec![Read, Read]),
+        ("merge-triage", "[read, shell]", vec![Read, Shell]),
+        ("plan", "[read, search, shell]", vec![Read, Search, Shell]),
+        ("review", "[edit, shell]", vec![Edit, Shell]),
+    ];
+    let files: BTreeMap<String, String> = stages
+        .iter()
+        .map(|(stage, list, _)| stage_file(stage, list))
+        .collect();
+    let mut expected_files = STAGE_FILES.to_vec();
+    expected_files.sort_unstable();
+    assert_eq!(
+        files.keys().map(String::as_str).collect::<Vec<_>>(),
+        expected_files
+    );
+    let expected: BTreeMap<String, Vec<Capability>> = stages
+        .into_iter()
+        .map(|(stage, _, capabilities)| (stage.to_owned(), capabilities))
+        .collect();
+    assert_eq!(declared(&files), expected);
+}
+
+#[test]
+fn stage_capabilities_leaves_out_an_absent_stage() {
+    let files = BTreeMap::from([stage_file("plan", "[read]")]);
+    assert_eq!(
+        declared(&files),
+        BTreeMap::from([("plan".to_owned(), vec![Capability::Read])])
+    );
+    assert_eq!(declared(&BTreeMap::new()), BTreeMap::new());
 }

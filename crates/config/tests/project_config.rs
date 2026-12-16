@@ -10,7 +10,8 @@
 //! `LoadContext::from_config`, whose tracker action names are the config's `tracker.actions`,
 //! whose settings tree is `settings.yaml`, its `approval` knobs included, which the config checks,
 //! whose resolved settings take each program key from its home document, which a compiled
-//! program holds, and which equals `LoadContext::from_documents` over the loaded documents.
+//! program holds, and which equals `LoadContext::from_documents` over the loaded documents. Also
+//! `stage_capabilities` over the stage files of a loaded config.
 
 #![cfg(test)]
 
@@ -24,9 +25,9 @@ use mintswarm_config::{
     Action, Document, DocumentKind, HomeError, IntakeTrust, LoadContextFromConfig, LocationKind,
     LocationReader, MappingDocument, People, Pins, ProjectConfig, ProjectConfigError, RECORD_HOMES,
     REQUIRED_OPTIONS, RepoConfig, RoleActionTable, SINGLE_FILES, STAGE_FILES, STAGES_FILE,
-    TENETS_FILE, TrackerMapping, TrustPermission, UnmappedApp, leaf_paths, load_formatters,
-    load_project_config, load_project_setup, load_repo_config, load_tracker_mapping, normalise,
-    parse_yaml, split,
+    StageDefinitionError, TENETS_FILE, TrackerMapping, TrustPermission, UnmappedApp, leaf_paths,
+    load_formatters, load_project_config, load_project_setup, load_repo_config,
+    load_tracker_mapping, normalise, parse_yaml, split, stage_capabilities,
 };
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
@@ -450,6 +451,36 @@ fn stage_files_are_read_at_the_definitions_commit() {
         .file("stages/review.md")
         .expect("stages/review.md is listed");
     assert!(review.entry.is_none());
+}
+
+#[test]
+fn stage_capabilities_names_the_file_of_an_unknown_capability() {
+    let project = project(&["a"], ("o/a", "factory"), ("o/s", ""));
+    let mut reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    reader.put(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        "stages/plan.md",
+        "---\nname: plan\ndescription: d\ncapabilities: [read, fly]\ntier: strong\n---\n# Plan\n",
+    );
+    let config = load(&reader, &project).expect("the documents load");
+    let error = stage_capabilities(|name| {
+        let file = config.file(name)?;
+        let path = String::from_utf8_lossy(&file.path.0).into_owned();
+        Some((path, file.entry.as_ref()?.bytes.as_slice()))
+    })
+    .expect_err("an unknown capability is refused");
+    assert!(
+        matches!(
+            &error.error,
+            StageDefinitionError::UnknownCapabilities(names) if names == &["fly"]
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "factory/stages/plan.md: unknown capabilities: fly"
+    );
 }
 
 #[test]

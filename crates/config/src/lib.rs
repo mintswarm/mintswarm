@@ -21,7 +21,8 @@
 //! directory.
 //!
 //! [`parse_stage_definition`] parses a stage definition, `stages/<stage>.md`, into its
-//! [`StageFrontmatter`] and its body.
+//! [`StageFrontmatter`] and its body, and [`stage_capabilities`] gives the agent capabilities
+//! each stage declares.
 //!
 //! YAML is read natively, with the same result as `yq -p=yaml -o=json .` (yq v4.45.1) gives for
 //! it, and the repository config is then checked as the dogfood floors check it.
@@ -96,7 +97,8 @@ pub use schema::{
 pub use setup::load_project_setup;
 pub use shlex::{SplitError, shlex_split};
 pub use stage_definition::{
-    StageDefinitionError, StageFrontmatter, Tier, parse_stage_definition, valid_fragment_name,
+    StageDefinitionError, StageFileError, StageFrontmatter, Tier, parse_stage_definition,
+    stage_capabilities, valid_fragment_name,
 };
 pub use state::{
     AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, DONE, ESCALATED, IMPLEMENTING, IN_REVIEW, NONE,

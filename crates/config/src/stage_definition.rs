@@ -1,10 +1,15 @@
-//! The stage definition parser.
+//! The stage definition parser, and the interim source of the agent capabilities.
 //!
 //! [`parse_stage_definition`] reads a stage file's frontmatter by the subset
 //! `.mintswarm/stages/README.md` describes, as `render-agents.py` does, and keeps the body byte
-//! for byte.
+//! for byte. [`stage_capabilities`] gives the capabilities each stage of [`STAGE_FILES`]
+//! declares, and goes away with that list.
+
+use std::collections::BTreeMap;
 
 use mintswarm_domain::permissions::Capability;
+
+use crate::homes::STAGE_FILES;
 
 /// The frontmatter keys, all required, in the order a missing one is reported.
 const KEYS: [&str; 4] = ["name", "description", "capabilities", "tier"];
@@ -312,4 +317,36 @@ pub fn valid_fragment_name(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// A stage file that could not be parsed, by its path.
+#[derive(Debug, thiserror::Error)]
+#[error("{path}: {error}")]
+pub struct StageFileError {
+    /// The file's path, as the lookup gave it.
+    pub path: String,
+    /// The rule it breaks.
+    pub error: StageDefinitionError,
+}
+
+/// The capabilities each stage declares, by stage name, in source order with duplicates kept.
+///
+/// `file` gives the path and the bytes of the stage file it is asked for by name, such as
+/// `stages/plan.md`, or `None` when it is absent; it is asked for each of [`STAGE_FILES`] in
+/// order. An absent stage is left out, and the first file that does not parse is the error.
+pub fn stage_capabilities<'a>(
+    file: impl Fn(&str) -> Option<(String, &'a [u8])>,
+) -> Result<BTreeMap<String, Vec<Capability>>, StageFileError> {
+    let mut declared = BTreeMap::new();
+    for name in STAGE_FILES {
+        let Some((path, bytes)) = file(name) else {
+            continue;
+        };
+        let stage = name.strip_prefix("stages/").unwrap_or(name);
+        let stage = stage.strip_suffix(".md").unwrap_or(stage);
+        let (frontmatter, _) =
+            parse_stage_definition(stage, bytes).map_err(|error| StageFileError { path, error })?;
+        declared.insert(frontmatter.name, frontmatter.capabilities);
+    }
+    Ok(declared)
 }
