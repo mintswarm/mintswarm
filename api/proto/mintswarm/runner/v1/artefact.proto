@@ -317,6 +317,13 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.DesignData",
     (artefact_data_only) = true
   ];
+  // An address round's data alone, the `AddressData` an `address` carries in
+  // its frontmatter: the responses to a review's findings.
+  ARTEFACT_KIND_ADDRESS_DATA = 34 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.AddressData",
+    (artefact_data_only) = true
+  ];
 }
 
 // What a decomposition child becomes when it is filed.

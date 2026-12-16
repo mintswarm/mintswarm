@@ -2143,3 +2143,13 @@ terms:
     see: ["question set", "assumption"]
     not: ["decision record", "decision"]
     replaces: ["decisions record"]
+
+  - term: "action record"
+    definition: >-
+      The row the plane keeps for one committed Control API write, stored in the same
+      transaction as its effect: the caller's identity and client, the request id, the RPC, the
+      target, the plane time and the answer, which a replay of the same request gets back for 24
+      hours.
+    kind: "project"
+    see: ["Control API", "plane time"]
+    refs: ["docs/architecture/control-api.md#the-action-record"]

@@ -30,8 +30,9 @@ dropped and one newline ends it. These are source errors: an included fragment
 with no file, a name included twice, a marker for a fragment the stage does
 not include or a marker given twice, a fragment with frontmatter or not in
 UTF-8, and a fragment file no stage includes. A marker's line number counts
-the stage file's lines. crates/runner/src/harness/render.rs is the Rust port,
-and these messages take its wording.
+the stage file's lines. crates/config/src/stage_definition.rs, which parses,
+and crates/runner/src/harness/render.rs, which splices, are the Rust port, and
+these messages take its wording.
 
 The renderer owns .claude/agents/msw-*.md and nothing else in .claude/agents/.
 Without arguments it writes every rendered file and removes msw-*.md files

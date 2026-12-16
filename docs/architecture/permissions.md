@@ -2,7 +2,7 @@
 
 Each pipeline agent declares agent capabilities within a ceiling that the maintainers own at the definitions location. Permission grants refine those capabilities, one file per rule, at the settings location. The runner decides every tool call against the policy built from them. A shell use that no rule settles becomes a permission request, an interaction job that suspends the attempt until a person answers it. mintswarm changes a location only through PRs bound to a person: the keeper reports the advisory settings check on every PR into a branch that holds a location, and never merges its own PRs while that check fails, so mintswarm cannot change the ceiling. People's own merges are never blocked. This document describes the homes, agent capabilities, the ceiling, permission grants and their matchers, the effective policy, the pinned policy, interception for Claude Code and Codex, permission requests, change authorisations and the two change flows, the settings check, the keeper's merge rule, the post-merge check and protection. The design is [#630](https://github.com/mintswarm/mintswarm/issues/630), §§1–13; the locations themselves are described in [The project record](projects.md#the-record) and [The project's trackers](project-trackers.md#the-settings-location), and the loader in [Pipelines](pipelines.md).
 
-**Status.** The four capability names, the shell lexer, the matchers, the ceiling, rule and policy documents, the policy build and the decision on a tool call are built, in [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs); nothing runs the build or the decision yet. The `capabilities` key of a stage file's frontmatter and the runner's mapping of capabilities to Claude Code tools are built, in [`crates/runner/src/harness/render.rs`](../../crates/runner/src/harness/render.rs) and [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs). The wire messages of the permission exchange are defined, and nothing sends or answers them yet ([The runner protocol](runner-protocol.md#permission-requests)). Everything else is planned, and each section names the issue that builds it.
+**Status.** The four capability names, the shell lexer, the matchers, the ceiling, rule and policy documents, the policy build and the decision on a tool call are built, in [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs); nothing runs the build or the decision yet. The `capabilities` key of a stage file's frontmatter and the runner's mapping of capabilities to Claude Code tools are built, in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs) and [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs). The wire messages of the permission exchange are defined, and nothing sends or answers them yet ([The runner protocol](runner-protocol.md#permission-requests)). Everything else is planned, and each section names the issue that builds it.
 
 ## Where it lives
 
@@ -10,13 +10,12 @@ Built:
 
 - [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs), `domain::permissions`: `Capability`, the shell lexer, matchers, canonical forms, cover and rule file names; the ceiling, rule and policy types, `build_policy` and `Policy::decide`.
 - [`api/schemas/permissions/v1/`](../../api/schemas/permissions/v1/): the generated schemas of the ceiling, a rule file and the policy.
-- [`crates/runner/src/harness/render.rs`](../../crates/runner/src/harness/render.rs): the stage frontmatter reader.
+- [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs): the stage frontmatter reader, and `stage_capabilities`, which gives the capabilities each stage file declares, by stage name.
 - [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs): `tools`, the mapping of each capability to Claude Code tools.
 - [`api/proto/mintswarm/job/v1/permission.proto`](../../api/proto/mintswarm/job/v1/permission.proto): the permission request, its acknowledgement and answers, and the item rule, as messages; [The runner protocol](runner-protocol.md#permission-requests) describes them.
 
 Planned:
 
-- The stage frontmatter reader, moved into `crates/config` ([#1860](https://github.com/mintswarm/mintswarm/issues/1860)).
 - The ceiling and permission tree homes in `crates/config/src/homes.rs`, and `LocationReader::list` ([#1859](https://github.com/mintswarm/mintswarm/issues/1859)).
 - The policy build at pin, and `--settings` on the gate ([#1861](https://github.com/mintswarm/mintswarm/issues/1861)).
 - `domain::permissions::settings_check`, with its fact gathering beside `crates/core/src/keeper/checks.rs` ([#1862](https://github.com/mintswarm/mintswarm/issues/1862)).
@@ -26,12 +25,12 @@ Planned:
 
 ## Homes
 
-**Status** (planned, [#1859](https://github.com/mintswarm/mintswarm/issues/1859)).
+**Status** (planned, [#1859](https://github.com/mintswarm/mintswarm/issues/1859)). The reader of the interim stage-file source is built, in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs).
 
 | Content | Location | Path under the location | Owner (CODEOWNERS) |
 | --- | --- | --- | --- |
 | The ceiling | definitions | `ceiling.yaml` | maintainers only |
-| Agent capabilities (planned, [#1585](https://github.com/mintswarm/mintswarm/issues/1585); the interim stage-file source, [#1860](https://github.com/mintswarm/mintswarm/issues/1860)) | definitions | `pipelines/**` (agent `capabilities`), a pipeline pack, or until [#1415](https://github.com/mintswarm/mintswarm/issues/1415) `stages.md` and `stages/**` | as those files |
+| Agent capabilities (the agent key planned, [#1585](https://github.com/mintswarm/mintswarm/issues/1585); the interim stage-file source: reader built, its use by the policy planned with [#1861](https://github.com/mintswarm/mintswarm/issues/1861)) | definitions | `pipelines/**` (agent `capabilities`), a pipeline pack, or until [#1415](https://github.com/mintswarm/mintswarm/issues/1415) `stages.md` and `stages/**` | as those files |
 | Permission grants | settings | `permissions/<agent>/<capability>/<name>.yaml` | maintainers |
 | Other factory settings | settings | `settings.yaml`, `mappings/`, `trust.yaml`, `repository-settings/`; for this project the transitional `config.yaml` | as those files |
 
@@ -56,7 +55,7 @@ On GitHub, listing the permission tree reads only the `permissions/` subtree, re
 
 ## Agent capabilities
 
-**Status.** The four capability names `read`, `search`, `shell` and `edit` are built, and so is the policy's use of them. A pipeline agent declares them in its stage file's frontmatter `capabilities`, a `[ ]` list that the reader refuses when it is not a list, is empty or names an unknown capability. The runner maps each capability to Claude Code's tools: `read` to `Read`, `search` to `Grep` and `Glob`, `shell` to `Bash`, and `edit` to `Edit` and `Write`. The rest of this section is planned, each part with its issue.
+**Status.** The four capability names `read`, `search`, `shell` and `edit` are built, and so is the policy's use of them. A pipeline agent declares them in its stage file's frontmatter `capabilities`, a `[ ]` list that the reader refuses when it is not a list, is empty or names an unknown capability. The runner maps each capability to Claude Code's tools: `read` to `Read`, `search` to `Grep` and `Glob`, `shell` to `Bash`, and `edit` to `Edit` and `Write`. The reader of the interim source, `stage_capabilities`, is built too. The rest of this section is planned, each part with its issue, except where a part says it is built.
 
 | Capability | Claude Code tools | Codex |
 | --- | --- | --- |
@@ -68,7 +67,7 @@ On GitHub, listing the permission tree reads only the `permissions/` subtree, re
 The tools `BashOutput`, `KillShell` and `MultiEdit` are planned with [#1870](https://github.com/mintswarm/mintswarm/issues/1870), and the Codex column with [#1871](https://github.com/mintswarm/mintswarm/issues/1871). On Codex, `read` and `search` are always in effect.
 
 - **The agent key** (planned, [#1585](https://github.com/mintswarm/mintswarm/issues/1585)). `agents.<name>.capabilities` is a list of capability names, empty when absent; an unknown name or a duplicate is a phase 1 schema error. Once [#1415](https://github.com/mintswarm/mintswarm/issues/1415) lands, the agent key is the only source, and the policy switches to it.
-- **The interim source** (planned, [#1860](https://github.com/mintswarm/mintswarm/issues/1860)). Until then, the policy takes an agent's capabilities from its stage file's frontmatter, with the stage name as the agent name. The reader moves into `crates/config` with its rules kept, and goes away with `STAGE_FILES`.
+- **The interim source** (reader built; its use by the policy, at pin and in the gate, planned, [#1861](https://github.com/mintswarm/mintswarm/issues/1861)). Until then, the policy takes an agent's capabilities from its stage file's frontmatter, with the stage name as the agent name. The reader is `stage_capabilities` in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs), and goes away with `STAGE_FILES`.
 - **One type.** `Capability` in `domain::permissions` is the one type of the four names.
 - **The policy** gives each agent only the tools of the capabilities it declares, within the ceiling ([The effective policy](#the-effective-policy)).
 

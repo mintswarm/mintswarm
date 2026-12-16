@@ -71,7 +71,7 @@ pub use design::DesignData;
 pub use feedback_kinds::{ReviewResultData, SteerData, SteerSource};
 pub use frontmatter::{
     DataFrontmatter, Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_data,
-    read_kind,
+    read_data_beside_header, read_kind,
 };
 pub use gate_report::{GateReportData, GateReportEntry, GateReportStatus, GateReportVerdict};
 pub use handoff::{HandoffData, VerificationRow};

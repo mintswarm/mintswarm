@@ -134,7 +134,8 @@ mod mintswarm {
     pub mod control {
         /// Version 1 of the Control API contract (design #578, §6): the
         /// resources the reads return, `Project`, `Item`, `Pull`, `Job`,
-        /// `StageRun`, `Budget` and `Directive`, with their parts and enums
+        /// `StageRun`, `Budget`, `Directive` and `Warning`, with their
+        /// parts, references, details and enums
         /// (`resources.proto`); `ObserveService`, its requests and
         /// responses, `ItemView` and `JobClass` (`observe.proto`);
         /// `ControlService`, the directive calls of design #577, §6, with

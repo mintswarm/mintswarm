@@ -7,13 +7,15 @@
 //! - `rpc` names the list read, and `project` the project it read (empty for `ListProjects`);
 //! - `filter` is the hex SHA-256 of the read's canonical filter form ([`item_filter_form`],
 //!   [`pull_filter_form`], [`job_filter_form`], [`run_filter_form`],
-//!   [`directive_filter_form`]), so a token is refused under any other filter;
+//!   [`directive_filter_form`], [`warning_filter_form`]), so a token is refused under any other filter;
 //! - `after` is the cursor: `{ "u", "i" }` for items, `{ "u", "r", "n" }` for pulls,
 //!   `{ "p" }` for projects, `{ "j" }` for jobs, the job id, `{ "s", "a" }` for stage runs,
-//!   the start in integer microseconds and the attempt id, and `{ "r", "j" }` for directives,
-//!   a pending directive's rank or 0 for a held one, and the job id, `u` being integer
-//!   microseconds or `null`. A number above a `bigint`, a time a `timestamptz` cannot hold, or an empty attempt
-//!   id is refused, since no stored row has one.
+//!   the start in integer microseconds and the attempt id, `{ "r", "j" }` for directives,
+//!   a pending directive's rank or 0 for a held one, and the job id, and `{ "o", "w" }` for
+//!   warnings, the opening in integer microseconds and the warning's id, `u` being integer
+//!   microseconds or `null`. A number above a `bigint`, a time a `timestamptz` cannot hold, or
+//!   an empty attempt or warning id is refused, since no stored row has one. A warning's opening
+//!   may be any `bigint`: the warnings are paged in memory.
 //!
 //! The page size and the view are not bound: a client may change them between pages. The token
 //! is not signed: it names only where a page starts, and a forged one reads nothing the caller
@@ -25,7 +27,7 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{DirectiveFilter, JobFilter, RunFilter};
+use super::{DirectiveFilter, JobFilter, RunFilter, WarningFilter};
 use crate::item_dag::{ItemCursor, ItemFilter, PullCursor, PullFilter, micros};
 use crate::queue::RunCursor;
 use mintswarm_proto::control::v1 as pb;
@@ -59,6 +61,7 @@ pub(crate) enum Rpc {
     Jobs,
     StageRuns,
     Directives,
+    Warnings,
 }
 
 impl Rpc {
@@ -70,6 +73,7 @@ impl Rpc {
             Self::Jobs => "ListJobs",
             Self::StageRuns => "ListStageRuns",
             Self::Directives => "ListDirectives",
+            Self::Warnings => "ListWarnings",
         }
     }
 }
@@ -84,6 +88,7 @@ pub(crate) enum After {
     Job(i64),
     Run(RunCursor),
     Directive(DirectiveCursor),
+    Warning(WarningCursor),
 }
 
 /// Where a page of directives starts: after the directive of this rank and job. A pending
@@ -94,6 +99,15 @@ pub(crate) struct DirectiveCursor {
     pub(crate) rank: u32,
     /// The previous page's last job id.
     pub(crate) job: i64,
+}
+
+/// Where a page of warnings starts: after the warning of this opening and id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WarningCursor {
+    /// When the previous page's last warning opened, in integer microseconds.
+    pub(crate) opened_at: i64,
+    /// Its id, never empty.
+    pub(crate) id: String,
 }
 
 /// A token that is malformed, of an unknown version, or of another read, project or filter.
@@ -237,6 +251,18 @@ pub(crate) fn directive_filter_form(filter: &DirectiveFilter) -> Value {
     ])
 }
 
+/// The canonical form of a warning filter: the kinds sorted and once, and the unset plane-wide
+/// filter `null`.
+pub(crate) fn warning_filter_form(filter: &WarningFilter) -> Value {
+    sorted(vec![
+        (
+            "kinds",
+            set(filter.kinds.iter().map(|kind| kind.as_str_name())),
+        ),
+        ("plane_wide", json!(filter.plane_wide)),
+    ])
+}
+
 /// The hex SHA-256 of `form`'s JSON text.
 fn digest(form: &Value) -> String {
     Sha256::digest(form.to_string().as_bytes())
@@ -258,6 +284,7 @@ pub(crate) fn encode(rpc: Rpc, project: &str, form: &Value, after: &After) -> St
         After::Job(id) => json!({ "j": id }),
         After::Run(cursor) => json!({ "s": cursor.started_at, "a": cursor.attempt }),
         After::Directive(cursor) => json!({ "r": cursor.rank, "j": cursor.job }),
+        After::Warning(cursor) => json!({ "o": cursor.opened_at, "w": cursor.id }),
     };
     let record = sorted(vec![
         ("after", after),
@@ -355,6 +382,12 @@ pub(crate) fn decode(
                 .filter(|id| *id >= 0)
                 .ok_or(InvalidToken)?,
         }),
+        Rpc::Warnings => After::Warning(WarningCursor {
+            opened_at: after.get("o").and_then(Value::as_i64).ok_or(InvalidToken)?,
+            id: Some(text(after, "w")?)
+                .filter(|id| !id.is_empty())
+                .ok_or(InvalidToken)?,
+        }),
     })
 }
 
@@ -364,7 +397,7 @@ mod tests {
 
     use mintswarm_domain::item_dag::NodeKind;
     use mintswarm_domain::item_dag::pull::PullPhase;
-    use mintswarm_proto::control::v1::{DirectiveState, JobClass};
+    use mintswarm_proto::control::v1::{DirectiveState, JobClass, WarningKind};
     use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
 
     use super::*;
@@ -439,6 +472,22 @@ mod tests {
                 After::Run(RunCursor {
                     started_at: TIMESTAMPTZ_MAX_MICROS,
                     attempt: "0f".to_owned(),
+                }),
+            ),
+            (
+                Rpc::Warnings,
+                "p",
+                After::Warning(WarningCursor {
+                    opened_at: 5,
+                    id: "github_outage:1".to_owned(),
+                }),
+            ),
+            (
+                Rpc::Warnings,
+                "p",
+                After::Warning(WarningCursor {
+                    opened_at: i64::MAX,
+                    id: "field_drift:0f".to_owned(),
                 }),
             ),
         ]);
@@ -637,6 +686,39 @@ mod tests {
         ] {
             assert_eq!(result, Err(InvalidToken), "{what}");
         }
+        let warnings = |kinds: Vec<WarningKind>, plane_wide| {
+            warning_filter_form(&WarningFilter { kinds, plane_wide })
+        };
+        let unfiltered = warnings(Vec::new(), None);
+        let warning = |after: Value| {
+            decode(
+                &record("ListWarnings", &unfiltered, after),
+                Rpc::Warnings,
+                "p",
+                &unfiltered,
+            )
+        };
+        assert!(warning(json!({ "o": 1, "w": "x" })).is_ok());
+        for (what, result) in [
+            ("no opening", warning(json!({ "w": "x" }))),
+            ("null opening", warning(json!({ "o": null, "w": "x" }))),
+            ("empty id", warning(json!({ "o": 1, "w": "" }))),
+            ("no id", warning(json!({ "o": 1 }))),
+        ] {
+            assert_eq!(result, Err(InvalidToken), "{what}");
+        }
+        use WarningKind::{FieldDrift, GithubOutage};
+        assert_eq!(
+            digest(&warnings(
+                vec![GithubOutage, FieldDrift, GithubOutage],
+                None
+            )),
+            digest(&warnings(vec![FieldDrift, GithubOutage], None))
+        );
+        assert_ne!(
+            digest(&warnings(Vec::new(), Some(false))),
+            digest(&unfiltered)
+        );
         let token = encode(Rpc::Jobs, "p", &jobs, &After::Job(3));
         assert_eq!(
             decode(&token, Rpc::StageRuns, "p", &jobs),

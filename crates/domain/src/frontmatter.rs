@@ -24,6 +24,7 @@
 //! its data message alone. [`read_kind`] and [`Frontmatter::from_value`] refuse it with
 //! [`FrontmatterError::DataOnly`], which lists the kinds a stage may return, and [`read_data`]
 //! reads it for a kind the caller supplies into [`DataFrontmatter`], by the same rules.
+//! [`read_data_beside_header`] reads that data where the header's keys may stand beside it.
 //! `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema per kind under
 //! `api/schemas/runner/v1/frontmatter/`, and [`Frontmatter::from_value`] reads a kind's
 //! frontmatter by the same rules: snake_case keys, lower-case enum values, no other key at any
@@ -63,7 +64,7 @@ use crate::work::OutcomeStatus;
 
 mod data_only;
 
-pub use data_only::{DataFrontmatter, read_data};
+pub use data_only::{DataFrontmatter, read_data, read_data_beside_header};
 
 /// The frontmatter header: the proto `StageResult`'s fields but `outputs` and `round`, with the
 /// serde names `StageOutcome` uses.
@@ -111,7 +112,7 @@ pub struct Frontmatter<D = NoData> {
 pub enum FrontmatterError {
     /// The kind's documents carry no frontmatter.
     NoFrontmatter { kind: ArtefactKind },
-    /// The frontmatter is not a mapping.
+    /// The frontmatter, or a data-only document, is not a mapping.
     NotMapping,
     /// A string holds a carriage return or a line feed its rule refuses; `at` is its path, such
     /// as `$.questions[0].why`.
@@ -158,7 +159,7 @@ impl fmt::Display for FrontmatterError {
             Self::NoFrontmatter { kind } => {
                 write!(f, "a {} document carries no frontmatter", kind.as_str())
             }
-            Self::NotMapping => f.write_str("the frontmatter is not a mapping"),
+            Self::NotMapping => f.write_str("the YAML is not a mapping"),
             Self::LineBreak { at } => write!(f, "{at} holds a line break"),
             Self::Empty { at } => write!(f, "{at} is empty"),
             Self::Null { at } => write!(f, "{at} is null"),

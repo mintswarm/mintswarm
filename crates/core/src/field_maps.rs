@@ -11,7 +11,9 @@
 //!   role through the work item's pins and the blob store ([`PinnedLocations`]), with no host
 //!   call; a `WorkHead` role at the settings location's head, cached by commit and sha256. A
 //!   read under the row's sha256 is observed whatever its age; a newer read under another sha256
-//!   resets the row silently; an older one is evaluated alone and records nothing.
+//!   resets the row silently; an older one is evaluated alone and records nothing. An absent or
+//!   `off` entry gives no reading, and is tracked under a sha256 of its own, so turning a role
+//!   off closes its drift.
 //! - **Passive checks.** [`evaluate`] decides what one read or write result does to the row: the
 //!   findings it adds and reports once per sha256, what it clears under the ordering rule, the
 //!   role's state, and the reading the consumer uses. Transport errors give no finding.
@@ -159,6 +161,8 @@ pub struct DriftEntry {
     pub since_revision: u64,
     /// When the entry was first reported.
     pub reported_at: SystemTime,
+    /// When the entry was added or last came back.
+    pub opened_at: SystemTime,
     /// When the entry cleared; `None` while it is active.
     pub cleared_at: Option<SystemTime>,
 }
@@ -195,7 +199,7 @@ impl DriftEntry {
     }
 
     /// The entry as stored: `{finding, option, issue, issues, since_revision, reported_at,
-    /// cleared_at}`, times in whole microseconds since the Unix epoch.
+    /// opened_at, cleared_at}`, times in whole microseconds since the Unix epoch.
     pub fn to_json(&self) -> Value {
         json!({
             "finding": self.finding.as_str(),
@@ -207,11 +211,13 @@ impl DriftEntry {
             })).collect::<Vec<_>>(),
             "since_revision": self.since_revision,
             "reported_at": micros(self.reported_at),
+            "opened_at": micros(self.opened_at),
             "cleared_at": self.cleared_at.map(micros),
         })
     }
 
-    /// The entry stored as `value`.
+    /// The entry stored as `value`. One stored without `opened_at` reads as opened at its
+    /// `reported_at`.
     pub fn from_json(value: &Value) -> Result<Self, DecodeError> {
         let bad = |what: &str| DecodeError(format!("drift entry {what}: {value}"));
         let object = value.as_object().ok_or_else(|| bad("is not an object"))?;
@@ -257,15 +263,23 @@ impl DriftEntry {
                     .ok_or_else(|| bad("has a malformed cleared_at"))?,
             )),
         };
+        let reported_at =
+            from_micros(number("reported_at").ok_or_else(|| bad("has no reported_at"))?);
+        let opened_at = match object.get("opened_at") {
+            None | Some(Value::Null) => reported_at,
+            Some(at) => from_micros(
+                at.as_u64()
+                    .ok_or_else(|| bad("has a malformed opened_at"))?,
+            ),
+        };
         Ok(Self {
             finding,
             option,
             issue,
             issues,
             since_revision: number("since_revision").ok_or_else(|| bad("has no since_revision"))?,
-            reported_at: from_micros(
-                number("reported_at").ok_or_else(|| bad("has no reported_at"))?,
-            ),
+            reported_at,
+            opened_at,
             cleared_at,
         })
     }
@@ -318,9 +332,10 @@ pub struct FieldMapRow {
     /// Where the project record pointed the tracker when the entry was read: the settings
     /// location's repository and path and the tracker's mapping name ([`config_source`]).
     pub config_source: String,
-    /// The settings commit the entry was last read at.
+    /// The settings commit the row was last moved to.
     pub config_commit: RevId,
-    /// The time of the read point the entry was last read at.
+    /// The time of the read that last moved the row to its commit and source: the item's
+    /// `pinned_at` for a `PinnedBase` role, the clock reading for a `WorkHead` one.
     pub config_at: SystemTime,
     /// Raised on every change but a `checked_at` reading.
     pub revision: u64,
@@ -748,7 +763,7 @@ fn reading<S: Scale>(
 ///   option's findings; an issue that reads cleanly leaves the nameless entries, which clear when
 ///   their last issue leaves; an issue that no longer conflicts clears its `labels_conflict`.
 /// - **Adding.** A finding with no entry under its identity is added and reported. An active one
-///   is kept, a nameless one gaining the issue; a cleared one comes back silently.
+///   is kept, a nameless one gaining the issue; a cleared one comes back silently, opened anew.
 /// - **State.** `drifted` while any mapping finding is active; back to `unverified` when the last
 ///   one clears; `labels_conflict` never changes it.
 pub fn evaluate<S: Scale>(
@@ -826,6 +841,7 @@ pub fn evaluate<S: Scale>(
                     issues: if nameless { vec![mark()] } else { Vec::new() },
                     since_revision: since,
                     reported_at: now,
+                    opened_at: now,
                     cleared_at: None,
                 });
                 reported.push(Report {
@@ -842,6 +858,7 @@ pub fn evaluate<S: Scale>(
             Some(entry) => {
                 entry.cleared_at = None;
                 entry.since_revision = since;
+                entry.opened_at = now;
                 entry.issues = if nameless { vec![mark()] } else { Vec::new() };
             }
         }
@@ -1089,23 +1106,20 @@ async fn read_entry<R: Role, L: LocationReader>(
 
 /// How the row is moved, if at all, by a mapping read at `at` with `sha256` at `commit`, and how
 /// the mapping stands to it, by the sha-then-age rules: under the row's sha256 a mapping is
-/// tracked whatever its age, and moves the row's commit and source only when it is a newer
-/// `WorkHead` reading of another commit or source; under another sha256 a mapping no older than the row's resets it,
-/// and an older one is stale. A missing row is inserted.
+/// tracked whatever its age, and moves the row's commit, source and time when it was read at
+/// another commit or source and is no older than the row's; under another sha256 a mapping no
+/// older than the row's resets it, and an older one is stale. A missing row is inserted.
 fn standing(
     row: Option<&FieldMapRow>,
     sha256: &str,
     source: &str,
     commit: &RevId,
     at: SystemTime,
-    read_point: ReadPoint,
 ) -> (bool, Standing) {
     match row {
         None => (true, Standing::Tracked),
         Some(row) if row.config_sha256 == sha256 => (
-            read_point == ReadPoint::WorkHead
-                && (row.config_commit != *commit || row.config_source != source)
-                && at >= row.config_at,
+            (row.config_commit != *commit || row.config_source != source) && at >= row.config_at,
             Standing::Tracked,
         ),
         Some(row) if at >= row.config_at => (true, Standing::Tracked),
@@ -1131,14 +1145,54 @@ pub fn config_source(record: &ProjectRecord, tracker: &TrackerKey) -> Option<Str
     ))
 }
 
+/// The sha256 a row tracks for a role that is off, that of the JSON string `"off"`: an absent
+/// entry and every form of `off` give this one. A mapped entry is an object, so it never does.
+fn off_sha256() -> String {
+    entry_sha256(&json!("off"))
+}
+
+/// Tracks an off read of the role of `key`, made at `commit` at time `at`, as a mapping of its
+/// own: `row` moves as [`standing`] says, which resets a mapped row no newer than the read and so
+/// closes its drift. With no row it writes nothing, since there is no drift to close.
+async fn track_off(
+    maps: &PgFieldMaps,
+    key: &FieldMapKey,
+    row: Option<&FieldMapRow>,
+    source: Option<&str>,
+    commit: &RevId,
+    at: SystemTime,
+) -> Result<(), ResolveError> {
+    let Some(row) = row else {
+        return Ok(());
+    };
+    let source = tracked_source(source, &key.tracker)?;
+    let sha256 = off_sha256();
+    if standing(Some(row), &sha256, source, commit, at).0 {
+        maps.track_config(key, &sha256, source, commit, at).await?;
+    }
+    Ok(())
+}
+
+/// The source of tracker `tracker`'s mapping, which the record names once its mapping loaded.
+fn tracked_source<'a>(
+    source: Option<&'a str>,
+    tracker: &TrackerKey,
+) -> Result<&'a str, ResolveError> {
+    source.ok_or_else(|| ResolveError::Config(format!("the project has no tracker {tracker}")))
+}
+
 /// Resolves role `R`'s mapping on tracker `tracker` of `record` at its read point, and moves the
-/// row as the sha-then-age rules say. `None` when the entry is absent or `off`.
+/// row as the sha-then-age rules say. `None` when the entry is absent or `off`, once that is
+/// tracked too: a row under another sha256 no newer than the read is reset, which closes its
+/// drift, and a failed write fails the call. An off read with no row writes nothing.
 ///
 /// - `PinnedBase` reads through the work item `item`'s pins and `blobs` ([`PinnedLocations`]),
 ///   with no host call; its time is the item's `pinned_at`.
 /// - `WorkHead` reads the plane's clock, then the head of the settings location through `host`.
 ///   When the row's `config_commit` is that head and its `config_source` is what the record now
-///   decides ([`config_source`]), the entry comes from `blobs` under the row's sha256; otherwise it is read through `host`, and its canonical bytes are put in `blobs`.
+///   decides ([`config_source`]), a row tracking the role as off gives `None` at once, and any
+///   other gives the entry from `blobs` under its sha256. Otherwise the entry is read through
+///   `host`, and its canonical bytes are put in `blobs`.
 pub async fn resolve<R: Role, H: PinHost, B: BlobStore>(
     maps: &PgFieldMaps,
     pins: &PgPins,
@@ -1162,6 +1216,15 @@ pub async fn resolve<R: Role, H: PinHost, B: BlobStore>(
                 return Err(failure);
             }
             let Some((entry, map)) = read? else {
+                track_off(
+                    maps,
+                    &key,
+                    row.as_ref(),
+                    source.as_deref(),
+                    &commit,
+                    pinned_at,
+                )
+                .await?;
                 return Ok(None);
             };
             (row, entry, map, commit, pinned_at)
@@ -1177,6 +1240,7 @@ pub async fn resolve<R: Role, H: PinHost, B: BlobStore>(
             let cached = match row.as_ref().filter(|row| {
                 row.config_commit == head && Some(&row.config_source) == source.as_ref()
             }) {
+                Some(row) if row.config_sha256 == off_sha256() => return Ok(None),
                 Some(row) => blobs
                     .get(&row.config_sha256)
                     .await
@@ -1192,6 +1256,7 @@ pub async fn resolve<R: Role, H: PinHost, B: BlobStore>(
                     let Some((entry, map)) =
                         read_entry::<R, _>(&reads, record, tracker, &head).await?
                     else {
+                        track_off(maps, &key, row.as_ref(), source.as_deref(), &head, now).await?;
                         return Ok(None);
                     };
                     let bytes = canonical_entry(&entry);
@@ -1206,14 +1271,13 @@ pub async fn resolve<R: Role, H: PinHost, B: BlobStore>(
         }
     };
     let sha256 = entry_sha256(&entry);
-    // The mapping loaded, so the record names the tracker.
-    let source = source
-        .ok_or_else(|| ResolveError::Config(format!("the project has no tracker {tracker}")))?;
-    let (moves, standing) = standing(row.as_ref(), &sha256, &source, &commit, at, R::READ_POINT);
+    let source = tracked_source(source.as_deref(), tracker)?;
+    let (moves, standing) = standing(row.as_ref(), &sha256, source, &commit, at);
     if moves {
-        maps.track_config(&key, &sha256, &source, &commit, at)
+        maps.track_config(&key, &sha256, source, &commit, at)
             .await?;
     }
+    let source = source.to_owned();
     Ok(Some(Resolved {
         key,
         map,
@@ -1524,7 +1588,7 @@ mod tests {
     use mintswarm_domain::ids::IssueNumber;
     use serde_json::json;
 
-    use super::{DriftEntry, IssueMark, canonical_entry, entry_sha256};
+    use super::{DriftEntry, IssueMark, canonical_entry, entry_sha256, off_sha256};
 
     #[test]
     fn key_order_does_not_change_the_sha256() {
@@ -1557,6 +1621,7 @@ mod tests {
             }],
             since_revision: 3,
             reported_at: UNIX_EPOCH + Duration::from_micros(1_700_000_000_000_001),
+            opened_at: UNIX_EPOCH + Duration::from_micros(1_700_000_000_000_003),
             cleared_at: Some(UNIX_EPOCH + Duration::from_micros(1_700_000_000_000_002)),
         };
         assert_eq!(DriftEntry::from_json(&entry.to_json()).unwrap(), entry);
@@ -1567,6 +1632,7 @@ mod tests {
             issues: Vec::new(),
             since_revision: 1,
             reported_at: UNIX_EPOCH,
+            opened_at: UNIX_EPOCH,
             cleared_at: None,
         };
         assert_eq!(
@@ -1574,5 +1640,35 @@ mod tests {
             conflict
         );
         assert!(DriftEntry::from_json(&json!({"finding": "nope"})).is_err());
+    }
+
+    #[test]
+    fn an_entry_without_opened_at_opened_when_it_was_reported() {
+        let mut stored = json!({
+            "finding": "field_missing",
+            "since_revision": 1,
+            "reported_at": 5,
+        });
+        let reported = UNIX_EPOCH + Duration::from_micros(5);
+        for value in [None, Some(json!(null))] {
+            if let Some(value) = value {
+                stored["opened_at"] = value;
+            }
+            let entry = DriftEntry::from_json(&stored).unwrap();
+            assert_eq!((entry.reported_at, entry.opened_at), (reported, reported));
+        }
+        stored["opened_at"] = json!(7);
+        let entry = DriftEntry::from_json(&stored).unwrap();
+        assert_eq!(entry.opened_at, UNIX_EPOCH + Duration::from_micros(7));
+        for malformed in [json!("7"), json!(-7), json!(true), json!([])] {
+            stored["opened_at"] = malformed;
+            assert!(DriftEntry::from_json(&stored).is_err(), "{stored}");
+        }
+    }
+
+    #[test]
+    fn an_off_role_has_a_sha256_no_mapped_entry_gives() {
+        assert_eq!(canonical_entry(&json!("off")), b"\"off\"");
+        assert_ne!(off_sha256(), entry_sha256(&json!({"source": "off"})));
     }
 }

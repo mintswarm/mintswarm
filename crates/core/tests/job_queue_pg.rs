@@ -1,7 +1,8 @@
 //! The job queue in Postgres: the migration's tables, and `PgJobQueue`'s primitives against a
 //! real database: successors written by `complete`, blocking by failed and cancelled jobs,
 //! cycles, fences, work items deleted with their last job, the attempt log, the one clock and
-//! refused jobs.
+//! refused jobs. The revision facts' migration is refused on a database that has its table
+//! already, and the operator's undo file makes it apply there.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -11,7 +12,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_core::migrations;
+use mintswarm_core::migrations::{self, ApplyError};
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
@@ -2239,6 +2240,17 @@ const PIPELINE_RUNS_UP: &str =
 const PIPELINE_RUNS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261215093645_pipeline_runs.down.sql");
 
+/// The migration that adds the facts of a revision to `run_revisions`.
+const REVISION_FACTS: &str = "20261216152253_run_revision_facts";
+const REVISION_FACTS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216152253_run_revision_facts.up.sql");
+const REVISION_FACTS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216152253_run_revision_facts.down.sql");
+
+/// The file an operator runs to undo [`PIPELINE_RUNS_UP`], as `docs/architecture/job-queue.md`
+/// says.
+const UNDO_PIPELINE_RUNS: &str = include_str!("../operations/undo_pipeline_runs.sql");
+
 /// The migration that adds the job-log follower's checkpoint and the attempt log's job index.
 const JOB_LOG_FOLLOWER_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261216104722_job_log_follower.up.sql");
@@ -2353,6 +2365,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        REVISION_FACTS_DOWN,
+        "the revision facts' down migration",
+    )
+    .await;
     run_migration(
         &admin,
         ACCOUNT_NICKNAME_DOWN,
@@ -2550,8 +2568,303 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the account nickname's up migration",
     )
     .await;
+    run_migration(
+        &admin,
+        REVISION_FACTS_UP,
+        "the revision facts' up migration",
+    )
+    .await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
+}
+
+/// The tables the undo file drops.
+const ENGINE_TABLES: [&str; 8] = [
+    "pipeline_runs",
+    "run_frames",
+    "frame_counters",
+    "run_revisions",
+    "run_resources",
+    "run_limits",
+    "work_item_owner",
+    "pending_events",
+];
+
+/// Every row of every table of `mintswarm` but the engine's eight, each as its table's name and
+/// its JSON, sorted.
+async fn other_rows(admin: &Client) -> Vec<String> {
+    let tables = admin
+        .query(
+            "SELECT relname::text FROM pg_class \
+             WHERE relnamespace = 'mintswarm'::regnamespace AND relkind = 'r'",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    let mut rows = Vec::new();
+    for table in tables.iter().map(|row| row.get::<_, String>(0)) {
+        if ENGINE_TABLES.contains(&table.as_str()) {
+            continue;
+        }
+        let read = format!("SELECT row_to_json(t)::text FROM mintswarm.{table} t");
+        for row in admin
+            .query(&read, &[])
+            .await
+            .expect("the test database answers")
+        {
+            rows.push(format!("{table} {}", row.get::<_, String>(0)));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// The ledger's rows, each as its version and its JSON, the time it was applied included, by
+/// version.
+async fn ledger(admin: &Client) -> Vec<(String, String)> {
+    admin
+        .query(
+            "SELECT version, row_to_json(l)::text FROM mintswarm_migrations.ledger l \
+             ORDER BY version",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+/// A database as the version before the revision facts left it, with a row in several tables that
+/// are not the engine's.
+async fn before_revision_facts() -> (TestDatabase, Client) {
+    let (db, _) = pg::migrated_database(&tree_before(REVISION_FACTS))
+        .await
+        .expect("the test database is migrated up to the revision facts");
+    let admin = admin(&db).await;
+    admin
+        .batch_execute(
+            "INSERT INTO mintswarm.projects (project_id, name, weight, row_version) \
+             VALUES ('p', 'p', 1, 1); \
+             INSERT INTO mintswarm.priority_share (project_id, level) VALUES ('p', 'high'); \
+             INSERT INTO mintswarm.runners (runner_id, state, project_id, public_key) \
+             VALUES ('r', 'online', 'p', decode(repeat('ab', 32), 'hex')); \
+             INSERT INTO mintswarm.job_log (item_seq, runner_id, kind) \
+             VALUES (gen_random_uuid(), 'r', 'runner event')",
+        )
+        .await
+        .expect("the rows are stored");
+    insert_priority_row(&admin, 1, None, None, 1, None)
+        .await
+        .expect("a work item and its job are stored");
+    (db, admin)
+}
+
+/// A run in `pipeline_runs`.
+const ENGINE_RUN: &str = "INSERT INTO mintswarm.pipeline_runs \
+     (run_id, project_id, issue, pipeline, definitions_digest, program_sha256, trigger_kind, \
+     trigger_subject, status, admitted_at) \
+     VALUES (gen_random_uuid(), 'p', 1, 'implement', repeat('1', 64), repeat('2', 64), 'issue', \
+     '{}', 'active', now())";
+
+/// Runs the undo file as `psql` does, and gives the message it stops with, if any. `psql` ends its
+/// session then, which rolls back the open transaction.
+async fn undo(admin: &Client) -> Result<(), String> {
+    let Err(error) = admin.batch_execute(UNDO_PIPELINE_RUNS).await else {
+        return Ok(());
+    };
+    admin
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the transaction rolls back");
+    let error = error.as_db_error().expect("the database refuses");
+    assert_eq!(error.code(), &SqlState::RAISE_EXCEPTION, "{error:?}");
+    Err(error.message().to_owned())
+}
+
+#[tokio::test]
+async fn the_revision_facts_migration_reverts_to_the_tree_before_it() {
+    let (_before_db, before) = before_revision_facts().await;
+    let (_db, queue, admin) = setup().await;
+    let full = catalog_by_name(&admin).await;
+    for _ in 0..2 {
+        run_migration(
+            &admin,
+            REVISION_FACTS_DOWN,
+            "the revision facts' down migration",
+        )
+        .await;
+        assert_eq!(
+            catalog_by_name(&admin).await,
+            catalog_by_name(&before).await
+        );
+        run_migration(
+            &admin,
+            REVISION_FACTS_UP,
+            "the revision facts' up migration",
+        )
+        .await;
+        assert_eq!(catalog_by_name(&admin).await, full);
+    }
+    queue.schema_ready().await.expect("the schema is ready");
+}
+
+#[tokio::test]
+async fn the_narrowing_rule_refuses_the_revision_facts_where_the_table_exists() {
+    let (db, admin) = before_revision_facts().await;
+    admin
+        .batch_execute(&format!(
+            "{ENGINE_RUN}; \
+             INSERT INTO mintswarm.run_frames \
+             (frame_id, run_id, call_path, position, pass, status) \
+             SELECT gen_random_uuid(), run_id, 'root', 0, 1, 'active' \
+             FROM mintswarm.pipeline_runs; \
+             INSERT INTO mintswarm.run_revisions \
+             (run_id, frame_id, call_path, output, pass, kind, sha256, validity, recorded_at) \
+             SELECT run_id, frame_id, 'root/1', 'out', 1, 'plan', repeat('3', 64), 'valid', now() \
+             FROM mintswarm.run_frames"
+        ))
+        .await
+        .expect("a revision is stored");
+    let revisions = async || -> Vec<String> {
+        admin
+            .query(
+                "SELECT row_to_json(v)::text FROM mintswarm.run_revisions v",
+                &[],
+            )
+            .await
+            .expect("the test database answers")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    };
+    let before = (
+        catalog(&admin).await,
+        ledger(&admin).await,
+        revisions().await,
+        other_rows(&admin).await,
+    );
+    assert_eq!(before.2.len(), 1);
+
+    let refused = migrations::apply(db.config(), migrations::embedded()).await;
+    let Err(ApplyError::Narrowing { refusals }) = refused else {
+        panic!("the narrowing rule refuses the migration, not {refused:?}");
+    };
+    assert!(!refusals.is_empty());
+    for refusal in &refusals {
+        assert!(refusal.to_string().contains(REVISION_FACTS), "{refusal}");
+    }
+    let after = (
+        catalog(&admin).await,
+        ledger(&admin).await,
+        revisions().await,
+        other_rows(&admin).await,
+    );
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn after_the_undo_step_the_tree_applies_and_every_other_row_is_still_there() {
+    assert!(
+        UNDO_PIPELINE_RUNS.contains(PIPELINE_RUNS_DOWN),
+        "the undo file drops what the migration's down file drops"
+    );
+    let undone = [&REVISION_FACTS[..14], "20261215093645"];
+    let (_fresh_db, _, fresh) = setup().await;
+    let full = catalog(&fresh).await;
+
+    let (db, admin) = before_revision_facts().await;
+    let rows = other_rows(&admin).await;
+    for table in ["projects", "runners", "job_log", "work_items", "jobs"] {
+        assert!(
+            rows.iter().any(|row| row.starts_with(&format!("{table} "))),
+            "{table} holds a row"
+        );
+    }
+    let kept = async || -> Vec<(String, String)> {
+        let mut rows = ledger(&admin).await;
+        rows.retain(|(version, _)| !undone.contains(&version.as_str()));
+        rows
+    };
+    let others = kept().await;
+
+    // The first time it undoes the one migration, the second time the facts' migration too.
+    for round in 0..2 {
+        assert_eq!(undo(&admin).await, Ok(()), "round {round}");
+        assert_eq!(ledger(&admin).await, others, "round {round}");
+        assert_eq!(other_rows(&admin).await, rows, "round {round}");
+
+        // Run again, it says that there is nothing to undo and changes nothing.
+        let after = catalog(&admin).await;
+        let refused = undo(&admin).await.expect_err("nothing is left to undo");
+        assert!(refused.starts_with("nothing to undo"), "{refused}");
+        assert_eq!(catalog(&admin).await, after, "round {round}");
+        assert_eq!(ledger(&admin).await, others, "round {round}");
+
+        let outcome = migrations::apply(db.config(), migrations::embedded())
+            .await
+            .expect("the tree applies after the undo step");
+        let mut applied: Vec<&str> = outcome.applied.iter().map(|a| a.version.as_str()).collect();
+        applied.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(applied, undone, "round {round}");
+        assert_eq!(catalog(&admin).await, full, "round {round}");
+        assert_eq!(other_rows(&admin).await, rows, "round {round}");
+        assert_eq!(kept().await, others, "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn the_undo_step_refuses_while_an_engine_table_holds_a_row() {
+    let (_db, admin) = before_revision_facts().await;
+    let before = (catalog(&admin).await, ledger(&admin).await);
+    // The other three tables cannot hold a row without one in `pipeline_runs`.
+    for (table, insert) in [
+        ("pipeline_runs", ENGINE_RUN),
+        (
+            "run_resources",
+            "INSERT INTO mintswarm.run_resources \
+             (resource_id, project_id, issue, run_id, effect, resource, owner_kind, created_at) \
+             VALUES (gen_random_uuid(), 'p', 1, gen_random_uuid(), 'label', '{}', 'work_item', \
+             now())",
+        ),
+        (
+            "run_limits",
+            "INSERT INTO mintswarm.run_limits VALUES ('p', 'pr', 12, 'recovery', 1)",
+        ),
+        (
+            "work_item_owner",
+            "INSERT INTO mintswarm.work_item_owner \
+             VALUES ('p', 'work_item', 1, '', NULL, 1, now())",
+        ),
+        (
+            "pending_events",
+            "INSERT INTO mintswarm.pending_events \
+             VALUES (gen_random_uuid(), 'p', 'work_item', 1, '', 'comment', 'comment', '{}', \
+             now())",
+        ),
+    ] {
+        admin
+            .batch_execute(insert)
+            .await
+            .unwrap_or_else(|error| panic!("{table} takes a row: {error:?}"));
+        let refused = undo(&admin).await.expect_err(table);
+        assert!(refused.contains("holds a row"), "{table}: {refused}");
+        assert_eq!(
+            (catalog(&admin).await, ledger(&admin).await),
+            before,
+            "{table}"
+        );
+        let deleted = admin
+            .execute(&format!("DELETE FROM mintswarm.{table}"), &[])
+            .await
+            .expect("the test database answers");
+        assert_eq!(deleted, 1, "{table} still holds its row");
+    }
+    assert_eq!(
+        undo(&admin).await,
+        Ok(()),
+        "it runs once every one is empty"
+    );
 }
 
 #[tokio::test]

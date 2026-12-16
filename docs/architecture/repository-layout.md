@@ -69,7 +69,8 @@ mintswarm/
 │   ├── proto/              # protos and job rules
 │   ├── transcode/          # gRPC and HTTP JSON transcoder
 │   ├── core/               # control plane library
-│   │   └── migrations/     # append-only SQL migrations
+│   │   ├── migrations/     # append-only SQL migrations
+│   │   └── operations/     # SQL that operators run
 │   ├── server/             # `mintswarm-server` binary
 │   ├── board/              # read-only departures board service
 │   ├── runner/             # `mintswarm-runner` daemon, `tool pr-labels`, `tool gate-select`, `tool gate-launch`, `tool gate-paths`

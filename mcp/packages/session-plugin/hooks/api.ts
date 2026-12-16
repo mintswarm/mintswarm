@@ -53,8 +53,6 @@ export interface PendingLine {
   readonly text: string;
   /** Set while a submission holding the line is in flight. */
   readonly submitting?: boolean;
-  /** How many submissions holding the line were refused. */
-  readonly refused?: number;
 }
 
 /** One item on the session's attention list: something waiting on the maintainer. */
@@ -232,7 +230,7 @@ export interface Elements {
 }
 
 /**
- * The members of Claude Code's `$` the module calls, as the live check on 2.1.340 found them.
+ * The members of Claude Code's `$` the module calls, as the live checks up to 2.1.349 found them.
  * Claude Code supplies its own types for its `claude-code` module; they are not in this
  * repository, so the used surface is declared here.
  */
@@ -272,7 +270,13 @@ export interface Engine {
     run(request: { command: string; args?: string }): Promise<{ readonly text?: string }>;
   };
   readonly tool: { register(spec: ToolSpec): Promise<{ readonly tool: string }> };
-  readonly prompt: { submit(request: { text: string }): Promise<unknown> };
+  readonly prompt: {
+    /**
+     * Submits a prompt. With `wait: false` it enters the running turn at its next step, or starts
+     * a turn when the session is idle, and the call resolves as it enters.
+     */
+    submit(request: { text: string; wait: false }): Promise<unknown>;
+  };
   readonly ui: {
     /** Pins a status text; the module only ever clears it, passing `undefined`. */
     status(text: string | undefined): unknown;
@@ -293,6 +297,11 @@ export interface StartEvent {
 /** A `session.end` or `classic.SessionEnd` event. */
 export interface EndEvent {
   readonly reason?: string;
+}
+
+/** A `prompt.submit` event: a prompt on its way into the session, from any source. */
+export interface PromptEvent {
+  readonly origin?: unknown;
 }
 
 /** A `command.run` event. */
@@ -346,6 +355,7 @@ export interface On {
   (event: "session.start", hook: Hook<StartEvent>): void;
   (event: "classic.SessionStart", hook: Hook<unknown>): void;
   (event: "session.end" | "classic.SessionEnd", hook: Hook<EndEvent>): void;
+  (event: "prompt.submit", hook: Hook<PromptEvent>): void;
   (
     event: "command.run",
     matcher: { command: string },
