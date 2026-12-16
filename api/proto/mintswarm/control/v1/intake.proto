@@ -137,7 +137,9 @@ service IntakeService {
   }
 
   // Searches the project's tickets by title, so that a client can find one
-  // that already exists before it drafts another.
+  // that already exists before it drafts another. The tickets come in the order
+  // of `ListItems`: newest update on the tracker first, those whose update time
+  // the plane does not hold last, and then by number, highest first.
   //
   // Errors: `PROJECT_NOT_FOUND` (`NOT_FOUND`), `REQUEST_INVALID`
   // (`INVALID_ARGUMENT`), `PAGE_SIZE_INVALID` (`INVALID_ARGUMENT`),
@@ -211,13 +213,16 @@ enum TicketDraftState {
 }
 
 // A ticket the plane stores before it is filed. Its text is served whole,
-// never cut short, so a client can send back what it read.
+// never cut short, so a client can send back what it read. `kind`,
+// `components` and `labels` are served as the client sent them, unchecked, so
+// a reader treats them as untrusted too, though they are plain strings.
 message TicketDraft {
   // The draft's resource name, `projects/{project}/ticketDrafts/{draft}`.
   string name = 1;
   // The version of the draft, opaque; an update and a submit send it back.
   string etag = 2;
-  // The ticket's kind, a `tracker.kinds` name such as `implementation`.
+  // The ticket's kind, meant to be a `tracker.kinds` name such as
+  // `implementation`. Untrusted: served as the client sent it.
   string kind = 3;
   // The ticket's title.
   mintswarm.watch.v1.UntrustedText title = 4;
@@ -229,14 +234,16 @@ message TicketDraft {
   mintswarm.watch.v1.UntrustedText non_goals = 7;
   // The body's acceptance criteria, in order.
   repeated mintswarm.watch.v1.UntrustedText acceptance_criteria = 8;
-  // The ticket's components, names of the project config's `components`.
+  // The ticket's components, meant to be names of the project config's
+  // `components`. Untrusted: served as the client sent them.
   repeated string components = 9;
   // The number of the issue the ticket is filed under; unset for a top-level
   // ticket.
   optional uint64 parent = 10;
   // The numbers of the issues that block the ticket.
   repeated uint64 blocked_by = 11;
-  // Labels to add beside those of the components.
+  // Labels to add beside those of the components. Untrusted: served as the
+  // client sent them.
   repeated string labels = 12;
   // Whether the filed issue gets the `mintswarm` label; off by default.
   bool mintswarm_label = 13;
@@ -363,8 +370,8 @@ message ValidateTicketResponse {
 message SearchTicketsRequest {
   // The project, `projects/{project}`.
   string parent = 1;
-  // Only tickets whose title or short title contains this text. Bodies and
-  // comments are not searched.
+  // Only tickets whose title or short title contains this text, upper and lower
+  // case counting as the same. Bodies and comments are not searched.
   string query = 2;
   // Only tickets of one of these kinds.
   repeated ItemKind kinds = 3;

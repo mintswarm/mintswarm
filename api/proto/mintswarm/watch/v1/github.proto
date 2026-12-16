@@ -82,12 +82,14 @@ message IssueDependency {
   ItemRef blocking = 2;
 }
 
-// A string that someone outside the plane wrote: a title, a body, a label
-// name, a branch name or review text of a GitHub user, or the text of a ticket
-// draft, which a person or a session sends through the Control API. Every such
-// string that the plane serves travels in this type, so a client always knows
-// to treat it as untrusted. Logins and repository names are GitHub-constrained
-// identifiers and travel as plain strings.
+// A string that someone outside the plane wrote, marked so that a client knows
+// to treat it as untrusted, such as a title, a body or review text of a GitHub
+// user, a value of `GitHubWebhook.detail`, or the title and section text of a
+// ticket draft, which a person or a session sends through the Control API. The
+// type marks the fields that use it and says nothing of the others: some names
+// that people write, such as an item's labels or a draft's kind, components
+// and labels, travel as plain strings. Logins and repository names are
+// GitHub-constrained identifiers and travel as plain strings too.
 message UntrustedText {
   // The text, possibly cut short.
   string text = 1;
