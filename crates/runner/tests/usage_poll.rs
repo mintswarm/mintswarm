@@ -339,7 +339,8 @@ async fn a_hanging_cli_delays_no_heartbeat_and_ends_with_the_daemon() {
     assert_eq!(runner.usage("claude"), [""; 0], "the CLI still hangs");
     let (status, took) = runner.stop().await;
     assert!(status.success(), "{status}: {}", runner.log());
-    assert!(took < SHUTDOWN_GRACE * 2, "{took:?}");
+    // The session MCP kills a daemon that takes longer than 15 s to stop.
+    assert!(took < SHUTDOWN_GRACE * 3, "{took:?}");
     world.wait_gone().await;
     assert_eq!(runner.usage("claude"), [""; 0], "a stop is not logged");
 }

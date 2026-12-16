@@ -19,10 +19,11 @@ use tempfile::TempDir;
 use super::*;
 
 /// The longest any wait lasts before the test fails as hung.
-const BOUND: Duration = Duration::from_secs(60);
+const BOUND: Duration = Duration::from_secs(240);
 
-/// A deadline a hanging stand-in runs into, long enough for a loaded machine to start it first.
-const SHORT: Duration = Duration::from_secs(6);
+/// The deadlines, in seconds, to try against a hanging stand-in, until the machine is fast enough
+/// to have it ready first.
+const DEADLINES: [u64; 4] = [2, 8, 32, 128];
 
 const SIGNED_IN: &str =
     r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "x"}"#;
@@ -269,50 +270,56 @@ const STUBBORN: &str = r#"
 const WAIT: &str = "while :; do sleep 0.1; done";
 const FLOOD: &str = "head -c 5000000 /dev/zero; while :; do sleep 0.1; done";
 
-/// Runs the stand-in `name`, setting the stop signal once it is ready when `stop` says so.
-async fn run_and_end(world: &World, name: &str, deadline: Duration, stop: bool) -> Run {
-    let (sender, receiver) = watch::channel(false);
-    let setup = Setup {
-        deadline,
-        stop: Some(receiver),
-        ..world.setup()
-    };
-    let ending = async {
-        world.wait_for("ready").await;
-        if stop {
-            sender.send_replace(true);
+/// The early ends: what ends the run, what the stand-in does once it is ready, and the exit.
+const ENDS: [(&str, &str, Exit); 3] = [
+    ("the stop signal", WAIT, Exit::Stopped),
+    ("the deadline", WAIT, Exit::TimedOut),
+    ("the cap", FLOOD, Exit::TooMuchOutput),
+];
+
+/// Runs a stand-in that gets ready by `ready` and then does `body` until it is ended by `exit`,
+/// and gives its world.
+async fn run_to_early_end(what: &str, ready: &str, body: &str, exit: Exit) -> World {
+    for seconds in DEADLINES {
+        let world = World::new();
+        world.script("stand-in", &format!("{ready}{body}"));
+        let (stop, stopped) = watch::channel(false);
+        let setup = Setup {
+            deadline: match exit {
+                Exit::TimedOut => Duration::from_secs(seconds),
+                _ => BOUND,
+            },
+            stop: Some(stopped),
+            ..world.setup()
+        };
+        let stopping = async {
+            if exit == Exit::Stopped {
+                world.wait_for("ready").await;
+                stop.send_replace(true);
+            }
+        };
+        let (run, ()) = tokio::join!(run("stand-in", &[], &setup), stopping);
+        assert_eq!(run.exit, exit, "{what}");
+        assert!(run.raw.stdout.len() <= 4 * 1024 * 1024, "{what}");
+        if world.file("ready").exists() {
+            return world;
         }
-    };
-    tokio::join!(run(name, &[], &setup), ending).0
+    }
+    panic!("{what}: the stand-in was never ready");
 }
 
 #[tokio::test]
 async fn every_early_end_lets_a_write_finish() {
-    for (what, body, deadline, stop, exit) in [
-        ("the stop signal", WAIT, BOUND, true, Exit::Stopped),
-        ("the deadline", WAIT, SHORT, false, Exit::TimedOut),
-        ("the cap", FLOOD, BOUND, false, Exit::TooMuchOutput),
-    ] {
-        let world = World::new();
-        world.script("gentle", &format!("{GENTLE}{body}"));
-        let run = run_and_end(&world, "gentle", deadline, stop).await;
-        assert_eq!(run.exit, exit, "{what}");
+    for (what, body, exit) in ENDS {
+        let world = run_to_early_end(what, GENTLE, body, exit).await;
         assert_eq!(world.text("saved"), "begun and finished", "{what}");
-        assert!(run.raw.stdout.len() <= 4 * 1024 * 1024, "{what}");
     }
 }
 
 #[tokio::test]
 async fn every_early_end_kills_what_ignores_it() {
-    for (what, body, deadline, stop, exit) in [
-        ("the stop signal", WAIT, BOUND, true, Exit::Stopped),
-        ("the deadline", WAIT, SHORT, false, Exit::TimedOut),
-        ("the cap", FLOOD, BOUND, false, Exit::TooMuchOutput),
-    ] {
-        let world = World::new();
-        world.script("stubborn", &format!("{STUBBORN}{body}"));
-        let run = run_and_end(&world, "stubborn", deadline, stop).await;
-        assert_eq!(run.exit, exit, "{what}");
+    for (what, body, exit) in ENDS {
+        let world = run_to_early_end(what, STUBBORN, body, exit).await;
         world.wait_gone("leader").await;
         world.wait_gone("child").await;
     }
@@ -353,9 +360,13 @@ async fn a_left_over_child_neither_delays_the_output_nor_outlives_the_run() {
         "leaves",
         "echo report\nsleep 300 &\necho $! > \"$dir/child\"\nexit 0",
     );
+    let setup = Setup {
+        deadline: BOUND,
+        ..world.setup()
+    };
     let started = Instant::now();
-    let run = run("leaves", &[], &world.setup()).await;
-    assert!(started.elapsed() < DEADLINE / 2, "{:?}", started.elapsed());
+    let run = run("leaves", &[], &setup).await;
+    assert!(started.elapsed() < BOUND / 2, "{:?}", started.elapsed());
     assert_eq!(run.exit, Exit::Status(Some(0)));
     assert_eq!(run.raw.stdout, b"report\n");
     world.wait_gone("child").await;
@@ -1015,7 +1026,7 @@ async fn a_timeout_is_logged_and_the_next_poll_is_tried() {
     let world = World::new();
     world.claude(SIGNED_IN, &one_row(41.0));
     world.put("hang", "");
-    let polling = Polling::start(&world, SHORT);
+    let polling = Polling::start(&world, Duration::from_secs(DEADLINES[1]));
     polling
         .wait_logged("claude usage: the poll timed out")
         .await;

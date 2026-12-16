@@ -70,5 +70,10 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 axum = { workspace = true }
 tokio-rustls = { workspace = true }
 
+# Records the usage reports that `tests/usage_record.rs` checks; only the maintainer runs it.
+[[example]]
+name = "record_usage"
+path = "tests/harness/usage/record.rs"
+
 [lints]
 workspace = true
