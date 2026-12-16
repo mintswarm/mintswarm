@@ -438,6 +438,19 @@ fn a_file_outside_any_agent_is_tolerated() {
     assert_eq!(build.dropped, [path]);
 }
 
+/// Such a deny names no agent that it could guard, so it is reported and does not fail the pin.
+#[test]
+fn a_readable_deny_outside_any_agent_is_dropped_with_a_report() {
+    let path = "permissions/git-push--c32f2b1a66f8.yaml";
+    let build = Sources::new(Capability::ALL)
+        .file(path, Effect::Deny, "git push")
+        .build();
+    let error = only(&build, "UnreadableRule", path, None, true);
+    assert_eq!(error.effect, Some(Effect::Deny));
+    assert_eq!(build.dropped, [path]);
+    assert!(held(&build, Effect::Deny).is_empty());
+}
+
 #[test]
 fn a_grant_path_outside_permissions_is_never_tolerated() {
     for effect in [Effect::Deny, Effect::Allow] {

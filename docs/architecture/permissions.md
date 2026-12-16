@@ -227,7 +227,7 @@ Phase 9 of the loader keeps its checks on the definitions, `CapabilityBeyondCeil
 - any allow error, an unreadable file whose `effect` reads `allow` included;
 - `UnknownAgent` and `UnknownCapability`, whatever the file holds;
 - a deny that is `UndeclaredCapability`, `MisnamedRule` or `Redundant`;
-- an `UnreadableRule` for a file directly in `permissions/`, such as a README.
+- an `UnreadableRule` for a file directly in `permissions/`, whatever it holds: a README, and also a rule whose effect is `deny`.
 
 Not tolerated are `CapabilityBeyondCeiling`, a `BadMatcher` deny, an `UnreadableRule` of a known agent whose effect is `deny` or cannot be read, and any grant path outside `permissions/`, which only a caller's mistake produces: the caller strips the settings location's prefix from each path first.
 
@@ -235,7 +235,7 @@ Not tolerated are `CapabilityBeyondCeiling`, a `BadMatcher` deny, an `Unreadable
 
 - **The gate** has no diff, so tolerated grant errors are warnings there. Every other error is an error.
 - **The settings check** has the diff. Tolerated grant errors are errors on a PR that changes P, and warnings on a PR that changes only C or D. A merged C or D change that leaves them raises a [clean-up proposal](#clean-up-proposals).
-- **At pin:** `CapabilityBeyondCeiling` fails the pin permanently. Tolerated allows, and tolerated denies for unknown agents and capabilities, are dropped, each with a `grant_dropped` job-log event. So are unreadable allows and files directly in `permissions/`. `UndeclaredCapability`, `MisnamedRule` and `Redundant` denies are kept: a read deny guards search roots even when its agent declares only `search`. Of the grants, only a deny that may be lost fails the pin: a `BadMatcher` deny, an unreadable file of a known agent that may be a deny, and a grant path outside `permissions/`. A merge that the settings check did not pass reaches the pin under these same rules.
+- **At pin:** `CapabilityBeyondCeiling` fails the pin permanently. Tolerated allows, and tolerated denies for unknown agents and capabilities, are dropped, each with a `grant_dropped` job-log event. So are unreadable allows and files directly in `permissions/`. `UndeclaredCapability`, `MisnamedRule` and `Redundant` denies are kept: a read deny guards search roots even when its agent declares only `search`. Of the grants, these fail the pin: a `BadMatcher` deny, an unreadable file of a known agent that may be a deny, and a grant path outside `permissions/`. A deny directly in `permissions/` does not, although it is lost: its path names no agent, so it is dropped and reported like any other file there. A merge that the settings check did not pass reaches the pin under these same rules.
 
 **The policy blob.** `pin_item` loads the definitions and the ceiling through `load_project_config`, reads the permission tree at the settings commit, and builds the policy. It stores the policy in `mintswarm.blobs` under its RFC 8785 sha256, recorded with the item's pins. The policy has a `version`, and holds per agent its capabilities; its denies and allows, each with its source path and blob, the ceiling's citing its `job_config` row; and the ceiling's network grant and credential targets. The plane and the runner read the policy from this blob, which is the only pinned form of the grants.
 
