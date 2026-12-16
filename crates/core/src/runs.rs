@@ -45,6 +45,8 @@ mod sql;
     )
 )]
 mod transaction;
+#[cfg(all(test, feature = "pg-tests"))]
+mod transaction_test;
 
 use std::time::SystemTime;
 
