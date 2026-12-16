@@ -1,5 +1,6 @@
+import { readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   alive,
@@ -234,6 +235,30 @@ describe("the session MCP's lifetime", () => {
     expect(JSON.parse(started.text)).toMatchObject({ runner_version: "v3" });
     expect(alive(starts(main)[1]?.pid ?? 0)).toBe(false);
     await close(third);
+  });
+
+  it("keeps the new daemon at the next launch when its replacing server was killed", async () => {
+    const main = await tree({ version: "v1" });
+    const first = await spawnBundle(main.root);
+    await startDaemon(first, main);
+    writeBinary(main, { version: "v2", readyDelayMs: 2_000 });
+    // Never answered: the server is killed first.
+    void first.call("runner_restart");
+    await until(() => readMarker(main)["pid"] === starts(main)[1]?.pid, STOP_MS, "the new record");
+    first.child.kill("SIGKILL");
+    await first.exited;
+    const log = join(dirname(main.marker), "runner.log");
+    await until(() => readFileSync(log, "utf8").includes("running in"), STOP_MS, "the ready line");
+    const pid = starts(main)[1]?.pid ?? 0;
+    expect(readMarker(main)).toHaveProperty("replacing");
+
+    const next = await spawnBundle(main.root);
+    await until(() => !("replacing" in readMarker(main)), STOP_MS, "the mark's removal");
+    expect((await next.call("runner_start")).isError).toBe(false);
+    expect(launches(main)).toHaveLength(2);
+    expect(readMarker(main)["pid"]).toBe(pid);
+    expect(alive(pid)).toBe(true);
+    await close(next);
   });
 
   it("stops and restarts a new daemon whose replacing server was killed", async () => {

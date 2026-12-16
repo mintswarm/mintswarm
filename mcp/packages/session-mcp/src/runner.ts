@@ -147,10 +147,13 @@ export class RunnerProcess {
   start(): Promise<DaemonOutcome<StatusAnswer>> {
     return this.locked(async () => {
       const running = await this.status();
+      const record = readRecord(this.paths.marker);
       if (running.ok) {
+        if (record !== undefined && (await this.isReplaced(record))) {
+          this.write(record);
+        }
         return running;
       }
-      const record = readRecord(this.paths.marker);
       if (record?.replacing !== undefined) {
         return this.replace(record, this.paths.binary);
       }
@@ -191,14 +194,22 @@ export class RunnerProcess {
 
   /**
    * The check at launch. It finishes a replacement the record is marked with, with the binary the
-   * mark names. Otherwise it replaces a running recorded daemon that was started from this
+   * mark names, or only takes the mark off when the new daemon already answers. Otherwise it replaces a running recorded daemon that was started from this
    * server's binary when that binary's content has changed. In every other case, as when the
    * daemon has crashed or the binary cannot be read, it does nothing. A failure is one stderr line.
    */
   async checkAtLaunch(): Promise<void> {
+    // With no record there is nothing to check, and no lock file to make.
+    if (readRecord(this.paths.marker) === undefined) {
+      return;
+    }
     const outcome = await this.locked(async () => {
       const record = readRecord(this.paths.marker);
       if (record?.replacing !== undefined) {
+        if ((await this.isReplaced(record)) && (await this.status()).ok) {
+          this.write(record);
+          return undefined;
+        }
         return this.replace(record, record.replacing);
       }
       if (record?.binary !== this.paths.binary || processState(record) !== "running") {
@@ -264,6 +275,18 @@ export class RunnerProcess {
     });
     this.chain = run;
     return run;
+  }
+
+  /**
+   * Whether `record` still has its mark although it names the new daemon, as when the replacing
+   * server was killed: the daemon runs, from the marked binary with the content it has now.
+   */
+  private async isReplaced(record: DaemonRecord): Promise<boolean> {
+    return (
+      record.replacing === record.binary &&
+      processState(record) === "running" &&
+      (await binarySha256(record.binary).catch(() => undefined)) === record.binary_sha256
+    );
   }
 
   /** Writes `record`, marked with the `replacing` binary or with no mark. */

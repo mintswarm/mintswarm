@@ -190,6 +190,8 @@ describe("the session MCP's daemon lifecycle", () => {
       const main = await tree();
       expect(await launchCheck(await session(main))).toEqual([]);
       expect(launches(main)).toEqual([]);
+      // Not even the lock's file is made.
+      expect(existsSync(dirname(main.marker))).toBe(false);
     });
 
     it("leaves the daemon alone when the binary has the same content or is missing", async () => {
@@ -371,6 +373,18 @@ describe("the session MCP's daemon lifecycle", () => {
     expect(await launchCheck(await session(main))).toEqual([]);
     expect(starts(main).at(-1)?.version).toBe("v3");
     expect(readMarker(main)).not.toHaveProperty("replacing");
+  });
+
+  it("takes the mark off on runner_start when the new daemon already answers", async () => {
+    const main = await tree();
+    const mcp = await session(main);
+    const pid = await startDaemon(mcp, main);
+    const record = readMarker(main);
+    writeFileSync(main.marker, JSON.stringify({ ...record, replacing: main.binary }));
+    expect((await mcp.call("runner_start")).isError).toBe(false);
+    expect(readMarker(main)).toEqual(record);
+    expect(alive(pid)).toBe(true);
+    expect(launches(main)).toHaveLength(1);
   });
 
   describe("with a mark on a daemon that still runs, and a marked binary that cannot run", () => {
@@ -615,13 +629,15 @@ describe("the session MCP's daemon lifecycle", () => {
 
   it("stops a daemon with no ready line after the start timeout", async () => {
     const main = await tree({ readyDelayMs: 60_000 });
-    const mcp = await session(main, { startTimeoutMs: 8_000 });
+    const mcp = await session(main, { startTimeoutMs: 2_000 });
     expect(await mcp.call("runner_start")).toEqual({
       isError: true,
-      text: "the runner did not start: no ready line within 8 s",
+      text: "the runner did not start: no ready line within 2 s",
     });
-    expect(launches(main)).toHaveLength(1);
-    expect(alive(launches(main)[0]?.pid ?? 0)).toBe(false);
+    // The record, written at the spawn, names it however late the fake itself comes up.
+    const pid = readMarker(main)["pid"] as number;
+    expect(pid).toBeGreaterThan(0);
+    expect(alive(pid)).toBe(false);
   });
 
   it("answers a missing binary", async () => {
