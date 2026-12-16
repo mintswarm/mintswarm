@@ -109,11 +109,12 @@ impl PgJobQueue {
     /// `edges`, which are written before it goes. No attempt ends, so none is logged. Refuses a
     /// job that is gone, leased, cancelled or still blocked.
     ///
-    /// The job goes even when its `rerun` is set, where [`PgJobQueue::end_leased_in`] would
-    /// re-open it: a request coalesced into its last attempt goes with its payload. A caller that
-    /// wants the request kept re-opens the job with [`Attempts::Reset`] instead, or gives a
-    /// successor the payload. That successor cannot have the job's coalesce key, which the job
-    /// still holds when the successor is inserted.
+    /// Every request coalesced into the job goes with its payload. `rerun` marks only those merged
+    /// during an attempt, and the job goes even when it is set, where
+    /// [`PgJobQueue::end_leased_in`] would re-open it. A caller that must keep the requests of a
+    /// job with a coalesce key therefore, whatever `rerun` says, re-opens it with
+    /// [`Attempts::Reset`] instead, or gives a successor the payload. That successor cannot have
+    /// the job's coalesce key, which the job still holds when the successor is inserted.
     pub(crate) async fn end_unleased_in(
         tx: &LockedTx,
         job: &JobId,
