@@ -845,4 +845,118 @@ mod tests {
         );
         assert!(found.iter().all(|o| o.reach == Reach::Ordinary));
     }
+
+    /// Every slot but a call list and a trigger's limit chain, each with the calls of one call
+    /// site, and the order the walk visits them in.
+    #[test]
+    fn each_chain_of_a_site_and_of_its_action_has_its_slot_index_reach_and_order() {
+        let call = |name: &str| json!({ "call": "w", "as": name });
+        let mut own = worker();
+        own["outcome"] = json!({ "default": [call("own_default")], "done": [call("own_done")] });
+        own["on_status"] = json!({
+            "cannot_proceed": [call("own_cannot")], "failed": [call("own_failed")],
+        });
+        own["before"] = json!([call("own_before")]);
+        own["after"] = json!([call("own_after"), call("own_after_too")]);
+        own["rewind"] = json!([call("own_rewind")]);
+        let actions = json!({ "w": worker(), "own": own });
+        let pipelines = json!({
+            "p": {
+                "trigger": { "issue": { "type": "Task" } },
+                "calls": [{
+                    "call": "own",
+                    "outcome": {
+                        "default": [
+                            { "reset": { "call": "own", "rounds": "own" } },
+                            call("site_default"),
+                        ],
+                        "done": [call("site_done")],
+                    },
+                    "on_status": {
+                        "cannot_proceed": [call("site_cannot")], "failed": [call("site_failed")],
+                    },
+                    "rounds": [
+                        { "from": "own", "max": 1, "exceeded": [
+                            { "call": "post_comment", "before": [call("nested")] },
+                        ] },
+                        { "from": "own", "max": 2, "exceeded": [call("second_exceeded")] },
+                    ],
+                    "timeouts": [
+                        { "after": "1h", "then": [call("first_timeout")] },
+                        { "after": "2h", "then": [call("second_timeout")] },
+                    ],
+                    "before": [call("site_before")],
+                    "after": [call("site_after")],
+                }],
+            },
+        });
+        let ir = ir(actions, pipelines);
+        let found = occurrences(&ir);
+        let got: Vec<(String, Slot, usize, Reach)> = found
+            .iter()
+            .skip(1)
+            .map(|o| {
+                let holder = &found[o.holder.unwrap()].path;
+                assert_eq!(o.path.0[..holder.0.len()], holder.0[..], "{}", o.path);
+                let below: Vec<&str> = o.path.0[2..].iter().map(Name::as_str).collect();
+                (below.join("/"), o.slot.clone(), o.link, o.reach)
+            })
+            .collect();
+        use Reach::{Exceeded, Ordinary};
+        let expected = [
+            (
+                "site_default",
+                Slot::SiteOutcome(name("default")),
+                1,
+                Ordinary,
+            ),
+            ("site_done", Slot::SiteOutcome(name("done")), 0, Ordinary),
+            (
+                "site_failed",
+                Slot::SiteStatus(StatusKey::Failed),
+                0,
+                Ordinary,
+            ),
+            (
+                "site_cannot",
+                Slot::SiteStatus(StatusKey::CannotProceed),
+                0,
+                Ordinary,
+            ),
+            ("post_comment", Slot::Rounds(0), 0, Exceeded),
+            ("post_comment/nested", Slot::SiteBefore, 0, Exceeded),
+            ("second_exceeded", Slot::Rounds(1), 0, Exceeded),
+            ("first_timeout", Slot::Timeout(0), 0, Ordinary),
+            ("second_timeout", Slot::Timeout(1), 0, Ordinary),
+            ("site_before", Slot::SiteBefore, 0, Ordinary),
+            ("site_after", Slot::SiteAfter, 0, Ordinary),
+            (
+                "own_default",
+                Slot::ActionOutcome(name("default")),
+                0,
+                Ordinary,
+            ),
+            ("own_done", Slot::ActionOutcome(name("done")), 0, Ordinary),
+            (
+                "own_failed",
+                Slot::ActionStatus(StatusKey::Failed),
+                0,
+                Ordinary,
+            ),
+            (
+                "own_cannot",
+                Slot::ActionStatus(StatusKey::CannotProceed),
+                0,
+                Ordinary,
+            ),
+            ("own_before", Slot::ActionBefore, 0, Ordinary),
+            ("own_after", Slot::ActionAfter, 0, Ordinary),
+            ("own_after_too", Slot::ActionAfter, 1, Ordinary),
+            ("own_rewind", Slot::Rewind, 0, Ordinary),
+        ];
+        assert_eq!(
+            got,
+            expected.map(|(at, slot, link, reach)| (at.to_owned(), slot, link, reach))
+        );
+    }
 }
