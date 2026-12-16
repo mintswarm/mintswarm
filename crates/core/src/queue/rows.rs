@@ -173,6 +173,13 @@ pub(super) fn block_reason_name(reason: BlockReason) -> Result<&'static str, PgJ
     }
 }
 
+/// A block reason from its stored name; `BLOCK_REASON_UNSPECIFIED` is out of range.
+pub(super) fn block_reason(name: &str) -> Result<BlockReason, PgJobQueueError> {
+    BlockReason::from_str_name(name)
+        .filter(|reason| *reason != BlockReason::Unspecified)
+        .ok_or_else(|| out_of_range(format!("block reason {name:?}")))
+}
+
 /// A JSON value as text, for a `::text::jsonb` parameter.
 pub(super) fn json_text(value: &Value) -> String {
     value.to_string()
