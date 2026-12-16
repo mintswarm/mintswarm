@@ -88,7 +88,10 @@ mod mintswarm {
     pub mod job {
         /// Version 1 of the job vocabulary: `WorkItemKind`, `JobState`, `Event`,
         /// `EscalationCause`, `AssignReason`, `JobKind`, `InteractionKind`,
-        /// `Executor`, `JobStatus` and `BlockReason` (`job.proto`).
+        /// `Executor`, `JobStatus` and `BlockReason` (`job.proto`); and the
+        /// permission messages of design #630, §10: `PermissionRequest`, its
+        /// `PermissionAcknowledgement`, `PermissionAnswer` and the later
+        /// `PermissionAnswered`, with `ItemRule` (`permission.proto`).
         ///
         /// `Event` is a generic name; use it qualified, as `job::v1::Event`.
         pub mod v1 {

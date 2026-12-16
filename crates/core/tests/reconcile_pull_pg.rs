@@ -256,6 +256,7 @@ impl Fixture {
                         LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                         done.usage.clone(),
                         done.successors.clone(),
+                        None,
                     )
                     .await
                     .expect("the test store answers");

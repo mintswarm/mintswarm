@@ -21,6 +21,8 @@ The clients are generated from [`api/proto/mintswarm/control/v1`](../../api/prot
 
 `pnpm --dir mcp build` writes the bundle, `build/mcp/console-mcp/console-mcp.mjs`, the package's `bin`. A session starts it as a stdio MCP server in its project directory, with `MSW_PLANE_URL` set to the plane's API listener: a typical value is `http://127.0.0.1:8788`, the `--api-listen` default of `mintswarm-server serve`. The tools call the Control API at that address, as gRPC over HTTP/2, cleartext for `http` and TLS for `https`.
 
+The [session plugin](session-plugin.md) declares it as its `mintswarm-console` server, run by the plugin's launcher with `build/mcp/console-mcp/console-mcp.mjs`, from the plugin's root as in the plugin archive and else from the checkout, with `MSW_PLANE_URL` set in its `env` to the plugin's `plane_watch_url` option.
+
 `MSW_PLANE_URL` counts as unset when it is absent or empty, when it holds `${`, as a placeholder a launcher left unexpanded does, or when it is not an absolute `http` or `https` URL with a host. When it is unset, the console MCP writes one line to stderr, `console-mcp: MSW_PLANE_URL is unset or not an absolute http(s) URL`, without the value, and exits with 1 before it reads stdio.
 
 Otherwise it takes its working directory as the root and, in order:

@@ -622,3 +622,27 @@ export function maintainerComment(overrides: Partial<EventSpec> = {}): WatchEven
     ...overrides,
   });
 }
+
+/**
+ * The plane's `plane.directive_pending` event for an offered implement job on issue 7, shaped as
+ * `crates/core/src/watch/directive_pending.rs` builds it.
+ */
+export function directivePending(fields: Partial<WatchEventJson> = {}): WatchEventJson {
+  return {
+    id: "0190a5e8-0000-7000-8000-00000000000d",
+    cursor: "epoch.13",
+    kind: "plane.directive_pending",
+    subject: {
+      repository: "example/project",
+      itemKind: "ITEM_KIND_ISSUE",
+      number: "7",
+      url: "https://github.com/example/project/issues/7",
+      jobId: "42",
+    },
+    actor: { type: "ACTOR_TYPE_PLANE", class: "ACTOR_CLASS_PLANE" },
+    attributes: { job_kind: "JOB_KIND_IMPLEMENT", attempt: "2" },
+    summary: "plane.directive_pending example/project#7 JOB_KIND_IMPLEMENT attempt 2",
+    directivePending: {},
+    ...fields,
+  };
+}

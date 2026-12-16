@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import { COMMAND as ATTENTION } from "../hooks/attention";
 import {
   COMMAND,
+  DESCRIPTION,
   RELOAD,
   RELOADING,
+  USAGE,
   fromPerson,
   parse,
   runnerText,
@@ -30,12 +32,14 @@ async function started(setup: (engine: FakeEngine) => void = () => undefined) {
 }
 
 describe("the command's arguments", () => {
-  it("parses toasts|prompts on|off and no argument", () => {
+  it("parses toasts|prompts|directives on|off and no argument", () => {
     expect(parse("")).toEqual({ kind: "status" });
+    expect(parse("directives on")).toEqual({ kind: "set", setting: "directives", on: true });
+    expect(parse("Directives OFF")).toEqual({ kind: "set", setting: "directives", on: false });
     expect(parse("  ")).toEqual({ kind: "status" });
     expect(parse("prompts on")).toEqual({ kind: "set", setting: "prompts", on: true });
     expect(parse("Toasts  OFF")).toEqual({ kind: "set", setting: "toasts", on: false });
-    for (const wrong of ["prompts", "prompts maybe", "toasts on now", "all on"]) {
+    for (const wrong of ["prompts", "prompts maybe", "toasts on now", "all on", "directives"]) {
       expect(parse(wrong)).toEqual({ kind: "usage" });
     }
   });
@@ -45,6 +49,21 @@ describe("person-only", () => {
   it("registers /msw-events, /msw-attention and /msw-reload at the session's start", async () => {
     const { engine } = await started();
     expect(engine.registered).toEqual([COMMAND, ATTENTION, RELOAD]);
+  });
+
+  it("names the directives setting in its menu text, usage and argument hint", () => {
+    expect(DESCRIPTION).toContain('"directives on|off"');
+    expect(USAGE).toBe(`Usage: /${COMMAND} [toasts|prompts|directives on|off]`);
+  });
+
+  it("turns directives on and shows it in the status", async () => {
+    const { hooks, host, entry } = await started();
+    const answer = await hooks.command({ args: "directives on", origin: { kind: "human" } });
+    expect(answer.text).toBe("mintswarm: directives on for this session.");
+    expect(entry()?.directives).toBe(true);
+    expect(host.children).toHaveLength(1);
+    const text = (await hooks.command({ args: "", origin: { kind: "human" } })).text;
+    expect(text).toContain("toasts: off; prompts: off; directives: on");
   });
 
   it("changes a setting on the person's own input", async () => {
@@ -161,7 +180,7 @@ describe("the status", () => {
       engine.host.answers.push({ dropped: "busy" });
     });
     const text = (await hooks.command({ args: "", origin: { kind: "sdk" } })).text;
-    expect(text).toContain("toasts: off; prompts: on");
+    expect(text).toContain("toasts: off; prompts: on; directives: off");
     expect(text).toContain("listener: starting");
     expect(text).toMatch(/cursor: stored \d+ s ago/);
     expect(text).toContain("pending prompt lines: 2");

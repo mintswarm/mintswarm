@@ -5,7 +5,7 @@
     "plane_watch_url": {
       "type": "string",
       "title": "Plane watch URL",
-      "description": "The URL of the plane's event stream that the session's listener connects to.",
+      "description": "The plane's address: the event stream the session's listener connects to, and the Control API address the mintswarm-console server gets as MSW_PLANE_URL.",
       "default": "http://127.0.0.1:8788"
     }
   },
@@ -14,8 +14,20 @@
       "command": "node",
       "args": [
         "${CLAUDE_PLUGIN_ROOT}/launch.mjs",
-        "${CLAUDE_PROJECT_DIR}/build/mcp/session-mcp/index.mjs"
+        "build/mcp/session-mcp/index.mjs",
+        "${CLAUDE_PROJECT_DIR}"
       ]
+    },
+    "mintswarm-console": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/launch.mjs",
+        "build/mcp/console-mcp/console-mcp.mjs",
+        "${CLAUDE_PROJECT_DIR}"
+      ],
+      "env": {
+        "MSW_PLANE_URL": "${user_config.plane_watch_url}"
+      }
     }
   }
 }

@@ -22,9 +22,9 @@ use mintswarm_proto::job::counters::{Facts, ItemCounters, JobCounters, WorkItem}
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::{EscalationPayload, PlanInput, plan};
 use mintswarm_proto::job::queue::{
-    AssignSettings, AttemptFailure, Carry, Coalesced, Edge, EdgeEnd, Expiry, Fenced, Holder,
-    JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, RetrySettings,
-    ServiceScope, Successors, TakeFilter, Taken,
+    AssignSettings, AttemptFailure, Carry, Coalesced, Completed, Edge, EdgeEnd, Expiry, Fenced,
+    Holder, JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem,
+    RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1;
@@ -294,14 +294,16 @@ async fn complete_swaps_the_job_for_its_successors() {
                 repeat_after: None,
                 carry: None,
             },
+            None,
         )
         .await
         .unwrap();
-    let Fenced::Accepted(successors) = accepted else {
+    let Fenced::Accepted(completed) = accepted else {
         panic!("the fence matched");
     };
-    assert_eq!(successors.len(), 1);
-    let s = successors[0].clone();
+    assert!(completed.continued.is_empty());
+    assert_eq!(completed.successors.len(), 1);
+    let s = completed.successors[0].clone();
     assert_eq!(job_count(&admin, &a).await, 0);
     assert_eq!(
         count(
@@ -335,10 +337,11 @@ async fn complete_swaps_the_job_for_its_successors() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors::default(),
+            None,
         )
         .await
         .unwrap();
-    assert_eq!(accepted, Fenced::Accepted(Vec::new()));
+    assert_eq!(accepted, Fenced::Accepted(Completed::default()));
     assert!(
         open_since(&admin, &r).await > before,
         "R joined the open list again"
@@ -370,6 +373,7 @@ async fn complete_with_a_cycle_in_its_successors_changes_nothing() {
                 repeat_after: None,
                 carry: None,
             },
+            None,
         )
         .await;
     assert!(
@@ -618,6 +622,7 @@ async fn last_job_takes_its_work_item() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors::default(),
+            None,
         )
         .await
         .unwrap();
@@ -699,6 +704,7 @@ async fn complete_rolls_back_as_one_transaction() {
                 repeat_after: None,
                 carry: None,
             },
+            None,
         )
         .await;
     assert!(
@@ -771,6 +777,7 @@ async fn each_ended_attempt_logs_one_row() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             json!({"tokens": 1}),
             Successors::default(),
+            None,
         )
         .await
         .unwrap();
@@ -793,6 +800,7 @@ async fn each_ended_attempt_logs_one_row() {
                 LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                 Value::Null,
                 Successors::default(),
+                None,
             )
             .await
             .unwrap(),
@@ -1219,17 +1227,17 @@ async fn coalesce_onto_a_leased_job_sets_rerun_and_completion_reopens_it_once() 
 
     let done = LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded);
     let first = queue
-        .complete(taken.fence, done, Value::Null, Successors::default())
+        .complete(taken.fence, done, Value::Null, Successors::default(), None)
         .await
         .unwrap();
-    assert_eq!(first, Fenced::Accepted(vec![]));
+    assert_eq!(first, Fenced::Accepted(Completed::default()));
     assert_eq!(status(&admin, &id).await, JobStatus::Open.as_str_name());
     assert!(!payload(&admin, &id).await.1);
 
     let again = take(&queue, 1, LEASE).await.remove(0);
     assert_eq!(again.job.id, id);
     queue
-        .complete(again.fence, done, Value::Null, Successors::default())
+        .complete(again.fence, done, Value::Null, Successors::default(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1346,6 +1354,7 @@ async fn repeat_after_reopens_the_job_with_a_delayed_not_before() {
                 repeat_after: Some(repeat),
                 ..Successors::default()
             },
+            None,
         )
         .await
         .unwrap();
@@ -1580,6 +1589,7 @@ async fn a_plane_wide_job_has_no_project_and_logs_its_attempt_without_one() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1817,6 +1827,7 @@ async fn a_carried_rerun_keeps_the_base_and_the_new_keys() {
                 }),
                 ..Successors::default()
             },
+            None,
         )
         .await
         .unwrap();
@@ -1858,6 +1869,7 @@ async fn a_carried_repeat_with_no_change_leaves_exactly_the_base() {
                 }),
                 ..Successors::default()
             },
+            None,
         )
         .await
         .unwrap();
@@ -1885,6 +1897,7 @@ async fn a_carried_repeat_with_no_change_leaves_exactly_the_base() {
                 }),
                 ..Successors::default()
             },
+            None,
         )
         .await
         .unwrap();
@@ -1929,6 +1942,7 @@ async fn a_carried_repeat_keeps_a_key_changed_during_the_attempt() {
                 }),
                 ..Successors::default()
             },
+            None,
         )
         .await
         .unwrap();
@@ -1998,6 +2012,7 @@ async fn a_live_edge_end_on_a_deleted_job_is_skipped() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors::default(),
+            None,
         )
         .await
         .unwrap();
@@ -3445,12 +3460,16 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                           attempt, lease_epoch, executor, started_at, ended_at, outcome) \
                           VALUES ($1, $2, 1, $3, 'a', 1, 'plane:x', now(), now(), \
                           'ATTEMPT_OUTCOME_KIND_SUCCEEDED') RETURNING id";
-    // `reconcile_pull` and `priority_read` postdate the job kind names migration, which has no
-    // old name for them.
+    // The job kinds `reconcile_pull` and `priority_read` and the interaction kind `permission`
+    // postdate the job kind names migration, which has no old name for them.
     let kinds: Vec<Kind> = specified::<JobKind>()
         .filter(|kind| !matches!(kind, JobKind::ReconcilePull | JobKind::PriorityRead))
         .map(Kind::Job)
-        .chain(specified::<InteractionKind>().map(Kind::Interaction))
+        .chain(
+            specified::<InteractionKind>()
+                .filter(|kind| !matches!(kind, InteractionKind::Permission))
+                .map(Kind::Interaction),
+        )
         .collect();
     let mut jobs = Vec::new();
     let mut attempts = Vec::new();

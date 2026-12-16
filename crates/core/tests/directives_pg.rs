@@ -9,8 +9,14 @@
 //! row; repeats, refusals and replays record none and change nothing; renewals are scoped to
 //! the caller's fences; releases fail the job retryably under its kind's retries, or are refused
 //! when the fence or holder does not match; an unrenewed lease expires and its job is offered
-//! again; and a `published` release is `UNIMPLEMENTED`. Every test inserts its own jobs, and
-//! the assign passes run with no runner, or with runners the test registers.
+//! again; and a `published` release is `UNIMPLEMENTED`.
+//!
+//! `JobQueue::complete` with `continue_for`: the completing session is granted the ready
+//! successor runner jobs of its item that no live runner fits, charged as a take, and nothing
+//! else; a fitting, blocked, probing, foreign-harness, delayed or plane successor is left to the
+//! assign pass; a complete without the option grants nothing, one naming another session is
+//! stale, and a continued grant raises no `plane.directive_pending`. Every test inserts its own
+//! jobs, and the assign passes run with no runner, or with runners the test registers.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -29,17 +35,21 @@ use mintswarm_core::registry::RegistryError;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_core::watch::ProjectAdmission;
+use mintswarm_core::watch::pending_events;
 use mintswarm_domain::hosting::GitHost;
-use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
-use mintswarm_domain::plane::{HarnessInfo, Heartbeat, RunnerInfo, RunnerMode, RunnerState};
+use mintswarm_domain::ids::{
+    AttemptId, ConsoleSessionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
+};
+use mintswarm_domain::plane::{Fence, HarnessInfo, Heartbeat, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AssignSettings, Edge, Holder, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
-    TakeFilter,
+    AssignSettings, Completed, ContinueFor, Edge, EdgeEnd, Fenced, Holder, JobQueue, LoggedOutcome,
+    NewEdge, NewJob, NewJobScope, NewWorkItem, OfferTake, RetrySettings, Successors, TakeFilter,
 };
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind, WorkItemKind};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use prost::Message;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -1393,4 +1403,320 @@ async fn published_release_is_unimplemented() {
         "the lease stays renewable: {renewed:?}"
     );
     assert_eq!(actions(&admin).await, 1);
+}
+
+// `complete` with `continue_for`.
+
+/// The grant settings of a continued grant to `session`.
+fn continue_for(session: &str) -> ContinueFor {
+    ContinueFor {
+        session: ConsoleSessionId(session.to_owned()),
+        lease: LEASE,
+        retries: settings(),
+        liveness: LEASE,
+    }
+}
+
+/// A plan job of the work item of `issue` that [`SESSION`] holds, with its fence.
+async fn session_held(queue: &PgJobQueue, admin: &Client, issue: u64) -> (JobId, Fence) {
+    let job = insert(queue, runner_job(issue, JobKind::Plan, 0, json!({}))).await;
+    let attempt = format!("attempt-{}", job.0);
+    hold(admin, &job, SESSION, &attempt).await;
+    let fence = Fence {
+        attempt: AttemptId(attempt),
+        lease_epoch: LeaseEpoch(1),
+    };
+    (job, fence)
+}
+
+/// Completes the attempt of `fence` as succeeded, with `successors` and `continue_for`.
+async fn complete(
+    queue: &PgJobQueue,
+    fence: Fence,
+    successors: Successors,
+    continue_for: Option<ContinueFor>,
+) -> Fenced<Completed> {
+    queue
+        .complete(
+            fence,
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
+            Value::Null,
+            successors,
+            continue_for,
+        )
+        .await
+        .expect("the queue answers")
+}
+
+/// The accepted completion of `completed`.
+fn accepted(completed: Fenced<Completed>) -> Completed {
+    match completed {
+        Fenced::Accepted(completed) => completed,
+        Fenced::Stale => panic!("the fence matched"),
+    }
+}
+
+/// The ids of the continued grants, sorted.
+fn continued_ids(completed: &Completed) -> Vec<JobId> {
+    let mut ids: Vec<JobId> = completed
+        .continued
+        .iter()
+        .map(|taken| taken.job.id.clone())
+        .collect();
+    ids.sort_by_key(key);
+    ids
+}
+
+/// Asserts `job` is open with no lease.
+async fn assert_open(admin: &Client, job: &JobId) {
+    let (status, holder, ..) = job_row(admin, job).await;
+    assert_eq!(status, "JOB_STATUS_OPEN", "{job:?} stays open");
+    assert_eq!(holder, None, "{job:?} is leased by no one");
+}
+
+/// The setup of the first criterion: a session-held plan job of item 1, a review job of item 1
+/// that only it blocks, and its complete's successors, a plan job of item 1 and one of item 2.
+/// Gives the held job's fence, the waiting job and the successors.
+async fn grant_setup(queue: &PgJobQueue, admin: &Client) -> (Fence, JobId, Successors) {
+    let (completed, fence) = session_held(queue, admin, 1).await;
+    let waiting = insert(queue, runner_job(1, JobKind::Review, 0, json!({}))).await;
+    queue
+        .link(Edge {
+            blocked: waiting.clone(),
+            blocker: completed,
+            reason: BlockReason::Pipeline,
+        })
+        .await
+        .expect("the queue answers");
+    let successors = Successors {
+        jobs: vec![
+            runner_job(1, JobKind::Plan, 0, json!({})),
+            runner_job(2, JobKind::Plan, 0, json!({})),
+        ],
+        ..Successors::default()
+    };
+    (fence, waiting, successors)
+}
+
+#[tokio::test]
+async fn continue_for_grants_a_successor_no_runner_fits() {
+    let (_db, queue, service, admin) = setup().await;
+    let (fence, waiting, successors) = grant_setup(&queue, &admin).await;
+
+    let completed =
+        accepted(complete(&queue, fence, successors, Some(continue_for(SESSION))).await);
+    let [same_item, other_item] = completed.successors.as_slice() else {
+        panic!("two successors: {completed:?}");
+    };
+    let mut expected = vec![same_item.clone(), waiting.clone()];
+    expected.sort_by_key(key);
+    assert_eq!(
+        continued_ids(&completed),
+        expected,
+        "the item-1 successor and the job the complete unblocked are granted"
+    );
+    for taken in &completed.continued {
+        let lease = taken.job.lease.as_ref().expect("a granted lease");
+        assert_eq!(
+            lease.holder,
+            Holder::Session(ConsoleSessionId(SESSION.to_owned()))
+        );
+        let (status, holder, attempt, epoch, _) = job_row(&admin, &taken.job.id).await;
+        assert_eq!(status, "JOB_STATUS_LEASED");
+        assert_eq!(holder, Some(format!("session:{SESSION}")));
+        assert_eq!(attempt, Some(taken.fence.attempt.0.clone()));
+        assert_eq!(epoch, i64::try_from(taken.fence.lease_epoch.0).unwrap());
+    }
+    assert_open(&admin, other_item).await;
+
+    let mut held: Vec<String> = list(&service)
+        .await
+        .directives
+        .iter()
+        .filter(|directive| directive.state() == pb::DirectiveState::Held)
+        .map(|directive| directive.job.as_ref().expect("a job").job.clone())
+        .collect();
+    held.sort_by_key(|id| id.parse::<i64>().unwrap());
+    assert_eq!(
+        held,
+        expected.iter().map(|id| id.0.clone()).collect::<Vec<_>>(),
+        "the grants are listed held"
+    );
+}
+
+#[tokio::test]
+async fn continue_for_leaves_a_fitting_successor_to_the_assign_pass() {
+    let (_db, queue, _service, admin) = setup().await;
+    let (_, fence) = session_held(&queue, &admin, 1).await;
+    join(&queue, "r1", "claude").await;
+    let successors = Successors {
+        jobs: vec![runner_job(1, JobKind::Plan, 0, json!({}))],
+        ..Successors::default()
+    };
+
+    let completed =
+        accepted(complete(&queue, fence, successors, Some(continue_for(SESSION))).await);
+    assert!(completed.continued.is_empty(), "a runner fits it");
+    let successor = completed.successors[0].clone();
+    assert_open(&admin, &successor).await;
+    let (assigned, raised) = assign_with_runners(&queue).await;
+    assert_eq!(assigned, [(successor, "r1".to_owned())]);
+    assert!(raised.is_empty());
+}
+
+#[tokio::test]
+async fn continue_for_grants_no_blocked_probing_or_foreign_harness_successor() {
+    let (_db, queue, _service, admin) = setup().await;
+    let (_, fence) = session_held(&queue, &admin, 1).await;
+    let plain = runner_job(1, JobKind::Plan, 0, json!({}));
+    let blocked = runner_job(1, JobKind::Review, 0, json!({}));
+    let probing = runner_job(1, JobKind::Analyse, 0, json!({ "probes": ["gpu"] }));
+    let codex = runner_job(1, JobKind::Design, 0, json!({ "harness": "codex" }));
+    let plane = NewJob {
+        executor: Executor::Plane,
+        ..runner_job(1, JobKind::Assess, 0, json!({}))
+    };
+    let delayed = NewJob {
+        delay: Duration::from_secs(3600),
+        ..runner_job(1, JobKind::Decompose, 0, json!({}))
+    };
+    let successors = Successors {
+        jobs: vec![plain, blocked, probing, codex, plane, delayed],
+        edges: vec![NewEdge {
+            blocked: EdgeEnd::New(1),
+            blocker: EdgeEnd::New(0),
+            reason: BlockReason::Pipeline,
+        }],
+        ..Successors::default()
+    };
+
+    let completed =
+        accepted(complete(&queue, fence, successors, Some(continue_for(SESSION))).await);
+    let ids = completed.successors.clone();
+    assert_eq!(
+        continued_ids(&completed),
+        [ids[0].clone()],
+        "only the plain successor is granted"
+    );
+    for left in &ids[1..] {
+        assert_open(&admin, left).await;
+    }
+}
+
+#[tokio::test]
+async fn continued_grant_charges_as_a_take() {
+    let (_grant_db, grant_queue, _, grant_admin) = setup().await;
+    let (_take_db, take_queue, _, take_admin) = setup().await;
+    let entry = || Successors {
+        jobs: vec![runner_job(1, JobKind::Implement, 2, json!({}))],
+        ..Successors::default()
+    };
+
+    let (_, fence) = session_held(&grant_queue, &grant_admin, 1).await;
+    let granted =
+        accepted(complete(&grant_queue, fence, entry(), Some(continue_for(SESSION))).await);
+    assert_eq!(granted.continued.len(), 1, "the entry is granted");
+
+    let (_, fence) = session_held(&take_queue, &take_admin, 1).await;
+    let completed = accepted(complete(&take_queue, fence, entry(), None).await);
+    let job = completed.successors[0].clone();
+    assert!(
+        assign(&take_queue).await.contains(&job),
+        "{job:?} is offered"
+    );
+    let taken = take_queue
+        .take_offered(
+            job,
+            Holder::Session(ConsoleSessionId(SESSION.to_owned())),
+            LEASE,
+            settings(),
+        )
+        .await
+        .expect("the queue answers");
+    assert!(matches!(taken, OfferTake::Granted(_)), "{taken:?}");
+
+    let charged = share(&grant_admin).await;
+    assert_eq!(
+        charged,
+        share(&take_admin).await,
+        "the same charge as a take"
+    );
+    let high = charged
+        .iter()
+        .find(|(level, ..)| level == "high")
+        .expect("the high level is saved");
+    assert!(
+        high.1 > 0 && high.2,
+        "the grant is charged to high: {high:?}"
+    );
+}
+
+#[tokio::test]
+async fn complete_without_continue_for_grants_nothing() {
+    let (_db, queue, _service, admin) = setup().await;
+    let (fence, waiting, successors) = grant_setup(&queue, &admin).await;
+
+    let completed = accepted(complete(&queue, fence, successors, None).await);
+    assert!(completed.continued.is_empty());
+    assert_eq!(completed.successors.len(), 2);
+    for job in completed.successors.iter().chain([&waiting]) {
+        assert_open(&admin, job).await;
+    }
+    assert!(share(&admin).await.is_empty(), "nothing is charged");
+}
+
+#[tokio::test]
+async fn continue_for_naming_another_session_is_stale() {
+    let (_db, queue, _service, admin) = setup().await;
+    let (fence, waiting, successors) = grant_setup(&queue, &admin).await;
+    let jobs = || async {
+        admin
+            .query_one("SELECT count(*) FROM mintswarm.jobs", &[])
+            .await
+            .expect("the test database answers")
+            .get::<_, i64>(0)
+    };
+    let before = jobs().await;
+
+    let completed = complete(&queue, fence, successors, Some(continue_for(OTHER_SESSION))).await;
+    assert_eq!(completed, Fenced::Stale);
+    assert_eq!(jobs().await, before, "nothing is written");
+    assert_eq!(
+        blockers(&admin, &waiting).await,
+        (0, 1),
+        "the job stays blocked"
+    );
+}
+
+#[tokio::test]
+async fn continued_grant_raises_no_directive_pending() {
+    let (_db, queue, _service, admin) = setup().await;
+    let (fence, _, successors) = grant_setup(&queue, &admin).await;
+    let completed =
+        accepted(complete(&queue, fence, successors, Some(continue_for(SESSION))).await);
+    let granted = continued_ids(&completed);
+    assert_eq!(granted.len(), 2);
+
+    let raised = assign(&queue).await;
+    assert_eq!(
+        raised,
+        [completed.successors[1].clone()],
+        "only the item-2 successor is held back by capacity"
+    );
+    let events = pending_events(&queue, &GitHost::default(), &raised, &settings())
+        .await
+        .expect("the queue answers");
+    assert_eq!(events.len(), 1);
+    for job in &granted {
+        assert!(
+            events
+                .iter()
+                .all(|event| !event.delivery.contains(&format!(":{}:", job.0))),
+            "no event for the granted job {job:?}"
+        );
+    }
+    let none = pending_events(&queue, &GitHost::default(), &granted, &settings())
+        .await
+        .expect("the queue answers");
+    assert!(none.is_empty(), "a granted job gives no event: {none:?}");
 }

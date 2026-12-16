@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ProjectFacts, WatchEventJson } from "../hooks/api";
 import {
+  DIRECTIVE_ASK,
   RESUBMIT_NOTE,
   batchText,
   digestToast,
@@ -13,7 +14,7 @@ import {
   toastText,
 } from "../hooks/render";
 import { decide } from "../hooks/rules";
-import { maintainerComment, webhook } from "./fake-mod";
+import { directivePending, maintainerComment, webhook } from "./fake-mod";
 
 const SENTINEL = "UNTRUSTED-SENTINEL";
 const facts: ProjectFacts = {
@@ -263,5 +264,42 @@ describe("a merge refusal's prompt line", () => {
     expect(line).not.toContain(SENTINEL);
     expect(line).not.toContain("mintswarm/7-");
     expect(line.split("\n")).toHaveLength(1);
+  });
+});
+
+describe("a pending directive's prompt line", () => {
+  it("shows the rule, the summary, the job kind, the attempt, the subject, the id and the ask", () => {
+    const event = directivePending();
+    const decision = decide(event, facts);
+    expect(decision.rule).toBe("directive-pending");
+    const line = promptLine(event, decision);
+    expect(line).toContain(
+      "- directive-pending: plane.directive_pending example/project#7 JOB_KIND_IMPLEMENT attempt 2",
+    );
+    expect(line).toContain("by ? (PLANE)");
+    expect(line).toContain("job_kind JOB_KIND_IMPLEMENT");
+    expect(line).toContain("attempt 2");
+    expect(line).toContain("url https://github.com/example/project/issues/7");
+    expect(line).toContain("id 0190a5e8-0000-7000-8000-00000000000d");
+    expect(line).toContain(DIRECTIVE_ASK);
+    expect(line).toContain("directive_list");
+    expect(line).toContain("directive_acknowledge");
+    expect(line.split("\n")).toHaveLength(1);
+  });
+
+  it("leaves a job kind or attempt of another form out of the line", () => {
+    const event = directivePending({
+      attributes: { job_kind: `${SENTINEL} <b>`, attempt: "2; rm -rf" },
+    });
+    const line = promptLine(event, decide(event, facts));
+    expect(line).not.toContain(SENTINEL);
+    expect(line).not.toContain("job_kind");
+    expect(line).not.toContain("rm -rf");
+    expect(line).toContain(DIRECTIVE_ASK);
+  });
+
+  it("never asks for directives on another rule's line", () => {
+    const event = maintainerComment();
+    expect(promptLine(event, decide(event, facts))).not.toContain(DIRECTIVE_ASK);
   });
 });

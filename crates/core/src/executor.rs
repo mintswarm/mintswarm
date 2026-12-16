@@ -607,6 +607,7 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                     LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                     done.usage,
                     done.successors,
+                    None,
                 )
                 .await
             {

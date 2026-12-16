@@ -207,7 +207,16 @@ impl ControlService {
         state: pb::DirectiveState,
         now: SystemTime,
     ) -> pb::Directive {
-        directive_resource(row, state, 0, model_of(row), &self.retries, &self.git, now)
+        directive_resource(
+            row,
+            state,
+            0,
+            model_of(row),
+            false,
+            &self.retries,
+            &self.git,
+            now,
+        )
     }
 
     /// Runs `body` in one locked transaction and ends it as the body says: committed with the

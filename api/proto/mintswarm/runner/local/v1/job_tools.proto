@@ -6,7 +6,8 @@ package mintswarm.runner.local.v1;
 // directory, for the job MCP, the session MCP and `tool job-agent` (design
 // #1106, §6). It saves and recalls memories, binds a job's stages to the
 // memory store's revision, reports the project's facts and the runner's
-// status, and passes a job branch's pushed heads to the plane.
+// status, passes a job branch's pushed heads to the plane, and decides and
+// requests a stage's permissions (#630 design §9).
 //
 // It is versioned like the runner protocol: methods, fields and enum values
 // are added, never renumbered, and a breaking change gets a `v2/` package
@@ -14,9 +15,10 @@ package mintswarm.runner.local.v1;
 //
 // Binding. A bound call carries the metadata `x-mintswarm-job: <job id>` and
 // `x-mintswarm-step: <step>`. Each value is one path component under the
-// `RepoKey` rules. The metadata applies to `SaveMemory` and `Recall` only;
-// `BindStage`, `EndJob`, `ProjectFacts`, `Status` and `ReportPush` ignore it,
-// and `BindStage` and `EndJob` take the job in their requests.
+// `RepoKey` rules. The metadata applies to `SaveMemory`, `Recall`,
+// `DecidePermission` and `RequestPermission`; `BindStage`, `EndJob`,
+// `ProjectFacts`, `Status` and `ReportPush` ignore it, and `BindStage` and
+// `EndJob` take the job in their requests.
 //
 // A malformed value, a job without a step, or a step without a job is
 // refused with `INVALID_ARGUMENT`. A job with no record, an unreadable record,
@@ -25,7 +27,15 @@ package mintswarm.runner.local.v1;
 // another job than its file's, or has a pin that is not a full commit id. A
 // record file that cannot be read because of a file error is `INTERNAL`. A
 // call with neither key is unbound: `Recall` reads the store's head, and
-// `SaveMemory` records `session` as its provenance.
+// `SaveMemory` records `session` as its provenance. `DecidePermission` and
+// `RequestPermission` refuse an unbound call with `INVALID_ARGUMENT`.
+//
+// Planned (#1870): for `DecidePermission` and `RequestPermission`, the daemon
+// reads the bound attempt's `StageJob`, which it records beside the job
+// record. The harness is `StageJob.harness`, and the agent is the one the
+// pinned definitions give `StageJob.stage`. A bound job with no recorded stage
+// job, or a bound step that differs from `StageJob.stage`, is refused with
+// `FAILED_PRECONDITION`.
 service JobToolsService {
   // Saves one memory, used by both MCPs. The memory output check runs first;
   // a memory that fails it is answered `refused` with its reason, not with an
@@ -87,6 +97,28 @@ service JobToolsService {
   // `HelloAccepted` is `owner_name`; `UNAVAILABLE`, with the plane's detail,
   // when the daemon is not connected or the plane did not record the report.
   rpc ReportPush(ReportPushRequest) returns (ReportPushResponse);
+
+  // Decides one tool call of a bound stage under its pinned policy and item
+  // rules, used by `tool permission-hook` (#630 design §9): `allow`, `deny`
+  // with the trace, or `ask`. The daemon, not the hook, reads the call, and
+  // an unreachable socket is read by the hook as `deny`.
+  //
+  // Errors: `INVALID_ARGUMENT` for an unbound call or a tool input that is not
+  // JSON; `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `INTERNAL` for the
+  // binding metadata and the job's record, as the service says.
+  rpc DecidePermission(DecidePermissionRequest) returns (DecidePermissionResponse);
+
+  // Asks the plane about one tool call the policy asks about, used by the job
+  // MCP's `permission_prompt` tool (#630 design §9). The daemon sends a
+  // `PermissionRequest` on its `Connect` stream and waits for the plane's
+  // acknowledgement: an immediate answer is returned, and "job opened" is
+  // answered `suspend`, unless a kept worker gets the later answer first.
+  //
+  // Errors: `INVALID_ARGUMENT` for an unbound call or a tool input that is not
+  // JSON; `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `INTERNAL` for the
+  // binding metadata and the job's record, as the service says;
+  // `UNAVAILABLE` when the daemon is not connected to the plane.
+  rpc RequestPermission(RequestPermissionRequest) returns (RequestPermissionResponse);
 }
 
 // The scope of a memory: the whole project, one stage, or one component.
@@ -282,3 +314,71 @@ enum PlaneConnectionState {
   // The `Connect` stream is not open.
   PLANE_CONNECTION_STATE_DISCONNECTED = 2;
 }
+
+// One tool call to decide, as the harness gives it.
+message DecidePermissionRequest {
+  // The tool's name, as the harness names it, such as `Bash`.
+  string tool_name = 1;
+  // The call's input, as JSON text.
+  string tool_input = 2;
+}
+
+// The decision on one tool call.
+message DecidePermissionResponse {
+  // Exactly one decision.
+  oneof decision {
+    // The call runs.
+    PermissionAllow allow = 1;
+    // The call is refused.
+    PermissionDeny deny = 2;
+    // The harness asks: the call goes to `RequestPermission`.
+    PermissionAsk ask = 3;
+  }
+}
+
+// An allowed tool call; it has no fields.
+message PermissionAllow {}
+
+// A denied tool call.
+message PermissionDeny {
+  // The decision's trace, rendered as text: the rule that denies the call.
+  string trace = 1;
+}
+
+// A tool call the policy asks about; it has no fields.
+message PermissionAsk {}
+
+// One tool call the policy asks about, as the harness's prompt gives it.
+message RequestPermissionRequest {
+  // The tool's name, as the harness names it, such as `Bash`.
+  string tool_name = 1;
+  // The call's input, as JSON text.
+  string tool_input = 2;
+  // The harness's id for the call.
+  string call_id = 3;
+  // The harness's raw suggestions, as JSON text; empty when there are none.
+  string suggestions = 4;
+}
+
+// The answer to a permission request, as the prompt tool returns it.
+message RequestPermissionResponse {
+  // Exactly one outcome.
+  oneof outcome {
+    // The call runs; an allow similar answers `allow` too.
+    PermissionAllow allow = 1;
+    // The call is refused.
+    PermissionReject reject = 2;
+    // The plane opened an interaction job: the prompt tool ends the turn, and
+    // the runner suspends the attempt.
+    PermissionSuspend suspend = 3;
+  }
+}
+
+// A rejected tool call.
+message PermissionReject {
+  // The person's message for the agent, when the reject has one.
+  optional string message = 1;
+}
+
+// A suspended tool call; it has no fields.
+message PermissionSuspend {}

@@ -8,6 +8,12 @@ use std::collections::BTreeMap;
 
 use mintswarm_proto::check::{Receive, ReceiveError, Rule};
 use mintswarm_proto::common::v1::Secret;
+use mintswarm_proto::job::v1::{
+    ItemRule, ItemRuleEffect, ItemRuleKind, PermissionAcknowledgement, PermissionAnswer,
+    PermissionAnswered, PermissionDecision, PermissionJobOpened, PermissionRequest, ShellCommand,
+    ShellCommands, ShellRedirection, ShellRedirectionOperator, item_rule,
+    permission_acknowledgement, permission_request,
+};
 use mintswarm_proto::opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest;
 use mintswarm_proto::opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest;
 use mintswarm_proto::prost_types::{Duration, Timestamp};
@@ -24,15 +30,16 @@ use mintswarm_proto::runner::v1::{
     HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
     HelloRepository, InputRef, KeepRoundKind, KeepRoundParameters, LandingFactsParameters, Lease,
     LeaseState, LoadSummary, MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork,
-    OpenPullRequestBinding, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress,
+    OpenPullRequestBinding, PermissionChangeDelete, PermissionChangeFile,
+    PermissionChangeParameters, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress,
     ProjectRepository, PushBinding, PushParameters, PutBlobHeader, PutBlobRequest, PutBlobResponse,
     Reauthenticate, Reauthenticated, RecordPut, RegisterRequest, RegisterResponse, Repository,
     Resend, RunnerEvent, RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob,
     StageResult, StageStatus, StatBlobsRequest, StatBlobsResponse, StepJob, StepKind,
     SuspendReason, Telemetry, Usage, Warning, assignment, connect_request, connect_response,
     credential_request, credential_response, credential_target, directive, get_blob_response,
-    hello_ack, lease_state, probe_result, progress, put_blob_request, runner_event, step_job,
-    usage,
+    hello_ack, lease_state, permission_change_file, probe_result, progress, put_blob_request,
+    runner_event, step_job, usage,
 };
 
 const REQUEST: &str = "mintswarm.runner.v1.ConnectRequest";
@@ -380,6 +387,117 @@ fn stage_job() -> StageJob {
         artefact: ArtefactKind::Handoff.into(),
         round: 1,
         inputs: vec![input()],
+        policy_sha256: sha(),
+        item_rules: vec![prefix_allow(), raw_deny()],
+    }
+}
+
+/// A `prefix` item rule that allows `cargo test`.
+fn prefix_allow() -> ItemRule {
+    ItemRule {
+        kind: ItemRuleKind::Prefix.into(),
+        target: Some(item_rule::Target::Matcher("cargo test".to_owned())),
+        effect: ItemRuleEffect::Allow.into(),
+    }
+}
+
+/// An `exact` item rule with `effect`.
+fn exact_rule(effect: ItemRuleEffect) -> ItemRule {
+    ItemRule {
+        kind: ItemRuleKind::Exact.into(),
+        target: Some(item_rule::Target::Matcher("make check".to_owned())),
+        effect: effect.into(),
+    }
+}
+
+/// A `raw` item rule that denies a command by its digest.
+fn raw_deny() -> ItemRule {
+    ItemRule {
+        kind: ItemRuleKind::Raw.into(),
+        target: Some(item_rule::Target::Digest(sha())),
+        effect: ItemRuleEffect::Deny.into(),
+    }
+}
+
+/// A permission request of one simple command with a redirection.
+fn permission_request() -> PermissionRequest {
+    PermissionRequest {
+        request_id: "p1".to_owned(),
+        job_id: "j1".to_owned(),
+        attempt_id: "a1".to_owned(),
+        lease_epoch: 1,
+        agent: "implement".to_owned(),
+        command_sha256: sha(),
+        redacted: false,
+        suggestion: Some("cargo test".to_owned()),
+        trace: "no grant matches `cargo test`".to_owned(),
+        command: Some(permission_request::Command::Commands(ShellCommands {
+            commands: vec![ShellCommand {
+                argv: vec!["cargo".to_owned(), "test".to_owned()],
+                redirections: vec![ShellRedirection {
+                    fd: Some(2),
+                    operator: ShellRedirectionOperator::Output.into(),
+                    target: "build/log".to_owned(),
+                }],
+                unquoted_glob: false,
+            }],
+        })),
+    }
+}
+
+/// A permission request of an `Unclassified` command.
+fn unclassified_request() -> PermissionRequest {
+    PermissionRequest {
+        suggestion: None,
+        command: Some(permission_request::Command::UnclassifiedText(
+            "for f in *; do echo $f; done".to_owned(),
+        )),
+        ..permission_request()
+    }
+}
+
+/// A permission request whose command the scrubber redacted.
+fn redacted_request() -> PermissionRequest {
+    PermissionRequest {
+        redacted: true,
+        suggestion: None,
+        command: Some(permission_request::Command::RedactedText(
+            "curl -H 'Authorization: [redacted]' https://example.com".to_owned(),
+        )),
+        ..permission_request()
+    }
+}
+
+/// An answer with `decision`, no message, and `rule`.
+fn answer(decision: PermissionDecision, rule: Option<ItemRule>) -> PermissionAnswer {
+    PermissionAnswer {
+        decision: decision.into(),
+        message: None,
+        rule,
+    }
+}
+
+/// An immediate answer to `p1`.
+fn immediate(answer: PermissionAnswer) -> ConnectResponse {
+    response(connect_response::Body::PermissionAcknowledgement(
+        PermissionAcknowledgement {
+            request_id: "p1".to_owned(),
+            result: Some(permission_acknowledgement::Result::Answer(answer)),
+        },
+    ))
+}
+
+/// The later answer to `p1`, an allow similar.
+fn permission_answered() -> PermissionAnswered {
+    PermissionAnswered {
+        request_id: "p1".to_owned(),
+        job_id: "j1".to_owned(),
+        attempt_id: "a1".to_owned(),
+        lease_epoch: 1,
+        answer: Some(answer(
+            PermissionDecision::AllowSimilar,
+            Some(prefix_allow()),
+        )),
     }
 }
 
@@ -427,6 +545,33 @@ fn keep_round_parameters() -> KeepRoundParameters {
     }
 }
 
+fn permission_change_parameters() -> PermissionChangeParameters {
+    PermissionChangeParameters {
+        authorisation_id: "c1".to_owned(),
+        remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
+        base_branch: "mintswarm-settings".to_owned(),
+        location_path: String::new(),
+        head_branch: "mintswarm-permission-change/c1".to_owned(),
+        login: "zmij".to_owned(),
+        files: vec![
+            PermissionChangeFile {
+                path: "permissions/implement/shell/allow/cargo-test.yaml".to_owned(),
+                change: Some(permission_change_file::Change::Content(
+                    b"matcher: cargo test\n".to_vec(),
+                )),
+                base_blob: None,
+            },
+            PermissionChangeFile {
+                path: "permissions/implement/shell/allow/cargo.yaml".to_owned(),
+                change: Some(permission_change_file::Change::Delete(
+                    PermissionChangeDelete {},
+                )),
+                base_blob: Some(commit()),
+            },
+        ],
+    }
+}
+
 fn landing_facts_parameters() -> LandingFactsParameters {
     LandingFactsParameters {
         remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
@@ -463,6 +608,10 @@ fn kinds_with_parameters() -> Vec<(StepKind, step_job::Parameters)> {
         (
             StepKind::LandingFacts,
             step_job::Parameters::LandingFacts(landing_facts_parameters()),
+        ),
+        (
+            StepKind::PermissionChange,
+            step_job::Parameters::PermissionChange(permission_change_parameters()),
         ),
     ]
 }
@@ -702,6 +851,13 @@ fn every_request() -> Vec<ConnectRequest> {
             metrics: Some(ExportMetricsServiceRequest::default()),
         })),
         request(connect_request::Body::HeadPushed(head_pushed())),
+        request(connect_request::Body::PermissionRequest(
+            permission_request(),
+        )),
+        request(connect_request::Body::PermissionRequest(
+            unclassified_request(),
+        )),
+        request(connect_request::Body::PermissionRequest(redacted_request())),
     ]
 }
 
@@ -836,6 +992,28 @@ fn every_response() -> Vec<ConnectResponse> {
             recorded: false,
             detail: "no such repository".to_owned(),
         })),
+        immediate(answer(
+            PermissionDecision::Allow,
+            Some(exact_rule(ItemRuleEffect::Allow)),
+        )),
+        immediate(PermissionAnswer {
+            message: Some("use the gates instead".to_owned()),
+            ..answer(PermissionDecision::Reject, Some(raw_deny()))
+        }),
+        immediate(answer(PermissionDecision::Reject, None)),
+        response(connect_response::Body::PermissionAcknowledgement(
+            PermissionAcknowledgement {
+                request_id: "p1".to_owned(),
+                result: Some(permission_acknowledgement::Result::JobOpened(
+                    PermissionJobOpened {
+                        job_id: "j9".to_owned(),
+                    },
+                )),
+            },
+        )),
+        response(connect_response::Body::PermissionAnswered(
+            permission_answered(),
+        )),
     ];
     out.extend(
         directives()
@@ -1420,6 +1598,20 @@ fn each_envelope_with_a_default_body_case_returns_without_a_panic() {
             )),
             ..CredentialRequest::default()
         }),
+        Req::PermissionRequest(PermissionRequest::default()),
+        Req::PermissionRequest(PermissionRequest {
+            command: Some(permission_request::Command::Commands(ShellCommands {
+                commands: vec![ShellCommand {
+                    redirections: vec![ShellRedirection::default()],
+                    ..ShellCommand::default()
+                }],
+            })),
+            ..PermissionRequest::default()
+        }),
+        Req::PermissionRequest(PermissionRequest {
+            command: Some(permission_request::Command::RedactedText(String::new())),
+            ..PermissionRequest::default()
+        }),
     ] {
         let _ = request(body).receive();
     }
@@ -1447,6 +1639,37 @@ fn each_envelope_with_a_default_body_case_returns_without_a_panic() {
         Res::CredentialResponse(CredentialResponse {
             result: Some(credential_response::Result::Denied(Denied::default())),
             ..CredentialResponse::default()
+        }),
+        Res::ClaimResult(ClaimResult {
+            assignments: vec![Assignment {
+                work: Some(assignment::Work::Stage(StageJob {
+                    item_rules: vec![ItemRule::default()],
+                    ..StageJob::default()
+                })),
+                ..Assignment::default()
+            }],
+            ..ClaimResult::default()
+        }),
+        Res::PermissionAcknowledgement(PermissionAcknowledgement::default()),
+        Res::PermissionAcknowledgement(PermissionAcknowledgement {
+            result: Some(permission_acknowledgement::Result::Answer(
+                PermissionAnswer {
+                    rule: Some(ItemRule::default()),
+                    ..PermissionAnswer::default()
+                },
+            )),
+            ..PermissionAcknowledgement::default()
+        }),
+        Res::PermissionAcknowledgement(PermissionAcknowledgement {
+            result: Some(permission_acknowledgement::Result::JobOpened(
+                PermissionJobOpened::default(),
+            )),
+            ..PermissionAcknowledgement::default()
+        }),
+        Res::PermissionAnswered(PermissionAnswered::default()),
+        Res::PermissionAnswered(PermissionAnswered {
+            answer: Some(PermissionAnswer::default()),
+            ..PermissionAnswered::default()
         }),
     ] {
         let _ = response(body).receive();
@@ -1938,6 +2161,7 @@ fn parameters_name(case: &step_job::Parameters) -> &'static str {
         step_job::Parameters::Commit(_) => "commit",
         step_job::Parameters::KeepRound(_) => "keep_round",
         step_job::Parameters::LandingFacts(_) => "landing_facts",
+        step_job::Parameters::PermissionChange(_) => "permission_change",
     }
 }
 
@@ -2798,4 +3022,538 @@ fn a_head_recorded_needs_its_id() {
             detail: String::new(),
         },
     )));
+}
+
+const PERMISSION_REQUEST: &str = "body.permission_request";
+
+/// Refuses `m`, sent as a permission request, at `field` with `rule`.
+fn refused_permission_request(m: PermissionRequest, field: &str, rule: Rule) {
+    refused(
+        request(connect_request::Body::PermissionRequest(m)).receive(),
+        REQUEST,
+        &format!("{PERMISSION_REQUEST}.{field}"),
+        rule,
+    );
+}
+
+#[test]
+fn a_permission_request_keeps_its_command_shape() {
+    accepted(request(connect_request::Body::PermissionRequest(
+        permission_request(),
+    )));
+    accepted(request(connect_request::Body::PermissionRequest(
+        unclassified_request(),
+    )));
+    accepted(request(connect_request::Body::PermissionRequest(
+        redacted_request(),
+    )));
+
+    // `redacted` is true exactly for the redacted text.
+    refused_permission_request(
+        PermissionRequest {
+            redacted: true,
+            ..permission_request()
+        },
+        "command.commands",
+        Rule::CaseMismatch,
+    );
+    refused_permission_request(
+        PermissionRequest {
+            redacted: true,
+            ..unclassified_request()
+        },
+        "command.unclassified_text",
+        Rule::CaseMismatch,
+    );
+    refused_permission_request(
+        PermissionRequest {
+            redacted: false,
+            ..redacted_request()
+        },
+        "command.redacted_text",
+        Rule::CaseMismatch,
+    );
+    // A redacted request carries no suggestion.
+    refused_permission_request(
+        PermissionRequest {
+            suggestion: Some("curl".to_owned()),
+            ..redacted_request()
+        },
+        "suggestion",
+        Rule::Exclusive,
+    );
+    refused_permission_request(
+        PermissionRequest {
+            suggestion: Some(String::new()),
+            ..permission_request()
+        },
+        "suggestion",
+        Rule::Missing,
+    );
+
+    // The command case and its contents.
+    refused_permission_request(
+        PermissionRequest {
+            command: None,
+            ..permission_request()
+        },
+        "command",
+        Rule::Missing,
+    );
+    refused_permission_request(
+        PermissionRequest {
+            command: Some(permission_request::Command::Commands(
+                ShellCommands::default(),
+            )),
+            ..permission_request()
+        },
+        "command.commands.commands",
+        Rule::Missing,
+    );
+    refused_permission_request(
+        PermissionRequest {
+            command: Some(permission_request::Command::Commands(ShellCommands {
+                commands: vec![ShellCommand::default()],
+            })),
+            ..permission_request()
+        },
+        "command.commands.commands[0].argv",
+        Rule::Missing,
+    );
+    refused_permission_request(
+        PermissionRequest {
+            command: Some(permission_request::Command::Commands(ShellCommands {
+                commands: vec![ShellCommand {
+                    argv: vec!["cat".to_owned()],
+                    redirections: vec![ShellRedirection::default()],
+                    unquoted_glob: false,
+                }],
+            })),
+            ..permission_request()
+        },
+        "command.commands.commands[0].redirections[0].operator",
+        Rule::Unspecified,
+    );
+    refused_permission_request(
+        PermissionRequest {
+            command: Some(permission_request::Command::UnclassifiedText(String::new())),
+            ..unclassified_request()
+        },
+        "command.unclassified_text",
+        Rule::Missing,
+    );
+    refused_permission_request(
+        PermissionRequest {
+            command: Some(permission_request::Command::RedactedText(String::new())),
+            ..redacted_request()
+        },
+        "command.redacted_text",
+        Rule::Missing,
+    );
+
+    // The request id, the fence, the agent, the digest and the trace.
+    refused_permission_request(
+        PermissionRequest {
+            request_id: String::new(),
+            ..permission_request()
+        },
+        "request_id",
+        Rule::EmptyId,
+    );
+    refused_permission_request(
+        PermissionRequest {
+            attempt_id: String::new(),
+            ..permission_request()
+        },
+        "attempt_id",
+        Rule::EmptyId,
+    );
+    refused_permission_request(
+        PermissionRequest {
+            lease_epoch: 0,
+            ..permission_request()
+        },
+        "lease_epoch",
+        Rule::Zero,
+    );
+    refused_permission_request(
+        PermissionRequest {
+            agent: String::new(),
+            ..permission_request()
+        },
+        "agent",
+        Rule::Missing,
+    );
+    refused_permission_request(
+        PermissionRequest {
+            command_sha256: "AB".repeat(32),
+            ..permission_request()
+        },
+        "command_sha256",
+        Rule::MalformedSha256,
+    );
+    refused_permission_request(
+        PermissionRequest {
+            trace: String::new(),
+            ..permission_request()
+        },
+        "trace",
+        Rule::Missing,
+    );
+}
+
+#[test]
+fn a_permission_acknowledgement_is_an_answer_or_job_opened() {
+    let acknowledgement = |result| {
+        response(connect_response::Body::PermissionAcknowledgement(
+            PermissionAcknowledgement {
+                request_id: "p1".to_owned(),
+                result,
+            },
+        ))
+    };
+    accepted(acknowledgement(Some(
+        permission_acknowledgement::Result::Answer(answer(PermissionDecision::Allow, None)),
+    )));
+    accepted(acknowledgement(Some(
+        permission_acknowledgement::Result::JobOpened(PermissionJobOpened {
+            job_id: "j9".to_owned(),
+        }),
+    )));
+    refused(
+        acknowledgement(None).receive(),
+        RESPONSE,
+        "body.permission_acknowledgement.result",
+        Rule::Missing,
+    );
+    refused(
+        acknowledgement(Some(permission_acknowledgement::Result::JobOpened(
+            PermissionJobOpened::default(),
+        )))
+        .receive(),
+        RESPONSE,
+        "body.permission_acknowledgement.result.job_opened.job_id",
+        Rule::EmptyId,
+    );
+    refused(
+        response(connect_response::Body::PermissionAcknowledgement(
+            PermissionAcknowledgement {
+                request_id: String::new(),
+                ..PermissionAcknowledgement::default()
+            },
+        ))
+        .receive(),
+        RESPONSE,
+        "body.permission_acknowledgement.request_id",
+        Rule::EmptyId,
+    );
+}
+
+#[test]
+fn a_permission_answer_keeps_its_decision_and_rule() {
+    let path = "body.permission_acknowledgement.result.answer";
+    let refuses = |m: PermissionAnswer, field: &str, rule: Rule| {
+        refused(
+            immediate(m).receive(),
+            RESPONSE,
+            &format!("{path}.{field}"),
+            rule,
+        );
+    };
+    accepted(immediate(answer(
+        PermissionDecision::AllowSimilar,
+        Some(prefix_allow()),
+    )));
+    accepted(immediate(answer(
+        PermissionDecision::Reject,
+        Some(exact_rule(ItemRuleEffect::Deny)),
+    )));
+
+    refuses(
+        answer(PermissionDecision::Unspecified, None),
+        "decision",
+        Rule::Unspecified,
+    );
+    refuses(
+        PermissionAnswer {
+            message: Some("go ahead".to_owned()),
+            ..answer(PermissionDecision::Allow, None)
+        },
+        "message",
+        Rule::Exclusive,
+    );
+    refuses(
+        PermissionAnswer {
+            message: Some(String::new()),
+            ..answer(PermissionDecision::Reject, None)
+        },
+        "message",
+        Rule::Missing,
+    );
+    refuses(
+        answer(PermissionDecision::AllowSimilar, None),
+        "rule",
+        Rule::Missing,
+    );
+    refuses(
+        answer(
+            PermissionDecision::AllowSimilar,
+            Some(exact_rule(ItemRuleEffect::Allow)),
+        ),
+        "rule.kind",
+        Rule::Mismatch,
+    );
+    refuses(
+        answer(PermissionDecision::Allow, Some(prefix_allow())),
+        "rule.kind",
+        Rule::Mismatch,
+    );
+    refuses(
+        answer(
+            PermissionDecision::Reject,
+            Some(ItemRule {
+                effect: ItemRuleEffect::Deny.into(),
+                ..prefix_allow()
+            }),
+        ),
+        "rule.kind",
+        Rule::Mismatch,
+    );
+    refuses(
+        answer(PermissionDecision::Allow, Some(raw_deny())),
+        "rule.effect",
+        Rule::Mismatch,
+    );
+    refuses(
+        answer(
+            PermissionDecision::Reject,
+            Some(exact_rule(ItemRuleEffect::Allow)),
+        ),
+        "rule.effect",
+        Rule::Mismatch,
+    );
+    refuses(
+        answer(
+            PermissionDecision::AllowSimilar,
+            Some(ItemRule {
+                effect: ItemRuleEffect::Deny.into(),
+                ..prefix_allow()
+            }),
+        ),
+        "rule.effect",
+        Rule::Mismatch,
+    );
+}
+
+#[test]
+fn a_stage_job_needs_its_policy_and_well_formed_item_rules() {
+    let stage = |job: StageJob| {
+        granted(vec![Assignment {
+            work: Some(assignment::Work::Stage(job)),
+            ..stage_assignment()
+        }])
+    };
+    let path = format!("{FIRST}.work.stage");
+    let refuses = |job: StageJob, field: &str, rule: Rule| {
+        refused(
+            stage(job).receive(),
+            RESPONSE,
+            &format!("{path}.{field}"),
+            rule,
+        );
+    };
+    let with_rule = |rule: ItemRule| StageJob {
+        item_rules: vec![rule],
+        ..stage_job()
+    };
+    accepted(stage(with_rule(exact_rule(ItemRuleEffect::Deny))));
+
+    refuses(
+        StageJob {
+            policy_sha256: String::new(),
+            ..stage_job()
+        },
+        "policy_sha256",
+        Rule::MalformedSha256,
+    );
+    refuses(
+        StageJob {
+            policy_sha256: "ab".repeat(31),
+            ..stage_job()
+        },
+        "policy_sha256",
+        Rule::MalformedSha256,
+    );
+    refuses(
+        with_rule(ItemRule {
+            kind: ItemRuleKind::Unspecified.into(),
+            ..prefix_allow()
+        }),
+        "item_rules[0].kind",
+        Rule::Unspecified,
+    );
+    refuses(
+        with_rule(ItemRule {
+            effect: ItemRuleEffect::Unspecified.into(),
+            ..prefix_allow()
+        }),
+        "item_rules[0].effect",
+        Rule::Unspecified,
+    );
+    refuses(
+        with_rule(ItemRule {
+            target: None,
+            ..prefix_allow()
+        }),
+        "item_rules[0].target",
+        Rule::Missing,
+    );
+    refuses(
+        with_rule(ItemRule {
+            target: Some(item_rule::Target::Matcher("curl".to_owned())),
+            ..raw_deny()
+        }),
+        "item_rules[0].target.matcher",
+        Rule::CaseMismatch,
+    );
+    refuses(
+        with_rule(ItemRule {
+            target: Some(item_rule::Target::Digest(sha())),
+            ..prefix_allow()
+        }),
+        "item_rules[0].target.digest",
+        Rule::CaseMismatch,
+    );
+    refuses(
+        with_rule(ItemRule {
+            target: Some(item_rule::Target::Matcher(String::new())),
+            ..prefix_allow()
+        }),
+        "item_rules[0].target.matcher",
+        Rule::Missing,
+    );
+    refuses(
+        with_rule(ItemRule {
+            target: Some(item_rule::Target::Digest("ab".repeat(31))),
+            ..raw_deny()
+        }),
+        "item_rules[0].target.digest",
+        Rule::MalformedSha256,
+    );
+}
+
+#[test]
+fn a_later_permission_answer_needs_its_fence_and_request() {
+    let path = "body.permission_answered";
+    let refuses = |m: PermissionAnswered, field: &str, rule: Rule| {
+        refused(
+            response(connect_response::Body::PermissionAnswered(m)).receive(),
+            RESPONSE,
+            &format!("{path}.{field}"),
+            rule,
+        );
+    };
+    refuses(
+        PermissionAnswered {
+            request_id: String::new(),
+            ..permission_answered()
+        },
+        "request_id",
+        Rule::EmptyId,
+    );
+    refuses(
+        PermissionAnswered {
+            job_id: String::new(),
+            ..permission_answered()
+        },
+        "job_id",
+        Rule::EmptyId,
+    );
+    refuses(
+        PermissionAnswered {
+            attempt_id: String::new(),
+            ..permission_answered()
+        },
+        "attempt_id",
+        Rule::EmptyId,
+    );
+    refuses(
+        PermissionAnswered {
+            lease_epoch: 0,
+            ..permission_answered()
+        },
+        "lease_epoch",
+        Rule::Zero,
+    );
+    refuses(
+        PermissionAnswered {
+            answer: None,
+            ..permission_answered()
+        },
+        "answer",
+        Rule::Missing,
+    );
+    refuses(
+        PermissionAnswered {
+            answer: Some(answer(PermissionDecision::AllowSimilar, None)),
+            ..permission_answered()
+        },
+        "answer.rule",
+        Rule::Missing,
+    );
+}
+
+#[test]
+fn permission_change_parameters_need_the_authorisation_and_their_files() {
+    use step_job::Parameters::PermissionChange;
+    let change = |edit: fn(&mut PermissionChangeParameters)| {
+        let mut parameters = permission_change_parameters();
+        edit(&mut parameters);
+        PermissionChange(parameters)
+    };
+    accepted(granted(vec![with_parameters(change(|c| {
+        c.location_path = "teams/web".to_owned();
+    }))]));
+    refused_parameters(
+        change(|c| c.authorisation_id.clear()),
+        "authorisation_id",
+        Rule::EmptyId,
+    );
+    refused_parameters(change(|c| c.remote.clear()), "remote", Rule::Missing);
+    refused_parameters(
+        change(|c| c.base_branch.clear()),
+        "base_branch",
+        Rule::Missing,
+    );
+    refused_parameters(
+        change(|c| c.base_branch = "bad..branch".to_owned()),
+        "base_branch",
+        Rule::InvalidBranch,
+    );
+    refused_parameters(
+        change(|c| c.head_branch = "bad branch".to_owned()),
+        "head_branch",
+        Rule::InvalidBranch,
+    );
+    refused_parameters(change(|c| c.login.clear()), "login", Rule::Missing);
+    refused_parameters(change(|c| c.files.clear()), "files", Rule::Missing);
+    refused_parameters(
+        change(|c| c.files[0].path.clear()),
+        "files[0].path",
+        Rule::Missing,
+    );
+    refused_parameters(
+        change(|c| c.files[0].change = None),
+        "files[0].change",
+        Rule::Missing,
+    );
+    for bad in ["9a".repeat(19), "0".repeat(40), "9A".repeat(20)] {
+        let mut parameters = permission_change_parameters();
+        parameters.files[1].base_blob = Some(bad);
+        refused_parameters(
+            PermissionChange(parameters),
+            "files[1].base_blob",
+            Rule::MalformedCommit,
+        );
+    }
 }

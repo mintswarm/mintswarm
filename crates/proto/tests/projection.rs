@@ -64,6 +64,10 @@ const TABLE: &[(Kind, KindProjection)] = &[
     ),
     (Kind::Interaction(InteractionKind::Answer), Value(ESCALATED)),
     (
+        Kind::Interaction(InteractionKind::Permission),
+        Value(ESCALATED),
+    ),
+    (
         Kind::Interaction(InteractionKind::Escalation),
         Value(ESCALATED),
     ),
@@ -157,7 +161,7 @@ fn the_kind_table_covers_every_job_and_interaction_kind_exactly() {
         .chain(specified::<InteractionKind>().map(Kind::Interaction))
         .collect();
     assert_eq!(listed, all);
-    assert_eq!(TABLE.len(), 49);
+    assert_eq!(TABLE.len(), 50);
     for (kind, row) in TABLE {
         if let Value(value) = row {
             assert!(VALUES.contains(value), "{}", kind.as_str_name());

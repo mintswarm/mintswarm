@@ -141,7 +141,7 @@ export function watchSet(
 
 /** Whether a peer's watch set counts: a setting is on and its stamp is at most `LIVE_MS` old. */
 export function isLive(entry: Entry, now: number): boolean {
-  const on = entry.toasts === true || entry.prompts === true;
+  const on = entry.toasts === true || entry.prompts === true || entry.directives === true;
   return on && entry.live_at !== undefined && now - entry.live_at <= LIVE_MS;
 }
 

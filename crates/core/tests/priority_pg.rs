@@ -724,6 +724,7 @@ async fn the_read_job_reads_every_due_job_and_repeats() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             done.usage,
             done.successors,
+            None,
         )
         .await
         .expect("the run completes");

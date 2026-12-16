@@ -28,8 +28,8 @@ export const RECENT_MAX = 50;
 /** Up to this many catch-up toasts are shown one by one; more become one digest toast. */
 export const DIGEST_ABOVE = 10;
 
-/** The two settings. */
-export type Setting = "toasts" | "prompts";
+/** The three settings. */
+export type Setting = "toasts" | "prompts" | "directives";
 
 /** The store key of the session `id`'s entry. */
 export function entryKey(id: string): string {
@@ -118,6 +118,7 @@ export function readEntry(value: unknown, now: number): Entry | undefined {
   return {
     ...(typeof value["toasts"] === "boolean" ? { toasts: value["toasts"] } : {}),
     ...(typeof value["prompts"] === "boolean" ? { prompts: value["prompts"] } : {}),
+    ...(typeof value["directives"] === "boolean" ? { directives: value["directives"] } : {}),
     ...(typeof value["cursor"] === "string" && value["cursor"] !== ""
       ? { cursor: value["cursor"] }
       : {}),
@@ -224,17 +225,26 @@ export function planeOf(server: GetServerInfoResponseJson, now: number): PlaneRe
   return maxAge === undefined ? undefined : { max_age_ms: maxAge, stored_at: now };
 }
 
-/** Whether either setting is on. */
+/** Whether any setting is on. */
 export function isOn(entry: Entry): boolean {
-  return entry.toasts === true || entry.prompts === true;
+  return entry.toasts === true || entry.prompts === true || entry.directives === true;
+}
+
+/** Whether pending lines are submitted: prompts or directives are on. */
+export function submits(entry: Entry): boolean {
+  return entry.prompts === true || entry.directives === true;
 }
 
 /**
- * The settings `MSW_SESSION_EVENTS` names: a comma list of `toasts` and `prompts`, in which a
- * name turns its setting on and `none` turns both off. Unknown names are ignored, and an
- * unset or empty variable names nothing.
+ * The settings `MSW_SESSION_EVENTS` names: a comma list of `toasts`, `prompts` and `directives`,
+ * in which a name turns its setting on and `none` turns all three off. Unknown names are ignored,
+ * and an unset or empty variable names nothing.
  */
-export function envSettings(value: string | undefined): { toasts?: boolean; prompts?: boolean } {
+export function envSettings(value: string | undefined): {
+  toasts?: boolean;
+  prompts?: boolean;
+  directives?: boolean;
+} {
   const names = (value ?? "")
     .split(",")
     .map((name) => name.trim().toLowerCase())
@@ -242,7 +252,11 @@ export function envSettings(value: string | undefined): { toasts?: boolean; prom
   if (names.length === 0) {
     return {};
   }
-  return { toasts: names.includes("toasts"), prompts: names.includes("prompts") };
+  return {
+    toasts: names.includes("toasts"),
+    prompts: names.includes("prompts"),
+    directives: names.includes("directives"),
+  };
 }
 
 /** `entry` with the settings `MSW_SESSION_EVENTS` names, only where none is stored. */
@@ -253,6 +267,9 @@ export function applyEnv(entry: Entry, value: string | undefined): Entry {
     ...(entry.toasts === undefined && named.toasts !== undefined ? { toasts: named.toasts } : {}),
     ...(entry.prompts === undefined && named.prompts !== undefined
       ? { prompts: named.prompts }
+      : {}),
+    ...(entry.directives === undefined && named.directives !== undefined
+      ? { directives: named.directives }
       : {}),
   };
 }
@@ -359,7 +376,11 @@ export function handleEvent(
       };
     }
   }
-  const delivery = deliver(decision.outcome, entry.toasts === true, entry.prompts === true);
+  const delivery = deliver(decision, {
+    toasts: entry.toasts === true,
+    prompts: entry.prompts === true,
+    directives: entry.directives === true,
+  });
   const pending = delivery.prompt
     ? [
         ...entry.pending,
