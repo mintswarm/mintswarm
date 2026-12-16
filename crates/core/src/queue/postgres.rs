@@ -15,7 +15,9 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_config::PrioritySettings;
-use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
+use mintswarm_domain::ids::{
+    AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
+};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::priority::ShareState;
@@ -28,9 +30,10 @@ use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::offer::offered;
 use mintswarm_proto::job::planner::executor_of;
 use mintswarm_proto::job::queue::{
-    AssignSettings, Assigned, AttemptFailure, AttemptRecord, Coalesced, Edge, EdgeEnd, Expired,
-    Expiry, Fenced, HeldRenewal, Holder, Job, JobFence, JobQueue, JobScope, LoggedOutcome, NewEdge,
-    NewJob, NewJobScope, OfferRefusal, OfferTake, RetrySettings, Successors, TakeFilter, Taken,
+    AssignSettings, Assigned, AttemptFailure, AttemptRecord, Coalesced, Completed, ContinueFor,
+    Edge, EdgeEnd, Expired, Expiry, Fenced, HeldRenewal, Holder, Job, JobFence, JobQueue, JobScope,
+    LoggedOutcome, NewEdge, NewJob, NewJobScope, OfferRefusal, OfferTake, RetrySettings,
+    Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1::{BlockReason, Executor, InteractionKind, JobKind, JobStatus};
@@ -229,6 +232,7 @@ struct Claim<'a> {
 struct FencedJob {
     key: i64,
     kind: Kind,
+    item: Option<WorkItemId>,
     rerun: bool,
     attempts: u32,
     holder: Holder,
@@ -536,6 +540,94 @@ impl PgJobQueue {
             row: Some(row),
             now,
         })
+    }
+
+    /// The continued grants of a [`JobQueue::complete`] with `continue_for`, in its locked
+    /// transaction `tx`, after the completed `job` has ended: of the `candidates`, the jobs it
+    /// inserted and those its deletion left, the runner jobs of `job`'s work item with no blocker
+    /// at all that the offer rule accepts and no live runner of the project fits are taken for
+    /// the session, through [`PgJobQueue::claim_in`] as a console session's take is. With none,
+    /// nothing is stamped or charged.
+    async fn continue_in(
+        &self,
+        tx: &LockedTx,
+        job: &FencedJob,
+        candidates: Vec<i64>,
+        continue_for: &ContinueFor,
+    ) -> Result<Vec<Taken>, PgJobQueueError> {
+        let Some(item) = &job.item else {
+            return Ok(Vec::new());
+        };
+        let scope = JobScope::Item(item.clone());
+        let now = kept_clock(tx).await?;
+        let mut seen = HashSet::new();
+        let mut qualifying = Vec::new();
+        let mut project = None;
+        for key in candidates {
+            if !seen.insert(key) {
+                continue;
+            }
+            let Some(row) = Self::directive_in(tx, key).await? else {
+                continue;
+            };
+            let listed = &row.listed;
+            let unblocked = row.capacity.is_none() && row.other_edges == 0;
+            if listed.job.scope != scope || listed.job.executor != Executor::Runner || !unblocked {
+                continue;
+            }
+            let retries = continue_for.retries.for_kind(listed.job.kind);
+            let Some(requirements) = offered(&listed.job, listed.paused, true, retries, now) else {
+                continue;
+            };
+            project = project.or_else(|| listed.project.clone());
+            qualifying.push((listed.job.id.clone(), requirements));
+        }
+        let Some(project) = project else {
+            return Ok(Vec::new());
+        };
+        let runners = tx
+            .query(
+                sql::LIVE_RUNNERS,
+                &[&seconds(continue_for.liveness), &project.0],
+            )
+            .await?
+            .iter()
+            .map(rows::presence)
+            .collect::<Result<Vec<_>, _>>()?;
+        let granting: HashSet<JobId> = qualifying
+            .into_iter()
+            .filter(|(_, requirements)| {
+                !runners
+                    .iter()
+                    .any(|runner| assignment::fits(Some(requirements), Some(&project), runner))
+            })
+            .map(|(id, _)| id)
+            .collect();
+        if granting.is_empty() {
+            return Ok(Vec::new());
+        }
+        let holder = rows::holder_text(&Holder::Session(continue_for.session.clone()))?;
+        let (kinds, maxima, default) = overrides(&continue_for.retries)?;
+        let claim = Claim {
+            project: &project,
+            default,
+            kinds: &kinds,
+            maxima: &maxima,
+            selected: &None,
+            limit: u32::try_from(granting.len()).unwrap_or(u32::MAX),
+            holder: &holder,
+            lease: seconds(continue_for.lease),
+        };
+        let granted = self
+            .claim_in(tx, &claim, |candidate, _| granting.contains(&candidate.job))
+            .await?;
+        // The offer rule and the take's SQL readiness read the same jobs on the same clock.
+        debug_assert_eq!(
+            granted.len(),
+            granting.len(),
+            "the take admitted not every continued job"
+        );
+        granted.iter().map(|row| taken(rows::job(row)?)).collect()
     }
 
     /// [`JobQueue::fail`] in the caller's locked transaction `tx`, under the retries
@@ -1176,8 +1268,9 @@ async fn link_in(
 }
 
 /// Deletes the jobs `keys` in the open transaction, with every work item left with no job, and
-/// gives a new `open_since` to every job left with no blocker.
-async fn delete_in(tx: &LockedTx, keys: &[i64]) -> Result<(), PgJobQueueError> {
+/// gives a new `open_since` to every job left with no blocker. Gives the keys of the jobs the
+/// deleted ones blocked, whether or not they are left with no blocker.
+async fn delete_in(tx: &LockedTx, keys: &[i64]) -> Result<Vec<i64>, PgJobQueueError> {
     let keys = keys.to_vec();
     let dependants: Vec<i64> = tx
         .query(sql::DEPENDANTS, &[&keys])
@@ -1194,7 +1287,7 @@ async fn delete_in(tx: &LockedTx, keys: &[i64]) -> Result<(), PgJobQueueError> {
         .collect::<Result<_, _>>()?;
     tx.execute(sql::DELETE_EMPTY_WORK_ITEMS, &[&items]).await?;
     tx.execute(sql::REFRESH_OPEN_SINCE, &[&dependants]).await?;
-    Ok(())
+    Ok(dependants)
 }
 
 /// The leased job `fence` names, or `None` when the fence is not its current one.
@@ -1214,9 +1307,14 @@ async fn fenced_in(tx: &LockedTx, fence: &Fence) -> Result<Option<FencedJob>, Pg
         .ok_or_else(|| PgJobQueueError::OutOfRange("a leased job has no lease".to_owned()))?;
     let started_at = rows::granted_at(&row)?
         .ok_or_else(|| PgJobQueueError::OutOfRange("a lease has no grant time".to_owned()))?;
+    let item = match job.scope {
+        JobScope::Item(item) => Some(item),
+        JobScope::Service(_) | JobScope::Plane => None,
+    };
     Ok(Some(FencedJob {
         key: job_key(&job.id)?,
         kind: job.kind,
+        item,
         rerun: job.rerun,
         attempts: job.attempts,
         holder: lease.holder,
@@ -1652,34 +1750,51 @@ impl JobQueue for PgJobQueue {
         outcome: LoggedOutcome,
         usage: Value,
         successors: Successors,
-    ) -> Result<Fenced<Vec<JobId>>, PgJobQueueError> {
+        continue_for: Option<ContinueFor>,
+    ) -> Result<Fenced<Completed>, PgJobQueueError> {
         self.locked(async |tx| {
             let Some(job) = fenced_in(tx, &fence).await? else {
                 return Ok(Fenced::Stale);
             };
+            if let Some(continue_for) = &continue_for
+                && job.holder != Holder::Session(continue_for.session.clone())
+            {
+                return Ok(Fenced::Stale);
+            }
             let ids = insert_in(tx, successors.jobs, successors.edges).await?;
-            let reopened = match successors.repeat_after {
+            let (reopened, unblocked) = match successors.repeat_after {
                 _ if job.rerun => {
                     tx.execute(sql::RERUN, &[&job.key]).await?;
-                    true
+                    (true, Vec::new())
                 }
                 Some(delay) => {
                     tx.execute(sql::REPEAT, &[&job.key, &seconds(delay)])
                         .await?;
-                    true
+                    (true, Vec::new())
                 }
-                None => {
-                    delete_in(tx, &[job.key]).await?;
-                    false
-                }
+                None => (false, delete_in(tx, &[job.key]).await?),
             };
             if reopened && let Some(carry) = &successors.carry {
                 let base = json_text(&carry.base);
                 let taken = json_text(&carry.taken);
                 tx.execute(sql::CARRY, &[&job.key, &base, &taken]).await?;
             }
+            let continued = match &continue_for {
+                Some(continue_for) => {
+                    let mut candidates = Vec::with_capacity(ids.len() + unblocked.len());
+                    for id in &ids {
+                        candidates.push(job_key(id)?);
+                    }
+                    candidates.extend(unblocked);
+                    self.continue_in(tx, &job, candidates, continue_for).await?
+                }
+                None => Vec::new(),
+            };
             log_ended_in(tx, &job, &fence, outcome, &usage).await?;
-            Ok(Fenced::Accepted(ids))
+            Ok(Fenced::Accepted(Completed {
+                successors: ids,
+                continued,
+            }))
         })
         .await
     }
@@ -1844,7 +1959,8 @@ impl JobQueue for PgJobQueue {
 
     async fn delete(&self, jobs: Vec<JobId>) -> Result<(), PgJobQueueError> {
         let keys = jobs.iter().map(job_key).collect::<Result<Vec<_>, _>>()?;
-        self.locked(async |tx| delete_in(tx, &keys).await).await
+        self.locked(async |tx| delete_in(tx, &keys).await.map(drop))
+            .await
     }
 
     async fn log_attempt(&self, record: AttemptRecord) -> Result<(), PgJobQueueError> {

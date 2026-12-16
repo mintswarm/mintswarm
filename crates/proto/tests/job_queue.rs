@@ -13,10 +13,10 @@ use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use mintswarm_proto::job::kind::{Kind, Step};
 use mintswarm_proto::job::queue::{
-    AssignSettings, Assigned, AttemptFailure, AttemptRecord, Carry, Coalesced, Edge, EdgeEnd,
-    Expired, Expiry, Fenced, HeldRenewal, Holder, Job, JobFence, JobQueue, JobScope, LoggedOutcome,
-    MoveReason, NewEdge, NewJob, NewJobScope, OfferTake, RetrySettings, RuleError, ServiceScope,
-    Successors, TakeFilter, Taken,
+    AssignSettings, Assigned, AttemptFailure, AttemptRecord, Carry, Coalesced, Completed,
+    ContinueFor, Edge, EdgeEnd, Expired, Expiry, Fenced, HeldRenewal, Holder, Job, JobFence,
+    JobQueue, JobScope, LoggedOutcome, MoveReason, NewEdge, NewJob, NewJobScope, OfferTake,
+    RetrySettings, RuleError, ServiceScope, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1;
@@ -574,7 +574,8 @@ impl JobQueue for Primitives {
         _: LoggedOutcome,
         _: Value,
         _: Successors,
-    ) -> Result<Fenced<Vec<JobId>>, Self::Error> {
+        _: Option<ContinueFor>,
+    ) -> Result<Fenced<Completed>, Self::Error> {
         unimplemented!()
     }
 

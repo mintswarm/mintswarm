@@ -221,6 +221,7 @@ async fn calls(queue: &PgJobQueue) -> Vec<(&'static str, Call)> {
                     LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                     Value::Null,
                     Successors::default(),
+                    None,
                 )
                 .await
                 .map(drop)
@@ -615,6 +616,7 @@ async fn complete_timed(queue: &PgJobQueue, taken: Taken) -> Timing {
         LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
         Value::Null,
         Successors::default(),
+        None,
     ))
     .await
     .0

@@ -389,8 +389,9 @@ message Directive {
   uint64 lease_epoch = 7;
   // When the held lease was granted; unset while the directive is pending.
   google.protobuf.Timestamp granted_at = 8;
-  // True when a release granted the job to the session rather than an
-  // acknowledgement. Every directive is served false until releases grant
-  // jobs (#1798).
+  // True only in the answer of the release that granted the job to the
+  // session, rather than an acknowledgement; a listing serves every
+  // directive false. Only a published release grants jobs, which #1799
+  // adds; until then every directive is served false.
   bool continued = 9;
 }

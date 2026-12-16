@@ -600,7 +600,7 @@ fn directive_has_the_nine_fields() {
     assert!(message("Directive").fields().all(|field| !field.is_list()));
     let continued = mintswarm_proto::leading_comment(&format!("{PACKAGE}.Directive.continued"))
         .expect("continued has a comment");
-    assert!(continued.contains("#1798"), "{continued}");
+    assert!(continued.contains("#1799"), "{continued}");
 }
 
 #[test]
@@ -697,7 +697,7 @@ fn the_control_requests_and_responses_have_their_fields() {
         .get_field_by_name("granted")
         .expect("granted");
     assert!(granted.is_list());
-    assert!(comment("ReleaseDirectiveResponse.granted").contains("#1798"));
+    assert!(comment("ReleaseDirectiveResponse.granted").contains("#1799"));
 }
 
 /// The real oneof `name` of `message`, by its fields' names and types.
