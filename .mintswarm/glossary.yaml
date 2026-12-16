@@ -2070,3 +2070,22 @@ terms:
     kind: "project"
     see: ["job log", "plane event", "watch log"]
     refs: ["docs/architecture/job-log.md"]
+
+  - term: "review log"
+    definition: >-
+      The Control API's list of what review rounds and gate rounds concluded for a project's
+      items, and of the cap decisions taken on them, read from the pipeline engine's stored
+      revisions.
+    kind: "project"
+    see: ["review round", "gate round", "cap decision", "finding"]
+    not: ["job log", "fact"]
+    refs: ["docs/architecture/control-api.md"]
+
+  - term: "cap decision"
+    definition: >-
+      A person's answer when a review reaches its review cap with findings open, such as to
+      continue with one more round, to accept the findings or to stop.
+    kind: "project"
+    see: ["review cap", "review round"]
+    not: ["decision", "decision record"]
+    refs: ["docs/architecture/pipelines.md#64-loops-and-termination"]
