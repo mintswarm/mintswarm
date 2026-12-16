@@ -101,7 +101,7 @@ A release whose fence the hold limit took while the release waited answers `{ "h
 
 The console MCP holds leases as `session:<uuid>`, its session's UUIDv7. It keeps the UUID in its identity record, `build/console-mcp/sessions/<parent_pid>-<parent_started>.json` under the root, for the process it runs under, the Claude Code process:
 
-- `parent_pid` is the parent's pid, and `parent_started` its start time: on Linux field 22 of `/proc/<pid>/stat`, elsewhere `ps -o lstart=` in the C locale, read as the session MCP's [`marker.ts`](../../mcp/packages/session-mcp/src/marker.ts) reads it. In the file name every character of `parent_started` outside `[A-Za-z0-9._-]` becomes `_`.
+- `parent_pid` is the parent's pid, and `parent_started` its start time: on Linux field 22 of `/proc/<pid>/stat`, elsewhere `ps -o lstart=` in the C locale. In the file name every character of `parent_started` outside `[A-Za-z0-9._-]` becomes `_`.
 - The record holds `session`, `parent_pid`, `parent_started`, `holds` and `given_up`. `holds` is keyed by job, each with the lease's `attempt` and `lease_epoch`, the job's `kind` and the hold limit's `deadline` in RFC 3339. `given_up` lists the fences given up, each a `job`, `attempt` and `lease_epoch`.
 - It is written through a temporary file renamed over it, and a failed write is one stderr line.
 

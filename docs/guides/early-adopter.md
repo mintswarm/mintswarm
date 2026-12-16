@@ -768,7 +768,7 @@ claude plugin install mintswarm-session@mintswarm --scope local
   mkdir -p build/mcp && ln -sfn "$MSW_BIN_DIR/plugin/mintswarm-session/build/mcp/job-mcp" build/mcp/job-mcp
   ```
 
-- **The runner.** The session MCP starts `$MSW_BIN_DIR/mintswarm-runner`, so start `claude` from a shell that sourced the environment file.
+- **The runner.** The session MCP starts `$MSW_BIN_DIR/mintswarm-runner`, so start `claude` from a shell that sourced the environment file. The runner keeps running after the session ends, with the environment it was started in, and `runner_stop` stops it. After a change to the environment file, start `claude` from a shell that sourced it and call `runner_restart`.
 
 ## 8. Running the session
 
