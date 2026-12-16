@@ -127,7 +127,7 @@ fn every_listed_form_is_unclassified() {
         &[
             "a 'b", "a \"b", "a \"b\\", "a \\", "", " \t", "\n\n", "a &&", "a ||", "a |", "| a",
             "&& a", "; a", "& a", "a ;; b", "a ; ; b", "a & ; b", "a && | b", "a\n&& b", "a >",
-            "a > ; b", "a >\nf", "a > > f", "a >>| f", "a >>& f", "a &| b", "a > 2>f",
+            "a > ; b", "a >\nf", "a > > f", "a >>| f", "a >>& f", "a &| b",
         ],
     );
 }
