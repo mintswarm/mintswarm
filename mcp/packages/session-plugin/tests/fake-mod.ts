@@ -10,6 +10,7 @@ import type {
   ListenerLine,
   On,
   ProcessHandle,
+  PromptEvent,
   RenderEvent,
   RenderNode,
   StartEvent,
@@ -121,6 +122,8 @@ export class FakeHost implements Host {
   opening: ListenerLine[] = [RUNNER_LINE, FACTS_LINE];
   /** The answers `submit` gives, in turn; once used up, every submission is delivered. */
   readonly answers: SubmitAnswer[] = [];
+  /** Why a prompt is refused, by its text, once `answers` is used up; nothing delivers it. */
+  refusal: (text: string) => string | undefined = () => undefined;
   versionText = "2.1.340";
   bundle = true;
   /** Whether a path exists, path by path; when unset, `bundle` answers for every path. */
@@ -245,7 +248,10 @@ export class FakeHost implements Host {
   submit(text: string): Promise<SubmitAnswer> {
     this.use("submit");
     this.submissions.push(text);
-    return Promise.resolve(this.answers.shift() ?? { delivered: true });
+    const refused = this.refusal(text);
+    return Promise.resolve(
+      this.answers.shift() ?? (refused === undefined ? { delivered: true } : { dropped: refused }),
+    );
   }
 
   hold(work: Promise<void>): void {
@@ -274,6 +280,8 @@ export interface Hooks {
   start(e: StartEvent): Promise<void>;
   classicStart(): Promise<void>;
   end(e: EndEvent): Promise<void>;
+  /** Runs the `prompt.submit` hook, whose `next` answers `entered`; the hook's own answer. */
+  prompt(e: PromptEvent, entered: unknown): Promise<unknown>;
   /** Runs a command's hook: `/msw-events` unless `name` says otherwise. */
   command(e: Omit<CommandEvent, "command">, name?: string): Promise<{ text: string }>;
   /** Runs the `tool.run` hook on the tool's full name `name`, with `input` as its arguments. */
@@ -530,6 +538,8 @@ export class FakeEngine {
         await call("session.end", e);
         await call("classic.SessionEnd", e);
       },
+      prompt: (e, entered) =>
+        (found.get("prompt.submit") as Passing)(this.engine(), e, () => Promise.resolve(entered)),
       command: async (e, name = "msw-events") => {
         const hook = found.get(keyOf("command.run", { command: name })) as (
           engine: Engine,

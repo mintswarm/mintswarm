@@ -53,8 +53,6 @@ export interface PendingLine {
   readonly text: string;
   /** Set while a submission holding the line is in flight. */
   readonly submitting?: boolean;
-  /** How many submissions holding the line were refused. */
-  readonly refused?: number;
 }
 
 /** One item on the session's attention list: something waiting on the maintainer. */
@@ -301,6 +299,11 @@ export interface EndEvent {
   readonly reason?: string;
 }
 
+/** A `prompt.submit` event: a prompt on its way into the session, from any source. */
+export interface PromptEvent {
+  readonly origin?: unknown;
+}
+
 /** A `command.run` event. */
 export interface CommandEvent {
   readonly command: string;
@@ -352,6 +355,7 @@ export interface On {
   (event: "session.start", hook: Hook<StartEvent>): void;
   (event: "classic.SessionStart", hook: Hook<unknown>): void;
   (event: "session.end" | "classic.SessionEnd", hook: Hook<EndEvent>): void;
+  (event: "prompt.submit", hook: Hook<PromptEvent>): void;
   (
     event: "command.run",
     matcher: { command: string },

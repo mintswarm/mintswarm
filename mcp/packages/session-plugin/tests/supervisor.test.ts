@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Entry, HolderRecord, ListenerLine } from "../hooks/api";
+import type { Entry, HolderRecord, ListenerLine, SubmitAnswer } from "../hooks/api";
 import { statusText } from "../hooks/command";
 import { emptyEntry, readEntry } from "../hooks/entry";
 import { RESUBMIT_NOTE, runnerBackToast } from "../hooks/render";
@@ -244,22 +244,6 @@ describe("delivery", () => {
     expect(BATCH_CAP_MS).toBe(10_000);
   });
 
-  it("keeps a line pending after one refusal, and drops it with a report after the second", async () => {
-    const { host, stored } = await begun({ stored: { prompts: true } });
-    host.answers.push({ dropped: "over the cap" }, { dropped: "over the cap" });
-    host.child().line(caughtUp);
-    host.child().line({ event: maintainerComment({ id: "a" }) });
-    await host.advance(BATCH_MS);
-    expect(host.submissions).toHaveLength(1);
-    expect(stored().pending).toEqual([expect.objectContaining({ id: "a", refused: 1 })]);
-    expect(stored().pending[0]).not.toHaveProperty("submitting");
-    await host.advance(BATCH_MS);
-    expect(host.submissions).toHaveLength(2);
-    expect(stored().pending).toEqual([]);
-    expect(stored().lastError).toContain("refused twice (over the cap)");
-    expect(host.logs.some((line) => line.includes("refused twice"))).toBe(true);
-  });
-
   it("marks a batch submitting in the store while it is in flight", async () => {
     const host = new FakeHost();
     let seen: unknown;
@@ -323,6 +307,452 @@ describe("delivery", () => {
     });
     await host.advance(BATCH_MS);
     expect(released).toBe(true);
+  });
+});
+
+/** Every batch's header and the may-repeat note apart, the ids a submission names, in order. */
+function idsIn(text: string | undefined): string[] {
+  return [...(text ?? "").matchAll(/; id ([A-Za-z0-9-]+)/g)].map((match) => match[1] ?? "");
+}
+
+/** The ids of the lines in each submission so far. */
+function sent(host: FakeHost): string[][] {
+  return host.submissions.map(idsIn);
+}
+
+/** Writes a maintainer comment with the event id `id`, and lets the module handle it. */
+async function comes(host: FakeHost, id: string, body = "Please look."): Promise<void> {
+  host.child().line({ event: maintainerComment({ id, body }) });
+  await flush();
+}
+
+/** A comment `id` that comes and has its batch run. */
+async function batched(host: FakeHost, id: string, body?: string): Promise<void> {
+  await comes(host, id, body);
+  await host.advance(BATCH_MS);
+}
+
+/** A stopped session: every prompt is refused until the returned function lifts the stop. */
+function stop(host: FakeHost): () => void {
+  host.refusal = () => "the session is stopped";
+  return () => {
+    host.refusal = () => undefined;
+  };
+}
+
+/** One submission a test answers by hand. */
+interface Call {
+  readonly text: string;
+  answer(given: SubmitAnswer): Promise<void>;
+  fail(message: string): Promise<void>;
+}
+
+/** Makes every submission on `host` wait for the test's answer. */
+function byHand(host: FakeHost): Call[] {
+  const calls: Call[] = [];
+  host.submit = (text) => {
+    host.submissions.push(text);
+    return new Promise((resolve, reject) => {
+      calls.push({
+        text,
+        answer: async (given) => {
+          resolve(given);
+          await flush();
+        },
+        fail: async (message) => {
+          reject(new Error(message));
+          await flush();
+        },
+      });
+    });
+  };
+  return calls;
+}
+
+const delivered = { delivered: true } as const;
+const dropped = { dropped: "the session is stopped" } as const;
+
+/** The ids of the stored pending lines, and of those marked `submitting`. */
+function waiting(entry: Entry): { pending: string[]; submitting: string[] } {
+  return {
+    pending: entry.pending.map((line) => line.id),
+    submitting: entry.pending.filter((line) => line.submitting === true).map((line) => line.id),
+  };
+}
+
+describe("a stop", () => {
+  it("keeps a refused line pending and unmarked, and submits nothing more on its own", async () => {
+    const { host, stored } = await begun({ stored: { prompts: true } });
+    stop(host);
+    await batched(host, "a");
+    expect(sent(host)).toEqual([["a"]]);
+    expect(stored().pending).toEqual([{ id: "a", text: expect.any(String) as string }]);
+    expect(host.armed()).toEqual([]);
+    await host.advance(24 * 3600_000);
+    expect(host.submissions).toHaveLength(1);
+    expect(waiting(stored()).pending).toEqual(["a"]);
+  });
+
+  it("gives each new event one submission, which holds only the new lines", async () => {
+    const { host, stored } = await begun({ stored: { prompts: true } });
+    stop(host);
+    for (const id of ["a", "b", "c"]) {
+      await batched(host, id);
+    }
+    expect(sent(host)).toEqual([["a"], ["b"], ["c"]]);
+    expect(waiting(stored()).pending).toEqual(["a", "b", "c"]);
+  });
+
+  it("sends every waiting line once, in one prompt, after the person's input", async () => {
+    const { host, supervisor, stored } = await begun({ stored: { prompts: true } });
+    const lift = stop(host);
+    await batched(host, "a");
+    await batched(host, "b");
+    lift();
+    supervisor.personWrote();
+    await host.advance(BATCH_CAP_MS);
+    expect(sent(host).slice(2)).toEqual([["a", "b"]]);
+    expect(stored().pending).toEqual([]);
+  });
+
+  it("does the same for a directive line with directives on alone", async () => {
+    const { host, supervisor, stored } = await begun({ stored: { directives: true } });
+    const lift = stop(host);
+    host.child().line({ event: directivePending() });
+    await host.advance(BATCH_CAP_MS);
+    expect(host.submissions).toHaveLength(1);
+    expect(stored().pending).toHaveLength(1);
+    lift();
+    supervisor.personWrote();
+    await host.advance(BATCH_CAP_MS);
+    expect(host.submissions).toHaveLength(2);
+    expect(host.submissions[1]).toContain("- directive-pending: ");
+    expect(stored().pending).toEqual([]);
+  });
+
+  it("delivers the next event first and the refused lines after it, when something else lifts it", async () => {
+    const { host, stored } = await begun({ stored: { prompts: true } });
+    const lift = stop(host);
+    await batched(host, "a");
+    await batched(host, "b");
+    lift();
+    await batched(host, "c");
+    expect(sent(host).slice(2)).toEqual([["c"], ["a", "b"]]);
+    expect(stored().pending).toEqual([]);
+  });
+
+  it("submits the refused lines before the listener opens after a restart, and keeps them if refused", async () => {
+    const first = await begun({ stored: { prompts: true } });
+    stop(first.host);
+    await batched(first.host, "a");
+    await batched(first.host, "b");
+    const host = new FakeHost(first.host.store);
+    const lift = stop(host);
+    const { supervisor, stored } = await begun({ host });
+    expect(sent(host)).toEqual([["a", "b"]]);
+    expect(host.submissions[0]).not.toContain(RESUBMIT_NOTE);
+    expect(host.calls.indexOf("submit")).toBeLessThan(host.calls.indexOf("open"));
+    await host.advance(BATCH_CAP_MS * 3);
+    expect(host.submissions).toHaveLength(1);
+    expect(waiting(stored())).toEqual({ pending: ["a", "b"], submitting: [] });
+    lift();
+    supervisor.personWrote();
+    await host.advance(BATCH_MS);
+    expect(sent(host)).toEqual([
+      ["a", "b"],
+      ["a", "b"],
+    ]);
+    expect(stored().pending).toEqual([]);
+  });
+});
+
+describe("a line refused every time", () => {
+  const poison = "rm -rf";
+  const refuses = (host: FakeHost): void => {
+    host.refusal = (text) => (text.includes(poison) ? "a hook refused it" : undefined);
+  };
+
+  it("does not hold up later events, with at most two submissions for each", async () => {
+    const { host, stored } = await begun({ stored: { prompts: true } });
+    refuses(host);
+    await batched(host, "bad", poison);
+    await batched(host, "b");
+    await batched(host, "c");
+    expect(sent(host)).toEqual([["bad"], ["b"], ["bad"], ["c"], ["bad"]]);
+    expect(waiting(stored())).toEqual({ pending: ["bad"], submitting: [] });
+    expect(stored().pending[0]?.text).toContain(poison);
+  });
+
+  it("goes after an event that comes between the person's input and its round, never with it", async () => {
+    const { host, supervisor, stored } = await begun({ stored: { prompts: true } });
+    refuses(host);
+    await batched(host, "bad", poison);
+    supervisor.personWrote();
+    await host.advance(1000);
+    await batched(host, "b");
+    expect(sent(host)).toEqual([["bad"], ["b"], ["bad"]]);
+    expect(waiting(stored()).pending).toEqual(["bad"]);
+  });
+
+  it("holds the lines refused with it, named once by id and URL in one report with one toast", async () => {
+    const { host, stored } = await begun({ stored: { prompts: true, toasts: true } });
+    refuses(host);
+    await comes(host, "bad", poison);
+    await batched(host, "mate", "a secret plan");
+    const toasts = (): string[] => host.toasts.filter((toast) => toast.includes("refused again"));
+    expect(toasts()).toEqual([]);
+    await batched(host, "c");
+    await batched(host, "d");
+    expect(waiting(stored()).pending).toEqual(["bad", "mate"]);
+    expect(toasts()).toHaveLength(1);
+    const logs = host.logs.filter((log) => log.includes("refused again"));
+    expect(logs).toHaveLength(1);
+    expect(stored().lastError).toBe(logs[0]);
+    for (const report of [toasts()[0], logs[0]]) {
+      expect(idsIn(report?.replaceAll("\n", "; "))).toEqual(["bad", "mate"]);
+      expect(report).toContain("https://github.com/example/project/issues/7");
+      expect(report).toContain("a hook refused it");
+      expect(report).not.toContain(poison);
+      expect(report).not.toContain("a secret plan");
+    }
+  });
+});
+
+describe("between the two submissions of a round", () => {
+  /** A session with `a` refused and `b` in the first submission of a round, answered by hand. */
+  async function inRound(stored: Partial<Entry> = { prompts: true }) {
+    const made = await begun({ stored });
+    stop(made.host);
+    await batched(made.host, "a");
+    const calls = byHand(made.host);
+    await batched(made.host, "b");
+    expect(sent(made.host)).toEqual([["a"], ["b"]]);
+    return { ...made, calls };
+  }
+
+  it("marks only the submission's own lines, and stores the first answer before the second call", async () => {
+    const { calls, stored } = await inRound();
+    expect(waiting(stored())).toEqual({ pending: ["a", "b"], submitting: ["b"] });
+    await calls[0]?.answer(delivered);
+    expect(idsIn(calls[1]?.text)).toEqual(["a"]);
+    expect(waiting(stored())).toEqual({ pending: ["a"], submitting: ["a"] });
+    await calls[1]?.answer(delivered);
+    expect(stored().pending).toEqual([]);
+  });
+
+  it("hands over to a new supervisor during either submission, which submits each line once", async () => {
+    for (const second of [false, true]) {
+      const { host, supervisor, calls } = await inRound();
+      if (second) {
+        await calls[0]?.answer(delivered);
+      }
+      const flying = calls.at(-1);
+      supervisor.replace();
+      await supervisor.settled();
+      const next = new FakeHost(host.store);
+      const { stored } = await begun({ host: next });
+      const left = second ? ["a"] : ["b", "a"];
+      expect(sent(next)).toEqual([left]);
+      const [plain, noted] = (next.submissions[0] ?? "").split(RESUBMIT_NOTE);
+      expect(idsIn(plain)).toEqual([]);
+      expect(idsIn(noted?.split("\n\n")[0])).toEqual([left[0]]);
+      await batched(next, "c");
+      const submissions = host.submissions.length;
+      const entry = structuredClone(stored());
+      await flying?.answer(dropped);
+      await host.advance(BATCH_CAP_MS);
+      expect(host.submissions).toHaveLength(submissions);
+      expect(stored()).toEqual(entry);
+      expect(sent(next)).toEqual([left, ["c"]]);
+    }
+  });
+
+  it("applies an answer that comes between a session's end and its next start", async () => {
+    const { host, supervisor, stored } = await begun({ stored: { prompts: true } });
+    const calls = byHand(host);
+    await batched(host, "a");
+    supervisor.end("other");
+    await calls[0]?.answer(delivered);
+    expect(stored().pending).toEqual([]);
+    await supervisor.rekey("s1");
+    await host.advance(BATCH_CAP_MS);
+    expect(host.submissions).toHaveLength(1);
+    await batched(host, "b");
+    expect(sent(host)).toEqual([["a"], ["b"]]);
+    await calls[1]?.answer(delivered);
+    expect(stored().pending).toEqual([]);
+  });
+
+  it("makes no second submission once the last setting is off", async () => {
+    const { host, supervisor, calls, stored } = await inRound();
+    await supervisor.set("prompts", false);
+    expect(stored().pending).toEqual([]);
+    await calls[0]?.answer(delivered);
+    await host.advance(BATCH_CAP_MS);
+    expect(host.submissions).toHaveLength(2);
+    expect(stored().pending).toEqual([]);
+  });
+
+  it("does not make a call once prompts are off, and sends the lines when they are on again", async () => {
+    const { host, supervisor, stored } = await begun({ stored: { prompts: true, toasts: true } });
+    const set = host.storeSet.bind(host);
+    let change: Promise<unknown> | undefined;
+    host.storeSet = (key, value) => {
+      const marked = (value as Entry).pending.some((line) => line.submitting === true);
+      if (marked && change === undefined) {
+        change = supervisor.set("prompts", false);
+      }
+      return set(key, value);
+    };
+    await batched(host, "a");
+    await change;
+    expect(host.submissions).toEqual([]);
+    expect(waiting(stored())).toEqual({ pending: ["a"], submitting: [] });
+    await supervisor.set("prompts", true);
+    await host.advance(BATCH_MS);
+    expect(sent(host)).toEqual([["a"]]);
+    expect(stored().pending).toEqual([]);
+  });
+
+  it("leaves the lines of a second submission that throws pending and unmarked", async () => {
+    const { host, supervisor, calls, stored } = await inRound();
+    await calls[0]?.answer(delivered);
+    await calls[1]?.fail("no session is bound");
+    expect(waiting(stored())).toEqual({ pending: ["a"], submitting: [] });
+    expect(supervisor.report().suspended).toContain("no session is bound");
+    await supervisor.rekey("s1");
+    await host.advance(BATCH_MS);
+    expect(sent(host).slice(3)).toEqual([["a"]]);
+  });
+});
+
+describe("what sends refused lines again", () => {
+  it("sends a line refused while the person writes, the key changes or a setting goes on", async () => {
+    const triggers: Record<string, (supervisor: Supervisor) => unknown> = {
+      person: (supervisor) => {
+        supervisor.personWrote();
+      },
+      key: (supervisor) => supervisor.rekey("s2"),
+      prompts: (supervisor) => supervisor.set("prompts", true),
+      directives: (supervisor) => supervisor.set("directives", true),
+    };
+    for (const [name, trigger] of Object.entries(triggers)) {
+      for (const before of [0, BATCH_MS]) {
+        const { host, supervisor } = await begun({ stored: { prompts: true } });
+        const calls = byHand(host);
+        await batched(host, "a");
+        await trigger(supervisor);
+        // The batch fires during the submission, or only after its refusal.
+        await host.advance(before);
+        await calls[0]?.answer(dropped);
+        await host.advance(BATCH_MS);
+        expect(sent(host), name).toEqual([["a"], ["a"]]);
+        await calls[1]?.answer(dropped);
+        await host.advance(BATCH_CAP_MS);
+        expect(host.submissions, name).toHaveLength(2);
+      }
+    }
+  });
+
+  it("sends nothing again at a session start that keeps a running session's key", async () => {
+    const { host, supervisor } = await begun({ stored: { prompts: true } });
+    stop(host);
+    await batched(host, "a");
+    await supervisor.rekey("s1");
+    await host.advance(BATCH_CAP_MS);
+    expect(host.submissions).toHaveLength(1);
+  });
+
+  it("sends them after the person's input even when the new lines are refused, and apart from those", async () => {
+    const { host, supervisor, stored } = await begun({ stored: { prompts: true } });
+    stop(host);
+    await batched(host, "a");
+    supervisor.personWrote();
+    await batched(host, "b");
+    expect(sent(host)).toEqual([["a"], ["b"], ["a"]]);
+    expect(waiting(stored()).pending).toEqual(["a", "b"]);
+  });
+
+  it("sends a line that comes during a submission in the next round, delivered or refused", async () => {
+    for (const answer of [delivered, dropped]) {
+      const { host } = await begun({ stored: { prompts: true } });
+      const calls = byHand(host);
+      await batched(host, "a");
+      await batched(host, "b");
+      expect(host.submissions).toHaveLength(1);
+      await calls[0]?.answer(answer);
+      await host.advance(BATCH_MS);
+      expect(sent(host)).toEqual([["a"], ["b"]]);
+    }
+  });
+
+  it("does nothing on the person's input with no refused line, and leaves a waiting batch alone", async () => {
+    const { host, supervisor } = await begun({ stored: { prompts: true } });
+    supervisor.personWrote();
+    expect(host.armed()).toEqual([]);
+    await comes(host, "a");
+    await host.advance(1500);
+    supervisor.personWrote();
+    expect(host.armed()).toEqual([500]);
+    await host.advance(500);
+    expect(sent(host)).toEqual([["a"]]);
+  });
+
+  it("reports the refusals of a stop once, and again after the person's input", async () => {
+    const { host, supervisor, stored } = await begun({ stored: { prompts: true } });
+    stop(host);
+    const reports = (): string[] =>
+      host.logs.filter((log) => log.startsWith("a prompt was refused"));
+    await batched(host, "a");
+    await batched(host, "b");
+    expect(reports()).toHaveLength(1);
+    expect(reports()[0]).toContain("the session is stopped");
+    expect(reports()[0]).toContain("; id a");
+    expect(reports()[0]).not.toContain("Please look.");
+    expect(stored().lastError).toBe(reports()[0]);
+    supervisor.personWrote();
+    await batched(host, "c");
+    expect(reports()).toHaveLength(2);
+    expect(reports()[1]).toContain("; id c");
+  });
+});
+
+describe("the line about a wait for the runner", () => {
+  const away = { status: "waiting", message: "the runner is not running" } as const;
+  const outages = (text: string | undefined): number =>
+    (text ?? "").split("\n").filter((line) => line.startsWith("- runner: ")).length;
+
+  it("is not sent once the wait it reported is over", async () => {
+    const { host, supervisor, stored } = await begun({ stored: { prompts: true } });
+    const lift = stop(host);
+    await batched(host, "a");
+    host.child().line(away);
+    await host.advance(RUNNER_GRACE_MS + BATCH_MS);
+    expect(outages(host.submissions.at(-1))).toBe(1);
+    host.child().line(FACTS_LINE);
+    await batched(host, "b");
+    expect(waiting(stored()).pending).toEqual(["a", "b"]);
+    lift();
+    supervisor.personWrote();
+    await host.advance(BATCH_MS);
+    expect(outages(host.submissions.at(-1))).toBe(0);
+    expect(sent(host).at(-1)).toEqual(["a", "b"]);
+  });
+
+  it("is sent only for the wait still going on", async () => {
+    const { host, supervisor } = await begun({ stored: { prompts: true } });
+    const lift = stop(host);
+    host.child().line({ ...away, message: "first wait" });
+    await host.advance(RUNNER_GRACE_MS + BATCH_MS);
+    host.child().line(FACTS_LINE);
+    await flush();
+    host.child().line({ ...away, message: "second wait" });
+    await host.advance(RUNNER_GRACE_MS + BATCH_MS);
+    lift();
+    supervisor.personWrote();
+    await host.advance(BATCH_MS);
+    expect(outages(host.submissions.at(-1))).toBe(1);
+    expect(host.submissions.at(-1)).toContain("second wait");
   });
 });
 

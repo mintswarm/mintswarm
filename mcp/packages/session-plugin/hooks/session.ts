@@ -31,6 +31,7 @@ import type {
   Engine,
   Host,
   On,
+  PromptEvent,
   RenderEvent,
   RenderNode,
   StartEvent,
@@ -114,6 +115,21 @@ export function submitAnswer(raw: unknown): SubmitAnswer {
     return { dropped: String(raw.drop) };
   }
   return { delivered: true };
+}
+
+/**
+ * The origin kinds of a prompt the person wrote: at the terminal, through Remote Control, or in an
+ * SDK host, whose person has no other origin. Every other kind, unknown ones included, is not.
+ */
+const PERSON_ORIGINS: ReadonlySet<unknown> = new Set(["composer", "bridge", "sdk"]);
+
+/** Whether a prompt with this `origin` is the person's own input. */
+function isPersonsInput(origin: unknown): boolean {
+  return (
+    typeof origin === "object" &&
+    origin !== null &&
+    PERSON_ORIGINS.has((origin as { kind?: unknown }).kind)
+  );
 }
 
 /**
@@ -241,7 +257,7 @@ async function registerTool($: Engine, spec: ToolSpec, full: string): Promise<st
 async function start($: Engine, e: StartEvent): Promise<void> {
   // Clears a status pin an older version left; the attention row is drawn by the StatusLine hook.
   void orNothing(() => $.ui.status(undefined));
-  supervisor?.end("reload");
+  supervisor?.replace();
   const [session, ...aliases] = await sessionIds($);
   const repo = await orNothing(() => $.session.repo());
   const root = repo?.root ?? (await $.session.root());
@@ -320,6 +336,22 @@ async function restart($: Engine): Promise<void> {
     const [session, ...aliases] = await sessionIds($);
     await current.rekey(session, aliases);
   }
+}
+
+/**
+ * `prompt.submit`: passes every prompt on unchanged, and tells the supervisor of one the person
+ * wrote, once it entered. It submits nothing itself and waits for no submission, since it runs
+ * inside the prompt it would wait on; the supervisor only arms its batch timer.
+ */
+async function prompted(
+  e: PromptEvent,
+  next: (e: PromptEvent) => Promise<unknown>,
+): Promise<unknown> {
+  const result = await next(e);
+  if (isPersonsInput(e.origin) && "delivered" in submitAnswer(result)) {
+    void orNothing(() => supervisor?.personWrote());
+  }
+  return result;
 }
 
 /** `/msw-events`: a status, or a setting change from the person's own input. */
@@ -483,6 +515,7 @@ export function register(on: On): void {
     supervisor?.end(e.reason);
     return next(e);
   });
+  on("prompt.submit", (_$, e, next) => prompted(e, next));
   on("command.run", { command: COMMAND }, async ($, e) => ({ text: await run($, e) }));
   on("command.run", { command: ATTENTION }, async ($) => ({ text: await openAttention($) }));
   on("command.run", { command: RELOAD }, ($, e) => Promise.resolve({ text: reloadPlugins($, e) }));

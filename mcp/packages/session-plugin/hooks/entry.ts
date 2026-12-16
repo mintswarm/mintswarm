@@ -56,7 +56,6 @@ function readPending(value: unknown): PendingLine[] {
         id: item["id"],
         text: item["text"],
         ...(item["submitting"] === true ? { submitting: true } : {}),
-        ...(typeof item["refused"] === "number" ? { refused: item["refused"] } : {}),
       });
     }
   }
