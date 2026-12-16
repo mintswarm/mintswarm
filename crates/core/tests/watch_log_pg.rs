@@ -191,6 +191,11 @@ async fn cursor_at_pruned_through_resumes_without_gap() {
 }
 
 #[tokio::test]
+async fn a_read_from_just_before_an_id_gives_that_event_first() {
+    spec::a_read_from_just_before_an_id_gives_that_event_first(postgres).await;
+}
+
+#[tokio::test]
 async fn cursor_of_another_epoch_reports_store_changed() {
     spec::cursor_of_another_epoch_reports_store_changed(postgres).await;
 }

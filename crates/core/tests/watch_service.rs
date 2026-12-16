@@ -15,7 +15,7 @@ use mintswarm_core::watch::{
     HEARTBEAT_MIN_SECONDS, ITEM_CHANGED_KIND, JOB_CHANGED_KIND, LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX,
     MERGE_REFUSED_KIND, MemoryWatchLog, PROTOCOL_MINOR, PRUNE_INTERVAL, PULL_CHANGED_KIND, Page,
     Pruned, Retention, SUBSCRIBE_STREAMS_MAX, SUBSCRIBE_UNREAD_TIMEOUT, WEBHOOK_KIND, WatchError,
-    WatchLog, WatchService, appender, merge_refused, prune_periodically,
+    WatchLog, WatchService, appender, merge_refused, prune_periodically, serve_grpc, untrusted,
 };
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::Login;
@@ -25,9 +25,10 @@ use mintswarm_proto::watch::v1::watch_event::Body;
 use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
 use mintswarm_proto::watch::v1::watch_service_server::WatchServiceServer;
 use mintswarm_proto::watch::v1::{
-    ActorClass, ActorType, Forwarding, GapReason, GetServerInfoRequest, GitHubWebhook, ItemKind,
-    ListWatchEventsRequest, ListWatchEventsResponse, Mark, MarkKind, StartAt, SubscribeRequest,
-    SubscribeResponse, Verdict, WatchEvent, WatchFilter, subscribe_request, subscribe_response,
+    ActorClass, ActorType, Forwarding, GapReason, GetServerInfoRequest, GetWatchEventRequest,
+    GitHubWebhook, ItemKind, ListWatchEventsRequest, ListWatchEventsResponse, Mark, MarkKind,
+    StartAt, SubscribeRequest, SubscribeResponse, Verdict, WatchEvent, WatchFilter,
+    subscribe_request, subscribe_response,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, timeout};
@@ -670,7 +671,7 @@ async fn server_info_reports_epoch_retention_and_oldest_cursor() {
         ]
     );
     assert_eq!(empty.protocol_minor, PROTOCOL_MINOR);
-    assert_eq!(empty.protocol_minor, 7);
+    assert_eq!(empty.protocol_minor, 8);
     assert_eq!(empty.server_version, env!("CARGO_PKG_VERSION"));
     let empty_retention = empty.retention.expect("retention is always set");
     assert_eq!(empty_retention.oldest_cursor, "");
@@ -1422,4 +1423,133 @@ async fn an_unfiltered_subscribe_carries_a_merge_refusal() {
     assert_eq!(got.subject, expected.subject);
     assert_eq!(got.body, expected.body);
     mark_of(MarkKind::CaughtUp, next(&mut stream).await);
+}
+
+/// An issue comment event whose text is `text`.
+fn commented(text: &str) -> WatchEvent {
+    WatchEvent {
+        body: Some(Body::GithubWebhook(GitHubWebhook {
+            event: "issue_comment".to_owned(),
+            body: Some(untrusted(text)),
+            ..GitHubWebhook::default()
+        })),
+        ..webhook()
+    }
+}
+
+/// Serves `store` with [`serve_grpc`] on a loopback port and returns a client connected to it.
+async fn loopback_client(store: &Arc<MemoryWatchLog>) -> WatchServiceClient<Channel> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let address = listener.local_addr().expect("the address");
+    let service = WatchService::new(Arc::clone(store), retention(), no_head());
+    tokio::spawn(serve_grpc(listener, service, std::future::pending()));
+    let channel = Endpoint::from_shared(format!("http://{address}"))
+        .expect("an endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    WatchServiceClient::new(channel)
+}
+
+/// The answer of `GetWatchEvent` for `id`.
+async fn get_event(
+    client: &mut WatchServiceClient<Channel>,
+    id: &str,
+) -> Result<WatchEvent, tonic::Status> {
+    let request = GetWatchEventRequest { id: id.to_owned() };
+    let response = client.get_watch_event(request).await?.into_inner();
+    Ok(response.event.expect("an answer holds its event"))
+}
+
+#[tokio::test]
+async fn get_watch_event_returns_the_event_of_the_id_with_its_text() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let mut stored = Vec::new();
+    for text in ["first", "middle", "last"] {
+        let outcome = store
+            .append(commented(text), b"{}".to_vec(), None, SystemTime::now())
+            .await
+            .expect("append");
+        let AppendOutcome::Appended(id) = outcome else {
+            panic!("an append without a delivery is a duplicate");
+        };
+        stored.push((id, text));
+    }
+    let mut client = loopback_client(&store).await;
+
+    for (id, text) in stored {
+        for asked in [id.to_string(), id.to_string().to_uppercase()] {
+            let event = get_event(&mut client, &asked).await.expect("the event");
+            assert_eq!(event.id, id.to_string());
+            assert_eq!(event.cursor, cursor(&*store, id));
+            let Some(Body::GithubWebhook(webhook)) = event.body else {
+                panic!("a webhook body");
+            };
+            assert_eq!(webhook.body, Some(untrusted(text)));
+            assert!(webhook.payload.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn get_watch_event_answers_every_unreadable_event_alike() {
+    let (store, stored, _) = pruned_to_one().await;
+    let hidden = WatchEvent {
+        kind: "availability.link_changed".to_owned(),
+        ..WatchEvent::default()
+    };
+    let absent = [
+        stored[0],
+        stored[1],
+        append(&*store, hidden).await,
+        append(&*store, webhook_with(Verdict::Drop, "")).await,
+        append(&*store, webhook_with(Verdict::OptIn, "bots")).await,
+        // Never stored: an id between the events before and after it.
+        Uuid::now_v7(),
+    ];
+    // An event every caller can read follows each of them.
+    let last = append(&*store, webhook()).await;
+    assert!(absent.iter().all(|id| *id < last));
+    let mut client = loopback_client(&store).await;
+
+    for id in absent {
+        let status = get_event(&mut client, &id.to_string())
+            .await
+            .expect_err("not found");
+        assert_eq!(status.code(), Code::NotFound, "{id}");
+        assert_eq!(
+            status.message(),
+            format!("the watch feed holds no event {id}: it may have been pruned")
+        );
+    }
+    let newer = Uuid::now_v7();
+    assert!(newer > last);
+    let status = get_event(&mut client, &newer.to_string())
+        .await
+        .expect_err("not found");
+    assert_eq!(status.code(), Code::NotFound);
+}
+
+#[tokio::test]
+async fn get_watch_event_refuses_an_id_that_is_not_a_v7_uuid() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let id = append(&*store, webhook()).await;
+    let mut client = loopback_client(&store).await;
+    for malformed in [
+        String::new(),
+        "nonsense".to_owned(),
+        id.simple().to_string(),
+        cursor(&*store, id),
+        "0193a1b2-0000-4000-8000-000000000001".to_owned(),
+        Uuid::nil().to_string(),
+    ] {
+        let status = get_event(&mut client, &malformed)
+            .await
+            .expect_err("refused");
+        assert_eq!(status.code(), Code::InvalidArgument, "{malformed}");
+        assert!(status.message().contains("invalid id"), "{status:?}");
+        assert!(!status.message().contains("cursor"), "{status:?}");
+    }
 }

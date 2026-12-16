@@ -9,7 +9,7 @@
 //!
 //! `Subscribe` ignores its request, sends three `github.webhook` events and a `CAUGHT_UP` mark
 //! carrying the third event's cursor, and then holds the stream open without sending anything
-//! more. `GetServerInfo` and `ListWatchEvents` answer `UNIMPLEMENTED`.
+//! more. `GetServerInfo`, `ListWatchEvents` and `GetWatchEvent` answer `UNIMPLEMENTED`.
 //!
 //! Run it with `cargo run -p mintswarm-proto --example watch_test_server`.
 
@@ -20,9 +20,9 @@ use std::time::Duration;
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::watch::v1::watch_service_server::{WatchService, WatchServiceServer};
 use mintswarm_proto::watch::v1::{
-    GetServerInfoRequest, GetServerInfoResponse, GitHubWebhook, ListWatchEventsRequest,
-    ListWatchEventsResponse, Mark, MarkKind, SubscribeRequest, SubscribeResponse, WatchEvent,
-    subscribe_response, watch_event,
+    GetServerInfoRequest, GetServerInfoResponse, GetWatchEventRequest, GetWatchEventResponse,
+    GitHubWebhook, ListWatchEventsRequest, ListWatchEventsResponse, Mark, MarkKind,
+    SubscribeRequest, SubscribeResponse, WatchEvent, subscribe_response, watch_event,
 };
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -135,6 +135,15 @@ impl WatchService for TestWatch {
         &self,
         _request: Request<ListWatchEventsRequest>,
     ) -> Result<Response<ListWatchEventsResponse>, Status> {
+        Err(Status::unimplemented(
+            "the watch test server serves Subscribe only",
+        ))
+    }
+
+    async fn get_watch_event(
+        &self,
+        _request: Request<GetWatchEventRequest>,
+    ) -> Result<Response<GetWatchEventResponse>, Status> {
         Err(Status::unimplemented(
             "the watch test server serves Subscribe only",
         ))
