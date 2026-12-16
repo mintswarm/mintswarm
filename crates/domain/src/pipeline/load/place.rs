@@ -251,8 +251,12 @@ pub enum PlaceError {
     NoOccurrence(CallPath),
     /// The call at this path, the place's own or one on the way to it, is one that the loader cut
     /// because its action was already being expanded around it. The program holds neither its
-    /// action nor the calls of its chains. A call that shares its occurrence with a cut one, at a
-    /// path where two sequences meet, can give this too.
+    /// action nor the calls of its chains.
+    ///
+    /// Where a cut and an uncut call with one site, reach and limit level meet at one path, they
+    /// share an occurrence, and whether it holds the action decides for both: without it the uncut
+    /// call gives this too, and with it the cut call resolves as the uncut one does. #1957 covers
+    /// the loader's side of it.
     CutCall(CallPath),
 }
 
