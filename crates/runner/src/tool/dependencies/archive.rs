@@ -2,25 +2,31 @@
 //!
 //! [`Archive::open`] checks the archive's digest against the lockfile's `checksum` (SHA-256) or
 //! `integrity` (sha512) before anything else, gunzips one gzip stream into memory under
-//! [`Limits::total`], and walks the tar members under the member rules of `prefetch.py`. Any of
-//! these fails the archive as a whole:
+//! [`Limits::total`], and walks the tar members under the strict rules of `members.rs`.
 //!
-//! - data after the gzip stream or after the tar end;
+//! What is screened must be what is installed, so the reader accepts only an archive that pnpm
+//! (for an npm package) and Cargo (for a crate) read as it does, and refuses one that can be read
+//! in more than one way, even where the installer's own reading is known. It is stricter than
+//! `prefetch.py`, whose member rules it keeps and adds to. The rules were compared with pnpm
+//! 10.12.1 and with Cargo 1.99 and 1.87. Any of these fails the archive as a whole:
+//!
+//! - data after the gzip stream or after the tar end, or no tar end;
 //! - an absolute member, or a `..`, `.` or empty component;
 //! - a backslash;
 //! - a link, or anything other than a regular file or a directory;
 //! - two paths equal once case and Unicode normalisation are ignored;
 //! - more than [`Limits::count`] members;
-//! - a member outside the single top directory.
+//! - a member outside the single top directory;
+//! - anything two readers could take differently, each kind an [`Ambiguity`].
 //!
 //! The lookups ([`Archive::has`], [`Archive::rust_under`]) refuse a looked-up path that matches a
 //! member only when case is ignored, and [`Archive::read`] refuses a member over
 //! [`Limits::member`]. Files are served as slices of the one decompressed buffer. Nothing is
 //! written to disk and nothing from the package is executed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{Cursor, Read};
+use std::io::Read;
 
 use base64::Engine as _;
 use base64::alphabet;
@@ -29,14 +35,16 @@ use sha2::{Digest as _, Sha256, Sha512};
 use unicase::UniCase;
 use unicode_normalization::UnicodeNormalization as _;
 
+use self::members::{Paths, walk};
+
+mod members;
+
 /// One mebibyte.
 const MIB: u64 = 1024 * 1024;
 /// The most bytes one read from the gzip stream gives.
 const CHUNK: usize = 64 * 1024;
-/// The size of a tar block.
-const BLOCK: u64 = 512;
-/// The offset of the type byte in a tar header.
-const TYPE_OFFSET: usize = 156;
+/// The most characters of a member's name an error shows.
+const NAME_SHOWN: usize = 200;
 
 /// The bounds an archive is read under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,7 +104,104 @@ impl fmt::Display for Unsafety {
     }
 }
 
-/// Why an archive is refused; its `Display` is the one-line reason prefetch records.
+/// Why a member can be read in more than one way, or not as the installers read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ambiguity {
+    /// The archive stops without the zero block that ends it.
+    NoEnd,
+    /// A header that starts with a NUL but is not the end.
+    LeadingNul,
+    /// A size, checksum or needed mode that is not plain octal.
+    Number,
+    /// A prefix field in a header other than ustar.
+    Prefix,
+    /// A NUL type whose name field ends in `/`, a directory to some readers only.
+    NulDirectory,
+    /// A GNU long link name, which pnpm does not read.
+    LongLink,
+    /// An extension header with neither the ustar nor the GNU magic.
+    ExtensionMagic,
+    /// An extension header with more data than its bound.
+    ExtensionTooLong,
+    /// More than one extension header before one member.
+    TwoExtensions,
+    /// An extension header with no member directly after it.
+    Dangling,
+    /// A pax global header in a crate, which Cargo refuses.
+    GlobalInCrate,
+    /// A pax record whose length does not fit it.
+    PaxFrame,
+    /// A pax record without a key and `=`.
+    PaxKey,
+    /// A pax record with a newline that could pass for the end of it.
+    PaxNewline,
+    /// A pax size that is not a plain number.
+    PaxSize,
+    /// More than one pax path for one member.
+    RepeatedPath,
+    /// More than one pax size for one member.
+    RepeatedSize,
+    /// A pax size other than the header's.
+    SizeDiffers,
+    /// A GNU long name that is empty or holds a NUL before its last byte.
+    LongName,
+    /// A name with a NUL in it.
+    NulInName,
+    /// A file whose name ends in `/`.
+    FileSlash,
+    /// A name over its bound.
+    NameTooLong,
+    /// A component over its bound.
+    ComponentTooLong,
+    /// A top-level file named `__proto__`, which pnpm does not install.
+    Proto,
+    /// A component Cargo takes for its own `.cargo-ok` marker, in a crate.
+    CargoOk,
+    /// A directory of a crate that its owner cannot write into.
+    DirectoryMode,
+    /// A file whose path is also a directory of another member.
+    FileAndDirectory,
+    /// A directory that another member spells in other case or normalisation.
+    DirectorySpelling,
+}
+
+impl fmt::Display for Ambiguity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Ambiguity::NoEnd => "no end-of-archive block",
+            Ambiguity::LeadingNul => "a header that starts with a NUL",
+            Ambiguity::Number => "a header number that is not plain octal",
+            Ambiguity::Prefix => "a name prefix without the ustar magic",
+            Ambiguity::NulDirectory => "a directory written as a file",
+            Ambiguity::LongLink => "a GNU long link name",
+            Ambiguity::ExtensionMagic => "an extension header without a known magic",
+            Ambiguity::ExtensionTooLong => "an extension header over its size bound",
+            Ambiguity::TwoExtensions => "more than one extension header",
+            Ambiguity::Dangling => "an extension header without a member",
+            Ambiguity::GlobalInCrate => "a pax global header in a crate",
+            Ambiguity::PaxFrame => "a pax record with a wrong length",
+            Ambiguity::PaxKey => "a pax record without a key",
+            Ambiguity::PaxNewline => "a newline inside a pax record",
+            Ambiguity::PaxSize => "a pax size that is not a plain number",
+            Ambiguity::RepeatedPath => "more than one pax path",
+            Ambiguity::RepeatedSize => "more than one pax size",
+            Ambiguity::SizeDiffers => "a pax size that differs from the header's",
+            Ambiguity::LongName => "a GNU long name that is empty or holds a NUL",
+            Ambiguity::NulInName => "a NUL in the name",
+            Ambiguity::FileSlash => "a file name that ends in '/'",
+            Ambiguity::NameTooLong => "a name over 512 bytes",
+            Ambiguity::ComponentTooLong => "a name component over 255 bytes",
+            Ambiguity::Proto => "a name that pnpm does not install",
+            Ambiguity::CargoOk => "a name that Cargo keeps for itself",
+            Ambiguity::DirectoryMode => "a directory its owner cannot use",
+            Ambiguity::FileAndDirectory => "a path that is both a file and a directory",
+            Ambiguity::DirectorySpelling => "a directory that another member spells differently",
+        })
+    }
+}
+
+/// Why an archive is refused; its `Display` is the one-line reason prefetch records. It shows at
+/// most 200 characters of a name.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ArchiveError {
     /// The SHA-256 differs from the `checksum`.
@@ -127,13 +232,24 @@ pub enum ArchiveError {
     #[error("archive has over {0} members")]
     TooManyMembers(usize),
     /// A member's name is not UTF-8.
-    #[error("archive member name is not UTF-8")]
-    NotUtf8,
+    #[error("archive member {:?} has a name that is not UTF-8", cut(.name))]
+    NotUtf8 {
+        /// The member's name, with the invalid bytes replaced.
+        name: String,
+    },
     /// A pax global header sets a record this reader does not apply.
     #[error("archive has a pax global header that sets {0:?}")]
     GlobalHeader(String),
+    /// A member can be read in more than one way.
+    #[error("ambiguous archive member {:?}: {why}", cut(.name))]
+    Ambiguous {
+        /// The member's name, with any invalid bytes replaced, or its position without one.
+        name: String,
+        /// The rule it breaks.
+        why: Ambiguity,
+    },
     /// A member is unsafe under the member rules.
-    #[error("unsafe archive member {name:?}: {why}")]
+    #[error("unsafe archive member {:?}: {why}", cut(.name))]
     Unsafe {
         /// The member's name.
         name: String,
@@ -141,7 +257,7 @@ pub enum ArchiveError {
         why: Unsafety,
     },
     /// A member lies outside the single top directory.
-    #[error("archive member {name:?} is outside {top:?}")]
+    #[error("archive member {:?} is outside {:?}", cut(.name), cut(.top))]
     OutsideTop {
         /// The member's name.
         name: String,
@@ -149,7 +265,7 @@ pub enum ArchiveError {
         top: String,
     },
     /// Two paths are equal once case and Unicode normalisation are ignored.
-    #[error("archive member {name:?} collides with {other:?}")]
+    #[error("archive member {:?} collides with {:?}", cut(.name), cut(.other))]
     Collision {
         /// The later member's name.
         name: String,
@@ -160,7 +276,11 @@ pub enum ArchiveError {
     #[error("archive has data after its end")]
     DataAfterEnd,
     /// A looked-up path matches a member only when case is ignored.
-    #[error("archive member {other:?} matches {path:?} only when case is ignored")]
+    #[error(
+        "archive member {:?} matches {:?} only when case is ignored",
+        cut(.other),
+        cut(.path)
+    )]
     CaseOnly {
         /// The member's path, relative to the top directory.
         other: String,
@@ -168,16 +288,24 @@ pub enum ArchiveError {
         path: String,
     },
     /// A read of a path that is not a file of the archive.
-    #[error("archive has no file {0:?}")]
+    #[error("archive has no file {:?}", cut(.0))]
     NoFile(String),
     /// A read of a member over the member bound.
-    #[error("{path} is over {cap} bytes")]
+    #[error("{} is over {cap} bytes", cut(.path))]
     OverMemberCap {
         /// The member's path, relative to the top directory.
         path: String,
         /// The member bound.
         cap: u64,
     },
+}
+
+/// `name` as an error shows it: its first [`NAME_SHOWN`] characters, then `…` when it has more.
+fn cut(name: &str) -> String {
+    match name.char_indices().nth(NAME_SHOWN) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name.to_owned(),
+    }
 }
 
 /// Checks `data` against the lockfile digest, before anything else reads it.
@@ -238,6 +366,8 @@ fn fold(path: &str) -> String {
 }
 
 /// `data`, one gzip member and nothing after it, decompressed to at most `total` bytes.
+///
+/// The `zlib-rs` backend refuses the damaged streams that zlib refuses.
 fn gunzip(data: &[u8], total: u64) -> Result<Vec<u8>, ArchiveError> {
     if data.is_empty() {
         return Err(ArchiveError::Truncated);
@@ -274,22 +404,6 @@ fn gunzip(data: &[u8], total: u64) -> Result<Vec<u8>, ArchiveError> {
     Ok(out)
 }
 
-/// `bytes` up to its first NUL.
-fn until_nul(bytes: &[u8]) -> &[u8] {
-    bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .map_or(bytes, |end| &bytes[..end])
-}
-
-/// `bytes` with every trailing `/` removed.
-fn strip_slashes(mut bytes: &[u8]) -> &[u8] {
-    while let [rest @ .., b'/'] = bytes {
-        bytes = rest;
-    }
-    bytes
-}
-
 /// Why `name`, of the given raw type byte, is unsafe, in the order `prefetch.py` checks.
 fn unsafety(name: &str, kind: u8) -> Option<Unsafety> {
     let bytes = name.as_bytes();
@@ -317,7 +431,16 @@ fn unsafety(name: &str, kind: u8) -> Option<Unsafety> {
 #[derive(Clone, Copy, Debug)]
 struct Span {
     offset: usize,
-    size: u64,
+    size: usize,
+}
+
+/// What the walk finds in an archive.
+#[derive(Debug)]
+struct Index {
+    /// The regular files, by path relative to the top directory.
+    files: BTreeMap<String, Span>,
+    /// Every member's path relative to the top directory.
+    paths: Paths,
 }
 
 /// The files of a `.tar.gz` under its single top directory, read in memory.
@@ -325,10 +448,8 @@ struct Span {
 pub struct Archive {
     /// The decompressed tar stream.
     raw: Vec<u8>,
-    /// The regular files, by path relative to the top directory.
-    files: BTreeMap<String, Span>,
-    /// Every member's path relative to the top directory, by its folded form.
-    folded: HashMap<String, String>,
+    /// The files and paths of the stream.
+    index: Index,
     /// The member bound for [`Archive::read`].
     member: u64,
 }
@@ -336,7 +457,9 @@ pub struct Archive {
 impl Archive {
     /// Checks `data` against `expected`, gunzips it and walks its members under every rule.
     ///
-    /// `top` is the required top directory, or `None` for whatever single one the archive has.
+    /// `top` is the required top directory, or `None` for whatever single one the archive has. A
+    /// required one means a crate: the archive is then also held to the rules only Cargo needs.
+    /// Never give one for an npm package, which may break those rules and still install.
     ///
     /// # Errors
     /// An [`ArchiveError`] for the first rule the archive breaks; the digest is checked first.
@@ -348,11 +471,10 @@ impl Archive {
     ) -> Result<Self, ArchiveError> {
         check_digest(data, expected)?;
         let raw = gunzip(data, limits.total)?;
-        let (files, folded) = walk(&raw, top, limits.count)?;
+        let index = walk(&raw, top, limits.count)?;
         Ok(Archive {
             raw,
-            files,
-            folded,
+            index,
             member: limits.member,
         })
     }
@@ -363,15 +485,15 @@ impl Archive {
     /// [`ArchiveError::CaseOnly`] when `path` matches a member only under case or Unicode
     /// folding.
     pub fn has(&self, path: &str) -> Result<bool, ArchiveError> {
-        if self.files.contains_key(path) {
+        if self.index.files.contains_key(path) {
             return Ok(true);
         }
         if path.is_empty() {
             return Ok(false);
         }
-        match self.folded.get(&fold(path)) {
+        match self.index.paths.find(path) {
             Some(other) if other != path => Err(ArchiveError::CaseOnly {
-                other: other.clone(),
+                other: other.to_owned(),
                 path: path.to_owned(),
             }),
             _ => Ok(false),
@@ -391,7 +513,7 @@ impl Archive {
         };
         let folded_prefix = fold(&prefix);
         let mut found = Vec::new();
-        for path in self.files.keys().filter(|path| path.ends_with(".rs")) {
+        for path in self.index.files.keys().filter(|path| path.ends_with(".rs")) {
             if path.starts_with(&prefix) {
                 found.push(path.as_str());
             } else if fold(path).starts_with(&folded_prefix) {
@@ -406,7 +528,7 @@ impl Archive {
 
     /// The size of the file at `path`, or `None` when the archive has no such file.
     pub fn size(&self, path: &str) -> Option<u64> {
-        self.files.get(path).map(|span| span.size)
+        self.index.files.get(path).map(|span| span.size as u64)
     }
 
     /// The bytes of the file at `path`.
@@ -416,180 +538,22 @@ impl Archive {
     /// [`ArchiveError::OverMemberCap`] for a file over the member bound.
     pub fn read(&self, path: &str) -> Result<&[u8], ArchiveError> {
         let span = self
+            .index
             .files
             .get(path)
             .ok_or_else(|| ArchiveError::NoFile(path.to_owned()))?;
-        if span.size > self.member {
+        if span.size as u64 > self.member {
             return Err(ArchiveError::OverMemberCap {
                 path: path.to_owned(),
                 cap: self.member,
             });
         }
         // `walk` checked that the span lies inside the buffer.
-        let end = span.offset + span.size as usize;
+        let end = span.offset + span.size;
         self.raw
             .get(span.offset..end)
             .ok_or_else(|| ArchiveError::Unreadable(format!("{path} lies past the end")))
     }
-}
-
-/// The regular files and the folded paths of `raw`'s members.
-type Index = (BTreeMap<String, Span>, HashMap<String, String>);
-
-/// Walks the members of the tar stream `raw` under every member rule.
-fn walk(raw: &[u8], top: Option<&str>, limit: usize) -> Result<Index, ArchiveError> {
-    let unreadable = |error: std::io::Error| ArchiveError::Unreadable(error.to_string());
-    let mut top = top.map(str::to_owned);
-    let mut files = BTreeMap::new();
-    let mut folded: HashMap<String, String> = HashMap::new();
-    let mut count = 0usize;
-    // Where the next header lies when no extension header precedes it.
-    let mut next_header = 0u64;
-    let mut archive = tar::Archive::new(Cursor::new(raw));
-    for entry in archive.entries_with_seek().map_err(unreadable)? {
-        let mut entry = entry.map_err(unreadable)?;
-        let extended = entry.raw_header_position() != next_header;
-        next_header = entry
-            .raw_file_position()
-            .checked_add(entry.size().div_ceil(BLOCK) * BLOCK)
-            .ok_or_else(|| ArchiveError::Unreadable("member size overflows".to_owned()))?;
-        let kind = entry.header().as_bytes()[TYPE_OFFSET];
-        if kind == b'g' {
-            global_header(&mut entry, extended)?;
-            continue;
-        }
-        count += 1;
-        if count > limit {
-            return Err(ArchiveError::TooManyMembers(limit));
-        }
-        let old_name = until_nul(&entry.header().as_old().name);
-        let is_dir = kind == b'5' || (kind == 0 && old_name.ends_with(b"/"));
-        let name = member_name(&mut entry, is_dir)?;
-        if let Some(why) = unsafety(&name, kind) {
-            return Err(ArchiveError::Unsafe { name, why });
-        }
-        let (first, rest) = name.split_once('/').unwrap_or((name.as_str(), ""));
-        let top = top.get_or_insert_with(|| first.to_owned());
-        if first != top.as_str() || (rest.is_empty() && !is_dir) {
-            return Err(ArchiveError::OutsideTop {
-                name: name.clone(),
-                top: format!("{top}/"),
-            });
-        }
-        let size = entry.size();
-        if is_dir && size != 0 {
-            // `tarfile` reads a directory's data as the next header, this crate skips it: refuse
-            // rather than read the archive differently.
-            return Err(ArchiveError::Unreadable(format!(
-                "directory member {name:?} has data"
-            )));
-        }
-        if rest.is_empty() {
-            continue;
-        }
-        let key = fold(rest);
-        if let Some(other) = folded.get(&key)
-            && (other != rest || !is_dir)
-        {
-            return Err(ArchiveError::Collision {
-                name: name.clone(),
-                other: other.clone(),
-            });
-        }
-        folded.insert(key, rest.to_owned());
-        if !is_dir {
-            let offset = entry.raw_file_position();
-            let end = offset.checked_add(size);
-            if end.is_none_or(|end| end > raw.len() as u64) {
-                return Err(ArchiveError::Unreadable(format!(
-                    "member {name:?} lies past the end"
-                )));
-            }
-            let offset = usize::try_from(offset)
-                .map_err(|_| ArchiveError::Unreadable(format!("member {name:?} is too far")))?;
-            files.insert(rest.to_owned(), Span { offset, size });
-        }
-    }
-    // An archive without a counted member, pax global headers aside, has nothing to read.
-    if count == 0 {
-        return Err(ArchiveError::Unreadable("empty file".to_owned()));
-    }
-    let end = usize::try_from(archive.into_inner().position())
-        .map_or(raw.len(), |end| end.min(raw.len()));
-    if raw[end..].iter().any(|byte| *byte != 0) {
-        return Err(ArchiveError::DataAfterEnd);
-    }
-    Ok((files, folded))
-}
-
-/// Checks a pax global header, which is skipped unless it sets a record this reader would have
-/// to apply to later members.
-fn global_header<R: Read>(
-    entry: &mut tar::Entry<'_, R>,
-    extended: bool,
-) -> Result<(), ArchiveError> {
-    if extended {
-        return Err(ArchiveError::Unreadable(
-            "a pax global header has extension headers".to_owned(),
-        ));
-    }
-    let mut records = Vec::new();
-    entry
-        .read_to_end(&mut records)
-        .map_err(|error| ArchiveError::Unreadable(error.to_string()))?;
-    for record in tar::PaxExtensions::new(&records) {
-        let record = record.map_err(|error| ArchiveError::Unreadable(error.to_string()))?;
-        let key = String::from_utf8_lossy(record.key_bytes());
-        if matches!(key.as_ref(), "path" | "linkpath" | "size") {
-            return Err(ArchiveError::GlobalHeader(key.into_owned()));
-        }
-    }
-    Ok(())
-}
-
-/// The member's name normalised as `tarfile` does, by the name's source.
-fn member_name<R: Read>(
-    entry: &mut tar::Entry<'_, R>,
-    is_dir: bool,
-) -> Result<String, ArchiveError> {
-    let pax_path = match entry
-        .pax_extensions()
-        .map_err(|error| ArchiveError::Unreadable(error.to_string()))?
-    {
-        Some(records) => records
-            .filter_map(Result::ok)
-            .find(|record| record.key_bytes() == b"path")
-            .map(|record| record.value_bytes().to_vec()),
-        None => None,
-    };
-    let path = entry.path_bytes();
-    let header = entry.header();
-    let name: Vec<u8> = match pax_path {
-        // A GNU long name wins over a pax `path` in this crate, while `tarfile` applies whichever
-        // comes first: refuse rather than read the name differently.
-        Some(pax) if *path != *pax => {
-            return Err(ArchiveError::Unreadable(
-                "a member has both a GNU long name and a pax path".to_owned(),
-            ));
-        }
-        Some(pax) => strip_slashes(&pax).to_vec(),
-        None if *path != *header.path_bytes() => {
-            let long = until_nul(&path);
-            match long {
-                [rest @ .., b'/'] if is_dir => rest.to_vec(),
-                _ => long.to_vec(),
-            }
-        }
-        None => {
-            let field = until_nul(&header.as_old().name);
-            let field = if is_dir { strip_slashes(field) } else { field };
-            match header.as_ustar().map(|ustar| until_nul(&ustar.prefix)) {
-                Some(prefix) if !prefix.is_empty() => [prefix, b"/", field].concat(),
-                _ => field.to_vec(),
-            }
-        }
-    };
-    String::from_utf8(name).map_err(|_| ArchiveError::NotUtf8)
 }
 
 #[cfg(test)]

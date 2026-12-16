@@ -36,7 +36,12 @@ use crate::tool::dependencies::transport::{
 fn header(name: &str, kind: u8, size: usize, link: &str) -> Vec<u8> {
     let mut block = vec![0u8; 512];
     block[..name.len()].copy_from_slice(name.as_bytes());
-    block[100..108].copy_from_slice(b"0000644\0");
+    let mode = if kind == b'5' {
+        b"0000755\0"
+    } else {
+        b"0000644\0"
+    };
+    block[100..108].copy_from_slice(mode);
     block[108..116].copy_from_slice(b"0000000\0");
     block[116..124].copy_from_slice(b"0000000\0");
     block[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
@@ -726,6 +731,44 @@ fn an_unsafe_member_fails() {
         let (_root, out) = out_dir(&[npm_entry("@scope/tool", "2.0.0", Some(&hash))]);
         let records = prefetch_ok(&out, &npm_transport(archive));
         assert_outcome(&out, &records[0], "failed", reason);
+    }
+}
+
+#[test]
+fn an_ambiguous_archive_fails() {
+    // A file that is also a directory, in an npm package.
+    let package = targz(&[
+        Member::Dir("package/"),
+        Member::File("package/package.json", TOOL_PACKAGE),
+        Member::File("package/scripts/setup.js", TOOL_SETUP),
+        Member::File("package/scripts", b"x"),
+    ]);
+    // Cargo's own marker, in a crate.
+    let marked = targz(&[
+        Member::Dir("demo-1.2.3/"),
+        Member::File("demo-1.2.3/Cargo.toml", DEMO_TOML),
+        Member::File("demo-1.2.3/build.rs", DEMO_BUILD),
+        Member::File("demo-1.2.3/src/.cargo-ok", b"x"),
+    ]);
+    let (hash, checksum) = (integrity(&package), sha256(&marked));
+    for (entry, transport, reason, ecosystem) in [
+        (
+            npm_entry("@scope/tool", "2.0.0", Some(&hash)),
+            npm_transport(package),
+            "ambiguous archive member \"package/scripts\": a path that is both a file and a directory",
+            "npm",
+        ),
+        (
+            crate_entry("demo", "1.2.3", Some(&checksum)),
+            crate_transport(marked),
+            "ambiguous archive member \"demo-1.2.3/src/.cargo-ok\": a name that Cargo keeps for itself",
+            "cargo",
+        ),
+    ] {
+        let (_root, out) = out_dir(&[entry]);
+        let records = prefetch_ok(&out, &transport);
+        assert_outcome(&out, &records[0], "failed", reason);
+        assert!(!out.join(ecosystem).exists(), "{ecosystem}");
     }
 }
 

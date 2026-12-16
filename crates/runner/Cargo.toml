@@ -14,7 +14,9 @@ fastembed = { workspace = true }
 # The Unix socket client of the job tools service in `tool job-agent` and `tests/daemon.rs`:
 # tonic's connector over a `tokio::net::UnixStream`.
 hyper-util = { workspace = true }
-flate2 = { workspace = true }
+# `zlib-rs` for the archive reader: it refuses the damaged streams that the package managers'
+# decompressors refuse.
+flate2 = { workspace = true, features = ["zlib-rs"] }
 mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
 mintswarm-github = { path = "../github" }
@@ -31,7 +33,6 @@ sha1 = { workspace = true }
 sha2 = { workspace = true }
 signal-hook = { workspace = true }
 sqlite-vec = { workspace = true }
-tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 # `sync` and `macros` for the daemon's session client in `src/daemon`: its supervisor task's
