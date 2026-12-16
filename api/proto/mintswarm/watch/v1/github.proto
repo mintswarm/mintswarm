@@ -69,8 +69,9 @@ message GitHubWebhook {
   IssueDependency dependency = 7;
   // The account that opened the comment, review, issue or pull request whose
   // text is `body`, classed as the envelope's `actor` is; unset when there is
-  // no `body` or GitHub names no account, and on events stored before the
-  // field existed.
+  // no `body` or GitHub names no account, on events stored before the field
+  // existed, and for an issue transferred from another repository, which
+  // GitHub announces as `opened` though its text is not new.
   //
   // It does not prove who wrote the present wording: GitHub keeps the account
   // when another one edits the text. The text is the maintainer's own words

@@ -1506,6 +1506,34 @@ fn no_text_or_no_account_gives_no_body_author() {
 }
 
 #[test]
+fn a_transferred_issue_has_no_body_author() {
+    let mut payload = texted("opened", "issue", "maintainer", "maintainer");
+    for absent in [None, Some(Value::Null)] {
+        if let Some(changes) = absent {
+            payload["changes"] = changes;
+        }
+        let opened = run_value("issues", &payload);
+        assert_eq!(
+            body_author(&opened.event),
+            Some(("maintainer", ActorClass::Maintainer))
+        );
+    }
+    for changes in [
+        json!({"old_issue": {"number": 1}, "old_repository": {"full_name": "owner/old"}}),
+        json!({"old_repository": {"full_name": "owner/old"}}),
+    ] {
+        payload["changes"] = changes.clone();
+        let transferred = run_value("issues", &payload);
+        assert!(webhook(&transferred.event).body.is_some());
+        assert_eq!(body_author(&transferred.event), None, "{changes}");
+    }
+    // An edit carries `changes` too, and keeps its account.
+    payload["action"] = json!("edited");
+    let edited = run_value("issues", &payload);
+    assert!(body_author(&edited.event).is_some());
+}
+
+#[test]
 fn comment_url_is_the_comments_own_address() {
     for (event, key) in [
         ("issue_comment", "comment"),

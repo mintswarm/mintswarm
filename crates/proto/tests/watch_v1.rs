@@ -659,6 +659,7 @@ fn get_watch_event_is_documented() {
 fn whose_words_a_body_is_is_documented() {
     let author = field_comment("mintswarm.watch.v1.GitHubWebhook.body_author", 8);
     for phrase in [
+        "an issue transferred from another repository",
         "does not prove who wrote the present wording",
         "`created`, `submitted` or `opened`",
         "`actor` and `body_author` are `ACTOR_CLASS_MAINTAINER`",

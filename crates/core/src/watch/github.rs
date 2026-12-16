@@ -9,7 +9,7 @@
 //! key `pull_requests`, since it has no subject number.
 //!
 //! The account that opened a body's text travels beside it as `body_author`, classed as the
-//! sender is.
+//! sender is, except for a transferred issue.
 //!
 //! Beside `event` and `action`, the attributes carry eight facts that [`normalise`] validates
 //! against a closed set or a fixed form, each set only when its value passes: `conclusion`,
@@ -238,6 +238,7 @@ pub fn normalise(
         dependency: dependency(event, &action, payload),
         body_author: text
             .and(source)
+            .filter(|_| !is_transfer(&action, payload))
             .and_then(|source| source.get("user"))
             .filter(|user| text_at(user.get("login")).is_some())
             .map(|user| actor(Some(user), &subject.repository, senders)),
@@ -441,6 +442,13 @@ fn body_source<'a>(
         "issues" | "pull_request" => item,
         _ => None,
     }
+}
+
+/// Whether an `opened` delivery announces an existing issue, transferred to the repository, and
+/// not a new text: it carries `changes`, which names the old issue, and an ordinary opening has
+/// none. Its sender is who transferred the issue, and the text may have been edited before.
+fn is_transfer(action: &str, payload: &Map<String, Value>) -> bool {
+    action == "opened" && payload.get("changes").is_some_and(|c| !c.is_null())
 }
 
 /// The nine detail values, each set only when the payload has it: `review_state`, for a

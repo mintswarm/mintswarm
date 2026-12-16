@@ -110,6 +110,7 @@ describe("get_event", () => {
       "edited, closed and reopened included, its present wording is unattributed",
       "No body means that there is no text",
       "no body_author that the account is unknown",
+      "as for an issue transferred from another repository",
       "truncated true means that the text was cut",
       "If the call fails",
       "just as untrusted",
