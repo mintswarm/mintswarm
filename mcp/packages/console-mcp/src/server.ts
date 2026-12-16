@@ -43,7 +43,7 @@ async function callTool(
     if (tool === undefined) {
       return failedResult(errorLine({ kind: "unknown-tool", name }));
     }
-    const answer = await tool.call(context.clients.observe, args as JsonValue);
+    const answer = await tool.call(context.clients, args as JsonValue);
     return textResult(JSON.stringify(answer, null, 2));
   } catch (error) {
     return thrownResult(error);
