@@ -7,8 +7,9 @@
 //!   under `JOB_QUEUE_LOCK_KEY`, and stamps its times with the plane's clock the transaction
 //!   kept. A public method takes a transaction of its own. Its `_in` form takes the caller's
 //!   `LockedTx`, and the caller passes every error to `LockedTx::finish`, which rolls back. A
-//!   public read is one read-only snapshot without the lock. Every statement is in
-//!   `runs/sql.rs`.
+//!   public read is one read-only snapshot without the lock. The six forms in
+//!   `runs/transaction.rs` read in the caller's locked transaction and see its writes. Every
+//!   statement is in `runs/sql.rs`.
 //! - **Ids.** Run, frame and resource ids are UUIDv7s minted here. A pending event's id and a
 //!   revision's are [`watch::next_id`] of the newest stored one of their kind, read in the same
 //!   locked transaction, so each sorts in commit order by id even when the clock steps back.
@@ -36,6 +37,14 @@
 //! here.
 
 mod sql;
+#[cfg_attr(
+    not(all(test, feature = "pg-tests")),
+    expect(
+        dead_code,
+        reason = "only the tests read in a caller's transaction until #1944 lands"
+    )
+)]
+mod transaction;
 
 use std::time::SystemTime;
 
@@ -1005,6 +1014,45 @@ fn run_row(row: &Row) -> Result<RunRow, PgRunsError> {
     })
 }
 
+/// A stored owner row.
+fn owner_row(row: &Row) -> Result<OwnerRow, PgRunsError> {
+    let epoch: i64 = get(row, 1)?;
+    Ok(OwnerRow {
+        run: get::<Option<Uuid>>(row, 0)?.map(RunId),
+        epoch: LeaseEpoch(unsigned(epoch, "lease epoch")?),
+        granted_at: get(row, 2)?,
+    })
+}
+
+/// A stored counter.
+fn counter_row(row: &Row) -> Result<Counter, PgRunsError> {
+    Ok(Counter {
+        guarded_call: get(row, 0)?,
+        from: get(row, 1)?,
+        count: natural(get(row, 2)?, "count")?,
+    })
+}
+
+/// A stored resource of the work item of `project` and `issue`.
+fn resource_row(
+    row: &Row,
+    project: &ProjectId,
+    issue: &IssueNumber,
+) -> Result<ResourceRow, PgRunsError> {
+    let value: String = get(row, 3)?;
+    let kind: String = get(row, 4)?;
+    Ok(ResourceRow {
+        id: ResourceId(get(row, 0)?),
+        project: project.clone(),
+        issue: issue.clone(),
+        run: RunId(get(row, 1)?),
+        effect: get(row, 2)?,
+        resource: json_value(&value, "resource")?,
+        owner: resource_owner(&kind, get(row, 5)?, get(row, 6)?)?,
+        created_at: get(row, 7)?,
+    })
+}
+
 /// The engine's state in Postgres, written under the job queue's lock. Every statement is in
 /// `runs/sql.rs`.
 #[derive(Clone, Debug)]
@@ -1139,20 +1187,14 @@ impl PgRuns {
     pub async fn owner(&self, key: &OwnerKey) -> Result<Option<OwnerRow>, PgRunsError> {
         let key = KeyColumns::owner(key)?;
         self.snapshot(async |snapshot| {
-            let Some(row) = snapshot
+            snapshot
                 .client()
                 .query_opt(sql::OWNER, &key.params())
                 .await
                 .map_err(PgRunsError::Postgres)?
-            else {
-                return Ok(None);
-            };
-            let epoch: i64 = get(&row, 1)?;
-            Ok(Some(OwnerRow {
-                run: get::<Option<Uuid>>(&row, 0)?.map(RunId),
-                epoch: LeaseEpoch(unsigned(epoch, "lease epoch")?),
-                granted_at: get(&row, 2)?,
-            }))
+                .as_ref()
+                .map(owner_row)
+                .transpose()
         })
         .await
     }
@@ -1329,13 +1371,7 @@ impl PgRuns {
                 .await
                 .map_err(PgRunsError::Postgres)?
                 .iter()
-                .map(|row| {
-                    Ok(Counter {
-                        guarded_call: get(row, 0)?,
-                        from: get(row, 1)?,
-                        count: natural(get(row, 2)?, "count")?,
-                    })
-                })
+                .map(counter_row)
                 .collect()
         })
         .await
@@ -1564,20 +1600,7 @@ impl PgRuns {
                 .await
                 .map_err(PgRunsError::Postgres)?
                 .iter()
-                .map(|row| {
-                    let value: String = get(row, 3)?;
-                    let kind: String = get(row, 4)?;
-                    Ok(ResourceRow {
-                        id: ResourceId(get(row, 0)?),
-                        project: project.clone(),
-                        issue: issue.clone(),
-                        run: RunId(get(row, 1)?),
-                        effect: get(row, 2)?,
-                        resource: json_value(&value, "resource")?,
-                        owner: resource_owner(&kind, get(row, 5)?, get(row, 6)?)?,
-                        created_at: get(row, 7)?,
-                    })
-                })
+                .map(|row| resource_row(row, project, &issue))
                 .collect()
         })
         .await
