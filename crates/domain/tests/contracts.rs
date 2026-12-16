@@ -499,6 +499,7 @@ fn plane_types_round_trip() {
             name: "five_hour".into(),
             used_percent: 42.5,
             resets_at: Some("2026-11-23T15:00:00Z".into()),
+            observed_at: Some("2026-11-23T12:00:00Z".into()),
         }],
     });
     for reason in [SuspendReason::NeedsInput, SuspendReason::Drain] {
@@ -561,6 +562,7 @@ fn plane_types_round_trip() {
             name: "five_hour".into(),
             used_percent: 12.5,
             resets_at: Some("2026-11-23T15:00:00Z".into()),
+            observed_at: None,
         }],
         source: "harness".into(),
         observed_at: "2026-11-23T12:00:00Z".into(),
@@ -1092,4 +1094,20 @@ fn stage_outcome_questions_round_trip() {
         let question: Question = serde_json::from_str(text).expect("the question deserialises");
         assert_eq!(question, full, "{text}");
     }
+}
+
+/// `runners.budget` holds limits as JSON, and one stored without the measurement time still reads.
+#[test]
+fn a_stored_limit_without_its_measurement_time_reads_as_none() {
+    let stored = r#"{"name": "five_hour", "used_percent": 42.5, "resets_at": null}"#;
+    let limit: Limit = serde_json::from_str(stored).expect("the limit reads");
+    assert_eq!(
+        limit,
+        Limit {
+            name: "five_hour".into(),
+            used_percent: 42.5,
+            resets_at: None,
+            observed_at: None,
+        }
+    );
 }

@@ -672,7 +672,10 @@ message Heartbeat {
   // worktree and agent context, which the assigner prefers (#753 design
   // §10, §14).
   repeated string suspended_kept = 9;
-  // The runner's harness account limits, as `Usage.limits` reports them.
+  // The limits of the runner's harness accounts, as its last good poll of
+  // each harness found them, each with the `observed_at` of that poll. Empty
+  // when no poll has found any; a limit that was not reported is left out,
+  // never sent as zero.
   repeated Usage.Limit budget = 10;
 }
 
