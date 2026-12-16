@@ -1187,6 +1187,58 @@ async fn a_run_takes_back_the_resource_it_gave_an_interaction() {
 }
 
 #[tokio::test]
+async fn another_work_items_resource_is_neither_retired_nor_moved() {
+    const OTHER_PROJECT: &str = "q";
+    let (_db, _queue, runs, admin) = setup().await;
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+            &[&OTHER_PROJECT],
+        )
+        .await
+        .expect("the test database answers");
+    let (_, fence, frame) = run_with_frame(&runs).await;
+
+    // Another issue of the same project, and the same issue of another project.
+    let mut others = Vec::new();
+    for (project, issue) in [(PROJECT, ISSUE + 1), (OTHER_PROJECT, ISSUE)] {
+        let project = ProjectId(project.into());
+        let run = NewRun {
+            project: project.clone(),
+            ..new_run(issue, "implement")
+        };
+        let key = OwnerKey {
+            project,
+            ..item_key(issue)
+        };
+        let (_, other) = runs
+            .admit(&run, &key, None)
+            .await
+            .expect("the run is admitted")
+            .expect("the key is free");
+        others.push(labelled(&runs, &other, ResourceOwner::WorkItem).await);
+    }
+
+    let before = dump(&admin).await;
+    for (what, resource) in ["another issue", "another project"].into_iter().zip(others) {
+        let retired = runs.retire_resource(&fence, resource).await;
+        assert!(
+            matches!(retired, Err(PgRunsError::NotFound)),
+            "retiring from {what} gave {retired:?}"
+        );
+        let moved = runs
+            .move_resource(&fence, resource, &ResourceOwner::Frame(frame))
+            .await;
+        assert!(
+            matches!(moved, Err(PgRunsError::NotFound)),
+            "moving from {what} gave {moved:?}"
+        );
+        assert_eq!(dump(&admin).await, before, "{what}");
+    }
+}
+
+#[tokio::test]
 async fn owner_is_granted_and_released() {
     let (_db, _queue, runs, _admin) = setup().await;
     let key = item_key(ISSUE);
