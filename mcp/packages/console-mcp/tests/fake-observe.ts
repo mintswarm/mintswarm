@@ -144,6 +144,8 @@ export class FakeObserve {
         this.answer("getJob", request, context.requestHeader, observe.getJob.output),
       listStageRuns: (request, context) =>
         this.answer("listStageRuns", request, context.requestHeader, observe.listStageRuns.output),
+      getBudget: (request, context) =>
+        this.answer("getBudget", request, context.requestHeader, observe.getBudget.output),
       listDirectives: (request, context) =>
         this.answer(
           "listDirectives",
