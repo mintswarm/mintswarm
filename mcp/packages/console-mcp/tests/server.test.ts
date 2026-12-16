@@ -158,10 +158,10 @@ describe("the console MCP against a scripted ObserveService", () => {
     fake.reset();
   });
 
-  it("lists the eight observe tools and the three directive tools, each with an object input schema", async () => {
+  it("lists the observe tools and the directive tools, each with an object input schema", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).sort()).toEqual(
-      [...Object.keys(CASES), ...DIRECTIVE_TOOL_NAMES].sort(),
+      [...Object.keys(CASES), "tail_events", ...DIRECTIVE_TOOL_NAMES].sort(),
     );
     for (const tool of tools) {
       expect(tool.inputSchema.type).toBe("object");
@@ -169,7 +169,7 @@ describe("the console MCP against a scripted ObserveService", () => {
       expect(tool.description).toMatch(
         DIRECTIVE_TOOL_NAMES.includes(tool.name)
           ? /(Observe|Control)Service\./
-          : /ObserveService\./,
+          : /(Observe|Watch)Service\./,
       );
     }
   });

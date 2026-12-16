@@ -23,9 +23,15 @@ import { errorLine, failedResult, refusalOf, type Refusal } from "./errors.js";
 import { requestId, type Fence } from "./identity.js";
 import type { HoldLimitRelease, LeaseState, Leases } from "./leases.js";
 import type { Clients } from "./plane.js";
-import { ArgumentsError, inputSchema, type ObjectSchema } from "./tools.js";
+import {
+  advertisedSchema,
+  ArgumentsError,
+  inputSchema,
+  parseArguments,
+  type ObjectSchema,
+} from "./tools.js";
 
-/** What a directive tool calls with: both clients, this session's UUID and its leases. */
+/** What a directive tool calls with: the plane's clients, this session's UUID and its leases. */
 export interface DirectiveContext {
   readonly clients: Clients;
   readonly session: string;
@@ -85,23 +91,6 @@ function releaseJson(response: ReleaseDirectiveResponse): JsonObject {
     directive: directiveJson(response.directive),
     granted: response.granted.map((directive) => directiveJson(directive)),
   };
-}
-
-/** `args` read by `schema`, or an `ArgumentsError` saying what is wrong. */
-function parse<T>(schema: z.ZodType<T>, args: JsonObject): T {
-  const result = schema.safeParse(args);
-  if (!result.success) {
-    throw new ArgumentsError(z.prettifyError(result.error));
-  }
-  return result.data;
-}
-
-/** The JSON Schema `tools/list` advertises for `schema`, an object schema with no other keys. */
-function advertised(schema: z.ZodType): ObjectSchema {
-  const schemaJson = Object.entries(z.toJSONSchema(schema, { io: "input" })).filter(
-    ([key]) => key !== "$schema",
-  );
-  return Object.fromEntries(schemaJson) as unknown as ObjectSchema;
 }
 
 /** The `directive_list` arguments' schema: `ListDirectivesRequest`'s, without `session`. */
@@ -270,9 +259,9 @@ export const DIRECTIVE_TOOLS: Readonly<Record<string, DirectiveTool>> = {
   directive_acknowledge: {
     description:
       "Takes a pending directive's job under a lease held by this session, through ControlService.AcknowledgeDirective, and renews the lease until it is released or its hold limit passes. A job that is gone or not offered answers a no-op.",
-    inputSchema: advertised(acknowledgeArguments),
+    inputSchema: advertisedSchema(acknowledgeArguments),
     async call(context, args) {
-      const { job } = parse(acknowledgeArguments, args);
+      const { job } = parseArguments(acknowledgeArguments, args);
       if (!context.leases.canHold()) {
         return failedResult(NO_LIMITS_LINE);
       }
@@ -300,9 +289,9 @@ export const DIRECTIVE_TOOLS: Readonly<Record<string, DirectiveTool>> = {
   directive_release: {
     description:
       "Releases a directive this session holds, through ControlService.ReleaseDirective: abandoned, or published with its artefacts, its pushed head or its outcome. A refusal answers its code, reason and message with the lease's state: held, revoked or unknown.",
-    inputSchema: advertised(releaseArguments),
+    inputSchema: advertisedSchema(releaseArguments),
     async call(context, args) {
-      const parsed = parse(releaseArguments, args);
+      const parsed = parseArguments(releaseArguments, args);
       const fence = context.leases.fence(parsed.job);
       if (fence === undefined) {
         throw new ArgumentsError(`this session holds no directive of job ${parsed.job}`);
