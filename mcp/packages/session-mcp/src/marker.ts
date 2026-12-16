@@ -10,54 +10,101 @@ export interface ProcessIdentity {
   readonly started: string;
 }
 
-/** The start time in `/proc/<pid>/stat`, field 22, read after the command's last `)`. */
-function procStarted(pid: number): string | undefined {
-  let stat: string;
-  try {
-    stat = readFileSync(`/proc/${String(pid)}/stat`, "utf8");
-  } catch {
-    return undefined;
+/**
+ * What the system says about a pid: the process's start time, `gone` when there is no such process
+ * or only its remains, a zombie, and `unknown` when it could not be asked.
+ */
+type Found = { readonly started: string } | "gone" | "unknown";
+
+/** Reads a process's state letters and start time: a zombie or dead one is gone. */
+function found(state: string | undefined, started: string | undefined): Found {
+  if (state === undefined || started === undefined || started === "") {
+    return "unknown";
   }
-  // The fields after the command start at field 3, the state.
+  return /^[ZX]/i.test(state) ? "gone" : { started };
+}
+
+/** Reads `/proc/<pid>/stat`: the state is field 3 and the start time field 22. */
+export function parseProcStat(stat: string): Found {
+  // The fields after the command's last `)` start at field 3.
   const fields = stat
     .slice(stat.lastIndexOf(")") + 1)
     .trim()
     .split(/\s+/);
-  const started = fields[22 - 3];
-  return started === undefined || started === "" ? undefined : started;
+  return found(fields[0], fields[22 - 3]);
 }
 
-/** The start time `ps -o lstart=` gives, in the C locale and in UTC, whatever the time zone is. */
-function psStarted(pid: number): string | undefined {
+/** Reads the line of `ps -o stat= -o lstart=`: the state, then the start time. */
+export function parsePs(line: string): Found {
+  const [, state, started] = /^(\S+)\s+(.*)$/.exec(line.trim()) ?? [];
+  return found(state, started);
+}
+
+/** Whether the system knows no process `pid`. */
+function noSuchProcess(pid: number): boolean {
   try {
-    const started = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
-      encoding: "utf8",
-      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    return started === "" ? undefined : started;
-  } catch {
-    return undefined;
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
   }
 }
 
 /**
- * The identity of process `pid`: on Linux from `/proc`, and elsewhere, or when `/proc` cannot be
- * read, from `ps`; undefined when neither can tell, as for a process that does not exist.
+ * Asks about `pid`: on Linux `/proc`, and elsewhere, or when `/proc` cannot be read, `ps` in the C
+ * locale and in UTC, so the start time reads the same whatever the time zone is.
  */
+function find(pid: number): Found {
+  if (noSuchProcess(pid)) {
+    return "gone";
+  }
+  if (process.platform === "linux") {
+    try {
+      return parseProcStat(readFileSync(`/proc/${String(pid)}/stat`, "utf8"));
+    } catch {
+      // `ps` is asked instead.
+    }
+  }
+  try {
+    return parsePs(
+      execFileSync("ps", ["-o", "stat=", "-o", "lstart=", "-p", String(pid)], {
+        encoding: "utf8",
+        env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+        stdio: ["ignore", "pipe", "ignore"],
+      }),
+    );
+  } catch {
+    // `ps` also fails for a process that has exited since.
+    return noSuchProcess(pid) ? "gone" : "unknown";
+  }
+}
+
+/** The identity of process `pid`; undefined when it has gone or the system could not be asked. */
 export function processIdentity(pid: number): ProcessIdentity | undefined {
-  const started = (process.platform === "linux" ? procStarted(pid) : undefined) ?? psStarted(pid);
-  return started === undefined ? undefined : { pid, started };
+  const process = find(pid);
+  return typeof process === "string" ? undefined : { pid, started: process.started };
 }
 
-/** Whether the process `identity` names still runs. */
-export function isRunning(identity: ProcessIdentity): boolean {
-  return processIdentity(identity.pid)?.started === identity.started;
+/** Whether a process runs, has gone, or could not be told. */
+export type ProcessState = "running" | "gone" | "unknown";
+
+/** The state of the process `identity` names; another process with its pid means it has gone. */
+export function processState(identity: ProcessIdentity): ProcessState {
+  const process = find(identity.pid);
+  if (typeof process === "string") {
+    return process;
+  }
+  return process.started === identity.started ? "running" : "gone";
 }
 
-/** The checkout's shared daemon, as its record names it: its process and its binary's content. */
+/** The checkout's shared daemon, as its record names it: its process and the binary it runs. */
 export interface DaemonRecord extends ProcessIdentity {
+  /** The binary's resolved path. */
+  readonly binary: string;
+  /** The binary's content at the start. */
   readonly binary_sha256: string;
+  /** The mark of a replacement under way: the path of the binary that replaces the daemon. */
+  readonly replacing?: string;
 }
 
 /** Writes the daemon's record to `path`, through a temporary file renamed over it. */
@@ -68,27 +115,29 @@ export function writeRecord(path: string, record: DaemonRecord): void {
   renameSync(temporary, path);
 }
 
-/**
- * The daemon the record at `path` names, if it still runs; a missing or malformed record, or one
- * whose process has gone, is no record.
- */
-export function recordedDaemon(path: string): DaemonRecord | undefined {
+/** The record at `path`, whether or not its daemon still runs; a malformed one is none. */
+export function readRecord(path: string): DaemonRecord | undefined {
   let stored: unknown;
   try {
     stored = JSON.parse(readFileSync(path, "utf8"));
   } catch {
     return undefined;
   }
-  const { pid, started, binary_sha256 } = (stored ?? {}) as Partial<DaemonRecord>;
+  const { pid, started, binary, binary_sha256, replacing } = (stored ??
+    {}) as Partial<DaemonRecord>;
   // A pid below 1 would name a process group, or every process, when it is signalled.
-  if (!Number.isInteger(pid) || pid === undefined || pid < 1) {
+  if (pid === undefined || !Number.isInteger(pid) || pid < 1) {
     return undefined;
   }
-  if (typeof started !== "string" || typeof binary_sha256 !== "string") {
+  if (
+    typeof started !== "string" ||
+    typeof binary !== "string" ||
+    typeof binary_sha256 !== "string"
+  ) {
     return undefined;
   }
-  const record = { pid, started, binary_sha256 };
-  return isRunning(record) ? record : undefined;
+  const record = { pid, started, binary, binary_sha256 };
+  return typeof replacing === "string" ? { ...record, replacing } : record;
 }
 
 /** The SHA-256 of the content of the binary at `path`, in hex; rejects when it cannot be read. */

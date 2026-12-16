@@ -148,6 +148,41 @@ describe("the session MCP's lifetime", () => {
     await close(third);
   });
 
+  it.each([
+    ["while the old daemon is stopping", { stopDelayMs: 3_000 }, {}, 1],
+    ["before the new daemon is ready", {}, { readyDelayMs: 3_000 }, 2],
+  ])("finishes a replacement cut off %s at the next launch", async (_, before, after, count) => {
+    const main = await tree({ version: "v1", ...before });
+    const first = await spawnBundle(main.root);
+    const old = await startDaemon(first, main);
+    await close(first);
+
+    writeBinary(main, { version: "v2", ...after });
+    const second = await spawnBundle(main.root);
+    await until(
+      () => "replacing" in readMarker(main) && starts(main).length === count,
+      STOP_MS,
+      "the replacement",
+    );
+    second.child.kill("SIGINT");
+    expect(await second.exited).toBe(130);
+    // No daemon is left, and none is recorded as running.
+    await until(
+      () => !alive(old) && starts(main).every((start) => !alive(start.pid)),
+      STOP_MS,
+      "every daemon's exit",
+    );
+    expect(starts(main)).toHaveLength(count);
+
+    const third = await spawnBundle(main.root);
+    await until(() => !("replacing" in readMarker(main)), STOP_MS, "the new daemon's record");
+    const status = await third.call("runner_status");
+    expect(JSON.parse(status.text)).toMatchObject({ runner_version: "v2" });
+    expect(starts(main)).toHaveLength(count + 1);
+    expect(readMarker(main)["pid"]).toBe(starts(main).at(-1)?.pid);
+    await close(third);
+  });
+
   it("stops the daemon from a session that did not start it, and starts none later", async () => {
     const main = await tree();
     const first = await spawnBundle(main.root);

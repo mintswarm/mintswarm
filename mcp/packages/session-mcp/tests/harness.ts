@@ -9,7 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { build } from "esbuild";
 import { expect } from "vitest";
-import { isRunning, type ProcessIdentity } from "../src/marker.js";
+import { processState, type ProcessIdentity } from "../src/marker.js";
 import { createServer, type SessionServer } from "../src/server.js";
 
 /** The repository root. */
@@ -231,7 +231,7 @@ export async function until(check: () => boolean, ms: number, what: string): Pro
 /** Kills every fake launched in `tree` that still runs, checked by its start time. */
 export function killFakes(tree: Tree): void {
   for (const launched of [...launches(tree), ...versionRuns(tree)]) {
-    if (isRunning(launched)) {
+    if (processState(launched) === "running") {
       process.kill(launched.pid, "SIGKILL");
     }
   }
@@ -253,7 +253,7 @@ export interface InMemorySession {
 
 /** The timeouts the in-process tests use, short so failures show quickly. */
 export const SHORT_TIMEOUTS = {
-  startTimeoutMs: 10_000,
+  startTimeoutMs: 20_000,
   stopTimeoutMs: 3_000,
   statusTimeoutMs: 1_000,
   versionTimeoutMs: 10_000,

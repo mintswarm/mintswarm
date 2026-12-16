@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -56,7 +56,7 @@ describe("the session MCP's daemon lifecycle", () => {
   async function launchCheck(mcp: InMemorySession): Promise<string[]> {
     const write = vi.spyOn(process.stderr, "write").mockReturnValue(true);
     try {
-      await mcp.server.runner.replaceRebuilt();
+      await mcp.server.runner.checkAtLaunch();
       return write.mock.calls.map(([text]) => String(text));
     } finally {
       write.mockRestore();
@@ -94,6 +94,7 @@ describe("the session MCP's daemon lifecycle", () => {
     expect(first?.argv).toEqual(["--work-dir", main.runnerDir, "run"]);
     expect(readMarker(main)).toEqual({
       ...processIdentity(first?.pid ?? 0),
+      binary: main.binary,
       binary_sha256: expect.stringMatching(/^[0-9a-f]{64}$/) as string,
     });
     expect(logs(main)).toEqual(["runner.log"]);
@@ -167,6 +168,7 @@ describe("the session MCP's daemon lifecycle", () => {
       writeRecord(main.marker, {
         pid: bystander.pid ?? 0,
         started: "Sat Dec 12 10:00:00 2026",
+        binary: main.binary,
         binary_sha256: "0".repeat(64),
       });
       const mcp = await session(main);
@@ -229,6 +231,106 @@ describe("the session MCP's daemon lifecycle", () => {
       );
     });
   });
+
+  it("leaves a daemon of another binary alone at launch, and switches on restart", async () => {
+    const main = await tree({ version: "v1" });
+    const pid = await startDaemon(await session(main), main);
+    const other = { ...main, binary: join(main.root, "other-runner") };
+    writeBinary(other, { version: "v2" });
+    const mcp = await session(other);
+    expect(await launchCheck(mcp)).toEqual([]);
+    expect(alive(pid)).toBe(true);
+    expect(launches(main)).toHaveLength(1);
+
+    const restarted = await mcp.call("runner_restart");
+    expect(JSON.parse(restarted.text)).toMatchObject({ runner_version: "v2" });
+    expect(readMarker(main)["binary"]).toBe(other.binary);
+  });
+
+  it("starts nothing at launch after the daemon has crashed", async () => {
+    const main = await tree();
+    const pid = await startDaemon(await session(main), main);
+    process.kill(pid, "SIGKILL");
+    await until(() => !alive(pid), 5_000, "the daemon's exit");
+    writeBinary(main, { version: "v2" });
+    expect(await launchCheck(await session(main))).toEqual([]);
+    expect(launches(main)).toHaveLength(1);
+  });
+
+  it("finishes a marked replacement at launch with the binary the mark names", async () => {
+    const main = await tree({ version: "v1" });
+    const pid = await startDaemon(await session(main), main);
+    const next = { ...main, binary: join(main.root, "next-runner") };
+    writeBinary(next, { version: "v2" });
+    // As a server leaves the record when it exits right after its SIGTERM.
+    writeFileSync(main.marker, JSON.stringify({ ...readMarker(main), replacing: next.binary }));
+    expect(await launchCheck(await session(main))).toEqual([]);
+    expect(alive(pid)).toBe(false);
+    expect(starts(main).map((start) => start.version)).toEqual(["v1", "v2"]);
+    expect(readMarker(main)).toMatchObject({
+      pid: starts(main)[1]?.pid,
+      binary: next.binary,
+    });
+    expect(readMarker(main)).not.toHaveProperty("replacing");
+  });
+
+  describe("with a runner_stop from another session during a replacement", () => {
+    const cancelled = {
+      isError: true,
+      text: "the runner did not start: another session stopped or replaced it meanwhile",
+    };
+
+    it("spawns no new daemon while the old one is still stopping", async () => {
+      const main = await tree({ stopDelayMs: 2_000 });
+      const pid = await startDaemon(await session(main), main);
+      const replacing = (await session(main)).call("runner_restart");
+      await until(() => "replacing" in readMarker(main), 5_000, "the mark");
+      const other = await session(main);
+      expect(await other.call("runner_stop")).toEqual({ isError: false, text: "stopped" });
+      expect(await replacing).toEqual(cancelled);
+      expect(alive(pid)).toBe(false);
+      expect(existsSync(main.marker)).toBe(false);
+      expect(await launchCheck(await session(main))).toEqual([]);
+      expect(launches(main)).toHaveLength(1);
+    });
+
+    it("stops a new daemon that is not ready yet", async () => {
+      const main = await tree();
+      await startDaemon(await session(main), main);
+      writeBinary(main, { readyDelayMs: 3_000 });
+      const replacing = (await session(main)).call("runner_restart");
+      await until(() => starts(main).length === 2, 5_000, "the new daemon's start");
+      const other = await session(main);
+      expect(await other.call("runner_stop")).toEqual({ isError: false, text: "stopped" });
+      expect(await replacing).toEqual(cancelled);
+      expect(alive(starts(main)[1]?.pid ?? 0)).toBe(false);
+      expect(existsSync(main.marker)).toBe(false);
+    });
+  });
+
+  // On Linux `/proc` answers, and `ps` is never run.
+  it.skipIf(process.platform === "linux")(
+    "neither signals the daemon nor reports it stopped when its state cannot be read",
+    async () => {
+      const main = await tree();
+      const pid = await startDaemon(await session(main), main);
+      const record = readMarker(main);
+      const mcp = await session(main, { stopTimeoutMs: 300 });
+      vi.stubEnv("PATH", "/nonexistent");
+      try {
+        expect(await mcp.call("runner_stop")).toEqual({
+          isError: true,
+          text: `the runner did not stop: the system did not tell whether process ${String(pid)} runs`,
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      expect(alive(pid)).toBe(true);
+      expect(readMarker(main)).toEqual(record);
+      expect(await mcp.call("runner_stop")).toEqual({ isError: false, text: "stopped" });
+      expect(alive(pid)).toBe(false);
+    },
+  );
 
   describe("with a rebuilt binary that cannot run", () => {
     it("leaves the daemon running when --version fails", async () => {

@@ -6,8 +6,11 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   binarySha256,
+  parseProcStat,
+  parsePs,
   processIdentity,
-  recordedDaemon,
+  processState,
+  readRecord,
   writeRecord,
   type DaemonRecord,
 } from "../src/marker.js";
@@ -34,37 +37,32 @@ function own(): DaemonRecord {
   if (identity === undefined) {
     throw new Error("this process has no identity");
   }
-  return { ...identity, binary_sha256: "ab".repeat(32) };
+  return { ...identity, binary: "/bin/runner", binary_sha256: "ab".repeat(32) };
 }
 
 describe("the daemon's record", () => {
-  it("gives back a running daemon, and leaves no temporary file", async () => {
+  it("gives back what was written, with and without a mark, and leaves no temporary file", async () => {
     const dir = join(await temporary(), "session-mcp");
     const path = join(dir, "runner.json");
-    expect(recordedDaemon(path)).toBeUndefined();
-    writeRecord(path, { ...own(), binary_sha256: "cd".repeat(32) });
+    expect(readRecord(path)).toBeUndefined();
+    writeRecord(path, { ...own(), replacing: "/bin/next" });
+    expect(readRecord(path)).toEqual({ ...own(), replacing: "/bin/next" });
     writeRecord(path, own());
-    expect(recordedDaemon(path)).toEqual(own());
+    expect(readRecord(path)).toEqual(own());
     expect(readdirSync(dir)).toEqual(["runner.json"]);
-  });
-
-  it("is none when the pid has another start time", async () => {
-    const path = join(await temporary(), "runner.json");
-    writeRecord(path, { ...own(), started: "Sat Dec 12 10:00:00 2026" });
-    expect(recordedDaemon(path)).toBeUndefined();
   });
 
   it.each([
     ["is not JSON", "{not json"],
     ["is null", "null"],
     ["names a parent, in the old form", JSON.stringify({ parent_pid: 1, parent_started: "1" })],
-    ["has no binary hash", JSON.stringify({ pid: process.pid, started: own().started })],
+    ["has no binary", JSON.stringify({ pid: process.pid, started: own().started })],
     ["names a process group", JSON.stringify({ ...own(), pid: -process.pid })],
     ["names pid 0", JSON.stringify({ ...own(), pid: 0 })],
   ])("is none when it %s", async (_, text) => {
     const path = join(await temporary(), "runner.json");
     writeFileSync(path, text);
-    expect(recordedDaemon(path)).toBeUndefined();
+    expect(readRecord(path)).toBeUndefined();
   });
 });
 
@@ -83,6 +81,62 @@ describe("a process's identity", () => {
     const pid = child.pid ?? 0;
     await new Promise((resolve) => child.once("exit", resolve));
     expect(processIdentity(pid)).toBeUndefined();
+  });
+});
+
+describe("a process's state", () => {
+  it("is running for this process, and gone when its pid has another start time", () => {
+    expect(processState(own())).toBe("running");
+    expect(processState({ ...own(), started: "Sat Dec 12 10:00:00 2026" })).toBe("gone");
+  });
+
+  it("is gone for a zombie", async () => {
+    // The shell's child exits at once, and the `sleep` that replaces the shell never reaps it.
+    const parent = spawn("sh", ["-c", "sleep 1 & echo $!; exec sleep 30"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    try {
+      const line = await new Promise<string>((resolve) => {
+        parent.stdout.once("data", (data: Buffer) => {
+          resolve(data.toString());
+        });
+      });
+      const identity = processIdentity(Number(line));
+      if (identity === undefined) {
+        throw new Error("the child has no identity");
+      }
+      expect(processState(identity)).toBe("running");
+      await vi.waitFor(
+        () => {
+          expect(processState(identity)).toBe("gone");
+        },
+        { timeout: 5_000 },
+      );
+      expect(parent.exitCode).toBeNull();
+    } finally {
+      parent.kill("SIGKILL");
+    }
+  });
+
+  it("reads the state and the start time of a /proc line and of a ps line", () => {
+    const stat = (state: string) =>
+      `8 (a (odd) name) ${state} 6 1 1 0 -1 4227084 56 0 0 0 0 0 0 0 20 0 1 0 86012701 0`;
+    expect(parseProcStat(stat("S"))).toEqual({ started: "86012701" });
+    expect(parseProcStat(stat("Z"))).toBe("gone");
+    expect(parseProcStat(stat("X"))).toBe("gone");
+    expect(parseProcStat("")).toBe("unknown");
+    const started = "Sat Dec  5 10:00:00 2026";
+    expect(parsePs(`Ss   ${started}    \n`)).toEqual({ started });
+    expect(parsePs(`Z+   ${started}\n`)).toBe("gone");
+    expect(parsePs("")).toBe("unknown");
+  });
+
+  // On Linux `/proc` answers, and `ps` is never run.
+  it.skipIf(process.platform === "linux")("is unknown when ps cannot run", () => {
+    const self = own();
+    vi.stubEnv("PATH", "/nonexistent");
+    expect(processState(self)).toBe("unknown");
+    expect(processIdentity(process.pid)).toBeUndefined();
   });
 });
 

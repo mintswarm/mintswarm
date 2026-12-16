@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { constants } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { RunnerTimeouts } from "./runner.js";
 import { createRefusingServer, createServer } from "./server.js";
@@ -33,14 +33,15 @@ function runnerBinary(root: string, binDir: string | undefined): string | null {
   if (binDir === undefined) {
     return join(root, "build", "target", "debug", "mintswarm-runner");
   }
-  return binDir === "" ? null : join(binDir, "mintswarm-runner");
+  return binDir === "" ? null : resolve(root, binDir, "mintswarm-runner");
 }
 
 /**
  * Serves the session MCP on stdio from the working directory, the session's project directory.
  * When `MSW_BIN_DIR` is set but empty, every tool refuses and no daemon is started. Otherwise the
  * server exits at once when stdin closes or on a signal, and leaves the checkout's recorded daemon
- * running; once connected, it replaces that daemon when its binary has been rebuilt.
+ * running; once connected, it finishes a replacement that another server's exit cut off, and replaces
+ * the daemon when its binary has been rebuilt.
  */
 async function main(): Promise<void> {
   const root = process.cwd();
@@ -68,7 +69,7 @@ async function main(): Promise<void> {
     process.once(signal, () => process.exit(128 + constants.signals[signal]));
   }
   await mcp.connect(new StdioServerTransport());
-  void runner.replaceRebuilt();
+  void runner.checkAtLaunch();
 }
 
 await main();
