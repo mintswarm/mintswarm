@@ -41,13 +41,13 @@ const RESERVED: [&str; 28] = [
     "while",
 ];
 
-/// The commands that run their arguments as a command, quoted or not.
+/// The commands that run their arguments as a command, quoted or not, in any letter case.
 const WRAPPERS: [&str; 14] = [
     "-", "builtin", "command", "doas", "env", "eval", "exec", "nice", "noglob", "nohup", "sudo",
     "time", "timeout", "xargs",
 ];
 
-/// The shells, which are wrappers with an option that holds `c`.
+/// The shells, which are wrappers with an option that holds `c`, in any letter case.
 const SHELLS: [&str; 4] = ["bash", "dash", "sh", "zsh"];
 
 named_enum! {
@@ -563,6 +563,21 @@ fn is_unquoted(symbols: &[Symbol]) -> bool {
     symbols.iter().all(|symbol| matches!(symbol.kind, Plain(_)))
 }
 
+/// Whether `name` finds one of the programs `known` on a file system that ignores letter case, as
+/// macOS's does by default. Such a file system also folds the long s and the Kelvin sign, the only
+/// characters beyond ASCII that fold to a single ASCII letter.
+fn names_one_of(known: &[&str], name: &str) -> bool {
+    let folded: String = name
+        .chars()
+        .map(|c| match c {
+            '\u{17f}' => 's',
+            '\u{212a}' => 'k',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect();
+    known.contains(&folded.as_str())
+}
+
 /// Refuses a command whose first word, written as `first`, is more than a command name.
 fn check_command(first: &[Symbol], words: &[Word]) -> Result<(), Unclassified> {
     let Some((name, arguments)) = words.split_first() else {
@@ -571,6 +586,7 @@ fn check_command(first: &[Symbol], words: &[Word]) -> Result<(), Unclassified> {
     let name = name.text.as_str();
     let unquoted = is_unquoted(first);
     let holds = |c| first.iter().any(|symbol| symbol.kind == Plain(c));
+    // Reserved words are the shell's own, not files, so their letter case counts.
     if unquoted && RESERVED.contains(&name) {
         return Err(Unclassified::ReservedWord);
     }
@@ -584,14 +600,14 @@ fn check_command(first: &[Symbol], words: &[Word]) -> Result<(), Unclassified> {
     if name.contains('/') {
         return Err(Unclassified::PathCommand);
     }
-    if WRAPPERS.contains(&name) {
+    if names_one_of(&WRAPPERS, name) {
         return Err(Unclassified::Wrapper);
     }
     let runs_text = |word: &Word| {
         let option = word.text.as_str();
         option.starts_with(['-', '+']) && !option.starts_with("--") && option.contains('c')
     };
-    if SHELLS.contains(&name) && arguments.iter().any(runs_text) {
+    if names_one_of(&SHELLS, name) && arguments.iter().any(runs_text) {
         return Err(Unclassified::NestedShell);
     }
     Ok(())

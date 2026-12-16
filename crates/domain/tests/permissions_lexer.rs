@@ -201,6 +201,30 @@ fn every_wrapper_is_refused_quoted_or_not() {
 }
 
 #[test]
+fn wrappers_and_shells_are_refused_in_any_letter_case() {
+    refused(
+        Unclassified::Wrapper,
+        &[
+            "ENV x",
+            "Sudo x",
+            "'NICE' x",
+            "a | TimeOut 1 x",
+            "TIME x",
+            "\u{17f}udo x",
+            "xarg\u{17f} x",
+        ],
+    );
+    refused(
+        Unclassified::NestedShell,
+        &["SH -c x", "Bash -lc x", "ZSH '-c' x", "ba\u{17f}h -c x"],
+    );
+    reads("SH x.sh", &[&["SH", "x.sh"]]);
+    // The shells know their reserved words and options in one case only.
+    reads("IF x", &[&["IF", "x"]]);
+    reads("sh -C x.sh", &[&["sh", "-C", "x.sh"]]);
+}
+
+#[test]
 fn a_shell_that_runs_its_argument_is_refused() {
     for shell in ["sh", "bash", "zsh", "dash"] {
         refused(
