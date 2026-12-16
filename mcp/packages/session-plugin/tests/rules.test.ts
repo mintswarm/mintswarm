@@ -1,9 +1,9 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import type { ProjectFacts, WatchEventJson } from "../hooks/api";
-import { decide, deliver, type RuleName } from "../hooks/rules";
-import { maintainerComment, webhook } from "./fake-mod";
+import type { Outcome, ProjectFacts, WatchEventJson } from "../hooks/api";
+import { RULE_NAMES, decide, deliver, type Decision, type RuleName } from "../hooks/rules";
+import { directivePending, maintainerComment, webhook } from "./fake-mod";
 
 const facts: ProjectFacts = {
   repositories: [
@@ -85,6 +85,32 @@ const mergeRefused = (
     commentId: "42",
   },
   ...fields,
+});
+
+describe("directive-pending", () => {
+  it("makes the plane's offered directive a prompt, before every other rule", () => {
+    expect(decide(directivePending(), facts)).toEqual({
+      rule: "directive-pending",
+      outcome: "prompt",
+    });
+  });
+
+  it("matches without the job kind or the attempt, which the line then leaves out", () => {
+    expect(rule(directivePending({ attributes: {} }))).toBe("directive-pending");
+  });
+
+  it("does not match by an actor other than the plane", () => {
+    expect(rule(directivePending({ actor: {} }))).toBe("unmatched");
+    for (const actorClass of ["ACTOR_CLASS_SELF", "ACTOR_CLASS_MAINTAINER", "ACTOR_CLASS_APP"]) {
+      expect(rule(directivePending({ actor: { class: actorClass as "ACTOR_CLASS_SELF" } }))).toBe(
+        "unmatched",
+      );
+    }
+  });
+
+  it("is matched by its kind only", () => {
+    expect(rule(directivePending({ kind: "plane.other" }))).toBe("unmatched");
+  });
 });
 
 describe("merge-refused", () => {
@@ -399,17 +425,100 @@ describe("a rule never matches without an attribute it needs", () => {
 });
 
 describe("the opt-in table", () => {
+  const settings = (toasts: boolean, prompts: boolean, directives = false) => ({
+    toasts,
+    prompts,
+    directives,
+  });
+  const decision = (name: RuleName, outcome: Outcome): Decision => ({ rule: name, outcome });
+
+  /** Every rule but `directive-pending`, with the outcome `decide` gives it. */
+  const RULES: readonly Decision[] = [
+    decision("merge-refused", "prompt"),
+    decision("maintainer-comment", "prompt"),
+    decision("ci-finished", "prompt"),
+    decision("work-branch-push", "prompt"),
+    decision("issue-state", "prompt"),
+    decision("dependency-change", "prompt"),
+    decision("other-comment", "toast"),
+    decision("unmatched", "nothing"),
+  ];
+  const PIPELINE = ["ci-finished", "work-branch-push", "issue-state", "dependency-change"];
+
   it("delivers a prompt outcome as a prompt, a toast too with toasts on, and a toast with toasts alone", () => {
-    expect(deliver("prompt", false, true)).toEqual({ toast: false, prompt: true });
-    expect(deliver("prompt", true, true)).toEqual({ toast: true, prompt: true });
-    expect(deliver("prompt", true, false)).toEqual({ toast: true, prompt: false });
-    expect(deliver("prompt", false, false)).toEqual({ toast: false, prompt: false });
+    const prompt = decision("maintainer-comment", "prompt");
+    expect(deliver(prompt, settings(false, true))).toEqual({ toast: false, prompt: true });
+    expect(deliver(prompt, settings(true, true))).toEqual({ toast: true, prompt: true });
+    expect(deliver(prompt, settings(true, false))).toEqual({ toast: true, prompt: false });
+    expect(deliver(prompt, settings(false, false))).toEqual({ toast: false, prompt: false });
   });
 
   it("delivers a toast outcome only as a toast, and nothing as nothing", () => {
-    expect(deliver("toast", false, true)).toEqual({ toast: false, prompt: false });
-    expect(deliver("toast", true, false)).toEqual({ toast: true, prompt: false });
-    expect(deliver("nothing", true, true)).toEqual({ toast: false, prompt: false });
+    const toast = decision("other-comment", "toast");
+    expect(deliver(toast, settings(false, true))).toEqual({ toast: false, prompt: false });
+    expect(deliver(toast, settings(true, false))).toEqual({ toast: true, prompt: false });
+    expect(deliver(decision("unmatched", "nothing"), settings(true, true))).toEqual({
+      toast: false,
+      prompt: false,
+    });
+  });
+
+  it("delivers every rule with directives off as the table says", () => {
+    for (const toasts of [false, true]) {
+      for (const prompts of [false, true]) {
+        for (const ruled of RULES) {
+          const expected =
+            ruled.outcome === "prompt"
+              ? { toast: toasts, prompt: prompts }
+              : { toast: ruled.outcome === "toast" && toasts, prompt: false };
+          expect(deliver(ruled, settings(toasts, prompts))).toEqual(expected);
+        }
+      }
+    }
+  });
+
+  it("delivers nothing for directive-pending with directives off", () => {
+    const pending = decision("directive-pending", "prompt");
+    for (const toasts of [false, true]) {
+      for (const prompts of [false, true]) {
+        expect(deliver(pending, settings(toasts, prompts))).toEqual({
+          toast: false,
+          prompt: false,
+        });
+      }
+    }
+  });
+
+  it("delivers directive-pending with directives on as a prompt, and a toast too with toasts on", () => {
+    const pending = decision("directive-pending", "prompt");
+    expect(deliver(pending, settings(false, false, true))).toEqual({ toast: false, prompt: true });
+    expect(deliver(pending, settings(true, false, true))).toEqual({ toast: true, prompt: true });
+    expect(deliver(pending, settings(true, true, true))).toEqual({ toast: true, prompt: true });
+  });
+
+  it("makes the pipeline rules toasts with directives on, and leaves every other rule as it was", () => {
+    for (const toasts of [false, true]) {
+      for (const prompts of [false, true]) {
+        for (const ruled of RULES) {
+          const expected = PIPELINE.includes(ruled.rule)
+            ? { toast: toasts, prompt: false }
+            : deliver(ruled, settings(toasts, prompts));
+          expect(deliver(ruled, settings(toasts, prompts, true))).toEqual(expected);
+        }
+      }
+    }
+    expect(deliver(decision("ci-finished", "prompt"), settings(true, true, true))).toEqual({
+      toast: true,
+      prompt: false,
+    });
+    expect(deliver(decision("maintainer-comment", "prompt"), settings(true, true, true))).toEqual({
+      toast: true,
+      prompt: true,
+    });
+  });
+
+  it("lists directive-pending first among the rules", () => {
+    expect(RULE_NAMES[0]).toBe("directive-pending");
   });
 });
 

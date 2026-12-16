@@ -10,10 +10,10 @@ export const COMMAND = "msw-events";
 
 /** What the command menu shows. */
 export const DESCRIPTION =
-  'Plane events in this session: "toasts on|off" or "prompts on|off"; with no argument, the status.';
+  'Plane events in this session: "toasts on|off", "prompts on|off" or "directives on|off"; with no argument, the status.';
 
 /** How to call the command, for a wrong argument. */
-export const USAGE = `Usage: /${COMMAND} [toasts|prompts on|off]`;
+export const USAGE = `Usage: /${COMMAND} [toasts|prompts|directives on|off]`;
 
 /** What a call asks for. */
 export type Request =
@@ -34,7 +34,7 @@ export function parse(args: string): Request {
   const [setting, state] = words;
   if (
     words.length === 2 &&
-    (setting === "toasts" || setting === "prompts") &&
+    (setting === "toasts" || setting === "prompts" || setting === "directives") &&
     (state === "on" || state === "off")
   ) {
     return { kind: "set", setting, on: state === "on" };
@@ -179,7 +179,7 @@ export function statusText(report: Report): string {
   const submitting = entry.pending.filter((line) => line.submitting === true).length;
   return [
     `mintswarm events for this session`,
-    `- toasts: ${setting(entry.toasts)}; prompts: ${setting(entry.prompts)}`,
+    `- toasts: ${setting(entry.toasts)}; prompts: ${setting(entry.prompts)}; directives: ${setting(entry.directives)}`,
     `- listener: ${report.status}`,
     `- cursor: ${report.cursorAgeMs === undefined ? "none (the listener starts at the head)" : `stored ${age(report.cursorAgeMs)} ago`}`,
     `- pending prompt lines: ${String(entry.pending.length)}${submitting > 0 ? ` (${String(submitting)} being submitted)` : ""}`,

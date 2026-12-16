@@ -15,6 +15,9 @@ function stub(path: string, name: string): void {
   writeFileSync(path, `process.stdout.write(${JSON.stringify(name)});\n`);
 }
 
+/** The two bundles the manifest's servers run, relative to the plugin root or the checkout. */
+const BUNDLES = ["build/mcp/session-mcp/index.mjs", "build/mcp/console-mcp/console-mcp.mjs"];
+
 describe("the launcher", () => {
   const dirs: string[] = [];
 
@@ -24,49 +27,65 @@ describe("the launcher", () => {
     }
   });
 
-  /** A plugin root holding a copy of the launcher, and a checkout path for its fallback. */
-  function layout(): { plugin: string; fallback: string } {
+  /** A plugin root holding a copy of the launcher, and a checkout for its fallback. */
+  function layout(): { plugin: string; project: string } {
     const dir = mkdtempSync(join(tmpdir(), "msw-launch-"));
     dirs.push(dir);
     const plugin = join(dir, "plugin");
     mkdirSync(plugin);
     copyFileSync(LAUNCHER, join(plugin, "launch.mjs"));
-    return { plugin, fallback: join(dir, "repo", "build", "mcp", "session-mcp", "index.mjs") };
+    return { plugin, project: join(dir, "repo") };
   }
 
-  /** Runs the plugin's launcher with `fallback` as its argument. */
-  function launch(plugin: string, fallback: string) {
-    return spawnSync(process.execPath, [join(plugin, "launch.mjs"), fallback], {
+  /** Runs the plugin's launcher with `args`. */
+  function launch(plugin: string, ...args: string[]) {
+    return spawnSync(process.execPath, [join(plugin, "launch.mjs"), ...args], {
       encoding: "utf8",
     });
   }
 
-  it("runs the bundle under the plugin's root when it is there", () => {
-    const { plugin, fallback } = layout();
-    stub(join(plugin, "build", "mcp", "session-mcp", "index.mjs"), "own");
-    stub(fallback, "fallback");
-    const run = launch(plugin, fallback);
-    expect(run.status, run.stderr).toBe(0);
-    expect(run.stdout).toBe("own");
+  describe.each(BUNDLES)("for %s", (relative) => {
+    it("runs the bundle under the plugin's root when it is there", () => {
+      const { plugin, project } = layout();
+      stub(join(plugin, relative), "own");
+      stub(join(project, relative), "fallback");
+      const run = launch(plugin, relative, project);
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stdout).toBe("own");
+    });
+
+    it("runs the checkout's bundle when the plugin's root has none", () => {
+      const { plugin, project } = layout();
+      stub(join(project, relative), "fallback");
+      const run = launch(plugin, relative, project);
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stdout).toBe("fallback");
+    });
+
+    it("exits 1 with one stderr line naming both paths when there is neither", () => {
+      const { plugin, project } = layout();
+      const run = launch(plugin, relative, project);
+      expect(run.status).toBe(1);
+      expect(run.stdout).toBe("");
+      const lines = run.stderr.split("\n").filter((line) => line !== "");
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(join(plugin, relative));
+      expect(lines[0]).toContain(join(project, relative));
+    });
   });
 
-  it("runs the bundle its argument names when the plugin's root has none", () => {
-    const { plugin, fallback } = layout();
-    stub(fallback, "fallback");
-    const run = launch(plugin, fallback);
-    expect(run.status, run.stderr).toBe(0);
-    expect(run.stdout).toBe("fallback");
-  });
-
-  it("exits 1 with one stderr line when there is neither", () => {
-    const { plugin, fallback } = layout();
-    const run = launch(plugin, fallback);
+  it("exits 1 with one stderr line when given no path", () => {
+    const { plugin } = layout();
+    const run = launch(plugin);
     expect(run.status).toBe(1);
-    expect(run.stdout).toBe("");
-    const lines = run.stderr.split("\n").filter((line) => line !== "");
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).toContain(join(plugin, "build", "mcp", "session-mcp", "index.mjs"));
-    expect(lines[0]).toContain(fallback);
+    expect(run.stderr.split("\n").filter((line) => line !== "")).toHaveLength(1);
+  });
+
+  it("does not look under the checkout when given no project directory", () => {
+    const { plugin } = layout();
+    const run = launch(plugin, BUNDLES[0] ?? "");
+    expect(run.status).toBe(1);
+    expect(run.stderr.split("\n").filter((line) => line !== "")).toHaveLength(1);
   });
 });
 

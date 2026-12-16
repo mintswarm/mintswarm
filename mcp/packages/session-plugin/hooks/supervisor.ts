@@ -31,6 +31,7 @@ import {
   readPlane,
   setSetting,
   staleEntries,
+  submits,
   unmarkItem,
   unwatchItem,
   watchItem,
@@ -341,7 +342,7 @@ export class Supervisor {
       }
     }
     this.persist();
-    if (this.entry.prompts === true && this.entry.pending.length > 0) {
+    if (submits(this.entry) && this.entry.pending.length > 0) {
       await this.deliver();
     }
     if (isOn(this.entry)) {
@@ -416,7 +417,11 @@ export class Supervisor {
     if (change.start) {
       this.stopListener();
       await this.startListener();
-    } else if (setting === "prompts" && on && this.entry.pending.length > 0) {
+    } else if (
+      (setting === "prompts" || setting === "directives") &&
+      on &&
+      this.entry.pending.length > 0
+    ) {
       this.scheduleBatch();
     }
     return undefined;
@@ -594,7 +599,7 @@ export class Supervisor {
         });
       await this.writes;
     }
-    if (this.entry.prompts === true && this.entry.pending.length > 0) {
+    if (submits(this.entry) && this.entry.pending.length > 0) {
       this.scheduleBatch();
     }
     if (
@@ -1064,7 +1069,7 @@ export class Supervisor {
 
   /** Arms the batch timer: two seconds after the last line, and at most ten after the first. */
   private scheduleBatch(): void {
-    if (this.entry.prompts !== true || this.gone) {
+    if (!submits(this.entry) || this.gone) {
       return;
     }
     const now = this.host.now();
@@ -1096,7 +1101,7 @@ export class Supervisor {
       return;
     }
     const lines = this.entry.pending;
-    if (lines.length === 0 || this.entry.prompts !== true) {
+    if (lines.length === 0 || !submits(this.entry)) {
       this.unhold();
       return;
     }

@@ -38,10 +38,11 @@ pub const PLUGIN: &str = "mintswarm-session";
 
 /// The bundles the archive holds, read from the working tree at these paths and packed at the
 /// same paths under the plugin's directory.
-pub const BUNDLES: [&str; 3] = [
+pub const BUNDLES: [&str; 4] = [
     "build/mcp/session-mcp/index.mjs",
     "build/mcp/session-plugin/listener.mjs",
     "build/mcp/job-mcp/index.mjs",
+    "build/mcp/console-mcp/console-mcp.mjs",
 ];
 
 /// HEAD's commit time, every entry's mtime.
@@ -341,6 +342,10 @@ mod tests {
                 (".claude-plugin/marketplace.json", 0o644),
                 ("mintswarm-session/", 0o755),
                 ("mintswarm-session/.claude-plugin/plugin.json", 0o644),
+                (
+                    "mintswarm-session/build/mcp/console-mcp/console-mcp.mjs",
+                    0o644
+                ),
                 ("mintswarm-session/build/mcp/job-mcp/index.mjs", 0o644),
                 ("mintswarm-session/build/mcp/session-mcp/index.mjs", 0o644),
                 (
@@ -382,6 +387,7 @@ mod tests {
                 "build/mcp/session-mcp/index.mjs",
                 "build/mcp/session-plugin/listener.mjs",
                 "build/mcp/job-mcp/index.mjs",
+                "build/mcp/console-mcp/console-mcp.mjs",
             ]
         );
     }

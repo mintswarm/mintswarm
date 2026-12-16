@@ -13,13 +13,14 @@ import {
   readEntry,
   setSetting,
   staleEntries,
+  submits,
   unwatchItem,
   watchItem,
   withoutLive,
   type LineState,
 } from "../hooks/entry";
 import { heldKeys, watchSet, type Routing } from "../hooks/watch";
-import { maintainerComment, webhook } from "./fake-mod";
+import { directivePending, maintainerComment, webhook } from "./fake-mod";
 
 const NOW = 1_800_000_000_000;
 const facts: ProjectFacts = {
@@ -45,6 +46,7 @@ describe("reading the store", () => {
       {
         toasts: true,
         prompts: "yes",
+        directives: true,
         cursor: "epoch.5",
         cursor_at: 5,
         pending: [{ id: "a", text: "- a", submitting: true, refused: 1 }, { id: 3 }, "junk"],
@@ -56,6 +58,7 @@ describe("reading the store", () => {
     );
     expect(entry).toEqual({
       toasts: true,
+      directives: true,
       cursor: "epoch.5",
       cursor_at: 5,
       pending: [{ id: "a", text: "- a", submitting: true, refused: 1 }],
@@ -79,10 +82,20 @@ describe("reading the store", () => {
 });
 
 describe("MSW_SESSION_EVENTS", () => {
-  it("names toasts, prompts, both or none", () => {
-    expect(envSettings("prompts")).toEqual({ toasts: false, prompts: true });
-    expect(envSettings(" Toasts , prompts ")).toEqual({ toasts: true, prompts: true });
-    expect(envSettings("none")).toEqual({ toasts: false, prompts: false });
+  it("names toasts, prompts, directives, any of them or none", () => {
+    expect(envSettings("prompts")).toEqual({ toasts: false, prompts: true, directives: false });
+    expect(envSettings(" Toasts , prompts ")).toEqual({
+      toasts: true,
+      prompts: true,
+      directives: false,
+    });
+    expect(envSettings("directives")).toEqual({ toasts: false, prompts: false, directives: true });
+    expect(envSettings("toasts,Directives")).toEqual({
+      toasts: true,
+      prompts: false,
+      directives: true,
+    });
+    expect(envSettings("none")).toEqual({ toasts: false, prompts: false, directives: false });
     expect(envSettings("")).toEqual({});
     expect(envSettings(undefined)).toEqual({});
   });
@@ -91,6 +104,12 @@ describe("MSW_SESSION_EVENTS", () => {
     const entry = applyEnv(emptyEntry(NOW), "prompts");
     expect(entry.prompts).toBe(true);
     expect(entry.toasts).toBe(false);
+    expect(entry.directives).toBe(false);
+    expect(applyEnv(emptyEntry(NOW), "directives")).toMatchObject({
+      toasts: false,
+      prompts: false,
+      directives: true,
+    });
   });
 
   it("never changes a setting already stored, for any value", () => {
@@ -103,6 +122,12 @@ describe("MSW_SESSION_EVENTS", () => {
       for (const value of ["prompts", "toasts", "toasts,prompts", "none", "", undefined]) {
         const entry = applyEnv({ ...emptyEntry(NOW), ...stored }, value);
         expect({ toasts: entry.toasts, prompts: entry.prompts }).toEqual(stored);
+      }
+    }
+    for (const directives of [true, false]) {
+      for (const value of ["directives", "none", "prompts"]) {
+        const entry = applyEnv({ ...emptyEntry(NOW), directives }, value);
+        expect(entry.directives).toBe(directives);
       }
     }
   });
@@ -142,6 +167,26 @@ describe("settings", () => {
     expect(change.entry.pending).toEqual([]);
   });
 
+  it("starts the listener on directives on from all off, and counts directives as on", () => {
+    const change = setSetting(
+      { ...emptyEntry(NOW), cursor: "old", cursor_at: 1 },
+      "directives",
+      true,
+      NOW,
+    );
+    expect(change).toMatchObject({ start: true, stop: false });
+    expect(change.entry.directives).toBe(true);
+    expect(change.entry.cursor).toBeUndefined();
+    expect(setSetting(change.entry, "directives", false, NOW).stop).toBe(true);
+  });
+
+  it("submits pending lines with prompts or directives on, and not with toasts alone", () => {
+    expect(submits({ ...emptyEntry(NOW), prompts: true })).toBe(true);
+    expect(submits({ ...emptyEntry(NOW), directives: true })).toBe(true);
+    expect(submits({ ...emptyEntry(NOW), toasts: true })).toBe(false);
+    expect(submits(emptyEntry(NOW))).toBe(false);
+  });
+
   it("leaves the listener alone when another setting stays on", () => {
     const both = { ...emptyEntry(NOW), prompts: true, toasts: true, cursor: "c" };
     const change = setSetting(both, "toasts", false, NOW);
@@ -163,6 +208,34 @@ describe("handling a line", () => {
     expect(result.state.entry.pending[0]?.id).toBe("e1");
     expect(result.state.entry).toMatchObject({ cursor: "epoch.9", cursor_at: NOW, recent: ["e1"] });
     expect(result.toasts).toEqual([]);
+  });
+
+  it("puts a pending directive's line into pending with directives on alone", () => {
+    const result = handleEvent(state({ directives: true }), directivePending(), facts, NOW);
+    expect(result.prompted).toBe(true);
+    expect(result.toasts).toEqual([]);
+    expect(result.state.entry.pending).toHaveLength(1);
+    expect(result.state.entry.pending[0]?.text).toContain("- directive-pending: ");
+    const toasted = handleEvent(
+      state({ directives: true, toasts: true }),
+      directivePending(),
+      facts,
+      NOW,
+    );
+    expect(toasted.prompted).toBe(true);
+    expect(toasted.toasts).toHaveLength(1);
+  });
+
+  it("gives no line and no toast for a pending directive with directives off", () => {
+    for (const settings of [
+      { prompts: true, toasts: true },
+      { prompts: true, toasts: true, directives: false },
+    ]) {
+      const result = handleEvent(state(settings), directivePending(), facts, NOW);
+      expect(result.prompted).toBe(false);
+      expect(result.toasts).toEqual([]);
+      expect(result.state.entry.pending).toEqual([]);
+    }
   });
 
   it("turns a prompt outcome into a toast and no prompt with toasts on alone", () => {

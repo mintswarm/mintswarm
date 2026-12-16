@@ -31,28 +31,51 @@ describe("plugin manifest", () => {
     expect(manifest).not.toHaveProperty("version");
   });
 
-  it("declares one MCP server, mintswarm-session, run by the launcher with the checkout's bundle", () => {
+  it("declares mintswarm-session and mintswarm-console, both run by the launcher", () => {
     const servers = asRecord(manifest["mcpServers"]);
-    expect(Object.keys(servers)).toEqual(["mintswarm-session"]);
-    const server = asRecord(servers["mintswarm-session"]);
-    expect(server["command"]).toBe("node");
-    expect(server["args"]).toEqual([
+    expect(Object.keys(servers)).toEqual(["mintswarm-session", "mintswarm-console"]);
+    const session = asRecord(servers["mintswarm-session"]);
+    expect(session["command"]).toBe("node");
+    expect(session["args"]).toEqual([
       "${CLAUDE_PLUGIN_ROOT}/launch.mjs",
-      "${CLAUDE_PROJECT_DIR}/build/mcp/session-mcp/index.mjs",
+      "build/mcp/session-mcp/index.mjs",
+      "${CLAUDE_PROJECT_DIR}",
     ]);
+    expect(session).not.toHaveProperty("env");
+  });
+
+  it("gives mintswarm-console the console bundle and the plane address as MSW_PLANE_URL", () => {
+    const servers = asRecord(manifest["mcpServers"]);
+    const consoleServer = asRecord(servers["mintswarm-console"]);
+    expect(consoleServer["command"]).toBe("node");
+    expect(consoleServer["args"]).toEqual([
+      "${CLAUDE_PLUGIN_ROOT}/launch.mjs",
+      "build/mcp/console-mcp/console-mcp.mjs",
+      "${CLAUDE_PROJECT_DIR}",
+    ]);
+    expect(consoleServer["env"]).toEqual({ MSW_PLANE_URL: "${user_config.plane_watch_url}" });
   });
 
   it("has one user option, plane_watch_url, defaulting to the local plane", () => {
     const userConfig = asRecord(manifest["userConfig"]);
     expect(Object.keys(userConfig)).toEqual(["plane_watch_url"]);
-    expect(asRecord(userConfig["plane_watch_url"])["default"]).toBe("http://127.0.0.1:8788");
+    const option = asRecord(userConfig["plane_watch_url"]);
+    expect(option["default"]).toBe("http://127.0.0.1:8788");
+    expect(option["description"]).toBe(
+      "The plane's address: the event stream the session's listener connects to, and the Control API address the mintswarm-console server gets as MSW_PLANE_URL.",
+    );
   });
 });
 
-describe("session MCP bundle", () => {
-  it("is written where the plugin's server runs it from", () => {
-    const build = readFileSync(`${repositoryRoot}mcp/packages/session-mcp/build.mjs`, "utf8");
-    expect(build).toContain("outfile: `${root}build/mcp/session-mcp/index.mjs`");
+describe("MCP bundles", () => {
+  it("are written where the plugin's servers run them from", () => {
+    const session = readFileSync(`${repositoryRoot}mcp/packages/session-mcp/build.mjs`, "utf8");
+    expect(session).toContain("outfile: `${root}build/mcp/session-mcp/index.mjs`");
+    const consoleBuild = readFileSync(
+      `${repositoryRoot}mcp/packages/console-mcp/build.mjs`,
+      "utf8",
+    );
+    expect(consoleBuild).toContain("outfile: `${root}build/mcp/console-mcp/console-mcp.mjs`");
   });
 });
 

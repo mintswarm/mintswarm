@@ -738,7 +738,7 @@ printf 'plane_address: http://127.0.0.1:7443\n' > build/runner/runner.yaml
 
 ### The session plugin
 
-The session plugin brings the watch's events into the session and runs the session MCP, which starts and stops the runner daemon. Its archive needs a tag after `v0.1.0-rc.1`, which has none, and it must be the same tag as the binaries in `MSW_BIN_DIR`. Download and check it, then unpack it beside the binaries:
+The session plugin brings the watch's events into the session and runs the session MCP, which starts and stops the runner daemon, and beside it the console MCP, which gives the session the plane's observe and directive tools. Its archive needs a tag after `v0.1.0-rc.1`, which has none, and it must be the same tag as the binaries in `MSW_BIN_DIR`. Download and check it, then unpack it beside the binaries:
 
 ```sh
 cd ~/.cache/mintswarm/$VERSION
@@ -756,7 +756,7 @@ cd ~/src/widgets
 claude plugin install mintswarm-session@mintswarm --scope local
 ```
 
-- **`plane_watch_url`** is the plugin's one option: the watch it reads. Set it in the plugin's options in `/plugin`, which stores it under `pluginConfigs`. Its default, `http://127.0.0.1:8788`, already matches the unit's `--api-listen`, which serves the watch from the first pre-release after `v0.1.0-rc.1` (see the note under the unit).
+- **`plane_watch_url`** is the plugin's one option: the watch it reads, and also the Control API address the bundled `mintswarm-console` server gets as `MSW_PLANE_URL`. Set it in the plugin's options in `/plugin`, which stores it under `pluginConfigs`. Its default, `http://127.0.0.1:8788`, already matches the unit's `--api-listen`, which serves the watch from the first pre-release after `v0.1.0-rc.1` (see the note under the unit).
 - **The job MCP.** The per-job agents (section 8) run the job MCP from `build/mcp/job-mcp/` of your main checkout. Link it to the plugin's bundle:
 
   ```sh

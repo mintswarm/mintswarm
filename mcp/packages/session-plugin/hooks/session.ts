@@ -269,7 +269,7 @@ async function start($: Engine, e: StartEvent): Promise<void> {
     await $.command.register({
       name: COMMAND,
       description: DESCRIPTION,
-      argumentHint: "[toasts|prompts on|off]",
+      argumentHint: "[toasts|prompts|directives on|off]",
     });
   } catch (error) {
     refused.push(`/${COMMAND} could not be registered: ${messageOf(error)}`);

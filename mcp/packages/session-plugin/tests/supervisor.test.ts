@@ -22,6 +22,7 @@ import {
   FakeEngine,
   FakeHost,
   RUNNER_LINE,
+  directivePending,
   flush,
   maintainerComment,
   webhook,
@@ -128,6 +129,82 @@ describe("starting the listener", () => {
       "hold",
     ]);
     expect(host.calls.filter((call) => !allowed.has(call))).toEqual([]);
+  });
+});
+
+describe("directives", () => {
+  const ciFinished = webhook({
+    id: "ci-1",
+    event: "check_suite",
+    action: "completed",
+    actorClass: "ACTOR_CLASS_APP",
+    login: "github-actions[bot]",
+    attributes: { conclusion: "success" },
+    headBranch: "mintswarm/7-x",
+  });
+
+  it("with MSW_SESSION_EVENTS=directives, opens the listener and submits a pending directive", async () => {
+    const { host, stored } = await begun({ env: "directives" });
+    expect(stored()).toMatchObject({ directives: true, prompts: false, toasts: false });
+    expect(host.calls).toContain("open");
+    host.child().line(caughtUp);
+    host.child().line({ event: directivePending() });
+    await host.advance(BATCH_MS);
+    expect(host.submissions).toHaveLength(1);
+    expect(host.submissions[0]).toContain("- directive-pending: ");
+    expect(host.submissions[0]).toContain("directive_acknowledge");
+    expect(host.toasts).toEqual([]);
+    expect(stored().pending).toEqual([]);
+  });
+
+  it("with /msw-events directives on, opens the listener and submits a pending directive", async () => {
+    const { host, supervisor, stored } = await begun();
+    expect(host.calls).not.toContain("open");
+    expect(await supervisor.set("directives", true)).toBeUndefined();
+    await flush();
+    expect(stored().directives).toBe(true);
+    expect(host.calls).toContain("open");
+    host.child().line(caughtUp);
+    host.child().line({ event: directivePending() });
+    await host.advance(BATCH_MS);
+    expect(host.submissions).toHaveLength(1);
+    expect(host.submissions[0]).toContain("- directive-pending: ");
+  });
+
+  it("submits pending lines once directives go on while the listener already runs", async () => {
+    const { host, supervisor } = await begun({
+      stored: { toasts: true, pending: [{ id: "a", text: "- a" }] },
+    });
+    await host.advance(BATCH_MS);
+    expect(host.submissions).toEqual([]);
+    await supervisor.set("directives", true);
+    await host.advance(BATCH_MS);
+    expect(host.submissions).toHaveLength(1);
+    expect(host.submissions[0]).toContain("- a");
+  });
+
+  it("with directives, prompts and toasts on, toasts a CI result and still submits a maintainer comment", async () => {
+    const { host } = await begun({ stored: { toasts: true, prompts: true, directives: true } });
+    host.child().line(caughtUp);
+    host.child().line({ event: ciFinished });
+    await host.advance(BATCH_MS * 2);
+    expect(host.toasts).toHaveLength(1);
+    expect(host.submissions).toEqual([]);
+    host.child().line({ event: maintainerComment({ id: "m1" }) });
+    await host.advance(BATCH_MS);
+    expect(host.toasts).toHaveLength(2);
+    expect(host.submissions).toHaveLength(1);
+    expect(host.submissions[0]).toContain("- maintainer-comment: ");
+    expect(host.submissions[0]).not.toContain("ci-finished");
+  });
+
+  it("with directives off, gives no prompt and no toast for a pending directive", async () => {
+    const { host } = await begun({ stored: { toasts: true, prompts: true } });
+    host.child().line(caughtUp);
+    host.child().line({ event: directivePending() });
+    await host.advance(BATCH_MS * 2);
+    expect(host.toasts).toEqual([]);
+    expect(host.submissions).toEqual([]);
   });
 });
 

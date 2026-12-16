@@ -22,7 +22,7 @@ import {
   watchInput,
   watchSet,
 } from "../hooks/watch";
-import { maintainerComment, webhook } from "./fake-mod";
+import { directivePending, maintainerComment, webhook } from "./fake-mod";
 
 const NOW = 1_800_000_000_000;
 const REPO = "example/project";
@@ -133,6 +133,11 @@ describe("liveness", () => {
     expect(isLive(entry({ prompts: true }), NOW)).toBe(false);
     expect(isLive(entry({ toasts: false, prompts: false, live_at: NOW }), NOW)).toBe(false);
     expect(LIVE_MS).toBe(60_000);
+  });
+
+  it("counts a peer with directives on alone", () => {
+    expect(isLive(entry({ directives: true, live_at: NOW - 59_000 }), NOW)).toBe(true);
+    expect(isLive(entry({ directives: false, live_at: NOW }), NOW)).toBe(false);
   });
 });
 
@@ -280,5 +285,17 @@ describe("a merge refusal", () => {
     expect(reaches(mergeRefused(), peer, [own])).toBe(false);
     const ownHeld = new Set([itemKey(REPO, 7), branchKey(REPO, "mintswarm/7-x")]);
     expect(mayBeOwnPull(mergeRefused(), entry(), ["peer"], holders, ownHeld)).toBe(false);
+  });
+});
+
+describe("a pending directive", () => {
+  it("has no item key, so it reaches every session whatever its peers watch", () => {
+    expect(eventKeys(directivePending())).toEqual([]);
+    const holders = [record("s-1", 7), record("peer", 7)];
+    const own = watchSet(entry(), ["s-1"], holders);
+    const peer = watchSet(entry(), ["peer"], holders);
+    expect(reaches(directivePending(), new Set(), [peer])).toBe(true);
+    expect(reaches(directivePending(), own, [peer])).toBe(true);
+    expect(reaches(directivePending(), new Set(), [])).toBe(true);
   });
 });
