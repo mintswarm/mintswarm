@@ -4,8 +4,8 @@
 // while the runner cannot be read takes a fraction of a second.
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { createRouterTransport } from "@connectrpc/connect";
+import { ActorClass } from "@gen/mintswarm/watch/v1/common_pb";
 import {
-  ActorClass,
   GapReason,
   ItemKind,
   MarkKind,
@@ -19,6 +19,7 @@ import { listen } from "../listener/listen";
 import { parseOptions } from "../listener/options";
 import type { RunnerReading } from "../listener/runner";
 import { emptyEntry, readEntry } from "../hooks/entry";
+import { TEXT_ASK } from "../hooks/render";
 import { Supervisor } from "../hooks/supervisor";
 import { FakeChild, FakeHost, flush } from "./fake-mod";
 
@@ -238,7 +239,7 @@ function setup(plane: Plane, host = new FakeHost()) {
 }
 
 describe("the pipeline from the watch stream to the session", () => {
-  it("delivers nothing while the runner cannot be read, then a maintainer comment as one prompt, quoted under its author, after /msw-events prompts on", async () => {
+  it("delivers nothing while the runner cannot be read, then a maintainer comment as one prompt with its id and without its text, after /msw-events prompts on", async () => {
     const plane = new Plane();
     plane.comment(1);
     plane.runnerFailures = 2;
@@ -268,8 +269,11 @@ describe("the pipeline from the watch stream to the session", () => {
     await until(() => current.report().entry.pending.length === 1);
     await host.advance(2000);
     expect(host.submissions).toHaveLength(1);
-    expect(host.submissions[0]).toContain("zmij (MAINTAINER) wrote:\n```\ncomment number 2\n```");
-    expect(host.submissions[0]).not.toContain("comment number 1");
+    expect(host.submissions[0]).toContain("commented on example/project#7 (2)");
+    expect(host.submissions[0]).toContain("; id 0190a5e8-0000-7000-8000-000000000002; ");
+    expect(host.submissions[0]).toContain(TEXT_ASK);
+    expect(host.submissions[0]).not.toContain("comment number");
+    expect(host.submissions[0]).not.toContain("example/project#7 (1)");
     current.end("other");
   });
 
@@ -303,9 +307,9 @@ describe("the pipeline from the watch stream to the session", () => {
     expect(plane.requests.at(-1)?.start).toEqual({ case: "after", value: "epoch.1" });
     await host.advance(2000);
     expect(host.submissions).toHaveLength(2);
-    expect(host.submissions[1]).toContain("comment number 2");
-    expect(host.submissions[1]).toContain("comment number 3");
-    expect(host.submissions[1]).not.toContain("comment number 1");
+    expect(host.submissions[1]).toContain("example/project#7 (2)");
+    expect(host.submissions[1]).toContain("example/project#7 (3)");
+    expect(host.submissions[1]).not.toContain("example/project#7 (1)");
     second.end("other");
   });
 
@@ -355,7 +359,7 @@ describe("the pipeline from the watch stream to the session", () => {
     await host.advance(2000);
     expect(host.toasts.filter((toast) => toast.includes("commented"))).toHaveLength(1);
     expect(host.submissions).toHaveLength(1);
-    expect(host.submissions[0]?.match(/comment number 1/g)).toHaveLength(1);
+    expect(host.submissions[0]?.match(/example\/project#7 \(1\)/g)).toHaveLength(1);
     current.end("other");
   });
 });
