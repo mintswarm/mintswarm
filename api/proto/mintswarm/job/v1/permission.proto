@@ -1,0 +1,210 @@
+syntax = "proto3";
+
+package mintswarm.job.v1;
+
+// The permission messages of the #630 design: a stage's permission request,
+// the plane's acknowledgement and answer, the later answer to a kept worker,
+// and the item rule an answer becomes (design §10). The runner sends the
+// request and reads the answers on its `Connect` stream; the plane stores the
+// item rules and sends them with each stage job.
+//
+// The runner computes the digests and the exact argvs from the unredacted
+// command, and the plane stores and matches only those. No field of these
+// messages carries unscrubbed command text.
+
+// A stage's permission request: a shell command the stage's policy neither
+// allows nor denies, sent by the runner for a person or an item rule to answer
+// (design §10).
+message PermissionRequest {
+  // The runner's id for this request, a UUIDv7 unique within the attempt; the
+  // acknowledgement and the later answer echo it.
+  string request_id = 1;
+  // The job's id.
+  string job_id = 2;
+  // The attempt's id.
+  string attempt_id = 3;
+  // The attempt's lease epoch: the fence the request carries.
+  uint64 lease_epoch = 4;
+  // The asking agent, as the pinned definitions name it.
+  string agent = 5;
+  // The lowercase hex sha256 of the raw, unredacted command.
+  string command_sha256 = 6;
+  // Whether the scrubber redacted any of the command; true exactly when the
+  // command is `redacted_text`.
+  bool redacted = 7;
+  // The mapped suggestion: a shell prefix matcher in canonical form, absent
+  // when nothing maps and always absent on a redacted request. It carries no
+  // unscrubbed command text.
+  optional string suggestion = 8;
+  // The decision's trace, rendered as text: why the policy asks. It carries no
+  // unscrubbed command text.
+  string trace = 9;
+
+  // The command, as the lexer read it, or the redacted text alone.
+  oneof command {
+    // The simple commands of a command the lexer classified; never redacted.
+    ShellCommands commands = 10;
+    // The raw text of an `Unclassified` command; never redacted.
+    string unclassified_text = 11;
+    // The command's text with each match of the scrubber replaced by
+    // `[redacted]`; it carries no argv.
+    string redacted_text = 12;
+  }
+}
+
+// The simple commands of a classified command, in their order: one for a
+// simple command, more for a compound one.
+message ShellCommands {
+  // The simple commands; never empty.
+  repeated ShellCommand commands = 1;
+}
+
+// One simple command, as the lexer read it.
+message ShellCommand {
+  // The command's words after quote removal; never empty.
+  repeated string argv = 1;
+  // The command's redirections, in their order.
+  repeated ShellRedirection redirections = 2;
+  // Whether any word of the command holds an unquoted glob character.
+  bool unquoted_glob = 3;
+}
+
+// One redirection of a simple command.
+message ShellRedirection {
+  // The file descriptor the redirection names, when it names one.
+  optional uint32 fd = 1;
+  // The redirection's operator.
+  ShellRedirectionOperator operator = 2;
+  // The redirection's target word after quote removal.
+  string target = 3;
+}
+
+// The operator of a shell redirection.
+enum ShellRedirectionOperator {
+  // Not set; never sent.
+  SHELL_REDIRECTION_OPERATOR_UNSPECIFIED = 0;
+  // `<`: reads a file.
+  SHELL_REDIRECTION_OPERATOR_INPUT = 1;
+  // `>`: writes a file.
+  SHELL_REDIRECTION_OPERATOR_OUTPUT = 2;
+  // `>>`: appends to a file.
+  SHELL_REDIRECTION_OPERATOR_APPEND = 3;
+  // `<&`: duplicates an input file descriptor.
+  SHELL_REDIRECTION_OPERATOR_DUPLICATE_INPUT = 4;
+  // `>&`: duplicates an output file descriptor.
+  SHELL_REDIRECTION_OPERATOR_DUPLICATE_OUTPUT = 5;
+  // `<>`: opens a file for reading and writing.
+  SHELL_REDIRECTION_OPERATOR_READ_WRITE = 6;
+  // `>|`: writes a file, even when `noclobber` is set.
+  SHELL_REDIRECTION_OPERATOR_CLOBBER = 7;
+}
+
+// A person's decision on a permission request (design §10).
+enum PermissionDecision {
+  // Not set; never sent.
+  PERMISSION_DECISION_UNSPECIFIED = 0;
+  // Allows the command: an exact allow of its argv, or a raw allow of its
+  // sha256.
+  PERMISSION_DECISION_ALLOW = 1;
+  // Rejects the command: an exact deny of its argv, or a raw deny of its
+  // sha256.
+  PERMISSION_DECISION_REJECT = 2;
+  // Allows the command and similar ones: an allow with the narrowed prefix,
+  // offered only for one simple command with no redirections, no unquoted
+  // glob word and nothing redacted.
+  PERMISSION_DECISION_ALLOW_SIMILAR = 3;
+}
+
+// The answer to a permission request: the decision, a reject's message, and
+// the item rule the answer becomes (design §10).
+message PermissionAnswer {
+  // The decision.
+  PermissionDecision decision = 1;
+  // The message for the agent; set only on a reject.
+  optional string message = 2;
+  // The item rule the answer becomes for the work item and the agent:
+  // required on an allow similar, and possibly absent on an allow or a
+  // reject. When present, its kind and effect follow the decision: a `prefix`
+  // allow for an allow similar, an `exact` or `raw` allow for an allow, and an
+  // `exact` or `raw` deny for a reject.
+  ItemRule rule = 3;
+}
+
+// The kind of an item rule (design §10).
+enum ItemRuleKind {
+  // Not set; never sent.
+  ITEM_RULE_KIND_UNSPECIFIED = 0;
+  // Matches a command whose argv starts with the matcher's words.
+  ITEM_RULE_KIND_PREFIX = 1;
+  // Matches a command whose argv is exactly the matcher's words.
+  ITEM_RULE_KIND_EXACT = 2;
+  // Matches a command whose raw text has the digest.
+  ITEM_RULE_KIND_RAW = 3;
+}
+
+// The effect of an item rule.
+enum ItemRuleEffect {
+  // Not set; never sent.
+  ITEM_RULE_EFFECT_UNSPECIFIED = 0;
+  // The matched command runs.
+  ITEM_RULE_EFFECT_ALLOW = 1;
+  // The matched command is refused.
+  ITEM_RULE_EFFECT_DENY = 2;
+}
+
+// An item rule: an answer kept for one work item and one agent, until the
+// item closes (design §10). Its capability is always `shell`, so it names
+// none.
+message ItemRule {
+  // The rule's kind.
+  ItemRuleKind kind = 1;
+
+  // What the rule matches.
+  oneof target {
+    // The shell matcher in canonical form, for a `prefix` or an `exact` rule.
+    string matcher = 2;
+    // The lowercase hex sha256 of the raw command, for a `raw` rule.
+    string digest = 3;
+  }
+
+  // The rule's effect.
+  ItemRuleEffect effect = 4;
+}
+
+// The plane's acknowledgement of a permission request: an immediate answer
+// from an item rule, or the interaction job it opened (design §9, §10).
+message PermissionAcknowledgement {
+  // The request's `request_id`.
+  string request_id = 1;
+
+  // What the plane did with the request.
+  oneof result {
+    // An item rule added since the attempt's assignment matched: the
+    // attempt goes on with this answer.
+    PermissionAnswer answer = 2;
+    // The plane opened an interaction job: the runner suspends the attempt,
+    // or a kept worker waits for the later answer.
+    PermissionJobOpened job_opened = 3;
+  }
+}
+
+// The interaction job the plane opened for a permission request.
+message PermissionJobOpened {
+  // The interaction job's id.
+  string job_id = 1;
+}
+
+// The later answer to a permission request, sent to a kept worker that holds
+// the prompt call open after "job opened" (design §9).
+message PermissionAnswered {
+  // The request's `request_id`.
+  string request_id = 1;
+  // The asking attempt's job id.
+  string job_id = 2;
+  // The asking attempt's id.
+  string attempt_id = 3;
+  // The asking attempt's lease epoch.
+  uint64 lease_epoch = 4;
+  // The person's answer.
+  PermissionAnswer answer = 5;
+}

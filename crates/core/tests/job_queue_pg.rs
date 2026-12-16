@@ -3460,12 +3460,16 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                           attempt, lease_epoch, executor, started_at, ended_at, outcome) \
                           VALUES ($1, $2, 1, $3, 'a', 1, 'plane:x', now(), now(), \
                           'ATTEMPT_OUTCOME_KIND_SUCCEEDED') RETURNING id";
-    // `reconcile_pull` and `priority_read` postdate the job kind names migration, which has no
-    // old name for them.
+    // The job kinds `reconcile_pull` and `priority_read` and the interaction kind `permission`
+    // postdate the job kind names migration, which has no old name for them.
     let kinds: Vec<Kind> = specified::<JobKind>()
         .filter(|kind| !matches!(kind, JobKind::ReconcilePull | JobKind::PriorityRead))
         .map(Kind::Job)
-        .chain(specified::<InteractionKind>().map(Kind::Interaction))
+        .chain(
+            specified::<InteractionKind>()
+                .filter(|kind| !matches!(kind, InteractionKind::Permission))
+                .map(Kind::Interaction),
+        )
         .collect();
     let mut jobs = Vec::new();
     let mut attempts = Vec::new();

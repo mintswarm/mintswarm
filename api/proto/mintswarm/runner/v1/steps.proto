@@ -32,4 +32,7 @@ enum StepKind {
   STEP_KIND_TRACKER_EFFECTS = 9;
   // Files child issues; never dispatched by a plane (contract C2).
   STEP_KIND_FILE_CHILDREN = 10;
+  // Renders and opens a permission-change PR from a change authorisation
+  // (#630 design §11).
+  STEP_KIND_PERMISSION_CHANGE = 11;
 }

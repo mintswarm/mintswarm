@@ -1,4 +1,4 @@
-//! The stored names of all ten `job/v1` enums, `Executor`, `JobStatus`, `BlockReason`,
+//! The stored names of `job.proto`'s ten vocabulary enums, `Executor`, `JobStatus`, `BlockReason`,
 //! `WorkItemKind`, `JobKind`, `InteractionKind`, `EscalationCause`, `JobState`, `Event` and
 //! `AssignReason`: every value of each, read from the embedded descriptor set through
 //! `mintswarm_proto::descriptor_pool`, round-trips through `as_str_name()` and `from_str_name()`,
@@ -17,7 +17,7 @@ use mintswarm_proto::prost_types::EnumDescriptorProto;
 /// The vocabulary file, its name in the descriptor set.
 const JOB_PROTO: &str = "mintswarm/job/v1/job.proto";
 
-/// The ten enums the package holds.
+/// `job.proto`'s ten vocabulary enums.
 const VOCABULARY: [&str; 10] = [
     "WorkItemKind",
     "JobState",
@@ -105,6 +105,10 @@ fn kind_reads_back_every_stored_name() {
         assert!(names.insert(name), "{name} names two kinds");
     }
     assert_eq!(names.len(), kinds.len());
+    assert_eq!(
+        Kind::from_str_name("INTERACTION_KIND_PERMISSION"),
+        Some(Kind::Interaction(InteractionKind::Permission))
+    );
     for refused in [
         JobKind::Unspecified.as_str_name(),
         InteractionKind::Unspecified.as_str_name(),

@@ -325,7 +325,8 @@
               "INTERACTION_KIND_EXTERNAL_STEPS",
               "INTERACTION_KIND_ESCALATION",
               "INTERACTION_KIND_CANCELLED",
-              "INTERACTION_KIND_CAPACITY"
+              "INTERACTION_KIND_CAPACITY",
+              "INTERACTION_KIND_PERMISSION"
             ],
             "type": "string"
           },

@@ -134,6 +134,7 @@ pub const fn kind_projection(kind: Kind) -> KindProjection {
             | InteractionKind::ApprovePlan => Value(AWAITING_APPROVAL),
             InteractionKind::ReviewPr => Value(AWAITING_MERGE),
             InteractionKind::Answer
+            | InteractionKind::Permission
             | InteractionKind::Escalation
             | InteractionKind::ExternalSteps
             | InteractionKind::Cancelled => Value(ESCALATED),

@@ -2,7 +2,7 @@
 
 Each pipeline agent declares agent capabilities within a ceiling that the maintainers own at the definitions location. Permission grants refine those capabilities, one file per rule, at the settings location. The runner decides every tool call against the policy built from them. A shell use that no rule settles becomes a permission request, an interaction job that suspends the attempt until a person answers it. mintswarm changes a location only through PRs bound to a person: the keeper reports the advisory settings check on every PR into a branch that holds a location, and never merges its own PRs while that check fails, so mintswarm cannot change the ceiling. People's own merges are never blocked. This document describes the homes, agent capabilities, the ceiling, permission grants and their matchers, the effective policy, the pinned policy, interception for Claude Code and Codex, permission requests, change authorisations and the two change flows, the settings check, the keeper's merge rule, the post-merge check and protection. The design is [#630](https://github.com/mintswarm/mintswarm/issues/630), §§1–13; the locations themselves are described in [The project record](projects.md#the-record) and [The project's trackers](project-trackers.md#the-settings-location), and the loader in [Pipelines](pipelines.md).
 
-**Status.** The four capability names, the `capabilities` key of a stage file's frontmatter and the runner's mapping of capabilities to Claude Code tools are built, in [`crates/runner/src/harness/render.rs`](../../crates/runner/src/harness/render.rs) and [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs). Everything else is planned, and each section names the issue that builds it.
+**Status.** The four capability names, the `capabilities` key of a stage file's frontmatter and the runner's mapping of capabilities to Claude Code tools are built, in [`crates/runner/src/harness/render.rs`](../../crates/runner/src/harness/render.rs) and [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs). The wire messages of the permission exchange are defined, and nothing sends or answers them yet ([The runner protocol](runner-protocol.md#permission-requests)). Everything else is planned, and each section names the issue that builds it.
 
 ## Where it lives
 
@@ -10,6 +10,7 @@ Built:
 
 - [`crates/runner/src/harness/render.rs`](../../crates/runner/src/harness/render.rs): `Capability` and the stage frontmatter reader.
 - [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs): `tools`, the mapping of each capability to Claude Code tools.
+- [`api/proto/mintswarm/job/v1/permission.proto`](../../api/proto/mintswarm/job/v1/permission.proto): the permission request, its acknowledgement and answers, and the item rule, as messages; [The runner protocol](runner-protocol.md#permission-requests) describes them.
 
 Planned:
 
@@ -219,7 +220,7 @@ Phase 9 of the loader keeps its checks on the definitions, `CapabilityBeyondCeil
 
 **Invariant.** `Policy::decide` decides every tool call before it runs, except Codex's known-safe commands ([Codex](#codex)).
 
-**The hook.** A `PreToolUse` hook for Claude Code, or the approval handler for Codex, runs `mintswarm-runner tool permission-hook --job <id> --step <step> --socket <runner dir>/run/tools.sock`. It calls the daemon method `DecidePermission`, and returns `allow`, `deny` with the trace, or `ask`. An unreachable socket means `deny`. The daemon methods and the suspension's wire messages are in [The runner protocol](runner-protocol.md) (planned, [#1856](https://github.com/mintswarm/mintswarm/issues/1856)).
+**The hook.** A `PreToolUse` hook for Claude Code, or the approval handler for Codex, runs `mintswarm-runner tool permission-hook --job <id> --step <step> --socket <runner dir>/run/tools.sock`. It calls the daemon method `DecidePermission`, and returns `allow`, `deny` with the trace, or `ask`. An unreachable socket means `deny`. The daemon methods and the suspension's wire messages are defined in [The runner protocol](runner-protocol.md#permission-requests). The hook and the methods' behaviour are planned ([#1870](https://github.com/mintswarm/mintswarm/issues/1870)); until then the methods answer `UNIMPLEMENTED` ([The job tools service](job-tools.md#the-methods)).
 
 **The Claude Code launch.**
 
@@ -277,7 +278,7 @@ Per-attempt launches come with [#1019](https://github.com/mintswarm/mintswarm/is
 
 **Status** (planned, [#1869](https://github.com/mintswarm/mintswarm/issues/1869)).
 
-**The interaction kind.** A permission request that the plane does not answer at once is an interaction job in the item's DAG, of the kind `INTERACTION_KIND_PERMISSION` on [#926](https://github.com/mintswarm/mintswarm/issues/926)'s interaction job, which [The runner protocol](runner-protocol.md) describes (planned, [#1856](https://github.com/mintswarm/mintswarm/issues/1856)). A person answers it in the UI or the console MCP. The request's contents and its redaction are in [Interception](#interception) (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870)).
+**The interaction kind.** A permission request that the plane does not answer at once is an interaction job in the item's DAG, of the kind `INTERACTION_KIND_PERMISSION` on [#926](https://github.com/mintswarm/mintswarm/issues/926)'s interaction job. The kind and the exchange's messages are defined in [The runner protocol](runner-protocol.md#permission-requests); opening the job and answering the request are planned ([#1869](https://github.com/mintswarm/mintswarm/issues/1869)). A person answers it in the UI or the console MCP. The request's contents and its redaction are in [Interception](#interception) (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870)).
 
 **The plane's answer.** The plane first checks the item rules added since the attempt's assignment, and answers at once when one matches. Otherwise it opens the interaction job and acknowledges "job opened".
 

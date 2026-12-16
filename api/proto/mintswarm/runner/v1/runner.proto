@@ -55,8 +55,9 @@ service RunnerService {
 
   // Downloads one blob that belongs to the fenced attempt's job (design
   // §8.2): the first message is a header, every later one a chunk. Requires
-  // `authorization: Bearer <access token>`. A checkpoint blob is served only
-  // under the job's current fence (#753 design §10.1).
+  // `authorization: Bearer <access token>`. A checkpoint blob (#753 design
+  // §10.1) and a policy blob (#630 design §8) are served only under the job's
+  // current fence.
   rpc GetBlob(GetBlobRequest) returns (stream GetBlobResponse);
 }
 
@@ -177,6 +178,10 @@ enum BlobPurpose {
   // A job-directory file of a job checkpoint; served only under the job's
   // current fence.
   BLOB_PURPOSE_CHECKPOINT = 2;
+  // The job's pinned policy blob, named by `StageJob.policy_sha256`; served
+  // only under the job's current fence, and never put by a runner (#630
+  // design §8).
+  BLOB_PURPOSE_POLICY = 3;
 }
 
 // The stored blob.
@@ -195,8 +200,8 @@ message GetBlobRequest {
   string attempt_id = 2;
   // The fence's lease epoch.
   uint64 lease_epoch = 3;
-  // What the blob is for; a checkpoint blob is served only under the job's
-  // current fence.
+  // What the blob is for; a checkpoint or policy blob is served only under
+  // the job's current fence.
   BlobPurpose purpose = 4;
 }
 
