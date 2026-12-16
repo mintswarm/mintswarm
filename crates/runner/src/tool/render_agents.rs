@@ -31,6 +31,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use mintswarm_config::{StageFrontmatter, parse_stage_definition};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::io_phrase::{read_phrase, write_phrase};
 
@@ -39,7 +40,7 @@ use crate::harness::claude::{
     AGENT_PREFIX, FRAGMENTS, GENERATOR, JOB_AGENT_PREFIX, STAGE_README, claude_agent,
     first_difference, markdown_files, sources, spliced,
 };
-use crate::harness::render::{Frontmatter, STAGES_DIR, parse};
+use crate::harness::render::STAGES_DIR;
 
 /// The usage line.
 pub const USAGE: &str = "usage: mintswarm-runner tool render-agents --worktree DIR [--check]";
@@ -57,7 +58,7 @@ pub const JOB_STAGE_PREFIX: &str = "job-";
 /// A stage of the job's worktree, parsed, with its fragments spliced in.
 pub(crate) struct Stage {
     /// The stage's frontmatter.
-    pub(crate) frontmatter: Frontmatter,
+    pub(crate) frontmatter: StageFrontmatter,
     /// The body, with the fragments spliced in.
     pub(crate) body: String,
     /// The sources an agent's header names, relative to the job's worktree.
@@ -145,7 +146,7 @@ pub(crate) fn stages(cwd: &Path) -> Result<Vec<Stage>, Unusable> {
             )));
         }
         let bytes = std::fs::read(cwd.join(&path)).map_err(|error| cannot_read(&path, &error))?;
-        let (frontmatter, body) = parse(stage, &bytes)
+        let (frontmatter, body) = parse_stage_definition(stage, &bytes)
             .map_err(|error| Unusable::new(format!("{}: {error}", path.display())))?;
         included.extend(frontmatter.includes.iter().cloned());
         let (frontmatter, body) = spliced(cwd, &fragments_dir, &bytes, frontmatter, &body)

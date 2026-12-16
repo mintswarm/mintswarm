@@ -49,6 +49,7 @@ Each tool makes exactly one call: those in the table an `ObserveService` call, `
 | `get_job` | `GetJob` | one job on the queue |
 | `get_budget` | `GetBudget` | what is left of the harness accounts a project's runners use, with what each [empty part](control-api.md#the-budget) means |
 | `list_runs` | `ListStageRuns` | one page of a project's stage runs |
+| `list_warnings` | `ListWarnings` | one page of the [warnings open](control-api.md#the-open-warnings) for a project, plane-wide ones included |
 
 Paging, filtering and each field's meaning are the RPC's own; [`observe.proto`](../../api/proto/mintswarm/control/v1/observe.proto) describes them.
 

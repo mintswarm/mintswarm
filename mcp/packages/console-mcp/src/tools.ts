@@ -284,6 +284,11 @@ export const TOOLS: Readonly<Record<string, Tool>> = {
     "Lists a project's stage runs, newest first, filtered by item, stage kind or whether they still run, through ObserveService.ListStageRuns.",
     (client, request) => client.listStageRuns(request),
   ),
+  list_warnings: tool(
+    methods.listWarnings,
+    "Lists the warnings open for a project, plane-wide ones included, newest first, filtered by kind or by whether they are plane-wide, through ObserveService.ListWarnings. The kinds are field drift and GitHub outages. An empty list means no such condition is open as far as the plane's last checks saw, not that everything is healthy.",
+    (client, request) => client.listWarnings(request),
+  ),
 };
 
 /** The tool named `name`, or undefined when the console MCP serves none of that name. */

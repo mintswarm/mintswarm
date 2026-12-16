@@ -234,6 +234,68 @@
         },
         "type": "object"
       },
+      "FieldDriftWarning": {
+        "properties": {
+          "finding": {
+            "enum": [
+              "FIELD_DRIFT_FINDING_UNSPECIFIED",
+              "FIELD_DRIFT_FINDING_FIELD_MISSING",
+              "FIELD_DRIFT_FINDING_FIELD_RECREATED",
+              "FIELD_DRIFT_FINDING_OPTION_MISSING",
+              "FIELD_DRIFT_FINDING_OPTION_RENAMED",
+              "FIELD_DRIFT_FINDING_OPTION_UNMAPPED",
+              "FIELD_DRIFT_FINDING_LABELS_CONFLICT",
+              "FIELD_DRIFT_FINDING_WRITE_REJECTED"
+            ],
+            "type": "string"
+          },
+          "issues": {
+            "items": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "lastCheckedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "option": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "role": {
+            "type": "string"
+          },
+          "tracker": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "GithubOutageWarning": {
+        "properties": {
+          "component": {
+            "type": "string"
+          },
+          "lastPolledAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "statusSince": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "unreachableSince": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "Item": {
         "properties": {
           "admissible": {
@@ -652,6 +714,20 @@
           "stageRuns": {
             "items": {
               "$ref": "#/components/schemas/StageRun"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ListWarningsResponse": {
+        "properties": {
+          "nextPageToken": {
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/Warning"
             },
             "type": "array"
           }
@@ -1282,6 +1358,38 @@
               "$ref": "#/components/schemas/TicketFinding"
             },
             "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "Warning": {
+        "properties": {
+          "fieldDrift": {
+            "$ref": "#/components/schemas/FieldDriftWarning"
+          },
+          "githubOutage": {
+            "$ref": "#/components/schemas/GithubOutageWarning"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "WARNING_KIND_UNSPECIFIED",
+              "WARNING_KIND_FIELD_DRIFT",
+              "WARNING_KIND_GITHUB_OUTAGE"
+            ],
+            "type": "string"
+          },
+          "openedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
           }
         },
         "type": "object"
@@ -2418,6 +2526,93 @@
           }
         },
         "summary": "ListStageRuns",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/warnings": {
+      "get": {
+        "operationId": "ObserveService.ListWarnings",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kinds",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "WARNING_KIND_UNSPECIFIED",
+                  "WARNING_KIND_FIELD_DRIFT",
+                  "WARNING_KIND_GITHUB_OUTAGE"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "plane_wide",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListWarningsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ListWarnings",
         "tags": [
           "ObserveService"
         ]

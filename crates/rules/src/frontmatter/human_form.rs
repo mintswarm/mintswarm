@@ -25,6 +25,8 @@
 //!   `design_data` are [`inert`] with each `|` escaped as `\|`, as [`related::table`] writes them, and the item is
 //!   written as the list holds it, as the related renderer's contract says, so a `#N` item stays
 //!   a reference;
+//! - the responses table cells of an `address_data` are written as [`responses::table`] writes
+//!   them, the commit in a code span;
 //! - an `approval_package`'s text is written unchanged.
 //!
 //! A `result`:
@@ -342,6 +344,17 @@
 //! - removes <term>
 //! ```
 //!
+//! An `address_data` is the responses as the table [`responses::table`] writes, one row per
+//! response in list order, or `**Responses:** None.` for an empty or absent list:
+//!
+//! ```text
+//! **Responses:**
+//!
+//! | Finding | Response | Commit | Detail |
+//! | --- | --- | --- | --- |
+//! | <finding> | <response> | `<commit>` | <detail> |
+//! ```
+//!
 //! # Errors
 //!
 //! The form of a `questions` or an `assumptions` fails as [`RenderError::Question`] for the first
@@ -349,19 +362,20 @@
 //! `q<n>` for the n-th item; a `result`, an `access_request`, a `gate_report`, a `verdict`, an
 //! `approval_record`, an `approval_package`, a `candidate`, a `pr_ref`, a `refusal`, a `steer`,
 //! a `review_result`, a `floor_record`, a `ticket_refs`, a `plan_data`, an `analysis_data`, a
-//! `decomposition_data`, a `glossary_changes` and a `design_data` always render.
+//! `decomposition_data`, a `glossary_changes`, a `design_data` and an `address_data` always
+//! render.
 
 use mintswarm_domain::glossary::Changes;
 use mintswarm_domain::records::{ReviewVerdict, SteerVia};
 use mintswarm_domain::{
-    AccessRequestData, AnalysisData, ApprovalPackageData, ApprovalRecordData, CandidateData,
-    DataFrontmatter, DecompositionChild, DecompositionData, DesignData, FloorOutcome,
-    FloorRecordData, Footprint, GateReportData, GateReportStatus, GateReportVerdict, PlanData,
-    PrRefData, RefusalData, RefusalKind, RelatedItem, ResultData, ResultStatus, ReviewResultData,
-    SizeJudgement, SteerData, SteerSource, TicketRefsData, VerdictData,
+    AccessRequestData, AddressData, AnalysisData, ApprovalPackageData, ApprovalRecordData,
+    CandidateData, DataFrontmatter, DecompositionChild, DecompositionData, DesignData,
+    FloorOutcome, FloorRecordData, Footprint, GateReportData, GateReportStatus, GateReportVerdict,
+    PlanData, PrRefData, RefusalData, RefusalKind, RelatedItem, ResultData, ResultStatus,
+    ReviewResultData, SizeJudgement, SteerData, SteerSource, TicketRefsData, VerdictData,
 };
 
-use super::{RenderError, envelope, findings, questions, related};
+use super::{RenderError, envelope, findings, questions, related, responses};
 use crate::render::{fence_len, inert, is_removed, span};
 
 /// The canonical human form of `data`, as the contract above writes it.
@@ -370,7 +384,7 @@ use crate::render::{fence_len, inert, is_removed, span};
 ///
 /// [`RenderError::Question`] for the first question of a `questions` or an `assumptions` that
 /// breaks a bullet rule; the other kinds, `plan_data`, `analysis_data`, `decomposition_data`,
-/// `glossary_changes` and `design_data` among them, always render.
+/// `glossary_changes`, `design_data` and `address_data` among them, always render.
 pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
     match data {
         DataFrontmatter::Result(result) => Ok(result_form(result)),
@@ -397,6 +411,7 @@ pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
             Ok(paragraphs(&[glossary_paragraph(Some(changes))]))
         }
         DataFrontmatter::DesignData(design) => Ok(design_data_form(design)),
+        DataFrontmatter::AddressData(address) => Ok(address_data_form(address)),
     }
 }
 
@@ -466,6 +481,15 @@ fn design_data_form(design: &DesignData) -> String {
         glossary_paragraph(design.glossary.as_ref()),
         related_paragraph(&design.related),
     ])
+}
+
+/// The form of an `address_data`.
+fn address_data_form(address: &AddressData) -> String {
+    let responses = address.responses.as_deref().unwrap_or_default();
+    if responses.is_empty() {
+        return "**Responses:** None.\n".to_owned();
+    }
+    format!("**Responses:**\n\n{}", responses::table(responses))
 }
 
 /// The paragraphs of a plan's footprint.

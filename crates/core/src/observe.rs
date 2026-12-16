@@ -1,12 +1,14 @@
 //! The Control API's `ObserveService` (design #578, §6 and §11): its project, item and pull
-//! reads, served from the work-item DAG's lock-free reads, and its job, stage-run, budget and
-//! directive reads, served from the job queue's ([`JobReads`]).
+//! reads, served from the work-item DAG's lock-free reads, its job, stage-run, budget and
+//! directive reads, served from the job queue's ([`JobReads`]), and the open warnings
+//! ([`WarningReads`]), served from the field maps and the GitHub status tables.
 //!
 //! [`ObserveService`] holds a DAG store, a job store, the [`RetrySettings`] the executor runs
 //! under, the projects' loaded [`ProjectAdmission`] settings, the [`GitHost`] its URLs name and
 //! the window a runner counts as live within.
 //! Each handler is one store read, so each answer is one snapshot of the DAG and its project
-//! tables, or of the queue, its attempt log and its runners:
+//! tables, of the queue, its attempt log and its runners, or of the tables the open warnings
+//! come from:
 //!
 //! - `ListProjects` pages the projects by id;
 //! - `ListItems` pages a project's full rows in its tracker repository, newest
@@ -34,7 +36,9 @@
 //!   hyphenated UUID; a session that is not a UUID is `FILTER_INVALID`. A page after a pending
 //!   directive resumes after that directive's job in the new snapshot's ranking, or from its
 //!   rank once the job is no longer pending, so one directive taken between two pages skips
-//!   none; more changes ahead of the cursor in the same gap may make a page skip or repeat one.
+//!   none; more changes ahead of the cursor in the same gap may make a page skip or repeat one;
+//! - `ListWarnings` reads the warnings open for the project and the plane, field drift and GitHub
+//!   outages, and serves them newest opening first (`observe/warnings.rs`).
 //!
 //! A job's place follows §6: a work item's job names the tracker repository and its issue; a
 //! `reconcile` or `replan` job its payload's repository and its number; an `evaluate` job the
@@ -65,6 +69,7 @@
 
 mod budget;
 mod page_token;
+mod warnings;
 
 pub use page_token::{TIMESTAMPTZ_MAX_MICROS, TIMESTAMPTZ_MIN_MICROS};
 
@@ -97,8 +102,10 @@ use crate::queue::{
     DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedDirectives, ListedJob,
     PgJobQueueError, RunCursor, RunQuery, RunRow,
 };
+use crate::warnings::WarningReads;
 use crate::watch::{AdmissionLookup, ComponentLabels, ProjectAdmission, untrusted};
 use page_token::{After, DirectiveCursor, Rpc};
+use warnings::WarningFilter;
 
 /// The page size of a request that gives none.
 pub const PAGE_SIZE_DEFAULT: usize = 50;
@@ -1435,7 +1442,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
 impl<D, Q> pb::observe_service_server::ObserveService for ObserveService<D, Q>
 where
     D: ItemDag + 'static,
-    Q: JobReads + 'static,
+    Q: JobReads + WarningReads + 'static,
 {
     async fn list_projects(
         &self,
@@ -1505,6 +1512,13 @@ where
         request: Request<pb::ListDirectivesRequest>,
     ) -> Result<Response<pb::ListDirectivesResponse>, Status> {
         Self::list_directives(self, request).await
+    }
+
+    async fn list_warnings(
+        &self,
+        request: Request<pb::ListWarningsRequest>,
+    ) -> Result<Response<pb::ListWarningsResponse>, Status> {
+        Self::list_warnings(self, request).await
     }
 }
 

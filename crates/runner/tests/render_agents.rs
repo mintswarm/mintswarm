@@ -279,7 +279,7 @@ fn check_writes_nothing() {
 #[test]
 fn source_errors_exit_2_with_one_stderr_line() {
     type Break = fn(&Tree);
-    let cases: [(&str, Break, &str); 6] = [
+    let cases: [(&str, Break, &str); 7] = [
         (
             "no stage",
             |tree| {
@@ -293,6 +293,16 @@ fn source_errors_exit_2_with_one_stderr_line() {
             "bad frontmatter",
             |tree| tree.write(".mintswarm/stages/review.md", "# Review\n"),
             "render-agents: .mintswarm/stages/review.md: ",
+        ),
+        (
+            "unknown capability",
+            |tree| {
+                tree.write(
+                    ".mintswarm/stages/review.md",
+                    &REVIEW.replace("[read, edit]", "[fly]"),
+                )
+            },
+            "render-agents: .mintswarm/stages/review.md: unknown capabilities: fly\n",
         ),
         (
             "missing fragment",

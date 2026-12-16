@@ -187,7 +187,9 @@ export function statusText(report: Report): string {
     `- last error: ${entry.lastError ?? "none"}`,
     ...(report.suspended === undefined
       ? []
-      : [`- prompt delivery: suspended until the next session start: ${report.suspended}`]),
+      : [
+          `- prompt delivery: suspended until your next prompt or the next session start: ${report.suspended}`,
+        ]),
     `- runner: ${runnerText(report.runner, report.runnerAgeMs)}`,
   ].join("\n");
 }
