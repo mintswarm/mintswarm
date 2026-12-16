@@ -410,6 +410,69 @@ async fn each_form_of_job_gives_its_subject_attributes_and_summary() {
 }
 
 #[tokio::test]
+async fn a_job_of_an_unknown_kind_names_its_item_only_while_it_is_live() {
+    let setup = setup().await;
+    let finished = item_job(&setup.queue, 8).await;
+    append(&setup.jobs, row(finished, "pin_failed")).await;
+    finish(&setup, JobKind::Effect, finished).await;
+    let live = item_job(&setup.queue, 7).await;
+    append(&setup.jobs, row(live, "priority_changed")).await;
+    for (table, column, job) in [("job_attempts", "job_id", finished), ("jobs", "id", live)] {
+        let renamed = setup
+            .admin
+            .execute(
+                &format!(
+                    "UPDATE mintswarm.{table} SET kind = 'JOB_KIND_OF_A_NEWER_PLANE' \
+                     WHERE {column} = $1"
+                ),
+                &[&job],
+            )
+            .await
+            .expect("the kind is renamed");
+        assert_eq!(renamed, 1, "{table}");
+    }
+    follow(&setup.log).await;
+
+    let events = stored(&setup.log).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(
+        events[0].subject,
+        Some(v1::Subject {
+            item_kind: v1::ItemKind::None.into(),
+            job_id: finished.to_string(),
+            ..v1::Subject::default()
+        })
+    );
+    assert_eq!(
+        events[0].attributes,
+        attributes(&[("log_kind", "pin_failed")])
+    );
+    assert_eq!(
+        events[0].summary,
+        format!("plane.job_changed {finished} pin_failed")
+    );
+    assert_eq!(
+        events[1].subject,
+        Some(v1::Subject {
+            repository: "o/r".to_owned(),
+            item_kind: v1::ItemKind::Issue.into(),
+            number: 7,
+            url: "https://github.com/o/r/issues/7".to_owned(),
+            job_id: live.to_string(),
+            ..v1::Subject::default()
+        })
+    );
+    assert_eq!(
+        events[1].attributes,
+        attributes(&[("log_kind", "priority_changed")])
+    );
+    assert_eq!(
+        events[1].summary,
+        "plane.job_changed o/r#7 priority_changed"
+    );
+}
+
+#[tokio::test]
 async fn a_row_kind_that_fails_the_form_check_is_nowhere_in_its_event() {
     let setup = setup().await;
     let job = item_job(&setup.queue, 7).await;

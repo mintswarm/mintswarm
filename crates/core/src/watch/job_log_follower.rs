@@ -16,8 +16,9 @@
 //!   job log's head.
 //! - **What a row says of its job.** A live job gives its kind and, through its work item, its
 //!   item. A job already gone gives those of its newest attempt, an item only for a kind that
-//!   always has one. A job found in neither, or of a kind name this plane does not know, gives
-//!   no kind and no item. So no row's content makes a pass fail.
+//!   always has one. A kind name this plane does not know gives no kind: a live job still gives
+//!   its item, and a job already gone gives none. A job found in neither gives no kind and no
+//!   item. So no row's content makes a pass fail.
 //!
 //! Dropping the [`JobLogFollower`] aborts its tasks.
 
@@ -85,7 +86,7 @@ fn change(row: &Row) -> Result<Option<Change>, PgWatchLogError> {
     let repository: String = get(row, 6)?;
     let item = get::<Option<i64>>(row, 5)?
         .and_then(|issue| u64::try_from(issue).ok())
-        .filter(|_| job_kind.is_some_and(|kind| live || !kind.may_lack_work_item()))
+        .filter(|_| live || job_kind.is_some_and(|kind| !kind.may_lack_work_item()))
         .map(|issue| (repository, IssueNumber(issue)));
     Ok(Some(Change {
         job: JobId(job.to_string()),

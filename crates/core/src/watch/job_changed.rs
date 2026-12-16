@@ -35,7 +35,7 @@ pub struct Change {
     pub item_seq: Uuid,
     /// The row's kind as stored, unchecked.
     pub row_kind: String,
-    /// The job's kind; `None` when the plane no longer knows it.
+    /// The job's kind; `None` when the plane does not know it.
     pub job_kind: Option<Kind>,
     /// The job's work item, by its tracker repository, `owner/name` in lower case, and its
     /// number; `None` when the job has none or the plane no longer knows it.
