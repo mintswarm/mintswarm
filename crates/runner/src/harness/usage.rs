@@ -15,7 +15,7 @@
 //!
 //! Claude Code is not polled again before the daemon restarts once its output showed a model turn.
 //!
-//! [`Setup`], [`login`], [`report`] and [`run`] are public for the recorder, the example
+//! [`Setup`], [`login`], [`report`], [`read`] and [`run`] are public for the recorder, the example
 //! `record_usage`, and the integration tests: the recorder calls the poll's own code, so that a
 //! recording shows what the poll would see. The log and every error class are free of CLI output.
 
@@ -59,6 +59,9 @@ pub struct Setup {
     /// How long the standard input of `codex app-server` stays open after its answer: zero but
     /// in the recorder's check of the MCP servers.
     pub linger: Duration,
+    /// Whether every run keeps its standard error: false but in the recorder. The poll keeps
+    /// only that of `codex login status`, which tells the login there.
+    pub keep_stderr: bool,
 }
 
 impl Setup {
@@ -69,6 +72,7 @@ impl Setup {
             deadline: DEADLINE,
             stop: None,
             linger: Duration::ZERO,
+            keep_stderr: false,
         }
     }
 
@@ -150,7 +154,7 @@ impl Run {
 }
 
 /// Runs `program`, found on the setup's `PATH`, with `arguments`, supervised as every run of the
-/// poll is, with no standard input and without keeping its standard error.
+/// poll is, with no standard input.
 pub async fn run(program: &str, arguments: &[&str], setup: &Setup) -> Run {
     child::supervise(program, arguments, setup, false, None).await
 }
@@ -260,6 +264,28 @@ pub async fn report(harness: Harness, setup: &Setup) -> Report {
     };
     let raw = run.raw;
     Report { outcome, raw }
+}
+
+/// What the poll reads in `stdout`, as if a run of `harness`'s CLI had written it and ended well.
+pub fn read(harness: Harness, stdout: &[u8]) -> Outcome {
+    let exit = Exit::Status(Some(0));
+    match harness {
+        Harness::Claude => {
+            let stdout = stdout.to_vec();
+            let stderr = Vec::new();
+            claude::outcome(&Run {
+                exit,
+                raw: Raw { stdout, stderr },
+            })
+        }
+        Harness::Codex => {
+            let mut talk = codex::Conversation::default();
+            for line in stdout.split(|&byte| byte == b'\n') {
+                talk.hear(line);
+            }
+            talk.outcome(exit)
+        }
+    }
 }
 
 /// One row of a report as its harness gives it, before it is judged.

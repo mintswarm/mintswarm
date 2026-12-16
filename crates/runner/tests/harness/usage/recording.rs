@@ -1,13 +1,15 @@
 //! The steps of the example `record_usage`, which `usage_record.rs` runs against stand-in CLIs.
 //!
 //! The recorder asks each harness with the poll's own `login` and `report`, so a recording shows
-//! what the poll sees. Raw output stays in memory. What is written is built up from it by
-//! [`Sieve`]: field names and words from closed lists, percentages, window lengths, and reset
-//! times that are replaced by fixed ones in 2030. [`check`] then reads the finished text again,
-//! apart from the sieve, and a file is moved into place only when it passes.
+//! what the poll sees. Raw output stays in memory, and what leaves it is built up by [`Sieve`]:
 //!
-//! What is printed besides the files is made of fixed words, numbers, and the names and types of
-//! the fields that were left out, each name only when it looks like a schema's.
+//! - **The files** hold field names and words from closed lists, percentages, window lengths, and
+//!   reset times replaced by fixed ones in 2030. [`check`] reads the finished text again, apart
+//!   from the sieve, and the poll's own parser must find the same limits in it.
+//! - **The terminal** shows the files and a summary: fixed words, counts, and the shape of every
+//!   field that is not in the file. A name or a word is shown only when it is made of [`WORDS`].
+//!
+//! Anything else is a numbered placeholder, the same for the same text within a run.
 
 use std::collections::BTreeSet;
 use std::io::{self, Write};
@@ -15,9 +17,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use mintswarm_domain::facts::catalogue::Harness;
-use mintswarm_proto::prost_types::Timestamp;
-use mintswarm_runner::harness::usage::{Exit, LoginClass, Outcome, Run, Setup, login, report, run};
-use serde_json::{Map, Value};
+use mintswarm_runner::harness::usage::{
+    Exit, LoginClass, Outcome, Report, Run, Setup, login, read, report, run,
+};
+use serde_json::{Map, Number, Value};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 
 /// How long the app server's input stays open after its answer in the check of the MCP servers,
 /// so that a server started in the background can leave its mark.
@@ -26,113 +31,67 @@ const LINGER: Duration = Duration::from_secs(5);
 /// The name of the stand-in MCP server.
 const STAND_IN: &str = "msw_stand_in";
 
-/// The fields that hold further fields.
-const OBJECTS: [&str; 11] = [
-    "message",
-    "usage",
-    "usage_report",
-    "rate_limits",
-    "scope",
-    "model",
-    "surface",
-    "result",
-    "rateLimits",
-    "primary",
-    "secondary",
-];
+/// The field Claude Code's report is in, and Codex's map of further limits by their ids.
+const REPORT: &str = "usage_report";
+const BY_ID: &str = "rateLimitsByLimitId";
+
+/// The fields that hold further fields, which are kept in a file.
+const OBJECTS: &str = "message usage usage_report rate_limits scope model surface result \
+    rateLimits rateLimitsByLimitId primary secondary";
 
 /// The fields that are kept when they are null.
-const NULLABLE: [&str; 8] = [
-    "scope",
-    "model",
-    "surface",
-    "primary",
-    "secondary",
-    "resets_at",
-    "resetsAt",
-    "windowDurationMins",
-];
+const NULLABLE: &str =
+    "scope model surface primary secondary resets_at resetsAt windowDurationMins";
 
 /// The kinds of limit that are kept by name.
-const KINDS: [&str; 3] = ["session", "weekly_all", "weekly_scoped"];
+const KINDS: &str = "session weekly_all weekly_scoped five_hour seven_day hourly daily weekly \
+    monthly weekly_opus weekly_sonnet weekly_haiku weekly_model weekly_surface weekly_overage \
+    seven_day_opus seven_day_sonnet seven_day_haiku seven_day_oauth_apps seven_day_cowork \
+    session_all session_scoped daily_all monthly_all team_daily team_weekly team_monthly \
+    extra_usage overage spend credits";
 
-/// The model names that are kept.
-const MODELS: [&str; 15] = [
-    "Opus",
-    "Sonnet",
-    "Haiku",
-    "Opus 4",
-    "Opus 4.1",
-    "Opus 4.5",
-    "Opus 5",
-    "Opus 5.5",
-    "Sonnet 4",
-    "Sonnet 4.5",
-    "Sonnet 5",
-    "Sonnet 5.5",
-    "Haiku 4.5",
-    "Haiku 5",
-    "Haiku 5.5",
-];
+/// The words that names and texts are shown in: those of the reports' schemas, of a login status
+/// and of a CLI's refusal.
+const WORDS: &str = "a access account active additional after agent agents ai all allowance allowed amount an and \
+    annual api apikey app apps argument arguments as assistant at attribution auth \
+    authentication authorization available balance be bedrock behavior behaviors block blocked \
+    blocks business by bytes cache cannot cap capped cents chat chatgpt check claude cli client \
+    code codex command commands config configuration connect connection console content context \
+    control cost could count created creation credit credits currency current cwd daily data \
+    date day days denials denied detail details device directory disabled display duration edu \
+    email enabled end ended enterprise entitlement error errors exceeded exhausted expected \
+    expired expires extra failed false family fast fetch file first five flag folder for format \
+    found foundry fraction free from given has have hint home hour hourly hours id identity in \
+    individual info init input install installed invalid is it items json key kind last left \
+    length limit limits line list local log logged login logout max mcp measured message \
+    messages method min mins minutes missing mode model models month monthly ms must name \
+    network no not null num number oauth observed of on online only option options or org \
+    organization os out output overage overall page param params parse party path pct percent \
+    percentage permission permissions persistence personal plan platform please plugin plugins \
+    plus primary print pro project projects prompt provider quota quotas rate ratio raw reached \
+    read reason refresh remaining report reported request required reset resets response result \
+    results retry role run safe scope scoped scopes secondary seconds server servers service \
+    session sessions set setting settings setup severity share sign signed size skill skills \
+    slash source sources spend spent sqlite start started startup state status stderr stdin \
+    stdout stop stream strict style subagent subagents subcommand subscription subtype success \
+    sum summary supported surface surfaces synthetic system team terminal text the third this \
+    thread tier time timed timeout title to token tokens tool tools total true trust trusted try \
+    turns type unable unauthorized unavailable unexpected unit unknown unlimited unrecognized \
+    unsupported until update updated url usage usd use used user using utilization uuid valid \
+    value values verbose version vertex was web week weekly weeks window windows with workload \
+    workspace workspaces you your";
 
-/// The words kept in a field, by the field's name.
-const WORDS: [(&str, &[&str]); 6] = [
-    ("type", &["system", "assistant", "result"]),
-    ("subtype", &["init", "success"]),
-    ("role", &["assistant"]),
-    ("model", &["<synthetic>"]),
-    ("kind", &KINDS),
-    ("display_name", &MODELS),
-];
+/// The fields whose text is shown by its words. A CLI writes these itself; a name of the
+/// account's made of common words would show elsewhere.
+const TOLD: &str = "authMethod apiProvider type subtype status result error message text reason \
+    method";
 
-/// The words of a login status that are printed, in this spelling.
-const STATUS_WORDS: [&str; 45] = [
-    "logged",
-    "in",
-    "out",
-    "not",
-    "using",
-    "with",
-    "as",
-    "an",
-    "a",
-    "the",
-    "to",
-    "is",
-    "are",
-    "you",
-    "signed",
-    "sign",
-    "login",
-    "log",
-    "account",
-    "subscription",
-    "status",
-    "ChatGPT",
-    "API",
-    "key",
-    "token",
-    "access",
-    "device",
-    "code",
-    "error",
-    "unknown",
-    "unrecognized",
-    "command",
-    "subcommand",
-    "run",
-    "usage",
-    "loggedIn",
-    "authMethod",
-    "apiProvider",
-    "claude",
-    "ai",
-    "firstParty",
-    "true",
-    "false",
-    "null",
-    "codex",
-];
+/// The words of a time.
+const TIME_WORDS: &str = "jan feb mar apr may jun jul aug sep sept oct nov dec january february \
+    march april june july august september october november december mon tue wed thu fri sat sun \
+    monday tuesday wednesday thursday friday saturday sunday am pm at on in t z utc gmt d day \
+    days h hr hrs hour hours m min mins minute minutes s sec secs second seconds ms week weeks \
+    today tomorrow reset resets";
 
 /// The first second of 2030, and a day.
 const FIXED: u64 = 1_893_456_000;
@@ -144,84 +103,184 @@ const DAYS: u64 = 28;
 /// The longest window length that is kept, a year in minutes.
 const LONGEST: u64 = 525_600;
 
-/// Records each harness into `out` and prints the files and the summary to `terminal`. Gives
-/// whether both harnesses were recorded. `host` is the machine's name, which, like the home and
-/// the user of `setup`'s environment, no file may hold.
+/// The most lines of a stream, words of a line, fields of a map and shapes of a harness shown.
+const MAX_LINES: usize = 20;
+const MAX_WORDS: usize = 40;
+const MAX_KEYS: usize = 8;
+const MAX_SHAPES: usize = 400;
+
+/// Records each harness into `out` and prints to `terminal` what is done, the files and a
+/// summary, each as soon as it is known. Gives whether both harnesses were recorded and nothing
+/// stopped it. `host` is the machine's name, which, like the home and the user of `setup`'s
+/// environment, is never written.
 pub async fn record(
     setup: &Setup,
     host: &str,
     out: &Path,
     terminal: &mut impl Write,
 ) -> io::Result<bool> {
-    let private = private(setup, host);
+    let setup = Setup {
+        keep_stderr: true,
+        ..setup.clone()
+    };
+    let harnesses = [(Harness::Claude, "claude"), (Harness::Codex, "codex")];
     std::fs::create_dir_all(out)?;
-    let mut summary = Vec::new();
-    let mut complete = true;
-    for (harness, name) in [(Harness::Claude, "claude"), (Harness::Codex, "codex")] {
-        let file = out.join(format!("{name}.jsonl"));
+    for (_, name) in harnesses {
         // No file of an earlier recording may pass for this one's.
+        let file = out.join(format!("{name}.jsonl"));
         if file.exists() {
             std::fs::remove_file(&file)?;
         }
-        let (text, lines) = one(harness, setup, &private).await;
-        summary.extend(lines.into_iter().map(|line| format!("{name}: {line}")));
-        let Some(text) = text else {
-            complete = false;
-            continue;
-        };
-        let mut new = tempfile::NamedTempFile::new_in(out)?;
-        new.write_all(text.as_bytes())?;
-        new.persist(&file).map_err(|error| error.error)?;
-        write!(terminal, "== {name}.jsonl\n{text}")?;
     }
-    summary.push(format!("codex: MCP servers: {}", mcp_servers(setup).await?));
-    writeln!(terminal, "== summary\n{}", summary.join("\n"))?;
-    terminal.flush()?;
-    Ok(complete)
+    let mut masks = Masks {
+        private: private(&setup, host),
+        seen: Vec::new(),
+    };
+    let mut complete = true;
+    for (harness, name) in harnesses {
+        let (text, mut lines) = one(harness, name, &setup, &mut masks, terminal).await?;
+        let mut is_written = false;
+        if let Some(text) = &text {
+            write!(terminal, "== {name}.jsonl\n{text}== end of {name}.jsonl\n")?;
+            match write_file(out, name, text) {
+                Ok(()) => is_written = true,
+                Err(error) => {
+                    let why = format!("NOT RECORDED; the file cannot be written: {}", error.kind());
+                    lines[0] = why;
+                }
+            }
+        }
+        complete &= is_written;
+        for line in lines {
+            say(terminal, name, &line)?;
+        }
+    }
+    say(terminal, "codex", "running the check of the MCP servers")?;
+    let servers = mcp_servers(&setup).await.unwrap_or("not shown");
+    say(terminal, "codex", &format!("MCP servers: {servers}"))?;
+    let is_stopped = setup.stop.as_ref().is_some_and(|stop| *stop.borrow());
+    Ok(complete && !is_stopped)
 }
 
-/// Records one harness: the checked text, when there is one, and the summary lines.
-async fn one(harness: Harness, setup: &Setup, private: &[String]) -> (Option<String>, Vec<String>) {
+/// A stop signal for [`Setup::stop`] that SIGINT, SIGTERM and SIGHUP set, so that the CLI under
+/// way ends with the recorder.
+pub fn stop_on_signals() -> io::Result<watch::Receiver<bool>> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    let (stop, stopped) = watch::channel(false);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+            _ = hangup.recv() => {}
+        }
+        stop.send_replace(true);
+    });
+    Ok(stopped)
+}
+
+fn say(terminal: &mut impl Write, name: &str, line: &str) -> io::Result<()> {
+    writeln!(terminal, "{name}: {line}")?;
+    terminal.flush()
+}
+
+fn write_file(out: &Path, name: &str, text: &str) -> io::Result<()> {
+    let mut new = tempfile::NamedTempFile::new_in(out)?;
+    new.write_all(text.as_bytes())?;
+    new.persist(out.join(format!("{name}.jsonl")))
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Records one harness: the text of its file, when it may be written, and the summary lines.
+async fn one(
+    harness: Harness,
+    name: &str,
+    setup: &Setup,
+    masks: &mut Masks,
+    terminal: &mut impl Write,
+) -> io::Result<(Option<String>, Vec<String>)> {
+    say(terminal, name, "running the version command")?;
+    let version = version(&run(name, &["--version"], setup).await);
+    let version = format!("version {}", version.as_deref().unwrap_or("not told"));
+
+    say(terminal, name, "running the login check")?;
     let started = Instant::now();
     let login = login(harness, setup).await;
     let checked = started.elapsed().as_secs_f64();
-    let mut lines = vec![format!("login {}", login_text(login.class))];
     if login.class != LoginClass::Subscription {
-        lines.push(format!("NOT RECORDED; the login check took {checked:.1} s"));
-        if let (LoginClass::Unknown | LoginClass::Ended(Exit::Status(_)), Some(run)) =
-            (login.class, &login.status)
-        {
-            lines.extend(shape(run, private));
+        let mut lines = vec![
+            format!("NOT RECORDED; login {}", login_text(login.class)),
+            version,
+            format!("the login check took {checked:.1} s"),
+        ];
+        if let Some(run) = &login.status {
+            lines.push(format!(
+                "WARNING: not the expected login; the status command {}, and this is its answer:",
+                exit_text(run.exit)
+            ));
+            lines.extend(login_shape(run, masks));
         }
-        return (None, lines);
+        return Ok((None, lines));
     }
 
+    say(terminal, name, "running the usage report")?;
     let started = Instant::now();
     let report = report(harness, setup).await;
     let took = started.elapsed().as_secs_f64();
-    lines.push(format!(
-        "the login check took {checked:.1} s, the report {took:.1} s"
-    ));
-    let read = matches!(report.outcome, Outcome::Read { .. });
+    let (text, mut lines) = sift(harness, &report, masks);
+    let login = login_text(login.class);
+    lines.splice(
+        1..1,
+        [
+            version,
+            format!("login {login}"),
+            format!("the login check took {checked:.1} s, the report {took:.1} s"),
+        ],
+    );
+    Ok((text, lines))
+}
+
+/// The version in the output of a `--version` command: three numbers with dots, and no more.
+fn version(run: &Run) -> Option<String> {
+    let text = String::from_utf8_lossy(&run.raw.stdout);
+    let is_version = |word: &&str| {
+        let numbers: Vec<&str> = word.split('.').collect();
+        let is_number =
+            |text: &&str| (1..=4).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+        numbers.len() == 3 && numbers.iter().all(is_number)
+    };
+    text.split_whitespace().find(is_version).map(str::to_owned)
+}
+
+/// The text of `harness`'s file, when the report is one to record, and what is told of it. The
+/// first line says which.
+pub fn sift(harness: Harness, report: &Report, masks: &mut Masks) -> (Option<String>, Vec<String>) {
     let mut sieve = Sieve {
-        private,
-        // Without a readable report, the fields inside those left out are told too.
-        deep: !read,
-        names: Vec::new(),
-        keys: Vec::new(),
-        left_out: BTreeSet::new(),
+        masks,
+        warnings: Vec::new(),
+        shapes: Vec::new(),
+        seen: BTreeSet::new(),
+        more: 0,
         times: 0,
     };
     let mut text = String::new();
+    let mut servers = Vec::new();
+    let mut others = Vec::new();
     for line in report.raw.stdout.split(|&byte| byte == b'\n') {
         let Ok(Value::Object(line)) = serde_json::from_slice(line) else {
+            if !line.trim_ascii().is_empty() {
+                others.push(line);
+            }
             continue;
         };
-        if let Some(servers) = line.get("mcp_servers").and_then(Value::as_array) {
-            lines.push(format!("MCP servers reported: {}", servers.len()));
+        if let Some(reported) = line.get("mcp_servers").and_then(Value::as_array) {
+            servers.push(format!("MCP servers reported: {}", reported.len()));
         }
         // A line of the app server that names a method is no answer.
         if harness == Harness::Codex && line.contains_key("method") {
+            sieve.tell_fields(&line, "");
             continue;
         }
         let kept = sieve.object(&line, "");
@@ -229,16 +288,78 @@ async fn one(harness: Harness, setup: &Setup, private: &[String]) -> (Option<Str
             text.push_str(&format!("{}\n", Value::Object(kept)));
         }
     }
-    let left_out: Vec<String> = sieve.left_out.into_iter().collect();
-    let checked = check(&text, private);
-    let (text, outcome) = match (read, checked) {
-        (true, Ok(())) => (Some(text), "recorded".to_owned()),
-        (true, Err(why)) => (None, format!("NOT RECORDED, the check found {why}")),
-        (false, _) => (None, "NOT RECORDED".to_owned()),
+
+    let outcome = outcome_text(&report.outcome);
+    let refused = match &report.outcome {
+        Outcome::Read { limits, .. } if limits.is_empty() => Some("the report is empty".to_owned()),
+        Outcome::Read { .. } => check(&text, &sieve.masks.private)
+            .map_err(|why| format!("the check found {why}"))
+            .and_then(|()| {
+                is_same(&report.outcome, &read(harness, text.as_bytes()))
+                    .then_some(())
+                    .ok_or_else(|| "the file would not read as the report does".to_owned())
+            })
+            .err(),
+        _ => Some("there is no report to record".to_owned()),
     };
-    lines.insert(0, format!("{outcome}; {}", outcome_text(&report.outcome)));
-    lines.push(format!("left out: {}", left_out.join(", ")));
-    (text, lines)
+    let mut lines = vec![match &refused {
+        None => format!("recorded; {outcome}"),
+        Some(why) => format!("NOT RECORDED, {why}; {outcome}"),
+    }];
+    lines.append(&mut servers);
+    if let Outcome::Read { limits, unreadable } = &report.outcome {
+        if *unreadable > 0 {
+            lines.push(format!("WARNING: {unreadable} rows are not readable"));
+        }
+        let timeless = limits.iter().filter(|limit| limit.resets_at.is_none());
+        let timeless = timeless.count();
+        if timeless > 0 {
+            lines.push(format!(
+                "WARNING: {timeless} limits have no readable reset time"
+            ));
+        }
+    }
+    lines.append(&mut sieve.warnings);
+    if !others.is_empty() {
+        let count = others.len();
+        lines.push(format!("WARNING: {count} lines are no JSON object"));
+    }
+    let shapes = std::mem::take(&mut sieve.shapes);
+    lines.extend(
+        shapes
+            .iter()
+            .map(|shape| format!("not in the file: {shape}")),
+    );
+    if sieve.more > 0 {
+        lines.push(format!("not in the file: {} more", sieve.more));
+    }
+    if refused.is_some() {
+        lines.extend(shape("stdout", &others.join(&b'\n'), masks));
+        lines.extend(shape("stderr", &report.raw.stderr, masks));
+    }
+    (refused.is_none().then_some(text), lines)
+}
+
+/// Whether the file reads as the report did: the same limits in the same order, but for their
+/// times and the names that are masked.
+fn is_same(report: &Outcome, file: &Outcome) -> bool {
+    let (
+        Outcome::Read { limits, unreadable },
+        Outcome::Read {
+            limits: again,
+            unreadable: still,
+        },
+    ) = (report, file)
+    else {
+        return false;
+    };
+    unreadable == still
+        && limits.len() == again.len()
+        && limits.iter().zip(again).all(|(limit, again)| {
+            (limit.name == again.name || again.name.contains("name_"))
+                && limit.used_percent == again.used_percent
+                && limit.resets_at.is_some() == again.resets_at.is_some()
+        })
 }
 
 /// What is known of a login, in fixed words.
@@ -259,10 +380,8 @@ fn login_text(class: LoginClass) -> String {
 fn outcome_text(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Read { limits, unreadable } => {
-            format!(
-                "{} limits read, {unreadable} rows not readable",
-                limits.len()
-            )
+            let limits = limits.len();
+            format!("{limits} limits read, {unreadable} rows not readable")
         }
         Outcome::Unreadable(rows) => format!("none of the report's {rows} rows is readable"),
         Outcome::NoReport => "no report found".to_owned(),
@@ -284,62 +403,179 @@ fn exit_text(exit: Exit) -> String {
     }
 }
 
-/// The shape of a login status that was not understood: how it exited, and for each stream how
-/// many lines it has and the words of the first 20, those outside [`STATUS_WORDS`] as numbers.
-fn shape(run: &Run, private: &[String]) -> Vec<String> {
-    let mut unknown = Vec::new();
-    let mut lines = vec![format!("the status command {}", exit_text(run.exit))];
-    for (name, stream) in [("stdout", &run.raw.stdout), ("stderr", &run.raw.stderr)] {
-        let text = String::from_utf8_lossy(stream);
-        lines.push(format!("{name} has {} lines", text.lines().count()));
-        for line in text.lines().take(20) {
-            let words: Vec<String> = line
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|word| !word.is_empty())
-                .map(|word| {
-                    STATUS_WORDS
-                        .iter()
-                        .find(|known| known.eq_ignore_ascii_case(word))
-                        .filter(|_| !holds_any(word, private))
-                        .map_or_else(|| numbered(&mut unknown, "word", word), ToString::to_string)
-                })
-                .collect();
-            lines.push(format!("{name} line: {}", words.join(" ")));
-        }
+/// The shape of a login status: the fields of its JSON object, or else the words of its lines.
+fn login_shape(run: &Run, masks: &mut Masks) -> Vec<String> {
+    let text = String::from_utf8_lossy(&run.raw.stdout);
+    let object = text.find('{').zip(text.rfind('}')).and_then(|(from, to)| {
+        serde_json::from_str::<Map<String, Value>>(text.get(from..=to)?).ok()
+    });
+    let Some(object) = object else {
+        let mut lines = shape("stdout", &run.raw.stdout, masks);
+        lines.extend(shape("stderr", &run.raw.stderr, masks));
+        return lines;
+    };
+    let mut sieve = Sieve {
+        masks,
+        warnings: Vec::new(),
+        shapes: Vec::new(),
+        seen: BTreeSet::new(),
+        more: 0,
+        times: 0,
+    };
+    sieve.tell_fields(&object, "");
+    let mut lines = sieve.shapes;
+    lines.extend(shape("stderr", &run.raw.stderr, masks));
+    lines
+}
+
+/// How many lines the stream `name` has, and the words of the first of them.
+fn shape(name: &str, stream: &[u8], masks: &mut Masks) -> Vec<String> {
+    let text = String::from_utf8_lossy(stream);
+    let mut lines = vec![format!("{name} has {} such lines", text.lines().count())];
+    for line in text.lines().take(MAX_LINES) {
+        lines.push(format!("{name} line: {}", masks.words(line)));
     }
     lines
 }
 
-/// `<what:N>`, with N the place of `value` among the values seen before it.
-fn numbered(seen: &mut Vec<String>, what: &str, value: &str) -> String {
-    let place = seen.iter().position(|old| old == value).unwrap_or_else(|| {
-        seen.push(value.to_owned());
-        seen.len() - 1
-    });
-    format!("<{what}:{}>", place + 1)
+/// The texts that were not shown, and those that never may be.
+pub struct Masks {
+    /// What of the machine no text may show, as [`private`] gives it.
+    pub private: Vec<String>,
+    /// The masked texts, whose places are their numbers.
+    pub seen: Vec<String>,
 }
 
-/// Builds the kept part of a CLI's lines and collects the rest's names and types.
+impl Masks {
+    /// `<what:N>`, with the same N for the same `text`, whatever it stands for.
+    fn mask(&mut self, what: &str, text: &str) -> String {
+        let place = self.seen.iter().position(|old| old == text);
+        let place = place.unwrap_or_else(|| {
+            self.seen.push(text.to_owned());
+            self.seen.len() - 1
+        });
+        format!("<{what}:{}>", place + 1)
+    }
+
+    /// The field name `name`, when it is made of known words, and a placeholder otherwise. In a
+    /// map only a name that the reports are known to use is shown.
+    fn key(&mut self, name: &str, is_map: bool) -> String {
+        let is_known = if is_map {
+            holds(OBJECTS, name) || holds(KINDS, name)
+        } else {
+            is_name(name)
+        };
+        if is_known && !holds_any(name, &self.private) {
+            name.to_owned()
+        } else {
+            self.mask("key", name)
+        }
+    }
+
+    /// The words of `text`, the known ones as they are and the others masked, with the signs
+    /// between them. An address, a path and a long word are masked whole.
+    fn words(&mut self, text: &str) -> String {
+        let mut shown = Vec::new();
+        for word in text.split_whitespace().take(MAX_WORDS) {
+            let has_path = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/')
+                != "/usage"
+                && word.match_indices('/').any(|(at, _)| {
+                    let before = word[..at].chars().next_back();
+                    !before.is_some_and(char::is_alphanumeric)
+                });
+            if has_path
+                || word.contains(['@', '\\', '~'])
+                || word.len() > 80
+                || holds_any(word, &self.private)
+            {
+                shown.push(self.mask("word", word));
+                continue;
+            }
+            let mut out = String::new();
+            let mut run = String::new();
+            for c in word.chars().chain(['\0']) {
+                if c.is_alphanumeric() {
+                    run.push(c);
+                    continue;
+                }
+                if is_word(&run) {
+                    out.push_str(&run);
+                } else if !run.is_empty() {
+                    out.push_str(&self.mask("word", &run));
+                }
+                run.clear();
+                if c.is_ascii_punctuation() {
+                    out.push(c);
+                }
+            }
+            shown.push(out);
+        }
+        if text.split_whitespace().nth(MAX_WORDS).is_some() {
+            shown.push("and more".to_owned());
+        }
+        shown.join(" ")
+    }
+}
+
+/// Whether `name` is a field name made of known words.
+fn is_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase()) && name.split('_').all(is_word)
+}
+
+/// Whether `word`, or each part of it between a small and a capital letter, is in [`WORDS`].
+fn is_word(word: &str) -> bool {
+    if holds(WORDS, &word.to_lowercase()) {
+        return true;
+    }
+    let mut parts = vec![String::new()];
+    let mut last = ' ';
+    for c in word.chars() {
+        if last.is_lowercase() && c.is_uppercase() {
+            parts.push(String::new());
+        }
+        if let Some(part) = parts.last_mut() {
+            part.extend(c.to_lowercase());
+        }
+        last = c;
+    }
+    parts.iter().all(|part| holds(WORDS, part))
+}
+
+/// Whether `word` is in `list`, whose words are parted by spaces.
+fn holds(list: &str, word: &str) -> bool {
+    list.split_whitespace().any(|known| known == word)
+}
+
+/// Builds the kept part of a CLI's lines and tells the shape of the rest.
 struct Sieve<'a> {
-    private: &'a [String],
-    /// Whether the fields inside a field that is left out are told too.
-    deep: bool,
-    names: Vec<String>,
-    keys: Vec<String>,
-    left_out: BTreeSet<String>,
+    masks: &'a mut Masks,
+    warnings: Vec<String>,
+    /// The shapes in the order they were found, each once.
+    shapes: Vec<String>,
+    seen: BTreeSet<String>,
+    /// How many shapes were found beyond [`MAX_SHAPES`].
+    more: usize,
     times: u64,
 }
 
 impl Sieve<'_> {
     /// The kept fields of `fields`, which are at `path`.
     fn object(&mut self, fields: &Map<String, Value>, path: &str) -> Map<String, Value> {
+        let is_map = is_map(fields);
         let mut kept = Map::new();
         for (name, value) in fields {
-            match self.field(name, value, path) {
+            let shown = self.masks.key(name, is_map);
+            let shown = if holds(OBJECTS, name) || !holds_report(value) {
+                shown
+            } else {
+                // The report's parents are kept, but only known names and placeholders are written.
+                self.masks.mask("key", name)
+            };
+            match self.field(name, value, &format!("{path}{shown}")) {
                 Some(value) => {
-                    kept.insert(name.clone(), value);
+                    kept.insert(shown, value);
                 }
-                None => self.leave_out(name, value, path),
+                None => self.tell(name, value, &format!("{path}{shown}")),
             }
         }
         kept
@@ -347,33 +583,47 @@ impl Sieve<'_> {
 
     /// What is kept of one field, built from known values; `None` leaves it out.
     fn field(&mut self, name: &str, value: &Value, path: &str) -> Option<Value> {
-        let below = format!("{path}{name}.");
+        let below = format!("{path}.");
         match value {
-            Value::Null if NULLABLE.contains(&name) => Some(Value::Null),
-            Value::Object(fields) if OBJECTS.contains(&name) => {
+            Value::Null if holds(NULLABLE, name) => Some(Value::Null),
+            Value::Object(windows) if name == BY_ID => {
+                let mut kept = Map::new();
+                for (id, value) in windows {
+                    let id = self.masks.mask("key", id);
+                    let path = format!("{below}{id}");
+                    if let Value::Object(fields) = value {
+                        kept.insert(id, self.object(fields, &format!("{path}.")).into());
+                    } else {
+                        self.tell("", value, &path);
+                    }
+                }
+                Some(Value::Object(kept))
+            }
+            Value::Object(fields) if holds(OBJECTS, name) || holds_report(value) => {
                 Some(Value::Object(self.object(fields, &below)))
             }
-            Value::Array(rows) if name == "limits" => {
-                let rows: Vec<Value> = rows
-                    .iter()
-                    .filter_map(Value::as_object)
-                    .map(|row| Value::Object(self.object(row, &below)))
-                    .collect();
-                Some(Value::from(rows))
-            }
+            Value::Array(rows) if name == "limits" => Some(self.rows(rows, path)),
+            Value::Array(rows) if holds_report(value) => Some(self.rows(rows, path)),
             Value::Bool(_) if name == "is_error" => Some(value.clone()),
             Value::String(text) => match name {
                 "resets_at" => self.time(text).map(Value::from),
-                _ => {
-                    let (_, words) = WORDS.iter().find(|(field, _)| *field == name)?;
-                    match words.iter().find(|word| *word == text) {
-                        Some(word) => Some((*word).into()),
-                        None if matches!(name, "kind" | "display_name") => {
-                            Some(numbered(&mut self.names, "name", text).into())
-                        }
-                        None => None,
+                // A name without a letter or digit is none to the parser either.
+                "kind" | "display_name"
+                    if (name == "display_name" || path.ends_with("limits[].kind"))
+                        && text.contains(|c: char| c.is_ascii_alphanumeric()) =>
+                {
+                    if is_kept_word(name, text) {
+                        return Some(value.clone());
                     }
+                    let mask = self.masks.mask("name", text);
+                    let words = self.masks.words(text);
+                    let warning = format!("WARNING: {path} {mask} is an unknown name: {words}");
+                    if !self.warnings.contains(&warning) {
+                        self.warnings.push(warning);
+                    }
+                    Some(mask.into())
                 }
+                _ => is_kept_word(name, text).then(|| value.clone()),
             },
             Value::Number(number) => match name {
                 "resetsAt" | "resets_at" => self.seconds(number.as_f64()?).map(Value::from),
@@ -383,6 +633,19 @@ impl Sieve<'_> {
         }
     }
 
+    /// The kept rows of an array. A row that is no object stays as null, which no parser reads.
+    fn rows(&mut self, rows: &[Value], path: &str) -> Value {
+        let rows = rows.iter().map(|row| match row {
+            Value::Object(fields) => Value::Object(self.object(fields, &format!("{path}[]."))),
+            Value::Array(rows) if holds_report(row) => self.rows(rows, &format!("{path}[]")),
+            _ => {
+                self.tell("", row, &format!("{path}[]"));
+                Value::Null
+            }
+        });
+        Value::Array(rows.collect())
+    }
+
     /// The next fixed time, in seconds.
     fn next(&mut self) -> u64 {
         let seconds = FIXED + self.times % DAYS * DAY;
@@ -390,22 +653,16 @@ impl Sieve<'_> {
         seconds
     }
 
-    /// A fixed time in the spelling of `text`, when that is a time at all: as many digits of a
-    /// second, and `Z` or an offset, which is always that of UTC.
+    /// A fixed time in the spelling of `text`, when that is a date, with or without a time and
+    /// an offset, which becomes that of UTC.
     fn time(&mut self, text: &str) -> Option<String> {
-        text.parse::<Timestamp>().ok()?;
-        let fraction = text.split_once('.').map_or(0, |(_, rest)| {
-            rest.bytes().take_while(u8::is_ascii_digit).count()
-        });
-        let day = (self.next() - FIXED) / DAY + 1;
-        let dot = if fraction == 0 { "" } else { "." };
-        let zeros = "0".repeat(fraction);
-        let offset = if text.ends_with(['Z', 'z']) {
-            "Z"
-        } else {
-            "+00:00"
-        };
-        Some(format!("2030-01-{day:02}T00:00:00{dot}{zeros}{offset}"))
+        let rest = text.get(10..)?;
+        if digits(&text[..10]) != "9999-99-99" {
+            return None;
+        }
+        let rest = digits(rest).replace('9', "0").replace('-', "+");
+        let fixed = |day| format!("2030-01-{day:02}{rest}");
+        is_fixed_time(&fixed(1)).then(|| fixed((self.next() - FIXED) / DAY + 1))
     }
 
     /// A fixed time in the unit of `number`, when that is a time in seconds or milliseconds.
@@ -419,38 +676,200 @@ impl Sieve<'_> {
         }
     }
 
-    /// Notes a field that is left out, by its path and type.
-    fn leave_out(&mut self, name: &str, value: &Value, path: &str) {
-        let is_schema_like = name.starts_with(|c: char| c.is_ascii_lowercase())
-            && name.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
-            && !holds_any(name, self.private);
-        let name = if is_schema_like {
-            name.to_owned()
-        } else {
-            numbered(&mut self.keys, "key", name)
-        };
-        let kind = match value {
-            Value::Null => "null",
-            Value::Bool(_) => "boolean",
-            Value::Number(_) => "number",
-            Value::String(_) => "string",
-            Value::Array(_) => "array",
-            Value::Object(_) => "object",
-        };
-        self.left_out.insert(format!("{path}{name} {kind}"));
-        if self.deep {
-            let below = format!("{path}{name}.");
-            let items = match value {
-                Value::Array(items) => items.iter().collect(),
-                _ => vec![value],
-            };
-            for fields in items.into_iter().filter_map(Value::as_object) {
-                for (name, value) in fields {
-                    self.leave_out(name, value, &below);
+    /// Tells the shape of each of `fields`, which are at `path`, or of the first keys of a map.
+    fn tell_fields(&mut self, fields: &Map<String, Value>, path: &str) {
+        let is_map = is_map(fields);
+        let mut masked = 0;
+        for (name, value) in fields {
+            let shown = self.masks.key(name, is_map);
+            if is_map && shown != *name {
+                masked += 1;
+                if masked > MAX_KEYS {
+                    continue;
                 }
             }
+            self.tell(name, value, &format!("{path}{shown}"));
+        }
+        if masked > MAX_KEYS {
+            self.note(format!("{path}<key> {} more", masked - MAX_KEYS));
         }
     }
+
+    /// Tells the shape of `value`, whose field is `name`, or empty in an array, and is shown as
+    /// `path`.
+    fn tell(&mut self, name: &str, value: &Value, path: &str) {
+        let shape = match value {
+            Value::Null => "null".to_owned(),
+            Value::Bool(value) => value.to_string(),
+            Value::Number(number) => number_shape(name, number, path),
+            Value::String(text) if holds(TOLD, name) => format!("text: {}", self.masks.words(text)),
+            Value::String(text) => match time_pattern(name, text) {
+                Some(pattern) => format!("text like a time: {pattern}"),
+                None => "text".to_owned(),
+            },
+            Value::Array(items) => format!("array of {}", items.len()),
+            Value::Object(fields) => format!("object of {}", fields.len()),
+        };
+        self.note(format!("{path} {shape}"));
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    self.tell("", item, &format!("{path}[]"));
+                }
+            }
+            Value::Object(fields) => self.tell_fields(fields, &format!("{path}.")),
+            _ => {}
+        }
+    }
+
+    fn note(&mut self, shape: String) {
+        if self.seen.contains(&shape) {
+            return;
+        }
+        if self.shapes.len() < MAX_SHAPES {
+            self.seen.insert(shape.clone());
+            self.shapes.push(shape);
+        } else {
+            self.more += 1;
+        }
+    }
+}
+
+/// Whether `fields` may be a map, whose keys are somebody's own names: every field holds further
+/// fields, and not every name is made of known words.
+fn is_map(fields: &Map<String, Value>) -> bool {
+    fields.values().all(Value::is_object) && !fields.keys().all(|name| is_name(name))
+}
+
+/// Whether the poll's parser finds Claude Code's report somewhere inside `value`.
+fn holds_report(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            fields.get(REPORT).is_some_and(Value::is_object) || fields.values().any(holds_report)
+        }
+        Value::Array(items) => items.iter().any(holds_report),
+        _ => false,
+    }
+}
+
+/// Whether `name` is the name of an identifier, of which only the type is told.
+fn is_identifier(name: &str) -> bool {
+    let name = name.to_lowercase();
+    [
+        "id", "ids", "uuid", "email", "phone", "serial", "key", "number",
+    ]
+    .iter()
+    .any(|end| name.ends_with(end))
+}
+
+/// Whether a number is whole, and how many digits it has before the point. An error's code is a
+/// constant of the protocol and is told itself.
+fn number_shape(name: &str, number: &Number, path: &str) -> String {
+    let value = number.as_f64().unwrap_or(f64::MAX);
+    if path.ends_with("error.code") && value.fract() == 0.0 && value.abs() < 1e5 {
+        return format!("number {value}");
+    }
+    let size = value.abs().trunc();
+    if is_identifier(name) || size >= 1e13 {
+        return "number".to_owned();
+    }
+    let sign = if value < 0.0 { "negative " } else { "" };
+    let kind = if value.fract() == 0.0 {
+        "whole"
+    } else {
+        "fractional"
+    };
+    let digits = if size == 0.0 {
+        0
+    } else {
+        format!("{size:.0}").len()
+    };
+    format!("{sign}{kind} number, {digits} digits before the point")
+}
+
+/// `text` with each digit as 9 and the rest as it is.
+fn digits(text: &str) -> String {
+    let digit = |c: char| if c.is_ascii_digit() { '9' } else { c };
+    text.chars().map(digit).collect()
+}
+
+/// The pattern of a text that looks like a time, each digit as 9 and each letter of a word of
+/// [`TIME_WORDS`] as a, without the other words, which may name a place. Nothing is told of an
+/// identifier, an address or a long number, unless the field is that of a reset time.
+fn time_pattern(name: &str, text: &str) -> Option<String> {
+    let is_number = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if is_number {
+        let is_epoch = name.to_lowercase().starts_with("reset") && matches!(text.len(), 10 | 13);
+        return is_epoch.then(|| digits(text));
+    }
+    if is_identifier(name) || text.len() > 64 || !text.contains(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut out = String::new();
+    let (mut known, mut unknown) = (0, 0);
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let same = |c: char| {
+            if first.is_ascii_digit() {
+                c.is_ascii_digit()
+            } else {
+                first.is_alphabetic() && c.is_alphabetic()
+            }
+        };
+        let length = rest.find(|c| !same(c)).unwrap_or(rest.len());
+        let length = length.max(first.len_utf8());
+        let (run, after) = rest.split_at(length);
+        if first.is_ascii_digit() {
+            let is_fraction = out.ends_with('.') && run.len() <= 9;
+            if out.ends_with('>') || (run.len() > 4 && !is_fraction) {
+                return None;
+            }
+            out.push_str(&digits(run));
+        } else if holds(TIME_WORDS, &run.to_lowercase()) {
+            known += 1;
+            out.push_str(&"a".repeat(run.len()));
+        } else if first.is_alphabetic() {
+            unknown += 1;
+            if out.ends_with('9') || unknown > 3 {
+                return None;
+            }
+            out.push_str("<word>");
+        } else if " :.,+-/()".contains(first) {
+            out.push(first);
+        } else {
+            return None;
+        }
+        rest = after;
+    }
+    let looks_like_one = known > 0 || out.contains("9:99") || out.contains("9999-99-99");
+    looks_like_one.then_some(out)
+}
+
+/// Whether the word `text` of the field `name` is one that may be written.
+fn is_kept_word(name: &str, text: &str) -> bool {
+    match name {
+        "type" => matches!(text, "system" | "assistant" | "result"),
+        "subtype" => matches!(text, "init" | "success"),
+        "role" => text == "assistant",
+        "model" => text == "<synthetic>",
+        "kind" => holds(KINDS, text),
+        "display_name" => is_model(text),
+        _ => false,
+    }
+}
+
+/// Whether `text` is a name of a model or of a surface: a known one, with a version or not.
+fn is_model(text: &str) -> bool {
+    if matches!(text, "Claude Code" | "Claude Design" | "Cowork" | "Chat") {
+        return true;
+    }
+    let text = text.strip_prefix("Claude ").unwrap_or(text);
+    let (family, version) = text.split_once(' ').unwrap_or((text, "0"));
+    let is_number =
+        |text: &str| (1..=2).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+    matches!(family, "Opus" | "Sonnet" | "Haiku")
+        && version.split('.').count() <= 2
+        && version.split('.').all(is_number)
 }
 
 /// Whether the number `value` of the field `name` is one that may be written.
@@ -496,7 +915,7 @@ fn check_fields(fields: &Map<String, Value>) -> Result<usize, &'static str> {
     for (name, value) in fields {
         let name = name.as_str();
         let is_known = match value {
-            Value::Null => NULLABLE.contains(&name),
+            Value::Null => holds(NULLABLE, name),
             Value::Bool(_) => name == "is_error",
             Value::Number(number) => {
                 is_kept_number(name, value)
@@ -505,21 +924,16 @@ fn check_fields(fields: &Map<String, Value>) -> Result<usize, &'static str> {
             }
             Value::String(text) if name == "resets_at" => is_fixed_time(text),
             Value::String(text) => {
-                WORDS
-                    .iter()
-                    .any(|(field, words)| *field == name && words.contains(&text.as_str()))
-                    || (matches!(name, "kind" | "display_name") && is_numbered_name(text))
+                is_kept_word(name, text)
+                    || (matches!(name, "kind" | "display_name") && is_masked("name", text))
             }
             Value::Object(fields) => {
                 count += check_fields(fields)?;
-                OBJECTS.contains(&name)
+                holds(OBJECTS, name) || is_masked("key", name)
             }
             Value::Array(rows) => {
-                for row in rows {
-                    let row = row.as_object().ok_or("a row that is no object")?;
-                    count += check_fields(row)?;
-                }
-                name == "limits"
+                count += check_rows(rows)?;
+                name == "limits" || is_masked("key", name)
             }
         };
         if !is_known {
@@ -529,11 +943,21 @@ fn check_fields(fields: &Map<String, Value>) -> Result<usize, &'static str> {
     Ok(count)
 }
 
-fn is_numbered_name(text: &str) -> bool {
-    text.strip_prefix("<name:")
+/// Checks the rows of an array and gives how many fields they have.
+fn check_rows(rows: &[Value]) -> Result<usize, &'static str> {
+    rows.iter().try_fold(0, |count, row| match row {
+        Value::Null => Ok(count),
+        Value::Object(fields) => Ok(count + check_fields(fields)?),
+        Value::Array(rows) => Ok(count + check_rows(rows)?),
+        _ => Err("a row that is no object"),
+    })
+}
+
+fn is_masked(what: &str, text: &str) -> bool {
+    text.strip_prefix(&format!("<{what}:"))
         .and_then(|rest| rest.strip_suffix('>'))
         .is_some_and(|number| {
-            (1..=2).contains(&number.len()) && number.bytes().all(|byte| byte.is_ascii_digit())
+            (1..=4).contains(&number.len()) && number.bytes().all(|byte| byte.is_ascii_digit())
         })
 }
 
@@ -547,19 +971,24 @@ fn is_fixed_second(number: u64) -> bool {
 fn is_fixed_time(text: &str) -> bool {
     let Some((day, rest)) = text
         .strip_prefix("2030-01-")
-        .and_then(|rest| rest.split_once("T00:00:00"))
+        .and_then(|rest| rest.split_at_checked(2))
     else {
         return false;
     };
-    let rest = rest.strip_suffix('Z').or(rest.strip_suffix("+00:00"));
-    let is_day = day.len() == 2 && day.parse().is_ok_and(|day| (1..=DAYS).contains(&day));
-    is_day
-        && rest.is_some_and(|fraction| {
-            fraction.is_empty()
-                || (fraction.len() > 1
-                    && fraction.starts_with('.')
-                    && fraction[1..].bytes().all(|byte| byte == b'0'))
-        })
+    if !day.parse().is_ok_and(|day| (1..=DAYS).contains(&day)) || day.starts_with('+') {
+        return false;
+    }
+    let Some(time) = rest.strip_prefix(['T', 't', ' ']) else {
+        return rest.is_empty();
+    };
+    let time = ["Z", "z", "+00:00", "+0000", "+00"]
+        .iter()
+        .find_map(|offset| time.strip_suffix(offset))
+        .unwrap_or(time);
+    let fraction = time.strip_prefix("00:00:00.");
+    matches!(time, "00:00" | "00:00:00")
+        || fraction
+            .is_some_and(|zeros| (1..=9).contains(&zeros.len()) && zeros.bytes().all(|b| b == b'0'))
 }
 
 /// What no file may hold of the machine: the home, the user's names and the host's.

@@ -55,8 +55,8 @@ const LAST_READ: Duration = Duration::from_millis(500);
 /// The pause between two checks whether the leader has exited.
 const EXIT_CHECK: Duration = Duration::from_millis(20);
 
-/// Runs `program` with `arguments`, keeping its standard error only when `keep_stderr` says so,
-/// and holding `talk` over its standard input and output when there is one.
+/// Runs `program` with `arguments`, keeping its standard error only when `keep_stderr` or
+/// the setup says so, and holding `talk` over its standard input and output when there is one.
 pub(super) async fn supervise(
     program: &str,
     arguments: &[&str],
@@ -88,7 +88,7 @@ pub(super) async fn supervise(
         .envs(environment)
         .stdin(piped(talk.is_some()))
         .stdout(Stdio::piped())
-        .stderr(piped(keep_stderr))
+        .stderr(piped(keep_stderr || setup.keep_stderr))
         .process_group(0)
         .spawn();
     let Ok(mut child) = spawned else {

@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use mintswarm_domain::facts::catalogue::Harness;
-use mintswarm_runner::harness::usage::{Outcome, Setup, report};
-use recording::{check, record};
+use mintswarm_runner::harness::usage::{Exit, Outcome, Raw, Report, Setup, read, report};
+use recording::{Masks, check, record, sift, stop_on_signals};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -43,6 +43,9 @@ const TRACES: [&str; 6] = [
 /// The deadlines, in seconds, to try against a stand-in that hangs, until the machine is fast
 /// enough to have it answer for its login first.
 const DEADLINES: [u64; 4] = [2, 8, 32, 128];
+
+/// How long a test waits for what must come.
+const BOUND: Duration = Duration::from_secs(240);
 
 const SIGNED_IN: &str = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"someone@example.com","orgName":"Planted Organisation 7"}"#;
 
@@ -92,7 +95,11 @@ impl World {
         std::fs::write(self.path("bin/claude.report"), report).unwrap();
         self.script(
             "claude",
-            r#"if [ "$1" = auth ]; then cat "$dir/claude.status"; else cat "$dir/claude.report"; fi"#,
+            r#"case $1 in
+                --version) echo "someone@example.com 2.1.349 (Planted)" ;;
+                auth) cat "$dir/claude.status" ;;
+                *) cat "$dir/claude.report" ;;
+            esac"#,
         );
     }
 
@@ -109,6 +116,7 @@ impl World {
                 server() {{ sed -n 's/^command = "\(.*\)"$/\1/p' "$CODEX_HOME/config.toml"; }}
                 answer() {{ echo '{{"id":1,"error":{{"code":-32600,"message":"{EMAIL}"}}}}'; }}
                 case $* in
+                    --version) echo "codex-cli 0.172.0" ; exit 0 ;;
                     "login status") cat "$dir/codex.status" >&2; exit 0 ;;
                     "mcp list")
                         echo "Name  Command"
@@ -288,9 +296,10 @@ async fn a_recording_keeps_names_percentages_lengths_and_fixed_times_only() {
                 {"kind": "weekly_scoped", "percent": 3, "resets_at": time(3),
                  "scope": {"model": {"display_name": "Opus"}, "surface": null}},
                 {"kind": "weekly_scoped", "percent": 4, "resets_at": time(4),
-                 "scope": {"model": {"display_name": "<name:1>"}, "surface": null}},
-                {"kind": "<name:2>", "percent": 5, "scope": {}, "resets_at": time(5)},
-                {"kind": "<name:3>", "resets_at": time(6)},
+                 "scope": {"model": {"display_name": "<name:4>"}, "surface": null}},
+                {"kind": "<name:7>", "percent": 5, "scope": {}, "resets_at": time(5)},
+                {"kind": "<name:1>", "resets_at": time(6)},
+                null,
             ]}},
         }}),
         json!({"type": "result", "is_error": false}),
@@ -321,13 +330,13 @@ async fn a_recording_keeps_names_percentages_lengths_and_fixed_times_only() {
         "claude: the login check took ",
         "claude: MCP servers reported: 1",
         "message.usage_report.rate_limits.extra_usage object",
-        "<key:1> string",
+        "message.usage_report.rate_limits.extra_usage.currency text",
+        "not in the file: <key:1> text",
         "codex: recorded; 2 limits read, 0 rows not readable",
         "codex: MCP servers: ",
     ] {
         recorded.assert_printed(line);
     }
-    assert!(!recorded.terminal.contains("extra_usage.currency"));
 }
 
 /// The parser reads a recording as it read the CLI.
@@ -369,25 +378,30 @@ async fn a_cli_without_a_readable_report_gets_no_file() {
     let key = r#"{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty"}"#;
     world.claude(key, &claude_report());
     let recorded = world.record().await;
-    recorded.assert_only_codex("claude: login by a key or with another provider");
+    recorded.assert_only_codex("claude: NOT RECORDED; login by a key or with another provider");
 
     let turn = json!({"type": "assistant", "message": {"model": "claude-opus-4-5"}});
     world.claude(SIGNED_IN, &format!("{}{turn}\n", claude_report()));
     let recorded = world.record().await;
-    recorded.assert_only_codex("claude: NOT RECORDED; the poll made a MODEL TURN");
+    recorded.assert_only_codex(
+        "claude: NOT RECORDED, there is no report to record; the poll made a MODEL TURN",
+    );
 
     let moved = json!({"type": "assistant", "message": {"report_of_usage": {
         "windows": [{"used": 5, EMAIL: {"plan_name": ORGANISATION}}],
     }}});
     world.claude(SIGNED_IN, &lines(&[moved]));
     let recorded = world.record().await;
-    recorded.assert_only_codex("claude: NOT RECORDED; no report found");
-    recorded.assert_printed("message.report_of_usage.windows.used number");
-    recorded.assert_printed("message.report_of_usage.windows.<key:1>.plan_name string");
+    recorded
+        .assert_only_codex("claude: NOT RECORDED, there is no report to record; no report found");
+    recorded.assert_printed("message.report_of_usage.windows[].used whole number, 1 digits");
+    recorded.assert_printed("message.report_of_usage.windows[].<key:1>.plan_name text");
 
     std::fs::remove_file(world.path("bin/claude")).unwrap();
     let recorded = world.record().await;
-    recorded.assert_only_codex("claude: login unknown: the check found no such CLI on the PATH");
+    recorded.assert_only_codex(
+        "claude: NOT RECORDED; login unknown: the check found no such CLI on the PATH",
+    );
 }
 
 #[tokio::test]
@@ -395,9 +409,12 @@ async fn a_hanging_cli_gets_no_file() {
     let world = World::new();
     world.script(
         "claude",
-        r#"if [ "$1" = auth ]; then cat "$dir/claude.status"; else exec sleep 300; fi"#,
+        r#"case $1 in
+            auth) cat "$dir/claude.status" ;;
+            -p) exec sleep 300 ;;
+        esac"#,
     );
-    let timed_out = "claude: NOT RECORDED; the poll timed out";
+    let timed_out = "claude: NOT RECORDED, there is no report to record; the poll timed out";
     for deadline in DEADLINES.map(Duration::from_secs) {
         let setup = Setup {
             deadline,
@@ -420,7 +437,9 @@ async fn a_variable_with_a_key_is_named_and_its_value_is_not() {
         .environment
         .insert("ANTHROPIC_API_KEY".into(), EMAIL.into());
     let recorded = world.record_with(&setup).await;
-    recorded.assert_only_codex("claude: login not checked, because ANTHROPIC_API_KEY is set");
+    recorded.assert_only_codex(
+        "claude: NOT RECORDED; login not checked, because ANTHROPIC_API_KEY is set",
+    );
 }
 
 /// A login status in other words is shown by its shape: the known words, and numbers for others.
@@ -440,13 +459,14 @@ async fn another_login_wording_is_shown_without_its_content() {
     assert!(!recorded.complete);
     assert_eq!((&recorded.claude, &recorded.codex), (&None, &None));
     for line in [
-        "codex: login unknown: the wording is not the expected one",
-        "codex: the status command ended with exit status 0",
-        "codex: stdout has 0 lines",
-        "codex: stderr has 2 lines",
-        "codex: stderr line: signed in with ChatGPT as <word:1> <word:2> <word:3>",
-        "codex: stderr line: <word:4> <word:4>",
-        "claude: stdout line: loggedIn true authMethod <word:1> <word:2> <word:3>",
+        "codex: NOT RECORDED; login unknown: the wording is not the expected one",
+        "codex: WARNING: not the expected login; the status command ended with exit status 0",
+        "codex: stdout has 0 such lines",
+        "codex: stderr has 2 such lines",
+        "codex: stderr line: Signed in with ChatGPT as <word:4>\n",
+        "codex: stderr line: <word:5> <word:5>\n",
+        "claude: loggedIn true",
+        "claude: authMethod text: <word:1> <word:2> <word:3>",
     ] {
         recorded.assert_printed(line);
     }
@@ -519,7 +539,7 @@ fn the_check_refuses_whatever_is_outside_the_closed_set() {
         r#"{"cwd":"system"}"#,
         r#"{"kind":"Acme"}"#,
         r#"{"kind":"<name:acme>"}"#,
-        r#"{"kind":"<name:123>"}"#,
+        r#"{"kind":"<name:12345>"}"#,
         r#"{"display_name":"session"}"#,
         r#"{"percent":1001}"#,
         r#"{"percent":-1}"#,
@@ -546,4 +566,648 @@ fn the_check_refuses_whatever_is_outside_the_closed_set() {
     // The user's name counts as a word of its own, in any case, though the closed set holds it.
     assert!(check(good, &["SYSTEM".to_owned()]).is_err());
     assert_eq!(check(good, &["sys".to_owned()]), Ok(()));
+}
+
+/// What the recorder makes of `stdout` after a run that ended well: the file's text, and the
+/// summary.
+fn sifted(harness: Harness, stdout: &str) -> (Option<String>, String) {
+    sifted_as(harness, stdout, "", read(harness, stdout.as_bytes()))
+}
+
+fn sifted_as(
+    harness: Harness,
+    stdout: &str,
+    stderr: &str,
+    outcome: Outcome,
+) -> (Option<String>, String) {
+    let raw = Raw {
+        stdout: stdout.into(),
+        stderr: stderr.into(),
+    };
+    let mut masks = Masks {
+        private: vec![USER.to_owned()],
+        seen: Vec::new(),
+    };
+    let (text, lines) = sift(harness, &Report { outcome, raw }, &mut masks);
+    if let Some(text) = &text {
+        assert_eq!(check(text, &masks.private), Ok(()), "{text}");
+    }
+    (text, lines.join("\n"))
+}
+
+/// Claude Code's stream with the report's `limits`.
+fn claude_limits(limits: &Value) -> String {
+    lines(&[json!({"type": "result", "usage_report": {"rate_limits": {"limits": limits}}})])
+}
+
+fn assert_tells(summary: &str, told: &[&str]) {
+    for line in told {
+        assert!(summary.contains(line), "no {line:?} in {summary}");
+    }
+}
+
+#[test]
+fn keys_of_a_map_are_masked_and_its_shape_is_told() {
+    let projects: Value = (b'a'..=b'z')
+        .map(|letter| {
+            (
+                format!("project{}", char::from(letter)),
+                json!({"share": 1}),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    let stream = lines(&[json!({"type": "system", "usage_report": {
+        "rate_limits": null,
+        "behaviors": {
+            "mcp_servers": {"acmepayroll": {"share": 3}, "session": {"share": 3}},
+            "skills": {"secretproject": 0.25, "acmepayroll": 1234},
+            "projects": projects,
+        },
+    }})]);
+    let (text, summary) = sifted(Harness::Claude, &stream);
+    assert_eq!(text, None);
+    for private in ["acme", "secret", "projecta", "projectz"] {
+        assert!(!summary.contains(private), "{private}: {summary}");
+    }
+    assert_tells(
+        &summary,
+        &[
+            "usage_report.rate_limits null",
+            "usage_report.behaviors.mcp_servers object of 2",
+            "usage_report.behaviors.mcp_servers.<key:1>.share whole number, 1 digits",
+            "usage_report.behaviors.projects object of 26",
+            "usage_report.behaviors.projects.<key> 18 more",
+            "usage_report.behaviors.skills.<key:1> whole number, 4 digits",
+            "fractional number, 0 digits",
+        ],
+    );
+}
+
+#[test]
+fn a_report_under_any_parent_is_in_the_file() {
+    let report = json!({"rate_limits": {"limits": [{"kind": "session", "percent": 12}]}});
+    for parent in [
+        json!({"data": {"usage_report": report}}),
+        json!({"acmepayroll": {"usage_report": report}}),
+        json!({"acmepayroll": [[1, {"limits": [{"usage_report": report}]}]]}),
+    ] {
+        let (text, summary) = sifted(Harness::Claude, &lines(&[parent]));
+        let text = text.expect(&summary);
+        assert!(text.contains(r#""percent":12"#), "{text}");
+        assert!(!text.contains("acme"), "{text}");
+        assert!(summary.starts_with("recorded; 1 limits read"), "{summary}");
+    }
+}
+
+#[test]
+fn a_file_that_would_not_read_as_the_report_is_not_recorded() {
+    let stream = claude_limits(&json!([
+        {"kind": "session", "percent": 12},
+        {"kind": "weekly_all", "percent": 2500},
+    ]));
+    let (text, summary) = sifted(Harness::Claude, &stream);
+    assert_eq!(text, None);
+    assert_tells(
+        &summary,
+        &[
+            "NOT RECORDED, the file would not read as the report does; 2 limits read",
+            "limits[].percent whole number, 4 digits",
+        ],
+    );
+}
+
+#[test]
+fn the_limits_by_their_ids_are_in_the_file_with_masked_keys() {
+    let window = |used: u64| json!({"usedPercent": used, "windowDurationMins": 300, "resetsAt": 1_797_500_001});
+    let stream = lines(&[
+        json!({"id": 0, "result": {}}),
+        json!({"id": 1, "result": {
+            "rateLimits": {"primary": window(1), "limitId": "codex"},
+            "rateLimitsByLimitId": {
+                "codex": {"primary": window(1), "secondary": null, "limitId": "codex"},
+                "acmepayroll": {"primary": window(7), "credits": {"balance": "12"}},
+            },
+        }}),
+    ]);
+    let (text, summary) = sifted(Harness::Codex, &stream);
+    let text = text.expect(&summary);
+    assert!(!format!("{text}{summary}").contains("acme"));
+    let answer: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    let kept = answer["result"]["rateLimitsByLimitId"].as_object().unwrap();
+    let used: Vec<_> = kept
+        .iter()
+        .map(|(key, limits)| (key.as_str(), limits["primary"]["usedPercent"].as_u64()))
+        .collect();
+    assert_eq!(used, [("<key:1>", Some(7)), ("<key:2>", Some(1))]);
+    assert_tells(
+        &summary,
+        &["result.rateLimitsByLimitId.<key:1>.credits.balance text"],
+    );
+}
+
+#[test]
+fn unknown_names_units_and_times_are_told_by_their_shape() {
+    let limits = json!([
+        {"kind": "five_hour", "percent": 12, "resets_at": "Dec 17 at 5pm (Europe/Berlin)"},
+        {"kind": "monthly_acme", "percent": 3, "resets_in_seconds": 12345, "used": 0.42},
+        {"kind": "weekly_opus", "percent": 4, "order_id": 1234, "owner": "Suite 7",
+         "reset_at": "1797500001"},
+    ]);
+    let (text, summary) = sifted(Harness::Claude, &claude_limits(&limits));
+    let text = text.expect(&summary);
+    for kept in ["five_hour", "weekly_opus", "<name:"] {
+        assert!(text.contains(kept), "{text}");
+    }
+    assert_tells(
+        &summary,
+        &[
+            "WARNING: 3 limits have no readable reset time",
+            "is an unknown name: monthly_<word:",
+            "limits[].resets_at text like a time: aaa 99 aa 9aa (<word>/<word>)",
+            "limits[].resets_in_seconds whole number, 5 digits before the point",
+            "limits[].used fractional number, 0 digits before the point",
+            "limits[].reset_at text like a time: 9999999999",
+            "limits[].<key:3> number\n",
+            "limits[].<key:4> text",
+        ],
+    );
+    assert!(!summary.contains("acme"), "{summary}");
+}
+
+#[test]
+fn only_a_time_is_told_by_its_pattern() {
+    let limits = |text: &str| json!([{"kind": "session", "percent": 1, "end_time": text}]);
+    for (text, pattern) in [
+        ("17:30", "99:99"),
+        ("2026/12/17 5 PM", "9999/99/99 9 aa"),
+        ("in 3h 12m", "aa 9a 99a"),
+        (
+            "2026-12-17T05:06:07.123456789Z",
+            "9999-99-99a99:99:99.999999999a",
+        ),
+    ] {
+        let (_, summary) = sifted(Harness::Claude, &claude_limits(&limits(text)));
+        let told = format!("end_time text like a time: {pattern}");
+        assert!(summary.ends_with(&told), "{text}: {summary}");
+    }
+    for text in [
+        "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001",
+        "4915112345678",
+        "mon7@example.com",
+        "Acme 7",
+        "at 12345 Acme Street",
+        "a b c e Monday 7",
+    ] {
+        let (_, summary) = sifted(Harness::Claude, &claude_limits(&limits(text)));
+        assert!(summary.ends_with("end_time text"), "{text}: {summary}");
+    }
+}
+
+#[test]
+fn a_fixed_time_keeps_the_spelling_of_the_real_one() {
+    for (real, fixed) in [
+        ("2026-12-17T05:06:07Z", Some("2030-01-01T00:00:00Z")),
+        ("2026-12-17t05:06:07.120z", Some("2030-01-01t00:00:00.000z")),
+        ("2026-12-17 05:06:07", Some("2030-01-01 00:00:00")),
+        (
+            "2026-12-17T05:06:07-08:00",
+            Some("2030-01-01T00:00:00+00:00"),
+        ),
+        ("2026-12-17", Some("2030-01-01")),
+        ("2026-12-17T05:06:07 Acme", None),
+        ("12026-12-17", None),
+        ("Dec 17", None),
+    ] {
+        let limits = json!([{"kind": "session", "percent": 1, "resets_at": real}]);
+        let (text, summary) = sifted(Harness::Claude, &claude_limits(&limits));
+        let line: Value = serde_json::from_str(&text.expect(&summary)).unwrap();
+        let time = &line["usage_report"]["rate_limits"]["limits"][0]["resets_at"];
+        assert_eq!(time.as_str(), fixed, "{real}");
+    }
+}
+
+#[test]
+fn an_empty_report_is_not_recorded_and_unreadable_rows_are_a_warning() {
+    let (text, summary) = sifted(Harness::Claude, &claude_limits(&json!([])));
+    assert_eq!(text, None);
+    assert!(
+        summary.starts_with("NOT RECORDED, the report is empty"),
+        "{summary}"
+    );
+    let windows = json!({"primary": null, "secondary": null});
+    let answer = json!({"id": 1, "result": {"rateLimits": windows}});
+    let (text, _) = sifted(
+        Harness::Codex,
+        &lines(&[json!({"id": 0, "result": {}}), answer]),
+    );
+    assert_eq!(text, None);
+
+    let rows = json!([{"kind": "session", "percent": 1}, {"kind": "daily"}, 7]);
+    let (text, summary) = sifted(Harness::Claude, &claude_limits(&rows));
+    assert!(text.is_some(), "{summary}");
+    assert_tells(&summary, &["WARNING: 2 rows are not readable"]);
+}
+
+#[test]
+fn a_refused_request_is_told_by_its_code() {
+    let stream = lines(&[
+        json!({"id": 0, "result": {}}),
+        json!({"method": "mcpServer/startupStatus/updated", "params": {"name": "acmepayroll"}}),
+        json!({"id": 1, "error": {"code": -32601, "message": "unknown method for someone@example.com"}}),
+    ]);
+    let (text, summary) = sifted(Harness::Codex, &stream);
+    assert_eq!(text, None);
+    assert_tells(
+        &summary,
+        &[
+            "the question was refused",
+            "error.code number -32601",
+            "error.message text: unknown method for <word:",
+            "method text: mcpServer/startupStatus/updated",
+            "params.name text",
+        ],
+    );
+    assert!(
+        !summary.contains("acme") && !summary.contains("someone"),
+        "{summary}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_flag_is_told_by_the_words_of_the_refusal() {
+    let world = World::new();
+    world.codex("Logged in using ChatGPT", &codex_report(), "exit 1");
+    world.script(
+        "claude",
+        r#"case $1 in
+            --version) echo "v2 10.0.0.1 2.1.349-planted 2.1.349" ;;
+            auth) cat "$dir/claude.status" ;;
+            -p) echo "Error: do not trust /planted/key"
+                echo "error: unknown option '--safe-mode' for planteduser" >&2
+                exit 1 ;;
+        esac"#,
+    );
+    let recorded = world.record().await;
+    recorded.assert_only_codex("the poll ended with exit status 1");
+    for line in [
+        "claude: version 2.1.349\n",
+        "claude: WARNING: 1 lines are no JSON object",
+        "claude: stdout line: Error: <word:",
+        "claude: stderr line: error: unknown option '--safe-mode' for <word:",
+        "codex: version 0.172.0\n",
+    ] {
+        recorded.assert_printed(line);
+    }
+}
+
+#[tokio::test]
+async fn a_login_that_is_not_the_expected_one_shows_its_answer() {
+    let world = World::new();
+    world.codex("Logged in using an API key - sk-planted-1234", "", "exit 1");
+    world.claude(
+        r#"{"loggedIn": true, "authMethod": "claude_ai", "apiProvider": "bedrock",
+            "orgName": "The Key Project", "email": "someone@example.com"}"#,
+        "",
+    );
+    let recorded = world.record().await;
+    for line in [
+        "claude: NOT RECORDED; login by a key or with another provider",
+        "claude: authMethod text: claude_ai\n",
+        "claude: apiProvider text: bedrock\n",
+        "claude: email text\n",
+        "codex: NOT RECORDED; login by a key or with another provider",
+        "codex: stderr line: Logged in using an API key - <word:",
+    ] {
+        recorded.assert_printed(line);
+    }
+    assert!(!recorded.terminal.contains("Key Project"));
+
+    world.claude(r#"{"loggedIn": false, "authMethod": "none"}"#, "");
+    let recorded = world.record().await;
+    recorded.assert_printed("claude: NOT RECORDED; login missing: logged out");
+    recorded.assert_printed("claude: loggedIn false\n");
+}
+
+/// Runs the test `records_for_another_test` in a process of its own over `world`, with nothing
+/// of this process's environment, and gives what it wrote to both its streams.
+fn in_a_process(world: &World, more: &[(&str, &str)]) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "records_for_another_test", "--nocapture"])
+        .env_clear()
+        .env("PATH", world.path("bin"))
+        .env("HOME", world.path("home"))
+        .env("USER", USER)
+        .env("RECORD_INTO", world.path("out"))
+        .envs(more.iter().copied())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    command
+}
+
+/// The recorder as the example runs it, for [`in_a_process`]; nothing on its own.
+#[tokio::test]
+async fn records_for_another_test() {
+    let Some(out) = std::env::var_os("RECORD_INTO") else {
+        return;
+    };
+    let mut setup = Setup::new(std::env::vars_os().collect());
+    setup.stop = Some(stop_on_signals().unwrap());
+    if let Some(seconds) = std::env::var_os("RECORD_DEADLINE") {
+        setup.deadline = Duration::from_secs(seconds.to_str().unwrap().parse().unwrap());
+    }
+    let recorded = record(&setup, HOST, out.as_ref(), &mut std::io::stdout()).await;
+    println!("recorded: {:?}", recorded.map_err(|error| error.kind()));
+}
+
+#[test]
+fn a_signal_ends_the_cli_and_the_recorder() {
+    let world = World::new();
+    world.script(
+        "claude",
+        r#"case $1 in
+            auth) cat "$dir/claude.status" ;;
+            -p) echo $$ > "$HOME/new" && mv "$HOME/new" "$HOME/pid"; exec sleep 300 ;;
+        esac"#,
+    );
+    let child = in_a_process(&world, &[]).spawn().unwrap();
+    let pid = world.path("home/pid");
+    let end = std::time::Instant::now() + BOUND;
+    while !pid.exists() {
+        assert!(std::time::Instant::now() < end, "the CLI never ran");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let recorder = rustix::process::Pid::from_raw(child.id().try_into().unwrap()).unwrap();
+    rustix::process::kill_process(recorder, rustix::process::Signal::INT).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("claude: NOT RECORDED"), "{text}");
+    assert!(text.contains("the poll was stopped"), "{text}");
+    assert!(text.contains("recorded: Ok(false)"), "{text}");
+    let pid = std::fs::read_to_string(pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let cli = rustix::process::Pid::from_raw(pid).unwrap();
+    assert!(
+        rustix::process::test_kill_process(cli).is_err(),
+        "the CLI still runs"
+    );
+}
+
+/// The check of the MCP servers cannot make its directory, and nothing told before it is lost.
+#[test]
+fn a_failed_mcp_check_loses_nothing() {
+    let world = World::new();
+    let nowhere = [("TMPDIR", "/planted/nowhere")];
+    let output = in_a_process(&world, &nowhere).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    for line in [
+        "claude: recorded; ",
+        "codex: recorded; ",
+        "codex: MCP servers: not shown\n",
+        "recorded: Ok(true)",
+    ] {
+        assert!(text.contains(line), "no {line:?} in {text}");
+    }
+}
+
+/// Gives marks, each another word, in forms that a report's names and texts take.
+#[derive(Default)]
+struct Marks(usize);
+
+/// What every mark holds, in lower case, and no word of the recorder's.
+const MARK: &str = "zqx";
+
+impl Marks {
+    fn next(&mut self) -> String {
+        self.0 += 1;
+        let letter = |n: usize| char::from(b'a' + u8::try_from(n % 26).unwrap());
+        let mark: String = [self.0 / 676, self.0 / 26, self.0]
+            .map(letter)
+            .iter()
+            .collect();
+        let mark = format!("{MARK}{mark}");
+        match self.0 % 9 {
+            0 => format!("{mark}@{mark}.com"),
+            1 => format!("/Users/{mark}/key"),
+            2 => format!("session_{mark}"),
+            3 => format!("Z{} Key Project", &mark[1..]),
+            4 => format!("{mark} at 17:30"),
+            5 => format!("{mark}-1234-56-78"),
+            6 => format!("usage {mark}"),
+            _ => mark,
+        }
+    }
+
+    /// `value` with marks added wherever there is room: as keys, with every type of value, and
+    /// as rows.
+    fn added(&mut self, value: &Value) -> Value {
+        match value {
+            Value::Object(fields) => {
+                let mut marked: serde_json::Map<_, _> = fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), self.added(value)))
+                    .collect();
+                marked.insert(self.next(), self.next().into());
+                marked.insert(self.next(), json!([self.next(), {self.next(): 7}]));
+                marked.insert(
+                    self.next(),
+                    json!({self.next(): {self.next(): self.next()}}),
+                );
+                for name in ["message", "resets_at", "type", "kind", "email", "data"] {
+                    marked.entry(name).or_insert_with(|| self.next().into());
+                }
+                marked.into()
+            }
+            Value::Array(rows) => {
+                let mut marked: Vec<Value> = rows.iter().map(|row| self.added(row)).collect();
+                marked.push(self.next().into());
+                marked.push(json!({self.next(): self.next()}));
+                marked.into()
+            }
+            _ => value.clone(),
+        }
+    }
+
+    /// `value` once for each of its positions, with a mark in that one's place.
+    fn replaced(&mut self, value: &Value) -> Vec<Value> {
+        let mut all = vec![Value::from(self.next())];
+        match value {
+            Value::Object(fields) => {
+                for (name, value) in fields {
+                    let mut renamed = fields.clone();
+                    renamed.remove(name);
+                    renamed.insert(self.next(), value.clone());
+                    all.push(renamed.into());
+                    for other in self.replaced(value) {
+                        let mut changed = fields.clone();
+                        changed.insert(name.clone(), other);
+                        all.push(changed.into());
+                    }
+                }
+            }
+            Value::Array(rows) => {
+                for (at, row) in rows.iter().enumerate() {
+                    for other in self.replaced(row) {
+                        let mut changed = rows.clone();
+                        changed[at] = other;
+                        all.push(changed.into());
+                    }
+                }
+            }
+            _ => {}
+        }
+        all
+    }
+}
+
+/// The plain reports of both harnesses, line by line.
+fn plain_reports() -> [(Harness, Vec<Value>); 2] {
+    let model = json!({"model": {"display_name": "Opus"}, "surface": null});
+    let time = "2026-12-17T05:06:07.123456+00:00";
+    let limits = json!([
+        {"kind": "session", "percent": 12.5, "scope": null, "resets_at": time},
+        {"kind": "weekly_scoped", "percent": 3, "scope": model, "resets_at": time},
+    ]);
+    let window = |used: u64, length: u64| json!({"usedPercent": used, "windowDurationMins": length, "resetsAt": 1_797_500_001});
+    let limit =
+        json!({"primary": window(42, 300), "secondary": window(7, 10080), "planType": "pro"});
+    [
+        (
+            Harness::Claude,
+            vec![
+                json!({"type": "system", "subtype": "init", "cwd": "/", "mcp_servers": []}),
+                json!({"type": "assistant", "message": {
+                    "model": "<synthetic>", "role": "assistant", "usage": {"output_tokens": 0},
+                    "content": [{"type": "text", "text": "usage"}],
+                    "usage_report": {"rate_limits": {"limits": limits}},
+                }}),
+                json!({"type": "result", "subtype": "success", "is_error": false, "result": "ok"}),
+            ],
+        ),
+        (
+            Harness::Codex,
+            vec![
+                json!({"id": 0, "result": {"userAgent": "codex"}}),
+                json!({"method": "account/updated", "params": {"authMode": "chatgpt"}}),
+                json!({"id": 1, "result": {
+                    "rateLimits": limit, "rateLimitsByLimitId": {"codex": limit},
+                }}),
+            ],
+        ),
+    ]
+}
+
+/// A mark in any one place of either report, instead of a name or of a value, shows nowhere,
+/// whether the report can still be read or not, and however the run ended.
+#[test]
+fn a_mark_in_any_place_is_neither_written_nor_told() {
+    for (harness, records) in plain_reports() {
+        let mut marks = Marks::default();
+        let (text, summary) = sifted(harness, &lines(&records));
+        assert!(text.is_some(), "the plain report: {summary}");
+        let mut recorded = 0;
+        for at in 0..records.len() {
+            for other in marks.replaced(&records[at]) {
+                let mut records = records.clone();
+                records[at] = other;
+                let stream = lines(&records);
+                let refusal = format!("error: unknown option {} {}", marks.next(), marks.next());
+                for outcome in [
+                    read(harness, stream.as_bytes()),
+                    Outcome::Ended(Exit::Status(Some(1))),
+                    Outcome::Ended(Exit::TimedOut),
+                ] {
+                    let (text, summary) = sifted_as(harness, &stream, &refusal, outcome);
+                    recorded += usize::from(text.is_some());
+                    let all = format!("{summary}{}", text.unwrap_or_default()).to_lowercase();
+                    assert!(!all.contains(MARK), "{stream}\n{all}");
+                }
+            }
+        }
+        assert!(recorded > 10 && marks.0 > 100, "{recorded} of {}", marks.0);
+    }
+}
+
+/// Marks in every place at once, through the whole recorder in a process of its own: none is in
+/// a file, on stdout or on stderr.
+#[test]
+fn marks_in_every_place_are_neither_written_nor_printed() {
+    let streams = plain_reports().map(|(_, records)| {
+        let mut marks = Marks::default();
+        let marked: Vec<Value> = records.iter().map(|line| marks.added(line)).collect();
+        format!("{}\n{}", marks.next(), lines(&marked))
+    });
+    let [claude, codex] = &streams;
+    let unreadable = streams
+        .clone()
+        .map(|stream| stream.replace("ercent\"", "ortion\""));
+    // Without the last line, Codex has not answered.
+    let silent = codex.lines().take(2).collect::<Vec<_>>().join("\n");
+    let end = "echo \"error: zqxerr /zqxpath/key zqx@zqx.com\" >&2";
+    for (what, [claude, codex], end, is_recorded) in [
+        ("good", [claude, codex], "", true),
+        ("unreadable", [&unreadable[0], &unreadable[1]], end, false),
+        (
+            "failing",
+            [claude, &silent],
+            &*format!("{end}; exit 1"),
+            false,
+        ),
+        (
+            "timing out",
+            [claude, &silent],
+            &*format!("{end}; exec sleep 300"),
+            false,
+        ),
+    ] {
+        let world = World::new();
+        std::fs::write(world.path("bin/claude.report"), claude).unwrap();
+        std::fs::write(world.path("bin/codex.report"), codex).unwrap();
+        world.script(
+            "claude",
+            &format!(
+                r#"case $1 in
+                    --version) echo "zqxversion 1.2.3" ;;
+                    auth) cat "$dir/claude.status" ;;
+                    -p) cat "$dir/claude.report"; {end} ;;
+                esac"#
+            ),
+        );
+        world.script(
+            "codex",
+            &format!(
+                r#"case $1 in
+                    --version) echo "zqxversion 1.2.3"; exit 0 ;;
+                    login) echo "Logged in using ChatGPT"; exit 0 ;;
+                    mcp) echo "zqxserver"; exit 0 ;;
+                esac
+                read -r line; echo '{{"id":0,"result":{{"zqxkey":"zqxvalue"}}}}'
+                read -r line; read -r line
+                cat "$dir/codex.report"; {end}
+                while read -r line; do :; done"#
+            ),
+        );
+        let deadline = if what == "timing out" { "8" } else { "240" };
+        let output = in_a_process(&world, &[("RECORD_DEADLINE", deadline)])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let end = format!("recorded: Ok({is_recorded})");
+        assert!(stdout.contains(&end), "{what}: {stdout}");
+        let mut all = format!("{stdout}{}", String::from_utf8(output.stderr).unwrap());
+        let files = std::fs::read_dir(world.path("out")).unwrap();
+        let mut count = 0;
+        for file in files {
+            all.push_str(&std::fs::read_to_string(file.unwrap().path()).unwrap());
+            count += 1;
+        }
+        assert_eq!(count, if is_recorded { 2 } else { 0 }, "{what}: {stdout}");
+        let all = all.to_lowercase();
+        assert!(!all.contains(MARK), "{what}: {all}");
+    }
 }

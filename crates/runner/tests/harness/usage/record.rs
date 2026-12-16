@@ -7,8 +7,8 @@
 //! ```
 //!
 //! It writes `claude.jsonl` and `codex.jsonl` to the git-ignored `build/harness/usage/` and
-//! prints both with a summary. It exits with 0 when both are written, 1 when one is not, and 2
-//! when it cannot run. What it runs, keeps and prints is in `recording.rs`.
+//! prints both with a summary. It exits with 0 when both are written, 1 when one is not or a
+//! signal stopped it, and 2 when it cannot run. What it runs, keeps and prints is in `recording.rs`.
 
 mod recording;
 
@@ -28,18 +28,16 @@ fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
-    let setup = Setup::new(std::env::vars_os().collect());
     let host = rustix::system::uname()
         .nodename()
         .to_string_lossy()
         .into_owned();
     let recorded = runtime.and_then(|runtime| {
-        runtime.block_on(recording::record(
-            &setup,
-            &host,
-            Path::new(OUT),
-            &mut std::io::stdout(),
-        ))
+        runtime.block_on(async {
+            let mut setup = Setup::new(std::env::vars_os().collect());
+            setup.stop = Some(recording::stop_on_signals()?);
+            recording::record(&setup, &host, Path::new(OUT), &mut std::io::stdout()).await
+        })
     });
     match recorded {
         Ok(true) => ExitCode::SUCCESS,
