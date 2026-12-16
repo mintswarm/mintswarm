@@ -295,16 +295,17 @@ pub(super) const UPSERT_WORK_ITEM: &str = "WITH inserted AS (\
      SELECT w.id FROM mintswarm.work_items w \
      WHERE w.project_id = $1::text AND w.issue = $2::bigint";
 
-/// Inserts a job, created at the plane's clock; `not_before` is that clock plus `$9` seconds.
+/// Inserts a job with `$11` counted failures, created at the plane's clock; `not_before` is that
+/// clock plus `$9` seconds.
 pub(super) const INSERT_JOB: &str = concat!(
     "INSERT INTO mintswarm.jobs \
      (work_item_id, project_id, issue, kind, executor, requirements, payload, priority, \
-      not_before, coalesce_key, created_at) \
+      not_before, coalesce_key, created_at, attempts) \
      VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, $7::text::jsonb, $8, ",
     clock!(),
     " + make_interval(secs => $9), $10, ",
     clock!(),
-    ") RETURNING id"
+    ", $11) RETURNING id"
 );
 
 /// Whether job `$1` is among the transitive blockers of job `$2`, `$2` itself included: an
@@ -620,6 +621,65 @@ pub(super) const FAIL_REFUSE: &str = concat!(
     clock!(),
     " WHERE id = $1"
 );
+
+/// How each of the jobs `$1` stands: its id, status, whether it is refused and whether an edge
+/// blocks it. An absent job gives no row.
+pub(super) const JOB_STANDINGS: &str = "SELECT j.id, j.status, j.refused_at IS NOT NULL, \
+     EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
+     FROM mintswarm.jobs j WHERE j.id = ANY($1::bigint[])";
+
+/// Suspends the leased job `$1`: the lease goes and the job joins the open list, with its
+/// attempts, last executor, assignment, payload, `not_before` and `rerun` left alone. Gives
+/// whether an interaction blocks it.
+pub(super) const SUSPEND: &str = concat!(
+    "UPDATE mintswarm.jobs j SET status = 'JOB_STATUS_OPEN', \
+     lease_holder = NULL, lease_attempt = NULL, lease_granted_at = NULL, \
+     lease_expires_at = NULL, open_since = ",
+    clock!(),
+    " WHERE j.id = $1 \
+     RETURNING EXISTS (SELECT 1 FROM mintswarm.job_blocks b \
+     WHERE b.blocked_id = j.id AND b.reason = 'BLOCK_REASON_INTERACTION')"
+);
+
+/// Re-opens job `$1`, which holds no lease, at the plane's clock with no backoff left. With `$2`
+/// its counted failures start again from none and `rerun` is cleared, as [`REPEAT_EXHAUSTED`]
+/// does; without it both stay.
+pub(super) const REOPEN: &str = concat!(
+    "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_OPEN', \
+     attempts = CASE WHEN $2::boolean THEN 0 ELSE attempts END, \
+     rerun = rerun AND NOT $2::boolean, open_since = ",
+    clock!(),
+    ", not_before = ",
+    clock!(),
+    " WHERE id = $1"
+);
+
+/// Replaces the whole payload of job `$1` with `$2`.
+pub(super) const REPLACE_PAYLOAD: &str =
+    "UPDATE mintswarm.jobs SET payload = $2::text::jsonb WHERE id = $1";
+
+/// The `capacity` jobs that block any of the jobs `$1`.
+pub(super) const CAPACITY_BLOCKERS: &str = "SELECT DISTINCT b.blocker_id \
+     FROM mintswarm.job_blocks b \
+     WHERE b.blocked_id = ANY($1::bigint[]) AND b.reason = 'BLOCK_REASON_CAPACITY'";
+
+/// The live jobs of the work item of project `$1` and number `$2`, oldest first.
+pub(super) const ITEM_JOBS: &str = concat!(
+    "SELECT ",
+    job_columns!(),
+    " FROM mintswarm.jobs j JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE w.project_id = $1::text AND w.issue = $2::bigint ORDER BY j.id"
+);
+
+/// Every edge with a job of the work item of project `$1` and number `$2` at either end: the
+/// blocked job, its blocker and the reason.
+pub(super) const ITEM_EDGES: &str = "WITH item AS (\
+     SELECT j.id FROM mintswarm.jobs j \
+     JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE w.project_id = $1::text AND w.issue = $2::bigint) \
+     SELECT b.blocked_id, b.blocker_id, b.reason FROM mintswarm.job_blocks b \
+     WHERE b.blocked_id IN (SELECT id FROM item) OR b.blocker_id IN (SELECT id FROM item) \
+     ORDER BY b.blocked_id, b.blocker_id";
 
 /// The lock-free probe for an expired lease.
 pub(super) const ANY_EXPIRED: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.jobs \
@@ -1234,6 +1294,13 @@ pub(super) const ALL: &[&str] = &[
     FAIL_RETRY,
     FAIL_ESCALATE,
     FAIL_REFUSE,
+    JOB_STANDINGS,
+    SUSPEND,
+    REOPEN,
+    REPLACE_PAYLOAD,
+    CAPACITY_BLOCKERS,
+    ITEM_JOBS,
+    ITEM_EDGES,
     ANY_EXPIRED,
     EXPIRE,
     LOG_ENDED_ATTEMPT,
@@ -1755,6 +1822,7 @@ mod tests {
             include_str!("postgres.rs"),
             include_str!("locked.rs"),
             include_str!("presence.rs"),
+            include_str!("transaction.rs"),
             include_str!("../item_dag/postgres.rs"),
             include_str!("../runner_link.rs"),
             include_str!("../assigner.rs"),

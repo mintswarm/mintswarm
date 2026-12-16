@@ -1,15 +1,15 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { build } from "esbuild";
 import { expect } from "vitest";
-import type { ProcessIdentity } from "../src/marker.js";
+import { processState, type ProcessIdentity } from "../src/marker.js";
 import { createServer, type SessionServer } from "../src/server.js";
 
 /** The repository root. */
@@ -62,6 +62,8 @@ export interface FakeOptions {
   readonly hangStatus?: boolean;
   /** How long the fake keeps its lock after SIGTERM, with its socket already gone. */
   readonly stopDelayMs?: number;
+  /** What `--version` does instead of exiting 0: exits 3, or runs on. */
+  readonly versionRun?: "fail" | "hang";
 }
 
 /** How a tree is laid out, and how its fake runner behaves. */
@@ -92,7 +94,7 @@ export interface Tree {
   readonly socket: string;
   /** Where the fake records its starts and calls. */
   readonly state: string;
-  /** The session MCP's restart record, `build/session-mcp/runner.json`. */
+  /** The daemon's record, `build/session-mcp/runner.json`. */
   readonly marker: string;
 }
 
@@ -111,6 +113,7 @@ function fakeFlags(state: string, options: FakeOptions): string[] {
     ...(options.stopDelayMs === undefined
       ? []
       : ["--fake-stop-delay-ms", String(options.stopDelayMs)]),
+    ...(options.versionRun === undefined ? [] : ["--fake-version-run", options.versionRun]),
   ];
 }
 
@@ -171,6 +174,29 @@ export function starts(tree: Tree): FakeStart[] {
   return jsonLines<FakeStart>(tree, "starts.jsonl");
 }
 
+/** Every fake daemon launched in `tree`, oldest first, also one that never got the lock. */
+export function launches(tree: Tree): ProcessIdentity[] {
+  return jsonLines<ProcessIdentity>(tree, "launches.jsonl");
+}
+
+/** Every `--version` run of the fake in `tree`, oldest first. */
+export function versionRuns(tree: Tree): ProcessIdentity[] {
+  return jsonLines<ProcessIdentity>(tree, "versions.jsonl");
+}
+
+/** The daemon's record in `tree`, as it is on disk. */
+export function readMarker(tree: Tree): Record<string, unknown> {
+  return JSON.parse(readFileSync(tree.marker, "utf8")) as Record<string, unknown>;
+}
+
+/** The log files in `tree`'s `build/session-mcp/`: `runner.log`, and a start's temporary one. */
+export function logs(tree: Tree): string[] {
+  const directory = dirname(tree.marker);
+  return existsSync(directory)
+    ? readdirSync(directory).filter((name) => name.endsWith(".log"))
+    : [];
+}
+
 /** The calls the fake received in `tree`, oldest first. */
 export function calls(tree: Tree): FakeCall[] {
   return jsonLines<FakeCall>(tree, "calls.jsonl");
@@ -202,11 +228,11 @@ export async function until(check: () => boolean, ms: number, what: string): Pro
   }
 }
 
-/** Kills every fake started in `tree` that is still alive. */
+/** Kills every fake launched in `tree` that still runs, checked by its start time. */
 export function killFakes(tree: Tree): void {
-  for (const start of starts(tree)) {
-    if (alive(start.pid)) {
-      process.kill(start.pid, "SIGKILL");
+  for (const launched of [...launches(tree), ...versionRuns(tree)]) {
+    if (processState(launched) === "running") {
+      process.kill(launched.pid, "SIGKILL");
     }
   }
 }
@@ -227,11 +253,11 @@ export interface InMemorySession {
 
 /** The timeouts the in-process tests use, short so failures show quickly. */
 export const SHORT_TIMEOUTS = {
-  startTimeoutMs: 10_000,
+  startTimeoutMs: 20_000,
   stopTimeoutMs: 3_000,
   statusTimeoutMs: 1_000,
-  resumeTimeoutMs: 10_000,
-  resumeRetryMs: 100,
+  versionTimeoutMs: 10_000,
+  lockTimeoutMs: 60_000,
 };
 
 /** The text of a tool result with one text block. */
@@ -242,14 +268,10 @@ function answer(result: Record<string, unknown>): ToolAnswer {
   return { isError: result["isError"] === true, text: content[0]?.text ?? "" };
 }
 
-/**
- * Starts `createServer` on `tree` with an in-memory client; with no `identity`, the server writes
- * and reads no restart record.
- */
+/** Starts `createServer` on `tree` with an in-memory client. */
 export async function startInMemory(
   tree: Tree,
   timeouts: Partial<typeof SHORT_TIMEOUTS> = {},
-  identity?: ProcessIdentity,
 ): Promise<InMemorySession> {
   const server = createServer({
     root: tree.root,
@@ -257,7 +279,6 @@ export async function startInMemory(
     runnerDir: tree.runnerDir,
     socket: tree.socket,
     marker: tree.marker,
-    identity,
     ...SHORT_TIMEOUTS,
     ...timeouts,
   });
@@ -272,7 +293,7 @@ export async function startInMemory(
       return answer(await client.callTool({ name, arguments: args }));
     },
     async close() {
-      await server.runner.shutdown();
+      server.runner.shutdown();
       await client.close();
     },
   };
@@ -302,11 +323,13 @@ export interface SpawnedBundle {
 /**
  * Spawns the bundle with `cwd`, and completes its `initialize`. Its environment is the test's,
  * without `MSW_BIN_DIR` unless `env` sets it, and then `env`; `args` follow the bundle's path.
+ * With `ownGroup` it leads a process group of its own, which a test may signal as a whole.
  */
 export async function spawnBundle(
   cwd: string,
   env: Readonly<Record<string, string>> = {},
   args: readonly string[] = [],
+  ownGroup = false,
 ): Promise<SpawnedBundle> {
   const inherited: NodeJS.ProcessEnv = { ...process.env };
   delete inherited["MSW_BIN_DIR"];
@@ -314,6 +337,7 @@ export async function spawnBundle(
     cwd,
     env: { ...inherited, ...env },
     stdio: ["pipe", "pipe", "inherit"],
+    detached: ownGroup,
   });
   const exited = new Promise<number | string | null>((resolve) => {
     child.once("exit", (code, signal) => {

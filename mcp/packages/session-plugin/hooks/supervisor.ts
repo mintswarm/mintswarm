@@ -61,9 +61,10 @@ export const BATCH_CAP_MS = 10_000;
 /**
  * How long the listener may wait for the runner before the session is told. The listener reads
  * the runner again after `min(30, 2^attempt × 1.25)` s at worst, so at about 0, 1.25, 3.75, 8.75,
- * 18.75, 38.75, 68.75 and 98.75 s after its first failed reading. A normal reload, the old daemon
- * stopping (15 s) and the new one starting (30 s), 45 s in all, is seen by the reading at 68.75 s
- * at the latest; 90 s leaves margin over that reading, so a normal reload is never reported.
+ * 18.75, 38.75, 68.75 and 98.75 s after its first failed reading. A reload that replaces the
+ * daemon, the old one stopping (15 s) and the new one starting (30 s), 45 s in all, is seen by the
+ * reading at 68.75 s at the latest; 90 s leaves margin over that reading, so such a reload is never
+ * reported.
  */
 export const RUNNER_GRACE_MS = 90_000;
 

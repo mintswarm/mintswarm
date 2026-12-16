@@ -2153,3 +2153,74 @@ terms:
     kind: "project"
     see: ["Control API", "plane time"]
     refs: ["docs/architecture/control-api.md#the-action-record"]
+
+  - term: "ceiling"
+    definition: >-
+      The project's hard limit on what any agent of its pipelines may do: the agent capabilities
+      an agent may declare, the denies that win over every permission grant and item rule, the
+      credential targets stages may reach, and the network grant. It is the factory definition
+      ceiling.yaml, under a path only the maintainers own.
+    kind: "project"
+    see: ["factory definitions", "permission grant", "agent capability", "credential target"]
+    refs: ["docs/architecture/permissions.md#the-ceiling"]
+
+  - term: "agent capability"
+    definition: >-
+      A named kind of action a pipeline agent may take: read, search, shell or edit. The agent
+      declares it in its capabilities list, and the runner maps it to the harness's tools when
+      it renders a launch.
+    kind: "project"
+    see: ["ceiling", "permission grant", "matcher"]
+    refs: ["docs/architecture/permissions.md#agent-capabilities"]
+    symbols: ["Capability"]
+
+  - term: "matcher"
+    definition: >-
+      The part of a permission rule that says which uses of an agent capability it covers: a
+      command prefix or an exact command for shell, and a path glob relative to the worktree for
+      read, search and edit.
+    kind: "project"
+    see: ["permission grant", "item rule", "agent capability"]
+    refs: ["docs/architecture/permissions.md#matchers"]
+    symbols: ["Matcher"]
+
+  - term: "permission grant"
+    definition: >-
+      A rule at the settings location that allows or denies one agent's use of one agent
+      capability for what its matcher covers. It is one file at
+      permissions/<agent>/<capability>/<name>.yaml, whose path is its identity. It stays within
+      the ceiling, and mintswarm changes it only through a PR bound to a person.
+    kind: "project"
+    see: ["factory settings", "ceiling", "matcher", "permission policy"]
+    not: ["item rule"]
+    refs: ["docs/architecture/permissions.md#permission-grants"]
+
+  - term: "item rule"
+    definition: >-
+      A shell permission rule a person adds by answering a permission request: an exact command
+      or the raw command's digest for allow or reject, or the narrowed matcher for allow
+      similar. It applies to the asking agent in every later attempt and job of that work item,
+      and ends when the item closes.
+    kind: "project"
+    see: ["permission request", "work item", "matcher"]
+    not: ["permission grant"]
+    refs: ["docs/architecture/permissions.md#permission-requests"]
+    replaces: ["job rule"]
+
+  - term: "permission request"
+    definition: >-
+      A harness's request to run a shell command that its policy neither allows nor denies,
+      which the runner intercepts. Unless the plane answers it at once, the attempt suspends and
+      the request becomes an interaction job that a person allows, rejects or allows as similar.
+    kind: "project"
+    see: ["interaction job", "item rule", "ceiling"]
+    refs: ["docs/architecture/permissions.md#permission-requests"]
+
+  - term: "permission policy"
+    definition: >-
+      What each pipeline agent of a project may do, built once from the agents' capabilities,
+      the ceiling and the permission grants. Every tool call is decided against it and the work
+      item's item rules.
+    kind: "project"
+    see: ["agent capability", "ceiling", "permission grant", "item rule"]
+    refs: ["docs/architecture/permissions.md#the-effective-policy"]
