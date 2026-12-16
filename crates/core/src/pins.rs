@@ -17,8 +17,10 @@
 //! - **Storing.** [`PgPins::insert`] writes the pins, the bases and the rows in one locked
 //!   transaction of the job queue, only when the work item has no pins yet, so the first writer
 //!   wins and config pushed later changes nothing. [`PgPins::repin`] replaces all of them
-//!   together, the one way pins move. Both stamp `pinned_at` with the plane's clock. Every
-//!   statement is in `pins/sql.rs`.
+//!   together, the one way pins move. Both stamp `pinned_at` with the plane's clock.
+//!   [`PgPins::clear`] removes all of them, so that the next `pin` job takes them afresh; a
+//!   caller that clears adds that job in the same transaction. Every statement is in
+//!   `pins/sql.rs`.
 //! - **Failures.** A [`PinError`] is classed with labels of our own ([`PinError::class`]). A
 //!   rate limit, a transport error and a failing blob store are transient; every other error is
 //!   permanent. Three permanent causes are refused ([`PinError::is_refused`]): pipeline
@@ -1014,6 +1016,24 @@ impl PgPins {
         }
         .await;
         tx.finish(result).await
+    }
+
+    /// Removes every pin, base and row of work item `item` in one locked transaction, so that
+    /// the next `pin` job pins it again. Returns whether it had pins.
+    pub async fn clear(&self, item: &WorkItemId) -> Result<bool, PgPinsError> {
+        let tx = self
+            .queue
+            .begin_locked()
+            .await
+            .map_err(PgPinsError::Queue)?;
+        let result = Self::clear_in(&tx, item).await;
+        tx.finish(result).await
+    }
+
+    /// [`PgPins::clear`] in the caller's `tx`, where the caller adds the next `pin` job too.
+    pub(crate) async fn clear_in(tx: &LockedTx, item: &WorkItemId) -> Result<bool, PgPinsError> {
+        let key = item_key(item)?;
+        Ok(tx.query_opt(sql::CLEAR_PINS, &[&key]).await?.is_some())
     }
 
     /// The pins of work item `item`, read in one read-only snapshot without the lock, or

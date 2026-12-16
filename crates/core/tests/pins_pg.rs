@@ -868,6 +868,53 @@ async fn a_repin_moves_every_pin_and_row_together() {
 }
 
 #[tokio::test]
+async fn the_pin_handler_pins_again_after_a_clear() {
+    let setup = Setup::new().await;
+    let host = serve();
+    let handler = setup.handler(Arc::clone(&host));
+    let other = setup.enter(2).await;
+    let other = setup.item_of(&other[0]).await;
+    setup.run_pin(&handler).await.1.expect("the pin succeeds");
+    let jobs = setup.enter(1).await;
+    let item = setup.item_of(&jobs[0]).await;
+    // An item without pins has none to clear.
+    assert!(!setup.pins.clear(&item).await.expect("the clear answers"));
+    setup.run_pin(&handler).await.1.expect("the pin succeeds");
+    let first = setup.pins.get(&item).await.expect("the pins read");
+    assert!(first.is_some());
+
+    // Both heads move. A second `pin` job writes nothing while the item has pins.
+    serve_on(&host, NEW_BASE, NEW_SETTINGS_HEAD, NEW_SETTINGS);
+    let again = setup.enter(1).await;
+    assert_eq!(setup.item_of(&again[0]).await, item);
+    let done = setup.run_pin(&handler).await.1.expect("the pin succeeds");
+    assert_eq!(done.usage, json!({ "written": false }));
+    assert_eq!(setup.pins.get(&item).await.expect("the pins read"), first);
+
+    // The clear removes the item's pins, bases and rows, and no other item's.
+    assert!(setup.pins.clear(&item).await.expect("the clear answers"));
+    assert_eq!(setup.stored(&item).await, (0, 0, 0));
+    assert_eq!(setup.pins.get(&item).await.expect("the pins read"), None);
+    assert_eq!(setup.stored(&other).await, (1, 1, PINNED_ROWS));
+    assert!(!setup.pins.clear(&item).await.expect("the clear answers"));
+
+    // The next `pin` job stores the new commits.
+    setup.enter(1).await;
+    let done = setup.run_pin(&handler).await.1.expect("the pin succeeds");
+    assert_eq!(done.usage, json!({ "written": true }));
+    let blobs = PgBlobs::new(setup.pool.clone());
+    let fresh = pin_item(&*host, &project_record(), &blobs)
+        .await
+        .expect("the new config pins");
+    assert_eq!(fresh.pins.definitions, RevId(NEW_BASE.to_owned()));
+    assert_eq!(fresh.pins.settings, RevId(NEW_SETTINGS_HEAD.to_owned()));
+    assert_eq!(
+        setup.pins.get(&item).await.expect("the pins read"),
+        Some(fresh)
+    );
+}
+
+#[tokio::test]
 async fn pinned_at_is_the_plane_clock() {
     let setup = Setup::new().await;
     let jobs = setup.enter(1).await;
