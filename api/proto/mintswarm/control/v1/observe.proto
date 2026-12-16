@@ -73,6 +73,21 @@ service ObserveService {
     option (google.api.http) = {get: "/v1/projects/{project}/runs"};
   }
 
+  // Returns what is left of the harness accounts the project's runners use,
+  // one entry per account nickname (design #1892, §4), from the limits and
+  // throttles the runners last reported. There is no paging: the answer is
+  // bounded by the project's runners.
+  //
+  // An empty part of the answer means that the plane has no figure, as
+  // `Budget.accounts`, `AccountBudget.limits` and `AccountLimit.used_percent`
+  // say; it never means "unlimited" or "0 % used".
+  //
+  // Errors: `NOT_FOUND` with `PROJECT_NOT_FOUND` for an unknown project.
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc GetBudget(GetBudgetRequest) returns (Budget) {
+    option (google.api.http) = {get: "/v1/projects/{project}/budget"};
+  }
+
   // Lists a project's directives (design #577, §5 and §6), from one
   // snapshot of the queue: the pending directives in rank order, the order
   // of a runner's take, then the directives `session` holds, by ascending
@@ -308,6 +323,12 @@ message ListStageRunsResponse {
   repeated StageRun stage_runs = 1;
   // The token of the next page; empty on the last page.
   string next_page_token = 2;
+}
+
+// The request of `GetBudget`.
+message GetBudgetRequest {
+  // The project id.
+  string project = 1;
 }
 
 // The request of `ListDirectives`.

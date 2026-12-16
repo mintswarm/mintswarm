@@ -939,7 +939,8 @@ pub type PgObserve = ObserveService<PgItemDag, PgJobQueue>;
 
 /// The `ObserveService` over `queue`'s pool: the work-item DAG's reads and the queue's, with
 /// job readiness judged under the executor's default retry settings, components from
-/// `admission` and URLs on `git`.
+/// `admission`, URLs on `git` and a runner live within the window the assigner is given, the
+/// default timings' lease.
 pub fn observe_service(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost) -> PgObserve {
     ObserveService::new(
         PgItemDag::new(queue.pool().clone()),
@@ -948,6 +949,7 @@ pub fn observe_service(queue: PgJobQueue, admission: ProjectAdmission, git: GitH
         admission,
         git,
     )
+    .with_liveness(Timings::default().lease)
 }
 
 /// The Control API's services the API listener serves beside the watch.

@@ -5,12 +5,107 @@
         "properties": {},
         "type": "object"
       },
+      "AccountBudget": {
+        "properties": {
+          "limits": {
+            "items": {
+              "$ref": "#/components/schemas/AccountLimit"
+            },
+            "type": "array"
+          },
+          "nickname": {
+            "type": "string"
+          },
+          "reports": {
+            "items": {
+              "$ref": "#/components/schemas/AccountReport"
+            },
+            "type": "array"
+          },
+          "throttled": {
+            "type": "boolean"
+          },
+          "throttledUntil": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AccountLimit": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "resetsAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "usedPercent": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "AccountReport": {
+        "properties": {
+          "harnesses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "lastSeen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "limits": {
+            "items": {
+              "$ref": "#/components/schemas/ReportedLimit"
+            },
+            "type": "array"
+          },
+          "live": {
+            "type": "boolean"
+          },
+          "runner": {
+            "type": "string"
+          },
+          "throttled": {
+            "type": "boolean"
+          },
+          "throttledUntil": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "AcknowledgeDirectiveRequest": {
         "properties": {
           "requestId": {
             "type": "string"
           },
           "session": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Budget": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/components/schemas/AccountBudget"
+            },
+            "type": "array"
+          },
+          "planeTime": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "project": {
             "type": "string"
           }
         },
@@ -68,6 +163,72 @@
           "leaseEpoch": {
             "description": "64-bit unsigned integer (string-encoded)",
             "format": "uint64",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "DraftTicketRequest": {
+        "properties": {
+          "acceptanceCriteria": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "blockedBy": {
+            "items": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "components": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "etag": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mintswarmLabel": {
+            "type": "boolean"
+          },
+          "nonGoals": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "string"
+          },
+          "parentIssue": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "problem": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          },
+          "suggestedApproach": {
+            "type": "string"
+          },
+          "title": {
             "type": "string"
           }
         },
@@ -868,8 +1029,41 @@
         },
         "type": "object"
       },
+      "ReportedLimit": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "reset": {
+            "type": "boolean"
+          },
+          "resetsAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "usedPercent": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
       "Revoked": {
         "properties": {},
+        "type": "object"
+      },
+      "SearchTicketsResponse": {
+        "properties": {
+          "nextPageToken": {
+            "type": "string"
+          },
+          "tickets": {
+            "items": {
+              "$ref": "#/components/schemas/Ticket"
+            },
+            "type": "array"
+          }
+        },
         "type": "object"
       },
       "StageRun": {
@@ -973,6 +1167,168 @@
         },
         "type": "object"
       },
+      "SubmitTicketRequest": {
+        "properties": {
+          "etag": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Ticket": {
+        "properties": {
+          "components": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "ITEM_KIND_UNSPECIFIED",
+              "ITEM_KIND_DESIGN",
+              "ITEM_KIND_PLAN",
+              "ITEM_KIND_IMPLEMENTATION",
+              "ITEM_KIND_GOAL",
+              "ITEM_KIND_IDEA"
+            ],
+            "type": "string"
+          },
+          "number": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "openState": {
+            "enum": [
+              "ITEM_STATE_UNSPECIFIED",
+              "ITEM_STATE_OPEN",
+              "ITEM_STATE_CLOSED",
+              "ITEM_STATE_GONE",
+              "ITEM_STATE_UNKNOWN"
+            ],
+            "type": "string"
+          },
+          "shortTitle": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LifecycleState"
+          },
+          "title": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "TicketDraft": {
+        "properties": {
+          "acceptanceCriteria": {
+            "items": {
+              "$ref": "#/components/schemas/UntrustedText"
+            },
+            "type": "array"
+          },
+          "blockedBy": {
+            "items": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "components": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "etag": {
+            "type": "string"
+          },
+          "issue": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mintswarmLabel": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "nonGoals": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "parent": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "problem": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "requester": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "TICKET_DRAFT_STATE_UNSPECIFIED",
+              "TICKET_DRAFT_STATE_DRAFT",
+              "TICKET_DRAFT_STATE_SUBMITTING",
+              "TICKET_DRAFT_STATE_SUBMITTED"
+            ],
+            "type": "string"
+          },
+          "suggestedApproach": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "title": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "TicketFinding": {
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "TimedOut": {
         "properties": {},
         "type": "object"
@@ -988,6 +1344,20 @@
           },
           "truncated": {
             "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "ValidateTicketResponse": {
+        "properties": {
+          "draft": {
+            "$ref": "#/components/schemas/TicketDraft"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/TicketFinding"
+            },
+            "type": "array"
           }
         },
         "type": "object"
@@ -1293,6 +1663,52 @@
           }
         },
         "summary": "ListProjects",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/budget": {
+      "get": {
+        "operationId": "ObserveService.GetBudget",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Budget"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "GetBudget",
         "tags": [
           "ObserveService"
         ]
@@ -2201,11 +2617,348 @@
           "ObserveService"
         ]
       }
+    },
+    "/v1/{name=projects/*/ticketDrafts/*}:submit": {
+      "post": {
+        "operationId": "IntakeService.SubmitTicket",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitTicketRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketDraft"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "SubmitTicket",
+        "tags": [
+          "IntakeService"
+        ]
+      }
+    },
+    "/v1/{name=projects/*/ticketDrafts/*}:update": {
+      "post": {
+        "operationId": "IntakeService.DraftTicket_2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftTicketRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketDraft"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "DraftTicket",
+        "tags": [
+          "IntakeService"
+        ]
+      }
+    },
+    "/v1/{name=projects/*/ticketDrafts/*}:validate": {
+      "get": {
+        "operationId": "IntakeService.ValidateTicket",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidateTicketResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ValidateTicket",
+        "tags": [
+          "IntakeService"
+        ]
+      }
+    },
+    "/v1/{parent=projects/*}/ticketDrafts": {
+      "post": {
+        "operationId": "IntakeService.DraftTicket",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "parent",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftTicketRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketDraft"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "DraftTicket",
+        "tags": [
+          "IntakeService"
+        ]
+      }
+    },
+    "/v1/{parent=projects/*}/tickets:search": {
+      "get": {
+        "operationId": "IntakeService.SearchTickets",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "parent",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kinds",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "ITEM_KIND_UNSPECIFIED",
+                  "ITEM_KIND_DESIGN",
+                  "ITEM_KIND_PLAN",
+                  "ITEM_KIND_IMPLEMENTATION",
+                  "ITEM_KIND_GOAL",
+                  "ITEM_KIND_IDEA"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "states",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "open",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "components",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchTicketsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "SearchTickets",
+        "tags": [
+          "IntakeService"
+        ]
+      }
     }
   },
   "tags": [
     {
       "name": "ControlService"
+    },
+    {
+      "name": "IntakeService"
     },
     {
       "name": "ObserveService"

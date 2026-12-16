@@ -646,3 +646,77 @@ export function directivePending(fields: Partial<WatchEventJson> = {}): WatchEve
     ...fields,
   };
 }
+
+/** The plane's `plane.item_changed` event on issue 7, shaped as `crates/core/src/watch/item_events.rs` builds it. */
+export function itemChanged(fields: Partial<WatchEventJson> = {}): WatchEventJson {
+  return {
+    id: "0190a5e8-0000-7000-8000-00000000000e",
+    cursor: "epoch.14",
+    kind: "plane.item_changed",
+    subject: { repository: "example/project", itemKind: "ITEM_KIND_ISSUE", number: "7" },
+    actor: { type: "ACTOR_TYPE_PLANE", class: "ACTOR_CLASS_PLANE" },
+    summary: "plane.item_changed example/project#7",
+    planeItemChanged: {},
+    ...fields,
+  };
+}
+
+/**
+ * The plane's `plane.pull_changed` event on pull request 12, linked to issue 7, shaped as
+ * `crates/core/src/watch/item_events.rs` builds it.
+ */
+export function pullChanged(fields: Partial<WatchEventJson> = {}): WatchEventJson {
+  return {
+    id: "0190a5e8-0000-7000-8000-00000000000f",
+    cursor: "epoch.15",
+    kind: "plane.pull_changed",
+    subject: { repository: "example/project", itemKind: "ITEM_KIND_PULL_REQUEST", number: "12" },
+    actor: { type: "ACTOR_TYPE_PLANE", class: "ACTOR_CLASS_PLANE" },
+    summary: "plane.pull_changed example/project#12",
+    planePullChanged: { item: { repository: "example/project", number: "7" } },
+    ...fields,
+  };
+}
+
+/** The row every `plane.job_changed` test event comes from. */
+const JOB_ROW = {
+  jobId: "42",
+  itemSeq: "0193a1b2-0000-7000-8000-000000000004",
+  logKind: "priority_changed",
+} as const;
+
+/**
+ * The plane's `plane.job_changed` event for implement job 42 on issue 7, shaped as
+ * `crates/core/src/watch/job_changed.rs` builds it.
+ */
+export function jobChanged(fields: Partial<WatchEventJson> = {}): WatchEventJson {
+  return {
+    id: "0190a5e8-0000-7000-8000-000000000010",
+    cursor: "epoch.16",
+    kind: "plane.job_changed",
+    subject: {
+      repository: "example/project",
+      itemKind: "ITEM_KIND_ISSUE",
+      number: "7",
+      url: "https://github.com/example/project/issues/7",
+      jobId: "42",
+    },
+    actor: { type: "ACTOR_TYPE_PLANE", class: "ACTOR_CLASS_PLANE" },
+    attributes: { job_kind: "JOB_KIND_IMPLEMENT", log_kind: "priority_changed" },
+    summary: "plane.job_changed example/project#7 JOB_KIND_IMPLEMENT priority_changed",
+    planeJobChanged: JOB_ROW,
+    ...fields,
+  };
+}
+
+/** A `plane.job_changed` event for a sweep job, whose subject names the job and no work item. */
+export function keylessJobChanged(fields: Partial<WatchEventJson> = {}): WatchEventJson {
+  return jobChanged({
+    id: "0190a5e8-0000-7000-8000-000000000011",
+    cursor: "epoch.17",
+    subject: { itemKind: "ITEM_KIND_NONE", jobId: "42" },
+    attributes: { job_kind: "JOB_KIND_SWEEP", log_kind: "priority_changed" },
+    summary: "plane.job_changed 42 JOB_KIND_SWEEP priority_changed",
+    ...fields,
+  });
+}

@@ -8,10 +8,11 @@ import "mintswarm/runner/v1/events.proto";
 import "mintswarm/watch/v1/github.proto";
 
 // The resources of the Control API (design #578, §5 and §6): the projects,
-// their items and pull requests, the plane's jobs and stage runs, the
-// directives of the session executors (design #577, §5), and the open
-// warnings (design #1892, §5), as the `ObserveService` reads and the
-// `ControlService` calls return them.
+// their items and pull requests, the plane's jobs and stage runs, the budget
+// of the harness accounts the runners use (design #1892, §4), the directives
+// of the session executors (design #577, §5), and the open warnings (design
+// #1892, §5), as the `ObserveService` reads and the `ControlService` calls
+// return them.
 //
 // Resource names follow `projects/{project}`,
 // `projects/{project}/items/{number}`,
@@ -352,6 +353,97 @@ message StageRun {
   google.protobuf.Timestamp ended_at = 9;
   // How the attempt ended; unset while it runs.
   mintswarm.runner.v1.AttemptOutcomeKind outcome = 10;
+}
+
+// What is left of the harness accounts a project's runners use (design
+// #1892, §4), as the runners last reported it. The plane polls no provider:
+// a figure is as old as the runner's last report of it, and no field says
+// how old that is.
+message Budget {
+  // The project id.
+  string project = 1;
+  // The plane's clock when it read the budget. `live`, `throttled` and
+  // `reset` are judged on this time.
+  google.protobuf.Timestamp plane_time = 2;
+  // The accounts: the named ones by nickname, then each runner that names no
+  // account, by runner id. Empty when no runner of the project that is
+  // registered and not revoked has connected, so the plane has no figures
+  // for the project. That does not mean "unlimited" or "0 % used".
+  repeated AccountBudget accounts = 3;
+}
+
+// What is known of one harness account's remaining use.
+message AccountBudget {
+  // The account nickname the runners name. Empty for one runner that names
+  // none: two such runners may use different accounts, so each is an entry
+  // of its own.
+  string nickname = 1;
+  // The account's usage limits, by name. Empty when its runners have
+  // reported none: an API-key account has none, and a runner may not have
+  // seen a figure yet. That does not mean "unlimited" or "0 % used".
+  repeated AccountLimit limits = 2;
+  // Whether a throttle reported for the account is in force. It holds only
+  // the runner that reported it: the plane does not pause the account.
+  bool throttled = 3;
+  // When the last of the throttles in force ends; unset while `throttled` is
+  // false, and when one of them has no known end.
+  google.protobuf.Timestamp throttled_until = 4;
+  // What each runner reported of the account, by runner id.
+  repeated AccountReport reports = 5;
+}
+
+// One usage limit of an account.
+message AccountLimit {
+  // The limit's name, as the harness gives it.
+  string name = 1;
+  // At least this share is used, in percent: use only rises until a limit
+  // resets, so an old figure is a lower bound. Unset when it is not known:
+  // every figure for the limit has reset, is unreadable, or has no reset
+  // time and comes from a runner that is no longer live. That does not mean
+  // "unlimited" or "0 % used".
+  optional double used_percent = 2;
+  // When the limit resets, from the same report as `used_percent`; unset when
+  // that report holds no readable time, even if another report does. While
+  // `used_percent` is unset, the latest time any report gives, which may have
+  // passed; unset when none gives a readable one.
+  google.protobuf.Timestamp resets_at = 3;
+}
+
+// What one runner last reported of an account.
+message AccountReport {
+  // The runner's id.
+  string runner = 1;
+  // The ids of the runner's harnesses, sorted. With more than one, the plane
+  // cannot say which of them a limit belongs to.
+  repeated string harnesses = 2;
+  // Whether the runner is connected and was seen recently enough to be given
+  // work.
+  bool live = 3;
+  // When the plane last heard from the runner. It is not the age of a
+  // figure, which the plane does not know.
+  google.protobuf.Timestamp last_seen = 4;
+  // The limits as the runner reported them, by name. Empty when it reported
+  // none.
+  repeated ReportedLimit limits = 5;
+  // Whether the throttle the runner reported is in force.
+  bool throttled = 6;
+  // When that throttle ends; unset while `throttled` is false, and for a
+  // throttle with no known end.
+  google.protobuf.Timestamp throttled_until = 7;
+}
+
+// One usage limit as a runner reported it.
+message ReportedLimit {
+  // The limit's name, as the harness gives it.
+  string name = 1;
+  // The share used, in percent, when the runner's harness last gave it; unset
+  // when the report holds no number.
+  optional double used_percent = 2;
+  // When the limit resets; unset when the report holds no readable time.
+  google.protobuf.Timestamp resets_at = 3;
+  // Whether `resets_at` has passed, so that the figure is out of date and
+  // does not count for the account.
+  bool reset = 4;
 }
 
 // Whether a directive is offered or held.

@@ -18,6 +18,7 @@ import {
   ObserveService,
 } from "@gen/mintswarm/control/v1/observe_pb";
 import {
+  BudgetSchema,
   FieldDriftFinding,
   ItemSchema,
   JobSchema,
@@ -122,6 +123,30 @@ const CASES: Record<string, ToolCase> = {
     args: { job: "42" },
     answer: { value: create(JobSchema, { job: "42", project: "mintswarm", attempts: 2 }) },
   },
+  get_budget: {
+    method: "getBudget",
+    args: { project: "mintswarm" },
+    answer: {
+      value: create(BudgetSchema, {
+        project: "mintswarm",
+        planeTime: { seconds: 1_797_422_400n },
+        accounts: [
+          {
+            nickname: "work",
+            limits: [{ name: "five_hour", usedPercent: 0 }, { name: "seven_day" }],
+            reports: [
+              {
+                runner: "r1",
+                harnesses: ["claude"],
+                live: true,
+                limits: [{ name: "five_hour", usedPercent: 0 }, { name: "seven_day" }],
+              },
+            ],
+          },
+        ],
+      }),
+    },
+  },
   list_runs: {
     method: "listStageRuns",
     args: { project: "mintswarm", item: 1822, kinds: ["JOB_KIND_ANALYSE"], running: false },
@@ -209,7 +234,7 @@ describe("the console MCP against a scripted ObserveService", () => {
   it("lists the observe tools and the directive tools, each with an object input schema", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).sort()).toEqual(
-      [...Object.keys(CASES), ...DIRECTIVE_TOOL_NAMES].sort(),
+      [...Object.keys(CASES), "tail_events", ...DIRECTIVE_TOOL_NAMES].sort(),
     );
     for (const tool of tools) {
       expect(tool.inputSchema.type).toBe("object");
@@ -217,7 +242,7 @@ describe("the console MCP against a scripted ObserveService", () => {
       expect(tool.description).toMatch(
         DIRECTIVE_TOOL_NAMES.includes(tool.name)
           ? /(Observe|Control)Service\./
-          : /ObserveService\./,
+          : /(Observe|Watch)Service\./,
       );
     }
   });
@@ -246,6 +271,19 @@ describe("the console MCP against a scripted ObserveService", () => {
       );
     },
   );
+
+  it("keeps a reported 0 % apart from a share that is not known", async () => {
+    const budget = CASES["get_budget"];
+    expect(budget).toBeDefined();
+    if (budget !== undefined) {
+      fake.answers.set(budget.method, budget.answer);
+    }
+    const result = await call("get_budget", { project: "mintswarm" });
+    expect(JSON.parse(result.text)).toMatchObject({
+      accounts: [{ limits: [{ name: "five_hour", used_percent: 0 }, { name: "seven_day" }] }],
+    });
+    expect(result.text.match(/"used_percent"/g)).toHaveLength(2);
+  });
 
   it("reads a call with no arguments as an empty request", async () => {
     const result = await call("list_projects");

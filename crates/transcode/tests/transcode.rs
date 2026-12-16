@@ -9,11 +9,11 @@ use std::net::SocketAddr;
 use mintswarm_proto::control::v1::observe_service_client::ObserveServiceClient;
 use mintswarm_proto::control::v1::observe_service_server::{ObserveService, ObserveServiceServer};
 use mintswarm_proto::control::v1::{
-    GetItemRequest, GetJobRequest, GetPullRequest, Item, ItemKind, ItemState, Job,
-    ListDirectivesRequest, ListDirectivesResponse, ListItemsRequest, ListItemsResponse,
-    ListJobsRequest, ListJobsResponse, ListProjectsRequest, ListProjectsResponse, ListPullsRequest,
-    ListPullsResponse, ListStageRunsRequest, ListStageRunsResponse, ListWarningsRequest,
-    ListWarningsResponse, Pull,
+    Budget, GetBudgetRequest, GetItemRequest, GetJobRequest, GetPullRequest, Item, ItemKind,
+    ItemState, Job, ListDirectivesRequest, ListDirectivesResponse, ListItemsRequest,
+    ListItemsResponse, ListJobsRequest, ListJobsResponse, ListProjectsRequest,
+    ListProjectsResponse, ListPullsRequest, ListPullsResponse, ListStageRunsRequest,
+    ListStageRunsResponse, ListWarningsRequest, ListWarningsResponse, Pull,
 };
 use mintswarm_transcode::{ApiInfo, HEALTH_PATHS, OPENAPI_PATH, Transcoder, openapi};
 use prost_reflect::DynamicMessage;
@@ -127,6 +127,13 @@ impl ObserveService for TestObserve {
         &self,
         _request: Request<ListStageRunsRequest>,
     ) -> Result<Response<ListStageRunsResponse>, Status> {
+        Err(Status::unimplemented("not in the test"))
+    }
+
+    async fn get_budget(
+        &self,
+        _request: Request<GetBudgetRequest>,
+    ) -> Result<Response<Budget>, Status> {
         Err(Status::unimplemented("not in the test"))
     }
 
