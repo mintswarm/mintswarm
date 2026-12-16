@@ -3,24 +3,48 @@
 //!
 //! A shell command is first read by [`lex`] into simple commands or [`Unclassified`], and a
 //! [`ShellMatcher`] takes only what was read. A [`PathGlob`] matches a [`WorktreePath`].
+//!
+//! [`build_policy`] builds the [`Policy`] of a project's agents from their capabilities, the
+//! [`Ceiling`] and the grant files, and [`Policy::decide`] judges one tool call against it.
+//! Nothing here does I/O: the caller reads the documents and resolves the paths.
 
+mod build;
+mod call;
+mod ceiling;
+mod decide;
 mod glob;
 mod lexer;
 mod matcher;
+mod policy;
+mod rule;
 mod shell;
 
+pub use build::{BuildError, BuildProblem, DeclaredCapabilities, PolicyBuild, build_policy};
+pub use call::{
+    CommandDigest, CommandReading, Harness, ItemRule, ItemRuleTarget, ResolvedPath, SearchUse,
+    ShellUse, ToolCall, ToolInput, received_command,
+};
+pub use ceiling::{Ceiling, Network};
+pub use decide::{AskReason, Decision, Step, Trace};
 pub use glob::{PathGlob, WorktreePath};
 pub use lexer::{
     Redirection, RedirectionOperator, ShellCommands, SimpleCommand, Unclassified, Word, lex,
 };
 pub use matcher::{BadMatcher, Matcher};
+pub use policy::{AgentPolicy, AllowConflict, DenyRule, Policy, PolicyRule};
+pub use rule::{CeilingFile, Effect, GrantFile, Rule, RuleSource, UnreadableFile};
 pub use shell::ShellMatcher;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use crate::names::named_enum;
 
 named_enum! {
     /// A kind of action a pipeline agent may take. The runner maps each one to the harness's
     /// tools.
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
     pub enum Capability {
         /// Read files in the worktree.
         Read => "read",
