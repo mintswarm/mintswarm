@@ -63,6 +63,19 @@ macro_rules! frame_of_run {
     };
 }
 
+/// Whether resource `s` is owned by a frame of the fenced run `$5`, or by the work item of that
+/// run, `r`.
+macro_rules! resource_of_run {
+    () => {
+        concat!(
+            "((s.owner_kind = 'frame' AND EXISTS (SELECT 1 FROM mintswarm.run_frames g ",
+            "WHERE g.frame_id = s.owner_frame AND g.run_id = $5::uuid)) ",
+            "OR (s.owner_kind = 'work_item' AND s.project_id = r.project_id ",
+            "AND s.issue = r.issue))"
+        )
+    };
+}
+
 /// Inserts run `$5` of the project `$1` and issue `$6`, when the ownership key `$1` to `$4` has
 /// no owning run: `$7` the pipeline, `$8` the definitions digest, `$9` the program's sha256,
 /// `$10` the trigger kind, `$11` the trigger subject, `$12` the lineage, `$13` the origin run
@@ -242,22 +255,39 @@ pub(super) const INSERT_RESOURCE: &str = concat!(
 );
 
 /// Moves resource `$7` to the owner of kind `$8`: frame `$9` of the fenced run, interaction job
-/// `$10`, or the work item. It moves only when a frame of the run owns it, or the run's work
-/// item does.
+/// `$10`, or the work item. It moves when a frame of the run owns it, or the run's work item
+/// does. It also moves from an interaction to a frame of the run, when the run created it.
+///
+/// - The interaction is not checked: the caller makes this move in the transaction that ends or
+///   deletes the interaction.
+/// - A work item's resource that another run created can be given to an interaction, but the run
+///   that gave it cannot take it back.
 pub(super) const MOVE_RESOURCE: &str = concat!(
     run_fence!(),
     ", target AS (SELECT s.resource_id FROM mintswarm.run_resources s \
      JOIN mintswarm.pipeline_runs r ON r.run_id = $5::uuid \
-     WHERE s.resource_id = $7::uuid \
-     AND ((s.owner_kind = 'frame' AND EXISTS (SELECT 1 FROM mintswarm.run_frames g \
-     WHERE g.frame_id = s.owner_frame AND g.run_id = $5::uuid)) \
-     OR (s.owner_kind = 'work_item' AND s.project_id = r.project_id AND s.issue = r.issue)) \
-     AND ",
+     WHERE s.resource_id = $7::uuid AND (",
+    resource_of_run!(),
+    " OR (s.owner_kind = 'interaction' AND s.run_id = $5::uuid AND $8::text = 'frame')) AND ",
     frame_of_run!("9"),
     "), written AS (UPDATE mintswarm.run_resources s SET owner_kind = $8::text, \
      owner_frame = $9::uuid, owner_interaction = $10::bigint \
      FROM target t WHERE s.resource_id = t.resource_id AND EXISTS (SELECT 1 FROM owner) \
      RETURNING 1)",
+    fenced_flags!()
+);
+
+/// Deletes resource `$7`, when a frame of the fenced run owns it, or the run's work item does.
+/// It deletes only through the target and the owner, so a row the run may not retire is never
+/// deleted, not even until a rollback.
+pub(super) const RETIRE_RESOURCE: &str = concat!(
+    run_fence!(),
+    ", target AS (SELECT s.resource_id FROM mintswarm.run_resources s \
+     JOIN mintswarm.pipeline_runs r ON r.run_id = $5::uuid \
+     WHERE s.resource_id = $7::uuid AND ",
+    resource_of_run!(),
+    "), written AS (DELETE FROM mintswarm.run_resources s USING target t \
+     WHERE s.resource_id = t.resource_id AND EXISTS (SELECT 1 FROM owner) RETURNING 1)",
     fenced_flags!()
 );
 
@@ -345,6 +375,7 @@ const ALL: &[&str] = &[
     SET_VALIDITY,
     INSERT_RESOURCE,
     MOVE_RESOURCE,
+    RETIRE_RESOURCE,
     NEWEST_PENDING,
     INSERT_PENDING,
     DROP_PENDING,
@@ -362,8 +393,8 @@ const ALL: &[&str] = &[
 mod tests {
     use super::{
         ALL, DROP_PENDING, GRANT, INSERT_FRAME, INSERT_PENDING, INSERT_RESOURCE, INSERT_REVISION,
-        INSERT_RUN, MOVE_RESOURCE, RAISE_LIMIT, RELEASE, SET_COUNTER, SET_VALIDITY, UPDATE_FRAME,
-        UPDATE_RUN,
+        INSERT_RUN, MOVE_RESOURCE, RAISE_LIMIT, RELEASE, RETIRE_RESOURCE, SET_COUNTER,
+        SET_VALIDITY, UPDATE_FRAME, UPDATE_RUN,
     };
 
     /// The statements that stamp a row.
@@ -396,6 +427,7 @@ mod tests {
         SET_VALIDITY,
         INSERT_RESOURCE,
         MOVE_RESOURCE,
+        RETIRE_RESOURCE,
     ];
 
     /// The writes made for no run yet, or for the subject rather than a run.

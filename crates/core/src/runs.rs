@@ -25,9 +25,10 @@
 //!   the owner row no longer matches is [`PgRunsError::Fenced`], and a row the run may not
 //!   write or that is not there is [`PgRunsError::NotFound`]. Either rolls back.
 //! - **Resources.** A run writes the resources a frame of it owns, and those its work item
-//!   owns, whichever run created them, and moves them to a frame of it, an interaction job or
-//!   the work item. Writes from outside any run, the cancel path's rewind and an interaction's
-//!   release, are the engine's (#1250, #1253).
+//!   owns, whichever run created them: it moves them to a frame of it, an interaction job or
+//!   the work item, and retires them, which deletes their rows. It also moves a resource it
+//!   created from an interaction to a frame of it. Writes after a run has ended, the cancel
+//!   path's rewind and an interaction's release, are the engine's (#1250, #1253).
 //! - **Uninterpreted values.** Held resets, a run's trigger subject, a resource and a pending
 //!   event are JSON the store keeps as it was given.
 //!
@@ -464,8 +465,8 @@ pub enum PgRunsError {
     /// The fence's run does not own its key at its epoch.
     #[error("the run's ownership fence is stale")]
     Fenced,
-    /// The row written is not there, or is not the fenced run's to write, or the run ended
-    /// already and is ended again, or the revision a new one refers to is not there.
+    /// The row written or retired is not there, or is not the fenced run's to write or retire, or
+    /// the run ended already and is ended again, or the revision a new one refers to is not there.
     #[error(
         "the row written is not there or not the run's, or the revision it refers to is not there"
     )]
@@ -1493,7 +1494,13 @@ impl PgRuns {
     }
 
     /// Moves `resource` to `owner`, when a frame of the fenced run or the run's work item owns
-    /// it; a frame owner must be a frame of the run.
+    /// it; a frame owner must be a frame of the run. A resource that an interaction owns moves
+    /// only to a frame of the run, and only when the run created it. That move has two limits:
+    ///
+    /// - The store does not check the interaction. The caller makes the move in the transaction
+    ///   that ends or deletes it, since one that is still open would lose its resource.
+    /// - A work item's resource that another run created can be given to an interaction, but the
+    ///   run that gave it cannot take it back.
     pub async fn move_resource(
         &self,
         fence: &RunFence,
@@ -1519,6 +1526,28 @@ impl PgRuns {
             &columns.with(&[&resource.0, &kind, &frame, &interaction]),
         )
         .await
+    }
+
+    /// Retires `resource`: deletes its row, when a frame of the fenced run or the run's work item
+    /// owns it, whichever run created it. Any other resource, such as one an interaction owns, is
+    /// [`PgRunsError::NotFound`] and stays.
+    pub async fn retire_resource(
+        &self,
+        fence: &RunFence,
+        resource: ResourceId,
+    ) -> Result<(), PgRunsError> {
+        self.locked(async |tx| Self::retire_resource_in(tx, fence, resource).await)
+            .await
+    }
+
+    /// [`PgRuns::retire_resource`] in the caller's `tx`.
+    pub(crate) async fn retire_resource_in(
+        tx: &LockedTx,
+        fence: &RunFence,
+        resource: ResourceId,
+    ) -> Result<(), PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        fenced(tx, sql::RETIRE_RESOURCE, &columns.with(&[&resource.0])).await
     }
 
     /// The resources of the work item of `project` and `issue`, by id.

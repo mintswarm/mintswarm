@@ -1055,6 +1055,137 @@ async fn a_work_item_resource_of_another_run_is_moved() {
     assert_eq!(moved.owner, ResourceOwner::Frame(second_frame));
 }
 
+/// The stored resources of [`ISSUE`].
+async fn resources(runs: &PgRuns) -> Vec<mintswarm_core::runs::ResourceRow> {
+    runs.resources(&ProjectId(PROJECT.into()), IssueNumber(ISSUE))
+        .await
+        .expect("the resources read")
+}
+
+/// Records a `label` resource that `owner` owns.
+async fn labelled(runs: &PgRuns, fence: &RunFence, owner: ResourceOwner) -> ResourceId {
+    runs.insert_resource(
+        fence,
+        &NewResource {
+            effect: "label".into(),
+            resource: json!({"label": "l"}),
+            owner,
+        },
+    )
+    .await
+    .expect("the resource is recorded")
+}
+
+/// Covers `retire_resource` under a stale fence too, which `fenced_writes` leaves out.
+#[tokio::test]
+async fn a_retired_resource_is_gone() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let (_, first) = admitted(&runs, "implement").await;
+    let inherited = labelled(&runs, &first, ResourceOwner::WorkItem).await;
+    runs.release(&first).await.expect("the first run releases");
+
+    let (_, fence, frame) = run_with_frame(&runs).await;
+    let framed = labelled(&runs, &fence, ResourceOwner::Frame(frame)).await;
+    let items = labelled(&runs, &fence, ResourceOwner::WorkItem).await;
+    let kept = labelled(&runs, &fence, ResourceOwner::Frame(frame)).await;
+
+    let wrong_epoch = RunFence {
+        epoch: LeaseEpoch(1),
+        ..fence.clone()
+    };
+    let before = dump(&admin).await;
+    for stale in [&first, &wrong_epoch] {
+        for resource in [inherited, framed, items] {
+            let result = runs.retire_resource(stale, resource).await;
+            assert!(matches!(result, Err(PgRunsError::Fenced)), "{result:?}");
+        }
+    }
+    assert_eq!(dump(&admin).await, before);
+
+    // A frame's resource goes, and a work item's, whichever run created it.
+    for resource in [framed, items, inherited] {
+        runs.retire_resource(&fence, resource)
+            .await
+            .expect("the resource is retired");
+        assert!(resources(&runs).await.iter().all(|row| row.id != resource));
+
+        let before = dump(&admin).await;
+        let again = runs.retire_resource(&fence, resource).await;
+        assert!(matches!(again, Err(PgRunsError::NotFound)), "{again:?}");
+        let stale = runs.retire_resource(&wrong_epoch, resource).await;
+        assert!(matches!(stale, Err(PgRunsError::Fenced)), "{stale:?}");
+        assert_eq!(dump(&admin).await, before);
+    }
+    let left: Vec<ResourceId> = resources(&runs).await.iter().map(|row| row.id).collect();
+    assert_eq!(left, vec![kept]);
+}
+
+#[tokio::test]
+async fn a_run_takes_back_the_resource_it_gave_an_interaction() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let interaction = ResourceOwner::Interaction(JobId("42".into()));
+    let (_, first, first_frame) = run_with_frame(&runs).await;
+    let other = labelled(&runs, &first, ResourceOwner::Frame(first_frame)).await;
+    runs.move_resource(&first, other, &interaction)
+        .await
+        .expect("the first run gives its resource to the interaction");
+    runs.release(&first).await.expect("the first run releases");
+
+    let (_, fence, frame) = run_with_frame(&runs).await;
+    let child = NewFrame {
+        parent: Some(frame),
+        ..root("root/1")
+    };
+    let child = runs
+        .insert_frame(&fence, &child)
+        .await
+        .expect("the frame is inserted");
+    let own = labelled(&runs, &fence, ResourceOwner::Frame(frame)).await;
+    let mut expected = resources(&runs)
+        .await
+        .into_iter()
+        .find(|row| row.id == own)
+        .expect("the resource is stored");
+    runs.move_resource(&fence, own, &interaction)
+        .await
+        .expect("the run gives its resource to the interaction");
+
+    let before = dump(&admin).await;
+    // The creating run takes it back to a frame of its own only.
+    for owner in [
+        ResourceOwner::Frame(first_frame),
+        ResourceOwner::WorkItem,
+        ResourceOwner::Interaction(JobId("43".into())),
+    ] {
+        let result = runs.move_resource(&fence, own, &owner).await;
+        assert!(
+            matches!(result, Err(PgRunsError::NotFound)),
+            "to {owner:?} gave {result:?}"
+        );
+    }
+    // What another run created and gave is not this run's to take, nor the released run's.
+    let result = runs
+        .move_resource(&fence, other, &ResourceOwner::Frame(frame))
+        .await;
+    assert!(matches!(result, Err(PgRunsError::NotFound)), "{result:?}");
+    let result = runs
+        .move_resource(&first, other, &ResourceOwner::Frame(first_frame))
+        .await;
+    assert!(matches!(result, Err(PgRunsError::Fenced)), "{result:?}");
+    assert_eq!(dump(&admin).await, before);
+
+    expected.owner = ResourceOwner::Frame(child);
+    runs.move_resource(&fence, own, &expected.owner)
+        .await
+        .expect("the run takes its resource back");
+    let back = resources(&runs)
+        .await
+        .into_iter()
+        .find(|row| row.id == own)
+        .expect("the resource is stored");
+    assert_eq!(back, expected);
+}
+
 #[tokio::test]
 async fn owner_is_granted_and_released() {
     let (_db, _queue, runs, _admin) = setup().await;
