@@ -76,6 +76,10 @@ fn text_outside_the_glob_language_is_refused() {
         ("***", B::PartialDoubleStar),
         ("a/**.rs", B::PartialDoubleStar),
         ("a\\*", B::Backslash),
+        ("a\0b", B::ControlCharacter),
+        ("src/**\r", B::ControlCharacter),
+        ("a\nb", B::ControlCharacter),
+        ("a\tb", B::ControlCharacter),
     ] {
         assert_eq!(PathGlob::parse(text), Err(reason), "{text:?}");
     }

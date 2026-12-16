@@ -17,7 +17,7 @@ named_enum! {
     pub enum BadMatcher {
         /// No token, or an empty glob.
         Empty => "empty matcher",
-        /// A control character other than a quoted tab or newline.
+        /// A control character. In a shell matcher, a quoted tab or newline is literal.
         ControlCharacter => "control character",
         /// Shell: an unquoted `*`, `?` or `[`; tokens are literal.
         Glob => "unquoted glob character",

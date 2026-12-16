@@ -143,7 +143,7 @@ Forms the two shells read differently include text glued to `>&-`, a number of t
 - A deny matches when any simple command matches, whatever its redirections. Glob words after a prefix's tokens do not matter either: a deny on `git push` matches `git push 2>&1` and `git push origin *`.
 - Neither matches an `Unclassified` command. A matcher that names such a form, such as `sudo` or `bash -c`, is valid but matches no command. As a ceiling deny it still counts in the raw-allow test ([Permission requests](#permission-requests)).
 
-**Path globs** (`read`, `search`, `edit`) are relative to the worktree root. `**` is a whole segment matching zero or more segments, and `*` and `?` match within one segment, a leading dot included. So `src/**` also matches `src`, and `**/.env` matches `.env`. There are no classes, braces, backslashes, empty, `.` or `..` segments, leading `/`, or `**` as part of a segment. A glob is matched against a normalised path. Path grants are deny only. In tree, the permission tree's own files match `<L>/permissions/**/*.yaml`, where `<L>` is the location path.
+**Path globs** (`read`, `search`, `edit`) are relative to the worktree root. `**` is a whole segment matching zero or more segments, and `*` and `?` match within one segment, a leading dot included. So `src/**` also matches `src`, and `**/.env` matches `.env`. There are no classes, braces, backslashes, control characters, empty, `.` or `..` segments, leading `/`, or `**` as part of a segment. A glob is matched against a normalised path. Path grants are deny only. In tree, the permission tree's own files match `<L>/permissions/**/*.yaml`, where `<L>` is the location path.
 
 **Canonical forms.**
 

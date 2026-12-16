@@ -50,6 +50,9 @@ impl PathGlob {
         if text.is_empty() {
             return Err(BadMatcher::Empty);
         }
+        if text.contains(char::is_control) {
+            return Err(BadMatcher::ControlCharacter);
+        }
         if text.starts_with('/') {
             return Err(BadMatcher::AbsolutePath);
         }
