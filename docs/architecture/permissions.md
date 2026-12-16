@@ -2,18 +2,19 @@
 
 Each pipeline agent declares agent capabilities within a ceiling that the maintainers own at the definitions location. Permission grants refine those capabilities, one file per rule, at the settings location. The runner decides every tool call against the policy built from them. A shell use that no rule settles becomes a permission request, an interaction job that suspends the attempt until a person answers it. mintswarm changes a location only through PRs bound to a person: the keeper reports the advisory settings check on every PR into a branch that holds a location, and never merges its own PRs while that check fails, so mintswarm cannot change the ceiling. People's own merges are never blocked. This document describes the homes, agent capabilities, the ceiling, permission grants and their matchers, the effective policy, the pinned policy, interception for Claude Code and Codex, permission requests, change authorisations and the two change flows, the settings check, the keeper's merge rule, the post-merge check and protection. The design is [#630](https://github.com/mintswarm/mintswarm/issues/630), §§1–13; the locations themselves are described in [The project record](projects.md#the-record) and [The project's trackers](project-trackers.md#the-settings-location), and the loader in [Pipelines](pipelines.md).
 
-**Status.** The four capability names, the `capabilities` key of a stage file's frontmatter and the runner's mapping of capabilities to Claude Code tools are built, in [`crates/runner/src/harness/render.rs`](../../crates/runner/src/harness/render.rs) and [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs). Everything else is planned, and each section names the issue that builds it.
+**Status.** The four capability names, the shell lexer and the matchers are built, in [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs). The `capabilities` key of a stage file's frontmatter and the runner's mapping of capabilities to Claude Code tools are built, in [`crates/runner/src/harness/render.rs`](../../crates/runner/src/harness/render.rs) and [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs). Everything else is planned, and each section names the issue that builds it.
 
 ## Where it lives
 
 Built:
 
-- [`crates/runner/src/harness/render.rs`](../../crates/runner/src/harness/render.rs): `Capability` and the stage frontmatter reader.
+- [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs), `domain::permissions`: `Capability`, the shell lexer, matchers, canonical forms, cover and rule file names.
+- [`crates/runner/src/harness/render.rs`](../../crates/runner/src/harness/render.rs): the stage frontmatter reader.
 - [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs): `tools`, the mapping of each capability to Claude Code tools.
 
 Planned:
 
-- `domain::permissions` in `crates/domain`: `Capability`, moved there, the shell lexer, matchers, canonical forms, cover and rule file names ([#1857](https://github.com/mintswarm/mintswarm/issues/1857)); the ceiling, rule and policy types, `build_policy` and `Policy::decide` ([#1858](https://github.com/mintswarm/mintswarm/issues/1858)).
+- In `domain::permissions`: the ceiling, rule and policy types, `build_policy` and `Policy::decide` ([#1858](https://github.com/mintswarm/mintswarm/issues/1858)).
 - The schemas under `api/schemas/permissions/v1/` ([#1858](https://github.com/mintswarm/mintswarm/issues/1858)).
 - The stage frontmatter reader, moved into `crates/config` ([#1860](https://github.com/mintswarm/mintswarm/issues/1860)).
 - The ceiling and permission tree homes in `crates/config/src/homes.rs`, and `LocationReader::list` ([#1859](https://github.com/mintswarm/mintswarm/issues/1859)).
@@ -68,7 +69,7 @@ The tools `BashOutput`, `KillShell` and `MultiEdit` are planned with [#1870](htt
 
 - **The agent key** (planned, [#1585](https://github.com/mintswarm/mintswarm/issues/1585)). `agents.<name>.capabilities` is a list of capability names, empty when absent; an unknown name or a duplicate is a phase 1 schema error. Once [#1415](https://github.com/mintswarm/mintswarm/issues/1415) lands, the agent key is the only source, and the policy switches to it.
 - **The interim source** (planned, [#1860](https://github.com/mintswarm/mintswarm/issues/1860)). Until then, the policy takes an agent's capabilities from its stage file's frontmatter, with the stage name as the agent name. The reader moves into `crates/config` with its rules kept, and goes away with `STAGE_FILES`.
-- **One type** (planned, [#1857](https://github.com/mintswarm/mintswarm/issues/1857)). `Capability` moves into `domain::permissions`.
+- **One type.** `Capability` in `domain::permissions` is the one type of the four names.
 - **The policy** (planned, [#1858](https://github.com/mintswarm/mintswarm/issues/1858)) gives each agent only the tools of the capabilities it declares, within the ceiling ([The effective policy](#the-effective-policy)).
 
 ## The ceiling
@@ -111,31 +112,37 @@ Deny wins: a deny from the ceiling, a deny grant or a deny item rule settles a u
 
 ## Matchers
 
-**Status** (planned, [#1857](https://github.com/mintswarm/mintswarm/issues/1857)).
+The matcher language is built in [`domain::permissions`](../../crates/domain/src/permissions.rs). What it refuses in a matcher's text is a `BadMatcher`.
 
 **File names.** A grant's file name is `<slug>--<hash>.yaml`:
 
-- the slug is the canonical matcher, lower-cased, with each run of characters outside `[a-z0-9]` replaced by `-`, the ends trimmed, and cut to 48 characters;
-- the hash is the first 12 hex digits of the sha256 of the canonical matcher, prefixed `=` when exact.
+- the slug is the canonical matcher, lower-cased, with each run of characters outside `[a-z0-9]` replaced by `-`, the ends trimmed, and then cut to 48 characters;
+- the hash is the first 12 hex digits of the sha256 of the canonical matcher, with `=` before the digits when exact.
+
+The prefix `git push` is in `git-push--c32f2b1a66f8.yaml`, and the exact `git push` in `git-push--=c32f2b1a66f8.yaml`.
 
 A file whose name does not match its matcher is refused. An allow and a deny for one matcher share a path.
 
 **The shell lexer** in `domain::permissions` reads a command as bash and zsh do, from POSIX Shell Command Language §2.3 and §2.10, and returns either simple commands or `Unclassified`:
 
-- **continuations:** a backslash-newline is removed first;
+- **continuations:** a backslash-newline is dropped outside single quotes, unless the backslash is itself quoted;
 - **quoting:** single quotes, double quotes and backslash, with a quoted flag per character;
-- **operators:** `;`, `&`, `|`, `&&`, `||` and newline split simple commands;
-- **redirections:** `<`, `>`, `>>`, `<&`, `>&`, `<>` and `>|`, each with an optional fd, are recorded per command;
-- **`Unclassified`** covers any unquoted or double-quoted `$` and backticks; `&>`, `&>>`, `|&`, `<(`, `>(` and `=(`; here-documents; `(`, `)`, `{`, `}`, `[[`, `]]` and `((`; brace expansion in a word; an unquoted `!`, and `~` or `#` at a word's start; a reserved word in command position and a leading assignment; an argv[0] containing `/`; a wrapper as argv[0] (`env`, `command`, `exec`, `builtin`, `eval`, `nohup`, `nice`, `time`, `timeout`, `xargs`, `sudo`, `doas`, or `sh`, `bash`, `zsh` or `dash` with `-c`); and anything the lexer cannot parse.
+- **operators:** `;`, `&`, `|`, `&&`, `||` and newline split simple commands, and a newline with no command before it is skipped;
+- **redirections:** `<`, `>`, `>>`, `<&`, `>&`, `<>` and `>|`, each with an optional fd of one digit, are recorded per command;
+- **`Unclassified`** covers any unquoted or double-quoted `$` and backticks; `&>`, `&>>`, `|&`, `<(`, `>(` and `=(`; here-documents; `(`, `)`, `{`, `}`, `[[`, `]]` and `((`; brace expansion in a word; an unquoted `!`, and `~` or `#` at a word's start; a reserved word in command position and a leading assignment; an argv[0] containing `/`; a wrapper as argv[0] (`env`, `command`, `exec`, `builtin`, `eval`, `nohup`, `nice`, `time`, `timeout`, `xargs`, `sudo`, `doas`, or `sh`, `bash`, `zsh` or `dash` with `-c`, also in a group such as `-lc`); every form that bash and zsh read differently; and anything the lexer cannot parse.
+
+Forms the two shells read differently include text glued to `>&-`, a number of two digits before a redirection, a number between two redirections as in `2>&1>f`, a subscript in the first word, zsh's `=ls`, `<1-5>` and `noglob`, and a continuation inside an operator. The lexer assumes the shells' default options, and no alias or function that replaces a command name ([Interception](#interception)).
 
 **Shell matching.**
 
-- Matcher tokens are literal. A token that would need an unquoted glob character is a `BadMatcher`.
+- Matcher text is read by its own rules: tokens separated by spaces and tabs, quoted as in a shell, and each taken literally. An unquoted glob character, operator, redirection, newline, parenthesis, brace or `!`, a `$` or backtick that is not literal, a continuation, an unfinished quote and a control character other than a quoted tab or newline are each a `BadMatcher`.
 - A command word with an unquoted `*`, `?` or `[` equals no token.
-- A prefix matcher matches one simple command, without redirections, whose argv starts with its tokens. An exact matcher matches one such command whose argv equals its tokens.
-- A deny matches when any simple command matches. It never matches an `Unclassified` command, and grants never allow one.
+- A prefix matcher matches a simple command whose argv starts with its tokens, and an exact matcher one whose argv equals them.
+- An allow matches only a command that is exactly one simple command, without redirections and without an unquoted glob character in any word.
+- A deny matches when any simple command matches, whatever its redirections. Glob words after a prefix's tokens do not matter either: a deny on `git push` matches `git push 2>&1` and `git push origin *`.
+- Neither matches an `Unclassified` command. A matcher that names such a form, such as `sudo` or `bash -c`, is valid but matches no command. As a ceiling deny it still counts in the raw-allow test ([Permission requests](#permission-requests)).
 
-**Path globs** (`read`, `search`, `edit`) are relative to the worktree root. `**` is a whole segment matching zero or more segments, and `*` and `?` match within one segment. There are no classes, braces, `.` or `..` segments, or leading `/`. Path grants are deny only. In tree, the permission tree's own files match `<L>/permissions/**/*.yaml`, where `<L>` is the location path.
+**Path globs** (`read`, `search`, `edit`) are relative to the worktree root. `**` is a whole segment matching zero or more segments, and `*` and `?` match within one segment, a leading dot included. So `src/**` also matches `src`, and `**/.env` matches `.env`. There are no classes, braces, backslashes, empty, `.` or `..` segments, leading `/`, or `**` as part of a segment. A glob is matched against a normalised path. Path grants are deny only. In tree, the permission tree's own files match `<L>/permissions/**/*.yaml`, where `<L>` is the location path.
 
 **Canonical forms.**
 
@@ -143,7 +150,7 @@ A file whose name does not match its matcher is refused. An allow and a deny for
 - **Globs:** repeated `**` segments collapse into one.
 - **Hashing:** a policy, a ceiling or a grant set is hashed in its RFC 8785 form.
 
-**Cover.** A covers B when every use B matches is matched by A. For prefixes, A's tokens are a prefix of B's; an exact matcher is covered by every prefix of its tokens; two prefixes overlap when one covers the other. For globs, B's language is included in A's, decided on their automata over characters with `/` as the separator.
+**Cover.** A covers B when every use B matches is matched by A. For prefixes, A's tokens are a prefix of B's; an exact matcher is covered by every prefix of its tokens; two prefixes overlap when one covers the other. For globs, B's language is included in A's, decided on their automata over characters with `/` as the separator. The decision follows at most 1,000,000 automaton states, and past that the answer is not covered. A shell and a path matcher never cover each other.
 
 **What a shell allow grants.** An allow for `cargo test` runs whatever `cargo test` executes. A deny stops only the forms it names: `git -C . push` gets past a deny on `git push`. Containment is [#550](https://github.com/mintswarm/mintswarm/issues/550)'s.
 
@@ -229,6 +236,8 @@ Phase 9 of the loader keeps its checks on the definitions, `CapabilityBeyondCeil
 - `--mcp-config <attempt>/mcp.json --strict-mcp-config`, for the job MCP only;
 - `--permission-prompt-tool mcp__mintswarm-job__permission_prompt`, a tool left out of the agent's tool list;
 - `--agents` with the agent inline, and `--append-system-prompt` with the project instructions.
+
+**The shell's state.** Either harness's shell starts with default options, and with no alias or function that replaces a command name, as the lexer assumes ([Matchers](#matchers)).
 
 Per-attempt launches come with [#1019](https://github.com/mintswarm/mintswarm/issues/1019). Until then, this project's per-job subagents run inside the maintainer's session, under its own settings.
 
