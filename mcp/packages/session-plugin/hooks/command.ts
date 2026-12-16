@@ -84,7 +84,7 @@ export const RELOAD = "msw-reload";
 
 /** What the command menu shows for the reload command. */
 export const RELOAD_DESCRIPTION =
-  "Reload the plugins, so the session MCP, the listener and this session's runner daemon come back on their newest builds.";
+  "Reload the plugins, so the session MCP and the listener come back on their newest builds; the shared runner daemon keeps running unless its binary was rebuilt.";
 
 /** The built-in command the reload command runs. */
 export const RELOAD_PLUGINS = "reload-plugins";

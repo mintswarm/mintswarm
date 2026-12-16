@@ -8,18 +8,13 @@ import { callDaemon, type DaemonOutcome } from "@mintswarm/job-mcp/daemon";
 import { errorLine } from "@mintswarm/job-mcp/errors";
 import { failedResult, recall, saveMemory, textResult } from "@mintswarm/job-mcp/server";
 import manifest from "../package.json" with { type: "json" };
-import type { ProcessIdentity } from "./marker.js";
 import { RunnerProcess, type RunnerPaths, type RunnerTimeouts } from "./runner.js";
 import { inputSchema, isToolName, noArgs, TOOLS, type ToolName } from "./tools.js";
 
-/**
- * The paths and the timeouts a session MCP runs its daemon with, and the identity of the process
- * it runs under, which its restart record names; without one, no record is written or read.
- */
-export type ServerOptions = RunnerPaths &
-  RunnerTimeouts & { readonly identity?: ProcessIdentity | undefined };
+/** The paths and the timeouts a session MCP runs the daemon with. */
+export type ServerOptions = RunnerPaths & RunnerTimeouts;
 
-/** A session MCP server and the daemon it owns. */
+/** A session MCP server and the lifecycle of the daemon its checkout's sessions share. */
 export interface SessionServer {
   readonly mcp: McpServer;
   readonly runner: RunnerProcess;
@@ -129,12 +124,12 @@ function serve(call: (name: string, raw: unknown) => Promise<CallToolResult>): M
 }
 
 /**
- * The session MCP server, which owns the daemon started from `options`: it starts, stops and
- * restarts it, reports its status, serves the project's facts, and makes unbound `save_memory`
+ * The session MCP server of the checkout `options` names: it starts, stops and restarts the
+ * daemon the checkout's sessions share, reports its status, serves the project's facts, and makes unbound `save_memory`
  * and `recall` calls.
  */
 export function createServer(options: ServerOptions): SessionServer {
-  const runner = new RunnerProcess(options, options, options.identity);
+  const runner = new RunnerProcess(options, options);
   return { mcp: serve((name, raw) => callTool(options, runner, name, raw)), runner };
 }
 

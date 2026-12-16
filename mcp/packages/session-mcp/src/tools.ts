@@ -11,18 +11,19 @@ export const noArgs = z.strictObject({});
 export const TOOLS = {
   runner_start: {
     description:
-      "Start the checkout's built runner daemon in build/runner/ and answer its status; answer the status of this session's daemon when it already runs.",
+      "Start the runner daemon the checkout's sessions share, from the checkout's built binary in build/runner/, and answer its status; answer the status of the daemon that already runs. It keeps running when this session reloads or ends.",
     args: noArgs,
     readOnly: false,
   },
   runner_stop: {
-    description: "Stop the runner daemon this session started.",
+    description:
+      "Stop the runner daemon the checkout's sessions share, whichever session started it.",
     args: noArgs,
     readOnly: false,
   },
   runner_restart: {
     description:
-      "Stop the runner daemon this session started and start the checkout's built runner again, so a rebuilt binary runs. /msw-reload, or /reload-plugins, typed by the person, also restarts the session MCP and the listener on their newest builds and brings this session's daemon back on the newest binary.",
+      "Stop the runner daemon the checkout's sessions share and start the checkout's built runner again, so a rebuilt binary runs; a binary that cannot run leaves the daemon running. /msw-reload, or /reload-plugins, typed by the person, also restarts the session MCP and the listener on their newest builds, and replaces the daemon when its binary was rebuilt.",
     args: noArgs,
     readOnly: false,
   },
