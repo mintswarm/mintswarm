@@ -99,9 +99,9 @@ message WatchEvent {
   // are plain strings and pass through.
   map<string, string> attributes = 8;
   // One line, built by the server only from structured fields: `kind`,
-  // `attributes`, `subject.repository`, `subject.number` and `actor`. It never
-  // contains user-written text, so it is the one free-text field that is not
-  // untrusted.
+  // `attributes`, `subject.repository`, `subject.number`, `subject.job_id` and
+  // `actor`. It never contains user-written text, so it is the one free-text
+  // field that is not untrusted.
   string summary = 9;
   // The forwarding verdict; unset in phase 1.
   Forwarding forwarding = 10;
@@ -127,6 +127,8 @@ message WatchEvent {
     PlanePullChanged plane_pull_changed = 26;
     // Kind `plane.directive_pending`.
     DirectivePending directive_pending = 27;
+    // Kind `plane.job_changed`.
+    PlaneJobChanged plane_job_changed = 28;
   }
 }
 
@@ -201,6 +203,21 @@ message PlanePullChanged {
 // `subject.job_id`, and a session reads the directive through
 // `ObserveService.ListDirectives`. The body carries nothing else.
 message DirectivePending {}
+
+// The body of `plane.job_changed`: the job log stored a row that names a plane
+// job. The job is also in `subject.job_id`, and the event is a wake-up: a
+// client re-reads the job through `ObserveService.ListJobs` or
+// `ObserveService.ListStageRuns`. One event is appended per row.
+message PlaneJobChanged {
+  // The plane job's id, the same text as `subject.job_id`.
+  string job_id = 1;
+  // The row's place in the job log, a hyphenated UUIDv7. Its order is the
+  // log's commit order.
+  string item_seq = 2;
+  // The row's kind, for example `priority_changed`. It is only form-checked
+  // (`^[a-z0-9_.]{1,64}$`); unset when it fails the check.
+  optional string log_kind = 3;
+}
 
 // What an event is about.
 message Subject {

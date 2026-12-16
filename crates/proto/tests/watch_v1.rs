@@ -1,6 +1,6 @@
 //! The `mintswarm.watch.v1` code: its messages carry the design's fields,
 //! including the invalidation bodies, the merge refusal body, the plane item,
-//! pull and directive-pending bodies and the action reference, the body's
+//! pull, directive-pending and job bodies and the action reference, the body's
 //! field numbers, the tonic
 //! client and server are exported, a `WatchEvent` round-trips through prost
 //! with a known or an unknown body, the protos' comments state the cursor and
@@ -20,10 +20,10 @@ use mintswarm_proto::watch::v1::{
     ActionRef, Actor, ActorClass, ActorType, AttributeMatch, DirectivePending, Forwarding,
     GapReason, GetServerInfoRequest, GetServerInfoResponse, GitHubWebhook, IssueDependency,
     ItemChanged, ItemKind, ItemRef, LinkChanged, ListWatchEventsRequest, ListWatchEventsResponse,
-    Mark, MarkKind, MergeRefused, Party, PartyMatch, PlaneItemChanged, PlanePullChanged, Retention,
-    RoleChanged, StartAt, Subject, SubscribeRequest, SubscribeResponse, UntrustedText, Verdict,
-    WatchEvent, WatchFilter, subscribe_request, watch_event, watch_service_client,
-    watch_service_server,
+    Mark, MarkKind, MergeRefused, Party, PartyMatch, PlaneItemChanged, PlaneJobChanged,
+    PlanePullChanged, Retention, RoleChanged, StartAt, Subject, SubscribeRequest,
+    SubscribeResponse, UntrustedText, Verdict, WatchEvent, WatchFilter, subscribe_request,
+    watch_event, watch_service_client, watch_service_server,
 };
 use prost::Message;
 use prost_reflect::{
@@ -195,7 +195,7 @@ fn watch_event_with_a_github_body_round_trips() {
 }
 
 #[test]
-fn body_has_the_eight_cases() {
+fn body_has_the_nine_cases() {
     let bodies = [
         watch_event::Body::GithubWebhook(github_webhook()),
         watch_event::Body::LinkChanged(LinkChanged {
@@ -207,6 +207,7 @@ fn body_has_the_eight_cases() {
         watch_event::Body::PlaneItemChanged(PlaneItemChanged {}),
         watch_event::Body::PlanePullChanged(plane_pull_changed()),
         watch_event::Body::DirectivePending(DirectivePending {}),
+        watch_event::Body::PlaneJobChanged(plane_job_changed(None)),
     ];
     let names: Vec<&str> = bodies
         .iter()
@@ -219,6 +220,7 @@ fn body_has_the_eight_cases() {
             watch_event::Body::PlaneItemChanged(_) => "plane_item_changed",
             watch_event::Body::PlanePullChanged(_) => "plane_pull_changed",
             watch_event::Body::DirectivePending(_) => "directive_pending",
+            watch_event::Body::PlaneJobChanged(_) => "plane_job_changed",
         })
         .collect();
     assert_eq!(
@@ -231,14 +233,15 @@ fn body_has_the_eight_cases() {
             "merge_refused",
             "plane_item_changed",
             "plane_pull_changed",
-            "directive_pending"
+            "directive_pending",
+            "plane_job_changed"
         ]
     );
 }
 
-/// The bodies the work branch held before `DirectivePending`, each with its
+/// The bodies the work branch held before `PlaneJobChanged`, each with its
 /// field number: none of them is renumbered.
-const EARLIER_BODIES: [(&str, u32); 7] = [
+const EARLIER_BODIES: [(&str, u32); 8] = [
     ("github_webhook", 20),
     ("link_changed", 21),
     ("role_changed", 22),
@@ -246,10 +249,19 @@ const EARLIER_BODIES: [(&str, u32); 7] = [
     ("merge_refused", 24),
     ("plane_item_changed", 25),
     ("plane_pull_changed", 26),
+    ("directive_pending", 27),
 ];
 
+fn plane_job_changed(log_kind: Option<&str>) -> PlaneJobChanged {
+    PlaneJobChanged {
+        job_id: "42".to_owned(),
+        item_seq: "0193a1b2-0000-7000-8000-000000000004".to_owned(),
+        log_kind: log_kind.map(str::to_owned),
+    }
+}
+
 #[test]
-fn directive_pending_takes_a_new_number_and_no_body_is_renumbered() {
+fn plane_job_changed_takes_a_new_number_and_no_body_is_renumbered() {
     let event = message("mintswarm.watch.v1.WatchEvent");
     let body = event
         .oneofs()
@@ -262,14 +274,22 @@ fn directive_pending_takes_a_new_number_and_no_body_is_renumbered() {
     for (name, number) in EARLIER_BODIES {
         assert_eq!(numbers.get(name), Some(&number), "{name}");
     }
-    let pending = *numbers
-        .get("directive_pending")
-        .expect("the body holds directive_pending");
+    let job = *numbers
+        .get("plane_job_changed")
+        .expect("the body holds plane_job_changed");
     assert!(
-        EARLIER_BODIES.iter().all(|(_, number)| pending > *number),
-        "directive_pending = {pending} is above every earlier body"
+        EARLIER_BODIES.iter().all(|(_, number)| job > *number),
+        "plane_job_changed = {job} is above every earlier body"
     );
     assert_eq!(numbers.len(), EARLIER_BODIES.len() + 1);
+    assert_says(
+        &field_comment("mintswarm.watch.v1.WatchEvent.plane_job_changed", job),
+        "`plane.job_changed`",
+    );
+}
+
+#[test]
+fn directive_pending_carries_nothing_and_is_documented() {
     let DirectivePending {} = DirectivePending::default();
     assert_eq!(
         message("mintswarm.watch.v1.DirectivePending")
@@ -279,7 +299,7 @@ fn directive_pending_takes_a_new_number_and_no_body_is_renumbered() {
         "DirectivePending carries nothing"
     );
     assert_says(
-        &field_comment("mintswarm.watch.v1.WatchEvent.directive_pending", pending),
+        &field_comment("mintswarm.watch.v1.WatchEvent.directive_pending", 27),
         "`plane.directive_pending`",
     );
     let comment = comment("mintswarm.watch.v1.DirectivePending");
@@ -301,6 +321,63 @@ fn directive_pending_round_trips() {
     };
     let back = WatchEvent::decode(event.encode_to_vec().as_slice()).expect("decodes");
     assert_eq!(back, event);
+}
+
+#[test]
+fn plane_job_changed_has_its_three_fields_documented() {
+    let PlaneJobChanged {
+        job_id,
+        item_seq,
+        log_kind,
+    } = PlaneJobChanged::default();
+    let _: (String, String, Option<String>) = (job_id, item_seq, log_kind);
+    let fields: Vec<(String, u32)> = message("mintswarm.watch.v1.PlaneJobChanged")
+        .fields()
+        .map(|field| (field.name().to_owned(), field.number()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("job_id".to_owned(), 1),
+            ("item_seq".to_owned(), 2),
+            ("log_kind".to_owned(), 3)
+        ]
+    );
+    let body = comment("mintswarm.watch.v1.PlaneJobChanged");
+    for phrase in [
+        "`subject.job_id`",
+        "`ObserveService.ListJobs`",
+        "`ObserveService.ListStageRuns`",
+    ] {
+        assert_says(&body, phrase);
+    }
+    let log_kind = field_comment("mintswarm.watch.v1.PlaneJobChanged.log_kind", 3);
+    for phrase in ["`^[a-z0-9_.]{1,64}$`", "unset when it fails the check"] {
+        assert_says(&log_kind, phrase);
+    }
+    assert_says(
+        &field_comment("mintswarm.watch.v1.WatchEvent.summary", 9),
+        "`subject.job_id`",
+    );
+}
+
+#[test]
+fn plane_job_changed_round_trips_with_and_without_a_log_kind() {
+    for log_kind in [Some("priority_changed"), None] {
+        let event = WatchEvent {
+            kind: "plane.job_changed".to_owned(),
+            body: Some(watch_event::Body::PlaneJobChanged(plane_job_changed(
+                log_kind,
+            ))),
+            ..envelope()
+        };
+        let back = WatchEvent::decode(event.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(back, event);
+        let Some(watch_event::Body::PlaneJobChanged(body)) = back.body else {
+            panic!("the body is a job change");
+        };
+        assert_eq!(body.log_kind.as_deref(), log_kind);
+    }
 }
 
 #[test]
