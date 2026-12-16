@@ -1,4 +1,11 @@
-//! Agent capabilities, described in `docs/architecture/permissions.md`.
+//! Agent capabilities and the shell lexer behind the rules that grant or deny their uses,
+//! described in `docs/architecture/permissions.md`.
+
+mod lexer;
+
+pub use lexer::{
+    Redirection, RedirectionOperator, ShellCommands, SimpleCommand, Unclassified, Word, lex,
+};
 
 use crate::names::named_enum;
 
