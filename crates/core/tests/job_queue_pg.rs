@@ -2257,6 +2257,11 @@ const ACCOUNT_NICKNAME_UP: &str = include_str!(
 const ACCOUNT_NICKNAME_DOWN: &str = include_str!(
     "../migrations/mintswarm/migrations/20261216115108_runner_account_nickname.down.sql"
 );
+/// The migration that adds the ticket drafts.
+const TICKET_DRAFTS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216201304_ticket_drafts.up.sql");
+const TICKET_DRAFTS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216201304_ticket_drafts.down.sql");
 
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
@@ -2353,6 +2358,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        TICKET_DRAFTS_DOWN,
+        "the ticket drafts' down migration",
+    )
+    .await;
     run_migration(
         &admin,
         ACCOUNT_NICKNAME_DOWN,
@@ -2550,6 +2561,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the account nickname's up migration",
     )
     .await;
+    run_migration(&admin, TICKET_DRAFTS_UP, "the ticket drafts' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -2574,6 +2586,27 @@ async fn schema_ready_needs_the_job_log_follower_table() {
         "the job-log follower's up migration",
     )
     .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_ticket_drafts_table() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        TICKET_DRAFTS_DOWN,
+        "the ticket drafts' down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, TICKET_DRAFTS_UP, "the ticket drafts' up migration").await;
     queue
         .schema_ready()
         .await

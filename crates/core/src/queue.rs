@@ -293,14 +293,14 @@ pub(crate) struct OfferedTake {
 }
 
 /// The key a Control API write's action record is replayed by: the caller's identity, the RPC's
-/// full method name, the target job's id and the caller's request id.
+/// full method name, the target and the caller's request id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ActionKey<'a> {
     /// The caller's identity, the holder's text.
     pub(crate) identity: &'a str,
     /// The RPC's full method name.
     pub(crate) rpc: &'a str,
-    /// The target job's id.
+    /// What the write changes: a job's id, or a project's or a ticket draft's resource name.
     pub(crate) target: &'a str,
     /// The caller's request id.
     pub(crate) request_id: &'a str,
