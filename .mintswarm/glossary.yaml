@@ -580,11 +580,12 @@ terms:
   - term: "canonical form"
     aliases: ["canonical bytes"]
     definition: >-
-      The one byte form of a stage's output document that is saved, published and covered by its
-      sha256: UTF-8, LF line endings and exactly one final newline.
+      The one byte form in which a document or record is stored and covered by its sha256. A
+      stage's output document has UTF-8, LF line endings and exactly one final newline; a JSON
+      value such as the compiled program has sorted object keys and no whitespace.
     kind: "project"
-    see: ["artefact kind", "blob", "result record"]
-    refs: ["docs/architecture/runner-protocol.md", ".mintswarm/stages.md"]
+    see: ["artefact kind", "blob", "result record", "compiled program"]
+    refs: ["docs/architecture/runner-protocol.md", ".mintswarm/stages.md", "docs/architecture/pipelines.md#the-check-tool"]
 
   - term: "result block"
     definition: >-
@@ -2224,3 +2225,40 @@ terms:
     kind: "project"
     see: ["agent capability", "ceiling", "permission grant", "item rule"]
     refs: ["docs/architecture/permissions.md#the-effective-policy"]
+
+  - term: "compiled program"
+    definition: >-
+      The one checked form of a project's pipeline definitions, which the loader builds and the
+      pin stores by its sha256: every call with its routing and state, every call list with its
+      counters, and the definitions, settings and files they use.
+    kind: "project"
+    see: ["pipeline", "call path", "canonical form", "frame"]
+    refs: ["docs/architecture/pipelines.md#the-check-tool"]
+
+  - term: "frame"
+    definition: >-
+      A call list as it is entered. In the compiled program it is the call list of a pipeline or
+      of one sequence call, with its counters; in a pipeline's run it is one entry into that
+      list, with a pass, counters and revisions of its own.
+    kind: "project"
+    see: ["call site", "compiled program"]
+    refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
+
+  - term: "call occurrence"
+    aliases: ["occurrence"]
+    definition: >-
+      One entry of the compiled program at a call path, for one substituted call site, one reach
+      and one limit level. Calls from different chains that agree on all of these share it.
+    kind: "project"
+    see: ["call path", "compiled program"]
+    not: ["call place"]
+    refs: ["docs/architecture/pipelines.md#the-check-tool"]
+
+  - term: "call place"
+    definition: >-
+      What names one call in a frame: the frame's pass, the call site in its call list, and one
+      step for each chain between that site and the call.
+    kind: "project"
+    see: ["frame", "call site"]
+    not: ["call occurrence", "call path"]
+    refs: ["docs/architecture/pipelines.md#the-check-tool"]
