@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { PendingLine } from "../hooks/api";
 import { ADD_TOOL } from "../hooks/attention";
 import { emptyEntry, readEntry } from "../hooks/entry";
 import { register } from "../hooks/session";
@@ -114,6 +115,63 @@ describe("a hook", () => {
     expect(engine.madeInHook).toEqual([false]);
     expect(host.children).toHaveLength(1);
     expect(host.calls.indexOf("submit")).toBeLessThan(host.calls.indexOf("open"));
+  });
+
+  describe("of another plugin that holds session.start up for longer than a batch", () => {
+    /** A start with `pending` stored, whose hook returns only once `pass` is called. */
+    async function held(pending: PendingLine[]) {
+      const engine = new FakeEngine(new FakeHost());
+      const { host } = engine;
+      host.store.set(KEY, { ...emptyEntry(host.time), prompts: true, pending });
+      let pass: () => void = () => undefined;
+      engine.passing = new Promise((resolve) => {
+        pass = resolve;
+      });
+      const hooks = engine.hooks(register);
+      const starting = hooks.start({ isInteractive: true });
+      await flush();
+      return { engine, host, hooks, starting, pass };
+    }
+
+    it("submits nothing on a classic.SessionStart, with the same key or a new one, until it returns", async () => {
+      for (const id of ["session-a", "session-b"]) {
+        const { engine, host, hooks, starting, pass } = await held([line]);
+        engine.sessionId = id;
+        const classic = hooks.classicStart();
+        await host.advance(BATCH_CAP_MS);
+        expect(engine.requests, id).toEqual([]);
+        pass();
+        await Promise.all([starting, classic]);
+        await host.advance(BATCH_CAP_MS);
+        expect(engine.madeInHook, id).toEqual([false]);
+        expect(readEntry(host.store.get(`session/${id}`), 0)?.pending, id).toEqual([]);
+        expect(host.children, id).toHaveLength(1);
+      }
+    });
+
+    it("submits nothing on the person's prompt until it returns", async () => {
+      const { engine, host, hooks, starting, pass } = await held([line]);
+      const prompt = hooks.prompt({ origin: { kind: "composer" } }, {});
+      await host.advance(BATCH_CAP_MS);
+      expect(engine.requests).toEqual([]);
+      pass();
+      await Promise.all([starting, prompt]);
+      await host.advance(BATCH_CAP_MS);
+      expect(engine.madeInHook).toEqual([false]);
+      expect(readEntry(host.store.get(KEY), 0)?.pending).toEqual([]);
+    });
+
+    it("sends an event that came meanwhile once it returns", async () => {
+      const { engine, host, starting, pass } = await held([]);
+      host.child().line({ event: maintainerComment({ id: "a" }) });
+      await host.advance(BATCH_CAP_MS);
+      expect(engine.requests).toEqual([]);
+      pass();
+      await starting;
+      await host.advance(BATCH_MS);
+      expect(engine.madeInHook).toEqual([false]);
+      expect(readEntry(host.store.get(KEY), 0)?.pending).toEqual([]);
+    });
   });
 
   it("leaves the start to finish when classic.SessionStart comes before it has", async () => {

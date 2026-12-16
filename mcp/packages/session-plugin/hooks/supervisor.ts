@@ -301,6 +301,8 @@ export class Supervisor {
   private takesPrompts = false;
   /** Whether a refusal was reported since the last delivery or the last `resend`. */
   private refusalReported = false;
+  /** Set until the `session.start` hook has returned: nothing is submitted inside it. */
+  private inStartHook = false;
   /**
    * Set when the session ended other than by `/clear`, until the next `classic.SessionStart`:
    * nothing is submitted and no listener opens.
@@ -368,6 +370,14 @@ export class Supervisor {
    * hook, so the pending lines wait until `returned` says the `session.start` hook has returned.
    */
   begin(returned: Promise<void> = Promise.resolve()): Promise<void> {
+    this.inStartHook = true;
+    void returned.then(() => {
+      this.inStartHook = false;
+      // The start submits its own lines; these came after it was done, while the hook still ran.
+      if (this.starting === undefined && this.entry.pending.length > 0) {
+        this.scheduleBatch();
+      }
+    });
     const starting = this.run(returned).finally(() => {
       this.starting = undefined;
       void this.ensureListener();
@@ -1242,9 +1252,9 @@ export class Supervisor {
     });
   }
 
-  /** Whether nothing may be submitted now: no session takes prompts, or none are wanted. */
+  /** Whether nothing may be submitted now: no session takes prompts yet or any more, or none are wanted. */
   private halted(): boolean {
-    return this.ended || this.suspended !== undefined || !submits(this.entry);
+    return this.inStartHook || this.ended || this.suspended !== undefined || !submits(this.entry);
   }
 
   /**
