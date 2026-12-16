@@ -7,9 +7,14 @@
 //!   `JOB_QUEUE_LOCK_KEY`, and stamps its times with the plane's clock the transaction kept.
 //!   Every read is one read-only snapshot without the lock. Every statement is in
 //!   `runs/sql.rs`.
-//! - **Ids.** Run, frame and resource ids are UUIDv7s minted here. A pending event's id is
-//!   [`watch::next_id`] of the newest stored one, read in the same locked transaction, so
-//!   pending events sort oldest first by id even when the clock steps back.
+//! - **Ids.** Run, frame and resource ids are UUIDv7s minted here. A pending event's id and a
+//!   revision's are [`watch::next_id`] of the newest stored one of their kind, read in the same
+//!   locked transaction, so each sorts in commit order by id even when the clock steps back.
+//! - **Revision facts.** A revision is written with its [`RevisionFacts`], which never change:
+//!   what produced it, what it judged, the revision it refers to, given by key, and its
+//!   document's data kind, with a summary for a `review_result`, a `gate_report` and an
+//!   `approval_record`. The reference is looked up in the write's own transaction and ends at the
+//!   original of a copy, so a stored one never names a copy.
 //! - **Ownership.** A subject's group ([`OwnerKey`]) is owned by at most one run. [`PgRuns::admit`]
 //!   inserts a run and grants it the free owner row, raising the row's lease epoch by one; the
 //!   row is kept across [`PgRuns::release`], so the epoch only grows.
@@ -32,8 +37,9 @@ mod sql;
 use std::time::SystemTime;
 
 use deadpool_postgres::PoolError;
-use mintswarm_domain::ids::{IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
-use serde_json::Value;
+use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
+use mintswarm_domain::{ArtefactKind, DataFrontmatter, Finding, Severity};
+use serde_json::{Value, json};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
@@ -52,6 +58,10 @@ pub struct FrameId(pub Uuid);
 /// A resource's id, a UUIDv7.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ResourceId(pub Uuid);
+
+/// A revision's id, a UUIDv7 that sorts after every revision recorded before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RevisionId(pub Uuid);
 
 /// The kind of subject a run owns or a limit counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -251,11 +261,106 @@ pub struct NewRevision {
     pub validity: Validity,
 }
 
+/// A revision named by its run and key, since a writer knows no id of one not stored yet.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RevisionRef {
+    /// Its run.
+    pub run: RunId,
+    /// Its key within the run.
+    pub key: RevisionKey,
+}
+
+/// What a round judged: an artefact's kind and sha256, or a pull request's diff and commit.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct JudgedRevision {
+    /// The kind judged, such as `plan` or `pr_diff`.
+    pub kind: String,
+    /// The revision judged: a sha256 or a commit.
+    pub revision: String,
+}
+
+/// What a produced revision judged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Judged {
+    /// Nothing.
+    #[default]
+    Nothing,
+    /// This revision.
+    Revision(JudgedRevision),
+    /// What the revision in `responds_to` judged; nothing when there is none.
+    AsReferred,
+}
+
+/// What is stored of a produced revision's document.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum DocumentFacts {
+    /// It has no data kind.
+    #[default]
+    None,
+    /// Its data kind alone, for a document the writer did not open: a data-only kind that has no
+    /// summary.
+    Kind(ArtefactKind),
+    /// Its data, as `mintswarm_rules::frontmatter::read_data_document` reads it. A
+    /// `review_result`, a `gate_report` and an `approval_record` are stored with a summary.
+    Read(Box<DataFrontmatter>),
+}
+
+/// The facts of a revision a job produced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProducedFacts {
+    /// The job whose result produced it, an interaction job for a human call.
+    pub job: JobId,
+    /// The attempt that produced it; `None` for a human call.
+    pub attempt: Option<AttemptId>,
+    /// Whether the call was made because a review's loop ran out.
+    pub at_review_cap: bool,
+    /// What it judged. Not read for a `gate_report`, which judged the pull request's diff at its
+    /// own commit.
+    pub judged: Judged,
+    /// The review it responds to.
+    pub responds_to: Option<RevisionRef>,
+    /// Its document.
+    pub document: DocumentFacts,
+}
+
+/// The facts recorded with a revision, which never change.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum RevisionFacts {
+    /// None.
+    #[default]
+    Unset,
+    /// Those of a revision a job produced.
+    Produced(ProducedFacts),
+    /// Those of a copy, which no job produces: a sequence's declared output that maps a nested
+    /// one. Its data kind and summary are its original's.
+    Copy {
+        /// The revision copied, itself a copy or not.
+        of: RevisionRef,
+    },
+}
+
 /// A stored revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevisionRow {
+    /// Its id.
+    pub id: RevisionId,
     /// What was recorded.
     pub revision: NewRevision,
+    /// The data kind of its document.
+    pub data_kind: Option<ArtefactKind>,
+    /// The job that produced it; `None` for a copy.
+    pub job: Option<JobId>,
+    /// The attempt that produced it; `None` for a human call and a copy.
+    pub attempt: Option<AttemptId>,
+    /// Whether the producing call was made because a review's loop ran out.
+    pub at_review_cap: bool,
+    /// What it judged.
+    pub judged: Option<JudgedRevision>,
+    /// The review it responds to, or the original of a copy; never a copy.
+    pub refers_to: Option<RevisionId>,
+    /// The values kept of its document, set exactly for a `review_result`, a `gate_report` and an
+    /// `approval_record`.
+    pub summary: Option<Value>,
     /// When it was recorded.
     pub recorded_at: SystemTime,
 }
@@ -358,15 +463,15 @@ pub enum PgRunsError {
     #[error("the run's ownership fence is stale")]
     Fenced,
     /// The row written is not there, or is not the fenced run's to write, or the run ended
-    /// already and is ended again.
+    /// already and is ended again, or the revision a new one refers to is not there.
     #[error("the row written is not there or not the run's")]
     NotFound,
     /// The owner key given to `admit` is not the run's: another project's, or a work item key
     /// naming another issue.
     #[error("the owner key is not the run's subject")]
     KeyMismatch,
-    /// No pending event id follows the newest one.
-    #[error("cannot make a pending event id: {0}")]
+    /// No pending event or revision id follows the newest one.
+    #[error("cannot make an id that follows the newest one: {0}")]
     Id(String),
 }
 
@@ -502,6 +607,67 @@ fn validity(name: &str) -> Result<Validity, PgRunsError> {
     }
 }
 
+/// A job's id as its `bigint` key.
+fn job_key(job: &JobId, what: &str) -> Result<i64, PgRunsError> {
+    job.0
+        .parse()
+        .map_err(|_| out_of_range(format!("{what} {:?}", job.0)))
+}
+
+/// The data kind of a stored name.
+fn data_kind(name: &str) -> Result<ArtefactKind, PgRunsError> {
+    ArtefactKind::ALL
+        .into_iter()
+        .find(|kind| kind.is_data_only() && kind.as_str() == name)
+        .ok_or_else(|| out_of_range(format!("data kind {name:?}")))
+}
+
+/// Whether revisions of data kind `kind` are stored with a summary.
+fn has_summary(kind: ArtefactKind) -> bool {
+    matches!(
+        kind,
+        ArtefactKind::ReviewResult | ArtefactKind::GateReport | ArtefactKind::ApprovalRecord
+    )
+}
+
+/// The values stored of a document's data, for a kind [`has_summary`] names.
+fn summary(data: &DataFrontmatter) -> Option<Value> {
+    match data {
+        DataFrontmatter::ReviewResult(review) => {
+            let count = |severity: Severity| {
+                let of = |finding: &&Finding| finding.severity == severity;
+                review.findings.iter().filter(of).count()
+            };
+            Some(json!({
+                "verdict": review.verdict,
+                "blocker": count(Severity::Blocker),
+                "major": count(Severity::Major),
+                "minor": count(Severity::Minor),
+                "nit": count(Severity::Nit),
+            }))
+        }
+        DataFrontmatter::GateReport(report) => Some(json!({
+            "verdict": report.verdict,
+            "passed": report.passed,
+            "failed": report.failed,
+            "skipped": report.skipped,
+        })),
+        DataFrontmatter::ApprovalRecord(record) => Some(json!({
+            "outcome": record.outcome,
+            "person": record.person,
+        })),
+        _ => None,
+    }
+}
+
+/// Whether `commit` is a full commit id: 40 or 64 lower-case hex characters.
+fn is_full_commit(commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64)
+        && commit
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// A resource owner as its stored kind, frame and interaction job.
 fn owner_columns(
     owner: &ResourceOwner,
@@ -509,11 +675,7 @@ fn owner_columns(
     Ok(match owner {
         ResourceOwner::Frame(frame) => ("frame", Some(frame.0), None),
         ResourceOwner::Interaction(job) => {
-            let key = job
-                .0
-                .parse()
-                .map_err(|_| out_of_range(format!("interaction job {:?}", job.0)))?;
-            ("interaction", None, Some(key))
+            ("interaction", None, Some(job_key(job, "interaction job")?))
         }
         ResourceOwner::WorkItem => ("work_item", None, None),
     })
@@ -624,6 +786,117 @@ impl<'a> FenceColumns<'a> {
     }
 }
 
+/// A revision key's `pass` beside the fields bound as they are.
+struct KeyOf<'a> {
+    run: Uuid,
+    key: &'a RevisionKey,
+    pass: i32,
+}
+
+/// A revision's facts as its columns, checked before the database is asked. What comes from the
+/// revision referred to is filled in by [`FactColumns::take_over`].
+#[derive(Default)]
+struct FactColumns<'a> {
+    data_kind: Option<String>,
+    job: Option<i64>,
+    attempt: Option<&'a str>,
+    at_review_cap: bool,
+    judged_kind: Option<String>,
+    judged_revision: Option<String>,
+    summary: Option<String>,
+    /// The revision referred to, to look up.
+    reference: Option<KeyOf<'a>>,
+    /// Whether the judged revision is the referred one's.
+    judged_as_referred: bool,
+    /// Whether the data kind and the summary are the referred one's.
+    copy: bool,
+}
+
+impl<'a> FactColumns<'a> {
+    fn of(facts: &'a RevisionFacts) -> Result<Self, PgRunsError> {
+        match facts {
+            RevisionFacts::Unset => Ok(Self::default()),
+            RevisionFacts::Copy { of } => Ok(Self {
+                reference: Some(KeyOf::of(of)?),
+                copy: true,
+                ..Self::default()
+            }),
+            RevisionFacts::Produced(facts) => Self::produced(facts),
+        }
+    }
+
+    fn produced(facts: &'a ProducedFacts) -> Result<Self, PgRunsError> {
+        let mut columns = Self {
+            job: Some(job_key(&facts.job, "job")?),
+            attempt: facts.attempt.as_ref().map(|attempt| attempt.0.as_str()),
+            at_review_cap: facts.at_review_cap,
+            reference: facts.responds_to.as_ref().map(KeyOf::of).transpose()?,
+            ..Self::default()
+        };
+        match &facts.document {
+            DocumentFacts::None => {}
+            DocumentFacts::Kind(kind) if kind.is_data_only() && !has_summary(*kind) => {
+                columns.data_kind = Some(kind.as_str().to_owned());
+            }
+            DocumentFacts::Kind(kind) if kind.is_data_only() => {
+                return Err(out_of_range(format!(
+                    "a {} document without its data",
+                    kind.as_str()
+                )));
+            }
+            DocumentFacts::Kind(kind) => {
+                return Err(out_of_range(format!("data kind {:?}", kind.as_str())));
+            }
+            DocumentFacts::Read(data) => {
+                columns.data_kind = Some(data.kind().as_str().to_owned());
+                columns.summary = summary(data).as_ref().map(json_text);
+            }
+        }
+        if let DocumentFacts::Read(data) = &facts.document
+            && let DataFrontmatter::GateReport(report) = data.as_ref()
+        {
+            if is_full_commit(&report.commit) {
+                columns.judged_kind = Some("pr_diff".to_owned());
+                columns.judged_revision = Some(report.commit.clone());
+            }
+            return Ok(columns);
+        }
+        match &facts.judged {
+            Judged::Nothing => {}
+            Judged::Revision(judged) => {
+                columns.judged_kind = Some(judged.kind.clone());
+                columns.judged_revision = Some(judged.revision.clone());
+            }
+            Judged::AsReferred => columns.judged_as_referred = true,
+        }
+        Ok(columns)
+    }
+
+    /// Takes over what comes from the revision referred to, a row of `REFERRED_REVISION`, and
+    /// gives its id.
+    fn take_over(&mut self, row: &Row) -> Result<Uuid, PgRunsError> {
+        if self.copy {
+            self.data_kind = get(row, 1)?;
+            self.summary = get(row, 2)?;
+        }
+        if self.judged_as_referred {
+            self.judged_kind = get(row, 3)?;
+            self.judged_revision = get(row, 4)?;
+        }
+        get(row, 0)
+    }
+}
+
+impl<'a> KeyOf<'a> {
+    fn of(reference: &'a RevisionRef) -> Result<Self, PgRunsError> {
+        Ok(Self {
+            run: reference.run.0,
+            key: &reference.key,
+            pass: integer(reference.key.pass, "pass")?,
+        })
+    }
+}
+
 /// Runs the fenced write `text` in `tx`: [`PgRunsError::Fenced`] when the owner did not match,
 /// [`PgRunsError::NotFound`] when the target was not found or not written.
 async fn fenced(
@@ -665,6 +938,41 @@ fn frame_row(row: &Row) -> Result<FrameRow, PgRunsError> {
                 .map(|text| json_value(text, "held resets"))
                 .transpose()?,
         },
+    })
+}
+
+/// A stored revision.
+fn revision_row(row: &Row) -> Result<RevisionRow, PgRunsError> {
+    let data: Option<String> = get(row, 9)?;
+    let judged_kind: Option<String> = get(row, 13)?;
+    let judged_revision: Option<String> = get(row, 14)?;
+    let summary: Option<String> = get(row, 16)?;
+    Ok(RevisionRow {
+        id: RevisionId(get(row, 8)?),
+        revision: NewRevision {
+            key: RevisionKey {
+                frame: FrameId(get(row, 0)?),
+                call_path: get(row, 1)?,
+                output: get(row, 2)?,
+                pass: natural(get(row, 3)?, "pass")?,
+            },
+            kind: get(row, 4)?,
+            sha256: get(row, 5)?,
+            validity: validity(get(row, 6)?)?,
+        },
+        data_kind: data.as_deref().map(data_kind).transpose()?,
+        job: get::<Option<i64>>(row, 10)?.map(|job| JobId(job.to_string())),
+        attempt: get::<Option<String>>(row, 11)?.map(AttemptId),
+        at_review_cap: get(row, 12)?,
+        judged: judged_kind
+            .zip(judged_revision)
+            .map(|(kind, revision)| JudgedRevision { kind, revision }),
+        refers_to: get::<Option<Uuid>>(row, 15)?.map(RevisionId),
+        summary: summary
+            .as_deref()
+            .map(|text| json_value(text, "summary"))
+            .transpose()?,
+        recorded_at: get(row, 7)?,
     })
 }
 
@@ -976,17 +1284,47 @@ impl PgRuns {
         .await
     }
 
-    /// Records `revision` of the fenced run, in a frame of it.
+    /// Records `revision` of the fenced run, in a frame of it, with its `facts`, and returns its
+    /// id.
+    ///
+    /// Facts that cannot be stored are [`PgRunsError::OutOfRange`] before the database is asked:
+    /// a job id that is no `bigint`, and a [`DocumentFacts::Kind`] that is not data-only or that
+    /// needs a summary. A stale fence is [`PgRunsError::Fenced`] even when the frame or the
+    /// revision referred to is missing too; under a current one either is
+    /// [`PgRunsError::NotFound`]. Nothing is written in any of these cases.
     pub async fn insert_revision(
         &self,
         fence: &RunFence,
         revision: &NewRevision,
-    ) -> Result<(), PgRunsError> {
+        facts: &RevisionFacts,
+    ) -> Result<RevisionId, PgRunsError> {
         let columns = FenceColumns::of(fence)?;
+        let mut facts = FactColumns::of(facts)?;
         let key = &revision.key;
         let pass = integer(key.pass, "pass")?;
         let validity = validity_name(revision.validity);
-        self.locked(async |tx| {
+        self.locked(async move |tx| {
+            let newest = tx
+                .query_opt(sql::NEWEST_REVISION, &[])
+                .await?
+                .map(|row| get::<Uuid>(&row, 0))
+                .transpose()?;
+            let id = watch::next_id(newest).map_err(|error| PgRunsError::Id(error.to_string()))?;
+            let referred = match &facts.reference {
+                Some(KeyOf { run, key, pass }) => {
+                    tx.query_opt(
+                        sql::REFERRED_REVISION,
+                        &[run, &key.frame.0, &key.call_path, &key.output, pass],
+                    )
+                    .await?
+                }
+                None => None,
+            };
+            let found = facts.reference.is_none() || referred.is_some();
+            let refers_to = referred
+                .as_ref()
+                .map(|row| facts.take_over(row))
+                .transpose()?;
             fenced(
                 tx,
                 sql::INSERT_REVISION,
@@ -998,9 +1336,20 @@ impl PgRuns {
                     &revision.kind,
                     &revision.sha256,
                     &validity,
+                    &id,
+                    &found,
+                    &facts.data_kind,
+                    &facts.job,
+                    &facts.attempt,
+                    &facts.at_review_cap,
+                    &facts.judged_kind,
+                    &facts.judged_revision,
+                    &refers_to,
+                    &facts.summary,
                 ]),
             )
-            .await
+            .await?;
+            Ok(RevisionId(id))
         })
         .await
     }
@@ -1035,22 +1384,7 @@ impl PgRuns {
                 .await
                 .map_err(PgRunsError::Postgres)?
                 .iter()
-                .map(|row| {
-                    Ok(RevisionRow {
-                        revision: NewRevision {
-                            key: RevisionKey {
-                                frame: FrameId(get(row, 0)?),
-                                call_path: get(row, 1)?,
-                                output: get(row, 2)?,
-                                pass: natural(get(row, 3)?, "pass")?,
-                            },
-                            kind: get(row, 4)?,
-                            sha256: get(row, 5)?,
-                            validity: validity(get(row, 6)?)?,
-                        },
-                        recorded_at: get(row, 7)?,
-                    })
-                })
+                .map(revision_row)
                 .collect()
         })
         .await
