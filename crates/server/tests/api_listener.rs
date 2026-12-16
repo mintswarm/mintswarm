@@ -156,6 +156,7 @@ mod pg_tests {
             }),
             actions: ActionTable::default(),
             components: None,
+            component_names: BTreeSet::new(),
             commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
             short_title: None,
         }
