@@ -3,7 +3,7 @@
 //! refusal by class, the envelope renderer's exact package and landing-comment lines, and the
 //! related renderer's exact table and empty section, and the findings, responses and verification
 //! renderers' exact sections over every severity and response value, with their empty sections
-//! and refusals by class, the canonical human form of a `result` with and without an outcome
+//! and refusals by class, a finding's route as its last line, the canonical human form of a `result` with and without an outcome
 //! and artefacts, the forms of a `questions` and an `assumptions` as the header's question
 //! bullets, with a bullet refusal by class, the form of an `access_request` with its strings
 //! inert, the forms of a `gate_report` with gates and fenced output, keeping a tab and stripping
@@ -12,7 +12,7 @@
 //! bindings, a `candidate` with a multi-line diff whose backtick run lengthens the fence and whose
 //! `\r` is cleaned, a `pr_ref`, a `refusal` of each kind, a `steer` with and without an edit time,
 //! its multi-line text fenced with its backtick run, marker line and `\r` cleaned, and a
-//! `review_result` with and without findings, a `floor_record` with two hits, a detail's backtick
+//! `review_result` with, with a routed and without findings, a `floor_record` with two hits, a detail's backtick
 //! run lengthening its fence and its `\r` cleaned, and a clean one with no hits, a `ticket_refs`
 //! with and without tickets, partial and not, and the exact forms of a `plan_data`, an
 //! `analysis_data` and a `decomposition_data`, each full and with every list empty, with their
@@ -866,6 +866,21 @@ fn findings_render_one_bullet_per_finding_over_every_severity() {
     );
 }
 
+#[test]
+fn a_routed_finding_renders_its_route_last() {
+    let routed = REVIEW.replace(
+        "suggested_fix: Fix it. }",
+        "suggested_fix: Fix it., route: analysis }",
+    );
+    let review = read(&routed).expect("the review reads");
+    let rendered = render(&review, "findings").expect("it renders");
+    assert!(
+        rendered.contains("  - Fix: Fix it.\n  - Route: `analysis`\n- **F2**"),
+        "{rendered}"
+    );
+    assert_eq!(rendered.matches("Route:").count(), 1, "{rendered}");
+}
+
 /// An address round with every response, a fixed one with and one without a commit.
 const ADDRESS: &str = "---\n\
 status: complete\n\
@@ -1437,6 +1452,33 @@ fn a_review_result_renders_its_verdict_and_finding_bullets() {
          - **F2** · `nit` · `docs/architecture/runner-protocol.md`: A row is stale.\n  \
          - Evidence: It names review_data.\n  \
          - Fix: Name review_result.\n"
+    );
+}
+
+#[test]
+fn a_review_result_renders_a_routed_finding() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::ReviewResult,
+            json!({
+                "verdict": "changes_required",
+                "findings": [{
+                    "id": "F1",
+                    "severity": "major",
+                    "location": "plan.md",
+                    "claim": "No recording holds the case.",
+                    "evidence": "The fixture has one event.",
+                    "suggested_fix": "Decide what the criterion means.",
+                    "route": "plan",
+                }],
+            }),
+        ),
+        "**Verdict:** changes_required\n\n\
+         **Findings:**\n\n\
+         - **F1** · `major` · `plan.md`: No recording holds the case.\n  \
+         - Evidence: The fixture has one event.\n  \
+         - Fix: Decide what the criterion means.\n  \
+         - Route: `plan`\n"
     );
 }
 

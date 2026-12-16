@@ -211,9 +211,10 @@
 //! - **<id>** · `<severity>` · `<location>`: <claim>
 //!   - Evidence: <evidence>
 //!   - Fix: <suggested_fix>
+//!   - Route: `<route>`
 //! ```
 //!
-//! With no findings, the last paragraph is `**Findings:** None.`.
+//! The Route line is there only when the finding has a route. With no findings, the last paragraph is `**Findings:** None.`.
 //!
 //! A `floor_record` is its outcome's serde name, `clean` or `hit`, with its counts, then each hit
 //! in list order, its rule then its detail, cleaned and fenced as a gate's output is, in a `text`

@@ -85,8 +85,8 @@ pub use record_kinds::{FloorHit, FloorOutcome, FloorRecordData, TicketRef, Ticke
 pub use related::{RelatedItem, Relation};
 pub use review::{
     AddressData, ExternalTriageData, ExternalTriagePoint, ExternalTriageVerdict, Finding,
-    FindingResponse, MergeTriageData, MergeTriagePoint, MergeTriageVerdict, Response, ReviewData,
-    Severity,
+    FindingResponse, FindingRoute, MergeTriageData, MergeTriagePoint, MergeTriageVerdict, Response,
+    ReviewData, Severity,
 };
 pub use scale::SizeJudgement;
 
