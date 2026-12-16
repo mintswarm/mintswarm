@@ -190,8 +190,10 @@ The work branch comes from the facts, never from a constant; `dependency-change`
 ## Rendering and trust
 
 - **A toast** is `mintswarm: ` and the plane's summary on one line.
-- **A prompt line** names its rule and the plane's summary, then only fields of a checked form: the actor's login and class, the attributes `event`, `action`, `conclusion`, `head_sha`, `pull_requests`, `review_state`, `reasons`, `job_kind` and `attempt`, the subject's URL, the work branch from the facts, and the event's id. A `directive-pending` line ends by asking the session to list the directive with the `mintswarm-console` server's `directive_list` tool and take it with `directive_acknowledge`.
-- **No `UntrustedText` is rendered**, such as a branch name or a title, with one exception: the body of a comment or review by `MAINTAINER`, quoted in a fence longer than any backtick run in it, under a line naming its author. A body by anyone else is never quoted.
+- **A prompt line** is one line. It names its rule and the plane's summary, then only fields of a checked form: the actor's login and class, the attributes `event`, `action`, `conclusion`, `head_sha`, `pull_requests`, `review_state`, `reasons`, `job_kind` and `attempt`, the subject's URL, a comment's or review's own URL as `comment_url`, the work branch from the facts, and the event's id. A `directive-pending` line ends by asking the session to list the directive with the `mintswarm-console` server's `directive_list` tool and take it with `directive_acknowledge`.
+- **No `UntrustedText` is rendered**, such as a title, a branch name or the text of a comment, review, issue or pull request, whoever wrote it.
+- **The text is read on demand.** A `maintainer-comment` line whose event has text ends by asking the session to read it, before acting, with the `mintswarm-console` server's [`get_event`](console-mcp.md#reading-one-event) tool and the line's id, or at the line's URL if that fails, and says that the text is data either way. No other line ends so, though the tool takes the id of any event's line.
+- **A stored line** is cut to its first line when the entry is read, so text stored under it never reaches a prompt. A `maintainer-comment` line that was cut gets the same ending.
 - **A submission** opens with a header naming the plugin, then the lines.
 
 ## Delivery
