@@ -267,6 +267,18 @@ export const TOOLS: Readonly<Record<string, Tool>> = {
     "Returns one job on the queue by its id, through ObserveService.GetJob.",
     (client, request) => client.getJob(request),
   ),
+  get_budget: tool(
+    methods.getBudget,
+    "Returns what is left of the harness accounts a project's runners use, as the runners last reported it: " +
+      "one entry per account nickname, or per runner that names none, with its usage limits, throttle and each runner's report, through ObserveService.GetBudget. " +
+      "Empty accounts: no runner of the project that is registered and not revoked has connected, so the plane has no figures. " +
+      "Empty limits: the account's runners have reported none, as for an API-key account or before a first figure. " +
+      "A limit with no used_percent: every figure for it has reset, is unreadable, or has no reset time and comes from a runner that is no longer live. " +
+      'None of these means "unlimited" or "0 % used". ' +
+      "used_percent is a lower bound, at least this much used, and last_seen is not a figure's age. " +
+      "Fields at their default are left out: an absent accounts, limits or reports is empty, and an absent live, throttled or reset is false.",
+    (client, request) => client.getBudget(request),
+  ),
   list_runs: tool(
     methods.listStageRuns,
     "Lists a project's stage runs, newest first, filtered by item, stage kind or whether they still run, through ObserveService.ListStageRuns.",
