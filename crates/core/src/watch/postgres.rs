@@ -237,7 +237,7 @@ fn pg(error: tokio_postgres::Error) -> PgWatchLogError {
 }
 
 /// Column `index` of `row`.
-fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, PgWatchLogError> {
+pub(super) fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, PgWatchLogError> {
     row.try_get(index).map_err(pg)
 }
 
@@ -253,7 +253,7 @@ fn millis(duration: Duration) -> i32 {
 /// [`WATCH_LOG_LOCK_KEY`] in the database.
 #[derive(Clone)]
 pub struct PgWatchLog {
-    pool: Pool,
+    pub(super) pool: Pool,
     epoch: Uuid,
     lock_wait_ms: i32,
     idle_ms: i32,
@@ -310,7 +310,7 @@ impl PgWatchLog {
         }
     }
 
-    fn lock_prologue(&self) -> String {
+    pub(super) fn lock_prologue(&self) -> String {
         format!(
             "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = {}; \
              SET LOCAL idle_in_transaction_session_timeout = {}",
@@ -662,7 +662,7 @@ impl WatchLog for PgWatchLog {
 }
 
 /// A transaction of a [`PgWatchLog`], owning its pooled connection.
-struct Tx {
+pub(super) struct Tx {
     /// Always `Some` until `Drop` takes it.
     object: Option<Object>,
     /// Set from before `BEGIN` is sent until `COMMIT` or `ROLLBACK` succeeds.
@@ -683,7 +683,7 @@ impl Drop for Tx {
 
 impl Tx {
     /// A connection from `pool`, counted as open before anything is sent on it.
-    async fn new(pool: &Pool) -> Result<Self, PgWatchLogError> {
+    pub(super) async fn new(pool: &Pool) -> Result<Self, PgWatchLogError> {
         let object = pool.get().await.map_err(PgWatchLogError::Pool)?;
         Ok(Self {
             object: Some(object),
@@ -691,17 +691,17 @@ impl Tx {
         })
     }
 
-    fn object(&self) -> &Object {
+    pub(super) fn object(&self) -> &Object {
         self.object
             .as_ref()
             .expect("the connection is taken only by Drop")
     }
 
-    async fn batch(&self, sql: &str) -> Result<(), PgWatchLogError> {
+    pub(super) async fn batch(&self, sql: &str) -> Result<(), PgWatchLogError> {
         self.object().batch_execute(sql).await.map_err(pg)
     }
 
-    async fn execute(
+    pub(super) async fn execute(
         &self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
@@ -712,7 +712,7 @@ impl Tx {
         Ok(())
     }
 
-    async fn query(
+    pub(super) async fn query(
         &self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
@@ -722,7 +722,7 @@ impl Tx {
         object.query(&statement, params).await.map_err(pg)
     }
 
-    async fn query_one(
+    pub(super) async fn query_one(
         &self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
@@ -745,7 +745,10 @@ impl Tx {
     /// Ends the transaction after `result`: `COMMIT` on success, `ROLLBACK` on an error that
     /// leaves the session healthy. Any other error, or a failed `COMMIT` or `ROLLBACK`, leaves
     /// it open, so the drop takes the connection out of the pool.
-    async fn finish<T>(mut self, result: Result<T, PgWatchLogError>) -> Result<T, PgWatchLogError> {
+    pub(super) async fn finish<T>(
+        mut self,
+        result: Result<T, PgWatchLogError>,
+    ) -> Result<T, PgWatchLogError> {
         match result {
             Ok(value) => {
                 self.batch("COMMIT").await?;

@@ -19,6 +19,10 @@
 //! assigner pass raised a `capacity` job for, and that the offer rule accepts, into a
 //! `plane.directive_pending` plane event, which the [`Assigner`](crate::assigner::Assigner)
 //! appends through the same kind of [`PlaneEvents`] after the pass commits.
+//! [`job_changed::event`] turns a job-log row that names a plane job into a `plane.job_changed`
+//! plane event, with the row's kind only when it passes a form check. The [`JobLogFollower`] of
+//! each instance appends them: it reads the job log after a stored checkpoint and commits the
+//! events with the checkpoint's move, so a row gives its event exactly once.
 //!
 //! An id is a UUIDv7 that increases in commit order: a store calls [`next_id`] while it holds
 //! its append lock. Byte order is id order, both in Rust (`Uuid`'s `Ord`) and in Postgres (a
@@ -53,6 +57,8 @@ mod filter;
 mod github;
 mod ingest;
 pub(crate) mod item_events;
+pub mod job_changed;
+mod job_log_follower;
 mod memory;
 pub mod merge_refused;
 pub(crate) mod postgres;
@@ -69,6 +75,8 @@ pub use github::{
 };
 pub use ingest::{APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, HandOff, Ingest, IngestError};
 pub use item_events::{ITEM_CHANGED_KIND, PULL_CHANGED_KIND};
+pub use job_changed::JOB_CHANGED_KIND;
+pub use job_log_follower::{JOB_LOG_BATCH, JOB_LOG_TICK, JobLogFollower, JobLogReport};
 pub use memory::MemoryWatchLog;
 pub use merge_refused::{MERGE_REFUSED_KIND, PlaneEvent, PlaneEvents, appender};
 pub use postgres::{

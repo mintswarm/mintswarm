@@ -27,8 +27,8 @@ use super::subscribe::{
     heartbeat_period,
 };
 use super::{
-    Cursor, DIRECTIVE_PENDING_KIND, Filter, Gap, ITEM_CHANGED_KIND, MERGE_REFUSED_KIND,
-    PULL_CHANGED_KIND, Retention, StoreFailure, WEBHOOK_KIND, WatchLog,
+    Cursor, DIRECTIVE_PENDING_KIND, Filter, Gap, ITEM_CHANGED_KIND, JOB_CHANGED_KIND,
+    MERGE_REFUSED_KIND, PULL_CHANGED_KIND, Retention, StoreFailure, WEBHOOK_KIND, WatchLog,
 };
 
 /// The most events one `ListWatchEvents` page returns; a larger `limit` is capped to it
@@ -49,7 +49,7 @@ pub const GRPC_KEEPALIVE: Duration = Duration::from_secs(20);
 /// The protocol's minor version within `v1`, raised by each minor change: a kind, field, enum
 /// value, attribute, party role or mark kind added, or a new meaning given to an absent message
 /// or value (watch.proto, the minor-version rule).
-pub const PROTOCOL_MINOR: u32 = 6;
+pub const PROTOCOL_MINOR: u32 = 7;
 
 /// The kinds the plane produces: `GetServerInfo` reports them, and the watch feed carries them.
 const PRODUCED_KINDS: &[&str] = &[
@@ -58,6 +58,7 @@ const PRODUCED_KINDS: &[&str] = &[
     ITEM_CHANGED_KIND,
     PULL_CHANGED_KIND,
     DIRECTIVE_PENDING_KIND,
+    JOB_CHANGED_KIND,
 ];
 
 /// The watch service's RPCs, `Subscribe`, `ListWatchEvents` and `GetServerInfo`, over the store
