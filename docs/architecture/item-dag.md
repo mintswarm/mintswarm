@@ -110,7 +110,7 @@ The Control API's reads (`crates/core/src/observe.rs`) are lock-free only, and e
 
 The project query runs first and names only the project tables, so the snapshot is fixed before any DAG table is read; an unknown project gives no project and no rows. Items are ordered newest `tracker_updated_at` first, rows without one last, then by issue number, highest first; pulls newest `updated_at` first, rows without one last, then by repository and number. A page starts after a keyset cursor over that order, so rows inserted while a client pages are never served twice, and its text keys compare under `COLLATE "C"`, the byte order the memory store sorts in.
 
-The Control API's job and stage-run reads come from the [job queue](job-queue.md#the-reads), not the DAG, through `JobReads`, each in a `Snapshot` of its own.
+The Control API's other reads do not go through the DAG store; [control-api.md](control-api.md#the-routes) names the source of each.
 
 ## Reconciliation
 

@@ -401,7 +401,10 @@ message AccountLimit {
   // time and comes from a runner that is no longer live. That does not mean
   // "unlimited" or "0 % used".
   optional double used_percent = 2;
-  // When the limit resets; unset when no readable time is known.
+  // When the limit resets, from the same report as `used_percent`; unset when
+  // that report holds no readable time, even if another report does. While
+  // `used_percent` is unset, the latest time any report gives, which may have
+  // passed; unset when none gives a readable one.
   google.protobuf.Timestamp resets_at = 3;
 }
 
