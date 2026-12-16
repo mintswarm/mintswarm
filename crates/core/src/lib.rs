@@ -30,6 +30,7 @@
 //! queue's lock with every write of a run fenced by its ownership epoch. [`warnings`] reads the
 //! open warnings, the field drift and GitHub outages the Control API lists.
 
+mod api_write;
 pub mod approvals;
 pub mod assigner;
 pub mod blob;
