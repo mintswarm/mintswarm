@@ -25,6 +25,7 @@ use mintswarm_domain::tracker::{IssueType, Kinds};
 use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::watch::v1::UntrustedText;
 use prost::Message;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, NoTls};
 use tonic::{Code, Request, Status};
 use tonic_types::StatusExt;
@@ -513,6 +514,57 @@ async fn a_draft_being_submitted_or_submitted_is_refused_by_its_state() {
         assert_eq!(stored(&admin).await, before);
     }
     assert_eq!(counts(&admin).await, (1, 1));
+}
+
+/// Asserts that setting `assignments` on every draft breaks the CHECK `constraint`, and that one
+/// only: with it dropped, in a transaction rolled back afterwards, the same update is accepted.
+async fn assert_only_check_violated(admin: &mut Client, assignments: &str, constraint: &str) {
+    let update = format!("UPDATE mintswarm.ticket_drafts SET {assignments}");
+    let error = admin
+        .batch_execute(&update)
+        .await
+        .expect_err(&format!("{assignments} is refused"));
+    assert_eq!(
+        error.code(),
+        Some(&SqlState::CHECK_VIOLATION),
+        "{assignments}"
+    );
+    assert_eq!(
+        error.as_db_error().and_then(|db| db.constraint()),
+        Some(constraint),
+        "{assignments}"
+    );
+    let tx = admin.transaction().await.expect("a transaction begins");
+    tx.batch_execute(&format!(
+        "ALTER TABLE mintswarm.ticket_drafts DROP CONSTRAINT {constraint}"
+    ))
+    .await
+    .expect("the constraint is dropped");
+    let changed = tx
+        .execute(&update, &[])
+        .await
+        .unwrap_or_else(|error| panic!("{assignments} breaks another constraint too: {error:?}"));
+    assert_eq!(changed, 1, "{assignments}");
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+/// The rules a submit writes under. Postgres names the table's three unnamed CHECKs over several
+/// columns in their order: the issue, the whole claim and the claim while submitting.
+#[tokio::test]
+async fn the_database_refuses_a_draft_whose_state_issue_and_claim_disagree() {
+    let (_db, service, mut admin) = setup().await;
+    draft(&service, &create()).await.expect("a draft");
+    let before = stored(&admin).await;
+    for (assignments, constraint) in [
+        ("state = 'submitted'", "ticket_drafts_check"),
+        ("issue = 99", "ticket_drafts_check"),
+        ("claim_identity = 'session:other'", "ticket_drafts_check1"),
+        ("state = 'submitting'", "ticket_drafts_check2"),
+        ("state = 'filed'", "ticket_drafts_state_check"),
+    ] {
+        assert_only_check_violated(&mut admin, assignments, constraint).await;
+    }
+    assert_eq!(stored(&admin).await, before);
 }
 
 #[tokio::test]
