@@ -461,10 +461,14 @@ impl<'a> Reader<'a> {
         if symbols.is_empty() {
             return Err(Unclassified::Malformed);
         }
-        // In `2>&1>f` zsh reads the 1 as the second operator's descriptor, and bash does not.
-        // In `> 2>f` both do.
+        // Both shells read the 2 in `> 2>f` as the second operator's descriptor, which leaves the
+        // first without a target. In `2>&1>f` and `> 10>f` only one of them reads the number so.
         if self.is_descriptor(symbols, end) {
-            return Err(Unclassified::AmbiguousDescriptor);
+            return Err(if duplicates || symbols.len() > 1 {
+                Unclassified::AmbiguousDescriptor
+            } else {
+                Unclassified::Malformed
+            });
         }
         if duplicates && symbols.len() > 1 && symbols[0].kind == Plain('-') {
             return Err(Unclassified::ClosedDescriptor);

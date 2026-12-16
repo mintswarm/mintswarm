@@ -127,7 +127,7 @@ fn every_listed_form_is_unclassified() {
         &[
             "a 'b", "a \"b", "a \"b\\", "a \\", "", " \t", "\n\n", "a &&", "a ||", "a |", "| a",
             "&& a", "; a", "& a", "a ;; b", "a ; ; b", "a & ; b", "a && | b", "a\n&& b", "a >",
-            "a > ; b", "a >\nf", "a > > f", "a >>| f", "a >>& f", "a &| b",
+            "a > ; b", "a >\nf", "a > > f", "a >>| f", "a >>& f", "a &| b", "a > 2>f", "a < 2<f",
         ],
     );
 }
@@ -422,7 +422,7 @@ fn forms_that_bash_and_zsh_read_differently_are_unclassified() {
     refused(
         U::AmbiguousDescriptor,
         &[
-            "a 10>f", "a 01<f", "a 2>&1>f", "a >&2<f", "a > 2>f", "a >&10>f",
+            "a 10>f", "a 01<f", "a 2>&1>f", "a >&2<f", "a > 10>f", "a >&10>f",
         ],
     );
     refused(
