@@ -20,6 +20,9 @@
 //! [`read_load_context`] build the loader's context from a project config or a settings
 //! directory.
 //!
+//! [`parse_stage_definition`] parses a stage definition, `stages/<stage>.md`, into its
+//! [`StageFrontmatter`] and its body.
+//!
 //! YAML is read natively, with the same result as `yq -p=yaml -o=json .` (yq v4.45.1) gives for
 //! it, and the repository config is then checked as the dogfood floors check it.
 
@@ -38,6 +41,7 @@ mod runner;
 mod schema;
 mod setup;
 mod shlex;
+mod stage_definition;
 mod state;
 mod trust;
 mod yaml;
@@ -91,6 +95,9 @@ pub use schema::{
 };
 pub use setup::load_project_setup;
 pub use shlex::{SplitError, shlex_split};
+pub use stage_definition::{
+    StageDefinitionError, StageFrontmatter, Tier, parse_stage_definition, valid_fragment_name,
+};
 pub use state::{
     AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, DONE, ESCALATED, IMPLEMENTING, IN_REVIEW, NONE,
     PLAN_APPROVED, PLANNING, QUEUED, REQUIRED_OPTIONS, StateEntry, StateOption, StateSection,

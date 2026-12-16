@@ -1,6 +1,6 @@
-//! Tests of stage rendering: one case per rule, fragments as `render-agents-selftest.py` checks
-//! them, the agent precedence, reads from the trusted store only, and the agent a settings
-//! document names, through the repository's view of the project config.
+//! Tests of stage rendering: fragments as `render-agents-selftest.py` checks them, the agent
+//! precedence, reads from the trusted store only, and the agent a settings document names, through
+//! the repository's view of the project config.
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -8,12 +8,11 @@ use std::path::PathBuf;
 use std::future::{Future, ready};
 
 use mintswarm_config::{
-    CONFIG_FILE, LocationReader, RepoConfig, RepoView, load_project_config, load_project_setup,
-    load_repo_config, parse_yaml,
+    CONFIG_FILE, LocationReader, RepoConfig, RepoView, StageDefinitionError, Tier,
+    load_project_config, load_project_setup, load_repo_config, parse_stage_definition, parse_yaml,
 };
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{RepoKey, RevId};
-use mintswarm_domain::permissions::Capability;
 use mintswarm_domain::project::{Location, ProjectRecord};
 use mintswarm_domain::vcs::{RefOrId, Remote, RepoPath, Vcs};
 use mintswarm_rules::binding::digest;
@@ -21,8 +20,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::render::{
-    Agent, CONVENTIONS, Frontmatter, RenderError, Tier, body_line, check_fragments, choose_agent,
-    fragment_path, fragment_text, parse, render, splice,
+    Agent, CONVENTIONS, RenderError, body_line, check_fragments, choose_agent, fragment_path,
+    fragment_text, render, splice,
 };
 use crate::exec::git::tests::{
     SETUP_LOCATION, fixture_command, git_probe, run_fixture, setup_yaml, text,
@@ -35,269 +34,6 @@ fn definition(frontmatter: &str) -> String {
 }
 
 const VALID: &str = "name: plan\ndescription: d\ncapabilities: [read, shell]\ntier: strong\n";
-
-#[test]
-fn a_valid_definition_parses() {
-    let (frontmatter, body) = parse("plan", definition(VALID).as_bytes()).unwrap();
-    assert_eq!(
-        frontmatter,
-        Frontmatter {
-            name: "plan".to_owned(),
-            description: "d".to_owned(),
-            capabilities: vec![Capability::Read, Capability::Shell],
-            tier: Tier::Strong,
-            includes: Vec::new(),
-        }
-    );
-    assert_eq!(body, "body\n");
-}
-
-#[test]
-fn crlf_frontmatter_keeps_the_body_crs() {
-    let source = "---\r\nname: plan\r\ndescription: d\r\ncapabilities: [read]\r\n\
-                  tier: light\r\n---\r\nline one\r\nline two\r\n";
-    let (frontmatter, body) = parse("plan", source.as_bytes()).unwrap();
-    assert_eq!(frontmatter.tier, Tier::Light);
-    assert_eq!(body, "line one\r\nline two\r\n");
-}
-
-#[test]
-fn values_are_not_trimmed() {
-    let source = definition("name: plan\ndescription: d\ncapabilities: [read]\ntier: strong \n");
-    assert!(matches!(
-        parse("plan", source.as_bytes()),
-        Err(RenderError::UnknownTier(_))
-    ));
-}
-
-#[test]
-fn empty_capability_items_are_dropped_and_duplicates_kept() {
-    let source = definition("name: plan\ndescription: d\ncapabilities: [read, ]\ntier: strong\n");
-    let (frontmatter, _) = parse("plan", source.as_bytes()).unwrap();
-    assert_eq!(frontmatter.capabilities, vec![Capability::Read]);
-    let source =
-        definition("name: plan\ndescription: d\ncapabilities: [read,read]\ntier: strong\n");
-    let (frontmatter, _) = parse("plan", source.as_bytes()).unwrap();
-    assert_eq!(
-        frontmatter.capabilities,
-        vec![Capability::Read, Capability::Read]
-    );
-}
-
-#[test]
-fn a_closing_line_at_the_end_gives_an_empty_body() {
-    let source = format!("---\n{VALID}---");
-    let (_, body) = parse("plan", source.as_bytes()).unwrap();
-    assert_eq!(body, "");
-}
-
-#[test]
-fn comments_blank_lines_and_python_white_space_are_skipped() {
-    // U+001C–U+001F are white space to Python's `str.isspace`, not to Rust's.
-    let source = definition(&format!(
-        "# a comment\n\n   \n\u{1f}\n\u{1c}# indented comment\n{VALID}"
-    ));
-    let (frontmatter, _) = parse("plan", source.as_bytes()).unwrap();
-    assert_eq!(frontmatter.name, "plan");
-    // Capability items are stripped of the same white space.
-    let source =
-        definition("name: plan\ndescription: d\ncapabilities: [\u{1e}read\u{1d}]\ntier: strong\n");
-    let (frontmatter, _) = parse("plan", source.as_bytes()).unwrap();
-    assert_eq!(frontmatter.capabilities, vec![Capability::Read]);
-}
-
-#[test]
-fn a_missing_key_is_rejected_for_each_key() {
-    for key in ["name", "description", "capabilities", "tier"] {
-        let lines: String = VALID
-            .lines()
-            .filter(|line| !line.starts_with(&format!("{key}: ")))
-            .map(|line| format!("{line}\n"))
-            .collect();
-        match parse("plan", definition(&lines).as_bytes()) {
-            Err(RenderError::MissingKeys(missing)) => assert_eq!(missing, vec![key]),
-            other => panic!("{key}: {other:?}"),
-        }
-    }
-}
-
-#[test]
-fn empty_capabilities_are_rejected() {
-    for list in ["[]", "[ , ]"] {
-        let source = definition(&format!(
-            "name: plan\ndescription: d\ncapabilities: {list}\ntier: strong\n"
-        ));
-        assert!(
-            matches!(
-                parse("plan", source.as_bytes()),
-                Err(RenderError::CapabilitiesEmpty)
-            ),
-            "{list}"
-        );
-    }
-}
-
-#[test]
-fn a_name_other_than_the_file_name_is_rejected() {
-    assert!(matches!(
-        parse("review", definition(VALID).as_bytes()),
-        Err(RenderError::NameMismatch { .. })
-    ));
-}
-
-/// Whether an error is the one a case expects.
-type Expected = fn(&RenderError) -> bool;
-
-#[test]
-fn every_other_rule_is_rejected() {
-    let cases: Vec<(Vec<u8>, Expected)> = vec![
-        (b"---\n\xff\n---\n".to_vec(), |e| {
-            matches!(e, RenderError::NotUtf8)
-        }),
-        (format!("--\n{VALID}---\n").into_bytes(), |e| {
-            matches!(e, RenderError::NoOpening)
-        }),
-        (definition("name:plan\n").into_bytes(), |e| {
-            matches!(e, RenderError::NotKeyValue { line: 2 })
-        }),
-        (
-            definition(&format!("{VALID}model: opus\n")).into_bytes(),
-            |e| matches!(e, RenderError::UnknownKey { line: 6, key } if key == "model"),
-        ),
-        (
-            definition(&format!("{VALID}tier: light\n")).into_bytes(),
-            |e| matches!(e, RenderError::DuplicateKey { line: 6, key } if key == "tier"),
-        ),
-        (format!("---\n{VALID}").into_bytes(), |e| {
-            matches!(e, RenderError::NoClosing)
-        }),
-        (
-            definition(
-                "name: plan\ndescription: a\u{7}b\u{2028}\tc\ncapabilities: [read]\ntier: strong\n",
-            )
-            .into_bytes(),
-            |e| matches!(e, RenderError::DescriptionCharacters(chars) if chars == &['\u{7}', '\u{2028}']),
-        ),
-        (
-            definition("name: plan\ndescription: d\ncapabilities: read\ntier: strong\n")
-                .into_bytes(),
-            |e| matches!(e, RenderError::CapabilitiesNotList),
-        ),
-        (
-            definition("name: plan\ndescription: d\ncapabilities: [read, fly]\ntier: strong\n")
-                .into_bytes(),
-            |e| matches!(e, RenderError::UnknownCapabilities(names) if names == &["fly"]),
-        ),
-        (
-            definition("name: plan\ndescription: d\ncapabilities: [read]\ntier: huge\n")
-                .into_bytes(),
-            |e| matches!(e, RenderError::UnknownTier(tier) if tier == "huge"),
-        ),
-    ];
-    for (source, expected) in cases {
-        let error = parse("plan", &source).unwrap_err();
-        assert!(expected(&error), "{error:?}");
-    }
-}
-
-#[test]
-fn rules_are_checked_in_python_order() {
-    // A missing key is reported before a name mismatch, which is reported before the rest.
-    let source = definition("name: other\ndescription: \u{0}\ncapabilities: x\n");
-    assert!(matches!(
-        parse("plan", source.as_bytes()),
-        Err(RenderError::MissingKeys(_))
-    ));
-    let source = definition("name: other\ndescription: \u{0}\ncapabilities: x\ntier: x\n");
-    assert!(matches!(
-        parse("plan", source.as_bytes()),
-        Err(RenderError::NameMismatch { .. })
-    ));
-    let source = definition("name: plan\ndescription: \u{0}\ncapabilities: x\ntier: x\n");
-    assert!(matches!(
-        parse("plan", source.as_bytes()),
-        Err(RenderError::DescriptionCharacters(_))
-    ));
-    let source = definition("name: plan\ndescription: d\ncapabilities: x\ntier: x\n");
-    assert!(matches!(
-        parse("plan", source.as_bytes()),
-        Err(RenderError::CapabilitiesNotList)
-    ));
-    let source =
-        definition("name: plan\ndescription: d\ncapabilities: [read]\ntier: x\nincludes: x\n");
-    assert!(matches!(
-        parse("plan", source.as_bytes()),
-        Err(RenderError::UnknownTier(_))
-    ));
-}
-
-#[test]
-fn each_rule_keeps_its_message() {
-    let with = |capabilities: &str, tier: &str| {
-        definition(&format!(
-            "name: plan\ndescription: d\ncapabilities: {capabilities}\ntier: {tier}\n"
-        ))
-        .into_bytes()
-    };
-    let valid_and = |line: &str| definition(&format!("{VALID}{line}\n")).into_bytes();
-    let cases: [(Vec<u8>, &str); 16] = [
-        (
-            b"---\n\xff\n---\n".to_vec(),
-            "the stage definition is not UTF-8",
-        ),
-        (
-            b"# Plan\n".to_vec(),
-            "the stage definition must start with a `---` line",
-        ),
-        (
-            definition("name:plan\n").into_bytes(),
-            "line 2: expected `key: value`",
-        ),
-        (valid_and("model: opus"), "line 6: unknown key \"model\""),
-        (valid_and("tier: light"), "line 6: duplicate key \"tier\""),
-        (
-            format!("---\n{VALID}").into_bytes(),
-            "the frontmatter has no closing `---` line",
-        ),
-        (
-            definition("name: plan\ncapabilities: [read]\n").into_bytes(),
-            "missing keys: description, tier",
-        ),
-        (
-            definition(&VALID.replace("name: plan", "name: other")).into_bytes(),
-            "name \"other\" does not match the file name \"plan\"",
-        ),
-        (
-            definition(&VALID.replace("description: d", "description: a\u{7}b\u{2028}"))
-                .into_bytes(),
-            "the description contains characters that are not allowed: U+0007, U+2028",
-        ),
-        (with("read", "strong"), "capabilities must be a [ ] list"),
-        (with("[]", "strong"), "capabilities must not be empty"),
-        (
-            with("[read, fly, swim]", "strong"),
-            "unknown capabilities: fly, swim",
-        ),
-        (with("[read]", "huge"), "unknown tier \"huge\""),
-        (
-            valid_and("includes: glossary"),
-            "includes must be a [ ] list",
-        ),
-        (
-            valid_and("includes: [../escape]"),
-            "`../escape` is not a fragment name: ASCII lowercase letters, digits and `-`, \
-             starting with a letter or digit",
-        ),
-        (
-            valid_and("includes: [shared, shared]"),
-            "fragment `shared` is included twice",
-        ),
-    ];
-    for (source, message) in cases {
-        let error = parse("plan", &source).unwrap_err();
-        assert_eq!(error.to_string(), message);
-    }
-}
 
 /// This repository's config, as the snapshot the config crate exports.
 fn repository_config() -> RepoConfig {
@@ -667,49 +403,16 @@ fn a_stage_without_fragments_keeps_its_body() {
     let body = "# Probe\n\nBody without fragments.\n\n";
     assert_eq!(splice(body, 8, &[], &[]).unwrap(), body);
     let source = definition(&format!("{VALID}includes: []\n"));
-    let (frontmatter, parsed) = parse("plan", source.as_bytes()).unwrap();
+    let (frontmatter, parsed) = parse_stage_definition("plan", source.as_bytes()).unwrap();
     assert!(frontmatter.includes.is_empty());
     assert_eq!(parsed, "body\n");
-}
-
-#[test]
-fn includes_parses_like_capabilities() {
-    let source = definition(&format!("{VALID}includes: [glossary, , other-1]\n"));
-    let (frontmatter, _) = parse("plan", source.as_bytes()).unwrap();
-    assert_eq!(frontmatter.includes, names(&["glossary", "other-1"]));
-}
-
-#[test]
-fn includes_errors_are_rejected() {
-    let cases: Vec<(&str, Expected)> = vec![
-        ("includes: glossary\n", |e| {
-            matches!(e, RenderError::IncludesNotList)
-        }),
-        (
-            "includes: [../escape]\n",
-            |e| matches!(e, RenderError::InvalidFragmentName(name) if name == "../escape"),
-        ),
-        (
-            "includes: [-x]\n",
-            |e| matches!(e, RenderError::InvalidFragmentName(name) if name == "-x"),
-        ),
-        (
-            "includes: [shared, shared]\n",
-            |e| matches!(e, RenderError::IncludedTwice(name) if name == "shared"),
-        ),
-    ];
-    for (line, expected) in cases {
-        let source = definition(&format!("{VALID}{line}"));
-        let error = parse("plan", source.as_bytes()).unwrap_err();
-        assert!(expected(&error), "{line}: {error:?}");
-    }
 }
 
 #[test]
 fn a_marker_for_a_fragment_not_included_is_rejected_at_its_line() {
     let source = definition(&format!("{VALID}includes: [shared]\n"))
         .replace("body\n", "# Probe\n<!-- fragment: stray -->\n");
-    let (frontmatter, body) = parse("plan", source.as_bytes()).unwrap();
+    let (frontmatter, body) = parse_stage_definition("plan", source.as_bytes()).unwrap();
     let error = splice(
         &body,
         body_line(&source, &body),
@@ -809,7 +512,8 @@ fn check_fragments_rejects_an_orphan_and_a_bad_file_name() {
     ]);
     assert!(matches!(
         check_fragments(&repo.store, &commit),
-        Err(RenderError::InvalidFragmentName(name)) if name == "Bad"
+        Err(RenderError::Definition(StageDefinitionError::InvalidFragmentName(name)))
+            if name == "Bad"
     ));
 }
 
