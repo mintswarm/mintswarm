@@ -133,15 +133,18 @@ mod mintswarm {
         /// resources the reads return, `Project`, `Item`, `Pull`, `Job`,
         /// `StageRun` and `Directive`, with their references and enums
         /// (`resources.proto`); `ObserveService`, its requests and
-        /// responses, `ItemView` and `JobClass` (`observe.proto`); and
+        /// responses, `ItemView` and `JobClass` (`observe.proto`);
         /// `ControlService`, the directive calls of design #577, §6, with
-        /// their requests and responses (`control.proto`); each with the
-        /// generated tonic client and server. Its titles are
+        /// their requests and responses (`control.proto`); and
+        /// `IntakeService`, with `TicketDraft`, `Ticket` and their requests
+        /// and responses (`intake.proto`); each with the generated tonic
+        /// client and server. Its titles and the text of a ticket draft are
         /// `watch::v1::UntrustedText`, and its job enums those of `job::v1`.
         ///
         /// Like every client in this crate, the client has no `connect(dst)`
-        /// constructor: build one with `ObserveServiceClient::new(channel)`
-        /// or `ControlServiceClient::new(channel)`.
+        /// constructor: build one with `ObserveServiceClient::new(channel)`,
+        /// `ControlServiceClient::new(channel)` or
+        /// `IntakeServiceClient::new(channel)`.
         pub mod v1 {
             tonic::include_proto!("mintswarm.control.v1");
         }
