@@ -13,9 +13,9 @@
 
 use std::fmt;
 
-use serde::de::Error as _;
+use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::program::{CompiledProgram, ProgramCall, ProgramFrame, ProgramFrameKey, ProgramPlace};
 use super::resolve::{child_path, site_name};
@@ -148,7 +148,7 @@ impl CallPlace {
 }
 
 /// Reads a place and refuses any JSON that the place read from it does not write: a list for a
-/// mapping, and an unknown or a missing key.
+/// mapping, and an unknown, a missing or a repeated key.
 impl<'de> Deserialize<'de> for CallPlace {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -158,7 +158,7 @@ impl<'de> Deserialize<'de> for CallPlace {
             steps: Vec<PlaceStep>,
         }
 
-        let value = Value::deserialize(deserializer)?;
+        let UniqueKeys(value) = UniqueKeys::deserialize(deserializer)?;
         let Fields { pass, site, steps } = Fields::deserialize(&value).map_err(D::Error::custom)?;
         let place = CallPlace { pass, site, steps };
         let written = serde_json::to_value(&place).map_err(D::Error::custom)?;
@@ -168,6 +168,53 @@ impl<'de> Deserialize<'de> for CallPlace {
             )));
         }
         Ok(place)
+    }
+}
+
+/// The JSON of a place: numbers, strings, lists and mappings, with no key repeated in a mapping,
+/// which a [`Value`] would drop.
+struct UniqueKeys(Value);
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueVisitor;
+
+        impl<'de> Visitor<'de> for UniqueVisitor {
+            type Value = UniqueKeys;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a part of a call place: a count, a string, a list or a mapping")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys(value.into()))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys(value.into()))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<UniqueKeys, A::Error> {
+                let mut items = Vec::new();
+                while let Some(UniqueKeys(item)) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(UniqueKeys(Value::Array(items)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<UniqueKeys, A::Error> {
+                let mut entries = Map::new();
+                while let Some((key, UniqueKeys(value))) = map.next_entry::<String, _>()? {
+                    if entries.contains_key(&key) {
+                        return Err(A::Error::custom(format!("the key `{key}` is repeated")));
+                    }
+                    entries.insert(key, value);
+                }
+                Ok(UniqueKeys(Value::Object(entries)))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueVisitor)
     }
 }
 

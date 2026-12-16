@@ -1591,6 +1591,25 @@ fn a_call_place_in_another_form_is_refused() {
     }
 }
 
+/// Read from text, since a `Value` holds no repeated key.
+#[test]
+fn a_call_place_with_a_repeated_key_is_refused() {
+    let place =
+        |pass: &str, step: &str| format!(r#"{{{pass},"site":"b","steps":[{{"chain":{step}}}]}}"#);
+    let (pass, step) = (r#""pass":1"#, r#"{"rewind":{"run":1}},"index":0"#);
+    serde_json::from_str::<CallPlace>(&place(pass, step)).unwrap();
+    for text in [
+        place(r#""pass":2,"pass":1"#, step),
+        place(r#""pass":1,"pass":1"#, step),
+        place(pass, r#"{"rewind":{"run":1}},"index":4,"index":0"#),
+        place(pass, r#"{"rewind":{"run":2,"run":1}},"index":0"#),
+        place(pass, r#"{"rewind":{"run":2},"rewind":{"run":1}},"index":0"#),
+    ] {
+        let error = serde_json::from_str::<CallPlace>(&text).expect_err(&text);
+        assert!(error.to_string().contains("is repeated"), "{text}: {error}");
+    }
+}
+
 #[test]
 fn same_call_leaves_out_the_pass_and_an_after_step_s_outcome_only() {
     let after = |text: &str| Outcome::parse(text).unwrap();
