@@ -56,7 +56,7 @@ On GitHub, listing the permission tree reads only the `permissions/` subtree, re
 
 ## Agent capabilities
 
-**Status.** The four capability names `read`, `search`, `shell` and `edit` are built. A pipeline agent declares them in its stage file's frontmatter `capabilities`, a `[ ]` list that the reader refuses when it is not a list, is empty or names an unknown capability. The runner maps each capability to Claude Code's tools: `read` to `Read`, `search` to `Grep` and `Glob`, `shell` to `Bash`, and `edit` to `Edit` and `Write`. The rest of this section is planned, each part with its issue.
+**Status.** The four capability names `read`, `search`, `shell` and `edit` are built. A pipeline agent declares them in its stage file's frontmatter `capabilities`, a `[ ]` list that the reader refuses when it is not a list, is empty or names an unknown capability. The runner maps each capability to Claude Code's tools: `read` to `Read`, `search` to `Grep` and `Glob`, `shell` to `Bash`, and `edit` to `Edit` and `Write`. The reader of the interim source, `stage_capabilities`, is built too. The rest of this section is planned, each part with its issue, except where a part says it is built.
 
 | Capability | Claude Code tools | Codex |
 | --- | --- | --- |
