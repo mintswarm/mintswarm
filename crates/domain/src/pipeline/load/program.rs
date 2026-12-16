@@ -261,6 +261,14 @@ pub struct ProgramFrameKey {
     pub call: Option<CallSite>,
 }
 
+impl ProgramCall {
+    /// What it holds in the frame `key`, or outside any call list for `None`; `None` when it does
+    /// not run there.
+    pub fn place_in(&self, key: Option<&ProgramFrameKey>) -> Option<&ProgramPlace> {
+        self.places.iter().find(|place| place.frame.as_ref() == key)
+    }
+}
+
 /// What an occurrence holds in one frame it runs in.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
@@ -558,6 +566,41 @@ impl CompiledProgram {
         } else {
             Err(ProgramReadError::NotCanonical)
         }
+    }
+
+    /// The key of the call list of the pipeline `pipeline`, a run's root frame; `None` when the
+    /// program has no such pipeline. Every other frame's key comes from the call that expands it
+    /// ([`PlacedCall::expands`](super::PlacedCall::expands)).
+    pub fn root_frame(&self, pipeline: &Name) -> Option<ProgramFrameKey> {
+        let key = ProgramFrameKey {
+            path: CallPath(vec![pipeline.clone()]),
+            call: None,
+        };
+        self.frame(&key).is_some().then_some(key)
+    }
+
+    /// The call list `key` names: one path may expand several.
+    pub fn frame(&self, key: &ProgramFrameKey) -> Option<&ProgramFrame> {
+        self.frames
+            .get(&key.path)?
+            .iter()
+            .find(|frame| frame.call == key.call)
+    }
+
+    /// The occurrence at `path` of the substituted call site `site`, with its reach and limit
+    /// level. What depends on the frame is in its [`ProgramCall::place_in`].
+    pub fn occurrence(
+        &self,
+        path: &CallPath,
+        site: &CallSite,
+        reach: Reach,
+        limit: LimitLevel,
+    ) -> Option<&ProgramCall> {
+        self.calls
+            .get(path)?
+            .occurrences
+            .iter()
+            .find(|call| call.site == *site && call.reach == reach && call.limit == limit)
     }
 
     /// The sha256 of [`CompiledProgram::canonical_bytes`], in lowercase hex.

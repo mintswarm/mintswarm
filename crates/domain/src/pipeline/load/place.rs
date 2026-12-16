@@ -1,0 +1,315 @@
+//! The place of one call in a frame of a compiled program ([`CallPlace`]), and the lookup that
+//! follows one to its call ([`CompiledProgram::resolve_place`]).
+//!
+//! An occurrence of the program ([`ProgramCall`]) does not name a call. Calls that agree on path,
+//! site, reach and limit level share one, whatever chain holds them: in
+//! `x: [fix, { restart: a }]` and `y: [fix, stop]` on one call site, both calls of `fix` are one
+//! occurrence, yet they go on differently. A place tells them apart by the chain and the index.
+//!
+//! The lookup walks the program from the frame's call site, with the chains and the reach that
+//! the loader's walk uses ([`site_slots`], [`action_slots`], [`Slot::reach`]). It only follows the
+//! steps it is given: whether a chain of the issuing call holds the `restart` behind an `exceeded`
+//! step is not its question.
+
+use std::fmt;
+
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+use super::program::{CompiledProgram, ProgramCall, ProgramFrame, ProgramFrameKey, ProgramPlace};
+use super::resolve::{child_path, site_name};
+use super::walk::{LimitLevel, Reach, Slot, action_slots, site_slots};
+use crate::pipeline::action::{ActionImpl, StatusKey};
+use crate::pipeline::call::{CallSite, ChainEntry};
+use crate::pipeline::refs::CallPath;
+use crate::pipeline::scalar::{Name, Outcome};
+
+/// The place of one call in a frame: the pass, the call site of the frame's call list, and one
+/// step per chain between that site and the call.
+///
+/// It has one JSON form, with every key always written, and reads only that form, whatever its
+/// spacing and key order.
+///
+/// An `exceeded` step stands below the call that issued the cancelled transfer, though the chain
+/// belongs to the guarded call. When the transfer out of an `exceeded` chain is exhausted too,
+/// there are two cases:
+///
+/// - the `restart` is written directly in the `exceeded` chain: no call of that chain issued it,
+///   so the new step replaces that chain's step, below the same issuing call;
+/// - the `restart` is issued by a call in the `exceeded` chain, from a chain of that call's own:
+///   the new step is added below that call, so the place holds two `exceeded` steps.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct CallPlace {
+    /// The frame's pass, counted from 1.
+    pub pass: u32,
+    /// The call site of the frame's call list, by its name there: its `as`, else its `call`.
+    pub site: Name,
+    /// The steps from that site to the call; empty for the site itself.
+    pub steps: Vec<PlaceStep>,
+}
+
+/// One step of a [`CallPlace`]: a chain and the call in it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PlaceStep {
+    /// The chain, of the call the steps before lead to.
+    pub chain: PlaceChain,
+    /// The call's position among all entries of the chain, counted from 0, control expressions
+    /// and resets included.
+    pub index: usize,
+}
+
+/// The chain of a [`PlaceStep`]: one a call site holds, or one the called action holds itself.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceChain {
+    /// The call site's outcome chain under the key that was taken, which can be `default`.
+    SiteOutcome(Name),
+    /// The call site's `on_status` handler of a status.
+    SiteStatus(StatusKey),
+    /// The call site's `before` hook.
+    SiteBefore,
+    /// The call site's `after` hook.
+    SiteAfter {
+        /// The outcome still to be dispatched once the hook ends.
+        outcome: Outcome,
+    },
+    /// The `then` chain of the call site's `timeouts` step at an index, counted from 0.
+    Timeout(usize),
+    /// The `exceeded` chain that runs in place of a guarded call, issued by the call the steps
+    /// before lead to.
+    Exceeded {
+        /// The guarded call site of the frame's call list.
+        guarded: Name,
+        /// The index of the entry in the guarded site's `rounds`, counted from 0. The entry's
+        /// `from` is the place's `site`.
+        rounds: usize,
+    },
+    /// The called action's own outcome chain under the key that was taken, which can be
+    /// `default`.
+    ActionOutcome(Name),
+    /// The called action's own `on_status` handler of a status.
+    ActionStatus(StatusKey),
+    /// The called action's `before` hook.
+    ActionBefore,
+    /// The called action's `after` hook.
+    ActionAfter {
+        /// The outcome still to be dispatched once the hook ends.
+        outcome: Outcome,
+    },
+    /// The called action's `rewind` chain.
+    Rewind {
+        /// Which run of the chain it is, counted from 1.
+        run: u32,
+    },
+}
+
+impl PlaceChain {
+    /// The slot of the chain in its holder; the guarded call is the holder of an `exceeded` one.
+    fn slot(&self) -> Slot {
+        match self {
+            PlaceChain::SiteOutcome(key) => Slot::SiteOutcome(key.clone()),
+            PlaceChain::SiteStatus(status) => Slot::SiteStatus(*status),
+            PlaceChain::SiteBefore => Slot::SiteBefore,
+            PlaceChain::SiteAfter { .. } => Slot::SiteAfter,
+            PlaceChain::Timeout(at) => Slot::Timeout(*at),
+            PlaceChain::Exceeded { rounds, .. } => Slot::Rounds(*rounds),
+            PlaceChain::ActionOutcome(key) => Slot::ActionOutcome(key.clone()),
+            PlaceChain::ActionStatus(status) => Slot::ActionStatus(*status),
+            PlaceChain::ActionBefore => Slot::ActionBefore,
+            PlaceChain::ActionAfter { .. } => Slot::ActionAfter,
+            PlaceChain::Rewind { .. } => Slot::Rewind,
+        }
+    }
+
+    /// Whether `other` is the same chain, leaving out the outcome an `after` hook holds.
+    fn same_chain(&self, other: &PlaceChain) -> bool {
+        match (self, other) {
+            (PlaceChain::SiteAfter { .. }, PlaceChain::SiteAfter { .. })
+            | (PlaceChain::ActionAfter { .. }, PlaceChain::ActionAfter { .. }) => true,
+            _ => self == other,
+        }
+    }
+}
+
+impl CallPlace {
+    /// Whether `other` is the same call of the frame, perhaps in another pass: it compares the
+    /// site and the steps, a `rewind` step's run included, and leaves out the pass and the outcome
+    /// an `after` step holds.
+    pub fn same_call(&self, other: &CallPlace) -> bool {
+        self.site == other.site
+            && self.steps.len() == other.steps.len()
+            && self
+                .steps
+                .iter()
+                .zip(&other.steps)
+                .all(|(a, b)| a.index == b.index && a.chain.same_chain(&b.chain))
+    }
+}
+
+/// Reads a place and refuses any JSON that the place read from it does not write: a list for a
+/// mapping, and an unknown or a missing key.
+impl<'de> Deserialize<'de> for CallPlace {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            pass: u32,
+            site: Name,
+            steps: Vec<PlaceStep>,
+        }
+
+        let value = Value::deserialize(deserializer)?;
+        let Fields { pass, site, steps } = Fields::deserialize(&value).map_err(D::Error::custom)?;
+        let place = CallPlace { pass, site, steps };
+        let written = serde_json::to_value(&place).map_err(D::Error::custom)?;
+        if written != value {
+            return Err(D::Error::custom(format!(
+                "a call place is written as {written}, not {value}"
+            )));
+        }
+        Ok(place)
+    }
+}
+
+/// A call a place leads to ([`CompiledProgram::resolve_place`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PlacedCall<'p> {
+    /// Its call path. Below an `exceeded` step it runs through the guarded call.
+    pub path: CallPath,
+    /// Its call site, substituted.
+    pub site: &'p CallSite,
+    /// Its occurrence, which it may share with other calls.
+    pub occurrence: &'p ProgramCall,
+    /// What the occurrence holds in the frame: its guards and its state.
+    pub place: &'p ProgramPlace,
+    /// The entries that follow it in its chain; empty for a site of the frame's call list.
+    pub following: &'p [ChainEntry],
+    /// The frame it expands to, when it calls a sequence.
+    pub expands: Option<ProgramFrameKey>,
+}
+
+/// Why a place leads to no call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlaceError {
+    /// The program has no such frame.
+    UnknownFrame,
+    /// The frame's call list has no site of this name.
+    UnknownSite(Name),
+    /// The step at this index, counted from 0, names a chain or a guard that is not there, or an
+    /// entry of its chain that is no call.
+    UnknownStep(usize),
+    /// The program holds no occurrence in the frame for the call at this path.
+    NoOccurrence(CallPath),
+    /// The call at this path, the place's own or one on the way to it, is one that the loader cut
+    /// because its action was already being expanded around it. The program holds neither its
+    /// action nor the calls of its chains.
+    CutCall(CallPath),
+}
+
+impl fmt::Display for PlaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlaceError::UnknownFrame => f.write_str("the program has no such frame"),
+            PlaceError::UnknownSite(site) => {
+                write!(f, "the frame's call list has no site `{site}`")
+            }
+            PlaceError::UnknownStep(step) => {
+                write!(f, "step {step} of the call place leads to no call")
+            }
+            PlaceError::NoOccurrence(path) => {
+                write!(f, "the program has no occurrence in the frame for {path}")
+            }
+            PlaceError::CutCall(path) => write!(
+                f,
+                "the loader cut the call at {path}, whose action is already being expanded around \
+                 it"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PlaceError {}
+
+/// The site of `frame`'s call list named `name`.
+fn named<'p>(frame: &'p ProgramFrame, name: &Name) -> Option<&'p CallSite> {
+    frame.sites.iter().find(|site| site_name(site) == name)
+}
+
+impl CompiledProgram {
+    /// The call at `place` in the frame `key`, with its occurrence, the entries that follow it
+    /// and, for a sequence, the frame it expands to. The place's pass, the outcome of an `after`
+    /// step and the run of a `rewind` step are the run's, so they are not checked.
+    pub fn resolve_place(
+        &self,
+        key: &ProgramFrameKey,
+        place: &CallPlace,
+    ) -> Result<PlacedCall<'_>, PlaceError> {
+        let frame = self.frame(key).ok_or(PlaceError::UnknownFrame)?;
+        let root = |site| self.placed(key, &key.path, site, Reach::Ordinary, &[]);
+        let site =
+            named(frame, &place.site).ok_or_else(|| PlaceError::UnknownSite(place.site.clone()))?;
+        let mut at = root(site)?;
+        for (number, step) in place.steps.iter().enumerate() {
+            let unknown = || PlaceError::UnknownStep(number);
+            if let PlaceChain::Exceeded { guarded, rounds } = &step.chain {
+                let site = named(frame, guarded).ok_or_else(unknown)?;
+                let entry = site.rounds.get(*rounds).ok_or_else(unknown)?;
+                if entry.from != place.site {
+                    return Err(unknown());
+                }
+                at = root(site)?;
+            }
+            let slot = step.chain.slot();
+            let own = at.occurrence.action.as_ref();
+            let (_, chain) = site_slots(at.site)
+                .chain(own.into_iter().flat_map(action_slots))
+                .find(|(found, _)| *found == slot)
+                .ok_or_else(unknown)?;
+            let Some(ChainEntry::Call(site)) = chain.0.get(step.index) else {
+                return Err(unknown());
+            };
+            let reach = slot.reach(at.occurrence.reach);
+            at = self.placed(key, &at.path, site, reach, &chain.0[step.index + 1..])?;
+        }
+        Ok(at)
+    }
+
+    /// The call of `site` below `holder` in the frame `key`, unless the loader cut it.
+    fn placed<'p>(
+        &'p self,
+        key: &ProgramFrameKey,
+        holder: &CallPath,
+        site: &'p CallSite,
+        reach: Reach,
+        following: &'p [ChainEntry],
+    ) -> Result<PlacedCall<'p>, PlaceError> {
+        let path = child_path(holder, site);
+        let Some((occurrence, place)) = self
+            .occurrence(&path, site, reach, LimitLevel::Outside)
+            .and_then(|occurrence| Some((occurrence, occurrence.place_in(Some(key))?)))
+        else {
+            return Err(PlaceError::NoOccurrence(path));
+        };
+        if occurrence.action.is_none() && self.actions.contains_key(&site.call) {
+            return Err(PlaceError::CutCall(path));
+        }
+        let sequence = matches!(
+            occurrence.action.as_ref().map(|action| &action.impl_),
+            Some(ActionImpl::Sequence { .. })
+        );
+        let expands = sequence.then(|| ProgramFrameKey {
+            path: path.clone(),
+            call: Some(site.clone()),
+        });
+        Ok(PlacedCall {
+            path,
+            site,
+            occurrence,
+            place,
+            following,
+            expands,
+        })
+    }
+}

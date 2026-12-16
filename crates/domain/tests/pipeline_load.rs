@@ -11,16 +11,17 @@ use std::sync::{Arc, Mutex};
 
 use mintswarm_domain::digest::{canonical_json, sha256_hex};
 use mintswarm_domain::pipeline::load::{
-    Check, CompiledProgram, DocumentSet, Driver, ExpandedCall, FileOrigin, Ir, LoadContext,
-    LoadError, LoadErrorCode, LoadFailure, LoadInput, Origin, PackInput, Phase, ProgramFile,
-    ProgramReadError, SourceFile, Target, compile, cycles, document_set,
+    CallPlace, Check, CompiledProgram, DocumentSet, Driver, ExpandedCall, FileOrigin, Ir,
+    LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput, Origin, PackInput, Phase,
+    PlaceChain, PlaceError, PlaceStep, ProgramFile, ProgramReadError, SourceFile, Target, compile,
+    cycles, document_set,
 };
 use mintswarm_domain::pipeline::reserved::{
     self, BUILTIN_ACTIONS, CONTROL_WORDS, PROVIDERS, Reserved,
 };
 use mintswarm_domain::pipeline::{
-    Action, ActionImpl, ArtefactRef, CallPath, InputBinding, Interpolated, Name, PackName,
-    PackWord, ParamArg, ParamValue, Segment, SemVer,
+    Action, ActionImpl, ArtefactRef, CallPath, InputBinding, Interpolated, Name, Outcome, PackName,
+    PackWord, ParamArg, ParamValue, Segment, SemVer, StatusKey,
 };
 use serde_json::{Value, json};
 
@@ -1472,4 +1473,248 @@ fn calls_in_a_built_in_chain_call_s_chains_are_held_substituted_or_cut() {
     assert_eq!(row.held[0].path, path("p/a/publish/a"));
     assert_eq!(row.held[0].action, None);
     assert!(row.held[0].held.is_empty());
+}
+
+/// The place of the call at index 0 of each of `chains`, below the site `b` in the first pass.
+fn place(chains: Vec<PlaceChain>) -> CallPlace {
+    CallPlace {
+        pass: 1,
+        site: name("b"),
+        steps: chains
+            .into_iter()
+            .map(|chain| PlaceStep { chain, index: 0 })
+            .collect(),
+    }
+}
+
+/// Each chain a step can name, with its JSON.
+fn chain_forms() -> Vec<(PlaceChain, Value)> {
+    let outcome = Outcome::parse("done").unwrap();
+    vec![
+        (
+            PlaceChain::SiteOutcome(name("x")),
+            json!({ "site_outcome": "x" }),
+        ),
+        (
+            PlaceChain::SiteStatus(StatusKey::Failed),
+            json!({ "site_status": "failed" }),
+        ),
+        (PlaceChain::SiteBefore, json!("site_before")),
+        (
+            PlaceChain::SiteAfter {
+                outcome: outcome.clone(),
+            },
+            json!({ "site_after": { "outcome": "done" } }),
+        ),
+        (PlaceChain::Timeout(0), json!({ "timeout": 0 })),
+        (
+            PlaceChain::Exceeded {
+                guarded: name("a"),
+                rounds: 1,
+            },
+            json!({ "exceeded": { "guarded": "a", "rounds": 1 } }),
+        ),
+        (
+            PlaceChain::ActionOutcome(name("x")),
+            json!({ "action_outcome": "x" }),
+        ),
+        (
+            PlaceChain::ActionStatus(StatusKey::CannotProceed),
+            json!({ "action_status": "cannot_proceed" }),
+        ),
+        (PlaceChain::ActionBefore, json!("action_before")),
+        (
+            PlaceChain::ActionAfter { outcome },
+            json!({ "action_after": { "outcome": "done" } }),
+        ),
+        (
+            PlaceChain::Rewind { run: 1 },
+            json!({ "rewind": { "run": 1 } }),
+        ),
+    ]
+}
+
+#[test]
+fn a_call_place_has_one_json_form_per_chain() {
+    let written = |place: &CallPlace| serde_json::to_string(place).unwrap();
+    let root = place(Vec::new());
+    assert_eq!(written(&root), r#"{"pass":1,"site":"b","steps":[]}"#);
+    assert_eq!(
+        serde_json::from_str::<CallPlace>(&written(&root)).unwrap(),
+        root
+    );
+    for (chain, form) in chain_forms() {
+        let place = place(vec![chain]);
+        assert_eq!(
+            written(&place),
+            format!(r#"{{"pass":1,"site":"b","steps":[{{"chain":{form},"index":0}}]}}"#)
+        );
+        assert_eq!(
+            serde_json::from_str::<CallPlace>(&written(&place)).unwrap(),
+            place
+        );
+    }
+    let reordered = r#"{ "steps": [], "site": "b", "pass": 1 }"#;
+    assert_eq!(serde_json::from_str::<CallPlace>(reordered).unwrap(), root);
+}
+
+#[test]
+fn a_call_place_in_another_form_is_refused() {
+    let step = json!({ "chain": "site_before", "index": 0 });
+    let after = json!({ "chain": { "site_after": { "outcome": "done" } }, "index": 0 });
+    let place = |step: Value| json!({ "pass": 1, "site": "b", "steps": [step] });
+    for valid in [&step, &after] {
+        serde_json::from_value::<CallPlace>(place(valid.clone())).unwrap();
+    }
+    let refused = [
+        json!([1, "b", []]),
+        json!({ "pass": 1, "site": "b", "steps": [], "extra": 1 }),
+        json!({ "site": "b", "steps": [] }),
+        json!({ "pass": 1, "steps": [] }),
+        json!({ "pass": 1, "site": "b" }),
+        place(json!(["site_before", 0])),
+        place(json!({ "chain": "site_before", "index": 0, "extra": 1 })),
+        place(json!({ "chain": "site_before" })),
+        place(json!({ "index": 0 })),
+        place(json!({ "chain": { "site_before": null }, "index": 0 })),
+        place(json!({ "chain": { "site_after": ["done"] }, "index": 0 })),
+        place(json!({ "chain": { "site_after": {} }, "index": 0 })),
+        place(json!({ "chain": { "exceeded": ["a", 0] }, "index": 0 })),
+        place(json!({ "chain": { "rewind": { "run": 1, "extra": 1 } }, "index": 0 })),
+        place(json!({ "chain": "limit", "index": 0 })),
+    ];
+    for value in refused {
+        assert!(
+            serde_json::from_value::<CallPlace>(value.clone()).is_err(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn same_call_leaves_out_the_pass_and_an_after_step_s_outcome_only() {
+    let after = |text: &str| Outcome::parse(text).unwrap();
+    let hooks = |text: &str| {
+        place(vec![
+            PlaceChain::SiteAfter {
+                outcome: after(text),
+            },
+            PlaceChain::ActionAfter {
+                outcome: after(text),
+            },
+        ])
+    };
+    let mut later = hooks("again");
+    later.pass = 2;
+    assert_ne!(hooks("done"), later);
+    assert!(hooks("done").same_call(&later));
+
+    let differ = |a: &CallPlace, b: &CallPlace| assert!(!a.same_call(b), "{a:?} and {b:?}");
+    let chains: Vec<CallPlace> = chain_forms()
+        .into_iter()
+        .map(|(chain, _)| place(vec![chain]))
+        .collect();
+    for (i, a) in chains.iter().enumerate() {
+        for (j, b) in chains.iter().enumerate() {
+            assert_eq!(a.same_call(b), i == j, "{a:?} and {b:?}");
+        }
+    }
+    let root = place(Vec::new());
+    let mut other_site = root.clone();
+    other_site.site = name("c");
+    differ(&root, &other_site);
+    differ(&root, &chains[0]);
+    let mut other_index = chains[0].clone();
+    other_index.steps[0].index = 1;
+    differ(&chains[0], &other_index);
+    differ(
+        &place(vec![PlaceChain::Rewind { run: 1 }]),
+        &place(vec![PlaceChain::Rewind { run: 2 }]),
+    );
+    differ(
+        &place(vec![PlaceChain::Exceeded {
+            guarded: name("a"),
+            rounds: 0,
+        }]),
+        &place(vec![PlaceChain::Exceeded {
+            guarded: name("a"),
+            rounds: 1,
+        }]),
+    );
+}
+
+#[test]
+fn a_place_that_leads_to_no_call_is_an_error() {
+    let mut a = worker();
+    a["outcomes"] = json!(["done", "again"]);
+    let document = json!({
+        "version": 1,
+        "agents": { "g": {} },
+        "actions": { "a": a, "fix": worker() },
+        "pipelines": { "p": {
+            "trigger": trigger(),
+            "state": "implementing",
+            "calls": [
+                { "call": "a", "rounds": [{ "from": "b", "max": 1, "exceeded": ["fix", "stop"] }] },
+                { "call": "a", "as": "b", "outcome": { "again": ["fix", { "restart": "a" }] } },
+            ],
+        } },
+    });
+    let input = LoadInput {
+        project: project(vec![(FILE, document)], &[]),
+        packs: vec![],
+    };
+    let mut program = compile(input, &LoadContext::default()).unwrap_or_else(|e| panic!("{e:#?}"));
+    let root = program.root_frame(&name("p")).unwrap();
+    assert_eq!(program.root_frame(&name("q")), None);
+    let again = || PlaceChain::SiteOutcome(name("again"));
+    let exceeded = |guarded: &str, rounds| PlaceChain::Exceeded {
+        guarded: name(guarded),
+        rounds,
+    };
+    let found = program
+        .resolve_place(&root, &place(vec![exceeded("a", 0)]))
+        .unwrap();
+    assert_eq!(found.path, path("p/a/fix"));
+
+    let mut nowhere = root.clone();
+    nowhere.path = path("p/a");
+    let error = |key, place: &CallPlace| program.resolve_place(key, place).unwrap_err();
+    assert_eq!(error(&nowhere, &place(vec![])), PlaceError::UnknownFrame);
+    let mut other_site = place(vec![]);
+    other_site.site = name("c");
+    assert_eq!(
+        error(&root, &other_site),
+        PlaceError::UnknownSite(name("c"))
+    );
+
+    let mut control = place(vec![again()]);
+    control.steps[0].index = 1;
+    let mut past_the_end = control.clone();
+    past_the_end.steps[0].index = 2;
+    let mut wrong_from = place(vec![exceeded("a", 0)]);
+    wrong_from.site = name("a");
+    for first in [
+        control,
+        past_the_end,
+        wrong_from,
+        place(vec![PlaceChain::SiteOutcome(name("done"))]),
+        place(vec![PlaceChain::Rewind { run: 1 }]),
+        place(vec![exceeded("c", 0)]),
+        place(vec![exceeded("a", 1)]),
+    ] {
+        assert_eq!(
+            error(&root, &first),
+            PlaceError::UnknownStep(0),
+            "{first:?}"
+        );
+    }
+    let second = place(vec![again(), PlaceChain::SiteBefore]);
+    assert_eq!(error(&root, &second), PlaceError::UnknownStep(1));
+
+    program.calls.remove(&path("p/b/fix"));
+    assert_eq!(
+        program.resolve_place(&root, &place(vec![again()])),
+        Err(PlaceError::NoOccurrence(path("p/b/fix")))
+    );
 }

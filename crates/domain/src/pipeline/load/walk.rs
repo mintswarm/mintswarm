@@ -83,7 +83,7 @@ pub enum LimitLevel {
 
 /// Where an occurrence sits in its holder: the call list or the chain that holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum Slot {
+pub enum Slot {
     /// A call list: a pipeline's, or a sequence instance's.
     CallList,
     /// The call site's outcome chain under an outcome or `default`.
@@ -344,6 +344,54 @@ pub(super) fn occurrences(ir: &Ir) -> Vec<Occurrence<'_>> {
         }
     }
     walk.found
+}
+
+/// A call that the loader's walk finds, as the tests of the place lookup compare it.
+#[cfg(feature = "test-fixtures")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WalkedCall {
+    /// The pipeline whose table holds it.
+    pub pipeline: Name,
+    /// Its absolute call path.
+    pub path: CallPath,
+    /// The call site, substituted.
+    pub site: CallSite,
+    /// The called action's substituted instance; `None` for a built-in and for a cut call.
+    pub action: Option<Action>,
+    /// Whether it is reached from an `exceeded` chain in its frame.
+    pub reach: Reach,
+    /// Where it sits relative to a trigger's limit chain.
+    pub limit: LimitLevel,
+    /// The index in the walk's output of the call that holds it; `None` for a pipeline's rows and
+    /// its limit chain's calls.
+    pub holder: Option<usize>,
+    /// The call list or the chain that holds it.
+    pub slot: Slot,
+    /// Its index there.
+    pub index: usize,
+}
+
+/// Every call that the loader's walk finds in `ir`, in its order.
+#[cfg(feature = "test-fixtures")]
+pub fn walked_calls(ir: &Ir) -> Vec<WalkedCall> {
+    occurrences(ir)
+        .into_iter()
+        .map(|o| WalkedCall {
+            pipeline: o.pipeline.clone(),
+            path: o.path,
+            site: o.site.clone(),
+            action: match o.called {
+                Called::Instance(action) => Some(action.clone()),
+                Called::Builtin(_) | Called::Definition(_) | Called::Unknown => None,
+            },
+            reach: o.reach,
+            limit: o.limit,
+            holder: o.holder,
+            slot: o.slot,
+            index: o.link,
+        })
+        .collect()
 }
 
 /// Where a chain is: its pipeline, the file and entry that hold it, and its holder's path.

@@ -11,7 +11,8 @@ workspace = true
 [features]
 # Exports test fixtures, such as the fact id fixture and the string rules fixture, to other
 # crates' tests; see `test_fixtures` in `src/lib.rs`. Also exports the pipeline counter
-# simulation, `pipeline::testing`.
+# simulation, `pipeline::testing`, and the calls of the loader's walk,
+# `pipeline::load::walked_calls`.
 test-fixtures = []
 
 [dependencies]
