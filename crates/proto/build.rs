@@ -37,12 +37,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() -> Result<(), Box<dyn Error>> {
+    // Read at run time: in a shared target, cargo may run a script compiled in another source
+    // folder, which `env!` would name. Cargo reruns it for this folder only if a watched path
+    // starts with `manifest` as given, so never make them all relative or shorten with `parent()`.
     // gate-inputs: api/proto/**
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("crates/proto has no repository root above it")?
-        .join("api/proto");
+    let manifest = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR is not set")?,
+    );
+    let root = manifest.join("../../api/proto");
     println!("cargo:rerun-if-changed={}", root.display());
 
     let mut files = Vec::new();
