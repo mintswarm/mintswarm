@@ -201,7 +201,7 @@ Path capabilities never ask.
 | deny | to the harness as the hook's answer, and so to the agent |
 | ask | to the plane in the permission request, and to the person who answers it; it holds only the reason for asking |
 
-**Denies are not a security boundary.** A shell allow runs whatever the program executes, and read denies do not filter search results. The boundary for credentials and the network is [#550](https://github.com/mintswarm/mintswarm/issues/550)'s.
+**Denies are not a security boundary.** A shell allow runs whatever the program executes, and read denies do not filter search results. On a file system that ignores letter case, a path deny does not stop the creation of a file that does not exist yet under another case: with an `edit` deny of `.claude/**` and no `.claude` directory, an edit of `.CLAUDE/settings.json` is allowed, and creates what the system then finds as `.claude`. A part that exists is judged in its stored case, so its deny holds. The boundary for credentials and the network is [#550](https://github.com/mintswarm/mintswarm/issues/550)'s.
 
 ## The pinned policy
 
