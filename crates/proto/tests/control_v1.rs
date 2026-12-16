@@ -1,6 +1,7 @@
 //! The `mintswarm.control.v1` contract (design #578, §6, and design #577,
 //! §5 and §6): `ObserveService`'s RPCs and their HTTP routes, the value sets
-//! of its enums, its request and response shapes, the `Directive` resource,
+//! of its enums, its request and response shapes, the budget's messages (design
+//! #1892, §4.1), the `Directive` resource,
 //! `ControlService`'s directive calls, their routes, results and error
 //! reasons, checked against the embedded descriptor set through
 //! `mintswarm_proto::descriptor_pool`; the exported tonic clients and
@@ -12,12 +13,13 @@
 use std::path::Path;
 
 use mintswarm_proto::control::v1::{
-    AcknowledgeDirectiveRequest, Directive, GetItemRequest, GetJobRequest, GetPullRequest, Item,
-    Job, ListDirectivesRequest, ListDirectivesResponse, ListItemsRequest, ListItemsResponse,
-    ListJobsRequest, ListJobsResponse, ListProjectsRequest, ListProjectsResponse, ListPullsRequest,
-    ListPullsResponse, ListStageRunsRequest, ListStageRunsResponse, Pull, ReleaseDirectiveRequest,
-    ReleaseDirectiveResponse, RenewDirectivesRequest, RenewDirectivesResponse,
-    control_service_client, control_service_server, observe_service_client, observe_service_server,
+    AcknowledgeDirectiveRequest, Budget, Directive, GetBudgetRequest, GetItemRequest,
+    GetJobRequest, GetPullRequest, Item, Job, ListDirectivesRequest, ListDirectivesResponse,
+    ListItemsRequest, ListItemsResponse, ListJobsRequest, ListJobsResponse, ListProjectsRequest,
+    ListProjectsResponse, ListPullsRequest, ListPullsResponse, ListStageRunsRequest,
+    ListStageRunsResponse, Pull, ReleaseDirectiveRequest, ReleaseDirectiveResponse,
+    RenewDirectivesRequest, RenewDirectivesResponse, control_service_client,
+    control_service_server, observe_service_client, observe_service_server,
 };
 use prost_reflect::{DescriptorPool, Kind, MessageDescriptor, Value};
 
@@ -26,7 +28,7 @@ const PACKAGE: &str = "mintswarm.control.v1";
 
 /// Each of `ObserveService`'s RPCs with the `get` path of its route, as §6
 /// gives them.
-const ROUTES: [(&str, &str); 9] = [
+const ROUTES: &[(&str, &str)] = &[
     ("ListProjects", "/v1/projects"),
     ("ListItems", "/v1/projects/{project}/items"),
     ("GetItem", "/v1/projects/{project}/items/{number}"),
@@ -38,11 +40,12 @@ const ROUTES: [(&str, &str); 9] = [
     ("ListJobs", "/v1/projects/{project}/jobs"),
     ("GetJob", "/v1/jobs/{job}"),
     ("ListStageRuns", "/v1/projects/{project}/runs"),
+    ("GetBudget", "/v1/projects/{project}/budget"),
     ("ListDirectives", "/v1/projects/{project}/directives"),
 ];
 
 /// Each request's fields, in number order, from 1.
-const REQUESTS: [(&str, &[&str]); 9] = [
+const REQUESTS: &[(&str, &[&str])] = &[
     ("ListProjectsRequest", &["page_size", "page_token"]),
     (
         "ListItemsRequest",
@@ -106,6 +109,7 @@ const REQUESTS: [(&str, &[&str]); 9] = [
             "page_token",
         ],
     ),
+    ("GetBudgetRequest", &["project"]),
     (
         "ListDirectivesRequest",
         &["project", "session", "states", "page_size", "page_token"],
@@ -184,7 +188,7 @@ fn expected_values(prefix: &str, names: &[&str]) -> Vec<(String, i32)> {
 }
 
 #[test]
-fn observe_service_declares_exactly_the_nine_reads() {
+fn observe_service_declares_exactly_its_reads() {
     let service = pool()
         .get_service_by_name(&format!("{PACKAGE}.ObserveService"))
         .expect("observe.proto defines ObserveService");
@@ -212,7 +216,7 @@ fn each_read_binds_get_at_its_route() {
     let http = pool()
         .get_extension_by_name("google.api.http")
         .expect("the pool holds google.api.http");
-    for (name, path) in ROUTES {
+    for &(name, path) in ROUTES {
         let method = service
             .methods()
             .find(|method| method.name() == name)
@@ -240,7 +244,12 @@ fn the_gets_return_the_resources() {
     let service = pool()
         .get_service_by_name(&format!("{PACKAGE}.ObserveService"))
         .expect("observe.proto defines ObserveService");
-    for (name, output) in [("GetItem", "Item"), ("GetPull", "Pull"), ("GetJob", "Job")] {
+    for (name, output) in [
+        ("GetItem", "Item"),
+        ("GetPull", "Pull"),
+        ("GetJob", "Job"),
+        ("GetBudget", "Budget"),
+    ] {
         let method = service
             .methods()
             .find(|method| method.name() == name)
@@ -350,7 +359,7 @@ fn every_list_pages() {
 
 #[test]
 fn the_request_fields_are_in_order() {
-    for (request, names) in REQUESTS {
+    for &(request, names) in REQUESTS {
         let expected: Vec<(String, u32)> = names
             .iter()
             .zip(1..)
@@ -466,6 +475,12 @@ impl observe_service_server::ObserveService for Never {
     ) -> Result<tonic::Response<ListStageRunsResponse>, tonic::Status> {
         match *self {}
     }
+    async fn get_budget(
+        &self,
+        _: tonic::Request<GetBudgetRequest>,
+    ) -> Result<tonic::Response<Budget>, tonic::Status> {
+        match *self {}
+    }
     async fn list_directives(
         &self,
         _: tonic::Request<ListDirectivesRequest>,
@@ -576,6 +591,94 @@ fn typed_fields(message_name: &str) -> Vec<(String, u32, String)> {
         .collect();
     fields.sort_by_key(|(_, number, _)| *number);
     fields
+}
+
+/// The budget's messages are those of design #1892, §4.1: each field by name, number and type,
+/// a repeated one marked. Both `used_percent` fields are optional, so an unknown share and a
+/// reported 0 % differ.
+#[test]
+fn the_budget_messages_have_their_fields() {
+    const TIME: &str = "google.protobuf.Timestamp";
+    for (name, names) in [
+        (
+            "Budget",
+            &[
+                ("project", "string"),
+                ("plane_time", TIME),
+                ("accounts", "repeated mintswarm.control.v1.AccountBudget"),
+            ][..],
+        ),
+        (
+            "AccountBudget",
+            &[
+                ("nickname", "string"),
+                ("limits", "repeated mintswarm.control.v1.AccountLimit"),
+                ("throttled", "bool"),
+                ("throttled_until", TIME),
+                ("reports", "repeated mintswarm.control.v1.AccountReport"),
+            ][..],
+        ),
+        (
+            "AccountLimit",
+            &[
+                ("name", "string"),
+                ("used_percent", "double"),
+                ("resets_at", TIME),
+            ][..],
+        ),
+        (
+            "AccountReport",
+            &[
+                ("runner", "string"),
+                ("harnesses", "repeated string"),
+                ("live", "bool"),
+                ("last_seen", TIME),
+                ("limits", "repeated mintswarm.control.v1.ReportedLimit"),
+                ("throttled", "bool"),
+                ("throttled_until", TIME),
+            ][..],
+        ),
+        (
+            "ReportedLimit",
+            &[
+                ("name", "string"),
+                ("used_percent", "double"),
+                ("resets_at", TIME),
+                ("reset", "bool"),
+            ][..],
+        ),
+    ] {
+        let expected: Vec<(String, u32, String)> = names
+            .iter()
+            .zip(1..)
+            .map(|((field, kind), number)| ((*field).to_owned(), number, (*kind).to_owned()))
+            .collect();
+        let fields: Vec<(String, u32, String)> = typed_fields(name)
+            .into_iter()
+            .map(|(field, number, kind)| {
+                let list = message(name)
+                    .get_field_by_name(&field)
+                    .is_some_and(|field| field.is_list());
+                let kind = if list {
+                    format!("repeated {kind}")
+                } else {
+                    kind
+                };
+                (field, number, kind)
+            })
+            .collect();
+        assert_eq!(fields, expected, "{name}");
+    }
+    for name in ["AccountLimit", "ReportedLimit"] {
+        let used = message(name)
+            .get_field_by_name("used_percent")
+            .unwrap_or_else(|| panic!("{name} has used_percent"));
+        assert!(
+            used.containing_oneof()
+                .is_some_and(|oneof| oneof.is_synthetic()),
+            "{name}.used_percent is optional"
+        );
+    }
 }
 
 #[test]

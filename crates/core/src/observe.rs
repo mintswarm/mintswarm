@@ -1,11 +1,12 @@
 //! The Control API's `ObserveService` (design #578, §6 and §11): its project, item and pull
-//! reads, served from the work-item DAG's lock-free reads, and its job and stage-run reads,
-//! served from the job queue's ([`JobReads`]).
+//! reads, served from the work-item DAG's lock-free reads, and its job, stage-run, budget and
+//! directive reads, served from the job queue's ([`JobReads`]).
 //!
 //! [`ObserveService`] holds a DAG store, a job store, the [`RetrySettings`] the executor runs
-//! under, the projects' loaded [`ProjectAdmission`] settings and the [`GitHost`] its URLs name.
+//! under, the projects' loaded [`ProjectAdmission`] settings, the [`GitHost`] its URLs name and
+//! the window a runner counts as live within.
 //! Each handler is one store read, so each answer is one snapshot of the DAG and its project
-//! tables, or of the queue and its attempt log:
+//! tables, or of the queue, its attempt log and its runners:
 //!
 //! - `ListProjects` pages the projects by id;
 //! - `ListItems` pages a project's full rows in its tracker repository, newest
@@ -20,6 +21,8 @@
 //! - `GetJob` reads one live job, of any project or plane-wide;
 //! - `ListStageRuns` pages the leased stage jobs and the attempt log's attempts of stage kinds,
 //!   newest start first;
+//! - `GetBudget` reads what the project's connected runners last reported of their harness
+//!   accounts and groups it by account nickname, under the rules `budget.rs` holds;
 //! - `ListDirectives` reads the project's directives (design #577, §5) from one snapshot of the
 //!   queue: the runner jobs the offer rule (`job::offer::offered`) accepts, ranked in the
 //!   project's claim order with `claim_order::ranked` under its stride schedule, observed with
@@ -60,13 +63,14 @@
 //! project's settings have not loaded. The service implements the generated `ObserveService`
 //! trait by forwarding each RPC to its handler; `serve` hosts it.
 
+mod budget;
 mod page_token;
 
 pub use page_token::{TIMESTAMPTZ_MAX_MICROS, TIMESTAMPTZ_MIN_MICROS};
 
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{ConsoleSessionId, IssueNumber, PrNumber, ProjectId};
@@ -84,6 +88,7 @@ use mintswarm_proto::prost_types::Timestamp;
 use tonic::{Code, Request, Response, Status};
 use tonic_types::{ErrorDetails, StatusExt};
 
+use crate::executor::Timings;
 use crate::item_dag::{
     ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ListedItem, ListedPull, NodeRef,
     ProjectQuery, ProjectView, PullCursor, PullFilter, PullQuery, TrackedItemsError, micros,
@@ -112,6 +117,7 @@ pub struct ObserveService<D, Q> {
     retries: RetrySettings,
     admission: ProjectAdmission,
     git: GitHost,
+    liveness: Duration,
 }
 
 /// A `ListJobs` request's filters, checked: AND across fields, OR within one.
@@ -717,7 +723,16 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             retries,
             admission,
             git,
+            liveness: Timings::default().lease,
         }
+    }
+
+    /// The service counting a runner as live while it was seen within `liveness`, the window the
+    /// assigner is given; the default timings' lease unless set.
+    #[must_use]
+    pub fn with_liveness(mut self, liveness: Duration) -> Self {
+        self.liveness = liveness;
+        self
     }
 
     /// The project's `tracker.components` pattern, when its settings have loaded and it has
@@ -1469,6 +1484,13 @@ where
         request: Request<pb::GetJobRequest>,
     ) -> Result<Response<pb::Job>, Status> {
         Self::get_job(self, request).await
+    }
+
+    async fn get_budget(
+        &self,
+        request: Request<pb::GetBudgetRequest>,
+    ) -> Result<Response<pb::Budget>, Status> {
+        Self::get_budget(self, request).await
     }
 
     async fn list_stage_runs(
