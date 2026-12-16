@@ -64,7 +64,7 @@ The answer holds `events`, `next_cursor`, `head_cursor` (the newest stored event
 - **New events only:** `head_cursor` is only for starting at the present. Make the first call with `limit` 1 and no cursor, ignore its event, and pass its `head_cursor` as the second call's `cursor`. If that first answer has no `head_cursor`, the log is empty, and the second call takes no cursor. From the second answer on, read on with `next_cursor`: a later page's `head_cursor` could skip events the page did not reach.
 - **Gaps:** `gap` concerns the whole log. It says that events of some kind after the cursor were pruned, or that the store was recreated, and the page then starts at the oldest stored event. It can appear when no item, pull or job event was lost. After a gap on an empty log there is no `next_cursor`, and the next call, without a cursor, does not report the gap again.
 - **Every project:** the events of all the plane's projects are answered, with no project or repository filter. An event's `subject` names the repository when the event has one.
-- **State:** an event says what changed, not the new state, which `get_item`, `get_pull` or `get_job` reads.
+- **State:** an event says what changed, not the new state, which `get_item`, `get_pull` or `get_job` reads. `get_job` and `list_jobs` hold only jobs still on the queue: once a job is done, `get_job` answers `NOT_FOUND`. If it was a stage job, its project's `list_runs` still lists its ended runs, those whose `job` is the event's job id, for as long as the plane keeps them; no tool reads a finished job of another kind.
 
 ## Directive tools
 
@@ -152,7 +152,7 @@ The arguments of every observe tool but `tail_events` are its request message's 
 - enums are their value names, such as `ITEM_VIEW_FULL`;
 - times are RFC 3339 strings, such as `2026-12-14T00:00:00Z`.
 
-A call with no arguments reads as an empty request. Each observe tool's input schema in `tools/list` is derived from its request message: one property per field, and no other property. An argument the request does not have is refused before any call is made.
+For every observe tool but `tail_events`, a call with no arguments reads as an empty request, and the input schema in `tools/list` is derived from the request message: one property per field, and no other property. An argument the request does not have is refused before any call is made.
 
 `tail_events` has its own schema, `cursor` and `limit` with no other property, and a call with no arguments asks as [Tailing events](#tailing-events) says; anything else, `filter` included, is refused before any call is made. Its answer follows the rules above.
 

@@ -75,8 +75,8 @@ export interface Console {
 /**
  * Composes the console MCP: loads or creates the session record, builds the leases, and the
  * server serving the observe tools and the directive tools through its own `tools/list` and
- * `tools/call` handlers, so an argument failure is one line too, as a Control API error is. The
- * caller connects `mcp` and then awaits `leases.start()`.
+ * `tools/call` handlers, so an argument failure is one line too, as an error the plane sends is.
+ * The caller connects `mcp` and then awaits `leases.start()`.
  */
 export function startConsole(options: ConsoleOptions): Console {
   const record = SessionRecord.open(options.root, options.identity);
