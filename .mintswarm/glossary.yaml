@@ -1997,3 +1997,33 @@ terms:
     kind: "domain"
     see: ["check run", "keeper check"]
     refs: ["https://docs.github.com/en/rest/guides/using-the-rest-api-to-interact-with-checks"]
+
+  - term: "account nickname"
+    definition: >-
+      The name an operator gives a harness account in the runner's configuration, one per real
+      account. The control plane groups usage limits by it and registers no accounts.
+    kind: "project"
+    see: ["harness", "runner"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/144"]
+
+  - term: "account budget"
+    definition: >-
+      What is known of a harness account's remaining use: its usage limits with their used share
+      and reset times, as its runners report them, and whether it is throttled.
+    kind: "project"
+    see: ["account nickname", "usage limit"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/249"]
+
+  - term: "usage limit"
+    definition: >-
+      A cap the harness's provider sets on an account over a period, such as five hours or seven
+      days, reported as a used percentage and a reset time.
+    kind: "domain"
+    see: ["harness"]
+
+  - term: "open warning"
+    definition: >-
+      A condition the control plane has noticed that a person should know about, that asks for
+      no answer and closes once the control plane sees the condition end.
+    kind: "project"
+    see: ["control plane", "interaction job"]
