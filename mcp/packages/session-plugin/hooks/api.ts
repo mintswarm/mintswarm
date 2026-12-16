@@ -99,6 +99,8 @@ export interface Entry {
   readonly toasts?: boolean;
   /** Whether prompts are on; absent when never set for this session. */
   readonly prompts?: boolean;
+  /** Whether the session takes directives; absent when never set for this session. */
+  readonly directives?: boolean;
   /** The last cursor handled; absent on a fresh opt-in, so the listener starts at the head. */
   readonly cursor?: string;
   /** When `cursor` was stored, in milliseconds since the epoch. */

@@ -1,12 +1,13 @@
 # Session plugin
 
-The session plugin, `mintswarm-session`, is the dogfood session's Claude Code plugin. It carries the session MCP, which owns the runner daemon and talks to it for the model, and the session module, which turns the plane's events into toasts for the person and prompts for the agent, under two opt-ins each session sets for itself, keeps from each session the events on items only other live sessions watch, and keeps the session's attention list in a pane. The design is [#1293](https://github.com/mintswarm/mintswarm/issues/1293).
+The session plugin, `mintswarm-session`, is the dogfood session's Claude Code plugin. It carries the session MCP, which owns the runner daemon and talks to it for the model, the console MCP, which gives the session the plane's observe and directive tools, and the session module, which turns the plane's events into toasts for the person and prompts for the agent, under three opt-ins each session sets for itself, keeps from each session the events on items only other live sessions watch, and keeps the session's attention list in a pane. The design is [#1293](https://github.com/mintswarm/mintswarm/issues/1293).
 
 ## Where it lives
 
 The plugin is `mcp/packages/session-plugin/`, installed from the root marketplace in `.claude-plugin/marketplace.json`.
 
-- [`.claude-plugin/plugin.json`](../../mcp/packages/session-plugin/.claude-plugin/plugin.json): the manifest. It declares the `plane_watch_url` option, with the default `http://127.0.0.1:8788`, and the session MCP as `mintswarm-session`.
+- [`.claude-plugin/plugin.json`](../../mcp/packages/session-plugin/.claude-plugin/plugin.json): the manifest. It declares the `plane_watch_url` option, with the default `http://127.0.0.1:8788`, the session MCP as `mintswarm-session`, and the [console MCP](console-mcp.md) as `mintswarm-console`, whose `env` sets `MSW_PLANE_URL` to `${user_config.plane_watch_url}`, so the option is both the plane's event stream and its Control API address.
+- [`launch.mjs`](../../mcp/packages/session-plugin/launch.mjs): the launcher both servers run, as `node ${CLAUDE_PLUGIN_ROOT}/launch.mjs <relative path> ${CLAUDE_PROJECT_DIR}`, with `build/mcp/session-mcp/index.mjs` for `mintswarm-session` and `build/mcp/console-mcp/console-mcp.mjs` for `mintswarm-console`. It imports the bundle at the relative path under the plugin's own root when it is there, as in the plugin archive, and otherwise the one under the project directory, as in a checkout; with neither, it writes one line on stderr naming both paths and exits 1. In a checkout where `pnpm --dir mcp build` has not run, both servers fail at start that way.
 - [`hooks/hooks.json`](../../mcp/packages/session-plugin/hooks/hooks.json): loads the session module, `hooks/session.ts`.
 - [`hooks/session.ts`](../../mcp/packages/session-plugin/hooks/session.ts): adapts Claude Code's `$` to the supervisor's host and registers the hooks.
 - [`hooks/supervisor.ts`](../../mcp/packages/session-plugin/hooks/supervisor.ts): `Supervisor`, which keeps one session's entry, runs the listener, reads its lines, submits prompts and reports failures.
@@ -91,7 +92,7 @@ The module keeps its state in `$.store`, which is the plugin's own. Each session
 
 | Field | Meaning |
 | --- | --- |
-| `toasts`, `prompts` | The two opt-ins; absent until set for the session. Both are off by default. |
+| `toasts`, `prompts`, `directives` | The three opt-ins; absent until set for the session. All three are off by default. `directives` declares the session an executor that takes directives from the plane. |
 | `cursor`, `cursor_at` | The last cursor handled, and when it was stored. Absent on a fresh opt-in, so the listener starts at the head. |
 | `pending` | The prompt lines not delivered yet, each with its id, its text, `submitting` while a submission holds it, and `refused`, the count of refusals. |
 | `recent` | The ids of the last 50 events handled, to pass over an event delivered twice. |
@@ -107,11 +108,11 @@ The shared key `plane` holds the plane's `retention.max_age` from the last `serv
 
 Each listener line gives one new entry, written in one store write, in order behind every earlier write.
 
-**`MSW_SESSION_EVENTS`** is read once at `session.start`. It is a comma list of `toasts` and `prompts`, in which a name turns its setting on and `none` turns both off. It applies only to a setting not yet stored for the session, so it never changes a stored setting.
+**`MSW_SESSION_EVENTS`** is read once at `session.start`. It is a comma list of `toasts`, `prompts` and `directives`, in which a name turns its setting on and `none` turns all three off. It applies only to a setting not yet stored for the session, so it never changes a stored setting.
 
-**`/msw-events`** takes `toasts on|off` or `prompts on|off`. The first setting on starts the listener at the head, dropping the cursor. The last setting off stops the listener and clears the cursor and the pending lines. A call whose origin names a source other than the person's input, such as another plugin or an automatic continuation, is refused and changes nothing; Claude Code does not let the model run a mod's command. With no argument it shows:
+**`/msw-events`** takes `toasts on|off`, `prompts on|off` or `directives on|off`. The first setting on starts the listener at the head, dropping the cursor. The last setting off stops the listener and clears the cursor and the pending lines. A call whose origin names a source other than the person's input, such as another plugin or an automatic continuation, is refused and changes nothing; Claude Code does not let the model run a mod's command. With no argument it shows:
 
-- the two settings;
+- the three settings;
 - the listener's status: `off`, `waiting for project facts`, `starting`, `connected`, `reconnecting`, `restarting`, `stopped`, `ended` or `not running`;
 - the cursor's age;
 - the pending lines, and how many are being submitted;
@@ -142,19 +143,20 @@ The session watch set holds the items one session watches for watch events, GitH
 - **The holder record.** `msw-new-job` writes `.mintswarm/job/holder.json` into each job's worktree, with the holding session's id, the repository, the issue and the branch; it goes with the worktree. The id is `CLAUDE_CODE_HOST_SESSION_ID` when Bash sees it, else `CLAUDE_CODE_SESSION_ID`.
 - **The id match.** The session key is the host id when set, else `$.session.id()` (`sessionIds` in `hooks/session.ts`). The entry keeps the other ids in `aliases`: `$.session.id()` beside a host id, and each earlier key after `/clear`. A record names the session when its id is the key or any alias. When the session's own root is a job worktree `.mintswarm/worktrees/mintswarm-<issue>-<slug>` whose record names none of these ids, the mismatch is recorded once in `lastError` and the log.
 - **Derivation.** The set holds, as lower-cased keys, `owner/repo#N` for the issue of each job whose record names the session and `owner/repo:<branch>` for its branch; `owner/repo#N` for each learnt pull request; and `owner/repo#N` for each GitHub issue or pull request URL on the attention list and among the hand-added items. Issues and pull requests share one counter, so one key serves both.
-- **An event's keys.** A comment, review, `issues` or `issue_dependencies` event has its subject's repository and number. A `check_suite` has its `head_branch` and each number in its `pull_requests` attribute. A `push` has its `ref`. A `plane.merge_refused` event has its pull request, its linked issue when it has one, and its form-checked head branch, so it reaches the session holding the job before the pull request is learnt.
+- **An event's keys.** A comment, review, `issues` or `issue_dependencies` event has its subject's repository and number. A `check_suite` has its `head_branch` and each number in its `pull_requests` attribute. A `push` has its `ref`. A `plane.merge_refused` event has its pull request, its linked issue when it has one, and its form-checked head branch, so it reaches the session holding the job before the pull request is learnt. A `plane.directive_pending` event has no key, so it reaches every session.
 - **Routing.** After the rules decide, an event is delivered when the rule is `work-branch-push`, when it has no key, when any key is in this session's set, when no live peer's set holds any of its keys, or when it may be about this session's own job's pull request not learnt yet: its subject is a pull request no live peer holds as a job's issue or learnt pull request, and one of this session's held branches has no pull request learnt on it; a `plane.merge_refused` event that names its head branch never counts as such. Otherwise it is passed over: no toast and no prompt line, while its cursor, `recent`, `touched_at` and `live_at` still move on. Marks are not routed, so a `GAP` reaches every session.
-- **Liveness.** Every event and mark sets `live_at`, and heartbeats come every 15 s. A peer counts when a setting is on and its `live_at` is at most 60 s old; an ended or switched-off session counts for none, so its items reach every session.
+- **Liveness.** Every event and mark sets `live_at`, and heartbeats come every 15 s. A peer counts when any of its three settings is on and its `live_at` is at most 60 s old; an ended or switched-off session counts for none, so its items reach every session.
 - **The shared store.** The supervisor reads every other `session/<key>` entry from `$.store` before an event, at most every 15 s, and reads them again before it passes an event over when its snapshot was not read just then, so holding an event back always rests on a fresh read. It derives each live peer's set from its key, its aliases and the holder records of its own last `holders` line. Each supervisor writes only its own entry, so no write overwrites another session's. A stale snapshot therefore errs only toward delivery, and a failed read leaves no peers, so every event is delivered, and is logged.
 - **Learning pull requests.** A completed `check_suite` on one of the session's held branches adds its `pull_requests` numbers to `learnt`. A `holders` line drops the learnt pull requests whose branch is no longer held.
 - **Hand items.** `watch_add` takes `url`, a GitHub issue or pull request URL, and adds it to `watch`; an item of the same issue or pull request is replaced in place. `watch_remove` takes `url` and removes only a hand-added item: held jobs and attention items stay watched until the job or the item goes. A URL that is no GitHub issue or pull request is denied. Each answers with one line saying what it did and how many items are watched by hand. The tools refuse while the entry is unread, and deny before the module has started, as the attention tools do. A hand item lasts until it is removed, or until housekeeping deletes the whole expired entry.
 
 ## Rules
 
-The rules read only the event's fields and the project facts from the listener's `facts` line. They are ordered, and the first that matches decides. A rule that needs an attribute never matches an event without it. Only `github.webhook` events and the plane's `plane.merge_refused` events match.
+The rules read only the event's fields and the project facts from the listener's `facts` line. They are ordered, and the first that matches decides. A rule that needs an attribute never matches an event without it. Only `github.webhook` events and the plane's `plane.directive_pending` and `plane.merge_refused` events match.
 
 | Rule | Matches | Outcome |
 | --- | --- | --- |
+| `directive-pending` | A `plane.directive_pending` event, a job the plane offers as a directive, by the `PLANE` actor class | prompt |
 | `merge-refused` | A `plane.merge_refused` event, the keeper's posted merge refusal, by the `PLANE` actor class with a `head_sha` | prompt |
 | `maintainer-comment` | A new issue comment, review or review comment (`issue_comment` `created`, `pull_request_review` `submitted`, `pull_request_review_comment` `created`) by `MAINTAINER` | prompt |
 | `ci-finished` | `check_suite` `completed` with a `conclusion`, on a job branch `mintswarm/<job id>` | prompt |
@@ -166,7 +168,9 @@ The rules read only the event's fields and the project facts from the listener's
 
 The work branch comes from the facts, never from a constant; `dependency-change` skips every `SELF` actor, whatever its login, while `issue-state`, like `work-branch-push`, reads no actor; and comments by anyone but the maintainer are toasts.
 
-**The opt-ins.** A prompt outcome is a prompt when prompts are on, and also a toast when toasts are on; with toasts on alone it is a toast and nothing is submitted. A toast outcome is a toast when toasts are on. With both off nothing is delivered and no listener runs. A session no person sees gets no toasts.
+**The opt-ins.** A prompt outcome is a prompt when prompts are on, and also a toast when toasts are on; with toasts on alone it is a toast and nothing is submitted. A toast outcome is a toast when toasts are on. With all three off nothing is delivered and no listener runs. A session no person sees gets no toasts.
+
+**The directives overlay.** `directive-pending` is delivered only with `directives` on: as a prompt, whatever `prompts` says, and also a toast when toasts are on. With `directives` off it gives nothing. With `directives` on, `ci-finished`, `work-branch-push`, `issue-state` and `dependency-change` give toasts, not prompts, since the plane drives the session's pipeline work through directives; `maintainer-comment` and every other rule follow the table above. Pending lines are submitted while `prompts` or `directives` is on; the gap and runner-wait lines still need `prompts`.
 
 **Routing follows the decision.** The watch set routes an event only after its rule has decided, so a `work-branch-push` reaches every session; see [Watch set](#watch-set).
 
@@ -175,7 +179,7 @@ The work branch comes from the facts, never from a constant; `dependency-change`
 ## Rendering and trust
 
 - **A toast** is `mintswarm: ` and the plane's summary on one line.
-- **A prompt line** names its rule and the plane's summary, then only fields of a checked form: the actor's login and class, the attributes `event`, `action`, `conclusion`, `head_sha`, `pull_requests`, `review_state` and `reasons`, the subject's URL, the work branch from the facts, and the event's id.
+- **A prompt line** names its rule and the plane's summary, then only fields of a checked form: the actor's login and class, the attributes `event`, `action`, `conclusion`, `head_sha`, `pull_requests`, `review_state`, `reasons`, `job_kind` and `attempt`, the subject's URL, the work branch from the facts, and the event's id. A `directive-pending` line ends by asking the session to list the directive with the `mintswarm-console` server's `directive_list` tool and take it with `directive_acknowledge`.
 - **No `UntrustedText` is rendered**, such as a branch name or a title, with one exception: the body of a comment or review by `MAINTAINER`, quoted in a fence longer than any backtick run in it, under a line naming its author. A body by anyone else is never quoted.
 - **A submission** opens with a header naming the plugin, then the lines.
 

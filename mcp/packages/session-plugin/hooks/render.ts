@@ -8,14 +8,20 @@ import type { Decision } from "./rules";
 /** What every toast starts with, so the person can tell mintswarm's from other mods'. */
 export const TOAST_PREFIX = "mintswarm: ";
 
-/** The five validated attributes a prompt line may show, beside `event` and `action`. */
+/** The validated attributes a prompt line may show, beside `event` and `action`. */
 const SHOWN_ATTRIBUTES = [
   "conclusion",
   "head_sha",
   "pull_requests",
   "review_state",
   "reasons",
+  "job_kind",
+  "attempt",
 ] as const;
+
+/** What a `directive-pending` line asks of the session. */
+export const DIRECTIVE_ASK =
+  "list it with the mintswarm-console server's directive_list tool and take it with directive_acknowledge";
 
 /** A value made of these characters only is shown; anything else is left out. */
 const PLAIN = /^[A-Za-z0-9_.,:-]{1,200}$/;
@@ -94,6 +100,9 @@ export function promptLine(event: WatchEventJson, decision: Decision): string {
   const id = checked(event.id, /^[A-Za-z0-9-]{1,64}$/);
   if (id !== undefined) {
     parts.push(`id ${id}`);
+  }
+  if (decision.rule === "directive-pending") {
+    parts.push(DIRECTIVE_ASK);
   }
   const line = parts.join("; ");
   const quote = maintainerQuote(event, login);

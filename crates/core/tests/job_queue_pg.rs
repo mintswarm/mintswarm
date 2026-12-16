@@ -2218,6 +2218,11 @@ const PULL_HEAD_SHAPES_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261214210251_pull_head_shapes.up.sql");
 const PULL_HEAD_SHAPES_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261214210251_pull_head_shapes.down.sql");
+/// The migration that adds the pipeline engine's state tables.
+const PIPELINE_RUNS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261215093645_pipeline_runs.up.sql");
+const PIPELINE_RUNS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261215093645_pipeline_runs.down.sql");
 
 /// The migration that admits the priority read among the service kinds of `jobs_service_kind`
 /// and lets `priority_from` name the issue a raised level came from.
@@ -2321,6 +2326,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        PIPELINE_RUNS_DOWN,
+        "the pipeline runs' down migration",
+    )
+    .await;
     run_migration(
         &admin,
         PULL_HEAD_SHAPES_DOWN,
@@ -2487,6 +2498,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the pull head shapes' up migration",
     )
     .await;
+    run_migration(&admin, PIPELINE_RUNS_UP, "the pipeline runs' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
