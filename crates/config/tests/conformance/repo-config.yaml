@@ -172,7 +172,9 @@ pipeline:
     - "**/pnpm-lock.yaml"
     - ".claude/agents/msw-*.md"      # rendered from .mintswarm/stages/
 
-  # Stage blocks, keyed by the stage's name; each is optional, and a null block reads as empty.
+  # Stage blocks, keyed by the stage's name; a null block reads as empty. A block is optional unless
+  # it holds a required key: plan.approval, and the review cap, max_rounds, of plan-review,
+  # design-review, decomposition-review and review.
   design:
     store: issue_artifacts           # where design documents live
   plan:
