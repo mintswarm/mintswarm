@@ -201,7 +201,7 @@ function hostOf($: Engine): Host {
     log: (text) => {
       void orNothing(() => $.ui.log(text));
     },
-    submit: async (text) => submitAnswer(await $.prompt.submit({ text })),
+    submit: async (text) => submitAnswer(await $.prompt.submit({ text, wait: false })),
     hold: (work) => {
       void orNothing(() => $.session.waitUntil(work));
     },

@@ -346,10 +346,43 @@ export class FakeEngine {
   statusError: Error | undefined;
   /** What `ui.open` answers; by default the pane is placed. */
   openAnswer: () => Promise<unknown> = () => Promise.resolve({ isPlaced: true });
+  /** Every `$.prompt.submit` request, as it was made, in order. */
+  readonly requests: { readonly text: string; readonly wait?: boolean }[] = [];
   private readonly handles = new Map<string, Child>();
+  /** The running turn's waiting submissions: those for its next step, and those for its end. */
+  private turn: { readonly step: (() => void)[]; readonly end: (() => void)[] } | undefined;
 
   constructor(host: FakeHost = new FakeHost()) {
     this.host = host;
+  }
+
+  /** Whether a turn is running. */
+  get isInTurn(): boolean {
+    return this.turn !== undefined;
+  }
+
+  /** Starts a turn: until it ends, a submission waits for a step or for the end. */
+  startTurn(): void {
+    this.turn = { step: [], end: [] };
+  }
+
+  /** The running turn's next step: every `wait: false` submission made so far enters. */
+  async step(): Promise<void> {
+    const entering = this.turn?.step.splice(0) ?? [];
+    for (const enter of entering) {
+      enter();
+    }
+    await flush();
+  }
+
+  /** Ends the running turn: every submission still waiting enters. */
+  async endTurn(): Promise<void> {
+    const turn = this.turn;
+    this.turn = undefined;
+    for (const enter of [...(turn?.step ?? []), ...(turn?.end ?? [])]) {
+      enter();
+    }
+    await flush();
   }
 
   /** The `$` the module's hooks are given. */
@@ -428,8 +461,16 @@ export class FakeEngine {
         },
       },
       prompt: {
-        submit: async ({ text }) => {
-          const answer = await host.submit(text);
+        submit: async (request) => {
+          const asked: { readonly text: string; readonly wait?: boolean } = { ...request };
+          this.requests.push(asked);
+          const turn = this.turn;
+          if (turn !== undefined) {
+            await new Promise<void>((resolve) => {
+              (asked.wait === false ? turn.step : turn.end).push(resolve);
+            });
+          }
+          const answer = await host.submit(asked.text);
           return "dropped" in answer ? { drop: answer.dropped } : { ok: true };
         },
       },

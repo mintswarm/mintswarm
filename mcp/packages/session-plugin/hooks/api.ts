@@ -272,7 +272,13 @@ export interface Engine {
     run(request: { command: string; args?: string }): Promise<{ readonly text?: string }>;
   };
   readonly tool: { register(spec: ToolSpec): Promise<{ readonly tool: string }> };
-  readonly prompt: { submit(request: { text: string }): Promise<unknown> };
+  readonly prompt: {
+    /**
+     * Submits a prompt. With `wait: false` it enters the running turn at its next step, or starts
+     * a turn when the session is idle, and the call resolves as it enters.
+     */
+    submit(request: { text: string; wait: false }): Promise<unknown>;
+  };
   readonly ui: {
     /** Pins a status text; the module only ever clears it, passing `undefined`. */
     status(text: string | undefined): unknown;
