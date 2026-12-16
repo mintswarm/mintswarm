@@ -254,14 +254,17 @@ The build comes first, so that the plane is not down while it runs and a failed 
 
 | The third command ends with | Then |
 | --- | --- |
-| no error | start the new version with the fourth command |
+| `COMMIT`, and no error | start the new version with the fourth command |
 | `nothing to undo` | the step is done already, or was never needed; start the new version with the fourth command |
 | an error that `mintswarm_migrations.ledger` does not exist | no migration was ever applied to this database, so there is nothing to undo; start the new version with the fourth command |
-| any other error, such as a table that holds a row | nothing was changed; do not start the new version |
+| `a table of the pipeline engine holds a row` | nothing was changed, and the step cannot be done; do not start the new version, and go back as below |
+| anything else, such as another error or a lost connection | the step may or may not be done; run the third command again and follow the row its answer names. Start neither version until it gives one of the answers above, and find the cause first when it keeps failing |
 
-- **Going back.** When the step was refused, `docker compose start serve` brings back the old container, with its old image. `docker compose up` does not: it replaces that container with one of the new image.
-- **After the step has run, the old version must not start.** It would apply `pipeline_runs` again, and the step would have to be repeated.
-- **When the new version was started first,** it changed nothing, and the old container is already replaced. Start at the second command.
+- **Going back** is for a step that has not been done, as when a table holds a row:
+  - While the new version has not been started, `docker compose start serve` brings back the old container, with its old image. `docker compose up` does not: it replaces that container with one of the new image.
+  - Once the new version has been started, the old container is gone, and `docker compose start serve` would start the new one, which is refused again. Check out the version that ran before in the same directory, and run the fourth command there.
+- **Once the step is done, the old version must not start.** It would apply `pipeline_runs` again, and the step would have to be repeated.
+- **When the new version was started first** and was refused, it changed nothing, and the old container is already replaced. Start at the second command.
 
 ## The reads
 

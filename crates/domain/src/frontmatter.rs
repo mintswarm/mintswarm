@@ -112,7 +112,7 @@ pub struct Frontmatter<D = NoData> {
 pub enum FrontmatterError {
     /// The kind's documents carry no frontmatter.
     NoFrontmatter { kind: ArtefactKind },
-    /// The frontmatter is not a mapping.
+    /// The frontmatter, or a data-only document, is not a mapping.
     NotMapping,
     /// A string holds a carriage return or a line feed its rule refuses; `at` is its path, such
     /// as `$.questions[0].why`.
@@ -159,7 +159,7 @@ impl fmt::Display for FrontmatterError {
             Self::NoFrontmatter { kind } => {
                 write!(f, "a {} document carries no frontmatter", kind.as_str())
             }
-            Self::NotMapping => f.write_str("the frontmatter is not a mapping"),
+            Self::NotMapping => f.write_str("the YAML is not a mapping"),
             Self::LineBreak { at } => write!(f, "{at} holds a line break"),
             Self::Empty { at } => write!(f, "{at} is empty"),
             Self::Null { at } => write!(f, "{at} is null"),

@@ -24,8 +24,8 @@
 //! - [`DataForm::Frontmatter`]: the block [`split`] returns holds that mapping, and may hold the
 //!   header's keys beside it, which [`mintswarm_domain::read_data_beside_header`] drops; the body
 //!   is not read;
-//! - in both, the YAML holds no document marker: a line of it that is `---`, alone or followed by
-//!   white space, is [`ReadError::Yaml`]. A line ends at LF or at CR, as a YAML line does. The two
+//! - in both, the YAML holds no `---` line: a line of it that is `---`, alone or followed by white
+//!   space, is [`ReadError::Yaml`]. A line ends at LF or at CR, as a YAML line does. The two
 //!   `---` lines around a block are not part of it;
 //! - the text is not checked to be canonical: whoever stores a document makes it so with
 //!   [`crate::output::canonical`].
@@ -77,7 +77,7 @@ pub struct Document {
     pub body: String,
 }
 
-/// Why a document's frontmatter was refused.
+/// Why a document's frontmatter, or a stored document's data, was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadError {
     /// Line 1 is not exactly `---` followed by LF.
@@ -93,6 +93,8 @@ pub enum ReadError {
     UnknownArtefact { name: String },
     /// The frontmatter does not read as its kind's.
     Schema(FrontmatterError),
+    /// The data of a stored data document does not read as its kind's.
+    StoredData(FrontmatterError),
 }
 
 impl fmt::Display for ReadError {
@@ -100,10 +102,11 @@ impl fmt::Display for ReadError {
         match self {
             Self::NoBlock => f.write_str("the document does not open with a --- line"),
             Self::Unclosed => f.write_str("the frontmatter has no closing --- line"),
-            Self::Yaml(detail) => write!(f, "the frontmatter is not valid YAML: {detail}"),
+            Self::Yaml(detail) => write!(f, "the document's YAML is not valid: {detail}"),
             Self::NoArtefact => f.write_str("the frontmatter names no artefact"),
             Self::UnknownArtefact { name } => write!(f, "no artefact kind is named {name:?}"),
             Self::Schema(error) => write!(f, "the frontmatter does not read: {error}"),
+            Self::StoredData(error) => write!(f, "the document's data does not read: {error}"),
         }
     }
 }
@@ -186,8 +189,8 @@ pub enum DataForm {
 ///
 /// In this order: for [`DataForm::Frontmatter`], [`ReadError::NoBlock`] and
 /// [`ReadError::Unclosed`]; [`ReadError::Yaml`] for a `---` line inside the YAML and for what the
-/// parser refuses, empty YAML included; and [`ReadError::Schema`] for what the domain reader
-/// refuses, a kind that is not data-only among it.
+/// parser refuses, empty YAML included; and [`ReadError::StoredData`] for what the domain
+/// reader refuses, a kind that is not data-only among it.
 pub fn read_data_document(
     kind: ArtefactKind,
     form: DataForm,
@@ -197,11 +200,11 @@ pub fn read_data_document(
         DataForm::Bare => read_data(kind, unmarked_yaml(text)?),
         DataForm::Frontmatter => read_data_beside_header(kind, unmarked_yaml(split(text)?.0)?),
     }
-    .map_err(ReadError::Schema)
+    .map_err(ReadError::StoredData)
 }
 
-/// Parses `yaml`, which must hold no document marker line: no line that is `---`, alone or
-/// followed by white space. The parser itself accepts one before the data.
+/// Parses `yaml`, which must hold no `---` line, one that is `---` alone or followed by white
+/// space. The parser itself accepts one before the data.
 fn unmarked_yaml(yaml: &str) -> Result<Value, ReadError> {
     let marked = yaml.split(['\n', '\r']).any(|line| {
         line.strip_prefix(FENCE)

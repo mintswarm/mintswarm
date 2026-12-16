@@ -1989,19 +1989,40 @@ fn the_bare_form_refuses_what_is_not_the_data_alone() {
         assert!(
             matches!(
                 stored(DataForm::Bare, &text),
-                Err(ReadError::Schema(FrontmatterError::UnknownKey { .. }))
+                Err(ReadError::StoredData(FrontmatterError::UnknownKey { .. }))
             ),
             "{text}"
         );
     }
     assert_eq!(
         stored(DataForm::Bare, "- verdict: pass\n"),
-        Err(ReadError::Schema(FrontmatterError::NotMapping))
+        Err(ReadError::StoredData(FrontmatterError::NotMapping))
     );
     assert!(matches!(
         stored(DataForm::Bare, &document(FLOW_STYLE)),
         Err(ReadError::Yaml(_))
     ));
+}
+
+#[test]
+fn a_bare_refusal_does_not_speak_of_a_frontmatter() {
+    for (text, message) in [
+        (
+            "---\nverdict: pass\nfindings: []\n",
+            "the document's YAML is not valid: a data document's YAML holds no --- line",
+        ),
+        (
+            "round: 1\nverdict: pass\nfindings: []\n",
+            "the document's data does not read: unknown key round",
+        ),
+        (
+            "- verdict: pass\n",
+            "the document's data does not read: the YAML is not a mapping",
+        ),
+    ] {
+        let error = stored(DataForm::Bare, text).expect_err("the document is refused");
+        assert_eq!(error.to_string(), message);
+    }
 }
 
 #[test]
@@ -2019,7 +2040,7 @@ fn the_frontmatter_form_refuses_what_is_not_a_block_of_the_data() {
             DataForm::Frontmatter,
             &document(&format!("{HEADER_KEYS}round: 1\n{BLOCK_STYLE}"))
         ),
-        Err(ReadError::Schema(FrontmatterError::UnknownKey {
+        Err(ReadError::StoredData(FrontmatterError::UnknownKey {
             key: "round".to_owned()
         }))
     );
@@ -2038,7 +2059,9 @@ fn a_kind_that_is_not_data_only_is_refused_in_both_forms() {
     ] {
         assert_eq!(
             read_data_document(kind, form, &text),
-            Err(ReadError::Schema(FrontmatterError::NotDataOnly { kind })),
+            Err(ReadError::StoredData(FrontmatterError::NotDataOnly {
+                kind
+            })),
             "{form:?}"
         );
     }

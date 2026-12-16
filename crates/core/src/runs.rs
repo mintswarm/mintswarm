@@ -464,7 +464,9 @@ pub enum PgRunsError {
     Fenced,
     /// The row written is not there, or is not the fenced run's to write, or the run ended
     /// already and is ended again, or the revision a new one refers to is not there.
-    #[error("the row written is not there or not the run's")]
+    #[error(
+        "the row written is not there or not the run's, or the revision it refers to is not there"
+    )]
     NotFound,
     /// The owner key given to `admit` is not the run's: another project's, or a work item key
     /// naming another issue.
