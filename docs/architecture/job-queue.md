@@ -239,7 +239,7 @@ A fenced write whose fence is not the job's current one changes nothing and retu
 
 The migration `20261216152253_run_revision_facts` adds a column that is never null and changes the primary key of `run_revisions`. The narrowing rule accepts that only where the same run creates the table, so it refuses the migration on a database that has `run_revisions` already. `mintswarm-server serve` and `mintswarm-server migrate` then exit 1 with the refusal and change nothing, and under compose `serve` restarts in a loop.
 
-On such a database the operator first undoes the migration `20261215093645_pipeline_runs`, with the plane stopped. [`undo_pipeline_runs.sql`](../../crates/core/operations/undo_pipeline_runs.sql) drops the engine's eight tables and removes their migrations' ledger rows, in one transaction, and refuses when one of the tables holds a row. The new version then applies both migrations, and nothing else in the database changes. A database that does not have `run_revisions`, such as an empty one, needs none of this: the new version is simply started.
+On such a database the operator first undoes the migration `20261215093645_pipeline_runs`, with the plane stopped. [`undo_pipeline_runs.sql`](../../crates/core/operations/undo_pipeline_runs.sql) drops the engine's eight tables and removes their migrations' ledger rows, in one transaction, and refuses when one of the tables holds a row. The step changes nothing else in the database. The new version then applies both migrations, together with any later ones it has. A database that does not have `run_revisions`, such as an empty one, needs none of this: the new version is simply started.
 
 For the compose database, run these one at a time from the root of the checkout being deployed:
 
@@ -265,7 +265,7 @@ The build comes first, so that the plane is not down while it runs and a failed 
   - While the new version has not been started, `docker compose start serve` brings back the old container, with its old image. `docker compose up` does not: it replaces that container with one of the new image.
   - Once the new version has been started, the old container is gone, and `docker compose start serve` would start the new one, which is refused again. Check out the version that ran before in the same directory, and run the fourth command there.
 - **Between the step and the new version's first successful start, the old version must not start.** It would apply `pipeline_runs` again, and the step would have to be repeated.
-- **Going back after that start** needs no change to the database: check out the version that ran before in the same directory, and run the fourth command there. Both migrations are applied by then, so the old version does not apply `pipeline_runs` again. It warns that the ledger records a migration it has no file for, and goes on.
+- **Going back after that start** needs no change to the database: check out the version that ran before in the same directory, and run the fourth command there. Both migrations are applied by then, so the old version does not apply `pipeline_runs` again. It warns of each migration the ledger records that it has no file for, and goes on.
 - **When the new version was started first** and was refused, it changed nothing, and the old container is already replaced. Start at the second command.
 
 ## The reads
