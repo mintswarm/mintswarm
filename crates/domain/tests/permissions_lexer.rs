@@ -271,11 +271,19 @@ fn a_continuation_joins_lines_only_where_the_backslash_is_not_quoted() {
             "a >\\\n> f",
             "a >\\\n& 1",
             "a 2\\\n> f",
+            "a > 2\\\n>f",
+            "a >> 2\\\n>>f",
+            "a < 2\\\n<f",
+            "a 2>&1\\\n>f",
+            "a <&0\\\n<f",
             "a <\\\n<E",
             "a &\\\n> f",
         ],
     );
-    refused(Unclassified::AmbiguousDescriptor, &["a 1\\\n0> f"]);
+    refused(
+        Unclassified::AmbiguousDescriptor,
+        &["a 1\\\n0> f", "a 10\\\n>f", "a > 10\\\n>f", "a >&10\\\n>f"],
+    );
 }
 
 #[test]

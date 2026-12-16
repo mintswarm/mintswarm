@@ -86,7 +86,7 @@ named_enum! {
         AmbiguousDescriptor => "ambiguous descriptor",
         /// Text glued to the `-` of `>&-` or `<&-`: bash reads another word, zsh a file name.
         ClosedDescriptor => "text after a closed descriptor",
-        /// A continuation inside an operator, or between a descriptor and its operator.
+        /// A continuation inside an operator, or between a digit and the redirection after it.
         SplitOperator => "split operator",
         /// Redirections with no command word.
         NoCommandWord => "no command word",
@@ -461,13 +461,15 @@ impl<'a> Reader<'a> {
         if symbols.is_empty() {
             return Err(Unclassified::Malformed);
         }
-        // Both shells read the 2 in `> 2>f` as the second operator's descriptor, which leaves the
-        // first without a target. In `2>&1>f` and `> 10>f` only one of them reads the number so.
         if self.is_descriptor(symbols, end) {
-            return Err(if duplicates || symbols.len() > 1 {
-                Unclassified::AmbiguousDescriptor
-            } else {
-                Unclassified::Malformed
+            return Err(match symbols {
+                // With a continuation after the 2 in `> 2>f`, only bash reads it as below.
+                [_] if self.symbols[end].continued => Unclassified::SplitOperator,
+                // Both shells read the 2 in `> 2>f` as the second operator's descriptor, which
+                // leaves the first without a target.
+                [_] if !duplicates => Unclassified::Malformed,
+                // In `2>&1>f` only zsh reads the number so, and in `> 10>f` only bash.
+                _ => Unclassified::AmbiguousDescriptor,
             });
         }
         if duplicates && symbols.len() > 1 && symbols[0].kind == Plain('-') {
