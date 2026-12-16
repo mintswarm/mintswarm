@@ -169,7 +169,7 @@ The stage agents, `.claude/agents/msw-*.md`, are derived from the stage sources,
 mintswarm-runner tool render-agents --worktree .
 ```
 
-It writes eleven agents, from `msw-analyse.md` to `msw-review.md`. `--check` reports drift instead of writing.
+It writes fourteen agents, from `msw-analyse.md` to `msw-review.md`. `--check` reports drift instead of writing.
 
 ### Write the gate setup action
 
