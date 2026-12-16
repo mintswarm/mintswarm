@@ -275,7 +275,8 @@ export const TOOLS: Readonly<Record<string, Tool>> = {
       "Empty limits: the account's runners have reported none, as for an API-key account or before a first figure. " +
       "A limit with no used_percent: every figure for it has reset, is unreadable, or has no reset time and comes from a runner that is no longer live. " +
       'None of these means "unlimited" or "0 % used". ' +
-      "used_percent is a lower bound, at least this much used, and last_seen is not a figure's age. " +
+      "used_percent is a lower bound, at least this much used, and observed_at is when the runner measured it, by the runner's clock; a limit without one has no known measurement time. " +
+      "last_seen is when the plane last heard from the runner, not when a figure was measured. " +
       "Fields at their default are left out: an absent accounts, limits or reports is empty, and an absent live, throttled or reset is false.",
     (client, request) => client.getBudget(request),
   ),

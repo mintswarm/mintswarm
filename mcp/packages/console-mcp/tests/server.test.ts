@@ -30,6 +30,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createClients } from "../src/plane.js";
 import { startConsole } from "../src/server.js";
+import { findTool } from "../src/tools.js";
 import { FakeObserve, planeError } from "./fake-observe.js";
 import { LIMITS, ManualScheduler, temporaryRoot } from "./harness.js";
 
@@ -133,13 +134,19 @@ const CASES: Record<string, ToolCase> = {
         accounts: [
           {
             nickname: "work",
-            limits: [{ name: "five_hour", usedPercent: 0 }, { name: "seven_day" }],
+            limits: [
+              { name: "five_hour", usedPercent: 0, observedAt: { seconds: 1_797_422_100n } },
+              { name: "seven_day" },
+            ],
             reports: [
               {
                 runner: "r1",
                 harnesses: ["claude"],
                 live: true,
-                limits: [{ name: "five_hour", usedPercent: 0 }, { name: "seven_day" }],
+                limits: [
+                  { name: "five_hour", usedPercent: 0, observedAt: { seconds: 1_797_422_100n } },
+                  { name: "seven_day" },
+                ],
               },
             ],
           },
@@ -283,6 +290,20 @@ describe("the console MCP against a scripted ObserveService", () => {
       accounts: [{ limits: [{ name: "five_hour", used_percent: 0 }, { name: "seven_day" }] }],
     });
     expect(result.text.match(/"used_percent"/g)).toHaveLength(2);
+  });
+
+  it("serves when a figure was measured, and leaves an unknown time out", async () => {
+    const budget = CASES["get_budget"];
+    expect(budget).toBeDefined();
+    if (budget !== undefined) {
+      fake.answers.set(budget.method, budget.answer);
+    }
+    const result = await call("get_budget", { project: "mintswarm" });
+    expect(JSON.parse(result.text)).toMatchObject({
+      accounts: [{ limits: [{ observed_at: "2026-12-16T11:55:00Z" }, { name: "seven_day" }] }],
+    });
+    expect(result.text.match(/"observed_at"/g)).toHaveLength(2);
+    expect(findTool("get_budget")?.description).toContain("observed_at");
   });
 
   it("reads a call with no arguments as an empty request", async () => {

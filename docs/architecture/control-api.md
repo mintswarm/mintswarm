@@ -57,20 +57,20 @@ A request's other fields are query parameters over HTTP JSON, such as `GET /v1/p
 
 `GetBudget` (design [#1892](https://github.com/mintswarm/mintswarm/issues/1892), §4) answers what is left of the harness accounts a project's runners use, as the runners last reported it. It reads the [runner presence](job-queue.md#assignment) of the project's runners that have connected and are not revoked, in one statement, and polls no provider. There is no paging, since the answer is bounded by the project's runners, and an unknown project is `NOT_FOUND` with `PROJECT_NOT_FOUND`.
 
-The `Budget` resource, in `resources.proto`, holds the `project`, the `plane_time` of the read, on which every time below is judged, and `accounts`, one `AccountBudget` per account nickname:
+The `Budget` resource, in `resources.proto`, holds the `project`, the `plane_time` of the read, on which liveness, throttles and resets are judged, and `accounts`, one `AccountBudget` per account nickname:
 
 | Field | Meaning |
 | --- | --- |
 | `nickname` | the account nickname the runners name in their `Hello`; empty for one runner that names none. Two unnamed runners may use different accounts, so each is an entry of its own |
-| `limits` | one `AccountLimit` per usage limit the account's runners reported: its `name`, `used_percent` and `resets_at` |
+| `limits` | one `AccountLimit` per usage limit the account's runners reported: its `name`, `used_percent`, `resets_at` and `observed_at`, when the figure was measured |
 | `throttled`, `throttled_until` | whether a reported throttle is in force, and when the last one ends; the end is unset when one of them has no known end |
-| `reports` | one `AccountReport` per runner: its `runner` id, the ids of its `harnesses`, whether it is `live`, when it was `last_seen`, its own `throttled` and `throttled_until`, and its `limits` as it reported them, each with `reset`, whether its reset time has passed |
+| `reports` | one `AccountReport` per runner: its `runner` id, the ids of its `harnesses`, whether it is `live`, when it was `last_seen`, its own `throttled` and `throttled_until`, and its `limits` as it reported them, each with `reset`, whether its reset time has passed, and its own `observed_at` |
 
 Named accounts come first, by nickname, then the unnamed ones by runner id. Reports are ordered by runner id and limits by name, all bytewise.
 
 **From reports to an account:**
 
-- **Limits.** A figure counts when it has a `used_percent` and has not reset. One with no readable reset time counts only while its runner is live, since no reset time ends it. The account's `used_percent` is the highest figure that counts, with the `resets_at` of the same report, the latest one on a tie. When none counts, `used_percent` is unset and `resets_at` is the latest one reported, if any.
+- **Limits.** A figure counts when it has a `used_percent` and has not reset. One with no readable reset time counts only while its runner is live, since no reset time ends it. The account's `used_percent` is the highest figure that counts, with the `resets_at` and `observed_at` of the same report. Among equal figures it is the one with the latest `resets_at`, then the one measured last, an unknown time being older than any known one. When none counts, `used_percent` and `observed_at` are unset and `resets_at` is the latest one reported, if any.
 - **Throttle.** The account is throttled while a report's throttle is in force. One with no known end, which is how an unreadable `throttled_until` is stored, counts only while its runner is live. The throttle is only shown: the plane holds back the runner that reported it, not the whole account.
 - **Liveness.** A runner is live by the assigner's own rule and window ([Assignment](job-queue.md#assignment)).
 
@@ -84,7 +84,7 @@ Named accounts come first, by nickname, then the unnamed ones by runner id. Repo
 
 None of these means "unlimited" or "0 % used".
 
-- **A figure has no measured time.** Use only rises until a limit resets, so `used_percent` reads as "at least this share is used". `last_seen` says when the plane last heard from the runner, and is not a figure's age.
+- **When a figure was measured.** `observed_at` is the time the runner read the figure from its harness, by the runner's clock ([The usage poll](runner-protocol.md#the-usage-poll)). It is served as reported, even when it lies after `plane_time`, and is unset when the report holds no readable one. It decides nothing but the tie above: use only rises until a limit resets, so an old `used_percent` still reads as "at least this share is used". `last_seen` says when the plane last heard from the runner, and is not when a figure was measured.
 - **A runner with several harnesses.** A runner names one nickname for all its harnesses, and its limits name no harness. More than one id in `harnesses` therefore says that the plane cannot tell which harness a limit belongs to, and limits of the same name are merged into one figure, the highest.
 - **The project's scope.** Today `limits` and the throttle come from the asked project's runners only, so the use of an account that another project shares can be missing. `reports` never names another project's runners.
 
@@ -94,7 +94,6 @@ None of these means "unlimited" or "0 % used".
 | --- | --- | --- |
 | [#249](https://github.com/mintswarm/mintswarm/issues/249) | the state (`open`, `soft`, `paused`), until when and why it is paused, and the credential mode | `AccountBudget` |
 | [#249](https://github.com/mintswarm/mintswarm/issues/249) | the soft and hard thresholds that apply to a limit | `AccountLimit` |
-| [#1907](https://github.com/mintswarm/mintswarm/issues/1907) | the observation time of a limit's figure | `AccountLimit` |
 | [#249](https://github.com/mintswarm/mintswarm/issues/249) | the project's fair share on the account | `AccountBudget` |
 | [#317](https://github.com/mintswarm/mintswarm/issues/317) | the packing mode and the reservation | `AccountBudget` |
 
