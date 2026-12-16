@@ -19,8 +19,8 @@ use mintswarm_domain::pipeline::reserved::{
     self, BUILTIN_ACTIONS, CONTROL_WORDS, PROVIDERS, Reserved,
 };
 use mintswarm_domain::pipeline::{
-    ActionImpl, ArtefactRef, CallPath, InputBinding, Interpolated, Name, PackName, PackWord,
-    ParamArg, ParamValue, Segment, SemVer,
+    Action, ActionImpl, ArtefactRef, CallPath, InputBinding, Interpolated, Name, PackName,
+    PackWord, ParamArg, ParamValue, Segment, SemVer,
 };
 use serde_json::{Value, json};
 
@@ -968,6 +968,79 @@ fn no_param_reference_remains_after_phase_3() {
         composer.site.with[&name("text")],
         InputBinding::Template(Interpolated(vec![Segment::Text("About plans".to_owned())]))
     );
+}
+
+/// The prompt of the human action instance `action`.
+fn prompt_of(action: &mut Action) -> &mut Interpolated {
+    let ActionImpl::Human { prompt, .. } = &mut action.impl_ else {
+        panic!("the prompt of a human action");
+    };
+    prompt
+}
+
+/// A program whose calls `p/only` and `p/leading` give `""` for the parameter of their prompts,
+/// `{$param.extra}` and `{$param.extra}{$in.subject}`.
+fn empty_parameter_program() -> CompiledProgram {
+    let string = json!({ "extra": { "type": "string" } });
+    let mut work = worker();
+    work["outputs"] = json!({ "out": "plan" });
+    let mut leading = declaring(
+        human("approve_plan", "{$param.extra}{$in.subject}"),
+        string.clone(),
+    );
+    leading["inputs"] = json!({ "subject": "plan" });
+    let document = json!({
+        "version": 1,
+        "agents": { "g": {} },
+        "artefacts": { "plan": {} },
+        "actions": {
+            "work": work,
+            "only": declaring(human("approve_plan", "{$param.extra}"), string),
+            "leading": leading,
+        },
+        "pipelines": {
+            "p": {
+                "trigger": trigger(),
+                "state": "implementing",
+                "calls": [
+                    { "call": "work" },
+                    { "call": "only", "params": { "extra": "" } },
+                    {
+                        "call": "leading",
+                        "params": { "extra": "" },
+                        "with": { "subject": "work:out" },
+                    },
+                ],
+            },
+        },
+    });
+    let input = LoadInput {
+        project: project(vec![(FILE, document)], &[]),
+        packs: vec![],
+    };
+    let context = LoadContext::default().with_tracker_actions(["approve_plan"]);
+    compile(input, &context).unwrap_or_else(|errors| panic!("{errors:#?}"))
+}
+
+#[test]
+fn an_empty_parameter_value_leaves_no_segment_and_the_bytes_as_they_were() {
+    let program = empty_parameter_program();
+    let mut with_empty_segments = program.clone();
+    for (at, written) in [("p/only", ""), ("p/leading", "{$in.subject}")] {
+        let entry = with_empty_segments.calls.get_mut(&path(at)).unwrap();
+        let action = entry.occurrences[0].action.as_mut().unwrap();
+        let prompt = prompt_of(action);
+        assert_eq!(prompt.to_string(), written, "{at}");
+        assert_eq!(*prompt, Interpolated::parse(written).unwrap(), "{at}");
+        prompt.0.insert(0, Segment::Text(String::new()));
+    }
+    assert_ne!(with_empty_segments, program);
+    assert_eq!(
+        with_empty_segments.canonical_bytes(),
+        program.canonical_bytes(),
+        "a segment of empty text is nowhere in the bytes"
+    );
+    assert_eq!(with_empty_segments.sha256(), program.sha256());
 }
 
 #[test]
