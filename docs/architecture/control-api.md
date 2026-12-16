@@ -6,7 +6,7 @@ The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](co
 
 - [`api/proto/mintswarm/control/v1/`](../../api/proto/mintswarm/control/v1/): the contract. `observe.proto` declares `ObserveService` and its requests, `control.proto` declares `ControlService` and its requests, and `resources.proto` the resources they return. Each call's `google.api.http` annotation names its HTTP route.
 - [`api/proto/mintswarm/watch/v1/watch.proto`](../../api/proto/mintswarm/watch/v1/watch.proto): the watch, whose `Subscribe` carries the one `google.api.http` annotation of `watch.v1`, the browser's route to the stream.
-- [`crates/core/src/observe.rs`](../../crates/core/src/observe.rs): `ObserveService`, over the work-item DAG's and the job queue's lock-free reads.
+- [`crates/core/src/observe.rs`](../../crates/core/src/observe.rs): `ObserveService`, over the work-item DAG's and the job queue's lock-free reads, and over the open warnings, which [`crates/core/src/warnings.rs`](../../crates/core/src/warnings.rs) reads from the field maps and the GitHub status tables.
 - [`crates/core/src/control.rs`](../../crates/core/src/control.rs): `ControlService`, over the job queue's locked writes and the `actions` table.
 - [`crates/transcode/`](../../crates/transcode/): `mintswarm-transcode`, which serves a tonic `Routes` as gRPC and as HTTP JSON on one port, and builds the OpenAPI document.
 - [`crates/server/src/serve.rs`](../../crates/server/src/serve.rs): `ApiListener`, `api_services` and `serve_api`, which build the services and the routes and serve them through the transcoder.
@@ -17,7 +17,7 @@ The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](co
 
 | Service | Group | Served |
 | --- | --- | --- |
-| `ObserveService` | observe: projects, items, pull requests, jobs, stage runs and directives | Yes, on the API listener, over gRPC and HTTP JSON. `ListReady` and `GetPlan` are added by [#1631](https://github.com/mintswarm/mintswarm/issues/1631) (see [Reserved for the scheduler](#reserved-for-the-scheduler)). |
+| `ObserveService` | observe: the reads [The routes](#the-routes) lists | Yes, on the API listener, over gRPC and HTTP JSON. `ListReady` and `GetPlan` are added by [#1631](https://github.com/mintswarm/mintswarm/issues/1631) (see [Reserved for the scheduler](#reserved-for-the-scheduler)). |
 | `ControlService` | control: steering, interrupting, resuming, cancelling, retrying, claiming and handing over items, and acknowledging, renewing and releasing directives | Yes, on the API listener, over gRPC and HTTP JSON, with the directive calls `AcknowledgeDirective`, `RenewDirectives` and `ReleaseDirective` (see [Directives](#directives)); [#1625](https://github.com/mintswarm/mintswarm/issues/1625) adds the rest. |
 | `AttentionService` | answer and approve: the attention list, responses, drafts, approvals, comments and rejections | Not declared yet; [#1625](https://github.com/mintswarm/mintswarm/issues/1625) adds it. |
 | `IntakeService` | intake: drafting, validating, searching and submitting tickets | Not declared yet; [#1653](https://github.com/mintswarm/mintswarm/issues/1653) adds it. |
@@ -35,7 +35,7 @@ Reads bind `GET`. Writes bind `POST` with `body: "*"`, on a custom verb where th
 
 ## The routes
 
-The POC serves `ObserveService`'s nine reads and `ControlService`'s three directive calls ([Directives](#directives)). Each read is unary and answers from lock-free reads of the plane's own state, never from the tracker: the [work-item DAG](item-dag.md#the-reads) for projects, items and pull requests, and the [job queue](job-queue.md#the-reads) for jobs and stage runs. Each call reads one snapshot.
+The POC serves the `ObserveService` reads below and `ControlService`'s three directive calls ([Directives](#directives)). Each read is unary and answers from lock-free reads of the plane's own state, never from the tracker: the [work-item DAG](item-dag.md#the-reads) for projects, items and pull requests, the [job queue](job-queue.md#the-reads) for jobs, stage runs and directives, and the [field maps](field-maps.md) and the GitHub status tables for the open warnings. Each call reads one snapshot.
 
 | RPC | HTTP route | Answers |
 | --- | --- | --- |
@@ -48,6 +48,7 @@ The POC serves `ObserveService`'s nine reads and `ControlService`'s three direct
 | `GetJob` | `GET /v1/jobs/{job}` | one live job, of any project or plane-wide |
 | `ListStageRuns` | `GET /v1/projects/{project}/runs` | a page of the stage runs, running and ended, newest start first |
 | `ListDirectives` | `GET /v1/projects/{project}/directives` | a page of the project's directives: the pending ones in rank order, then those the request's `session` holds (see [Directives](#directives)) |
+| `ListWarnings` | `GET /v1/projects/{project}/warnings` | a page of the warnings open for the project, plane-wide ones included, newest `opened_at` first (see [The open warnings](#the-open-warnings)) |
 
 A request's other fields are query parameters over HTTP JSON, such as `GET /v1/projects/widgets/pulls?open=true`.
 
@@ -116,6 +117,40 @@ The calls' error reasons:
 | `PUBLISHED_UNIMPLEMENTED` | `UNIMPLEMENTED` | a `published` release, until [#1799](https://github.com/mintswarm/mintswarm/issues/1799); the lease is kept |
 
 `UNAVAILABLE` answers a call when GitHub could not be read, the database could not be reached or the queue's lock wait ran out; the console MCP retries with the same `request_id` while it keeps renewing.
+
+## The open warnings
+
+An open warning (design [#1892](https://github.com/mintswarm/mintswarm/issues/1892), §5) is a condition the plane has noticed and a person should know about. It asks for no answer. It is open from the moment the plane records the condition until it records the end, and `ListWarnings` lists open warnings only. Warnings have no store of their own: one snapshot reads the tables that already record the conditions, and no call raises, clears or acknowledges one.
+
+The `Warning` resource, in `resources.proto`:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | names one opening: a condition that ends and comes back gets a new id. `field_drift:` and a sha256 over the drift entry's place, finding and `since_revision`, or `github_outage:` and the outage's id |
+| `kind` | `WARNING_KIND_FIELD_DRIFT` or `WARNING_KIND_GITHUB_OUTAGE` |
+| `project` | the project; empty for a plane-wide warning |
+| `summary` | one line built from the project's own keys and fixed names, never from text read from a tracker |
+| `opened_at` | when the warning opened |
+| `field_drift`, `github_outage` | the details, by kind |
+
+**Field drift** comes from the active drift entries of the project's [field maps](field-maps.md#findings-and-fallback), one warning per entry. The rows of a tracker the project no longer has are left out. Its details:
+
+| Field | Meaning |
+| --- | --- |
+| `tracker`, `role` | the tracker's key in the project record, and the field role |
+| `finding` | one `FieldDriftFinding` per finding the field maps record |
+| `option` | the option concerned, as `UntrustedText`, since its name can come from the tracker; unset when the finding names none |
+| `issues` | the issue of a labels conflict, or the issues a finding with no option name lists, ascending |
+| `last_checked_at` | when a read, write or operator check of the role was last recorded; unset before any. It covers the whole role, so it does not say when one issue was last read |
+
+It opens when a check adds the entry or brings a cleared one back, and closes when a check [clears](field-maps.md#clearing) it, when a changed mapping entry or a role turned off [resets the row](field-maps.md#tracking-the-config), or when the project drops the tracker.
+
+**GitHub outages** are plane-wide, so every project lists them. They come from the `github_outages` rows with no end, each with its component's `github_status_components` row. The details are `component`; `status`, the last known one, such as `major_outage`; `status_since`; `last_polled_at`; and `unreachable_since`, unset while the polls read the component. An outage opens when a poll of GitHub's status page reads a status other than `operational`, and closes when a poll reads `operational` again, so both follow the poll's interval, 60 seconds by default. A status page that cannot be read neither opens nor closes one: an open outage stays listed with `unreachable_since` set, and its `status` is then only the last known one.
+
+- **Filters.** `kinds` narrows to the kinds it names; an unspecified or unknown kind is `INVALID_ARGUMENT` with `FILTER_INVALID`. `plane_wide` set to true lists only plane-wide warnings, and set to false only the project's own.
+- **Order.** Newest `opened_at` first, then by `id` ascending bytewise. The usual [paging](#rules) applies over those two keys.
+- **An empty list** says that no condition of these kinds is open as far as the plane's last checks saw. It does not prove that everything is healthy: a field is checked only when the plane reads or writes it or an operator check runs, and a status page that has not been read opens no outage.
+- **An unreadable drift entry** fails the call with `INTERNAL` and `DATABASE_FAILED`, whatever the filters, rather than leaving a warning out silently; the plane's log names the tracker and the role. It lasts until someone corrects the stored row or the project drops the tracker: no mapping change, turned-off role or operator check repairs it.
 
 ## The watch stream
 

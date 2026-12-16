@@ -151,6 +151,8 @@ export class FakeObserve {
           context.requestHeader,
           observe.listDirectives.output,
         ),
+      listWarnings: (request, context) =>
+        this.answer("listWarnings", request, context.requestHeader, observe.listWarnings.output),
     });
     router.service(ControlService, {
       acknowledgeDirective: (request, context) =>

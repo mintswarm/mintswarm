@@ -14,9 +14,16 @@ import {
   ListPullsResponseSchema,
   ListJobsResponseSchema,
   ListStageRunsResponseSchema,
+  ListWarningsResponseSchema,
   ObserveService,
 } from "@gen/mintswarm/control/v1/observe_pb";
-import { ItemSchema, JobSchema, PullSchema } from "@gen/mintswarm/control/v1/resources_pb";
+import {
+  FieldDriftFinding,
+  ItemSchema,
+  JobSchema,
+  PullSchema,
+  WarningKind,
+} from "@gen/mintswarm/control/v1/resources_pb";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -124,6 +131,47 @@ const CASES: Record<string, ToolCase> = {
       }),
     },
   },
+  list_warnings: {
+    method: "listWarnings",
+    args: {
+      project: "mintswarm",
+      kinds: ["WARNING_KIND_FIELD_DRIFT", "WARNING_KIND_GITHUB_OUTAGE"],
+      plane_wide: false,
+    },
+    answer: {
+      value: create(ListWarningsResponseSchema, {
+        warnings: [
+          {
+            id: "field_drift:0f",
+            kind: WarningKind.FIELD_DRIFT,
+            project: "mintswarm",
+            summary: "Field drift on tracker issues, role priority: option_unmapped",
+            openedAt: { seconds: 1_797_000_000n },
+            details: {
+              case: "fieldDrift",
+              value: {
+                tracker: "issues",
+                role: "priority",
+                finding: FieldDriftFinding.OPTION_UNMAPPED,
+                option: { text: "P9", originalLength: 2 },
+                issues: [1822n],
+              },
+            },
+          },
+          {
+            id: "github_outage:3",
+            kind: WarningKind.GITHUB_OUTAGE,
+            summary: "GitHub Actions is not operational",
+            details: {
+              case: "githubOutage",
+              value: { component: "Actions", status: "major_outage" },
+            },
+          },
+        ],
+        nextPageToken: "t2",
+      }),
+    },
+  },
 };
 
 describe("the console MCP against a scripted ObserveService", () => {
@@ -158,7 +206,7 @@ describe("the console MCP against a scripted ObserveService", () => {
     fake.reset();
   });
 
-  it("lists the eight observe tools and the three directive tools, each with an object input schema", async () => {
+  it("lists the observe tools and the directive tools, each with an object input schema", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).sort()).toEqual(
       [...Object.keys(CASES), ...DIRECTIVE_TOOL_NAMES].sort(),

@@ -48,6 +48,7 @@ Each tool makes exactly one `ObserveService` call, `mintswarm.control.v1.Observe
 | `list_jobs` | `ListJobs` | one page of a project's jobs on the queue |
 | `get_job` | `GetJob` | one job on the queue |
 | `list_runs` | `ListStageRuns` | one page of a project's stage runs |
+| `list_warnings` | `ListWarnings` | one page of the [warnings open](control-api.md#the-open-warnings) for a project, plane-wide ones included |
 
 Paging, filtering and each field's meaning are the RPC's own; [`observe.proto`](../../api/proto/mintswarm/control/v1/observe.proto) describes them.
 
