@@ -129,7 +129,10 @@ fn config() -> Value {
                 "tests": "required",
                 "run": [{"name": "tests", "command": "bash tests/run.sh"}]
             },
-            "review": {"max_rounds": 3},
+            "plan-review": {"max_rounds": 3},
+            "design-review": {"max_rounds": 3},
+            "decomposition-review": {"max_rounds": 3},
+            "review": {"max_rounds": 5},
             "landing": {
                 "mode": "judged",
                 "require_human": {"paths": PROTECTED},
@@ -1126,22 +1129,54 @@ fn deliberate_change_bad_pipeline_reviewers_fails_review_config() {
     }
 }
 
+/// The stages that run review rounds, each with a required review cap.
+const REVIEW_STAGES: [&str; 4] = [
+    "plan-review",
+    "design-review",
+    "decomposition-review",
+    "review",
+];
+
+/// Asserts `review-config` fails on the fixture with `edit`, naming the cap of `stage`.
+fn cap_fails(stage: &str, edit: impl FnOnce(&mut Value)) {
+    let verdict = Fixture::new().config(edit).build().verdict();
+    let found = signal(&verdict, "review-config");
+    assert_eq!(found["result"], "fail", "{stage}: {found:#}");
+    let first = &reasons(found)[0];
+    assert!(
+        first.starts_with(&format!("pipeline.{stage}.max_rounds: ")),
+        "{stage}: {first}"
+    );
+}
+
 #[test]
 fn deliberate_change_review_without_max_rounds_fails() {
-    for value in [json!({}), json!(null)] {
-        outcome("review-config", setting("pipeline/review", value), "fail");
+    for stage in REVIEW_STAGES {
+        for value in [json!({}), json!(null)] {
+            cap_fails(stage, setting(&format!("pipeline/{stage}"), value));
+        }
+        cap_fails(stage, without(&format!("pipeline/{stage}")));
+        cap_fails(stage, without(&format!("pipeline/{stage}/max_rounds")));
     }
 }
 
 #[test]
 fn deliberate_change_bad_max_rounds_fails() {
-    for value in [json!(0), json!("3"), json!(1.5), json!(true)] {
-        outcome(
-            "review-config",
-            setting("pipeline/review/max_rounds", value),
-            "fail",
-        );
+    for stage in REVIEW_STAGES {
+        for value in [json!(0), json!("3"), json!(1.5), json!(true)] {
+            cap_fails(
+                stage,
+                setting(&format!("pipeline/{stage}/max_rounds"), value),
+            );
+        }
     }
+}
+
+#[test]
+fn review_config_passes_on_the_repository_config() {
+    let snapshot = mintswarm_config::parse_yaml(mintswarm_config::test_fixtures::REPO_CONFIG)
+        .expect("the snapshot is YAML");
+    outcome("review-config", |config| *config = snapshot, "pass");
 }
 
 #[test]

@@ -58,6 +58,10 @@ pipeline:
     run:
       - name: lint
         command: \"scripts/lint.sh\"
+  plan-review: {{ max_rounds: 3 }}
+  design-review: {{ max_rounds: 3 }}
+  decomposition-review: {{ max_rounds: 3 }}
+  review: {{ max_rounds: 5 }}
   landing:
     mode: {mode}
 {require}    footprint: {{ lines_factor: 1.15 }}
