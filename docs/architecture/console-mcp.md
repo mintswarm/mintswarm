@@ -47,6 +47,7 @@ Each tool makes exactly one `ObserveService` call, `mintswarm.control.v1.Observe
 | `get_pull` | `GetPull` | one pull request |
 | `list_jobs` | `ListJobs` | one page of a project's jobs on the queue |
 | `get_job` | `GetJob` | one job on the queue |
+| `get_budget` | `GetBudget` | what is left of the harness accounts a project's runners use, with what each [empty part](control-api.md#the-budget) means |
 | `list_runs` | `ListStageRuns` | one page of a project's stage runs |
 
 Paging, filtering and each field's meaning are the RPC's own; [`observe.proto`](../../api/proto/mintswarm/control/v1/observe.proto) describes them.
@@ -135,7 +136,8 @@ An observe tool's arguments are its request message's proto JSON, and its answer
 - keys are proto field names, such as `page_token`;
 - 64-bit integers are written as strings, and read as strings or numbers;
 - enums are their value names, such as `ITEM_VIEW_FULL`;
-- times are RFC 3339 strings, such as `2026-12-14T00:00:00Z`.
+- times are RFC 3339 strings, such as `2026-12-14T00:00:00Z`;
+- a field at its default value is left out of an answer, where HTTP JSON writes it: an absent list is empty, an absent flag is false, and an absent number is 0. An `optional` field, such as a limit's `used_percent`, is left out only when it is unset, so a reported 0 stays.
 
 A call with no arguments reads as an empty request. Each observe tool's input schema in `tools/list` is derived from its request message: one property per field, and no other property. An argument the request does not have is refused before any call is made.
 
