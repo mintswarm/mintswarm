@@ -96,8 +96,8 @@ Save what you learn and recall what was learnt.
 /// The watchdog's script: `$1` is the base directory. It waits for end of file on its stdin, which
 /// comes when the test process ends, normally or killed, then ends every process group listed in
 /// `$1/groups`, with SIGTERM and then SIGKILL, and removes the base. The session MCP's daemon leads
-/// a group of its own that is not listed: its pid is read from the session MCP's record, which the
-/// test deletes once it has stopped the daemon.
+/// a group of its own that is not listed: its pid is read from the session MCP's record, which
+/// `runner_stop` removes.
 const WATCHDOG: &str = r#"
 cat >/dev/null
 groups="$1/groups"
@@ -1127,8 +1127,8 @@ github_retry:
     let (stopped, failed) = session.call("runner_stop", &json!({}));
     assert!(!failed, "runner_stop: {stopped}");
     assert!(!exists(daemon), "the daemon has gone");
-    // With the record gone, the watchdog signals no process for it.
-    std::fs::remove_file(&daemon_record).expect("the daemon's record is deleted");
+    // So the watchdog finds no record, and signals no process for it.
+    assert!(!daemon_record.exists(), "the stop removed the record");
     drop(session);
     drop(serve);
     drop(fake);
