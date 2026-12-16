@@ -4,9 +4,9 @@ The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](co
 
 ## Where it lives
 
-- [`api/proto/mintswarm/control/v1/`](../../api/proto/mintswarm/control/v1/): the contract. `observe.proto` declares `ObserveService` and its requests, `control.proto` declares `ControlService` and its requests, and `resources.proto` the resources they return. Each call's `google.api.http` annotation names its HTTP route.
+- [`api/proto/mintswarm/control/v1/`](../../api/proto/mintswarm/control/v1/): the contract. `observe.proto` declares `ObserveService` and its requests, `control.proto` declares `ControlService` and its requests, `resources.proto` the resources they return, and `intake.proto` declares `IntakeService` with its resources and requests. Each call's `google.api.http` annotation names its HTTP route.
 - [`api/proto/mintswarm/watch/v1/watch.proto`](../../api/proto/mintswarm/watch/v1/watch.proto): the watch, whose `Subscribe` carries the one `google.api.http` annotation of `watch.v1`, the browser's route to the stream.
-- [`crates/core/src/observe.rs`](../../crates/core/src/observe.rs): `ObserveService`, over the work-item DAG's and the job queue's lock-free reads.
+- [`crates/core/src/observe.rs`](../../crates/core/src/observe.rs): `ObserveService`, over the work-item DAG's and the job queue's lock-free reads, and over the open warnings, which [`crates/core/src/warnings.rs`](../../crates/core/src/warnings.rs) reads from the field maps and the GitHub status tables.
 - [`crates/core/src/control.rs`](../../crates/core/src/control.rs): `ControlService`, over the job queue's locked writes and the `actions` table.
 - [`crates/transcode/`](../../crates/transcode/): `mintswarm-transcode`, which serves a tonic `Routes` as gRPC and as HTTP JSON on one port, and builds the OpenAPI document.
 - [`crates/server/src/serve.rs`](../../crates/server/src/serve.rs): `ApiListener`, `api_services` and `serve_api`, which build the services and the routes and serve them through the transcoder.
@@ -17,10 +17,10 @@ The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](co
 
 | Service | Group | Served |
 | --- | --- | --- |
-| `ObserveService` | observe: projects, items, pull requests, jobs, stage runs and directives | Yes, on the API listener, over gRPC and HTTP JSON. `ListReady` and `GetPlan` are added by [#1631](https://github.com/mintswarm/mintswarm/issues/1631) (see [Reserved for the scheduler](#reserved-for-the-scheduler)). |
+| `ObserveService` | observe: the reads of [The routes](#the-routes) | Yes, on the API listener, over gRPC and HTTP JSON. `ListReady` and `GetPlan` are added by [#1631](https://github.com/mintswarm/mintswarm/issues/1631) (see [Reserved for the scheduler](#reserved-for-the-scheduler)). |
 | `ControlService` | control: steering, interrupting, resuming, cancelling, retrying, claiming and handing over items, and acknowledging, renewing and releasing directives | Yes, on the API listener, over gRPC and HTTP JSON, with the directive calls `AcknowledgeDirective`, `RenewDirectives` and `ReleaseDirective` (see [Directives](#directives)); [#1625](https://github.com/mintswarm/mintswarm/issues/1625) adds the rest. |
 | `AttentionService` | answer and approve: the attention list, responses, drafts, approvals, comments and rejections | Not declared yet; [#1625](https://github.com/mintswarm/mintswarm/issues/1625) adds it. |
-| `IntakeService` | intake: drafting, validating, searching and submitting tickets | Not declared yet; [#1653](https://github.com/mintswarm/mintswarm/issues/1653) adds it. |
+| `IntakeService` | intake: drafting, validating, searching and submitting tickets | Declared, not served yet: [#1884](https://github.com/mintswarm/mintswarm/issues/1884) serves it, and until then its routes answer `UNIMPLEMENTED`. |
 | `OperateService` | operating the plane: runner registration and revocation, project adoption and release, secrets and reports, under `/v1/admin/` | Not declared yet; [#1654](https://github.com/mintswarm/mintswarm/issues/1654) adds it. |
 
 Reads bind `GET`. Writes bind `POST` with `body: "*"`, on a custom verb where the action is not a create, such as `POST /v1/projects/{project}/items/{number}:interrupt`.
@@ -35,7 +35,7 @@ Reads bind `GET`. Writes bind `POST` with `body: "*"`, on a custom verb where th
 
 ## The routes
 
-The POC serves `ObserveService`'s nine reads and `ControlService`'s three directive calls ([Directives](#directives)). Each read is unary and answers from lock-free reads of the plane's own state, never from the tracker: the [work-item DAG](item-dag.md#the-reads) for projects, items and pull requests, and the [job queue](job-queue.md#the-reads) for jobs and stage runs. Each call reads one snapshot.
+The POC serves the `ObserveService` reads below and `ControlService`'s three directive calls ([Directives](#directives)). Each read is unary and answers from lock-free reads of the plane's own state, never from the tracker: the [work-item DAG](item-dag.md#the-reads) for projects, items and pull requests, the [job queue](job-queue.md#the-reads)'s store for jobs, stage runs, directives and the budget, and the [field maps](field-maps.md) and the GitHub status tables for the open warnings. Each call reads one snapshot.
 
 | RPC | HTTP route | Answers |
 | --- | --- | --- |
@@ -47,9 +47,58 @@ The POC serves `ObserveService`'s nine reads and `ControlService`'s three direct
 | `ListJobs` | `GET /v1/projects/{project}/jobs` | the project's live jobs, newest first |
 | `GetJob` | `GET /v1/jobs/{job}` | one live job, of any project or plane-wide |
 | `ListStageRuns` | `GET /v1/projects/{project}/runs` | a page of the stage runs, running and ended, newest start first |
+| `GetBudget` | `GET /v1/projects/{project}/budget` | what is left of the harness accounts the project's runners use (see [The budget](#the-budget)) |
 | `ListDirectives` | `GET /v1/projects/{project}/directives` | a page of the project's directives: the pending ones in rank order, then those the request's `session` holds (see [Directives](#directives)) |
+| `ListWarnings` | `GET /v1/projects/{project}/warnings` | a page of the warnings open for the project, plane-wide ones included, newest `opened_at` first (see [The open warnings](#the-open-warnings)) |
 
 A request's other fields are query parameters over HTTP JSON, such as `GET /v1/projects/widgets/pulls?open=true`.
+
+## The budget
+
+`GetBudget` (design [#1892](https://github.com/mintswarm/mintswarm/issues/1892), §4) answers what is left of the harness accounts a project's runners use, as the runners last reported it. It reads the [runner presence](job-queue.md#assignment) of the project's runners that have connected and are not revoked, in one statement, and polls no provider. There is no paging, since the answer is bounded by the project's runners, and an unknown project is `NOT_FOUND` with `PROJECT_NOT_FOUND`.
+
+The `Budget` resource, in `resources.proto`, holds the `project`, the `plane_time` of the read, on which every time below is judged, and `accounts`, one `AccountBudget` per account nickname:
+
+| Field | Meaning |
+| --- | --- |
+| `nickname` | the account nickname the runners name in their `Hello`; empty for one runner that names none. Two unnamed runners may use different accounts, so each is an entry of its own |
+| `limits` | one `AccountLimit` per usage limit the account's runners reported: its `name`, `used_percent` and `resets_at` |
+| `throttled`, `throttled_until` | whether a reported throttle is in force, and when the last one ends; the end is unset when one of them has no known end |
+| `reports` | one `AccountReport` per runner: its `runner` id, the ids of its `harnesses`, whether it is `live`, when it was `last_seen`, its own `throttled` and `throttled_until`, and its `limits` as it reported them, each with `reset`, whether its reset time has passed |
+
+Named accounts come first, by nickname, then the unnamed ones by runner id. Reports are ordered by runner id and limits by name, all bytewise.
+
+**From reports to an account:**
+
+- **Limits.** A figure counts when it has a `used_percent` and has not reset. One with no readable reset time counts only while its runner is live, since no reset time ends it. The account's `used_percent` is the highest figure that counts, with the `resets_at` of the same report, the latest one on a tie. When none counts, `used_percent` is unset and `resets_at` is the latest one reported, if any.
+- **Throttle.** The account is throttled while a report's throttle is in force. One with no known end, which is how an unreadable `throttled_until` is stored, counts only while its runner is live. The throttle is only shown: the plane holds back the runner that reported it, not the whole account.
+- **Liveness.** A runner is live by the assigner's own rule and window ([Assignment](job-queue.md#assignment)).
+
+**What an empty part means:**
+
+| Answer | Meaning |
+| --- | --- |
+| `accounts` is empty | No runner of the project that is registered and not revoked has connected. The plane has no figures for this project. |
+| an account with empty `limits` | Its runners have reported no limits. This covers an API-key account, which has none, and a runner that has not seen a figure yet. |
+| a limit with no `used_percent` | The limit is known, but every figure for it has reset, is unreadable, or has no reset time and comes from a runner that is no longer live. |
+
+None of these means "unlimited" or "0 % used".
+
+- **A figure has no measured time.** Use only rises until a limit resets, so `used_percent` reads as "at least this share is used". `last_seen` says when the plane last heard from the runner, and is not a figure's age.
+- **A runner with several harnesses.** A runner names one nickname for all its harnesses, and its limits name no harness. More than one id in `harnesses` therefore says that the plane cannot tell which harness a limit belongs to, and limits of the same name are merged into one figure, the highest.
+- **The project's scope.** Today `limits` and the throttle come from the asked project's runners only, so the use of an account that another project shares can be missing. `reports` never names another project's runners.
+
+**Reserved fields.** Later issues add these, additively in `v1`. None is declared yet.
+
+| Issue | Adds | Where |
+| --- | --- | --- |
+| [#249](https://github.com/mintswarm/mintswarm/issues/249) | the state (`open`, `soft`, `paused`), until when and why it is paused, and the credential mode | `AccountBudget` |
+| [#249](https://github.com/mintswarm/mintswarm/issues/249) | the soft and hard thresholds that apply to a limit | `AccountLimit` |
+| [#1907](https://github.com/mintswarm/mintswarm/issues/1907) | the observation time of a limit's figure | `AccountLimit` |
+| [#249](https://github.com/mintswarm/mintswarm/issues/249) | the project's fair share on the account | `AccountBudget` |
+| [#317](https://github.com/mintswarm/mintswarm/issues/317) | the packing mode and the reservation | `AccountBudget` |
+
+[#249](https://github.com/mintswarm/mintswarm/issues/249) also decides whether an account's limits and throttle then cover its use across projects.
 
 ## Directives
 
@@ -117,6 +166,40 @@ The calls' error reasons:
 
 `UNAVAILABLE` answers a call when GitHub could not be read, the database could not be reached or the queue's lock wait ran out; the console MCP retries with the same `request_id` while it keeps renewing.
 
+## The open warnings
+
+An open warning (design [#1892](https://github.com/mintswarm/mintswarm/issues/1892), §5) is a condition the plane has noticed and a person should know about. It asks for no answer. It is open from the moment the plane records the condition until it records the end, and `ListWarnings` lists open warnings only. Warnings have no store of their own: one snapshot reads the tables that already record the conditions, and no call raises, clears or acknowledges one.
+
+The `Warning` resource, in `resources.proto`:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | names one opening: a condition that ends and comes back gets a new id. `field_drift:` and a sha256 over the drift entry's place, finding and `since_revision`, or `github_outage:` and the outage's id |
+| `kind` | `WARNING_KIND_FIELD_DRIFT` or `WARNING_KIND_GITHUB_OUTAGE` |
+| `project` | the project; empty for a plane-wide warning |
+| `summary` | one line built from the project's own keys and fixed names, never from text read from a tracker |
+| `opened_at` | when the warning opened |
+| `field_drift`, `github_outage` | the details, by kind |
+
+**Field drift** comes from the active drift entries of the project's [field maps](field-maps.md#findings-and-fallback), one warning per entry. The rows of a tracker the project no longer has are left out. Its details:
+
+| Field | Meaning |
+| --- | --- |
+| `tracker`, `role` | the tracker's key in the project record, and the field role |
+| `finding` | one `FieldDriftFinding` per finding the field maps record |
+| `option` | the option concerned, as `UntrustedText`, since its name can come from the tracker; unset when the finding names none |
+| `issues` | the issue of a labels conflict, or the issues a finding with no option name lists, ascending |
+| `last_checked_at` | when a read, write or operator check of the role was last recorded; unset before any. It covers the whole role, so it does not say when one issue was last read |
+
+It opens when a check adds the entry or brings a cleared one back, and closes when a check [clears](field-maps.md#clearing) it, when a changed mapping entry or a role turned off [resets the row](field-maps.md#tracking-the-config), or when the project drops the tracker.
+
+**GitHub outages** are plane-wide, so every project lists them. They come from the `github_outages` rows with no end, each with its component's `github_status_components` row. The details are `component`; `status`, the last known one, such as `major_outage`; `status_since`; `last_polled_at`; and `unreachable_since`, unset while the polls read the component. An outage opens when a poll of GitHub's status page reads a status other than `operational`, and closes when a poll reads `operational` again, so both follow the poll's interval, 60 seconds by default. A status page that cannot be read neither opens nor closes one: an open outage stays listed with `unreachable_since` set, and its `status` is then only the last known one.
+
+- **Filters.** `kinds` narrows to the kinds it names; an unspecified or unknown kind is `INVALID_ARGUMENT` with `FILTER_INVALID`. `plane_wide` set to true lists only plane-wide warnings, and set to false only the project's own.
+- **Order.** Newest `opened_at` first, then by `id` ascending bytewise. The usual [paging](#rules) applies over those two keys.
+- **An empty list** says that no condition of these kinds is open as far as the plane's last checks saw. It does not prove that everything is healthy: a field is checked only when the plane reads or writes it or an operator check runs, and a status page that has not been read opens no outage.
+- **An unreadable drift entry** fails the call with `INTERNAL` and `DATABASE_FAILED`, whatever the filters, rather than leaving a warning out silently; the plane's log names the tracker and the role. It lasts until someone corrects the stored row or the project drops the tracker: no mapping change, turned-off role or operator check repairs it.
+
 ## The watch stream
 
 The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the API listener. It is the same `WatchService.Subscribe` the gRPC clients call, transcoded by `crates/transcode`: the same events in the same log order, the same marks and cursors, the same 64-stream limit, shared with the gRPC streams, and the same 10-minute unread rule. The Control API has no stream of its own: on an invalidation event the browser re-reads through `ObserveService`.
@@ -158,7 +241,7 @@ The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the 
 - **Paging.** `page_size` is 50 when unset or 0, and a larger size is capped at 200; a negative one is `INVALID_ARGUMENT`. `page_token` is the previous page's `next_page_token`, an opaque keyset cursor over the sort key and the resource key, bound to its call, project and filters, so a page never repeats a row inserted while a client pages. The exception is `ListDirectives`'s pending directives, which page by their rank in each page's snapshot: one directive taken between pages skips nothing, but more changes ahead of the cursor in the same gap may make a page skip or repeat one ([Directives](#directives)). The last page has an empty `next_page_token`. A malformed or foreign token is `INVALID_ARGUMENT`.
 - **Filtering.** Filters are typed request fields: the filters of one request are combined with AND, and the values within one repeated field with OR. An unset filter, a zero number, an empty string or an empty list matches everything. There is no expression language.
 - **Idempotency.** Every write carries a client `request_id`, a UUID; the plane keeps the identity, RPC, target and `request_id` with the committed answer for 24 hours, in the [action record](#the-action-record), and answers a replay of all four with the first answer. A write that changes a versioned resource also takes its `etag`, and a stale one is `ABORTED`. `RenewDirectives` is lease upkeep, not a write, and takes no `request_id`. The POC serves the directive writes, `AcknowledgeDirective` and `ReleaseDirective`.
-- **Errors.** An error is a `google.rpc.Status`, answered over HTTP JSON with its standard HTTP status, carrying an `ErrorInfo` detail in the domain `mintswarm.dev` whose `reason` is a stable upper-case name, such as `ITEM_NOT_FOUND`. The codes are `INVALID_ARGUMENT`, `NOT_FOUND`, `ABORTED`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNAUTHENTICATED`, `RESOURCE_EXHAUSTED`, `UNIMPLEMENTED`, for a `published` release until [#1799](https://github.com/mintswarm/mintswarm/issues/1799), and `UNAVAILABLE`, the last when the database cannot be reached or the server is stopping, which a client retries.
+- **Errors.** An error is a `google.rpc.Status`, answered over HTTP JSON with its standard HTTP status, carrying an `ErrorInfo` detail in the domain `mintswarm.dev` whose `reason` is a stable upper-case name, such as `ITEM_NOT_FOUND`. The codes are `INVALID_ARGUMENT`, `NOT_FOUND`, `ABORTED`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNAUTHENTICATED`, `RESOURCE_EXHAUSTED`, `INTERNAL`, `UNIMPLEMENTED` and `UNAVAILABLE`. `INTERNAL` is a failure that retrying does not fix, such as `DATABASE_FAILED`. `UNIMPLEMENTED` answers a `published` release until [#1799](https://github.com/mintswarm/mintswarm/issues/1799), and the intake routes until [#1884](https://github.com/mintswarm/mintswarm/issues/1884), there with no `ErrorInfo`, since no service gives the answer. `UNAVAILABLE`, which a client retries, means that the database or the tracker cannot be reached, that a lock wait ran out, that the project's settings have not loaded yet, or that the server is stopping.
 - **JSON.** HTTP JSON is ProtoJSON as the transcoder writes it: camelCase names, enum names, 64-bit integers as strings, and default values written. Untrusted text keeps the `UntrustedText` wrapper of `watch/v1/github.proto`.
 - **Versioning.** Additive changes stay in `v1`; a breaking change gets `control/v2/` beside it.
 

@@ -2,15 +2,17 @@ import { createClient, type Client, type Interceptor, type Transport } from "@co
 import { createGrpcTransport } from "@connectrpc/connect-node";
 import { ControlService } from "@gen/mintswarm/control/v1/control_pb";
 import { ObserveService } from "@gen/mintswarm/control/v1/observe_pb";
+import { WatchService } from "@gen/mintswarm/watch/v1/watch_pb";
 
 /** The header naming the client to the plane, and its value. */
 const CLIENT_HEADER = "x-mintswarm-client";
 const CLIENT_NAME = "console-mcp";
 
-/** The Control API's two clients over one transport. */
+/** The Control API's two clients and the watch's, over one transport. */
 export interface Clients {
   readonly observe: Client<typeof ObserveService>;
   readonly control: Client<typeof ControlService>;
+  readonly watch: Client<typeof WatchService>;
 }
 
 /**
@@ -45,11 +47,15 @@ function transport(url: URL): Transport {
   return createGrpcTransport({ baseUrl: url.href, interceptors: [nameClient] });
 }
 
-/** The `ObserveService` and `ControlService` clients, over one gRPC transport to `url`. */
+/**
+ * The `ObserveService`, `ControlService` and `WatchService` clients, over one gRPC transport to
+ * `url`.
+ */
 export function createClients(url: URL): Clients {
   const shared = transport(url);
   return {
     observe: createClient(ObserveService, shared),
     control: createClient(ControlService, shared),
+    watch: createClient(WatchService, shared),
   };
 }

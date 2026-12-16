@@ -6,7 +6,7 @@
 // keep the hand-added items are declared here too, with their inputs and answers.
 import type { Entry, HolderRecord, ToolRunEvent, ToolSpec, WatchEventJson } from "./api";
 import { oneLine } from "./attention";
-import { MERGE_REFUSED_KIND, type Decision } from "./rules";
+import { CHANGE_RULES, MERGE_REFUSED_KIND, type Decision } from "./rules";
 
 /** A peer's watch set counts while its liveness stamp is at most this old, in milliseconds. */
 export const LIVE_MS = 60_000;
@@ -68,9 +68,17 @@ function mergeRefusedKeys(event: WatchEventJson, repository: string): string[] {
   return keys;
 }
 
+/** The key of the subject's number in `repository`; none when it has no number. */
+function subjectKeys(event: WatchEventJson, repository: string): string[] {
+  const number = Number.parseInt(event.subject?.number ?? "0", 10);
+  return number > 0 ? [itemKey(repository, number)] : [];
+}
+
 /**
  * The event's item keys: its subject's number, a check suite's branch and pull requests, a
- * push's ref, and a merge refusal's pull request, linked issue and head branch.
+ * push's ref, and a merge refusal's pull request, linked issue and head branch. The plane's
+ * `plane.item_changed`, `plane.pull_changed` and `plane.job_changed` events have their subject's
+ * number; a job change that names no work item has no key.
  */
 export function eventKeys(event: WatchEventJson): string[] {
   const repository = event.subject?.repository ?? "";
@@ -79,6 +87,9 @@ export function eventKeys(event: WatchEventJson): string[] {
   }
   if (event.kind === MERGE_REFUSED_KIND) {
     return mergeRefusedKeys(event, repository);
+  }
+  if (CHANGE_RULES.has(event.kind ?? "")) {
+    return subjectKeys(event, repository);
   }
   if (event.kind !== "github.webhook") {
     return [];
@@ -97,8 +108,7 @@ export function eventKeys(event: WatchEventJson): string[] {
   if (name === "push") {
     return branch("ref");
   }
-  const number = Number.parseInt(event.subject?.number ?? "0", 10);
-  return number > 0 ? [itemKey(repository, number)] : [];
+  return subjectKeys(event, repository);
 }
 
 /** The holder records naming one of `ids`. */

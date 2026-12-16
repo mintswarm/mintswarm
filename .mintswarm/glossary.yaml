@@ -99,19 +99,21 @@ terms:
   - term: "steer"
     aliases: ["approval steer"]
     definition: >-
-      A comment that gives or relays the maintainer's direction on an issue or PR. A bot comment
-      counts as a steer only when it carries the line <!-- mintswarm: steer -->. An approval
-      steer also names the head commit that was approved.
+      A person's direction on work: a comment that gives or relays the maintainer's direction on
+      an issue or PR, or a message sent to a stage run. A bot comment counts as a steer only
+      when it carries the line <!-- mintswarm: steer -->. An approval steer also names the head
+      commit that was approved.
     kind: "project"
-    see: ["Q&A record"]
+    see: ["Q&A record", "steer queue"]
     refs: [".mintswarm/dogfood/github/README.md"]
 
   - term: "Q&A record"
     definition: >-
-      A comment on a work item that records a question asked in a session, its options and the
-      selection, posted after the answer.
+      A comment on a work item that records questions put to a person, their options and the
+      answers, posted after the answer. It is a copy for history, not the channel the answer
+      travels through.
     kind: "project"
-    see: ["steer"]
+    see: ["steer", "question set"]
 
   - term: "floor"
     aliases: ["plan floor", "landing floor"]
@@ -488,11 +490,13 @@ terms:
 
   - term: "interaction job"
     definition: >-
-      A job that waits for a person, such as an answer, an approval, an escalation or an empty
-      runner pool. The UI, an MCP session or a tracker command completes it, and the first
-      answer wins. The open interaction jobs are the attention list.
+      A job that waits for a person, such as a question set, an assumption, a permission
+      request, a human call, a review request or an escalation, or for a runner when none fits.
+      The UI, an MCP session, a tracker command or an observed review ends it, and the first
+      answer wins. Its record outlives the job.
     kind: "project"
-    see: ["job", "executor"]
+    see: ["job", "executor", "attention list", "question set", "assumption"]
+    refs: ["docs/architecture/job-queue.md"]
     symbols: ["InteractionKind"]
 
   - term: "executor"
@@ -1970,11 +1974,11 @@ terms:
   - term: "session watch set"
     aliases: ["watch set"]
     definition: >-
-      The items one session watches for GitHub events: the issues, pull requests and
-      mintswarm/<issue>-* branches of the jobs its holder records name, with the pull requests
-      learnt from those branches' check suites, the items on its session attention list, and the
-      items it added by hand. The session plugin keeps from a session the events on items that
-      only other live sessions watch.
+      The items one session watches for watch events, GitHub's and the plane's: the issues, pull
+      requests and mintswarm/<issue>-* branches of the jobs its holder records name, with the
+      pull requests learnt from those branches' check suites, the items on its session attention
+      list, and the items it added by hand. The session plugin keeps from a session the events
+      on items that only other live sessions watch.
     kind: "project"
     see: ["session plugin", "session attention list", "holder record"]
     refs: ["docs/architecture/session-plugin.md"]
@@ -2089,3 +2093,63 @@ terms:
     see: ["review cap", "review round"]
     not: ["decision", "decision record"]
     refs: ["docs/architecture/pipelines.md#64-loops-and-termination"]
+
+  - term: "attention list"
+    definition: >-
+      The open interaction jobs that a person can answer, grouped by work item or pull request.
+      Jobs that only wait for a runner are counted beside the list and are not in it.
+    kind: "project"
+    see: ["interaction job"]
+    not: ["session attention list"]
+
+  - term: "question set"
+    definition: >-
+      The questions a stage puts to a person together, each of the kind must decide, recommended
+      or assumption. A set with a must-decide or recommended question is blocking and suspends
+      the stage, and a set of assumptions alone does not.
+    kind: "project"
+    see: ["assumption", "interaction job", "auto-acceptance"]
+    refs: ["crates/domain/src/question.rs"]
+
+  - term: "assumption"
+    definition: >-
+      A question the work went ahead on with the recommended answer before a person reviewed it,
+      either because the stage chose to or through auto-acceptance. A person confirms or
+      overrules it, and it is never approved.
+    kind: "project"
+    see: ["question set", "intervention", "auto-acceptance"]
+    refs: ["crates/domain/src/question.rs"]
+
+  - term: "auto-acceptance"
+    definition: >-
+      Taking the recommendations of a question set at its deadline when no person has answered.
+      A project opts in to it, and a set with a must-decide question never gets a deadline.
+    kind: "project"
+    see: ["question set", "assumption"]
+
+  - term: "steer queue"
+    definition: >-
+      The messages and assumption responses that wait for a work item's next stage run that can
+      change the work. Each can be edited or withdrawn until such a run claims the queue, and
+      the run receives them together.
+    kind: "project"
+    see: ["steer", "assumption", "stage run"]
+
+  - term: "answers record"
+    definition: >-
+      The answered question sets, the assumptions and the rejected permission requests of one
+      work item, given to each of its later stage runs as an input.
+    kind: "project"
+    see: ["question set", "assumption"]
+    not: ["decision record", "decision"]
+    replaces: ["decisions record"]
+
+  - term: "action record"
+    definition: >-
+      The row the plane keeps for one committed Control API write, stored in the same
+      transaction as its effect: the caller's identity and client, the request id, the RPC, the
+      target, the plane time and the answer, which a replay of the same request gets back for 24
+      hours.
+    kind: "project"
+    see: ["Control API", "plane time"]
+    refs: ["docs/architecture/control-api.md#the-action-record"]

@@ -6,9 +6,13 @@ import { connectNodeAdapter } from "@connectrpc/connect-node";
 import { ErrorInfoSchema } from "@gen/google/rpc/error_details_pb";
 import { ControlService } from "@gen/mintswarm/control/v1/control_pb";
 import { ObserveService } from "@gen/mintswarm/control/v1/observe_pb";
+import { WatchService } from "@gen/mintswarm/watch/v1/watch_pb";
 
-/** The name of an `ObserveService` or `ControlService` method, such as `listProjects`. */
-export type Method = keyof typeof ObserveService.method | keyof typeof ControlService.method;
+/** The name of a method of one of the fake's three services, such as `listProjects`. */
+export type Method =
+  | keyof typeof ObserveService.method
+  | keyof typeof ControlService.method
+  | keyof typeof WatchService.method;
 
 /** A scripted answer to one method: a value, or an error the fake answers with. */
 export type Answer = { readonly value: Message } | { readonly error: ConnectError };
@@ -32,10 +36,10 @@ export function planeError(code: Code, reason: string, message: string): Connect
 }
 
 /**
- * A scripted plane, `ObserveService` and `ControlService` on one loopback port, served with
- * `connectNodeAdapter` (gRPC) over `node:http2`. It answers each method with the next answer
- * queued for it, else its standing answer, else an empty response, and records every call with
- * its request and client header.
+ * A scripted plane, `ObserveService`, `ControlService` and `WatchService` on one loopback port,
+ * served with `connectNodeAdapter` (gRPC) over `node:http2`. It answers each method with the next
+ * answer queued for it, else its standing answer, else an empty response, and records every call
+ * with its request and client header.
  */
 export class FakeObserve {
   /** The calls received since the last `reset`. */
@@ -144,12 +148,25 @@ export class FakeObserve {
         this.answer("getJob", request, context.requestHeader, observe.getJob.output),
       listStageRuns: (request, context) =>
         this.answer("listStageRuns", request, context.requestHeader, observe.listStageRuns.output),
+      getBudget: (request, context) =>
+        this.answer("getBudget", request, context.requestHeader, observe.getBudget.output),
       listDirectives: (request, context) =>
         this.answer(
           "listDirectives",
           request,
           context.requestHeader,
           observe.listDirectives.output,
+        ),
+      listWarnings: (request, context) =>
+        this.answer("listWarnings", request, context.requestHeader, observe.listWarnings.output),
+    });
+    router.service(WatchService, {
+      listWatchEvents: (request, context) =>
+        this.answer(
+          "listWatchEvents",
+          request,
+          context.requestHeader,
+          WatchService.method.listWatchEvents.output,
         ),
     });
     router.service(ControlService, {

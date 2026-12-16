@@ -2263,6 +2263,12 @@ const PRIORITY_READS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261213020659_priority_reads.up.sql");
 const PRIORITY_READS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261213020659_priority_reads.down.sql");
+const ACCOUNT_NICKNAME_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261216115108_runner_account_nickname.up.sql"
+);
+const ACCOUNT_NICKNAME_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261216115108_runner_account_nickname.down.sql"
+);
 
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
@@ -2363,6 +2369,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         REVISION_FACTS_DOWN,
         "the revision facts' down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        ACCOUNT_NICKNAME_DOWN,
+        "the account nickname's down migration",
     )
     .await;
     run_migration(
@@ -2548,6 +2560,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         JOB_LOG_FOLLOWER_UP,
         "the job-log follower's up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        ACCOUNT_NICKNAME_UP,
+        "the account nickname's up migration",
     )
     .await;
     run_migration(
@@ -4590,4 +4608,52 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
             .get(0);
         assert_eq!(runners, 0, "the up migration empties runners");
     }
+}
+
+/// The account nickname's migration on its own: the queue's schema is not ready without the
+/// column, and the column refuses empty text, so "no nickname" is stored one way only.
+#[tokio::test]
+async fn the_account_nickname_migration_reverts_and_applies_again() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    let project = ProjectId(PROJECT.into());
+    register_runner(queue.pool(), &project, &RunnerId("r".into()))
+        .await
+        .expect("the runner registers");
+    let before = catalog_by_name(&admin).await;
+    run_migration(
+        &admin,
+        ACCOUNT_NICKNAME_DOWN,
+        "the account nickname's down migration",
+    )
+    .await;
+    assert!(
+        columns(&admin, "runners")
+            .await
+            .iter()
+            .all(|column| !column.starts_with("account_nickname ")),
+        "the down migration drops the column"
+    );
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        ACCOUNT_NICKNAME_UP,
+        "the account nickname's up migration",
+    )
+    .await;
+    assert_eq!(catalog_by_name(&admin).await, before);
+    queue.schema_ready().await.expect("the schema is ready");
+    assert_check_violation(
+        admin
+            .execute(
+                "UPDATE mintswarm.runners SET account_nickname = '' WHERE runner_id = 'r'",
+                &[],
+            )
+            .await,
+        "runners_account_nickname_check",
+        "an empty nickname",
+    );
 }

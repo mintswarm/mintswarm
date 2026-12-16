@@ -22,7 +22,15 @@ import {
   watchInput,
   watchSet,
 } from "../hooks/watch";
-import { directivePending, maintainerComment, webhook } from "./fake-mod";
+import {
+  directivePending,
+  itemChanged,
+  jobChanged,
+  keylessJobChanged,
+  maintainerComment,
+  pullChanged,
+  webhook,
+} from "./fake-mod";
 
 const NOW = 1_800_000_000_000;
 const REPO = "example/project";
@@ -297,5 +305,43 @@ describe("a pending directive", () => {
     expect(reaches(directivePending(), new Set(), [peer])).toBe(true);
     expect(reaches(directivePending(), own, [peer])).toBe(true);
     expect(reaches(directivePending(), new Set(), [])).toBe(true);
+  });
+});
+
+describe("the plane's change events", () => {
+  const changes = [
+    { kind: "plane.item_changed", event: itemChanged(), number: 7 },
+    { kind: "plane.pull_changed", event: pullChanged(), number: 12 },
+    { kind: "plane.job_changed", event: jobChanged(), number: 7 },
+  ];
+
+  it.each(changes)("keys $kind by its subject's repository and number", ({ event, number }) => {
+    const key = `example/project#${String(number)}`;
+    expect(eventKeys(event)).toEqual([key]);
+    const mixed = { ...event, subject: { ...event.subject, repository: "Example/Project" } };
+    expect(eventKeys(mixed)).toEqual([key]);
+  });
+
+  it.each(changes)("passes over $kind on an item only a live peer watches", ({ event }) => {
+    expect(reaches(event, new Set(), [peerSet()])).toBe(false);
+  });
+
+  it.each(changes)(
+    "delivers $kind on this session's item, with and without a peer",
+    ({ event }) => {
+      expect(reaches(event, peerSet(), [])).toBe(true);
+      expect(reaches(event, peerSet(), [peerSet()])).toBe(true);
+    },
+  );
+
+  it.each(changes)("delivers $kind on an item no session watches", ({ event }) => {
+    const unwatched = { ...event, subject: { ...event.subject, number: "99" } };
+    expect(reaches(event, new Set(), [])).toBe(true);
+    expect(reaches(unwatched, new Set(), [peerSet()])).toBe(true);
+  });
+
+  it("gives a job change without a work item no key, and no rule matches it", () => {
+    expect(eventKeys(keylessJobChanged())).toEqual([]);
+    expect(decide(keylessJobChanged(), facts).rule).toBe("unmatched");
   });
 });

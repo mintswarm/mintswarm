@@ -8,9 +8,11 @@ import "mintswarm/runner/v1/events.proto";
 import "mintswarm/watch/v1/github.proto";
 
 // The resources of the Control API (design #578, §5 and §6): the projects,
-// their items and pull requests, the plane's jobs and stage runs, and the
-// directives of the session executors (design #577, §5), as the
-// `ObserveService` reads and the `ControlService` calls return them.
+// their items and pull requests, the plane's jobs and stage runs, the budget
+// of the harness accounts the runners use (design #1892, §4), the directives
+// of the session executors (design #577, §5), and the open warnings (design
+// #1892, §5), as the `ObserveService` reads and the `ControlService` calls
+// return them.
 //
 // Resource names follow `projects/{project}`,
 // `projects/{project}/items/{number}`,
@@ -353,6 +355,97 @@ message StageRun {
   mintswarm.runner.v1.AttemptOutcomeKind outcome = 10;
 }
 
+// What is left of the harness accounts a project's runners use (design
+// #1892, §4), as the runners last reported it. The plane polls no provider:
+// a figure is as old as the runner's last report of it, and no field says
+// how old that is.
+message Budget {
+  // The project id.
+  string project = 1;
+  // The plane's clock when it read the budget. `live`, `throttled` and
+  // `reset` are judged on this time.
+  google.protobuf.Timestamp plane_time = 2;
+  // The accounts: the named ones by nickname, then each runner that names no
+  // account, by runner id. Empty when no runner of the project that is
+  // registered and not revoked has connected, so the plane has no figures
+  // for the project. That does not mean "unlimited" or "0 % used".
+  repeated AccountBudget accounts = 3;
+}
+
+// What is known of one harness account's remaining use.
+message AccountBudget {
+  // The account nickname the runners name. Empty for one runner that names
+  // none: two such runners may use different accounts, so each is an entry
+  // of its own.
+  string nickname = 1;
+  // The account's usage limits, by name. Empty when its runners have
+  // reported none: an API-key account has none, and a runner may not have
+  // seen a figure yet. That does not mean "unlimited" or "0 % used".
+  repeated AccountLimit limits = 2;
+  // Whether a throttle reported for the account is in force. It holds only
+  // the runner that reported it: the plane does not pause the account.
+  bool throttled = 3;
+  // When the last of the throttles in force ends; unset while `throttled` is
+  // false, and when one of them has no known end.
+  google.protobuf.Timestamp throttled_until = 4;
+  // What each runner reported of the account, by runner id.
+  repeated AccountReport reports = 5;
+}
+
+// One usage limit of an account.
+message AccountLimit {
+  // The limit's name, as the harness gives it.
+  string name = 1;
+  // At least this share is used, in percent: use only rises until a limit
+  // resets, so an old figure is a lower bound. Unset when it is not known:
+  // every figure for the limit has reset, is unreadable, or has no reset
+  // time and comes from a runner that is no longer live. That does not mean
+  // "unlimited" or "0 % used".
+  optional double used_percent = 2;
+  // When the limit resets, from the same report as `used_percent`; unset when
+  // that report holds no readable time, even if another report does. While
+  // `used_percent` is unset, the latest time any report gives, which may have
+  // passed; unset when none gives a readable one.
+  google.protobuf.Timestamp resets_at = 3;
+}
+
+// What one runner last reported of an account.
+message AccountReport {
+  // The runner's id.
+  string runner = 1;
+  // The ids of the runner's harnesses, sorted. With more than one, the plane
+  // cannot say which of them a limit belongs to.
+  repeated string harnesses = 2;
+  // Whether the runner is connected and was seen recently enough to be given
+  // work.
+  bool live = 3;
+  // When the plane last heard from the runner. It is not the age of a
+  // figure, which the plane does not know.
+  google.protobuf.Timestamp last_seen = 4;
+  // The limits as the runner reported them, by name. Empty when it reported
+  // none.
+  repeated ReportedLimit limits = 5;
+  // Whether the throttle the runner reported is in force.
+  bool throttled = 6;
+  // When that throttle ends; unset while `throttled` is false, and for a
+  // throttle with no known end.
+  google.protobuf.Timestamp throttled_until = 7;
+}
+
+// One usage limit as a runner reported it.
+message ReportedLimit {
+  // The limit's name, as the harness gives it.
+  string name = 1;
+  // The share used, in percent, when the runner's harness last gave it; unset
+  // when the report holds no number.
+  optional double used_percent = 2;
+  // When the limit resets; unset when the report holds no readable time.
+  google.protobuf.Timestamp resets_at = 3;
+  // Whether `resets_at` has passed, so that the figure is out of date and
+  // does not count for the account.
+  bool reset = 4;
+}
+
 // Whether a directive is offered or held.
 enum DirectiveState {
   // Neither offered nor held: sent only for the directive a release answers,
@@ -394,4 +487,99 @@ message Directive {
   // directive false. Only a published release grants jobs, which #1799
   // adds; until then every directive is served false.
   bool continued = 9;
+}
+
+// The condition a warning is about.
+enum WarningKind {
+  // Not set; never sent.
+  WARNING_KIND_UNSPECIFIED = 0;
+  // A tracker field drifted from its mapping, so a field role runs on its
+  // default in the finding's scope.
+  WARNING_KIND_FIELD_DRIFT = 1;
+  // A GitHub component the plane depends on reports a status other than
+  // operational.
+  WARNING_KIND_GITHUB_OUTAGE = 2;
+}
+
+// A warning (design #1892, §5): a condition the plane has noticed and a
+// person should know about. It asks for no answer. It is open from the
+// moment the plane records the condition until it records the end, and only
+// open warnings are listed.
+message Warning {
+  // The warning's id, which names one opening: a condition that ends and
+  // comes back gets a new one.
+  string id = 1;
+  // The condition the warning is about.
+  WarningKind kind = 2;
+  // The project id; empty for a plane-wide warning.
+  string project = 3;
+  // One line of text built from the project's own keys and fixed names. It
+  // never holds text read from a tracker.
+  string summary = 4;
+  // When the warning opened.
+  google.protobuf.Timestamp opened_at = 5;
+  // What the warning's kind adds.
+  oneof details {
+    // The details of a `WARNING_KIND_FIELD_DRIFT` warning.
+    FieldDriftWarning field_drift = 6;
+    // The details of a `WARNING_KIND_GITHUB_OUTAGE` warning.
+    GithubOutageWarning github_outage = 7;
+  }
+}
+
+// How a tracker field drifted from its mapping.
+enum FieldDriftFinding {
+  // Not set; never sent.
+  FIELD_DRIFT_FINDING_UNSPECIFIED = 0;
+  // The field the mapping names is not on the tracker.
+  FIELD_DRIFT_FINDING_FIELD_MISSING = 1;
+  // The field was deleted and created again, under another id.
+  FIELD_DRIFT_FINDING_FIELD_RECREATED = 2;
+  // An option the mapping names is not on the field.
+  FIELD_DRIFT_FINDING_OPTION_MISSING = 3;
+  // An option the mapping names has another name on the field.
+  FIELD_DRIFT_FINDING_OPTION_RENAMED = 4;
+  // An issue holds an option the mapping does not name.
+  FIELD_DRIFT_FINDING_OPTION_UNMAPPED = 5;
+  // An issue carries more than one of the role's labels.
+  FIELD_DRIFT_FINDING_LABELS_CONFLICT = 6;
+  // The tracker refused a write of the field.
+  FIELD_DRIFT_FINDING_WRITE_REJECTED = 7;
+}
+
+// The details of a field drift warning: one open finding on one field role
+// of one of the project's trackers.
+message FieldDriftWarning {
+  // The tracker, by its key in the project record.
+  string tracker = 1;
+  // The field role, by its name, such as `priority`.
+  string role = 2;
+  // What drifted.
+  FieldDriftFinding finding = 3;
+  // The option concerned, by name; unset when the finding names none. It can
+  // come from the tracker.
+  mintswarm.watch.v1.UntrustedText option = 4;
+  // The issue numbers the finding is known to concern, ascending: the issue
+  // of a labels conflict, or the issues read with an option the tracker did
+  // not name. Empty for any other finding.
+  repeated uint64 issues = 5;
+  // When a read, write or operator check of the role was last recorded;
+  // unset before any. It covers the whole role, so it does not say when one
+  // issue was last read.
+  google.protobuf.Timestamp last_checked_at = 6;
+}
+
+// The details of a GitHub outage warning, which is plane-wide.
+message GithubOutageWarning {
+  // The component's name on GitHub's status page.
+  string component = 1;
+  // The component's last known status, such as `major_outage`.
+  string status = 2;
+  // When the last known status began.
+  google.protobuf.Timestamp status_since = 3;
+  // When the plane last polled the component, readable or not.
+  google.protobuf.Timestamp last_polled_at = 4;
+  // Since when the polls have not read the component, so `status` is only
+  // the last known one; unset while they read it.
+  google.protobuf.Timestamp unreachable_since = 5;
 }

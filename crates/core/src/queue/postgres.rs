@@ -6,8 +6,8 @@
 //! failed `ROLLBACK` or a future dropped while the transaction is open takes the connection out
 //! of the pool and closes it, so the server rolls back and releases the lock.
 //!
-//! The [`JobReads`] calls run in one [`Snapshot`] each, the project query first, and take no
-//! lock.
+//! The [`JobReads`] calls run in one [`Snapshot`] each and take no lock. Each runs the project
+//! query first, except the read of one job and the budget read, which are one statement each.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -44,8 +44,8 @@ use tokio_postgres::error::SqlState;
 use super::locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure};
 use super::rows::{self, from_bigint, get, job_id, job_key, json_text, to_bigint};
 use super::{
-    ActionKey, DELAY_MAX, DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedDirectives,
-    ListedJobs, ListedRuns, OfferedTake, RunQuery, sql,
+    ActionKey, BudgetLimit, BudgetRow, DELAY_MAX, DirectiveQuery, DirectiveRow, JobReads,
+    JobSelect, ListedBudget, ListedDirectives, ListedJobs, ListedRuns, OfferedTake, RunQuery, sql,
 };
 
 /// Why a [`PgJobQueue`] call failed.
@@ -295,8 +295,9 @@ impl PgJobQueue {
     /// `JOB_KIND_SWEEP_COMMIT`), the runners' `mode` column, `jobs.refused_at`, the registration
     /// tokens table, the pins' `job_config` table, `runners.revoked_at`, the records table, the
     /// `field_maps` table, the `actions` table of `20261214195034_actions`, the
-    /// `job_log_follower` table of `20261216104722_job_log_follower`, the jobs' statuses
-    /// stored by their generated `job/v1` names, and the
+    /// `job_log_follower` table of `20261216104722_job_log_follower`, the
+    /// `runners.account_nickname` column of `20261216115108_runner_account_nickname`, the jobs'
+    /// statuses stored by their generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
     /// `20261205134030_assign_reason_names`, which change data only. Fails with
     /// [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.
@@ -2092,6 +2093,59 @@ async fn read_jobs(
     }
 }
 
+/// What the runners of `project` last reported of their accounts, on the snapshot's connection
+/// `client`, each runner live within `liveness`.
+async fn read_budget(
+    client: &deadpool_postgres::Object,
+    project: &ProjectId,
+    liveness: Duration,
+) -> Result<ListedBudget, PgJobQueueError> {
+    let statement = client
+        .prepare_cached(sql::BUDGET_OF_PROJECT)
+        .await
+        .map_err(pg)?;
+    let found = client
+        .query(&statement, &[&project.0, &seconds(liveness)])
+        .await
+        .map_err(pg)?;
+    let head = found
+        .first()
+        .ok_or_else(|| PgJobQueueError::OutOfRange("a budget read with no row".to_owned()))?;
+    let mut listed = ListedBudget {
+        known: get(head, 1)?,
+        now: get(head, 0)?,
+        rows: Vec::new(),
+    };
+    // A runner's rows are adjacent, one per limit, or one with no limit name.
+    for row in &found {
+        let Some(runner) = get::<Option<String>>(row, 2)?.map(RunnerId) else {
+            continue;
+        };
+        if listed.rows.last().is_none_or(|last| last.runner != runner) {
+            let (harnesses, _, _) = rows::capabilities(&get::<String>(row, 4)?);
+            listed.rows.push(BudgetRow {
+                runner,
+                account: get(row, 3)?,
+                harnesses: harnesses.into_iter().map(|harness| harness.id).collect(),
+                live: get(row, 5)?,
+                last_seen: get(row, 6)?,
+                throttled: get(row, 7)?,
+                throttled_until: get(row, 8)?,
+                limits: Vec::new(),
+            });
+        }
+        if let (Some(last), Some(name)) = (listed.rows.last_mut(), get(row, 9)?) {
+            last.limits.push(BudgetLimit {
+                name,
+                used_percent: get(row, 10)?,
+                resets_at: get(row, 11)?,
+                reset: get(row, 12)?,
+            });
+        }
+    }
+    Ok(listed)
+}
+
 /// The stage runs `query` names on the snapshot's connection `client`.
 async fn read_stage_runs(
     client: &deadpool_postgres::Object,
@@ -2217,6 +2271,16 @@ impl JobReads for PgJobQueue {
     async fn jobs(&self, select: &JobSelect) -> Result<ListedJobs, PgJobQueueError> {
         let snapshot = Snapshot::begin(&self.pool).await?;
         let result = read_jobs(snapshot.client(), select).await;
+        snapshot.end(result).await
+    }
+
+    async fn budget(
+        &self,
+        project: &ProjectId,
+        liveness: Duration,
+    ) -> Result<ListedBudget, PgJobQueueError> {
+        let snapshot = Snapshot::begin(&self.pool).await?;
+        let result = read_budget(snapshot.client(), project, liveness).await;
         snapshot.end(result).await
     }
 

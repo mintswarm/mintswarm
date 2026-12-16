@@ -9,12 +9,12 @@ The runner registry is the control plane's record of the runners registered to i
 - [`crates/core/src/runner_link.rs`](../../crates/core/src/runner_link.rs): `RunnerLink::hello`, which checks revocation and remotes and records capabilities at every `Hello`, and the revocation checks of claims, heartbeats, ingest and blob puts ([job-queue.md](job-queue.md#assignment), [runner-protocol.md](runner-protocol.md#session)).
 - [`crates/core/src/executor/prune.rs`](../../crates/core/src/executor/prune.rs): the `prune_runners` handler and `RUNNER_OFFLINE_RETENTION`.
 - [`crates/core/src/testing/registry.rs`](../../crates/core/src/testing/registry.rs): `register_runner`, which registers a runner for test fixtures.
-- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203221632_runner_registry.up.sql`; `runners.revoked_at` from `20261204014144_runner_service.up.sql`.
+- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203221632_runner_registry.up.sql`; `runners.revoked_at` from `20261204014144_runner_service.up.sql`, and `runners.account_nickname` from `20261216115108_runner_account_nickname.up.sql`.
 - [`crates/core/tests/registry_pg.rs`](../../crates/core/tests/registry_pg.rs): the Postgres tests.
 
 ## The tables
 
-- **`runners`**, one row per registered runner: besides the presence columns ([job-queue.md](job-queue.md#assignment)), its `project_id`, its Ed25519 `public_key` (the raw 32 bytes), `registered_at`, `host`, `protocol_minor`, `tags` and `revoked_at`, set when it is [revoked](#revocation). The CHECK `runners_registered` requires a 32-byte key and a project, so every row is a registered runner.
+- **`runners`**, one row per registered runner: besides the presence columns ([job-queue.md](job-queue.md#assignment)), among them `account_nickname`, the account nickname its latest `Hello` named, NULL for none, its `project_id`, its Ed25519 `public_key` (the raw 32 bytes), `registered_at`, `host`, `protocol_minor`, `tags` and `revoked_at`, set when it is [revoked](#revocation). The CHECK `runners_registered` requires a 32-byte key and a project, so every row is a registered runner.
 - **`registration_tokens`**, one row per token: `token_id`, `project_id` (deleted with the project), `token_sha256` (unique, lowercase hex), the `tags` it gives a runner, `created_at`, `expires_at`, `max_uses` (at least 1), `uses` (from 0 up to `max_uses`) and `revoked_at`.
 - **`runner_capabilities`**, a runner's capability history, deleted with the runner: `id`, `runner_id`, `observed_at`, `hello_sha256` (lowercase hex) and `capabilities`. The index `runner_capabilities_latest` on `(runner_id, id DESC)` reads a runner's latest row.
 

@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex};
 
 use mintswarm_proto::control::v1::observe_service_server::{ObserveService, ObserveServiceServer};
 use mintswarm_proto::control::v1::{
-    GetItemRequest, GetJobRequest, GetPullRequest, Item, Job, ListDirectivesRequest,
-    ListDirectivesResponse, ListItemsRequest, ListItemsResponse, ListJobsRequest, ListJobsResponse,
-    ListProjectsRequest, ListProjectsResponse, ListPullsRequest, ListPullsResponse,
-    ListStageRunsRequest, ListStageRunsResponse, Project, Pull, StageRun,
+    Budget, GetBudgetRequest, GetItemRequest, GetJobRequest, GetPullRequest, Item, Job,
+    ListDirectivesRequest, ListDirectivesResponse, ListItemsRequest, ListItemsResponse,
+    ListJobsRequest, ListJobsResponse, ListProjectsRequest, ListProjectsResponse, ListPullsRequest,
+    ListPullsResponse, ListStageRunsRequest, ListStageRunsResponse, ListWarningsRequest,
+    ListWarningsResponse, Project, Pull, StageRun,
 };
 use prost::Message;
 use tokio::net::TcpListener;
@@ -226,11 +227,25 @@ impl ObserveService for Service {
         Ok(Response::new(runs()))
     }
 
+    async fn get_budget(
+        &self,
+        _request: Request<GetBudgetRequest>,
+    ) -> Result<Response<Budget>, Status> {
+        Err(Status::unimplemented("the CLI has no budget command"))
+    }
+
     async fn list_directives(
         &self,
         _request: Request<ListDirectivesRequest>,
     ) -> Result<Response<ListDirectivesResponse>, Status> {
         Err(Status::unimplemented("the CLI has no directive command"))
+    }
+
+    async fn list_warnings(
+        &self,
+        _request: Request<ListWarningsRequest>,
+    ) -> Result<Response<ListWarningsResponse>, Status> {
+        Err(Status::unimplemented("the CLI has no warning command"))
     }
 }
 
