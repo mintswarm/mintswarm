@@ -1,11 +1,20 @@
-//! Agent capabilities and the shell lexer behind the rules that grant or deny their uses,
+//! Agent capabilities, and the matchers that say which of their uses a permission rule covers,
 //! described in `docs/architecture/permissions.md`.
+//!
+//! A shell command is first read by [`lex`] into simple commands or [`Unclassified`], and a
+//! [`ShellMatcher`] takes only what was read. A [`PathGlob`] matches a [`WorktreePath`].
 
+mod glob;
 mod lexer;
+mod matcher;
+mod shell;
 
+pub use glob::{PathGlob, WorktreePath};
 pub use lexer::{
     Redirection, RedirectionOperator, ShellCommands, SimpleCommand, Unclassified, Word, lex,
 };
+pub use matcher::{BadMatcher, Matcher};
+pub use shell::ShellMatcher;
 
 use crate::names::named_enum;
 
