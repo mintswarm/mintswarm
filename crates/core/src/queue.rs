@@ -148,7 +148,8 @@ pub struct BudgetRow {
     pub harnesses: Vec<String>,
     /// Whether it was seen within the liveness window.
     pub live: bool,
-    /// When it was last seen, which says nothing of when its figures were measured.
+    /// When it was last seen, which is not when its figures were measured: each limit has its
+    /// own `observed_at`.
     pub last_seen: SystemTime,
     /// Whether it is throttled now.
     pub throttled: bool,
@@ -169,6 +170,9 @@ pub struct BudgetLimit {
     pub resets_at: Option<SystemTime>,
     /// Whether that time has passed, so that the figure is out of date.
     pub reset: bool,
+    /// When the runner measured the figure, by its own clock; `None` when the report holds no
+    /// readable time.
+    pub observed_at: Option<SystemTime>,
 }
 
 /// Where a page of stage runs starts: after the run with this start, in microseconds since the

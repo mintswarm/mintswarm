@@ -2140,6 +2140,7 @@ async fn read_budget(
                 used_percent: get(row, 10)?,
                 resets_at: get(row, 11)?,
                 reset: get(row, 12)?,
+                observed_at: get(row, 13)?,
             });
         }
     }

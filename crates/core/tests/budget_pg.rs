@@ -1,7 +1,7 @@
 //! `ObserveService.GetBudget` over `PgJobQueue` on a real database (design #1892, §4): what SQL
 //! decides of the presence the runners' `Hello` and heartbeat write. Covers whether a limit has
-//! reset, a runner is live and a throttle is in force, what an unreadable or missing part reads
-//! as, which runners are in the answer, what each empty part means, and the account nickname a
+//! reset, a runner is live and a throttle is in force, when a figure was measured, what an
+//! unreadable or missing part reads as, which runners are in the answer, what each empty part means, and the account nickname a
 //! `Hello` stores. How the rows group into accounts is in `budget.rs`.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -203,6 +203,15 @@ fn limit(name: &str, used_percent: f64, resets_at: Option<&str>) -> Limit {
         name: name.to_owned(),
         used_percent,
         resets_at: resets_at.map(str::to_owned),
+        observed_at: None,
+    }
+}
+
+/// `limit` measured at `observed_at`.
+fn measured(limit: Limit, observed_at: &str) -> Limit {
+    Limit {
+        observed_at: Some(observed_at.to_owned()),
+        ..limit
     }
 }
 
@@ -271,6 +280,79 @@ async fn sql_reads_each_limit_of_a_report() {
         ]
     );
     assert_eq!(account.reports[0].harnesses, ["claude", "codex"]);
+}
+
+/// The measurement time goes from the heartbeat to the account's limit and to the runner's own
+/// report, even when it lies after the plane's clock. An absent or unreadable one, or a limit
+/// stored without the key, is unset on its own.
+#[tokio::test]
+async fn the_measurement_time_is_read_back_from_a_report() {
+    let plane = setup().await;
+    plane.connect("r1", Some("work")).await;
+    plane
+        .report(
+            "r1",
+            vec![
+                measured(limit("a", 41.5, Some(LATER)), PAST),
+                measured(limit("b", 30.0, Some(FUTURE)), LATER),
+                measured(limit("c", 20.0, Some(FUTURE)), "this morning"),
+                limit("d", 10.0, Some(FUTURE)),
+                measured(limit("e", 90.0, Some(PAST)), PAST),
+            ],
+            None,
+        )
+        .await;
+    plane.connect("r2", Some("old")).await;
+    plane
+        .admin
+        .execute(
+            "UPDATE mintswarm.runners SET budget = $2::text::jsonb WHERE runner_id = $1",
+            &[
+                &"r2",
+                &r#"[{"name": "five_hour", "used_percent": 5, "resets_at": null}]"#,
+            ],
+        )
+        .await
+        .expect("the test database answers");
+    let budget = plane.budget().await;
+    let [old, work] = budget.accounts.as_slice() else {
+        panic!("two accounts: {budget:?}");
+    };
+    let shown: Vec<_> = work
+        .limits
+        .iter()
+        .map(|l| (l.name.as_str(), l.used_percent, l.observed_at))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("a", Some(41.5), Some(PAST_AT)),
+            ("b", Some(30.0), Some(LATER_AT)),
+            ("c", Some(20.0), None),
+            ("d", Some(10.0), None),
+            ("e", None, None),
+        ]
+    );
+    let reported: Vec<_> = work.reports[0]
+        .limits
+        .iter()
+        .map(|l| (l.name.as_str(), l.observed_at))
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            ("a", Some(PAST_AT)),
+            ("b", Some(LATER_AT)),
+            ("c", None),
+            ("d", None),
+            ("e", Some(PAST_AT)),
+        ]
+    );
+    assert_eq!(
+        (old.limits[0].used_percent, old.limits[0].observed_at),
+        (Some(5.0), None)
+    );
+    assert_eq!(old.reports[0].limits[0].observed_at, None);
 }
 
 /// Elements with no text name are left out, and a budget that is not an array has no limits.
@@ -463,6 +545,7 @@ async fn each_empty_part_of_the_answer_has_its_meaning() {
             name: "five_hour".to_owned(),
             used_percent: None,
             resets_at: Some(PAST_AT),
+            observed_at: None,
         }]
     );
 

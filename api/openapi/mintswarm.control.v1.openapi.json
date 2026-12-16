@@ -37,6 +37,10 @@
           "name": {
             "type": "string"
           },
+          "observedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
           "resetsAt": {
             "format": "date-time",
             "type": "string"
@@ -1032,6 +1036,10 @@
       "ReportedLimit": {
         "properties": {
           "name": {
+            "type": "string"
+          },
+          "observedAt": {
+            "format": "date-time",
             "type": "string"
           },
           "reset": {
