@@ -64,7 +64,13 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
                                             them
   review              review-config *       pipeline.clear is present
                                             and is not blocker, major, minor
-                                            or nit
+                                            or nit, or the max_rounds of
+                                            pipeline.plan-review,
+                                            pipeline.design-review,
+                                            pipeline.decomposition-review or
+                                            pipeline.review is missing or not
+                                            an integer from 1 to 4294967295;
+                                            each is named
   agent-instructions  agents-md             AGENTS.md is not a regular file
   agent-instructions  claude-md             CLAUDE.md is neither a symbolic
                                             link to AGENTS.md nor a regular
@@ -1150,13 +1156,27 @@ def reviewers(ref: Ref) -> tuple:
 CLEAR_SEVERITIES = ("blocker", "major", "minor", "nit")
 
 
+REVIEW_STAGES = ("plan-review", "design-review", "decomposition-review", "review")
+MAX_REVIEW_CAP = 2**32 - 1
+
+
 def review_config(ref: Ref) -> tuple:
+    reasons = []
     clear = dig(ref.config, "pipeline", "clear")
-    if clear is None or (isinstance(clear, str) and clear in CLEAR_SEVERITIES):
-        return outcome([])
-    return outcome(
-        [f"pipeline.clear: {brief(clear)} is not blocker, major, minor or nit, so the review stages read it as nit"]
-    )
+    if clear is not None and not (isinstance(clear, str) and clear in CLEAR_SEVERITIES):
+        reasons.append(
+            f"pipeline.clear: {brief(clear)} is not blocker, major, minor or nit, so the review stages read it as nit"
+        )
+    for stage in REVIEW_STAGES:
+        path = f"pipeline.{stage}.max_rounds"
+        cap = dig(ref.config, "pipeline", stage, "max_rounds")
+        if cap is None:
+            reasons.append(f"{path} is missing, so the stage has no review cap")
+        elif isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= MAX_REVIEW_CAP:
+            reasons.append(
+                f"{path}: {brief(cap)} is not an integer from 1 to {MAX_REVIEW_CAP}, so the stage has no review cap"
+            )
+    return outcome(reasons)
 
 
 # --- signals: agent instructions ---------------------------------------------

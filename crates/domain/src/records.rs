@@ -158,6 +158,22 @@ pub struct RuleResult {
     pub reasons: Vec<String>,
 }
 
+/// The review cap of each review stage: how many review rounds the stage may run before the owner
+/// is asked to continue or to accept.
+///
+/// It has no default: whoever needs the caps reads them from the config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ReviewCaps {
+    /// `pipeline.plan-review.max_rounds`.
+    pub plan: u32,
+    /// `pipeline.design-review.max_rounds`.
+    pub design: u32,
+    /// `pipeline.decomposition-review.max_rounds`.
+    pub decomposition: u32,
+    /// `pipeline.review.max_rounds`.
+    pub code: u32,
+}
+
 /// An approval mode, as `pipeline.plan.approval.mode` and `pipeline.landing.mode` name it.
 ///
 /// It has no default: whoever needs a mode reads it from the config.

@@ -135,6 +135,10 @@ fn config(report: &str) -> String {
          pipeline:\n  \
            plan:\n    approval:\n      mode: human\n      \
              limits: {{ files: 10, lines: 500, new_files: 3 }}\n  \
+           plan-review: {{ max_rounds: 3 }}\n  \
+           design-review: {{ max_rounds: 3 }}\n  \
+           decomposition-review: {{ max_rounds: 3 }}\n  \
+           review: {{ max_rounds: 5 }}\n  \
            landing:\n    mode: human\n    footprint: {{ lines_factor: 1.5 }}\n  \
            gates:\n    \
              run:\n      \

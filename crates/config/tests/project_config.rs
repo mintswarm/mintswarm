@@ -154,7 +154,7 @@ fn one_repo() -> ProjectRecord {
     project(&["a"], ("o/a", ".mintswarm"), ("o/s", ""))
 }
 
-const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n      limits: { files: 10, lines: 500, new_files: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
+const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n      limits: { files: 10, lines: 500, new_files: 5 }\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
 const REPOSITORY: &str = "components:\n  api:\n    paths: [\"api/**\"]\n";
 const MAPPING: &str = "kinds:\n  source: labels\n";
 
@@ -276,6 +276,18 @@ fn repository_file_holding_landing_mode_names_settings() {
     let text = error.to_string();
     assert!(text.contains("settings.yaml"), "{text}");
     assert!(text.contains("the settings location"), "{text}");
+}
+
+#[test]
+fn a_missing_review_cap_names_settings() {
+    let project = one_repo();
+    let settings = SETTINGS.replace("  plan-review: { max_rounds: 3 }\n", "");
+    assert_ne!(settings, SETTINGS);
+    let reader = documents(&project, &[("a", REPOSITORY)], &settings);
+    let error = load(&reader, &project).expect_err("a missing review cap is refused");
+    let text = error.to_string();
+    assert!(text.contains("pipeline.plan-review.max_rounds"), "{text}");
+    assert!(text.contains("settings.yaml"), "{text}");
 }
 
 #[test]
@@ -1764,6 +1776,10 @@ pipeline:
     approval:
       mode: human
       limits: { files: 10, lines: 500, new_files: 5 }
+  plan-review: { max_rounds: 3 }
+  design-review: { max_rounds: 3 }
+  decomposition-review: { max_rounds: 3 }
+  review: { max_rounds: 5 }
   landing:
     mode: human
     footprint: { lines_factor: 1.5 }

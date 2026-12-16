@@ -498,6 +498,9 @@ pipeline:
       formats: [ctrf]
   merge-triage:
     agent: { model: haiku }
+  plan-review: { max_rounds: 3 }
+  design-review: { max_rounds: 3 }
+  decomposition-review: { max_rounds: 3 }
   review:
     max_rounds: 5
     dependencies: agent
@@ -508,6 +511,8 @@ pipeline:
       paths: [".mintswarm/**", ".github/**", ".claude/agents/**", ".claude/skills/**", ".claude/settings.json"]
     footprint: { lines_factor: 1.5 }
 ```
+
+`plan-review`, `design-review` and `decomposition-review` apply, and are required, from the first pre-release after `v0.1.0-rc.1`; with `v0.1.0-rc.1` itself, leave the three blocks out, since its loader refuses them as unknown keys.
 
 Check the two files with the installed runner. It prints the trust and setup it resolved, and exits 0 when it finds nothing:
 

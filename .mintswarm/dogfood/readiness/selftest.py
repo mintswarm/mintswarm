@@ -64,6 +64,9 @@ Checks:
   runs one cargo command for `cargo-build -- x.o y x z.dvi` beside an x.c
   and for `cargo-nextest -- test build cargo-build -f x -C y -e`, and no
   recipe and no file for any word after the `--`;
+- live config: the checkout's .mintswarm/config.yaml, byte for byte, passes
+  review-config whatever its other signals say, and yq reads of its four
+  review caps, the hyphenated stage names quoted, return the expected values;
 - no config: exit 1, every config signal fails naming its absence and the
   others pass;
 - unusable input: no --ref, --ref twice, an unknown argument, --ref -x, a
@@ -114,6 +117,9 @@ HERE = Path(__file__).resolve().parent
 CHECK = HERE / "check.py"
 RENDERER = HERE.parent / "render-agents.py"
 CONFIG = ".mintswarm/config.yaml"
+LIVE_CONFIG = HERE.parents[2] / CONFIG
+# The review stages, with the review cap the live config sets for each.
+REVIEW_CAPS = {"plan-review": 3, "design-review": 3, "decomposition-review": 3, "review": 5}
 RENDERER_PATH = ".mintswarm/dogfood/render-agents.py"
 SYMLINK = "120000"
 PIDFILE = "MSW_READINESS_PIDFILE"
@@ -283,7 +289,10 @@ def ready_config() -> dict:
                 "require_human": {"paths": [".mintswarm/**", ".claude/**", "AGENTS.md", "CLAUDE.md"]},
                 "footprint": {"lines_factor": 1.5},
             },
-            "review": {"max_rounds": 3},
+            "plan-review": {"max_rounds": 3},
+            "design-review": {"max_rounds": 3},
+            "decomposition-review": {"max_rounds": 3},
+            "review": {"max_rounds": 5},
         },
     }
 
@@ -762,6 +771,34 @@ GAP_CASES = [
             {"review-config": "is not blocker, major, minor or nit"},
         )
         for value in ("none", "Major", 3)
+    ],
+    *[
+        (
+            f"no {stage} cap",
+            m_del("pipeline", stage, "max_rounds"),
+            {"review-config"},
+            {"review-config": f"pipeline.{stage}.max_rounds is missing"},
+        )
+        for stage in REVIEW_CAPS
+    ],
+    *[
+        (
+            f"no {stage} block",
+            m_del("pipeline", stage),
+            {"review-config"},
+            {"review-config": f"pipeline.{stage}.max_rounds is missing"},
+        )
+        for stage in REVIEW_CAPS
+    ],
+    *[
+        (
+            f"{stage} cap {value!r}",
+            m_set("pipeline", stage, "max_rounds", value),
+            {"review-config"},
+            {"review-config": f"pipeline.{stage}.max_rounds: "},
+        )
+        for stage in REVIEW_CAPS
+        for value in (0, True, "3", 1.5, 2**32)
     ],
     ("no AGENTS.md", m_file("AGENTS.md", None), {"agents-md"}, {"agents-md": "AGENTS.md is not a regular file"}),
     (
@@ -1914,6 +1951,19 @@ def check_ready_variants(sb: Sandbox) -> None:
         T.check(f"ready: {name}: exit 0", not problems, "; ".join(problems))
 
 
+def check_live_config(sb: Sandbox) -> None:
+    """The live config's review caps: review-config passes on it, and quoted yq reads return each cap."""
+    commit = sb.fixture(m_file(CONFIG, LIVE_CONFIG.read_bytes()))
+    proc, _ = sb.run(["--ref", commit])
+    line = line_of(proc, "review-config")
+    T.check("live config: review-config passes", line.startswith("pass    review review-config"), line)
+    for stage, cap in REVIEW_CAPS.items():
+        key = f'"{stage}"' if "-" in stage else stage
+        expression = f".pipeline.{key}.max_rounds"
+        read = subprocess.run(["yq", expression, str(LIVE_CONFIG)], capture_output=True, text=True, check=False)
+        T.check(f"live config: yq {expression} reads {cap}", read.stdout.strip() == str(cap), read.stdout + read.stderr)
+
+
 def check_script_tools(sb: Sandbox) -> None:
     """The repository's TypeScript gates are ready with pnpm on PATH and fail gate-tools without it, though no gate
     names pnpm: web-install.sh, which they run through bash or as the command word, needs it."""
@@ -2362,6 +2412,7 @@ def main() -> int:
         ready, *first = check_ready(sb)
         check_gaps(sb)
         check_ready_variants(sb)
+        check_live_config(sb)
         check_script_tools(sb)
         check_make_tools(sb)
         check_repository_makefile(sb)

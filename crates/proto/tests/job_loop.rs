@@ -5,7 +5,7 @@
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::projection::VALUES;
 use mintswarm_domain::queue::{ATTEMPT_CAP, Retries};
-use mintswarm_domain::records::Mode;
+use mintswarm_domain::records::{Mode, ReviewCaps};
 use mintswarm_proto::job::counters::{
     CounterWrite, Facts, GATE_ROUND_CAP, JobCounterWrite, JobCounters, ReleaseWrite, WorkItem,
 };
@@ -25,7 +25,13 @@ use mintswarm_proto::job::v1::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-const MAX_ROUNDS: u32 = 3;
+/// Four different review caps, the artefact caps both below and above the code cap.
+const REVIEW_CAPS: ReviewCaps = ReviewCaps {
+    plan: 2,
+    design: 4,
+    decomposition: 5,
+    code: 3,
+};
 
 /// The base table, dumped from the transition table before it was re-keyed.
 const BASE_ROWS: &str = include_str!("fixtures/job-table/base-rows.tsv");
@@ -136,7 +142,7 @@ fn escalation_kind() -> Kind {
 fn setup(row: &Row) -> Case {
     let mut item = WorkItem::new(WorkItemKind::Implementation);
     let mut job = JobCounters::default();
-    let mut facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
+    let mut facts = Facts::new(REVIEW_CAPS, Mode::Shadow, Mode::Shadow);
     let mut escalation = None;
     let blocked = Some(analyse());
     if row.from == Kind::Interaction(InteractionKind::Answer) {
@@ -196,7 +202,7 @@ fn setup(row: &Row) -> Case {
         }
         Guard::ReviewCapReached => {
             facts.blocking_findings_open = true;
-            c.review_round = MAX_ROUNDS;
+            c.review_round = REVIEW_CAPS.code;
         }
         Guard::NoBlockingFindingsLandingHuman | Guard::LandingModeHuman => {
             facts.landing_mode = Mode::Human;
@@ -380,7 +386,7 @@ fn an_unspecified_kind_has_no_executor() {
 
 #[test]
 fn unknown_keys_are_refused() {
-    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
+    let facts = Facts::new(REVIEW_CAPS, Mode::Shadow, Mode::Shadow);
     let case = Case {
         item: WorkItem::new(WorkItemKind::Implementation),
         job: JobCounters::default(),
@@ -1012,8 +1018,62 @@ fn superseding_an_escalation_drops_the_blocked_job() {
 }
 
 #[test]
+fn the_review_cap_guard_reads_the_code_cap() {
+    let rounds_left = |review_caps: ReviewCaps, review_round: u32, extensions: u32| {
+        let row = table()
+            .iter()
+            .find(|row| row.guard == Guard::ReviewRoundsLeft)
+            .expect("a row of the table");
+        let mut case = setup(row);
+        case.facts.review_caps = review_caps;
+        case.item.counters.review_round = review_round;
+        case.item.counters.review_cap_extensions = extensions;
+        let planned = plan(&case.input(row, &[])).expect("a planned row");
+        let index = planned.row.expect("a matched row");
+        match table()[index].guard {
+            Guard::ReviewRoundsLeft => true,
+            Guard::ReviewCapReached => false,
+            other => panic!("{other:?}"),
+        }
+    };
+    let others_moved = [
+        REVIEW_CAPS,
+        ReviewCaps {
+            plan: 9,
+            ..REVIEW_CAPS
+        },
+        ReviewCaps {
+            design: 1,
+            ..REVIEW_CAPS
+        },
+        ReviewCaps {
+            decomposition: 1,
+            ..REVIEW_CAPS
+        },
+    ];
+    for caps in others_moved {
+        assert!(rounds_left(caps, REVIEW_CAPS.code - 1, 0), "{caps:?}");
+        assert!(!rounds_left(caps, REVIEW_CAPS.code, 0), "{caps:?}");
+        assert!(rounds_left(caps, REVIEW_CAPS.code, 1), "{caps:?}");
+    }
+    let raised = ReviewCaps {
+        code: REVIEW_CAPS.code + 1,
+        ..REVIEW_CAPS
+    };
+    assert!(rounds_left(raised, REVIEW_CAPS.code, 0));
+    assert!(!rounds_left(raised, raised.code, 0));
+    // The highest cap takes extensions without overflowing.
+    let highest = ReviewCaps {
+        code: u32::MAX,
+        ..REVIEW_CAPS
+    };
+    assert!(rounds_left(highest, u32::MAX - 1, 1));
+    assert!(!rounds_left(highest, u32::MAX, 1));
+}
+
+#[test]
 fn exhaustion_plans_one_escalation_blocking_the_job() {
-    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
+    let facts = Facts::new(REVIEW_CAPS, Mode::Shadow, Mode::Shadow);
     let item = WorkItem::new(WorkItemKind::Implementation);
     let counters = JobCounters {
         attempts: ATTEMPT_CAP,
@@ -1077,7 +1137,7 @@ fn exhaustion_plans_one_escalation_blocking_the_job() {
 
 #[test]
 fn an_exhausted_pin_plans_no_escalation() {
-    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
+    let facts = Facts::new(REVIEW_CAPS, Mode::Shadow, Mode::Shadow);
     let item = WorkItem::new(WorkItemKind::Implementation);
     let counters = JobCounters {
         attempts: ATTEMPT_CAP,

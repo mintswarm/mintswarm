@@ -17,7 +17,7 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::queue::{Retries, RetryDecision};
-use mintswarm_domain::records::Mode;
+use mintswarm_domain::records::{Mode, ReviewCaps};
 use mintswarm_proto::job::counters::{Facts, ItemCounters, JobCounters, WorkItem};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::{EscalationPayload, PlanInput, plan};
@@ -3672,7 +3672,13 @@ fn planned_assign(reason: AssignReason) -> Value {
         ),
     };
     // Every flag is false, so the plan decision is human; the release has external steps.
-    let mut facts = Facts::new(3, Mode::Shadow, Mode::Shadow);
+    let review_caps = ReviewCaps {
+        plan: 3,
+        design: 3,
+        decomposition: 3,
+        code: 3,
+    };
+    let mut facts = Facts::new(review_caps, Mode::Shadow, Mode::Shadow);
     facts.external_steps = reason == AssignReason::ExternalSteps;
     let planned = plan(&PlanInput {
         kind: Kind::Job(kind),

@@ -130,7 +130,14 @@ APPROVAL = {"mode": "human", "limits": {"files": 10, "lines": 500, "new_files": 
 
 
 def config(review=None) -> bytes:
-    pipeline = {"plan": {"approval": APPROVAL}, "review": {"max_rounds": 3}, "landing": LANDING}
+    pipeline = {
+        "plan": {"approval": APPROVAL},
+        "plan-review": {"max_rounds": 3},
+        "design-review": {"max_rounds": 3},
+        "decomposition-review": {"max_rounds": 3},
+        "review": {"max_rounds": 3},
+        "landing": LANDING,
+    }
     if review is not None:
         pipeline["review"]["dependencies"] = review
     return json.dumps({"components": COMPONENTS, "pipeline": pipeline}).encode("utf-8")

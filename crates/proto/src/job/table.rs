@@ -138,7 +138,7 @@ impl Guard {
         let implementation = item.kind == WorkItemKind::Implementation;
         let gates_left = job.gate_rounds + 1 < GATE_ROUND_CAP;
         let attempts_left = !input.retries.exhausted(job.attempts.saturating_add(1));
-        let below_cap = c.review_round < c.review_cap(facts.review_max_rounds);
+        let below_cap = c.review_round < c.review_cap(facts.review_caps.code);
         let auto = facts.decision_auto && !c.plan_approval_forced;
         let by_review_cap = input.escalation.map(|e| e == EscalationCause::ReviewCap);
         let merged_already = input.escalation == Some(EscalationCause::MergedHeadMismatch);
@@ -1592,7 +1592,7 @@ mod tests {
         AssignReason, EscalationCause, InteractionKind, JobKind, JobState, WorkItemKind,
     };
     use mintswarm_domain::queue::Retries;
-    use mintswarm_domain::records::Mode;
+    use mintswarm_domain::records::{Mode, ReviewCaps};
 
     /// A small deterministic generator, so the overlap check samples the same inputs every run.
     struct XorShift(u64);
@@ -1664,7 +1664,12 @@ mod tests {
             gate_rounds: rng.below(4),
         };
         let facts = Facts {
-            review_max_rounds: rng.below(4) + 1,
+            review_caps: ReviewCaps {
+                plan: rng.below(4) + 1,
+                design: rng.below(4) + 1,
+                decomposition: rng.below(4) + 1,
+                code: rng.below(4) + 1,
+            },
             plan_mode: mode(rng),
             landing_mode: mode(rng),
             dispatchable: rng.flag(),
