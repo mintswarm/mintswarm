@@ -167,7 +167,7 @@ Credentials (design §9.5):
 Heartbeats and leases (design §7.3, #753 design §8.1, §10):
 
 - `Heartbeat` carries the runner's `RunnerState` (`online`, `draining` or `paused`), its free and total workers, a `LoadSummary`, `throttled_until`, every `HeldAttempt` it holds, its outbox head `last_seq` and a `capabilities_digest`.
-- It also carries `suspended_kept`, the ids of the jobs whose kept worker the runner still holds (a suspended job's warm worktree and agent context, which the assigner prefers), and `budget`, the harness account's limits as `Usage.Limit` entries (`name`, `used_percent`, `resets_at`), which the assigner weighs.
+- It also carries `suspended_kept`, the ids of the jobs whose kept worker the runner still holds (a suspended job's warm worktree and agent context, which the assigner prefers), and `budget`, the limits of the runner's harness accounts as `Usage.Limit` entries (`name`, `used_percent`, `resets_at`, and `observed_at`, when the figure was measured), which the assigner weighs. [The usage poll](#the-usage-poll) fills them. A `Usage` event's limits may leave `observed_at` unset, because the event has its own, and the receive check requires it of neither.
 - A heartbeat renews the lease of every listed attempt whose fence is current; there is no other renewal.
 - `HeartbeatAck` answers with one `LeaseState` per listed attempt, the `plane_time`, and `resend_capabilities` when the digest differs from the last update the plane stored. A `LeaseState` either gives the renewed `expires_at` or is `Revoked`, in which case the runner aborts the attempt.
 - There is one clock for leases: plane time, the plane's Postgres `now()`. `HeartbeatAck.plane_time`, `Lease.expires_at` and `LeaseState.expires_at` are all given in it.
@@ -183,6 +183,24 @@ Directives (design §7.6):
   - `upgrade` (`UpgradeRequired`) says the plane refuses the runner's protocol minor version from now on, with `min_protocol_minor`; the runner drains and stops reconnecting until it is upgraded.
 - The attempt-scoped kinds name the attempt by `attempt_id` and `lease_epoch`.
 - The plane delivers a directive at least once, until the runner's `DirectiveReceipt` event for it arrives; the runner deduplicates by `directive_id`. The receipt's `DirectiveDisposition` says what the runner did with it.
+
+### The usage poll
+
+The runner reads how much of each harness account's usage limits is used from the harness's own CLI, without a model turn, while no stage runs too. `crates/runner/src/harness/usage.rs` runs one task per enabled harness beside the session, whatever the session's state: each polls at the daemon's start and then at an interval, and every heartbeat carries the latest figures. Two optional keys of `runner.yaml` control it:
+
+| Key | Values | When absent |
+| --- | --- | --- |
+| `harnesses` | a mapping of the enabled harnesses, `claude` and `codex`, each null or an empty mapping | both are polled |
+| `usage_poll_interval` | whole seconds from 60 to 86400 | 900 |
+
+`harnesses: {}` polls none.
+
+- **Which logins are polled.** Only a stored subscription login. The CLI is asked for its login status first (`claude auth status --json`, `codex login status`), and an API key, another provider, a logged-out CLI or a status the runner does not understand ends the poll there. A harness is not even asked when the daemon's environment gives it a key, a token or an endpoint: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or `CLAUDE_CODE_USE_FOUNDRY` for Claude Code, `CODEX_API_KEY` or `OPENAI_BASE_URL` for Codex. A login by `CLAUDE_CODE_OAUTH_TOKEN` is therefore not polled even when the token could read the limits, since it would have to be handed to the child.
+- **What is asked.** Claude Code runs `/usage` in print mode with stream JSON output. `codex app-server` gets `initialize`, `initialized` and `account/rateLimits/read` on its standard input, and no other method. When Claude Code's output shows a model turn, its polling stops until the daemon restarts.
+- **Isolation.** A child's environment holds only `HOME`, `PATH`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TMPDIR`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, each when set, and its working directory is `/`, outside every project. Claude Code runs in safe mode, without the user's settings, MCP servers or session persistence. Codex reads its own configuration, beside which its login lies, but the poll opens no thread. The CLI reads its login itself; the runner opens no credentials file.
+- **Limits of a run.** 60 s and 4 MiB of output. A CLI that has to end early gets SIGTERM and, 2 s later, SIGKILL, both for its whole process group, and nothing it leaves in that group outlives the run.
+- **The figures.** Only the rows a harness reports are sent, under the names `five_hour`, `seven_day`, `seven_day_<model>` and, for other windows, the harness's own name or length. A row without a usable name or a percentage is left out, never sent as zero. `observed_at` is the runner's clock when the report was read, not plane time.
+- **After a failed poll** the last good figures stay, with their own `observed_at`. A harness that is logged out or not on a subscription has none, and before the first poll ends a heartbeat carries none. Each outcome is logged when it changes, as a class and a count, never with the CLI's output. A CLI that is not on the runner's `PATH` is logged as such: the service units in `packaging/` set no `PATH` of their own.
 
 ### Permission requests
 
