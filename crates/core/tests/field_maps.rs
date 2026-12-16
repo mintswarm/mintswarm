@@ -174,6 +174,23 @@ fn the_nameless_entry_is_reported_once_and_clears_with_its_last_issue() {
 }
 
 #[test]
+fn an_entry_opens_when_it_is_added_and_again_when_it_comes_back() {
+    let missing = read(7, Err(FieldError::Field(FieldFinding::FieldMissing)));
+    let times = |row: &FieldMapRow| (row.drift[0].reported_at, row.drift[0].opened_at);
+    let added = step(&row(), &missing, 1);
+    assert_eq!(times(&added.row), (at(1), at(1)));
+    // Seen again while active, it stays open since it was added.
+    let again = step(&added.row, &missing, 2);
+    assert_eq!(times(&again.row), (at(1), at(1)));
+    let cleared = step(&again.row, &read(7, Ok(FieldRead::Unset)), 3);
+    assert!(active(&cleared.row).is_empty());
+    assert_eq!(times(&cleared.row), (at(1), at(1)));
+    let revived = step(&cleared.row, &missing, 4);
+    assert_eq!(times(&revived.row), (at(1), at(4)));
+    assert!(revived.row.drift[0].since_revision > added.row.drift[0].since_revision);
+}
+
+#[test]
 fn a_labels_conflict_falls_back_for_that_issue_only() {
     let conflict = FieldRead::Conflict(vec![
         FieldValue {
