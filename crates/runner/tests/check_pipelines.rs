@@ -1,6 +1,7 @@
 //! `mintswarm-runner tool check pipelines` on the fixture sets under `fixtures/check-pipelines/`:
 //! the valid set and an empty document set exit 0 with nothing printed; each invalid set exits 1
-//! with an error line naming the file, the entry and the call path; a human action's `who` is
+//! with an error line naming the file, the entry and the call path; a set whose compiled program
+//! does not read back exits 1 with one line saying so; a human action's `who` is
 //! checked against the config's `tracker.actions`, and a `check_verdict` `$setting` reference
 //! against the config's settings, or against the `--settings` directory's when it is given;
 //! unusable input and bad arguments exit 2 with an empty stdout and one stderr line in the tool's
@@ -169,6 +170,42 @@ fn an_empty_document_set_exits_0() {
         "config",
         &[],
     ));
+}
+
+#[test]
+fn a_program_that_does_not_read_back_exits_1_with_one_line() {
+    let set = |depth: usize| {
+        let chain = (0..depth).fold(String::new(), |below, _| {
+            format!("{{ call: escalate, on_status: {{ failed: [{below}] }} }}")
+        });
+        format!(
+            "version: 1\n\
+             agents: {{ w: {{}} }}\n\
+             actions: {{ a: {{ impl: {{ kind: agent, agent: w }} }} }}\n\
+             pipelines:\n  \
+               p:\n    \
+                 trigger: {{ issue: {{ type: Task }} }}\n    \
+                 state: implementing\n    \
+                 calls: [{{ call: a, after: [{chain}] }}]\n"
+        )
+    };
+    let check = |depth: usize| {
+        let dir = TempDir::new().expect("a temporary directory");
+        let pipelines = dir.path().join("pipelines");
+        fs::create_dir_all(&pipelines).expect("the directory is made");
+        fs::write(pipelines.join("main.yaml"), set(depth)).expect("the set is written");
+        check_alone(dir.path().to_str().expect("a UTF-8 path"), "config", &[])
+    };
+    assert_clean(&check(5));
+
+    let output = check(60);
+    let out = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{out}{}", stderr(&output));
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let why = out
+        .strip_prefix("the compiled program does not read back: ")
+        .unwrap_or_else(|| panic!("the line says that it does not read back: {out}"));
+    assert!(!why.trim().is_empty(), "the line says why: {out}");
 }
 
 #[test]

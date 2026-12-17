@@ -38,7 +38,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::driver::{Ir, Namespace};
 use super::resolve::site_name;
@@ -51,7 +51,7 @@ use crate::pipeline::refs::CallPath;
 use crate::pipeline::scalar::{Name, Outcome};
 
 /// Where a resolved route comes from, in the order of the outcome-map switch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RouteSource {
@@ -68,7 +68,7 @@ pub enum RouteSource {
 }
 
 /// A resolved route: where it comes from, and its chain, empty when unrouted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct Route {
     /// Where it comes from.
@@ -78,7 +78,7 @@ pub struct Route {
 }
 
 /// A call's resolved routing: one route per outcome it can return, and one per caught status.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct Routing {
     /// The route of each outcome: a namespace action's known outcomes, a built-in's signature

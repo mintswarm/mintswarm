@@ -45,7 +45,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::driver::{Ir, Namespace};
 use super::expand::ExpandedCall;
@@ -58,7 +58,7 @@ use crate::pipeline::refs::CallPath;
 use crate::pipeline::scalar::Name;
 
 /// Whether an occurrence is reached from a `rounds` entry's `exceeded` chain in its frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reach {
     /// Not reached from an `exceeded` chain.
@@ -69,7 +69,7 @@ pub enum Reach {
 }
 
 /// Where an occurrence sits relative to a trigger's `limit.exceeded` chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LimitLevel {
     /// Not under a limit chain.
@@ -83,7 +83,7 @@ pub enum LimitLevel {
 
 /// Where an occurrence sits in its holder: the call list or the chain that holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum Slot {
+pub enum Slot {
     /// A call list: a pipeline's, or a sequence instance's.
     CallList,
     /// The call site's outcome chain under an outcome or `default`.
@@ -112,6 +112,77 @@ pub(super) enum Slot {
     Limit,
 }
 
+impl Slot {
+    /// The reach of a call in this slot of a holder reached as `holder`: an `exceeded` chain's
+    /// calls are reached from it, a call list is a frame of its own, and every other chain keeps
+    /// its holder's reach.
+    pub(super) fn reach(&self, holder: Reach) -> Reach {
+        match self {
+            Slot::Rounds(_) => Reach::Exceeded,
+            Slot::CallList => Reach::Ordinary,
+            Slot::SiteOutcome(_)
+            | Slot::SiteStatus(_)
+            | Slot::SiteBefore
+            | Slot::SiteAfter
+            | Slot::Timeout(_)
+            | Slot::ActionOutcome(_)
+            | Slot::ActionStatus(_)
+            | Slot::ActionBefore
+            | Slot::ActionAfter
+            | Slot::Rewind
+            | Slot::Limit => holder,
+        }
+    }
+}
+
+/// The chains `site` holds, each with its slot, in the walk's order.
+pub(super) fn site_slots(site: &CallSite) -> impl Iterator<Item = (Slot, &Chain)> {
+    let outcomes = site
+        .outcome
+        .iter()
+        .map(|(key, chain)| (Slot::SiteOutcome(key.clone()), chain));
+    let statuses = site
+        .on_status
+        .iter()
+        .map(|(status, chain)| (Slot::SiteStatus(*status), chain));
+    let rounds = site
+        .rounds
+        .iter()
+        .enumerate()
+        .map(|(at, rounds)| (Slot::Rounds(at), &rounds.exceeded));
+    let timeouts = site
+        .timeouts
+        .iter()
+        .enumerate()
+        .map(|(at, step)| (Slot::Timeout(at), &step.then));
+    outcomes
+        .chain(statuses)
+        .chain(rounds)
+        .chain(timeouts)
+        .chain([
+            (Slot::SiteBefore, &site.before),
+            (Slot::SiteAfter, &site.after),
+        ])
+}
+
+/// The chains `action` itself holds, each with its slot, in the walk's order; a sequence's call
+/// list is no chain.
+pub(super) fn action_slots(action: &Action) -> impl Iterator<Item = (Slot, &Chain)> {
+    let outcomes = action
+        .outcome
+        .iter()
+        .map(|(key, chain)| (Slot::ActionOutcome(key.clone()), chain));
+    let statuses = action
+        .on_status
+        .iter()
+        .map(|(status, chain)| (Slot::ActionStatus(*status), chain));
+    outcomes.chain(statuses).chain([
+        (Slot::ActionBefore, &action.before),
+        (Slot::ActionAfter, &action.after),
+        (Slot::Rewind, &action.rewind),
+    ])
+}
+
 /// Where an occurrence is held: its holder's index in the walk's output, the slot and its index
 /// there.
 #[derive(Debug, Clone)]
@@ -136,14 +207,6 @@ impl Tags {
             reach: Reach::Ordinary,
             limit: LimitLevel::Outside,
             state,
-        }
-    }
-
-    /// The tags of the calls in a `rounds` entry's `exceeded` chain.
-    fn exceeded(self) -> Tags {
-        Tags {
-            reach: Reach::Exceeded,
-            ..self
         }
     }
 
@@ -283,6 +346,54 @@ pub(super) fn occurrences(ir: &Ir) -> Vec<Occurrence<'_>> {
     walk.found
 }
 
+/// A call that the loader's walk finds, as the tests of the place lookup compare it.
+#[cfg(feature = "test-fixtures")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WalkedCall {
+    /// The pipeline whose table holds it.
+    pub pipeline: Name,
+    /// Its absolute call path.
+    pub path: CallPath,
+    /// The call site, substituted.
+    pub site: CallSite,
+    /// The called action's substituted instance; `None` for a built-in and for a cut call.
+    pub action: Option<Action>,
+    /// Whether it is reached from an `exceeded` chain in its frame.
+    pub reach: Reach,
+    /// Where it sits relative to a trigger's limit chain.
+    pub limit: LimitLevel,
+    /// The index in the walk's output of the call that holds it; `None` for a pipeline's rows and
+    /// its limit chain's calls.
+    pub holder: Option<usize>,
+    /// The call list or the chain that holds it.
+    pub slot: Slot,
+    /// Its index there.
+    pub index: usize,
+}
+
+/// Every call that the loader's walk finds in `ir`, in its order.
+#[cfg(feature = "test-fixtures")]
+pub fn walked_calls(ir: &Ir) -> Vec<WalkedCall> {
+    occurrences(ir)
+        .into_iter()
+        .map(|o| WalkedCall {
+            pipeline: o.pipeline.clone(),
+            path: o.path,
+            site: o.site.clone(),
+            action: match o.called {
+                Called::Instance(action) => Some(action.clone()),
+                Called::Builtin(_) | Called::Definition(_) | Called::Unknown => None,
+            },
+            reach: o.reach,
+            limit: o.limit,
+            holder: o.holder,
+            slot: o.slot,
+            index: o.link,
+        })
+        .collect()
+}
+
 /// Where a chain is: its pipeline, the file and entry that hold it, and its holder's path.
 struct Place<'p, 'a> {
     pipeline: &'a Name,
@@ -358,22 +469,7 @@ impl<'a> Walk<'a> {
             entry: &own_entry,
             prefix: &call.path,
         };
-        let chains = instance
-            .outcome
-            .iter()
-            .map(|(key, chain)| (Slot::ActionOutcome(key.clone()), chain))
-            .chain(
-                instance
-                    .on_status
-                    .iter()
-                    .map(|(status, chain)| (Slot::ActionStatus(*status), chain)),
-            )
-            .chain([
-                (Slot::ActionBefore, &instance.before),
-                (Slot::ActionAfter, &instance.after),
-                (Slot::Rewind, &instance.rewind),
-            ]);
-        for (slot, chain) in chains {
+        for (slot, chain) in action_slots(instance) {
             self.chain(
                 &own_place,
                 chain,
@@ -400,8 +496,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Visits the chains of `site`, the site of the occurrence at `holder`, at `place`, in
-    /// `frame`: its `rounds` entries' `exceeded` chains reached from an `exceeded` chain, the
-    /// others with `tags`.
+    /// `frame`, with that occurrence's `tags`.
     fn site(
         &mut self,
         place: &Place<'_, 'a>,
@@ -411,39 +506,14 @@ impl<'a> Walk<'a> {
         frame: Frame<'a>,
         tags: Tags,
     ) {
-        let chains = site
-            .outcome
-            .iter()
-            .map(|(key, chain)| (Slot::SiteOutcome(key.clone()), chain, tags))
-            .chain(
-                site.on_status
-                    .iter()
-                    .map(|(status, chain)| (Slot::SiteStatus(*status), chain, tags)),
-            )
-            .chain(
-                site.rounds
-                    .iter()
-                    .enumerate()
-                    .map(|(at, rounds)| (Slot::Rounds(at), &rounds.exceeded, tags.exceeded())),
-            )
-            .chain(
-                site.timeouts
-                    .iter()
-                    .enumerate()
-                    .map(|(at, step)| (Slot::Timeout(at), &step.then, tags)),
-            )
-            .chain([
-                (Slot::SiteBefore, &site.before, tags),
-                (Slot::SiteAfter, &site.after, tags),
-            ]);
-        for (slot, chain, tags) in chains {
+        for (slot, chain) in site_slots(site) {
             self.chain(place, chain, (Some(holder), slot), held, frame, tags);
         }
     }
 
-    /// Visits the calls of `chain`, held `at` its holder and slot, at `place`, in `frame` with
-    /// `tags`: a namespace call as the held call of `held` with its path and site, a built-in
-    /// call as it stands.
+    /// Visits the calls of `chain`, held `at` its holder and slot, at `place`, in `frame`, with the
+    /// holder's `tags` and the reach the slot gives: a namespace call as the held call of `held`
+    /// with its path and site, a built-in call as it stands.
     fn chain(
         &mut self,
         place: &Place<'_, 'a>,
@@ -454,6 +524,10 @@ impl<'a> Walk<'a> {
         tags: Tags,
     ) {
         let (holder, slot) = at;
+        let tags = Tags {
+            reach: slot.reach(tags.reach),
+            ..tags
+        };
         for (link, entry) in chain.0.iter().enumerate() {
             let ChainEntry::Call(site) = entry else {
                 continue;
@@ -844,5 +918,119 @@ mod tests {
             LimitLevel::Sequence
         );
         assert!(found.iter().all(|o| o.reach == Reach::Ordinary));
+    }
+
+    /// Every slot but a call list and a trigger's limit chain, each with the calls of one call
+    /// site, and the order the walk visits them in.
+    #[test]
+    fn each_chain_of_a_site_and_of_its_action_has_its_slot_index_reach_and_order() {
+        let call = |name: &str| json!({ "call": "w", "as": name });
+        let mut own = worker();
+        own["outcome"] = json!({ "default": [call("own_default")], "done": [call("own_done")] });
+        own["on_status"] = json!({
+            "cannot_proceed": [call("own_cannot")], "failed": [call("own_failed")],
+        });
+        own["before"] = json!([call("own_before")]);
+        own["after"] = json!([call("own_after"), call("own_after_too")]);
+        own["rewind"] = json!([call("own_rewind")]);
+        let actions = json!({ "w": worker(), "own": own });
+        let pipelines = json!({
+            "p": {
+                "trigger": { "issue": { "type": "Task" } },
+                "calls": [{
+                    "call": "own",
+                    "outcome": {
+                        "default": [
+                            { "reset": { "call": "own", "rounds": "own" } },
+                            call("site_default"),
+                        ],
+                        "done": [call("site_done")],
+                    },
+                    "on_status": {
+                        "cannot_proceed": [call("site_cannot")], "failed": [call("site_failed")],
+                    },
+                    "rounds": [
+                        { "from": "own", "max": 1, "exceeded": [
+                            { "call": "post_comment", "before": [call("nested")] },
+                        ] },
+                        { "from": "own", "max": 2, "exceeded": [call("second_exceeded")] },
+                    ],
+                    "timeouts": [
+                        { "after": "1h", "then": [call("first_timeout")] },
+                        { "after": "2h", "then": [call("second_timeout")] },
+                    ],
+                    "before": [call("site_before")],
+                    "after": [call("site_after")],
+                }],
+            },
+        });
+        let ir = ir(actions, pipelines);
+        let found = occurrences(&ir);
+        let got: Vec<(String, Slot, usize, Reach)> = found
+            .iter()
+            .skip(1)
+            .map(|o| {
+                let holder = &found[o.holder.unwrap()].path;
+                assert_eq!(o.path.0[..holder.0.len()], holder.0[..], "{}", o.path);
+                let below: Vec<&str> = o.path.0[2..].iter().map(Name::as_str).collect();
+                (below.join("/"), o.slot.clone(), o.link, o.reach)
+            })
+            .collect();
+        use Reach::{Exceeded, Ordinary};
+        let expected = [
+            (
+                "site_default",
+                Slot::SiteOutcome(name("default")),
+                1,
+                Ordinary,
+            ),
+            ("site_done", Slot::SiteOutcome(name("done")), 0, Ordinary),
+            (
+                "site_failed",
+                Slot::SiteStatus(StatusKey::Failed),
+                0,
+                Ordinary,
+            ),
+            (
+                "site_cannot",
+                Slot::SiteStatus(StatusKey::CannotProceed),
+                0,
+                Ordinary,
+            ),
+            ("post_comment", Slot::Rounds(0), 0, Exceeded),
+            ("post_comment/nested", Slot::SiteBefore, 0, Exceeded),
+            ("second_exceeded", Slot::Rounds(1), 0, Exceeded),
+            ("first_timeout", Slot::Timeout(0), 0, Ordinary),
+            ("second_timeout", Slot::Timeout(1), 0, Ordinary),
+            ("site_before", Slot::SiteBefore, 0, Ordinary),
+            ("site_after", Slot::SiteAfter, 0, Ordinary),
+            (
+                "own_default",
+                Slot::ActionOutcome(name("default")),
+                0,
+                Ordinary,
+            ),
+            ("own_done", Slot::ActionOutcome(name("done")), 0, Ordinary),
+            (
+                "own_failed",
+                Slot::ActionStatus(StatusKey::Failed),
+                0,
+                Ordinary,
+            ),
+            (
+                "own_cannot",
+                Slot::ActionStatus(StatusKey::CannotProceed),
+                0,
+                Ordinary,
+            ),
+            ("own_before", Slot::ActionBefore, 0, Ordinary),
+            ("own_after", Slot::ActionAfter, 0, Ordinary),
+            ("own_after_too", Slot::ActionAfter, 1, Ordinary),
+            ("own_rewind", Slot::Rewind, 0, Ordinary),
+        ];
+        assert_eq!(
+            got,
+            expected.map(|(at, slot, link, reach)| (at.to_owned(), slot, link, reach))
+        );
     }
 }

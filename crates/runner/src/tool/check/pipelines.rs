@@ -21,19 +21,25 @@
 //! On stdout come the loader's errors, one line each in its `Display` form: the file, the entry
 //! and the call path, then the code and the message. An empty document set is not compiled.
 //!
-//! It exits 1 with any error and 0 with none. A missing, repeated or unknown argument, a
+//! A program that compiles is read back from its canonical bytes and compared with the compiled
+//! one, its bytes and its sha256 included. When it does not read back equal, stdout has one line
+//! instead, `the compiled program does not read back: ` and why, which names no file or entry: a
+//! set whose chains nest deeper than the JSON reader allows gives it.
+//!
+//! It exits 1 with any of these lines and 0 with none. A missing, repeated or unknown argument, a
 //! `--config` it cannot read or parse, or a definitions, packs or settings directory it cannot
 //! read, a file in one that is not YAML among them, is one `check pipelines: ` line on stderr,
 //! exit 2 and nothing on stdout.
 
 use std::ffi::OsString;
+use std::fmt::Display;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use mintswarm_config::{
     PipelinesReadError, parse_yaml, read_definitions, read_load_context, read_packs,
 };
-use mintswarm_domain::pipeline::load::{LoadError, LoadInput, compile};
+use mintswarm_domain::pipeline::load::{CompiledProgram, LoadInput, compile};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 
 use super::{path_flags, read};
@@ -51,12 +57,12 @@ pub fn run(
     stderr: &mut impl Write,
 ) -> Outcome {
     match check(argv, cwd) {
-        Ok(errors) => {
-            for error in &errors {
-                let _ = writeln!(stdout, "{error}");
+        Ok(findings) => {
+            for finding in &findings {
+                let _ = writeln!(stdout, "{finding}");
             }
             let _ = stdout.flush();
-            Ok(if errors.is_empty() {
+            Ok(if findings.is_empty() {
                 Verdict::Clean
             } else {
                 Verdict::Hit
@@ -69,8 +75,9 @@ pub fn run(
     }
 }
 
-/// The loader's errors for the arguments `argv`, none when the set compiles or is empty.
-fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<LoadError>, Unusable> {
+/// The lines to print for the arguments `argv`: the loader's errors, or why the compiled program
+/// does not read back; none when the set compiles and reads back, or is empty.
+fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<String>, Unusable> {
     let flags = path_flags(
         argv,
         &["--definitions", "--packs", "--config"],
@@ -126,7 +133,25 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<LoadError>, Unusable> {
         project,
         packs: given,
     };
-    Ok(compile(input, &context).err().unwrap_or_default())
+    Ok(match compile(input, &context) {
+        Ok(program) => read_back(&program).err().into_iter().collect(),
+        Err(errors) => errors.iter().map(ToString::to_string).collect(),
+    })
+}
+
+/// Reads `program` back from its canonical bytes, and gives the line that says why it does not
+/// read back equal. The reader compares the bytes itself.
+fn read_back(program: &CompiledProgram) -> Result<(), String> {
+    let refused = |why: &dyn Display| format!("the compiled program does not read back: {why}");
+    let read = CompiledProgram::from_canonical_bytes(&program.canonical_bytes())
+        .map_err(|error| refused(&error))?;
+    if read != *program {
+        return Err(refused(&"it reads back as another program"));
+    }
+    if read.sha256() != program.sha256() {
+        return Err(refused(&"it reads back with another sha256"));
+    }
+    Ok(())
 }
 
 fn unusable(error: PipelinesReadError) -> Unusable {
