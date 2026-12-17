@@ -934,10 +934,9 @@ terms:
   - term: "session MCP"
     definition: >-
       The MCP server of a session that stands in for the control plane, in dogfooding or for an
-      early adopter, shipped in the session plugin. It starts, stops and restarts the session's
-      runner daemon, stops it when it exits and starts it again when it restarts in a session
-      whose daemon it had started, serves the project's facts, and offers the job tools service
-      to the session with no job bound.
+      early adopter, shipped in the session plugin. It starts, stops and restarts the runner
+      daemon its checkout's sessions share, which keeps running when the server exits, serves
+      the project's facts, and offers the job tools service to the session with no job bound.
     kind: "project"
     see: ["dogfooding", "early adopter", "runner", "session plugin", "job tools service"]
     not: ["job MCP"]
