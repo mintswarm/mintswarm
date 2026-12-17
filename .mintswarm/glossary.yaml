@@ -2288,3 +2288,38 @@ terms:
     kind: "project"
     see: ["job queue", "blocking edge"]
     refs: ["docs/architecture/job-queue.md"]
+
+  - term: "agent call"
+    definition: >-
+      One call of an agent action at a call site of a pipeline. It is carried out as one job, on
+      a runner, or in a session executor while no runner fits it.
+    kind: "project"
+    see: ["job", "call site", "executor", "command call"]
+    refs: ["docs/architecture/job-queue.md", "docs/architecture/pipelines.md#action-kinds"]
+
+  - term: "command call"
+    definition: >-
+      One call of a command action, an argument vector with its exit codes, at a call site of a
+      pipeline. It is carried out as one job, on a runner, or in a session executor while no
+      runner fits it.
+    kind: "project"
+    see: ["job", "call site", "executor", "agent call"]
+    not: ["command"]
+    refs: ["docs/architecture/job-queue.md", "docs/architecture/pipelines.md#action-kinds"]
+
+  - term: "built-in call"
+    definition: >-
+      One call of a built-in at a call site of a pipeline. It is carried out as one job, whose
+      executor the built-in fixes, not the job's kind: the control plane, a runner or an
+      observed external fact.
+    kind: "project"
+    see: ["job", "call site", "executor", "built-in"]
+    refs: ["docs/architecture/job-queue.md", "docs/architecture/pipelines.md#built-in-actions"]
+
+  - term: "human call"
+    definition: >-
+      One call of a human action at a call site of a pipeline. It is carried out as an
+      interaction job that waits for a person to answer with one of the action's outcomes.
+    kind: "project"
+    see: ["interaction job", "call site"]
+    refs: ["docs/architecture/job-queue.md", "docs/architecture/pipelines.md#action-kinds"]
