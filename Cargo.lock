@@ -2058,7 +2058,6 @@ dependencies = [
  "sha2 0.11.0",
  "signal-hook",
  "sqlite-vec",
- "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

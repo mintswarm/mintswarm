@@ -10,7 +10,12 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use sha2::{Digest as _, Sha256, Sha512};
 
-use super::{Archive, ArchiveError, Expected, Limits, Unsafety, check_digest};
+use super::{Ambiguity, Archive, ArchiveError, Expected, Limits, Unsafety, check_digest};
+
+/// The magic and version of a GNU header.
+const GNU: &[u8] = b"ustar  \0";
+/// The magic and version fields of a header older than both magics.
+const V7: &[u8] = &[0; 8];
 
 /// A 512-byte ustar header with a correct checksum.
 fn header(name: &[u8], prefix: &[u8], kind: u8, size: u64, link: &[u8]) -> Vec<u8> {
@@ -26,10 +31,26 @@ fn header(name: &[u8], prefix: &[u8], kind: u8, size: u64, link: &[u8]) -> Vec<u
     block[257..263].copy_from_slice(b"ustar\0");
     block[263..265].copy_from_slice(b"00");
     block[345..345 + prefix.len()].copy_from_slice(prefix);
-    block[148..156].copy_from_slice(b"        ");
-    let sum: u32 = block.iter().map(|byte| u32::from(*byte)).sum();
-    block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    block
+    with(block, 0, b"")
+}
+
+/// `member` with `bytes` written at `at` in its header, and the checksum put right.
+fn with(mut member: Vec<u8>, at: usize, bytes: &[u8]) -> Vec<u8> {
+    member[at..at + bytes.len()].copy_from_slice(bytes);
+    member[148..156].copy_from_slice(b"        ");
+    let sum: u32 = member[..512].iter().map(|byte| u32::from(*byte)).sum();
+    member[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    member
+}
+
+/// `member` with its header's magic and version replaced.
+fn magic(member: Vec<u8>, magic: &[u8]) -> Vec<u8> {
+    with(member, 257, magic)
+}
+
+/// `member` with its header's size field replaced.
+fn sized(member: Vec<u8>, field: &[u8; 12]) -> Vec<u8> {
+    with(member, 124, field)
 }
 
 /// `data` padded to whole blocks.
@@ -53,20 +74,25 @@ fn file(name: &str, data: &[u8]) -> Vec<u8> {
 
 /// A directory.
 fn dir(name: &str) -> Vec<u8> {
-    member(name, b'5', b"")
+    with(member(name, b'5', b""), 100, b"0000755\0")
+}
+
+/// One pax record.
+fn record(key: &str, value: &[u8]) -> Vec<u8> {
+    let rest = [b" ", key.as_bytes(), b"=", value, b"\n"].concat();
+    let mut length = rest.len() + 1;
+    while format!("{length}").len() + rest.len() != length {
+        length += 1;
+    }
+    [format!("{length}").as_bytes(), &rest].concat()
 }
 
 /// A pax record set of type `kind` (`x` or `g`).
 fn pax(kind: u8, records: &[(&str, &str)]) -> Vec<u8> {
-    let mut body = Vec::new();
-    for (key, value) in records {
-        let rest = format!(" {key}={value}\n");
-        let mut length = rest.len() + 1;
-        while format!("{length}").len() + rest.len() != length {
-            length += 1;
-        }
-        body.extend(format!("{length}{rest}").as_bytes());
-    }
+    let body: Vec<u8> = records
+        .iter()
+        .flat_map(|(key, value)| record(key, value.as_bytes()))
+        .collect();
     member("pax", kind, &body)
 }
 
@@ -112,6 +138,31 @@ fn open_gz(gzipped: &[u8], top: Option<&str>, limits: &Limits) -> Result<Archive
 /// Opens the members, with the tar end, under their own checksum and the default limits.
 fn open(members: &[Vec<u8>]) -> Result<Archive, ArchiveError> {
     open_gz(&gz(&tarball(members)), None, &Limits::default())
+}
+
+/// Checks that the members are refused for `why`, naming `name`, as an npm package and, with the
+/// required top directory `pkg`, as a crate.
+fn assert_ambiguous(members: &[Vec<u8>], name: &str, why: Ambiguity) {
+    for top in [None, Some("pkg")] {
+        assert_refused(&tarball(members), top, name, why);
+    }
+}
+
+/// Checks that the tar stream is refused for `why`, naming `name`.
+fn assert_refused(tar: &[u8], top: Option<&str>, name: &str, why: Ambiguity) {
+    assert_eq!(
+        open_gz(&gz(tar), top, &Limits::default()).err(),
+        Some(ArchiveError::Ambiguous {
+            name: name.to_owned(),
+            why,
+        }),
+        "top {top:?}"
+    );
+}
+
+/// Opens the members as a crate whose top directory is `pkg`.
+fn open_crate(members: &[Vec<u8>]) -> Result<Archive, ArchiveError> {
+    open_gz(&gz(&tarball(members)), Some("pkg"), &Limits::default())
 }
 
 /// The rule an unsafe member breaks.
@@ -173,7 +224,7 @@ fn npm_archive_opens_under_its_integrity() {
     let archive = Archive::open(
         &gzipped,
         &Expected::Integrity(&integrity),
-        Some("package"),
+        None,
         &Limits::default(),
     )
     .unwrap();
@@ -521,17 +572,9 @@ fn integrity_without_sha512_is_refused() {
 
 #[test]
 fn git_archive_directory_entries_open() {
-    let archive = open(&[
-        dir("pkg/"),
-        dir("pkg/src/"),
-        file("pkg/src/lib.rs", b""),
-        // The old V7 form: a NUL type whose name ends in `/` is a directory.
-        member("pkg/d/", 0, b""),
-        file("pkg/d/x.rs", b""),
-    ])
-    .unwrap();
-    assert_eq!(archive.rust_under("").unwrap(), ["d/x.rs", "src/lib.rs"]);
-    assert_eq!(archive.size("d"), None);
+    let archive = open(&[dir("pkg/"), dir("pkg/src/"), file("pkg/src/lib.rs", b"")]).unwrap();
+    assert_eq!(archive.rust_under("").unwrap(), ["src/lib.rs"]);
+    assert_eq!(archive.size("src"), None);
 }
 
 #[test]
@@ -542,24 +585,21 @@ fn ustar_prefix_is_joined() {
 }
 
 #[test]
-fn nul_type_with_pax_path_slash_is_a_file() {
-    let mut entry = pax(b'x', &[("path", "pkg/f/")]);
-    entry.extend(member("pkg/f", 0, b"data"));
-    let archive = open(&[dir("pkg/"), entry]).unwrap();
-    assert_eq!(archive.read("f").unwrap(), b"data");
-}
-
-#[test]
 fn repeated_directory_is_allowed() {
     assert!(open(&[dir("pkg/"), dir("pkg/src/"), dir("pkg/src/")]).is_ok());
 }
 
 #[test]
 fn file_then_directory_of_same_path() {
-    let archive = open(&[dir("pkg/"), file("pkg/a", b"x"), dir("pkg/a/")]).unwrap();
-    assert_eq!(archive.read("a").unwrap(), b"x");
-    let refused = open(&[dir("pkg/"), dir("pkg/a/"), file("pkg/a", b"x")]);
-    assert!(matches!(refused, Err(ArchiveError::Collision { .. })));
+    for members in [
+        [dir("pkg/"), file("pkg/a", b"x"), dir("pkg/a/")],
+        [dir("pkg/"), dir("pkg/a/"), file("pkg/a", b"x")],
+    ] {
+        assert!(matches!(
+            open(&members),
+            Err(ArchiveError::Collision { .. })
+        ));
+    }
 }
 
 #[test]
@@ -586,17 +626,6 @@ fn gnu_long_name_is_honoured() {
 }
 
 #[test]
-fn pax_size_governs_the_member() {
-    let mut entry = pax(b'x', &[("size", "5")]);
-    entry.extend(header(b"pkg/a", b"", b'0', 0, b""));
-    entry.extend(padded(b"hello"));
-    let archive = open(&[dir("pkg/"), entry, file("pkg/b", b"b")]).unwrap();
-    assert_eq!(archive.size("a"), Some(5));
-    assert_eq!(archive.read("a").unwrap(), b"hello");
-    assert_eq!(archive.read("b").unwrap(), b"b");
-}
-
-#[test]
 fn pax_global_header_is_skipped_unless_it_sets_a_name_or_size() {
     let limits = Limits {
         count: 2,
@@ -606,11 +635,25 @@ fn pax_global_header_is_skipped_unless_it_sets_a_name_or_size() {
     let gzipped = gz(&tarball(&[comment, dir("pkg/"), file("pkg/a", b"")]));
     assert!(open_gz(&gzipped, None, &limits).is_ok());
 
-    let path = pax(b'g', &[("path", "pkg/evil")]);
-    assert_eq!(
-        open(&[path, dir("pkg/")]).err(),
-        Some(ArchiveError::GlobalHeader("path".to_owned()))
-    );
+    for (key, value) in [
+        ("path", "pkg/evil"),
+        ("linkpath", "pkg/evil"),
+        ("size", "5"),
+    ] {
+        let global = with(pax(b'g', &[(key, value)]), 0, b"global");
+        let error = open(&[global, dir("pkg/")]).unwrap_err();
+        assert_eq!(
+            error,
+            ArchiveError::GlobalHeader {
+                name: "global".to_owned(),
+                key: key.to_owned(),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("archive has a pax global header \"global\" that sets \"{key}\"")
+        );
+    }
 }
 
 #[test]
@@ -618,7 +661,9 @@ fn non_utf8_name_is_refused() {
     let entry = header(b"pkg/\xff", b"", b'0', 0, b"");
     assert_eq!(
         open(&[dir("pkg/"), entry]).err(),
-        Some(ArchiveError::NotUtf8)
+        Some(ArchiveError::NotUtf8 {
+            name: "pkg/\u{fffd}".to_owned()
+        })
     );
 }
 
@@ -644,15 +689,6 @@ fn sources_run_nothing_and_read_no_files() {
 #[test]
 fn directory_with_data_is_refused() {
     let result = open(&[dir("pkg/"), member("pkg/d", b'5', b"hidden")]);
-    assert!(matches!(result, Err(ArchiveError::Unreadable(_))));
-}
-
-#[test]
-fn gnu_long_name_beside_a_different_pax_path_is_refused() {
-    let mut entry = pax(b'x', &[("path", "pkg/one")]);
-    entry.extend(long_name(b"pkg/two"));
-    entry.extend(file("pkg/short", b""));
-    let result = open(&[dir("pkg/"), entry]);
     assert!(matches!(result, Err(ArchiveError::Unreadable(_))));
 }
 
@@ -685,12 +721,11 @@ fn lone_pax_global_header_is_refused() {
 fn pax_record_before_global_header_is_refused() {
     let mut entry = pax(b'x', &[("comment", "c")]);
     entry.extend(pax(b'g', &[("comment", "c")]));
-    let result = open(&[entry, dir("pkg/"), file("pkg/a", b"")]);
-    assert_eq!(
-        result.err(),
-        Some(ArchiveError::Unreadable(
-            "a pax global header has extension headers".to_owned()
-        ))
+    assert_refused(
+        &tarball(&[entry, dir("pkg/"), file("pkg/a", b"")]),
+        None,
+        "pax",
+        Ambiguity::Dangling,
     );
 }
 
@@ -698,12 +733,11 @@ fn pax_record_before_global_header_is_refused() {
 fn gnu_long_name_before_global_header_is_refused() {
     let mut entry = long_name(b"pkg/long");
     entry.extend(pax(b'g', &[("comment", "c")]));
-    let result = open(&[entry, dir("pkg/"), file("pkg/a", b"")]);
-    assert_eq!(
-        result.err(),
-        Some(ArchiveError::Unreadable(
-            "a pax global header has extension headers".to_owned()
-        ))
+    assert_refused(
+        &tarball(&[entry, dir("pkg/"), file("pkg/a", b"")]),
+        None,
+        "pkg/long",
+        Ambiguity::Dangling,
     );
 }
 
@@ -713,4 +747,928 @@ fn gunzip_capacity_stays_within_the_bound() {
     let at_bound = super::gunzip(&gz(&vec![0u8; 300_000]), total).unwrap();
     assert_eq!(at_bound.len(), 300_000);
     assert!(at_bound.capacity() as u64 <= total + 1);
+}
+
+/// The directory `pkg/`, then `extensions`, then the file `pkg/short` with `data`.
+fn describing(extensions: &[Vec<u8>], data: &[u8]) -> Vec<Vec<u8>> {
+    let mut members = vec![dir("pkg/")];
+    members.extend_from_slice(extensions);
+    members.push(file("pkg/short", data));
+    members
+}
+
+/// An `x` header with this data as it is.
+fn raw_pax(data: &[u8]) -> Vec<u8> {
+    member("pax", b'x', data)
+}
+
+#[test]
+fn prefix_without_ustar_magic_is_refused() {
+    for prefix in [&b"pkg/lib"[..], b"pkg"] {
+        for other in [GNU, V7, b"ustar\0\0\0", b"tar     "] {
+            let entry = magic(header(b"pkg/x.js", prefix, b'0', 0, b""), other);
+            assert_ambiguous(&[dir("pkg/"), entry], "pkg/x.js", Ambiguity::Prefix);
+        }
+        let extension = with(pax(b'x', &[("path", "pkg/a")]), 345, prefix);
+        assert_ambiguous(
+            &describing(&[magic(extension, GNU)], b""),
+            "pax",
+            Ambiguity::Prefix,
+        );
+    }
+}
+
+#[test]
+fn nul_type_whose_name_field_ends_in_a_slash_is_refused() {
+    let entry = || member("pkg/d/", 0, b"");
+    let why = Ambiguity::NulDirectory;
+    assert_ambiguous(&[dir("pkg/"), entry()], "pkg/d/", why);
+    assert_ambiguous(&[dir("pkg/"), magic(entry(), V7)], "pkg/d/", why);
+    for extension in [pax(b'x', &[("path", "pkg/a.js")]), long_name(b"pkg/a.js")] {
+        assert_ambiguous(
+            &[dir("pkg/"), file("pkg/b.js", b"x"), extension, entry()],
+            "pkg/a.js",
+            why,
+        );
+    }
+}
+
+#[test]
+fn file_name_that_ends_in_a_slash_is_refused() {
+    for name in ["pkg/f/", "pkg/f//"] {
+        for extension in [pax(b'x', &[("path", name)]), long_name(name.as_bytes())] {
+            for kind in [b'0', 0] {
+                let members = [
+                    dir("pkg/"),
+                    extension.clone(),
+                    member("pkg/f", kind, b"data"),
+                ];
+                assert_ambiguous(&members, name, Ambiguity::FileSlash);
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_pax_path_is_refused() {
+    for second in ["pkg/b.js", "pkg/a.js"] {
+        let extension = pax(b'x', &[("path", "pkg/a.js"), ("path", second)]);
+        assert_ambiguous(
+            &describing(&[extension], b""),
+            "pkg/short",
+            Ambiguity::RepeatedPath,
+        );
+    }
+}
+
+#[test]
+fn repeated_pax_size_is_refused() {
+    for second in ["5", "4"] {
+        let extension = pax(b'x', &[("size", "4"), ("size", second)]);
+        assert_ambiguous(
+            &describing(&[extension], b"data"),
+            "pkg/short",
+            Ambiguity::RepeatedSize,
+        );
+    }
+}
+
+#[test]
+fn file_that_is_also_a_directory_is_refused() {
+    // The sets of three pin the key order: names with a `.` or `-` sort before `/`.
+    for (paths, last) in [
+        (&["f", "f/index.js"][..], "f/index.js"),
+        (&["f/index.js", "f"], "f"),
+        (&["F", "f/index.js"], "f/index.js"),
+        (&["f/index.js", "F"], "F"),
+        (&["f", "f.js", "f/index.js"], "f/index.js"),
+        (&["f.js", "f/index.js", "f"], "f"),
+        (&["f", "f-a", "f a", "f/a/b/c"], "f/a/b/c"),
+        (&["f-a", "f/a/b/c", "f a", "f/a"], "f/a"),
+    ] {
+        let members: Vec<Vec<u8>> = paths
+            .iter()
+            .map(|path| file(&format!("pkg/{path}"), b""))
+            .collect();
+        assert_ambiguous(
+            &members,
+            &format!("pkg/{last}"),
+            Ambiguity::FileAndDirectory,
+        );
+    }
+    // An explicit directory under a file.
+    assert_ambiguous(
+        &[file("pkg/f", b""), dir("pkg/f/d/")],
+        "pkg/f/d",
+        Ambiguity::FileAndDirectory,
+    );
+}
+
+#[test]
+fn two_extension_headers_before_a_member_are_refused() {
+    let path = |name| pax(b'x', &[("path", name)]);
+    for (extensions, name) in [
+        ([path("pkg/one"), long_name(b"pkg/two")], "pkg/one"),
+        ([long_name(b"pkg/two"), path("pkg/one")], "pkg/two"),
+        ([path("pkg/one"), long_name(b"pkg/one")], "pkg/one"),
+        ([long_name(b"pkg/one"), path("pkg/one")], "pkg/one"),
+        ([path("pkg/one"), path("pkg/one")], "pkg/one"),
+        ([long_name(b"pkg/one"), long_name(b"pkg/two")], "pkg/one"),
+        (
+            [pax(b'x', &[("size", "4")]), long_name(b"pkg/abcdef.js")],
+            "././@LongLink",
+        ),
+        (
+            [long_name(b"pkg/abcdef.js"), pax(b'x', &[("size", "4")])],
+            "pkg/abcdef.js",
+        ),
+    ] {
+        assert_ambiguous(
+            &describing(&extensions, b"data"),
+            name,
+            Ambiguity::TwoExtensions,
+        );
+    }
+}
+
+#[test]
+fn extension_header_before_the_end_is_refused() {
+    for (extension, name) in [
+        (pax(b'x', &[("path", "pkg/b")]), "pkg/b"),
+        (pax(b'x', &[("mtime", "1")]), "pax"),
+        (long_name(b"pkg/b"), "pkg/b"),
+    ] {
+        assert_ambiguous(
+            &[dir("pkg/"), file("pkg/a", b""), extension],
+            name,
+            Ambiguity::Dangling,
+        );
+    }
+}
+
+#[test]
+fn pax_record_whose_length_does_not_fit_is_refused() {
+    for data in [
+        // 17 is the right length; each other spelling of it fits its own record but for the fault.
+        &b"16 path=pkg/a.js\n"[..],
+        b"18 path=pkg/a.js\n",
+        b"99 path=pkg/a.js\n",
+        b"018 path=pkg/a.js\n",
+        b"+18 path=pkg/a.js\n",
+        b" 18 path=pkg/a.js\n",
+        b"17\tpath=pkg/a.js\n",
+        b"17path=pkg/a.js\n\n",
+        b"0 path=pkg/a.js\n",
+        b"path=pkg/a.js\n",
+        b"16 path=pkg/a.js",
+        b"99999999999999999999999 path=pkg/a.js\n",
+        b"2 ",
+        b"3 \n",
+        b"8 a=bcd\n\0",
+        b"8 a=bcd\n\n",
+        b"\n",
+    ] {
+        // "3 \n" is framed, but has no key.
+        let why = if data == b"3 \n" {
+            Ambiguity::PaxKey
+        } else {
+            Ambiguity::PaxFrame
+        };
+        assert_ambiguous(&describing(&[raw_pax(data)], b""), "pkg/short", why);
+        let mut global = member("global", b'g', data);
+        global.extend(dir("pkg/"));
+        assert_refused(&tarball(&[global]), None, "global", why);
+    }
+}
+
+#[test]
+fn pax_record_without_a_key_is_refused() {
+    for data in [&b"8 pathX\n"[..], b"8 sizeX\n", b"5 =a\n"] {
+        assert_ambiguous(
+            &describing(&[raw_pax(data)], b""),
+            "pkg/short",
+            Ambiguity::PaxKey,
+        );
+    }
+}
+
+#[test]
+fn newline_that_could_end_a_pax_record_is_refused() {
+    let path = record("path", b"pkg/b.txt");
+    let inner = &path[..path.len() - 1];
+    for data in [
+        record("comment", &[b"x\n", inner].concat()),
+        record("comment", &[b"x\n+", inner].concat()),
+        [record("comment", b"x\n"), path.clone()].concat(),
+        [record("comment", b"x\n"), record("size", b"0")].concat(),
+        record("comment", b"x\n\ny"),
+        record("path", b"pkg/b\nc.txt"),
+        record("size", b"0\n1"),
+        record("com\nment", b"x"),
+    ] {
+        assert_ambiguous(
+            &describing(&[raw_pax(&data)], b""),
+            "pkg/short",
+            Ambiguity::PaxNewline,
+        );
+    }
+    // A global header's record may hold none at all.
+    let global = member("global", b'g', &record("comment", b"h\nk"));
+    assert_refused(
+        &tarball(&[global, dir("pkg/")]),
+        None,
+        "global",
+        Ambiguity::PaxNewline,
+    );
+}
+
+#[test]
+fn pax_size_that_is_not_a_plain_number_is_refused() {
+    for size in [
+        "3x",
+        "4x",
+        "+4",
+        "-4",
+        " 4",
+        "4 ",
+        "0x4",
+        "4.0",
+        "",
+        "18446744073709551616",
+    ] {
+        assert_ambiguous(
+            &describing(&[pax(b'x', &[("size", size)])], b"data"),
+            "pkg/short",
+            Ambiguity::PaxSize,
+        );
+    }
+}
+
+#[test]
+fn pax_size_that_differs_from_the_header_is_refused() {
+    for (size, data) in [("3", &b"hello"[..]), ("5", b""), ("0", b"hello")] {
+        assert_ambiguous(
+            &describing(&[pax(b'x', &[("size", size)])], data),
+            "pkg/short",
+            Ambiguity::SizeDiffers,
+        );
+    }
+}
+
+#[test]
+fn header_number_that_is_not_plain_octal_is_refused() {
+    let data = header(b"pkg/a2.js", b"", b'0', 0, b"");
+    let entry = || file("pkg/a.js", &data);
+    for size in [
+        b"\x80\0\0\0\0\0\0\0\0\0\x02\0",
+        b"\t0000001000\0",
+        b"000000001000",
+        b"+0000001000\0",
+        b"0x000001000\0",
+        b"00000001008\0",
+        b"1000\x000000000",
+        b"\x0000000001000",
+        b"            ",
+        &[0; 12],
+    ] {
+        assert_ambiguous(
+            &[dir("pkg/"), sized(entry(), size)],
+            "pkg/a.js",
+            Ambiguity::Number,
+        );
+    }
+    // The checksum field, with the right sum in another spelling.
+    let sum: u32 = entry()[..148]
+        .iter()
+        .chain(&entry()[156..512])
+        .map(|byte| u32::from(*byte))
+        .sum::<u32>()
+        + 256;
+    for spelled in [
+        format!("{sum:08o}"),
+        format!("\t{sum:06o}\0"),
+        format!("+{sum:06o}\0"),
+    ] {
+        let mut entry = entry();
+        entry[148..156].copy_from_slice(spelled.as_bytes());
+        assert_ambiguous(&[dir("pkg/"), entry], "pkg/a.js", Ambiguity::Number);
+    }
+}
+
+#[test]
+fn wrong_header_checksum_is_refused() {
+    let mut entry = file("pkg/a", b"");
+    entry[300] ^= 1;
+    assert_eq!(
+        open(&[dir("pkg/"), entry]).err(),
+        Some(ArchiveError::Unreadable(
+            "member \"pkg/a\" has a wrong header checksum".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn header_that_starts_with_a_nul_is_refused() {
+    let nameless = || with(file("pkg/a.js", b"x"), 0, b"\0");
+    let why = Ambiguity::LeadingNul;
+    for extension in [pax(b'x', &[("path", "pkg/a.js")]), long_name(b"pkg/a.js")] {
+        assert_ambiguous(
+            &[
+                dir("pkg/"),
+                extension,
+                nameless(),
+                file("pkg/a/index.js", b""),
+            ],
+            "pkg/a.js",
+            why,
+        );
+    }
+    // The extension header itself.
+    let extension = with(pax(b'x', &[("path", "pkg/a.js")]), 0, b"\0");
+    assert_ambiguous(&describing(&[extension], b""), "member at byte 512", why);
+    assert_ambiguous(&[dir("pkg/"), nameless()], "member at byte 512", why);
+}
+
+#[test]
+fn gnu_long_name_with_bytes_after_its_nul_is_refused() {
+    for data in [&b"pkg/a.js\0x\nq"[..], b"pkg/a.js\0x", b"", b"\0"] {
+        let extension = member("././@LongLink", b'L', data);
+        assert_ambiguous(
+            &describing(&[extension], b""),
+            "pkg/short",
+            Ambiguity::LongName,
+        );
+    }
+}
+
+#[test]
+fn gnu_long_name_with_more_than_one_nul_is_refused() {
+    for data in [&b"pkg/a.js\0\0"[..], b"pkg/a.js\0\0\0"] {
+        let extension = member("././@LongLink", b'L', data);
+        assert_ambiguous(
+            &describing(&[extension], b""),
+            "pkg/short",
+            Ambiguity::LongName,
+        );
+    }
+}
+
+#[test]
+fn top_level_proto_file_is_refused() {
+    let why = Ambiguity::Proto;
+    assert_ambiguous(
+        &[dir("pkg/"), file("pkg/__proto__", b"")],
+        "pkg/__proto__",
+        why,
+    );
+    let extension = pax(b'x', &[("path", "pkg/__proto__")]);
+    assert_ambiguous(&describing(&[extension], b""), "pkg/__proto__", why);
+    for members in [
+        [dir("pkg/"), file("pkg/x/__proto__", b"")],
+        [dir("pkg/__proto__/"), file("pkg/__proto__/x", b"")],
+    ] {
+        assert!(open(&members).is_ok());
+    }
+}
+
+#[test]
+fn extension_header_without_a_known_magic_is_refused() {
+    for other in [V7, b"ustar\0\0\0", b"tar     "] {
+        for extension in [
+            pax(b'x', &[("path", "pkg/notes.txt")]),
+            with(long_name(b"pkg/notes.txt"), 0, b"pax\0"),
+        ] {
+            let members = [
+                dir("pkg/"),
+                magic(extension, other),
+                file("pkg/build.rs", b"fn main() {}\n"),
+            ];
+            assert_ambiguous(&members, "pax", Ambiguity::ExtensionMagic);
+        }
+        let global = magic(pax(b'g', &[("comment", "c")]), other);
+        assert_ambiguous(&[global, dir("pkg/")], "pax", Ambiguity::ExtensionMagic);
+    }
+}
+
+#[test]
+fn cargo_ok_is_refused_in_a_crate_only() {
+    for (entry, name) in [
+        (file("pkg/.cargo-ok", b"x"), "pkg/.cargo-ok"),
+        (file("pkg/.Cargo-OK", b"x"), "pkg/.Cargo-OK"),
+        (file("pkg/.cargo-ok/x", b"x"), "pkg/.cargo-ok/x"),
+        (file("pkg/d/.cargo-ok", b"x"), "pkg/d/.cargo-ok"),
+        (file("pkg/d/.cargo-ok/x", b"x"), "pkg/d/.cargo-ok/x"),
+        (dir("pkg/d/.cargo-ok/"), "pkg/d/.cargo-ok"),
+        // The Kelvin sign folds to `k`.
+        (file("pkg/.cargo-o\u{212a}", b"x"), "pkg/.cargo-o\u{212a}"),
+    ] {
+        let members = [dir("pkg/"), entry];
+        assert_refused(&tarball(&members), Some("pkg"), name, Ambiguity::CargoOk);
+        assert!(open(&members).is_ok(), "{name}");
+    }
+    assert!(open_crate(&[dir("pkg/"), file("pkg/.cargo-ok.txt", b"")]).is_ok());
+}
+
+#[test]
+fn pax_global_header_is_refused_in_a_crate_only() {
+    let members = [
+        pax(b'g', &[("comment", "0123456789abcdef")]),
+        dir("pkg/"),
+        file("pkg/a", b""),
+    ];
+    assert_refused(
+        &tarball(&members),
+        Some("pkg"),
+        "pax",
+        Ambiguity::GlobalInCrate,
+    );
+    assert!(open(&members).is_ok());
+}
+
+#[test]
+fn unusable_directory_mode_is_refused_in_a_crate_only() {
+    for (mode, why) in [
+        (b"0000000\0", Ambiguity::DirectoryMode),
+        (b"0000555\0", Ambiguity::DirectoryMode),
+        (b"0000600\0", Ambiguity::DirectoryMode),
+        (b"zzzzzzz\0", Ambiguity::Number),
+        (b"00000755", Ambiguity::Number),
+    ] {
+        for (members, name) in [
+            (
+                [
+                    dir("pkg/"),
+                    with(dir("pkg/d/"), 100, mode),
+                    file("pkg/d/a", b""),
+                ],
+                "pkg/d",
+            ),
+            (
+                [
+                    with(dir("pkg/"), 100, mode),
+                    dir("pkg/d/"),
+                    file("pkg/a", b""),
+                ],
+                "pkg",
+            ),
+        ] {
+            assert_refused(&tarball(&members), Some("pkg"), name, why);
+            assert!(open(&members).is_ok());
+        }
+    }
+    // Owner `rwx` is enough, and a file's mode does not matter.
+    let members = [
+        with(dir("pkg/"), 100, b"0000700\0"),
+        with(file("pkg/a", b""), 100, b"0000000\0"),
+        with(file("pkg/b", b""), 100, b"zzzzzzz\0"),
+    ];
+    assert!(open_crate(&members).is_ok());
+}
+
+#[test]
+fn bounds_are_exact() {
+    let path = |name: &str| describing(&[pax(b'x', &[("path", name)])], b"");
+    // A component of 255 bytes, of a file or a directory.
+    for suffix in ["", "/x"] {
+        let at = format!("pkg/{}{suffix}", "c".repeat(255));
+        assert!(open(&path(&at)).is_ok());
+        assert!(open_crate(&path(&at)).is_ok());
+        let over = format!("pkg/{}{suffix}", "c".repeat(256));
+        assert_ambiguous(&path(&over), &over, Ambiguity::ComponentTooLong);
+    }
+    // A name of 512 bytes, its top directory included.
+    let at = format!("pkg/{}{}", "dir/".repeat(126), "abcd");
+    assert_eq!(at.len(), 512);
+    assert!(open(&path(&at)).is_ok());
+    assert!(open_crate(&path(&at)).is_ok());
+    let over = format!("{at}e");
+    assert_ambiguous(&path(&over), &over, Ambiguity::NameTooLong);
+    // An extension header of one mebibyte.
+    let filled = |length: usize| {
+        let value = "v".repeat(length - "1048576 comment=\n".len());
+        let extension = pax(b'x', &[("comment", &value)]);
+        assert_eq!(extension.len(), 512 + length.next_multiple_of(512));
+        describing(&[extension], b"")
+    };
+    assert!(open(&filled(1024 * 1024)).is_ok());
+    assert!(open_crate(&filled(1024 * 1024)).is_ok());
+    assert_ambiguous(&filled(1024 * 1024 + 1), "pax", Ambiguity::ExtensionTooLong);
+}
+
+#[test]
+fn directory_spelled_in_two_ways_is_refused() {
+    let src = |path: &str| file(&format!("pkg/{path}"), b"");
+    for (members, name) in [
+        (vec![src("Src/a.js"), src("src/b.js")], "pkg/src/b.js"),
+        (vec![src("src/b.js"), src("Src/a.js")], "pkg/Src/a.js"),
+        (vec![src("\u{e9}/a"), src("e\u{301}/b")], "pkg/e\u{301}/b"),
+        (vec![src("\u{df}/a"), src("ss/b")], "pkg/ss/b"),
+        (vec![dir("pkg/Src/"), src("src/b.js")], "pkg/src/b.js"),
+        (vec![src("src/b.js"), dir("pkg/Src/")], "pkg/Src"),
+        // This order pins the key order: `src.txt` sorts before `src/`.
+        (
+            vec![dir("pkg/Src/"), src("src.txt"), src("src/b.js")],
+            "pkg/src/b.js",
+        ),
+        (
+            vec![src("a/Deep/x"), src("a/b"), src("a/deep/y")],
+            "pkg/a/deep/y",
+        ),
+    ] {
+        assert_ambiguous(&members, name, Ambiguity::DirectorySpelling);
+    }
+    // The same directory twice, in two spellings.
+    for (first, second) in [("Src", "src"), ("\u{e9}", "e\u{301}")] {
+        let members = [
+            dir(&format!("pkg/{first}/")),
+            dir(&format!("pkg/{second}/")),
+        ];
+        for result in [open(&members), open_crate(&members)] {
+            assert_eq!(
+                result.err(),
+                Some(ArchiveError::Collision {
+                    name: format!("pkg/{second}"),
+                    other: first.to_owned(),
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn match_before_the_start_of_the_output_is_not_gzip() {
+    // A deflate match that points before the first byte, with a checksum that fits zeros there.
+    let stream = [
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xab, 0x00, 0x5e, 0x00, 0x00,
+        0x00, 0x6f, 0x57, 0xcf, 0x8f, 0x04, 0x00, 0x00, 0x00,
+    ];
+    assert!(matches!(
+        super::gunzip(&stream, 1024),
+        Err(ArchiveError::NotGzip(_))
+    ));
+}
+
+#[test]
+fn archive_without_an_end_block_is_refused() {
+    let members = [dir("pkg/"), file("pkg/a", b"x")].concat();
+    for rest in [0, 1, 511] {
+        let tar = [members.clone(), vec![0; rest]].concat();
+        for top in [None, Some("pkg")] {
+            assert_refused(&tar, top, "member at byte 1536", Ambiguity::NoEnd);
+        }
+    }
+    // One zero block is enough.
+    let tar = [members, vec![0; 512]].concat();
+    assert!(open_gz(&gz(&tar), None, &Limits::default()).is_ok());
+}
+
+#[test]
+fn gnu_long_link_is_refused() {
+    let link = member("././@LongLink", b'K', b"target\0");
+    assert_ambiguous(
+        &describing(&[link], b""),
+        "././@LongLink",
+        Ambiguity::LongLink,
+    );
+}
+
+#[test]
+fn nul_in_a_pax_path_is_refused() {
+    assert_ambiguous(
+        &describing(&[pax(b'x', &[("path", "pkg/a\0b")])], b""),
+        "pkg/a\0b",
+        Ambiguity::NulInName,
+    );
+}
+
+#[test]
+fn blank_name_is_refused_under_the_name_the_header_gives() {
+    let path = |value| pax(b'x', &[("path", value)]);
+    for (extension, entry, name, why) in [
+        (path(""), file("pkg/a", b""), "pkg/a", Unsafety::Component),
+        (path(""), dir("pkg/d"), "pkg/d", Unsafety::Component),
+        (path("/"), dir("pkg/d"), "pkg/d", Unsafety::Component),
+        (long_name(b"/"), dir("pkg/d"), "pkg/d", Unsafety::Component),
+        (path("//"), dir("pkg/d"), "pkg/d", Unsafety::Absolute),
+    ] {
+        let members = [dir("pkg/"), extension, entry];
+        for result in [open(&members), open_crate(&members)] {
+            assert_eq!(
+                result.err(),
+                Some(ArchiveError::Unsafe {
+                    name: name.to_owned(),
+                    why,
+                })
+            );
+        }
+    }
+    assert_ambiguous(
+        &[dir("pkg/"), path("/"), file("pkg/a", b"")],
+        "pkg/a",
+        Ambiguity::FileSlash,
+    );
+}
+
+#[test]
+fn lookup_with_a_nul_finds_nothing() {
+    let archive = open(&[file("pkg/a/b", b"")]).unwrap();
+    assert_eq!(archive.has("a\0b"), Ok(false));
+}
+
+#[test]
+fn member_past_the_end_is_refused() {
+    let entry = sized(file("pkg/a", b"x"), b"00000010000\0");
+    assert_eq!(
+        open(&[dir("pkg/"), entry]).err(),
+        Some(ArchiveError::Unreadable(
+            "member \"pkg/a\" lies past the end".to_owned()
+        ))
+    );
+    // The largest size the field can give.
+    let entry = sized(file("pkg/a", b"x"), b"77777777777\0");
+    assert!(matches!(
+        open(&[dir("pkg/"), entry]),
+        Err(ArchiveError::Unreadable(_))
+    ));
+}
+
+#[test]
+fn a_long_name_is_cut_in_errors() {
+    let long = "\u{e9}".repeat(201);
+    let shown = format!("{}…", "\u{e9}".repeat(200));
+    let name = || long.clone();
+    for error in [
+        ArchiveError::NotUtf8 { name: name() },
+        ArchiveError::Ambiguous {
+            name: name(),
+            why: Ambiguity::FileSlash,
+        },
+        ArchiveError::GlobalHeader {
+            name: name(),
+            key: "size".to_owned(),
+        },
+        ArchiveError::Unsafe {
+            name: name(),
+            why: Unsafety::Link,
+        },
+        ArchiveError::OutsideTop {
+            name: name(),
+            top: name(),
+        },
+        ArchiveError::Collision {
+            name: name(),
+            other: name(),
+        },
+        ArchiveError::CaseOnly {
+            other: name(),
+            path: name(),
+        },
+        ArchiveError::NoFile(name()),
+        ArchiveError::OverMemberCap {
+            path: name(),
+            cap: 1,
+        },
+    ] {
+        let text = error.to_string();
+        assert!(text.contains(&shown), "{text}");
+        assert!(!text.contains(&long), "{text}");
+    }
+    let whole = "\u{e9}".repeat(200);
+    let text = ArchiveError::NoFile(whole.clone()).to_string();
+    assert_eq!(text, format!("archive has no file {whole:?}"));
+
+    // The texts the walk writes itself.
+    let long = format!("pkg/{}", "n".repeat(250));
+    let shown = format!("pkg/{}…", "n".repeat(196));
+    let mut corrupt = file("pkg/a", b"");
+    corrupt[300] ^= 1;
+    for last in [
+        corrupt,
+        member("pkg/d", b'5', b"hidden"),
+        sized(file("pkg/a", b""), b"00000010000\0"),
+    ] {
+        let extension = long_name(long.as_bytes());
+        match open(&[dir("pkg/"), extension, last]) {
+            Err(error @ ArchiveError::Unreadable(_)) => {
+                let text = error.to_string();
+                assert!(text.contains(&shown), "{text}");
+            }
+            other => panic!("expected an unreadable archive, got {other:?}"),
+        }
+    }
+}
+
+/// An archive the reader accepts: what states its paths and sizes, its members after the
+/// manifests, and the files an installer unpacks from them.
+struct Accepted {
+    label: &'static str,
+    members: Vec<Vec<u8>>,
+    files: Vec<(String, &'static [u8])>,
+}
+
+/// One archive for each accepted way to state a path and a size, and one laid out as each packer
+/// writes it. Their top directory is `accepted-1.0.0`.
+fn accepted() -> Vec<Accepted> {
+    const TOP: &str = "accepted-1.0.0";
+    let in_top = |path: &str| format!("{TOP}/{path}");
+    let deep = format!("lib/{}/{}.js", "d".repeat(80), "f".repeat(60));
+    let case = |label, members, files: &[(&str, &'static [u8])]| Accepted {
+        label,
+        members,
+        files: files
+            .iter()
+            .map(|(path, data)| ((*path).to_owned(), *data))
+            .collect(),
+    };
+    let named = |name: &str, data: &[u8]| file(&in_top(name), data);
+    let short = |data: &[u8]| file(&in_top("placeholder/"), data);
+    // A block that a reader which lost its place would take for a header.
+    const BLOCK: &[u8] = &[b'x'; 512];
+    vec![
+        case(
+            "name fields under each magic",
+            vec![
+                named("ustar.js", b"one"),
+                magic(named("gnu.js", b"two"), GNU),
+                magic(named("none.js", b"three"), V7),
+                magic(member(&in_top("nul.js"), 0, b"four"), V7),
+                named("a\nb c.js", b"five"),
+            ],
+            &[
+                ("ustar.js", b"one"),
+                ("gnu.js", b"two"),
+                ("none.js", b"three"),
+                ("nul.js", b"four"),
+                ("a\nb c.js", b"five"),
+            ],
+        ),
+        case(
+            "ustar prefix",
+            vec![
+                [
+                    header(b"lib.js", in_top("src").as_bytes(), b'0', 1, b""),
+                    padded(b"1"),
+                ]
+                .concat(),
+                [
+                    header(b"top.js", TOP.as_bytes(), b'0', 1, b""),
+                    padded(b"2"),
+                ]
+                .concat(),
+            ],
+            &[("src/lib.js", b"1"), ("top.js", b"2")],
+        ),
+        case(
+            "pax path",
+            vec![
+                pax(b'x', &[("path", &in_top(&deep))]),
+                short(b"deep"),
+                pax(b'x', &[("mtime", "1.5"), ("path", &in_top("\u{e9}.js"))]),
+                short(b"accent"),
+                pax(b'x', &[("mtime", "1.5")]),
+                named("plain.js", b"plain"),
+            ],
+            &[
+                (&deep, b"deep"),
+                ("\u{e9}.js", b"accent"),
+                ("plain.js", b"plain"),
+            ],
+        ),
+        case(
+            "GNU long name with and without its NUL",
+            vec![
+                magic(long_name(in_top(&deep).as_bytes()), GNU),
+                magic(short(b"deep"), GNU),
+                magic(
+                    member("././@LongLink", b'L', in_top("bare.js").as_bytes()),
+                    GNU,
+                ),
+                magic(short(b"bare"), GNU),
+            ],
+            &[(&deep, b"deep"), ("bare.js", b"bare")],
+        ),
+        case(
+            "directories by each name",
+            vec![
+                dir(&in_top("")),
+                dir(&in_top("plain")),
+                named("plain/a.js", b"1"),
+                pax(b'x', &[("path", &in_top("pax/"))]),
+                dir(&in_top("short")),
+                named("pax/a.js", b"2"),
+                long_name(in_top("gnu/").as_bytes()),
+                dir(&in_top("short")),
+                named("gnu/a.js", b"3"),
+            ],
+            &[("plain/a.js", b"1"), ("pax/a.js", b"2"), ("gnu/a.js", b"3")],
+        ),
+        case(
+            "size field spellings",
+            vec![
+                sized(named("zeros.js", BLOCK), b"00000001000\0"),
+                sized(named("space.js", BLOCK), b"00000001000 "),
+                sized(named("both.js", BLOCK), b"0000001000 \0"),
+                sized(named("lead.js", BLOCK), b"      1000 \0"),
+                sized(named("nuls.js", BLOCK), b"1000\0\0\0\0\0\0\0\0"),
+                sized(named("spaces.js", BLOCK), b"1000        "),
+                named("empty.js", b""),
+                named("one.js", b"1"),
+            ],
+            &[
+                ("zeros.js", BLOCK),
+                ("space.js", BLOCK),
+                ("both.js", BLOCK),
+                ("lead.js", BLOCK),
+                ("nuls.js", BLOCK),
+                ("spaces.js", BLOCK),
+                ("empty.js", b""),
+                ("one.js", b"1"),
+            ],
+        ),
+        case(
+            "as npm pack writes",
+            vec![
+                [
+                    with(
+                        pax(
+                            b'x',
+                            &[
+                                ("path", &in_top(&deep)),
+                                ("mtime", "499162500"),
+                                ("size", "512"),
+                            ],
+                        ),
+                        0,
+                        b"PaxHeader/f.js",
+                    ),
+                    named("f.js", BLOCK),
+                ]
+                .concat(),
+                named("index.js", b"module.exports = 1;\n"),
+            ],
+            &[(&deep, BLOCK), ("index.js", b"module.exports = 1;\n")],
+        ),
+        case(
+            "as the macOS tar writes",
+            vec![
+                dir(&in_top("")),
+                member(
+                    "PaxHeader/b.txt",
+                    b'x',
+                    &[
+                        record("mtime", b"1765843200.123456789"),
+                        record("LIBARCHIVE.xattr.com.apple.provenance", b"AQIAkEMKiuU2dHc"),
+                        record(
+                            "SCHILY.xattr.com.apple.provenance",
+                            b"\x01\x02\x00\x90\x43\x0a\x8a\xe5\x36\x74\x77",
+                        ),
+                        record("path", in_top("b.txt").as_bytes()),
+                    ]
+                    .concat(),
+                ),
+                named("a.txt", b"hello"),
+            ],
+            &[("b.txt", b"hello")],
+        ),
+    ]
+}
+
+/// The archive of `case`, with the manifests both installers need before its members.
+fn accepted_tar(case: &Accepted) -> Vec<u8> {
+    let mut members = vec![
+        file("accepted-1.0.0/Cargo.toml", ACCEPTED_TOML),
+        file("accepted-1.0.0/package.json", ACCEPTED_JSON),
+    ];
+    members.extend(case.members.iter().cloned());
+    tarball(&members)
+}
+
+const ACCEPTED_TOML: &[u8] =
+    b"[package]\nname = \"accepted\"\nversion = \"1.0.0\"\n[lib]\npath = \"Cargo.toml\"\n";
+const ACCEPTED_JSON: &[u8] = b"{\"name\":\"accepted\",\"version\":\"1.0.0\"}";
+
+/// The files each case lists are what pnpm 10.12.1 and Cargo 1.99 and 1.87 unpacked from the same
+/// archive.
+#[test]
+fn accepted_forms_match_the_installers() {
+    for case in accepted() {
+        let gzipped = gz(&accepted_tar(&case));
+        for top in [None, Some("accepted-1.0.0")] {
+            let archive = open_gz(&gzipped, top, &Limits::default())
+                .unwrap_or_else(|error| panic!("{}: {error}", case.label));
+            let mut expected = vec![
+                ("Cargo.toml".to_owned(), ACCEPTED_TOML),
+                ("package.json".to_owned(), ACCEPTED_JSON),
+            ];
+            expected.extend(case.files.iter().cloned());
+            expected.sort();
+            let served: Vec<(String, &[u8])> = archive
+                .index
+                .files
+                .keys()
+                .map(|path| (path.clone(), archive.read(path).unwrap()))
+                .collect();
+            assert_eq!(served, expected, "{}", case.label);
+        }
+    }
 }
