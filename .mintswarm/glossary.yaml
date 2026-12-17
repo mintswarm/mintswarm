@@ -2262,3 +2262,30 @@ terms:
     see: ["frame", "call site"]
     not: ["call occurrence", "call path"]
     refs: ["docs/architecture/pipelines.md#the-check-tool"]
+
+  - term: "continued grant"
+    definition: >-
+      A lease that a console session receives in the transaction that completes its job, on a
+      runner job of the same work item that is ready, that nothing blocks and that no live
+      runner fits.
+    kind: "project"
+    see: ["lease", "session executor", "directive"]
+    not: ["continuation"]
+    refs: ["docs/architecture/job-queue.md"]
+    symbols: ["ContinueFor"]
+
+  - term: "suspended job"
+    definition: >-
+      A job whose attempt stopped to wait for an interaction job: it holds no lease, keeps its
+      attempts and last executor, and is ready again once nothing blocks it.
+    kind: "project"
+    see: ["interaction job", "blocking edge", "lease"]
+    refs: ["docs/architecture/job-queue.md"]
+
+  - term: "exhausted job"
+    definition: >-
+      A job whose counted failures have reached its retry limit. It stays in the job queue,
+      blocks its dependants and is not ready until its attempts are reset.
+    kind: "project"
+    see: ["job queue", "blocking edge"]
+    refs: ["docs/architecture/job-queue.md"]
