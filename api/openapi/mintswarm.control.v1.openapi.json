@@ -549,7 +549,8 @@
               "INTERACTION_KIND_ESCALATION",
               "INTERACTION_KIND_CANCELLED",
               "INTERACTION_KIND_CAPACITY",
-              "INTERACTION_KIND_PERMISSION"
+              "INTERACTION_KIND_PERMISSION",
+              "INTERACTION_KIND_HUMAN_CALL"
             ],
             "type": "string"
           },
@@ -595,7 +596,10 @@
               "JOB_KIND_PRUNE_RUNNERS",
               "JOB_KIND_PIN",
               "JOB_KIND_RECONCILE_PULL",
-              "JOB_KIND_PRIORITY_READ"
+              "JOB_KIND_PRIORITY_READ",
+              "JOB_KIND_AGENT_CALL",
+              "JOB_KIND_COMMAND_CALL",
+              "JOB_KIND_BUILTIN_CALL"
             ],
             "type": "string"
           }
@@ -1135,7 +1139,10 @@
               "JOB_KIND_PRUNE_RUNNERS",
               "JOB_KIND_PIN",
               "JOB_KIND_RECONCILE_PULL",
-              "JOB_KIND_PRIORITY_READ"
+              "JOB_KIND_PRIORITY_READ",
+              "JOB_KIND_AGENT_CALL",
+              "JOB_KIND_COMMAND_CALL",
+              "JOB_KIND_BUILTIN_CALL"
             ],
             "type": "string"
           },
@@ -2456,7 +2463,10 @@
                   "JOB_KIND_PRUNE_RUNNERS",
                   "JOB_KIND_PIN",
                   "JOB_KIND_RECONCILE_PULL",
-                  "JOB_KIND_PRIORITY_READ"
+                  "JOB_KIND_PRIORITY_READ",
+                  "JOB_KIND_AGENT_CALL",
+                  "JOB_KIND_COMMAND_CALL",
+                  "JOB_KIND_BUILTIN_CALL"
                 ],
                 "type": "string"
               },
