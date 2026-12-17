@@ -78,8 +78,9 @@ pub enum KindProjection {
     /// `implementing` while the job is the blocked job of a `children` edge (a decomposed
     /// parent's `release`), `awaiting merge` otherwise.
     Release,
-    /// Not an own job: a service job, `await_closed` (external items only), `capacity` or an
-    /// unspecified kind. The projection never reads it.
+    /// Not an own job: a service job, `await_closed` (external items only), `capacity`, an agent,
+    /// command, built-in or human call of the pipeline engine, or an unspecified kind. The
+    /// projection never reads it.
     NotProjected,
 }
 
@@ -126,6 +127,9 @@ pub const fn kind_projection(kind: Kind) -> KindProjection {
             | JobKind::ReconcilePull
             | JobKind::PriorityRead
             | JobKind::AwaitClosed
+            | JobKind::AgentCall
+            | JobKind::CommandCall
+            | JobKind::BuiltinCall
             | JobKind::Unspecified => NotProjected,
         },
         Kind::Interaction(kind) => match kind {
@@ -138,7 +142,9 @@ pub const fn kind_projection(kind: Kind) -> KindProjection {
             | InteractionKind::Escalation
             | InteractionKind::ExternalSteps
             | InteractionKind::Cancelled => Value(ESCALATED),
-            InteractionKind::Capacity | InteractionKind::Unspecified => NotProjected,
+            InteractionKind::Capacity
+            | InteractionKind::HumanCall
+            | InteractionKind::Unspecified => NotProjected,
         },
     }
 }

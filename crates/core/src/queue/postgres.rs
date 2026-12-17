@@ -28,7 +28,7 @@ use mintswarm_proto::job::claim_order::{
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::offer::offered;
-use mintswarm_proto::job::planner::executor_of;
+use mintswarm_proto::job::planner::job_executor;
 use mintswarm_proto::job::queue::{
     AssignSettings, Assigned, AttemptFailure, AttemptRecord, Coalesced, Completed, ContinueFor,
     Edge, EdgeEnd, Expired, Expiry, Fenced, HeldRenewal, Holder, Job, JobFence, JobQueue, JobScope,
@@ -526,7 +526,7 @@ impl PgJobQueue {
         };
         let listed = &row.listed;
         let found = listed.job.executor == Executor::Runner
-            && executor_of(listed.job.kind) == Executor::Runner
+            && job_executor(&listed.job) == Executor::Runner
             && matches!(listed.job.scope, JobScope::Item(_))
             && listed.job.status != JobStatus::Cancelled;
         if !found {

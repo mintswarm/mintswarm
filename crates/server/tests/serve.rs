@@ -1380,6 +1380,110 @@ github:
         assert_eq!(projects, ["widgets"]);
     }
 
+    #[tokio::test]
+    async fn serve_leaves_ready_calls_untaken() {
+        use mintswarm_domain::ids::{IssueNumber, ProjectId};
+        use mintswarm_proto::job::kind::Kind;
+        use mintswarm_proto::job::queue::{
+            JobQueue, NewJob, NewJobScope, NewWorkItem, ServiceScope,
+        };
+        use mintswarm_proto::job::v1::{Executor, InteractionKind, JobKind, WorkItemKind};
+
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        wait_ready(&mut serving, listen).await;
+        let queue =
+            mintswarm_core::plane::open_job_queue(db.config(), Duration::from_millis(50), |_| {})
+                .expect("the pool settings are valid")
+                .await;
+
+        let project = ProjectId("widgets".to_owned());
+        let plane_job = |kind, scope| NewJob {
+            scope,
+            kind,
+            executor: Executor::Plane,
+            requirements: serde_json::json!({}),
+            payload: serde_json::json!({}),
+            priority: 0,
+            delay: Duration::ZERO,
+            coalesce_key: None,
+        };
+        let mut jobs: Vec<NewJob> = [
+            Kind::Job(JobKind::BuiltinCall),
+            Kind::Job(JobKind::AgentCall),
+            Kind::Job(JobKind::CommandCall),
+            Kind::Interaction(InteractionKind::HumanCall),
+        ]
+        .into_iter()
+        .zip(9001..)
+        .map(|(kind, issue)| {
+            let item = NewWorkItem {
+                project: project.clone(),
+                issue: IssueNumber(issue),
+                kind: WorkItemKind::Implementation,
+                parent: None,
+            };
+            plane_job(kind, NewJobScope::Item(item))
+        })
+        .collect();
+        // A take goes by priority, `open_since` and id, so a call with a handler would be taken
+        // no later than this job, which `serve` always has a handler for.
+        jobs.push(plane_job(
+            Kind::Job(JobKind::Replan),
+            NewJobScope::Service(ServiceScope {
+                project: project.clone(),
+                issue: Some(IssueNumber(9001)),
+            }),
+        ));
+        let mut calls: Vec<i64> = queue
+            .insert(jobs, Vec::new())
+            .await
+            .expect("the jobs are stored")
+            .iter()
+            .map(|id| id.0.parse().expect("a decimal id"))
+            .collect();
+        let replan = calls.pop().expect("the replan job");
+
+        let (client, connection) = db.config().connect(NoTls).await.expect("a connection");
+        tokio::spawn(connection);
+        let started = Instant::now();
+        while client
+            .query_opt("SELECT 1 FROM mintswarm.jobs WHERE id = $1", &[&replan])
+            .await
+            .expect("the jobs read")
+            .is_some()
+        {
+            assert!(
+                started.elapsed() < READY_WITHIN,
+                "serve completes the replan job within {READY_WITHIN:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        for call in calls {
+            let row = client
+                .query_one(
+                    "SELECT kind, status, attempts, lease_epoch FROM mintswarm.jobs WHERE id = $1",
+                    &[&call],
+                )
+                .await
+                .expect("the call is still stored");
+            let kind: &str = row.get(0);
+            assert_eq!(
+                (
+                    row.get::<_, &str>(1),
+                    row.get::<_, i32>(2),
+                    row.get::<_, i64>(3)
+                ),
+                ("JOB_STATUS_OPEN", 0, 0),
+                "{kind} is left untaken"
+            );
+        }
+    }
+
     /// Stores a job-log row of the plane job `job`, which the queue does not hold, and gives its
     /// `item_seq`.
     async fn append_job_row(db: &pg::TestDatabase, job: i64) -> String {

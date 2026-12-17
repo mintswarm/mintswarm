@@ -442,7 +442,8 @@ fn full_view(view: i32, full: bool) -> bool {
 
 /// The class a job of `kind` belongs to: interaction for an interaction kind, stage for a
 /// stage kind, service for the kinds that may lack a work item and for `effect` and
-/// `interpret`, and step for every other kind, the landing steps, waits and pins included.
+/// `interpret`, and step for every other kind, the landing steps, waits, pins and the engine's
+/// agent, command and built-in calls included.
 fn job_class(kind: Kind) -> pb::JobClass {
     match kind {
         Kind::Interaction(_) => pb::JobClass::Interaction,

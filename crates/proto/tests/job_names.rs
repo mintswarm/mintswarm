@@ -121,6 +121,21 @@ fn kind_reads_back_every_stored_name() {
 }
 
 #[test]
+fn the_call_kinds_read_back_by_name() {
+    for (name, kind) in [
+        ("JOB_KIND_AGENT_CALL", Kind::Job(JobKind::AgentCall)),
+        ("JOB_KIND_COMMAND_CALL", Kind::Job(JobKind::CommandCall)),
+        ("JOB_KIND_BUILTIN_CALL", Kind::Job(JobKind::BuiltinCall)),
+        (
+            "INTERACTION_KIND_HUMAN_CALL",
+            Kind::Interaction(InteractionKind::HumanCall),
+        ),
+    ] {
+        assert_eq!(Kind::from_str_name(name), Some(kind), "{name}");
+    }
+}
+
+#[test]
 fn package_holds_only_the_vocabulary() {
     let (messages, enums) = job_file();
     assert_eq!(messages, 0, "job.proto defines no messages");

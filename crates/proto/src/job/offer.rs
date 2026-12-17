@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use mintswarm_domain::queue::Retries;
 
 use crate::job::assignment::Requirements;
-use crate::job::planner::executor_of;
+use crate::job::planner::job_executor;
 use crate::job::queue::{Job, JobScope};
 use crate::job::v1::Executor;
 
@@ -26,7 +26,8 @@ pub const SESSION_HARNESS: &str = "claude";
 ///
 /// A job is offered when:
 ///
-/// - its kind is taken by a runner ([`executor_of`]) and it belongs to a work item;
+/// - it is taken by a runner, by its kind or, for a built-in call, by the executor stored with it
+///   ([`job_executor`]), and it belongs to a work item;
 /// - `capacity_only` holds, and it is ready as [`Job::ready`] judges it with that edge left
 ///   out: `open` or `failed`, not refused, with retries left, its work item not paused and its
 ///   `not_before` passed;
@@ -41,7 +42,7 @@ pub fn offered(
     retries: Retries,
     now: SystemTime,
 ) -> Option<Requirements> {
-    if executor_of(job.kind) != Executor::Runner || !matches!(job.scope, JobScope::Item(_)) {
+    if job_executor(job) != Executor::Runner || !matches!(job.scope, JobScope::Item(_)) {
         return None;
     }
     if !capacity_only || !job.ready(false, paused, retries, now) {
@@ -189,6 +190,51 @@ mod tests {
         plane.kind = Kind::Job(JobKind::Land);
         plane.executor = Executor::Plane;
         assert!(!offers(&plane), "a plane kind");
+    }
+
+    /// [`job`] as a job of `kind` stored with `executor`.
+    fn call(kind: JobKind, executor: Executor) -> Job {
+        Job {
+            kind: Kind::Job(kind),
+            executor,
+            ..job(json!({}))
+        }
+    }
+
+    #[test]
+    fn a_ready_agent_or_command_call_is_offered() {
+        assert!(offers(&call(JobKind::AgentCall, Executor::Runner)));
+        assert!(offers(&call(JobKind::CommandCall, Executor::Runner)));
+    }
+
+    #[test]
+    fn a_built_in_call_is_offered_by_its_stored_executor() {
+        assert!(offers(&call(JobKind::BuiltinCall, Executor::Runner)));
+        for executor in [Executor::Plane, Executor::External, Executor::Interactive] {
+            assert!(!offers(&call(JobKind::BuiltinCall, executor)), "{executor}");
+        }
+    }
+
+    #[test]
+    fn a_runner_built_in_call_keeps_the_other_conditions() {
+        let ready = call(JobKind::BuiltinCall, Executor::Runner);
+        assert!(
+            offered(&ready, true, true, RETRIES, now()).is_none(),
+            "paused"
+        );
+        assert!(
+            offered(&ready, false, false, RETRIES, now()).is_none(),
+            "another blocker"
+        );
+        let mut waiting = ready.clone();
+        waiting.not_before = now() + Duration::from_secs(1);
+        assert!(!offers(&waiting), "in backoff");
+        let mut service = ready;
+        service.scope = JobScope::Service(ServiceScope {
+            project: ProjectId("p".to_owned()),
+            issue: None,
+        });
+        assert!(!offers(&service), "no work item");
     }
 
     #[test]

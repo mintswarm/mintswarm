@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations::{self, ApplyError};
-use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
+use mintswarm_core::queue::{JobReads, JobSelect, PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
@@ -954,6 +954,57 @@ async fn every_kind_round_trips_through_an_insert_and_a_take() {
         }
         assert_eq!(taken.job.payload, json!({"n": index + 1}));
     }
+}
+
+#[tokio::test]
+async fn call_kinds_keep_the_executor_they_are_given() {
+    let (_db, queue, _admin) = setup().await;
+    let calls = [
+        (Kind::Job(JobKind::AgentCall), Executor::Runner),
+        (Kind::Job(JobKind::CommandCall), Executor::Runner),
+        (Kind::Job(JobKind::BuiltinCall), Executor::Plane),
+        (Kind::Job(JobKind::BuiltinCall), Executor::Runner),
+        (Kind::Job(JobKind::BuiltinCall), Executor::External),
+        (
+            Kind::Interaction(InteractionKind::HumanCall),
+            Executor::Interactive,
+        ),
+    ];
+    let jobs = calls
+        .iter()
+        .zip(1..)
+        .map(|((kind, executor), issue)| NewJob {
+            kind: *kind,
+            executor: *executor,
+            ..plane_job(issue, JobKind::Implement)
+        })
+        .collect();
+    let inserted = queue.insert(jobs, vec![]).await.unwrap();
+    let mut expected: Vec<(i64, Kind, Executor)> = inserted
+        .iter()
+        .zip(calls)
+        .map(|(id, (kind, executor))| (key(id), kind, executor))
+        .collect();
+
+    for &(id, kind, executor) in &expected {
+        let read = queue.jobs(&JobSelect::One(id)).await.unwrap();
+        let [row] = read.rows.as_slice() else {
+            panic!("one {kind} job: {read:?}");
+        };
+        assert_eq!((row.job.kind, row.job.executor), (kind, executor));
+    }
+    let project = JobSelect::Project(ProjectId(PROJECT.into()));
+    let mut listed: Vec<(i64, Kind, Executor)> = queue
+        .jobs(&project)
+        .await
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| (key(&row.job.id), row.job.kind, row.job.executor))
+        .collect();
+    listed.sort_by_key(|(id, ..)| *id);
+    expected.sort_by_key(|(id, ..)| *id);
+    assert_eq!(listed, expected);
 }
 
 #[tokio::test]
@@ -3835,14 +3886,29 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                           attempt, lease_epoch, executor, started_at, ended_at, outcome) \
                           VALUES ($1, $2, 1, $3, 'a', 1, 'plane:x', now(), now(), \
                           'ATTEMPT_OUTCOME_KIND_SUCCEEDED') RETURNING id";
-    // The job kinds `reconcile_pull` and `priority_read` and the interaction kind `permission`
-    // postdate the job kind names migration, which has no old name for them.
+    // The job kinds `reconcile_pull`, `priority_read`, `agent_call`, `command_call` and
+    // `builtin_call` and the interaction kinds `permission` and `human_call` postdate the job kind
+    // names migration, which has no old name for them.
     let kinds: Vec<Kind> = specified::<JobKind>()
-        .filter(|kind| !matches!(kind, JobKind::ReconcilePull | JobKind::PriorityRead))
+        .filter(|kind| {
+            !matches!(
+                kind,
+                JobKind::ReconcilePull
+                    | JobKind::PriorityRead
+                    | JobKind::AgentCall
+                    | JobKind::CommandCall
+                    | JobKind::BuiltinCall
+            )
+        })
         .map(Kind::Job)
         .chain(
             specified::<InteractionKind>()
-                .filter(|kind| !matches!(kind, InteractionKind::Permission))
+                .filter(|kind| {
+                    !matches!(
+                        kind,
+                        InteractionKind::Permission | InteractionKind::HumanCall
+                    )
+                })
                 .map(Kind::Interaction),
         )
         .collect();
