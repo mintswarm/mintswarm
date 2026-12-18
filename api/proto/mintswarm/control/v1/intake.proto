@@ -48,7 +48,9 @@ import "mintswarm/watch/v1/github.proto";
 // `TICKET_INVALID`, `FAILED_PRECONDITION`: the draft has findings. The status
 // carries them as a `ValidateTicketResponse` detail beside the `ErrorInfo`,
 // with `draft` unset: the details travel in a response trailer, whose size
-// clients limit, and the client's `etag` was current, so it has the draft.
+// clients limit, and the client's `etag` was current, so it has the draft. The
+// detail holds the findings in order up to 8,192 bytes encoded, a prefix of
+// them when they do not all fit; `ValidateTicket` answers them all.
 //
 // `ETAG_STALE`, `ABORTED`: the `etag` is not the draft's current one. The
 // client reads the draft with `ValidateTicket`.
@@ -57,7 +59,9 @@ import "mintswarm/watch/v1/github.proto";
 // required and missing, or that holds a value the plane cannot store; the
 // metadata's `field` names it. It includes text longer than the tracker
 // accepts: a title, with `title` as the `field`, or sections that together
-// make a body, with `body`.
+// make a body, with `body`. It includes the plane's caps too: more than 64
+// `components`, `labels` or `blocked_by` entries, or a `kind`, a component or
+// a label longer than 256 code points, with that field as the `field`.
 //
 // `PAGE_SIZE_INVALID`, `INVALID_ARGUMENT`: a negative `page_size`.
 //
@@ -277,6 +281,15 @@ message TicketFinding {
   //
   // `ISSUE_UNKNOWN`, on `parent` or `blocked_by`: an issue number with no full
   // row in the project's work-item DAG.
+  //
+  // `TEXT_RESERVED`, on `problem`, `suggested_approach`, `non_goals` or
+  // `acceptance_criteria`: the section holds a line that opens
+  // `<!-- mintswarm:` once trimmed, or an ATX heading whose text starts with
+  // `Decision` in any ASCII case, fenced or not; such lines mark the keeper's
+  // records. A section has at most one finding for each of the two.
+  //
+  // `LABEL_RESERVED`, on `labels`: an extra label equal to one of the project's
+  // trusted labels, `tracker.ingest.trusted.labels`, in any ASCII case.
   string reason = 2;
   // The problem in words, for a person.
   string message = 3;
@@ -308,7 +321,9 @@ message Ticket {
 //
 // A title longer than the tracker accepts is `REQUEST_INVALID` with `title` as
 // the metadata's `field`, and sections that together make a body longer than
-// the tracker accepts are `REQUEST_INVALID` with `body`.
+// the tracker accepts are `REQUEST_INVALID` with `body`. More than 64
+// `components`, `labels` or `blocked_by` entries, or a `kind`, a component or a
+// label longer than 256 code points, is `REQUEST_INVALID` with that field.
 message DraftTicketRequest {
   // The project to create a draft in, `projects/{project}`; empty on an
   // update. The ticket's parent issue is `parent_issue`.
