@@ -172,7 +172,7 @@ Each also has a `_FILE` form, such as `MINTSWARM_DATABASE_PASSWORD_FILE`, that n
 
 ### Running it with compose
 
-The root `compose.yaml` runs `serve` as the service `serve`, against the compose `postgres`, and an ngrok agent forwarding its endpoint to it as the service `ngrok`. Both restart unless stopped, so they come back after a crash, a lost leader lock, a Docker restart or the machine waking. Docker with Compose v2.24 or later and BuildKit is needed.
+The root `compose.yaml` runs `serve` as the service `serve`, against the compose `postgres`, and an ngrok agent forwarding its endpoint to it as the service `ngrok`. All three, `serve`, `ngrok` and `postgres`, restart unless stopped, so they come back after a crash, a Docker restart or the machine waking, and `serve` after a lost leader lock too. Docker with Compose v2.24 or later and BuildKit is needed.
 
 - **The command.** `serve` runs with `--config /home/msw/.config/mintswarm/serve.yaml`, `--api-listen 0.0.0.0:8788`, `--log /var/log/mintswarm/webhooks.jsonl`, `--secret-env MSW_KEEPER_WEBHOOK_SECRET` and the keeper's and the bee's bot logins as `--self-login`. Compose sets `listen` and the database through `MINTSWARM_LISTEN=0.0.0.0:8787` and `MINTSWARM_DATABASE_URL`, which names the compose `postgres`.
 - **Ports.** The API listener, `8788`, and the development runner, `7443`, are published on the host's `127.0.0.1` only, since nothing checks who calls them. `listen`, `8787`, is not published: only ngrok reaches it. Through the tunnel, `/healthz` and `/readyz` are reachable along with the webhook paths; they tell only whether `serve` is live and ready.
