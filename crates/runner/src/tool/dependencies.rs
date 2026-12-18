@@ -14,7 +14,7 @@
 //! a plan's footprint declares, from the registries over the transport, with a bounded walk of
 //! their dependency data, the same advisory source and rule, for the plan approval.
 //!
-//! [`archive`] is the bounded in-memory reader for crate and npm tarballs that [`prefetch`] reads
+//! [`archive`] is the bounded streaming reader for crate and npm tarballs that [`prefetch`] reads
 //! packages through.
 //!
 //! [`transport`] is the dependency transport, the only HTTP client of every module in this tree:
