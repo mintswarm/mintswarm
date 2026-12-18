@@ -244,7 +244,7 @@ pub struct ProgramCall {
     /// What depends on the call list it runs in, once per such list, sorted by their canonical
     /// bytes.
     pub places: Vec<ProgramPlace>,
-    /// The called action's substituted instance; `None` for a built-in and for a cut call.
+    /// The called action's substituted instance; `None` for a built-in.
     pub action: Option<Action>,
     /// The resolved mode and threshold of a `check_verdict` call; `None` for any other call.
     pub verdict: Option<ProgramVerdict>,
@@ -415,6 +415,9 @@ impl CompiledProgram {
         for held in ir.table.held.values().flatten() {
             collect_calls(held, &mut expanded);
         }
+        // Phase 3 cuts a call only in definitions that phase 6 refuses, and the substituted site
+        // decides the instance, so every expanded call with one path and site holds the same
+        // one, and the first match is enough.
         let instance = |path: &CallPath, site: &CallSite| {
             expanded
                 .iter()
