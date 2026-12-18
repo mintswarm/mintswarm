@@ -82,6 +82,11 @@ Checks:
   fence of a stage, implement.md's address example included; no stage definition
   and no rendered agent in .claude/agents/ has a fence around a `markdown`
   opener;
+- the plan, design and decompose stages each include the `address-artefact`
+  fragment and hold exactly one worked example, not their last, whose last
+  `## ` section is `## Address round <n>`; it is saved with its kind
+  (`plan`, `design`, `decomposition`), and the fragment says that the round
+  adds no question and that `left` is allowed only below `pipeline.clear`;
 - a missing or bad --round, refused with the usage and exit 2;
 - exit 2 with its exact line, empty stdout and nothing written, when INPUT
   is missing, a directory, under a regular file, not UTF-8 (in both modes)
@@ -597,6 +602,12 @@ def worked_example(lines):
     return examples[-1] if examples else None
 
 
+def last_section(example):
+    """The last `## ` heading of a worked example, "" when it has none."""
+    headings = [line for line in example.split("\n") if line.startswith("## ")]
+    return headings[-1] if headings else ""
+
+
 def wrapped_openers(lines):
     """The line numbers of `markdown` openers inside another fence."""
     found, open_ = [], None
@@ -642,6 +653,24 @@ class WorkedExamples(Harness):
         proc = self.run_script("--text", str(self.reply_file(address[0], "address.txt")), str(out))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("responses:", out.read_text(encoding="utf-8"))
+
+    def test_the_artefact_address_examples_are_saved(self):
+        fragment = (STAGE_DIR / "fragments" / "address-artefact.md").read_text(encoding="utf-8")
+        self.assertIn("an address round adds no question", fragment)
+        self.assertIn("`left` is allowed only for findings below `pipeline.clear`", fragment)
+        for stage, kind in (("plan", "plan"), ("design", "design"), ("decompose", "decomposition")):
+            with self.subTest(stage=stage):
+                text = (STAGE_DIR / f"{stage}.md").read_text(encoding="utf-8")
+                self.assertIn("address-artefact", includes(text))
+                examples = worked_examples(text.split("\n"))
+                address = [e for e in examples if last_section(e).startswith("## Address round ")]
+                self.assertEqual(len(address), 1, f"{stage}.md: address examples")
+                self.assertRegex(last_section(address[0]), r"^## Address round [0-9]+$")
+                self.assertIsNot(address[0], examples[-1], f"{stage}.md: the address example is the last fence")
+                out = self.dir / f"address-{stage}" / f"{kind}.md"
+                proc = self.run_script("--text", str(self.reply_file(address[0], f"address-{stage}.txt")), str(out))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(f"\nartefact: {kind}\n", out.read_text(encoding="utf-8"))
 
     def test_no_wrapper_fence(self):
         files = stage_files() + sorted(AGENT_DIR.glob("msw-*.md"))
