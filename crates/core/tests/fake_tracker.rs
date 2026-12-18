@@ -19,7 +19,8 @@ use mintswarm_domain::tracker::{
     CheckState, CheckSuite, CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits,
     Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue, IssueType, Issues, Link,
     LinkKind, Links, Login, MergeOutcome, Merged, Merges, ParentIssue, PullDetail, Reactions,
-    RepoRole, RequestedReviewers, Review, ReviewComment, ReviewThread, Reviews, Statuses, SubItem,
+    RepoRole, RequestedReviewers, Review, ReviewComment, ReviewRequests, ReviewThread, Reviews,
+    Statuses, SubItem,
 };
 use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
@@ -1740,4 +1741,43 @@ async fn a_label_add_after_a_create_can_be_made_to_fail() {
     let read = fake.read_issue(filed.number, None).await.unwrap();
     assert!(!read.issue.labels.contains(&"late".to_owned()));
     assert_eq!(fake.writes().len(), 1, "only the create was written");
+}
+
+#[tokio::test]
+async fn a_review_request_adds_the_logins_once_and_records_every_call() {
+    let fake = with_pull();
+    fake.set_requested_reviewers(
+        &PR,
+        RequestedReviewers {
+            users: vec![Login("Maintainer".into())],
+            teams: vec!["reviewers".into()],
+            bots: Vec::new(),
+        },
+    );
+    let logins = vec![Login("maintainer".into()), Login("alice".into())];
+    fake.request_reviewers(PR, logins.clone()).await.unwrap();
+    fake.request_reviewers(PR, logins.clone()).await.unwrap();
+    assert_eq!(
+        fake.read_requested_reviewers(PR).await,
+        Ok(RequestedReviewers {
+            users: vec![Login("Maintainer".into()), Login("alice".into())],
+            teams: vec!["reviewers".into()],
+            bots: Vec::new(),
+        })
+    );
+    let request = FakeWrite::RequestReview { pr: PR, logins };
+    assert_eq!(fake.writes(), [request.clone(), request]);
+}
+
+#[tokio::test]
+async fn a_review_request_on_an_unseeded_pull_is_no_such_pull() {
+    let fake = fake();
+    let result = fake
+        .request_reviewers(PR, vec![Login("alice".into())])
+        .await;
+    assert!(
+        matches!(result, Err(FakeTrackerError::NoSuchPull { .. })),
+        "{result:?}"
+    );
+    assert!(fake.writes().is_empty());
 }

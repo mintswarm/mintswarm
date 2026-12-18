@@ -28,8 +28,8 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
     CommentReads, Comments, Cursor, Fields, IssueType, Issues, Links, Login, MergeOutcome, Merged,
-    Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers, ReviewApprovals, ReviewThread,
-    Reviews, Statuses, SubItem, ThreadWrites,
+    Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers, ReviewApprovals, ReviewRequests,
+    ReviewThread, Reviews, Statuses, SubItem, ThreadWrites,
 };
 use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
@@ -2438,4 +2438,63 @@ async fn keeper_filers_file_in_each_projects_tracked_repository() {
     );
     let body: Value = serde_json::from_str(&github.requests()[2].body).unwrap();
     assert_eq!(body["type"], "Task", "the filer maps kinds as it was given");
+}
+
+/// GitHub's answer to a review request naming `logins` as requested.
+fn requested_answer(logins: &[&str]) -> String {
+    serde_json::json!({
+        "number": 400,
+        "requested_reviewers": logins
+            .iter()
+            .map(|login| serde_json::json!({ "login": login, "type": "User" }))
+            .collect::<Vec<_>>(),
+        "requested_teams": [],
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn a_review_request_posts_the_logins_with_a_review_token_of_its_own() {
+    let responder = Responder::start().await;
+    responder.reply(201, requested_answer(&["Alice", "bob"]));
+    responder.reply(201, requested_answer(&["Alice", "bob"]));
+    let (tracker, asked) = recording_tracker(&responder);
+    let logins = vec![Login("alice".to_owned()), Login("bob".to_owned())];
+    // A repeated request is sent again, and GitHub's case is not the one sent.
+    for _ in 0..2 {
+        tracker.request_reviewers(PR, logins.clone()).await.unwrap();
+    }
+    let asked = asked.lock().expect("poisoned").clone();
+    assert_eq!(
+        asked,
+        [ReviewWrites::permissions(), ReviewWrites::permissions()]
+    );
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_sent(
+            request,
+            "POST",
+            "/repos/acme/widgets/pulls/400/requested_reviewers",
+        );
+        let sent: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(sent, serde_json::json!({ "reviewers": ["alice", "bob"] }));
+    }
+}
+
+#[tokio::test]
+async fn a_login_the_answer_leaves_out_is_not_requested() {
+    let responder = Responder::start().await;
+    responder.reply(201, requested_answer(&["alice"]));
+    let tracker = tracker(&responder);
+    let logins = vec![Login("alice".to_owned()), Login("bob".to_owned())];
+    let error = tracker.request_reviewers(PR, logins).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            GitHubTrackerError::ReviewersNotRequested { logins }
+                if logins == &[Login("bob".to_owned())]
+        ),
+        "{error:?}"
+    );
 }

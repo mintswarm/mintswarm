@@ -4,8 +4,8 @@
 //! [`FakeTracker`] implements the capability traits the GitHub tracker does ([`Issues`], [`Links`],
 //! [`Fields`], [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
-//! [`ThreadWrites`], [`ReviewApprovals`], [`FieldHistory`] and [`Merges`]), and refuses
-//! what it does: an option the role's map does not list, a status the repository does not have, a
+//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`FieldHistory`] and [`Merges`]),
+//! and refuses what it does: an option the role's map does not list, a status the repository does not have, a
 //! comment without a key line (whatever its mark; the note marker is not needed), a CODEOWNERS read
 //! at a revision that is not a full commit id, and `fetch_ready`, which it does not support.
 //! [`Issues::set_issue_type`] sets the stored issue's type. Assignments are released by
@@ -32,7 +32,9 @@
 //! next queued change, as a host changing between the plane's reads would. A thread's reply and
 //! resolution is recorded, and resolves the seeded thread, unless the test made it refuse that
 //! thread with [`FakeTracker::refuse_thread`]. An approving review is recorded and added to the
-//! pull request's reviews, by the bot at the fake's current time. A test may make one login's
+//! pull request's reviews, by the bot at the fake's current time. A review request is recorded
+//! on every call, and adds each login not yet requested to the pull request's requested
+//! reviewers. A test may make one login's
 //! permission read fail with [`FakeTracker::fail_permission`]. Pull request reads are counted
 //! ([`FakeTracker::pull_reads`]), and a test may make a commit's check run reads fail with
 //! [`FakeTracker::fail_check_reads`].
@@ -107,7 +109,9 @@ use mintswarm_domain::tracker::{
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignee, AssignmentReason, Assignments, CloseReason,
 };
-use mintswarm_domain::tracker::{CommentReads, FieldHistory, ReviewApprovals, ThreadWrites};
+use mintswarm_domain::tracker::{
+    CommentReads, FieldHistory, ReviewApprovals, ReviewRequests, ThreadWrites,
+};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     AssignedEvent, CheckRunContent, CheckRunState, IssueList, IssueQuery, PullState, PullSummary,
@@ -170,6 +174,8 @@ pub enum FakeWrite {
         sha: RevId,
         body: String,
     },
+    /// [`ReviewRequests::request_reviewers`], recorded on every call, a repeated one included.
+    RequestReview { pr: PrNumber, logins: Vec<Login> },
     /// The issue [`Issues::create_sub_item`] filed, with what it was filed with.
     CreateIssue {
         parent: IssueNumber,
@@ -2371,6 +2377,28 @@ impl ReviewApprovals for FakeTracker {
             .writes
             .push(FakeWrite::ApproveReview { pr, sha, body });
         Ok(review)
+    }
+}
+
+impl ReviewRequests for FakeTracker {
+    /// Adds each of `logins` not yet among the seeded pull request `pr`'s requested users,
+    /// compared without regard to ASCII case, and records the write; a pull request that was
+    /// not seeded is [`FakeTrackerError::NoSuchPull`].
+    async fn request_reviewers(&self, pr: PrNumber, logins: Vec<Login>) -> Result<(), Self::Error> {
+        let mut state = self.state();
+        state.pull(&pr)?;
+        let requested = state.requested_reviewers.entry(pr.clone()).or_default();
+        for login in &logins {
+            if !requested
+                .users
+                .iter()
+                .any(|user| user.0.eq_ignore_ascii_case(&login.0))
+            {
+                requested.users.push(login.clone());
+            }
+        }
+        state.writes.push(FakeWrite::RequestReview { pr, logins });
+        Ok(())
     }
 }
 
