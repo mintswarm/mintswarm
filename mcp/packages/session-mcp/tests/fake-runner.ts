@@ -9,11 +9,12 @@
 // It takes an exclusive lock file in RUNNER_DIR, or prints the runner's lock line and exits 1;
 // serves `Status`, `ProjectFacts`, `SaveMemory` and `Recall` on RUNNER_DIR/run/tools.sock; and
 // prints the runner's ready line. Once it listens it records its start (its argv after the fake's
-// flags, its pid and version) in `starts.jsonl` under the state directory, and there too each
-// call's binding metadata. `ProjectFacts` is `UNAVAILABLE` until a `hello` file exists in the state
-// directory. On SIGTERM it removes its socket and lock and exits 0, unless told to ignore SIGTERM;
-// with a stop delay it closes its server and removes its socket at once, but keeps its lock for N
-// ms before it exits, as a daemon that is still stopping holds the runner directory's lock.
+// flags, its pid and version) in `starts.jsonl` under the state directory. It records
+// each call with its binding metadata in `calls.jsonl` there. `ProjectFacts` is `UNAVAILABLE` until
+// a `hello` file exists in the state directory. On SIGTERM it removes its socket and lock and exits 0,
+// unless told to ignore SIGTERM; with a stop delay it closes its server and removes its socket at
+// once, but keeps its lock for N ms before it exits, as a daemon that is still stopping holds the
+// runner directory's lock.
 //
 // Before it tries the lock it records its process in `launches.jsonl`, so a test also finds a fake
 // that never got the lock or never listened. `--version` prints the version and exits 0, or fails
