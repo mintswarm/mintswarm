@@ -281,6 +281,23 @@ describe("the ticket tools", () => {
     },
   );
 
+  it.each(["draft_ticket", "submit_ticket"])(
+    "%s refuses a request_id that is not a string and makes no call",
+    async (name) => {
+      const result = await on.call(name, { name: NAME, etag: "e2", request_id: 7 });
+      expect(result.isError).toBe(true);
+      expect(result.text).toMatch(/^invalid argument: /);
+      expect(fake.calls).toHaveLength(0);
+    },
+  );
+
+  it("validate_ticket makes one call on UNAVAILABLE and answers the plain error line", async () => {
+    fake.queue("validateTicket", UNAVAILABLE, UNAVAILABLE);
+    const result = await on.call("validate_ticket", { name: NAME });
+    expect(fake.callsOf("validateTicket")).toHaveLength(1);
+    expect(result).toEqual({ isError: true, text: "UNAVAILABLE: the plane is down" });
+  });
+
   it("answers an unknown argument field as invalid argument and makes no call", async () => {
     const result = await on.call("search_tickets", { no_such_field: 1 });
     expect(result.isError).toBe(true);
