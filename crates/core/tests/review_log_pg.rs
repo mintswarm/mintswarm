@@ -152,6 +152,7 @@ async fn admitted(world: &World, project: &str, issue: u64, pipeline: &str) -> R
             &NewFrame {
                 parent: None,
                 call_path: "root".into(),
+                entered_by: None,
                 state: first_state(),
             },
         )
@@ -191,6 +192,7 @@ async fn write(
         call_path: call_path.into(),
         output: output.into(),
         pass,
+        place: json!({}),
     };
     let id = world
         .runs
@@ -583,6 +585,7 @@ async fn a_round_counts_through_passes_and_frames_and_a_cap_decision_has_its_rev
             &NewFrame {
                 parent: Some(run.frame),
                 call_path: "root/2".into(),
+                entered_by: None,
                 state: first_state(),
             },
         )

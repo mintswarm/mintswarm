@@ -2,7 +2,9 @@
 //! migration, a write and a read of each, the held resets kept as given, the ownership fence
 //! refusing a stale lease epoch and telling it apart from a missing row, a revision's facts, its
 //! links and its ids in commit order, the work item's resources, the limit raised only on a grant,
-//! and pending events oldest first.
+//! and pending events oldest first. Also the ninth table, `run_results`, with its ids in commit
+//! order and the lookup by sha256, the call places that tell apart the calls of one call site, a
+//! run's closing value and how it ended.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -11,13 +13,15 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_core::job_log::PgJobLog;
 use mintswarm_core::migrations;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::runs::{
-    Counter, DocumentFacts, FrameId, FrameState, FrameStatus, Judged, JudgedRevision, LimitKey,
-    NewFrame, NewPendingEvent, NewResource, NewRevision, NewRun, OwnerKey, PgRuns, PgRunsError,
-    ProducedFacts, ResourceId, ResourceOwner, RevisionFacts, RevisionId, RevisionKey, RevisionRef,
-    RevisionRow, RunFence, RunId, SubjectKind, TriggerKind, Validity,
+    Counter, DocumentFacts, EndedBy, FrameId, FrameState, FrameStatus, Judged, JudgedRevision,
+    LimitKey, NewFrame, NewPendingEvent, NewResource, NewResult, NewRevision, NewRun, OwnerKey,
+    PgRuns, PgRunsError, ProducedFacts, ResourceId, ResourceOwner, ResultId, RevisionFacts,
+    RevisionId, RevisionKey, RevisionRef, RevisionRow, RunFence, RunId, SubjectKind, TriggerKind,
+    Validity,
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
@@ -37,6 +41,9 @@ const UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261215093645_pipeline_runs.up.sql");
 const DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261215093645_pipeline_runs.down.sql");
+/// The down file of the migration that adds `run_results` over the eight tables.
+const RUN_TABLES_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261218094106_run_tables.down.sql");
 /// The migration that adds the facts of a revision, which the review log reads.
 const FACTS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261216152253_run_revision_facts.up.sql");
@@ -120,10 +127,11 @@ async fn tables(admin: &Client) -> i64 {
         .get(0)
 }
 
-/// Every row of the eight tables, each as its table's name and its JSON, sorted.
+/// Every row of the eight tables and of `run_results`, each as its table's name and its JSON,
+/// sorted.
 async fn dump(admin: &Client) -> Vec<String> {
     let mut rows = Vec::new();
-    for table in TABLES {
+    for table in TABLES.into_iter().chain(["run_results"]) {
         for row in admin
             .query(
                 &format!("SELECT row_to_json(t)::text FROM mintswarm.{table} t"),
@@ -181,6 +189,7 @@ fn root(call_path: &str) -> NewFrame {
     NewFrame {
         parent: None,
         call_path: call_path.into(),
+        entered_by: None,
         state: first_state(),
     }
 }
@@ -201,6 +210,7 @@ fn revision(frame: FrameId, call_path: &str) -> NewRevision {
             call_path: call_path.into(),
             output: "out".into(),
             pass: 1,
+            place: json!({}),
         },
         kind: "plan".into(),
         sha256: SHA.into(),
@@ -361,6 +371,8 @@ fn hold() -> Value {
 async fn the_migration_creates_the_eight_tables_and_reverts() {
     let (_db, queue, _runs, admin) = setup().await;
     assert_eq!(tables(&admin).await, 8);
+    // `run_results` refers to `run_frames`, which the down file drops without `CASCADE`.
+    run_migration(&admin, RUN_TABLES_DOWN, "the run tables' down migration").await;
     for _ in 0..2 {
         run_migration(&admin, DOWN, "the pipeline runs' down migration").await;
         assert_eq!(tables(&admin).await, 0);
@@ -443,6 +455,7 @@ async fn frames_are_written_and_read() {
     let child = NewFrame {
         parent: Some(root),
         call_path: "root/2".into(),
+        entered_by: None,
         state: first_state(),
     };
     let child_id = runs
@@ -682,8 +695,8 @@ async fn revision_ids_sort_in_commit_order_when_the_clock_steps_back() {
         .execute(
             "INSERT INTO mintswarm.run_revisions \
              (run_id, frame_id, call_path, output, pass, kind, sha256, validity, recorded_at, \
-             revision_id) \
-             VALUES ($1, $2, 'root/ahead', 'out', 1, 'plan', $3, 'valid', now(), $4)",
+             revision_id, place) \
+             VALUES ($1, $2, 'root/ahead', 'out', 1, 'plan', $3, 'valid', now(), $4, '{}')",
             &[&first_run.0, &first_frame.0, &SHA, &stored],
         )
         .await
@@ -1373,6 +1386,7 @@ async fn fenced_writes(
                 &NewFrame {
                     parent: Some(frame),
                     call_path: format!("{call_path}/child"),
+                    entered_by: None,
                     state: first_state(),
                 },
             )
@@ -1506,6 +1520,7 @@ async fn a_missing_row_is_not_found_not_fenced() {
             &NewFrame {
                 parent: Some(missing),
                 call_path: "root/1".into(),
+                entered_by: None,
                 state: first_state(),
             },
         )
@@ -1828,4 +1843,566 @@ async fn a_project_deletion_removes_every_row() {
         .await
         .expect("the project is deleted");
     assert_eq!(dump(&admin).await, Vec::<String>::new());
+}
+
+/// A call place, as the engine would keep it: the hook `hook` of the call at `call_path`.
+fn place(call_path: &str, hook: &str) -> Value {
+    json!({"call_path": call_path, "hook": hook})
+}
+
+/// A result of `frame` at `call_path` and pass 1 that ended `ok` with outcome `done`, read
+/// nothing and made nothing.
+fn result(frame: FrameId, call_path: &str) -> NewResult {
+    NewResult {
+        frame,
+        call_path: call_path.into(),
+        pass: 1,
+        place: place(call_path, "call"),
+        job: Some(JobId("41".into())),
+        attempt: Some(AttemptId("a-1".into())),
+        status: "ok".into(),
+        outcome: Some("done".into()),
+        cause: None,
+        read: Vec::new(),
+        produced: Vec::new(),
+        made: Vec::new(),
+        facts: json!({"pushed_head": "abc"}),
+        late: false,
+    }
+}
+
+/// Grants the default key of [`ISSUE`] to `run` behind the store's back, and gives its fence.
+async fn granted(admin: &Client, run: RunId) -> RunFence {
+    let epoch: i64 = admin
+        .query_one(
+            "UPDATE mintswarm.work_item_owner SET run_id = $1, lease_epoch = lease_epoch + 1 \
+             RETURNING lease_epoch",
+            &[&run.0],
+        )
+        .await
+        .expect("the key is granted")
+        .get(0);
+    RunFence {
+        owner: item_key(ISSUE),
+        run,
+        epoch: LeaseEpoch(u64::try_from(epoch).expect("the epoch fits")),
+    }
+}
+
+#[tokio::test]
+async fn result_ids_sort_in_commit_order_when_the_clock_steps_back() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let (first_run, first, first_frame) = run_with_frame(&runs).await;
+    runs.release(&first).await.expect("the run releases");
+    let (second_run, second, second_frame) = run_with_frame(&runs).await;
+    let stored = an_hour_ahead();
+    admin
+        .execute(
+            "INSERT INTO mintswarm.run_results \
+             (result_id, run_id, frame_id, call_path, pass, place, status, facts, late, \
+             recorded_at) \
+             VALUES ($1, $2, $3, 'root/ahead', 1, '{}', 'ok', '{}', false, now())",
+            &[&stored, &first_run.0, &first_frame.0],
+        )
+        .await
+        .expect("the ahead-of-clock result is stored");
+
+    // The runs take turns: each owns the key while it records.
+    runs.release(&second).await.expect("the run releases");
+    let mut newest = ResultId(stored);
+    let mut by_run = [vec![newest], Vec::new()];
+    for turn in 0..4 {
+        let (run, frame) = if turn % 2 == 0 {
+            (first_run, first_frame)
+        } else {
+            (second_run, second_frame)
+        };
+        let fence = granted(&admin, run).await;
+        let id = runs
+            .insert_result(&fence, &result(frame, &format!("root/{turn}")))
+            .await
+            .expect("the result is recorded");
+        assert!(id > newest, "{id:?} follows {newest:?}");
+        newest = id;
+        by_run[turn % 2].push(id);
+    }
+    for (run, ids) in [(first_run, &by_run[0]), (second_run, &by_run[1])] {
+        let read: Vec<ResultId> = runs
+            .results(run)
+            .await
+            .expect("the results read")
+            .iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(&read, ids);
+    }
+}
+
+#[tokio::test]
+async fn the_latest_reader_of_a_revision_is_found_by_its_sha256() {
+    let (db, _queue, runs, _admin) = setup().await;
+    let project = ProjectId(PROJECT.into());
+    let (_, first, first_frame) = run_with_frame(&runs).await;
+    let (_, revision) = recorded(
+        &runs,
+        &first,
+        first_frame,
+        "root/1",
+        &RevisionFacts::default(),
+    )
+    .await;
+    let mut older = result(first_frame, "root/2");
+    older.read = vec![revision.id];
+    runs.insert_result(&first, &older)
+        .await
+        .expect("the result is recorded");
+    runs.release(&first).await.expect("the run releases");
+
+    // A later run of the same work item reads its own revision with the same sha256.
+    let (_, second, second_frame) = run_with_frame(&runs).await;
+    let (_, own) = recorded(
+        &runs,
+        &second,
+        second_frame,
+        "root/1",
+        &RevisionFacts::default(),
+    )
+    .await;
+    let mut newer = result(second_frame, "root/3/review");
+    newer.read = vec![own.id];
+    newer.status = "failed".into();
+    newer.outcome = None;
+    newer.late = true;
+    let newest = runs
+        .insert_result(&second, &newer)
+        .await
+        .expect("the result is recorded");
+    runs.release(&second).await.expect("the run releases");
+
+    // A run of another work item reads a revision with the same sha256 after both.
+    let (_, other) = runs
+        .admit(&new_run(ISSUE + 1, "implement"), &item_key(ISSUE + 1), None)
+        .await
+        .expect("the run is admitted")
+        .expect("the key is free");
+    let other_frame = runs
+        .insert_frame(&other, &root("root"))
+        .await
+        .expect("the frame is inserted");
+    let (_, foreign) = recorded(
+        &runs,
+        &other,
+        other_frame,
+        "root/1",
+        &RevisionFacts::default(),
+    )
+    .await;
+    let mut elsewhere = result(other_frame, "root/elsewhere");
+    elsewhere.read = vec![foreign.id];
+    runs.insert_result(&other, &elsewhere)
+        .await
+        .expect("the result is recorded");
+
+    // A new connection reads it.
+    let fresh = PgRuns::new(PgJobQueue::new(pool_on(&db)));
+    let found = fresh
+        .latest_reader(&project, IssueNumber(ISSUE), SHA)
+        .await
+        .expect("the lookup answers")
+        .expect("a result read the revision");
+    assert_eq!(found.id, newest);
+    assert_eq!(found.result.call_path, "root/3/review");
+    assert_eq!(found.result.status, "failed");
+    assert_eq!(found.result.outcome, None);
+    assert!(found.result.late);
+    assert_eq!(found.result, newer);
+    assert!(
+        fresh
+            .latest_reader(&project, IssueNumber(ISSUE), &"4".repeat(64))
+            .await
+            .expect("the lookup answers")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_result_outlives_the_pruned_job_log_of_its_attempt() {
+    let (db, _queue, runs, admin) = setup().await;
+    let (run, fence, frame) = run_with_frame(&runs).await;
+    let (_, revision) = recorded(&runs, &fence, frame, "root/1", &RevisionFacts::default()).await;
+    let mut kept = result(frame, "root/2");
+    kept.read = vec![revision.id];
+    runs.insert_result(&fence, &kept)
+        .await
+        .expect("the result is recorded");
+    // The attempt's events, aged past the retention.
+    for kind in ["started", "finished"] {
+        admin
+            .execute(
+                "INSERT INTO mintswarm.job_log \
+                 (item_seq, job_id, attempt, project_id, issue, kind, recorded_at) \
+                 VALUES (gen_random_uuid(), 41, 'a-1', $1, $2, $3, now() - interval '100 days')",
+                &[
+                    &PROJECT,
+                    &i64::try_from(ISSUE).expect("the issue fits"),
+                    &kind,
+                ],
+            )
+            .await
+            .expect("the event is stored");
+    }
+    let before = runs.results(run).await.expect("the results read");
+    let pruned = PgJobLog::new(pool_on(&db))
+        .prune(SystemTime::now(), Duration::from_secs(90 * 24 * 3600))
+        .await
+        .expect("the log prunes");
+    assert_eq!(pruned.deleted, 2);
+
+    let after = runs.results(run).await.expect("the results read");
+    assert_eq!(after, before);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].result, kept);
+    let found = runs
+        .latest_reader(&ProjectId(PROJECT.into()), IssueNumber(ISSUE), SHA)
+        .await
+        .expect("the lookup answers")
+        .expect("the result is found");
+    assert_eq!(found, before[0]);
+}
+
+#[tokio::test]
+async fn an_active_run_keeps_its_closing_value() {
+    let (db, _queue, runs, admin) = setup().await;
+    let (run, fence) = admitted(&runs, "implement").await;
+    let closing = json!({"ending": {"exit": "failed"}, "late_to": "work_item"});
+    runs.set_closing(&fence, Some(&closing))
+        .await
+        .expect("the closing value is set");
+
+    let fresh = PgRuns::new(PgJobQueue::new(pool_on(&db)));
+    let stored = fresh
+        .run(run)
+        .await
+        .expect("the run reads")
+        .expect("it is stored");
+    assert_eq!(stored.closing, Some(closing.clone()));
+    assert_eq!(stored.outcome, None);
+    assert_eq!(stored.ended_at, None);
+    assert_eq!(stored.ended_by, None);
+    let status: String = admin
+        .query_one(
+            "SELECT status FROM mintswarm.pipeline_runs WHERE run_id = $1",
+            &[&run.0],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0);
+    assert_eq!(status, "active");
+
+    // An ended run keeps the value it had, and takes no other.
+    runs.update_run(&fence, None, Some("failed"))
+        .await
+        .expect("the run ends");
+    let before = dump(&admin).await;
+    for value in [Some(&json!({"other": true})), None] {
+        assert!(matches!(
+            runs.set_closing(&fence, value).await,
+            Err(PgRunsError::NotFound)
+        ));
+        assert_eq!(dump(&admin).await, before);
+    }
+    let ended = runs
+        .run(run)
+        .await
+        .expect("the run reads")
+        .expect("it is stored");
+    assert_eq!(ended.closing, Some(closing));
+}
+
+#[tokio::test]
+async fn entered_by_and_result_places_read_back_as_given() {
+    let (db, _queue, runs, admin) = setup().await;
+    let (run, fence, parent) = run_with_frame(&runs).await;
+    let first_place = place("root/2", "call");
+    let second_place = place("root/2", "on_status.failed[0]");
+    let mut children = Vec::new();
+    for entered_by in [&first_place, &second_place] {
+        let child = NewFrame {
+            parent: Some(parent),
+            call_path: "root/2".into(),
+            entered_by: Some(entered_by.clone()),
+            state: first_state(),
+        };
+        children.push(
+            runs.insert_frame(&fence, &child)
+                .await
+                .expect("the frame is inserted"),
+        );
+    }
+    let mut results = Vec::new();
+    for place in [&first_place, &second_place] {
+        let mut recorded = result(children[0], "root/2/1");
+        recorded.place = place.clone();
+        let id = runs
+            .insert_result(&fence, &recorded)
+            .await
+            .expect("the result is recorded");
+        results.push((id, recorded));
+    }
+
+    let fresh = PgRuns::new(PgJobQueue::new(pool_on(&db)));
+    let frames = fresh.frames(run).await.expect("the frames read");
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0].id, parent);
+    assert_eq!(frames[0].entered_by, None);
+    assert_eq!(frames[1].id, children[0]);
+    assert_eq!(frames[1].entered_by, Some(first_place.clone()));
+    assert_eq!(frames[2].id, children[1]);
+    assert_eq!(frames[2].entered_by, Some(second_place.clone()));
+    let stored = fresh.results(run).await.expect("the results read");
+    assert_eq!(stored.len(), 2);
+    for (row, (id, recorded)) in stored.iter().zip(&results) {
+        assert_eq!(row.id, *id);
+        assert_eq!(row.run, run);
+        assert_eq!(&row.result, recorded);
+    }
+
+    // A root frame has no entering call.
+    runs.release(&fence).await.expect("the run releases");
+    let (_, next) = admitted(&runs, "recover").await;
+    let before = dump(&admin).await;
+    let entered_root = NewFrame {
+        entered_by: Some(first_place),
+        ..root("root")
+    };
+    assert!(matches!(
+        runs.insert_frame(&next, &entered_root).await,
+        Err(PgRunsError::Postgres(_))
+    ));
+    assert_eq!(dump(&admin).await, before);
+}
+
+/// Whether `result` is a refusal by a unique constraint.
+fn is_unique_violation<T>(result: &Result<T, PgRunsError>) -> bool {
+    matches!(
+        result,
+        Err(PgRunsError::Postgres(error)) if error.code() == Some(&SqlState::UNIQUE_VIOLATION)
+    )
+}
+
+#[tokio::test]
+async fn revisions_that_differ_only_in_place_are_kept_apart() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let (run, fence, frame) = run_with_frame(&runs).await;
+    let mut first = revision(frame, "root/1");
+    first.key.place = place("root/1", "on_outcome.done[0]");
+    let mut second = revision(frame, "root/1");
+    second.key.place = place("root/1", "on_outcome.done[1]");
+    for revision in [&first, &second] {
+        runs.insert_revision(&fence, revision, &RevisionFacts::default())
+            .await
+            .expect("the revision is recorded");
+    }
+    let stored = runs.revisions(run).await.expect("the revisions read");
+    assert_eq!(
+        stored.iter().map(|row| &row.revision).collect::<Vec<_>>(),
+        vec![&first, &second]
+    );
+
+    runs.set_validity(&fence, &first.key, Validity::Invalidated)
+        .await
+        .expect("the validity is set");
+    let stored = runs.revisions(run).await.expect("the revisions read");
+    assert_eq!(stored[0].revision.validity, Validity::Invalidated);
+    assert_eq!(stored[1].revision, second);
+
+    // A third with the first one's place has the first one's key.
+    let before = dump(&admin).await;
+    let mut again = first.clone();
+    again.validity = Validity::Valid;
+    let refused = runs
+        .insert_revision(&fence, &again, &RevisionFacts::default())
+        .await;
+    assert!(is_unique_violation(&refused), "{refused:?}");
+    assert_eq!(dump(&admin).await, before);
+}
+
+#[tokio::test]
+async fn a_reference_names_the_revision_of_its_place() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let (run, fence, frame) = run_with_frame(&runs).await;
+    let constraints: Vec<(String, String)> = admin
+        .query(
+            "SELECT conname::text, pg_get_constraintdef(oid) FROM pg_constraint \
+             WHERE conrelid = 'mintswarm.run_revisions'::regclass \
+             AND conname IN ('run_revisions_pkey', 'run_revisions_key') ORDER BY conname",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        constraints,
+        vec![
+            (
+                "run_revisions_key".to_owned(),
+                "UNIQUE (run_id, frame_id, call_path, output, pass, place)".to_owned()
+            ),
+            (
+                "run_revisions_pkey".to_owned(),
+                "PRIMARY KEY (revision_id)".to_owned()
+            ),
+        ]
+    );
+
+    let mut ids = Vec::new();
+    let mut reviews = Vec::new();
+    for hook in ["on_outcome.done[0]", "on_outcome.done[1]"] {
+        let mut review = revision(frame, "root/1/review");
+        review.key.place = place("root/1/review", hook);
+        ids.push(
+            runs.insert_revision(&fence, &review, &RevisionFacts::default())
+                .await
+                .expect("the review is recorded"),
+        );
+        reviews.push(review);
+    }
+    for (n, (review, id)) in reviews.iter().zip(&ids).enumerate() {
+        let facts = RevisionFacts::Produced(ProducedFacts {
+            responds_to: Some(reference(run, review)),
+            ..produced(DocumentFacts::None)
+        });
+        let (_, response) =
+            recorded(&runs, &fence, frame, &format!("root/1/address/{n}"), &facts).await;
+        assert_eq!(response.refers_to, Some(*id));
+    }
+}
+
+#[tokio::test]
+async fn an_engine_ending_is_told_from_an_exit_of_the_same_name() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let (exited, exit) = admitted(&runs, "implement").await;
+    runs.update_run(&exit, None, Some("failed"))
+        .await
+        .expect("the run exits");
+    runs.release(&exit).await.expect("the run releases");
+    let (ended, engine) = admitted(&runs, "implement").await;
+    let home = RunnerId("r-1".into());
+    runs.end_by_engine(&engine, Some(&home), "failed")
+        .await
+        .expect("the engine ends the run");
+
+    let exited = runs
+        .run(exited)
+        .await
+        .expect("the run reads")
+        .expect("it is stored");
+    let ended = runs
+        .run(ended)
+        .await
+        .expect("the run reads")
+        .expect("it is stored");
+    assert_eq!(exited.outcome.as_deref(), Some("failed"));
+    assert_eq!(ended.outcome.as_deref(), Some("failed"));
+    assert_eq!(exited.ended_by, Some(EndedBy::Exit));
+    assert_eq!(ended.ended_by, Some(EndedBy::Engine));
+    assert_eq!(ended.run.home_runner, Some(home));
+    assert!(ended.ended_at.is_some());
+
+    // Either ending of an ended run is refused and changes nothing.
+    let before = dump(&admin).await;
+    assert!(matches!(
+        runs.end_by_engine(&engine, None, "stopped").await,
+        Err(PgRunsError::NotFound)
+    ));
+    assert!(matches!(
+        runs.update_run(&engine, None, Some("done")).await,
+        Err(PgRunsError::NotFound)
+    ));
+    assert_eq!(dump(&admin).await, before);
+    // Setting the home runner keeps the ending.
+    runs.update_run(&engine, None, None)
+        .await
+        .expect("the home runner is cleared");
+    let kept = runs
+        .run(ended.id)
+        .await
+        .expect("the run reads")
+        .expect("it is stored");
+    assert_eq!(kept.ended_by, Some(EndedBy::Engine));
+    assert_eq!(kept.outcome.as_deref(), Some("failed"));
+}
+
+#[tokio::test]
+async fn the_new_writes_refuse_a_stale_fence() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let (_, fence, frame) = run_with_frame(&runs).await;
+    let stale = RunFence {
+        epoch: LeaseEpoch(fence.epoch.0 + 1),
+        ..fence.clone()
+    };
+    let before = dump(&admin).await;
+    let refused = [
+        (
+            "insert_result",
+            runs.insert_result(&stale, &result(frame, "root/1"))
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "set_closing",
+            runs.set_closing(&stale, Some(&json!({"exit": "done"})))
+                .await,
+        ),
+        (
+            "end_by_engine",
+            runs.end_by_engine(&stale, None, "stopped").await,
+        ),
+    ];
+    for (write, result) in refused {
+        assert!(
+            matches!(result, Err(PgRunsError::Fenced)),
+            "{write} under a stale fence gave {result:?}"
+        );
+        assert_eq!(dump(&admin).await, before, "{write}");
+    }
+
+    // Under the current fence a frame that is not the run's is not found.
+    assert!(matches!(
+        runs.insert_result(&fence, &result(FrameId(Uuid::now_v7()), "root/1"))
+            .await,
+        Err(PgRunsError::NotFound)
+    ));
+    assert_eq!(dump(&admin).await, before);
+}
+
+#[tokio::test]
+async fn results_go_with_their_project() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let (run, fence, frame) = run_with_frame(&runs).await;
+    runs.insert_result(&fence, &result(frame, "root/1"))
+        .await
+        .expect("the result is recorded");
+    assert!(
+        dump(&admin)
+            .await
+            .iter()
+            .any(|row| row.starts_with("run_results "))
+    );
+    admin
+        .execute(
+            "DELETE FROM mintswarm.projects WHERE project_id = $1",
+            &[&PROJECT],
+        )
+        .await
+        .expect("the project is deleted");
+    assert_eq!(dump(&admin).await, Vec::<String>::new());
+    assert!(
+        runs.results(run)
+            .await
+            .expect("the results read")
+            .is_empty()
+    );
 }

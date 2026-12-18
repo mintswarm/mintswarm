@@ -1,7 +1,7 @@
 //! The `_in` forms of [`PgRuns`] and [`PgPins::clear_in`], composed in one locked transaction on a
 //! real database: what commits or rolls back together, that a read sees the writes before it, that
-//! a refused retire deletes nothing, and that a run ended and released in one transaction makes
-//! way for the next. Every test takes its transactions from [`PgJobQueue::begin_locked`], ends
+//! a refused retire deletes nothing, that a run ended and released in one transaction makes way
+//! for the next, and that a recorded result commits or rolls back with the run's other writes. Every test takes its transactions from [`PgJobQueue::begin_locked`], ends
 //! each with [`LockedTx::finish`], and has a database of its own.
 
 use std::collections::BTreeMap;
@@ -21,9 +21,10 @@ use tokio_postgres::{Client, NoTls};
 
 use super::{
     Counter, DocumentFacts, FrameId, FrameRow, FrameState, FrameStatus, Judged, JudgedRevision,
-    LimitKey, NewFrame, NewPendingEvent, NewResource, NewRevision, NewRun, OwnerKey, OwnerRow,
-    PgRuns, PgRunsError, ProducedFacts, ResourceOwner, ResourceRow, RevisionFacts, RevisionKey,
-    RevisionRef, RevisionRow, RunFence, RunId, RunRow, SubjectKind, TriggerKind, Validity,
+    LimitKey, NewFrame, NewPendingEvent, NewResource, NewResult, NewRevision, NewRun, OwnerKey,
+    OwnerRow, PgRuns, PgRunsError, ProducedFacts, ResourceOwner, ResourceRow, RevisionFacts,
+    RevisionKey, RevisionRef, RevisionRow, RunFence, RunId, RunRow, SubjectKind, TriggerKind,
+    Validity,
 };
 use crate::migrations;
 use crate::pins::{ConfigRow, ItemPins, PgPins};
@@ -64,7 +65,7 @@ async fn setup() -> (TestDatabase, PgJobQueue, PgRuns, Client) {
     (db, queue, runs, admin)
 }
 
-/// Every row of the engine's eight tables, each as its table's name and its JSON, sorted.
+/// Every row of the engine's nine tables, each as its table's name and its JSON, sorted.
 async fn dump(admin: &Client) -> Vec<String> {
     let mut rows = Vec::new();
     for table in [
@@ -72,6 +73,7 @@ async fn dump(admin: &Client) -> Vec<String> {
         "run_frames",
         "frame_counters",
         "run_revisions",
+        "run_results",
         "run_resources",
         "run_limits",
         "work_item_owner",
@@ -137,6 +139,7 @@ fn new_frame(parent: Option<FrameId>, call_path: &str) -> NewFrame {
     NewFrame {
         parent,
         call_path: call_path.to_owned(),
+        entered_by: None,
         state: FrameState {
             position: 0,
             pass: 1,
@@ -164,6 +167,7 @@ fn revision(frame: FrameId, call_path: &str) -> NewRevision {
             call_path: call_path.to_owned(),
             output: "out".to_owned(),
             pass: 1,
+            place: json!({}),
         },
         kind: "plan".to_owned(),
         sha256: SHA.to_owned(),
@@ -569,4 +573,88 @@ async fn clearing_pins_commits_or_rolls_back_with_the_runs_end() {
     assert!(ended.expect("it is stored").ended_at.is_some());
     let owner = runs.owner(&item_key()).await.expect("the owner reads");
     assert_eq!(owner.expect("the row is kept").run, None);
+}
+
+#[tokio::test]
+async fn a_result_commits_or_rolls_back_with_the_runs_writes() {
+    let (_db, queue, runs, admin) = setup().await;
+    let (fence, root) = run(&queue, admit_in).await.expect("the run commits");
+    let result_of = |read| NewResult {
+        frame: root,
+        call_path: "root/1".to_owned(),
+        pass: 1,
+        place: json!({ "call_path": "root/1" }),
+        job: Some(JobId("41".to_owned())),
+        attempt: Some(AttemptId("a-1".to_owned())),
+        status: "ok".to_owned(),
+        outcome: Some("done".to_owned()),
+        cause: None,
+        read,
+        produced: Vec::new(),
+        made: Vec::new(),
+        facts: json!({ "merged": COMMIT }),
+        late: false,
+    };
+    let project = project();
+    let issue = IssueNumber(ISSUE);
+
+    let before = dump(&admin).await;
+    let refused = run(&queue, async |tx| {
+        let revision = PgRuns::insert_revision_in(
+            tx,
+            &fence,
+            &revision(root, "root/1"),
+            &RevisionFacts::default(),
+        )
+        .await?;
+        let id = PgRuns::insert_result_in(tx, &fence, &result_of(vec![revision])).await?;
+        let seen = PgRuns::results_in(tx, fence.run).await?;
+        assert_eq!(seen.iter().map(|row| row.id).collect::<Vec<_>>(), vec![id]);
+        let found = PgRuns::latest_reader_in(tx, &project, &issue, SHA).await?;
+        assert_eq!(found.map(|row| row.id), Some(id));
+        // Outside the transaction there is nothing yet.
+        assert!(runs.results(fence.run).await?.is_empty());
+        assert_eq!(
+            runs.latest_reader(&project, issue.clone(), SHA).await?,
+            None
+        );
+        // The run releases, so its next write is under a stale fence.
+        PgRuns::set_closing_in(tx, &fence, Some(&json!({ "exit": "done" }))).await?;
+        PgRuns::release_in(tx, &fence).await?;
+        PgRuns::insert_result_in(tx, &fence, &result_of(Vec::new())).await
+    })
+    .await;
+    assert!(matches!(refused, Err(PgRunsError::Fenced)), "{refused:?}");
+    assert_eq!(dump(&admin).await, before);
+
+    let (id, revision) = run(&queue, async |tx| {
+        let revision = PgRuns::insert_revision_in(
+            tx,
+            &fence,
+            &revision(root, "root/1"),
+            &RevisionFacts::default(),
+        )
+        .await?;
+        let id = PgRuns::insert_result_in(tx, &fence, &result_of(vec![revision])).await?;
+        PgRuns::set_closing_in(tx, &fence, Some(&json!({ "exit": "done" }))).await?;
+        Ok((id, revision))
+    })
+    .await
+    .expect("the result commits");
+    let stored = runs.results(fence.run).await.expect("the results read");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, id);
+    assert_eq!(stored[0].result, result_of(vec![revision]));
+    let found = runs
+        .latest_reader(&project, issue, SHA)
+        .await
+        .expect("the lookup answers");
+    assert_eq!(found, Some(stored[0].clone()));
+    let closing = runs
+        .run(fence.run)
+        .await
+        .expect("the run reads")
+        .expect("it is stored")
+        .closing;
+    assert_eq!(closing, Some(json!({ "exit": "done" })));
 }
