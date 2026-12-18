@@ -90,7 +90,11 @@ import "mintswarm/watch/v1/github.proto";
 // of the submit, whether it gets a token, reads or writes, and any answer the
 // plane cannot accept, such as an issue created without its type. It can come
 // before the submit has claimed the draft, and it does not mean that nothing
-// was filed; `ValidateTicket` answers the draft's `state`. See `SubmitTicket`.
+// was filed; `ValidateTicket` answers the draft's `state`. When the tracker
+// refused the create itself outright, nothing was filed and the draft is back
+// in `TICKET_DRAFT_STATE_DRAFT`, so the client fixes the draft or the tracker
+// and submits again. A refusal after the issue exists keeps the draft
+// `TICKET_DRAFT_STATE_SUBMITTING`, for a resume. See `SubmitTicket`.
 //
 // A server that is stopping answers `UNAVAILABLE` with no reason. A client
 // retries every `UNAVAILABLE` the same way: it sends the same call again, a
@@ -175,11 +179,17 @@ service IntakeService {
   // and any answer the plane cannot accept, such as an issue created without
   // its type; examples of the cause are a missing permission and content the
   // tracker does not accept. It can come before the submit has claimed the
-  // draft, which is then still `TICKET_DRAFT_STATE_DRAFT`. It does not mean
-  // that nothing was filed, since the failed request may be a link added after
-  // the issue was created. `ValidateTicket` answers the draft's `state`: while
-  // it is `TICKET_DRAFT_STATE_SUBMITTING` the draft cannot be changed, and
-  // while it is `TICKET_DRAFT_STATE_DRAFT` it can.
+  // draft, which is then still `TICKET_DRAFT_STATE_DRAFT`. A create the
+  // tracker refuses outright, when no issue of the draft was found and no
+  // other submit filed one, returns the draft to `TICKET_DRAFT_STATE_DRAFT`,
+  // with its `etag` kept, so the client fixes the draft or the tracker and
+  // submits again. A refusal after the issue exists, such as a link added
+  // after the issue was created, keeps the draft
+  // `TICKET_DRAFT_STATE_SUBMITTING`, and sending the same call again once the
+  // cause is fixed resumes it. So `TRACKER_FAILED` does not mean that nothing
+  // was filed. `ValidateTicket` answers the draft's `state`: while it is
+  // `TICKET_DRAFT_STATE_SUBMITTING` the draft cannot be changed, and while it
+  // is `TICKET_DRAFT_STATE_DRAFT` it can.
   //
   // Errors: `DRAFT_NOT_FOUND` (`NOT_FOUND`), `DRAFT_SUBMITTING`
   // (`FAILED_PRECONDITION`), `DRAFT_SUBMITTED` (`FAILED_PRECONDITION`),
@@ -210,7 +220,9 @@ enum TicketDraftState {
   // submit is `DRAFT_SUBMITTING` until the plane counts the unfinished one as
   // stale, after which another request may take it over. The submit that was
   // taken over is then itself `DRAFT_SUBMITTING`, and `DRAFT_SUBMITTED` once
-  // the other has filed the ticket.
+  // the other has filed the ticket. A create the tracker refuses outright
+  // returns the draft to `TICKET_DRAFT_STATE_DRAFT`; a refusal after the issue
+  // exists keeps it here for a resume.
   TICKET_DRAFT_STATE_SUBMITTING = 2;
   // The draft has been filed as `issue`, and no longer changes.
   TICKET_DRAFT_STATE_SUBMITTED = 3;
