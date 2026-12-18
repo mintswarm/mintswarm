@@ -584,7 +584,7 @@ terms:
       stage's output document has UTF-8, LF line endings and exactly one final newline; a JSON
       value such as the compiled program has sorted object keys and no whitespace.
     kind: "project"
-    see: ["artefact kind", "blob", "result record", "compiled program"]
+    see: ["artefact kind", "blob", "compiled program"]
     refs: ["docs/architecture/runner-protocol.md", ".mintswarm/stages.md", "docs/architecture/pipelines.md#the-check-tool"]
 
   - term: "result block"
@@ -592,19 +592,8 @@ terms:
       The `msw-result` block that ends a stage agent's final reply, in a strict subset of YAML:
       its status, artefact kind, its one output path, questions and reason.
     kind: "project"
-    see: ["stage", "result record", "artefact kind"]
+    see: ["stage", "artefact kind"]
     refs: [".mintswarm/stages.md"]
-
-  - term: "result record"
-    definition: >-
-      The `<name>.result.json` file a saver writes beside a stage's output document: the header
-      of the document's frontmatter as a StageOutcome in serde JSON form, with the job's stage
-      round and its one output given as artefact kind, path and the sha256 of the document's
-      canonical form; bookkeeping, not an artefact, and what later jobs receive the document by.
-    kind: "project"
-    see: ["canonical form", "artefact kind", "stage round"]
-    refs: [".mintswarm/stages.md"]
-    symbols: ["StageOutcome"]
 
   - term: "stage round"
     definition: >-
@@ -612,7 +601,7 @@ terms:
       the stage job and echoed by its outcome; a stage's output is identified by its artefact
       kind, stage round and sha256.
     kind: "project"
-    see: ["stage", "review round", "result record"]
+    see: ["stage", "review round"]
     refs: ["docs/architecture/runner-protocol.md"]
 
   - term: "project"
@@ -872,7 +861,7 @@ terms:
       data keys of the artefact's kind, checked against the kind's generated schema and the
       domain reader.
     kind: "project"
-    see: ["artefact kind", "result record"]
+    see: ["artefact kind"]
     refs: ["docs/architecture/runner-protocol.md#frontmatter"]
 
   - term: "finding"
@@ -2367,3 +2356,36 @@ terms:
     kind: "project"
     see: ["runner", "stage"]
     refs: ["crates/runner/src/tool/dependencies/prefetch.rs"]
+
+  - term: "recorded result"
+    definition: >-
+      What the engine records of one finished invocation: its frame and call place, how it
+      ended, the revisions it read and produced, the resources it made, the facts its built-in
+      reported, and whether its job came late.
+    kind: "project"
+    see: ["frame", "call place", "late job"]
+    refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
+
+  - term: "late job"
+    definition: >-
+      A leased job of a pipeline's run whose call is no longer wanted. It runs to its end, which
+      is recorded as late and routes nothing.
+    kind: "project"
+    see: ["recorded result", "lease"]
+
+  - term: "pass"
+    definition: >-
+      The number, from 1, of one run through a frame's call list. Each backward transfer that
+      takes effect raises it by one and records the call site it went back to.
+    kind: "project"
+    see: ["frame", "call place"]
+    refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
+
+  - term: "held reset"
+    definition: >-
+      A counter reset of a chain whose backward transfer was cancelled because its counter had
+      reached its max. It is kept with the frame until the exceeded chain ends, and applies only
+      when a person chooses do_step.
+    kind: "project"
+    see: ["frame", "pass"]
+    refs: ["docs/architecture/pipelines.md#64-loops-and-termination"]
