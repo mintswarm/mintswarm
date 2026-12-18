@@ -48,7 +48,7 @@ A covered path gives no reason in any of the three rules. Each of the issue's co
 
 The approver comes from the session, which passes it to `runner-at-base.sh landing-facts --worktree . assemble`, and is trusted by convention like the rest of the facts. Under a future `judged` mode, the protected targets would rest on that convention too.
 
-A plan approved under plan mode `human` has no decision record: no decision runs under it. So under landing `shadow`, `judged` or `dangerously-auto`, a path it covered still hits `require-human-paths`, `require-human-components` or `protected`, with the reason that the plan was not approved by a human, and the change goes to a person. Under landing `human` these paths get no floor hit, because no landing floor runs; the PR still waits for a code owner's approval, as in every mode, because the landing decision never acts.
+A plan approved under plan mode `human` has no decision record: no decision runs under it. So under landing `shadow`, `judged` or `dangerously-auto`, a path it covered still hits `require-human-paths`, `require-human-components` or `protected`, with the reason that the plan was not approved by a human, and the landing decision answers `human`; a judged landing waives the hit. Under landing `human` these paths get no floor hit, because no landing floor runs; the PR still waits for a code owner's approval, as in every mode, because the landing decision never acts.
 
 ## PR approval
 
