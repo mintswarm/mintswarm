@@ -1,8 +1,9 @@
 //! The pipeline engine's state in Postgres (design #952 §8.3): its runs, their frames, the
 //! frames' counters, the runs' revisions, the resources they hold, the PR limits, the
 //! subjects' ownership and the events pending on an owned subject, and a ninth table beside
-//! design §8.3, the runs' recorded results. Only the Control API's review log reads them live
-//! (`runs/log.rs`), and it is empty until the engine writes them.
+//! design §8.3, the runs' recorded results. Only the Control API's review log reads any of them
+//! live (`runs/log.rs`): `run_revisions`, with their runs from `pipeline_runs`, and it is empty
+//! until the engine writes them. Nothing reads `run_results` live yet.
 //!
 //! - **The lock.** Every write of [`PgRuns`] runs in a locked transaction of the job queue,
 //!   under `JOB_QUEUE_LOCK_KEY`, and stamps its times with the plane's clock the transaction

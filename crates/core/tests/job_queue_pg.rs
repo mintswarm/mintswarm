@@ -3026,8 +3026,8 @@ async fn after_the_undo_step_the_tree_applies_and_every_other_row_is_still_there
     // The embedded tree. The first time the undo step undoes the one migration, and the run
     // applies the later migrations too; the second time it undoes the facts' and the run tables'
     // migrations as well, `run_results` among the tables, and the run applies the undone ones
-    // alone. Before the second step only the engine's tables are missing, so the queue is not
-    // ready after it for the facts alone.
+    // alone. The database starts without the facts, so the queue is not ready before the first
+    // step, and it is ready after each run.
     let tree = migrations::embedded();
     let full = fresh_catalog(tree).await;
     let (db, database) = migrated_before(REVISION_FACTS).await;
