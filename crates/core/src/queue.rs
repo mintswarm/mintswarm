@@ -69,6 +69,7 @@ use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
 pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure, pg as tx_error};
+pub use locked::{LockReport, LockWait};
 pub use postgres::{JobRefusal, PgJobQueue, PgJobQueueError};
 pub use presence::{PresenceWritten, StoredPresence};
 pub(crate) use rows::{capabilities_json, holder_text};
@@ -133,6 +134,13 @@ pub struct ListedJob {
     /// For a `reconcile_pull` job, the phase of the pull row its payload's repository and its
     /// number name, `None` while there is no such row; `None` for every other kind.
     pub pull_phase: Option<PullPhase>,
+}
+
+impl ListedJob {
+    /// Whether some job still blocks it.
+    pub fn blocked(&self) -> bool {
+        !self.blocked_by.is_empty()
+    }
 }
 
 /// What a [`JobReads::budget`] call read, in one statement.

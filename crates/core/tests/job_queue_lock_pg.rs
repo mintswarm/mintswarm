@@ -1,7 +1,7 @@
 //! The job queue's one lock: every locking primitive, the assigner pass included, waits for
 //! `JOB_QUEUE_LOCK_KEY` before it touches a queue table, `renew` does not, concurrent takers never
 //! share a job, and the lock wait under contention, with a burst of `reconcile` commits, is
-//! measured.
+//! measured. Each locked transaction reports its lock wait once, granted or not.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -10,11 +10,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations;
-use mintswarm_core::queue::{JOB_QUEUE_LOCK_KEY, PgJobQueue, PgJobQueueError};
+use mintswarm_core::queue::{
+    JOB_QUEUE_LOCK_KEY, LockReport, LockWait, PgJobQueue, PgJobQueueError,
+};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId};
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
@@ -346,6 +349,104 @@ async fn a_bounded_wait_fails_with_the_lock_error() {
             matches!(&result, Err(error) if error.is_retryable()),
             "{name}: {result:?}"
         );
+    }
+    release(&admin).await;
+}
+
+/// A report that keeps every wait, and the waits it kept.
+fn capture() -> (LockReport, Arc<Mutex<Vec<LockWait>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let report = LockReport::new(move |wait| sink.lock().expect("no report panicked").push(wait));
+    (report, seen)
+}
+
+fn waits(seen: &Mutex<Vec<LockWait>>) -> Vec<LockWait> {
+    seen.lock().expect("no report panicked").clone()
+}
+
+#[tokio::test]
+async fn a_held_back_transaction_reports_at_least_its_hold_back() {
+    let (db, queue, admin) = setup(4).await;
+    let observer = self::admin(&db).await;
+    let (report, seen) = capture();
+    let queue = queue.with_lock_report(report);
+    hold(&admin).await;
+    let writer = queue.clone();
+    let handle = tokio::spawn(async move {
+        writer
+            .insert(vec![plane_job(1, JobKind::Implement)], vec![])
+            .await
+    });
+    waiter(&observer).await;
+    let held_from = Instant::now();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held_back = held_from.elapsed();
+    release(&admin).await;
+    tokio::time::timeout(DEADLINE, handle)
+        .await
+        .expect("the insert finishes")
+        .unwrap()
+        .unwrap();
+    let [wait] = waits(&seen)[..] else {
+        panic!("one report: {:?}", waits(&seen));
+    };
+    assert!(wait.granted);
+    assert!(
+        wait.waited >= held_back,
+        "{:?} is shorter than the hold-back {held_back:?}",
+        wait.waited
+    );
+}
+
+#[tokio::test]
+async fn each_locked_transaction_reports_once() {
+    let (_db, queue, _admin) = setup(4).await;
+    let (report, seen) = capture();
+    let queue = queue.with_lock_report(report);
+    for issue in 1..=3 {
+        queue
+            .insert(vec![plane_job(issue, JobKind::Implement)], vec![])
+            .await
+            .unwrap();
+    }
+    let waits = waits(&seen);
+    assert_eq!(waits.len(), 3, "{waits:?}");
+    assert!(waits.iter().all(|wait| wait.granted), "{waits:?}");
+}
+
+#[tokio::test]
+async fn a_wait_that_runs_out_reports_not_granted_and_stays_retryable() {
+    let (_db, queue, admin) = setup(4).await;
+    let bound = Duration::from_millis(100);
+    let (before, seen_before) = capture();
+    let (after, seen_after) = capture();
+    let queues = [
+        queue
+            .clone()
+            .with_lock_report(before)
+            .with_lock_bounds(bound, Duration::from_secs(5)),
+        queue
+            .with_lock_bounds(bound, Duration::from_secs(5))
+            .with_lock_report(after),
+    ];
+    hold(&admin).await;
+    for (queue, seen) in queues.iter().zip([&seen_before, &seen_after]) {
+        let result = tokio::time::timeout(
+            DEADLINE,
+            queue.insert(vec![plane_job(1, JobKind::Implement)], vec![]),
+        )
+        .await
+        .expect("the insert gives up");
+        assert!(
+            matches!(&result, Err(error @ PgJobQueueError::Lock(_)) if error.is_retryable()),
+            "{result:?}"
+        );
+        let [wait] = waits(seen)[..] else {
+            panic!("one report: {:?}", waits(seen));
+        };
+        assert!(!wait.granted);
+        assert!(wait.waited >= bound, "{:?}", wait.waited);
     }
     release(&admin).await;
 }

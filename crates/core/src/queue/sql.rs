@@ -1095,6 +1095,18 @@ pub(super) const JOBS_OF_PROJECT: &str = concat!(
      WHERE j.project_id = $1 OR w.project_id = $1"
 );
 
+/// The open interaction jobs of project `$1`, through their work item or their own scope, with
+/// the listed columns: every `interactive` job that is not cancelled, of the kind named `$2`, or
+/// of every kind when `$2` is NULL.
+pub(super) const INTERACTIONS_OF_PROJECT: &str = concat!(
+    listed_job_columns!(),
+    " FROM mintswarm.jobs j \
+     LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE (j.project_id = $1 OR w.project_id = $1) \
+     AND j.executor = 'EXECUTOR_INTERACTIVE' AND j.status <> 'JOB_STATUS_CANCELLED' \
+     AND ($2::text IS NULL OR j.kind = $2)"
+);
+
 /// The job `$1`, of any project or plane-wide, with the listed columns, its project's tracker
 /// repository and the statement's own clock.
 pub(super) const JOB_ONE: &str = concat!(
@@ -1321,6 +1333,7 @@ pub(super) const ALL: &[&str] = &[
     SCHEMA_READY,
     JOBS_PROJECT,
     JOBS_OF_PROJECT,
+    INTERACTIONS_OF_PROJECT,
     JOB_ONE,
     BUDGET_OF_PROJECT,
     STAGE_RUNS,

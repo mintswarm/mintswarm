@@ -1,8 +1,8 @@
 //! The work-item DAG specification, `mintswarm_core::testing::item_dag`, run against
 //! `PgItemDag`, and the Postgres store's own guarantees: the migration's keys, foreign keys and
 //! index, the cascade, every write path waiting for `JOB_QUEUE_LOCK_KEY`, the lock-free
-//! reads not waiting for it, and `append_events` waiting for `WATCH_LOG_LOCK_KEY` under the
-//! queue's lock wait.
+//! reads not waiting for it, `append_events` waiting for `WATCH_LOG_LOCK_KEY` under the
+//! queue's lock wait, and each locked transaction reporting its lock wait.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
@@ -21,7 +21,7 @@ use mintswarm_core::item_dag::{
 };
 use mintswarm_core::migrations;
 use mintswarm_core::observe::{TIMESTAMPTZ_MAX_MICROS, TIMESTAMPTZ_MIN_MICROS};
-use mintswarm_core::queue::JOB_QUEUE_LOCK_KEY;
+use mintswarm_core::queue::{JOB_QUEUE_LOCK_KEY, LockReport, LockWait, PgJobQueue};
 use mintswarm_core::store::RowVersion;
 use mintswarm_core::testing::item_dag::{
     self as spec, ITEMS_PAGE_SQL, OTHER_PROJECT, PROJECT, PULL_ONE_SQL, PULLS_PAGE_SQL, full_row,
@@ -696,7 +696,11 @@ async fn lock_free_reads_do_not_wait_for_the_queue_lock() {
 #[tokio::test]
 async fn lock_wait_running_out_is_retryable() {
     let (_db, dag, admin) = setup().await;
-    let bounded = dag.with_lock_bounds(Duration::from_millis(100), Duration::from_secs(5));
+    let (report, seen) = capture();
+    let bound = Duration::from_millis(100);
+    let bounded = dag
+        .with_lock_report(report)
+        .with_lock_bounds(bound, Duration::from_secs(5));
     hold(&admin).await;
     let result = tokio::time::timeout(DEADLINE, bounded.begin())
         .await
@@ -708,12 +712,53 @@ async fn lock_wait_running_out_is_retryable() {
         }
         Ok(_) => panic!("a transaction began while the key was held"),
     }
+    let [wait] = waits(&seen)[..] else {
+        panic!("one report: {:?}", waits(&seen));
+    };
+    assert!(!wait.granted);
+    assert!(wait.waited >= bound, "{:?}", wait.waited);
     release(&admin).await;
     let tx = tokio::time::timeout(DEADLINE, bounded.begin())
         .await
         .expect("the key is free")
         .unwrap();
     tx.rollback().await.unwrap();
+}
+
+/// A report that keeps every wait, and the waits it kept.
+fn capture() -> (LockReport, Arc<Mutex<Vec<LockWait>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let report = LockReport::new(move |wait| sink.lock().expect("no report panicked").push(wait));
+    (report, seen)
+}
+
+fn waits(seen: &Mutex<Vec<LockWait>>) -> Vec<LockWait> {
+    seen.lock().expect("no report panicked").clone()
+}
+
+#[tokio::test]
+async fn a_dag_reports_each_lock_wait_whether_built_from_a_queue_or_given_a_report() {
+    let (db, _, _admin) = setup().await;
+    let (queue_report, queue_seen) = capture();
+    let (own_report, own_seen) = capture();
+    let dags = [
+        PgJobQueue::new(pool(&db))
+            .with_lock_report(queue_report)
+            .item_dag(),
+        PgItemDag::new(pool(&db)).with_lock_report(own_report),
+    ];
+    for (dag, seen) in dags.iter().zip([&queue_seen, &own_seen]) {
+        let tx = tokio::time::timeout(DEADLINE, dag.begin())
+            .await
+            .expect("the key is free")
+            .unwrap();
+        tx.rollback().await.unwrap();
+        let [wait] = waits(seen)[..] else {
+            panic!("one report: {:?}", waits(seen));
+        };
+        assert!(wait.granted);
+    }
 }
 
 #[tokio::test]

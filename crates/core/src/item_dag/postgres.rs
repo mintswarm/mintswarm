@@ -44,7 +44,7 @@ use super::{
     StoredPull, TrackedItems, TrackedItemsError, Written, check, check_against, check_pull,
     issue_bigint, number_bigint, open_blockers_of, unread_integer, with_edges, written_pull,
 };
-use crate::queue::{LockBounds, LockedTx, Snapshot};
+use crate::queue::{LockBounds, LockReport, LockedTx, Snapshot};
 use crate::store::RowVersion;
 use crate::watch::PgWatchLogError;
 use crate::watch::postgres::append_locked;
@@ -1212,6 +1212,7 @@ impl std::fmt::Debug for PgItemDag {
             .field("pool", &self.pool.status())
             .field("lock_wait_ms", &self.bounds.lock_wait())
             .field("idle_ms", &self.bounds.idle())
+            .field("lock_report", &self.bounds.report().is_some())
             .finish()
     }
 }
@@ -1226,12 +1227,27 @@ impl PgItemDag {
         }
     }
 
+    /// The DAG on `pool` under `bounds`.
+    pub(crate) fn with_bounds(pool: Pool, bounds: LockBounds) -> Self {
+        Self { pool, bounds }
+    }
+
     /// The DAG with a lock wait of `lock_wait` and an idle limit of `idle`, each rounded up to
-    /// whole milliseconds, at least 1 and at most `i32::MAX`.
+    /// whole milliseconds, at least 1 and at most `i32::MAX`, keeping any lock report.
     #[must_use]
     pub fn with_lock_bounds(self, lock_wait: Duration, idle: Duration) -> Self {
         Self {
-            bounds: LockBounds::new(lock_wait, idle),
+            bounds: self.bounds.with_limits(lock_wait, idle),
+            ..self
+        }
+    }
+
+    /// The DAG reporting the lock wait of each of its locked transactions to `report`, which
+    /// runs under the lock and must not block.
+    #[must_use]
+    pub fn with_lock_report(self, report: LockReport) -> Self {
+        Self {
+            bounds: self.bounds.with_report(report),
             ..self
         }
     }

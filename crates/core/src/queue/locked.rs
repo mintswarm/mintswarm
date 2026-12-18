@@ -18,7 +18,8 @@
 //! snapshot is dropped while open, the connection is taken out of the pool and closed, so no
 //! transaction is left open on a pooled connection.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use deadpool_postgres::{Object, Pool, PoolError};
 use tokio_postgres::Row;
@@ -89,11 +90,47 @@ fn millis(duration: Duration) -> String {
     i32::try_from(ms).unwrap_or(i32::MAX).max(1).to_string()
 }
 
-/// A locked transaction's lock wait and idle limit, as the settings' text.
+/// How long one locked transaction waited for [`JOB_QUEUE_LOCK_KEY`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockWait {
+    /// The time from sending the lock statement to its answer.
+    pub waited: Duration,
+    /// Whether the lock was granted; false when the store's lock wait ran out.
+    pub granted: bool,
+}
+
+/// What a store calls with the [`LockWait`] of each of its locked transactions.
+///
+/// The callback runs while the transaction holds [`JOB_QUEUE_LOCK_KEY`], or right after its wait
+/// ran out, so whatever it does adds to how long the lock is held: it must not block, and should
+/// only hand the wait on.
+#[derive(Clone)]
+pub struct LockReport(Arc<dyn Fn(LockWait) + Send + Sync>);
+
+impl LockReport {
+    /// A report that calls `report` with each wait; `report` must not block.
+    pub fn new(report: impl Fn(LockWait) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(report))
+    }
+
+    fn report(&self, wait: LockWait) {
+        (self.0)(wait);
+    }
+}
+
+impl std::fmt::Debug for LockReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockReport").finish_non_exhaustive()
+    }
+}
+
+/// A locked transaction's lock wait and idle limit, as the settings' text, and the report its
+/// lock wait goes to.
 #[derive(Clone, Debug)]
 pub(crate) struct LockBounds {
     lock_wait: String,
     idle: String,
+    report: Option<LockReport>,
 }
 
 impl Default for LockBounds {
@@ -104,11 +141,31 @@ impl Default for LockBounds {
 
 impl LockBounds {
     /// A lock wait of `lock_wait` and an idle limit of `idle`, each rounded up to whole
-    /// milliseconds, at least 1 and at most `i32::MAX`.
+    /// milliseconds, at least 1 and at most `i32::MAX`, with no report.
     pub(crate) fn new(lock_wait: Duration, idle: Duration) -> Self {
         Self {
             lock_wait: millis(lock_wait),
             idle: millis(idle),
+            report: None,
+        }
+    }
+
+    /// These bounds with a lock wait of `lock_wait` and an idle limit of `idle`, rounded as
+    /// [`LockBounds::new`] rounds them, keeping the report.
+    #[must_use]
+    pub(crate) fn with_limits(self, lock_wait: Duration, idle: Duration) -> Self {
+        Self {
+            report: self.report,
+            ..Self::new(lock_wait, idle)
+        }
+    }
+
+    /// These bounds reporting each lock wait to `report`.
+    #[must_use]
+    pub(crate) fn with_report(self, report: LockReport) -> Self {
+        Self {
+            report: Some(report),
+            ..self
         }
     }
 
@@ -120,6 +177,18 @@ impl LockBounds {
     /// The idle limit in milliseconds, as text.
     pub(crate) fn idle(&self) -> &str {
         &self.idle
+    }
+
+    /// The report each lock wait goes to, if any.
+    pub(crate) fn report(&self) -> Option<&LockReport> {
+        self.report.as_ref()
+    }
+
+    /// Hands `wait` to the report, if any.
+    fn report_wait(&self, wait: LockWait) {
+        if let Some(report) = &self.report {
+            report.report(wait);
+        }
     }
 }
 
@@ -147,6 +216,11 @@ impl LockedTx {
     /// Begins a transaction on a connection from `pool`: `BEGIN`, the local lock wait and idle
     /// limit of `bounds`, the lock as the first statement that reads or writes, and the clock
     /// reading the transaction stamps with, in that order. A failed prologue rolls back.
+    ///
+    /// The lock statement is timed alone, from sending it to its answer, and the wait goes to
+    /// the report of `bounds`, if any: granted once the lock is held, and not granted when the
+    /// lock wait ran out, before that error is returned unchanged. A transaction that failed
+    /// before asking for the lock, or whose lock statement failed otherwise, reports nothing.
     pub(crate) async fn begin(pool: &Pool, bounds: &LockBounds) -> Result<Self, TxError> {
         let object = pool.get().await.map_err(TxError::Pool)?;
         let tx = Self {
@@ -157,7 +231,21 @@ impl LockedTx {
             tx.batch(sql::BEGIN).await?;
             tx.execute(sql::SETTINGS, &[&bounds.lock_wait(), &bounds.idle()])
                 .await?;
-            tx.execute(sql::LOCK, &[&JOB_QUEUE_LOCK_KEY]).await?;
+            let asked = Instant::now();
+            let locked = tx.execute(sql::LOCK, &[&JOB_QUEUE_LOCK_KEY]).await;
+            let waited = asked.elapsed();
+            match &locked {
+                Ok(_) => bounds.report_wait(LockWait {
+                    waited,
+                    granted: true,
+                }),
+                Err(TxError::Lock(_)) => bounds.report_wait(LockWait {
+                    waited,
+                    granted: false,
+                }),
+                Err(_) => {}
+            }
+            locked?;
             tx.execute(sql::CLOCK, &[]).await?;
             Ok::<_, TxError>(())
         }
@@ -321,7 +409,9 @@ impl Snapshot {
 mod tests {
     use std::time::Duration;
 
-    use super::{LockBounds, millis};
+    use std::sync::{Arc, Mutex};
+
+    use super::{LockBounds, LockReport, LockWait, millis};
 
     #[test]
     fn bounds_round_up_and_clamp() {
@@ -336,5 +426,25 @@ mod tests {
         let bounds = LockBounds::new(Duration::from_millis(100), Duration::from_secs(5));
         assert_eq!(bounds.lock_wait(), "100");
         assert_eq!(bounds.idle(), "5000");
+    }
+
+    #[test]
+    fn new_limits_keep_the_report() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let report = LockReport::new(move |wait| sink.lock().unwrap().push(wait));
+        let bounds = LockBounds::default()
+            .with_report(report)
+            .with_limits(Duration::from_millis(100), Duration::from_secs(5));
+        assert_eq!(bounds.lock_wait(), "100");
+        assert_eq!(bounds.idle(), "5000");
+        assert!(bounds.report().is_some());
+        let wait = LockWait {
+            waited: Duration::from_millis(3),
+            granted: true,
+        };
+        bounds.report_wait(wait);
+        assert_eq!(*seen.lock().unwrap(), vec![wait]);
+        assert!(LockBounds::default().report().is_none());
     }
 }

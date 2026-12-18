@@ -1007,6 +1007,213 @@ async fn call_kinds_keep_the_executor_they_are_given() {
     assert_eq!(listed, expected);
 }
 
+/// An interactive job of `kind` on the work item of issue `issue`.
+fn interaction_job(issue: u64, kind: InteractionKind) -> NewJob {
+    NewJob {
+        kind: Kind::Interaction(kind),
+        executor: Executor::Interactive,
+        ..plane_job(issue, JobKind::Implement)
+    }
+}
+
+/// The interaction jobs of project [`PROJECT`] and another project `q`, keyed by name: open
+/// ones of each kind, one blocked by a runner job, one held, a runner job, and one of `q`.
+async fn interaction_jobs(queue: &PgJobQueue, admin: &Client) -> BTreeMap<&'static str, JobId> {
+    let jobs = vec![
+        interaction_job(1, InteractionKind::Assumption),
+        interaction_job(2, InteractionKind::ReviewRequest),
+        interaction_job(3, InteractionKind::Assumption),
+        NewJob {
+            executor: Executor::Runner,
+            ..plane_job(3, JobKind::Implement)
+        },
+        interaction_job(4, InteractionKind::Assumption),
+        interaction_job(5, InteractionKind::Answer),
+        interaction_job(6, InteractionKind::Capacity),
+        NewJob {
+            executor: Executor::Runner,
+            ..plane_job(7, JobKind::Implement)
+        },
+    ];
+    let blocked = NewEdge {
+        blocked: EdgeEnd::New(2),
+        blocker: EdgeEnd::New(3),
+        reason: BlockReason::BlockedBy,
+    };
+    let inserted = queue
+        .insert(jobs, vec![blocked])
+        .await
+        .expect("the test database answers");
+    let names = [
+        "assumption",
+        "review_request",
+        "blocked_assumption",
+        "blocker",
+        "held_assumption",
+        "answer",
+        "capacity",
+        "runner",
+    ];
+    let mut by_name: BTreeMap<&'static str, JobId> = names.into_iter().zip(inserted).collect();
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_CANCELLED' WHERE id = $1",
+            &[&key(&by_name["held_assumption"])],
+        )
+        .await
+        .expect("the test database answers");
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ('q', 'q', 1, 1)",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    let mut other = interaction_job(1, InteractionKind::Assumption);
+    other.scope = NewJobScope::Item(NewWorkItem {
+        project: ProjectId("q".into()),
+        issue: IssueNumber(1),
+        kind: WorkItemKind::Implementation,
+        parent: None,
+    });
+    let [other_id] = queue
+        .insert(vec![other], vec![])
+        .await
+        .expect("the test database answers")
+        .try_into()
+        .expect("one job is inserted");
+    by_name.insert("other_project", other_id);
+    by_name
+}
+
+/// The listed jobs as (id, kind, executor, blocked), in order of id.
+fn listed_interactions(
+    listed: &mintswarm_core::queue::ListedJobs,
+) -> Vec<(i64, Kind, Executor, bool)> {
+    let mut rows: Vec<_> = listed
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                key(&row.job.id),
+                row.job.kind,
+                row.job.executor,
+                row.blocked(),
+            )
+        })
+        .collect();
+    rows.sort_by_key(|(id, ..)| *id);
+    rows
+}
+
+#[tokio::test]
+async fn interaction_listing_by_kind_returns_the_open_interactive_jobs_of_that_kind() {
+    let (_db, queue, admin) = setup().await;
+    let jobs = interaction_jobs(&queue, &admin).await;
+    let project = ProjectId(PROJECT.into());
+    let assumption = Kind::Interaction(InteractionKind::Assumption);
+    let review_request = Kind::Interaction(InteractionKind::ReviewRequest);
+
+    let listed = queue
+        .interaction_jobs(&project, Some(InteractionKind::Assumption))
+        .await
+        .unwrap();
+    assert!(listed.known);
+    let mut expected = vec![
+        (
+            key(&jobs["assumption"]),
+            assumption,
+            Executor::Interactive,
+            false,
+        ),
+        (
+            key(&jobs["blocked_assumption"]),
+            assumption,
+            Executor::Interactive,
+            true,
+        ),
+    ];
+    expected.sort_by_key(|(id, ..)| *id);
+    assert_eq!(listed_interactions(&listed), expected);
+    let blocked = listed
+        .rows
+        .iter()
+        .find(|row| row.job.id == jobs["blocked_assumption"])
+        .unwrap();
+    assert_eq!(blocked.blocked_by, vec![jobs["blocker"].clone()]);
+
+    let listed = queue
+        .interaction_jobs(&project, Some(InteractionKind::ReviewRequest))
+        .await
+        .unwrap();
+    assert_eq!(
+        listed_interactions(&listed),
+        vec![(
+            key(&jobs["review_request"]),
+            review_request,
+            Executor::Interactive,
+            false
+        )]
+    );
+
+    let other = queue
+        .interaction_jobs(&ProjectId("q".into()), Some(InteractionKind::Assumption))
+        .await
+        .unwrap();
+    assert_eq!(
+        listed_interactions(&other),
+        vec![(
+            key(&jobs["other_project"]),
+            assumption,
+            Executor::Interactive,
+            false
+        )]
+    );
+
+    let unknown = queue
+        .interaction_jobs(&ProjectId("unknown".into()), None)
+        .await
+        .unwrap();
+    assert!(!unknown.known);
+    assert!(unknown.rows.is_empty());
+    assert!(matches!(
+        queue
+            .interaction_jobs(&project, Some(InteractionKind::Unspecified))
+            .await,
+        Err(PgJobQueueError::OutOfRange(_))
+    ));
+}
+
+#[tokio::test]
+async fn interaction_listing_without_a_kind_returns_every_kind_capacity_included() {
+    let (_db, queue, admin) = setup().await;
+    let jobs = interaction_jobs(&queue, &admin).await;
+    let listed = queue
+        .interaction_jobs(&ProjectId(PROJECT.into()), None)
+        .await
+        .unwrap();
+    let mut expected: Vec<(i64, Kind, Executor, bool)> = [
+        ("assumption", InteractionKind::Assumption, false),
+        ("review_request", InteractionKind::ReviewRequest, false),
+        ("blocked_assumption", InteractionKind::Assumption, true),
+        ("answer", InteractionKind::Answer, false),
+        ("capacity", InteractionKind::Capacity, false),
+    ]
+    .into_iter()
+    .map(|(name, kind, blocked)| {
+        (
+            key(&jobs[name]),
+            Kind::Interaction(kind),
+            Executor::Interactive,
+            blocked,
+        )
+    })
+    .collect();
+    expected.sort_by_key(|(id, ..)| *id);
+    assert_eq!(listed_interactions(&listed), expected);
+}
+
 #[tokio::test]
 async fn only_service_kinds_may_lack_a_work_item() {
     let (_db, queue, admin) = setup().await;
@@ -3979,8 +4186,8 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                           VALUES ($1, $2, 1, $3, 'a', 1, 'plane:x', now(), now(), \
                           'ATTEMPT_OUTCOME_KIND_SUCCEEDED') RETURNING id";
     // The job kinds `reconcile_pull`, `priority_read`, `agent_call`, `command_call` and
-    // `builtin_call` and the interaction kinds `permission` and `human_call` postdate the job kind
-    // names migration, which has no old name for them.
+    // `builtin_call` and the interaction kinds `permission`, `human_call`, `assumption` and
+    // `review_request` postdate the job kind names migration, which has no old name for them.
     let kinds: Vec<Kind> = specified::<JobKind>()
         .filter(|kind| {
             !matches!(
@@ -3998,7 +4205,10 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                 .filter(|kind| {
                     !matches!(
                         kind,
-                        InteractionKind::Permission | InteractionKind::HumanCall
+                        InteractionKind::Permission
+                            | InteractionKind::HumanCall
+                            | InteractionKind::Assumption
+                            | InteractionKind::ReviewRequest
                     )
                 })
                 .map(Kind::Interaction),
