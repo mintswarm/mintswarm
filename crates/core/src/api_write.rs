@@ -47,10 +47,6 @@ const TYPE_URL_PREFIX: &str = "type.googleapis.com/";
 
 /// A `google.rpc.Status` of `code` with an `ErrorInfo` of `reason` and `metadata`, and `detail`
 /// as a second detail of the type `mintswarm.control.v1.ValidateTicketResponse`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "SubmitTicket's flow is the caller")
-)]
 pub(crate) fn error_with_detail(
     code: Code,
     reason: &str,

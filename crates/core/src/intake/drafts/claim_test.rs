@@ -2,7 +2,7 @@
 //! holds, and that it changes no row when it does not. Every test has a database of its own, takes
 //! its transactions from [`PgJobQueue::begin_locked`] and ages a claim from an admin connection.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_proto::control::v1 as pb;
@@ -97,6 +97,19 @@ async fn age(admin: &Client, key: &DraftKey, minutes: i32) {
     assert_eq!(changed, 1);
 }
 
+/// Draft `key`'s `claimed_at`, read from the admin connection.
+async fn claimed_at(admin: &Client, key: &DraftKey) -> SystemTime {
+    admin
+        .query_one(
+            "SELECT claimed_at FROM mintswarm.ticket_drafts \
+             WHERE project_id = $1::text AND draft_id = $2::uuid",
+            &[&key.project, &key.id],
+        )
+        .await
+        .expect("the draft is read")
+        .get(0)
+}
+
 /// Claims draft `key`, at version 1, as [`IDENTITY`] with [`REQUEST`].
 async fn claimed(queue: &PgJobQueue, key: &DraftKey) {
     assert!(
@@ -111,7 +124,7 @@ async fn claimed(queue: &PgJobQueue, key: &DraftKey) {
 
 #[tokio::test]
 async fn a_draft_has_no_claim_and_a_claim_reads_back() {
-    let (_db, queue, _admin) = setup().await;
+    let (_db, queue, admin) = setup().await;
     let key = new_draft(&queue).await;
     let fresh = read(&queue, &key).await;
     assert_eq!(fresh.state, pb::TicketDraftState::Draft);
@@ -129,7 +142,7 @@ async fn a_draft_has_no_claim_and_a_claim_reads_back() {
     assert_eq!(claim.request_id, REQUEST);
     assert_eq!(claim.since, SINCE);
     assert!(claim.orphans.is_empty(), "{:?}", claim.orphans);
-    assert_eq!(claim.claimed_at, held.updated_at);
+    assert_eq!(claimed_at(&admin, &key).await, held.updated_at);
 }
 
 #[tokio::test]
@@ -191,6 +204,7 @@ async fn takeover_needs_the_old_claimer_and_a_stale_claim() {
     age(&admin, &key, 14).await;
     assert!(!take(IDENTITY, REQUEST).await, "a 14-minute claim is kept");
     age(&admin, &key, 16).await;
+    let aged = claimed_at(&admin, &key).await;
     assert!(
         !take(OTHER, REQUEST).await,
         "a takeover naming another claimer changes nothing"
@@ -207,12 +221,8 @@ async fn takeover_needs_the_old_claimer_and_a_stale_claim() {
     };
     assert_eq!(taken.identity, OTHER);
     assert_eq!(taken.request_id, OTHER_REQUEST);
-    assert!(
-        taken.claimed_at > original.claimed_at,
-        "{:?} restarts after {:?}",
-        taken.claimed_at,
-        original.claimed_at
-    );
+    let restarted = claimed_at(&admin, &key).await;
+    assert!(restarted > aged, "{restarted:?} restarts after {aged:?}");
     assert_eq!(after.state, pb::TicketDraftState::Submitting);
     assert_eq!(after.version, before.version);
     assert_eq!(taken.since, original.since);

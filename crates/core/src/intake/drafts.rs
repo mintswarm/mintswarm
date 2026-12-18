@@ -8,7 +8,8 @@
 //! A submit holds a draft through its submit claim, a [`Claim`]. [`claim`], [`take_over`],
 //! [`append_orphan`], [`release`] and [`commit`] write it in the caller's `LockedTx`, each a
 //! single statement under a fence that changes no row when the fence does not hold, and each
-//! answers whether a row matched.
+//! answers whether a row matched. [`stale_claim`] reads whether a claim may be taken over, its
+//! age compared with the kept clock in SQL.
 
 use std::collections::BTreeSet;
 use std::time::SystemTime;
@@ -50,35 +51,25 @@ impl DraftKey {
 /// A stored draft.
 #[derive(Clone, Debug)]
 pub(super) struct StoredDraft {
-    key: DraftKey,
-    version: i64,
+    pub(super) key: DraftKey,
+    pub(super) version: i64,
     pub(super) state: pb::TicketDraftState,
-    requester: String,
+    pub(super) requester: String,
     pub(super) content: TicketContent,
-    issue: u64,
+    pub(super) issue: u64,
     created_at: SystemTime,
     updated_at: SystemTime,
     /// The submit claim, set exactly while a submit holds the draft or once it has filed it.
-    #[cfg_attr(
-        not(all(test, feature = "pg-tests")),
-        expect(dead_code, reason = "SubmitTicket's flow is the caller")
-    )]
-    claim: Option<Claim>,
+    pub(super) claim: Option<Claim>,
 }
 
 /// A draft's submit claim: a submit's hold on the draft while it files the draft's ticket.
-#[cfg_attr(
-    not(all(test, feature = "pg-tests")),
-    expect(dead_code, reason = "SubmitTicket's flow is the caller")
-)]
 #[derive(Clone, Debug)]
 pub(super) struct Claim {
     /// The claimer's identity.
     pub(super) identity: String,
     /// The claimer's request id.
     pub(super) request_id: String,
-    /// The plane's clock when the claim was taken, or last taken over.
-    pub(super) claimed_at: SystemTime,
     /// The tracker-clock time the claimer's lookup lists issues from, as text.
     pub(super) since: String,
     /// The issues filed by the claimers this claim took over from, in the order they were added.
@@ -185,7 +176,8 @@ fn stored(row: &Row) -> Result<StoredDraft, PgJobQueueError> {
 }
 
 /// The submit claim of `row`, at indices 19 to 23 of `sql.rs`'s `draft_columns!()`: `None` when
-/// all five columns are null, and an error when only some are.
+/// all five columns are null, and an error when only some are. `claimed_at` is read only for
+/// that check: a claim's age is compared in SQL, by [`stale_claim`] and `TAKEOVER`.
 fn stored_claim(row: &Row) -> Result<Option<Claim>, PgJobQueueError> {
     let identity: Option<String> = get(row, 19)?;
     let request_id: Option<String> = get(row, 20)?;
@@ -193,11 +185,10 @@ fn stored_claim(row: &Row) -> Result<Option<Claim>, PgJobQueueError> {
     let since: Option<String> = get(row, 22)?;
     let orphans: Option<Vec<i64>> = get(row, 23)?;
     match (identity, request_id, claimed_at, since, orphans) {
-        (Some(identity), Some(request_id), Some(claimed_at), Some(since), Some(orphans)) => {
+        (Some(identity), Some(request_id), Some(_), Some(since), Some(orphans)) => {
             Ok(Some(Claim {
                 identity,
                 request_id,
-                claimed_at,
                 since,
                 orphans: orphans.into_iter().map(number).collect::<Result<_, _>>()?,
             }))
@@ -279,10 +270,6 @@ async fn fenced(
 /// Claims draft `key` for a submit, in the caller's locked transaction `tx`: the draft becomes
 /// `submitting`, held by `identity` with `request_id` from the kept clock, with the lookup's
 /// `since` and no orphans. Fence: the draft is a `draft` at `version`. Answers whether it matched.
-#[cfg_attr(
-    not(all(test, feature = "pg-tests")),
-    expect(dead_code, reason = "SubmitTicket's flow is the caller")
-)]
 pub(super) async fn claim(
     tx: &LockedTx,
     key: &DraftKey,
@@ -310,10 +297,6 @@ pub(super) async fn claim(
 /// `request_id` replace the held claimer and the claim restarts at the kept clock, keeping the
 /// version, `since` and the orphans. Fence: the draft is `submitting`, held by `held_identity`
 /// with `held_request_id`, and the claim is at least 15 minutes old. Answers whether it matched.
-#[cfg_attr(
-    not(all(test, feature = "pg-tests")),
-    expect(dead_code, reason = "SubmitTicket's flow is the caller")
-)]
 pub(super) async fn take_over(
     tx: &LockedTx,
     key: &DraftKey,
@@ -339,10 +322,6 @@ pub(super) async fn take_over(
 
 /// Adds `issue` to draft `key`'s orphans, in the caller's locked transaction `tx`. Fence: the
 /// draft is `submitting`. Answers whether it matched.
-#[cfg_attr(
-    not(all(test, feature = "pg-tests")),
-    expect(dead_code, reason = "SubmitTicket's flow is the caller")
-)]
 pub(super) async fn append_orphan(
     tx: &LockedTx,
     key: &DraftKey,
@@ -355,10 +334,6 @@ pub(super) async fn append_orphan(
 /// Releases draft `key`'s claim, in the caller's locked transaction `tx`: the draft goes back to
 /// `draft` with no claim, at its version. Fence: the draft is `submitting`, held by `identity`
 /// with `request_id`, with no orphans. Answers whether it matched.
-#[cfg_attr(
-    not(all(test, feature = "pg-tests")),
-    expect(dead_code, reason = "SubmitTicket's flow is the caller")
-)]
 pub(super) async fn release(
     tx: &LockedTx,
     key: &DraftKey,
@@ -377,10 +352,6 @@ pub(super) async fn release(
 /// `submitted` as `issue`, keeping its claim and version. Fence: the draft is `submitting`, held by
 /// `identity` with `request_id`, and its orphans are exactly `orphans`, the set the caller read.
 /// Answers whether it matched.
-#[cfg_attr(
-    not(all(test, feature = "pg-tests")),
-    expect(dead_code, reason = "SubmitTicket's flow is the caller")
-)]
 pub(super) async fn commit(
     tx: &LockedTx,
     key: &DraftKey,
@@ -408,6 +379,18 @@ pub(super) async fn commit(
         ],
     )
     .await
+}
+
+/// Whether draft `key`'s claim is at least `CLAIM_STALE`, 15 minutes, old by the clock the
+/// caller's locked transaction `tx` kept; false when the draft is not `submitting`.
+pub(super) async fn stale_claim(tx: &LockedTx, key: &DraftKey) -> Result<bool, PgJobQueueError> {
+    match tx
+        .query_opt(sql::STALE_CLAIM, &[&key.project, &key.id])
+        .await?
+    {
+        Some(row) => get(&row, 0),
+        None => Ok(false),
+    }
 }
 
 /// Runs the read `text` on `client`, the connection of a locked transaction or a snapshot.
