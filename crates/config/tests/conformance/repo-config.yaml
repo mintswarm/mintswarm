@@ -448,7 +448,7 @@ pipeline:
                                      # plan.approval.limits.lines counts, and all its lines up to estimated_lines × lines_factor
     # Read from the base ref by mintswarm-server tool land --judged, the keeper's judged landing
     # under approval.landing; the decision tool's records do not read them, so mode stays shadow.
-    waived_floor_rules: [require-human-paths, require-human-components]  # landing floor rules a judged landing waives
+    waived_floor_rules: [require-human-paths, require-human-components, undeclared-files, undeclared-new-files, protected]  # landing floor rules a judged landing waives
     waived_hard_triggers: [credentials]                                   # landing judgement triggers a judged landing waives
     # The files the judged approval paths run or trust: a change to one always goes to a person,
     # whatever the floor, the triggers and the confidence say. Matched case-insensitively, on both

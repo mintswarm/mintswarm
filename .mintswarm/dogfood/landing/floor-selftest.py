@@ -249,7 +249,13 @@ EXPECTED_LANDING = {
         ]
     },
     "footprint": {"lines_factor": 1.5},
-    "waived_floor_rules": ["require-human-paths", "require-human-components"],
+    "waived_floor_rules": [
+        "require-human-paths",
+        "require-human-components",
+        "undeclared-files",
+        "undeclared-new-files",
+        "protected",
+    ],
     "waived_hard_triggers": ["credentials"],
 }
 HISTORIC = {

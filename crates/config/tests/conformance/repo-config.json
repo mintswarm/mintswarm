@@ -1037,7 +1037,10 @@
       },
       "waived_floor_rules": [
         "require-human-paths",
-        "require-human-components"
+        "require-human-components",
+        "undeclared-files",
+        "undeclared-new-files",
+        "protected"
       ],
       "waived_hard_triggers": [
         "credentials"
