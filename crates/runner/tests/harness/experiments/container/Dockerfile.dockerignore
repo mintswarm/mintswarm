@@ -1,0 +1,20 @@
+# Build context filter of the harness experiments' image: an allowlist of what the runner's build
+# reads, so .git, the jobs' files and everything else stay out of the context.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!.cargo/config.toml
+!crates/
+!xtask/
+!api/proto/
+!api/schemas/glossary/v1/glossary.schema.yaml
+!.mintswarm/stages/landing.md
+!defaults/activity/rules.yaml
+!defaults/dependencies/popular-names.json
+!defaults/packs/
+!packaging/systemd/mintswarm-runner.service
+!packaging/launchd/mintswarm-runner.plist
+**/build
+**/target
+**/node_modules
