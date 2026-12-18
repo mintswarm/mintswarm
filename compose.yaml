@@ -72,6 +72,7 @@ services:
   postgres:
     # The version the test harness defaults to, crates/core/src/testing/pg/discovery.rs.
     image: postgres:17
+    restart: unless-stopped
     # Development credentials, for local use only. Connect with
     # postgres://mintswarm:mintswarm@127.0.0.1:5432/mintswarm
     environment:
