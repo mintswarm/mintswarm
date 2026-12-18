@@ -10,7 +10,9 @@
 --
 -- It is one transaction. It stops and changes nothing when there is nothing to undo, or when one
 -- of the nine tables holds a row. A later migration over these tables adds its version to the
--- DELETE, and a table it creates to the lock, the check and the drops.
+-- DELETE. A table it creates is locked and checked in a block guarded by to_regclass, and
+-- dropped with IF EXISTS before the others, as run_results is, since a database from before that
+-- migration does not have it.
 BEGIN;
 SET LOCAL search_path TO mintswarm;
 DO $$
