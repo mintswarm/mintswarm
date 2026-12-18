@@ -183,13 +183,13 @@ A client drafts a ticket over several calls, checks it, and then files it in the
 
 A draft is stored and answered as the client sent it, its text whole, and only `ValidateTicket` judges its content. Its id is a UUIDv7 the plane mints, its `etag` an opaque version that every update changes, and its `requester` the identity that created it, `session:<uuid>`, which an update keeps. Drafts are not pruned.
 
-**`DraftTicket`** checks the request before it reaches the database, in this order: exactly one of `parent` and `name` is set, and well formed; `session` and `request_id` are UUIDs, read in their canonical text; an update has an `etag`; no text holds a NUL character and no issue number is above a `bigint`; and the title and the body are within the limits. Then, in one locked transaction:
+**`DraftTicket`** checks the request before it reaches the database, in this order: exactly one of `parent` and `name` is set, and well formed; `session` and `request_id` are UUIDs, read in their canonical text; an update has an `etag`; no text holds a NUL character and no issue number is above a `bigint`; the components, labels and blockers are within the caps; and the title and the body are within the limits. Then, in one locked transaction:
 
 1. A replay gets its stored answer, whatever has happened to the draft since.
 2. A create needs the project to exist. An update needs the draft to exist, then its state to be `TICKET_DRAFT_STATE_DRAFT`, and then its `etag` to be the current one, so a draft that is being submitted or has been submitted is refused by its state even when the `etag` is stale too.
 3. The draft is written with its [action record](#the-action-record).
 
-**The limits** are GitHub's: 256 characters for a title and 65,536 for a body, counted in Unicode code points. A draft's body may have 64,512, since 1,024 are kept for the attribution line a submit adds. What is counted is the body as it is filed, its four headings and the criteria's numbers included, with every acceptance criterion as sent: a blank one counts too, although the filed body leaves it out.
+**The limits** are GitHub's: 256 characters for a title and 65,536 for a body, counted in Unicode code points. A draft's body may have 64,512, since 1,024 are kept for the attribution line a submit adds. What is counted is the body as it is filed, its four headings and the criteria's numbers included, with every acceptance criterion as sent: a blank one counts too, although the filed body leaves it out. **The caps** are the plane's own: a draft has at most 64 components, 64 labels and 64 `blocked_by` entries, and a kind, a component or a label has at most 256 code points. A draft over a cap is `REQUEST_INVALID` naming the field.
 
 **`ValidateTicket`** reads the draft and the issue numbers it names in one snapshot, changes nothing and records nothing. Its findings, in the order of the draft's fields:
 
@@ -197,10 +197,12 @@ A draft is stored and answered as the client sent it, its text whole, and only `
 | --- | --- | --- |
 | `KIND_INVALID` | `kind` | it is not `design`, `plan` or `implementation`, or `tracker.kinds` does not map it; `goal` and `idea` are not work kinds |
 | `FIELD_MISSING` | `title`, `problem`, `suggested_approach`, `non_goals`, `acceptance_criteria` | it is empty or only whitespace, or no acceptance criterion is more than that |
+| `TEXT_RESERVED` | `problem`, `suggested_approach`, `non_goals`, `acceptance_criteria` | a line opens `<!-- mintswarm:` once trimmed, or an ATX heading's text starts with `Decision` in any ASCII case, anywhere in the section, fenced or not; at most one finding for each of the two in a section, the criteria together |
 | `COMPONENT_UNKNOWN` | `components` | the config's `components` does not name it; one finding for each distinct name |
 | `ISSUE_UNKNOWN` | `parent`, `blocked_by` | the project's tracker repository has no full row of that number in the [work-item DAG](item-dag.md#the-reads); one finding for each distinct number |
+| `LABEL_RESERVED` | `labels` | it equals a `tracker.ingest.trusted.labels` entry, ignoring ASCII case; one finding for each distinct label |
 
-The kinds and the component names are those of `.mintswarm/config.yaml` at the head of the work branch, as `serve` read it when it started: a component added later is unknown until `serve` restarts. Until the settings load the call is `PROJECT_SETTINGS_UNAVAILABLE`, and a project whose settings never load, such as one with no code repository, always answers that.
+The kinds, the component names and the trusted labels are those of `.mintswarm/config.yaml` at the head of the work branch, as `serve` read it when it started: a component added later is unknown until `serve` restarts. Until the settings load the call is `PROJECT_SETTINGS_UNAVAILABLE`, and a project whose settings never load, such as one with no code repository, always answers that.
 
 The two calls' error reasons:
 
@@ -211,7 +213,7 @@ The two calls' error reasons:
 | `DRAFT_SUBMITTING` | `FAILED_PRECONDITION` | an update of a draft that a submit holds |
 | `DRAFT_SUBMITTED` | `FAILED_PRECONDITION` | an update of a draft that has been filed |
 | `ETAG_STALE` | `ABORTED` | an update whose `etag` is not the current one; `ValidateTicket` answers the draft as it is now |
-| `REQUEST_INVALID` | `INVALID_ARGUMENT` | a malformed or missing field, a value the plane cannot store, or text over the limits; the `ErrorInfo` metadata's `field` names it, `body` for the sections together |
+| `REQUEST_INVALID` | `INVALID_ARGUMENT` | a malformed or missing field, a value the plane cannot store, a list or a name over the caps, or text over the limits; the `ErrorInfo` metadata's `field` names it, `body` for the sections together |
 | `PROJECT_SETTINGS_UNAVAILABLE` | `UNAVAILABLE` | `ValidateTicket` before the project's settings have loaded |
 | `DATABASE_UNAVAILABLE` | `UNAVAILABLE` | the database could not be reached, or a lock wait ran out |
 | `DATABASE_FAILED` | `INTERNAL` | any other database failure |
