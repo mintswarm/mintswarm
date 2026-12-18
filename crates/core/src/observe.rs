@@ -56,7 +56,8 @@
 //! [`PAGE_SIZE_MAX`], and a negative one is `INVALID_ARGUMENT`. `page_token` is the keyset
 //! cursor `page_token.rs` encodes, bound to its read, project and filters, so a page never
 //! repeats a row inserted while a client pages. A row updated meanwhile moves to the front of
-//! the order and can be missed on that pass.
+//! the order and can be missed on that pass. `IntakeService`'s `SearchTickets` pages with the
+//! same tokens and under the same rules.
 //!
 //! Errors are `google.rpc.Status` with an `ErrorInfo` in [`ERROR_DOMAIN`]: `NOT_FOUND` with
 //! `PROJECT_NOT_FOUND`, `ITEM_NOT_FOUND` (a stub too), `PULL_NOT_FOUND` or `JOB_NOT_FOUND` (a
@@ -74,7 +75,7 @@
 //! trait by forwarding each RPC to its handler; `serve` hosts it.
 
 mod budget;
-mod page_token;
+pub(crate) mod page_token;
 mod review_log;
 mod warnings;
 
@@ -241,7 +242,7 @@ pub(crate) fn project_not_found(project: &ProjectId) -> Status {
     )
 }
 
-fn invalid_token() -> Status {
+pub(crate) fn invalid_token() -> Status {
     error(
         Code::InvalidArgument,
         "PAGE_TOKEN_INVALID",
@@ -250,7 +251,7 @@ fn invalid_token() -> Status {
     )
 }
 
-fn invalid_filter(field: &str) -> Status {
+pub(crate) fn invalid_filter(field: &str) -> Status {
     error(
         Code::InvalidArgument,
         "FILTER_INVALID",
@@ -296,7 +297,7 @@ fn read_failed(unreachable: bool, failure: &dyn Display) -> Status {
 }
 
 /// The page size `size` asks for.
-fn page_size(size: i32) -> Result<usize, Status> {
+pub(crate) fn page_size(size: i32) -> Result<usize, Status> {
     match usize::try_from(size) {
         Ok(0) => Ok(PAGE_SIZE_DEFAULT),
         Ok(size) => Ok(size.min(PAGE_SIZE_MAX)),
@@ -310,7 +311,7 @@ fn page_size(size: i32) -> Result<usize, Status> {
 }
 
 /// The cursor `token` holds for `rpc` over `project` under `form`; `None` for an empty token.
-fn after(
+pub(crate) fn after(
     token: &str,
     rpc: Rpc,
     project: &str,
@@ -352,7 +353,7 @@ fn number_filter(number: u64, field: &str) -> Result<Option<IssueNumber>, Status
     }
 }
 
-fn item_state(state: ItemState) -> pb::ItemState {
+pub(crate) fn item_state(state: ItemState) -> pb::ItemState {
     match state {
         ItemState::Open => pb::ItemState::Open,
         ItemState::Closed => pb::ItemState::Closed,
@@ -361,7 +362,7 @@ fn item_state(state: ItemState) -> pb::ItemState {
     }
 }
 
-fn item_kind(kind: NodeKind) -> pb::ItemKind {
+pub(crate) fn item_kind(kind: NodeKind) -> pb::ItemKind {
     match kind {
         NodeKind::Design => pb::ItemKind::Design,
         NodeKind::Plan => pb::ItemKind::Plan,
@@ -372,7 +373,7 @@ fn item_kind(kind: NodeKind) -> pb::ItemKind {
 }
 
 /// The node kind a request's kind value names; `None` for an unset or unknown value.
-fn node_kind(value: i32) -> Option<NodeKind> {
+pub(crate) fn node_kind(value: i32) -> Option<NodeKind> {
     match pb::ItemKind::try_from(value).ok()? {
         pb::ItemKind::Unspecified => None,
         pb::ItemKind::Design => Some(NodeKind::Design),

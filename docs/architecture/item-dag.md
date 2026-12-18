@@ -110,7 +110,10 @@ The Control API's reads (`crates/core/src/observe.rs`) are lock-free only, and e
 
 The project query runs first and names only the project tables, so the snapshot is fixed before any DAG table is read; an unknown project gives no project and no rows. Items are ordered newest `tracker_updated_at` first, rows without one last, then by issue number, highest first; pulls newest `updated_at` first, rows without one last, then by repository and number. A page starts after a keyset cursor over that order, so rows inserted while a client pages are never served twice, and its text keys compare under `COLLATE "C"`, the byte order the memory store sorts in.
 
-`IntakeService`'s `ValidateTicket` reads the DAG's tables with a statement of its own (`KNOWN_ISSUES` in `crates/core/src/intake/sql.rs`), not through the DAG store: those of the issue numbers a ticket draft names that have a full row in the project's tracker repository, in the snapshot that reads the draft ([control-api.md](control-api.md#intake)).
+`IntakeService`'s `ValidateTicket` and `SearchTickets` read the DAG's tables with statements of their own in `crates/core/src/intake/sql.rs`, not through the DAG store ([control-api.md](control-api.md#intake)):
+
+- `ValidateTicket`'s `KNOWN_ISSUES` gives those of the issue numbers a ticket draft names that have a full row in the project's tracker repository, in the snapshot that reads the draft.
+- `SearchTickets`' `SEARCH_PROJECT` gives the project's tracker repository, and then `SEARCH_PAGE`, in the same snapshot, a page of its full rows there whose title or short title holds the query, case folded under the ICU collation `und-x-icu`, in the order and after the keyset cursor of the item pages above. No index covers the titles, so a search scans the project's rows of that repository in `tracker_updated_at` order.
 
 The Control API's other reads do not read the DAG; [control-api.md](control-api.md#the-routes) names the source of each.
 

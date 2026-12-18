@@ -635,7 +635,7 @@ docker run -d --name mintswarm-postgres --restart unless-stopped \
   -p 127.0.0.1:5432:5432 -v mintswarm-pgdata:/var/lib/postgresql/data postgres:17
 ```
 
-With Podman, the same command works with `podman` in place of `docker`. `serve` needs Postgres 16 or later.
+With Podman, the same command works with `podman` in place of `docker`. `serve` needs Postgres 16 or later, built with ICU (the default from 16 on).
 
 ### The webhook secret
 
