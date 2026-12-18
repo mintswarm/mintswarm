@@ -295,7 +295,7 @@ The built-in catalogue is closed in code. The signatures of the built-ins in the
   - Its `key` param adds the marker line `<!-- mintswarm: <key> -->` in code, never in a template. With a key, it edits the identity's existing comment that carries the marker on the subject, or posts one when there is none. An equal body writes nothing. Without a key, it posts as today.
   - Its identity is fixed in code: the bee on the factory's own subjects, and the keeper on a PR from a fork.
 - **The marker guard.**
-  - **Where it applies.** Only where untrusted text can reach a body: any text `format_template` produced, each text of an `each` list included, and every keeper post on a PR from a fork.
+  - **Where it applies.** Only where untrusted text can reach a body: any text `format_template` produced, each text of an `each` list included, every keeper post on a PR from a fork, and the body a submit files for a ticket draft ([control-api.md](control-api.md#submitticket)), which may hold no marker line but the steer marker of its attribution line.
   - **What it refuses.** There, a posting built-in (`post_comment`, `post_review` or `set_check_run`) refuses, as `failed`, a body, line comment or summary text holding a line that opens `<!-- mintswarm:`, other than the marker the built-in adds itself. Fenced blocks are no exception.
   - **Where it does not apply.** Records, packages and steers that the factory posts on its own subjects carry their own marker lines and are not formatted from untrusted data, so `post_comment` posts them as today.
   - It is the backstop behind [escaping on entry](#escaping-and-printing).
