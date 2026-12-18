@@ -9,3 +9,43 @@ message ItemRef {
   // The issue or pull request number.
   uint64 number = 2;
 }
+
+// An account: who caused an event, or who opened the text it carries.
+message Actor {
+  // The actor's login.
+  string login = 1;
+  // The actor's stable id at its source.
+  string id = 2;
+  // What kind of account the actor is.
+  ActorType type = 3;
+  // How the server classes the actor for forwarding.
+  ActorClass class = 4;
+}
+
+// What kind of account an actor is.
+enum ActorType {
+  // Not set; never sent.
+  ACTOR_TYPE_UNSPECIFIED = 0;
+  // A person's account.
+  ACTOR_TYPE_USER = 1;
+  // A bot or app account.
+  ACTOR_TYPE_BOT = 2;
+  // The control plane itself.
+  ACTOR_TYPE_PLANE = 3;
+}
+
+// How the server classes an actor for forwarding.
+enum ActorClass {
+  // Not set; never sent.
+  ACTOR_CLASS_UNSPECIFIED = 0;
+  // The project's maintainer.
+  ACTOR_CLASS_MAINTAINER = 1;
+  // Any other person.
+  ACTOR_CLASS_PERSON = 2;
+  // An app or bot other than the server's own.
+  ACTOR_CLASS_APP = 3;
+  // The server's own GitHub identity.
+  ACTOR_CLASS_SELF = 4;
+  // The control plane.
+  ACTOR_CLASS_PLANE = 5;
+}

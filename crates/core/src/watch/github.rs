@@ -8,14 +8,17 @@
 //! repositories. A completed `check_suite` names its pull requests by number in the `detail`
 //! key `pull_requests`, since it has no subject number.
 //!
-//! Beside `event` and `action`, the attributes carry seven facts that [`normalise`] validates
+//! The account that opened a body's text travels beside it as `body_author`, classed as the
+//! sender is, except for a transferred issue.
+//!
+//! Beside `event` and `action`, the attributes carry eight facts that [`normalise`] validates
 //! against a closed set or a fixed form, each set only when its value passes: `conclusion`,
-//! `head_sha`, `pull_requests`, `review_state`, `app`, `check_name` and `action_identifier`. A
-//! `check_run` click, a `requested_action` or `rerequested` delivery, carries `app`,
-//! `check_name`, `head_sha` and `pull_requests`, and a `requested_action` also its button's
-//! `action_identifier`; its `external_id` stays in `detail`. The rest of the GitHub-written text
-//! stays in `detail` as untrusted text, the branch names `head_branch` and `ref` included, which
-//! are only form-checked.
+//! `head_sha`, `pull_requests`, `review_state`, `app`, `check_name`, `action_identifier` and
+//! `comment_url`. A `check_run` click, a `requested_action` or `rerequested` delivery, carries
+//! `app`, `check_name`, `head_sha` and `pull_requests`, and a `requested_action` also its
+//! button's `action_identifier`; its `external_id` stays in `detail`. The rest of the
+//! GitHub-written text stays in `detail` as untrusted text, the branch names `head_branch` and
+//! `ref` included, which are only form-checked.
 //!
 //! [`Senders`] says who the sender is, and [`ProjectSenders`] says it per project, resolving the
 //! event's repository to its project through the [`ProjectRoutes`].
@@ -220,19 +223,25 @@ pub fn normalise(
             .map(untrusted),
         ..v1::Subject::default()
     };
-    let actor = actor(payload.get("sender"), &subject.repository, senders);
-    let summary = summary(event, &action, &subject, &actor.login);
+    let sender = actor(payload.get("sender"), &subject.repository, senders);
+    let summary = summary(event, &action, &subject, &sender.login);
+    let source = body_source(event, payload, item.object);
+    let text = source.and_then(|source| text_at(source.get("body")));
 
     let webhook = v1::GitHubWebhook {
         delivery: delivery.to_owned(),
         event: event.to_owned(),
         action: action.clone(),
-        body: body_source(event, payload, item.object)
-            .and_then(|source| text_at(source.get("body")))
-            .map(untrusted),
+        body: text.map(untrusted),
         detail: detail(event, &action, payload),
         payload: Vec::new(),
         dependency: dependency(event, &action, payload),
+        body_author: text
+            .and(source)
+            .filter(|_| !is_transfer(&action, payload))
+            .and_then(|source| source.get("user"))
+            .filter(|user| text_at(user.get("login")).is_some())
+            .map(|user| actor(Some(user), &subject.repository, senders)),
     };
 
     let event = v1::WatchEvent {
@@ -246,7 +255,7 @@ pub fn normalise(
             ])
             .collect(),
         subject: Some(subject),
-        actor: Some(actor),
+        actor: Some(sender),
         summary,
         body: Some(v1::watch_event::Body::GithubWebhook(webhook)),
         ..v1::WatchEvent::default()
@@ -369,18 +378,19 @@ fn text_at(value: Option<&Value>) -> Option<&str> {
     value?.as_str()
 }
 
-/// The sender as an actor: its login and id, BOT when [`is_bot`] holds (a `Bot` type, or a
-/// `[bot]` login in any case), and its class on an event of `repository`.
-fn actor(sender: Option<&Value>, repository: &str, senders: &impl SenderClasses) -> v1::Actor {
-    let login = sender
+/// A payload's account, the sender or a text's `user`, as an actor: its login and id, BOT when
+/// [`is_bot`] holds (a `Bot` type, or a `[bot]` login in any case), and its class on an event of
+/// `repository`.
+fn actor(account: Option<&Value>, repository: &str, senders: &impl SenderClasses) -> v1::Actor {
+    let login = account
         .and_then(|s| text_at(s.get("login")))
         .unwrap_or_default();
-    let id = match sender.and_then(|s| s.get("id")) {
+    let id = match account.and_then(|s| s.get("id")) {
         Some(Value::Number(n)) => n.to_string(),
         Some(Value::String(s)) => s.clone(),
         _ => String::new(),
     };
-    let bot = is_bot(login, sender.and_then(|s| text_at(s.get("type"))));
+    let bot = is_bot(login, account.and_then(|s| text_at(s.get("type"))));
     v1::Actor {
         login: login.to_owned(),
         id,
@@ -432,6 +442,13 @@ fn body_source<'a>(
         "issues" | "pull_request" => item,
         _ => None,
     }
+}
+
+/// Whether an `opened` delivery announces an existing issue, transferred to the repository, and
+/// not a new text: it carries `changes`, which names the old issue, and an ordinary opening has
+/// none. Its sender is who transferred the issue, and the text may have been edited before.
+fn is_transfer(action: &str, payload: &Map<String, Value>) -> bool {
+    action == "opened" && payload.get("changes").is_some_and(|c| !c.is_null())
 }
 
 /// The nine detail values, each set only when the payload has it: `review_state`, for a
@@ -611,6 +628,14 @@ fn check_name_form(name: &str) -> Option<&str> {
     valid.then_some(name)
 }
 
+/// `url` when it is `https://` and 1 to 300 bytes, each ASCII `[A-Za-z0-9./#_?=&%~+-]`: the form
+/// the session plugin shows of a web address.
+fn url_form(url: &str) -> Option<&str> {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"./#_?=&%~+-".contains(&b);
+    let rest = url.strip_prefix("https://")?;
+    ((1..=300).contains(&rest.len()) && rest.bytes().all(allowed)).then_some(url)
+}
+
 /// The validated attributes beside `event` and `action`, each set only when its value passes
 /// its check:
 ///
@@ -629,7 +654,10 @@ fn check_name_form(name: &str) -> Option<&str> {
 /// - `check_name`, for a completed `check_run` and a `check_run` click: the run's `name` through
 ///   [`check_name_form`];
 /// - `action_identifier`, for a `check_run` `requested_action`: the clicked button's
-///   `requested_action.identifier` through [`known_action`].
+///   `requested_action.identifier` through [`known_action`];
+/// - `comment_url`, for an `issue_comment`, a `pull_request_review` and a
+///   `pull_request_review_comment`: the `html_url` of its comment or review, through
+///   [`url_form`].
 fn facts(event: &str, action: &str, payload: &Map<String, Value>) -> HashMap<String, String> {
     let mut facts = HashMap::new();
     let mut set = |key: &str, value: Option<&str>| {
@@ -730,6 +758,13 @@ fn facts(event: &str, action: &str, payload: &Map<String, Value>) -> HashMap<Str
                 .map(|value| closed_set(value, REVIEW_STATES)),
         );
     }
+    // With no item, the source is a comment or a review, or nothing.
+    set(
+        "comment_url",
+        body_source(event, payload, None)
+            .and_then(|source| text_at(source.get("html_url")))
+            .and_then(url_form),
+    );
     facts
 }
 

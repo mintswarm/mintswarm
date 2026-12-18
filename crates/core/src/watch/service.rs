@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime};
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::watch::v1::watch_service_server::WatchServiceServer;
 use mintswarm_proto::watch::v1::{
-    self, GapReason, GetServerInfoRequest, GetServerInfoResponse, ListWatchEventsRequest,
-    ListWatchEventsResponse, Mark, MarkKind, StartAt, SubscribeRequest, SubscribeResponse,
-    WatchEvent, WatchFilter, subscribe_request,
+    self, GapReason, GetServerInfoRequest, GetServerInfoResponse, GetWatchEventRequest,
+    GetWatchEventResponse, ListWatchEventsRequest, ListWatchEventsResponse, Mark, MarkKind,
+    StartAt, SubscribeRequest, SubscribeResponse, WatchEvent, WatchFilter, subscribe_request,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -21,6 +21,7 @@ use tokio::time::MissedTickBehavior;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status};
+use uuid::Uuid;
 
 use super::subscribe::{
     self, Outbound, SUBSCRIBE_CHANNEL_CAPACITY, SUBSCRIBE_STREAMS_MAX, Start, Subscription,
@@ -28,7 +29,8 @@ use super::subscribe::{
 };
 use super::{
     Cursor, DIRECTIVE_PENDING_KIND, Filter, Gap, ITEM_CHANGED_KIND, JOB_CHANGED_KIND,
-    MERGE_REFUSED_KIND, PULL_CHANGED_KIND, Retention, StoreFailure, WEBHOOK_KIND, WatchLog,
+    MERGE_REFUSED_KIND, PULL_CHANGED_KIND, Retention, StoreFailure, WEBHOOK_KIND, WatchLog, is_v7,
+    parse_hyphenated,
 };
 
 /// The most events one `ListWatchEvents` page returns; a larger `limit` is capped to it
@@ -46,10 +48,10 @@ pub const PRUNE_INTERVAL: Duration = Duration::from_secs(600);
 /// ping is not answered within it again is closed.
 pub const GRPC_KEEPALIVE: Duration = Duration::from_secs(20);
 
-/// The protocol's minor version within `v1`, raised by each minor change: a kind, field, enum
-/// value, attribute, party role or mark kind added, or a new meaning given to an absent message
-/// or value (watch.proto, the minor-version rule).
-pub const PROTOCOL_MINOR: u32 = 7;
+/// The protocol's minor version within `v1`, raised by each minor change: an RPC, kind,
+/// field, enum value, attribute, party role or mark kind added, or a new meaning given to an
+/// absent message or value (watch.proto, the minor-version rule).
+pub const PROTOCOL_MINOR: u32 = 8;
 
 /// The kinds the plane produces: `GetServerInfo` reports them, and the watch feed carries them.
 const PRODUCED_KINDS: &[&str] = &[
@@ -61,9 +63,9 @@ const PRODUCED_KINDS: &[&str] = &[
     JOB_CHANGED_KIND,
 ];
 
-/// The watch service's RPCs, `Subscribe`, `ListWatchEvents` and `GetServerInfo`, over the store
-/// `S` with the retention bounds it reports. At most [`SUBSCRIBE_STREAMS_MAX`] `Subscribe`
-/// streams are open at once.
+/// The watch service's RPCs, `Subscribe`, `ListWatchEvents`, `GetWatchEvent` and
+/// `GetServerInfo`, over the store `S` with the retention bounds it reports. At most
+/// [`SUBSCRIBE_STREAMS_MAX`] `Subscribe` streams are open at once.
 #[derive(Debug)]
 pub struct WatchService<S> {
     store: Arc<S>,
@@ -143,6 +145,14 @@ fn requested_filter(filter: Option<WatchFilter>) -> Result<Filter, Status> {
         None => Ok(Filter::feed(PRODUCED_KINDS)),
         Some(filter) => Ok(Filter::new(filter)?),
     }
+}
+
+/// The event id a `GetWatchEvent` request names: a hyphenated UUIDv7 in either case.
+fn requested_id(id: &str) -> Result<Uuid, Status> {
+    parse_hyphenated(id)
+        .ok()
+        .filter(is_v7)
+        .ok_or_else(|| Status::invalid_argument("invalid id: an event's id is a hyphenated UUIDv7"))
 }
 
 /// The page size `limit` asks for: the default for zero, and at most [`LIST_LIMIT_MAX`].
@@ -258,6 +268,35 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
             head_cursor,
             gap: page.gap.map(gap_mark),
         }))
+    }
+
+    async fn get_watch_event(
+        &self,
+        request: Request<GetWatchEventRequest>,
+    ) -> Result<Response<GetWatchEventResponse>, Status> {
+        let id = requested_id(&request.into_inner().id)?;
+        let page = self
+            .store
+            .read_after(
+                Some(Cursor::before(self.store.epoch(), id)),
+                &Filter::feed(PRODUCED_KINDS),
+                1,
+                false,
+            )
+            .await
+            .map_err(unavailable)?;
+        // The read gives the first event of the feed from `id` on, which is another one when
+        // `id` is pruned, was never stored or is not in the feed.
+        let event = page
+            .events
+            .into_iter()
+            .find(|event| Uuid::try_parse(&event.id).is_ok_and(|stored| stored == id))
+            .ok_or_else(|| {
+                Status::not_found(format!(
+                    "the watch feed holds no event {id}: it may have been pruned"
+                ))
+            })?;
+        Ok(Response::new(GetWatchEventResponse { event: Some(event) }))
     }
 }
 
