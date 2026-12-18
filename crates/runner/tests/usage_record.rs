@@ -1382,3 +1382,34 @@ async fn a_version_may_be_that_of_a_pre_release() {
         recorded.assert_printed(&format!("codex: version {version}\n"));
     }
 }
+
+/// The maintainer's recordings, which the parser tests and the poll's tests replay.
+#[test]
+fn the_recordings_pass_the_check_and_read_as_reports() {
+    for (harness, recording, limits) in [
+        (
+            Harness::Claude,
+            include_str!("harness/usage/fixtures/claude.jsonl"),
+            2,
+        ),
+        (
+            Harness::Codex,
+            include_str!("harness/usage/fixtures/codex.jsonl"),
+            2,
+        ),
+    ] {
+        assert_eq!(check(recording, &[]), Ok(()), "{harness:?}");
+        let Outcome::Read {
+            limits: read,
+            unreadable,
+        } = read(harness, recording.as_bytes())
+        else {
+            panic!("{harness:?} is no report");
+        };
+        assert_eq!((read.len(), unreadable), (limits, 0), "{harness:?}");
+        assert!(
+            read.iter().all(|limit| limit.resets_at.is_some()),
+            "{harness:?}"
+        );
+    }
+}

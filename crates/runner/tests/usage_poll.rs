@@ -3,8 +3,8 @@
 //! whatever a CLI does, and leaves none of a CLI's processes behind when it stops.
 //!
 //! The stand-ins are alone on the daemon's `PATH`, beside a `git` that hands over to the real
-//! one, and `HOME` is a temporary directory, so no test reaches a real CLI or login. Their
-//! reports are written by hand until the maintainer's recordings replace them.
+//! one, and `HOME` is a temporary directory, so no test reaches a real CLI or login. They
+//! replay the maintainer's recordings in `tests/harness/usage/fixtures/`.
 //!
 //! Every wait is bounded by [`BOUND`], which only stops a hung test.
 
@@ -29,28 +29,15 @@ const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 /// The longest any wait lasts before the test fails as hung.
 const BOUND: Duration = Duration::from_secs(90);
 
-/// A report with two limits, as `claude -p /usage` gives it.
-const CLAUDE_REPORT: &str = concat!(
-    r#"{"type":"system","subtype":"init"}"#,
-    "\n",
-    r#"{"type":"assistant","message":{"model":"<synthetic>","usage_report":{"rate_limits":{"limits":["#,
-    r#"{"kind":"session","percent":12.5,"resets_at":"2030-01-01T00:00:00+00:00"},"#,
-    r#"{"kind":"weekly_scoped","percent":0,"scope":{"model":{"display_name":"Opus"}}}]}}}}"#,
-    "\n"
-);
+/// The recorded `/usage` stream, with two limits.
+const CLAUDE_REPORT: &str = include_str!("harness/usage/fixtures/claude.jsonl");
 
-/// The app server's answers, the second with two windows.
-const CODEX_ANSWERS: [&str; 2] = [
-    r#"{"id":0,"result":{}}"#,
-    concat!(
-        r#"{"id":1,"result":{"rateLimits":{"#,
-        r#""primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":1893456000},"#,
-        r#""secondary":{"usedPercent":7,"windowDurationMins":10080,"resetsAt":null}}}}"#
-    ),
-];
+/// The recorded answers of the app server, the second with two windows.
+const CODEX_ANSWERS: &str = include_str!("harness/usage/fixtures/codex.jsonl");
 
-const CLAUDE_LIMITS: [(&str, f64); 2] = [("five_hour", 12.5), ("seven_day_opus", 0.0)];
-const CODEX_LIMITS: [(&str, f64); 2] = [("five_hour", 42.0), ("seven_day", 7.0)];
+/// The recordings' limits. The recorder masked the model's name.
+const CLAUDE_LIMITS: [(&str, f64); 2] = [("seven_day", 15.0), ("seven_day_name_30_", 0.0)];
+const CODEX_LIMITS: [(&str, f64); 2] = [("five_hour", 0.0), ("seven_day", 12.0)];
 
 /// The text a broken stand-in writes, which no log line may hold.
 const SECRET: &str = "someone@example.com";
@@ -119,7 +106,8 @@ impl World {
     /// A signed-in `codex` that answers for its limits, once the file `hold` is gone, and then
     /// does `body`.
     fn codex(&self, body: &str) {
-        let [first, second] = CODEX_ANSWERS;
+        let mut answers = CODEX_ANSWERS.lines();
+        let (first, second) = (answers.next().unwrap(), answers.next().unwrap());
         self.script(
             "codex",
             &format!(
@@ -288,7 +276,7 @@ async fn a_heartbeat_carries_the_limits_of_each_signed_in_harness() {
             assert!((start..=end).contains(&observed), "{limit:?}");
         }
         let resets: usize = limits.iter().filter(|l| l.resets_at.is_some()).count();
-        assert_eq!(resets, expected.len() / 2, "{limits:?}");
+        assert_eq!(resets, expected.len(), "{limits:?}");
         let (status, _) = runner.stop().await;
         assert!(status.success(), "{status}: {}", runner.log());
     }

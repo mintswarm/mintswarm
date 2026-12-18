@@ -1,8 +1,9 @@
 //! The usage poll against stand-in CLIs: shell scripts that are alone on a `PATH` of their own,
 //! with a temporary `HOME`, so that no test reaches a real CLI or login.
 //!
-//! The reports and login texts here are written by hand and assume the CLIs' shapes; the
-//! maintainer's recordings replace them where a recording can show the case.
+//! The reports of a signed-in account are the maintainer's recordings in
+//! `tests/harness/usage/fixtures/`, made by the example `record_usage`. The reports and login
+//! texts written here are for the cases a recording cannot show, in the recordings' shape.
 //!
 //! Every wait is bounded by [`BOUND`], which only stops a hung test.
 
@@ -405,16 +406,20 @@ fn the_debug_text_of_a_run_holds_no_output() {
 
 // The reports.
 
-/// A `/usage` stream with `rows`.
+/// The recorded `/usage` stream and app server answers.
+const CLAUDE_RECORDING: &str =
+    include_str!("../../../../tests/harness/usage/fixtures/claude.jsonl");
+const CODEX_RECORDING: &str = include_str!("../../../../tests/harness/usage/fixtures/codex.jsonl");
+
+/// A `/usage` stream with `rows`, its report beside the message as in the recording.
 fn usage(rows: &Value) -> String {
     let lines = [
         json!({"type": "system", "subtype": "init", "mcp_servers": [], "model": "opus"}),
         json!({"type": "assistant", "message": {
             "model": "<synthetic>", "content": [], "usage": {"output_tokens": 0},
-            "usage_report": {
-                "output_tokens": 7,
-                "rate_limits": {"limits": rows, "extra_usage": {"used_credits": 3}},
-            },
+        }, "usage_report": {
+            "output_tokens": 7,
+            "rate_limits": {"limits": rows, "extra_usage": {"used_credits": 3}},
         }}),
         json!({"type": "result", "subtype": "success", "usage": {"output_tokens": 0}}),
     ];
@@ -473,6 +478,40 @@ fn read(outcome: &Outcome) -> (Vec<(&str, f64)>, usize) {
 
 fn scoped(scope: &str, name: &str, percent: f64) -> Value {
     json!({"kind": "weekly_scoped", "percent": percent, "scope": {scope: {"display_name": name}}})
+}
+
+/// The names, percentages and reset times of a read report.
+fn recorded(outcome: &Outcome) -> Vec<(&str, f64, bool)> {
+    let Outcome::Read { limits, unreadable } = outcome else {
+        panic!("not read: {outcome:?}");
+    };
+    assert_eq!(*unreadable, 0);
+    assert!(limits.iter().all(|limit| limit.observed_at.is_some()));
+    limits
+        .iter()
+        .map(|limit| {
+            let is_timed = limit.resets_at.is_some();
+            (limit.name.as_str(), limit.used_percent, is_timed)
+        })
+        .collect()
+}
+
+#[test]
+fn the_recorded_reports_are_read() {
+    let claude = claude_outcome(CLAUDE_RECORDING);
+    // The recorder masked the model's name.
+    let scoped = ("seven_day_name_30_", 0.0, true);
+    assert_eq!(recorded(&claude), [("seven_day", 15.0, true), scoped]);
+
+    let mut talk = codex::Conversation::default();
+    let mut lines = CODEX_RECORDING.lines();
+    let first = lines.next().unwrap_or_default().as_bytes();
+    assert!(matches!(talk.hear(first), codex::Step::Say(_)));
+    let second = lines.next().unwrap_or_default().as_bytes();
+    assert!(matches!(talk.hear(second), codex::Step::Done));
+    let codex = talk.outcome(Exit::Status(Some(0)));
+    let windows = [("five_hour", 0.0, true), ("seven_day", 12.0, true)];
+    assert_eq!(recorded(&codex), windows);
 }
 
 #[test]

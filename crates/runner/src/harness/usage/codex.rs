@@ -112,6 +112,8 @@ impl Conversation {
         if answer.get("error").is_some_and(|error| !error.is_null()) {
             return Outcome::Refused;
         }
+        // The answer's `rateLimitsByLimitId` is not read: the recording holds the same two windows
+        // there, under one id.
         let Some(limits) = answer["result"]["rateLimits"].as_object() else {
             return Outcome::NoReport;
         };
