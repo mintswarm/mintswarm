@@ -104,6 +104,9 @@ pub enum ActionImpl {
         who: Who,
         /// What the person is asked.
         prompt: Interpolated,
+        /// The outcomes that approve; none when absent.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        approves: Vec<Outcome>,
     },
     /// Runs a call list.
     Sequence {
