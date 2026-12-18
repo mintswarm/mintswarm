@@ -7,21 +7,27 @@
 //!
 //! Run by the dispatching session after `tool new-packages`, with network access to the registry
 //! hosts only. The arguments follow [`plan_args`](crate::tool::plan_args): `--dir` once, as
-//! `--dir value`. It first removes `DIR/prefetch.json`, `DIR/cargo` and `DIR/npm` left by an
-//! earlier run: a symlink or a file is unlinked, never followed, and a directory is removed
-//! recursively. With no `DIR/packages.json` it prints `no packages.json` and exits 0.
+//! `--dir value`. It first removes `DIR/prefetch.json`, `DIR/cargo`, `DIR/npm` and
+//! `DIR/.archive.partial` left by an earlier run: a symlink or a file is unlinked, never followed,
+//! and a directory is removed recursively. With no `DIR/packages.json` it prints
+//! `no packages.json` and exits 0. Two runs on one `DIR` at once are not supported.
 //!
 //! Every request goes through the [`Transport`] it is given, which the binary builds over
 //! [`Host::REGISTRY`]: `crates.io`, `index.crates.io`, `static.crates.io` and
 //! `registry.npmjs.org`, over HTTPS, with no proxy, redirect or credential. A package that is not
 //! from the public registry, has a name or version outside the registry's rules, or has no
-//! lockfile hash is `refused` with no request. Every archive is read through [`Archive::open`],
+//! lockfile hash is `refused` with no request.
+//!
+//! A package's archive, of at most 512 MiB, is downloaded into `DIR/.archive.partial`, created
+//! afresh at mode 0600 and unlinked as soon as it is open, so that no failure leaves it behind; a
+//! file that cannot be created exits 2. The archive is read from there through [`Archive::open`],
 //! which checks the Cargo.lock `checksum` or the pnpm `integrity` (sha512 only) before anything
-//! else and applies the member rules; any fetch error, mismatch, unsafe archive, ambiguous archive
-//! (one that the package manager could read in another way) or oversized response makes the
-//! package `failed`. Otherwise it is `fetched`. The crate's `Cargo.toml` is
-//! parsed in-process with `toml`; the tool runs no program and executes nothing from the
-//! package.
+//! else, then applies the member rules in a streamed pass. The files to copy are checked against
+//! the copy bounds first, then loaded in one more pass. Any fetch error, mismatch, unsafe archive,
+//! ambiguous archive (one that the package manager could read in another way), oversized response
+//! or failed write or read of the archive makes the package `failed`. Otherwise it is `fetched`.
+//! The crate's `Cargo.toml` is parsed in-process with `toml`; the tool runs no program and
+//! executes nothing from the package.
 //!
 //! For a fetched package it writes `DIR/<ecosystem>/<name>@<version>/`, under a temporary sibling
 //! name renamed into place, holding `metadata.json` (`registry`: the trimmed registry metadata;
@@ -38,7 +44,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
@@ -73,7 +79,7 @@ const USER_AGENT: &str = "mintswarm-dependency-prefetch";
 /// One mebibyte.
 const MIB: usize = 1024 * 1024;
 /// The most bytes a crate archive or npm tarball may have.
-const ARCHIVE_CAP: usize = 64 * MIB;
+const ARCHIVE_CAP: u64 = 512 * MIB as u64;
 /// The most bytes one copied file may have.
 const COPY_CAP: u64 = MIB as u64;
 /// The most bytes the copied files may have together.
@@ -84,8 +90,10 @@ const TEXT_CAP: usize = 500;
 const PACKAGES: &str = "packages.json";
 /// The record file's name under `--dir`.
 const RECORD: &str = "prefetch.json";
+/// The file under `--dir` a package's archive is downloaded into, unlinked once it is open.
+const PACKED: &str = ".archive.partial";
 /// The outputs of an earlier run, removed first.
-const STALE: [&str; 3] = [RECORD, "cargo", "npm"];
+const STALE: [&str; 4] = [RECORD, "cargo", "npm", PACKED];
 /// How the output files are laid out: Python's `json.dumps(indent=2, sort_keys=True)`.
 pub(super) const STYLE: Style = Style {
     indent: Some(2),
@@ -323,7 +331,10 @@ fn execute(argv: &[OsString], cwd: &Path, transport: &dyn Transport) -> Result<D
                 }
             }
         } else {
-            let outcome = match prefetch(entry, transport) {
+            let packed = packed_file(&out.join(PACKED)).map_err(|error| {
+                Unusable::new(format!("cannot create {}: {error}", shown_file(PACKED)))
+            })?;
+            let outcome = match prefetch(entry, transport, packed) {
                 Ok((metadata, copied)) => {
                     let relative = format!(
                         "{}/{}@{}",
@@ -522,34 +533,38 @@ fn refusal(entry: &Entry) -> Option<String> {
     None
 }
 
-/// The `metadata.json` content and the copied files of `entry`, which [`refusal`] has passed.
+/// A new file at `path`, at mode 0600, already unlinked: it lives as long as the handle.
+fn packed_file(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    fs::remove_file(path)?;
+    Ok(file)
+}
+
+/// The `metadata.json` content and the copied files of `entry`, which [`refusal`] has passed;
+/// its archive is downloaded into `packed`, a new file.
 fn prefetch(
     entry: &Entry,
     transport: &dyn Transport,
+    mut packed: fs::File,
 ) -> Result<(Value, Vec<Copied>), PackageError> {
     let limits = Limits::default();
     let digest = entry.digest().unwrap_or_default();
     let (trimmed, mut archive, selection) = match entry.ecosystem {
         Ecosystem::Cargo => {
-            let (trimmed, data) = crate_package(transport, &entry.name, &entry.version)?;
+            let trimmed = crate_package(transport, &entry.name, &entry.version, &mut packed)?;
             let top = format!("{}-{}", entry.name, entry.version);
-            let archive = Archive::open(
-                io::Cursor::new(data),
-                &Expected::Checksum(digest),
-                Some(&top),
-                &limits,
-            )?;
+            let archive = Archive::open(packed, &Expected::Checksum(digest), Some(&top), &limits)?;
             let selection = crate_selection(&archive)?;
             (trimmed, archive, selection)
         }
         Ecosystem::Npm => {
-            let (trimmed, data) = npm_package(transport, &entry.name, &entry.version, digest)?;
-            let archive = Archive::open(
-                io::Cursor::new(data),
-                &Expected::Integrity(digest),
-                None,
-                &limits,
-            )?;
+            let trimmed = npm_package(transport, &entry.name, &entry.version, digest, &mut packed)?;
+            let archive = Archive::open(packed, &Expected::Integrity(digest), None, &limits)?;
             let selection = npm_selection(&archive)?;
             (trimmed, archive, selection)
         }

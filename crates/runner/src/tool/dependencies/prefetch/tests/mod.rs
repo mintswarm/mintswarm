@@ -121,13 +121,15 @@ enum Reply {
 /// A hook run before a URL's reply is given.
 type Hook = Box<dyn Fn() + Send + Sync>;
 
-/// The recording transport double: a scripted result per URL, every call recorded, and an
-/// optional hook per URL. An unscripted URL fails to send.
+/// The recording transport double: a scripted result per URL, every call recorded with its cap,
+/// and an optional hook per URL. An unscripted URL fails to send. Downloads go through the
+/// provided [`Transport::download`], which makes a request.
 #[derive(Default)]
 struct Recorded {
     replies: HashMap<String, Reply>,
     hooks: HashMap<String, Hook>,
     calls: Mutex<Vec<String>>,
+    caps: Mutex<HashMap<String, usize>>,
 }
 
 impl Recorded {
@@ -148,6 +150,11 @@ impl Recorded {
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
+
+    /// The cap of the latest request of `url`.
+    fn cap(&self, url: &str) -> Option<usize> {
+        self.caps.lock().unwrap().get(url).copied()
+    }
 }
 
 impl Transport for Recorded {
@@ -155,12 +162,13 @@ impl Transport for Recorded {
         &self,
         method: Method,
         url: &str,
-        _cap: usize,
+        cap: usize,
         body: Option<&[u8]>,
     ) -> Result<Vec<u8>, TransportError> {
         assert_eq!(method, Method::Get);
         assert!(body.is_none());
         self.calls.lock().unwrap().push(url.to_owned());
+        self.caps.lock().unwrap().insert(url.to_owned(), cap);
         if let Some(hook) = self.hooks.get(url) {
             hook();
         }
@@ -281,6 +289,17 @@ fn assert_outcome(out: &Path, record: &Value, status: &str, reason: &str) {
     let (parent, leaf) = (target.parent().unwrap(), target.file_name().unwrap());
     let partial = parent.join(format!(".{}.partial", leaf.to_string_lossy()));
     assert!(!partial.exists(), "{}", partial.display());
+    assert_no_packed_archive(out);
+}
+
+/// Asserts that no packed archive is left under `out`.
+fn assert_no_packed_archive(out: &Path) {
+    let packed = out.join(".archive.partial");
+    assert!(
+        fs::symlink_metadata(&packed).is_err(),
+        "{}",
+        packed.display()
+    );
 }
 
 /// The mode bits of `path`.
@@ -1714,4 +1733,69 @@ fn an_empty_packages_list_writes_an_empty_record() {
         fs::read_to_string(dir.path().join("prefetch.json")).unwrap(),
         "{\n  \"packages\": []\n}\n"
     );
+}
+
+// --- the packed archive ---------------------------------------------------------------------
+
+#[test]
+fn the_archive_is_fetched_under_the_packed_limit() {
+    let limit = 512 * 1024 * 1024;
+    let archive = demo_archive();
+    let (_root, out) = out_dir(&[crate_entry("demo", "1.2.3", Some(&sha256(&archive)))]);
+    let transport = crate_transport(archive);
+    let records = prefetch_ok(&out, &transport);
+    assert_eq!(records[0]["status"], "fetched", "{}", records[0]);
+    assert_eq!(transport.cap(CRATE_ARCHIVE), Some(limit));
+    let archive = tool_archive();
+    let (_root, out) = out_dir(&[npm_entry(
+        "@scope/tool",
+        "2.0.0",
+        Some(&integrity(&archive)),
+    )]);
+    let transport = npm_transport(archive);
+    let records = prefetch_ok(&out, &transport);
+    assert_eq!(records[0]["status"], "fetched", "{}", records[0]);
+    assert_eq!(transport.cap(NPM_TARBALL), Some(limit));
+}
+
+#[test]
+fn the_packed_archive_leaves_no_file() {
+    let fetched = demo_archive();
+    let unsafe_archive = targz(&[
+        Member::Dir("demo-1.2.3/"),
+        Member::File("demo-1.2.3/Cargo.toml", DEMO_TOML),
+        Member::Symlink("demo-1.2.3/link", "/etc/passwd"),
+    ]);
+    for (archive, checksum, status) in [
+        (fetched.clone(), sha256(&fetched), "fetched"),
+        (fetched.clone(), sha256(b"other"), "failed"),
+        (unsafe_archive.clone(), sha256(&unsafe_archive), "failed"),
+    ] {
+        let (_root, out) = out_dir(&[crate_entry("demo", "1.2.3", Some(&checksum))]);
+        // The file is unlinked before the download starts.
+        let watched = out.clone();
+        let transport = crate_transport(archive).hook(CRATE_ARCHIVE, move || {
+            assert_no_packed_archive(&watched);
+        });
+        let records = prefetch_ok(&out, &transport);
+        assert_eq!(records[0]["status"], status, "{}", records[0]);
+        assert_eq!(
+            transport.calls().last().map(String::as_str),
+            Some(CRATE_ARCHIVE)
+        );
+        assert_no_packed_archive(&out);
+    }
+}
+
+#[test]
+fn a_leftover_packed_archive_is_not_followed() {
+    let archive = demo_archive();
+    let (root, out) = out_dir(&[crate_entry("demo", "1.2.3", Some(&sha256(&archive)))]);
+    let outside = root.path().join("outside");
+    fs::write(&outside, "kept").unwrap();
+    std::os::unix::fs::symlink(&outside, out.join(".archive.partial")).unwrap();
+    let records = prefetch_ok(&out, &crate_transport(archive));
+    assert_eq!(records[0]["status"], "fetched", "{}", records[0]);
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "kept");
+    assert_no_packed_archive(&out);
 }
