@@ -376,37 +376,65 @@ impl AgentPolicy {
     }
 }
 
-/// Whether a search glob may reach a path outside the search root: it holds `..`, or one of its
-/// brace expansions may start with `/` or `~`. It is read without expanding it, so a glob whose
-/// expansions all stay inside, such as `src/{a,/b}`, can be taken for one that leaves.
+/// Whether a search glob may reach a path outside the search root: one of its brace expansions
+/// may hold `..` or start with `/` or `~`. A backslash counts too, because it can hide a
+/// separator, as in `\/etc/*`, or a brace; and so does a brace or comma in a character class,
+/// which may or may not belong to a group. An alternative that starts with `/` or `~` counts
+/// anywhere, although a glob such as `src/{a,/b}` stays inside.
 fn may_leave_root(glob: &str) -> bool {
-    if glob.contains("..") {
-        return true;
+    /// What may hold of the text before a character, in some expansion.
+    #[derive(Clone, Copy)]
+    struct Before {
+        empty: bool,
+        ends_in_dot: bool,
     }
-    let mut depth = 0_usize;
-    let mut previous = None;
-    // Whether only brace groups came so far, and whether one of them may expand to nothing.
-    let mut only_groups = true;
-    let mut may_be_empty = false;
+    impl Before {
+        fn or(self, other: Before) -> Before {
+            Before {
+                empty: self.empty || other.empty,
+                ends_in_dot: self.ends_in_dot || other.ends_in_dot,
+            }
+        }
+    }
+
+    let mut before = Before {
+        empty: true,
+        ends_in_dot: false,
+    };
+    // For each open group, what holds before it, and what holds after the alternatives so far.
+    let mut groups: Vec<(Before, Option<Before>)> = Vec::new();
+    let mut opens_alternative = false;
+    let mut in_class = false;
     for c in glob.chars() {
-        let starts = match previous {
-            None | Some('{') => true,
-            Some(',') => depth > 0,
-            Some('}') => only_groups && may_be_empty,
-            Some(_) => false,
+        match c {
+            '\\' => return true,
+            '/' | '~' if before.empty || opens_alternative => return true,
+            '.' if before.ends_in_dot => return true,
+            '{' | '}' | ',' if in_class => return true,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            _ => {}
+        }
+        opens_alternative = c == '{' || (c == ',' && !groups.is_empty());
+        if c == '{' {
+            groups.push((before, None));
+            continue;
+        }
+        if let (',' | '}', Some((entry, after))) = (c, groups.last_mut()) {
+            let joined = after.map_or(before, |after| after.or(before));
+            if c == ',' {
+                *after = Some(joined);
+                before = *entry;
+            } else {
+                before = joined;
+                groups.pop();
+            }
+            continue;
+        }
+        before = Before {
+            empty: false,
+            ends_in_dot: c == '.',
         };
-        match c {
-            '/' | '~' if starts => return true,
-            ',' | '}' if starts && depth > 0 => may_be_empty = true,
-            _ => {}
-        }
-        match c {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => only_groups = false,
-            _ => {}
-        }
-        previous = Some(c);
     }
     false
 }

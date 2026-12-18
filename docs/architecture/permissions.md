@@ -178,7 +178,7 @@ Path capabilities never ask.
 
 **Search uses** (`Grep`, `Glob`).
 
-- A `Glob` pattern, or a `Grep` `glob`, that may leave the search root is denied: one that contains `..`, starts with `/` or `~`, or has a brace alternative that may start with either, such as `{/etc/*,x}`. The scan does not expand braces, so it also denies a few patterns that stay inside, such as `src/{a,/b}`.
+- A `Glob` pattern, or a `Grep` `glob`, that may leave the search root is denied: one with a brace expansion that holds `..` or starts with `/` or `~`, such as `.{.,x}/*` or `{/etc/*,x}`. A pattern with a backslash is denied too, because it can hide a separator (`\/etc/*`) or a brace, and so is one with a brace or comma in a character class. An alternative that starts with `/` or `~` is denied wherever it is, so a few patterns that stay inside, such as `src/{a,/b}`, are denied as well.
 - The search root is judged as a read path, and both the read denies and the search denies guard it.
 - A search whose root is above a harness credential file is denied, for `Grep` and `Glob` alike.
 - A search whose root is above the worktree is denied, also in an output directory that contains the worktree.
