@@ -1,0 +1,248 @@
+//! The plan: everything one step asks the queue and the run's tables to change, written by the
+//! plane in the transaction that ends the finished job.
+//!
+//! A plan holds no id that does not exist yet. What it adds, jobs, frames and resources, it
+//! names by their index in its own lists, and the plane mints their ids when it writes them.
+//! Nothing stores a plan, so its types are not serialised.
+
+use serde_json::Value;
+
+use super::revision::{PlannedRevision, RevisionKey, Validity};
+use super::state::{Cause, Closing, EnteredBy, FrameState, Owner, RecordedResult, RunEnding};
+use crate::ids::{FrameId, JobId, ResourceId};
+use crate::pipeline::CallPath;
+use crate::pipeline::load::CallPlace;
+
+/// What one step changes.
+///
+/// The writer applies it in the order that `docs/architecture/pipeline-engine.md` gives: new
+/// jobs and edges before anything ends or is deleted, whatever order the lists suggest. The
+/// order of `results`, `resources` and `revisions` is the order they are inserted in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// What happens to the finished job; `None` when the step ended no job.
+    pub finished: Option<Fate>,
+    /// The jobs it inserts; a [`JobRef::New`] is an index here.
+    pub jobs: Vec<NewJob>,
+    /// The edges it adds.
+    pub edges: Vec<NewEdge>,
+    /// The changes to live jobs' payloads.
+    pub payloads: Vec<PayloadUpdate>,
+    /// The kept jobs it re-opens.
+    pub reopened: Vec<Reopening>,
+    /// The live jobs it deletes.
+    pub deletions: Vec<Deletion>,
+    /// The frames it enters; a [`FrameRef::New`] is an index here.
+    pub frames: Vec<NewFrame>,
+    /// The new state of frames that exist.
+    pub frame_states: Vec<(FrameId, FrameState)>,
+    /// The revisions it records, an original before its copies.
+    pub revisions: Vec<PlannedRevision>,
+    /// The new validity of revisions that exist.
+    pub validities: Vec<(RevisionKey, Validity)>,
+    /// The resources it records, in order; a planned result's `made` indexes here.
+    pub resources: Vec<NewResource>,
+    /// Resources that exist and get a new owner.
+    pub moved: Vec<(ResourceId, Owner<FrameId, JobRef>)>,
+    /// Resources whose rewind has ended, whose rows go.
+    pub retired: Vec<ResourceId>,
+    /// The results it records, in commit order.
+    pub results: Vec<PlannedResult>,
+    /// How the run is closing, when this step settles it.
+    pub closing: Option<Closing<JobRef>>,
+    /// The ending the run closes with, when this step closes it.
+    pub closed: Option<RunEnding>,
+}
+
+/// What happens to the finished job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// It ends and is deleted.
+    Ended,
+    /// It stays, blocked by an interaction edge of the same plan: a suspended invocation, or a
+    /// job outside any call that has spent its retries.
+    Kept,
+}
+
+/// A frame of the run, or one the plan enters, by its index in [`Plan::frames`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameRef {
+    /// A frame that exists.
+    Stored(FrameId),
+    /// A frame the plan enters.
+    New(usize),
+}
+
+/// A live job, or one the plan inserts, by its index in [`Plan::jobs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobRef {
+    /// A live job.
+    Live(JobId),
+    /// A job the plan inserts.
+    New(usize),
+}
+
+/// One end of a new edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EdgeEnd {
+    /// A live job or one the plan inserts.
+    Job(JobRef),
+    /// The finished job, which the plan keeps.
+    Kept,
+    /// The item's newest live `prepare`.
+    Prepare,
+    /// The item's newest live `release`.
+    Release,
+}
+
+/// An edge the plan adds: `blocker` blocks `blocked`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEdge {
+    /// The job that waits.
+    pub blocked: EdgeEnd,
+    /// The job it waits for.
+    pub blocker: EdgeEnd,
+    /// Why it waits.
+    pub reason: EdgeReason,
+}
+
+/// Why a new edge's job waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeReason {
+    /// The pipeline's order.
+    Pipeline,
+    /// An interaction it waits for.
+    Interaction,
+}
+
+/// A job the plan inserts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewJob {
+    /// What it does.
+    pub work: PlannedWork,
+    /// Its starting attempts.
+    pub attempts: u32,
+}
+
+/// What a planned job does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlannedWork {
+    /// A call of the run.
+    Call {
+        /// Its frame.
+        frame: FrameRef,
+        /// Its place there.
+        place: CallPlace,
+    },
+    /// An `answer` interaction.
+    Answer,
+    /// An escalation.
+    Escalation {
+        /// Why the engine raised it, when it did so for a status it gave.
+        cause: Option<Cause>,
+    },
+    /// The `cancelled` interaction of a stopped run.
+    Cancelled,
+    /// A `prepare` of the run's worktree.
+    Prepare,
+    /// A `pin`.
+    Pin,
+    /// An `await_merged`.
+    AwaitMerged,
+}
+
+/// A change to a live job's payload, which the writer applies to the payload it read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadUpdate {
+    /// The job.
+    pub job: JobId,
+    /// The change.
+    pub change: PayloadChange,
+}
+
+/// A change to a payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadChange {
+    /// The job's call is no longer wanted: it runs to its end, which is recorded as late.
+    Late,
+}
+
+/// A kept job the plan re-opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reopening {
+    /// The job.
+    pub job: JobId,
+    /// What happens to its attempts.
+    pub attempts: Attempts,
+}
+
+/// What re-opening does to a job's attempts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attempts {
+    /// They stay, as for an answered suspension.
+    Keep,
+    /// They start again from 0, as for a `continue` or a `steer`.
+    Reset,
+}
+
+/// A live job the plan deletes, and why. There is no deletion without a reason:
+///
+/// ```compile_fail
+/// use mintswarm_domain::engine::Deletion;
+/// use mintswarm_domain::ids::JobId;
+/// let _deletion = Deletion { job: JobId("j-1".to_owned()) };
+/// ```
+///
+/// and the reason is one of two:
+///
+/// ```
+/// use mintswarm_domain::engine::{Deletion, DeletionReason};
+/// use mintswarm_domain::ids::JobId;
+/// for reason in [DeletionReason::Deadline, DeletionReason::Withdrawn] {
+///     let _deletion = Deletion { job: JobId("j-1".to_owned()), reason };
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deletion {
+    /// The job.
+    pub job: JobId,
+    /// Why it goes.
+    pub reason: DeletionReason,
+}
+
+/// Why a live job is deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletionReason {
+    /// A timeout chain ended the wait of a human call, however the chain ended it.
+    Deadline,
+    /// Every other case, the interactions that go with a deleted job included.
+    Withdrawn,
+}
+
+/// A frame the plan enters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewFrame {
+    /// The call path of its call list.
+    pub path: CallPath,
+    /// The call that enters it; `None` for a root frame.
+    pub entered_by: Option<EnteredBy<FrameRef>>,
+    /// Its state.
+    pub state: FrameState,
+}
+
+/// A resource the plan records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewResource {
+    /// The effect.
+    pub effect: String,
+    /// What the effect made.
+    pub resource: Value,
+    /// Who owns it.
+    pub owner: Owner<FrameId, JobRef>,
+}
+
+/// A result the plan records. Its `frame` may be one the plan enters, and its `made` are
+/// indexes into [`Plan::resources`].
+///
+/// As in the state, it ends as [`super::ResultEnd::Suspended`] only when it is late.
+pub type PlannedResult = RecordedResult<FrameRef, usize>;

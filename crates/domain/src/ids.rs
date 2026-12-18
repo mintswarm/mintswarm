@@ -119,6 +119,20 @@ id!(
     ActionId(String)
 );
 id!(
+    /// A run of a pipeline: a UUIDv7 that the plane mints when it admits the run, as its text.
+    RunId(String)
+);
+id!(
+    /// A frame of a run, one entry into a pipeline's or a sequence's call list: a UUIDv7 that the
+    /// plane mints when the frame is entered, as its text.
+    FrameId(String)
+);
+id!(
+    /// A resource of a run, the record of one effect that a rewind can undo: a UUIDv7 that the
+    /// plane mints when it records the resource, as its text.
+    ResourceId(String)
+);
+id!(
     /// A login provider, by the id the server config gives it.
     ProviderId(String)
 );
