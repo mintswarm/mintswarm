@@ -540,8 +540,21 @@ fn escaping_search_globs_are_denied() {
         ("a/../b", true),
         ("/etc/*", true),
         ("{a,..}/*", true),
+        ("{/etc/*,x}", true),
+        ("{x,/etc/*}", true),
+        ("{{/etc/*,x},y}", true),
+        ("{/etc,x}/**/*", true),
+        ("{,x}/etc/*", true),
+        ("{{,x},y}/etc/*", true),
+        ("~/*", true),
+        ("{~/*,x}", true),
         ("src/**", false),
         ("*.rs", false),
+        ("{a,b}/*", false),
+        ("src/{a,b}.rs", false),
+        ("src/{,a}/b", false),
+        ("a,/b", false),
+        ("b~", false),
     ] {
         for tool in ["Glob", "Grep"] {
             let search = SearchUse {

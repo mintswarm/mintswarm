@@ -144,7 +144,7 @@ named_enum! {
         /// Denied: the input cannot be read, or is not one of the tool's capability.
         UnfitInput => "input that does not fit the tool",
         /// Denied: a search glob that may leave the search root.
-        EscapingGlob => "search glob with `..` or a leading `/`",
+        EscapingGlob => "search glob that may leave the search root",
         /// Denied: a harness credential file, or a search that would read one.
         CredentialFile => "harness credential file",
         /// Denied: an edit in a harness output directory.
@@ -217,8 +217,7 @@ impl Policy {
                 policy.decide_path(capability, path, worktree, harness)
             }
             (Capability::Search, ToolInput::Search(SearchUse { root, glob })) => {
-                let escapes = |glob: &String| glob.contains("..") || glob.starts_with('/');
-                if glob.as_ref().is_some_and(escapes) {
+                if glob.as_deref().is_some_and(may_leave_root) {
                     return deny(Step::EscapingGlob);
                 }
                 policy.decide_path(capability, root, worktree, harness)
@@ -375,6 +374,41 @@ impl AgentPolicy {
             None => Decision::Ask(AskReason::Unmatched),
         }
     }
+}
+
+/// Whether a search glob may reach a path outside the search root: it holds `..`, or one of its
+/// brace expansions may start with `/` or `~`. It is read without expanding it, so a glob whose
+/// expansions all stay inside, such as `src/{a,/b}`, can be taken for one that leaves.
+fn may_leave_root(glob: &str) -> bool {
+    if glob.contains("..") {
+        return true;
+    }
+    let mut depth = 0_usize;
+    let mut previous = None;
+    // Whether only brace groups came so far, and whether one of them may expand to nothing.
+    let mut only_groups = true;
+    let mut may_be_empty = false;
+    for c in glob.chars() {
+        let starts = match previous {
+            None | Some('{') => true,
+            Some(',') => depth > 0,
+            Some('}') => only_groups && may_be_empty,
+            Some(_) => false,
+        };
+        match c {
+            '/' | '~' if starts => return true,
+            ',' | '}' if starts && depth > 0 => may_be_empty = true,
+            _ => {}
+        }
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => only_groups = false,
+            _ => {}
+        }
+        previous = Some(c);
+    }
+    false
 }
 
 /// The commands with no word marked as holding an unquoted glob character.
