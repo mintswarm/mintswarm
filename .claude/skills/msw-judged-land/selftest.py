@@ -432,6 +432,11 @@ def plan_cases(tmp: Path):
         case(f"{hit} hit refuses", "floor-hit", hits=(hit,))
     sized = ("limit-files", "limit-lines", "limit-new-files", "gate-changes", "component-scope", "no-component")
     waived = ("require-human-paths", "require-human-components", *sized)
+    check(
+        "plan waives exactly the eight floor rules",
+        sorted(P.WAIVED_FLOOR_RULES) == sorted(waived),
+        repr(P.WAIVED_FLOOR_RULES),
+    )
     for hit in sized:
         case(f"waived {hit} hit passes", hits=(hit,))
     case("every waived hit together passes", hits=waived)
