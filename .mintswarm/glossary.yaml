@@ -2323,3 +2323,13 @@ terms:
     kind: "project"
     see: ["interaction job", "call site"]
     refs: ["docs/architecture/job-queue.md", "docs/architecture/pipelines.md#action-kinds"]
+
+  - term: "dependency prefetch"
+    aliases: ["prefetch"]
+    definition: >-
+      The step before review in which tool prefetch fetches each new or upgraded package's
+      registry metadata and archive, checks the archive against the lockfile's hash and copies
+      the manifest and the build or install code for the review stage to judge.
+    kind: "project"
+    see: ["runner", "stage"]
+    refs: ["crates/runner/src/tool/dependencies/prefetch.rs"]
