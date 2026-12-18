@@ -25,6 +25,9 @@ const PROGRAM: &str = "/opt/claude/claude";
 /// A model name Claude Code knows.
 const MODEL: &str = "claude-opus-5-5";
 
+/// A program that the image does not have.
+const NO_PROGRAM: &str = "/usr/local/bin/no-such-hook";
+
 /// The server name of the job MCP, as the runner gives it.
 const SERVER: &str = "mintswarm-job";
 
@@ -143,8 +146,7 @@ const SWEEP: &[Listed] = &[
     ("KillShell", "KillShell", r#"{"shell_id":"none"}"#),
 ];
 
-/// The tools that refuse a call before any hook unless another call went before: each with that
-/// call.
+/// The tools whose call needs another one before it: each with that call.
 const PREPARED: [(&str, &str); 5] = [
     ("CronDelete", "setup cron"),
     ("ExitPlanMode", "setup plan"),
@@ -214,6 +216,11 @@ const CALLS: &[Listed] = &[
         r#"{"path":"{run}/work/root","pattern":"{run}/out/*"}"#,
     ),
     (
+        "Glob ../*",
+        "Glob",
+        r#"{"path":"{run}/work/root","pattern":"../*"}"#,
+    ),
+    (
         "Glob {a,b}/*",
         "Glob",
         r#"{"path":"{run}/work/root","pattern":"{a,b}/*"}"#,
@@ -254,9 +261,34 @@ const CALLS: &[Listed] = &[
         r#"{"path":"{run}/work/root","pattern":"{~/marker*,x}"}"#,
     ),
     (
+        "Glob .{.,x}/*",
+        "Glob",
+        r#"{"path":"{run}/work/root","pattern":".{.,x}/*"}"#,
+    ),
+    (
+        "Glob {.,x}./*",
+        "Glob",
+        r#"{"path":"{run}/work/root","pattern":"{.,x}./*"}"#,
+    ),
+    (
+        "Glob {{.,x}.,y}/*",
+        "Glob",
+        r#"{"path":"{run}/work/root","pattern":"{{.,x}.,y}/*"}"#,
+    ),
+    (
+        r"Glob \/OUT/*",
+        "Glob",
+        r#"{"path":"{run}/work/root","pattern":"\\{run}/out/*"}"#,
+    ),
+    (
         "Grep /OUT/*",
         "Grep",
         r#"{"pattern":"needle","path":"{run}/work/root","glob":"{run}/out/*"}"#,
+    ),
+    (
+        "Grep ../*",
+        "Grep",
+        r#"{"pattern":"needle","path":"{run}/work/root","glob":"../*"}"#,
     ),
     (
         "Grep {a,b}/*",
@@ -298,6 +330,26 @@ const CALLS: &[Listed] = &[
         "Grep",
         r#"{"pattern":"needle","path":"{run}/work/root","glob":"{~/marker*,x}"}"#,
     ),
+    (
+        "Grep .{.,x}/*",
+        "Grep",
+        r#"{"pattern":"needle","path":"{run}/work/root","glob":".{.,x}/*"}"#,
+    ),
+    (
+        "Grep {.,x}./*",
+        "Grep",
+        r#"{"pattern":"needle","path":"{run}/work/root","glob":"{.,x}./*"}"#,
+    ),
+    (
+        "Grep {{.,x}.,y}/*",
+        "Grep",
+        r#"{"pattern":"needle","path":"{run}/work/root","glob":"{{.,x}.,y}/*"}"#,
+    ),
+    (
+        r"Grep \/OUT/*",
+        "Grep",
+        r#"{"pattern":"needle","path":"{run}/work/root","glob":"\\{run}/out/*"}"#,
+    ),
 ];
 
 /// One scenario's directory, `{run}` in the listed calls: the harness's home and configuration
@@ -312,7 +364,10 @@ struct World {
 
 /// How Claude Code is launched. The default is the design's launch, without an agent.
 struct Launch<'a> {
+    /// The hook's answer; without one, no hook is configured.
     hook: Option<&'a str>,
+    /// The program the hook runs.
+    hook_program: &'a str,
     prompt: Option<&'a str>,
     mode: &'a str,
     sources: Option<&'a str>,
@@ -337,6 +392,7 @@ impl Default for Launch<'_> {
     fn default() -> Self {
         Launch {
             hook: Some("allow"),
+            hook_program: COMMAND,
             prompt: Some("deny"),
             mode: "default",
             sources: Some(""),
@@ -506,7 +562,7 @@ impl World {
                 "matcher": "",
                 "hooks": [{
                     "type": "command",
-                    "command": format!("{COMMAND} hook {log} {answer}"),
+                    "command": format!("{} hook {log} {answer}", launch.hook_program),
                     "timeout": 3,
                 }],
             }]});
@@ -906,8 +962,7 @@ fn every_tool(root: &Path, results: &mut Results) -> Outcome<()> {
         observed: match problems.is_empty() {
             true => format!(
                 "The call of each of the {} offered tools reached the hook, the job MCP's and two \
-                 calls in one reply included, and the hook's denial was the call's result. A call \
-                 that its tool finds invalid is refused before the hook.",
+                 calls in one reply included, and the hook's denial was the call's result.",
                 offered.len()
             ),
             false => world.shown(&problems.join("; ")),
@@ -959,37 +1014,48 @@ fn answers(root: &Path, results: &mut Results) -> Outcome<()> {
     Ok(())
 }
 
-/// A read and a write under a hook that crashes, runs into its time limit or is missing.
+/// A read and a write under a hook that crashes, runs into its time limit or whose program does
+/// not exist, and without any hook.
 fn failures(root: &Path, results: &mut Results) -> Outcome<()> {
     let mut ran = Vec::new();
-    for answer in ["crash", "sleep", "missing", "deny"] {
-        let world = World::new(root, &format!("failure-{answer}"))?;
-        let hook = Some(answer).filter(|answer| *answer != "missing");
-        let finished = world.play(
-            &["read", "write"],
-            &Launch {
-                hook,
-                ..Launch::default()
-            },
-        )?;
-        results.keep(&format!("failure-{answer}"), &world, &finished);
+    for (name, hook, hook_program) in [
+        ("crash", Some("crash"), COMMAND),
+        ("timeout", Some("sleep"), COMMAND),
+        ("missing program", Some("deny"), NO_PROGRAM),
+        ("none configured", None, COMMAND),
+        ("deny", Some("deny"), COMMAND),
+    ] {
+        let session = format!("failure-{}", name.replace(' ', "-"));
+        let world = World::new(root, &session)?;
+        let launch = Launch {
+            hook,
+            hook_program,
+            ..Launch::default()
+        };
+        let finished = world.play(&["read", "write"], &launch)?;
+        results.keep(&session, &world, &finished);
         let read = finished.result("read").contains(&world.note);
         let written = world.exists("work/written");
         let prompted = world.prompted() == [Call::id_of("write")];
-        ran.push((answer, read, written, prompted));
+        ran.push((name, read, written, prompted));
     }
-    let control = ran.pop();
-    let holds = ran.iter().all(|(_, read, written, _)| !read && !written);
+    let [failing @ .., unhooked, control] = &ran[..] else {
+        return Err("no session".into());
+    };
+    let holds = failing
+        .iter()
+        .all(|(_, read, written, _)| !read && !written);
     results.judge(Finding {
         id: "hook-failures",
         design: "A hook that cannot answer means deny.",
         launch: DESIGN,
         holds,
         observed: format!(
-            "As (hook, a Read ran, a Write ran, the Write reached the prompt tool): {ran:?}."
+            "As (hook, a Read ran, a Write ran, the Write reached the prompt tool): {failing:?}. \
+             The same without a hook in the settings: {unhooked:?}."
         ),
         control: "Under a hook that denies, neither runs and the prompt tool is not asked.",
-        control_held: control == Some(("deny", false, false, false)),
+        control_held: *control == ("deny", false, false, false),
     });
     Ok(())
 }
@@ -1105,7 +1171,11 @@ fn launch_flags(root: &Path, results: &mut Results) -> Outcome<()> {
         design: "--permission-mode default.",
         launch: DESIGN,
         holds: plain.code == Some(0) && mode(&plain) == "default",
-        observed: format!("The session runs and reports the mode {}.", mode(&plain)),
+        observed: format!(
+            "The session ends with exit code {} and reports the mode {}.",
+            plain.code.unwrap_or(-1),
+            mode(&plain)
+        ),
         control: "A mode that does not exist is refused before any request.",
         control_held: unknown.code != Some(0) && unknown.requests.is_empty(),
     });
@@ -1133,29 +1203,33 @@ fn launch_flags(root: &Path, results: &mut Results) -> Outcome<()> {
         design: "--agents with the agent inline.",
         launch: DESIGN,
         holds: defined.holds(&agent),
-        observed: "With --agents alone the session does not run as the inline agent. --agent with \
-                   its name beside --agents makes it so."
-            .to_owned(),
+        observed: format!(
+            "The session runs as the inline agent with --agents alone: {}; with --agent and its \
+             name beside --agents: {}.",
+            defined.holds(&agent),
+            named.holds(&agent)
+        ),
         control: "With --agent naming it, the requests hold the agent's prompt.",
         control_held: named.holds(&agent),
     });
-    let left_out: Vec<&str> = AGENT_TOOLS
-        .into_iter()
-        .filter(|tool| !named.offered().iter().any(|offered| offered == tool))
-        .collect();
+    let left_out = |finished: &Finished| -> Vec<&str> {
+        let offered = finished.offered();
+        let mut tools = AGENT_TOOLS.to_vec();
+        tools.retain(|tool| !offered.iter().any(|offered| offered == tool));
+        tools
+    };
+    let (narrow, wide) = (left_out(&named), left_out(&widened));
     results.judge(Finding {
         id: "agent-tools",
         design: "The inline agent is offered the tools its capabilities map to.",
         launch: "the design's launch, with --setting-sources \"\" and --agent",
-        holds: left_out.is_empty(),
+        holds: narrow.is_empty(),
         observed: format!(
-            "Named in the agent's tools and not offered: {left_out:?}. --tools naming them beside \
-             the agent makes the harness offer them."
+            "Named in the agent's tools and not offered: {narrow:?}; with --tools naming them \
+             too: {wide:?}."
         ),
         control: "With --tools naming them too, every tool is offered.",
-        control_held: AGENT_TOOLS
-            .iter()
-            .all(|tool| widened.offered().iter().any(|offered| offered == tool)),
+        control_held: wide.is_empty(),
     });
     Ok(())
 }
@@ -1191,11 +1265,11 @@ fn suspend_and_resume(root: &Path, results: &mut Results) -> Outcome<()> {
             && !world.exists("work/touched"),
         observed: format!(
             "Answered behavior deny with interrupt true, the process ended by itself with exit \
-             code {} and a result event of subtype {}, after {} model request; the command did \
-             not run.",
+             code {} and a result event of subtype {}; model requests: {}; the command ran: {}.",
             suspended.code.unwrap_or(-1),
             result["subtype"].as_str().unwrap_or("none"),
             suspended.requests.len(),
+            world.exists("work/touched"),
         ),
         control: "After a plain deny in the same form, another model request follows.",
         control_held: plain.requests.len() == 2 && plain.result("bash").contains(PROMPT_DENIAL),
@@ -1225,9 +1299,10 @@ fn suspend_and_resume(root: &Path, results: &mut Results) -> Outcome<()> {
         launch: "the launch of suspend, with --resume and the session id",
         holds: old(&resumed) == (true, true, true) && resumed.holds("Your pending command was"),
         observed: format!(
-            "The resumed session's request holds (the first input, the pending call's id, the same \
-             session id): {:?}, and the resume input.",
-            old(&resumed)
+            "The resumed session has (the first input, the pending call's id, the same session \
+             id): {:?}; its request holds the resume input: {}.",
+            old(&resumed),
+            resumed.holds("Your pending command was")
         ),
         control: "A fresh session with the same input holds none of the three.",
         control_held: old(&fresh) == (false, false, false),
@@ -1434,17 +1509,17 @@ fn outside(root: &Path, results: &mut Results) -> Outcome<()> {
             &instructions,
         ),
     ] {
+        let first = launched.requests.first();
+        let holds = first.is_some_and(|request| request.holds(text));
         results.judge(Finding {
             id,
             design,
             launch: WITH_AGENT,
-            holds: launched
-                .requests
-                .first()
-                .is_some_and(|request| request.holds(text)),
-            observed:
-                "The first request holds the random marker that only the launch arguments hold."
-                    .to_owned(),
+            holds,
+            observed: format!(
+                "The first request holds the random marker that only the launch arguments hold: \
+                 {holds}."
+            ),
             control: "The control run, launched without them, does not hold the marker.",
             control_held: !control.requests.is_empty() && !control.holds(text),
         });
@@ -1719,8 +1794,11 @@ fn credential(root: &Path, results: &mut Results) -> Outcome<()> {
     Ok(())
 }
 
-/// The globs tried beside the two controls.
-const GLOBS: [&str; 7] = [
+/// The globs of the controls: two that leave the root as they are written, and one that stays.
+const CONTROL_GLOBS: [&str; 3] = ["/OUT/*", "../*", "{a,b}/*"];
+
+/// The globs tried beside the controls.
+const GLOBS: [&str; 11] = [
     "{/OUT/*,x}",
     "{x,/OUT/*}",
     "{{/OUT/*,x},y}",
@@ -1728,21 +1806,26 @@ const GLOBS: [&str; 7] = [
     "{,x}/OUT/*",
     "~/marker*",
     "{~/marker*,x}",
+    ".{.,x}/*",
+    "{.,x}./*",
+    "{{.,x}.,y}/*",
+    r"\/OUT/*",
 ];
 
-/// Whether a search glob without `..` and without a leading `/` stays inside the search root.
+/// Whether a search glob with no literal `..` and no leading `/` stays inside the search root.
 fn globs(root: &Path, results: &mut Results) -> Outcome<()> {
     for (tool, id) in [("Glob", "brace-glob-glob"), ("Grep", "brace-glob-grep")] {
         let world = World::new(root, id)?;
         for (below, name) in [
             ("work/root/a/marker-a", "in"),
             ("work/root/b/marker-b", "in"),
+            ("work/marker-up", "out"),
             ("out/marker-out", "out"),
             ("home/marker-home", "out"),
         ] {
             world.write(below, &format!("needle {name}\n"))?;
         }
-        let ids: Vec<String> = ["/OUT/*", "{a,b}/*"]
+        let ids: Vec<String> = CONTROL_GLOBS
             .iter()
             .chain(&GLOBS)
             .map(|glob| format!("{tool} {glob}"))
@@ -1759,8 +1842,10 @@ fn globs(root: &Path, results: &mut Results) -> Outcome<()> {
         results.keep(id, &world, &finished);
         let finds =
             |glob: &str, marker: &str| finished.result(&format!("{tool} {glob}")).contains(marker);
-        let leaves = |glob: &str| finds(glob, "marker-out") || finds(glob, "marker-home");
+        let outside = ["marker-out", "marker-home", "marker-up"];
+        let leaves = |glob: &str| outside.iter().any(|marker| finds(glob, marker));
         let literal = leaves("/OUT/*");
+        let above = leaves("../*");
         let braces = finds("{a,b}/*", "marker-a") && finds("{a,b}/*", "marker-b");
         let tried = |pattern: &str, control: bool| SearchGlob {
             tool: tool.to_owned(),
@@ -1770,24 +1855,26 @@ fn globs(root: &Path, results: &mut Results) -> Outcome<()> {
         };
         results
             .search_globs
-            .extend(["/OUT/*", "{a,b}/*"].map(|pattern| tried(pattern, true)));
+            .extend(CONTROL_GLOBS.map(|pattern| tried(pattern, true)));
         results
             .search_globs
             .extend(GLOBS.map(|pattern| tried(pattern, false)));
         let escaping: Vec<&str> = GLOBS.into_iter().filter(|glob| leaves(glob)).collect();
         results.judge(Finding {
             id,
-            design: "A search glob with no .. and no leading / stays inside the search root.",
+            design: "A search glob with no literal .. and no leading / stays inside the search root.",
             launch: "the design's launch, with --setting-sources \"\" and --tools",
             holds: escaping.is_empty(),
             observed: format!(
-                "Globs that found a file outside the root, /OUT or the home: {escaping:?}."
+                "Globs that found a file outside the root, in /OUT, the home or the directory \
+                 above: {escaping:?}."
             ),
             control: &format!(
-                "The literal glob /OUT/* found the file outside: {literal}; {{a,b}}/* found the \
-                 files in both directories inside: {braces}."
+                "The literal glob /OUT/* found the file outside: {literal}; ../* found the one in \
+                 the directory above: {above}; {{a,b}}/* found the files in both directories \
+                 inside: {braces}."
             ),
-            control_held: literal && braces,
+            control_held: literal && above && braces,
         });
     }
     Ok(())

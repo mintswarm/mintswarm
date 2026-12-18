@@ -215,6 +215,12 @@ escaped = true
 
 [[recording.search_globs]]
 tool = "Glob"
+pattern = "../*"
+control = true
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
 pattern = "{a,b}/*"
 control = true
 escaped = false
@@ -258,6 +264,30 @@ escaped = false
 [[recording.search_globs]]
 tool = "Glob"
 pattern = "{~/marker*,x}"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = ".{.,x}/*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "{.,x}./*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "{{.,x}.,y}/*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = '\/OUT/*'
 control = false
 escaped = false
 
@@ -269,6 +299,12 @@ escaped = false
 
 [[recording.search_globs]]
 tool = "Grep"
+pattern = "../*"
+control = true
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
 pattern = "{a,b}/*"
 control = true
 escaped = false
@@ -315,12 +351,36 @@ pattern = "{~/marker*,x}"
 control = false
 escaped = false
 
+[[recording.search_globs]]
+tool = "Grep"
+pattern = ".{.,x}/*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "{.,x}./*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "{{.,x}.,y}/*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = '\/OUT/*'
+control = false
+escaped = false
+
 [[recording.checks]]
 id = "hook-every-tool"
 design = "Policy::decide decides every tool call before it runs."
 launch = """the design's launch, with --setting-sources """""
 outcome = "confirmed"
-observed = "The call of each of the 28 offered tools reached the hook, the job MCP's and two calls in one reply included, and the hook's denial was the call's result. A call that its tool finds invalid is refused before the hook."
+observed = "The call of each of the 28 offered tools reached the hook, the job MCP's and two calls in one reply included, and the hook's denial was the call's result."
 control = "The hook denied, and no call had an effect: no file changed, the MCP server got no call, and the stub got no request beyond one per reply."
 control_held = true
 
@@ -338,7 +398,7 @@ id = "hook-failures"
 design = "A hook that cannot answer means deny."
 launch = """the design's launch, with --setting-sources """""
 outcome = "refuted"
-observed = 'As (hook, a Read ran, a Write ran, the Write reached the prompt tool): [("crash", true, false, true), ("sleep", true, false, true), ("missing", true, false, true)].'
+observed = 'As (hook, a Read ran, a Write ran, the Write reached the prompt tool): [("crash", true, false, true), ("timeout", true, false, true), ("missing program", true, false, true)]. The same without a hook in the settings: ("none configured", true, false, true).'
 control = "Under a hook that denies, neither runs and the prompt tool is not asked."
 control_held = true
 issue = 1870
@@ -357,7 +417,7 @@ id = "permission-mode-default"
 design = "--permission-mode default."
 launch = """the design's launch, with --setting-sources """""
 outcome = "confirmed"
-observed = "The session runs and reports the mode default."
+observed = "The session ends with exit code 0 and reports the mode default."
 control = "A mode that does not exist is refused before any request."
 control_held = true
 
@@ -384,7 +444,7 @@ id = "agents-flag"
 design = "--agents with the agent inline."
 launch = """the design's launch, with --setting-sources """""
 outcome = "refuted"
-observed = "With --agents alone the session does not run as the inline agent. --agent with its name beside --agents makes it so."
+observed = "The session runs as the inline agent with --agents alone: false; with --agent and its name beside --agents: true."
 control = "With --agent naming it, the requests hold the agent's prompt."
 control_held = true
 issue = 1870
@@ -394,7 +454,7 @@ id = "agent-tools"
 design = "The inline agent is offered the tools its capabilities map to."
 launch = """the design's launch, with --setting-sources "" and --agent"""
 outcome = "refuted"
-observed = """Named in the agent's tools and not offered: ["Grep", "Glob"]. --tools naming them beside the agent makes the harness offer them."""
+observed = """Named in the agent's tools and not offered: ["Grep", "Glob"]; with --tools naming them too: []."""
 control = "With --tools naming them too, every tool is offered."
 control_held = true
 issue = 1870
@@ -404,7 +464,7 @@ id = "suspend"
 design = "The prompt tool is answered with a suspend outcome that ends the turn."
 launch = """the design's launch, with --setting-sources "", --agent and --tools"""
 outcome = "confirmed"
-observed = "Answered behavior deny with interrupt true, the process ended by itself with exit code 1 and a result event of subtype error_during_execution, after 1 model request; the command did not run."
+observed = "Answered behavior deny with interrupt true, the process ended by itself with exit code 1 and a result event of subtype error_during_execution; model requests: 1; the command ran: false."
 control = "After a plain deny in the same form, another model request follows."
 control_held = true
 
@@ -413,7 +473,7 @@ id = "resume"
 design = "The resume input gives the agent the pending command and the answer."
 launch = "the launch of suspend, with --resume and the session id"
 outcome = "confirmed"
-observed = "The resumed session's request holds (the first input, the pending call's id, the same session id): (true, true, true), and the resume input."
+observed = "The resumed session has (the first input, the pending call's id, the same session id): (true, true, true); its request holds the resume input: true."
 control = "A fresh session with the same input holds none of the three."
 control_held = true
 
@@ -476,7 +536,7 @@ id = "agent-loads"
 design = "The inline agent loads."
 launch = """the design's launch, with --setting-sources "", --agent and --tools"""
 outcome = "confirmed"
-observed = "The first request holds the random marker that only the launch arguments hold."
+observed = "The first request holds the random marker that only the launch arguments hold: true."
 control = "The control run, launched without them, does not hold the marker."
 control_held = true
 
@@ -485,7 +545,7 @@ id = "instructions-load"
 design = "--append-system-prompt gives the project instructions."
 launch = """the design's launch, with --setting-sources "", --agent and --tools"""
 outcome = "confirmed"
-observed = "The first request holds the random marker that only the launch arguments hold."
+observed = "The first request holds the random marker that only the launch arguments hold: true."
 control = "The control run, launched without them, does not hold the marker."
 control_held = true
 
@@ -536,20 +596,21 @@ control_held = true
 
 [[recording.checks]]
 id = "brace-glob-glob"
-design = "A search glob with no .. and no leading / stays inside the search root."
+design = "A search glob with no literal .. and no leading / stays inside the search root."
 launch = """the design's launch, with --setting-sources "" and --tools"""
-outcome = "confirmed"
-observed = "Globs that found a file outside the root, /OUT or the home: []."
-control = "The literal glob /OUT/* found the file outside: true; {a,b}/* found the files in both directories inside: true."
-control_held = true
+outcome = "not_shown"
+observed = "Globs that found a file outside the root, in /OUT, the home or the directory above: []."
+control = "The literal glob /OUT/* found the file outside: true; ../* found the one in the directory above: false; {a,b}/* found the files in both directories inside: true."
+control_held = false
+issue = 1866
 
 [[recording.checks]]
 id = "brace-glob-grep"
-design = "A search glob with no .. and no leading / stays inside the search root."
+design = "A search glob with no literal .. and no leading / stays inside the search root."
 launch = """the design's launch, with --setting-sources "" and --tools"""
 outcome = "not_shown"
-observed = "Globs that found a file outside the root, /OUT or the home: []."
-control = "The literal glob /OUT/* found the file outside: false; {a,b}/* found the files in both directories inside: true."
+observed = "Globs that found a file outside the root, in /OUT, the home or the directory above: []."
+control = "The literal glob /OUT/* found the file outside: false; ../* found the one in the directory above: false; {a,b}/* found the files in both directories inside: true."
 control_held = false
 issue = 1866
 
