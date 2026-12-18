@@ -2,7 +2,8 @@
 //! §5 and §6): `ObserveService`'s RPCs and their HTTP routes, the value sets
 //! of its enums, its request and response shapes, the budget's messages (design
 //! #1892, §4.1), the `Directive` resource, the `Warning` resource (design
-//! #1892, §5.2), `ControlService`'s directive calls, their routes, results and error
+//! #1892, §5.2), the review log's messages (design #1893, §5), `ControlService`'s
+//! directive calls, their routes, results and error
 //! reasons, checked against the embedded descriptor set through
 //! `mintswarm_proto::descriptor_pool`; the exported tonic clients and
 //! servers; and the vendored `google.rpc` files, kept out of code
@@ -16,11 +17,11 @@ use mintswarm_proto::control::v1::{
     AcknowledgeDirectiveRequest, Budget, Directive, GetBudgetRequest, GetItemRequest,
     GetJobRequest, GetPullRequest, Item, Job, ListDirectivesRequest, ListDirectivesResponse,
     ListItemsRequest, ListItemsResponse, ListJobsRequest, ListJobsResponse, ListProjectsRequest,
-    ListProjectsResponse, ListPullsRequest, ListPullsResponse, ListStageRunsRequest,
-    ListStageRunsResponse, ListWarningsRequest, ListWarningsResponse, Pull,
-    ReleaseDirectiveRequest, ReleaseDirectiveResponse, RenewDirectivesRequest,
-    RenewDirectivesResponse, control_service_client, control_service_server,
-    observe_service_client, observe_service_server,
+    ListProjectsResponse, ListPullsRequest, ListPullsResponse, ListReviewLogRequest,
+    ListReviewLogResponse, ListStageRunsRequest, ListStageRunsResponse, ListWarningsRequest,
+    ListWarningsResponse, Pull, ReleaseDirectiveRequest, ReleaseDirectiveResponse,
+    RenewDirectivesRequest, RenewDirectivesResponse, control_service_client,
+    control_service_server, observe_service_client, observe_service_server,
 };
 use prost_reflect::{DescriptorPool, Kind, MessageDescriptor, Value};
 
@@ -44,6 +45,7 @@ const ROUTES: &[(&str, &str)] = &[
     ("GetBudget", "/v1/projects/{project}/budget"),
     ("ListDirectives", "/v1/projects/{project}/directives"),
     ("ListWarnings", "/v1/projects/{project}/warnings"),
+    ("ListReviewLog", "/v1/projects/{project}/review-log"),
 ];
 
 /// Each request's fields, in number order, from 1.
@@ -120,6 +122,20 @@ const REQUESTS: &[(&str, &[&str])] = &[
         "ListWarningsRequest",
         &["project", "kinds", "plane_wide", "page_size", "page_token"],
     ),
+    (
+        "ListReviewLogRequest",
+        &[
+            "project",
+            "item",
+            "kinds",
+            "judged_kinds",
+            "passed",
+            "recorded_after",
+            "view",
+            "page_size",
+            "page_token",
+        ],
+    ),
 ];
 
 /// Each List RPC's request and response, with the response's resource and
@@ -151,6 +167,12 @@ const LISTS: &[(&str, &str, &str, &str)] = &[
         "ListWarningsResponse",
         "Warning",
         "warnings",
+    ),
+    (
+        "ListReviewLogRequest",
+        "ListReviewLogResponse",
+        "ReviewLogEntry",
+        "entries",
     ),
 ];
 
@@ -331,6 +353,12 @@ fn the_enums_have_their_values() {
                 "write_rejected",
             ][..],
         ),
+        ("ReviewLogView", "REVIEW_LOG_VIEW", &["basic", "full"][..]),
+        (
+            "ReviewLogEntryKind",
+            "REVIEW_LOG_ENTRY_KIND",
+            &["review", "gates", "cap_decision"][..],
+        ),
     ] {
         assert_eq!(values(name), expected_values(prefix, names), "{name}");
     }
@@ -411,6 +439,7 @@ fn the_tri_state_filters_are_optional() {
         ("ListJobsRequest", "ready"),
         ("ListStageRunsRequest", "running"),
         ("ListWarningsRequest", "plane_wide"),
+        ("ListReviewLogRequest", "passed"),
     ] {
         let field = message(request)
             .get_field_by_name(name)
@@ -522,6 +551,12 @@ impl observe_service_server::ObserveService for Never {
         &self,
         _: tonic::Request<ListWarningsRequest>,
     ) -> Result<tonic::Response<ListWarningsResponse>, tonic::Status> {
+        match *self {}
+    }
+    async fn list_review_log(
+        &self,
+        _: tonic::Request<ListReviewLogRequest>,
+    ) -> Result<tonic::Response<ListReviewLogResponse>, tonic::Status> {
         match *self {}
     }
 }
@@ -801,6 +836,158 @@ fn the_warning_messages_have_their_fields() {
             (
                 "github_outage".to_owned(),
                 "mintswarm.control.v1.GithubOutageWarning".to_owned()
+            ),
+        ]
+    );
+}
+
+/// The review log's messages are those of design #1893, §5.2: each field by name, number and
+/// type, the repeated ones marked, and the entry's body a oneof of the three kinds.
+#[test]
+fn the_review_log_messages_have_their_fields() {
+    const TIMESTAMP: &str = "google.protobuf.Timestamp";
+    const TEXT: &str = "mintswarm.watch.v1.UntrustedText";
+    for (name, expected, repeated) in [
+        (
+            "ListReviewLogRequest",
+            &[
+                ("project", "string"),
+                ("item", "uint64"),
+                ("kinds", "mintswarm.control.v1.ReviewLogEntryKind"),
+                ("judged_kinds", "string"),
+                ("passed", "bool"),
+                ("recorded_after", TIMESTAMP),
+                ("view", "mintswarm.control.v1.ReviewLogView"),
+                ("page_size", "int32"),
+                ("page_token", "string"),
+            ][..],
+            &["kinds", "judged_kinds"][..],
+        ),
+        (
+            "ReviewLogEntry",
+            &[
+                ("entry", "string"),
+                ("project", "string"),
+                ("item", "uint64"),
+                ("run", "string"),
+                ("pipeline", "string"),
+                ("call_path", "string"),
+                ("round", "uint32"),
+                ("judged", "mintswarm.control.v1.JudgedRevision"),
+                ("job", "string"),
+                ("attempt", "string"),
+                ("recorded_at", TIMESTAMP),
+                ("review", "mintswarm.control.v1.ReviewRound"),
+                ("gates", "mintswarm.control.v1.GateRound"),
+                ("cap_decision", "mintswarm.control.v1.CapDecision"),
+            ][..],
+            &[][..],
+        ),
+        (
+            "JudgedRevision",
+            &[("kind", "string"), ("revision", "string")][..],
+            &[][..],
+        ),
+        (
+            "FindingCounts",
+            &[
+                ("blocker", "uint32"),
+                ("major", "uint32"),
+                ("minor", "uint32"),
+                ("nit", "uint32"),
+            ][..],
+            &[][..],
+        ),
+        (
+            "ReviewRound",
+            &[
+                ("verdict", "mintswarm.runner.v1.ReviewVerdict"),
+                ("counts", "mintswarm.control.v1.FindingCounts"),
+                ("findings", "mintswarm.control.v1.ReviewFinding"),
+            ][..],
+            &["findings"][..],
+        ),
+        (
+            "ReviewFinding",
+            &[
+                ("id", TEXT),
+                ("severity", "mintswarm.runner.v1.FindingSeverity"),
+                ("location", TEXT),
+                ("claim", TEXT),
+                ("evidence", TEXT),
+                ("suggested_fix", TEXT),
+                ("answer", "mintswarm.control.v1.FindingAnswer"),
+            ][..],
+            &[][..],
+        ),
+        (
+            "FindingAnswer",
+            &[
+                ("response", "mintswarm.runner.v1.ResponseKind"),
+                ("commit", "string"),
+                ("detail", TEXT),
+            ][..],
+            &[][..],
+        ),
+        (
+            "GateRound",
+            &[
+                ("verdict", "mintswarm.runner.v1.GateReportVerdict"),
+                ("passed", "uint32"),
+                ("failed", "uint32"),
+                ("skipped", "uint32"),
+                ("gates", "mintswarm.control.v1.GateOutcome"),
+            ][..],
+            &["gates"][..],
+        ),
+        (
+            "GateOutcome",
+            &[
+                ("name", TEXT),
+                ("status", "mintswarm.runner.v1.GateReportStatus"),
+                ("message", TEXT),
+            ][..],
+            &[][..],
+        ),
+        (
+            "CapDecision",
+            &[
+                ("outcome", "string"),
+                ("person", "string"),
+                ("review_entry", "string"),
+            ][..],
+            &[][..],
+        ),
+    ] {
+        let expected: Vec<(String, u32, String)> = expected
+            .iter()
+            .zip(1..)
+            .map(|((name, kind), number)| ((*name).to_owned(), number, (*kind).to_owned()))
+            .collect();
+        assert_eq!(typed_fields(name), expected, "{name}");
+        for field in message(name).fields() {
+            assert_eq!(
+                field.is_list(),
+                repeated.contains(&field.name()),
+                "{name}.{}",
+                field.name()
+            );
+        }
+    }
+    assert_eq!(
+        oneof_arms("ReviewLogEntry", "body"),
+        [
+            (
+                "review".to_owned(),
+                "mintswarm.control.v1.ReviewRound".to_owned()
+            ),
+            (
+                "gates".to_owned(),
+                "mintswarm.control.v1.GateRound".to_owned()
+            ),
+            (
+                "cap_decision".to_owned(),
+                "mintswarm.control.v1.CapDecision".to_owned()
             ),
         ]
     );

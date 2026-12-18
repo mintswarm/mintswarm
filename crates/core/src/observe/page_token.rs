@@ -7,15 +7,17 @@
 //! - `rpc` names the list read, and `project` the project it read (empty for `ListProjects`);
 //! - `filter` is the hex SHA-256 of the read's canonical filter form ([`item_filter_form`],
 //!   [`pull_filter_form`], [`job_filter_form`], [`run_filter_form`],
-//!   [`directive_filter_form`], [`warning_filter_form`]), so a token is refused under any other filter;
+//!   [`directive_filter_form`], [`warning_filter_form`], [`review_log_filter_form`]), so a token
+//!   is refused under any other filter;
 //! - `after` is the cursor: `{ "u", "i" }` for items, `{ "u", "r", "n" }` for pulls,
 //!   `{ "p" }` for projects, `{ "j" }` for jobs, the job id, `{ "s", "a" }` for stage runs,
 //!   the start in integer microseconds and the attempt id, `{ "r", "j" }` for directives,
-//!   a pending directive's rank or 0 for a held one, and the job id, and `{ "o", "w" }` for
-//!   warnings, the opening in integer microseconds and the warning's id, `u` being integer
-//!   microseconds or `null`. A number above a `bigint`, a time a `timestamptz` cannot hold, or
-//!   an empty attempt or warning id is refused, since no stored row has one. A warning's opening
-//!   may be any `bigint`: the warnings are paged in memory.
+//!   a pending directive's rank or 0 for a held one, and the job id, `{ "o", "w" }` for
+//!   warnings, the opening in integer microseconds and the warning's id, and `{ "e" }` for the
+//!   review log, the entry's id, `u` being integer microseconds or `null`. A number above a
+//!   `bigint`, a time a `timestamptz` cannot hold, an empty attempt or warning id, or an entry id
+//!   that is not a hyphenated lower-case UUID is refused, since no stored row has one. A
+//!   warning's opening may be any `bigint`: the warnings are paged in memory.
 //!
 //! The page size and the view are not bound: a client may change them between pages. The token
 //! is not signed: it names only where a page starts, and a forged one reads nothing the caller
@@ -27,10 +29,12 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use super::review_log::ReviewLogFilter;
 use super::{DirectiveFilter, JobFilter, RunFilter, WarningFilter};
 use crate::item_dag::{ItemCursor, ItemFilter, PullCursor, PullFilter, micros};
 use crate::queue::RunCursor;
 use mintswarm_proto::control::v1 as pb;
+use uuid::Uuid;
 
 /// The record version this module writes and reads.
 const VERSION: u64 = 1;
@@ -62,6 +66,7 @@ pub(crate) enum Rpc {
     StageRuns,
     Directives,
     Warnings,
+    ReviewLog,
 }
 
 impl Rpc {
@@ -74,6 +79,7 @@ impl Rpc {
             Self::StageRuns => "ListStageRuns",
             Self::Directives => "ListDirectives",
             Self::Warnings => "ListWarnings",
+            Self::ReviewLog => "ListReviewLog",
         }
     }
 }
@@ -89,6 +95,8 @@ pub(crate) enum After {
     Run(RunCursor),
     Directive(DirectiveCursor),
     Warning(WarningCursor),
+    /// The id of the previous page's last review log entry.
+    Entry(Uuid),
 }
 
 /// Where a page of directives starts: after the directive of this rank and job. A pending
@@ -263,6 +271,24 @@ pub(crate) fn warning_filter_form(filter: &WarningFilter) -> Value {
     ])
 }
 
+/// The canonical form of a review log filter: every field, the kinds and judged kinds sorted and
+/// once, the time in whole microseconds and unset fields `null`.
+pub(crate) fn review_log_filter_form(filter: &ReviewLogFilter) -> Value {
+    sorted(vec![
+        ("item", json!(filter.item.as_ref().map(|item| item.0))),
+        (
+            "judged_kinds",
+            set(filter.judged_kinds.iter().map(String::as_str)),
+        ),
+        (
+            "kinds",
+            set(filter.kinds.iter().map(|kind| kind.as_str_name())),
+        ),
+        ("passed", json!(filter.passed)),
+        ("recorded_after", json!(filter.recorded_after.map(micros))),
+    ])
+}
+
 /// The hex SHA-256 of `form`'s JSON text.
 fn digest(form: &Value) -> String {
     Sha256::digest(form.to_string().as_bytes())
@@ -285,6 +311,7 @@ pub(crate) fn encode(rpc: Rpc, project: &str, form: &Value, after: &After) -> St
         After::Run(cursor) => json!({ "s": cursor.started_at, "a": cursor.attempt }),
         After::Directive(cursor) => json!({ "r": cursor.rank, "j": cursor.job }),
         After::Warning(cursor) => json!({ "o": cursor.opened_at, "w": cursor.id }),
+        After::Entry(id) => json!({ "e": id.hyphenated().to_string() }),
     };
     let record = sorted(vec![
         ("after", after),
@@ -388,6 +415,15 @@ pub(crate) fn decode(
                 .filter(|id| !id.is_empty())
                 .ok_or(InvalidToken)?,
         }),
+        Rpc::ReviewLog => {
+            let text = text(after, "e")?;
+            After::Entry(
+                Uuid::try_parse(&text)
+                    .ok()
+                    .filter(|id| id.hyphenated().to_string() == text)
+                    .ok_or(InvalidToken)?,
+            )
+        }
     })
 }
 
@@ -490,6 +526,12 @@ mod tests {
                     id: "field_drift:0f".to_owned(),
                 }),
             ),
+            (
+                Rpc::ReviewLog,
+                "p",
+                After::Entry(Uuid::from_u128(0x0192_3456_789a_7bcd_8ef0_1234_5678_9abc)),
+            ),
+            (Rpc::ReviewLog, "p", After::Entry(Uuid::nil())),
         ]);
         for (rpc, project, after) in cursors {
             let token = encode(rpc, project, &items(), &after);
@@ -739,6 +781,69 @@ mod tests {
             Err(InvalidToken),
             "another filter"
         );
+    }
+
+    #[test]
+    fn review_log_cursors_are_hyphenated_lower_case_uuids() {
+        use mintswarm_proto::control::v1::ReviewLogEntryKind::{CapDecision, Gates, Review};
+        let form = review_log_filter_form(&ReviewLogFilter::default());
+        let entry = |after: Value| {
+            let token = URL_SAFE_NO_PAD.encode(
+                json!({
+                    "v": 1, "rpc": "ListReviewLog", "project": "p", "filter": digest(&form),
+                    "after": after,
+                })
+                .to_string(),
+            );
+            decode(&token, Rpc::ReviewLog, "p", &form)
+        };
+        let id = "01923456-789a-7bcd-8ef0-123456789abc";
+        assert_eq!(
+            entry(json!({ "e": id })),
+            Ok(After::Entry(Uuid::parse_str(id).expect("a UUID")))
+        );
+        for (what, result) in [
+            ("upper case", entry(json!({ "e": id.to_uppercase() }))),
+            ("simple", entry(json!({ "e": id.replace('-', "") }))),
+            ("braced", entry(json!({ "e": format!("{{{id}}}") }))),
+            ("urn", entry(json!({ "e": format!("urn:uuid:{id}") }))),
+            ("empty", entry(json!({ "e": "" }))),
+            ("not text", entry(json!({ "e": 7 }))),
+            ("no entry", entry(json!({}))),
+        ] {
+            assert_eq!(result, Err(InvalidToken), "{what}");
+        }
+
+        let filter = |kinds: Vec<_>, judged: &[&str]| {
+            digest(&review_log_filter_form(&ReviewLogFilter {
+                kinds,
+                judged_kinds: judged.iter().map(|kind| (*kind).to_owned()).collect(),
+                recorded_after: Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(1_500)),
+                ..ReviewLogFilter::default()
+            }))
+        };
+        assert_eq!(
+            filter(vec![Gates, Review, Gates], &["plan", "pr_diff", "plan"]),
+            filter(vec![Review, Gates], &["pr_diff", "plan"])
+        );
+        assert_ne!(filter(vec![Review], &[]), filter(vec![CapDecision], &[]));
+        assert_ne!(filter(Vec::new(), &["plan"]), filter(Vec::new(), &["Plan"]));
+        let passed = review_log_filter_form(&ReviewLogFilter {
+            passed: Some(false),
+            ..ReviewLogFilter::default()
+        });
+        assert_ne!(digest(&passed), digest(&form));
+        let item = review_log_filter_form(&ReviewLogFilter {
+            item: Some(IssueNumber(3)),
+            ..ReviewLogFilter::default()
+        });
+        assert_ne!(digest(&item), digest(&form));
+        let token = encode(Rpc::ReviewLog, "p", &form, &After::Entry(Uuid::nil()));
+        assert_eq!(
+            decode(&token, Rpc::ReviewLog, "p", &item),
+            Err(InvalidToken)
+        );
+        assert_eq!(decode(&token, Rpc::Warnings, "p", &form), Err(InvalidToken));
     }
 
     #[test]
