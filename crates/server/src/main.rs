@@ -27,6 +27,7 @@ use mintswarm_server::label;
 use mintswarm_server::land;
 use mintswarm_server::pr;
 use mintswarm_server::reclassify;
+use mintswarm_server::request_review;
 use mintswarm_server::review;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::setup;
@@ -109,6 +110,16 @@ enum Command {
     /// those a person made, whatever REASON, as the keeper: exit 0 when done, 2 for a bad
     /// argument or a refusal before GitHub is reached, 1 for anything else
     Release(AssignArgs),
+    /// Request review of a pull request from a covering set of its code owners as the keeper,
+    /// with the config MSW_KEEPER_CONFIG names, and print each login requested on its own line.
+    /// The code owners come from CODEOWNERS at --base; the pull request's author, bots and
+    /// owners without write access are left out, each with a note on stderr, and everyone
+    /// chosen is requested, whether or not they reviewed before. Exit 0 when done, 3 when the
+    /// rest were requested and printed but an approval group's own code owners could not be
+    /// asked, 2 for a bad argument or a refusal before GitHub is reached, 1 for anything else, a
+    /// --base GitHub does not show, a pull request with no path or nobody to ask, and a login
+    /// GitHub's answer does not name among them
+    RequestReview(RequestReviewArgs),
     /// Work on a project's setup
     Project(ProjectArgs),
     /// Re-classify a split implementation issue as a plan, or check a parent's type, as the
@@ -1015,6 +1026,20 @@ struct AssignBaseArgs {
     base: Option<String>,
 }
 
+/// The `request-review` options.
+#[derive(Debug, Args)]
+struct RequestReviewArgs {
+    /// The repository the pull request is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The pull request number
+    #[arg(value_name = "PR", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    pr: u64,
+    /// The commit CODEOWNERS is read at, a full commit id
+    #[arg(long, value_name = "COMMIT")]
+    base: String,
+}
+
 /// The markers `comment` can open a body with.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum MarkerArg {
@@ -1179,6 +1204,7 @@ fn main() -> ExitCode {
         }) => run_review_post(args),
         Command::Assign(args) => run_assign(assign::Action::Assign, args.issue, args.base),
         Command::Release(args) => run_assign(assign::Action::Release, args, None),
+        Command::RequestReview(args) => run_request_review(args),
         Command::Project(ProjectArgs {
             action:
                 ProjectAction::Setup(SetupArgs {
@@ -1564,6 +1590,36 @@ fn run_assign(action: assign::Action, args: AssignArgs, base: Option<String>) ->
     };
     let code = runtime.block_on(assign::run(
         action,
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `request-review` against GitHub's API with the process's environment: exit 0 with the
+/// logins requested on stdout, 3 with them and a last line on stderr when an approval group has
+/// nobody to ask, or one line on stderr and exit 2 for a refusal before GitHub is reached, 1 for
+/// anything else.
+fn run_request_review(args: RequestReviewArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server request-review: cannot start the runtime");
+        return ExitCode::from(request_review::REFUSED);
+    };
+    let request = request_review::Request {
+        repo: args.repo,
+        pr: args.pr,
+        base: args.base,
+    };
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(request_review::run(
         &request,
         &source,
         |name| std::env::var_os(name),

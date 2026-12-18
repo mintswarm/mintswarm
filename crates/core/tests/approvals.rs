@@ -1,12 +1,13 @@
 //! The approver reads through the in-memory tracker: the owner walk over the ported
 //! `assign-approvers.py` cases, the approver check, the owner assignment for every owner wait
-//! (to the root code owners at a base for an unowned issue), and the CODEOWNERS approval-group
-//! cover at a pinned base.
+//! (to the root code owners at a base for an unowned issue), the CODEOWNERS approval-group
+//! cover at a pinned base, and the reviewers chosen for a pull request there.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
 use mintswarm_core::approvals::approver::{
-    ApproverError, assign_owner, issue_approver, issue_owner, owner_reason, pr_cover, root_owners,
+    ApproverError, LeftOut, Uncovered, assign_owner, choose_reviewers, issue_approver, issue_owner,
+    owner_reason, pr_cover, root_owners,
 };
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
@@ -487,4 +488,163 @@ async fn a_bot_approver_covers_no_group() {
 async fn no_changed_paths_is_never_covered() {
     let fake = with_pull(Vec::new());
     assert!(!covered(&fake, &[person("alice")]).await);
+}
+
+/// A fake with `codeowners` at the base, `files` changed, and `roles` for the logins named.
+fn reviewing(codeowners: &str, files: &[&str], roles: &[(&str, RepoRole)]) -> FakeTracker {
+    let fake = FakeTracker::new(login(BOT));
+    fake.add_pull(pull());
+    fake.put_file(&RevId(BASE.into()), ".github/CODEOWNERS", codeowners);
+    fake.set_changed_files(&PR, files.iter().map(|path| changed(path, None)).collect());
+    for (name, role) in roles {
+        fake.set_role(login(name), *role);
+    }
+    fake
+}
+
+fn logins(names: &[&str]) -> Vec<Login> {
+    names.iter().map(|name| login(name)).collect()
+}
+
+#[tokio::test]
+async fn the_reviewers_are_a_covering_set_of_the_groups_a_rename_included() {
+    let fake = with_pull(vec![
+        changed("a/x.rs", None),
+        changed("a/moved.rs", Some("b/y.rs")),
+    ]);
+    fake.set_role(login("bob"), RepoRole::Write);
+    let chosen = choose_reviewers(&fake, PR, RevId(BASE.into()), None)
+        .await
+        .unwrap();
+    assert_eq!(chosen.groups.len(), 2);
+    assert_eq!(chosen.chosen, logins(&["alice", "bob"]));
+    assert_eq!(chosen.left_out, []);
+    assert_eq!(chosen.uncovered, []);
+    assert_eq!(chosen.line_errors, []);
+}
+
+#[tokio::test]
+async fn the_author_is_left_out_and_another_owner_of_the_group_chosen() {
+    let fake = reviewing(
+        "/a/ @alice @bob\n/b/ @Alice\n/c/ @carol\n",
+        &["a/x.rs", "b/y.rs", "c/z.rs"],
+        &[("bob", RepoRole::Write), ("carol", RepoRole::Write)],
+    );
+    let author = login("ALICE");
+    let chosen = choose_reviewers(&fake, PR, RevId(BASE.into()), Some(&author))
+        .await
+        .unwrap();
+    assert_eq!(chosen.chosen, logins(&["bob", "carol"]));
+    assert_eq!(chosen.left_out, [(login("alice"), LeftOut::Author)]);
+    // The group only the author owns has nobody to ask.
+    assert_eq!(chosen.uncovered, [(1, Uncovered::NoReviewer)]);
+    // The author's role is never read; each other owner's once.
+    assert_eq!(fake.permission_reads(), 2);
+}
+
+#[tokio::test]
+async fn owners_without_write_access_and_bots_are_left_out() {
+    let fake = reviewing(
+        "/a/ @reader @alice\n/b/ @reader @ci[bot]\n",
+        &["a/x.rs", "b/y.rs"],
+        &[
+            ("alice", RepoRole::Write),
+            ("reader", RepoRole::Read),
+            ("ci[bot]", RepoRole::Admin),
+        ],
+    );
+    let chosen = choose_reviewers(&fake, PR, RevId(BASE.into()), None)
+        .await
+        .unwrap();
+    assert_eq!(chosen.chosen, logins(&["alice"]));
+    assert_eq!(
+        chosen.left_out,
+        [
+            (login("reader"), LeftOut::NoWriteAccess(RepoRole::Read)),
+            (login("ci[bot]"), LeftOut::Bot),
+        ]
+    );
+    assert_eq!(chosen.uncovered, [(1, Uncovered::NoReviewer)]);
+}
+
+#[tokio::test]
+async fn a_group_a_team_or_e_mail_owns_is_left_to_github() {
+    let fake = reviewing(
+        "/a/ @alice\n/b/ @octo/core\n/c/ dev@example.com @reader\n",
+        &["a/x.rs", "b/y.rs", "c/z.rs"],
+        &[("alice", RepoRole::Write), ("reader", RepoRole::Triage)],
+    );
+    let chosen = choose_reviewers(&fake, PR, RevId(BASE.into()), None)
+        .await
+        .unwrap();
+    assert_eq!(chosen.chosen, logins(&["alice"]));
+    assert_eq!(
+        chosen.uncovered,
+        [(1, Uncovered::LeftToGitHub), (2, Uncovered::LeftToGitHub)]
+    );
+}
+
+#[tokio::test]
+async fn unowned_paths_beside_owned_ones_need_no_reviewer_of_their_own() {
+    let fake = reviewing(
+        "/a/ @alice\n",
+        &["a/x.rs", "elsewhere.rs"],
+        &[("alice", RepoRole::Write)],
+    );
+    let chosen = choose_reviewers(&fake, PR, RevId(BASE.into()), None)
+        .await
+        .unwrap();
+    assert_eq!(chosen.groups.len(), 2);
+    assert_eq!(chosen.chosen, logins(&["alice"]));
+    assert_eq!(chosen.uncovered, []);
+}
+
+#[tokio::test]
+async fn with_nobody_left_every_group_is_uncovered() {
+    let fake = reviewing(
+        "/a/ @reader\n",
+        &["a/x.rs", "elsewhere.rs"],
+        &[("reader", RepoRole::Read)],
+    );
+    let chosen = choose_reviewers(&fake, PR, RevId(BASE.into()), None)
+        .await
+        .unwrap();
+    assert_eq!(chosen.chosen, []);
+    assert_eq!(
+        chosen.uncovered,
+        [(0, Uncovered::NoReviewer), (1, Uncovered::NoReviewer)]
+    );
+}
+
+#[tokio::test]
+async fn no_changed_paths_or_no_codeowners_choose_nobody() {
+    let fake = reviewing("/a/ @alice\n", &[], &[("alice", RepoRole::Write)]);
+    let chosen = choose_reviewers(&fake, PR, RevId(BASE.into()), None)
+        .await
+        .unwrap();
+    assert_eq!((chosen.groups.len(), chosen.chosen.len()), (0, 0));
+
+    let fake = FakeTracker::new(login(BOT));
+    fake.add_pull(pull());
+    fake.set_changed_files(&PR, vec![changed("a/x.rs", None)]);
+    let chosen = choose_reviewers(&fake, PR, RevId(BASE.into()), None)
+        .await
+        .unwrap();
+    assert_eq!(chosen.chosen, []);
+    assert_eq!(chosen.uncovered, [(0, Uncovered::NoReviewer)]);
+}
+
+#[tokio::test]
+async fn an_invalid_codeowners_line_is_reported_and_owns_nothing() {
+    let fake = reviewing(
+        "/a/ @alice\n!/b/ @bob\n",
+        &["a/x.rs"],
+        &[("alice", RepoRole::Write)],
+    );
+    let chosen = choose_reviewers(&fake, PR, RevId(BASE.into()), None)
+        .await
+        .unwrap();
+    assert_eq!(chosen.chosen, logins(&["alice"]));
+    assert_eq!(chosen.line_errors.len(), 1);
+    assert_eq!(chosen.line_errors[0].line, 2);
 }
