@@ -1,0 +1,35 @@
+//! The engine's pure model of a pipeline's run: what it reads of a run ([`RunState`]), what it
+//! asks the queue and the run's tables to change ([`Plan`]), and the rules of one frame for
+//! guards, held resets and passes ([`FrameState::transfer`], [`FrameState::end_exceeded`],
+//! [`FrameState::next_pass`]).
+//!
+//! `docs/architecture/pipeline-engine.md` describes the model, and how a plan meets the queue.
+//!
+//! Nothing here makes an id, reads a clock or draws a random value. Runs, frames, resources and
+//! jobs that exist are named by the ids the plane minted for them, as text ([`crate::ids`]);
+//! what a plan adds is named by its index in the plan ([`FrameRef`], [`JobRef`]), and the plane
+//! mints its id when it writes the plan. A revision is named by its key, and a recorded result
+//! by its place in commit order, so neither needs an id. No type holds a time.
+//!
+//! Calls are named by their [`CallPlace`](crate::pipeline::load::CallPlace), the one place type,
+//! and the program's call paths, names and outcomes are the types of [`crate::pipeline`].
+
+pub mod guard;
+pub mod plan;
+pub mod revision;
+pub mod state;
+
+pub use guard::{ExceededEnd, GuardError, Guarded, Transfer};
+pub use plan::{
+    Attempts, Deletion, DeletionReason, EdgeEnd, EdgeReason, Fate, FrameRef, JobRef, NewEdge,
+    NewFrame, NewJob, NewResource, PayloadChange, PayloadUpdate, Plan, PlannedResult, PlannedWork,
+    Reopening,
+};
+pub use revision::{
+    Judged, PlannedRevision, Revision, RevisionKey, RevisionRef, RevisionSource, Validity,
+};
+pub use state::{
+    Cause, Closing, CounterKey, Counters, CountersError, EnteredBy, Frame, FrameState, FrameStatus,
+    Hold, InteractionKind, LiveJob, LiveWork, Owner, PreviousRun, RecordedResult, ReportedFact,
+    Resource, ResultEnd, RunEnding, RunState,
+};

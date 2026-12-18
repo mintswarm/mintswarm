@@ -18,6 +18,7 @@ pub mod data_kinds;
 pub mod decomposition;
 pub mod design;
 pub mod digest;
+pub mod engine;
 pub mod facts;
 pub mod feedback_kinds;
 pub mod field;
