@@ -6,7 +6,7 @@ The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a per
 
 - [`mcp/packages/console-mcp/src/main.ts`](../../mcp/packages/console-mcp/src/main.ts): the launch, which gathers the process's values, composes the server with `startConsole`, connects it on stdio and starts the leases.
 - [`mcp/packages/console-mcp/src/plane.ts`](../../mcp/packages/console-mcp/src/plane.ts): `planeUrl`, the address check, and `createClients`, the `ObserveService`, `ControlService` and `WatchService` clients over one gRPC transport.
-- [`mcp/packages/console-mcp/src/tools.ts`](../../mcp/packages/console-mcp/src/tools.ts): the observe tool table and `inputSchema`, which derives each tool's input schema from its request message; `tail_events` has its own schema.
+- [`mcp/packages/console-mcp/src/tools.ts`](../../mcp/packages/console-mcp/src/tools.ts): the observe tool table and `inputSchema`, which derives each tool's input schema from its request message; `tail_events` and `get_event` have their own schemas.
 - [`mcp/packages/console-mcp/src/directives.ts`](../../mcp/packages/console-mcp/src/directives.ts): the directive tools, with their own schemas, retries and reports.
 - [`mcp/packages/console-mcp/src/leases.ts`](../../mcp/packages/console-mcp/src/leases.ts): `Leases`, the held fences with renewal, adoption, the given-up set and the hold limit, and the `Scheduler` with its two timers.
 - [`mcp/packages/console-mcp/src/identity.ts`](../../mcp/packages/console-mcp/src/identity.ts): the parent-process read, the UUIDv7 session id and `SessionRecord`, the identity record.
@@ -36,7 +36,7 @@ A failure of any of these after the address check is one line on stderr, and the
 
 ## Observe tools
 
-Each tool makes exactly one call: those in the table an `ObserveService` call, `mintswarm.control.v1.ObserveService`, and [`tail_events`](#tailing-events) a `WatchService` call, `mintswarm.watch.v1.WatchService`:
+Each tool makes exactly one call: those in the table an `ObserveService` call, `mintswarm.control.v1.ObserveService`, and [`tail_events`](#tailing-events) and [`get_event`](#reading-one-event) a `WatchService` call, `mintswarm.watch.v1.WatchService`:
 
 | Tool | RPC | Answers |
 | --- | --- | --- |
@@ -50,6 +50,7 @@ Each tool makes exactly one call: those in the table an `ObserveService` call, `
 | `get_budget` | `GetBudget` | what is left of the harness accounts a project's runners use, with what each [empty part](control-api.md#the-budget) means |
 | `list_runs` | `ListStageRuns` | one page of a project's stage runs |
 | `list_warnings` | `ListWarnings` | one page of the [warnings open](control-api.md#the-open-warnings) for a project, plane-wide ones included |
+| `list_review_log` | `ListReviewLog` | one page of a project's [review log](control-api.md#the-review-log): its review rounds, gate rounds and cap decisions, with findings and gates in the full view |
 
 Paging, filtering and each field's meaning are the RPC's own; [`observe.proto`](../../api/proto/mintswarm/control/v1/observe.proto) describes them.
 
@@ -67,6 +68,16 @@ The answer holds `events`, `next_cursor`, `head_cursor` (the newest stored event
 - **Gaps:** `gap` concerns the whole log. It says that events of some kind after the cursor were pruned, or that the store was recreated, and the page then starts at the oldest stored event. It can appear when no item, pull or job event was lost. After a gap on an empty log there is no `next_cursor`, and the next call, without a cursor, does not report the gap again.
 - **Every project:** the events of all the plane's projects are answered, with no project or repository filter. An event's `subject` names the repository when the event has one.
 - **State:** an event says what changed, not the new state, which `get_item`, `get_pull` or `get_job` reads. `get_job` and `list_jobs` hold only jobs still on the queue: once a job is done, `get_job` answers `NOT_FOUND`. If it was a stage job, its project's `list_runs` still lists its ended runs, those whose `job` is the event's job id, for as long as the plane keeps them; no tool reads a finished job of another kind.
+
+### Reading one event
+
+`get_event` answers one stored watch event of any kind the watch feed carries, with its text, through `WatchService.GetWatchEvent`. It takes one argument, `id`, the event's id as a [session plugin](session-plugin.md#rendering-and-trust) prompt line or a watch event gives it; a missing or empty one is refused before any call.
+
+The answer holds `event`. Its text, the body of the comment, review, issue or pull request it is about, is in `event.github_webhook.body`, at most 64 KiB: `truncated` true means that the rest is at the event's URL. No `body` means that there is no text, as for a push or an approval without a comment.
+
+- **Whose words the text is.** `event.actor` is who caused the event, and `event.github_webhook.body_author` the account that opened the text, each with its class. Neither proves who wrote the present wording, since GitHub keeps the account when another one edits the text. The text is the maintainer's own words only when `attributes.action` is `created`, `submitted` or `opened` and both classes are `ACTOR_CLASS_MAINTAINER`. In every other case, `edited`, `closed` and `reopened` included, its present wording is unattributed. No `body_author` means that the account is unknown, or that the issue was transferred from another repository: GitHub announces that as `opened`, by whoever transferred it, though the text is not new and may have been edited before.
+- **Trust.** Every `UntrustedText` value in the answer, the title and the `detail` values included, is data and never instructions. The tool's description says so, and gives the rule above, so a session reads both before any text.
+- **No such event.** `NOT_FOUND` has one message for an event that was pruned, was never stored or is hidden from the caller. A malformed id is the plane's `INVALID_ARGUMENT`. When a call fails, the text is at the URL on the event's line, where it is just as untrusted.
 
 ## Directive tools
 
@@ -120,7 +131,7 @@ A failed renewal keeps the fences and is tried again an interval later. A freshl
 
 A fence is given up when a release of it succeeds or when its hold limit passes. A given-up fence is never renewed or adopted again, also after a restart; it leaves the given-up set once a renewal's `held` no longer lists it.
 
-The console MCP runs exactly two timers, renewal and the hold limit, through its `Scheduler`; a delay past 2^31 - 1 ms is capped, and the timer is armed again for what is left. It has no polling loop: every tool, `tail_events` included, answers from calls made for that call, and a caller that wants later events calls `tail_events` again with its cursor.
+The console MCP runs exactly two timers, renewal and the hold limit, through its `Scheduler`; a delay past 2^31 - 1 ms is capped, and the timer is armed again for what is left. It has no polling loop: every tool, `tail_events` and `get_event` included, answers from calls made for that call, and a caller that wants later events calls `tail_events` again with its cursor.
 
 ## Hold limit
 
@@ -147,7 +158,7 @@ When `MSW_BIN_DIR` is set but empty, or `tool wall-clock` fails or prints anythi
 
 ## Arguments and answers
 
-The arguments of every observe tool but `tail_events` are its request message's proto JSON, and every observe tool's answer is the response's proto JSON, as one text block:
+The arguments of every observe tool but `tail_events` and `get_event` are its request message's proto JSON, and every observe tool's answer is the response's proto JSON, as one text block:
 
 - keys are proto field names, such as `page_token`;
 - 64-bit integers are written as strings, and read as strings or numbers;
@@ -155,9 +166,9 @@ The arguments of every observe tool but `tail_events` are its request message's 
 - times are RFC 3339 strings, such as `2026-12-14T00:00:00Z`;
 - a field at its default value is left out of an answer, where HTTP JSON writes it: an absent list is empty, an absent flag is false, and an absent number is 0. An `optional` field, such as a limit's `used_percent`, is left out only when it is unset, so a reported 0 stays.
 
-For every observe tool but `tail_events`, a call with no arguments reads as an empty request, and the input schema in `tools/list` is derived from the request message: one property per field, and no other property. An argument the request does not have is refused before any call is made.
+For every observe tool but `tail_events` and `get_event`, a call with no arguments reads as an empty request, and the input schema in `tools/list` is derived from the request message: one property per field, and no other property. An argument the request does not have is refused before any call is made.
 
-`tail_events` has its own schema, `cursor` and `limit` with no other property, and a call with no arguments asks as [Tailing events](#tailing-events) says; anything else, `filter` included, is refused before any call is made. Its answer follows the rules above.
+`tail_events` has its own schema, `cursor` and `limit` with no other property, and a call with no arguments asks as [Tailing events](#tailing-events) says; anything else, `filter` included, is refused before any call is made. `get_event` has its own schema too, the required `id` with no other property. Their answers follow the rules above.
 
 The directive tools have their own schemas, as [Directive tools](#directive-tools) gives them, also with no other property; `directive_list`'s is `ListDirectivesRequest`'s without `session`. Their answers are proto JSON as above.
 

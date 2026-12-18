@@ -511,6 +511,21 @@ fn a_cut_call_is_checked_against_its_definition() {
     );
 }
 
+#[test]
+fn a_call_in_a_chain_of_a_nested_call_of_one_action_is_checked() {
+    let actions = json!({ "w": agent(json!({}), json!({})) });
+    let pipelines = json!({
+        "p": pipeline(json!([
+            { "call": "w", "after": [{ "call": "w", "as": "retry", "after": ["merge"] }] },
+        ])),
+    });
+    let errors = phase_4_errors(plain_kinds(), actions, pipelines);
+    assert_eq!(
+        summary(&errors),
+        expected(&[("missing_input", "pipeline p", "p/w/retry/merge")])
+    );
+}
+
 /// A Task pipeline `o` that reaches `open_draft_pr` through a hook, and a PR pipeline `q` whose
 /// `use` binds `{ provided: origin_run, ref }`.
 fn cross_run(reference: &str) -> Result<Ir, LoadFailure> {

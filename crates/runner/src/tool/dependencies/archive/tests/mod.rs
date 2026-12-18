@@ -351,12 +351,329 @@ fn dot_dot_component() {
     );
 }
 
+/// Checks that the members give `error`, as an npm package and, with the required top directory
+/// `pkg`, as a crate.
+fn assert_error(members: &[Vec<u8>], error: &ArchiveError) {
+    for (result, top) in [(open(members), None), (open_crate(members), Some("pkg"))] {
+        assert_eq!(result.err().as_ref(), Some(error), "top {top:?}");
+    }
+}
+
+/// Checks that the members are refused as unsafe for `why`, naming `name`, as an npm package and
+/// as a crate.
+fn assert_unsafe(members: &[Vec<u8>], name: &str, why: Unsafety) {
+    let name = name.to_owned();
+    assert_error(members, &ArchiveError::Unsafe { name, why });
+}
+
+/// Checks that the members are refused as a collision of `name` with the earlier path `other`, as
+/// an npm package and as a crate.
+fn assert_collision(members: &[Vec<u8>], name: &str, other: &str) {
+    let (name, other) = (name.to_owned(), other.to_owned());
+    assert_error(members, &ArchiveError::Collision { name, other });
+}
+
 #[test]
-fn dot_component() {
+fn misplaced_dot_is_refused() {
+    for (entry, name) in [
+        (file("./pkg/a", b"x"), "./pkg/a"),
+        (file("./a", b"x"), "./a"),
+        (file("pkg/.", b"x"), "pkg/."),
+        (file("pkg/a/.", b"x"), "pkg/a/."),
+        (dir("./"), "."),
+        (dir("./pkg/"), "./pkg"),
+    ] {
+        assert_unsafe(&[dir("pkg/"), entry], name, Unsafety::Dot);
+    }
+    // In a name of its own, before any other member.
+    assert_unsafe(&[file("./pkg/a", b"x")], "./pkg/a", Unsafety::Dot);
     assert_eq!(
-        unsafety(open(&[dir("pkg/"), file("pkg/./a", b"")])),
-        Unsafety::Component
+        Unsafety::Dot.to_string(),
+        "a '.' component at the start, or at the end of a file's name"
     );
+    assert_eq!(Unsafety::Component.to_string(), "a '..' or empty component");
+}
+
+#[test]
+fn dot_names_the_top_directory() {
+    for top in [dir("pkg/./"), dir("pkg/.")] {
+        for members in [
+            vec![top.clone()],
+            vec![dir("pkg/"), top.clone(), file("pkg/a", b"x")],
+        ] {
+            for archive in [open(&members), open_crate(&members)] {
+                let archive = archive.unwrap();
+                let files: Vec<&str> = archive.index.files.keys().map(String::as_str).collect();
+                let expected: &[&str] = if members.len() == 1 { &[] } else { &["a"] };
+                assert_eq!(files, expected);
+                assert_eq!(archive.has(""), Ok(false));
+                assert_eq!(archive.has("."), Ok(false));
+            }
+        }
+    }
+}
+
+#[test]
+fn other_rules_hold_beside_a_dot() {
+    for (entry, name, why) in [
+        (file("pkg/./../e", b""), "pkg/./../e", Unsafety::Component),
+        (file("./../e", b""), "./../e", Unsafety::Component),
+        (file("pkg/.//a", b""), "pkg/.//a", Unsafety::Component),
+        (file("pkg/./a/", b""), "pkg/./a/", Unsafety::Component),
+        (file("/./pkg/a", b""), "/./pkg/a", Unsafety::Absolute),
+        (file("C:/./a", b""), "C:/./a", Unsafety::Absolute),
+        (file("pkg/./a\\b", b""), "pkg/./a\\b", Unsafety::Backslash),
+        (
+            header(b"pkg/./l", b"", b'1', 0, b"pkg/a"),
+            "pkg/./l",
+            Unsafety::Link,
+        ),
+        (
+            header(b"pkg/./l", b"", b'2', 0, b"/etc/passwd"),
+            "pkg/./l",
+            Unsafety::Link,
+        ),
+        (member("pkg/./l", b'6', b""), "pkg/./l", Unsafety::Type),
+    ] {
+        assert_unsafe(&[dir("pkg/"), file("pkg/a", b"x"), entry], name, why);
+    }
+}
+
+#[test]
+fn one_reading_rules_hold_beside_a_dot() {
+    assert_ambiguous(
+        &[dir("pkg/"), member("pkg/./d/", 0, b"")],
+        "pkg/./d/",
+        Ambiguity::NulDirectory,
+    );
+    let prefixed = magic(header(b"pkg/./x.js", b"pkg/.", b'0', 0, b""), GNU);
+    assert_ambiguous(&[dir("pkg/"), prefixed], "pkg/./x.js", Ambiguity::Prefix);
+    for extension in [pax(b'x', &[("path", "pkg/./f/")]), long_name(b"pkg/./f/")] {
+        assert_ambiguous(
+            &[dir("pkg/"), extension, file("pkg/f", b"data")],
+            "pkg/./f/",
+            Ambiguity::FileSlash,
+        );
+    }
+    let repeated = pax(b'x', &[("path", "pkg/./a.js"), ("path", "pkg/a.js")]);
+    assert_ambiguous(
+        &describing(&[repeated], b""),
+        "pkg/short",
+        Ambiguity::RepeatedPath,
+    );
+    let two = [pax(b'x', &[("path", "pkg/./one")]), long_name(b"pkg/./one")];
+    assert_ambiguous(
+        &describing(&two, b"data"),
+        "pkg/./one",
+        Ambiguity::TwoExtensions,
+    );
+    for name in ["pkg/./__proto__", "pkg/././__proto__"] {
+        assert_ambiguous(&[dir("pkg/"), file(name, b"")], name, Ambiguity::Proto);
+    }
+    for (paths, last) in [
+        (["./f", "f/index.js"], "f/index.js"),
+        (["f/./index.js", "./f"], "./f"),
+        (["f", "f/./index.js"], "f/./index.js"),
+    ] {
+        let members: Vec<Vec<u8>> = paths
+            .iter()
+            .map(|path| file(&format!("pkg/{path}"), b""))
+            .collect();
+        assert_ambiguous(
+            &members,
+            &format!("pkg/{last}"),
+            Ambiguity::FileAndDirectory,
+        );
+    }
+    assert_ambiguous(
+        &[file("pkg/Src/a.js", b""), file("pkg/./src/b.js", b"")],
+        "pkg/./src/b.js",
+        Ambiguity::DirectorySpelling,
+    );
+    assert_ambiguous(
+        &[file("pkg/./src/b.js", b""), dir("pkg/Src/./")],
+        "pkg/Src/.",
+        Ambiguity::DirectorySpelling,
+    );
+    // The rules only Cargo needs.
+    let members = [dir("pkg/"), file("pkg/./.cargo-ok", b"x")];
+    assert_refused(
+        &tarball(&members),
+        Some("pkg"),
+        "pkg/./.cargo-ok",
+        Ambiguity::CargoOk,
+    );
+    assert!(open(&members).is_ok());
+    let members = [
+        dir("pkg/"),
+        with(dir("pkg/./d/"), 100, b"0000555\0"),
+        file("pkg/d/a", b""),
+    ];
+    assert_refused(
+        &tarball(&members),
+        Some("pkg"),
+        "pkg/./d",
+        Ambiguity::DirectoryMode,
+    );
+    assert!(open(&members).is_ok());
+}
+
+#[test]
+fn collisions_hold_beside_a_dot() {
+    for data in [&b"same"[..], b""] {
+        for (members, name) in [
+            (
+                vec![file("pkg/./A.rs", data), file("pkg/a.rs", data)],
+                "pkg/a.rs",
+            ),
+            (
+                vec![file("pkg/A.rs", data), file("pkg/./a.rs", data)],
+                "pkg/./a.rs",
+            ),
+            (
+                vec![file("pkg/./\u{e9}", data), file("pkg/e\u{301}", data)],
+                "pkg/e\u{301}",
+            ),
+            (
+                vec![file("pkg/\u{e9}", data), file("pkg/./e\u{301}", data)],
+                "pkg/./e\u{301}",
+            ),
+            (vec![file("pkg/./a", data), dir("pkg/a/")], "pkg/a"),
+            (vec![file("pkg/a", data), dir("pkg/a/./")], "pkg/a/."),
+            (vec![dir("pkg/./a/"), file("pkg/a", data)], "pkg/a"),
+            (vec![dir("pkg/a/"), file("pkg/./a", data)], "pkg/./a"),
+        ] {
+            let mut all = vec![dir("pkg/")];
+            all.extend(members);
+            assert!(
+                matches!(open_crate(&all), Err(ArchiveError::Collision { .. })),
+                "{name}"
+            );
+            match open(&all) {
+                Err(ArchiveError::Collision { name: found, other }) => {
+                    assert_eq!(found, name);
+                    assert!(!other.split('/').any(|part| part == "."), "{other}");
+                }
+                other => panic!("expected a collision, got {other:?}"),
+            }
+        }
+    }
+    // The name as the archive spells it, and the earlier path without its `.`.
+    assert_collision(
+        &[
+            dir("pkg/"),
+            file("pkg/./Src/./A.rs", b"x"),
+            file("pkg/src/././a.rs", b"x"),
+        ],
+        "pkg/src/././a.rs",
+        "Src/A.rs",
+    );
+    assert_error(
+        &[dir("pkg/"), file("pkg/a", b""), file("other/./b", b"")],
+        &ArchiveError::OutsideTop {
+            name: "other/./b".to_owned(),
+            top: "pkg/".to_owned(),
+        },
+    );
+}
+
+#[test]
+fn different_repeated_file_is_refused() {
+    let cases: [&[&[u8]]; 5] = [
+        &[b"abc", b"abd"],
+        &[b"abc", b"abcd"],
+        &[b"abc", b""],
+        &[b"", b"abc"],
+        &[b"abc", b"abc", b"abx"],
+    ];
+    for copies in cases {
+        let mut members = vec![dir("pkg/")];
+        let names = ["pkg/./a.js", "pkg/a.js", "pkg/././a.js"];
+        members.extend(
+            names
+                .iter()
+                .zip(copies)
+                .map(|(name, data)| file(name, data)),
+        );
+        let last = names[copies.len() - 1];
+        assert_collision(&members, last, "a.js");
+    }
+}
+
+#[test]
+fn repeated_files_count_towards_the_limits() {
+    let once = [dir("pkg/"), file("pkg/a.js", b"same")];
+    let repeated = [
+        dir("pkg/"),
+        file("pkg/a.js", b"same"),
+        file("pkg/./a.js", b"same"),
+        file("pkg/a.js", b"same"),
+    ];
+    let count = Limits {
+        count: 3,
+        ..Limits::default()
+    };
+    assert!(open_gz(&gz(&tarball(&repeated[..3])), None, &count).is_ok());
+    assert_eq!(
+        open_gz(&gz(&tarball(&repeated)), None, &count).err(),
+        Some(ArchiveError::TooManyMembers(3))
+    );
+    let total = Limits {
+        total: tarball(&repeated).len() as u64 - 1,
+        ..Limits::default()
+    };
+    assert!(open_gz(&gz(&tarball(&once)), None, &total).is_ok());
+    assert_eq!(
+        open_gz(&gz(&tarball(&repeated)), None, &total).err(),
+        Some(ArchiveError::OverTotal(total.total))
+    );
+    let member = Limits {
+        member: 1_000,
+        ..Limits::default()
+    };
+    let big = [
+        dir("pkg/"),
+        file("pkg/big", &[b'x'; 1_001]),
+        file("pkg/./big", &[b'x'; 1_001]),
+    ];
+    let archive = open_gz(&gz(&tarball(&big)), None, &member).unwrap();
+    assert_eq!(
+        archive.read("big"),
+        Err(ArchiveError::OverMemberCap {
+            path: "big".to_owned(),
+            cap: 1_000,
+        })
+    );
+}
+
+#[test]
+fn repeated_file_past_the_end_is_refused() {
+    let past = sized(file("pkg/./a", b"x"), b"00000010000\0");
+    assert_error(
+        &[dir("pkg/"), file("pkg/a", b"x"), past],
+        &ArchiveError::Unreadable("member \"pkg/./a\" lies past the end".to_owned()),
+    );
+}
+
+#[test]
+fn case_only_lookup_gives_the_path_without_a_dot() {
+    let archive = open(&[dir("pkg/"), file("pkg/./Src/lib.rs", b"")]).unwrap();
+    assert_eq!(archive.has("Src/lib.rs"), Ok(true));
+    assert_eq!(
+        archive.has("src/lib.rs"),
+        Err(ArchiveError::CaseOnly {
+            other: "Src/lib.rs".to_owned(),
+            path: "src/lib.rs".to_owned(),
+        })
+    );
+    assert_eq!(
+        archive.rust_under("src"),
+        Err(ArchiveError::CaseOnly {
+            other: "Src/lib.rs".to_owned(),
+            path: "src/".to_owned(),
+        })
+    );
+    assert_eq!(archive.rust_under("Src").unwrap(), ["Src/lib.rs"]);
 }
 
 #[test]
@@ -1490,8 +1807,9 @@ struct Accepted {
     files: Vec<(String, &'static [u8])>,
 }
 
-/// One archive for each accepted way to state a path and a size, and one laid out as each packer
-/// writes it. Their top directory is `accepted-1.0.0`.
+/// One archive for each accepted way to state a path and a size, one laid out as each packer
+/// writes it, and one for each accepted way to spell a path with `.` components or to repeat a
+/// file with the same bytes. Their top directory is `accepted-1.0.0`.
 fn accepted() -> Vec<Accepted> {
     const TOP: &str = "accepted-1.0.0";
     let in_top = |path: &str| format!("{TOP}/{path}");
@@ -1506,6 +1824,14 @@ fn accepted() -> Vec<Accepted> {
     };
     let named = |name: &str, data: &[u8]| file(&in_top(name), data);
     let short = |data: &[u8]| file(&in_top("placeholder/"), data);
+    let prefixed = |prefix: &str, name: &str, data: &[u8]| {
+        let size = data.len() as u64;
+        [
+            header(name.as_bytes(), prefix.as_bytes(), b'0', size, b""),
+            padded(data),
+        ]
+        .concat()
+    };
     // A block that a reader which lost its place would take for a header.
     const BLOCK: &[u8] = &[b'x'; 512];
     vec![
@@ -1654,6 +1980,110 @@ fn accepted() -> Vec<Accepted> {
             ],
             &[("b.txt", b"hello")],
         ),
+        case(
+            "dots in name fields",
+            vec![
+                named("./a.js", b"a"),
+                named("././d/./x.js", b"x"),
+                named("d/./y.js", b"y"),
+            ],
+            &[("a.js", b"a"), ("d/x.js", b"x"), ("d/y.js", b"y")],
+        ),
+        case(
+            "dots under other magics",
+            vec![
+                magic(named("./a.js", b"a"), GNU),
+                magic(named("./b.js", b"b"), V7),
+                magic(member(&in_top("d/./c.js"), 0, b"c"), V7),
+            ],
+            &[("a.js", b"a"), ("b.js", b"b"), ("d/c.js", b"c")],
+        ),
+        case(
+            "dots around a ustar prefix",
+            vec![
+                prefixed(&in_top("."), "p.js", b"p"),
+                prefixed(&in_top("./src"), "q.js", b"q"),
+                prefixed(TOP, "./r.js", b"r"),
+                prefixed(&in_top("s"), "./t.js", b"t"),
+                prefixed(&in_top("s/."), "././u.js", b"u"),
+            ],
+            &[
+                ("p.js", b"p"),
+                ("src/q.js", b"q"),
+                ("r.js", b"r"),
+                ("s/t.js", b"t"),
+                ("s/u.js", b"u"),
+            ],
+        ),
+        case(
+            "dots in pax paths",
+            vec![
+                pax(b'x', &[("path", &in_top("./a.js"))]),
+                short(b"a"),
+                pax(b'x', &[("path", &in_top("d/././b.js"))]),
+                short(b"b"),
+            ],
+            &[("a.js", b"a"), ("d/b.js", b"b")],
+        ),
+        case(
+            "dots in GNU long names",
+            vec![
+                magic(long_name(in_top("./a.js").as_bytes()), GNU),
+                magic(short(b"a"), GNU),
+                magic(
+                    member("././@LongLink", b'L', in_top("d/./b.js").as_bytes()),
+                    GNU,
+                ),
+                magic(short(b"b"), GNU),
+            ],
+            &[("a.js", b"a"), ("d/b.js", b"b")],
+        ),
+        case(
+            "dots in directories",
+            vec![
+                dir(&in_top("./")),
+                dir(&in_top("./e/")),
+                named("e/1.js", b"1"),
+                dir(&in_top("f/./")),
+                named("f/2.js", b"2"),
+                dir(&in_top("g/.")),
+                named("g/3.js", b"3"),
+                pax(b'x', &[("path", &in_top("./h/"))]),
+                dir(&in_top("short")),
+                named("h/4.js", b"4"),
+            ],
+            &[
+                ("e/1.js", b"1"),
+                ("f/2.js", b"2"),
+                ("g/3.js", b"3"),
+                ("h/4.js", b"4"),
+            ],
+        ),
+        case(
+            "a repeated file",
+            vec![
+                named("./dist/index.js", b"module.exports = 1;\n"),
+                named("dist/index.js", b"module.exports = 1;\n"),
+            ],
+            &[("dist/index.js", b"module.exports = 1;\n")],
+        ),
+        case(
+            "a file repeated from each name source",
+            vec![
+                named("a.js", b"same"),
+                pax(b'x', &[("path", &in_top("a.js"))]),
+                short(b"same"),
+                magic(long_name(in_top("a.js").as_bytes()), GNU),
+                magic(short(b"same"), GNU),
+                prefixed(TOP, "a.js", b"same"),
+            ],
+            &[("a.js", b"same")],
+        ),
+        case(
+            "an empty repeated file",
+            vec![named("a.js", b""), named("./a.js", b"")],
+            &[("a.js", b"")],
+        ),
     ]
 }
 
@@ -1672,7 +2102,7 @@ const ACCEPTED_TOML: &[u8] =
 const ACCEPTED_JSON: &[u8] = b"{\"name\":\"accepted\",\"version\":\"1.0.0\"}";
 
 /// The files each case lists are what pnpm 10.12.1 and Cargo 1.99 and 1.87 unpacked from the same
-/// archive.
+/// archive. A repeated file is served once, with the bytes every copy has.
 #[test]
 fn accepted_forms_match_the_installers() {
     for case in accepted() {

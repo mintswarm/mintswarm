@@ -63,6 +63,19 @@ macro_rules! frame_of_run {
     };
 }
 
+/// Whether resource `s` is owned by a frame of the fenced run `$5`, or by the work item of that
+/// run, `r`.
+macro_rules! resource_of_run {
+    () => {
+        concat!(
+            "((s.owner_kind = 'frame' AND EXISTS (SELECT 1 FROM mintswarm.run_frames g ",
+            "WHERE g.frame_id = s.owner_frame AND g.run_id = $5::uuid)) ",
+            "OR (s.owner_kind = 'work_item' AND s.project_id = r.project_id ",
+            "AND s.issue = r.issue))"
+        )
+    };
+}
+
 /// Inserts run `$5` of the project `$1` and issue `$6`, when the ownership key `$1` to `$4` has
 /// no owning run: `$7` the pipeline, `$8` the definitions digest, `$9` the program's sha256,
 /// `$10` the trigger kind, `$11` the trigger subject, `$12` the lineage, `$13` the origin run
@@ -242,22 +255,39 @@ pub(super) const INSERT_RESOURCE: &str = concat!(
 );
 
 /// Moves resource `$7` to the owner of kind `$8`: frame `$9` of the fenced run, interaction job
-/// `$10`, or the work item. It moves only when a frame of the run owns it, or the run's work
-/// item does.
+/// `$10`, or the work item. It moves when a frame of the run owns it, or the run's work item
+/// does. It also moves from an interaction to a frame of the run, when the run created it.
+///
+/// - The interaction is not checked: the caller makes this move in the transaction that ends or
+///   deletes the interaction.
+/// - A work item's resource that another run created can be given to an interaction, but the run
+///   that gave it cannot take it back.
 pub(super) const MOVE_RESOURCE: &str = concat!(
     run_fence!(),
     ", target AS (SELECT s.resource_id FROM mintswarm.run_resources s \
      JOIN mintswarm.pipeline_runs r ON r.run_id = $5::uuid \
-     WHERE s.resource_id = $7::uuid \
-     AND ((s.owner_kind = 'frame' AND EXISTS (SELECT 1 FROM mintswarm.run_frames g \
-     WHERE g.frame_id = s.owner_frame AND g.run_id = $5::uuid)) \
-     OR (s.owner_kind = 'work_item' AND s.project_id = r.project_id AND s.issue = r.issue)) \
-     AND ",
+     WHERE s.resource_id = $7::uuid AND (",
+    resource_of_run!(),
+    " OR (s.owner_kind = 'interaction' AND s.run_id = $5::uuid AND $8::text = 'frame')) AND ",
     frame_of_run!("9"),
     "), written AS (UPDATE mintswarm.run_resources s SET owner_kind = $8::text, \
      owner_frame = $9::uuid, owner_interaction = $10::bigint \
      FROM target t WHERE s.resource_id = t.resource_id AND EXISTS (SELECT 1 FROM owner) \
      RETURNING 1)",
+    fenced_flags!()
+);
+
+/// Deletes resource `$7`, when a frame of the fenced run owns it, or the run's work item does.
+/// It deletes only through the target and the owner, so a row the run may not retire is never
+/// deleted, not even until a rollback.
+pub(super) const RETIRE_RESOURCE: &str = concat!(
+    run_fence!(),
+    ", target AS (SELECT s.resource_id FROM mintswarm.run_resources s \
+     JOIN mintswarm.pipeline_runs r ON r.run_id = $5::uuid \
+     WHERE s.resource_id = $7::uuid AND ",
+    resource_of_run!(),
+    "), written AS (DELETE FROM mintswarm.run_resources s USING target t \
+     WHERE s.resource_id = t.resource_id AND EXISTS (SELECT 1 FROM owner) RETURNING 1)",
     fenced_flags!()
 );
 
@@ -328,6 +358,55 @@ pub(super) const PENDING: &str = "SELECT event_id, pipeline, trigger_kind, event
      WHERE project_id = $1::text AND subject_kind = $2::text \
      AND subject_number = $3::bigint AND group_name = $4::text ORDER BY event_id";
 
+/// Whether project `$1` exists.
+pub(super) const LOG_PROJECT: &str =
+    "SELECT EXISTS (SELECT 1 FROM mintswarm.projects WHERE project_id = $1::text)";
+
+/// A page of the review log of project `$1` (design #1893, §4.4 and §6), newest first, with one
+/// row more than the page holds when `$8` is the page size plus one. An entry is a revision
+/// with a job whose data kind is `review_result` or `gate_report`, or `approval_record` made at
+/// a review cap and referring to the review. The data kinds are written as literals, so that the
+/// partial index `run_revisions_log` applies.
+///
+/// The filters: `$2` the issue or null, `$3` the data kinds kept, `$4` the judged kinds or none
+/// for all, `$5` passing or failing rounds or null, `$6` recorded after this many whole
+/// microseconds since the Unix epoch or null, and `$7` the cursor: only ids below it, or null.
+///
+/// Each row: the id, the issue, the run, the pipeline, the call path, the data kind, the kind
+/// and revision judged, the job, the attempt, the time recorded, the summary, the document's
+/// kind and sha256, the review referred to, the round, and the answering address revision's
+/// kind and sha256. The round counts the revisions of the same run, call path and output up to
+/// the entry's id, or, for a cap decision, up to its review's. The answering revision is the
+/// newest `address_data` revision with a job that refers to a review entry.
+pub(super) const REVIEW_LOG: &str = "SELECT v.revision_id, r.issue, v.run_id, r.pipeline, \
+     v.call_path, v.data_kind, v.judged_kind, v.judged_revision, v.job_id, v.attempt, \
+     v.recorded_at, v.summary::text, v.kind, v.sha256, v.refers_to, \
+     (SELECT count(*) FROM mintswarm.run_revisions c \
+     WHERE c.run_id = n.run_id AND c.call_path = n.call_path AND c.output = n.output \
+     AND c.revision_id <= n.revision_id), \
+     a.kind, a.sha256 \
+     FROM mintswarm.run_revisions v \
+     JOIN mintswarm.pipeline_runs r ON r.run_id = v.run_id \
+     JOIN mintswarm.run_revisions n ON n.revision_id = \
+     CASE WHEN v.data_kind = 'approval_record' THEN v.refers_to ELSE v.revision_id END \
+     LEFT JOIN LATERAL (SELECT x.kind, x.sha256 FROM mintswarm.run_revisions x \
+     WHERE x.refers_to = v.revision_id AND x.job_id IS NOT NULL \
+     AND x.data_kind = 'address_data' \
+     ORDER BY x.revision_id DESC LIMIT 1) a ON v.data_kind = 'review_result' \
+     WHERE v.data_kind IN ('review_result', 'gate_report', 'approval_record') \
+     AND v.job_id IS NOT NULL \
+     AND (v.data_kind <> 'approval_record' OR (v.at_review_cap AND v.refers_to IS NOT NULL)) \
+     AND r.project_id = $1::text \
+     AND ($2::bigint IS NULL OR r.issue = $2::bigint) \
+     AND v.data_kind = ANY($3::text[]) \
+     AND (cardinality($4::text[]) = 0 OR v.judged_kind = ANY($4::text[])) \
+     AND ($5::boolean IS NULL OR (v.data_kind <> 'approval_record' \
+     AND (v.summary->>'verdict' IN ('pass', 'passed')) = $5::boolean)) \
+     AND ($6::bigint IS NULL \
+     OR v.recorded_at > timestamptz 'epoch' + $6::bigint * interval '1 microsecond') \
+     AND ($7::uuid IS NULL OR v.revision_id < $7::uuid) \
+     ORDER BY v.revision_id DESC LIMIT $8::bigint";
+
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 const ALL: &[&str] = &[
@@ -345,6 +424,7 @@ const ALL: &[&str] = &[
     SET_VALIDITY,
     INSERT_RESOURCE,
     MOVE_RESOURCE,
+    RETIRE_RESOURCE,
     NEWEST_PENDING,
     INSERT_PENDING,
     DROP_PENDING,
@@ -356,14 +436,16 @@ const ALL: &[&str] = &[
     ADMITTED,
     OWNER,
     PENDING,
+    LOG_PROJECT,
+    REVIEW_LOG,
 ];
 
 #[cfg(test)]
 mod tests {
     use super::{
         ALL, DROP_PENDING, GRANT, INSERT_FRAME, INSERT_PENDING, INSERT_RESOURCE, INSERT_REVISION,
-        INSERT_RUN, MOVE_RESOURCE, RAISE_LIMIT, RELEASE, SET_COUNTER, SET_VALIDITY, UPDATE_FRAME,
-        UPDATE_RUN,
+        INSERT_RUN, MOVE_RESOURCE, RAISE_LIMIT, RELEASE, RETIRE_RESOURCE, SET_COUNTER,
+        SET_VALIDITY, UPDATE_FRAME, UPDATE_RUN,
     };
 
     /// The statements that stamp a row.
@@ -396,6 +478,7 @@ mod tests {
         SET_VALIDITY,
         INSERT_RESOURCE,
         MOVE_RESOURCE,
+        RETIRE_RESOURCE,
     ];
 
     /// The writes made for no run yet, or for the subject rather than a run.

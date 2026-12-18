@@ -62,7 +62,8 @@ pub fn finding_ids_problem(findings: &[Finding]) -> Option<String> {
         .map(|id| format!("the finding id {id:?} is given twice"))
 }
 
-/// One problem a review round raises; every field is required and on one line.
+/// One problem a review round raises about a change or an artefact. Every field is on one line, and
+/// every field but `route` is required.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Finding {
@@ -78,6 +79,10 @@ pub struct Finding {
     pub evidence: String,
     /// What would fix it.
     pub suggested_fix: String,
+    /// The stage the finding goes back to; only an artefact review sets it, and a code review
+    /// leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<FindingRoute>,
 }
 
 /// How much a finding weighs. The order is the rank, heaviest first: a blocker is less than a
@@ -106,6 +111,36 @@ impl Severity {
             Self::Major => "major",
             Self::Minor => "minor",
             Self::Nit => "nit",
+        }
+    }
+}
+
+/// The stage a finding of an artefact review goes back to, because that stage missed a decision the
+/// finding needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingRoute {
+    /// The analysis.
+    Analysis,
+    /// The plan.
+    Plan,
+    /// The design.
+    Design,
+    /// The decomposition.
+    Decompose,
+}
+
+impl FindingRoute {
+    /// Every route, in the proto's order.
+    pub const ALL: [Self; 4] = [Self::Analysis, Self::Plan, Self::Design, Self::Decompose];
+
+    /// The serde name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Analysis => "analysis",
+            Self::Plan => "plan",
+            Self::Design => "design",
+            Self::Decompose => "decompose",
         }
     }
 }

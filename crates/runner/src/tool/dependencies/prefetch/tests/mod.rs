@@ -742,7 +742,7 @@ fn an_unsafe_member_fails() {
     for (archive, reason) in [
         (
             dotdot,
-            "unsafe archive member \"package/../evil.js\": a '..', '.' or empty component",
+            "unsafe archive member \"package/../evil.js\": a '..' or empty component",
         ),
         (link, "unsafe archive member \"package/link.js\": a link"),
     ] {
@@ -751,6 +751,54 @@ fn an_unsafe_member_fails() {
         let records = prefetch_ok(&out, &npm_transport(archive));
         assert_outcome(&out, &records[0], "failed", reason);
     }
+}
+
+/// The manifest of a package whose `postinstall` runs `dist/index.js`.
+const DIST_PACKAGE: &[u8] =
+    b"{\"name\": \"@scope/tool\", \"scripts\": {\"postinstall\": \"node dist/index.js\"}}\n";
+const DIST_INDEX: &[u8] = b"module.exports = require(\"./agent\");\n";
+
+/// An npm tarball laid out as some published packages are: its script under a name with a `.`
+/// component, then again under its plain name with `second`, then the manifest.
+fn dotted_archive(second: &[u8]) -> Vec<u8> {
+    targz(&[
+        Member::File("package/./dist/index.js", DIST_INDEX),
+        Member::File("package/dist/index.js", second),
+        Member::File("package/package.json", DIST_PACKAGE),
+    ])
+}
+
+#[test]
+fn an_archive_with_repeated_dot_paths_is_fetched() {
+    let archive = dotted_archive(DIST_INDEX);
+    let hash = integrity(&archive);
+    let (_root, out) = out_dir(&[npm_entry("@scope/tool", "2.0.0", Some(&hash))]);
+    let records = prefetch_ok(&out, &npm_transport(archive));
+    assert_eq!(records[0]["status"], "fetched", "{}", records[0]);
+    assert_eq!(records[0]["dir"], "npm/@scope/tool@2.0.0");
+    let metadata = metadata(&out, "npm/@scope/tool@2.0.0");
+    assert_eq!(metadata["found"], json!(["postinstall"]));
+    assert_eq!(
+        metadata["files"],
+        json!([
+            listed(1, "package.json", DIST_PACKAGE),
+            listed(2, "dist/index.js", DIST_INDEX),
+        ])
+    );
+    assert_files(&out, "npm/@scope/tool@2.0.0", &[DIST_PACKAGE, DIST_INDEX]);
+
+    // The same layout with a second copy that differs.
+    let archive = dotted_archive(b"module.exports = require(\"./other\");\n");
+    let hash = integrity(&archive);
+    let (_root, out) = out_dir(&[npm_entry("@scope/tool", "2.0.0", Some(&hash))]);
+    let records = prefetch_ok(&out, &npm_transport(archive));
+    assert_outcome(
+        &out,
+        &records[0],
+        "failed",
+        "archive member \"package/dist/index.js\" collides with \"dist/index.js\"",
+    );
+    assert!(!out.join("npm").exists());
 }
 
 #[test]

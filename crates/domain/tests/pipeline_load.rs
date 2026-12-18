@@ -951,7 +951,7 @@ fn no_param_reference_remains_after_phase_3() {
         ["p/inner", "p/inner/ask", "p/inner/composer", "p/inner/work"]
     );
     let ask = ir.table.rows[&path("p/inner/ask")].action.as_ref().unwrap();
-    let ActionImpl::Human { who, prompt } = &ask.impl_ else {
+    let ActionImpl::Human { who, prompt, .. } = &ask.impl_ else {
         panic!("`ask` is a human action");
     };
     assert_eq!(who.action, ParamValue::Value("approve_plan".to_owned()));

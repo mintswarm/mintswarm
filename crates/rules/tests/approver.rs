@@ -1,6 +1,6 @@
 //! The approver rules: the owner walk over the cases of `assign-approvers.py`'s selftest
 //! (`.mintswarm/dogfood/github/selftest.sh`, seeds 71 to 78) and a few more, the approver
-//! check, and the CODEOWNERS approval-group cover.
+//! check, the CODEOWNERS approval-group cover, and the covering set of reviewers.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -13,8 +13,8 @@ use mintswarm_domain::codeowners;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{Login, ParentIssue, RepoRole, is_bot};
 use mintswarm_rules::approver::{
-    Approver, IssueOwner, NotApprover, OwnerError, OwnerStep, OwnerWalk, cover, issue_approver,
-    root_owners,
+    Approver, CoveringSet, IssueOwner, NotApprover, OwnerError, OwnerStep, OwnerWalk, cover,
+    covering_set, issue_approver, root_owners,
 };
 
 const OWNER_CASES: &str = include_str!("fixtures/issue_owner.json");
@@ -310,4 +310,175 @@ fn a_bot_approver_covers_no_group() {
 fn no_changed_paths_is_never_covered() {
     let writers = roles(&[("alice", RepoRole::Write)]);
     assert!(!cover(&groups(&[]), &[person("alice")], &writers).covered);
+}
+
+/// The groups of `rules`, one CODEOWNERS line each written `/gN/ <owners>`, with one changed
+/// path under each, and `unowned` adding a path no rule owns.
+fn owned_groups(rules: &[&str], unowned: bool) -> Vec<approval::ApprovalGroup> {
+    let text: String = rules
+        .iter()
+        .enumerate()
+        .map(|(at, owners)| format!("/g{at}/ {owners}\n"))
+        .collect();
+    let parsed = codeowners::parse(&text);
+    assert_eq!(parsed.errors, [], "{text}");
+    let mut paths: Vec<String> = (0..rules.len()).map(|at| format!("g{at}/f.rs")).collect();
+    if unowned {
+        paths.push("elsewhere.rs".to_owned());
+    }
+    approval::groups(&parsed.rules, &paths)
+}
+
+fn anyone(_: &Login) -> bool {
+    true
+}
+
+fn chosen(names: &[&str], uncovered: &[usize]) -> CoveringSet {
+    CoveringSet {
+        chosen: logins(names),
+        uncovered: uncovered.to_vec(),
+    }
+}
+
+/// Whether `logins`, all with write access, cover every group.
+fn covers(groups: &[approval::ApprovalGroup], logins: &[Login]) -> bool {
+    let approvers: Vec<Approver> = logins
+        .iter()
+        .map(|login| Approver {
+            login: login.clone(),
+            is_bot: false,
+        })
+        .collect();
+    let writers: BTreeMap<Login, RepoRole> = logins
+        .iter()
+        .map(|login| (login.clone(), RepoRole::Write))
+        .collect();
+    cover(groups, &approvers, &writers).covered
+}
+
+#[test]
+fn every_system_on_four_logins_gets_an_irredundant_cover() {
+    const NAMES: [&str; 4] = ["a", "b", "c", "d"];
+    // Every non-empty set of the four logins, each one group, built once.
+    let rules: Vec<String> = (1_u32..16)
+        .map(|mask| {
+            NAMES
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| mask & (1 << bit) != 0)
+                .map(|(_, name)| format!("@{name}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    let rules: Vec<&str> = rules.iter().map(String::as_str).collect();
+    let all = owned_groups(&rules, false);
+    assert_eq!(all.len(), 15);
+    for system in 1_u32..(1 << 15) {
+        let groups: Vec<approval::ApprovalGroup> = all
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| system & (1 << bit) != 0)
+            .map(|(_, group)| group.clone())
+            .collect();
+        let set = covering_set(&groups, anyone);
+        assert_eq!(set.uncovered, Vec::<usize>::new(), "system {system:#b}");
+        assert!(covers(&groups, &set.chosen), "system {system:#b}: {set:?}");
+        // A smaller set never covers more, so dropping any one login is enough to check.
+        for dropped in 0..set.chosen.len() {
+            let mut fewer = set.chosen.clone();
+            fewer.remove(dropped);
+            assert!(
+                !covers(&groups, &fewer),
+                "system {system:#b}: {set:?} without {:?}",
+                set.chosen[dropped]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_login_redundant_after_greedy_picks_is_dropped() {
+    // Greedy picks a first, in four groups, then b and c; a is then redundant.
+    let groups = owned_groups(
+        &["@a @b @x", "@a @b @y", "@a @c @x", "@a @c @y", "@b", "@c"],
+        false,
+    );
+    assert_eq!(covering_set(&groups, anyone), chosen(&["b", "c"], &[]));
+}
+
+#[test]
+fn a_dropped_pick_no_longer_covers_for_the_next() {
+    // Greedy picks a, b, c and d. a and b are each redundant against all the picks, but
+    // dropping a leaves b alone on {a, b}, so b stays.
+    let groups = owned_groups(
+        &["@a @b", "@a @c", "@a @d", "@b @c", "@b @d", "@c", "@d"],
+        false,
+    );
+    assert_eq!(covering_set(&groups, anyone), chosen(&["b", "c", "d"], &[]));
+}
+
+#[test]
+fn logins_are_compared_without_regard_to_case_and_keep_their_first_spelling() {
+    let groups = owned_groups(&["@Alice @bob", "@alice", "@BOB @carol", "@carol"], false);
+    assert_eq!(
+        covering_set(&groups, anyone),
+        chosen(&["Alice", "carol"], &[])
+    );
+}
+
+#[test]
+fn bots_and_logins_not_eligible_are_never_chosen() {
+    let groups = owned_groups(&["@ci[bot] @alice", "@bob @carol"], false);
+    let not_bob = |login: &Login| !login.0.eq_ignore_ascii_case("bob");
+    assert_eq!(
+        covering_set(&groups, not_bob),
+        chosen(&["alice", "carol"], &[])
+    );
+    // A group whose users are all left out is uncovered; the others are still covered.
+    let groups = owned_groups(&["@ci[bot]", "@bob", "@carol"], false);
+    assert_eq!(covering_set(&groups, not_bob), chosen(&["carol"], &[0, 1]));
+}
+
+#[test]
+fn ties_go_to_the_lowest_login_and_the_choice_is_sorted() {
+    let groups = owned_groups(&["@zed @Mia @amy"], false);
+    assert_eq!(covering_set(&groups, anyone), chosen(&["amy"], &[]));
+    let groups = owned_groups(&["@zed", "@Mia", "@amy"], false);
+    assert_eq!(
+        covering_set(&groups, anyone),
+        chosen(&["amy", "Mia", "zed"], &[])
+    );
+}
+
+#[test]
+fn group_order_does_not_change_the_choice() {
+    let forward = owned_groups(&["@a @b", "@b @c", "@c"], false);
+    let backward = owned_groups(&["@c", "@b @c", "@a @b"], false);
+    assert_eq!(
+        covering_set(&forward, anyone).chosen,
+        covering_set(&backward, anyone).chosen
+    );
+    assert_eq!(covering_set(&forward, anyone), chosen(&["b", "c"], &[]));
+}
+
+#[test]
+fn groups_only_teams_or_e_mail_addresses_own_are_uncovered() {
+    let groups = owned_groups(
+        &["@octo/core", "dev@example.com", "@alice @octo/core"],
+        false,
+    );
+    assert_eq!(covering_set(&groups, anyone), chosen(&["alice"], &[0, 1]));
+}
+
+#[test]
+fn the_unowned_group_is_uncovered_only_when_nobody_is_chosen() {
+    let groups = owned_groups(&["@alice"], true);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(covering_set(&groups, anyone), chosen(&["alice"], &[]));
+    let nobody = |_: &Login| false;
+    assert_eq!(covering_set(&groups, nobody), chosen(&[], &[0, 1]));
+    let only_unowned = owned_groups(&[], true);
+    assert_eq!(covering_set(&only_unowned, anyone), chosen(&[], &[0]));
+    assert_eq!(covering_set(&[], anyone), chosen(&[], &[]));
 }

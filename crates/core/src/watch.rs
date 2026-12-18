@@ -38,7 +38,9 @@
 //! `pruned_through` is an exact boundary. The raw payload is kept apart from the event, read
 //! back only on request and pruned with it.
 //!
-//! [`WatchService`] serves `Subscribe`, `ListWatchEvents` and `GetServerInfo` over a store.
+//! [`WatchService`] serves `Subscribe`, `ListWatchEvents`, `GetWatchEvent` and `GetServerInfo`
+//! over a store. `GetWatchEvent` reads one event by its id, as the event after the cursor just
+//! before it.
 //! `Subscribe` streams wake on a head watch, a `tokio::sync::watch` of the newest stored
 //! event's cursor. The head moves only forward: [`Ingest`] advances it after each committed
 //! append, and [`follow_head`] after each poll of the store, which picks up what other instances
@@ -69,6 +71,7 @@ mod trust;
 
 pub use directive_pending::{DIRECTIVE_PENDING_KIND, pending_events};
 pub use filter::Filter;
+pub(crate) use github::untrusted_within;
 pub use github::{
     BODY_LIMIT, Normalised, ProjectSenders, SenderClasses, Senders, WEBHOOK_KIND, normalise,
     untrusted,
@@ -149,7 +152,9 @@ fn is_v7(id: &Uuid) -> bool {
     id.get_version_num() == 7 && id.get_variant() == Variant::RFC4122
 }
 
-/// A position in the log, `<store_epoch>.<id>`: a non-nil epoch and a UUIDv7 id.
+/// A position in the log, `<store_epoch>.<id>`: a non-nil epoch and a UUIDv7 id. Only the start
+/// `Cursor::before` makes need not hold a UUIDv7: a store compares it, and it never leaves the
+/// plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Cursor {
     epoch: Uuid,
@@ -166,6 +171,16 @@ impl Cursor {
             return Err(WatchError::Cursor(format!("the id {id} is not a UUIDv7")));
         }
         Ok(Self { epoch, id })
+    }
+
+    /// The start just before `id` in the store `epoch`: a read after it gives the event `id`
+    /// first, when that is stored and the filter takes it. Its id is the 128-bit value of `id`
+    /// less one, so no id lies between the two.
+    pub(crate) fn before(epoch: Uuid, id: Uuid) -> Self {
+        Self {
+            epoch,
+            id: Uuid::from_u128(id.as_u128().saturating_sub(1)),
+        }
     }
 
     /// Reads `<epoch>.<id>`, each part a hyphenated UUID in either case.

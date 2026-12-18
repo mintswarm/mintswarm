@@ -19,20 +19,28 @@
 //!   none before a `g` or the end. [`records`] and [`long_name`] give the grammar of their data.
 //! - **Names:** UTF-8 without a NUL, at most [`NAME_CAP`] bytes with components of at most
 //!   [`COMPONENT_CAP`], safe under [`unsafety`]. Only a directory's name may end in `/`.
-//! - **Paths:** [`Paths`] refuses two members that cannot both be installed as they are spelled.
+//! - **Dots:** once a name has passed the rules on names, its `.` components are dropped, as pnpm
+//!   and Cargo drop them; see [`without_dots`]. The top directory, the path under it and every
+//!   later rule, index and lookup use the name without them. Errors show the name as the archive
+//!   spells it.
+//! - **Paths:** [`Paths`] refuses two members that cannot both be installed as they are spelled,
+//!   and accepts a repeated file only when its path and its bytes equal the first copy's.
 //!
 //! A required top directory means a crate, to which a few more rules apply; see
 //! [`Walk::crate_rules`].
 //!
 //! A decision depends on one block, the data of the extension header before it and the paths so
-//! far, never on a file's contents. The walk therefore reads the tar stream once, in order, and
-//! skips the data of every file it does not keep.
+//! far. Only a repeated file's depends on contents: its digest is compared with the first copy's.
+//! The walk therefore reads the tar stream once, in order, and hashes the data of every file it
+//! does not keep in place of keeping it.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::Bound;
 
-use super::{Ambiguity, ArchiveError, Index, Limits, MANIFESTS, Span, Tar, cut, fold, unsafety};
+use super::{
+    Ambiguity, ArchiveError, Index, Limits, MANIFESTS, Span, Tar, cut, fold, sha256, unsafety,
+};
 
 /// The size of a tar block.
 const BLOCK: usize = 512;
@@ -101,31 +109,38 @@ pub(super) fn walk(
             Content::File(path) => {
                 MANIFESTS.contains(&path.as_str()) && header.size <= limits.member
             }
-            Content::Directory => false,
+            Content::Directory(_) => false,
         };
-        let data = if keep {
+        let is_file = matches!(header.content, Content::File(_));
+        let (data, digest) = if keep {
             let mut data = vec![0u8; size];
             if tar.fill(&mut data) < size {
                 return Err(past());
             }
-            Some(data)
+            let digest = is_file.then(|| sha256(&data));
+            (Some(data), digest)
         } else {
-            if tar.skip(size) < size {
+            let (skipped, digest) = tar.skip_hashing(size);
+            if skipped < size {
                 return Err(past());
             }
-            None
+            (None, is_file.then_some(digest))
         };
         match header.content {
             Content::Extension(kind) => {
                 walk.extension(kind, header.name, data.as_deref().unwrap_or_default())?;
             }
             Content::File(path) => {
+                walk.paths.insert(&header.name, &path, digest)?;
+                // A repeat has the first copy's bytes, which stay the ones served.
                 if let Some(data) = data {
-                    kept.insert(path.clone(), data);
+                    kept.entry(path.clone()).or_insert(data);
                 }
-                files.insert(path, Span { offset, size });
+                files.entry(path).or_insert(Span { offset, size });
             }
-            Content::Directory => {}
+            // The top directory itself has no path to add.
+            Content::Directory(path) if path.is_empty() => {}
+            Content::Directory(path) => walk.paths.insert(&header.name, &path, None)?,
         }
         // A stream that ends inside the padding has no end block after the member.
         if tar.skip(padded - offset - size) < padded - offset - size {
@@ -163,6 +178,16 @@ fn until_nul(bytes: &[u8]) -> &[u8] {
         .iter()
         .position(|byte| *byte == 0)
         .map_or(bytes, |end| &bytes[..end])
+}
+
+/// `name`, which [`unsafety`] passed, without its `.` components. Neither its first component nor
+/// any other is empty, and its first is not `.`, so what is left is never empty and starts with
+/// the same component.
+fn without_dots(name: &str) -> String {
+    name.split('/')
+        .filter(|part| *part != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Whether `name` is empty or nothing but slashes, so that it tells no reader which member is
@@ -364,19 +389,19 @@ impl Pending {
     }
 }
 
-/// What a header stands for.
+/// What a header stands for. A path is relative to the top directory and has no `.` component.
 enum Content {
     /// An extension header, whose data goes to [`Walk::extension`].
     Extension(Extension),
-    /// A file, by its path under the top directory.
+    /// A file, by its path.
     File(String),
-    /// A directory.
-    Directory,
+    /// A directory, by its path, which is empty for the top directory itself.
+    Directory(String),
 }
 
 /// One accepted header.
 struct Header {
-    /// Its name, for errors.
+    /// Its name as the archive spells it, for errors.
     name: String,
     /// The size of its data.
     size: u64,
@@ -560,7 +585,8 @@ impl Walk {
         if name.split('/').any(|part| part.len() > COMPONENT_CAP) {
             return Err(ambiguous(name, Ambiguity::ComponentTooLong));
         }
-        let (first, path) = name.split_once('/').unwrap_or((name.as_str(), ""));
+        let plain = without_dots(&name);
+        let (first, path) = plain.split_once('/').unwrap_or((plain.as_str(), ""));
         let top = self.top.get_or_insert_with(|| first.to_owned());
         if first != top.as_str() || (path.is_empty() && !is_dir) {
             let top = format!("{top}/");
@@ -589,11 +615,9 @@ impl Walk {
         if !is_dir && path == PROTO {
             return Err(ambiguous(name, Ambiguity::Proto));
         }
-        if !path.is_empty() {
-            self.paths.insert(&name, path, !is_dir)?;
-        }
+        // The path is added to `Paths` by `walk`, once the member's data has been read whole.
         let content = if is_dir {
-            Content::Directory
+            Content::Directory(path.to_owned())
         } else {
             Content::File(path.to_owned())
         };
@@ -605,14 +629,16 @@ impl Walk {
     }
 }
 
-/// A member's path as it is spelled, and whether it is a file.
+/// A member's path as it is spelled, without its `.` components, and the SHA-256 digest of the
+/// first copy's bytes when it is a file; `None` is a directory.
 #[derive(Debug)]
 struct Spelled {
     path: String,
-    is_file: bool,
+    file: Option<[u8; 32]>,
 }
 
-/// Every member's path under the top directory, by its folded form.
+/// Every member's path under the top directory, without its `.` components, by its folded form.
+/// A repeated file keeps the entry of its first copy.
 ///
 /// The key is the folded path with `/` replaced by a NUL, which no name holds. A directory's
 /// contents then sort directly after the directory; with the `/` kept, `f.js` and `f-a` would sort
@@ -637,9 +663,12 @@ impl Paths {
             .map(|found| found.path.as_str())
     }
 
-    /// Adds the path of the member `name`, unless it cannot be installed beside the others as it
-    /// is spelled: the same path, except for a repeated directory; a file that is also a
-    /// directory of another member; or a directory that another member spells differently.
+    /// Adds `path`, the path without `.` components of the member `name`, unless it cannot be
+    /// installed beside the others as it is spelled: the same path, except for a repeated
+    /// directory spelled the same or a repeated file whose path and bytes equal the first copy's;
+    /// a file that is also a directory of another member; or a directory that another member
+    /// spells differently. `file` is the digest of a file's bytes, and `None` for a directory.
+    /// A repeat leaves the map as it is.
     ///
     /// Beside the same key, only the two neighbours in key order are looked at, and they are
     /// enough. Keys that share a folded ancestor lie next to each other, so one neighbour shares
@@ -647,7 +676,13 @@ impl Paths {
     /// conflict, so a file in it has nothing under it: nothing lies between the file and a new
     /// path under it, nor between a new file and the first path under it. Directories that only
     /// the paths imply are not stored, so a member adds at most one entry.
-    fn insert(&mut self, name: &str, path: &str, is_file: bool) -> Result<(), ArchiveError> {
+    fn insert(
+        &mut self,
+        name: &str,
+        path: &str,
+        file: Option<[u8; 32]>,
+    ) -> Result<(), ArchiveError> {
+        let is_file = file.is_some();
         let key = Paths::key(path);
         let refuse = |why| Err(ambiguous(name.to_owned(), why));
         let below = self
@@ -663,7 +698,7 @@ impl Paths {
                 .strip_prefix(outer)
                 .is_some_and(|rest| rest.starts_with('\0'))
         };
-        let file_below = below.is_some_and(|(other, it)| it.is_file && under(&key, other));
+        let file_below = below.is_some_and(|(other, it)| it.file.is_some() && under(&key, other));
         let file_above = is_file && above.is_some_and(|(other, _)| under(other, &key));
         let respelled = [below, above]
             .into_iter()
@@ -672,7 +707,13 @@ impl Paths {
         match self.0.entry(key) {
             Entry::Occupied(same) => {
                 let same = same.get();
-                if same.path != path || same.is_file || is_file {
+                let repeat = same.path == path
+                    && match (same.file, file) {
+                        (None, None) => true,
+                        (Some(first), Some(copy)) => first == copy,
+                        _ => false,
+                    };
+                if !repeat {
                     return Err(ArchiveError::Collision {
                         name: name.to_owned(),
                         other: same.path.clone(),
@@ -686,7 +727,7 @@ impl Paths {
             Entry::Vacant(free) => {
                 free.insert(Spelled {
                     path: path.to_owned(),
-                    is_file,
+                    file,
                 });
             }
         }

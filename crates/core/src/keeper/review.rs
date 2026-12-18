@@ -24,7 +24,7 @@ use mintswarm_domain::data_kinds::{IndexedText, TextsData};
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{PrNumber, RevId};
 use mintswarm_domain::project::ProjectRecord;
-use mintswarm_domain::review::{Finding, Severity};
+use mintswarm_domain::review::Finding;
 use mintswarm_github::{
     DiffSide, FilePatch, LineComment, Permissions, ReviewEvent, ReviewWrites, is_commit_id,
 };
@@ -101,21 +101,13 @@ pub enum ReviewPostError {
     },
 }
 
-/// The heaviest severity `clear` does not leave open: a finding at or above it must be cleared.
-fn cleared_from(clear: ReviewClear) -> Severity {
-    match clear {
-        ReviewClear::Blocker => Severity::Blocker,
-        ReviewClear::Major => Severity::Major,
-        ReviewClear::Minor => Severity::Minor,
-        ReviewClear::Nit => Severity::Nit,
-    }
-}
-
 /// [`KeeperEvent::RequestChanges`] when a finding's severity is at or above `clear`, by rank,
 /// and [`KeeperEvent::Comment`] otherwise, with no findings among them.
 pub fn event_for(findings: &[Finding], clear: ReviewClear) -> KeeperEvent {
-    let lowest = cleared_from(clear);
-    if findings.iter().any(|finding| finding.severity <= lowest) {
+    if findings
+        .iter()
+        .any(|finding| clear.must_clear(finding.severity))
+    {
         KeeperEvent::RequestChanges
     } else {
         KeeperEvent::Comment
@@ -362,6 +354,7 @@ mod tests {
             claim: "claim".to_owned(),
             evidence: "evidence".to_owned(),
             suggested_fix: "fix".to_owned(),
+            route: None,
         }
     }
 

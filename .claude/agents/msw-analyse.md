@@ -24,14 +24,18 @@ You analyse one issue so that the next stage (design, decompose or plan) can wor
 
 1. Restate what is asked in your own words, and what is explicitly not asked. In `## What is asked`, read an acceptance criterion that an ancestor decision rereads as the nearest decision rereads it (the issue's own decisions first, then the parent's, then further ancestors, the latest winning within one issue), citing that decision's issue and URL.
 2. Find what already exists: code, documents in `docs/architecture/`, conventions in `AGENTS.md` and `CONTRIBUTING.md`, earlier artefacts. Cite paths.
-3. Search the tracker corpus for work that already exists or relates to this issue, and fill `related` in the frontmatter, as "Tracker corpus" below describes.
-4. Name the components the work touches. An implementation issue carries every component its change must touch to leave the repository consistent; name any component the work needs but the issue lacks, so that its `component:<name>` label is added. Record the result under `split` in the frontmatter: for an implementation issue that bundles independent changes that should be split into children, set `proposed` to `true`, `reason` to `components` (independent changes in different components) or `other`, `components` to the components it spans and `finding` to the one-line finding that calls for the split; spanning several components is no reason to split on its own. Otherwise set `proposed` to `false`, `reason` to `none` and `finding` to an empty string. The key is always there; `proposed` counts only for implementation issues.
-5. Estimate the size under `size` in the frontmatter. For an implementation issue, the size is the expected cost of its phase 2: implement, the gates, review and address rounds, and landing. For a design or plan issue, it is the judged size of the work the issue covers. A size states no wall-clock time.
-6. Name the item under `short_title` in the frontmatter: two or three words of ASCII letters and digits in natural case, separated by single spaces, at most 24 characters, for example `Factory metrics`, short enough for displays with little room. The tooling writes it to the issue's short-title field when that is empty; you change nothing.
-7. Outline the approaches worth considering, with their main trade-off each. Do not choose for the plan stage unless one is clearly forced.
-8. List risks and unknowns.
-9. Propose glossary changes under `glossary` in the frontmatter, as "Glossary changes" below describes. On a design or an implementation issue, read the glossary and propose entries for the terms that the issue, its parents or the code it concerns use and the glossary lacks, a changed entry for each term they use in a sense that differs from its entry, and the retired names still in use, each under the `replaces` of the entry that takes its place. On a plan issue, whose decomposition coins no terms, the key is always `{terms: [], remove: []}`. The design or the plan carries the proposal forward and its approval commits it; you change nothing.
-10. List questions in the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes. A question the next stage cannot proceed sensibly without is `must_decide`, or `recommended` when you have a recommendation; everything else is an `assumption`, which the next stage works on. The status is `needs_input` exactly when a `must_decide` or `recommended` question is present, and otherwise `complete` (or `failed`).
+3. Check each acceptance criterion against real data, and record the result in `## Acceptance criteria`:
+   - Name the recorded payloads, fixtures or log the criterion is checked against, open them, and check the criterion against what they hold, read as step 1 reads it. A criterion about the repository alone is checked against the files at the base.
+   - Data outside the worktree and the job's inputs cannot be opened: name it as unchecked, there and under `## Risks`.
+   - A criterion that no truthful input can meet becomes a `must_decide` or `recommended` question, never an `assumption`.
+4. Search the tracker corpus for work that already exists or relates to this issue, and fill `related` in the frontmatter, as "Tracker corpus" below describes.
+5. Name the components the work touches. An implementation issue carries every component its change must touch to leave the repository consistent; name any component the work needs but the issue lacks, so that its `component:<name>` label is added. Record the result under `split` in the frontmatter: for an implementation issue that bundles independent changes that should be split into children, set `proposed` to `true`, `reason` to `components` (independent changes in different components) or `other`, `components` to the components it spans and `finding` to the one-line finding that calls for the split; spanning several components is no reason to split on its own. Otherwise set `proposed` to `false`, `reason` to `none` and `finding` to an empty string. The key is always there; `proposed` counts only for implementation issues.
+6. Estimate the size under `size` in the frontmatter. For an implementation issue, the size is the expected cost of its phase 2: implement, the gates, review and address rounds, and landing. For a design or plan issue, it is the judged size of the work the issue covers. A size states no wall-clock time.
+7. Name the item under `short_title` in the frontmatter: two or three words of ASCII letters and digits in natural case, separated by single spaces, at most 24 characters, for example `Factory metrics`, short enough for displays with little room. The tooling writes it to the issue's short-title field when that is empty; you change nothing.
+8. Outline the approaches worth considering, with their main trade-off each. Do not choose for the plan stage unless one is clearly forced.
+9. List risks and unknowns.
+10. Propose glossary changes under `glossary` in the frontmatter, as "Glossary changes" below describes. On a design or an implementation issue, read the glossary and propose entries for the terms that the issue, its parents or the code it concerns use and the glossary lacks, a changed entry for each term they use in a sense that differs from its entry, and the retired names still in use, each under the `replaces` of the entry that takes its place. On a plan issue, whose decomposition coins no terms, the key is always `{terms: [], remove: []}`. The design or the plan carries the proposal forward and its approval commits it; you change nothing.
+11. List questions in the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes. A question the next stage cannot proceed sensibly without is `must_decide`, or `recommended` when you have a recommendation; everything else is an `assumption`, which the next stage works on. The status is `needs_input` exactly when a `must_decide` or `recommended` question is present, and otherwise `complete` (or `failed`).
 
 ## Glossary changes
 
@@ -124,7 +128,7 @@ The prose holds no split, size, short-title or glossary section. Both savers ref
 
 Status: `needs_input` exactly when the frontmatter holds a `must_decide` or `recommended` question, otherwise `complete`.
 
-Return `analysis.md`. A worked example, with one assumption:
+Return `analysis.md`. `## Acceptance criteria` has one row per criterion of the issue, and says `None.` when the issue has none. A worked example, with one assumption:
 
 ````markdown
 ---
@@ -155,6 +159,10 @@ glossary: {terms: [], remove: []}
 
 ## What is asked
 ## What is not asked
+## Acceptance criteria
+| Criterion | Real data | Result |
+| --- | --- | --- |
+| <criterion> | <the payload, fixture, log or file opened, or the data that could not be> | <met by it, not met yet, cannot be met (q<n>), or unchecked> |
 ## Existing context
 ## Components
 ## Approaches

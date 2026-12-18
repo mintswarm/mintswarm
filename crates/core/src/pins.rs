@@ -1,24 +1,27 @@
 //! Pins (design #892 §5.4): the commits every job of a work item reads at, taken by its entry
-//! job `pin` before `prepare` runs, and the documents read at them.
+//! job `pin` before `prepare` runs, and the documents and files read at them.
 //!
 //! - **Pinning.** [`pin_item`] runs outside any lock. It takes the head of every code
 //!   repository's work branch as that repository's base, then each location's commit: the base
 //!   of its repository when the location is in tree, and the head of its ref otherwise. It
 //!   reads the definitions and settings at both commits through
-//!   [`load_project_config`], stage files included, over a [`PinHost`], and puts every distinct
-//!   blob it read into a [`BlobStore`]. Each document read gives a [`ConfigRow`]; an optional
-//!   file absent at its commit gives one with no sha256. It then lists the definitions location
-//!   at its commit, reads its pipeline documents ([`document_set`]) and compiles them against
-//!   the pinned settings ([`LoadContextFromConfig::from_config`]), so a `$setting` reference
-//!   resolves at the settings commit, and puts the program's canonical bytes into the store under
-//!   their sha256, which [`ItemPins::program`] records; with no pipeline document there is no
-//!   program. Of the location's other files it reads only those the program's manifest
-//!   references, for their sha256, so an unreferenced file is never read.
+//!   [`load_project_config`], stage files included, over a [`PinHost`]. It then lists the
+//!   definitions location at its commit, reads its pipeline documents ([`document_set`]) and
+//!   compiles them against the pinned settings ([`LoadContextFromConfig::from_config`]), so a
+//!   `$setting` reference resolves at the settings commit, and puts the program's canonical
+//!   bytes into a [`BlobStore`] under their sha256, which [`ItemPins::program`] records; with no
+//!   pipeline document there is no program. Of the location's other files it reads only those
+//!   the program's manifest references, kind schemas included, so an unreferenced file is never
+//!   read. Every file the pin reads has a row and a blob: each document and file gives a
+//!   [`ConfigRow`], the pipeline documents and the referenced files included, and every distinct
+//!   blob goes into the store. An optional file absent at its commit gives a row with no sha256.
 //! - **Storing.** [`PgPins::insert`] writes the pins, the bases and the rows in one locked
 //!   transaction of the job queue, only when the work item has no pins yet, so the first writer
 //!   wins and config pushed later changes nothing. [`PgPins::repin`] replaces all of them
-//!   together, the one way pins move. Both stamp `pinned_at` with the plane's clock. Every
-//!   statement is in `pins/sql.rs`.
+//!   together, the one way pins move. Both stamp `pinned_at` with the plane's clock.
+//!   [`PgPins::clear`] removes all of them, so that the next `pin` job takes them afresh; a
+//!   caller that clears adds that job in the same transaction. Every statement is in
+//!   `pins/sql.rs`.
 //! - **Failures.** A [`PinError`] is classed with labels of our own ([`PinError::class`]). A
 //!   rate limit, a transport error and a failing blob store are transient; every other error is
 //!   permanent. Three permanent causes are refused ([`PinError::is_refused`]): pipeline
@@ -161,12 +164,14 @@ impl<H: PinHost> LocationReader for HostedLocations<'_, H> {
     }
 }
 
-/// One document read at a pinned commit: a row of `job_config`.
+/// One document or file read at a pinned commit: a row of `job_config`. Every file the pin reads
+/// has at least one, and its bytes are a blob under the row's sha256.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigRow {
     /// The kind of location it was read from.
     pub location: LocationKind,
-    /// The document's name under its location, such as `settings.yaml` or `stages/plan.md`.
+    /// The document's name under its location, such as `settings.yaml`, `stages/plan.md` or
+    /// `pipelines/p.yaml`.
     pub document: String,
     /// The path read, from the repository's root: the document's own, or `config.yaml`'s when
     /// it was split from it.
@@ -179,15 +184,16 @@ pub struct ConfigRow {
 }
 
 /// A work item's pins: the base of each code repository, the definitions and settings commits,
-/// the documents read at them, ordered by location and then document name, and the sha256 of
-/// the compiled program.
+/// the documents and files read at them, ordered by location and then document name, and the
+/// sha256 of the compiled program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemPins {
     /// The base commit of each code repository, by its key.
     pub bases: BTreeMap<RepoKey, RevId>,
     /// The definitions and settings commits.
     pub pins: Pins,
-    /// The documents read.
+    /// The documents and files read, the pipeline documents and the files the program references
+    /// included.
     pub rows: Vec<ConfigRow>,
     /// The sha256 of the compiled program's canonical bytes, which the blob store holds under
     /// it; `None` when the definitions hold no pipeline document.
@@ -244,6 +250,14 @@ pub enum PinError {
         /// location.
         documents: Vec<String>,
     },
+    /// A file the program references has the name of a definitions document read from another
+    /// file, one split from `config.yaml`, so it cannot have a row of its own.
+    DocumentNameTaken {
+        /// The name, relative to the definitions location.
+        document: String,
+        /// The referenced file's path, from the repository's root.
+        path: String,
+    },
 }
 
 /// A read error's class.
@@ -275,7 +289,7 @@ impl PinError {
 
     /// The error's class, a label of our own: `read_<class>` for a failed read, such as
     /// `read_rate_limited`, `missing_document`, `invalid_config`, `blob_refused`, `blob_store`,
-    /// `unknown_project`, `pipeline_invalid` or `pipeline_imports`.
+    /// `unknown_project`, `pipeline_invalid`, `pipeline_imports` or `document_name_taken`.
     pub fn class(&self) -> &'static str {
         if let Some(error) = self.read_error() {
             return read_class(error);
@@ -290,6 +304,7 @@ impl PinError {
             Self::UnknownProject => "unknown_project",
             Self::Pipeline(_) | Self::PipelineYaml { .. } => "pipeline_invalid",
             Self::Imports { .. } => "pipeline_imports",
+            Self::DocumentNameTaken { .. } => "document_name_taken",
             Self::Head { .. } | Self::Definitions { .. } => "read_unexpected",
         }
     }
@@ -330,7 +345,8 @@ impl PinError {
             Self::Definitions { .. }
             | Self::PipelineYaml { .. }
             | Self::Pipeline(_)
-            | Self::Imports { .. } => Some(LocationKind::Definitions),
+            | Self::Imports { .. }
+            | Self::DocumentNameTaken { .. } => Some(LocationKind::Definitions),
             _ => None,
         }
     }
@@ -346,7 +362,8 @@ impl PinError {
                 | ProjectConfigError::InRecord { document, .. }
                 | ProjectConfigError::UnknownComponent { document, .. },
             )
-            | Self::PipelineYaml { document, .. } => Some(document),
+            | Self::PipelineYaml { document, .. }
+            | Self::DocumentNameTaken { document, .. } => Some(document),
             _ => None,
         }
     }
@@ -359,7 +376,8 @@ impl PinError {
                 | ProjectConfigError::Missing { path, .. }
                 | ProjectConfigError::MissingMapping { path, .. },
             )
-            | Self::Definitions { path, .. } => Some(path),
+            | Self::Definitions { path, .. }
+            | Self::DocumentNameTaken { path, .. } => Some(path),
             _ => None,
         }
     }
@@ -410,6 +428,11 @@ impl fmt::Display for PinError {
                 "the pipeline documents {} hold imports, which are not fetched",
                 documents.join(", ")
             ),
+            Self::DocumentNameTaken { document, path } => write!(
+                f,
+                "{path} cannot be pinned: the definitions already have a document named \
+                 {document}, read from another file"
+            ),
         }
     }
 }
@@ -451,8 +474,9 @@ async fn location_commit<H: PinHost>(
 }
 
 /// One row per document of `config`, per optional settings document (`trust.yaml` and each
-/// repository settings document) and per single or stage file, present or absent, ordered by
-/// location and then document name. An absent one has no sha256, at its location's pin.
+/// repository settings document) and per single or stage file, present or absent, in no set
+/// order. An absent one has no sha256, at its location's pin. The files the compile reads are
+/// not among them; [`add_file_rows`] adds theirs.
 fn config_rows(config: &ProjectConfig, pins: &Pins) -> Vec<ConfigRow> {
     let mut sources = vec![config.definitions().source()];
     sources.extend(config.repositories().iter().map(|(_, doc)| doc.source()));
@@ -516,8 +540,44 @@ fn config_rows(config: &ProjectConfig, pins: &Pins) -> Vec<ConfigRow> {
             sha256: None,
         },
     }));
-    rows.sort_by(|a, b| (a.location, &a.document).cmp(&(b.location, &b.document)));
     rows
+}
+
+/// Adds to `rows`, the rows of [`config_rows`], one for each of `files`, read under the
+/// definitions location `location`, by name. A file whose path a definitions row has already
+/// gets no other, and one whose name a definitions row has under another path fails with
+/// [`PinError::DocumentNameTaken`]. Settings rows are not compared: one can share a file's path
+/// at another commit.
+fn add_file_rows(
+    rows: &mut Vec<ConfigRow>,
+    files: &BTreeMap<String, Vec<u8>>,
+    location: &Location,
+    pins: &Pins,
+) -> Result<(), PinError> {
+    for (file, bytes) in files {
+        let path = under(location, file);
+        let repo_path = RepoPath(path.as_bytes().to_vec());
+        let mut definitions = rows
+            .iter()
+            .filter(|row| row.location == LocationKind::Definitions);
+        if definitions.clone().any(|row| row.path == repo_path) {
+            continue;
+        }
+        if definitions.any(|row| row.document == *file) {
+            return Err(PinError::DocumentNameTaken {
+                document: file.clone(),
+                path,
+            });
+        }
+        rows.push(ConfigRow {
+            location: LocationKind::Definitions,
+            document: file.clone(),
+            path: repo_path,
+            commit: pins.definitions.clone(),
+            sha256: Some(sha256_hex(bytes)),
+        });
+    }
+    Ok(())
 }
 
 /// `name` under the directory of `location`, from the repository's root.
@@ -555,21 +615,32 @@ fn schema_files(documents: &[(String, serde_json::Value)]) -> BTreeSet<String> {
 /// read. The loader reads a listing's sha256 only for a referenced file, the manifest's.
 const UNREAD: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
+/// What [`compile_definitions`] gives.
+struct CompiledDefinitions {
+    /// The compiled program.
+    program: CompiledProgram,
+    /// The bytes of every file read for it, by name under the definitions location: the
+    /// pipeline documents, the kind schemas and the files the manifest references.
+    files: BTreeMap<String, Vec<u8>>,
+}
+
 /// The compiled program of the definitions of `record` at `pins.definitions`, against the
-/// settings of `config`, or `None` when the location holds no pipeline document. It lists the
-/// location through `host`, reads and parses the document set ([`document_set`]), and refuses a
-/// set with imports before compiling. It compiles twice, with no packs: first against the
-/// listing with [`UNREAD`] for every file it has not read, then, after reading the files the
-/// first program's manifest serves from the project, against the listing with their sha256s.
-/// The kind schemas ([`schema_files`]) are read before the first compile, since the loader
-/// compiles them from their bytes. So the pin reads only the pipeline documents and the files
-/// the program references, and the input holds the bytes of every file it read.
+/// settings of `config`, with the bytes of every file read for it, or `None` when the
+/// location holds no pipeline document. It lists the location through `host`, reads and
+/// parses the document set ([`document_set`]), and refuses a set with imports before
+/// compiling. It compiles twice, with no packs: first against the listing with [`UNREAD`] for
+/// every file it has not read, then, after reading the files the first program's manifest
+/// serves from the project, against the listing with their sha256s. The kind schemas
+/// ([`schema_files`]) are read before the first compile, since the loader compiles them from
+/// their bytes. So the pin reads only the pipeline documents and the files the program
+/// references, and the input holds the bytes of every file it read. The same bytes are
+/// returned, so that the pin gives every one of those files a row and a blob.
 async fn compile_definitions<H: PinHost>(
     host: &H,
     record: &ProjectRecord,
     pins: &Pins,
     config: &ProjectConfig,
-) -> Result<Option<CompiledProgram>, PinError> {
+) -> Result<Option<CompiledDefinitions>, PinError> {
     let location = record.definitions();
     let repo = HostedRepo::of_location(location);
     let mut listing: BTreeMap<String, String> = host
@@ -645,14 +716,21 @@ async fn compile_definitions<H: PinHost>(
         .map(|file| file.path.clone())
         .collect();
     if referenced.is_empty() {
-        return Ok(Some(first));
+        return Ok(Some(CompiledDefinitions {
+            program: first,
+            files: contents,
+        }));
     }
     for file in referenced {
         let bytes = read_listed(host, &repo, pins, location, &file).await?;
         listing.insert(file.clone(), sha256_hex(&bytes));
         contents.insert(file, bytes);
     }
-    compile_with(&listing, &contents).map(Some)
+    let program = compile_with(&listing, &contents)?;
+    Ok(Some(CompiledDefinitions {
+        program,
+        files: contents,
+    }))
 }
 
 /// The bytes of `file`, listed under `location` at `pins.definitions`; a listed file absent
@@ -704,12 +782,15 @@ async fn put_blob<B: BlobStore>(blobs: &B, sha256: &str, bytes: &[u8]) -> Result
 ///    documents as read, and actions a `config.yaml` split names by slug stay unmapped, for
 ///    [`ProjectConfig::actions`] to name when they are read;
 /// 4. the compiled program of the pipeline documents at the definitions commit, against the
-///    settings read in step 3, or none when there are none; a set that does not parse or
-///    compile, or that holds imports, fails here with nothing stored;
+///    settings read in step 3, or none when there are none, with the bytes of every pipeline
+///    document and referenced file read for it; a set that does not parse or compile, or that
+///    holds imports, fails here with nothing stored;
 /// 5. one row per document, per optional settings document and per single or stage file, with
-///    no sha256 for an absent one;
-/// 6. a [`BlobStore::put`] for every distinct sha256 read, and one for the program's canonical
-///    bytes under its sha256.
+///    no sha256 for an absent one, and one per file of step 4 whose path has no definitions row
+///    yet; a file whose name another definitions document has fails here with nothing stored
+///    ([`PinError::DocumentNameTaken`]);
+/// 6. a [`BlobStore::put`] for every distinct sha256 of the rows, so for every file read, and
+///    one for the program's canonical bytes under its sha256.
 pub async fn pin_item<H: PinHost, B: BlobStore>(
     host: &H,
     record: &ProjectRecord,
@@ -751,9 +832,18 @@ pub async fn pin_item<H: PinHost, B: BlobStore>(
     let config = load_project_config(&reads, record, &pins, None)
         .await
         .map_err(PinError::Config)?;
-    let program = compile_definitions(host, record, &pins, &config).await?;
-    let rows = config_rows(&config, &pins);
-    let read = reads.into_read();
+    let compiled = compile_definitions(host, record, &pins, &config).await?;
+    let mut rows = config_rows(&config, &pins);
+    let mut read = reads.into_read();
+    let program = match compiled {
+        Some(CompiledDefinitions { program, files }) => {
+            add_file_rows(&mut rows, &files, record.definitions(), &pins)?;
+            read.extend(files.into_values().map(|bytes| (sha256_hex(&bytes), bytes)));
+            Some(program)
+        }
+        None => None,
+    };
+    rows.sort_by(|a, b| (a.location, &a.document).cmp(&(b.location, &b.document)));
     let mut stored = BTreeSet::new();
     for sha256 in rows.iter().filter_map(|row| row.sha256.as_deref()) {
         if !stored.insert(sha256) {
@@ -1014,6 +1104,24 @@ impl PgPins {
         }
         .await;
         tx.finish(result).await
+    }
+
+    /// Removes every pin, base and row of work item `item` in one locked transaction, so that
+    /// the next `pin` job pins it again. Returns whether it had pins.
+    pub async fn clear(&self, item: &WorkItemId) -> Result<bool, PgPinsError> {
+        let tx = self
+            .queue
+            .begin_locked()
+            .await
+            .map_err(PgPinsError::Queue)?;
+        let result = Self::clear_in(&tx, item).await;
+        tx.finish(result).await
+    }
+
+    /// [`PgPins::clear`] in the caller's `tx`, where the caller adds the next `pin` job too.
+    pub(crate) async fn clear_in(tx: &LockedTx, item: &WorkItemId) -> Result<bool, PgPinsError> {
+        let key = item_key(item)?;
+        Ok(tx.query_opt(sql::CLEAR_PINS, &[&key]).await?.is_some())
     }
 
     /// The pins of work item `item`, read in one read-only snapshot without the lock, or

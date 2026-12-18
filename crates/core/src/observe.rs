@@ -1,14 +1,17 @@
 //! The Control API's `ObserveService` (design #578, §6 and §11): its project, item and pull
 //! reads, served from the work-item DAG's lock-free reads, its job, stage-run, budget and
-//! directive reads, served from the job queue's ([`JobReads`]), and the open warnings
-//! ([`WarningReads`]), served from the field maps and the GitHub status tables.
+//! directive reads, served from the job queue's ([`JobReads`]), the open warnings
+//! ([`WarningReads`]), served from the field maps and the GitHub status tables, and the review
+//! log ([`ReviewLogReads`]), served from the pipeline engine's run revisions and the blob store.
 //!
 //! [`ObserveService`] holds a DAG store, a job store, the [`RetrySettings`] the executor runs
 //! under, the projects' loaded [`ProjectAdmission`] settings, the [`GitHost`] its URLs name and
 //! the window a runner counts as live within.
 //! Each handler is one store read, so each answer is one snapshot of the DAG and its project
-//! tables, of the queue, its attempt log and its runners, or of the tables the open warnings
-//! come from:
+//! tables, of the queue, its attempt log and its runners, of the tables the open warnings
+//! come from, or of the run revisions. The one exception is the review log's `FULL` view, which
+//! opens each entry's stored documents after its snapshot, one at a time; a stored blob never
+//! changes, so they agree with it:
 //!
 //! - `ListProjects` pages the projects by id;
 //! - `ListItems` pages a project's full rows in its tracker repository, newest
@@ -38,7 +41,10 @@
 //!   rank once the job is no longer pending, so one directive taken between two pages skips
 //!   none; more changes ahead of the cursor in the same gap may make a page skip or repeat one;
 //! - `ListWarnings` reads the warnings open for the project and the plane, field drift and GitHub
-//!   outages, and serves them newest opening first (`observe/warnings.rs`).
+//!   outages, and serves them newest opening first (`observe/warnings.rs`);
+//! - `ListReviewLog` pages the project's review rounds, gate rounds and cap decisions from the
+//!   run revisions, newest first, counts by default and findings and gates in the `FULL` view,
+//!   whose pages end before 2 MiB (`observe/review_log.rs`).
 //!
 //! A job's place follows §6: a work item's job names the tracker repository and its issue; a
 //! `reconcile` or `replan` job its payload's repository and its number; an `evaluate` job the
@@ -50,7 +56,8 @@
 //! [`PAGE_SIZE_MAX`], and a negative one is `INVALID_ARGUMENT`. `page_token` is the keyset
 //! cursor `page_token.rs` encodes, bound to its read, project and filters, so a page never
 //! repeats a row inserted while a client pages. A row updated meanwhile moves to the front of
-//! the order and can be missed on that pass.
+//! the order and can be missed on that pass. `IntakeService`'s `SearchTickets` pages with the
+//! same tokens and under the same rules.
 //!
 //! Errors are `google.rpc.Status` with an `ErrorInfo` in [`ERROR_DOMAIN`]: `NOT_FOUND` with
 //! `PROJECT_NOT_FOUND`, `ITEM_NOT_FOUND` (a stub too), `PULL_NOT_FOUND` or `JOB_NOT_FOUND` (a
@@ -68,7 +75,8 @@
 //! trait by forwarding each RPC to its handler; `serve` hosts it.
 
 mod budget;
-mod page_token;
+pub(crate) mod page_token;
+mod review_log;
 mod warnings;
 
 pub use page_token::{TIMESTAMPTZ_MAX_MICROS, TIMESTAMPTZ_MIN_MICROS};
@@ -102,6 +110,7 @@ use crate::queue::{
     DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedDirectives, ListedJob,
     PgJobQueueError, RunCursor, RunQuery, RunRow,
 };
+use crate::runs::ReviewLogReads;
 use crate::warnings::WarningReads;
 use crate::watch::{AdmissionLookup, ComponentLabels, ProjectAdmission, untrusted};
 use page_token::{After, DirectiveCursor, Rpc};
@@ -224,7 +233,7 @@ pub(crate) fn error(
     )
 }
 
-fn project_not_found(project: &ProjectId) -> Status {
+pub(crate) fn project_not_found(project: &ProjectId) -> Status {
     error(
         Code::NotFound,
         "PROJECT_NOT_FOUND",
@@ -233,7 +242,7 @@ fn project_not_found(project: &ProjectId) -> Status {
     )
 }
 
-fn invalid_token() -> Status {
+pub(crate) fn invalid_token() -> Status {
     error(
         Code::InvalidArgument,
         "PAGE_TOKEN_INVALID",
@@ -242,7 +251,7 @@ fn invalid_token() -> Status {
     )
 }
 
-fn invalid_filter(field: &str) -> Status {
+pub(crate) fn invalid_filter(field: &str) -> Status {
     error(
         Code::InvalidArgument,
         "FILTER_INVALID",
@@ -263,7 +272,7 @@ fn store_error(failure: TrackedItemsError) -> Status {
 }
 
 /// A job store error, mapped as [`store_error`] maps a DAG store's.
-fn jobs_error(failure: PgJobQueueError) -> Status {
+pub(crate) fn jobs_error(failure: PgJobQueueError) -> Status {
     let unreachable = match &failure {
         PgJobQueueError::Pool(_) => true,
         PgJobQueueError::Postgres(error) => error.is_closed(),
@@ -274,7 +283,7 @@ fn jobs_error(failure: PgJobQueueError) -> Status {
 
 /// `UNAVAILABLE` for a store that is `unreachable`, `INTERNAL` otherwise, logging `failure`.
 fn read_failed(unreachable: bool, failure: &dyn Display) -> Status {
-    tracing::warn!(error = %failure, "an observe read failed");
+    tracing::warn!(error = %failure, "a Control API read failed");
     if unreachable {
         error(
             Code::Unavailable,
@@ -288,7 +297,7 @@ fn read_failed(unreachable: bool, failure: &dyn Display) -> Status {
 }
 
 /// The page size `size` asks for.
-fn page_size(size: i32) -> Result<usize, Status> {
+pub(crate) fn page_size(size: i32) -> Result<usize, Status> {
     match usize::try_from(size) {
         Ok(0) => Ok(PAGE_SIZE_DEFAULT),
         Ok(size) => Ok(size.min(PAGE_SIZE_MAX)),
@@ -302,7 +311,7 @@ fn page_size(size: i32) -> Result<usize, Status> {
 }
 
 /// The cursor `token` holds for `rpc` over `project` under `form`; `None` for an empty token.
-fn after(
+pub(crate) fn after(
     token: &str,
     rpc: Rpc,
     project: &str,
@@ -344,7 +353,7 @@ fn number_filter(number: u64, field: &str) -> Result<Option<IssueNumber>, Status
     }
 }
 
-fn item_state(state: ItemState) -> pb::ItemState {
+pub(crate) fn item_state(state: ItemState) -> pb::ItemState {
     match state {
         ItemState::Open => pb::ItemState::Open,
         ItemState::Closed => pb::ItemState::Closed,
@@ -353,7 +362,7 @@ fn item_state(state: ItemState) -> pb::ItemState {
     }
 }
 
-fn item_kind(kind: NodeKind) -> pb::ItemKind {
+pub(crate) fn item_kind(kind: NodeKind) -> pb::ItemKind {
     match kind {
         NodeKind::Design => pb::ItemKind::Design,
         NodeKind::Plan => pb::ItemKind::Plan,
@@ -364,7 +373,7 @@ fn item_kind(kind: NodeKind) -> pb::ItemKind {
 }
 
 /// The node kind a request's kind value names; `None` for an unset or unknown value.
-fn node_kind(value: i32) -> Option<NodeKind> {
+pub(crate) fn node_kind(value: i32) -> Option<NodeKind> {
     match pb::ItemKind::try_from(value).ok()? {
         pb::ItemKind::Unspecified => None,
         pb::ItemKind::Design => Some(NodeKind::Design),
@@ -1443,7 +1452,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
 impl<D, Q> pb::observe_service_server::ObserveService for ObserveService<D, Q>
 where
     D: ItemDag + 'static,
-    Q: JobReads + WarningReads + 'static,
+    Q: JobReads + WarningReads + ReviewLogReads + 'static,
 {
     async fn list_projects(
         &self,
@@ -1520,6 +1529,13 @@ where
         request: Request<pb::ListWarningsRequest>,
     ) -> Result<Response<pb::ListWarningsResponse>, Status> {
         Self::list_warnings(self, request).await
+    }
+
+    async fn list_review_log(
+        &self,
+        request: Request<pb::ListReviewLogRequest>,
+    ) -> Result<Response<pb::ListReviewLogResponse>, Status> {
+        Self::list_review_log(self, request).await
     }
 }
 

@@ -4,6 +4,7 @@
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -85,6 +86,7 @@ fn settings() -> AdmissionSettings {
         short_title: None,
         actions: ActionTable::default(),
         components: None,
+        component_names: BTreeSet::new(),
         commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
     }
 }

@@ -14,7 +14,7 @@
 //! that is not failed without `footprint` or `size`, or whose footprint or size breaks the rules
 //! the schema cannot express, a failed plan's footprint included. A review's findings, an
 //! address round's responses and a handoff's verification rows read the same way in both, every
-//! severity and response included; the domain alone refuses such a list absent or `null` on a
+//! severity, finding route and response included; the domain alone refuses such a list absent or `null` on a
 //! reply that is not failed, a finding id given twice, a blank `detail` on a `disputed` or `left`
 //! response and a blank verification criterion. The glossary changes of an analysis, a design
 //! and a plan read the same way in both, their entries inlined from the `GlossaryEntry` message;
@@ -58,7 +58,7 @@ use std::collections::BTreeSet;
 
 use mintswarm_domain::artefact::{NullRule, StringRule, message_rules};
 use mintswarm_domain::{
-    ArtefactKind, FrontmatterError, Header, KindFrontmatter, read_data, read_kind,
+    ArtefactKind, FindingRoute, FrontmatterError, Header, KindFrontmatter, read_data, read_kind,
 };
 use mintswarm_proto::prost_types::field_descriptor_proto::{Label, Type};
 use mintswarm_proto::prost_types::{DescriptorProto, FieldDescriptorProto, FileDescriptorProto};
@@ -1209,8 +1209,33 @@ fn both_readers_accept_every_severity_response_and_row() {
 }
 
 #[test]
+fn both_readers_accept_each_finding_route_and_none() {
+    let mut routes: Vec<(Value, Option<FindingRoute>)> = FindingRoute::ALL
+        .into_iter()
+        .map(|route| (Value::from(route.as_str()), Some(route)))
+        .collect();
+    routes.push((Value::Null, None));
+    for (written, expected) in routes {
+        let (mut value, schema) = looped(ArtefactKind::Review);
+        value["findings"][0]["route"] = written.clone();
+        assert_eq!(
+            problems(&value, &schema),
+            Vec::<String>::new(),
+            "{written:?}"
+        );
+        let read = domain(ArtefactKind::Review, &value).expect("the review reads");
+        let findings = read.findings().expect("findings");
+        assert_eq!(findings[0].route, expected, "{written:?}");
+        assert_eq!(findings[1].route, None, "an absent route");
+    }
+}
+
+#[test]
 fn both_readers_refuse_the_loop_mutations() {
-    let mutations: [LoopMutation; 7] = [
+    let mutations: [LoopMutation; 8] = [
+        (ArtefactKind::Review, "an unknown route", |value| {
+            value["findings"][0]["route"] = Value::from("implement");
+        }),
         (ArtefactKind::Review, "an unknown severity", |value| {
             value["findings"][0]["severity"] = Value::from("critical");
         }),

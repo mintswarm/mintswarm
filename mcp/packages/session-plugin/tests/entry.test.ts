@@ -19,6 +19,7 @@ import {
   withoutLive,
   type LineState,
 } from "../hooks/entry";
+import { TEXT_ASK } from "../hooks/render";
 import { heldKeys, watchSet, type Routing } from "../hooks/watch";
 import {
   directivePending,
@@ -75,6 +76,27 @@ describe("reading the store", () => {
       touched_at: 7,
     });
     expect(readEntry("not an entry", NOW)).toBeUndefined();
+  });
+
+  it("cuts the quote of a line stored with one, and points to a maintainer's comment's text", () => {
+    const comment = "- maintainer-comment: zmij commented; id a";
+    const closed = "- issue-state: zmij closed; id b";
+    const quote = "zmij (MAINTAINER) wrote:\n```\nThe whole text.\n```";
+    const plain = "- work-branch-push: someone push; id c";
+    const stored = {
+      pending: [
+        { id: "a", text: `${comment}\n${quote}`, submitting: true },
+        { id: "b", text: `${closed}\n${quote}` },
+        { id: "c", text: plain },
+      ],
+    };
+    const entry = readEntry(stored, NOW);
+    expect(entry?.pending).toEqual([
+      { id: "a", text: `${comment}; ${TEXT_ASK}`, submitting: true },
+      { id: "b", text: closed },
+      { id: "c", text: plain },
+    ]);
+    expect(readEntry(entry, NOW)?.pending).toEqual(entry?.pending);
   });
 
   it("reads the plane's retention age from a server line", () => {

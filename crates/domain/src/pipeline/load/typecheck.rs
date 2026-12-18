@@ -21,7 +21,7 @@
 //! trigger holding a lifecycle or check event or by a `comment` trigger on a PR, is
 //! `no_opening_run`, and its ref is not checked against candidate origins.
 //!
-//! The outcome-field and evidence rules run once per definition too ([`outcomes`]).
+//! The outcome-field, evidence and `approves` rules run once per definition too ([`outcomes`]).
 //!
 //! Findings fold into errors: a `kind_mismatch` on its code, called action, input and declared
 //! kinds, naming each call path with the kind bound there; any other finding on its code, called
