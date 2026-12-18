@@ -16,7 +16,8 @@
 //! ([`CallTable`]), every `$param.<name>` substituted; phase 4 type-checks every call occurrence
 //! of the table against the namespace, the built-in signatures, the context's tracker action
 //! names and its factory settings, resolves each built-in's mode and threshold arguments, and
-//! checks every kind's outcome field and every action's evidence declaration, refusing
+//! checks every kind's outcome field, every action's evidence declaration and every human
+//! action's `approves` list, refusing
 //! `origin_run` in a pipeline with no opening run; phase 5 checks routing and resolves every call occurrence's routing per outcome and status
 //! into the routing table ([`RoutingTable`]); phase 6 checks termination: a guard on every
 //! backward transfer, counter rank, the shape of `exceeded` chains and an acyclic invocation
@@ -379,6 +380,10 @@ pub enum LoadErrorCode {
     EvidenceKind,
     /// An `evidence` `pass` outcome the action does not declare.
     EvidenceOutcome,
+    /// A human action's `approves` entry that is not one of its outcomes.
+    ApprovesOutcome,
+    /// A human action whose every outcome is in `approves`, leaving a held approval no way on.
+    ApprovesAll,
     /// An action output of a provided kind, which the plane supplies and no action writes.
     ProvidedOutput,
 }
@@ -453,6 +458,8 @@ impl LoadErrorCode {
             LoadErrorCode::EvidenceSubject => "evidence_subject",
             LoadErrorCode::EvidenceKind => "evidence_kind",
             LoadErrorCode::EvidenceOutcome => "evidence_outcome",
+            LoadErrorCode::ApprovesOutcome => "approves_outcome",
+            LoadErrorCode::ApprovesAll => "approves_all",
             LoadErrorCode::ProvidedOutput => "provided_output",
         }
     }
