@@ -1,5 +1,5 @@
 //! Custom kinds in the pipeline loader: the pinned schema's compile and validation, phase 2's
-//! kind schema checks, phase 4's outcome-field and evidence rules, and the compiled program's
+//! kind schema checks, phase 4's outcome-field, evidence and approves rules, and the compiled program's
 //! kind check for every output.
 
 #![cfg(test)]
@@ -14,7 +14,7 @@ use mintswarm_domain::pipeline::load::{
     load,
 };
 use mintswarm_domain::pipeline::{
-    CallPath, Name, PackName, PackWord, PinnedSchema, SchemaReference, SemVer,
+    ActionImpl, CallPath, Name, Outcome, PackName, PackWord, PinnedSchema, SchemaReference, SemVer,
 };
 use serde_json::{Value, json};
 
@@ -579,6 +579,85 @@ fn an_evidence_declaration_names_a_bound_subject_and_declared_outcomes() {
     ];
     expected.sort_by_key(|class| format!("{class:?}"));
     assert_eq!(phase_4(kinds, actions), expected);
+}
+
+/// An uncalled human action with `outcomes` and `approves`.
+fn approving(outcomes: Value, approves: Value) -> Value {
+    json!({
+        "impl": {
+            "kind": "human",
+            "who": { "action": "approve_pr" },
+            "prompt": "Approve?",
+            "approves": approves,
+        },
+        "outcomes": outcomes,
+    })
+}
+
+#[test]
+fn approving_outcomes_reach_the_compiled_program() {
+    let mut keyed = approving(json!([]), json!(["approve"]));
+    keyed["outcomes"] = json!(["approve"]);
+    keyed["outcome"] = json!({ "change": [] });
+    let actions = json!({
+        "ask": approving(json!(["approve", "change"]), json!(["approve"])),
+        "keyed": keyed,
+    });
+    let input = LoadInput {
+        project: project(document(json!({}), actions, false), &[]),
+        packs: Vec::new(),
+    };
+    let program = compile(input, &context()).unwrap_or_else(|e| panic!("{e:#?}"));
+    for action in ["ask", "keyed"] {
+        let ActionImpl::Human { approves, .. } = &program.actions[&name(action)].impl_ else {
+            panic!("{action} is not a human action");
+        };
+        assert_eq!(
+            approves,
+            &vec![Outcome::parse("approve").unwrap()],
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn an_approves_entry_the_action_lacks_fails() {
+    let actions = json!({
+        "ask": approving(json!(["approve", "change"]), json!(["approve", "aprove"])),
+    });
+    let failed = errors(outcome_input(json!({}), actions), Phase::TYPECHECK);
+    assert_eq!(
+        classes(&failed),
+        vec![on_action(LoadErrorCode::ApprovesOutcome, "ask", vec![])]
+    );
+    assert!(
+        failed[0].message.contains("aprove"),
+        "{}",
+        failed[0].message
+    );
+
+    let only = json!({ "ask": approving(json!(["approve"]), json!(["aprove"])) });
+    assert_eq!(
+        phase_4(json!({}), only),
+        vec![on_action(LoadErrorCode::ApprovesOutcome, "ask", vec![])]
+    );
+}
+
+#[test]
+fn an_action_whose_every_outcome_approves_fails() {
+    let actions = json!({
+        "one": approving(json!(["approve"]), json!(["approve"])),
+        "both": approving(json!(["approve", "merge"]), json!(["merge", "approve"])),
+        "none": approving(json!([]), json!(["done"])),
+    });
+    assert_eq!(
+        phase_4(json!({}), actions),
+        vec![
+            on_action(LoadErrorCode::ApprovesAll, "both", vec![]),
+            on_action(LoadErrorCode::ApprovesAll, "none", vec![]),
+            on_action(LoadErrorCode::ApprovesAll, "one", vec![]),
+        ]
+    );
 }
 
 fn name(text: &str) -> Name {

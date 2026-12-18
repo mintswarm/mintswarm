@@ -67,7 +67,7 @@ enum Slot<'s> {
 fn walk_action(action: &mut Action, visit: &mut impl FnMut(&CallPath, Slot<'_>)) {
     let root = CallPath(Vec::new());
     match &mut action.impl_ {
-        ActionImpl::Human { who, prompt } => {
+        ActionImpl::Human { who, prompt, .. } => {
             visit(&root, Slot::Who(&mut who.action));
             visit(&root, Slot::Prompt(prompt));
         }

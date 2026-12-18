@@ -109,6 +109,11 @@ $defs:
       - additionalProperties: false
         description: Waits for a person.
         properties:
+          approves:
+            description: The outcomes that approve; none when absent.
+            items:
+              $ref: "#/$defs/Outcome"
+            type: array
           kind:
             const: human
             type: string

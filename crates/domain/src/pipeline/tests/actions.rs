@@ -415,3 +415,62 @@ fn kind_and_evidence_schemas() {
     assert_eq!(evidence["properties"]["pass"]["minItems"], json!(1));
     assert_eq!(evidence["required"], json!(["subject", "pass"]));
 }
+
+#[test]
+fn approves_is_a_key_of_the_human_form_only() {
+    let human = |approves: Option<Value>| {
+        let mut block =
+            json!({ "kind": "human", "who": { "action": "approve_pr" }, "prompt": "p" });
+        if let Some(approves) = approves {
+            block["approves"] = approves;
+        }
+        json!({ "impl": block, "outcomes": ["approve", "change"] })
+    };
+
+    let approving: Action = read(human(Some(json!(["approve"]))));
+    let ActionImpl::Human { approves, .. } = &approving.impl_ else {
+        panic!("not a human action: {approving:?}");
+    };
+    assert_eq!(approves, &vec![Outcome::parse("approve").unwrap()]);
+    let written = serde_json::to_value(&approving).unwrap();
+    assert_eq!(written["impl"]["approves"], json!(["approve"]));
+    assert_eq!(read::<Action>(written), approving);
+
+    let absent: Action = read(human(None));
+    let empty: Action = read(human(Some(json!([]))));
+    assert_eq!(absent, empty);
+    for action in [&absent, &empty] {
+        let written = serde_json::to_value(action).unwrap();
+        assert!(written["impl"].get("approves").is_none(), "{written}");
+    }
+
+    refused::<Action>(human(Some(json!(["default"]))));
+
+    let forms = [
+        json!({ "kind": "agent", "agent": "a" }),
+        json!({ "kind": "command", "argv": ["make"], "exit_codes": { "0": "approve" } }),
+        json!({ "kind": "sequence", "calls": [] }),
+    ];
+    for form in forms {
+        read::<Action>(json!({ "impl": form.clone() }));
+        let mut with = form;
+        with["approves"] = json!(["approve"]);
+        refused::<Action>(json!({ "impl": with }));
+    }
+}
+
+#[test]
+fn approves_schema() {
+    let schema = schemars::schema_for!(ActionImpl).to_value();
+    let branches = schema["oneOf"].as_array().unwrap();
+    assert_eq!(branches.len(), 4);
+    for branch in branches {
+        let has = branch["properties"].get("approves").is_some();
+        let human = branch["properties"]["kind"] == json!({ "type": "string", "const": "human" });
+        assert_eq!(has, human, "{branch}");
+        if human {
+            let required = branch["required"].as_array().unwrap();
+            assert!(!required.contains(&json!("approves")), "{branch}");
+        }
+    }
+}
