@@ -1,9 +1,9 @@
 ---
 name: plan
-description: mintswarm plan stage. Turns one implementation issue into ordered steps, files to touch and tests derived from its acceptance criteria. Read-only.
+description: mintswarm plan stage. Turns one implementation issue into ordered steps, files to touch and tests derived from its acceptance criteria, and answers artefact review findings in address rounds. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [glossary, tracker, memories, outputs]
+includes: [address-artefact, glossary, tracker, memories, outputs]
 ---
 
 # Plan stage
@@ -19,6 +19,7 @@ You plan one implementation issue so that the implement stage can carry it out w
 - `.mintswarm/config.yaml`: components, their paths, and the gates.
 - `.mintswarm/glossary.yaml`, and the files under `.mintswarm/glossary/` if there are any: the project's vocabulary.
 - `.mintswarm/job/inputs/tracker.md`: the tracker seed, the items of the tracker corpus nearest to the issue, which "Tracker corpus" below says how to use.
+- In an address round: the review round at `.mintswarm/job/inputs/artefacts/review.md` and the previous plan at `.mintswarm/job/inputs/artefacts/plan.md`, which "Address rounds" below says how to answer.
 
 ## Rules
 
@@ -79,6 +80,8 @@ Both savers refuse a plan that is not `failed` and lacks any of the three keys. 
 
 The frontmatter also carries `related`, as "Tracker corpus" below describes; the savers do not require it.
 
+<!-- fragment: address-artefact -->
+
 <!-- fragment: glossary -->
 
 <!-- fragment: tracker -->
@@ -91,7 +94,64 @@ The frontmatter also carries `related`, as "Tracker corpus" below describes; the
 
 Status: `needs_input` exactly when the frontmatter holds a `must_decide` or `recommended` question, including a recommended split, otherwise `complete`.
 
-Return `plan.md`. A worked example:
+Return `plan.md`.
+
+Address rounds: return the full revised `plan.md`, under the same rules, ending with `## Address round <n>` as "Address rounds" above describes. A worked address example, its sections shortened to their headings here; a real round writes every section out in full:
+
+````markdown
+---
+status: complete
+artefact: plan
+questions: []
+reason: ""
+footprint:
+  files: [crates/cli/src/main.rs]
+  new_files: []
+  estimated_lines: 48
+  production_lines: 34
+  new_dependencies: []
+  external_steps: []
+  gate_changes: []
+  overridden_assumptions: []
+size:
+  value: S
+  reasons: [One command line flag and its tests.]
+related: []
+glossary: {terms: [], remove: []}
+---
+# Plan: <issue title>
+
+<one line: the approach and its size>
+
+## TL;DR
+- Changes: <files or areas>
+- Approach: <one line>
+- Left out: <what the plan deliberately does not do>
+- Maintainer: <what they must do or decide, or approval only>
+## Approach
+## Steps
+1. **<goal>** — files: `<path>`; done when: …
+## Verification
+| Acceptance criterion | Test or check |
+| --- | --- |
+| <criterion, verbatim> | <test or check> |
+## Gates
+## Risks
+## Address round 2
+
+1 fixed, 1 disputed, 0 left
+
+| Finding | Severity | Response | Detail |
+| --- | --- | --- | --- |
+| F1 | major | fixed | Step 1 now tests the flag's default as well. |
+| F2 | minor | disputed | The flag stays in `main.rs`; see below. |
+
+### F2
+
+The issue's Non-goals keep the command line parser as it is, so a new module would widen the scope.
+````
+
+The main worked example:
 
 ````markdown
 ---

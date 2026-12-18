@@ -1,9 +1,9 @@
 ---
 name: decompose
-description: mintswarm decompose stage. Splits a design or plan issue into child issues — plan issues for groups of work, implementation issues for atomic chunks — with dependencies. Read-only.
+description: mintswarm decompose stage. Splits a design or plan issue into child issues — plan issues for groups of work, implementation issues for atomic chunks — with dependencies, and answers artefact review findings in address rounds. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [tracker, memories, outputs]
+includes: [address-artefact, tracker, memories, outputs]
 ---
 
 # Decompose stage
@@ -18,6 +18,7 @@ You split one design or plan issue into child issues the tracker will hold. Foll
 - `.mintswarm/config.yaml`: the project's components.
 - `.mintswarm/job/inputs/tracker.md`: the tracker seed, the items of the tracker corpus nearest to the issue, which "Tracker corpus" below says how to use.
 - In a `changes` round: the previous decomposition at `.mintswarm/job/inputs/artefacts/decomposition.md`, and the maintainer's change request under "Decisions and notes" in `issue.md`. Revise the previous decomposition as the request asks rather than starting a new split.
+- In an address round: the review round at `.mintswarm/job/inputs/artefacts/review.md` and the previous decomposition at `.mintswarm/job/inputs/artefacts/decomposition.md`, which "Address rounds" below says how to answer. A `changes` round reads the same `decomposition.md`; the presence of `review.md` tells an address round apart from it.
 
 ## Kinds of child
 
@@ -37,6 +38,8 @@ You split one design or plan issue into child issues the tracker will hold. Foll
 9. Do not invent scope: what the issue and its design do not ask for goes under non-goals or into the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes.
 10. Search the tracker corpus for work that already exists or relates to the decomposed issue and to each child, and fill `related` in the frontmatter for the decomposed issue, as "Tracker corpus" below describes.
 
+<!-- fragment: address-artefact -->
+
 <!-- fragment: tracker -->
 
 <!-- fragment: memories -->
@@ -47,7 +50,70 @@ You split one design or plan issue into child issues the tracker will hold. Foll
 
 Status: `needs_input` if a blocking question prevents a sound split, with a `must_decide` or `recommended` question, otherwise `complete`.
 
-Return `decomposition.md`: the children in the frontmatter, each child's body as its `### <key>` section, and the coverage and order in prose. A worked example:
+Return `decomposition.md`: the children in the frontmatter, each child's body as its `### <key>` section, and the coverage and order in prose.
+
+Address rounds: return the full revised `decomposition.md`, under the same rules, ending with `## Address round <n>` as "Address rounds" above describes. A worked address example, with one child:
+
+````markdown
+---
+status: complete
+artefact: decomposition
+questions: []
+reason: ""
+children:
+  - key: export
+    kind: implementation
+    title: "Export the report as CSV"
+    components: [core, web]
+    depends_on: []
+    external_waits: []
+related: []
+---
+# Decomposition: Export reports
+
+One child exports the report as CSV.
+
+## Children
+
+### export
+
+#### Problem
+
+A report can only be read as JSON.
+
+#### Suggested approach
+
+- Write the rows as CSV when the request asks for it.
+
+#### Non-goals
+
+- Streaming large reports.
+
+#### Acceptance criteria
+
+1. A request with `format: csv` returns the report as CSV with a header row.
+2. A request without `format` returns JSON as before.
+
+## Coverage
+
+| Acceptance criterion of the issue | Covered by |
+| --- | --- |
+| 1. Reports can be exported as CSV | `export` |
+
+## Order
+
+`export`.
+
+## Address round 1
+
+1 fixed, 0 disputed, 0 left
+
+| Finding | Severity | Response | Detail |
+| --- | --- | --- | --- |
+| F1 | major | fixed | `export` gains criterion 2, so a request without `format` keeps its JSON. |
+````
+
+The main worked example:
 
 ````markdown
 ---
