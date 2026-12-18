@@ -1177,6 +1177,9 @@ msw_stub_template() {
 # address N ARGS...: logs `address N` and prints the step lines, the address-artefact step's binding
 # line naming artefact 1N, failing the step after it with exit 2 when $MSW_STUB_ADDRESS_FAIL is set,
 # or failing before it with no binding line when $MSW_STUB_ADDRESS_EARLY is set;
+# screen plan ARGS...: logs `screen plan`; plan-floor ARGS...: logs `plan-floor` and writes
+# .mintswarm/job/outputs/floor.json under the shell's directory; ancestor-decisions fetch|assemble
+# ARGS...: logs it;
 # new-packages ARGS...: nothing; ship ARGS...: logs `ship`; landing-facts fetch|assemble ARGS...: logs
 # it, and assemble writes facts holding one running check, so landing-pre.sh waits with exit 3;
 # template render ARGS...: msw_stub_template;
@@ -1233,6 +1236,19 @@ msw_tool() {
             "$MSW_STUB_SHA" "$2"
         [ -z "${MSW_STUB_ADDRESS_FAIL:-}" ] || { echo "step review-inputs: failed" >&2; return 2; }
         echo "step state: in review"
+        return
+    fi
+    if [ "${1:-}" = screen ]; then
+        msw_stub_log "screen $2"
+        return
+    fi
+    if [ "${1:-}" = plan-floor ]; then
+        msw_stub_log "plan-floor"
+        printf '{"stub": "floor"}\n' >.mintswarm/job/outputs/floor.json
+        return 1
+    fi
+    if [ "${1:-}" = ancestor-decisions ]; then
+        msw_stub_log "ancestor-decisions $2"
         return
     fi
     if [ "${1:-}" = new-packages ]; then return; fi
@@ -1496,6 +1512,91 @@ def test_save_output(tmp: Path):
     check("save-output refuses a document without its frontmatter",
           done.returncode == 1 and refused(done) == "document-invalid" and "job-inputs" not in log,
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+
+
+def plan_document() -> str:
+    return '---\nstatus: complete\nartefact: plan\nquestions: []\nreason: ""\n---\n# Plan: x\n'
+
+
+def test_save_output_plan(tmp: Path):
+    """save-output plan saves and lays out only; plan-floor runs the screen and the floor once."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-save-output" / "save-output.sh"
+    (job / "inputs" / "issue.md").write_text("# x\n\n- **Issue:** #1\n- **Components:** agents\n")
+    document = write(tmp, "plan.md", plan_document())
+    done, log = stub_run(f'bash "{script}" plan 1 x "{document}"', stub, tmp)
+    check("save-output plan saves and lays out only",
+          done.returncode == 0 and log == "job-inputs plan.result.json\nstate 1 planning\n"
+          and not (job / "outputs" / "floor-run1.json").exists(),
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+    done, log = stub_run(f'bash "{script}" plan-floor 1 x', stub, tmp)
+    check("save-output plan-floor fails with exit 2 without a laid-out plan",
+          done.returncode == 2 and refused(done) is None and "inputs/artefacts/plan.md" in done.stderr and log == "",
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+    (job / "inputs" / "artefacts").mkdir(parents=True, exist_ok=True)
+    (job / "inputs" / "artefacts" / "plan.md").write_text(plan_document())
+    done, log = stub_run(f'bash "{script}" plan-floor 1 x', stub, tmp)
+    run1, floor_ = job / "outputs" / "floor-run1.json", job / "outputs" / "floor.json"
+    same = run1.is_file() and floor_.is_file() and run1.read_text() == floor_.read_text()
+    check("save-output plan-floor runs the screen and the floor once",
+          done.returncode == 0 and log == "screen plan\nplan-floor\nstate 1 planning\n" and same,
+          f"exit {done.returncode}, log {log!r}, same {same}, {done.stderr.strip()[:200]}")  # fmt: skip
+
+
+def test_review_job(tmp: Path):
+    """new-job --review cuts the review job at the author's base, and runs again on it."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-new-job" / "new-job.sh"
+    git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "--allow-empty", "-m", "y")
+    # a base that is not origin/<work branch>, so the cut is at the author's base
+    base = git(repo, "rev-parse", "HEAD").strip()
+    write(job / "inputs", "vcs.json", {"base": base})
+    issue = "# x\n\n- **Issue:** #1\n- **Kind:** implementation\n- **Components:** agents\n"
+    (job / "inputs" / "issue.md").write_text(issue)
+    review = repo / ".mintswarm" / "worktrees" / "mintswarm-1-x-plan-review"
+    for round_, name in (
+        ("1", "cuts the review job at the author's base and publishes no new Pipeline state"),
+        ("2", "runs again on an existing review job"),
+    ):
+        done, log = stub_run(f'bash "{script}" --review 1 x plan {round_}', stub, tmp)
+        want = "ancestor-decisions fetch\nancestor-decisions assemble\n"
+        want += f"pipeline-state 1 Plan review round {round_}\nstate 1 planning\n"
+        inputs = review / ".mintswarm" / "job" / "inputs"
+        ok = done.returncode == 0 and log == want and "publish-state" not in log
+        ok = ok and review.is_dir() and git(review, "rev-parse", "HEAD").strip() == base
+        ok = ok and git(review, "symbolic-ref", "--short", "HEAD").strip() == "mintswarm/1-x-plan-review"
+        ok = (
+            ok
+            and (inputs / "issue.md").read_text() == issue
+            and json.loads((inputs / "vcs.json").read_text())["base"] == base
+        )
+        check(f"new-job --review {name}", ok, f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[-300:]}")
+    done, log = stub_run(f'bash "{script}" --review 1 y plan 1', stub, tmp)
+    check("new-job --review refuses no-job-dir without the author job",
+          done.returncode == 1 and refused(done) == "no-job-dir" and log == "",
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+    for args in ("1 x code 1", "1 x plan 0"):
+        done, log = stub_run(f'bash "{script}" --review {args}', stub, tmp)
+        check(f"new-job --review {args} fails with exit 2",
+              done.returncode == 2 and refused(done) is None and log == "",
+              f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+
+
+def test_finish_review_jobs(tmp: Path):
+    """finish.sh archives a review job and removes its worktree and branch before the job's own."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-land" / "finish.sh"
+    review = repo / ".mintswarm" / "worktrees" / "mintswarm-1-x-plan-review"
+    git(repo, "worktree", "add", "-q", "-b", "mintswarm/1-x-plan-review", str(review), "HEAD")
+    (review / ".mintswarm" / "job" / "outputs").mkdir(parents=True)
+    (review / ".mintswarm" / "job" / "outputs" / "review.md").write_text("# Plan review round 1: x\n")
+    done, log = stub_run(f'bash "{script}" 1 x', stub, tmp)
+    archived = repo / "build" / "job-archive" / "1" / "plan-review" / "outputs" / "review.md"
+    branches = git(repo, "branch", "--list", "mintswarm/1-x-plan-review").strip()
+    ok = done.returncode == 0 and finished(log) and archived.is_file() and not review.exists() and not branches
+    ok = ok and (repo / "build" / "job-archive" / "1" / "job").is_dir() and not job.exists()
+    check("finish.sh archives a plan review job under plan-review and removes its worktree and branch", ok,
+          f"exit {done.returncode}, log {log[-200:]!r}, archived {archived.is_file()}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
 FAKE_FRONTMATTER = r"""#!/usr/bin/env bash
@@ -3202,6 +3303,9 @@ def main() -> int:
         for test in (
             test_split_read,
             test_save_output,
+            test_save_output_plan,
+            test_review_job,
+            test_finish_review_jobs,
             test_post_review,
             test_address_records_the_binding,
             test_parent_artefacts,
