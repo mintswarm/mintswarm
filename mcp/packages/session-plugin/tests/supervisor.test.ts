@@ -468,26 +468,24 @@ describe("a stop", () => {
 });
 
 describe("a line refused every time", () => {
-  const poison = "rm -rf";
   const refuses = (host: FakeHost): void => {
-    host.refusal = (text) => (text.includes(poison) ? "a hook refused it" : undefined);
+    host.refusal = (text) => (idsIn(text).includes("bad") ? "a hook refused it" : undefined);
   };
 
   it("does not hold up later events, with at most two submissions for each", async () => {
     const { host, stored } = await begun({ stored: { prompts: true } });
     refuses(host);
-    await batched(host, "bad", poison);
+    await batched(host, "bad");
     await batched(host, "b");
     await batched(host, "c");
     expect(sent(host)).toEqual([["bad"], ["b"], ["bad"], ["c"], ["bad"]]);
     expect(waiting(stored())).toEqual({ pending: ["bad"], submitting: [] });
-    expect(stored().pending[0]?.text).toContain(poison);
   });
 
   it("goes after an event that comes between the person's input and its round, never with it", async () => {
     const { host, supervisor, stored } = await begun({ stored: { prompts: true } });
     refuses(host);
-    await batched(host, "bad", poison);
+    await batched(host, "bad");
     supervisor.personWrote();
     await host.advance(1000);
     await batched(host, "b");
@@ -498,7 +496,7 @@ describe("a line refused every time", () => {
   it("lets the lines refused with it out, having named them once by id and URL in one report with one toast", async () => {
     const { host, stored } = await begun({ stored: { prompts: true, toasts: true } });
     refuses(host);
-    await comes(host, "bad", poison);
+    await comes(host, "bad", "rm -rf");
     await batched(host, "mate", "a secret plan");
     const toasts = (): string[] => host.toasts.filter((toast) => toast.includes("refused again"));
     expect(toasts()).toEqual([]);
@@ -516,19 +514,19 @@ describe("a line refused every time", () => {
       expect(idsIn(report?.replaceAll("\n", "; "))).toEqual(["bad", "mate"]);
       expect(report).toContain("https://github.com/example/project/issues/7");
       expect(report).toContain("a hook refused it");
-      expect(report).not.toContain(poison);
+      expect(report).not.toContain("rm -rf");
       expect(report).not.toContain("a secret plan");
     }
   });
 });
 
 describe("splitting the refused lines", () => {
-  /** A stopped session with `count` refused lines, `e0` first, whose event `bad` is refused always. */
-  async function backlog(count: number, bad?: number) {
+  /** A stopped session with `count` refused lines, `e0` first. */
+  async function backlog(count: number) {
     const made = await begun({ stored: { prompts: true } });
     const lift = stop(made.host);
     for (let n = 0; n < count; n += 1) {
-      await batched(made.host, `e${String(n)}`, n === bad ? "poison" : undefined);
+      await batched(made.host, `e${String(n)}`);
     }
     lift();
     made.host.submissions.length = 0;
@@ -543,8 +541,9 @@ describe("splitting the refused lines", () => {
 
   it("gets every other line out wherever the bad one is, and leaves that one alone", async () => {
     for (const bad of [0, 3, 7]) {
-      const made = await backlog(8, bad);
-      made.host.refusal = (text) => (text.includes("poison") ? "a hook refused it" : undefined);
+      const made = await backlog(8);
+      made.host.refusal = (text) =>
+        idsIn(text).includes(`e${String(bad)}`) ? "a hook refused it" : undefined;
       for (let n = 0; n < 5; n += 1) {
         await writes(made);
       }
@@ -557,9 +556,9 @@ describe("splitting the refused lines", () => {
   });
 
   it("sends what a later stop refused together, before and apart from a line already alone", async () => {
-    const made = await backlog(2, 0);
+    const made = await backlog(2);
     const refuses = (text: string): string | undefined =>
-      text.includes("poison") ? "a hook refused it" : undefined;
+      idsIn(text).includes("e0") ? "a hook refused it" : undefined;
     made.host.refusal = refuses;
     for (let n = 0; n < 3; n += 1) {
       await writes(made);

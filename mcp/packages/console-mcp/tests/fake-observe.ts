@@ -168,6 +168,13 @@ export class FakeObserve {
           context.requestHeader,
           WatchService.method.listWatchEvents.output,
         ),
+      getWatchEvent: (request, context) =>
+        this.answer(
+          "getWatchEvent",
+          request,
+          context.requestHeader,
+          WatchService.method.getWatchEvent.output,
+        ),
     });
     router.service(ControlService, {
       acknowledgeDirective: (request, context) =>

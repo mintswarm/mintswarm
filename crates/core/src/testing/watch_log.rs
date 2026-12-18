@@ -6,6 +6,7 @@
 //! - [`prune_keeps_only_events_within_both_bounds`]
 //! - [`cursor_below_pruned_through_is_expired`]
 //! - [`cursor_at_pruned_through_resumes_without_gap`]
+//! - [`a_read_from_just_before_an_id_gives_that_event_first`]
 //! - [`cursor_of_another_epoch_reports_store_changed`]
 //! - [`read_events_carry_epoch_and_id_cursors`]
 //! - [`duplicate_delivery_stores_nothing`]
@@ -225,6 +226,22 @@ where
     let page = read_all(&store, Some(cursor(&store, all[3]))).await;
     assert_eq!(page.gap, None);
     assert_eq!(ids(&page), all[4..]);
+}
+
+/// A read that starts just before a stored id gives that event first, with no gap, also when the
+/// event is the oldest one left after a prune.
+pub async fn a_read_from_just_before_an_id_gives_that_event_first<S, F, Fut>(make: F)
+where
+    S: WatchLog,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = S>,
+{
+    let (store, all) = pruned_six(make).await;
+    for at in 3..all.len() {
+        let page = read_all(&store, Some(Cursor::before(store.epoch(), all[at]))).await;
+        assert_eq!(page.gap, None);
+        assert_eq!(ids(&page), all[at..]);
+    }
 }
 
 /// A cursor of another epoch reports the store as changed, and the read starts from the oldest

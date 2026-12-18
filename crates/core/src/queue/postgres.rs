@@ -28,7 +28,7 @@ use mintswarm_proto::job::claim_order::{
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::offer::offered;
-use mintswarm_proto::job::planner::executor_of;
+use mintswarm_proto::job::planner::job_executor;
 use mintswarm_proto::job::queue::{
     AssignSettings, Assigned, AttemptFailure, AttemptRecord, Coalesced, Completed, ContinueFor,
     Edge, EdgeEnd, Expired, Expiry, Fenced, HeldRenewal, Holder, Job, JobFence, JobQueue, JobScope,
@@ -344,8 +344,8 @@ impl PgJobQueue {
     /// tokens table, the pins' `job_config` table, `runners.revoked_at`, the records table, the
     /// `field_maps` table, the `actions` table of `20261214195034_actions`, the
     /// `job_log_follower` table of `20261216104722_job_log_follower`, the
-    /// `runners.account_nickname` column of `20261216115108_runner_account_nickname`, the jobs'
-    /// statuses stored by their generated `job/v1` names, and the
+    /// `runners.account_nickname` column of `20261216115108_runner_account_nickname`, the
+    /// `ticket_drafts` table of `20261216201304_ticket_drafts`, the jobs' statuses stored by their generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
     /// `20261205134030_assign_reason_names`, which change data only. Fails with
     /// [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.
@@ -526,7 +526,7 @@ impl PgJobQueue {
         };
         let listed = &row.listed;
         let found = listed.job.executor == Executor::Runner
-            && executor_of(listed.job.kind) == Executor::Runner
+            && job_executor(&listed.job) == Executor::Runner
             && matches!(listed.job.scope, JobScope::Item(_))
             && listed.job.status != JobStatus::Cancelled;
         if !found {

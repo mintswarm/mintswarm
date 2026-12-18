@@ -46,6 +46,13 @@
 //! sha256 its listing gives. Its canonical bytes and their sha256 are what the pin and the engine
 //! share; the check tool's context leaves out the repository documents' keys, so its program
 //! differs from the pin's when a repository document holds them.
+//!
+//! A program is read back from its canonical bytes ([`CompiledProgram::from_canonical_bytes`]).
+//! In it, [`CompiledProgram::frame`] finds a call list by its key and
+//! [`CompiledProgram::occurrence`] an occurrence by its path, site, reach and limit level. Neither
+//! names one call, since calls of different chains share an occurrence: a [`CallPlace`] does, and
+//! [`CompiledProgram::resolve_place`] follows one to its call, its occurrence, the entries that
+//! follow it and the frame it expands to.
 
 mod assignment;
 mod driver;
@@ -57,6 +64,7 @@ mod origins;
 mod outcomes;
 mod params;
 mod parse;
+mod place;
 mod program;
 mod report;
 mod resolve;
@@ -80,10 +88,11 @@ pub use driver::{
 pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
 pub use kind_schemas::KindSchema;
+pub use place::{CallPlace, PlaceChain, PlaceError, PlaceStep, PlacedCall};
 pub use program::{
     CompiledProgram, DataMessage, FileOrigin, FrontmatterCheck, KindCheck, ProgramCall,
     ProgramEntry, ProgramFile, ProgramFrame, ProgramFrameKey, ProgramGuard, ProgramPipeline,
-    ProgramPlace, ProgramVerdict, RepositorySettings, ResolvedSettings, Sha256,
+    ProgramPlace, ProgramReadError, ProgramVerdict, RepositorySettings, ResolvedSettings, Sha256,
 };
 pub use report::{AutoCall, LeftOut, LoadReport, Safeguard, StatedCall};
 pub use routing::{Route, RouteSource, RoutedCall, Routing, RoutingTable};
@@ -91,6 +100,8 @@ pub use security::credentials_under_command;
 pub use settings::{Resolved, VerdictCall};
 pub use termination::{CallListLoops, Counter, LoopTable, Transfer};
 pub use walk::{LimitLevel, Reach};
+#[cfg(feature = "test-fixtures")]
+pub use walk::{Slot, WalkedCall, walked_calls};
 
 use super::document::{PackName, PackWord, SemVer};
 use super::refs::CallPath;

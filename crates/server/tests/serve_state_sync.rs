@@ -12,7 +12,7 @@
 
 #![cfg(all(test, feature = "pg-tests"))]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -122,6 +122,7 @@ fn admission_settings() -> AdmissionSettings {
         }),
         actions: ActionTable::default(),
         components: None,
+        component_names: BTreeSet::new(),
         commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         short_title: None,
     }

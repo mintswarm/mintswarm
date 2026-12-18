@@ -2,7 +2,7 @@
 //! The acceptance tests of the pipeline table (§6) and its planner: the table's rows against the
 //! frozen base table, and what the planner plans for them.
 
-use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::ids::{IssueNumber, JobId, LeaseEpoch, WorkItemId};
 use mintswarm_domain::projection::VALUES;
 use mintswarm_domain::queue::{ATTEMPT_CAP, Retries};
 use mintswarm_domain::records::{Mode, ReviewCaps};
@@ -12,18 +12,21 @@ use mintswarm_proto::job::counters::{
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::{
     BlockedFate, ChildDependency, EscalationPayload, FiledChild, PlanEnd, PlanInput, Planned,
-    PlannedEdge, ResumeTarget, enter, executor_of, exhausted, plan,
+    PlannedEdge, ResumeTarget, enter, executor_of, exhausted, job_executor, plan,
 };
+use mintswarm_proto::job::queue::{Job, JobScope};
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::table::{
     ActionClass, Guard, Lifecycle, PlanError, Row, Target, rows_for, table,
 };
 use mintswarm_proto::job::v1;
 use mintswarm_proto::job::v1::{
-    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, JobState, WorkItemKind,
+    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, JobState, JobStatus,
+    WorkItemKind,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::time::SystemTime;
 
 /// Four different review caps, the artefact caps both below and above the code cap.
 const REVIEW_CAPS: ReviewCaps = ReviewCaps {
@@ -381,6 +384,72 @@ fn an_unspecified_kind_has_no_executor() {
     assert_eq!(
         executor_of(Kind::Job(JobKind::Unspecified)),
         Executor::Unspecified
+    );
+}
+
+/// The kinds of the engine's calls, each with the executor its kind fixes.
+const CALL_KINDS: [(Kind, Executor); 4] = [
+    (Kind::Job(JobKind::AgentCall), Executor::Runner),
+    (Kind::Job(JobKind::CommandCall), Executor::Runner),
+    (Kind::Job(JobKind::BuiltinCall), Executor::Unspecified),
+    (
+        Kind::Interaction(InteractionKind::HumanCall),
+        Executor::Interactive,
+    ),
+];
+
+#[test]
+fn no_row_names_a_call_kind() {
+    for row in table() {
+        for (kind, _) in CALL_KINDS {
+            assert_ne!(row.from, kind, "{row:?}");
+            assert!(!row.targets().contains(&kind), "{row:?} leads to {kind}");
+        }
+    }
+}
+
+/// An open job of `kind` stored with `executor`.
+fn stored(kind: Kind, executor: Executor) -> Job {
+    let at = SystemTime::UNIX_EPOCH;
+    Job {
+        id: JobId("1".to_owned()),
+        scope: JobScope::Item(WorkItemId("7".to_owned())),
+        kind,
+        executor,
+        status: JobStatus::Open,
+        requirements: Value::Null,
+        payload: Value::Null,
+        priority: 0,
+        not_before: at,
+        open_since: at,
+        created_at: at,
+        attempts: 0,
+        gate_rounds: 0,
+        coalesce_key: None,
+        rerun: false,
+        assigned_runner: None,
+        assigned_at: None,
+        last_executor: None,
+        lease: None,
+        lease_epoch: LeaseEpoch(0),
+        refused_at: None,
+    }
+}
+
+#[test]
+fn a_built_in_call_takes_its_stored_executor() {
+    for (kind, executor) in CALL_KINDS {
+        assert_eq!(executor_of(kind), executor, "{kind}");
+    }
+    for executor in [Executor::Plane, Executor::Runner, Executor::External] {
+        let call = stored(Kind::Job(JobKind::BuiltinCall), executor);
+        assert_eq!(job_executor(&call), executor);
+    }
+    let implement = stored(Kind::Job(JobKind::Implement), Executor::Plane);
+    assert_eq!(
+        job_executor(&implement),
+        Executor::Runner,
+        "any other kind fixes the executor, whatever is stored"
     );
 }
 

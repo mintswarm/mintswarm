@@ -349,7 +349,8 @@ fn substitute_slot(slot: Slot<'_>, values: &BTreeMap<Name, ParamArg>) -> Result<
     Ok(())
 }
 
-/// Replaces each `{$param.<name>}` placeholder of `text` by its value as literal text.
+/// Replaces each `{$param.<name>}` placeholder of `text` by its value as literal text, an empty
+/// one by nothing, so the segments are those [`Interpolated::parse`] reads from the result.
 fn substitute_text(
     text: &mut Interpolated,
     values: &BTreeMap<Name, ParamArg>,
@@ -362,6 +363,9 @@ fn substitute_text(
             }
             other => other,
         };
+        if matches!(&segment, Segment::Text(text) if text.is_empty()) {
+            continue;
+        }
         match (segments.last_mut(), segment) {
             (Some(Segment::Text(last)), Segment::Text(more)) => last.push_str(&more),
             (_, segment) => segments.push(segment),

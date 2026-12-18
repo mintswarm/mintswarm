@@ -8,6 +8,8 @@ The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](co
 - [`api/proto/mintswarm/watch/v1/watch.proto`](../../api/proto/mintswarm/watch/v1/watch.proto): the watch, whose `Subscribe` carries the one `google.api.http` annotation of `watch.v1`, the browser's route to the stream.
 - [`crates/core/src/observe.rs`](../../crates/core/src/observe.rs): `ObserveService`, over the work-item DAG's and the job queue's lock-free reads, and over the open warnings, which [`crates/core/src/warnings.rs`](../../crates/core/src/warnings.rs) reads from the field maps and the GitHub status tables.
 - [`crates/core/src/control.rs`](../../crates/core/src/control.rs): `ControlService`, over the job queue's locked writes and the `actions` table.
+- [`crates/core/src/intake.rs`](../../crates/core/src/intake.rs): `IntakeService`, over the `ticket_drafts` table. In `intake/`, `ticket.rs` holds the rules a ticket is judged by, `drafts.rs` the store and `sql.rs` its SQL texts.
+- [`crates/core/src/api_write.rs`](../../crates/core/src/api_write.rs): the rules the writes of `ControlService` and `IntakeService` share: the locked transaction, the replayed answer, the `session`, `request_id` and client fields, and the store errors.
 - [`crates/transcode/`](../../crates/transcode/): `mintswarm-transcode`, which serves a tonic `Routes` as gRPC and as HTTP JSON on one port, and builds the OpenAPI document.
 - [`crates/server/src/serve.rs`](../../crates/server/src/serve.rs): `ApiListener`, `api_services` and `serve_api`, which build the services and the routes and serve them through the transcoder.
 - [`crates/server/src/control_api.rs`](../../crates/server/src/control_api.rs): the API's title and version, and the OpenAPI document that `mintswarm-server check --openapi` writes and checks.
@@ -20,22 +22,22 @@ The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](co
 | `ObserveService` | observe: the reads of [The routes](#the-routes) | Yes, on the API listener, over gRPC and HTTP JSON. `ListReady` and `GetPlan` are added by [#1631](https://github.com/mintswarm/mintswarm/issues/1631) (see [Reserved for the scheduler](#reserved-for-the-scheduler)). |
 | `ControlService` | control: steering, interrupting, resuming, cancelling, retrying, claiming and handing over items, and acknowledging, renewing and releasing directives | Yes, on the API listener, over gRPC and HTTP JSON, with the directive calls `AcknowledgeDirective`, `RenewDirectives` and `ReleaseDirective` (see [Directives](#directives)); [#1625](https://github.com/mintswarm/mintswarm/issues/1625) adds the rest. |
 | `AttentionService` | answer and approve: the attention list, responses, drafts, approvals, comments and rejections | Not declared yet; [#1625](https://github.com/mintswarm/mintswarm/issues/1625) adds it. |
-| `IntakeService` | intake: drafting, validating, searching and submitting tickets | Declared, not served yet: [#1884](https://github.com/mintswarm/mintswarm/issues/1884) serves it, and until then its routes answer `UNIMPLEMENTED`. |
+| `IntakeService` | intake: drafting, validating, searching and submitting tickets | Yes, on the API listener, over gRPC and HTTP JSON, with `DraftTicket` and `ValidateTicket` (see [Intake](#intake)); [#1885](https://github.com/mintswarm/mintswarm/issues/1885) serves `SearchTickets` and [#1886](https://github.com/mintswarm/mintswarm/issues/1886) `SubmitTicket`, which answer `UNIMPLEMENTED` until then. |
 | `OperateService` | operating the plane: runner registration and revocation, project adoption and release, secrets and reports, under `/v1/admin/` | Not declared yet; [#1654](https://github.com/mintswarm/mintswarm/issues/1654) adds it. |
 
 Reads bind `GET`. Writes bind `POST` with `body: "*"`, on a custom verb where the action is not a create, such as `POST /v1/projects/{project}/items/{number}:interrupt`.
 
 ## Transport
 
-- **One listener.** `serve --api-listen <addr>`, `127.0.0.1:8788` by default, binds the API listener at start. Its routes hold `mintswarm.watch.v1.WatchService`, `mintswarm.control.v1.ObserveService` and `mintswarm.control.v1.ControlService`, served through `crates/transcode`: all over gRPC on cleartext HTTP/2, and `ObserveService`, `ControlService` and `WatchService.Subscribe` also over HTTP/1.1 and HTTP/2 as HTTP JSON at their annotated routes; see [The watch stream](#the-watch-stream). The transcoder forwards one HTTP header to the services as metadata, `x-mintswarm-client`, the client an [action record](#the-action-record) names. The webhook receiver and the plane's own `/healthz` and `/readyz` stay on `listen`, 8787.
+- **One listener.** `serve --api-listen <addr>`, `127.0.0.1:8788` by default, binds the API listener at start. Its routes hold `mintswarm.watch.v1.WatchService`, `mintswarm.control.v1.ObserveService`, `mintswarm.control.v1.ControlService` and `mintswarm.control.v1.IntakeService`, served through `crates/transcode`: all over gRPC on cleartext HTTP/2, and `ObserveService`, `ControlService`, `IntakeService` and `WatchService.Subscribe` also over HTTP/1.1 and HTTP/2 as HTTP JSON at their annotated routes; see [The watch stream](#the-watch-stream). The transcoder forwards one HTTP header to the services as metadata, `x-mintswarm-client`, the client an [action record](#the-action-record) names. The webhook receiver and the plane's own `/healthz` and `/readyz` stay on `listen`, 8787.
 - **The transcoder's own routes.** Beside the annotated routes it answers `/openapi.json`, the OpenAPI document of the annotated RPCs, and `/health`, `/health/live`, `/health/ready` and `/health/startup`. `/health/ready` answers `503`, since the routes hold no `grpc.health.v1` service; the probes to use are `listen`'s. Every other HTTP path gets `404`.
-- **When it serves.** The listener serves once the watch log has opened and the API pool has found the job queue's schema, which the leader's migrations make; until then calls wait in the listener's backlog. The API pool is a second pool of up to 8 connections per instance, opened with `plane::open_job_queue` and given the projects' priority settings as the executor's queue is, so API reads and directive writes never take the executor's connections.
+- **When it serves.** The listener serves once the watch log has opened and the API pool has found the job queue's schema, which the leader's migrations make; until then calls wait in the listener's backlog. The API pool is a second pool of up to 8 connections per instance, opened with `plane::open_job_queue` and given the projects' priority settings as the executor's queue is, so API reads and writes never take the executor's connections.
 - **Connections.** A connection idle for 60 seconds is closed, a stream in progress keeping it open. No HTTP/2 keepalive pings are sent, so a `Subscribe` stream whose client vanished stays open until TCP notices.
 - **Stopping.** On a stop the head follower ends, which ends the open `Subscribe` streams with `UNAVAILABLE`, and the listener is given 1 second past the drain deadline to stop; whatever it still serves then is cut.
 
 ## The routes
 
-The POC serves the `ObserveService` reads below and `ControlService`'s three directive calls ([Directives](#directives)). Each read is unary and answers from lock-free reads of the plane's own state, never from the tracker: the [work-item DAG](item-dag.md#the-reads) for projects, items and pull requests, the [job queue](job-queue.md#the-reads)'s store for jobs, stage runs, directives and the budget, and the [field maps](field-maps.md) and the GitHub status tables for the open warnings. Each call reads one snapshot.
+The POC serves the `ObserveService` reads below, `ControlService`'s three directive calls ([Directives](#directives)) and `IntakeService`'s `DraftTicket` and `ValidateTicket` ([Intake](#intake)). Each read below is unary and answers from lock-free reads of the plane's own state, never from the tracker: the [work-item DAG](item-dag.md#the-reads) for projects, items and pull requests, the [job queue](job-queue.md#the-reads)'s store for jobs, stage runs, directives and the budget, and the [field maps](field-maps.md) and the GitHub status tables for the open warnings. Each call reads one snapshot.
 
 | RPC | HTTP route | Answers |
 | --- | --- | --- |
@@ -141,17 +143,17 @@ A release's `result` is one of `published`, a `Published` with exactly one of `a
 
 ### The action record
 
-The `actions` table, from the migration `20261214195034_actions`, holds one row per committed write: an acknowledgement that granted a lease, or a release that failed the job. It is written in the same transaction as that effect, under the job queue's lock, so a write that rolls back records none. A row holds:
+The `actions` table, from the migration `20261214195034_actions`, holds one row per committed write: an acknowledgement that granted a lease, a release that failed the job, or a `DraftTicket` that stored or changed a ticket draft. It is written in the same transaction as that effect, under the job queue's lock, so a write that rolls back records none. A row holds:
 
-- `identity`, the caller's holder, `session:<uuid>`, until [#1654](https://github.com/mintswarm/mintswarm/issues/1654) authenticates callers;
+- `identity`, the caller's session, `session:<uuid>`, until [#1654](https://github.com/mintswarm/mintswarm/issues/1654) authenticates callers;
 - `client`, the `x-mintswarm-client` header, `console-mcp` from the console MCP, NULL when the call names none;
-- `request_id`, `rpc`, the full method name such as `/mintswarm.control.v1.ControlService/AcknowledgeDirective`, and `target`, the job's id;
+- `request_id`, `rpc`, the full method name such as `/mintswarm.control.v1.ControlService/AcknowledgeDirective`, and `target`, what the write changes: the job's id for a directive, the project's name `projects/{project}` for a draft's create, and the draft's name `projects/{project}/ticketDrafts/{draft}` for its update;
 - `recorded_at`, the plane's clock;
 - `answer`, the encoded protobuf answer.
 
-A call with the same identity, RPC, target and `request_id` within 24 hours of `recorded_at` gets that answer back and changes nothing. A refusal, a repeat acknowledgement by the holder, a replay and `RenewDirectives` record no row, and only committed answers are stored, so a refused call or one that failed `UNAVAILABLE` sent again with the same `request_id` is evaluated again. Rows are not pruned.
+A call with the same identity, RPC, target and `request_id` within 24 hours of `recorded_at` gets that answer back and changes nothing. A refusal, a repeat acknowledgement by the holder, a replay, `RenewDirectives` and `ValidateTicket` record no row, and only committed answers are stored, so a refused call or one that failed `UNAVAILABLE` sent again with the same `request_id` is evaluated again. Rows are not pruned.
 
-The calls' error reasons:
+The directive calls' error reasons:
 
 | Reason | Code | When |
 | --- | --- | --- |
@@ -165,6 +167,53 @@ The calls' error reasons:
 | `PUBLISHED_UNIMPLEMENTED` | `UNIMPLEMENTED` | a `published` release, until [#1799](https://github.com/mintswarm/mintswarm/issues/1799); the lease is kept |
 
 `UNAVAILABLE` answers a call when GitHub could not be read, the database could not be reached or the queue's lock wait ran out; the console MCP retries with the same `request_id` while it keeps renewing.
+
+## Intake
+
+A client drafts a ticket over several calls, checks it, and then files it in the project's tracker repository. `IntakeService` in `crates/core/src/intake.rs` serves the first two steps over the `ticket_drafts` table ([job-queue.md](job-queue.md#the-postgres-store)):
+
+| RPC | Route | Request | Answer |
+| --- | --- | --- | --- |
+| `DraftTicket`, a create | `POST /v1/projects/{project}/ticketDrafts` | `session`, `request_id` and the content | the new `TicketDraft` |
+| `DraftTicket`, an update | `POST /v1/projects/{project}/ticketDrafts/{draft}:update` | `session`, `request_id`, `etag` and the content, which replaces the whole of the stored one | the `TicketDraft`, with its new `etag` |
+| `ValidateTicket` | `GET /v1/projects/{project}/ticketDrafts/{draft}:validate` | the draft's name | `findings`, one per problem, and the `draft` in any state with its current `etag` |
+| `SearchTickets` | `GET /v1/projects/{project}/tickets:search` | a title text and filters | `UNIMPLEMENTED` until [#1885](https://github.com/mintswarm/mintswarm/issues/1885) |
+| `SubmitTicket` | `POST /v1/projects/{project}/ticketDrafts/{draft}:submit` | `session`, `request_id` and `etag` | `UNIMPLEMENTED` until [#1886](https://github.com/mintswarm/mintswarm/issues/1886) |
+
+A draft is stored and answered as the client sent it, its text whole, and only `ValidateTicket` judges its content. Its id is a UUIDv7 the plane mints, its `etag` an opaque version that every update changes, and its `requester` the identity that created it, `session:<uuid>`, which an update keeps. Drafts are not pruned.
+
+**`DraftTicket`** checks the request before it reaches the database, in this order: exactly one of `parent` and `name` is set, and well formed; `session` and `request_id` are UUIDs, read in their canonical text; an update has an `etag`; no text holds a NUL character and no issue number is above a `bigint`; and the title and the body are within the limits. Then, in one locked transaction:
+
+1. A replay gets its stored answer, whatever has happened to the draft since.
+2. A create needs the project to exist. An update needs the draft to exist, then its state to be `TICKET_DRAFT_STATE_DRAFT`, and then its `etag` to be the current one, so a draft that is being submitted or has been submitted is refused by its state even when the `etag` is stale too.
+3. The draft is written with its [action record](#the-action-record).
+
+**The limits** are GitHub's: 256 characters for a title and 65,536 for a body, counted in Unicode code points. A draft's body may have 64,512, since 1,024 are kept for the attribution line a submit adds. What is counted is the body as it is filed, its four headings and the criteria's numbers included, with every acceptance criterion as sent: a blank one counts too, although the filed body leaves it out.
+
+**`ValidateTicket`** reads the draft and the issue numbers it names in one snapshot, changes nothing and records nothing. Its findings, in the order of the draft's fields:
+
+| Reason | Field | When |
+| --- | --- | --- |
+| `KIND_INVALID` | `kind` | it is not `design`, `plan` or `implementation`, or `tracker.kinds` does not map it; `goal` and `idea` are not work kinds |
+| `FIELD_MISSING` | `title`, `problem`, `suggested_approach`, `non_goals`, `acceptance_criteria` | it is empty or only whitespace, or no acceptance criterion is more than that |
+| `COMPONENT_UNKNOWN` | `components` | the config's `components` does not name it; one finding for each distinct name |
+| `ISSUE_UNKNOWN` | `parent`, `blocked_by` | the project's tracker repository has no full row of that number in the [work-item DAG](item-dag.md#the-reads); one finding for each distinct number |
+
+The kinds and the component names are those of `.mintswarm/config.yaml` at the head of the work branch, as `serve` read it when it started: a component added later is unknown until `serve` restarts. Until the settings load the call is `PROJECT_SETTINGS_UNAVAILABLE`, and a project whose settings never load, such as one with no code repository, always answers that.
+
+The two calls' error reasons:
+
+| Reason | Code | When |
+| --- | --- | --- |
+| `PROJECT_NOT_FOUND` | `NOT_FOUND` | a create in a project the plane does not know |
+| `DRAFT_NOT_FOUND` | `NOT_FOUND` | there is no such draft, an unknown project in its name included |
+| `DRAFT_SUBMITTING` | `FAILED_PRECONDITION` | an update of a draft that a submit holds |
+| `DRAFT_SUBMITTED` | `FAILED_PRECONDITION` | an update of a draft that has been filed |
+| `ETAG_STALE` | `ABORTED` | an update whose `etag` is not the current one; `ValidateTicket` answers the draft as it is now |
+| `REQUEST_INVALID` | `INVALID_ARGUMENT` | a malformed or missing field, a value the plane cannot store, or text over the limits; the `ErrorInfo` metadata's `field` names it, `body` for the sections together |
+| `PROJECT_SETTINGS_UNAVAILABLE` | `UNAVAILABLE` | `ValidateTicket` before the project's settings have loaded |
+| `DATABASE_UNAVAILABLE` | `UNAVAILABLE` | the database could not be reached, or a lock wait ran out |
+| `DATABASE_FAILED` | `INTERNAL` | any other database failure |
 
 ## The open warnings
 
@@ -240,8 +289,8 @@ The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the 
 
 - **Paging.** `page_size` is 50 when unset or 0, and a larger size is capped at 200; a negative one is `INVALID_ARGUMENT`. `page_token` is the previous page's `next_page_token`, an opaque keyset cursor over the sort key and the resource key, bound to its call, project and filters, so a page never repeats a row inserted while a client pages. The exception is `ListDirectives`'s pending directives, which page by their rank in each page's snapshot: one directive taken between pages skips nothing, but more changes ahead of the cursor in the same gap may make a page skip or repeat one ([Directives](#directives)). The last page has an empty `next_page_token`. A malformed or foreign token is `INVALID_ARGUMENT`.
 - **Filtering.** Filters are typed request fields: the filters of one request are combined with AND, and the values within one repeated field with OR. An unset filter, a zero number, an empty string or an empty list matches everything. There is no expression language.
-- **Idempotency.** Every write carries a client `request_id`, a UUID; the plane keeps the identity, RPC, target and `request_id` with the committed answer for 24 hours, in the [action record](#the-action-record), and answers a replay of all four with the first answer. A write that changes a versioned resource also takes its `etag`, and a stale one is `ABORTED`. `RenewDirectives` is lease upkeep, not a write, and takes no `request_id`. The POC serves the directive writes, `AcknowledgeDirective` and `ReleaseDirective`.
-- **Errors.** An error is a `google.rpc.Status`, answered over HTTP JSON with its standard HTTP status, carrying an `ErrorInfo` detail in the domain `mintswarm.dev` whose `reason` is a stable upper-case name, such as `ITEM_NOT_FOUND`. The codes are `INVALID_ARGUMENT`, `NOT_FOUND`, `ABORTED`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNAUTHENTICATED`, `RESOURCE_EXHAUSTED`, `INTERNAL`, `UNIMPLEMENTED` and `UNAVAILABLE`. `INTERNAL` is a failure that retrying does not fix, such as `DATABASE_FAILED`. `UNIMPLEMENTED` answers a `published` release until [#1799](https://github.com/mintswarm/mintswarm/issues/1799), and the intake routes until [#1884](https://github.com/mintswarm/mintswarm/issues/1884), there with no `ErrorInfo`, since no service gives the answer. `UNAVAILABLE`, which a client retries, means that the database or the tracker cannot be reached, that a lock wait ran out, that the project's settings have not loaded yet, or that the server is stopping.
+- **Idempotency.** Every write carries a client `request_id`, a UUID; the plane keeps the identity, RPC, target and `request_id` with the committed answer for 24 hours, in the [action record](#the-action-record), and answers a replay of all four with the first answer. A write that changes a versioned resource also takes its `etag`, and a stale one is `ABORTED`. `RenewDirectives` is lease upkeep, not a write, and takes no `request_id`. The POC serves the directive writes, `AcknowledgeDirective` and `ReleaseDirective`, and the intake write `DraftTicket`.
+- **Errors.** An error is a `google.rpc.Status`, answered over HTTP JSON with its standard HTTP status, carrying an `ErrorInfo` detail in the domain `mintswarm.dev` whose `reason` is a stable upper-case name, such as `ITEM_NOT_FOUND`. The codes are `INVALID_ARGUMENT`, `NOT_FOUND`, `ABORTED`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNAUTHENTICATED`, `RESOURCE_EXHAUSTED`, `INTERNAL`, `UNIMPLEMENTED` and `UNAVAILABLE`. `INTERNAL` is a failure that retrying does not fix, such as `DATABASE_FAILED`. `UNIMPLEMENTED` answers a `published` release until [#1799](https://github.com/mintswarm/mintswarm/issues/1799), and `SearchTickets` and `SubmitTicket` until [#1885](https://github.com/mintswarm/mintswarm/issues/1885) and [#1886](https://github.com/mintswarm/mintswarm/issues/1886), those two with no `ErrorInfo`. `UNAVAILABLE`, which a client retries, means that the database or the tracker cannot be reached, that a lock wait ran out, that the project's settings have not loaded yet, or that the server is stopping.
 - **JSON.** HTTP JSON is ProtoJSON as the transcoder writes it: camelCase names, enum names, 64-bit integers as strings, and default values written. Untrusted text keeps the `UntrustedText` wrapper of `watch/v1/github.proto`.
 - **Versioning.** Additive changes stay in `v1`; a breaking change gets `control/v2/` beside it.
 

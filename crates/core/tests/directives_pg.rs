@@ -1,8 +1,9 @@
 //! `ObserveService.ListDirectives` over `PgJobQueue` on one real database: runner jobs an
 //! assigner pass with no runner holds back with their `capacity` jobs are listed as pending in
 //! the project's claim order, ranked from 1, followed by the jobs a console session leases;
-//! the offer rule's exclusions and the `model` requirement; and `ListStageRuns` of a stage a
-//! console session holds, with no runner.
+//! the offer rule's exclusions and the `model` requirement; agent, command and runner built-in
+//! calls listed and taken alike; and `ListStageRuns` of a stage a console session holds, with no
+//! runner.
 //!
 //! `ControlService`'s writes over the same queue: an acknowledgement takes an offered job as a
 //! runner take does, deleting its `capacity` job and charging its level, and records one action
@@ -12,11 +13,12 @@
 //! again; and a `published` release is `UNIMPLEMENTED`.
 //!
 //! `JobQueue::complete` with `continue_for`: the completing session is granted the ready
-//! successor runner jobs of its item that no live runner fits, charged as a take, and nothing
-//! else; a fitting, blocked, probing, foreign-harness, delayed or plane successor is left to the
-//! assign pass; a complete without the option grants nothing, one naming another session is
-//! stale, and a continued grant raises no `plane.directive_pending`. Every test inserts its own
-//! jobs, and the assign passes run with no runner, or with runners the test registers.
+//! successor runner jobs of its item that no live runner fits, a runner built-in call included,
+//! charged as a take, and nothing else; a fitting, blocked, probing, foreign-harness, delayed or
+//! plane successor is left to the assign pass; a complete without the option grants nothing, one
+//! naming another session is stale, and a continued grant raises no `plane.directive_pending`.
+//! Every test inserts its own jobs, and the assign passes run with no runner, or with runners the
+//! test registers.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -828,6 +830,60 @@ async fn second_acknowledgement_is_taken_and_repeat_answers_held() {
 }
 
 #[tokio::test]
+async fn a_session_lists_and_takes_agent_command_and_runner_built_in_calls() {
+    let (_db, queue, service, admin) = setup().await;
+    let mut offered = Vec::new();
+    for (issue, kind) in [
+        (1, JobKind::AgentCall),
+        (2, JobKind::CommandCall),
+        (3, JobKind::BuiltinCall),
+    ] {
+        offered.push(insert(&queue, runner_job(issue, kind, 0, json!({}))).await);
+    }
+    let mut elsewhere = Vec::new();
+    for (issue, executor) in [(4, Executor::Plane), (5, Executor::External)] {
+        let mut call = runner_job(issue, JobKind::BuiltinCall, 0, json!({}));
+        call.executor = executor;
+        elsewhere.push(insert(&queue, call).await);
+    }
+    let mut raised = assign(&queue).await;
+    raised.sort_by_key(key);
+    assert_eq!(raised, offered, "capacity holds back the runner calls only");
+
+    let mut pending: Vec<(String, pb::DirectiveState)> = served(&list(&service).await)
+        .into_iter()
+        .map(|(job, state, _)| (job, state))
+        .collect();
+    pending.sort_by_key(|(job, _)| job.parse::<i64>().unwrap());
+    let expected: Vec<(String, pb::DirectiveState)> = offered
+        .iter()
+        .map(|job| (job.0.clone(), pb::DirectiveState::Pending))
+        .collect();
+    assert_eq!(pending, expected, "the three runner calls are pending");
+
+    let control = control(&queue);
+    for job in &offered {
+        let held = acknowledge(&control, job, SESSION, &request_id())
+            .await
+            .unwrap_or_else(|status| panic!("{job:?} is taken: {status:?}"));
+        assert_eq!(held.state(), pb::DirectiveState::Held);
+        let (status, holder, ..) = job_row(&admin, job).await;
+        assert_eq!(status, "JOB_STATUS_LEASED");
+        assert_eq!(holder, Some(format!("session:{SESSION}")));
+    }
+    for job in &elsewhere {
+        let status = acknowledge(&control, job, SESSION, &request_id())
+            .await
+            .expect_err("a plane or external built-in call is no directive");
+        assert_eq!(
+            refusal(&status),
+            refused(Code::NotFound, "DIRECTIVE_NOT_FOUND")
+        );
+        assert_open(&admin, job).await;
+    }
+}
+
+#[tokio::test]
 async fn replayed_request_id_gets_the_stored_answer() {
     let (_db, queue, _service, admin) = setup().await;
     let job = offered(&queue, 1, 1).await;
@@ -1542,6 +1598,23 @@ async fn continue_for_grants_a_successor_no_runner_fits() {
         expected.iter().map(|id| id.0.clone()).collect::<Vec<_>>(),
         "the grants are listed held"
     );
+}
+
+#[tokio::test]
+async fn continue_for_grants_a_runner_built_in_call() {
+    let (_db, queue, _service, admin) = setup().await;
+    let (_, fence) = session_held(&queue, &admin, 1).await;
+    let successors = Successors {
+        jobs: vec![runner_job(1, JobKind::BuiltinCall, 0, json!({}))],
+        ..Successors::default()
+    };
+
+    let completed =
+        accepted(complete(&queue, fence, successors, Some(continue_for(SESSION))).await);
+    assert_eq!(continued_ids(&completed), completed.successors);
+    let (status, holder, ..) = job_row(&admin, &completed.successors[0]).await;
+    assert_eq!(status, "JOB_STATUS_LEASED");
+    assert_eq!(holder, Some(format!("session:{SESSION}")));
 }
 
 #[tokio::test]

@@ -139,7 +139,8 @@ enum JobClass {
   JOB_CLASS_UNSPECIFIED = 0;
   // A stage job.
   JOB_CLASS_STAGE = 1;
-  // A step of a work item, landing steps and waits included.
+  // A step of a work item, landing steps, waits and the engine's agent, command
+  // and built-in calls included.
   JOB_CLASS_STEP = 2;
   // An interaction job, which waits for a person.
   JOB_CLASS_INTERACTION = 3;

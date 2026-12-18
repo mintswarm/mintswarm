@@ -580,11 +580,12 @@ terms:
   - term: "canonical form"
     aliases: ["canonical bytes"]
     definition: >-
-      The one byte form of a stage's output document that is saved, published and covered by its
-      sha256: UTF-8, LF line endings and exactly one final newline.
+      The one byte form in which a document or record is stored and covered by its sha256. A
+      stage's output document has UTF-8, LF line endings and exactly one final newline; a JSON
+      value such as the compiled program has sorted object keys and no whitespace.
     kind: "project"
-    see: ["artefact kind", "blob", "result record"]
-    refs: ["docs/architecture/runner-protocol.md", ".mintswarm/stages.md"]
+    see: ["artefact kind", "blob", "result record", "compiled program"]
+    refs: ["docs/architecture/runner-protocol.md", ".mintswarm/stages.md", "docs/architecture/pipelines.md#the-check-tool"]
 
   - term: "result block"
     definition: >-
@@ -933,10 +934,9 @@ terms:
   - term: "session MCP"
     definition: >-
       The MCP server of a session that stands in for the control plane, in dogfooding or for an
-      early adopter, shipped in the session plugin. It starts, stops and restarts the session's
-      runner daemon, stops it when it exits and starts it again when it restarts in a session
-      whose daemon it had started, serves the project's facts, and offers the job tools service
-      to the session with no job bound.
+      early adopter, shipped in the session plugin. It starts, stops and restarts the runner
+      daemon its checkout's sessions share, which keeps running when the server exits, serves
+      the project's facts, and offers the job tools service to the session with no job bound.
     kind: "project"
     see: ["dogfooding", "early adopter", "runner", "session plugin", "job tools service"]
     not: ["job MCP"]
@@ -2224,3 +2224,118 @@ terms:
     kind: "project"
     see: ["agent capability", "ceiling", "permission grant", "item rule"]
     refs: ["docs/architecture/permissions.md#the-effective-policy"]
+
+  - term: "compiled program"
+    definition: >-
+      The one checked form of a project's pipeline definitions, which the loader builds and the
+      pin stores by its sha256: every call with its routing and state, every call list with its
+      counters, and the definitions, settings and files they use.
+    kind: "project"
+    see: ["pipeline", "call path", "canonical form", "frame"]
+    refs: ["docs/architecture/pipelines.md#the-check-tool"]
+
+  - term: "frame"
+    definition: >-
+      A call list as it is entered. In the compiled program it is the call list of a pipeline or
+      of one sequence call, with its counters; in a pipeline's run it is one entry into that
+      list, with a pass, counters and revisions of its own.
+    kind: "project"
+    see: ["call site", "compiled program"]
+    refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
+
+  - term: "call occurrence"
+    aliases: ["occurrence"]
+    definition: >-
+      One entry of the compiled program at a call path, for one substituted call site, one reach
+      and one limit level. Calls from different chains that agree on all of these share it.
+    kind: "project"
+    see: ["call path", "compiled program"]
+    not: ["call place"]
+    refs: ["docs/architecture/pipelines.md#the-check-tool"]
+
+  - term: "call place"
+    definition: >-
+      What names one call in a frame: the frame's pass, the call site in its call list, and one
+      step for each chain between that site and the call.
+    kind: "project"
+    see: ["frame", "call site"]
+    not: ["call occurrence", "call path"]
+    refs: ["docs/architecture/pipelines.md#the-check-tool"]
+
+  - term: "continued grant"
+    definition: >-
+      A lease that a console session receives in the transaction that completes its job, on a
+      runner job of the same work item that is ready, that nothing blocks and that no live
+      runner fits.
+    kind: "project"
+    see: ["lease", "session executor", "directive"]
+    not: ["continuation"]
+    refs: ["docs/architecture/job-queue.md"]
+    symbols: ["ContinueFor"]
+
+  - term: "suspended job"
+    definition: >-
+      A job whose attempt stopped to wait for an interaction job: it holds no lease, keeps its
+      attempts and last executor, and is ready again once nothing blocks it.
+    kind: "project"
+    see: ["interaction job", "blocking edge", "lease"]
+    refs: ["docs/architecture/job-queue.md"]
+
+  - term: "exhausted job"
+    definition: >-
+      A job whose counted failures have reached its retry limit. It stays in the job queue,
+      blocks its dependants and is not ready until its attempts are reset.
+    kind: "project"
+    see: ["job queue", "blocking edge"]
+    refs: ["docs/architecture/job-queue.md"]
+
+  - term: "agent call"
+    definition: >-
+      One call of an agent action at a call site of a pipeline. It is carried out as one job, on
+      a runner, or in a session executor while no runner fits it.
+    kind: "project"
+    see: ["job", "call site", "executor", "command call"]
+    refs: ["docs/architecture/job-queue.md", "docs/architecture/pipelines.md#action-kinds"]
+
+  - term: "command call"
+    definition: >-
+      One call of a command action, an argument vector with its exit codes, at a call site of a
+      pipeline. It is carried out as one job, on a runner, or in a session executor while no
+      runner fits it.
+    kind: "project"
+    see: ["job", "call site", "executor", "agent call"]
+    not: ["command"]
+    refs: ["docs/architecture/job-queue.md", "docs/architecture/pipelines.md#action-kinds"]
+
+  - term: "built-in call"
+    definition: >-
+      One call of a built-in at a call site of a pipeline. It is carried out as one job, whose
+      executor the built-in fixes, not the job's kind: the control plane, a runner or an
+      observed external fact.
+    kind: "project"
+    see: ["job", "call site", "executor", "built-in"]
+    refs: ["docs/architecture/job-queue.md", "docs/architecture/pipelines.md#built-in-actions"]
+
+  - term: "human call"
+    definition: >-
+      One call of a human action at a call site of a pipeline. It is carried out as an
+      interaction job that waits for a person to answer with one of the action's outcomes.
+    kind: "project"
+    see: ["interaction job", "call site"]
+    refs: ["docs/architecture/job-queue.md", "docs/architecture/pipelines.md#action-kinds"]
+
+  - term: "approval group"
+    definition: >-
+      The changed paths of a pull request that one approval settles: those whose last matching
+      CODEOWNERS rule is the same, or those that no rule owns.
+    kind: "project"
+    see: ["covering set"]
+    refs: ["crates/domain/src/approval.rs"]
+    symbols: ["ApprovalGroup"]
+
+  - term: "covering set"
+    definition: >-
+      User code owners chosen so that every approval group a user can cover has one of them, and
+      none can be dropped without leaving such a group uncovered.
+    kind: "project"
+    see: ["approval group"]

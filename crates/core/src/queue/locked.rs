@@ -1,6 +1,7 @@
 //! [`LockedTx`], the one locked transaction every store under [`JOB_QUEUE_LOCK_KEY`] writes in,
 //! and [`Snapshot`], the one read-only snapshot each of their lock-free reads runs in: the job
-//! queue's and the work-item DAG's. Their SQL texts are in `sql.rs`.
+//! queue's, the work-item DAG's and the ticket drafts'. The SQL texts of the transactions
+//! themselves are in `sql.rs`.
 //!
 //! A transaction owns its pooled connection and sends `BEGIN`, `COMMIT` and `ROLLBACK` itself.
 //! [`LockedTx::begin`] sends `BEGIN`, the local lock wait and idle limit, the lock as the first
@@ -261,7 +262,7 @@ impl LockedTx {
 }
 
 /// A read-only snapshot on a pooled connection, taking no lock: the transaction of every
-/// lock-free read of the job queue and the work-item DAG.
+/// lock-free read of the job queue, the work-item DAG and the ticket drafts.
 pub(crate) struct Snapshot {
     /// Always `Some` until `Drop` takes it.
     object: Option<Object>,

@@ -17,8 +17,9 @@
 //! from the public registry, has a name or version outside the registry's rules, or has no
 //! lockfile hash is `refused` with no request. Every archive is read through [`Archive::open`],
 //! which checks the Cargo.lock `checksum` or the pnpm `integrity` (sha512 only) before anything
-//! else and applies the member rules; any fetch error, mismatch, unsafe archive or oversized
-//! response makes the package `failed`. Otherwise it is `fetched`. The crate's `Cargo.toml` is
+//! else and applies the member rules; any fetch error, mismatch, unsafe archive, ambiguous archive
+//! (one that the package manager could read in another way) or oversized response makes the
+//! package `failed`. Otherwise it is `fetched`. The crate's `Cargo.toml` is
 //! parsed in-process with `toml`; the tool runs no program and executes nothing from the
 //! package.
 //!

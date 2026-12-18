@@ -7,7 +7,7 @@
 
 #![cfg(all(test, feature = "pg-tests"))]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,6 +75,7 @@ fn settings() -> AdmissionSettings {
         state: None,
         actions: ActionTable::default(),
         components: None,
+        component_names: BTreeSet::new(),
         commit: RevId(COMMIT.to_owned()),
         short_title: None,
     }
