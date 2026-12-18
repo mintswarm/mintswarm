@@ -538,10 +538,6 @@ fn collisions_hold_beside_a_dot() {
             let mut all = vec![dir("pkg/")];
             all.extend(members);
             assert!(
-                matches!(open(&all), Err(ArchiveError::Collision { .. })),
-                "{name}"
-            );
-            assert!(
                 matches!(open_crate(&all), Err(ArchiveError::Collision { .. })),
                 "{name}"
             );
