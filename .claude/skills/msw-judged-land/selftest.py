@@ -428,8 +428,20 @@ def plan_cases(tmp: Path):
         comments=[qa(bee, record, "2026-11-30T10:00:00Z")],
     )
     blocking = ("blocking-questions",)
-    for hit in ("component-scope", "limit-files", "external-steps", "gate-changes"):
+    for hit in ("external-steps",):
         case(f"{hit} hit refuses", "floor-hit", hits=(hit,))
+    sized = ("limit-files", "limit-lines", "limit-new-files", "gate-changes", "component-scope", "no-component")
+    waived = ("require-human-paths", "require-human-components", *sized)
+    for hit in sized:
+        case(f"waived {hit} hit passes", hits=(hit,))
+    case("every waived hit together passes", hits=waived)
+    case("external-steps beside every waived hit refuses", "floor-hit", hits=(*waived, "external-steps"))
+    case(
+        "a protected footprint file beside every waived hit refuses",
+        "protected-path",
+        hits=waived,
+        text=plan_text([".claude/skills/msw-land/land.sh"]),
+    )
     case(
         "bee record after the cut-over refuses",
         "unanswered-question",

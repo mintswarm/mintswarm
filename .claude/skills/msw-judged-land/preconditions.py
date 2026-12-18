@@ -17,8 +17,10 @@ and a human message on stderr; 2 with `refused: usage`. Any input it cannot read
 message.
 
 The policy is the maintainer's standing judged-80 policy: threshold 80, the `credentials` hard
-trigger waived, and the floor rules `require-human-paths` and `require-human-components` waived;
-for plans, a `blocking-questions` hit counts as answered when a Q&A record holds the exact text
+trigger waived, and the floor rules on paths, components and size waived: `require-human-paths`,
+`require-human-components`, `component-scope`, `no-component`, `limit-files`, `limit-lines`,
+`limit-new-files` and `gate-changes`. An `external-steps` hit is never waived.
+For plans, a `blocking-questions` hit counts as answered when a Q&A record holds the exact text
 of every `must_decide` and `recommended` question the hit's reasons name, the full text taken from
 the analysis or the plan (its result record, else its frontmatter), never the floor's cut reason. No waiver covers a protected path
 in a plan's footprint: the globs of `pipeline.landing.protected_paths` in the base config, which
@@ -76,7 +78,16 @@ CODES = (
 # The maintainer's standing judged-80 policy.
 THRESHOLD = 80
 WAIVED_TRIGGERS = ("credentials",)
-WAIVED_FLOOR_RULES = ("require-human-paths", "require-human-components")
+WAIVED_FLOOR_RULES = (
+    "require-human-paths",
+    "require-human-components",
+    "component-scope",
+    "no-component",
+    "limit-files",
+    "limit-lines",
+    "limit-new-files",
+    "gate-changes",
+)
 PLAN_TOOL = "mintswarm-approval-decision"
 PLAN_VERSIONS = (5,)
 STEER = "<!-- mintswarm: steer -->"
