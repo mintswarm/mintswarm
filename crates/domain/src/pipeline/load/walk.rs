@@ -18,9 +18,9 @@
 //! - an action instance's own chains read the action's inputs and, for a sequence, its own call
 //!   list;
 //! - the sites of a held sequence call read that held instance's call list and inputs;
-//! - a call phase 3 cut, since its action was already being expanded around it, is checked
-//!   against its definition, in its holder's frame, and its own chains and call list are not
-//!   walked again;
+//! - a call phase 3 cut, which closes a cycle of the invocation graph and so occurs only in
+//!   definitions that phase 6 refuses, is checked against its definition, in its holder's frame,
+//!   and its own chains and call list are not walked again;
 //! - a trigger's `limit.exceeded` call has an empty frame.
 //!
 //! Each occurrence also carries its reach and its limit level, which phase 5 reads:
@@ -357,7 +357,8 @@ pub struct WalkedCall {
     pub path: CallPath,
     /// The call site, substituted.
     pub site: CallSite,
-    /// The called action's substituted instance; `None` for a built-in and for a cut call.
+    /// The called action's substituted instance; `None` for a built-in and for a call phase 3
+    /// cut, which occurs only in definitions that phase 6 refuses.
     pub action: Option<Action>,
     /// Whether it is reached from an `exceeded` chain in its frame.
     pub reach: Reach,

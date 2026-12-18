@@ -45,7 +45,8 @@ pub struct ExpandedCall {
     /// What it calls.
     pub target: Target,
     /// The called action's substituted instance; `None` for a built-in, and for a call cut
-    /// because its action is already being expanded around it.
+    /// because its action's own definition is being read around it, which closes a cycle of
+    /// the invocation graph that phase 6 refuses.
     pub action: Option<Action>,
     /// The namespace-action calls of this call's chains and of its action's chains, those in the
     /// chains of a built-in call of these chains included, and, for a held call of a sequence,
@@ -376,14 +377,17 @@ fn refuse_cycles(namespace: &Namespace, errors: &mut Vec<LoadError>) {
 /// The expansion of the pipelines: the rows built so far and the substitution errors.
 ///
 /// It recurses through `row`, `held` and `expand_call`, one Rust frame group per level, and
-/// `chain` also recurses into itself through the chains of each built-in call in a chain. Its
-/// depth is the sequence nesting depth, which is at most the number of namespace actions, plus
-/// the depth to which a document nests built-in chain calls: the cycle pass runs first, so
-/// call-list descent is acyclic, and chain descent, below a built-in call too, is cut at an
-/// action already on the stack. A held subtree is copied under every row that reaches it, so a shared
-/// sequence called from several sites is expanded once per site. Pipelines are written by the
-/// project and its packs, so nesting stays shallow and the copies small, and each row then
-/// holds everything later phases read about it without a lookup back through other rows.
+/// `chain` also recurses into itself through the chains of each built-in call in a chain. The
+/// stack holds the actions whose own definitions are being read, and a call of an action on it
+/// is cut: such a call closes a cycle of the invocation graph, which phase 6 refuses. A call
+/// site's chains belong to the definition that holds the site, so they are expanded before the
+/// site's action goes on the stack. The depth is therefore bounded by the number of namespace
+/// actions times the depth to which a document nests its chains. A held subtree is copied under
+/// every row that reaches it, so a shared sequence called from several sites is expanded once
+/// per site, and each row then holds everything later phases read about it without a lookup
+/// back through other rows. The number of copies grows as the calls one action makes of the
+/// next, to the power of the number of actions chained that way, whether those calls are
+/// nested or written side by side; no limit is set here.
 struct Expansion<'a> {
     namespace: &'a Namespace,
     rows: BTreeMap<CallPath, ExpandedCall>,
@@ -485,8 +489,9 @@ impl Expansion<'_> {
         held
     }
 
-    /// A held call of `site` under `prefix`: cut, with no instance, when its action is already
-    /// on `stack`.
+    /// A held call of `site` under `prefix`: cut, with no instance, when its action's own
+    /// definition is being read around it (it is on `stack`), which closes a cycle of the
+    /// invocation graph that phase 6 refuses.
     fn held(
         &mut self,
         file: &SourceFile,
@@ -516,6 +521,10 @@ impl Expansion<'_> {
     /// The target and instance of `site` at `path`, and its held calls: those of the site's
     /// chains and of its action's chains, and, when `rows` is false, its sequence's call list.
     /// When `rows` is true, the sequence's call list becomes rows below `path` instead.
+    ///
+    /// The site's chains belong to the definition that holds the site, so they are expanded
+    /// before the action goes on `stack`; only its own chains and call list are read with it
+    /// there.
     fn expand_call(
         &mut self,
         file: &SourceFile,
@@ -527,16 +536,13 @@ impl Expansion<'_> {
     ) -> (Target, Option<Action>, Vec<ExpandedCall>) {
         let (target, action) = self.instance(site, path);
         let mut held = Vec::new();
-        let Some(instance) = &action else {
-            for chain in site_chains(site) {
-                held.extend(self.chain(file, entry, path, chain, stack));
-            }
-            return (target, action, held);
-        };
-        stack.push(site.call.clone());
         for chain in site_chains(site) {
             held.extend(self.chain(file, entry, path, chain, stack));
         }
+        let Some(instance) = &action else {
+            return (target, action, held);
+        };
+        stack.push(site.call.clone());
         let (own_file, own_entry) = self.place(&site.call);
         for chain in action_chains(instance) {
             held.extend(self.chain(&own_file, &own_entry, path, chain, stack));

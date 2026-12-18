@@ -35,7 +35,10 @@
 //! those of a program nested too deeply give a typed error. Where one path expands two call lists,
 //! each frame and each occurrence's place in it is found by its key. For every call of a run that
 //! the loader's walk finds in the worked example, the four-call construction and the fixtures of
-//! two sequences and of chains, each of its call places, written and read back, resolves to it.
+//! two sequences, of chains, of a call of an action in a chain of its own call, and of a cut and
+//! an uncut call that once met at one path, each of its call places, written and read back,
+//! resolves to it, and every occurrence of a call of a defined action holds that action; a call
+//! of an action in a chain of its own call is loaded in full, with the calls of its chains.
 
 #![cfg(test)]
 
@@ -51,10 +54,10 @@ use mintswarm_domain::digest::{canonical_json, sha256_hex};
 use mintswarm_domain::pipeline::load::{
     CallPlace, CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef,
     ExpandedCall, FileOrigin, FrontmatterCheck, Ir, KindCheck, LimitLevel, LoadContext, LoadError,
-    LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, PlaceChain, PlaceError, PlaceStep,
-    PlacedCall, ProgramCall, ProgramFile, ProgramFrameKey, ProgramReadError, Reach,
-    RepositorySettings, ResolvedSettings, RouteSource, Safeguard, Sha256, Slot, SourceFile, Target,
-    compile, load, walked_calls,
+    LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, PlaceChain, PlaceStep, PlacedCall,
+    ProgramCall, ProgramFile, ProgramFrameKey, ProgramReadError, Reach, RepositorySettings,
+    ResolvedSettings, RouteSource, Safeguard, Sha256, Slot, SourceFile, Target, compile, load,
+    walked_calls,
 };
 use mintswarm_domain::pipeline::testing::{Ending, EventKind, FrameView, Run, Script, simulate};
 use mintswarm_domain::pipeline::{
@@ -2854,17 +2857,35 @@ fn every_call_resolves_from_its_places(compiled: &CompiledProgram, ir: &Ir) -> u
 #[test]
 fn every_call_of_a_run_resolves_from_its_places() {
     let ir = load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}"));
-    let calls = every_call_resolves_from_its_places(&compile_worked_example(DEFINITIONS), &ir);
+    let program = compile_worked_example(DEFINITIONS);
+    every_defined_call_has_its_action(&program);
+    let calls = every_call_resolves_from_its_places(&program, &ir);
     assert!(calls > 100, "the worked example has many calls: {calls}");
 
-    for text in [
+    let shared = [
+        (SHARED_WITH_A_SEQUENCE_SITE.to_owned(), "p/outer/s/x"),
+        (SHARED_WITH_A_HOOK_CHAIN.to_owned(), "p/outer/s/x"),
+        (shared_below_two_hooks("a", "b"), "p/o/s/x"),
+        (shared_below_two_hooks("b", "a"), "p/o/s/x"),
+    ];
+    let fixtures = [
         FOUR_CALL,
         COLLIDING_SEQUENCES,
         SHARED_GUARDED_SITE,
         CHAINS,
         ONE_OCCURRENCE,
-    ] {
+        NESTED_CALL,
+        CHAIN_CALLED_SEQUENCE,
+    ]
+    .into_iter()
+    .map(|text| (text, None))
+    .chain(shared.iter().map(|(text, at)| (text.as_str(), Some(*at))));
+    for (text, shared) in fixtures {
         let program = compile_fixture("calls.yaml", text).unwrap_or_else(|e| panic!("{e:#?}"));
+        every_defined_call_has_its_action(&program);
+        if let Some(at) = shared {
+            assert_eq!(program.calls[&path(at)].occurrences.len(), 1, "{at}");
+        }
         let ir = load(fixture_input("calls.yaml", text), &LoadContext::default())
             .unwrap_or_else(|failure| panic!("{failure}"));
         assert!(every_call_resolves_from_its_places(&program, &ir) > 0);
@@ -3042,8 +3063,7 @@ fn each_chain_of_the_chains_fixture_resolves_to_its_call_and_what_follows() {
 }
 
 /// `fix` in two outcome chains of one call site, each going on differently, and in two `exceeded`
-/// chains of `rounds` entries with one `from`; and a sequence in both hooks of another call site,
-/// whose action is none of the sequence's, so no site of it is cut.
+/// chains of `rounds` entries with one `from`; and a sequence in both hooks of another call site.
 const ONE_OCCURRENCE: &str = r#"
 version: 1
 agents: { w: {} }
@@ -3111,8 +3131,8 @@ fn calls_that_share_an_occurrence_have_places_of_their_own() {
     );
 }
 
-/// A call of `a` in an outcome chain of another call of `a`, which the loader cuts.
-const CUT_CALL: &str = r#"
+/// A call of `a` in an outcome chain of another call of `a`, written on the pipeline's call site.
+const NESTED_CALL: &str = r#"
 version: 1
 agents: { w: {} }
 actions:
@@ -3127,31 +3147,104 @@ pipelines:
 "#;
 
 #[test]
-fn a_place_at_or_below_a_cut_call_names_the_cut_call() {
+fn a_call_of_an_action_in_a_chain_of_its_own_call_is_loaded_in_full() {
     let program =
-        compile_fixture("cut.yaml", CUT_CALL).unwrap_or_else(|errors| panic!("{errors:#?}"));
+        compile_fixture("nested.yaml", NESTED_CALL).unwrap_or_else(|errors| panic!("{errors:#?}"));
     let retry = path("p/a/retry");
+    let escalate = below(&retry, "escalate");
     assert_eq!(program.calls[&retry].occurrences.len(), 1);
-    assert_eq!(program.calls[&retry].occurrences[0].action, None);
-    assert!(!program.calls.contains_key(&below(&retry, "escalate")));
+    assert_eq!(
+        program.calls[&retry].occurrences[0].action.as_ref(),
+        Some(&program.actions[&name("a")])
+    );
+    assert!(program.calls.contains_key(&escalate));
     let root = program.root_frame(&name("p")).unwrap();
     let again = || (site_outcome("again"), 0);
-    for steps in [vec![again()], vec![again(), again()]] {
-        assert_eq!(
-            program.resolve_place(&root, &place("a", steps)),
-            Err(PlaceError::CutCall(retry.clone()))
-        );
-    }
-
-    // A site of a sequence called from a chain is cut in the same way.
-    let program = compile_fixture("chain.yaml", CHAIN_CALLED_SEQUENCE)
-        .unwrap_or_else(|errors| panic!("{errors:#?}"));
-    let root = program.root_frame(&name("p")).unwrap();
-    let sequence = resolve(&program, &root, &place("a", vec![again()]))
-        .expands
-        .unwrap();
     assert_eq!(
-        program.resolve_place(&sequence, &place("x", vec![])),
-        Err(PlaceError::CutCall(path("p/a/s/x")))
+        resolve(&program, &root, &place("a", vec![again()])).path,
+        retry
     );
+    assert_eq!(
+        resolve(&program, &root, &place("a", vec![again(), again()])).path,
+        escalate
+    );
+}
+
+/// The row `p/outer/s` calls the sequence `inner`, whose site `x` calls `c`, and `outer`'s
+/// `after` hook calls `c` as `s` with that same site in its outcome chain, so both calls meet at
+/// `p/outer/s/x`. The loader once cut the hook's, and expanded it first.
+const SHARED_WITH_A_SEQUENCE_SITE: &str = r#"
+version: 1
+agents: { w: {} }
+actions:
+  c: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  inner: { impl: { kind: sequence, calls: [{ call: c, as: x }] } }
+  outer:
+    impl: { kind: sequence, calls: [{ call: inner, as: s }] }
+    after: [{ call: c, as: s, outcome: { again: [{ call: c, as: x }] } }]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls: [{ call: outer }]
+"#;
+
+/// The row `p/outer/s` calls `c` with `{ call: c, as: x }` in its outcome chain, and `outer`'s
+/// `after` hook calls `b` as `s` with the same chain, so both meet at `p/outer/s/x`. The loader
+/// once cut the row's, and expanded the hook's first.
+const SHARED_WITH_A_HOOK_CHAIN: &str = r#"
+version: 1
+agents: { w: {} }
+actions:
+  b: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  c: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  outer:
+    impl:
+      kind: sequence
+      calls: [{ call: c, as: s, outcome: { again: [{ call: c, as: x }] } }]
+    after: [{ call: b, as: s, outcome: { again: [{ call: c, as: x }] } }]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls: [{ call: outer }]
+"#;
+
+/// The action `o`'s `after` hook calls `own` as `s`, and its call site in `p` has an `after`
+/// hook calling `site` as `s`; below both stands `{ call: a, as: x, outcome: { again:
+/// [escalate] } }`, so the two calls meet at `p/o/s/x`. The loader once cut it below the `s`
+/// that calls `a`.
+fn shared_below_two_hooks(own: &str, site: &str) -> String {
+    format!(
+        r#"
+version: 1
+agents: {{ w: {{}} }}
+actions:
+  a: {{ impl: {{ kind: agent, agent: w }}, outcomes: [done, again] }}
+  b: {{ impl: {{ kind: agent, agent: w }}, outcomes: [done, again] }}
+  o:
+    impl: {{ kind: agent, agent: w }}
+    after:
+      - {{ call: {own}, as: s, outcome: {{ again: [{{ call: a, as: x, outcome: {{ again: [escalate] }} }}] }} }}
+pipelines:
+  p:
+    trigger: {{ issue: {{ type: Task }} }}
+    state: implementing
+    calls:
+      - call: o
+        after:
+          - {{ call: {site}, as: s, outcome: {{ again: [{{ call: a, as: x, outcome: {{ again: [escalate] }} }}] }} }}
+"#
+    )
+}
+
+/// Every occurrence in `program` of a call of one of its actions holds that action.
+fn every_defined_call_has_its_action(program: &CompiledProgram) {
+    for (at, entry) in &program.calls {
+        for occurrence in &entry.occurrences {
+            if program.actions.contains_key(&occurrence.site.call) {
+                assert!(occurrence.action.is_some(), "{at} has no action");
+            }
+        }
+    }
 }
