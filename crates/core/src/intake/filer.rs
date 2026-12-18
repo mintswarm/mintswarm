@@ -1,7 +1,8 @@
 //! The seam a submitted ticket is filed through: [`TicketFiler`] files an issue with no parent
 //! and adds labels to one, on top of the issue, link and listing capabilities a resumed filing
-//! reads with, and tells a create refused outright from one that may have landed.
-//! [`TicketFilers`] gives a project's filer.
+//! reads with, names the login it files as, tells a create refused outright from one that may
+//! have landed, and tells a failure for good from one that may pass. [`TicketFilers`] gives a
+//! project's filer.
 //!
 //! [`KeeperFilers`] files as the keeper, in each project's tracked repository, through a
 //! [`KeeperClient`] built on the keeper's shared token client; the fake tracker is the other
@@ -13,9 +14,10 @@ use std::sync::Arc;
 
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::tracker::{Issue, Issues, Links, Login, SubItem, TrackerBase};
-use mintswarm_github::{Kinds, RetryPolicy, TokenClient, WriteError};
+use mintswarm_github::{Kinds, ReadError, RetryPolicy, TokenClient, TokenError, WriteError};
 
 use crate::keeper_client::{KeeperClient, KeeperError};
+use crate::mint::MintError;
 use crate::tracker::Listing;
 use crate::tracker::github::GitHubTrackerError;
 
@@ -40,6 +42,15 @@ pub trait TicketFiler: Issues + Links + Listing<Error = <Self as TrackerBase>::E
     /// and nothing was written, so no later attempt of it can have landed. A rate limit, a
     /// transport failure and a write whose fate is unknown are not.
     fn refused_outright(error: &<Self as TrackerBase>::Error) -> bool;
+
+    /// The login the filer files issues as: the creator a lookup of its own issues lists by.
+    fn filer_login(&self) -> Login;
+
+    /// Whether a call that failed with `error` failed for good, so sending it again does not
+    /// help until the cause is fixed: a refusal, a token mint that is refused, or an answer the
+    /// plane cannot accept, such as a type or labels not set. A rate limit, retries that ran
+    /// out, a transport failure and a write whose fate is unknown are not.
+    fn fails_for_good(error: &<Self as TrackerBase>::Error) -> bool;
 }
 
 /// The filers of the projects the plane knows.
@@ -171,6 +182,51 @@ impl TicketFiler for KeeperClient {
         match write {
             WriteError::Refused { .. } | WriteError::NotFound { .. } => true,
             WriteError::Status { status, .. } => (400..500).contains(status) && *status != 429,
+            _ => false,
+        }
+    }
+
+    /// The keeper's bot login.
+    fn filer_login(&self) -> Login {
+        self.bot().clone()
+    }
+
+    /// True for a refusal outright; a token mint GitHub answered with a 4xx status but 429, or
+    /// one that failed before any request; a client that could not be built; a read GitHub
+    /// refused with a 4xx status but 429, or that needs more than `MAX_PAGES` pages; an answer
+    /// not of the expected shape; and a type, labels or kind the tracker did not take or the
+    /// kinds cannot map.
+    fn fails_for_good(error: &KeeperError) -> bool {
+        let refused = |status: u16| (400..500).contains(&status) && status != 429;
+        if Self::refused_outright(error) {
+            return true;
+        }
+        match error {
+            KeeperError::Mint(MintError::Token(TokenError::Status { status, .. })) => {
+                refused(status.as_u16())
+            }
+            KeeperError::Mint(mint) => mint.before_request(),
+            KeeperError::Client(_)
+            | KeeperError::Unexpected { .. }
+            | KeeperError::Labels(WriteError::Unexpected { .. }) => true,
+            KeeperError::Tracker(tracker) => match tracker {
+                GitHubTrackerError::Read(read) => match read {
+                    ReadError::Status { status, .. } => refused(*status),
+                    ReadError::NotFound { .. }
+                    | ReadError::TooManyPages { .. }
+                    | ReadError::Unexpected { .. }
+                    | ReadError::GraphQl { .. }
+                    | ReadError::CommaInLabel { .. } => true,
+                    _ => false,
+                },
+                GitHubTrackerError::Write(WriteError::Unexpected { .. })
+                | GitHubTrackerError::TypeNotSet { .. }
+                | GitHubTrackerError::LabelsNotSet { .. }
+                | GitHubTrackerError::KindNotMapped { .. }
+                | GitHubTrackerError::KindLabels
+                | GitHubTrackerError::Unsupported { .. } => true,
+                _ => false,
+            },
             _ => false,
         }
     }

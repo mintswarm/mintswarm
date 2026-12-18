@@ -1653,6 +1653,71 @@ async fn adds_labels_keeping_the_others() {
     assert_eq!(fake.writes().len(), 1);
 }
 
+#[tokio::test]
+async fn refuse_link_refuses_the_next_sub_issue_link_and_links_nothing() {
+    let fake = filing();
+    let filed = TicketFiler::create_item(&fake, child("Filed"))
+        .await
+        .unwrap();
+    fake.refuse_link();
+    let error = fake
+        .link_sub_item(IssueNumber(12), filed.number.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error, FakeTrackerError::LinkRefused);
+    assert!(<FakeTracker as TicketFiler>::refused_outright(&error));
+    assert!(
+        fake.read_links(filed.number.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fake.writes().len(), 1, "only the create was written");
+    fake.link_sub_item(IssueNumber(12), filed.number.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.read_links(filed.number).await.unwrap(),
+        [Link {
+            kind: LinkKind::Parent,
+            number: 12
+        }]
+    );
+}
+
+#[test]
+fn the_filer_login_is_the_filer_else_the_bot() {
+    assert_eq!(filing().filer_login(), Login(FILER.into()));
+    assert_eq!(fake().filer_login(), Login(BOT.into()));
+}
+
+#[test]
+fn fails_for_good_holds_for_refusals_and_unsupported_calls_only() {
+    for error in [
+        FakeTrackerError::CreateRefused,
+        FakeTrackerError::LinkRefused,
+        FakeTrackerError::Refused,
+        FakeTrackerError::Unsupported {
+            operation: "fetch_ready",
+        },
+    ] {
+        assert!(
+            <FakeTracker as TicketFiler>::fails_for_good(&error),
+            "{error:?}"
+        );
+    }
+    for error in [
+        FakeTrackerError::WriteFailed(1),
+        FakeTrackerError::ListingFailed,
+        FakeTrackerError::NoSuchIssue { issue: ISSUE },
+    ] {
+        assert!(
+            !<FakeTracker as TicketFiler>::fails_for_good(&error),
+            "{error:?}"
+        );
+    }
+}
+
 /// The fake served through [`TicketFilers`]: the test keeps the shared fake to read its writes.
 struct FakeFilers(Arc<FakeTracker>);
 
