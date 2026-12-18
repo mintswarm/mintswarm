@@ -51,7 +51,7 @@ Whatever a plan adds, jobs, frames and resources, it names by their index in its
 
 A rule refuses what the loader refuses anyway, before it changes anything: an unknown site or counter, a transfer without a guard, a `do_step` without a hold, and a reset of a counter that does not rank strictly below the counter the transfer consumes. A reset keeps its counter with the value 0, so the writer stores the zero.
 
-A place is resolved through `CompiledProgram::resolve_place`, which leads to no call where the loader cut one whose action was already being expanded around it ([#1957](https://github.com/mintswarm/mintswarm/issues/1957)).
+A place is resolved through `CompiledProgram::resolve_place` to its call, with the call's occurrence and the entries that follow it in its chain. It refuses a place that names no frame, site, chain step or occurrence of the program. In a compiled program every call of a defined action holds that action, since the loader cuts only a call that closes a cycle of the invocation graph, and phase 6 refuses those definitions ([Load-time parameters](pipelines.md#load-time-parameters)).
 
 ## How a plan meets the queue
 
