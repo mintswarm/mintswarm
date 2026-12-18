@@ -248,7 +248,7 @@ Not tolerated are `CapabilityBeyondCeiling`, a `BadMatcher` deny, an `Unreadable
 
 **Status** (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870)).
 
-**Invariant.** `Policy::decide` decides every tool call before it runs, except Codex's known-safe commands ([Codex](#codex)).
+**Invariant.** `Policy::decide` decides every tool call before it runs, except a command that Codex's recorded entry lists as known-safe ([Codex](#codex)).
 
 **What `Policy::decide` is given.** Interception calls `harness_inputs` in [`recorded.rs`](../../crates/runner/src/harness/recorded.rs) for the tool-name table, the output directories and the credential files that the [harness experiments](#interception) recorded, and passes them in. A version or platform without an entry has no values. It also resolves each path before it asks: made absolute from the worktree root, lexically normalised, then realpath on its longest existing prefix with the rest appended, which gives existing parts the letter case stored on disk. The worktree, the output directories and the credential files are resolved in the same way. A path it cannot resolve is passed as an unreadable input, which is denied.
 
@@ -265,11 +265,11 @@ Not tolerated are `CapabilityBeyondCeiling`, a `BadMatcher` deny, an `Unreadable
 
 **Recorded behaviour**, Claude Code 2.1.348 on Linux arm64 ([`claude.toml`](../../crates/runner/src/harness/recorded/claude.toml), which has each check with its control). These settings do not do what the launch above needs, and [#1870](https://github.com/mintswarm/mintswarm/issues/1870) acts on them:
 
-- A hook that crashes, times out or is missing does not deny: a `Read` runs, and a `Write` goes to the prompt tool (`hook-failures`).
+- A hook that crashes, times out or whose program is missing does not deny: a `Read` runs, and a `Write` goes to the prompt tool, as they do without a hook (`hook-failures`).
 - `--agents` defines the inline agent and does not run the session as it; `--agent <name>` beside it does (`agents-flag`).
 - `Grep` and `Glob` in the inline agent's tools are offered only when `--tools` names them too (`agent-tools`).
 - Machine-wide managed settings, `/etc/claude-code/managed-settings.json`, load whatever the launch says (`managed-settings`).
-- Whether a `Grep` glob can leave the search root through braces or `~` is not shown, because the literal absolute glob of the control finds nothing either (`brace-glob-grep`). `Policy::decide` denies every such glob ([The effective policy](#the-effective-policy)).
+- Whether a search glob can leave the root through braces, `~` or a backslash is not shown. None of those tried did. But a control found nothing either: `../*` for `Glob` (`brace-glob-glob`), and both `../*` and the absolute glob for `Grep` (`brace-glob-grep`). `Policy::decide` denies every such glob ([The effective policy](#the-effective-policy)).
 
 **The shell's state.** Either harness's shell starts with default options, and with no alias or function that replaces a command name, as the lexer assumes ([Matchers](#matchers)).
 
@@ -313,18 +313,18 @@ Per-attempt launches come with [#1019](https://github.com/mintswarm/mintswarm/is
 
 **Recorded behaviour**, Codex 0.172.0 on Linux arm64 with its default sandbox ([`codex.toml`](../../crates/runner/src/harness/recorded/codex.toml), which has each check with its control, and how each command was settled under each policy). These settings do not do what the launch above needs, and [#1871](https://github.com/mintswarm/mintswarm/issues/1871) acts on them:
 
-- `approval_policy = "untrusted"` in `config.toml` stops the server from starting. `thread/start` takes it as `approvalPolicy`, and every command and file change then asks first (`approval-policy`).
-- No command is known-safe: `ls`, `cat`, `rg`, `head` and `git status` ask as the others do (`known-safe`).
+- `approval_policy = "untrusted"` in `config.toml` stops the server from starting. `thread/start` takes it as `approvalPolicy`, and every command and file change tried then asks first (`approval-policy`).
+- None of the 42 commands tried is known-safe: `ls`, `cat`, `rg`, `head` and `git status` ask as the others do (`known-safe`).
 - A command answered `accept` runs outside the sandbox. Under `on-request`, a command that a trusted hook allows stays inside it (`accept-in-sandbox`).
-- `write_stdin`, `view_image`, the job MCP's tools and the goal and resource tools ask nothing. `view_image` reads files outside the worktree. `web_search` is offered unless `web_search = "disabled"` (`other-tools-ask`).
-- A `PreToolUse` hook sees every call before it runs but `write_stdin` and `web_search` (`hook`). It runs only once `hooks.state` holds its hash, and is ignored silently until then (`hook-trust`). One that crashes, times out or is missing does not deny (`hook-failures`).
+- `write_stdin`, `view_image` and the goal and resource tools ask nothing, and `view_image` reads files outside the worktree. The job MCP's tools ask nothing when their server has `default_tools_approval_mode = "approve"`, as in the experiments; without it, a call asks as `mcpServer/elicitation/request`. `web_search` is offered unless `web_search = "disabled"`, and no call of it was tried (`other-tools-ask`).
+- A `PreToolUse` hook saw each call tried before it ran, but for `write_stdin`; `web_search` was not tried (`hook`). It runs only once `hooks.state` holds its hash, and is ignored until then (`hook-trust`). One that crashes, times out or whose program is missing does not deny (`hook-failures`).
 - The hook gets the job MCP's tools as `mcp__mintswarm_job__<tool>`, which `Policy::decide` takes for another server's (`job-tool-names`).
-- `thread/start` with `workspace-write` marks the project as trusted, so its `.codex/` loads: an MCP server starts, and a rule lets commands run unasked. `trust_level = "untrusted"` for the project keeps both out (`outside-settings`).
-- The working directory's `AGENTS.md` loads unless `project_doc_max_bytes = 0` (`outside-instructions`).
+- `thread/start` with `workspace-write` marks the project as trusted, so its `.codex/` loads: an MCP server starts, and a rule lets commands run unasked. `trust_level = "untrusted"` for the project alone keeps both out (`outside-settings`).
+- The working directory's `AGENTS.md` loads. Either `project_doc_max_bytes = 0` or `trust_level = "untrusted"` alone keeps it out (`outside-instructions`).
 
 **Known exceptions**, accepted because denies are not a boundary:
 
-- **Known-safe commands.** Codex runs its built-in known-safe read commands (`ls`, `cat`, `rg`, `head`, `git status` and others) without asking. They are recorded from the event stream as observed, and a deny that matches one is reported at launch as unenforced for Codex. Every Codex agent therefore has `read` and `search` in effect.
+- **Known-safe commands.** The exception covers only the commands that the version's recorded entry lists as known-safe, because Codex was seen to run them without asking; the entry of 0.172.0 lists none. A deny that matches one is reported at launch as unenforced for Codex, and with such a list every Codex agent has `read` and `search` in effect.
 - **File changes.** If file changes do not ask under `workspace-write`, edit denies are reported as unenforced for Codex.
 - **Anything else** that runs without asking means the Codex adapter gives no agent `shell` or `edit` until a Codex setting or an upstream change closes the gap.
 
