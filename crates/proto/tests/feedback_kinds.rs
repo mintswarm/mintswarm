@@ -101,8 +101,11 @@ fn the_kinds_are_data_only_evidence_over_their_messages() {
 #[test]
 fn one_findings_message_carries_the_fields_887_names_and_the_route() {
     let mut wanted: BTreeSet<String> = FINDING_FIELDS.iter().map(|f| (*f).to_owned()).collect();
+    // The runner protocol's own messages: the Control API's `ReviewFinding` serves a stored
+    // finding back, its texts wrapped as untrusted, and is not a second findings message.
     let holders: Vec<_> = pool()
         .all_messages()
+        .filter(|descriptor| descriptor.package_name() == "mintswarm.runner.v1")
         .filter(|descriptor| wanted.is_subset(&field_names(descriptor)))
         .map(|descriptor| descriptor.full_name().to_owned())
         .collect();
