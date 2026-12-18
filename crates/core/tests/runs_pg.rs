@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::job_log::PgJobLog;
 use mintswarm_core::migrations;
-use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::runs::{
     Counter, DocumentFacts, EndedBy, FrameId, FrameState, FrameStatus, Judged, JudgedRevision,
     LimitKey, NewFrame, NewPendingEvent, NewResource, NewResult, NewRevision, NewRun, OwnerKey,
@@ -44,6 +44,9 @@ const DOWN: &str =
 /// The down file of the migration that adds `run_results` over the eight tables.
 const RUN_TABLES_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261218094106_run_tables.down.sql");
+/// The migration that adds the facts of a revision, which the review log reads.
+const FACTS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216152253_run_revision_facts.up.sql");
 
 /// The eight tables of the migration.
 const TABLES: [&str; 8] = [
@@ -376,6 +379,12 @@ async fn the_migration_creates_the_eight_tables_and_reverts() {
         run_migration(&admin, UP, "the pipeline runs' up migration").await;
         assert_eq!(tables(&admin).await, 8);
     }
+    // The tables are back, but without the facts the review log reads.
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, FACTS_UP, "the revision facts' up migration").await;
     queue.schema_ready().await.expect("the schema is ready");
 }
 

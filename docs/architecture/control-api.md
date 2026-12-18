@@ -6,7 +6,7 @@ The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](co
 
 - [`api/proto/mintswarm/control/v1/`](../../api/proto/mintswarm/control/v1/): the contract. `observe.proto` declares `ObserveService` and its requests, `control.proto` declares `ControlService` and its requests, `resources.proto` the resources they return, and `intake.proto` declares `IntakeService` with its resources and requests. Each call's `google.api.http` annotation names its HTTP route.
 - [`api/proto/mintswarm/watch/v1/watch.proto`](../../api/proto/mintswarm/watch/v1/watch.proto): the watch, whose `Subscribe` carries the one `google.api.http` annotation of `watch.v1`, the browser's route to the stream.
-- [`crates/core/src/observe.rs`](../../crates/core/src/observe.rs): `ObserveService`, over the work-item DAG's and the job queue's lock-free reads, and over the open warnings, which [`crates/core/src/warnings.rs`](../../crates/core/src/warnings.rs) reads from the field maps and the GitHub status tables.
+- [`crates/core/src/observe.rs`](../../crates/core/src/observe.rs): `ObserveService`, over the work-item DAG's and the job queue's lock-free reads, over the open warnings, which [`crates/core/src/warnings.rs`](../../crates/core/src/warnings.rs) reads from the field maps and the GitHub status tables, and over the review log, which [`crates/core/src/runs/log.rs`](../../crates/core/src/runs/log.rs) reads from the pipeline engine's run revisions, its documents from the blob store.
 - [`crates/core/src/control.rs`](../../crates/core/src/control.rs): `ControlService`, over the job queue's locked writes and the `actions` table.
 - [`crates/core/src/intake.rs`](../../crates/core/src/intake.rs): `IntakeService`, over the `ticket_drafts` table. In `intake/`, `ticket.rs` holds the rules a ticket is judged by, `drafts.rs` the store and `sql.rs` its SQL texts.
 - [`crates/core/src/api_write.rs`](../../crates/core/src/api_write.rs): the rules the writes of `ControlService` and `IntakeService` share: the locked transaction, the replayed answer, the `session`, `request_id` and client fields, and the store errors.
@@ -37,7 +37,7 @@ Reads bind `GET`. Writes bind `POST` with `body: "*"`, on a custom verb where th
 
 ## The routes
 
-The POC serves the `ObserveService` reads below, `ControlService`'s three directive calls ([Directives](#directives)) and `IntakeService`'s `DraftTicket` and `ValidateTicket` ([Intake](#intake)). Each read below is unary and answers from lock-free reads of the plane's own state, never from the tracker: the [work-item DAG](item-dag.md#the-reads) for projects, items and pull requests, the [job queue](job-queue.md#the-reads)'s store for jobs, stage runs, directives and the budget, and the [field maps](field-maps.md) and the GitHub status tables for the open warnings. Each call reads one snapshot.
+The POC serves the `ObserveService` reads below, `ControlService`'s three directive calls ([Directives](#directives)) and `IntakeService`'s `DraftTicket` and `ValidateTicket` ([Intake](#intake)). Each read below is unary and answers from lock-free reads of the plane's own state, never from the tracker: the [work-item DAG](item-dag.md#the-reads) for projects, items and pull requests, the [job queue](job-queue.md#the-reads)'s store for jobs, stage runs, directives and the budget, the [field maps](field-maps.md) and the GitHub status tables for the open warnings, and the pipeline engine's [run revisions](job-queue.md#the-postgres-store) for the review log. Each call reads one snapshot; only the review log's full view then opens the stored documents of the entries it serves, from the blob store.
 
 | RPC | HTTP route | Answers |
 | --- | --- | --- |
@@ -52,6 +52,7 @@ The POC serves the `ObserveService` reads below, `ControlService`'s three direct
 | `GetBudget` | `GET /v1/projects/{project}/budget` | what is left of the harness accounts the project's runners use (see [The budget](#the-budget)) |
 | `ListDirectives` | `GET /v1/projects/{project}/directives` | a page of the project's directives: the pending ones in rank order, then those the request's `session` holds (see [Directives](#directives)) |
 | `ListWarnings` | `GET /v1/projects/{project}/warnings` | a page of the warnings open for the project, plane-wide ones included, newest `opened_at` first (see [The open warnings](#the-open-warnings)) |
+| `ListReviewLog` | `GET /v1/projects/{project}/review-log` | a page of the project's review log, its review rounds, gate rounds and cap decisions, newest first (see [The review log](#the-review-log)) |
 
 A request's other fields are query parameters over HTTP JSON, such as `GET /v1/projects/widgets/pulls?open=true`.
 
@@ -249,6 +250,45 @@ It opens when a check adds the entry or brings a cleared one back, and closes wh
 - **An empty list** says that no condition of these kinds is open as far as the plane's last checks saw. It does not prove that everything is healthy: a field is checked only when the plane reads or writes it or an operator check runs, and a status page that has not been read opens no outage.
 - **An unreadable drift entry** fails the call with `INTERNAL` and `DATABASE_FAILED`, whatever the filters, rather than leaving a warning out silently; the plane's log names the tracker and the role. It lasts until someone corrects the stored row or the project drops the tracker: no mapping change, turned-off role or operator check repairs it.
 
+## The review log
+
+The review log (design [#1893](https://github.com/mintswarm/mintswarm/issues/1893), §4 to §6) is what a project's review rounds and gate rounds concluded, and the cap decisions taken on them, as the pipeline engine recorded them in its `run_revisions`. `ListReviewLog` reads it in one snapshot; nothing here records an entry. **It is empty until the engine is live** ([#1253](https://github.com/mintswarm/mintswarm/issues/1253)), since nothing writes the engine's tables before then.
+
+**An entry** is one revision recorded by a job:
+
+| Kind | The revision |
+| --- | --- |
+| `REVIEW_LOG_ENTRY_KIND_REVIEW`, a review round | data kind `review_result` |
+| `REVIEW_LOG_ENTRY_KIND_GATES`, a gate round | data kind `gate_report` |
+| `REVIEW_LOG_ENTRY_KIND_CAP_DECISION`, a cap decision | data kind `approval_record`, made because a review's loop ran out, referring to that review |
+
+A copy made by a sequence's declared output has no job and is no entry, nor is an approval outside a review cap. Entries are served whatever their revision's validity, an invalidated round included, since the log is a history.
+
+The `ReviewLogEntry` resource, in `resources.proto`; ids are hyphenated lower-case UUIDs:
+
+| Field | Meaning |
+| --- | --- |
+| `entry` | the revision's id, a UUIDv7 in commit order |
+| `project`, `item` | the run's project and issue number |
+| `run`, `pipeline` | the pipeline run and its pipeline |
+| `call_path` | the call path of the call site that recorded it |
+| `round` | the revisions of the same run, call path and output up to this one, itself included, counting through passes and re-entered frames; a cap decision has its review's round. A recovery run starts again at 1. It is not the review cap's count, which restarts after a person's change request and may skip rounds |
+| `judged` | what the round judged, an artefact's kind and sha256 or `pr_diff` or `pr_delta` and a commit; unset when nothing was recorded. It is for display, not review evidence |
+| `job`, `attempt` | the job that recorded it, and its attempt, empty for a human call. The attempt log keeps attempts 30 days, so `ListStageRuns` may no longer serve it |
+| `recorded_at` | when it was recorded |
+| `review` | the verdict and the findings counted by severity, and in the full view the findings, in the review's order, each with its answer |
+| `gates` | the verdict and the passed, failed and skipped counts, and in the full view each gate's name, status and message, never its output |
+| `cap_decision` | the outcome, the pipeline's own name such as `continue`, `accept` or `stop`, who answered, and the `review_entry` it answers |
+
+- **Answers.** A finding's answer comes from the latest address round recorded by a job that refers to the review, matched by finding id: how it was answered, its detail, and the `commit` that fixes it, served only when it is a full commit id, 40 or 64 lower-case hex characters. A finding that round does not name has no answer, and neither does a review no address round refers to. An answering document that is missing or does not read leaves the findings without answers, with a warning in the plane's log.
+- **Views.** `REVIEW_LOG_VIEW_BASIC`, the default, which an unknown value reads as, serves every field but the findings and the gates, from the snapshot's columns alone. `REVIEW_LOG_VIEW_FULL` also opens each entry's stored document, and its answering one, after the snapshot, one at a time; a stored document never changes, so they agree with it. Ask for it with an `item` or a small `page_size`.
+- **Filters.** `item` keeps the entries of runs for that issue. `kinds` keeps those of the kinds it names. `judged_kinds` keeps those whose `judged.kind` is one of the names, such as `plan`; code is `pr_diff` and `pr_delta`, and an unknown name matches nothing without an error. `passed` set to true keeps the `pass` reviews and the `passed` gate rounds, and set to false the failing ones; either value leaves out cap decisions. `recorded_after` keeps the entries recorded after that time, compared in whole microseconds.
+- **Order and paging.** Newest first, by `entry` descending. The token's cursor is the last entry served, bound to the project and the filters but not the view or the page size. An entry is complete when it is recorded, and ids follow commit order, so nothing recorded while a client pages appears behind its cursor.
+- **The page end.** A full page ends before an entry that would take its encoded entries over 2 MiB, and always holds one entry, so a page can be shorter than `page_size` while more follow: clients go by `next_page_token`. A single entry above 4 MiB, which many gRPC clients refuse, is served whole; the basic view still reads it.
+- **Untrusted text.** Finding text, an answer's detail and a gate's name and message are `UntrustedText`, each cut at 4,096 bytes on a UTF-8 boundary with `truncated` and `original_length` set. It can quote hostile text; the wrapper marks it and does not neutralise it.
+- **Errors.** An unknown project is `NOT_FOUND` with `PROJECT_NOT_FOUND`; a project with no entries gives an empty page. An unspecified or unknown kind, an `item` above a `bigint` or a time out of range is `INVALID_ARGUMENT` with `FILTER_INVALID`. In the full view, an entry's own document that is missing, is not UTF-8 or does not read fails the call with `INTERNAL` and `DATABASE_FAILED`; so does a stored summary that lacks a value or holds an unknown verdict, in either view. A blob store or database that cannot be reached is `UNAVAILABLE` with `DATABASE_UNAVAILABLE`.
+- **Retention.** An entry lives as long as its run. Runs go with their project; pruning ended runs comes with [#1253](https://github.com/mintswarm/mintswarm/issues/1253). The response says nothing of pruned entries.
+
 ## The watch stream
 
 The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the API listener. It is the same `WatchService.Subscribe` the gRPC clients call, transcoded by `crates/transcode`: the same events in the same log order, the same marks and cursors, the same 64-stream limit, shared with the gRPC streams, and the same 10-minute unread rule. The Control API has no stream of its own: on an invalidation event the browser re-reads through `ObserveService`.
@@ -287,7 +327,7 @@ The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the 
 
 ## Rules
 
-- **Paging.** `page_size` is 50 when unset or 0, and a larger size is capped at 200; a negative one is `INVALID_ARGUMENT`. `page_token` is the previous page's `next_page_token`, an opaque keyset cursor over the sort key and the resource key, bound to its call, project and filters, so a page never repeats a row inserted while a client pages. The exception is `ListDirectives`'s pending directives, which page by their rank in each page's snapshot: one directive taken between pages skips nothing, but more changes ahead of the cursor in the same gap may make a page skip or repeat one ([Directives](#directives)). The last page has an empty `next_page_token`. A malformed or foreign token is `INVALID_ARGUMENT`.
+- **Paging.** `page_size` is 50 when unset or 0, and a larger size is capped at 200; a negative one is `INVALID_ARGUMENT`. `page_token` is the previous page's `next_page_token`, an opaque keyset cursor over the sort key and the resource key, bound to its call, project and filters, so a page never repeats a row inserted while a client pages. A page can hold fewer than `page_size` rows while more follow, as a full page of the [review log](#the-review-log) can, so clients go by `next_page_token`. The exception is `ListDirectives`'s pending directives, which page by their rank in each page's snapshot: one directive taken between pages skips nothing, but more changes ahead of the cursor in the same gap may make a page skip or repeat one ([Directives](#directives)). The last page has an empty `next_page_token`. A malformed or foreign token is `INVALID_ARGUMENT`.
 - **Filtering.** Filters are typed request fields: the filters of one request are combined with AND, and the values within one repeated field with OR. An unset filter, a zero number, an empty string or an empty list matches everything. There is no expression language.
 - **Idempotency.** Every write carries a client `request_id`, a UUID; the plane keeps the identity, RPC, target and `request_id` with the committed answer for 24 hours, in the [action record](#the-action-record), and answers a replay of all four with the first answer. A write that changes a versioned resource also takes its `etag`, and a stale one is `ABORTED`. `RenewDirectives` is lease upkeep, not a write, and takes no `request_id`. The POC serves the directive writes, `AcknowledgeDirective` and `ReleaseDirective`, and the intake write `DraftTicket`.
 - **Errors.** An error is a `google.rpc.Status`, answered over HTTP JSON with its standard HTTP status, carrying an `ErrorInfo` detail in the domain `mintswarm.dev` whose `reason` is a stable upper-case name, such as `ITEM_NOT_FOUND`. The codes are `INVALID_ARGUMENT`, `NOT_FOUND`, `ABORTED`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNAUTHENTICATED`, `RESOURCE_EXHAUSTED`, `INTERNAL`, `UNIMPLEMENTED` and `UNAVAILABLE`. `INTERNAL` is a failure that retrying does not fix, such as `DATABASE_FAILED`. `UNIMPLEMENTED` answers a `published` release until [#1799](https://github.com/mintswarm/mintswarm/issues/1799), and `SearchTickets` and `SubmitTicket` until [#1885](https://github.com/mintswarm/mintswarm/issues/1885) and [#1886](https://github.com/mintswarm/mintswarm/issues/1886), those two with no `ErrorInfo`. `UNAVAILABLE`, which a client retries, means that the database or the tracker cannot be reached, that a lock wait ran out, that the project's settings have not loaded yet, or that the server is stopping.

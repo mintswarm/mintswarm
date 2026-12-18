@@ -1,15 +1,17 @@
 //! The tenet and glossary schemas, generated from the types in `mintswarm_domain::tenets` and
-//! `mintswarm_domain::glossary`, and the pipeline schemas, `definitions` and `pipeline-pack`,
-//! generated from `mintswarm_domain::pipeline`.
+//! `mintswarm_domain::glossary`, the pipeline schemas, `definitions` and `pipeline-pack`,
+//! generated from `mintswarm_domain::pipeline`, and the permission schemas, `ceiling`, `rule` and
+//! `policy`, generated from `mintswarm_domain::permissions`.
 //!
 //! They are read by the people who write packs, so they keep the types' descriptions and are
 //! written as YAML: JSON Schema 2020-12 is a data model, and YAML carries it as well as JSON
 //! does. Keys are sorted, so the text depends only on the types. `mintswarm-tenets schema`
 //! prints the schemas in [`NAMES`] only, and `cargo xtask schemas --api api` commits every
-//! schema [`all`] lists under [`DIR`], [`GLOSSARY_DIR`] and [`PIPELINE_DIR`], where the
-//! `schemas-drift` gate keeps them equal to this output.
+//! schema [`all`] lists under [`DIR`], [`GLOSSARY_DIR`], [`PIPELINE_DIR`] and
+//! [`PERMISSIONS_DIR`], where the `schemas-drift` gate keeps them equal to this output.
 
 use mintswarm_domain::glossary::Glossary;
+use mintswarm_domain::permissions::{Ceiling, Policy, Rule};
 use mintswarm_domain::pipeline::{Document, PackManifest};
 use mintswarm_domain::tenets::{FrontMatter, Manifest, Pack, Settings};
 use schemars::JsonSchema;
@@ -24,6 +26,8 @@ pub const DIR: &str = "api/schemas/tenets/v1";
 pub const GLOSSARY_DIR: &str = "api/schemas/glossary/v1";
 /// Where the pipeline schemas are committed.
 pub const PIPELINE_DIR: &str = "api/schemas/pipeline/v1";
+/// Where the permission schemas are committed.
+pub const PERMISSIONS_DIR: &str = "api/schemas/permissions/v1";
 /// Where the committed schemas are addressed from.
 const BASE: &str = "https://github.com/mintswarm/mintswarm/blob/master";
 
@@ -34,12 +38,18 @@ pub const NAMES: [&str; 5] = ["manifest", "pack", "tenet", "settings", "glossary
 /// `pack.yaml`. `mintswarm-tenets schema` does not print them.
 pub const PIPELINE_NAMES: [&str; 2] = ["definitions", "pipeline-pack"];
 
+/// The permission documents that have a schema: the ceiling, a grant's rule file and the pinned
+/// policy. `mintswarm-tenets schema` does not print them.
+pub const PERMISSION_NAMES: [&str; 3] = ["ceiling", "rule", "policy"];
+
 /// The header line of the schemas in [`NAMES`].
 const HEADER: &str =
     "# Generated from crates/domain/src/tenets (`mintswarm-tenets schema`); do not edit.";
 /// The header line of the schemas in [`PIPELINE_NAMES`].
 const PIPELINE_HEADER: &str =
     "# Generated from crates/domain/src/pipeline (`cargo xtask schemas --api api`); do not edit.";
+/// The header line of the schemas in [`PERMISSION_NAMES`].
+const PERMISSIONS_HEADER: &str = "# Generated from crates/domain/src/permissions (`cargo xtask schemas --api api`); do not edit.";
 
 /// The directory a schema is committed in.
 pub fn dir(name: &str) -> &'static str {
@@ -47,6 +57,8 @@ pub fn dir(name: &str) -> &'static str {
         GLOSSARY_DIR
     } else if PIPELINE_NAMES.contains(&name) {
         PIPELINE_DIR
+    } else if PERMISSION_NAMES.contains(&name) {
+        PERMISSIONS_DIR
     } else {
         DIR
     }
@@ -75,6 +87,17 @@ pub fn pipeline_schema(name: &str) -> Option<String> {
     }
 }
 
+/// The schema of the permission document `name` (one of [`PERMISSION_NAMES`]) as YAML text, or
+/// `None` for any other name.
+pub fn permission_schema(name: &str) -> Option<String> {
+    match name {
+        "ceiling" => Some(text::<Ceiling>(name, PERMISSIONS_HEADER)),
+        "rule" => Some(text::<Rule>(name, PERMISSIONS_HEADER)),
+        "policy" => Some(text::<Policy>(name, PERMISSIONS_HEADER)),
+        _ => None,
+    }
+}
+
 /// The file a schema is committed as: `<name>.schema.yaml`.
 pub fn file_name(name: &str) -> String {
     format!("{name}.schema.yaml")
@@ -90,7 +113,11 @@ pub fn all() -> Vec<(String, String)> {
         let text = pipeline_schema(name).expect("every name in PIPELINE_NAMES has a schema");
         (format!("{}/{}", dir(name), file_name(name)), text)
     });
-    tenets.chain(pipeline).collect()
+    let permissions = PERMISSION_NAMES.iter().map(|name| {
+        let text = permission_schema(name).expect("every name in PERMISSION_NAMES has a schema");
+        (format!("{}/{}", dir(name), file_name(name)), text)
+    });
+    tenets.chain(pipeline).chain(permissions).collect()
 }
 
 fn text<T: JsonSchema>(name: &str, header: &str) -> String {
@@ -210,17 +237,26 @@ mod tests {
         assert_eq!(schema("pipeline-pack"), None);
         assert!(PIPELINE_NAMES.iter().all(|n| pipeline_schema(n).is_some()));
         assert_eq!(pipeline_schema("pack"), None);
+        for name in PERMISSION_NAMES {
+            assert_eq!(schema(name), None, "{name}");
+            let text = permission_schema(name).expect("a permission schema");
+            assert!(text.starts_with(&format!("{PERMISSIONS_HEADER}\n")));
+            assert!(text.contains("additionalProperties: false"), "{name}");
+        }
+        assert_eq!(permission_schema("definitions"), None);
     }
 
     #[test]
-    fn all_lists_the_pipeline_schemas_after_the_tenet_ones() {
+    fn all_lists_the_pipeline_then_the_permission_schemas_after_the_tenet_ones() {
         let paths: Vec<String> = all().into_iter().map(|(path, _)| path).collect();
-        assert_eq!(paths.len(), NAMES.len() + PIPELINE_NAMES.len());
         assert_eq!(
             paths[NAMES.len()..],
             [
                 "api/schemas/pipeline/v1/definitions.schema.yaml",
                 "api/schemas/pipeline/v1/pipeline-pack.schema.yaml",
+                "api/schemas/permissions/v1/ceiling.schema.yaml",
+                "api/schemas/permissions/v1/rule.schema.yaml",
+                "api/schemas/permissions/v1/policy.schema.yaml",
             ]
         );
     }

@@ -18,7 +18,7 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::queue::{Retries, RetryDecision};
-use mintswarm_domain::records::{Mode, ReviewCaps};
+use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
 use mintswarm_proto::job::counters::{Facts, ItemCounters, JobCounters, WorkItem};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::{EscalationPayload, PlanInput, plan};
@@ -2936,8 +2936,9 @@ const UNDONE: [&str; 3] = ["20261215093645", "20261216152253", "20261218094106"]
 
 /// One undo step on a database as `migrated_before` gives it, or as an earlier step left it, and
 /// the run that applies `tree` after it. The undo step removes the engine's tables and the undone
-/// migrations' ledger rows alone. The run then applies every migration of `tree` that the ledger
-/// does not hold, and gives the catalogue `full`. Returns the applied versions.
+/// migrations' ledger rows alone, and leaves the queue not ready, since the review log's facts
+/// are gone. The run then applies every migration of `tree` that the ledger does not hold, and
+/// gives the catalogue `full`. Returns the applied versions.
 ///
 /// The rows of the other tables are compared after the undo step, and after the run when it
 /// applied the undone migrations alone: a later migration may write to those tables itself.
@@ -2954,6 +2955,13 @@ async fn undo_and_apply(
     assert_eq!(undo(admin).await, Ok(()));
     assert_eq!(ledger(admin).await, others);
     assert_eq!(other_rows(admin).await, rows);
+    assert!(
+        matches!(
+            PgJobQueue::new(pool_on(db)).schema_ready().await,
+            Err(PgJobQueueError::NotMigrated)
+        ),
+        "the queue waits for the facts' migration"
+    );
 
     // Run again, it says that there is nothing to undo and changes nothing.
     let after = catalog(admin).await;
@@ -3018,16 +3026,30 @@ async fn after_the_undo_step_the_tree_applies_and_every_other_row_is_still_there
     // The embedded tree. The first time the undo step undoes the one migration, and the run
     // applies the later migrations too; the second time it undoes the facts' and the run tables'
     // migrations as well, `run_results` among the tables, and the run applies the undone ones
-    // alone.
+    // alone. Before the second step only the engine's tables are missing, so the queue is not
+    // ready after it for the facts alone.
     let tree = migrations::embedded();
     let full = fresh_catalog(tree).await;
     let (db, database) = migrated_before(REVISION_FACTS).await;
+    let queue = PgJobQueue::new(pool_on(&db));
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
     let first = undo_and_apply(&db, &database, tree, &full).await;
     for version in UNDONE {
         assert!(first.iter().any(|applied| applied == version), "{first:?}");
     }
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready after the first run");
     let second = undo_and_apply(&db, &database, tree, &full).await;
     assert_eq!(second, UNDONE);
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready after the second run");
 }
 
 #[tokio::test]
@@ -3125,6 +3147,32 @@ async fn schema_ready_needs_the_ticket_drafts_table() {
         Err(PgJobQueueError::NotMigrated)
     ));
     run_migration(&admin, TICKET_DRAFTS_UP, "the ticket drafts' up migration").await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_revision_facts() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        REVISION_FACTS_DOWN,
+        "the revision facts' down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        REVISION_FACTS_UP,
+        "the revision facts' up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -4262,7 +4310,7 @@ fn planned_assign(reason: AssignReason) -> Value {
         decomposition: 3,
         code: 3,
     };
-    let mut facts = Facts::new(review_caps, Mode::Shadow, Mode::Shadow);
+    let mut facts = Facts::new(review_caps, ReviewClear::Major, Mode::Shadow, Mode::Shadow);
     facts.external_steps = reason == AssignReason::ExternalSteps;
     let planned = plan(&PlanInput {
         kind: Kind::Job(kind),

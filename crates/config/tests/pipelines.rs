@@ -13,7 +13,8 @@
 //! and that the worked example's held resets apply on a person's `do_step` and are dropped on
 //! `accept` and `stop`.
 //!
-//! Through `compile`, the worked example compiles; the four-call construction compiles, its view
+//! Through `compile`, the worked example compiles, keeping the approving outcomes of `approve` and
+//! `approve_pr`; the four-call construction compiles, its view
 //! from the compiled program equals the IR's, and its simulation exits after `m` restarts of B;
 //! the worked example split over two documents in either order, and `verdict-settings.yaml` and
 //! its reordered copy against one settings tree in two key orders, give identical bytes and
@@ -1248,6 +1249,21 @@ fn the_worked_example_compiles() {
         "{sha256}"
     );
     assert_eq!(program.pipelines.len(), 7);
+}
+
+#[test]
+fn the_worked_example_keeps_its_approving_outcomes() {
+    let program = compile_worked_example(DEFINITIONS);
+    let approves = |action: &str| -> Vec<String> {
+        let ActionImpl::Human { approves, .. } = &program.actions[&name(action)].impl_ else {
+            panic!("`{action}` is a human action");
+        };
+        approves.iter().map(Outcome::to_string).collect()
+    };
+    assert_eq!(approves("approve"), ["approve"]);
+    assert_eq!(approves("approve_pr"), ["approve"]);
+    assert!(approves("review_cap").is_empty());
+    assert!(approves("external_steps").is_empty());
 }
 
 #[test]

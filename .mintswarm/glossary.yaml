@@ -866,11 +866,12 @@ terms:
 
   - term: "finding"
     definition: >-
-      One problem a review round raises about a change: an id, a severity (blocker, major, minor
-      or nit), a location, a claim, evidence and a suggested fix. A round lists the findings
-      still open.
+      One problem a review round raises about a change or an artefact: an id, a severity
+      (blocker, major, minor or nit), a location, a claim, evidence and a suggested fix, and in
+      an artefact review optionally a route, the stage it goes back to. A round lists the
+      findings still open.
     kind: "project"
-    see: ["review round"]
+    see: ["review round", "route back"]
     refs: [".mintswarm/stages/review.md"]
 
   - term: "address round"
@@ -2389,3 +2390,97 @@ terms:
     kind: "project"
     see: ["frame", "pass"]
     refs: ["docs/architecture/pipelines.md#64-loops-and-termination"]
+
+  - term: "pipeline run"
+    definition: >-
+      One pass of a work item through one pipeline, pinned to the definitions and the compiled
+      program it started with, from its admission by a trigger to its final outcome.
+    kind: "project"
+    see: ["pipeline", "trigger", "work item", "run fence"]
+    not: ["stage run"]
+    refs: ["docs/architecture/pipelines.md#semantics"]
+    symbols: ["RunId"]
+
+  - term: "run fence"
+    aliases: ["ownership fence"]
+    definition: >-
+      The ownership key, pipeline run and lease epoch that every write a run makes to the
+      engine's state carries. Each grant of the key raises the epoch, so a fence from an earlier
+      grant never matches again.
+    kind: "project"
+    see: ["pipeline run"]
+    not: ["fence"]
+    refs: ["docs/architecture/job-queue.md#the-postgres-store"]
+    symbols: ["RunFence"]
+
+  - term: "locked transaction"
+    definition: >-
+      A database transaction of the control plane that holds the job queue's advisory lock from
+      before its first read or write to its end, and stamps its writes with one clock reading.
+    kind: "project"
+    see: ["job queue", "lock-free read"]
+    refs: ["docs/architecture/job-queue.md#the-postgres-store"]
+    symbols: ["LockedTx"]
+
+  - term: "pin"
+    aliases: ["pins"]
+    definition: >-
+      One of the commits that every job of a work item reads at: a base per code repository, the
+      definitions commit and the settings commit. The item's entry job takes them all together
+      and stores with them one row per file or document it read at them and the sha256 of the
+      program compiled from them.
+    kind: "project"
+    see: ["work item", "factory definitions", "factory settings"]
+    not: ["memory pin"]
+    refs: ["docs/architecture/projects.md#pins"]
+    symbols: ["ItemPins", "PgPins"]
+
+  - term: "artefact review"
+    definition: >-
+      A review round over a plan, a design or a decomposition before it goes to a person, run by
+      the read-only review stage of that artefact kind.
+    kind: "project"
+    see: ["review round", "review cap", "finding"]
+
+  - term: "route back"
+    definition: >-
+      The verdict of an artefact review with a finding that needs a decision an earlier answer
+      does not cover: the finding's route names the stage that missed it, which then raises the
+      question or shows how the answers given resolve it.
+    kind: "project"
+    see: ["artefact review", "finding"]
+
+  - term: "outcome"
+    definition: >-
+      The name an action's completed invocation ends with, one of the action's known outcomes,
+      which the call site's routing maps to what runs next. It has a meaning only when the
+      invocation's status is complete.
+    kind: "project"
+    see: ["call site", "pipeline"]
+    refs: ["docs/architecture/pipelines.md#61-actions-and-results"]
+
+  - term: "human action"
+    definition: >-
+      An action of a pipeline definition that waits for a person, declaring who may answer and
+      what they are asked. A call of one is a human call, which an interaction job carries.
+    kind: "project"
+    see: ["interaction job", "call site", "outcome"]
+    refs: ["docs/architecture/pipelines.md#action-kinds"]
+
+  - term: "approving outcome"
+    definition: >-
+      An outcome that approves what was judged: one a human action lists under approves, or
+      above_threshold of a check_verdict call.
+    kind: "project"
+    see: ["outcome", "human action"]
+    refs: ["docs/architecture/pipelines.md#action-kinds"]
+
+  - term: "pipeline pack"
+    definition: >-
+      A versioned set of pipeline definitions, with the fragments, templates and schemas they
+      reference, that a project imports. mintswarm's own is still local, in
+      .mintswarm/pipelines.
+    kind: "project"
+    see: ["pipeline"]
+    not: ["pack"]
+    refs: ["docs/architecture/pipelines.md#location-includes-and-overrides"]

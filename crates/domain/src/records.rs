@@ -11,6 +11,7 @@ use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{IssueNumber, PrNumber, RevId};
+use crate::review::Severity;
 
 /// A JSON value that keeps its object keys in order and its integers apart from its floats.
 ///
@@ -172,6 +173,35 @@ pub struct ReviewCaps {
     pub decomposition: u32,
     /// `pipeline.review.max_rounds`.
     pub code: u32,
+}
+
+/// `pipeline.clear`: the lowest finding severity that must be cleared before a reviewed item is
+/// ready. The order is the rank, heaviest first, as [`Severity`]'s is.
+///
+/// Absent means major; whoever needs it reads it from the config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReviewClear {
+    /// Only blockers.
+    Blocker,
+    /// Blockers and majors; the default.
+    Major,
+    /// Everything but nits.
+    Minor,
+    /// Every finding.
+    Nit,
+}
+
+impl ReviewClear {
+    /// Whether a finding of `severity` must be cleared: it is at or above this threshold, by rank.
+    pub fn must_clear(self, severity: Severity) -> bool {
+        let lowest = match self {
+            Self::Blocker => Severity::Blocker,
+            Self::Major => Severity::Major,
+            Self::Minor => Severity::Minor,
+            Self::Nit => Severity::Nit,
+        };
+        severity <= lowest
+    }
 }
 
 /// An approval mode, as `pipeline.plan.approval.mode` and `pipeline.landing.mode` name it.

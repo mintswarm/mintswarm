@@ -26,6 +26,7 @@ use mintswarm_core::queue::{
     DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedBudget, ListedDirectives, ListedJob,
     ListedJobs, ListedRuns, PgJobQueueError, RunQuery, RunRow,
 };
+use mintswarm_core::runs::{LogPage, LogQuery, PgRunsError, ReviewLogReads};
 use mintswarm_core::testing::item_dag::{PROJECT, full_row, key, project_view};
 use mintswarm_core::warnings::{OpenDrift, OpenOutage, OpenWarnings, WarningReads, WarningsError};
 use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectAdmission};
@@ -1278,6 +1279,21 @@ impl WarningReads for FakeJobs {
             known: true,
             ..self.warnings.lock().unwrap().clone()
         })
+    }
+}
+
+/// The review log is read over its own fake in `tests/review_log.rs`; this one knows the projects
+/// only.
+impl ReviewLogReads for FakeJobs {
+    async fn review_log(&self, query: &LogQuery) -> Result<LogPage, PgRunsError> {
+        Ok(LogPage {
+            known: self.state.lock().unwrap().0.contains(&query.project.0),
+            ..LogPage::default()
+        })
+    }
+
+    async fn stored_document(&self, _sha256: &str) -> Result<Option<Vec<u8>>, PgRunsError> {
+        Ok(None)
     }
 }
 

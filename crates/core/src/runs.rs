@@ -1,8 +1,8 @@
 //! The pipeline engine's state in Postgres (design #952 §8.3): its runs, their frames, the
 //! frames' counters, the runs' revisions, the resources they hold, the PR limits, the
 //! subjects' ownership and the events pending on an owned subject, and a ninth table beside
-//! design §8.3, the runs' recorded results. Nothing reads these tables live yet; the engine puts
-//! them into use.
+//! design §8.3, the runs' recorded results. Only the Control API's review log reads them live
+//! (`runs/log.rs`), and it is empty until the engine writes them.
 //!
 //! - **The lock.** Every write of [`PgRuns`] runs in a locked transaction of the job queue,
 //!   under `JOB_QUEUE_LOCK_KEY`, and stamps its times with the plane's clock the transaction
@@ -47,6 +47,7 @@
 //! The limit check against a group's `max`, ownership yield and hand-back, and pruning are not
 //! here.
 
+mod log;
 mod sql;
 #[cfg_attr(
     not(all(test, feature = "pg-tests")),
@@ -71,6 +72,8 @@ use uuid::Uuid;
 
 use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, Snapshot, TxError, TxFailure};
 use crate::watch;
+
+pub use log::{LogBody, LogEntry, LogKind, LogPage, LogQuery, ReviewLogReads, StoredDocument};
 
 /// A pipeline run's id, a UUIDv7.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -785,7 +788,7 @@ fn summary(data: &DataFrontmatter) -> Option<Value> {
 }
 
 /// Whether `commit` is a full commit id: 40 or 64 lower-case hex characters.
-fn is_full_commit(commit: &str) -> bool {
+pub(crate) fn is_full_commit(commit: &str) -> bool {
     matches!(commit.len(), 40 | 64)
         && commit
             .bytes()
