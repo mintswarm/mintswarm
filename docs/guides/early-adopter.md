@@ -363,13 +363,13 @@ decision_tracker: acme--widgets
   - `tracker.actions.merge.apps`: your keeper's slug. `mintswarm-server tool land` acts only as a keeper whose slug is listed there;
   - `tracker.actions.merge.required_checks`: the keeper checks, check runs by your keeper, that must succeed for a merge (mintswarm's own config lists `mintswarm/cla`). It is optional, empty when absent, and no other row may hold it;
   - `pipeline.reviewers`: your default reviewers;
-  - `pipeline.non_production`, `pipeline.plan.approval.require_human.paths` and `pipeline.landing.require_human.paths`: globs for your own tests, lockfiles and sensitive paths. The floors record a match with `require_human`, and the judged skills waive it;
+  - `pipeline.non_production`, `pipeline.plan.approval.require_human.paths` and `pipeline.landing.require_human.paths`: globs for your own tests, lockfiles and sensitive paths. The floors record a match with `require_human`. The judged plan check waives a plan's match; a judged landing waives only the rules your `pipeline.landing.waived_floor_rules` lists, such as `require-human-paths`, and none when the key is absent;
 - **Drop** `contributions` and `tenets`: they are mintswarm's CLA and its own tenet packs.
 - **Choose the modes.** `pipeline.plan.approval.mode` and `pipeline.landing.mode` take `human`, `shadow`, `judged` or `dangerously-auto`; start with `human`, where a person approves every plan and PR.
 - **Choose your own settings** where the reference holds mintswarm's:
   - `pipeline.clear`, the lowest severity of review finding that must be cleared before a PR is ready: `blocker`, `major`, `minor` or `nit` (the reference has `nit`; the example `major`, the default when absent);
   - `pipeline.gates.tests`, the name of your test kind (the reference's `selftests`; the example's `unit`). Only `none` forces plan approval;
-  - `pipeline.plan.approval.limits` for your own sizes. The plan floor records a plan over a limit, and the judged skills waive it. Drop `limits_by_component`, which names mintswarm's components, or key it by your own;
+  - `pipeline.plan.approval.limits` for your own sizes. The plan floor records a plan over a limit, and the judged plan check waives it. Drop `limits_by_component`, which names mintswarm's components, or key it by your own;
   - `tracker.fields.size.options`: keep `XS` to `4XL`. The reference's `Low`, `Medium` and `High` entries (`write: false`) are options a person may choose that mintswarm reads as a range but never writes; keep them only if your `Effort` field has those options.
 
 A config for a TypeScript service:
