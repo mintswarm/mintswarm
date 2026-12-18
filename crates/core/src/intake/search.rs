@@ -37,9 +37,10 @@ pub(crate) struct TicketFilter {
 pub(super) enum Components {
     /// No components filter: every row.
     Any,
-    /// The rows that carry any of these labels: each non-empty name under the project's
-    /// `tracker.components` pattern, compared exactly; none when the settings have no pattern,
-    /// so the filter matches nothing.
+    /// The rows that carry any of these labels: each name of the project config's `components`
+    /// under its `tracker.components` pattern, compared exactly. A name the config does not
+    /// have gives no label, and none do when the settings have no pattern, so such a filter
+    /// matches nothing.
     Labels(Vec<String>),
     /// A components filter the project's settings, not loaded yet, cannot resolve.
     Unavailable,
@@ -57,7 +58,7 @@ impl Components {
         Self::Labels(match &settings.components {
             Some(pattern) => names
                 .iter()
-                .filter(|name| !name.is_empty())
+                .filter(|name| settings.component_names.contains(name.as_str()))
                 .map(|name| format!("{}{name}{}", pattern.prefix, pattern.suffix))
                 .collect(),
             None => Vec::new(),

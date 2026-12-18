@@ -2,10 +2,10 @@
 //! full rows of the project's tracker repository whose title or short title holds it, whatever
 //! the case, and never a stub or a row of another repository; the kind, state, open and
 //! components filters combine with AND and their values with OR; components are compared
-//! exactly under the project's label pattern and need its settings only when given; paging
-//! serves every match once, rows without an update time included, while rows are inserted
-//! between pages; and a foreign or malformed token, an unknown project and a malformed request
-//! are refused with their reasons.
+//! exactly under the project's label pattern, only for names its config has, and need its
+//! settings only when given; paging serves every match once, rows without an update time
+//! included, while rows are inserted between pages; and a foreign or malformed token, an unknown
+//! project and a malformed request are refused with their reasons.
 //!
 //! Every test sets up its own database. Runs only with `--features pg-tests` and a local Postgres
 //! or container image.
@@ -500,7 +500,7 @@ async fn components_match_exactly_need_the_settings_only_when_given_and_match_no
     };
     for (names, expected) in [
         (&["core"][..], vec![3, 1]),
-        (&["Core"][..], vec![6]),
+        (&["Core"][..], vec![]),
         (&["CORE"][..], vec![]),
         (&["nope"][..], vec![]),
         (&[""][..], vec![]),
@@ -512,6 +512,22 @@ async fn components_match_exactly_need_the_settings_only_when_given_and_match_no
             "{names:?}"
         );
     }
+
+    write(
+        &admin,
+        &[Node {
+            title: Some("Stale"),
+            labels: &["component:gone"],
+            updated: Some(8),
+            ..node(8)
+        }],
+    )
+    .await;
+    assert_eq!(
+        numbers(&service, &components(PROJECT, &["gone"])).await,
+        Vec::<u64>::new(),
+        "a label of a name the config does not have is not matched"
+    );
 
     write(
         &admin,
