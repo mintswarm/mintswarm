@@ -1,0 +1,177 @@
+//! The seam a submitted ticket is filed through: [`TicketFiler`] files an issue with no parent
+//! and adds labels to one, on top of the issue, link and listing capabilities a resumed filing
+//! reads with, and tells a create refused outright from one that may have landed.
+//! [`TicketFilers`] gives a project's filer.
+//!
+//! [`KeeperFilers`] files as the keeper, in each project's tracked repository, through a
+//! [`KeeperClient`] built on the keeper's shared token client; the fake tracker is the other
+//! filer, for tests.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+
+use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::tracker::{Issue, Issues, Links, Login, SubItem, TrackerBase};
+use mintswarm_github::{Kinds, RetryPolicy, TokenClient, WriteError};
+
+use crate::keeper_client::{KeeperClient, KeeperError};
+use crate::tracker::Listing;
+use crate::tracker::github::GitHubTrackerError;
+
+/// A tracker a submitted ticket is filed in.
+pub trait TicketFiler: Issues + Links + Listing<Error = <Self as TrackerBase>::Error> {
+    /// Files `item` with its kind's type and its labels and no parent, checks the tracker's
+    /// answer holds them, and answers the issue with its new number.
+    fn create_item(
+        &self,
+        item: SubItem,
+    ) -> impl Future<Output = Result<Issue, <Self as TrackerBase>::Error>> + Send;
+
+    /// Adds `labels` to the existing `issue`, which keeps its other labels, and answers the
+    /// labels it then carries.
+    fn add_labels(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> impl Future<Output = Result<Vec<String>, <Self as TrackerBase>::Error>> + Send;
+
+    /// Whether a write that failed with `error` was refused outright: the tracker answered it
+    /// and nothing was written, so no later attempt of it can have landed. A rate limit, a
+    /// transport failure and a write whose fate is unknown are not.
+    fn refused_outright(error: &<Self as TrackerBase>::Error) -> bool;
+}
+
+/// The filers of the projects the plane knows.
+pub trait TicketFilers: Send + Sync {
+    /// The filer each project's tickets are filed through.
+    type Filer: TicketFiler;
+
+    /// The filer of `project`'s tracked repository, mapping issue kinds by `kinds`; `None` when
+    /// there is no keeper, or the project has no tracked repository.
+    fn filer(
+        &self,
+        project: &ProjectId,
+        kinds: Kinds,
+    ) -> Result<Option<Arc<Self::Filer>>, <Self::Filer as TrackerBase>::Error>;
+}
+
+/// The keeper's filers: a [`KeeperClient`] per call, on the keeper's shared token client, for
+/// the project's tracked repository.
+#[derive(Debug, Clone)]
+pub struct KeeperFilers {
+    keeper: Option<Keeper>,
+    api_base: String,
+    retry: RetryPolicy,
+    /// Each project's tracked repository, `owner/name`.
+    repositories: BTreeMap<ProjectId, String>,
+}
+
+/// The keeper's shared token client and identity.
+#[derive(Debug, Clone)]
+struct Keeper {
+    tokens: Arc<TokenClient>,
+    app_id: u64,
+    /// The keeper's bot login.
+    bot: Login,
+    /// The keeper's bot login, then the bees'.
+    own_logins: Vec<Login>,
+}
+
+impl KeeperFilers {
+    /// Filers on the API at `api_base`, retrying with `retry`, for the projects `repositories`
+    /// names, each with its tracked repository as `owner/name`. They have no keeper until
+    /// [`with_keeper`](Self::with_keeper) gives one, so every filer is `None`.
+    pub fn new(
+        api_base: impl Into<String>,
+        retry: RetryPolicy,
+        repositories: BTreeMap<ProjectId, String>,
+    ) -> Self {
+        Self {
+            keeper: None,
+            api_base: api_base.into(),
+            retry,
+            repositories,
+        }
+    }
+
+    /// The filers filing as the keeper App `app_id`, minting with `tokens`, whose bot login is
+    /// `bot`; the bot and then `bees` are the own logins a release removes.
+    #[must_use]
+    pub fn with_keeper(
+        mut self,
+        tokens: Arc<TokenClient>,
+        app_id: u64,
+        bot: Login,
+        bees: Vec<Login>,
+    ) -> Self {
+        let own_logins = std::iter::once(bot.clone()).chain(bees).collect();
+        self.keeper = Some(Keeper {
+            tokens,
+            app_id,
+            bot,
+            own_logins,
+        });
+        self
+    }
+}
+
+impl TicketFilers for KeeperFilers {
+    type Filer = KeeperClient;
+
+    /// A new client for the project's repository, split at its first `/`; a repository with no
+    /// `/` is refused by the name check as [`KeeperError::Client`].
+    fn filer(
+        &self,
+        project: &ProjectId,
+        kinds: Kinds,
+    ) -> Result<Option<Arc<KeeperClient>>, KeeperError> {
+        let (Some(keeper), Some(repository)) = (&self.keeper, self.repositories.get(project))
+        else {
+            return Ok(None);
+        };
+        let (owner, repo) = repository.split_once('/').unwrap_or((repository, ""));
+        let client = KeeperClient::with_tokens(
+            owner,
+            repo,
+            &self.api_base,
+            self.retry,
+            Arc::clone(&keeper.tokens),
+            keeper.app_id,
+            keeper.bot.clone(),
+            keeper.own_logins.clone(),
+        )?
+        .with_kinds(kinds)?;
+        Ok(Some(Arc::new(client)))
+    }
+}
+
+impl TicketFiler for KeeperClient {
+    async fn create_item(&self, item: SubItem) -> Result<Issue, KeeperError> {
+        KeeperClient::create_item(self, item).await
+    }
+
+    async fn add_labels(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<Vec<String>, KeeperError> {
+        KeeperClient::add_labels(self, issue, labels).await
+    }
+
+    /// True for a write GitHub refused with a 403 that is not a rate limit, a 404, or another
+    /// 4xx status but 429.
+    fn refused_outright(error: &KeeperError) -> bool {
+        let write = match error {
+            KeeperError::Tracker(GitHubTrackerError::Write(write)) | KeeperError::Labels(write) => {
+                write
+            }
+            _ => return false,
+        };
+        match write {
+            WriteError::Refused { .. } | WriteError::NotFound { .. } => true,
+            WriteError::Status { status, .. } => (400..500).contains(status) && *status != 429,
+            _ => false,
+        }
+    }
+}
