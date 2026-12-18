@@ -130,9 +130,7 @@ function write<I extends DescMessage, O extends DescMessage>(
           }
         }
       }
-      return failedResult(
-        `${errorLine({ kind: "thrown", error: failure })} [request_id ${id}]`,
-      );
+      return failedResult(`${errorLine({ kind: "thrown", error: failure })} [request_id ${id}]`);
     },
   };
 }
