@@ -11,11 +11,13 @@
 //! - **<id>** · `<severity>` · `<location>`: <claim>
 //!   - Evidence: <evidence>
 //!   - Fix: <suggested_fix>
+//!   - Route: `<route>`
 //! ```
 //!
 //! - there is one bullet per finding, in the order the list holds them;
 //! - every text is [`inert`]: on one line, its backticks turned to `'`;
-//! - the severity is its serde name, such as `blocker`.
+//! - the severity is its serde name, such as `blocker`;
+//! - the Route line is there only when the finding has a route, its serde name, such as `analysis`.
 //!
 //! With an empty list, or a failed review that left it out:
 //!
@@ -59,8 +61,11 @@ pub fn bullets(findings: &[Finding]) -> String {
     findings
         .iter()
         .map(|finding| {
+            let route = finding.route.map_or_else(String::new, |route| {
+                format!("  - Route: `{}`\n", route.as_str())
+            });
             format!(
-                "- **{}** · `{}` · `{}`: {}\n  - Evidence: {}\n  - Fix: {}\n",
+                "- **{}** · `{}` · `{}`: {}\n  - Evidence: {}\n  - Fix: {}\n{route}",
                 inert(&finding.id),
                 finding.severity.as_str(),
                 inert(&finding.location),

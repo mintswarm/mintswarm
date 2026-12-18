@@ -13,6 +13,7 @@ import {
   ListItemsResponseSchema,
   ListPullsResponseSchema,
   ListJobsResponseSchema,
+  ListReviewLogResponseSchema,
   ListStageRunsResponseSchema,
   ListWarningsResponseSchema,
   ObserveService,
@@ -25,6 +26,7 @@ import {
   PullSchema,
   WarningKind,
 } from "@gen/mintswarm/control/v1/resources_pb";
+import { FindingSeverity, ResponseKind, ReviewVerdict } from "@gen/mintswarm/runner/v1/artefact_pb";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -204,6 +206,79 @@ const CASES: Record<string, ToolCase> = {
       }),
     },
   },
+  list_review_log: {
+    method: "listReviewLog",
+    args: {
+      project: "mintswarm",
+      item: 1896,
+      kinds: ["REVIEW_LOG_ENTRY_KIND_REVIEW", "REVIEW_LOG_ENTRY_KIND_CAP_DECISION"],
+      judged_kinds: ["pr_diff"],
+      passed: false,
+      recorded_after: "2026-12-01T00:00:00Z",
+      view: "REVIEW_LOG_VIEW_FULL",
+      page_size: 5,
+    },
+    answer: {
+      value: create(ListReviewLogResponseSchema, {
+        entries: [
+          {
+            entry: "01930000-0000-7000-8000-000000000002",
+            project: "mintswarm",
+            item: 1896n,
+            run: "01930000-0000-7000-8000-111100000000",
+            pipeline: "implement",
+            callPath: "root/5/cap",
+            round: 2,
+            job: "43",
+            recordedAt: { seconds: 1_797_000_100n },
+            body: {
+              case: "capDecision",
+              value: {
+                outcome: "accept",
+                person: "zmij",
+                reviewEntry: "01930000-0000-7000-8000-000000000001",
+              },
+            },
+          },
+          {
+            entry: "01930000-0000-7000-8000-000000000001",
+            project: "mintswarm",
+            item: 1896n,
+            run: "01930000-0000-7000-8000-111100000000",
+            pipeline: "implement",
+            callPath: "root/2/review",
+            round: 2,
+            judged: { kind: "pr_diff", revision: "0123456789abcdef0123456789abcdef01234567" },
+            job: "41",
+            attempt: "a-1",
+            recordedAt: { seconds: 1_797_000_000n },
+            body: {
+              case: "review",
+              value: {
+                verdict: ReviewVerdict.CHANGES_REQUIRED,
+                counts: { major: 1 },
+                findings: [
+                  {
+                    id: { text: "F1", originalLength: 2 },
+                    severity: FindingSeverity.MAJOR,
+                    location: { text: "a.rs", originalLength: 4 },
+                    claim: { text: "A claim.", originalLength: 8 },
+                    evidence: { text: "Some evidence.", originalLength: 14 },
+                    suggestedFix: { text: "A fix.", originalLength: 6 },
+                    answer: {
+                      response: ResponseKind.DISPUTED,
+                      detail: { text: "It holds.", originalLength: 9 },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        ],
+        nextPageToken: "t2",
+      }),
+    },
+  },
 };
 
 describe("the console MCP against a scripted ObserveService", () => {
@@ -241,7 +316,7 @@ describe("the console MCP against a scripted ObserveService", () => {
   it("lists the observe tools and the directive tools, each with an object input schema", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).sort()).toEqual(
-      [...Object.keys(CASES), "tail_events", ...DIRECTIVE_TOOL_NAMES].sort(),
+      [...Object.keys(CASES), "tail_events", "get_event", ...DIRECTIVE_TOOL_NAMES].sort(),
     );
     for (const tool of tools) {
       expect(tool.inputSchema.type).toBe("object");

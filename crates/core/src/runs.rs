@@ -1,15 +1,23 @@
 //! The pipeline engine's state in Postgres (design #952 §8.3): its runs, their frames, the
 //! frames' counters, the runs' revisions, the resources they hold, the PR limits, the
-//! subjects' ownership and the events pending on an owned subject. Nothing reads these tables
-//! live yet; the engine puts them into use.
+//! subjects' ownership and the events pending on an owned subject. Only the Control API's review
+//! log reads them live (`runs/log.rs`), and it is empty until the engine writes them.
 //!
-//! - **The lock.** Every write of [`PgRuns`] is one locked transaction of the job queue, under
-//!   `JOB_QUEUE_LOCK_KEY`, and stamps its times with the plane's clock the transaction kept.
-//!   Every read is one read-only snapshot without the lock. Every statement is in
-//!   `runs/sql.rs`.
-//! - **Ids.** Run, frame and resource ids are UUIDv7s minted here. A pending event's id is
-//!   [`watch::next_id`] of the newest stored one, read in the same locked transaction, so
-//!   pending events sort oldest first by id even when the clock steps back.
+//! - **The lock.** Every write of [`PgRuns`] runs in a locked transaction of the job queue,
+//!   under `JOB_QUEUE_LOCK_KEY`, and stamps its times with the plane's clock the transaction
+//!   kept. A public method takes a transaction of its own. Its `_in` form takes the caller's
+//!   `LockedTx`, and the caller passes every error to `LockedTx::finish`, which rolls back. A
+//!   public read is one read-only snapshot without the lock. The six forms in
+//!   `runs/transaction.rs` read in the caller's locked transaction and see its writes. Every
+//!   statement is in `runs/sql.rs`.
+//! - **Ids.** Run, frame and resource ids are UUIDv7s minted here. A pending event's id and a
+//!   revision's are [`watch::next_id`] of the newest stored one of their kind, read in the same
+//!   locked transaction, so each sorts in commit order by id even when the clock steps back.
+//! - **Revision facts.** A revision is written with its [`RevisionFacts`], which never change:
+//!   what produced it, what it judged, the revision it refers to, given by key, and its
+//!   document's data kind, with a summary for a `review_result`, a `gate_report` and an
+//!   `approval_record`. The reference is looked up in the write's own transaction and ends at the
+//!   original of a copy, so a stored one never names a copy.
 //! - **Ownership.** A subject's group ([`OwnerKey`]) is owned by at most one run. [`PgRuns::admit`]
 //!   inserts a run and grants it the free owner row, raising the row's lease epoch by one; the
 //!   row is kept across [`PgRuns::release`], so the epoch only grows.
@@ -18,28 +26,43 @@
 //!   the owner row no longer matches is [`PgRunsError::Fenced`], and a row the run may not
 //!   write or that is not there is [`PgRunsError::NotFound`]. Either rolls back.
 //! - **Resources.** A run writes the resources a frame of it owns, and those its work item
-//!   owns, whichever run created them, and moves them to a frame of it, an interaction job or
-//!   the work item. Writes from outside any run, the cancel path's rewind and an interaction's
-//!   release, are the engine's (#1250, #1253).
+//!   owns, whichever run created them: it moves them to a frame of it, an interaction job or
+//!   the work item, and retires them, which deletes their rows. It also moves a resource it
+//!   created from an interaction to a frame of it. Writes after a run has ended, the cancel
+//!   path's rewind and an interaction's release, are the engine's (#1250, #1253).
 //! - **Uninterpreted values.** Held resets, a run's trigger subject, a resource and a pending
 //!   event are JSON the store keeps as it was given.
 //!
 //! The limit check against a group's `max`, ownership yield and hand-back, and pruning are not
 //! here.
 
+mod log;
 mod sql;
+#[cfg_attr(
+    not(all(test, feature = "pg-tests")),
+    expect(
+        dead_code,
+        reason = "only the tests read in a caller's transaction until #1944 lands"
+    )
+)]
+mod transaction;
+#[cfg(all(test, feature = "pg-tests"))]
+mod transaction_test;
 
 use std::time::SystemTime;
 
 use deadpool_postgres::PoolError;
-use mintswarm_domain::ids::{IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
-use serde_json::Value;
+use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
+use mintswarm_domain::{ArtefactKind, DataFrontmatter, Finding, Severity};
+use serde_json::{Value, json};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
 use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, Snapshot, TxError, TxFailure};
 use crate::watch;
+
+pub use log::{LogBody, LogEntry, LogKind, LogPage, LogQuery, ReviewLogReads, StoredDocument};
 
 /// A pipeline run's id, a UUIDv7.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -52,6 +75,10 @@ pub struct FrameId(pub Uuid);
 /// A resource's id, a UUIDv7.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ResourceId(pub Uuid);
+
+/// A revision's id, a UUIDv7 that sorts after every revision recorded before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RevisionId(pub Uuid);
 
 /// The kind of subject a run owns or a limit counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -251,11 +278,106 @@ pub struct NewRevision {
     pub validity: Validity,
 }
 
+/// A revision named by its run and key, since a writer knows no id of one not stored yet.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RevisionRef {
+    /// Its run.
+    pub run: RunId,
+    /// Its key within the run.
+    pub key: RevisionKey,
+}
+
+/// What a round judged: an artefact's kind and sha256, or a pull request's diff and commit.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct JudgedRevision {
+    /// The kind judged, such as `plan` or `pr_diff`.
+    pub kind: String,
+    /// The revision judged: a sha256 or a commit.
+    pub revision: String,
+}
+
+/// What a produced revision judged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Judged {
+    /// Nothing.
+    #[default]
+    Nothing,
+    /// This revision.
+    Revision(JudgedRevision),
+    /// What the revision in `responds_to` judged; nothing when there is none.
+    AsReferred,
+}
+
+/// What is stored of a produced revision's document.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum DocumentFacts {
+    /// It has no data kind.
+    #[default]
+    None,
+    /// Its data kind alone, for a document the writer did not open: a data-only kind that has no
+    /// summary.
+    Kind(ArtefactKind),
+    /// Its data, as `mintswarm_rules::frontmatter::read_data_document` reads it. A
+    /// `review_result`, a `gate_report` and an `approval_record` are stored with a summary.
+    Read(Box<DataFrontmatter>),
+}
+
+/// The facts of a revision a job produced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProducedFacts {
+    /// The job whose result produced it, an interaction job for a human call.
+    pub job: JobId,
+    /// The attempt that produced it; `None` for a human call.
+    pub attempt: Option<AttemptId>,
+    /// Whether the call was made because a review's loop ran out.
+    pub at_review_cap: bool,
+    /// What it judged. Not read for a `gate_report`, which judged the pull request's diff at its
+    /// own commit.
+    pub judged: Judged,
+    /// The review it responds to.
+    pub responds_to: Option<RevisionRef>,
+    /// Its document.
+    pub document: DocumentFacts,
+}
+
+/// The facts recorded with a revision, which never change.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum RevisionFacts {
+    /// None.
+    #[default]
+    Unset,
+    /// Those of a revision a job produced.
+    Produced(ProducedFacts),
+    /// Those of a copy, which no job produces: a sequence's declared output that maps a nested
+    /// one. Its data kind and summary are its original's.
+    Copy {
+        /// The revision copied, itself a copy or not.
+        of: RevisionRef,
+    },
+}
+
 /// A stored revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevisionRow {
+    /// Its id.
+    pub id: RevisionId,
     /// What was recorded.
     pub revision: NewRevision,
+    /// The data kind of its document.
+    pub data_kind: Option<ArtefactKind>,
+    /// The job that produced it; `None` for a copy.
+    pub job: Option<JobId>,
+    /// The attempt that produced it; `None` for a human call and a copy.
+    pub attempt: Option<AttemptId>,
+    /// Whether the producing call was made because a review's loop ran out.
+    pub at_review_cap: bool,
+    /// What it judged.
+    pub judged: Option<JudgedRevision>,
+    /// The review it responds to, or the original of a copy; never a copy.
+    pub refers_to: Option<RevisionId>,
+    /// The values kept of its document, set exactly for a `review_result`, a `gate_report` and an
+    /// `approval_record`.
+    pub summary: Option<Value>,
     /// When it was recorded.
     pub recorded_at: SystemTime,
 }
@@ -357,16 +479,18 @@ pub enum PgRunsError {
     /// The fence's run does not own its key at its epoch.
     #[error("the run's ownership fence is stale")]
     Fenced,
-    /// The row written is not there, or is not the fenced run's to write, or the run ended
-    /// already and is ended again.
-    #[error("the row written is not there or not the run's")]
+    /// The row written or retired is not there, or is not the fenced run's to write or retire, or
+    /// the run ended already and is ended again, or the revision a new one refers to is not there.
+    #[error(
+        "the row written is not there or not the run's, or the revision it refers to is not there"
+    )]
     NotFound,
     /// The owner key given to `admit` is not the run's: another project's, or a work item key
     /// naming another issue.
     #[error("the owner key is not the run's subject")]
     KeyMismatch,
-    /// No pending event id follows the newest one.
-    #[error("cannot make a pending event id: {0}")]
+    /// No pending event or revision id follows the newest one.
+    #[error("cannot make an id that follows the newest one: {0}")]
     Id(String),
 }
 
@@ -502,6 +626,67 @@ fn validity(name: &str) -> Result<Validity, PgRunsError> {
     }
 }
 
+/// A job's id as its `bigint` key.
+fn job_key(job: &JobId, what: &str) -> Result<i64, PgRunsError> {
+    job.0
+        .parse()
+        .map_err(|_| out_of_range(format!("{what} {:?}", job.0)))
+}
+
+/// The data kind of a stored name.
+fn data_kind(name: &str) -> Result<ArtefactKind, PgRunsError> {
+    ArtefactKind::ALL
+        .into_iter()
+        .find(|kind| kind.is_data_only() && kind.as_str() == name)
+        .ok_or_else(|| out_of_range(format!("data kind {name:?}")))
+}
+
+/// Whether revisions of data kind `kind` are stored with a summary.
+fn has_summary(kind: ArtefactKind) -> bool {
+    matches!(
+        kind,
+        ArtefactKind::ReviewResult | ArtefactKind::GateReport | ArtefactKind::ApprovalRecord
+    )
+}
+
+/// The values stored of a document's data, for a kind [`has_summary`] names.
+fn summary(data: &DataFrontmatter) -> Option<Value> {
+    match data {
+        DataFrontmatter::ReviewResult(review) => {
+            let count = |severity: Severity| {
+                let of = |finding: &&Finding| finding.severity == severity;
+                review.findings.iter().filter(of).count()
+            };
+            Some(json!({
+                "verdict": review.verdict,
+                "blocker": count(Severity::Blocker),
+                "major": count(Severity::Major),
+                "minor": count(Severity::Minor),
+                "nit": count(Severity::Nit),
+            }))
+        }
+        DataFrontmatter::GateReport(report) => Some(json!({
+            "verdict": report.verdict,
+            "passed": report.passed,
+            "failed": report.failed,
+            "skipped": report.skipped,
+        })),
+        DataFrontmatter::ApprovalRecord(record) => Some(json!({
+            "outcome": record.outcome,
+            "person": record.person,
+        })),
+        _ => None,
+    }
+}
+
+/// Whether `commit` is a full commit id: 40 or 64 lower-case hex characters.
+pub(crate) fn is_full_commit(commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64)
+        && commit
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// A resource owner as its stored kind, frame and interaction job.
 fn owner_columns(
     owner: &ResourceOwner,
@@ -509,11 +694,7 @@ fn owner_columns(
     Ok(match owner {
         ResourceOwner::Frame(frame) => ("frame", Some(frame.0), None),
         ResourceOwner::Interaction(job) => {
-            let key = job
-                .0
-                .parse()
-                .map_err(|_| out_of_range(format!("interaction job {:?}", job.0)))?;
-            ("interaction", None, Some(key))
+            ("interaction", None, Some(job_key(job, "interaction job")?))
         }
         ResourceOwner::WorkItem => ("work_item", None, None),
     })
@@ -624,6 +805,117 @@ impl<'a> FenceColumns<'a> {
     }
 }
 
+/// A revision key's `pass` beside the fields bound as they are.
+struct KeyOf<'a> {
+    run: Uuid,
+    key: &'a RevisionKey,
+    pass: i32,
+}
+
+/// A revision's facts as its columns, checked before the write's own first statement. What comes
+/// from the revision referred to is filled in by [`FactColumns::take_over`].
+#[derive(Default)]
+struct FactColumns<'a> {
+    data_kind: Option<String>,
+    job: Option<i64>,
+    attempt: Option<&'a str>,
+    at_review_cap: bool,
+    judged_kind: Option<String>,
+    judged_revision: Option<String>,
+    summary: Option<String>,
+    /// The revision referred to, to look up.
+    reference: Option<KeyOf<'a>>,
+    /// Whether the judged revision is the referred one's.
+    judged_as_referred: bool,
+    /// Whether the data kind and the summary are the referred one's.
+    copy: bool,
+}
+
+impl<'a> FactColumns<'a> {
+    fn of(facts: &'a RevisionFacts) -> Result<Self, PgRunsError> {
+        match facts {
+            RevisionFacts::Unset => Ok(Self::default()),
+            RevisionFacts::Copy { of } => Ok(Self {
+                reference: Some(KeyOf::of(of)?),
+                copy: true,
+                ..Self::default()
+            }),
+            RevisionFacts::Produced(facts) => Self::produced(facts),
+        }
+    }
+
+    fn produced(facts: &'a ProducedFacts) -> Result<Self, PgRunsError> {
+        let mut columns = Self {
+            job: Some(job_key(&facts.job, "job")?),
+            attempt: facts.attempt.as_ref().map(|attempt| attempt.0.as_str()),
+            at_review_cap: facts.at_review_cap,
+            reference: facts.responds_to.as_ref().map(KeyOf::of).transpose()?,
+            ..Self::default()
+        };
+        match &facts.document {
+            DocumentFacts::None => {}
+            DocumentFacts::Kind(kind) if kind.is_data_only() && !has_summary(*kind) => {
+                columns.data_kind = Some(kind.as_str().to_owned());
+            }
+            DocumentFacts::Kind(kind) if kind.is_data_only() => {
+                return Err(out_of_range(format!(
+                    "a {} document without its data",
+                    kind.as_str()
+                )));
+            }
+            DocumentFacts::Kind(kind) => {
+                return Err(out_of_range(format!("data kind {:?}", kind.as_str())));
+            }
+            DocumentFacts::Read(data) => {
+                columns.data_kind = Some(data.kind().as_str().to_owned());
+                columns.summary = summary(data).as_ref().map(json_text);
+            }
+        }
+        if let DocumentFacts::Read(data) = &facts.document
+            && let DataFrontmatter::GateReport(report) = data.as_ref()
+        {
+            if is_full_commit(&report.commit) {
+                columns.judged_kind = Some("pr_diff".to_owned());
+                columns.judged_revision = Some(report.commit.clone());
+            }
+            return Ok(columns);
+        }
+        match &facts.judged {
+            Judged::Nothing => {}
+            Judged::Revision(judged) => {
+                columns.judged_kind = Some(judged.kind.clone());
+                columns.judged_revision = Some(judged.revision.clone());
+            }
+            Judged::AsReferred => columns.judged_as_referred = true,
+        }
+        Ok(columns)
+    }
+
+    /// Takes over what comes from the revision referred to, a row of `REFERRED_REVISION`, and
+    /// gives its id.
+    fn take_over(&mut self, row: &Row) -> Result<Uuid, PgRunsError> {
+        if self.copy {
+            self.data_kind = get(row, 1)?;
+            self.summary = get(row, 2)?;
+        }
+        if self.judged_as_referred {
+            self.judged_kind = get(row, 3)?;
+            self.judged_revision = get(row, 4)?;
+        }
+        get(row, 0)
+    }
+}
+
+impl<'a> KeyOf<'a> {
+    fn of(reference: &'a RevisionRef) -> Result<Self, PgRunsError> {
+        Ok(Self {
+            run: reference.run.0,
+            key: &reference.key,
+            pass: integer(reference.key.pass, "pass")?,
+        })
+    }
+}
+
 /// Runs the fenced write `text` in `tx`: [`PgRunsError::Fenced`] when the owner did not match,
 /// [`PgRunsError::NotFound`] when the target was not found or not written.
 async fn fenced(
@@ -668,6 +960,41 @@ fn frame_row(row: &Row) -> Result<FrameRow, PgRunsError> {
     })
 }
 
+/// A stored revision.
+fn revision_row(row: &Row) -> Result<RevisionRow, PgRunsError> {
+    let data: Option<String> = get(row, 9)?;
+    let judged_kind: Option<String> = get(row, 13)?;
+    let judged_revision: Option<String> = get(row, 14)?;
+    let summary: Option<String> = get(row, 16)?;
+    Ok(RevisionRow {
+        id: RevisionId(get(row, 8)?),
+        revision: NewRevision {
+            key: RevisionKey {
+                frame: FrameId(get(row, 0)?),
+                call_path: get(row, 1)?,
+                output: get(row, 2)?,
+                pass: natural(get(row, 3)?, "pass")?,
+            },
+            kind: get(row, 4)?,
+            sha256: get(row, 5)?,
+            validity: validity(get(row, 6)?)?,
+        },
+        data_kind: data.as_deref().map(data_kind).transpose()?,
+        job: get::<Option<i64>>(row, 10)?.map(|job| JobId(job.to_string())),
+        attempt: get::<Option<String>>(row, 11)?.map(AttemptId),
+        at_review_cap: get(row, 12)?,
+        judged: judged_kind
+            .zip(judged_revision)
+            .map(|(kind, revision)| JudgedRevision { kind, revision }),
+        refers_to: get::<Option<Uuid>>(row, 15)?.map(RevisionId),
+        summary: summary
+            .as_deref()
+            .map(|text| json_value(text, "summary"))
+            .transpose()?,
+        recorded_at: get(row, 7)?,
+    })
+}
+
 /// A stored run.
 fn run_row(row: &Row) -> Result<RunRow, PgRunsError> {
     let issue: i64 = get(row, 2)?;
@@ -689,6 +1016,45 @@ fn run_row(row: &Row) -> Result<RunRow, PgRunsError> {
         outcome: get(row, 11)?,
         admitted_at: get(row, 12)?,
         ended_at: get(row, 13)?,
+    })
+}
+
+/// A stored owner row.
+fn owner_row(row: &Row) -> Result<OwnerRow, PgRunsError> {
+    let epoch: i64 = get(row, 1)?;
+    Ok(OwnerRow {
+        run: get::<Option<Uuid>>(row, 0)?.map(RunId),
+        epoch: LeaseEpoch(unsigned(epoch, "lease epoch")?),
+        granted_at: get(row, 2)?,
+    })
+}
+
+/// A stored counter.
+fn counter_row(row: &Row) -> Result<Counter, PgRunsError> {
+    Ok(Counter {
+        guarded_call: get(row, 0)?,
+        from: get(row, 1)?,
+        count: natural(get(row, 2)?, "count")?,
+    })
+}
+
+/// A stored resource of the work item of `project` and `issue`.
+fn resource_row(
+    row: &Row,
+    project: &ProjectId,
+    issue: &IssueNumber,
+) -> Result<ResourceRow, PgRunsError> {
+    let value: String = get(row, 3)?;
+    let kind: String = get(row, 4)?;
+    Ok(ResourceRow {
+        id: ResourceId(get(row, 0)?),
+        project: project.clone(),
+        issue: issue.clone(),
+        run: RunId(get(row, 1)?),
+        effect: get(row, 2)?,
+        resource: json_value(&value, "resource")?,
+        owner: resource_owner(&kind, get(row, 5)?, get(row, 6)?)?,
+        created_at: get(row, 7)?,
     })
 }
 
@@ -741,6 +1107,19 @@ impl PgRuns {
         owner: &OwnerKey,
         limit: Option<&LimitKey>,
     ) -> Result<Option<(RunId, RunFence)>, PgRunsError> {
+        self.locked(async |tx| Self::admit_in(tx, run, owner, limit).await)
+            .await
+    }
+
+    /// [`PgRuns::admit`] in the caller's `tx`. `None` means that nothing of the admission was
+    /// written; what the caller wrote before it stays, so a caller that needs the run turns
+    /// `None` into an error.
+    pub(crate) async fn admit_in(
+        tx: &LockedTx,
+        run: &NewRun,
+        owner: &OwnerKey,
+        limit: Option<&LimitKey>,
+    ) -> Result<Option<(RunId, RunFence)>, PgRunsError> {
         if run.project != owner.project
             || (owner.kind == SubjectKind::WorkItem && owner.number != run.issue.0)
         {
@@ -755,76 +1134,72 @@ impl PgRuns {
         let lineage: Vec<Uuid> = run.lineage.iter().map(|run| run.0).collect();
         let origin = run.origin.map(|run| run.0);
         let home = run.home_runner.as_ref().map(|runner| runner.0.as_str());
-        self.locked(async |tx| {
-            let [project, kind, number, group] = key.params();
-            let inserted = tx
-                .query_opt(
-                    sql::INSERT_RUN,
-                    &[
-                        project,
-                        kind,
-                        number,
-                        group,
-                        &id,
-                        &issue,
-                        &run.pipeline,
-                        &run.definitions_digest,
-                        &run.program_sha256,
-                        &trigger_kind,
-                        &subject,
-                        &lineage,
-                        &origin,
-                        &home,
-                    ],
-                )
-                .await?;
-            if inserted.is_none() {
-                return Ok(None);
-            }
-            let granted = tx
-                .query_one(sql::GRANT, &[project, kind, number, group, &id])
-                .await?;
-            let epoch: i64 = get(&granted, 0)?;
-            if let Some(limit) = &limit {
-                tx.execute(sql::RAISE_LIMIT, &limit.params()).await?;
-            }
-            Ok(Some((
-                RunId(id),
-                RunFence {
-                    owner: owner.clone(),
-                    run: RunId(id),
-                    epoch: LeaseEpoch(unsigned(epoch, "lease epoch")?),
-                },
-            )))
-        })
-        .await
+        let [project, kind, number, group] = key.params();
+        let inserted = tx
+            .query_opt(
+                sql::INSERT_RUN,
+                &[
+                    project,
+                    kind,
+                    number,
+                    group,
+                    &id,
+                    &issue,
+                    &run.pipeline,
+                    &run.definitions_digest,
+                    &run.program_sha256,
+                    &trigger_kind,
+                    &subject,
+                    &lineage,
+                    &origin,
+                    &home,
+                ],
+            )
+            .await?;
+        if inserted.is_none() {
+            return Ok(None);
+        }
+        let granted = tx
+            .query_one(sql::GRANT, &[project, kind, number, group, &id])
+            .await?;
+        let epoch: i64 = get(&granted, 0)?;
+        if let Some(limit) = &limit {
+            tx.execute(sql::RAISE_LIMIT, &limit.params()).await?;
+        }
+        Ok(Some((
+            RunId(id),
+            RunFence {
+                owner: owner.clone(),
+                run: RunId(id),
+                epoch: LeaseEpoch(unsigned(epoch, "lease epoch")?),
+            },
+        )))
     }
 
     /// Releases the ownership `fence` holds; the owner row keeps its epoch.
     pub async fn release(&self, fence: &RunFence) -> Result<(), PgRunsError> {
-        let columns = FenceColumns::of(fence)?;
-        self.locked(async |tx| fenced(tx, sql::RELEASE, &columns.with(&[])).await)
+        self.locked(async |tx| Self::release_in(tx, fence).await)
             .await
+    }
+
+    /// [`PgRuns::release`] in the caller's `tx`.
+    pub(crate) async fn release_in(tx: &LockedTx, fence: &RunFence) -> Result<(), PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        fenced(tx, sql::RELEASE, &columns.with(&[])).await
     }
 
     /// The owner row of `key`, or `None` when it was never granted.
     pub async fn owner(&self, key: &OwnerKey) -> Result<Option<OwnerRow>, PgRunsError> {
         let key = KeyColumns::owner(key)?;
         self.snapshot(async |snapshot| {
-            let Some(row) = snapshot
+            snapshot
                 .client()
                 .query_opt(sql::OWNER, &key.params())
                 .await
                 .map_err(PgRunsError::Postgres)?
-            else {
-                return Ok(None);
-            };
-            let epoch: i64 = get(&row, 1)?;
-            Ok(Some(OwnerRow {
-                run: get::<Option<Uuid>>(&row, 0)?.map(RunId),
-                epoch: LeaseEpoch(unsigned(epoch, "lease epoch")?),
-                granted_at: get(&row, 2)?,
-            }))
+                .as_ref()
+                .map(owner_row)
+                .transpose()
         })
         .await
     }
@@ -838,10 +1213,20 @@ impl PgRuns {
         home_runner: Option<&RunnerId>,
         outcome: Option<&str>,
     ) -> Result<(), PgRunsError> {
+        self.locked(async |tx| Self::update_run_in(tx, fence, home_runner, outcome).await)
+            .await
+    }
+
+    /// [`PgRuns::update_run`] in the caller's `tx`.
+    pub(crate) async fn update_run_in(
+        tx: &LockedTx,
+        fence: &RunFence,
+        home_runner: Option<&RunnerId>,
+        outcome: Option<&str>,
+    ) -> Result<(), PgRunsError> {
         let columns = FenceColumns::of(fence)?;
         let home = home_runner.map(|runner| runner.0.as_str());
-        self.locked(async |tx| fenced(tx, sql::UPDATE_RUN, &columns.with(&[&home, &outcome])).await)
-            .await
+        fenced(tx, sql::UPDATE_RUN, &columns.with(&[&home, &outcome])).await
     }
 
     /// Run `run`, or `None` when there is none.
@@ -865,27 +1250,34 @@ impl PgRuns {
         fence: &RunFence,
         frame: &NewFrame,
     ) -> Result<FrameId, PgRunsError> {
+        self.locked(async |tx| Self::insert_frame_in(tx, fence, frame).await)
+            .await
+    }
+
+    /// [`PgRuns::insert_frame`] in the caller's `tx`.
+    pub(crate) async fn insert_frame_in(
+        tx: &LockedTx,
+        fence: &RunFence,
+        frame: &NewFrame,
+    ) -> Result<FrameId, PgRunsError> {
         let columns = FenceColumns::of(fence)?;
         let state = StateColumns::of(&frame.state)?;
         let id = Uuid::now_v7();
         let parent = frame.parent.map(|parent| parent.0);
-        self.locked(async |tx| {
-            fenced(
-                tx,
-                sql::INSERT_FRAME,
-                &columns.with(&[
-                    &id,
-                    &parent,
-                    &frame.call_path,
-                    &state.position,
-                    &state.pass,
-                    &state.pass_targets,
-                    &state.status,
-                    &state.held_resets,
-                ]),
-            )
-            .await
-        })
+        fenced(
+            tx,
+            sql::INSERT_FRAME,
+            &columns.with(&[
+                &id,
+                &parent,
+                &frame.call_path,
+                &state.position,
+                &state.pass,
+                &state.pass_targets,
+                &state.status,
+                &state.held_resets,
+            ]),
+        )
         .await?;
         Ok(FrameId(id))
     }
@@ -897,23 +1289,31 @@ impl PgRuns {
         frame: FrameId,
         state: &FrameState,
     ) -> Result<(), PgRunsError> {
+        self.locked(async |tx| Self::update_frame_in(tx, fence, frame, state).await)
+            .await
+    }
+
+    /// [`PgRuns::update_frame`] in the caller's `tx`.
+    pub(crate) async fn update_frame_in(
+        tx: &LockedTx,
+        fence: &RunFence,
+        frame: FrameId,
+        state: &FrameState,
+    ) -> Result<(), PgRunsError> {
         let columns = FenceColumns::of(fence)?;
         let state = StateColumns::of(state)?;
-        self.locked(async |tx| {
-            fenced(
-                tx,
-                sql::UPDATE_FRAME,
-                &columns.with(&[
-                    &frame.0,
-                    &state.position,
-                    &state.pass,
-                    &state.pass_targets,
-                    &state.status,
-                    &state.held_resets,
-                ]),
-            )
-            .await
-        })
+        fenced(
+            tx,
+            sql::UPDATE_FRAME,
+            &columns.with(&[
+                &frame.0,
+                &state.position,
+                &state.pass,
+                &state.pass_targets,
+                &state.status,
+                &state.held_resets,
+            ]),
+        )
         .await
     }
 
@@ -942,16 +1342,28 @@ impl PgRuns {
         from: &str,
         count: u32,
     ) -> Result<(), PgRunsError> {
+        self.locked(async |tx| {
+            Self::set_counter_in(tx, fence, frame, guarded_call, from, count).await
+        })
+        .await
+    }
+
+    /// [`PgRuns::set_counter`] in the caller's `tx`.
+    pub(crate) async fn set_counter_in(
+        tx: &LockedTx,
+        fence: &RunFence,
+        frame: FrameId,
+        guarded_call: &str,
+        from: &str,
+        count: u32,
+    ) -> Result<(), PgRunsError> {
         let columns = FenceColumns::of(fence)?;
         let count = integer(count, "count")?;
-        self.locked(async |tx| {
-            fenced(
-                tx,
-                sql::SET_COUNTER,
-                &columns.with(&[&frame.0, &guarded_call, &from, &count]),
-            )
-            .await
-        })
+        fenced(
+            tx,
+            sql::SET_COUNTER,
+            &columns.with(&[&frame.0, &guarded_call, &from, &count]),
+        )
         .await
     }
 
@@ -964,45 +1376,88 @@ impl PgRuns {
                 .await
                 .map_err(PgRunsError::Postgres)?
                 .iter()
-                .map(|row| {
-                    Ok(Counter {
-                        guarded_call: get(row, 0)?,
-                        from: get(row, 1)?,
-                        count: natural(get(row, 2)?, "count")?,
-                    })
-                })
+                .map(counter_row)
                 .collect()
         })
         .await
     }
 
-    /// Records `revision` of the fenced run, in a frame of it.
+    /// Records `revision` of the fenced run, in a frame of it, with its `facts`, and returns its
+    /// id.
+    ///
+    /// Facts that cannot be stored are [`PgRunsError::OutOfRange`] before the write's own first
+    /// statement: a job id that is no `bigint`, and a [`DocumentFacts::Kind`] that is not
+    /// data-only or that needs a summary. A stale fence is [`PgRunsError::Fenced`] even when the
+    /// frame or the revision referred to is missing too; under a current one either is
+    /// [`PgRunsError::NotFound`]. Nothing is written in any of these cases.
     pub async fn insert_revision(
         &self,
         fence: &RunFence,
         revision: &NewRevision,
-    ) -> Result<(), PgRunsError> {
+        facts: &RevisionFacts,
+    ) -> Result<RevisionId, PgRunsError> {
+        self.locked(async |tx| Self::insert_revision_in(tx, fence, revision, facts).await)
+            .await
+    }
+
+    /// [`PgRuns::insert_revision`] in the caller's `tx`.
+    pub(crate) async fn insert_revision_in(
+        tx: &LockedTx,
+        fence: &RunFence,
+        revision: &NewRevision,
+        facts: &RevisionFacts,
+    ) -> Result<RevisionId, PgRunsError> {
         let columns = FenceColumns::of(fence)?;
+        let mut facts = FactColumns::of(facts)?;
         let key = &revision.key;
         let pass = integer(key.pass, "pass")?;
         let validity = validity_name(revision.validity);
-        self.locked(async |tx| {
-            fenced(
-                tx,
-                sql::INSERT_REVISION,
-                &columns.with(&[
-                    &key.frame.0,
-                    &key.call_path,
-                    &key.output,
-                    &pass,
-                    &revision.kind,
-                    &revision.sha256,
-                    &validity,
-                ]),
-            )
-            .await
-        })
-        .await
+        let newest = tx
+            .query_opt(sql::NEWEST_REVISION, &[])
+            .await?
+            .map(|row| get::<Uuid>(&row, 0))
+            .transpose()?;
+        let id = watch::next_id(newest).map_err(|error| PgRunsError::Id(error.to_string()))?;
+        let referred = match &facts.reference {
+            Some(KeyOf { run, key, pass }) => {
+                tx.query_opt(
+                    sql::REFERRED_REVISION,
+                    &[run, &key.frame.0, &key.call_path, &key.output, pass],
+                )
+                .await?
+            }
+            None => None,
+        };
+        let found = facts.reference.is_none() || referred.is_some();
+        let refers_to = referred
+            .as_ref()
+            .map(|row| facts.take_over(row))
+            .transpose()?;
+        fenced(
+            tx,
+            sql::INSERT_REVISION,
+            &columns.with(&[
+                &key.frame.0,
+                &key.call_path,
+                &key.output,
+                &pass,
+                &revision.kind,
+                &revision.sha256,
+                &validity,
+                &id,
+                &found,
+                &facts.data_kind,
+                &facts.job,
+                &facts.attempt,
+                &facts.at_review_cap,
+                &facts.judged_kind,
+                &facts.judged_revision,
+                &refers_to,
+                &facts.summary,
+            ]),
+        )
+        .await?;
+        Ok(RevisionId(id))
     }
 
     /// Sets the validity of the fenced run's revision `key`.
@@ -1012,17 +1467,25 @@ impl PgRuns {
         key: &RevisionKey,
         validity: Validity,
     ) -> Result<(), PgRunsError> {
+        self.locked(async |tx| Self::set_validity_in(tx, fence, key, validity).await)
+            .await
+    }
+
+    /// [`PgRuns::set_validity`] in the caller's `tx`.
+    pub(crate) async fn set_validity_in(
+        tx: &LockedTx,
+        fence: &RunFence,
+        key: &RevisionKey,
+        validity: Validity,
+    ) -> Result<(), PgRunsError> {
         let columns = FenceColumns::of(fence)?;
         let pass = integer(key.pass, "pass")?;
         let validity = validity_name(validity);
-        self.locked(async |tx| {
-            fenced(
-                tx,
-                sql::SET_VALIDITY,
-                &columns.with(&[&key.frame.0, &key.call_path, &key.output, &pass, &validity]),
-            )
-            .await
-        })
+        fenced(
+            tx,
+            sql::SET_VALIDITY,
+            &columns.with(&[&key.frame.0, &key.call_path, &key.output, &pass, &validity]),
+        )
         .await
     }
 
@@ -1035,22 +1498,7 @@ impl PgRuns {
                 .await
                 .map_err(PgRunsError::Postgres)?
                 .iter()
-                .map(|row| {
-                    Ok(RevisionRow {
-                        revision: NewRevision {
-                            key: RevisionKey {
-                                frame: FrameId(get(row, 0)?),
-                                call_path: get(row, 1)?,
-                                output: get(row, 2)?,
-                                pass: natural(get(row, 3)?, "pass")?,
-                            },
-                            kind: get(row, 4)?,
-                            sha256: get(row, 5)?,
-                            validity: validity(get(row, 6)?)?,
-                        },
-                        recorded_at: get(row, 7)?,
-                    })
-                })
+                .map(revision_row)
                 .collect()
         })
         .await
@@ -1063,41 +1511,84 @@ impl PgRuns {
         fence: &RunFence,
         resource: &NewResource,
     ) -> Result<ResourceId, PgRunsError> {
+        self.locked(async |tx| Self::insert_resource_in(tx, fence, resource).await)
+            .await
+    }
+
+    /// [`PgRuns::insert_resource`] in the caller's `tx`.
+    pub(crate) async fn insert_resource_in(
+        tx: &LockedTx,
+        fence: &RunFence,
+        resource: &NewResource,
+    ) -> Result<ResourceId, PgRunsError> {
         let columns = FenceColumns::of(fence)?;
         let (kind, frame, interaction) = owner_columns(&resource.owner)?;
         let value = json_text(&resource.resource);
         let id = Uuid::now_v7();
-        self.locked(async |tx| {
-            fenced(
-                tx,
-                sql::INSERT_RESOURCE,
-                &columns.with(&[&id, &resource.effect, &value, &kind, &frame, &interaction]),
-            )
-            .await
-        })
+        fenced(
+            tx,
+            sql::INSERT_RESOURCE,
+            &columns.with(&[&id, &resource.effect, &value, &kind, &frame, &interaction]),
+        )
         .await?;
         Ok(ResourceId(id))
     }
 
     /// Moves `resource` to `owner`, when a frame of the fenced run or the run's work item owns
-    /// it; a frame owner must be a frame of the run.
+    /// it; a frame owner must be a frame of the run. A resource that an interaction owns moves
+    /// only to a frame of the run, and only when the run created it. That move has two limits:
+    ///
+    /// - The store does not check the interaction. The caller makes the move in the transaction
+    ///   that ends or deletes it, since one that is still open would lose its resource.
+    /// - A work item's resource that another run created can be given to an interaction, but the
+    ///   run that gave it cannot take it back.
     pub async fn move_resource(
         &self,
         fence: &RunFence,
         resource: ResourceId,
         owner: &ResourceOwner,
     ) -> Result<(), PgRunsError> {
+        self.locked(async |tx| Self::move_resource_in(tx, fence, resource, owner).await)
+            .await
+    }
+
+    /// [`PgRuns::move_resource`] in the caller's `tx`.
+    pub(crate) async fn move_resource_in(
+        tx: &LockedTx,
+        fence: &RunFence,
+        resource: ResourceId,
+        owner: &ResourceOwner,
+    ) -> Result<(), PgRunsError> {
         let columns = FenceColumns::of(fence)?;
         let (kind, frame, interaction) = owner_columns(owner)?;
-        self.locked(async |tx| {
-            fenced(
-                tx,
-                sql::MOVE_RESOURCE,
-                &columns.with(&[&resource.0, &kind, &frame, &interaction]),
-            )
-            .await
-        })
+        fenced(
+            tx,
+            sql::MOVE_RESOURCE,
+            &columns.with(&[&resource.0, &kind, &frame, &interaction]),
+        )
         .await
+    }
+
+    /// Retires `resource`: deletes its row, when a frame of the fenced run or the run's work item
+    /// owns it, whichever run created it. Any other resource, such as one an interaction owns, is
+    /// [`PgRunsError::NotFound`] and stays.
+    pub async fn retire_resource(
+        &self,
+        fence: &RunFence,
+        resource: ResourceId,
+    ) -> Result<(), PgRunsError> {
+        self.locked(async |tx| Self::retire_resource_in(tx, fence, resource).await)
+            .await
+    }
+
+    /// [`PgRuns::retire_resource`] in the caller's `tx`.
+    pub(crate) async fn retire_resource_in(
+        tx: &LockedTx,
+        fence: &RunFence,
+        resource: ResourceId,
+    ) -> Result<(), PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        fenced(tx, sql::RETIRE_RESOURCE, &columns.with(&[&resource.0])).await
     }
 
     /// The resources of the work item of `project` and `issue`, by id.
@@ -1114,20 +1605,7 @@ impl PgRuns {
                 .await
                 .map_err(PgRunsError::Postgres)?
                 .iter()
-                .map(|row| {
-                    let value: String = get(row, 3)?;
-                    let kind: String = get(row, 4)?;
-                    Ok(ResourceRow {
-                        id: ResourceId(get(row, 0)?),
-                        project: project.clone(),
-                        issue: issue.clone(),
-                        run: RunId(get(row, 1)?),
-                        effect: get(row, 2)?,
-                        resource: json_value(&value, "resource")?,
-                        owner: resource_owner(&kind, get(row, 5)?, get(row, 6)?)?,
-                        created_at: get(row, 7)?,
-                    })
-                })
+                .map(|row| resource_row(row, project, &issue))
                 .collect()
         })
         .await
@@ -1157,34 +1635,41 @@ impl PgRuns {
         key: &OwnerKey,
         event: &NewPendingEvent,
     ) -> Result<Uuid, PgRunsError> {
+        self.locked(async |tx| Self::record_pending_in(tx, key, event).await)
+            .await
+    }
+
+    /// [`PgRuns::record_pending`] in the caller's `tx`.
+    pub(crate) async fn record_pending_in(
+        tx: &LockedTx,
+        key: &OwnerKey,
+        event: &NewPendingEvent,
+    ) -> Result<Uuid, PgRunsError> {
         let columns = KeyColumns::owner(key)?;
         let trigger_kind = trigger_name(event.trigger_kind);
         let body = json_text(&event.event);
-        self.locked(async |tx| {
-            let newest = tx
-                .query_opt(sql::NEWEST_PENDING, &[])
-                .await?
-                .map(|row| get::<Uuid>(&row, 0))
-                .transpose()?;
-            let id = watch::next_id(newest).map_err(|error| PgRunsError::Id(error.to_string()))?;
-            let [project, kind, number, group] = columns.params();
-            tx.execute(
-                sql::INSERT_PENDING,
-                &[
-                    project,
-                    kind,
-                    number,
-                    group,
-                    &id,
-                    &event.pipeline,
-                    &trigger_kind,
-                    &body,
-                ],
-            )
-            .await?;
-            Ok(id)
-        })
-        .await
+        let newest = tx
+            .query_opt(sql::NEWEST_PENDING, &[])
+            .await?
+            .map(|row| get::<Uuid>(&row, 0))
+            .transpose()?;
+        let id = watch::next_id(newest).map_err(|error| PgRunsError::Id(error.to_string()))?;
+        let [project, kind, number, group] = columns.params();
+        tx.execute(
+            sql::INSERT_PENDING,
+            &[
+                project,
+                kind,
+                number,
+                group,
+                &id,
+                &event.pipeline,
+                &trigger_kind,
+                &body,
+            ],
+        )
+        .await?;
+        Ok(id)
     }
 
     /// The pending events of `key`, oldest first.
@@ -1216,14 +1701,21 @@ impl PgRuns {
 
     /// Deletes the pending events `ids` of `key`. Returns how many it deleted.
     pub async fn drop_pending(&self, key: &OwnerKey, ids: &[Uuid]) -> Result<u64, PgRunsError> {
+        self.locked(async |tx| Self::drop_pending_in(tx, key, ids).await)
+            .await
+    }
+
+    /// [`PgRuns::drop_pending`] in the caller's `tx`.
+    pub(crate) async fn drop_pending_in(
+        tx: &LockedTx,
+        key: &OwnerKey,
+        ids: &[Uuid],
+    ) -> Result<u64, PgRunsError> {
         let columns = KeyColumns::owner(key)?;
         let ids = ids.to_vec();
-        self.locked(async |tx| {
-            let [project, kind, number, group] = columns.params();
-            Ok(tx
-                .execute(sql::DROP_PENDING, &[project, kind, number, group, &ids])
-                .await?)
-        })
-        .await
+        let [project, kind, number, group] = columns.params();
+        Ok(tx
+            .execute(sql::DROP_PENDING, &[project, kind, number, group, &ids])
+            .await?)
     }
 }

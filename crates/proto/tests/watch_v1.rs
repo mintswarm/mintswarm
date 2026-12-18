@@ -18,12 +18,12 @@ use std::collections::HashMap;
 use mintswarm_proto::prost_types::{DescriptorProto, EnumDescriptorProto};
 use mintswarm_proto::watch::v1::{
     ActionRef, Actor, ActorClass, ActorType, AttributeMatch, DirectivePending, Forwarding,
-    GapReason, GetServerInfoRequest, GetServerInfoResponse, GitHubWebhook, IssueDependency,
-    ItemChanged, ItemKind, ItemRef, LinkChanged, ListWatchEventsRequest, ListWatchEventsResponse,
-    Mark, MarkKind, MergeRefused, Party, PartyMatch, PlaneItemChanged, PlaneJobChanged,
-    PlanePullChanged, Retention, RoleChanged, StartAt, Subject, SubscribeRequest,
-    SubscribeResponse, UntrustedText, Verdict, WatchEvent, WatchFilter, subscribe_request,
-    watch_event, watch_service_client, watch_service_server,
+    GapReason, GetServerInfoRequest, GetServerInfoResponse, GetWatchEventRequest,
+    GetWatchEventResponse, GitHubWebhook, IssueDependency, ItemChanged, ItemKind, ItemRef,
+    LinkChanged, ListWatchEventsRequest, ListWatchEventsResponse, Mark, MarkKind, MergeRefused,
+    Party, PartyMatch, PlaneItemChanged, PlaneJobChanged, PlanePullChanged, Retention, RoleChanged,
+    StartAt, Subject, SubscribeRequest, SubscribeResponse, UntrustedText, Verdict, WatchEvent,
+    WatchFilter, subscribe_request, watch_event, watch_service_client, watch_service_server,
 };
 use prost::Message;
 use prost_reflect::{
@@ -111,6 +111,7 @@ fn github_webhook() -> GitHubWebhook {
                 number: 490,
             }),
         }),
+        body_author: envelope().actor,
     }
 }
 
@@ -138,7 +139,7 @@ async fn subscribe_is_server_streaming(
         client.subscribe(SubscribeRequest::default()).await;
 }
 
-/// A server that answers nothing. It implements exactly the three RPCs, so a
+/// A server that answers nothing. It implements exactly the four RPCs, so a
 /// missing or extra RPC fails to compile, and `subscribe` takes a single
 /// request, not a stream.
 struct Unimplemented;
@@ -167,6 +168,13 @@ impl watch_service_server::WatchService for Unimplemented {
     ) -> Result<tonic::Response<ListWatchEventsResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("list_watch_events"))
     }
+
+    async fn get_watch_event(
+        &self,
+        _: tonic::Request<GetWatchEventRequest>,
+    ) -> Result<tonic::Response<GetWatchEventResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("get_watch_event"))
+    }
 }
 
 #[test]
@@ -186,6 +194,8 @@ fn watch_event_with_a_github_body_round_trips() {
     let Some(watch_event::Body::GithubWebhook(webhook)) = back.body else {
         panic!("the body is a GitHub webhook");
     };
+    let author = webhook.body_author.expect("the text's account survives");
+    assert_eq!(author.class(), ActorClass::Maintainer);
     let dependency = webhook.dependency.expect("the dependency survives");
     assert_eq!(dependency.blocked.expect("blocked").number, 520);
     assert_eq!(
@@ -423,6 +433,7 @@ fn invalidation_kinds_are_documented() {
     let link = comment("mintswarm.watch.v1.LinkChanged");
     assert_says(&link, "`Subscribe`");
     assert_says(&link, "`ListWatchEvents`");
+    assert_says(&link, "`GetWatchEvent`");
     assert_says(
         &comment("mintswarm.watch.v1.RoleChanged"),
         "`subject.repository`",
@@ -577,7 +588,12 @@ fn auth_codes_are_documented() {
         !service.contains("reserved"),
         "the service comment still reserves codes: {service}"
     );
-    for rpc in ["GetServerInfo", "Subscribe", "ListWatchEvents"] {
+    for rpc in [
+        "GetServerInfo",
+        "Subscribe",
+        "ListWatchEvents",
+        "GetWatchEvent",
+    ] {
         let rpc = comment(&format!("mintswarm.watch.v1.WatchService.{rpc}"));
         assert_says(&rpc, "`UNAUTHENTICATED`");
         assert_says(&rpc, "`PERMISSION_DENIED`");
@@ -610,6 +626,7 @@ fn github_webhook_has_exactly_the_design_fields() {
         detail,
         payload,
         dependency,
+        body_author,
     } = github_webhook();
     let _: String = delivery;
     let _: String = event;
@@ -618,6 +635,38 @@ fn github_webhook_has_exactly_the_design_fields() {
     let _: HashMap<String, UntrustedText> = detail;
     let _: Vec<u8> = payload;
     let _: Option<IssueDependency> = dependency;
+    let _: Option<Actor> = body_author;
+}
+
+#[test]
+fn get_watch_event_is_documented() {
+    let GetWatchEventRequest { id } = GetWatchEventRequest::default();
+    let _: String = id;
+    let GetWatchEventResponse { event } = GetWatchEventResponse::default();
+    let _: Option<WatchEvent> = event;
+    let rpc = comment("mintswarm.watch.v1.WatchService.GetWatchEvent");
+    for phrase in [
+        "`INVALID_ARGUMENT`",
+        "`NOT_FOUND`",
+        "`availability.link_changed`",
+        "never reveals a hidden event",
+    ] {
+        assert_says(&rpc, phrase);
+    }
+}
+
+#[test]
+fn whose_words_a_body_is_is_documented() {
+    let author = field_comment("mintswarm.watch.v1.GitHubWebhook.body_author", 8);
+    for phrase in [
+        "an issue transferred from another repository",
+        "does not prove who wrote the present wording",
+        "`created`, `submitted` or `opened`",
+        "`actor` and `body_author` are `ACTOR_CLASS_MAINTAINER`",
+        "unattributed",
+    ] {
+        assert_says(&author, phrase);
+    }
 }
 
 #[test]
@@ -679,7 +728,8 @@ fn github_webhook_facts_are_documented() {
         "`app`",
         "`check_name`",
         "`action_identifier`",
-        "These seven",
+        "`comment_url`",
+        "These eight",
         "validated",
         "safe to show",
         "at most 64",
@@ -813,7 +863,7 @@ fn every_enum_has_a_prefixed_zero_value() {
     let declared = pool()
         .all_enums()
         .filter(|enumeration| {
-            [WATCH_PROTO, GITHUB_PROTO].contains(&enumeration.parent_file().name())
+            [WATCH_PROTO, GITHUB_PROTO, COMMON_PROTO].contains(&enumeration.parent_file().name())
         })
         .count();
     assert_eq!(declared, expected.len());
@@ -1154,6 +1204,7 @@ fn one_way_import() {
     );
     let defined_in = |name: &str| message(name).parent_file().name().to_owned();
     assert_eq!(defined_in("mintswarm.watch.v1.ItemRef"), COMMON_PROTO);
+    assert_eq!(defined_in("mintswarm.watch.v1.Actor"), COMMON_PROTO);
     assert_eq!(defined_in("mintswarm.watch.v1.UntrustedText"), GITHUB_PROTO);
 }
 
@@ -1197,7 +1248,15 @@ fn subscribe_alone_binds_get_at_its_route() {
         .methods()
         .map(|method| method.name().to_owned())
         .collect();
-    assert_eq!(names, ["GetServerInfo", "Subscribe", "ListWatchEvents"]);
+    assert_eq!(
+        names,
+        [
+            "GetServerInfo",
+            "Subscribe",
+            "ListWatchEvents",
+            "GetWatchEvent"
+        ]
+    );
 }
 
 #[test]

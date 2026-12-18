@@ -1,11 +1,12 @@
-//! Opening a pull request, labelling it, and answering and resolving its review threads, as an
-//! App installation, with a token the caller passes in.
+//! Opening a pull request, labelling it, requesting its reviewers, and answering and resolving
+//! its review threads, as an App installation, with a token the caller passes in.
 //!
 //! Opening is a create: repeating one that landed would be refused, since GitHub keeps one open
 //! pull request per head and base. So it is sent as [`Retrying::create`](crate::retry) with a
 //! probe that lists the open pull requests from the head into the base: one there means an
 //! earlier attempt landed, and its reply is returned. Adding labels is safe to repeat, since a
-//! label already on the item stays there once.
+//! label already on the item stays there once, and so is requesting reviewers, since a reviewer
+//! already requested stays requested once.
 //!
 //! [`PullWrites::reply_and_resolve`] replies in a review thread and resolves it with one GraphQL
 //! request of two mutations, and checks that GitHub's answer shows the thread resolved. A reply
@@ -24,6 +25,7 @@ use serde_json::Value;
 
 use mintswarm_domain::ids::PrNumber;
 use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
+use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::BranchName;
 
 use crate::labels::{labels_path, post_labels};
@@ -56,7 +58,7 @@ const THREAD_PROBE: &str = concat!(
 );
 
 /// Why a pull request or workflow-run call failed: opening, labelling, closing or reopening a
-/// pull request, answering a review thread, submitting or dismissing a review, or listing or
+/// pull request, requesting its reviewers, answering a review thread, submitting or dismissing a review, or listing or
 /// approving workflow runs. No variant carries a token or a body.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PullWriteError {
@@ -109,7 +111,7 @@ pub struct OpenedPull {
     pub url: String,
 }
 
-/// Opens and labels the pull requests of one repository.
+/// Opens and labels the pull requests of one repository, and requests their reviewers.
 #[derive(Debug)]
 pub struct PullWrites {
     rest: Rest,
@@ -190,6 +192,34 @@ impl PullWrites {
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let sent = post_labels(&self.rest, &path, token, labels, gate).await;
         self.success(sent).map(|_| ())
+    }
+
+    /// Requests review of pull request `pr` from `logins`, and gives the users GitHub's answer
+    /// names as requested, in its order. A login already requested stays requested once, so
+    /// the call is safe to repeat. An answer without a `requested_reviewers` list of users with
+    /// a `login` is [`PullWriteError::Unexpected`]; GitHub refusing a login, such as one with no
+    /// access to the repository, is [`PullWriteError::Unprocessable`].
+    pub async fn request_reviewers(
+        &self,
+        token: &Token,
+        pr: PrNumber,
+        logins: &[Login],
+    ) -> Result<Vec<Login>, PullWriteError> {
+        let path = format!(
+            "/repos/{}/{}/pulls/{}/requested_reviewers",
+            self.owner, self.repo, pr.0
+        );
+        let reviewers: Vec<&str> = logins.iter().map(|login| login.0.as_str()).collect();
+        let request = serde_json::json!({ "reviewers": reviewers });
+        self.grant().await;
+        let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
+        // Idempotent: requesting a reviewer already requested leaves them requested once.
+        let sent = self
+            .rest
+            .post_idempotent_gated(&path, token, &request, gate)
+            .await;
+        let reply = self.success(sent)?;
+        requested(&reply)
     }
 
     /// Replies `body` in the review thread `thread_id` (GraphQL's node id) and resolves the
@@ -403,6 +433,25 @@ pub(crate) fn pull_write_success(
             status: status.as_u16(),
         },
     })
+}
+
+/// The users a review request's answer names as requested.
+fn requested(reply: &Reply) -> Result<Vec<Login>, PullWriteError> {
+    let unexpected = || PullWriteError::Unexpected {
+        endpoint: reply.endpoint.clone(),
+    };
+    let body = serde_json::from_slice::<Value>(&reply.body).map_err(|_| unexpected())?;
+    body.get("requested_reviewers")
+        .and_then(Value::as_array)
+        .ok_or_else(unexpected)?
+        .iter()
+        .map(|user| {
+            user.get("login")
+                .and_then(Value::as_str)
+                .map(|login| Login(login.to_owned()))
+                .ok_or_else(unexpected)
+        })
+        .collect()
 }
 
 /// The pull request a create's (or a probe's) reply describes.

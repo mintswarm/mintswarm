@@ -115,6 +115,20 @@
         },
         "type": "object"
       },
+      "CapDecision": {
+        "properties": {
+          "outcome": {
+            "type": "string"
+          },
+          "person": {
+            "type": "string"
+          },
+          "reviewEntry": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "Directive": {
         "properties": {
           "attempt": {
@@ -272,6 +286,98 @@
             "type": "string"
           },
           "tracker": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "FindingAnswer": {
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "detail": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "response": {
+            "enum": [
+              "RESPONSE_KIND_UNSPECIFIED",
+              "RESPONSE_KIND_FIXED",
+              "RESPONSE_KIND_DISPUTED",
+              "RESPONSE_KIND_LEFT"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "FindingCounts": {
+        "properties": {
+          "blocker": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "major": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "minor": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "nit": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "GateOutcome": {
+        "properties": {
+          "message": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "name": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "status": {
+            "enum": [
+              "GATE_REPORT_STATUS_UNSPECIFIED",
+              "GATE_REPORT_STATUS_PASSED",
+              "GATE_REPORT_STATUS_FAILED",
+              "GATE_REPORT_STATUS_SKIPPED"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "GateRound": {
+        "properties": {
+          "failed": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "gates": {
+            "items": {
+              "$ref": "#/components/schemas/GateOutcome"
+            },
+            "type": "array"
+          },
+          "passed": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "skipped": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "verdict": {
+            "enum": [
+              "GATE_REPORT_VERDICT_UNSPECIFIED",
+              "GATE_REPORT_VERDICT_PASSED",
+              "GATE_REPORT_VERDICT_FAILED"
+            ],
             "type": "string"
           }
         },
@@ -553,7 +659,8 @@
               "INTERACTION_KIND_ESCALATION",
               "INTERACTION_KIND_CANCELLED",
               "INTERACTION_KIND_CAPACITY",
-              "INTERACTION_KIND_PERMISSION"
+              "INTERACTION_KIND_PERMISSION",
+              "INTERACTION_KIND_HUMAN_CALL"
             ],
             "type": "string"
           },
@@ -599,8 +706,22 @@
               "JOB_KIND_PRUNE_RUNNERS",
               "JOB_KIND_PIN",
               "JOB_KIND_RECONCILE_PULL",
-              "JOB_KIND_PRIORITY_READ"
+              "JOB_KIND_PRIORITY_READ",
+              "JOB_KIND_AGENT_CALL",
+              "JOB_KIND_COMMAND_CALL",
+              "JOB_KIND_BUILTIN_CALL"
             ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "JudgedRevision": {
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "revision": {
             "type": "string"
           }
         },
@@ -706,6 +827,20 @@
               "$ref": "#/components/schemas/Pull"
             },
             "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ListReviewLogResponse": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/ReviewLogEntry"
+            },
+            "type": "array"
+          },
+          "nextPageToken": {
+            "type": "string"
           }
         },
         "type": "object"
@@ -1056,6 +1191,112 @@
         },
         "type": "object"
       },
+      "ReviewFinding": {
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/FindingAnswer"
+          },
+          "claim": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "id": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "location": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "severity": {
+            "enum": [
+              "FINDING_SEVERITY_UNSPECIFIED",
+              "FINDING_SEVERITY_BLOCKER",
+              "FINDING_SEVERITY_MAJOR",
+              "FINDING_SEVERITY_MINOR",
+              "FINDING_SEVERITY_NIT"
+            ],
+            "type": "string"
+          },
+          "suggestedFix": {
+            "$ref": "#/components/schemas/UntrustedText"
+          }
+        },
+        "type": "object"
+      },
+      "ReviewLogEntry": {
+        "properties": {
+          "attempt": {
+            "type": "string"
+          },
+          "callPath": {
+            "type": "string"
+          },
+          "capDecision": {
+            "$ref": "#/components/schemas/CapDecision"
+          },
+          "entry": {
+            "type": "string"
+          },
+          "gates": {
+            "$ref": "#/components/schemas/GateRound"
+          },
+          "item": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "job": {
+            "type": "string"
+          },
+          "judged": {
+            "$ref": "#/components/schemas/JudgedRevision"
+          },
+          "pipeline": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "recordedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "review": {
+            "$ref": "#/components/schemas/ReviewRound"
+          },
+          "round": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "run": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ReviewRound": {
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/FindingCounts"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/ReviewFinding"
+            },
+            "type": "array"
+          },
+          "verdict": {
+            "enum": [
+              "REVIEW_VERDICT_UNSPECIFIED",
+              "REVIEW_VERDICT_PASS",
+              "REVIEW_VERDICT_CHANGES_REQUIRED"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "Revoked": {
         "properties": {},
         "type": "object"
@@ -1143,7 +1384,10 @@
               "JOB_KIND_PRUNE_RUNNERS",
               "JOB_KIND_PIN",
               "JOB_KIND_RECONCILE_PULL",
-              "JOB_KIND_PRIORITY_READ"
+              "JOB_KIND_PRIORITY_READ",
+              "JOB_KIND_AGENT_CALL",
+              "JOB_KIND_COMMAND_CALL",
+              "JOB_KIND_BUILTIN_CALL"
             ],
             "type": "string"
           },
@@ -2395,6 +2639,137 @@
         ]
       }
     },
+    "/v1/projects/{project}/review-log": {
+      "get": {
+        "operationId": "ObserveService.ListReviewLog",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "item",
+            "required": false,
+            "schema": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kinds",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "REVIEW_LOG_ENTRY_KIND_UNSPECIFIED",
+                  "REVIEW_LOG_ENTRY_KIND_REVIEW",
+                  "REVIEW_LOG_ENTRY_KIND_GATES",
+                  "REVIEW_LOG_ENTRY_KIND_CAP_DECISION"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "judged_kinds",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "passed",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "recorded_after",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "enum": [
+                "REVIEW_LOG_VIEW_UNSPECIFIED",
+                "REVIEW_LOG_VIEW_BASIC",
+                "REVIEW_LOG_VIEW_FULL"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListReviewLogResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ListReviewLog",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
     "/v1/projects/{project}/runs": {
       "get": {
         "operationId": "ObserveService.ListStageRuns",
@@ -2464,7 +2839,10 @@
                   "JOB_KIND_PRUNE_RUNNERS",
                   "JOB_KIND_PIN",
                   "JOB_KIND_RECONCILE_PULL",
-                  "JOB_KIND_PRIORITY_READ"
+                  "JOB_KIND_PRIORITY_READ",
+                  "JOB_KIND_AGENT_CALL",
+                  "JOB_KIND_COMMAND_CALL",
+                  "JOB_KIND_BUILTIN_CALL"
                 ],
                 "type": "string"
               },

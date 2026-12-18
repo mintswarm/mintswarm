@@ -36,7 +36,12 @@ use crate::tool::dependencies::transport::{
 fn header(name: &str, kind: u8, size: usize, link: &str) -> Vec<u8> {
     let mut block = vec![0u8; 512];
     block[..name.len()].copy_from_slice(name.as_bytes());
-    block[100..108].copy_from_slice(b"0000644\0");
+    let mode = if kind == b'5' {
+        b"0000755\0"
+    } else {
+        b"0000644\0"
+    };
+    block[100..108].copy_from_slice(mode);
     block[108..116].copy_from_slice(b"0000000\0");
     block[116..124].copy_from_slice(b"0000000\0");
     block[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
@@ -718,7 +723,7 @@ fn an_unsafe_member_fails() {
     for (archive, reason) in [
         (
             dotdot,
-            "unsafe archive member \"package/../evil.js\": a '..', '.' or empty component",
+            "unsafe archive member \"package/../evil.js\": a '..' or empty component",
         ),
         (link, "unsafe archive member \"package/link.js\": a link"),
     ] {
@@ -726,6 +731,92 @@ fn an_unsafe_member_fails() {
         let (_root, out) = out_dir(&[npm_entry("@scope/tool", "2.0.0", Some(&hash))]);
         let records = prefetch_ok(&out, &npm_transport(archive));
         assert_outcome(&out, &records[0], "failed", reason);
+    }
+}
+
+/// The manifest of a package whose `postinstall` runs `dist/index.js`.
+const DIST_PACKAGE: &[u8] =
+    b"{\"name\": \"@scope/tool\", \"scripts\": {\"postinstall\": \"node dist/index.js\"}}\n";
+const DIST_INDEX: &[u8] = b"module.exports = require(\"./agent\");\n";
+
+/// An npm tarball laid out as some published packages are: its script under a name with a `.`
+/// component, then again under its plain name with `second`, then the manifest.
+fn dotted_archive(second: &[u8]) -> Vec<u8> {
+    targz(&[
+        Member::File("package/./dist/index.js", DIST_INDEX),
+        Member::File("package/dist/index.js", second),
+        Member::File("package/package.json", DIST_PACKAGE),
+    ])
+}
+
+#[test]
+fn an_archive_with_repeated_dot_paths_is_fetched() {
+    let archive = dotted_archive(DIST_INDEX);
+    let hash = integrity(&archive);
+    let (_root, out) = out_dir(&[npm_entry("@scope/tool", "2.0.0", Some(&hash))]);
+    let records = prefetch_ok(&out, &npm_transport(archive));
+    assert_eq!(records[0]["status"], "fetched", "{}", records[0]);
+    assert_eq!(records[0]["dir"], "npm/@scope/tool@2.0.0");
+    let metadata = metadata(&out, "npm/@scope/tool@2.0.0");
+    assert_eq!(metadata["found"], json!(["postinstall"]));
+    assert_eq!(
+        metadata["files"],
+        json!([
+            listed(1, "package.json", DIST_PACKAGE),
+            listed(2, "dist/index.js", DIST_INDEX),
+        ])
+    );
+    assert_files(&out, "npm/@scope/tool@2.0.0", &[DIST_PACKAGE, DIST_INDEX]);
+
+    // The same layout with a second copy that differs.
+    let archive = dotted_archive(b"module.exports = require(\"./other\");\n");
+    let hash = integrity(&archive);
+    let (_root, out) = out_dir(&[npm_entry("@scope/tool", "2.0.0", Some(&hash))]);
+    let records = prefetch_ok(&out, &npm_transport(archive));
+    assert_outcome(
+        &out,
+        &records[0],
+        "failed",
+        "archive member \"package/dist/index.js\" collides with \"dist/index.js\"",
+    );
+    assert!(!out.join("npm").exists());
+}
+
+#[test]
+fn an_ambiguous_archive_fails() {
+    // A file that is also a directory, in an npm package.
+    let package = targz(&[
+        Member::Dir("package/"),
+        Member::File("package/package.json", TOOL_PACKAGE),
+        Member::File("package/scripts/setup.js", TOOL_SETUP),
+        Member::File("package/scripts", b"x"),
+    ]);
+    // Cargo's own marker, in a crate.
+    let marked = targz(&[
+        Member::Dir("demo-1.2.3/"),
+        Member::File("demo-1.2.3/Cargo.toml", DEMO_TOML),
+        Member::File("demo-1.2.3/build.rs", DEMO_BUILD),
+        Member::File("demo-1.2.3/src/.cargo-ok", b"x"),
+    ]);
+    let (hash, checksum) = (integrity(&package), sha256(&marked));
+    for (entry, transport, reason, ecosystem) in [
+        (
+            npm_entry("@scope/tool", "2.0.0", Some(&hash)),
+            npm_transport(package),
+            "ambiguous archive member \"package/scripts\": a path that is both a file and a directory",
+            "npm",
+        ),
+        (
+            crate_entry("demo", "1.2.3", Some(&checksum)),
+            crate_transport(marked),
+            "ambiguous archive member \"demo-1.2.3/src/.cargo-ok\": a name that Cargo keeps for itself",
+            "cargo",
+        ),
+    ] {
+        let (_root, out) = out_dir(&[entry]);
+        let records = prefetch_ok(&out, &transport);
+        assert_outcome(&out, &records[0], "failed", reason);
+        assert!(!out.join(ecosystem).exists(), "{ecosystem}");
     }
 }
 

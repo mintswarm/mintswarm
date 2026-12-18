@@ -184,7 +184,7 @@ describe("the status", () => {
     expect(text).toContain("listener: starting");
     expect(text).toMatch(/cursor: stored \d+ s ago/);
     expect(text).toContain("pending prompt lines: 2");
-    expect(text).toContain("last error: the listener is reconnecting");
+    expect(text).toContain("last error: a prompt was refused (busy)");
     expect(text).toContain("runner: version 0.9.0-test, connected to the plane (0 s ago)");
   });
 

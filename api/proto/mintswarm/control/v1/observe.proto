@@ -120,6 +120,28 @@ service ObserveService {
   rpc ListWarnings(ListWarningsRequest) returns (ListWarningsResponse) {
     option (google.api.http) = {get: "/v1/projects/{project}/warnings"};
   }
+
+  // Lists a project's review log, newest first: the review rounds, the gate
+  // rounds and the cap decisions the pipeline engine recorded (design #1893,
+  // §5 and §6), read from its run revisions in one snapshot. Entries are
+  // served whatever their revision's validity, since the log is a history.
+  // The log is empty until the engine is live (#1253).
+  //
+  // A page of the `FULL` view ends before an entry that would take its
+  // encoded size over 2 MiB, and always holds at least one entry, so a page
+  // can be shorter than `page_size` while more follow: clients go by
+  // `next_page_token`. A single entry larger than 4 MiB, which many gRPC
+  // clients refuse, is served whole; the `BASIC` view still reads it.
+  //
+  // Errors: `NOT_FOUND` with `PROJECT_NOT_FOUND` for an unknown project;
+  // `INVALID_ARGUMENT` with `FILTER_INVALID` for an unspecified or unknown
+  // kind, an `item` above a `bigint` or a time out of range; `INTERNAL` with
+  // `DATABASE_FAILED` when, in the `FULL` view, an entry's own document is
+  // missing or does not read, and, in either view, when a stored summary
+  // lacks a value or holds an unknown verdict.
+  rpc ListReviewLog(ListReviewLogRequest) returns (ListReviewLogResponse) {
+    option (google.api.http) = {get: "/v1/projects/{project}/review-log"};
+  }
 }
 
 // How much of an item a read returns.
@@ -133,13 +155,38 @@ enum ItemView {
   ITEM_VIEW_FULL = 2;
 }
 
+// How much of a review log entry a read returns.
+enum ReviewLogView {
+  // Not set: `BASIC`.
+  REVIEW_LOG_VIEW_UNSPECIFIED = 0;
+  // Every field but the findings of a review round and the gates of a gate
+  // round. No stored document is opened.
+  REVIEW_LOG_VIEW_BASIC = 1;
+  // Every field.
+  REVIEW_LOG_VIEW_FULL = 2;
+}
+
+// What a review log entry records.
+enum ReviewLogEntryKind {
+  // Not set; never sent, and refused as a filter value.
+  REVIEW_LOG_ENTRY_KIND_UNSPECIFIED = 0;
+  // A review round: a `review_result` revision.
+  REVIEW_LOG_ENTRY_KIND_REVIEW = 1;
+  // A gate round: a `gate_report` revision.
+  REVIEW_LOG_ENTRY_KIND_GATES = 2;
+  // A cap decision: the `approval_record` of an answer given when a review's
+  // loop ran out with findings open.
+  REVIEW_LOG_ENTRY_KIND_CAP_DECISION = 3;
+}
+
 // The class of a job, by its kind.
 enum JobClass {
   // Not set: every class.
   JOB_CLASS_UNSPECIFIED = 0;
   // A stage job.
   JOB_CLASS_STAGE = 1;
-  // A step of a work item, landing steps and waits included.
+  // A step of a work item, landing steps, waits and the engine's agent, command
+  // and built-in calls included.
   JOB_CLASS_STEP = 2;
   // An interaction job, which waits for a person.
   JOB_CLASS_INTERACTION = 3;
@@ -373,6 +420,41 @@ message ListWarningsRequest {
 message ListWarningsResponse {
   // The warnings.
   repeated Warning warnings = 1;
+  // The token of the next page; empty on the last page.
+  string next_page_token = 2;
+}
+
+// The request of `ListReviewLog`.
+message ListReviewLogRequest {
+  // The project id.
+  string project = 1;
+  // Only entries whose run is for this issue number.
+  uint64 item = 2;
+  // Only entries of one of these kinds.
+  repeated ReviewLogEntryKind kinds = 3;
+  // Only entries whose `judged.kind` is one of these names, such as `plan`;
+  // code is `pr_diff` and `pr_delta`. The names are open, so an unknown one
+  // matches nothing and is not an error.
+  repeated string judged_kinds = 4;
+  // When set, only passing review and gate rounds (a `pass` review, a
+  // `passed` gate round), or only failing ones. Either value leaves out cap
+  // decisions.
+  optional bool passed = 5;
+  // Only entries recorded after this time.
+  google.protobuf.Timestamp recorded_after = 6;
+  // How much of each entry to return; `BASIC` when unset or unknown.
+  ReviewLogView view = 7;
+  // The page size; 0 for the default.
+  int32 page_size = 8;
+  // The previous page's `next_page_token`; empty for the first page.
+  string page_token = 9;
+}
+
+// One page of the review log. It can hold fewer entries than `page_size`
+// while more follow.
+message ListReviewLogResponse {
+  // The entries, newest first.
+  repeated ReviewLogEntry entries = 1;
   // The token of the next page; empty on the last page.
   string next_page_token = 2;
 }

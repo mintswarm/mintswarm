@@ -4,7 +4,8 @@
 //! trusted authors its events' senders are classed by, its [`Kinds`] (`tracker.kinds`), its
 //! de-admission grace (`pipeline.deadmission_grace_seconds`), its state and action settings
 //! (`tracker.state`, `tracker.actions`), which state-sync is built from, the label pattern of its
-//! components (`tracker.components`, [`ComponentLabels`]), and the commit they were read at.
+//! components (`tracker.components`, [`ComponentLabels`]), the names of its components (the keys
+//! of the top-level `components`), and the commit they were read at.
 //!
 //! [`load_admission`] reads the config once, at the work branch's head, through any
 //! [`RepoReads`], and fills every [`AdmissionSettings`] field from that one read.
@@ -21,7 +22,7 @@
 //! [`AppConfig::keeper_path`], and refuses the bee's. The work branch is never assumed to be the
 //! repository's default branch, and nothing here is persisted: every instance loads its own.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
@@ -74,9 +75,12 @@ pub struct AdmissionSettings {
     pub short_title: Option<FieldSource>,
     /// `tracker.actions`.
     pub actions: ActionTable,
-    /// `tracker.components` in labels mode; `None` in field mode, when the block is absent, and
-    /// when its label pattern does not hold `{name}` exactly once.
+    /// The label pattern of `tracker.components` in labels mode, not the components' names;
+    /// `None` in field mode, when the block is absent, and when its label pattern does not hold
+    /// `{name}` exactly once.
     pub components: Option<ComponentLabels>,
+    /// The names of the project's components: the keys of the config's top-level `components`.
+    pub component_names: BTreeSet<String>,
     /// The work-branch commit the config was read at.
     pub commit: RevId,
 }
@@ -182,6 +186,7 @@ pub async fn load_admission(
         short_title: config.short_title().cloned(),
         actions: config.actions().clone(),
         components: component_labels(config.value()),
+        component_names: config.components().keys().cloned().collect(),
         commit: head,
     })
 }

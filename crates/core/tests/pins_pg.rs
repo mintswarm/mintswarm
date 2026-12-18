@@ -44,7 +44,9 @@ use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
 /// The rows a pinned item stores: the definitions and settings rows the fixture
-/// serves (4 + 2 + 3) plus one per stage file, so a new stage needs no edit here.
+/// serves (4 + 2 + 3) plus one per stage file, so a new stage needs no edit here. It counts an
+/// item without pipeline definitions: each pipeline document, and each referenced file without a
+/// row of its own, adds one.
 const PINNED_ROWS: i64 = (4 + 2 + 3 + STAGE_FILES.len()) as i64;
 
 const PROJECT: &str = "p";
@@ -431,6 +433,14 @@ impl Setup {
     }
 }
 
+/// The sha256 of the row of `pins` for the pipeline document [`PIPELINE`], when it has one.
+fn pipeline_sha256(pins: &ItemPins) -> Option<String> {
+    pins.rows
+        .iter()
+        .find(|row| row.path.0 == PIPELINE.as_bytes())
+        .and_then(|row| row.sha256.clone())
+}
+
 fn key(job: &JobId) -> i64 {
     job.0.parse().expect("a numeric job id")
 }
@@ -755,8 +765,8 @@ async fn a_repin_moves_every_pin_and_row_together() {
     );
     assert_eq!(setup.program_column(&item).await, None);
 
-    // A re-pin with definitions replaces the null program sha256, and one against other
-    // settings replaces it again.
+    // A re-pin with definitions replaces the null program sha256, and one with a changed
+    // pipeline document against other settings replaces it again.
     let host = FakeHost::new();
     serve_program_on(
         &host,
@@ -778,15 +788,14 @@ async fn a_repin_moves_every_pin_and_row_together() {
             .expect("the re-pin answers")
     );
     assert_eq!(setup.program_column(&item).await, judged.program);
-    let host = FakeHost::new();
-    serve_program_on(
-        &host,
-        BASE,
-        NEW_SETTINGS_HEAD,
-        SETTINGS,
-        "human",
-        VERDICT_PIPELINE,
+    assert_eq!(
+        pipeline_sha256(&judged),
+        Some(sha256_hex(VERDICT_PIPELINE.as_bytes()))
     );
+    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS + 1));
+    let changed = VERDICT_PIPELINE.replace("model: m1", "model: m3");
+    let host = FakeHost::new();
+    serve_program_on(&host, BASE, NEW_SETTINGS_HEAD, SETTINGS, "human", &changed);
     let human = pin_item(&host, &project_record(), &blobs)
         .await
         .expect("the item pins with a program");
@@ -799,10 +808,14 @@ async fn a_repin_moves_every_pin_and_row_together() {
             .await
             .expect("the re-pin answers")
     );
+    let stored = setup.pins.get(&item).await.expect("the pins read");
+    assert_eq!(stored.as_ref(), Some(&human));
+    // The pipeline document's row moved with the others, to its new bytes.
     assert_eq!(
-        setup.pins.get(&item).await.expect("the pins read"),
-        Some(human)
+        pipeline_sha256(&human),
+        Some(sha256_hex(changed.as_bytes()))
     );
+    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS + 1));
 
     let host = FakeHost::new();
     serve_on(&host, NEW_BASE, NEW_SETTINGS_HEAD, NEW_SETTINGS);
@@ -827,6 +840,9 @@ async fn a_repin_moves_every_pin_and_row_together() {
     // A re-pin with no pipeline definitions sets the program sha256 back to null.
     assert_eq!(stored.program, None);
     assert_eq!(setup.program_column(&item).await, None);
+    // Nor does it leave a row for the pipeline document.
+    assert_eq!(pipeline_sha256(&stored), None);
+    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS));
     assert_eq!(stored.pins.definitions, RevId(NEW_BASE.to_owned()));
     assert_eq!(stored.pins.settings, RevId(NEW_SETTINGS_HEAD.to_owned()));
     assert!(stored.bases.values().all(|base| base.0 == NEW_BASE));
@@ -865,6 +881,53 @@ async fn a_repin_moves_every_pin_and_row_together() {
             .expect("the insert answers")
     );
     assert_eq!(setup.pins.get(&gone).await.expect("the pins read"), None);
+}
+
+#[tokio::test]
+async fn the_pin_handler_pins_again_after_a_clear() {
+    let setup = Setup::new().await;
+    let host = serve();
+    let handler = setup.handler(Arc::clone(&host));
+    let other = setup.enter(2).await;
+    let other = setup.item_of(&other[0]).await;
+    setup.run_pin(&handler).await.1.expect("the pin succeeds");
+    let jobs = setup.enter(1).await;
+    let item = setup.item_of(&jobs[0]).await;
+    // An item without pins has none to clear.
+    assert!(!setup.pins.clear(&item).await.expect("the clear answers"));
+    setup.run_pin(&handler).await.1.expect("the pin succeeds");
+    let first = setup.pins.get(&item).await.expect("the pins read");
+    assert!(first.is_some());
+
+    // Both heads move. A second `pin` job writes nothing while the item has pins.
+    serve_on(&host, NEW_BASE, NEW_SETTINGS_HEAD, NEW_SETTINGS);
+    let again = setup.enter(1).await;
+    assert_eq!(setup.item_of(&again[0]).await, item);
+    let done = setup.run_pin(&handler).await.1.expect("the pin succeeds");
+    assert_eq!(done.usage, json!({ "written": false }));
+    assert_eq!(setup.pins.get(&item).await.expect("the pins read"), first);
+
+    // The clear removes the item's pins, bases and rows, and no other item's.
+    assert!(setup.pins.clear(&item).await.expect("the clear answers"));
+    assert_eq!(setup.stored(&item).await, (0, 0, 0));
+    assert_eq!(setup.pins.get(&item).await.expect("the pins read"), None);
+    assert_eq!(setup.stored(&other).await, (1, 1, PINNED_ROWS));
+    assert!(!setup.pins.clear(&item).await.expect("the clear answers"));
+
+    // The next `pin` job stores the new commits.
+    setup.enter(1).await;
+    let done = setup.run_pin(&handler).await.1.expect("the pin succeeds");
+    assert_eq!(done.usage, json!({ "written": true }));
+    let blobs = PgBlobs::new(setup.pool.clone());
+    let fresh = pin_item(&*host, &project_record(), &blobs)
+        .await
+        .expect("the new config pins");
+    assert_eq!(fresh.pins.definitions, RevId(NEW_BASE.to_owned()));
+    assert_eq!(fresh.pins.settings, RevId(NEW_SETTINGS_HEAD.to_owned()));
+    assert_eq!(
+        setup.pins.get(&item).await.expect("the pins read"),
+        Some(fresh)
+    );
 }
 
 #[tokio::test]
@@ -1031,13 +1094,18 @@ async fn the_pin_handler_records_the_program_sha256() {
         .expect("the item is pinned");
     let sha256 = pins.program.clone().expect("a program is recorded");
     assert_eq!(setup.program_column(&item).await, Some(sha256.clone()));
-    let bytes = PgBlobs::new(setup.pool.clone())
+    let blobs = PgBlobs::new(setup.pool.clone());
+    let bytes = blobs
         .get(&sha256)
         .await
         .expect("the blob store answers")
         .expect("the program is stored");
     assert_eq!(sha256_hex(&bytes), sha256);
-    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS));
+    // The pipeline document has a row, and its bytes are stored under the row's sha256.
+    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS + 1));
+    let document = pipeline_sha256(&pins).expect("the pipeline document has a row");
+    let bytes = blobs.get(&document).await.expect("the blob store answers");
+    assert_eq!(bytes.as_deref(), Some(VERDICT_PIPELINE.as_bytes()));
 
     // A pin without pipeline definitions stores NULL.
     let jobs = setup.enter(2).await;

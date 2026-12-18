@@ -1,5 +1,5 @@
-//! Phase 4's outcome-field and evidence rules, checked once per definition whether or not
-//! anything calls it:
+//! Phase 4's outcome-field, evidence and approves rules, checked once per definition whether or
+//! not anything calls it:
 //!
 //! - **`outcome_enum`:** a kind with an `outcome` field has a schema frontmatter whose root holds
 //!   `properties.<field>.enum`, a non-empty list of strings;
@@ -14,7 +14,11 @@
 //! - **`evidence_kind`:** the subject has at least one kind the rule binds: an input of which one
 //!   declared kind is an artefact kind (a custom or built-in data-only kind, `review_result`
 //!   included) or `pr_diff`, or the provider `pr_diff` or a provider of a built-in artefact kind;
-//! - **`evidence_outcome`:** every `pass` outcome is a known outcome of the action.
+//! - **`evidence_outcome`:** every `pass` outcome is a known outcome of the action;
+//! - **`approves_outcome`:** every entry of a human action's `approves` is a known outcome of the
+//!   action;
+//! - **`approves_all`:** at least one known outcome of a human action is not in its `approves`,
+//!   so that a held approval has a way on.
 //!
 //! An `outcome_enum` about a schema names the schema file, the kind and, as a related place, the
 //! defining document; one about a kind with no schema names the defining document. Every action
@@ -32,7 +36,7 @@ use crate::pipeline::action::{Action, ActionImpl, EvidenceDecl, EvidenceSubject,
 use crate::pipeline::agent::FrontmatterDecl;
 use crate::pipeline::builtins::{self, KindRef, ProviderKind};
 use crate::pipeline::refs::CallPath;
-use crate::pipeline::scalar::Name;
+use crate::pipeline::scalar::{Name, Outcome};
 
 /// The provided kind the evidence rule binds by name.
 const PR_DIFF: &str = "pr_diff";
@@ -58,7 +62,7 @@ fn enum_of(schema: &Value, field: &Name) -> Option<Vec<String>> {
     strings.filter(|strings| !strings.is_empty())
 }
 
-/// Every error the outcome-field and evidence rules find in `ir`'s namespace.
+/// Every error the outcome-field, evidence and `approves` rules find in `ir`'s namespace.
 pub(super) fn check(ir: &Ir, kinds: &KindResolver) -> Vec<LoadError> {
     let mut errors = Vec::new();
     let enums = outcome_enums(ir, &mut errors);
@@ -77,6 +81,9 @@ pub(super) fn check(ir: &Ir, kinds: &KindResolver) -> Vec<LoadError> {
         rules.outcome_outputs(&mut errors);
         if let Some(evidence) = &action.evidence {
             rules.evidence(evidence, &mut errors);
+        }
+        if let ActionImpl::Human { approves, .. } = &action.impl_ {
+            rules.approves(approves, &mut errors);
         }
     }
     errors
@@ -300,6 +307,31 @@ impl ActionRules<'_> {
                     ),
                 ));
             }
+        }
+    }
+
+    /// Refuses every `approves` entry that is not a known outcome, and a list that holds every
+    /// known outcome.
+    fn approves(&self, approves: &[Outcome], errors: &mut Vec<LoadError>) {
+        for outcome in approves {
+            if !self.known.contains(outcome.as_str()) {
+                errors.push(self.error(
+                    LoadErrorCode::ApprovesOutcome,
+                    format!("the `approves` entry `{outcome}` is not an outcome of the action"),
+                ));
+            }
+        }
+        let listed: BTreeSet<&str> = approves.iter().map(Outcome::as_str).collect();
+        if self
+            .known
+            .iter()
+            .all(|outcome| listed.contains(outcome.as_str()))
+        {
+            errors.push(self.error(
+                LoadErrorCode::ApprovesAll,
+                "every outcome of the action is in `approves`, so a held approval has no way on"
+                    .to_owned(),
+            ));
         }
     }
 }

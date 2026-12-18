@@ -26,6 +26,7 @@ use mintswarm_core::queue::{
     DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedBudget, ListedDirectives, ListedJob,
     ListedJobs, ListedRuns, PgJobQueueError, RunQuery, RunRow,
 };
+use mintswarm_core::runs::{LogPage, LogQuery, PgRunsError, ReviewLogReads};
 use mintswarm_core::testing::item_dag::{PROJECT, full_row, key, project_view};
 use mintswarm_core::warnings::{OpenDrift, OpenOutage, OpenWarnings, WarningReads, WarningsError};
 use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectAdmission};
@@ -143,6 +144,7 @@ fn settings() -> AdmissionSettings {
         short_title: None,
         actions: ActionTable::default(),
         components: ComponentLabels::parse("component:{name}"),
+        component_names: BTreeSet::new(),
         commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
     }
 }
@@ -1280,6 +1282,21 @@ impl WarningReads for FakeJobs {
     }
 }
 
+/// The review log is read over its own fake in `tests/review_log.rs`; this one knows the projects
+/// only.
+impl ReviewLogReads for FakeJobs {
+    async fn review_log(&self, query: &LogQuery) -> Result<LogPage, PgRunsError> {
+        Ok(LogPage {
+            known: self.state.lock().unwrap().0.contains(&query.project.0),
+            ..LogPage::default()
+        })
+    }
+
+    async fn stored_document(&self, _sha256: &str) -> Result<Option<Vec<u8>>, PgRunsError> {
+        Ok(None)
+    }
+}
+
 /// An open job `id` of `kind` in `scope`, ready at once.
 fn queued(id: u64, kind: Kind, scope: JobScope) -> Job {
     Job {
@@ -1809,6 +1826,8 @@ async fn each_job_class_carries_its_repository_number_and_pull() {
         json!({ "repository": "o/code" }),
     );
     unread_pull.pull_phase = None;
+    let mut built_in = item_job(17, stage(JobKind::BuiltinCall), 20);
+    built_in.job.executor = Executor::Plane;
     let rows = [
         item_job(1, stage(JobKind::Analyse), 10),
         item_job(2, stage(JobKind::Push), 11),
@@ -1837,6 +1856,9 @@ async fn each_job_class_carries_its_repository_number_and_pull() {
             queued(14, Kind::Job(JobKind::PruneAttempts), JobScope::Plane),
             None,
         ),
+        item_job(15, stage(JobKind::AgentCall), 18),
+        item_job(16, stage(JobKind::CommandCall), 19),
+        built_in,
     ];
     let service = jobs_service(FakeJobs::with(&[PROJECT], rows));
     let pull_ref = |number: u64, phase: pb::PullPhase| {
@@ -1875,6 +1897,9 @@ async fn each_job_class_carries_its_repository_number_and_pull() {
         (12, pb::JobClass::Service, PROJECT, "", 0, None),
         (13, pb::JobClass::Service, PROJECT, "", 0, None),
         (14, pb::JobClass::Service, "", "", 0, None),
+        (15, pb::JobClass::Step, PROJECT, "o/r", 18, None),
+        (16, pb::JobClass::Step, PROJECT, "o/r", 19, None),
+        (17, pb::JobClass::Step, PROJECT, "o/r", 20, None),
     ];
     for (id, class, project, repository, number, pull) in expected {
         let job = service

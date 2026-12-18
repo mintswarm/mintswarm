@@ -80,7 +80,7 @@ The table maps every entry under `github/` to the subcommand that replaces it, w
 | `ancestor-decisions.py fetch` | a runner tool by #949, under #839 | no |
 | `ancestor-decisions-selftest.py` | retires with `ancestor-decisions.py`, once #949 lands and the session has switched both modes | no |
 | `artefact-lookups.py` | not a plane stand-in: a repository check that artefacts are located by number, run by `selftest.sh` (github-selftest) | — |
-| `assign-approvers.py assign … pr`, `owners` | #358, which also routes `mintswarm-server assign pr\|merge` through its choice | no |
+| `assign-approvers.py assign … pr`, `owners` | #358, which also routes `mintswarm-server assign pr\|merge` through its choice; the review request's choice is `mintswarm-server request-review` (#1095) | no |
 | `assign-approvers.py release … pr` | `mintswarm-server release` (#1094) | yes |
 | `assign-approvers.py assign … plan`, `release … plan` (plan, design and decomposition waits) | `mintswarm-server assign\|release` (#1094) | yes |
 | `assign-approvers.py assign … needs_input`, `assign … external_steps`, `release … needs_input`, `release … external_steps` | `mintswarm-server assign\|release` (#1094) | yes |
@@ -102,7 +102,7 @@ The table maps every entry under `github/` to the subcommand that replaces it, w
 | `push.sh` | `mintswarm-runner tool push` (#940, landed in #1057) | yes |
 | `README.md` | not a plane stand-in: documentation | — |
 | `reclassify.py` | not a plane stand-in: the frontmatter reader `msw-state.py` loads; `split` and `check-parent` are `mintswarm-server reclassify split\|check-parent` (#1096), and the children are filed by `mintswarm-server tool file-tickets` | — |
-| `request-review.py` | #1095 (review requests) | no |
+| `request-review.py` | `mintswarm-server request-review` (#1095) | yes |
 | `selftest.sh` | not a plane stand-in: the directory's self-test | — |
 | `store-credentials.sh create`, `bot-id` | #675 and #750 | no |
 | `store-credentials.sh rotate` | #1098 (rotation) | no |

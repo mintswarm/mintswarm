@@ -84,7 +84,7 @@ export const RELOAD = "msw-reload";
 
 /** What the command menu shows for the reload command. */
 export const RELOAD_DESCRIPTION =
-  "Reload the plugins, so the session MCP, the listener and this session's runner daemon come back on their newest builds.";
+  "Reload the plugins, so the session MCP and the listener come back on their newest builds; the shared runner daemon keeps running unless its binary was rebuilt.";
 
 /** The built-in command the reload command runs. */
 export const RELOAD_PLUGINS = "reload-plugins";
@@ -187,7 +187,9 @@ export function statusText(report: Report): string {
     `- last error: ${entry.lastError ?? "none"}`,
     ...(report.suspended === undefined
       ? []
-      : [`- prompt delivery: suspended until the next session start: ${report.suspended}`]),
+      : [
+          `- prompt delivery: suspended until your next prompt or the next session start: ${report.suspended}`,
+        ]),
     `- runner: ${runnerText(report.runner, report.runnerAgeMs)}`,
   ].join("\n");
 }

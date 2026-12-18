@@ -20,8 +20,8 @@
 //!   [`PgJobQueue::plane_time`] reads `now()` in a statement on its own, the same clock, the source
 //!   of `HeartbeatAck.plane_time`. Attempt ids are minted by Postgres in the grant.
 //! - **One notification.** Every locking transaction sends `NOTIFY msw_jobs` before it commits,
-//!   so listeners wake once the change is visible. An assigner pass that decides nothing rolls
-//!   back instead, so it wakes no one.
+//!   so listeners wake once the change is visible. An assigner pass that decides nothing, a
+//!   stale `complete` and every call that fails roll back instead, so they wake no one.
 //! - **Presence without the lock.** The runner presence writes and reads (`presence.rs`) are
 //!   single statements on registered runners' rows that take no lock, since presence is not
 //!   queue state. They stamp
@@ -47,6 +47,16 @@ mod postgres;
 mod presence;
 mod rows;
 mod sql;
+#[cfg_attr(
+    not(all(test, feature = "pg-tests")),
+    expect(
+        dead_code,
+        reason = "only the tests call these operations until #1086, #807 and #1944 land"
+    )
+)]
+mod transaction;
+#[cfg(all(test, feature = "pg-tests"))]
+mod transaction_test;
 
 use std::future::Future;
 use std::time::{Duration, SystemTime};
@@ -58,8 +68,8 @@ use mintswarm_proto::job::queue::{Holder, Job, OfferTake};
 use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
-pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure};
-pub use postgres::{PgJobQueue, PgJobQueueError};
+pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure, pg as tx_error};
+pub use postgres::{JobRefusal, PgJobQueue, PgJobQueueError};
 pub use presence::{PresenceWritten, StoredPresence};
 pub(crate) use rows::{capabilities_json, holder_text};
 pub(crate) use sql::tracker_repository;
@@ -297,14 +307,14 @@ pub(crate) struct OfferedTake {
 }
 
 /// The key a Control API write's action record is replayed by: the caller's identity, the RPC's
-/// full method name, the target job's id and the caller's request id.
+/// full method name, the target and the caller's request id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ActionKey<'a> {
     /// The caller's identity, the holder's text.
     pub(crate) identity: &'a str,
     /// The RPC's full method name.
     pub(crate) rpc: &'a str,
-    /// The target job's id.
+    /// What the write changes: a job's id, or a project's or a ticket draft's resource name.
     pub(crate) target: &'a str,
     /// The caller's request id.
     pub(crate) request_id: &'a str,

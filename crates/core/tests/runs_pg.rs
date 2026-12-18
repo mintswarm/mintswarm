@@ -1,7 +1,8 @@
 //! `PgRuns` against a real database: the pipeline engine's eight state tables and their
 //! migration, a write and a read of each, the held resets kept as given, the ownership fence
-//! refusing a stale lease epoch and telling it apart from a missing row, the work item's
-//! resources, the limit raised only on a grant, and pending events oldest first.
+//! refusing a stale lease epoch and telling it apart from a missing row, a revision's facts, its
+//! links and its ids in commit order, the work item's resources, the limit raised only on a grant,
+//! and pending events oldest first.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -11,16 +12,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations;
-use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::runs::{
-    Counter, FrameId, FrameState, FrameStatus, LimitKey, NewFrame, NewPendingEvent, NewResource,
-    NewRevision, NewRun, OwnerKey, PgRuns, PgRunsError, ResourceId, ResourceOwner, RevisionKey,
-    RunFence, RunId, SubjectKind, TriggerKind, Validity,
+    Counter, DocumentFacts, FrameId, FrameState, FrameStatus, Judged, JudgedRevision, LimitKey,
+    NewFrame, NewPendingEvent, NewResource, NewRevision, NewRun, OwnerKey, PgRuns, PgRunsError,
+    ProducedFacts, ResourceId, ResourceOwner, RevisionFacts, RevisionId, RevisionKey, RevisionRef,
+    RevisionRow, RunFence, RunId, SubjectKind, TriggerKind, Validity,
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_domain::ids::{IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
+use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
+use mintswarm_domain::{ArtefactKind, read_data};
 use serde_json::{Value, json};
-use tokio_postgres::error::SqlState;
+use tokio_postgres::error::{DbError, SqlState};
 use tokio_postgres::{Client, NoTls};
 use uuid::{NoContext, Timestamp, Uuid};
 
@@ -34,6 +37,9 @@ const UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261215093645_pipeline_runs.up.sql");
 const DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261215093645_pipeline_runs.down.sql");
+/// The migration that adds the facts of a revision, which the review log reads.
+const FACTS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216152253_run_revision_facts.up.sql");
 
 /// The eight tables of the migration.
 const TABLES: [&str; 8] = [
@@ -202,6 +208,140 @@ fn revision(frame: FrameId, call_path: &str) -> NewRevision {
     }
 }
 
+/// A UUIDv7 minted one hour ahead of the clock.
+fn an_hour_ahead() -> Uuid {
+    let ahead = SystemTime::now() + Duration::from_secs(3600);
+    let since = ahead
+        .duration_since(UNIX_EPOCH)
+        .expect("the time is after the epoch");
+    Uuid::new_v7(Timestamp::from_unix(
+        NoContext,
+        since.as_secs(),
+        since.subsec_nanos(),
+    ))
+}
+
+/// The reference to `revision` of `run`.
+fn reference(run: RunId, revision: &NewRevision) -> RevisionRef {
+    RevisionRef {
+        run,
+        key: revision.key.clone(),
+    }
+}
+
+/// The facts of a copy of `revision` of `run`.
+fn copy_of(run: RunId, revision: &NewRevision) -> RevisionFacts {
+    RevisionFacts::Copy {
+        of: reference(run, revision),
+    }
+}
+
+/// The facts of a revision attempt `a-1` of job 41 produced, with document `document` and nothing
+/// else.
+fn produced(document: DocumentFacts) -> ProducedFacts {
+    ProducedFacts {
+        job: JobId("41".into()),
+        attempt: Some(AttemptId("a-1".into())),
+        at_review_cap: false,
+        judged: Judged::Nothing,
+        responds_to: None,
+        document,
+    }
+}
+
+/// The document of data kind `kind` that holds `value`.
+fn document(kind: ArtefactKind, value: Value) -> DocumentFacts {
+    DocumentFacts::Read(Box::new(read_data(kind, value).expect("the data reads")))
+}
+
+/// A `review_result` with one finding of each severity in `severities`.
+fn review_result(severities: &[&str]) -> DocumentFacts {
+    let findings: Vec<Value> = severities
+        .iter()
+        .enumerate()
+        .map(|(n, severity)| {
+            json!({
+                "id": format!("F{n}"), "severity": severity, "location": "a.rs",
+                "claim": "A claim.", "evidence": "Some evidence.", "suggested_fix": "A fix.",
+            })
+        })
+        .collect();
+    let verdict = if severities.is_empty() {
+        "pass"
+    } else {
+        "changes_required"
+    };
+    document(
+        ArtefactKind::ReviewResult,
+        json!({ "verdict": verdict, "findings": findings }),
+    )
+}
+
+/// A `gate_report` at `commit`.
+fn gate_report(commit: &str) -> DocumentFacts {
+    document(
+        ArtefactKind::GateReport,
+        json!({
+            "round": 1, "commit": commit, "verdict": "failed",
+            "passed": 5, "failed": 2, "skipped": 1, "gates": [],
+        }),
+    )
+}
+
+/// An `approval_record` that accepts.
+fn approval_record() -> DocumentFacts {
+    document(
+        ArtefactKind::ApprovalRecord,
+        json!({
+            "call_path": "root/1/cap", "outcome": "accept", "person": "ann",
+            "mode": "human", "subject": SHA,
+        }),
+    )
+}
+
+/// The judged revision of kind `kind`.
+fn judged(kind: &str, revision: &str) -> JudgedRevision {
+    JudgedRevision {
+        kind: kind.into(),
+        revision: revision.into(),
+    }
+}
+
+/// A run with its fence and its root frame.
+async fn run_with_frame(runs: &PgRuns) -> (RunId, RunFence, FrameId) {
+    let (run, fence) = admitted(runs, "implement").await;
+    let frame = runs
+        .insert_frame(&fence, &root("root"))
+        .await
+        .expect("the frame is inserted");
+    (run, fence, frame)
+}
+
+/// Records a revision of `frame` at `call_path` with `facts`, and gives it as recorded and as
+/// read back.
+async fn recorded(
+    runs: &PgRuns,
+    fence: &RunFence,
+    frame: FrameId,
+    call_path: &str,
+    facts: &RevisionFacts,
+) -> (NewRevision, RevisionRow) {
+    let revision = revision(frame, call_path);
+    let id = runs
+        .insert_revision(fence, &revision, facts)
+        .await
+        .unwrap_or_else(|error| panic!("{call_path} is recorded: {error:?}"));
+    let row = runs
+        .revisions(fence.run)
+        .await
+        .expect("the revisions read")
+        .into_iter()
+        .find(|row| row.id == id)
+        .expect("the returned id is the stored one");
+    assert_eq!(row.revision, revision);
+    (revision, row)
+}
+
 /// A §8.3-shaped hold: the issuing chain's (guarded call, `from`) counter keys, its call site
 /// and the `exceeded` chain invocation they belong to.
 fn hold() -> Value {
@@ -227,6 +367,12 @@ async fn the_migration_creates_the_eight_tables_and_reverts() {
         run_migration(&admin, UP, "the pipeline runs' up migration").await;
         assert_eq!(tables(&admin).await, 8);
     }
+    // The tables are back, but without the facts the review log reads.
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, FACTS_UP, "the revision facts' up migration").await;
     queue.schema_ready().await.expect("the schema is ready");
 }
 
@@ -421,10 +567,10 @@ async fn revisions_are_written_and_read() {
     let first = revision(frame, "root/1");
     let mut second = revision(frame, "root/1");
     second.key.pass = 2;
-    runs.insert_revision(&fence, &second)
+    runs.insert_revision(&fence, &second, &RevisionFacts::default())
         .await
         .expect("the revision is recorded");
-    runs.insert_revision(&fence, &first)
+    runs.insert_revision(&fence, &first, &RevisionFacts::default())
         .await
         .expect("the revision is recorded");
     runs.set_validity(&fence, &first.key, Validity::Superseded)
@@ -437,6 +583,363 @@ async fn revisions_are_written_and_read() {
     superseded.validity = Validity::Superseded;
     assert_eq!(stored[0].revision, superseded);
     assert_eq!(stored[1].revision, second);
+}
+
+#[tokio::test]
+async fn a_revisions_facts_are_read_back() {
+    let (_db, _queue, runs, _admin) = setup().await;
+    let (run, fence, frame) = run_with_frame(&runs).await;
+
+    let (review, bare) =
+        recorded(&runs, &fence, frame, "root/bare", &RevisionFacts::default()).await;
+    assert_eq!(
+        bare,
+        RevisionRow {
+            id: bare.id,
+            revision: review.clone(),
+            data_kind: None,
+            job: None,
+            attempt: None,
+            at_review_cap: false,
+            judged: None,
+            refers_to: None,
+            summary: None,
+            recorded_at: bare.recorded_at,
+        }
+    );
+
+    let facts = RevisionFacts::Produced(ProducedFacts {
+        job: JobId("9007199254740993".into()),
+        attempt: Some(AttemptId("a-7".into())),
+        at_review_cap: true,
+        judged: Judged::Revision(judged("plan", SHA)),
+        responds_to: Some(reference(run, &review)),
+        document: approval_record(),
+    });
+    let (full, row) = recorded(&runs, &fence, frame, "root/full", &facts).await;
+    assert_eq!(
+        row,
+        RevisionRow {
+            id: row.id,
+            revision: full,
+            data_kind: Some(ArtefactKind::ApprovalRecord),
+            job: Some(JobId("9007199254740993".into())),
+            attempt: Some(AttemptId("a-7".into())),
+            at_review_cap: true,
+            judged: Some(judged("plan", SHA)),
+            refers_to: Some(bare.id),
+            summary: Some(json!({ "outcome": "accept", "person": "ann" })),
+            recorded_at: row.recorded_at,
+        }
+    );
+
+    // A human call has no attempt.
+    let human = RevisionFacts::Produced(ProducedFacts {
+        attempt: None,
+        ..produced(DocumentFacts::None)
+    });
+    let (_, row) = recorded(&runs, &fence, frame, "root/human", &human).await;
+    assert_eq!(row.job, Some(JobId("41".into())));
+    assert_eq!(row.attempt, None);
+    assert_eq!(row.data_kind, None);
+}
+
+#[tokio::test]
+async fn a_gate_report_judged_the_diff_at_its_full_commit() {
+    let (_db, _queue, runs, _admin) = setup().await;
+    let (_, fence, frame) = run_with_frame(&runs).await;
+    let sha1 = "a1".repeat(20);
+    let sha256 = "b2".repeat(32);
+    for (commit, full) in [
+        (sha1.as_str(), true),
+        (sha256.as_str(), true),
+        ("abc1234", false),
+        (&sha1.to_uppercase(), false),
+        (&"g".repeat(40), false),
+    ] {
+        // What the caller says was judged is not read for a gate report.
+        let facts = RevisionFacts::Produced(ProducedFacts {
+            judged: Judged::Revision(judged("plan", SHA)),
+            ..produced(gate_report(commit))
+        });
+        let (_, row) = recorded(&runs, &fence, frame, &format!("root/{commit}"), &facts).await;
+        assert_eq!(
+            row.judged,
+            full.then(|| judged("pr_diff", commit)),
+            "{commit}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn revision_ids_sort_in_commit_order_when_the_clock_steps_back() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let (first_run, first, first_frame) = run_with_frame(&runs).await;
+    runs.release(&first).await.expect("the run releases");
+    let (second_run, second, second_frame) = run_with_frame(&runs).await;
+    let stored = an_hour_ahead();
+    admin
+        .execute(
+            "INSERT INTO mintswarm.run_revisions \
+             (run_id, frame_id, call_path, output, pass, kind, sha256, validity, recorded_at, \
+             revision_id) \
+             VALUES ($1, $2, 'root/ahead', 'out', 1, 'plan', $3, 'valid', now(), $4)",
+            &[&first_run.0, &first_frame.0, &SHA, &stored],
+        )
+        .await
+        .expect("the ahead-of-clock revision is stored");
+
+    // The runs take turns: each owns the key while it records.
+    runs.release(&second).await.expect("the run releases");
+    let mut newest = RevisionId(stored);
+    for turn in 0..4 {
+        let (run, frame) = if turn % 2 == 0 {
+            (first_run, first_frame)
+        } else {
+            (second_run, second_frame)
+        };
+        let epoch: i64 = admin
+            .query_one(
+                "UPDATE mintswarm.work_item_owner SET run_id = $1, lease_epoch = lease_epoch + 1 \
+                 RETURNING lease_epoch",
+                &[&run.0],
+            )
+            .await
+            .expect("the key is granted")
+            .get(0);
+        let fence = RunFence {
+            owner: item_key(ISSUE),
+            run,
+            epoch: LeaseEpoch(u64::try_from(epoch).expect("the epoch fits")),
+        };
+        let (_, row) = recorded(
+            &runs,
+            &fence,
+            frame,
+            &format!("root/{turn}"),
+            &RevisionFacts::default(),
+        )
+        .await;
+        assert!(row.id > newest, "{:?} follows {newest:?}", row.id);
+        newest = row.id;
+    }
+}
+
+#[tokio::test]
+async fn a_reference_ends_at_the_original_and_a_copy_takes_its_document() {
+    let (_db, _queue, runs, _admin) = setup().await;
+    let (run, fence, frame) = run_with_frame(&runs).await;
+    let review = RevisionFacts::Produced(ProducedFacts {
+        judged: Judged::Revision(judged("plan", SHA)),
+        ..produced(review_result(&["major"]))
+    });
+    let (review, original) = recorded(&runs, &fence, frame, "root/1/review", &review).await;
+    let (first, first_copy) =
+        recorded(&runs, &fence, frame, "root/1", &copy_of(run, &review)).await;
+    let (second, second_copy) = recorded(&runs, &fence, frame, "root", &copy_of(run, &first)).await;
+    for copy in [&first_copy, &second_copy] {
+        assert_eq!(copy.refers_to, Some(original.id));
+        assert_eq!(copy.data_kind, Some(ArtefactKind::ReviewResult));
+        assert!(copy.summary.is_some());
+        assert_eq!(copy.summary, original.summary);
+        assert_eq!(copy.job, None);
+        assert_eq!(copy.attempt, None);
+        assert_eq!(copy.judged, None);
+        assert!(!copy.at_review_cap);
+    }
+
+    for (n, answered) in [&review, &first, &second].into_iter().enumerate() {
+        let facts = RevisionFacts::Produced(ProducedFacts {
+            judged: Judged::AsReferred,
+            responds_to: Some(reference(run, answered)),
+            ..produced(DocumentFacts::Kind(ArtefactKind::AddressData))
+        });
+        let (_, response) =
+            recorded(&runs, &fence, frame, &format!("root/address/{n}"), &facts).await;
+        assert_eq!(response.refers_to, Some(original.id));
+        assert_eq!(response.judged, original.judged);
+        assert_eq!(response.data_kind, Some(ArtefactKind::AddressData));
+        assert_eq!(response.summary, None);
+    }
+
+    // A response is no copy, so a reference to one ends there although it refers to a review.
+    let response = revision(frame, "root/address/0");
+    let (_, next) = recorded(&runs, &fence, frame, "root/2", &copy_of(run, &response)).await;
+    assert_ne!(next.refers_to, Some(original.id));
+    assert_eq!(next.data_kind, Some(ArtefactKind::AddressData));
+
+    // With nothing to refer to, as for a late job, there is nothing to take over.
+    let late = RevisionFacts::Produced(ProducedFacts {
+        judged: Judged::AsReferred,
+        ..produced(DocumentFacts::None)
+    });
+    let (_, late) = recorded(&runs, &fence, frame, "root/late", &late).await;
+    assert_eq!(late.judged, None);
+    assert_eq!(late.refers_to, None);
+}
+
+#[tokio::test]
+async fn a_reference_to_no_revision_writes_nothing() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let (run, fence, frame) = run_with_frame(&runs).await;
+    let (there, _) = recorded(
+        &runs,
+        &fence,
+        frame,
+        "root/there",
+        &RevisionFacts::default(),
+    )
+    .await;
+    let before = dump(&admin).await;
+    let stale = RunFence {
+        epoch: LeaseEpoch(fence.epoch.0 + 1),
+        ..fence.clone()
+    };
+    // One field of the key is another's each time.
+    let mut missing: Vec<RevisionRef> = vec![reference(RunId(Uuid::now_v7()), &there)];
+    let changes: [fn(&mut RevisionKey); 4] = [
+        |key| key.frame = FrameId(Uuid::now_v7()),
+        |key| key.call_path = "root/elsewhere".into(),
+        |key| key.output = "other".into(),
+        |key| key.pass = 2,
+    ];
+    for change in changes {
+        let mut other = reference(run, &there);
+        change(&mut other.key);
+        missing.push(other);
+    }
+    let new = revision(frame, "root/new");
+    for of in missing {
+        let copy = RevisionFacts::Copy { of: of.clone() };
+        let response = RevisionFacts::Produced(ProducedFacts {
+            responds_to: Some(of),
+            ..produced(DocumentFacts::None)
+        });
+        for facts in [copy, response] {
+            let refused = runs.insert_revision(&fence, &new, &facts).await;
+            assert!(
+                matches!(refused, Err(PgRunsError::NotFound)),
+                "{facts:?} gave {refused:?}"
+            );
+            let refused = runs.insert_revision(&stale, &new, &facts).await;
+            assert!(
+                matches!(refused, Err(PgRunsError::Fenced)),
+                "{facts:?} under a stale fence gave {refused:?}"
+            );
+            assert_eq!(dump(&admin).await, before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_summary_is_stored_for_exactly_three_data_kinds() {
+    let (_db, _queue, runs, _admin) = setup().await;
+    let (_, fence, frame) = run_with_frame(&runs).await;
+    let severities = [
+        "blocker", "major", "major", "minor", "minor", "minor", "nit", "nit", "nit", "nit",
+    ];
+    for (name, document, expected) in [
+        (
+            "review",
+            review_result(&severities),
+            json!({
+                "verdict": "changes_required", "blocker": 1, "major": 2, "minor": 3, "nit": 4,
+            }),
+        ),
+        (
+            "clean",
+            review_result(&[]),
+            json!({ "verdict": "pass", "blocker": 0, "major": 0, "minor": 0, "nit": 0 }),
+        ),
+        (
+            "gates",
+            gate_report("abc"),
+            json!({ "verdict": "failed", "passed": 5, "failed": 2, "skipped": 1 }),
+        ),
+        (
+            "cap",
+            approval_record(),
+            json!({ "outcome": "accept", "person": "ann" }),
+        ),
+    ] {
+        let facts = RevisionFacts::Produced(produced(document));
+        let (_, row) = recorded(&runs, &fence, frame, name, &facts).await;
+        assert_eq!(row.summary, Some(expected), "{name}");
+    }
+
+    let address = json!({ "responses": [] });
+    for (name, document) in [
+        ("kind", DocumentFacts::Kind(ArtefactKind::PlanData)),
+        ("read", document(ArtefactKind::AddressData, address)),
+        ("none", DocumentFacts::None),
+    ] {
+        let facts = RevisionFacts::Produced(produced(document));
+        let (_, row) = recorded(&runs, &fence, frame, name, &facts).await;
+        assert_eq!(row.summary, None, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn facts_that_cannot_be_stored_are_out_of_range() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let (_, fence, frame) = run_with_frame(&runs).await;
+    let before = dump(&admin).await;
+    let mut refused: Vec<ProducedFacts> = [
+        // A kind with a summary needs its data, and `plan` is not data-only.
+        ArtefactKind::ReviewResult,
+        ArtefactKind::GateReport,
+        ArtefactKind::ApprovalRecord,
+        ArtefactKind::Plan,
+    ]
+    .map(|kind| produced(DocumentFacts::Kind(kind)))
+    .into();
+    refused.push(ProducedFacts {
+        job: JobId("not-a-number".into()),
+        ..produced(DocumentFacts::None)
+    });
+    for facts in refused {
+        let facts = RevisionFacts::Produced(facts);
+        let result = runs
+            .insert_revision(&fence, &revision(frame, "root/1"), &facts)
+            .await;
+        assert!(
+            matches!(result, Err(PgRunsError::OutOfRange(_))),
+            "{facts:?} gave {result:?}"
+        );
+    }
+    assert_eq!(dump(&admin).await, before);
+}
+
+#[tokio::test]
+async fn the_checks_refuse_facts_that_do_not_go_together() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let (_, fence, frame) = run_with_frame(&runs).await;
+    recorded(&runs, &fence, frame, "root/1", &RevisionFacts::default()).await;
+    for (set, constraint) in [
+        ("summary = '{}'", "run_revisions_summary"),
+        ("data_kind = 'review_result'", "run_revisions_summary"),
+        (
+            "data_kind = 'plan_data', summary = '{}'",
+            "run_revisions_summary",
+        ),
+        (
+            "data_kind = 'review_result', summary = 'null'",
+            "run_revisions_summary_object",
+        ),
+        ("judged_kind = 'plan'", "run_revisions_judged"),
+        ("judged_revision = 'abc'", "run_revisions_judged"),
+    ] {
+        let error = admin
+            .execute(&format!("UPDATE mintswarm.run_revisions SET {set}"), &[])
+            .await
+            .expect_err(set);
+        assert_eq!(error.code(), Some(&SqlState::CHECK_VIOLATION), "{set}");
+        assert_eq!(
+            error.as_db_error().and_then(DbError::constraint),
+            Some(constraint),
+            "{set}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -559,6 +1062,189 @@ async fn a_work_item_resource_of_another_run_is_moved() {
         .expect("the resource is stored");
     assert_eq!(moved.run, first_run);
     assert_eq!(moved.owner, ResourceOwner::Frame(second_frame));
+}
+
+/// The stored resources of [`ISSUE`].
+async fn resources(runs: &PgRuns) -> Vec<mintswarm_core::runs::ResourceRow> {
+    runs.resources(&ProjectId(PROJECT.into()), IssueNumber(ISSUE))
+        .await
+        .expect("the resources read")
+}
+
+/// Records a `label` resource that `owner` owns.
+async fn labelled(runs: &PgRuns, fence: &RunFence, owner: ResourceOwner) -> ResourceId {
+    runs.insert_resource(
+        fence,
+        &NewResource {
+            effect: "label".into(),
+            resource: json!({"label": "l"}),
+            owner,
+        },
+    )
+    .await
+    .expect("the resource is recorded")
+}
+
+/// Covers `retire_resource` under a stale fence too, which `fenced_writes` leaves out.
+#[tokio::test]
+async fn a_retired_resource_is_gone() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let (_, first) = admitted(&runs, "implement").await;
+    let inherited = labelled(&runs, &first, ResourceOwner::WorkItem).await;
+    runs.release(&first).await.expect("the first run releases");
+
+    let (_, fence, frame) = run_with_frame(&runs).await;
+    let framed = labelled(&runs, &fence, ResourceOwner::Frame(frame)).await;
+    let items = labelled(&runs, &fence, ResourceOwner::WorkItem).await;
+    let kept = labelled(&runs, &fence, ResourceOwner::Frame(frame)).await;
+
+    let wrong_epoch = RunFence {
+        epoch: LeaseEpoch(1),
+        ..fence.clone()
+    };
+    let before = dump(&admin).await;
+    for stale in [&first, &wrong_epoch] {
+        for resource in [inherited, framed, items] {
+            let result = runs.retire_resource(stale, resource).await;
+            assert!(matches!(result, Err(PgRunsError::Fenced)), "{result:?}");
+        }
+    }
+    assert_eq!(dump(&admin).await, before);
+
+    // A frame's resource goes, and a work item's, whichever run created it.
+    for resource in [framed, items, inherited] {
+        runs.retire_resource(&fence, resource)
+            .await
+            .expect("the resource is retired");
+        assert!(resources(&runs).await.iter().all(|row| row.id != resource));
+
+        let before = dump(&admin).await;
+        let again = runs.retire_resource(&fence, resource).await;
+        assert!(matches!(again, Err(PgRunsError::NotFound)), "{again:?}");
+        let stale = runs.retire_resource(&wrong_epoch, resource).await;
+        assert!(matches!(stale, Err(PgRunsError::Fenced)), "{stale:?}");
+        assert_eq!(dump(&admin).await, before);
+    }
+    let left: Vec<ResourceId> = resources(&runs).await.iter().map(|row| row.id).collect();
+    assert_eq!(left, vec![kept]);
+}
+
+#[tokio::test]
+async fn a_run_takes_back_the_resource_it_gave_an_interaction() {
+    let (_db, _queue, runs, admin) = setup().await;
+    let interaction = ResourceOwner::Interaction(JobId("42".into()));
+    let (_, first, first_frame) = run_with_frame(&runs).await;
+    let other = labelled(&runs, &first, ResourceOwner::Frame(first_frame)).await;
+    runs.move_resource(&first, other, &interaction)
+        .await
+        .expect("the first run gives its resource to the interaction");
+    runs.release(&first).await.expect("the first run releases");
+
+    let (_, fence, frame) = run_with_frame(&runs).await;
+    let child = NewFrame {
+        parent: Some(frame),
+        ..root("root/1")
+    };
+    let child = runs
+        .insert_frame(&fence, &child)
+        .await
+        .expect("the frame is inserted");
+    let own = labelled(&runs, &fence, ResourceOwner::Frame(frame)).await;
+    let mut expected = resources(&runs)
+        .await
+        .into_iter()
+        .find(|row| row.id == own)
+        .expect("the resource is stored");
+    runs.move_resource(&fence, own, &interaction)
+        .await
+        .expect("the run gives its resource to the interaction");
+
+    let before = dump(&admin).await;
+    // The creating run takes it back to a frame of its own only.
+    for owner in [
+        ResourceOwner::Frame(first_frame),
+        ResourceOwner::WorkItem,
+        ResourceOwner::Interaction(JobId("43".into())),
+    ] {
+        let result = runs.move_resource(&fence, own, &owner).await;
+        assert!(
+            matches!(result, Err(PgRunsError::NotFound)),
+            "to {owner:?} gave {result:?}"
+        );
+    }
+    // What another run created and gave is not this run's to take, nor the released run's.
+    let result = runs
+        .move_resource(&fence, other, &ResourceOwner::Frame(frame))
+        .await;
+    assert!(matches!(result, Err(PgRunsError::NotFound)), "{result:?}");
+    let result = runs
+        .move_resource(&first, other, &ResourceOwner::Frame(first_frame))
+        .await;
+    assert!(matches!(result, Err(PgRunsError::Fenced)), "{result:?}");
+    assert_eq!(dump(&admin).await, before);
+
+    expected.owner = ResourceOwner::Frame(child);
+    runs.move_resource(&fence, own, &expected.owner)
+        .await
+        .expect("the run takes its resource back");
+    let back = resources(&runs)
+        .await
+        .into_iter()
+        .find(|row| row.id == own)
+        .expect("the resource is stored");
+    assert_eq!(back, expected);
+}
+
+#[tokio::test]
+async fn another_work_items_resource_is_neither_retired_nor_moved() {
+    const OTHER_PROJECT: &str = "q";
+    let (_db, _queue, runs, admin) = setup().await;
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+            &[&OTHER_PROJECT],
+        )
+        .await
+        .expect("the test database answers");
+    let (_, fence, frame) = run_with_frame(&runs).await;
+
+    // Another issue of the same project, and the same issue of another project.
+    let mut others = Vec::new();
+    for (project, issue) in [(PROJECT, ISSUE + 1), (OTHER_PROJECT, ISSUE)] {
+        let project = ProjectId(project.into());
+        let run = NewRun {
+            project: project.clone(),
+            ..new_run(issue, "implement")
+        };
+        let key = OwnerKey {
+            project,
+            ..item_key(issue)
+        };
+        let (_, other) = runs
+            .admit(&run, &key, None)
+            .await
+            .expect("the run is admitted")
+            .expect("the key is free");
+        others.push(labelled(&runs, &other, ResourceOwner::WorkItem).await);
+    }
+
+    let before = dump(&admin).await;
+    for (what, resource) in ["another issue", "another project"].into_iter().zip(others) {
+        let retired = runs.retire_resource(&fence, resource).await;
+        assert!(
+            matches!(retired, Err(PgRunsError::NotFound)),
+            "retiring from {what} gave {retired:?}"
+        );
+        let moved = runs
+            .move_resource(&fence, resource, &ResourceOwner::Frame(frame))
+            .await;
+        assert!(
+            matches!(moved, Err(PgRunsError::NotFound)),
+            "moving from {what} gave {moved:?}"
+        );
+        assert_eq!(dump(&admin).await, before, "{what}");
+    }
 }
 
 #[tokio::test]
@@ -704,7 +1390,9 @@ async fn fenced_writes(
         ),
         (
             "insert_revision",
-            runs.insert_revision(fence, &revision).await,
+            runs.insert_revision(fence, &revision, &RevisionFacts::default())
+                .await
+                .map(|_| ()),
         ),
         (
             "set_validity",
@@ -825,8 +1513,12 @@ async fn a_missing_row_is_not_found_not_fenced() {
         Err(PgRunsError::NotFound)
     ));
     assert!(matches!(
-        runs.insert_revision(&fence, &revision(missing, "root/1"))
-            .await,
+        runs.insert_revision(
+            &fence,
+            &revision(missing, "root/1"),
+            &RevisionFacts::default()
+        )
+        .await,
         Err(PgRunsError::NotFound)
     ));
     assert!(matches!(
@@ -905,15 +1597,7 @@ async fn pending_events_come_oldest_first() {
     let (_db, _queue, runs, admin) = setup().await;
     let key = item_key(ISSUE);
     let other = item_key(ISSUE + 1);
-    let ahead = SystemTime::now() + Duration::from_secs(3600);
-    let since = ahead
-        .duration_since(UNIX_EPOCH)
-        .expect("the time is after the epoch");
-    let stored = Uuid::new_v7(Timestamp::from_unix(
-        NoContext,
-        since.as_secs(),
-        since.subsec_nanos(),
-    ));
+    let stored = an_hour_ahead();
     admin
         .execute(
             "INSERT INTO mintswarm.pending_events \
@@ -1071,9 +1755,13 @@ async fn a_project_deletion_removes_every_row() {
     runs.set_counter(&fence, frame, "review", "implement", 1)
         .await
         .expect("the counter is set");
-    runs.insert_revision(&fence, &revision(frame, "root/1"))
+    let original = revision(frame, "root/1");
+    runs.insert_revision(&fence, &original, &RevisionFacts::default())
         .await
         .expect("the revision is recorded");
+    runs.insert_revision(&fence, &revision(frame, "root"), &copy_of(run, &original))
+        .await
+        .expect("the copy is recorded");
     for owner in [ResourceOwner::Frame(frame), ResourceOwner::WorkItem] {
         runs.insert_resource(
             &fence,

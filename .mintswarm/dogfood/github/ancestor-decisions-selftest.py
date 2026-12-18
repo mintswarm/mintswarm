@@ -56,15 +56,17 @@ Checks, by exit code and error class only, never gh's wording:
   2 and leave no file; a stale ancestors.md is removed;
 - assemble writes nothing else: the sandbox tree outside .git differs only
   by .mintswarm/job/inputs/ancestors.md;
-- stage texts: landing, analyse, plan, assess, review and implement list
+- stage texts: landing, analyse, plan, plan-review, assess, review,
+  implement, design-review and decomposition-review list
   .mintswarm/job/inputs/ancestors.md under `## Inputs`; landing.md's "What
   to judge" holds the nearest-decision rule with its citation, its
   needs-review steer line and likely-safe no-steer condition name ancestor
   decisions after `approval.approved_at`, the Process bullet dates a body
   section by its issue's created_at and its last edit, and no line counts an undated decision
-  as late, and its `inconsistent-inputs` line names ancestors.md; all six
-  rank decisions nearest first, the latest winning within one issue,
-  citing the decision; assess.md reads "Read only these inputs";
+  as late, and its `inconsistent-inputs` line names ancestors.md; the
+  first seven rank decisions nearest first, the latest winning within one
+  issue, citing the decision, plan-review.md in its "Rules of an artefact
+  review", which design-review.md and decomposition-review.md name; assess.md reads "Read only these inputs";
   the plan-approval README's "Decisions while a job is in flight" applies a
   decision to the issue it is recorded on, never to its children; the
   landing decision.py docstring step 2 and the landing README name
@@ -753,8 +755,17 @@ def heading_section(text: str, heading: str) -> str:
     return match.group(1) if match else ""
 
 
+def ranks_decisions(text: str) -> bool:
+    return (
+        "as the nearest decision rereads it" in text
+        and "the latest winning within one issue" in text
+        and "citing that decision's issue and URL" in text
+    )
+
+
 def stage_text_tests() -> None:
-    for stage in ("landing", "analyse", "plan", "assess", "review", "implement"):
+    ranking = ("landing", "analyse", "plan", "plan-review", "assess", "review", "implement")
+    for stage in (*ranking, "design-review", "decomposition-review"):
         inputs = heading_section(read(STAGES / f"{stage}.md"), "## Inputs")
         T.check(f"stages: {stage}.md lists ancestors.md under Inputs", "`.mintswarm/job/inputs/ancestors.md`" in inputs)
     landing = read(STAGES / "landing.md")
@@ -763,13 +774,21 @@ def stage_text_tests() -> None:
         "stages: landing.md judges a criterion as the nearest decision rereads it, citing it",
         "as the nearest decision rereads it" in judge and "citing that decision's issue and URL" in judge,
     )
-    for stage in ("landing", "analyse", "plan", "assess", "review", "implement"):
-        text = read(STAGES / f"{stage}.md")
+    for stage in ranking:
         T.check(
             f"stages: {stage}.md ranks decisions nearest first, the latest winning within one issue",
-            "as the nearest decision rereads it" in text
-            and "the latest winning within one issue" in text
-            and "citing that decision's issue and URL" in text,
+            ranks_decisions(read(STAGES / f"{stage}.md")),
+        )
+    shared = "Rules of an artefact review"
+    T.check(
+        f'stages: plan-review.md ranks decisions in "{shared}"',
+        ranks_decisions(heading_section(read(STAGES / "plan-review.md"), f"## {shared}")),
+    )
+    for stage in ("design-review", "decomposition-review"):
+        text = read(STAGES / f"{stage}.md")
+        T.check(
+            f'stages: {stage}.md takes "{shared}" from plan-review.md',
+            f'"{shared}"' in text and "`.mintswarm/stages/plan-review.md`" in text,
         )
     lines = landing.split("\n")
     steer = [line for line in lines if "a steer is listed" in line]

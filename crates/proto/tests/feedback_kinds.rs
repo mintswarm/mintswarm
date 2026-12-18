@@ -1,8 +1,9 @@
 //! The frontmatter schemas of the data-only `steer` and `review_result` kinds and the domain
-//! `read_data` agree. Each kind is evidence and data-only over its own message. The repository
-//! holds one findings message, `Finding`, carrying exactly the six fields #887 names, and both the
-//! `review` kind and the `review_result` kind hold it. The proto `SteerSource`, `SteerVia` and
-//! `ReviewVerdict` values are the domain's serde names. Both readers accept the same samples, a
+//! `read_data` agree. Each kind is evidence and data-only over its own message. The runner protocol
+//! holds one findings message, `Finding`, carrying exactly the six fields #887 names and the
+//! optional `route`, and both the `review` kind and the `review_result` kind hold it; the Control
+//! API's `ReviewFinding` serves a stored finding back with its texts as untrusted text. The proto
+//! `SteerSource`, `SteerVia`, `ReviewVerdict` and `FindingRoute` values are the domain's serde names. Both readers accept the same samples, a
 //! steer's multi-line text among them, and refuse the same mutations, among them a line break in
 //! each finding field; the one divergence is pinned: only the reader refuses a blank finding id
 //! and one given twice. The `review` kind is untouched: a failed review with `null` findings still
@@ -15,7 +16,9 @@ mod subset;
 use std::collections::BTreeSet;
 
 use mintswarm_domain::records::{ReviewVerdict, SteerVia};
-use mintswarm_domain::{ArtefactKind, DataFrontmatter, SteerSource, read_data, read_kind};
+use mintswarm_domain::{
+    ArtefactKind, DataFrontmatter, FindingRoute, SteerSource, read_data, read_kind,
+};
 use mintswarm_proto::schema;
 use prost_reflect::{Cardinality, Kind, MessageDescriptor};
 use serde_json::{Value, json};
@@ -97,14 +100,18 @@ fn the_kinds_are_data_only_evidence_over_their_messages() {
 }
 
 #[test]
-fn one_findings_message_carries_the_fields_887_names() {
-    let wanted: BTreeSet<String> = FINDING_FIELDS.iter().map(|f| (*f).to_owned()).collect();
+fn one_findings_message_carries_the_fields_887_names_and_the_route() {
+    let mut wanted: BTreeSet<String> = FINDING_FIELDS.iter().map(|f| (*f).to_owned()).collect();
+    // The Control API's `ReviewFinding` serves a stored finding back, its texts wrapped as
+    // untrusted, and is not a second findings message.
     let holders: Vec<_> = pool()
         .all_messages()
+        .filter(|descriptor| descriptor.full_name() != "mintswarm.control.v1.ReviewFinding")
         .filter(|descriptor| wanted.is_subset(&field_names(descriptor)))
         .map(|descriptor| descriptor.full_name().to_owned())
         .collect();
     assert_eq!(holders, vec!["mintswarm.runner.v1.Finding"]);
+    wanted.insert("route".to_owned());
     assert_eq!(field_names(&message("mintswarm.runner.v1.Finding")), wanted);
     for holder in [
         "mintswarm.runner.v1.ReviewData",
@@ -190,6 +197,9 @@ fn the_proto_enums_are_the_domain_serde_names() {
     let verdicts = proto_names("mintswarm.runner.v1.ReviewVerdict", "REVIEW_VERDICT_");
     assert_eq!(verdicts, ["pass", "changes_required"]);
     agrees(&verdicts, verdict_name);
+    let routes = proto_names("mintswarm.runner.v1.FindingRoute", "FINDING_ROUTE_");
+    assert_eq!(routes, FindingRoute::ALL.map(FindingRoute::as_str));
+    agrees(&routes, FindingRoute::as_str);
 }
 
 /// A steer with multi-line text and an edit time.
@@ -231,6 +241,8 @@ fn accepted() -> Vec<(ArtefactKind, &'static str, Value)> {
         .remove("edited_at");
     unedited["kind"] = json!("issue_comment");
     unedited["via"] = json!("account");
+    let mut routed = review_result_sample();
+    routed["findings"][0]["route"] = json!("analysis");
     vec![
         (
             ArtefactKind::Steer,
@@ -245,6 +257,11 @@ fn accepted() -> Vec<(ArtefactKind, &'static str, Value)> {
         ),
         (
             ArtefactKind::ReviewResult,
+            "a result whose finding has a route",
+            routed,
+        ),
+        (
+            ArtefactKind::ReviewResult,
             "a pass result with no findings",
             json!({ "verdict": "pass", "findings": [] }),
         ),
@@ -255,7 +272,7 @@ fn accepted() -> Vec<(ArtefactKind, &'static str, Value)> {
 type Mutation = (ArtefactKind, &'static str, fn(&mut Value));
 
 /// The mutations both readers refuse, beside a line break in each finding string.
-const MUTATIONS: [Mutation; 16] = [
+const MUTATIONS: [Mutation; 17] = [
     (ArtefactKind::Steer, "an unknown key", |value| {
         value["unknown"] = json!(true);
     }),
@@ -317,6 +334,9 @@ const MUTATIONS: [Mutation; 16] = [
     }),
     (ArtefactKind::ReviewResult, "an unknown severity", |value| {
         value["findings"][0]["severity"] = json!("critical");
+    }),
+    (ArtefactKind::ReviewResult, "an unknown route", |value| {
+        value["findings"][0]["route"] = json!("implement");
     }),
 ];
 

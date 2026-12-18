@@ -12,7 +12,7 @@ import type {
   WatchEventJson,
   WatchItem,
 } from "./api";
-import { digestToast, gapLine, gapToast, promptLine, toastText } from "./render";
+import { TEXT_ASK, digestToast, gapLine, gapToast, promptLine, toastText } from "./render";
 import { decide, deliver } from "./rules";
 import { eventKeys, learn, mayBeOwnPull, routes, urlKey, watchSet, type Routing } from "./watch";
 
@@ -45,6 +45,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * A stored line's text as it may be submitted. Every line the plugin renders is one line, so one
+ * stored with more holds a quoted body under its first line: the quote is cut, and a maintainer's
+ * comment gets the pointer to its text instead.
+ */
+function unquoted(text: string): string {
+  const end = text.indexOf("\n");
+  if (end === -1) {
+    return text;
+  }
+  const line = text.slice(0, end);
+  return line.startsWith("- maintainer-comment: ") ? `${line}; ${TEXT_ASK}` : line;
+}
+
 function readPending(value: unknown): PendingLine[] {
   if (!Array.isArray(value)) {
     return [];
@@ -54,9 +68,8 @@ function readPending(value: unknown): PendingLine[] {
     if (isRecord(item) && typeof item["id"] === "string" && typeof item["text"] === "string") {
       lines.push({
         id: item["id"],
-        text: item["text"],
+        text: unquoted(item["text"]),
         ...(item["submitting"] === true ? { submitting: true } : {}),
-        ...(typeof item["refused"] === "number" ? { refused: item["refused"] } : {}),
       });
     }
   }

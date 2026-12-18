@@ -4,15 +4,16 @@ package mintswarm.control.v1;
 
 import "google/protobuf/timestamp.proto";
 import "mintswarm/job/v1/job.proto";
+import "mintswarm/runner/v1/artefact.proto";
 import "mintswarm/runner/v1/events.proto";
 import "mintswarm/watch/v1/github.proto";
 
 // The resources of the Control API (design #578, §5 and §6): the projects,
 // their items and pull requests, the plane's jobs and stage runs, the budget
 // of the harness accounts the runners use (design #1892, §4), the directives
-// of the session executors (design #577, §5), and the open warnings (design
-// #1892, §5), as the `ObserveService` reads and the `ControlService` calls
-// return them.
+// of the session executors (design #577, §5), the open warnings (design
+// #1892, §5), and the review log (design #1893, §5), as the `ObserveService`
+// reads and the `ControlService` calls return them.
 //
 // Resource names follow `projects/{project}`,
 // `projects/{project}/items/{number}`,
@@ -589,4 +590,142 @@ message GithubOutageWarning {
   // Since when the polls have not read the component, so `status` is only
   // the last known one; unset while they read it.
   google.protobuf.Timestamp unreachable_since = 5;
+}
+
+// An entry of the review log (design #1893, §5): one review round, gate
+// round or cap decision, read from the pipeline engine's run revision that
+// recorded it. Ids are hyphenated lower-case UUIDs.
+message ReviewLogEntry {
+  // The entry's id: its revision's id, a UUIDv7 in commit order.
+  string entry = 1;
+  // The project id.
+  string project = 2;
+  // The issue number of the run's work item.
+  uint64 item = 3;
+  // The pipeline run's id.
+  string run = 4;
+  // The run's pipeline.
+  string pipeline = 5;
+  // The call path of the call site that recorded it.
+  string call_path = 6;
+  // The round: how many revisions of the same run, call path and output were
+  // recorded up to this one, this one included. A cap decision has the round
+  // of the review it answers. It is not the review cap's count, which
+  // restarts after a person's change request and may skip rounds.
+  uint32 round = 7;
+  // What the round judged; unset when the engine recorded nothing.
+  JudgedRevision judged = 8;
+  // The job whose result recorded it, `jobs.id` as text.
+  string job = 9;
+  // The attempt that recorded it; empty for a human call. The attempt log
+  // keeps attempts for 30 days, so `ListStageRuns` may no longer serve it.
+  string attempt = 10;
+  // When it was recorded.
+  google.protobuf.Timestamp recorded_at = 11;
+  // What the entry's kind records.
+  oneof body {
+    // A review round.
+    ReviewRound review = 12;
+    // A gate round.
+    GateRound gates = 13;
+    // A cap decision.
+    CapDecision cap_decision = 14;
+  }
+}
+
+// What a round judged: an artefact's kind and sha256, or a pull request's
+// diff and the commit it was judged at. It is for display, not review
+// evidence.
+message JudgedRevision {
+  // The kind judged, such as `plan`, `pr_diff` or `pr_delta`.
+  string kind = 1;
+  // The revision judged: a sha256 or a full commit id.
+  string revision = 2;
+}
+
+// A review's findings counted by severity.
+message FindingCounts {
+  // The blocker findings.
+  uint32 blocker = 1;
+  // The major findings.
+  uint32 major = 2;
+  // The minor findings.
+  uint32 minor = 3;
+  // The nit findings.
+  uint32 nit = 4;
+}
+
+// A review round.
+message ReviewRound {
+  // The reviewer's verdict.
+  mintswarm.runner.v1.ReviewVerdict verdict = 1;
+  // The findings counted by severity.
+  FindingCounts counts = 2;
+  // The findings, in the review's order; `FULL` view only.
+  repeated ReviewFinding findings = 3;
+}
+
+// A finding of a review round. Its text is cut at 4,096 bytes.
+message ReviewFinding {
+  // The finding's id, unique in the round.
+  mintswarm.watch.v1.UntrustedText id = 1;
+  // How much it weighs.
+  mintswarm.runner.v1.FindingSeverity severity = 2;
+  // Where the problem is.
+  mintswarm.watch.v1.UntrustedText location = 3;
+  // What is wrong.
+  mintswarm.watch.v1.UntrustedText claim = 4;
+  // What shows it.
+  mintswarm.watch.v1.UntrustedText evidence = 5;
+  // What would fix it.
+  mintswarm.watch.v1.UntrustedText suggested_fix = 6;
+  // The latest address round's answer to it; unset when there is none.
+  FindingAnswer answer = 7;
+}
+
+// An address round's answer to a finding.
+message FindingAnswer {
+  // How the finding was answered.
+  mintswarm.runner.v1.ResponseKind response = 1;
+  // The commit that fixes it; empty unless the answer named a full commit id.
+  string commit = 2;
+  // What was done, or why the finding is disputed or left. Cut at 4,096
+  // bytes.
+  mintswarm.watch.v1.UntrustedText detail = 3;
+}
+
+// A gate round.
+message GateRound {
+  // How the round ended.
+  mintswarm.runner.v1.GateReportVerdict verdict = 1;
+  // How many gates passed.
+  uint32 passed = 2;
+  // How many gates failed.
+  uint32 failed = 3;
+  // How many gates were skipped.
+  uint32 skipped = 4;
+  // Each gate's outcome, in the order the gates ran, without its output;
+  // `FULL` view only.
+  repeated GateOutcome gates = 5;
+}
+
+// One gate's outcome in a gate round. Its text is cut at 4,096 bytes.
+message GateOutcome {
+  // The gate's name.
+  mintswarm.watch.v1.UntrustedText name = 1;
+  // How the gate ended.
+  mintswarm.runner.v1.GateReportStatus status = 2;
+  // A note on the outcome; unset when the gate has none.
+  mintswarm.watch.v1.UntrustedText message = 3;
+}
+
+// A person's answer when a review reached its review cap with findings open.
+message CapDecision {
+  // The outcome, the pipeline's own name, such as `continue`, `accept` or
+  // `stop`.
+  string outcome = 1;
+  // Who answered.
+  string person = 2;
+  // The entry of the review the answer was given for.
+  string review_entry = 3;
 }

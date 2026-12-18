@@ -28,7 +28,7 @@ use mintswarm_proto::job::claim_order::{
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::offer::offered;
-use mintswarm_proto::job::planner::executor_of;
+use mintswarm_proto::job::planner::job_executor;
 use mintswarm_proto::job::queue::{
     AssignSettings, Assigned, AttemptFailure, AttemptRecord, Coalesced, Completed, ContinueFor,
     Edge, EdgeEnd, Expired, Expiry, Fenced, HeldRenewal, Holder, Job, JobFence, JobQueue, JobScope,
@@ -47,6 +47,31 @@ use super::{
     ActionKey, BudgetLimit, BudgetRow, DELAY_MAX, DirectiveQuery, DirectiveRow, JobReads,
     JobSelect, ListedBudget, ListedDirectives, ListedJobs, ListedRuns, OfferedTake, RunQuery, sql,
 };
+
+/// Why an operation in a caller's locked transaction refused a job or a fence that is in the
+/// wrong state for it. Each is found before the operation's own first write.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum JobRefusal {
+    /// The fence is not its job's current one, or the lease's holder is not the session the
+    /// continued grants go to.
+    #[error("the fence is stale")]
+    Stale,
+    /// The job is not in the queue.
+    #[error("job {} is gone", .0.0)]
+    Gone(JobId),
+    /// The job is leased, and the operation takes only a job without a lease.
+    #[error("job {} is leased", .0.0)]
+    Leased(JobId),
+    /// The job is cancelled, which a person decides on.
+    #[error("job {} is cancelled", .0.0)]
+    Cancelled(JobId),
+    /// An edge still blocks the job that is to end.
+    #[error("job {} is still blocked", .0.0)]
+    Blocked(JobId),
+    /// The job to re-open failed with the never-retry class, so its `refused_at` is set.
+    #[error("job {} is never retried", .0.0)]
+    NeverRetry(JobId),
+}
 
 /// Why a [`PgJobQueue`] call failed.
 #[derive(Debug, thiserror::Error)]
@@ -102,6 +127,10 @@ pub enum PgJobQueueError {
     /// The database does not hold the queue's schema yet: the leader has not migrated it.
     #[error("the job queue's schema is not migrated yet")]
     NotMigrated,
+    /// The job or the fence is in the wrong state for the operation. The transaction has to be
+    /// rolled back, as after every other error.
+    #[error("the job queue refused the change")]
+    Refused(#[source] JobRefusal),
     /// A value is out of the store's or the domain's range.
     #[error("a job queue value is out of range: {0}")]
     OutOfRange(String),
@@ -229,8 +258,8 @@ struct Claim<'a> {
 }
 
 /// A leased job as a fenced primitive reads it.
-struct FencedJob {
-    key: i64,
+pub(super) struct FencedJob {
+    pub(super) key: i64,
     kind: Kind,
     item: Option<WorkItemId>,
     rerun: bool,
@@ -239,6 +268,25 @@ struct FencedJob {
     started_at: SystemTime,
     project: Option<String>,
     issue: Option<i64>,
+}
+
+/// A job that [`PgJobQueue::end_leased_in`] ended, for [`PgJobQueue::continue_in`], which takes
+/// it to make the continued grants. Its session was checked against the lease's holder.
+#[must_use = "the continued grants are made by `continue_in`"]
+#[derive(Debug)]
+pub(crate) struct EndedJob {
+    item: Option<WorkItemId>,
+    successors: Vec<JobId>,
+    /// The jobs its deletion left; none when it was re-opened.
+    left: Vec<i64>,
+    continue_for: Option<ContinueFor>,
+}
+
+impl EndedJob {
+    /// The successors' ids, in order, for the writes the caller makes before the grants.
+    pub(crate) fn successors(&self) -> &[JobId] {
+        &self.successors
+    }
 }
 
 impl PgJobQueue {
@@ -296,7 +344,9 @@ impl PgJobQueue {
     /// tokens table, the pins' `job_config` table, `runners.revoked_at`, the records table, the
     /// `field_maps` table, the `actions` table of `20261214195034_actions`, the
     /// `job_log_follower` table of `20261216104722_job_log_follower`, the
-    /// `runners.account_nickname` column of `20261216115108_runner_account_nickname`, the jobs'
+    /// `runners.account_nickname` column of `20261216115108_runner_account_nickname`, the
+    /// `ticket_drafts` table of `20261216201304_ticket_drafts`, the `run_revisions.revision_id`
+    /// column of `20261216152253_run_revision_facts`, which the review log reads, the jobs'
     /// statuses stored by their generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
     /// `20261205134030_assign_reason_names`, which change data only. Fails with
@@ -478,7 +528,7 @@ impl PgJobQueue {
         };
         let listed = &row.listed;
         let found = listed.job.executor == Executor::Runner
-            && executor_of(listed.job.kind) == Executor::Runner
+            && job_executor(&listed.job) == Executor::Runner
             && matches!(listed.job.scope, JobScope::Item(_))
             && listed.job.status != JobStatus::Cancelled;
         if !found {
@@ -544,22 +594,99 @@ impl PgJobQueue {
         })
     }
 
-    /// The continued grants of a [`JobQueue::complete`] with `continue_for`, in its locked
-    /// transaction `tx`, after the completed `job` has ended: of the `candidates`, the jobs it
-    /// inserted and those its deletion left, the runner jobs of `job`'s work item with no blocker
+    /// Ends the leased job of `fence` with `successors` in the caller's locked transaction `tx`,
+    /// as [`JobQueue::complete`] does but for the continued grants, which
+    /// [`PgJobQueue::continue_in`] makes from the answer once the caller has written the rest of
+    /// its change. A fence that is not the job's current one, or a lease whose holder is not the
+    /// session of `continue_for`, is [`JobRefusal::Stale`], before anything is written. The
+    /// successors are written before the job goes, so a job that both block, such as `release`,
+    /// is never left with no blocker. A job of the same work item that is not a successor is
+    /// inserted before this call when the item has no other job left: the item otherwise goes
+    /// with its pins and pause flag. The caller rolls back on every error.
+    pub(crate) async fn end_leased_in(
+        tx: &LockedTx,
+        fence: &Fence,
+        outcome: LoggedOutcome,
+        usage: &Value,
+        successors: Successors,
+        continue_for: Option<ContinueFor>,
+    ) -> Result<EndedJob, PgJobQueueError> {
+        let Some(job) = fenced_in(tx, fence).await? else {
+            return Err(PgJobQueueError::Refused(JobRefusal::Stale));
+        };
+        if let Some(continue_for) = &continue_for
+            && job.holder != Holder::Session(continue_for.session.clone())
+        {
+            return Err(PgJobQueueError::Refused(JobRefusal::Stale));
+        }
+        let ids = insert_in(tx, uncharged(successors.jobs), successors.edges).await?;
+        let (reopened, left) = match successors.repeat_after {
+            _ if job.rerun => {
+                tx.execute(sql::RERUN, &[&job.key]).await?;
+                (true, Vec::new())
+            }
+            Some(delay) => {
+                tx.execute(sql::REPEAT, &[&job.key, &seconds(delay)])
+                    .await?;
+                (true, Vec::new())
+            }
+            None => (false, delete_in(tx, &[job.key]).await?),
+        };
+        if reopened && let Some(carry) = &successors.carry {
+            let base = json_text(&carry.base);
+            let taken = json_text(&carry.taken);
+            tx.execute(sql::CARRY, &[&job.key, &base, &taken]).await?;
+        }
+        log_ended_in(tx, &job, fence, outcome, usage).await?;
+        Ok(EndedJob {
+            item: job.item,
+            successors: ids,
+            left,
+            continue_for,
+        })
+    }
+
+    /// Makes the continued grants of the job that [`PgJobQueue::end_leased_in`] `ended`, in the
+    /// same locked transaction `tx`, as the caller's last write to the queue. The candidates are
+    /// the job's successors, the jobs its deletion left and the caller's own `inserted` ones,
+    /// each judged as it stands now: the runner jobs of the ended job's work item with no blocker
     /// at all that the offer rule accepts and no live runner of the project fits are taken for
     /// the session, through [`PgJobQueue::claim_in`] as a console session's take is. With none,
-    /// nothing is stamped or charged.
-    async fn continue_in(
+    /// or when the job was ended without a [`ContinueFor`], nothing is stamped or charged.
+    pub(crate) async fn continue_in(
         &self,
         tx: &LockedTx,
-        job: &FencedJob,
+        ended: EndedJob,
+        inserted: &[JobId],
+    ) -> Result<Completed, PgJobQueueError> {
+        let continued = match (&ended.item, &ended.continue_for) {
+            (Some(item), Some(continue_for)) => {
+                let mut candidates = ended
+                    .successors()
+                    .iter()
+                    .chain(inserted)
+                    .map(job_key)
+                    .collect::<Result<Vec<_>, _>>()?;
+                candidates.extend(&ended.left);
+                self.grant_in(tx, item, candidates, continue_for).await?
+            }
+            _ => Vec::new(),
+        };
+        Ok(Completed {
+            successors: ended.successors,
+            continued,
+        })
+    }
+
+    /// Takes for the session of `continue_for` those of the `candidates` that qualify for a
+    /// continued grant to the work item `item`, as [`PgJobQueue::continue_in`] says.
+    async fn grant_in(
+        &self,
+        tx: &LockedTx,
+        item: &WorkItemId,
         candidates: Vec<i64>,
         continue_for: &ContinueFor,
     ) -> Result<Vec<Taken>, PgJobQueueError> {
-        let Some(item) = &job.item else {
-            return Ok(Vec::new());
-        };
         let scope = JobScope::Item(item.clone());
         let now = kept_clock(tx).await?;
         let mut seen = HashSet::new();
@@ -686,7 +813,7 @@ impl PgJobQueue {
         };
         let payload = json_text(&job.payload);
         let Some(row) = tx.query_opt(sql::COALESCE_FIND, &[&key]).await? else {
-            let ids = insert_in(tx, vec![job], Vec::new()).await?;
+            let ids = insert_in(tx, vec![job.into()], Vec::new()).await?;
             let id = ids
                 .into_iter()
                 .next()
@@ -1146,10 +1273,32 @@ async fn scope_columns(
     }
 }
 
-/// Inserts `jobs` and `edges` in the open transaction and gives the new jobs' ids.
-async fn insert_in(
+/// A job to insert with the failures already counted against its retries; a [`NewJob`] alone
+/// converts into one with none.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChargedJob {
+    /// The job.
+    pub(crate) job: NewJob,
+    /// Its starting `attempts`.
+    pub(crate) attempts: u32,
+}
+
+impl From<NewJob> for ChargedJob {
+    fn from(job: NewJob) -> Self {
+        Self { job, attempts: 0 }
+    }
+}
+
+/// `jobs`, each with no counted failure.
+pub(super) fn uncharged(jobs: Vec<NewJob>) -> Vec<ChargedJob> {
+    jobs.into_iter().map(ChargedJob::from).collect()
+}
+
+/// Inserts `jobs`, each with its starting attempts, and `edges` in the open transaction and
+/// gives the new jobs' ids.
+pub(super) async fn insert_in(
     tx: &LockedTx,
-    jobs: Vec<NewJob>,
+    jobs: Vec<ChargedJob>,
     edges: Vec<NewEdge>,
 ) -> Result<Vec<JobId>, PgJobQueueError> {
     for edge in &edges {
@@ -1162,7 +1311,9 @@ async fn insert_in(
         }
     }
     let mut keys = Vec::with_capacity(jobs.len());
-    for job in &jobs {
+    for ChargedJob { job, attempts } in &jobs {
+        let attempts = i32::try_from(*attempts)
+            .map_err(|_| PgJobQueueError::OutOfRange(format!("attempts {attempts}")))?;
         let (work_item, project, issue) = scope_columns(tx, job).await?;
         let requirements = json_text(&job.requirements);
         let payload = json_text(&job.payload);
@@ -1180,6 +1331,7 @@ async fn insert_in(
                     &job.priority,
                     &seconds(job.delay),
                     &job.coalesce_key,
+                    &attempts,
                 ],
             )
             .await
@@ -1237,7 +1389,7 @@ async fn raise_in(
 }
 
 /// Adds the edge "`blocked` blocked by `blocker`" in the open transaction, refusing a cycle.
-async fn link_in(
+pub(super) async fn link_in(
     tx: &LockedTx,
     blocked: i64,
     blocker: i64,
@@ -1272,7 +1424,7 @@ async fn link_in(
 /// Deletes the jobs `keys` in the open transaction, with every work item left with no job, and
 /// gives a new `open_since` to every job left with no blocker. Gives the keys of the jobs the
 /// deleted ones blocked, whether or not they are left with no blocker.
-async fn delete_in(tx: &LockedTx, keys: &[i64]) -> Result<Vec<i64>, PgJobQueueError> {
+pub(super) async fn delete_in(tx: &LockedTx, keys: &[i64]) -> Result<Vec<i64>, PgJobQueueError> {
     let keys = keys.to_vec();
     let dependants: Vec<i64> = tx
         .query(sql::DEPENDANTS, &[&keys])
@@ -1293,7 +1445,10 @@ async fn delete_in(tx: &LockedTx, keys: &[i64]) -> Result<Vec<i64>, PgJobQueueEr
 }
 
 /// The leased job `fence` names, or `None` when the fence is not its current one.
-async fn fenced_in(tx: &LockedTx, fence: &Fence) -> Result<Option<FencedJob>, PgJobQueueError> {
+pub(super) async fn fenced_in(
+    tx: &LockedTx,
+    fence: &Fence,
+) -> Result<Option<FencedJob>, PgJobQueueError> {
     let Ok(epoch) = i64::try_from(fence.lease_epoch.0) else {
         return Ok(None);
     };
@@ -1327,7 +1482,7 @@ async fn fenced_in(tx: &LockedTx, fence: &Fence) -> Result<Option<FencedJob>, Pg
 }
 
 /// Logs the end of `job`'s attempt under `fence`, at the plane's clock.
-async fn log_ended_in(
+pub(super) async fn log_ended_in(
     tx: &LockedTx,
     job: &FencedJob,
     fence: &Fence,
@@ -1635,6 +1790,7 @@ async fn decide_and_write(
                             &blocked.job.priority,
                             &0.0f64,
                             &Some(key.clone()),
+                            &0i32,
                         ],
                     )
                     .await?;
@@ -1700,7 +1856,7 @@ impl JobQueue for PgJobQueue {
         jobs: Vec<NewJob>,
         edges: Vec<NewEdge>,
     ) -> Result<Vec<JobId>, PgJobQueueError> {
-        self.locked(async |tx| insert_in(tx, jobs, edges).await)
+        self.locked(async |tx| insert_in(tx, uncharged(jobs), edges).await)
             .await
     }
 
@@ -1754,51 +1910,19 @@ impl JobQueue for PgJobQueue {
         successors: Successors,
         continue_for: Option<ContinueFor>,
     ) -> Result<Fenced<Completed>, PgJobQueueError> {
-        self.locked(async |tx| {
-            let Some(job) = fenced_in(tx, &fence).await? else {
-                return Ok(Fenced::Stale);
-            };
-            if let Some(continue_for) = &continue_for
-                && job.holder != Holder::Session(continue_for.session.clone())
-            {
-                return Ok(Fenced::Stale);
-            }
-            let ids = insert_in(tx, successors.jobs, successors.edges).await?;
-            let (reopened, unblocked) = match successors.repeat_after {
-                _ if job.rerun => {
-                    tx.execute(sql::RERUN, &[&job.key]).await?;
-                    (true, Vec::new())
-                }
-                Some(delay) => {
-                    tx.execute(sql::REPEAT, &[&job.key, &seconds(delay)])
+        let completed = self
+            .locked(async |tx| {
+                let ended =
+                    Self::end_leased_in(tx, &fence, outcome, &usage, successors, continue_for)
                         .await?;
-                    (true, Vec::new())
-                }
-                None => (false, delete_in(tx, &[job.key]).await?),
-            };
-            if reopened && let Some(carry) = &successors.carry {
-                let base = json_text(&carry.base);
-                let taken = json_text(&carry.taken);
-                tx.execute(sql::CARRY, &[&job.key, &base, &taken]).await?;
-            }
-            let continued = match &continue_for {
-                Some(continue_for) => {
-                    let mut candidates = Vec::with_capacity(ids.len() + unblocked.len());
-                    for id in &ids {
-                        candidates.push(job_key(id)?);
-                    }
-                    candidates.extend(unblocked);
-                    self.continue_in(tx, &job, candidates, continue_for).await?
-                }
-                None => Vec::new(),
-            };
-            log_ended_in(tx, &job, &fence, outcome, &usage).await?;
-            Ok(Fenced::Accepted(Completed {
-                successors: ids,
-                continued,
-            }))
-        })
-        .await
+                self.continue_in(tx, ended, &[]).await
+            })
+            .await;
+        match completed {
+            Ok(completed) => Ok(Fenced::Accepted(completed)),
+            Err(PgJobQueueError::Refused(JobRefusal::Stale)) => Ok(Fenced::Stale),
+            Err(error) => Err(error),
+        }
     }
 
     async fn fail(
@@ -2306,11 +2430,20 @@ impl JobReads for PgJobQueue {
 mod tests {
     use std::time::Duration;
 
-    use super::{DELAY_MAX, seconds};
+    use mintswarm_domain::ids::JobId;
+
+    use super::{DELAY_MAX, JobRefusal, PgJobQueueError, TxFailure, seconds};
 
     #[test]
     fn delays_are_clamped() {
         assert_eq!(seconds(Duration::from_millis(50)), 0.05);
         assert_eq!(seconds(Duration::MAX), DELAY_MAX.as_secs_f64());
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_session_and_is_not_retried() {
+        let error = PgJobQueueError::Refused(JobRefusal::Gone(JobId("7".to_owned())));
+        assert!(error.keeps_session());
+        assert!(!error.is_retryable());
     }
 }

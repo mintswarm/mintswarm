@@ -100,6 +100,7 @@ fn admission_settings() -> AdmissionSettings {
         commit: RevId("c".repeat(40)),
         short_title: None,
         components: None,
+        component_names: BTreeSet::new(),
     }
 }
 
