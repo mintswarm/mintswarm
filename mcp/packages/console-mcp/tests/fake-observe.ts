@@ -5,13 +5,15 @@ import { Code, ConnectError, type ConnectRouter } from "@connectrpc/connect";
 import { connectNodeAdapter } from "@connectrpc/connect-node";
 import { ErrorInfoSchema } from "@gen/google/rpc/error_details_pb";
 import { ControlService } from "@gen/mintswarm/control/v1/control_pb";
+import { IntakeService } from "@gen/mintswarm/control/v1/intake_pb";
 import { ObserveService } from "@gen/mintswarm/control/v1/observe_pb";
 import { WatchService } from "@gen/mintswarm/watch/v1/watch_pb";
 
-/** The name of a method of one of the fake's three services, such as `listProjects`. */
+/** The name of a method of one of the fake's four services, such as `listProjects`. */
 export type Method =
   | keyof typeof ObserveService.method
   | keyof typeof ControlService.method
+  | keyof typeof IntakeService.method
   | keyof typeof WatchService.method;
 
 /** A scripted answer to one method: a value, or an error the fake answers with. */
@@ -36,10 +38,10 @@ export function planeError(code: Code, reason: string, message: string): Connect
 }
 
 /**
- * A scripted plane, `ObserveService`, `ControlService` and `WatchService` on one loopback port,
- * served with `connectNodeAdapter` (gRPC) over `node:http2`. It answers each method with the next
- * answer queued for it, else its standing answer, else an empty response, and records every call
- * with its request and client header.
+ * A scripted plane, `ObserveService`, `ControlService`, `IntakeService` and `WatchService` on one
+ * loopback port, served with `connectNodeAdapter` (gRPC) over `node:http2`. It answers each method
+ * with the next answer queued for it, else its standing answer, else an empty response, and records
+ * every call with its request and client header.
  */
 export class FakeObserve {
   /** The calls received since the last `reset`. */
@@ -200,6 +202,17 @@ export class FakeObserve {
           context.requestHeader,
           control.releaseDirective.output,
         ),
+    });
+    const intake = IntakeService.method;
+    router.service(IntakeService, {
+      draftTicket: (request, context) =>
+        this.answer("draftTicket", request, context.requestHeader, intake.draftTicket.output),
+      validateTicket: (request, context) =>
+        this.answer("validateTicket", request, context.requestHeader, intake.validateTicket.output),
+      searchTickets: (request, context) =>
+        this.answer("searchTickets", request, context.requestHeader, intake.searchTickets.output),
+      submitTicket: (request, context) =>
+        this.answer("submitTicket", request, context.requestHeader, intake.submitTicket.output),
     });
   }
 
