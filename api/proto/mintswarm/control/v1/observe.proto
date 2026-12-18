@@ -137,7 +137,8 @@ service ObserveService {
   // `INVALID_ARGUMENT` with `FILTER_INVALID` for an unspecified or unknown
   // kind, an `item` above a `bigint` or a time out of range; `INTERNAL` with
   // `DATABASE_FAILED` when, in the `FULL` view, an entry's own document is
-  // missing or does not read.
+  // missing or does not read, and, in either view, when a stored summary
+  // lacks a value or holds an unknown verdict.
   rpc ListReviewLog(ListReviewLogRequest) returns (ListReviewLogResponse) {
     option (google.api.http) = {get: "/v1/projects/{project}/review-log"};
   }

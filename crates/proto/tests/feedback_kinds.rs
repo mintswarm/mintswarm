@@ -1,7 +1,8 @@
 //! The frontmatter schemas of the data-only `steer` and `review_result` kinds and the domain
-//! `read_data` agree. Each kind is evidence and data-only over its own message. The repository
+//! `read_data` agree. Each kind is evidence and data-only over its own message. The runner protocol
 //! holds one findings message, `Finding`, carrying exactly the six fields #887 names and the
-//! optional `route`, and both the `review` kind and the `review_result` kind hold it. The proto
+//! optional `route`, and both the `review` kind and the `review_result` kind hold it; the Control
+//! API's `ReviewFinding` serves a stored finding back with its texts as untrusted text. The proto
 //! `SteerSource`, `SteerVia`, `ReviewVerdict` and `FindingRoute` values are the domain's serde names. Both readers accept the same samples, a
 //! steer's multi-line text among them, and refuse the same mutations, among them a line break in
 //! each finding field; the one divergence is pinned: only the reader refuses a blank finding id
@@ -101,11 +102,11 @@ fn the_kinds_are_data_only_evidence_over_their_messages() {
 #[test]
 fn one_findings_message_carries_the_fields_887_names_and_the_route() {
     let mut wanted: BTreeSet<String> = FINDING_FIELDS.iter().map(|f| (*f).to_owned()).collect();
-    // The runner protocol's own messages: the Control API's `ReviewFinding` serves a stored
-    // finding back, its texts wrapped as untrusted, and is not a second findings message.
+    // The Control API's `ReviewFinding` serves a stored finding back, its texts wrapped as
+    // untrusted, and is not a second findings message.
     let holders: Vec<_> = pool()
         .all_messages()
-        .filter(|descriptor| descriptor.package_name() == "mintswarm.runner.v1")
+        .filter(|descriptor| descriptor.full_name() != "mintswarm.control.v1.ReviewFinding")
         .filter(|descriptor| wanted.is_subset(&field_names(descriptor)))
         .map(|descriptor| descriptor.full_name().to_owned())
         .collect();

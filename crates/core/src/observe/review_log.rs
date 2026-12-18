@@ -32,8 +32,8 @@ use tonic::{Request, Response as GrpcResponse, Status};
 
 use super::page_token::{self, After, Rpc};
 use super::{
-    ObserveService, after, enum_filter, invalid_token, number_filter, page_size, project_not_found,
-    read_failed, time_bound, timestamp,
+    ObserveService, after, enum_filter, invalid_filter, invalid_token, number_filter, page_size,
+    project_not_found, read_failed, time_bound, timestamp,
 };
 use crate::runs::{
     LogBody, LogEntry, LogKind, LogQuery, PgRunsError, ReviewLogReads, RevisionId, StoredDocument,
@@ -74,11 +74,13 @@ fn runs_error(failure: PgRunsError) -> Status {
     read_failed(unreachable, &failure)
 }
 
-fn log_kind(kind: pb::ReviewLogEntryKind) -> LogKind {
+/// The store's kind of `kind`; the unspecified kind stands for none.
+fn log_kind(kind: pb::ReviewLogEntryKind) -> Option<LogKind> {
     match kind {
-        pb::ReviewLogEntryKind::Review | pb::ReviewLogEntryKind::Unspecified => LogKind::Review,
-        pb::ReviewLogEntryKind::Gates => LogKind::Gates,
-        pb::ReviewLogEntryKind::CapDecision => LogKind::CapDecision,
+        pb::ReviewLogEntryKind::Unspecified => None,
+        pb::ReviewLogEntryKind::Review => Some(LogKind::Review),
+        pb::ReviewLogEntryKind::Gates => Some(LogKind::Gates),
+        pb::ReviewLogEntryKind::CapDecision => Some(LogKind::CapDecision),
     }
 }
 
@@ -386,6 +388,10 @@ impl<D, Q: ReviewLogReads> ObserveService<D, Q> {
         let mut kinds = enum_filter(&request.kinds, pb::ReviewLogEntryKind::Unspecified, "kinds")?;
         kinds.sort_unstable();
         kinds.dedup();
+        let log_kinds = kinds
+            .iter()
+            .map(|kind| log_kind(*kind).ok_or_else(|| invalid_filter("kinds")))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut judged_kinds = request.judged_kinds.clone();
         judged_kinds.sort_unstable();
         judged_kinds.dedup();
@@ -409,7 +415,7 @@ impl<D, Q: ReviewLogReads> ObserveService<D, Q> {
             .review_log(&LogQuery {
                 project: project.clone(),
                 item: filter.item.clone(),
-                kinds: filter.kinds.iter().copied().map(log_kind).collect(),
+                kinds: log_kinds,
                 judged_kinds: filter.judged_kinds.clone(),
                 passed: filter.passed,
                 recorded_after: filter.recorded_after,
