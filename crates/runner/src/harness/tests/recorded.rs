@@ -170,6 +170,28 @@ fn a_version_and_platform_recorded_twice_is_refused() {
 }
 
 #[test]
+fn an_entry_without_a_credential_file_is_refused() {
+    for (harness, entry) in [
+        (Recorded::Claude, claude_entry()),
+        (Recorded::Codex, codex_entry()),
+    ] {
+        // Its check being open is no excuse.
+        for outcome in [Outcome::Confirmed, Outcome::Refuted, Outcome::NotShown] {
+            let mut entry = Recording {
+                credential_files: Vec::new(),
+                ..entry.clone()
+            };
+            let mut checks = entry.checks.iter_mut();
+            let check = checks.find(|check| check.id == "credential-file").unwrap();
+            check.outcome = outcome;
+            check.issue = (outcome != Outcome::Confirmed).then_some(1);
+            let problem = refused(harness, entry);
+            assert_eq!(problem, "no credential file is recorded");
+        }
+    }
+}
+
+#[test]
 fn an_unknown_placeholder_is_refused() {
     for template in ["{cache}/x", "{config_dir/x"] {
         let entry = Recording {

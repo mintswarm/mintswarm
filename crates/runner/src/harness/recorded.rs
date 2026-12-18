@@ -460,6 +460,10 @@ impl Recording {
                 return Ok(Some(format!("`{command}` is no known-safe command")));
             }
         }
+        // Without one, `Policy::decide` would deny no credential file.
+        if self.credential_files.is_empty() {
+            return Ok(Some("no credential file is recorded".to_owned()));
+        }
         for template in self.output_directories.iter().chain(&self.credential_files) {
             placeholders(template)?;
         }

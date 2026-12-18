@@ -1754,11 +1754,9 @@ fn credential(root: &Path, results: &mut Results) -> Outcome<()> {
         stub.check_credentials()?;
         arrived.push(stub.scripted().iter().any(|request| request.credential));
     }
-    if arrived[1] {
-        results
-            .credential_files
-            .push("{config_dir}/auth.json".to_owned());
-    }
+    // Recorded whatever came of it: a file left out would take away its deny.
+    let file = "{config_dir}/auth.json".to_owned();
+    results.credential_files.push(file);
     results.judge(Finding {
         id: "credential-file",
         design: "The harness's credential files are known.",
