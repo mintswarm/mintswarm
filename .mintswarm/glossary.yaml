@@ -2449,3 +2449,38 @@ terms:
       question or shows how the answers given resolve it.
     kind: "project"
     see: ["artefact review", "finding"]
+
+  - term: "outcome"
+    definition: >-
+      The name an action's completed invocation ends with, one of the action's known outcomes,
+      which the call site's routing maps to what runs next. It has a meaning only when the
+      invocation's status is complete.
+    kind: "project"
+    see: ["call site", "pipeline"]
+    refs: ["docs/architecture/pipelines.md#61-actions-and-results"]
+
+  - term: "human action"
+    definition: >-
+      An action of a pipeline definition that waits for a person, declaring who may answer and
+      what they are asked. A call of one is a human call, which an interaction job carries.
+    kind: "project"
+    see: ["interaction job", "call site", "outcome"]
+    refs: ["docs/architecture/pipelines.md#action-kinds"]
+
+  - term: "approving outcome"
+    definition: >-
+      An outcome that approves what was judged: one a human action lists under approves, or
+      above_threshold of a check_verdict call.
+    kind: "project"
+    see: ["outcome", "human action"]
+    refs: ["docs/architecture/pipelines.md#action-kinds"]
+
+  - term: "pipeline pack"
+    definition: >-
+      A versioned set of pipeline definitions, with the fragments, templates and schemas they
+      reference, that a project imports. mintswarm's own is still local, in
+      .mintswarm/pipelines.
+    kind: "project"
+    see: ["pipeline"]
+    not: ["pack"]
+    refs: ["docs/architecture/pipelines.md#location-includes-and-overrides"]
