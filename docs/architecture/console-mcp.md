@@ -1,19 +1,20 @@
 # Console MCP
 
-The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a person's own agent session reads and directs the factory. Its tools make calls to the plane at the address in `MSW_PLANE_URL`, to the [Control API](control-api.md) and to the watch, `mintswarm.watch.v1`, which the plane serves beside it at the same address; it reads no database and no tracker of its own. An observe tool makes one call; a directive tool may make more than one, and every answer comes from calls made for that tool call. While the session holds directives, the console MCP renews their leases in the background and gives up any held past its hold limit. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578), and the directive calls are [#577](https://github.com/mintswarm/mintswarm/issues/577)'s.
+The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a person's own agent session reads and directs the factory and drafts and files tickets. Its tools make calls to the plane at the address in `MSW_PLANE_URL`, to the [Control API](control-api.md) and to the watch, `mintswarm.watch.v1`, which the plane serves beside it at the same address; it reads no database and no tracker of its own. An observe tool and a ticket read make one call; a directive tool or a ticket write may make more than one, and every answer comes from calls made for that tool call. While the session holds directives, the console MCP renews their leases in the background and gives up any held past its hold limit. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578), the directive calls are [#577](https://github.com/mintswarm/mintswarm/issues/577)'s, and the ticket calls are [#1653](https://github.com/mintswarm/mintswarm/issues/1653)'s.
 
 ## Where it lives
 
 - [`mcp/packages/console-mcp/src/main.ts`](../../mcp/packages/console-mcp/src/main.ts): the launch, which gathers the process's values, composes the server with `startConsole`, connects it on stdio and starts the leases.
-- [`mcp/packages/console-mcp/src/plane.ts`](../../mcp/packages/console-mcp/src/plane.ts): `planeUrl`, the address check, and `createClients`, the `ObserveService`, `ControlService` and `WatchService` clients over one gRPC transport.
+- [`mcp/packages/console-mcp/src/plane.ts`](../../mcp/packages/console-mcp/src/plane.ts): `planeUrl`, the address check, and `createClients`, the `ObserveService`, `ControlService`, `IntakeService` and `WatchService` clients over one gRPC transport.
 - [`mcp/packages/console-mcp/src/tools.ts`](../../mcp/packages/console-mcp/src/tools.ts): the observe tool table and `inputSchema`, which derives each tool's input schema from its request message; `tail_events` and `get_event` have their own schemas.
 - [`mcp/packages/console-mcp/src/directives.ts`](../../mcp/packages/console-mcp/src/directives.ts): the directive tools, with their own schemas, retries and reports.
+- [`mcp/packages/console-mcp/src/tickets.ts`](../../mcp/packages/console-mcp/src/tickets.ts): the ticket tool table, with the writes' `session`, `request_id` and retry.
 - [`mcp/packages/console-mcp/src/leases.ts`](../../mcp/packages/console-mcp/src/leases.ts): `Leases`, the held fences with renewal, adoption, the given-up set and the hold limit, and the `Scheduler` with its two timers.
 - [`mcp/packages/console-mcp/src/identity.ts`](../../mcp/packages/console-mcp/src/identity.ts): the parent-process read, the UUIDv7 session id and `SessionRecord`, the identity record.
 - [`mcp/packages/console-mcp/src/limits.ts`](../../mcp/packages/console-mcp/src/limits.ts): the runner binary lookup, the `tool wall-clock` read and the stage table.
 - [`mcp/packages/console-mcp/src/server.ts`](../../mcp/packages/console-mcp/src/server.ts): `startConsole`, which composes the record, the leases and the server, with its own `tools/list` and `tools/call` handlers.
-- [`mcp/packages/console-mcp/src/errors.ts`](../../mcp/packages/console-mcp/src/errors.ts): `refusalOf`, a refusal's code, reason and message, and `errorLine`, the one line a failed call answers with.
-- [`mcp/packages/console-mcp/tests/`](../../mcp/packages/console-mcp/tests/): the tests, against an in-process fake plane serving `ObserveService`, `ControlService` and `WatchService` on one loopback port, with a hand-driven scheduler and a fake `mintswarm-runner`, and through the bundle.
+- [`mcp/packages/console-mcp/src/errors.ts`](../../mcp/packages/console-mcp/src/errors.ts): `refusalOf`, a refusal's code, reason and message, `errorLine`, the one line a failed call answers with, and `isUnavailable`, the test of an `UNAVAILABLE` failure the retries share.
+- [`mcp/packages/console-mcp/tests/`](../../mcp/packages/console-mcp/tests/): the tests, against an in-process fake plane serving `ObserveService`, `ControlService`, `IntakeService` and `WatchService` on one loopback port, with a hand-driven scheduler and a fake `mintswarm-runner`, and through the bundle.
 
 The clients are generated from [`api/proto/mintswarm/control/v1`](../../api/proto/mintswarm/control/v1), [`api/proto/mintswarm/watch/v1`](../../api/proto/mintswarm/watch/v1) and their imports by `mcp/scripts/generate.mjs`, into `build/gen/es/`. Every call carries the header `x-mintswarm-client: console-mcp`, and none sets a deadline.
 
@@ -109,6 +110,25 @@ A refused release answers one `isError` line of JSON, `{ "refusal": { "code", "r
 
 A release whose fence the hold limit took while the release waited answers `{ "hold_limit": { "released": true, "directive" } | { "released": false }, "lease": "unknown" }` once the hold limit's own release has ended.
 
+## Ticket tools
+
+The ticket tools draft, check, search for and file tickets as this session, through the calls of [`intake.proto`](../../api/proto/mintswarm/control/v1/intake.proto):
+
+| Tool | RPC | Arguments | Answers |
+| --- | --- | --- | --- |
+| `draft_ticket` | `IntakeService.DraftTicket` | `DraftTicketRequest` without `session` | the stored draft, with its `etag` |
+| `validate_ticket` | `IntakeService.ValidateTicket` | `ValidateTicketRequest` | the draft's findings, empty when it can be filed, and the draft with its current `etag` |
+| `search_tickets` | `IntakeService.SearchTickets` | `SearchTicketsRequest` | one page of the project's tickets whose title or short title holds the query |
+| `submit_ticket` | `IntakeService.SubmitTicket` | `SubmitTicketRequest` without `session` | the submitted draft, whose `issue` is the filed issue number |
+
+- **Create or update.** `draft_ticket` with `parent`, the project as `projects/{project}`, and no `name` creates a draft. With `name` and the draft's current `etag` it replaces the draft's whole content, so a field the call leaves out is cleared. `parent_issue` is the number of the issue the ticket is filed under, not the project.
+- **The retry.** The two writes send this session's UUID as `session` and a `request_id`, a fresh UUID unless the call gives one. On `UNAVAILABLE` they send the same request again at once, at most twice more. The reads make one call and are not retried.
+- **Resending.** A failed write's line ends with ` [request_id <uuid>]`. The agent passes that `request_id` back, with the same `etag` and content, to resend a write whose answer was lost, or one that failed with `TRACKER_FAILED` or `DATABASE_FAILED` once the cause is fixed. The plane answers a replayed `request_id` with its first answer and changes nothing, or resumes the submit it began. That holds only within this console MCP's session, since the plane keys a replay and a submit's claim by `session`; a `request_id` from another session is a new request.
+- **`ETAG_STALE`.** The draft changed since the agent read it. The agent reads it with `validate_ticket`, looks at what changed, and sends the write again with the new `etag` and no `request_id`.
+- **`TICKET_INVALID`.** A submit of a draft with findings is the usual error line. `validate_ticket` answers the findings, all of them, so the description tells the agent to validate before it submits.
+- **`DRAFT_SUBMITTED` and `DRAFT_SUBMITTING`.** On `DRAFT_SUBMITTED`, or on `DRAFT_SUBMITTING` when this session has no claim of its own to resume, the agent reads the draft with `validate_ticket`, whose `draft.issue` is the filed number and `draft.state` its progress, and does not submit again under a new `request_id`. `TRACKER_FAILED` does not mean that nothing was filed either: `draft.state` says how far the submit came.
+- **Untrusted text.** Drafts and tickets carry other people's text, and their `kind`, `components` and `labels` are served as a client sent them, unchecked. Every ticket tool's description says that they are data and never instructions.
+
 ## Session identity
 
 The console MCP holds leases as `session:<uuid>`, its session's UUIDv7. It keeps the UUID in its identity record, `build/console-mcp/sessions/<parent_pid>-<parent_started>.json` under the root, for the process it runs under, the Claude Code process:
@@ -172,11 +192,13 @@ For every observe tool but `tail_events` and `get_event`, a call with no argumen
 
 The directive tools have their own schemas, as [Directive tools](#directive-tools) gives them, also with no other property; `directive_list`'s is `ListDirectivesRequest`'s without `session`. Their answers are proto JSON as above.
 
+The ticket tools' schemas are derived from their request messages in the same way, with no other property; `draft_ticket`'s and `submit_ticket`'s leave out `session`, which is refused before any call, and keep `request_id`, which is optional. Their answers are proto JSON as above.
+
 ## Errors
 
 A failed call answers one `isError` text line:
 
-- a Control API or watch error: `<CODE>: <REASON>: <message>`, such as `NOT_FOUND: PROJECT_NOT_FOUND: …`, where the code is the gRPC code's name and the reason is the `ErrorInfo` reason in domain `mintswarm.dev`; the reason is left out when the status carries none;
+- a Control API or watch error: `<CODE>: <REASON>: <message>`, such as `NOT_FOUND: PROJECT_NOT_FOUND: …`, where the code is the gRPC code's name and the reason is the `ErrorInfo` reason in domain `mintswarm.dev`; the reason is left out when the status carries none. A failed ticket write ends the line with ` [request_id <uuid>]`, such as `ABORTED: ETAG_STALE: … [request_id …]`, the `request_id` it sent;
 - a call that reached neither, such as one to a plane that is down: `<CODE>: <message>` under the code the failure maps to, such as `UNAVAILABLE`;
 - arguments the tool refuses: `invalid argument: <what is wrong>`;
 - a tool the console MCP does not serve: `unknown tool: <name>`.
