@@ -55,7 +55,7 @@
 //! registry metadata and build or install code, [`dependencies::screen`] is the port of
 //! `dependencies/screen.py`, which screens the packages a plan declares for the plan approval and
 //! those a change brings in, flagging what needs a closer look, and
-//! [`dependencies::archive`] is the bounded in-memory reader for crate and npm tarballs. Beside
+//! [`dependencies::archive`] is the bounded streaming reader for crate and npm tarballs. Beside
 //! them sit the dependency transport, their only HTTP client, and the advisory source over it,
 //! with OSV as its first implementation.
 //!

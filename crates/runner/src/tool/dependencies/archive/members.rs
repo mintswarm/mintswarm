@@ -30,13 +30,17 @@
 //! [`Walk::crate_rules`].
 //!
 //! A decision depends on one block, the data of the extension header before it and the paths so
-//! far. Only a repeated file's depends on contents: its bytes are compared with the first copy's.
+//! far. Only a repeated file's depends on contents: its digest is compared with the first copy's.
+//! The walk therefore reads the tar stream once, in order, and hashes the data of every file it
+//! does not keep in place of keeping it.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::Bound;
 
-use super::{Ambiguity, ArchiveError, Index, Span, cut, fold, unsafety};
+use super::{
+    Ambiguity, ArchiveError, Index, Limits, MANIFESTS, Span, Tar, cut, fold, sha256, unsafety,
+};
 
 /// The size of a tar block.
 const BLOCK: usize = 512;
@@ -57,26 +61,34 @@ const CARGO_OK: &str = ".cargo-ok";
 /// The name pnpm loses: it keeps the files as the keys of a plain JavaScript object.
 const PROTO: &str = "__proto__";
 
-/// Walks the members of the tar stream `raw` under every rule.
+/// Walks the members of the tar stream `tar` under every rule, up to its end and the NULs after
+/// it, and keeps the data of the files of [`MANIFESTS`] of at most [`Limits::member`] bytes.
 ///
-/// A `top` is the required top directory of a crate; `None` is for an npm package. `limit` bounds
-/// the members, pax global headers not counted.
-pub(super) fn walk(raw: &[u8], top: Option<&str>, limit: usize) -> Result<Index, ArchiveError> {
+/// A `top` is the required top directory of a crate; `None` is for an npm package.
+/// [`Limits::count`] bounds the members, pax global headers not counted. A stream that ends or
+/// fails early reads as ending there; its failure is the caller's to report.
+pub(super) fn walk(
+    tar: &mut Tar<'_>,
+    top: Option<&str>,
+    limits: &Limits,
+) -> Result<Index, ArchiveError> {
     let mut walk = Walk {
         top: top.map(str::to_owned),
         crate_rules: top.is_some(),
-        limit,
+        limit: limits.count,
         count: 0,
         pending: None,
         paths: Paths::default(),
     };
     let mut files = BTreeMap::new();
+    let mut kept = BTreeMap::new();
     let mut at = 0usize;
     loop {
-        let Some(block) = raw.get(at..).and_then(|rest| rest.first_chunk::<BLOCK>()) else {
+        let mut block = [0u8; BLOCK];
+        if tar.fill(&mut block) < BLOCK {
             return Err(ambiguous(position(at), Ambiguity::NoEnd));
-        };
-        let Some(header) = walk.header(&Block(block), at)? else {
+        }
+        let Some(header) = walk.header(&Block(&block), at)? else {
             break;
         };
         let past = || {
@@ -87,37 +99,66 @@ pub(super) fn walk(raw: &[u8], top: Option<&str>, limit: usize) -> Result<Index,
         // member must also stay below 2 GiB; `Limits::total` keeps the whole stream below that.
         let offset = at + BLOCK;
         let size = usize::try_from(header.size).map_err(|_| past())?;
-        let data = offset
-            .checked_add(size)
-            .and_then(|end| raw.get(offset..end))
-            .ok_or_else(past)?;
-        match header.content {
-            Content::Extension(kind) => walk.extension(kind, header.name, data)?,
-            Content::File(path) => {
-                let span = Span { offset, size };
-                walk.paths.insert(raw, &header.name, &path, Some(span))?;
-                // A repeat has the first copy's bytes, which stay the ones served.
-                files.entry(path).or_insert(span);
-            }
-            // The top directory itself has no path to add.
-            Content::Directory(path) if path.is_empty() => {}
-            Content::Directory(path) => walk.paths.insert(raw, &header.name, &path, None)?,
-        }
-        at = size
+        let padded = size
             .checked_next_multiple_of(BLOCK)
             .and_then(|padded| offset.checked_add(padded))
             .ok_or_else(|| ArchiveError::Unreadable("member size overflows".to_owned()))?;
+        // An extension header's data is at most `EXTENSION_CAP` bytes, and a directory has none.
+        let keep = match &header.content {
+            Content::Extension(_) => true,
+            Content::File(path) => {
+                MANIFESTS.contains(&path.as_str()) && header.size <= limits.member
+            }
+            Content::Directory(_) => false,
+        };
+        let is_file = matches!(header.content, Content::File(_));
+        let (data, digest) = if keep {
+            let mut data = vec![0u8; size];
+            if tar.fill(&mut data) < size {
+                return Err(past());
+            }
+            let digest = is_file.then(|| sha256(&data));
+            (Some(data), digest)
+        } else {
+            let (skipped, digest) = tar.skip_hashing(size);
+            if skipped < size {
+                return Err(past());
+            }
+            (None, is_file.then_some(digest))
+        };
+        match header.content {
+            Content::Extension(kind) => {
+                walk.extension(kind, header.name, data.as_deref().unwrap_or_default())?;
+            }
+            Content::File(path) => {
+                walk.paths.insert(&header.name, &path, digest)?;
+                // A repeat has the first copy's bytes, which stay the ones served.
+                if let Some(data) = data {
+                    kept.entry(path.clone()).or_insert(data);
+                }
+                files.entry(path).or_insert(Span { offset, size });
+            }
+            // The top directory itself has no path to add.
+            Content::Directory(path) if path.is_empty() => {}
+            Content::Directory(path) => walk.paths.insert(&header.name, &path, None)?,
+        }
+        // A stream that ends inside the padding has no end block after the member.
+        if tar.skip(padded - offset - size) < padded - offset - size {
+            return Err(ambiguous(position(padded), Ambiguity::NoEnd));
+        }
+        at = padded;
     }
     // An archive without a counted member, pax global headers aside, has nothing to read.
     if walk.count == 0 {
         return Err(ArchiveError::Unreadable("empty file".to_owned()));
     }
-    if raw[at..].iter().any(|byte| *byte != 0) {
+    if !tar.only_nuls() {
         return Err(ArchiveError::DataAfterEnd);
     }
     Ok(Index {
         files,
         paths: walk.paths,
+        kept,
     })
 }
 
@@ -574,8 +615,7 @@ impl Walk {
         if !is_dir && path == PROTO {
             return Err(ambiguous(name, Ambiguity::Proto));
         }
-        // The path is added to `Paths` by `walk`, once the member's data is known to lie in the
-        // buffer.
+        // The path is added to `Paths` by `walk`, once the member's data has been read whole.
         let content = if is_dir {
             Content::Directory(path.to_owned())
         } else {
@@ -589,12 +629,12 @@ impl Walk {
     }
 }
 
-/// A member's path as it is spelled, without its `.` components, and where the first copy's
-/// bytes lie when it is a file; `None` is a directory.
+/// A member's path as it is spelled, without its `.` components, and the SHA-256 digest of the
+/// first copy's bytes when it is a file; `None` is a directory.
 #[derive(Debug)]
 struct Spelled {
     path: String,
-    file: Option<Span>,
+    file: Option<[u8; 32]>,
 }
 
 /// Every member's path under the top directory, without its `.` components, by its folded form.
@@ -627,8 +667,8 @@ impl Paths {
     /// installed beside the others as it is spelled: the same path, except for a repeated
     /// directory spelled the same or a repeated file whose path and bytes equal the first copy's;
     /// a file that is also a directory of another member; or a directory that another member
-    /// spells differently. `file` is where a file's bytes lie in `raw`, and `None` for a
-    /// directory. A repeat leaves the map as it is.
+    /// spells differently. `file` is the digest of a file's bytes, and `None` for a directory.
+    /// A repeat leaves the map as it is.
     ///
     /// Beside the same key, only the two neighbours in key order are looked at, and they are
     /// enough. Keys that share a folded ancestor lie next to each other, so one neighbour shares
@@ -638,10 +678,9 @@ impl Paths {
     /// the paths imply are not stored, so a member adds at most one entry.
     fn insert(
         &mut self,
-        raw: &[u8],
         name: &str,
         path: &str,
-        file: Option<Span>,
+        file: Option<[u8; 32]>,
     ) -> Result<(), ArchiveError> {
         let is_file = file.is_some();
         let key = Paths::key(path);
@@ -671,7 +710,7 @@ impl Paths {
                 let repeat = same.path == path
                     && match (same.file, file) {
                         (None, None) => true,
-                        (Some(first), Some(copy)) => identical(raw, first, copy),
+                        (Some(first), Some(copy)) => first == copy,
                         _ => false,
                     };
                 if !repeat {
@@ -693,15 +732,6 @@ impl Paths {
             }
         }
         Ok(())
-    }
-}
-
-/// Whether the files at `first` and `copy` hold the same bytes. A span that does not lie wholly
-/// inside `raw` is never equal to anything.
-fn identical(raw: &[u8], first: Span, copy: Span) -> bool {
-    match (first.bytes(raw), copy.bytes(raw)) {
-        (Some(first), Some(copy)) => first == copy,
-        _ => false,
     }
 }
 

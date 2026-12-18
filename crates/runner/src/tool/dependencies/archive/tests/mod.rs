@@ -1,8 +1,9 @@
 //! The archive reader on archives built here: a raw tar header writer gives ustar headers with
 //! any name, type, size and link, pax `x` and `g` records and GNU long-name `L` records, and
-//! `flate2` gzips them. Refusals are checked by their `ArchiveError` variant.
+//! `flate2` gzips them. Refusals are checked by their `ArchiveError` variant. Each archive is
+//! read from an in-memory cursor, or from a source that fails on cue.
 
-use std::io::Write as _;
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write as _};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -10,7 +11,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use sha2::{Digest as _, Sha256, Sha512};
 
-use super::{Ambiguity, Archive, ArchiveError, Expected, Limits, Unsafety, check_digest};
+use super::{Ambiguity, Archive, ArchiveError, Expected, Limits, Tar, Unsafety, check_digest};
 
 /// The magic and version of a GNU header.
 const GNU: &[u8] = b"ustar  \0";
@@ -132,7 +133,12 @@ fn sha512(data: &[u8]) -> String {
 
 /// Opens the gzipped bytes under their own checksum.
 fn open_gz(gzipped: &[u8], top: Option<&str>, limits: &Limits) -> Result<Archive, ArchiveError> {
-    Archive::open(gzipped, &Expected::Checksum(&sha256(gzipped)), top, limits)
+    Archive::open(
+        Cursor::new(gzipped.to_vec()),
+        &Expected::Checksum(&sha256(gzipped)),
+        top,
+        limits,
+    )
 }
 
 /// Opens the members, with the tar end, under their own checksum and the default limits.
@@ -188,7 +194,7 @@ fn crate_members() -> Vec<Vec<u8>> {
 
 #[test]
 fn crate_archive_opens_and_serves_lookups() {
-    let archive = open_gz(
+    let mut archive = open_gz(
         &gz(&tarball(&crate_members())),
         Some("pkg-1.0.0"),
         &Limits::default(),
@@ -207,6 +213,7 @@ fn crate_archive_opens_and_serves_lookups() {
     );
     assert_eq!(archive.size("README.md"), Some(6));
     assert_eq!(archive.size("missing"), None);
+    archive.load(&["src/lib.rs".to_owned()]).unwrap();
     assert_eq!(archive.read("src/lib.rs").unwrap(), b"pub mod a;\n");
     assert_eq!(
         archive.read("missing"),
@@ -221,14 +228,15 @@ fn npm_archive_opens_under_its_integrity() {
         file("package/index.js", b"module.exports = 1;\n"),
     ]));
     let integrity = sha512(&gzipped);
-    let archive = Archive::open(
-        &gzipped,
+    let mut archive = Archive::open(
+        Cursor::new(gzipped),
         &Expected::Integrity(&integrity),
         None,
         &Limits::default(),
     )
     .unwrap();
     assert!(archive.has("package.json").unwrap());
+    archive.load(&["index.js".to_owned()]).unwrap();
     assert_eq!(archive.read("index.js").unwrap(), b"module.exports = 1;\n");
     assert!(archive.rust_under("").unwrap().is_empty());
 }
@@ -238,7 +246,7 @@ fn default_limits_are_prefetch_bounds() {
     assert_eq!(
         Limits::default(),
         Limits {
-            total: 128 * 1024 * 1024,
+            total: 1024 * 1024 * 1024,
             member: 32 * 1024 * 1024,
             count: 20_000,
         }
@@ -578,17 +586,73 @@ fn different_repeated_file_is_refused() {
         &[b"", b"abc"],
         &[b"abc", b"abc", b"abx"],
     ];
-    for copies in cases {
-        let mut members = vec![dir("pkg/")];
-        let names = ["pkg/./a.js", "pkg/a.js", "pkg/././a.js"];
-        members.extend(
-            names
-                .iter()
-                .zip(copies)
-                .map(|(name, data)| file(name, data)),
-        );
-        let last = names[copies.len() - 1];
-        assert_collision(&members, last, "a.js");
+    // The manifests are kept as the walk reads them, and every other file is skipped.
+    for path in ["a.js", "package.json", "Cargo.toml"] {
+        for copies in cases {
+            let mut members = vec![dir("pkg/")];
+            let names = [
+                format!("pkg/./{path}"),
+                format!("pkg/{path}"),
+                format!("pkg/././{path}"),
+            ];
+            members.extend(
+                names
+                    .iter()
+                    .zip(copies)
+                    .map(|(name, data)| file(name, data)),
+            );
+            let last = &names[copies.len() - 1];
+            assert_collision(&members, last, path);
+        }
+    }
+}
+
+#[test]
+fn manifest_repeat_over_the_member_bound_is_refused() {
+    // One copy is kept and the other, over the bound, is skipped.
+    let limits = Limits {
+        member: 4,
+        ..Limits::default()
+    };
+    for path in ["package.json", "Cargo.toml"] {
+        let name = format!("pkg/./{path}");
+        for copies in [[&b"abc"[..], b"abcdef"], [b"abcdef", b"abc"]] {
+            let members = [
+                dir("pkg/"),
+                file(&format!("pkg/{path}"), copies[0]),
+                file(&name, copies[1]),
+            ];
+            for top in [None, Some("pkg")] {
+                assert_eq!(
+                    open_gz(&gz(&tarball(&members)), top, &limits).err(),
+                    Some(ArchiveError::Collision {
+                        name: name.clone(),
+                        other: path.to_owned(),
+                    }),
+                    "{path} {top:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn identical_manifest_repeat_is_served_once() {
+    for path in ["package.json", "Cargo.toml"] {
+        let members = [
+            dir("pkg/"),
+            file(&format!("pkg/{path}"), b"same"),
+            file(&format!("pkg/./{path}"), b"same"),
+            file(&format!("pkg/{path}"), b"same"),
+        ];
+        for top in [None, Some("pkg")] {
+            let archive = open_gz(&gz(&tarball(&members)), top, &Limits::default())
+                .unwrap_or_else(|error| panic!("{path} {top:?}: {error}"));
+            let files: Vec<&String> = archive.index.files.keys().collect();
+            assert_eq!(files, [path], "{path} {top:?}");
+            // Kept by the walk, so served without a load.
+            assert_eq!(archive.read(path), Ok(&b"same"[..]), "{path} {top:?}");
+        }
     }
 }
 
@@ -803,21 +867,28 @@ fn member_over_cap() {
         file("pkg/big", &[b'x'; 1_001]),
         file("pkg/small", &[b'x'; 1_000]),
     ]));
-    let archive = open_gz(&gzipped, None, &limits).unwrap();
+    let mut archive = open_gz(&gzipped, None, &limits).unwrap();
+    let over = || ArchiveError::OverMemberCap {
+        path: "big".to_owned(),
+        cap: 1_000,
+    };
+    assert_eq!(archive.read("big"), Err(over()));
     assert_eq!(
-        archive.read("big"),
-        Err(ArchiveError::OverMemberCap {
-            path: "big".to_owned(),
-            cap: 1_000,
-        })
+        archive.load(&["small".to_owned(), "big".to_owned()]),
+        Err(over())
     );
+    assert_eq!(
+        archive.read("small"),
+        Err(ArchiveError::NotLoaded("small".to_owned()))
+    );
+    archive.load(&["small".to_owned()]).unwrap();
     assert_eq!(archive.read("small").unwrap().len(), 1_000);
 }
 
 #[test]
 fn checksum_mismatch_refused_before_gunzip() {
     let result = Archive::open(
-        b"not gzip at all",
+        Cursor::new(b"not gzip at all"),
         &Expected::Checksum(&sha256(b"something else")),
         None,
         &Limits::default(),
@@ -829,7 +900,7 @@ fn checksum_mismatch_refused_before_gunzip() {
 fn integrity_mismatch_refused_before_gunzip() {
     let integrity = sha512(b"something else");
     let result = Archive::open(
-        b"not gzip at all",
+        Cursor::new(b"not gzip at all"),
         &Expected::Integrity(&integrity),
         None,
         &Limits::default(),
@@ -843,7 +914,7 @@ fn checksum_match_opens() {
     let checksum = sha256(&gzipped);
     assert!(
         Archive::open(
-            &gzipped,
+            Cursor::new(gzipped),
             &Expected::Checksum(&checksum),
             None,
             &Limits::default()
@@ -856,7 +927,7 @@ fn checksum_match_opens() {
 fn uppercase_checksum_passes() {
     let data = b"bytes";
     let upper = sha256(data).to_ascii_uppercase();
-    assert_eq!(check_digest(data, &Expected::Checksum(&upper)), Ok(()));
+    assert_eq!(check_digest(&data[..], &Expected::Checksum(&upper)), Ok(()));
 }
 
 #[test]
@@ -869,7 +940,7 @@ fn integrity_match_opens() {
     );
     assert!(
         Archive::open(
-            &gzipped,
+            Cursor::new(gzipped),
             &Expected::Integrity(&integrity),
             None,
             &Limits::default()
@@ -882,7 +953,7 @@ fn integrity_match_opens() {
 fn integrity_without_sha512_is_refused() {
     let integrity = "sha256-AAAA sha1-AAAA";
     assert_eq!(
-        check_digest(b"bytes", &Expected::Integrity(integrity)),
+        check_digest(&b"bytes"[..], &Expected::Integrity(integrity)),
         Err(ArchiveError::NoSha512)
     );
 }
@@ -1058,12 +1129,21 @@ fn gnu_long_name_before_global_header_is_refused() {
     );
 }
 
+/// How many bytes the tar stream of `gzipped` gives under `total`, and how it finishes.
+fn unpack(gzipped: &[u8], total: u64) -> (usize, Result<(), ArchiveError>) {
+    let mut packed = gzipped;
+    let mut tar = Tar::new(&mut packed, total);
+    let length = tar.skip(usize::MAX);
+    (length, tar.finish())
+}
+
 #[test]
-fn gunzip_capacity_stays_within_the_bound() {
+fn the_stream_is_unpacked_up_to_its_bound() {
     let total = 300_000;
-    let at_bound = super::gunzip(&gz(&vec![0u8; 300_000]), total).unwrap();
-    assert_eq!(at_bound.len(), 300_000);
-    assert!(at_bound.capacity() as u64 <= total + 1);
+    assert_eq!(unpack(&gz(&vec![0u8; 300_000]), total), (300_000, Ok(())));
+    let (length, finished) = unpack(&gz(&vec![0u8; 300_001]), total);
+    assert!(length <= 300_000, "{length}");
+    assert_eq!(finished, Err(ArchiveError::OverTotal(total)));
 }
 
 /// The directory `pkg/`, then `extensions`, then the file `pkg/short` with `data`.
@@ -1620,7 +1700,7 @@ fn match_before_the_start_of_the_output_is_not_gzip() {
         0x00, 0x6f, 0x57, 0xcf, 0x8f, 0x04, 0x00, 0x00, 0x00,
     ];
     assert!(matches!(
-        super::gunzip(&stream, 1024),
+        unpack(&stream, 1024).1,
         Err(ArchiveError::NotGzip(_))
     ));
 }
@@ -2084,8 +2164,10 @@ fn accepted_forms_match_the_installers() {
     for case in accepted() {
         let gzipped = gz(&accepted_tar(&case));
         for top in [None, Some("accepted-1.0.0")] {
-            let archive = open_gz(&gzipped, top, &Limits::default())
+            let mut archive = open_gz(&gzipped, top, &Limits::default())
                 .unwrap_or_else(|error| panic!("{}: {error}", case.label));
+            let paths: Vec<String> = archive.index.files.keys().cloned().collect();
+            archive.load(&paths).unwrap();
             let mut expected = vec![
                 ("Cargo.toml".to_owned(), ACCEPTED_TOML),
                 ("package.json".to_owned(), ACCEPTED_JSON),
@@ -2101,4 +2183,382 @@ fn accepted_forms_match_the_installers() {
             assert_eq!(served, expected, "{}", case.label);
         }
     }
+}
+
+// --- the stream ------------------------------------------------------------------------------
+
+/// `length` bytes that gzip cannot shrink.
+fn noise(length: usize) -> Vec<u8> {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+/// The members `pkg/` and `pkg/../evil`, which breaks a member rule.
+fn unsafe_members() -> Vec<Vec<u8>> {
+    vec![dir("pkg/"), file("pkg/../evil", b"x")]
+}
+
+/// `gzipped` with the byte at `from_end` bytes before its end flipped.
+fn flipped(mut gzipped: Vec<u8>, from_end: usize) -> Vec<u8> {
+    let at = gzipped.len() - from_end;
+    gzipped[at] ^= 0xff;
+    gzipped
+}
+
+#[test]
+fn a_stream_failure_wins_over_a_member_rule() {
+    let limits = Limits {
+        total: 100_000,
+        ..Limits::default()
+    };
+    let tar = tarball(&unsafe_members());
+    assert!(matches!(
+        open_gz(&gz(&tar), None, &limits),
+        Err(ArchiveError::Unsafe { .. })
+    ));
+    let gzipped = gz(&tar);
+    let truncated = gzipped[..gzipped.len() - 4].to_vec();
+    let corrupt = flipped(gzipped.clone(), 8);
+    let oversized = gz(&[tar.clone(), vec![0; 100_000]].concat());
+    let mut trailed = gzipped;
+    trailed.push(b'x');
+    for (gzipped, expected) in [
+        (truncated, ArchiveError::Truncated),
+        (oversized, ArchiveError::OverTotal(100_000)),
+        (trailed, ArchiveError::DataAfterGzip),
+    ] {
+        assert_eq!(open_gz(&gzipped, None, &limits).err(), Some(expected));
+    }
+    assert!(matches!(
+        open_gz(&corrupt, None, &limits),
+        Err(ArchiveError::NotGzip(_))
+    ));
+}
+
+#[test]
+fn the_first_member_rule_wins() {
+    let members = [
+        dir("pkg/"),
+        file("pkg/../evil", b"x"),
+        file("/absolute", b"x"),
+        file("other/a", b"x"),
+    ];
+    assert_eq!(
+        open(&members).err(),
+        Some(ArchiveError::Unsafe {
+            name: "pkg/../evil".to_owned(),
+            why: Unsafety::Component,
+        })
+    );
+}
+
+#[test]
+fn data_far_after_the_tar_end_is_refused() {
+    let mut tar = tarball(&crate_members());
+    tar.extend(vec![0u8; 200_000]);
+    assert!(open_gz(&gz(&tar), None, &Limits::default()).is_ok());
+    tar.push(b'x');
+    assert_eq!(
+        open_gz(&gz(&tar), None, &Limits::default()).err(),
+        Some(ArchiveError::DataAfterEnd)
+    );
+}
+
+#[test]
+fn a_bomb_after_the_tar_end_is_refused() {
+    let limits = Limits {
+        total: 200_000,
+        ..Limits::default()
+    };
+    let tar = tarball(&crate_members());
+    let at_bound = [tar.clone(), vec![0; 200_000 - tar.len()]].concat();
+    assert!(open_gz(&gz(&at_bound), None, &limits).is_ok());
+    let over = [tar.clone(), vec![0; 200_001 - tar.len()]].concat();
+    assert_eq!(
+        open_gz(&gz(&over), None, &limits).err(),
+        Some(ArchiveError::OverTotal(200_000))
+    );
+}
+
+#[test]
+fn a_damaged_gzip_trailer_after_the_tar_end_is_refused() {
+    let gzipped = gz(&tarball(&crate_members()));
+    // The CRC-32 of the data, then its length.
+    for from_end in [8, 1] {
+        assert!(
+            matches!(
+                open_gz(
+                    &flipped(gzipped.clone(), from_end),
+                    None,
+                    &Limits::default()
+                ),
+                Err(ArchiveError::NotGzip(_))
+            ),
+            "{from_end}"
+        );
+    }
+}
+
+#[test]
+fn a_stream_that_ends_in_the_padding_has_no_end() {
+    let start = [dir("pkg/"), header(b"pkg/a", b"", b'0', 1, b"")].concat();
+    for padding in [0, 100, 510] {
+        let tar = [start.clone(), b"x".to_vec(), vec![0; padding]].concat();
+        for top in [None, Some("pkg")] {
+            assert_refused(&tar, top, "member at byte 1536", Ambiguity::NoEnd);
+        }
+    }
+}
+
+#[test]
+fn a_file_that_was_not_loaded_is_not_served() {
+    let mut archive = open_gz(
+        &gz(&tarball(&crate_members())),
+        Some("pkg-1.0.0"),
+        &Limits::default(),
+    )
+    .unwrap();
+    // The walk keeps the manifest.
+    assert_eq!(
+        archive.read("Cargo.toml").unwrap(),
+        b"[package]\nname = \"pkg\"\n"
+    );
+    assert_eq!(
+        archive.read("build.rs"),
+        Err(ArchiveError::NotLoaded("build.rs".to_owned()))
+    );
+    assert_eq!(
+        archive.load(&["build.rs".to_owned(), "missing".to_owned()]),
+        Err(ArchiveError::NoFile("missing".to_owned()))
+    );
+    assert_eq!(
+        archive.read("build.rs"),
+        Err(ArchiveError::NotLoaded("build.rs".to_owned()))
+    );
+    archive
+        .load(&["build.rs".to_owned(), "Cargo.toml".to_owned()])
+        .unwrap();
+    assert_eq!(archive.read("build.rs").unwrap(), b"fn main() {}\n");
+    assert_eq!(
+        archive.read("README.md"),
+        Err(ArchiveError::NotLoaded("README.md".to_owned()))
+    );
+    // A manifest over the member bound is not kept.
+    let limits = Limits {
+        member: 10,
+        ..Limits::default()
+    };
+    let archive = open_gz(&gz(&tarball(&crate_members())), None, &limits).unwrap();
+    assert!(matches!(
+        archive.read("Cargo.toml"),
+        Err(ArchiveError::OverMemberCap { .. })
+    ));
+}
+
+/// A packed archive held in memory whose reads fail after `after` bytes once it has been read
+/// from its start `failing` times.
+struct FailingSource {
+    data: Cursor<Vec<u8>>,
+    starts: usize,
+    failing: usize,
+    after: u64,
+}
+
+impl Read for FailingSource {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.starts < self.failing {
+            return self.data.read(out);
+        }
+        let left = self.after.saturating_sub(self.data.position());
+        if left == 0 {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        let wanted = out.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        self.data.read(&mut out[..wanted])
+    }
+}
+
+impl Seek for FailingSource {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        if to == SeekFrom::Start(0) {
+            self.starts += 1;
+        }
+        self.data.seek(to)
+    }
+}
+
+#[test]
+fn a_failed_second_pass_keeps_nothing() {
+    let gzipped = gz(&tarball(&[
+        dir("pkg/"),
+        file("pkg/a", b"early"),
+        file("pkg/noise", &noise(400_000)),
+        file("pkg/b", b"late"),
+    ]));
+    // `open` reads from the start twice, for the digest and for the walk; `load` a third time.
+    let source = FailingSource {
+        data: Cursor::new(gzipped.clone()),
+        starts: 0,
+        failing: 3,
+        after: gzipped.len() as u64 / 2,
+    };
+    let mut archive = Archive::open(
+        source,
+        &Expected::Checksum(&sha256(&gzipped)),
+        None,
+        &Limits::default(),
+    )
+    .unwrap();
+    let result = archive.load(&["b".to_owned(), "a".to_owned()]);
+    assert!(matches!(result, Err(ArchiveError::Packed(_))), "{result:?}");
+    for path in ["a", "b"] {
+        assert_eq!(
+            archive.read(path),
+            Err(ArchiveError::NotLoaded(path.to_owned()))
+        );
+    }
+}
+
+#[test]
+fn a_packed_archive_that_cannot_be_read_is_refused() {
+    let gzipped = gz(&tarball(&crate_members()));
+    let source = FailingSource {
+        data: Cursor::new(gzipped.clone()),
+        starts: 0,
+        failing: 1,
+        after: 10,
+    };
+    let result = Archive::open(
+        source,
+        &Expected::Checksum(&sha256(&gzipped)),
+        None,
+        &Limits::default(),
+    );
+    assert!(matches!(result, Err(ArchiveError::Packed(_))), "{result:?}");
+}
+
+#[test]
+fn a_source_that_fails_during_the_walk_is_refused() {
+    let gzipped = gz(&tarball(&[
+        dir("pkg/"),
+        file("pkg/a", b"early"),
+        file("pkg/noise", &noise(400_000)),
+    ]));
+    // `open` reads from the start once for the digest; the second read fails halfway.
+    let source = FailingSource {
+        data: Cursor::new(gzipped.clone()),
+        starts: 0,
+        failing: 2,
+        after: gzipped.len() as u64 / 2,
+    };
+    let result = Archive::open(
+        source,
+        &Expected::Checksum(&sha256(&gzipped)),
+        None,
+        &Limits::default(),
+    );
+    assert!(matches!(result, Err(ArchiveError::Packed(_))), "{result:?}");
+}
+
+/// A packed archive held in memory that gives `first` until it has been read from its start
+/// `changing` times, and `then` after.
+struct ChangingSource {
+    first: Cursor<Vec<u8>>,
+    then: Cursor<Vec<u8>>,
+    starts: usize,
+    changing: usize,
+}
+
+impl ChangingSource {
+    fn new(first: &[u8], then: &[u8], changing: usize) -> Self {
+        Self {
+            first: Cursor::new(first.to_vec()),
+            then: Cursor::new(then.to_vec()),
+            starts: 0,
+            changing,
+        }
+    }
+
+    fn current(&mut self) -> &mut Cursor<Vec<u8>> {
+        if self.starts < self.changing {
+            &mut self.first
+        } else {
+            &mut self.then
+        }
+    }
+}
+
+impl Read for ChangingSource {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.current().read(out)
+    }
+}
+
+impl Seek for ChangingSource {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        if to == SeekFrom::Start(0) {
+            self.starts += 1;
+        }
+        self.current().seek(to)
+    }
+}
+
+#[test]
+fn a_source_that_changes_after_the_digest_is_refused() {
+    let checked = gz(&tarball(&crate_members()));
+    // An archive the walk would accept, of a different digest.
+    let swapped = gz(&tarball(&[dir("pkg/"), file("pkg/a", b"other")]));
+    let checksum = sha256(&checked);
+    let integrity = sha512(&checked);
+    for (expected, mismatch) in [
+        (
+            Expected::Checksum(&checksum),
+            ArchiveError::ChecksumMismatch,
+        ),
+        (
+            Expected::Integrity(&integrity),
+            ArchiveError::IntegrityMismatch,
+        ),
+    ] {
+        let source = ChangingSource::new(&checked, &swapped, 2);
+        let result = Archive::open(source, &expected, None, &Limits::default());
+        assert_eq!(result.err(), Some(mismatch));
+    }
+}
+
+#[test]
+fn a_source_that_changes_before_the_load_keeps_nothing() {
+    let members = |build: &[u8]| {
+        vec![
+            dir("pkg-1.0.0/"),
+            file("pkg-1.0.0/Cargo.toml", b"[package]\nname = \"pkg\"\n"),
+            file("pkg-1.0.0/build.rs", build),
+        ]
+    };
+    // The same layout, with other bytes in the file the load reads.
+    let checked = gz(&tarball(&members(b"fn main() {}\n")));
+    let swapped = gz(&tarball(&members(b"fn evil() {}\n")));
+    let source = ChangingSource::new(&checked, &swapped, 3);
+    let mut archive = Archive::open(
+        source,
+        &Expected::Checksum(&sha256(&checked)),
+        None,
+        &Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        archive.load(&["build.rs".to_owned()]),
+        Err(ArchiveError::ChecksumMismatch)
+    );
+    assert_eq!(
+        archive.read("build.rs"),
+        Err(ArchiveError::NotLoaded("build.rs".to_owned()))
+    );
 }

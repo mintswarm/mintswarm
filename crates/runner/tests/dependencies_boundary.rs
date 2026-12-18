@@ -239,7 +239,7 @@ enum Kind {
     /// `dependencies/new_packages.rs`, which reads lockfiles from git and writes its report, and
     /// has an allowlist of its own for that.
     NewPackages,
-    /// `dependencies/archive.rs`, the in-memory tarball reader, with an allowlist of its own for
+    /// `dependencies/archive.rs`, the streaming tarball reader, with an allowlist of its own for
     /// its decoding, digest and decompression crates.
     Archive,
     /// `dependencies/prefetch.rs`, `dependencies/prefetch/registry.rs` and

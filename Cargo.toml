@@ -74,6 +74,14 @@ opt-level = 1
 debug = false
 opt-level = 1
 
+# sha2 and zlib-rs do nearly all the work of `tool prefetch` on an archive: they hash the packed
+# body and unpack it, twice when files are copied, for archives of up to 1 GiB unpacked. The
+# session runs a debug build of the tool, so these two are optimised in it.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
