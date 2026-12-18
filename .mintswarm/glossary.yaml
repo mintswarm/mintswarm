@@ -2323,3 +2323,21 @@ terms:
     kind: "project"
     see: ["interaction job", "call site"]
     refs: ["docs/architecture/job-queue.md", "docs/architecture/pipelines.md#action-kinds"]
+
+  - term: "invocation graph"
+    definition: >-
+      The graph of which action runs which: a node per action of a project's pipeline
+      definitions, and an edge from an action to every action that a call written in it calls or
+      is given as an action-valued argument. The loader refuses a cycle in it.
+    kind: "project"
+    see: ["call site", "compiled program"]
+    refs: ["docs/architecture/pipelines.md#64-loops-and-termination"]
+
+  - term: "load report"
+    definition: >-
+      What the loader records about one pipeline beside its checks: the safeguards it leaves
+      out, its calls whose approval mode is dangerously-auto, and the lifecycle state of every
+      call that is not a sequence.
+    kind: "project"
+    see: ["pipeline", "compiled program", "call path"]
+    refs: ["docs/architecture/pipelines.md#the-check-tool"]
