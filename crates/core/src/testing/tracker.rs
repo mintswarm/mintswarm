@@ -7,13 +7,14 @@
 //! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`FieldHistory`] and [`Merges`]),
 //! and refuses what it does: an option the role's map does not list, a status the repository does not have, a
 //! comment without a key line (whatever its mark; the note marker is not needed), a CODEOWNERS read
-//! at a revision that is not a full commit id, and `fetch_ready` and `set_issue_type`, which it
-//! does not support. Assignments are released by [`releasable`], as on GitHub, with the own logins
-//! [`FakeTracker::with_own_logins`] gives; none by default. A test may also make it refuse a
+//! at a revision that is not a full commit id, and `fetch_ready`, which it does not support.
+//! [`Issues::set_issue_type`] sets the stored issue's type. Assignments are released by
+//! [`releasable`], as on GitHub, with the own logins [`FakeTracker::with_own_logins`] gives; none by default. A test may also make it refuse a
 //! comment's reactions and edits, or an artifact's updates, as GitHub refuses a change the
 //! installation may not make. Artifact reads are counted per artifact, and a test may make one
-//! artifact's reads fail with [`FakeTracker::fail_artifact_reads`], as a transient fault would. It does not model labels, but a test may make a role read as a
-//! labels conflict with [`FakeTracker::put_conflict`]; any [`Fields::set_field`] on that role
+//! artifact's reads fail with [`FakeTracker::fail_artifact_reads`], as a transient fault would.
+//! It models no label write but [`TicketFiler::add_labels`], and a test may make a role read as
+//! a labels conflict with [`FakeTracker::put_conflict`]; any [`Fields::set_field`] on that role
 //! clears it, as the labels write leaves one label. A test may script a role's value to change
 //! between reads with [`FakeTracker::script_field_changes`], as a session writing between the
 //! plane's read and write would. A role's field history is what
@@ -75,6 +76,13 @@
 //! filed issue out of the next listings with [`FakeTracker::lag_listings`], as GitHub's listing
 //! lags behind a create while reads of the issue see it at once.
 //!
+//! It is a [`TicketFiler`]: [`TicketFiler::create_item`] files an issue with no parent, as
+//! `create_sub_item` files one, and counts one filing write. [`FakeTracker::refuse_create`]
+//! makes the next create, with or without a parent, refused outright, with nothing filed, no
+//! write recorded and no filing write counted. [`TicketFiler::add_labels`] adds the labels an
+//! issue lacks and keeps its others, as one filing write, so a test can make a label add fail
+//! after a create landed. It and [`Issues::set_issue_type`] date the issue's last update.
+//!
 //! [`Links::read_sub_issues`] lists the seeded issues an issue's sub-issue links name, each with
 //! its state and reason; a linked child that was not seeded is left out, as a child the listing
 //! does not show. [`Issues::set_issue_state`] closes or reopens an issue: it sets its `state`,
@@ -111,6 +119,7 @@ use mintswarm_github::{
 };
 
 use crate::executor::reconcile::NamedFieldReads;
+use crate::intake::TicketFiler;
 use crate::item_dag::sweep::PullListing;
 use crate::keeper::land::MergeTokens;
 use crate::tracker::github::comment_key;
@@ -176,6 +185,21 @@ pub enum FakeWrite {
         labels: Vec<String>,
         issue_type: Option<IssueType>,
     },
+    /// The issue [`TicketFiler::create_item`] filed with no parent, with what it was filed with.
+    CreateItem {
+        issue: IssueNumber,
+        title: String,
+        body: String,
+        labels: Vec<String>,
+        issue_type: Option<IssueType>,
+    },
+    /// [`TicketFiler::add_labels`], with the labels it was given.
+    AddLabels {
+        issue: IssueNumber,
+        labels: Vec<String>,
+    },
+    /// [`Issues::set_issue_type`].
+    SetIssueType { issue: IssueNumber, kind: IssueType },
     /// A sub-issue link, by [`Issues::create_sub_item`] or [`Links::link_sub_item`].
     LinkSubItem {
         parent: IssueNumber,
@@ -352,6 +376,10 @@ pub enum FakeTrackerError {
     /// The test made the commit's check run reads fail with [`FakeTracker::fail_check_reads`].
     #[error("the check runs of {rev:?} cannot be read", rev = sha.0)]
     CheckReadFailed { sha: RevId },
+    /// The test made the create refused outright with [`FakeTracker::refuse_create`]; nothing
+    /// was filed.
+    #[error("the create was refused")]
+    CreateRefused,
     /// The test made check run posts fail with [`FakeTracker::fail_check_posts`]; `for_good`
     /// is what [`CheckRunPosts::refused_for_good`] says of it. Nothing was posted.
     #[error("the check run post failed")]
@@ -482,6 +510,8 @@ struct State {
     filing_writes: usize,
     /// The filing write that fails, counted from 1.
     fail_write: Option<usize>,
+    /// Whether the next create is refused outright.
+    refuse_create: bool,
     /// How many listings leave out each issue the fake files.
     lag: usize,
     /// The filed issues listings still leave out, each with the listings left.
@@ -677,6 +707,47 @@ impl State {
         Ok(())
     }
 
+    /// Fails the create with [`FakeTrackerError::CreateRefused`], counting no filing write,
+    /// when the test made it refused; the refusal is used up.
+    fn refused_create(&mut self) -> Result<(), FakeTrackerError> {
+        if std::mem::take(&mut self.refuse_create) {
+            return Err(FakeTrackerError::CreateRefused);
+        }
+        Ok(())
+    }
+
+    /// Files `item` under the next free number, authored by `author`, stamped with the fake's
+    /// current time and kept out of the next listings the lag names.
+    fn file(&mut self, item: &SubItem, author: Login) -> Issue {
+        let number = IssueNumber(self.issues.keys().map(|n| n.0).max().unwrap_or(0) + 1);
+        let issue = Issue {
+            number: number.clone(),
+            title: item.title.clone(),
+            body: item.body.clone(),
+            state: "open".to_owned(),
+            labels: item.labels.clone(),
+            issue_type: item.issue_type,
+            type_name: None,
+            author_is_bot: is_bot(&author.0, None),
+            author,
+            url: format!("fake://issues/{}", number.0),
+            state_reason: None,
+            sub_issues: 0,
+            blocked_by: 0,
+            assignees: Vec::new(),
+            updated_at: None,
+            closed_at: None,
+        };
+        self.issues
+            .insert(number.clone(), (issue.clone(), Vec::new()));
+        let now = self.now.clone();
+        self.updated.insert(number.clone(), now);
+        if self.lag > 0 {
+            self.lagging.insert(number, self.lag);
+        }
+        issue
+    }
+
     /// The parent `child`'s links name, if any.
     fn parent_of(&self, child: &IssueNumber) -> Option<IssueNumber> {
         self.links.get(child).and_then(|links| {
@@ -791,6 +862,7 @@ impl FakeTracker {
                 repository: FAKE_REPOSITORY.to_owned(),
                 filing_writes: 0,
                 fail_write: None,
+                refuse_create: false,
                 lag: 0,
                 lagging: HashMap::new(),
                 updated: HashMap::new(),
@@ -1283,13 +1355,20 @@ impl FakeTracker {
         self
     }
 
-    /// Makes the `n`-th filing write from now on, counted from 1 over creates, sub-issue links
-    /// and dependency links, fail with [`FakeTrackerError::WriteFailed`], after the writes before
+    /// Makes the `n`-th filing write from now on, counted from 1 over creates, sub-issue links,
+    /// dependency links and label adds, fail with [`FakeTrackerError::WriteFailed`], after the writes before
     /// it landed. A create counts as a create and then a link, so its link can fail and leave the
     /// issue filed but unlinked.
     pub fn fail_write(&self, n: usize) {
         let mut state = self.state();
         state.fail_write = Some(state.filing_writes + n);
+    }
+
+    /// Makes the next create, with or without a parent, refused outright with
+    /// [`FakeTrackerError::CreateRefused`]: it files nothing, records no write and counts no
+    /// filing write. The create after it files as usual.
+    pub fn refuse_create(&self) {
+        self.state().refuse_create = true;
     }
 
     /// Dates `issue`'s last update at `time`, RFC 3339, so a listing with a later `since` leaves
@@ -1483,36 +1562,11 @@ impl Issues for FakeTracker {
     ) -> Result<Issue, Self::Error> {
         let mut state = self.state();
         state.issue(&parent)?;
+        state.refused_create()?;
         state.filing_write()?;
-        let number = IssueNumber(state.issues.keys().map(|n| n.0).max().unwrap_or(0) + 1);
         let author = state.filer.clone().unwrap_or_else(|| self.bot.clone());
-        let issue = Issue {
-            number: number.clone(),
-            title: item.title.clone(),
-            body: item.body.clone(),
-            state: "open".to_owned(),
-            labels: item.labels.clone(),
-            issue_type: item.issue_type,
-            type_name: None,
-            author_is_bot: is_bot(&author.0, None),
-            author,
-            url: format!("fake://issues/{}", number.0),
-            state_reason: None,
-            sub_issues: 0,
-            blocked_by: 0,
-            assignees: Vec::new(),
-            updated_at: None,
-            closed_at: None,
-        };
-        state
-            .issues
-            .insert(number.clone(), (issue.clone(), Vec::new()));
-        let now = state.now.clone();
-        state.updated.insert(number.clone(), now);
-        if state.lag > 0 {
-            let lag = state.lag;
-            state.lagging.insert(number.clone(), lag);
-        }
+        let issue = state.file(&item, author);
+        let number = issue.number.clone();
         state.writes.push(FakeWrite::CreateIssue {
             parent: parent.clone(),
             issue: number.clone(),
@@ -1526,14 +1580,22 @@ impl Issues for FakeTracker {
         Ok(issue)
     }
 
-    async fn set_issue_type(
-        &self,
-        _issue: IssueNumber,
-        _kind: IssueType,
-    ) -> Result<(), Self::Error> {
-        Err(FakeTrackerError::Unsupported {
-            operation: "set_issue_type",
-        })
+    /// Sets the stored issue's type, dates its last update at the fake's current time, as
+    /// [`Issues::set_issue_state`] does, and records the write.
+    async fn set_issue_type(&self, issue: IssueNumber, kind: IssueType) -> Result<(), Self::Error> {
+        let mut state = self.state();
+        let (held, _) =
+            state
+                .issues
+                .get_mut(&issue)
+                .ok_or_else(|| FakeTrackerError::NoSuchIssue {
+                    issue: issue.clone(),
+                })?;
+        held.issue_type = Some(kind);
+        let now = state.now.clone();
+        state.updated.insert(issue.clone(), now);
+        state.writes.push(FakeWrite::SetIssueType { issue, kind });
+        Ok(())
     }
 
     /// Closes or reopens `issue`: its `state`, its `state_reason` (`reopened` on a reopen, as
@@ -1570,6 +1632,64 @@ impl Issues for FakeTracker {
             .writes
             .push(FakeWrite::SetIssueState { issue, state: to });
         Ok(())
+    }
+}
+
+impl TicketFiler for FakeTracker {
+    /// Files `item` under the next free number, authored by the filer, with no parent: one
+    /// filing write. After [`FakeTracker::refuse_create`] it is refused outright instead.
+    async fn create_item(&self, item: SubItem) -> Result<Issue, FakeTrackerError> {
+        let mut state = self.state();
+        state.refused_create()?;
+        state.filing_write()?;
+        let author = state.filer.clone().unwrap_or_else(|| self.bot.clone());
+        let issue = state.file(&item, author);
+        state.writes.push(FakeWrite::CreateItem {
+            issue: issue.number.clone(),
+            title: item.title,
+            body: item.body,
+            labels: item.labels,
+            issue_type: item.issue_type,
+        });
+        Ok(issue)
+    }
+
+    /// Adds each of `labels` the issue lacks, compared ASCII case-insensitively, keeping its
+    /// others: one filing write. It dates the issue's last update at the fake's current time, as
+    /// [`Issues::set_issue_state`] does, and records the write.
+    async fn add_labels(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<Vec<String>, FakeTrackerError> {
+        let mut state = self.state();
+        state.issue(&issue)?;
+        state.filing_write()?;
+        let (held, _) =
+            state
+                .issues
+                .get_mut(&issue)
+                .ok_or_else(|| FakeTrackerError::NoSuchIssue {
+                    issue: issue.clone(),
+                })?;
+        for label in labels {
+            if !held.labels.iter().any(|l| l.eq_ignore_ascii_case(label)) {
+                held.labels.push(label.clone());
+            }
+        }
+        let carried = held.labels.clone();
+        let now = state.now.clone();
+        state.updated.insert(issue.clone(), now);
+        state.writes.push(FakeWrite::AddLabels {
+            issue,
+            labels: labels.to_vec(),
+        });
+        Ok(carried)
+    }
+
+    /// True for [`FakeTrackerError::CreateRefused`] only.
+    fn refused_outright(error: &FakeTrackerError) -> bool {
+        matches!(error, FakeTrackerError::CreateRefused)
     }
 }
 

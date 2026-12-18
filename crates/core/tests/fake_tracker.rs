@@ -3,6 +3,9 @@
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
+use std::sync::Arc;
+
+use mintswarm_core::intake::{TicketFiler, TicketFilers};
 use mintswarm_core::testing::tracker::{FakeMerge, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_core::tracker::Listing;
 use mintswarm_domain::field::{
@@ -10,7 +13,7 @@ use mintswarm_domain::field::{
     FieldValue,
 };
 use mintswarm_domain::hosting::CodeOwnersFile;
-use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, Assignee, AssignmentReason, Assignments, ChangedFile, CheckRun,
     CheckState, CheckSuite, CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits,
@@ -21,7 +24,9 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
-use mintswarm_github::{AssignedEvent, IssueList, IssueQuery, IssueState, NOTE_MARKER, Token};
+use mintswarm_github::{
+    AssignedEvent, IssueList, IssueQuery, IssueState, Kinds, NOTE_MARKER, Token,
+};
 use mintswarm_rules::render::decision::refusal;
 
 const BOT: &str = "mintswarm-dev-keeper[bot]";
@@ -313,18 +318,37 @@ async fn an_unknown_issue_is_no_such_issue() {
 #[tokio::test]
 async fn unsupported_operations_are_refused() {
     let fake = fake();
-    let errors = [
-        fake.fetch_ready().await.map(|_| ()).unwrap_err(),
-        fake.set_issue_type(ISSUE, IssueType::Plan)
-            .await
-            .unwrap_err(),
-    ];
     assert_eq!(
-        errors,
-        ["fetch_ready", "set_issue_type"]
-            .map(|operation| FakeTrackerError::Unsupported { operation })
+        fake.fetch_ready().await.map(|_| ()).unwrap_err(),
+        FakeTrackerError::Unsupported {
+            operation: "fetch_ready"
+        }
     );
     assert!(fake.writes().is_empty());
+}
+
+#[tokio::test]
+async fn set_issue_type_sets_the_stored_type() {
+    let fake = fake();
+    fake.set_issue_type(ISSUE, IssueType::Plan).await.unwrap();
+    let read = fake.read_issue(ISSUE, None).await.unwrap();
+    assert_eq!(read.issue.issue_type, Some(IssueType::Plan));
+    assert_eq!(
+        fake.writes(),
+        [FakeWrite::SetIssueType {
+            issue: ISSUE,
+            kind: IssueType::Plan
+        }]
+    );
+    assert_eq!(
+        fake.set_issue_type(IssueNumber(99), IssueType::Plan)
+            .await
+            .unwrap_err(),
+        FakeTrackerError::NoSuchIssue {
+            issue: IssueNumber(99)
+        }
+    );
+    assert_eq!(fake.writes().len(), 1);
 }
 
 fn artifact(body: &str) -> Artifact {
@@ -1513,6 +1537,210 @@ async fn the_field_history_is_served_as_seeded_and_fails_as_injected() {
     fake.fail_field_history(&ISSUE, FakeTrackerError::ListingFailed);
     assert!(fake.read_field_history(ISSUE, &effort()).await.is_err());
     assert_eq!(fake.field_history_reads(), 3);
+}
+
+#[tokio::test]
+async fn files_a_parentless_issue() {
+    let fake = filing();
+    let filed = TicketFiler::create_item(&fake, child("Submitted"))
+        .await
+        .unwrap();
+    assert_eq!(filed.number, IssueNumber(13));
+    assert_eq!(filed.author, Login(FILER.into()));
+    assert_eq!(
+        fake.writes(),
+        [FakeWrite::CreateItem {
+            issue: IssueNumber(13),
+            title: "Submitted".into(),
+            body: "Submitted body.".into(),
+            labels: vec!["mintswarm".into(), "component:core".into()],
+            issue_type: Some(IssueType::Implementation),
+        }]
+    );
+    assert!(fake.read_links(IssueNumber(13)).await.unwrap().is_empty());
+    assert_eq!(fake.read_parent(IssueNumber(13)).await.unwrap(), None);
+    let read = fake.read_issue(IssueNumber(13), None).await.unwrap();
+    assert_eq!(read.issue.title, "Submitted");
+}
+
+#[tokio::test]
+async fn refuse_create_refuses_the_next_create_and_files_nothing() {
+    let fake = filing();
+    fake.refuse_create();
+    let error = TicketFiler::create_item(&fake, child("Refused"))
+        .await
+        .unwrap_err();
+    assert_eq!(error, FakeTrackerError::CreateRefused);
+    assert!(<FakeTracker as TicketFiler>::refused_outright(&error));
+    assert!(fake.writes().is_empty());
+    assert_eq!(
+        fake.read_issue(IssueNumber(13), None).await.unwrap_err(),
+        FakeTrackerError::NoSuchIssue {
+            issue: IssueNumber(13)
+        }
+    );
+    let filed = TicketFiler::create_item(&fake, child("Filed"))
+        .await
+        .unwrap();
+    assert_eq!(filed.number, IssueNumber(13));
+    assert_eq!(fake.writes().len(), 1);
+
+    fake.refuse_create();
+    assert_eq!(
+        fake.create_sub_item(IssueNumber(12), child("Child"))
+            .await
+            .unwrap_err(),
+        FakeTrackerError::CreateRefused
+    );
+    assert_eq!(fake.writes().len(), 1, "a refused child files nothing");
+    for other in [
+        FakeTrackerError::WriteFailed(1),
+        FakeTrackerError::NoSuchIssue { issue: ISSUE },
+    ] {
+        assert!(!<FakeTracker as TicketFiler>::refused_outright(&other));
+    }
+}
+
+#[tokio::test]
+async fn a_refused_create_counts_no_filing_write() {
+    let fake = filing();
+    fake.fail_write(1);
+    fake.refuse_create();
+    assert_eq!(
+        TicketFiler::create_item(&fake, child("Refused"))
+            .await
+            .unwrap_err(),
+        FakeTrackerError::CreateRefused
+    );
+    assert_eq!(
+        TicketFiler::create_item(&fake, child("Failed"))
+            .await
+            .unwrap_err(),
+        FakeTrackerError::WriteFailed(1),
+        "the refusal counted no filing write, so the next create is the first"
+    );
+    assert!(fake.writes().is_empty());
+}
+
+#[tokio::test]
+async fn adds_labels_keeping_the_others() {
+    let fake = fake();
+    let labels = TicketFiler::add_labels(
+        &fake,
+        ISSUE,
+        &["MINTSWARM".to_owned(), "component:core".to_owned()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(labels, ["mintswarm", "component:core"]);
+    let read = fake.read_issue(ISSUE, None).await.unwrap();
+    assert_eq!(read.issue.labels, ["mintswarm", "component:core"]);
+    assert_eq!(
+        fake.writes(),
+        [FakeWrite::AddLabels {
+            issue: ISSUE,
+            labels: vec!["MINTSWARM".into(), "component:core".into()],
+        }]
+    );
+    assert_eq!(
+        TicketFiler::add_labels(&fake, IssueNumber(99), &["x".to_owned()])
+            .await
+            .unwrap_err(),
+        FakeTrackerError::NoSuchIssue {
+            issue: IssueNumber(99)
+        }
+    );
+    assert_eq!(fake.writes().len(), 1);
+}
+
+/// The fake served through [`TicketFilers`]: the test keeps the shared fake to read its writes.
+struct FakeFilers(Arc<FakeTracker>);
+
+impl TicketFilers for FakeFilers {
+    type Filer = FakeTracker;
+
+    fn filer(
+        &self,
+        _project: &ProjectId,
+        _kinds: Kinds,
+    ) -> Result<Option<Arc<FakeTracker>>, FakeTrackerError> {
+        Ok(Some(Arc::clone(&self.0)))
+    }
+}
+
+/// Files `item` through `filers`' filer of the project `acme`, and says whether its error, if
+/// any, was refused outright.
+async fn file_through<F: TicketFilers>(filers: &F, item: SubItem) -> Option<bool> {
+    let project = ProjectId("acme".into());
+    let filer = filers
+        .filer(&project, Kinds::issue_types([]))
+        .ok()
+        .flatten()
+        .expect("the project has a filer");
+    match filer.create_item(item).await {
+        Ok(_) => None,
+        Err(error) => Some(<F::Filer as TicketFiler>::refused_outright(&error)),
+    }
+}
+
+#[tokio::test]
+async fn the_fake_is_served_through_ticket_filers() {
+    let fake = Arc::new(filing());
+    let filers = FakeFilers(Arc::clone(&fake));
+    assert_eq!(file_through(&filers, child("Served")).await, None);
+    assert!(matches!(
+        fake.writes().as_slice(),
+        [FakeWrite::CreateItem { issue, .. }] if *issue == IssueNumber(13)
+    ));
+    fake.refuse_create();
+    assert_eq!(file_through(&filers, child("Refused")).await, Some(true));
+    assert_eq!(fake.writes().len(), 1);
+}
+
+#[tokio::test]
+async fn a_label_add_and_a_type_set_date_the_issues_update() {
+    let fake = filing();
+    for number in [30, 31] {
+        fake.add_issue(Issue {
+            author: Login(FILER.into()),
+            ..issue(number)
+        });
+        fake.set_updated(&IssueNumber(number), "2026-12-01T00:00:00Z");
+    }
+    fake.set_now("2026-12-10T11:00:00Z");
+    TicketFiler::add_labels(&fake, IssueNumber(30), &["component:core".to_owned()])
+        .await
+        .unwrap();
+    fake.set_issue_type(IssueNumber(31), IssueType::Plan)
+        .await
+        .unwrap();
+    let listed = fake
+        .list_issues(&IssueQuery {
+            since: Some("2026-12-10T10:00:00Z".into()),
+            ..by_filer()
+        })
+        .await
+        .unwrap();
+    let numbers: Vec<IssueNumber> = listed.issues.iter().map(|i| i.number.clone()).collect();
+    assert_eq!(numbers, [IssueNumber(30), IssueNumber(31)]);
+}
+
+#[tokio::test]
+async fn a_label_add_after_a_create_can_be_made_to_fail() {
+    let fake = filing();
+    fake.fail_write(2);
+    let filed = TicketFiler::create_item(&fake, child("Filed"))
+        .await
+        .unwrap();
+    assert_eq!(
+        TicketFiler::add_labels(&fake, filed.number.clone(), &["late".to_owned()])
+            .await
+            .unwrap_err(),
+        FakeTrackerError::WriteFailed(2)
+    );
+    let read = fake.read_issue(filed.number, None).await.unwrap();
+    assert!(!read.issue.labels.contains(&"late".to_owned()));
+    assert_eq!(fake.writes().len(), 1, "only the create was written");
 }
 
 #[tokio::test]

@@ -36,6 +36,7 @@
 //! `api_write.rs`.
 
 mod drafts;
+mod filer;
 mod search;
 mod sql;
 mod ticket;
@@ -60,6 +61,8 @@ use drafts::DraftKey;
 use search::{Components, TicketRow};
 
 pub(crate) use search::TicketFilter;
+
+pub use filer::{KeeperFilers, TicketFiler, TicketFilers};
 
 pub use ticket::{
     BODY_MAX_CHARS, BODY_RESERVE_CHARS, TITLE_MAX_CHARS, TicketContent, findings, over_limit,
