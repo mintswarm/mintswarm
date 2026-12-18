@@ -3,7 +3,7 @@ name: design
 description: mintswarm design stage. Writes the design document for one design issue from the issue and its analysis, revises it when the maintainer asks for changes, and answers artefact review findings in address rounds. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [address-artefact, glossary, tracker, memories, outputs]
+includes: [address-artefact, review-route, glossary, tracker, memories, outputs]
 ---
 
 # Design stage
@@ -21,6 +21,7 @@ You write the design document for one design issue, so that a human can approve 
 - The repository at the job's base commit.
 - In a `changes` round: the previous design at `.mintswarm/job/inputs/artefacts/design.md`, and the maintainer's change request under "Decisions and notes" in `issue.md`.
 - In an address round: the review round at `.mintswarm/job/inputs/artefacts/review.md` and the previous design at `.mintswarm/job/inputs/artefacts/design.md`, which "Address rounds" below says how to answer. A `changes` round reads the same `design.md`; the presence of `review.md` tells an address round apart from it.
+- On a route back: `.mintswarm/job/inputs/review-route.md`, which "Route back" below says how to use.
 
 ## Rules
 
@@ -35,6 +36,8 @@ You write the design document for one design issue, so that a human can approve 
 9. Search the tracker corpus for work that already exists or relates to the design, and fill `related` in the frontmatter, as "Tracker corpus" below describes. A revision searches again for what the change request adds to the scope.
 
 <!-- fragment: address-artefact -->
+
+<!-- fragment: review-route -->
 
 <!-- fragment: glossary -->
 

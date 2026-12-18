@@ -3,7 +3,7 @@ name: analyse
 description: mintswarm analyse stage. Studies one issue (design, plan or implementation) against the repository and its parent artefacts and returns an analysis. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [glossary, tracker, memories, outputs]
+includes: [review-route, glossary, tracker, memories, outputs]
 ---
 
 # Analyse stage
@@ -19,6 +19,7 @@ You analyse one issue so that the next stage (design, decompose or plan) can wor
 - `.mintswarm/glossary.yaml`, and the files under `.mintswarm/glossary/` if there are any: the project's vocabulary.
 - `.mintswarm/job/inputs/tracker.md`: the tracker seed, the items of the tracker corpus nearest to the issue, which "Tracker corpus" below says how to use.
 - The repository at the job's base commit.
+- On a route back: `.mintswarm/job/inputs/review-route.md`, which "Route back" below says how to use.
 
 ## What to do
 
@@ -36,6 +37,8 @@ You analyse one issue so that the next stage (design, decompose or plan) can wor
 9. List risks and unknowns.
 10. Propose glossary changes under `glossary` in the frontmatter, as "Glossary changes" below describes. On a design or an implementation issue, read the glossary and propose entries for the terms that the issue, its parents or the code it concerns use and the glossary lacks, a changed entry for each term they use in a sense that differs from its entry, and the retired names still in use, each under the `replaces` of the entry that takes its place. On a plan issue, whose decomposition coins no terms, the key is always `{terms: [], remove: []}`. The design or the plan carries the proposal forward and its approval commits it; you change nothing.
 11. List questions in the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes. A question the next stage cannot proceed sensibly without is `must_decide`, or `recommended` when you have a recommendation; everything else is an `assumption`, which the next stage works on. The status is `needs_input` exactly when a `must_decide` or `recommended` question is present, and otherwise `complete` (or `failed`).
+
+<!-- fragment: review-route -->
 
 <!-- fragment: glossary -->
 

@@ -3,7 +3,7 @@ name: plan
 description: mintswarm plan stage. Turns one implementation issue into ordered steps, files to touch and tests derived from its acceptance criteria, and answers artefact review findings in address rounds. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [address-artefact, glossary, tracker, memories, outputs]
+includes: [address-artefact, review-route, glossary, tracker, memories, outputs]
 ---
 
 # Plan stage
@@ -20,6 +20,7 @@ You plan one implementation issue so that the implement stage can carry it out w
 - `.mintswarm/glossary.yaml`, and the files under `.mintswarm/glossary/` if there are any: the project's vocabulary.
 - `.mintswarm/job/inputs/tracker.md`: the tracker seed, the items of the tracker corpus nearest to the issue, which "Tracker corpus" below says how to use.
 - In an address round: the review round at `.mintswarm/job/inputs/artefacts/review.md` and the previous plan at `.mintswarm/job/inputs/artefacts/plan.md`, which "Address rounds" below says how to answer.
+- On a route back: `.mintswarm/job/inputs/review-route.md`, which "Route back" below says how to use.
 
 ## Rules
 
@@ -81,6 +82,8 @@ Both savers refuse a plan that is not `failed` and lacks any of the three keys. 
 The frontmatter also carries `related`, as "Tracker corpus" below describes; the savers do not require it.
 
 <!-- fragment: address-artefact -->
+
+<!-- fragment: review-route -->
 
 <!-- fragment: glossary -->
 
