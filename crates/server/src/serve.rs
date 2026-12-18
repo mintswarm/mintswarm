@@ -4,11 +4,11 @@
 //! listen address. It then spawns the host task, which opens the watch log, ingests the
 //! receiver's deliveries into it, prunes it, follows its head and serves the API listener
 //! ([`ApiListener`]): the watch service and, once a pool of its own opens on the job queue, the
-//! Control API's `ObserveService` and `ControlService`, all over gRPC, and the Control API and
-//! the watch's `Subscribe` over HTTP JSON too, through `mintswarm_transcode`. Only after that does
-//! it start the plane under its leader lock. So every instance, standby or leader, receives
-//! from its start, and ingests and serves the API once the stores open; Postgres coordinates
-//! them.
+//! Control API's `ObserveService`, `ControlService` and `IntakeService`, all over gRPC, and the
+//! Control API and the watch's `Subscribe` over HTTP JSON too, through `mintswarm_transcode`.
+//! Only after that does it start the plane under its leader lock. So every instance, standby or
+//! leader, receives from its start, and ingests and serves the API once the stores open;
+//! Postgres coordinates them.
 //!
 //! The projects of the settings give the [`ProjectRoutes`], built on every instance before
 //! anything binds: a repository two projects name stops `serve`. Ingest classes a delivery's
@@ -88,6 +88,7 @@ use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
 use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
+use mintswarm_core::intake::IntakeService;
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::job_log::PgJobLog;
 use mintswarm_core::keeper::shape::PgHeadShapes;
@@ -120,6 +121,7 @@ use mintswarm_github::{
     TokenClient, TokenError, Tools, app_jwt, read_key,
 };
 use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
+use mintswarm_proto::control::v1::intake_service_server::IntakeServiceServer;
 use mintswarm_proto::control::v1::observe_service_server::ObserveServiceServer;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AssignSettings, RetrySettings};
@@ -959,15 +961,19 @@ pub struct ApiServices {
     pub observe: PgObserve,
     /// The directive writes.
     pub control: ControlService,
+    /// The ticket drafts.
+    pub intake: IntakeService,
 }
 
-/// The Control API's services over `queue`'s pool: [`observe_service`] and the `ControlService`
+/// The Control API's services over `queue`'s pool: [`observe_service`]; the `ControlService`
 /// over the same queue, failing released jobs under the executor's default retry settings,
 /// granting and renewing a console session's leases for [`control::session_lease`], and naming
-/// URLs on `git`.
+/// URLs on `git`; and the `IntakeService` over the same queue, checking ticket drafts against
+/// the settings of `admission`.
 pub fn api_services(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost) -> ApiServices {
     ApiServices {
-        observe: observe_service(queue.clone(), admission, git.clone()),
+        observe: observe_service(queue.clone(), admission.clone(), git.clone()),
+        intake: IntakeService::new(queue.clone(), admission),
         control: ControlService::new(
             queue,
             RetrySettings::default(),
@@ -979,8 +985,9 @@ pub fn api_services(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost
 
 /// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and its
 /// `Subscribe` over HTTP JSON at its annotated route and, with the Control API's services, its
-/// `ObserveService` and `ControlService` over gRPC and over HTTP JSON at their annotated routes,
-/// through `mintswarm_transcode`, which forwards the `x-mintswarm-client` header as metadata.
+/// `ObserveService`, `ControlService` and `IntakeService` over gRPC and over HTTP JSON at their
+/// annotated routes, through `mintswarm_transcode`, which forwards the `x-mintswarm-client`
+/// header as metadata.
 pub struct ApiListener {
     listener: TcpListener,
     services: Option<Pin<Box<dyn Future<Output = ApiServices> + Send>>>,
@@ -1041,7 +1048,8 @@ async fn serve_api<S: WatchLog + 'static>(
         };
         routes = routes
             .add_service(ObserveServiceServer::new(services.observe))
-            .add_service(ControlServiceServer::new(services.control));
+            .add_service(ControlServiceServer::new(services.control))
+            .add_service(IntakeServiceServer::new(services.intake));
     }
     let pool = mintswarm_proto::descriptor_pool()
         .map_err(|error| api_failed("the API listener's descriptors are unusable", error.into()))?
@@ -1757,8 +1765,8 @@ fn start_state_sync(
 /// and the API listener's and, when [`development_listen`] gives one, the development runner's,
 /// printing one line on stderr for each address bound, serves the development `RunnerService`
 /// there, serves [`routes`] on the listen address, spawns the host task, which waits for the
-/// watch log and then runs [`host`], its API listener serving `ObserveService` too once a read
-/// pool of its own, opened with [`plane::open_job_queue`], finds the queue's schema, and only
+/// watch log and then runs [`host`], its API listener serving the Control API's services too once
+/// a pool of its own, opened with [`plane::open_job_queue`], finds the queue's schema, and only
 /// then starts the plane as [`plane::start`] does: while it waits for the leader lock it is a
 /// standby, whose `/readyz` answers `503`, but it receives and serves the API all the same.
 ///

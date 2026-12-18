@@ -2320,6 +2320,11 @@ const ACCOUNT_NICKNAME_UP: &str = include_str!(
 const ACCOUNT_NICKNAME_DOWN: &str = include_str!(
     "../migrations/mintswarm/migrations/20261216115108_runner_account_nickname.down.sql"
 );
+/// The migration that adds the ticket drafts.
+const TICKET_DRAFTS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216201304_ticket_drafts.up.sql");
+const TICKET_DRAFTS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216201304_ticket_drafts.down.sql");
 
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
@@ -2416,6 +2421,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        TICKET_DRAFTS_DOWN,
+        "the ticket drafts' down migration",
+    )
+    .await;
     run_migration(
         &admin,
         REVISION_FACTS_DOWN,
@@ -2625,6 +2636,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the revision facts' up migration",
     )
     .await;
+    run_migration(&admin, TICKET_DRAFTS_UP, "the ticket drafts' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -2733,10 +2745,15 @@ async fn undo(admin: &Client) -> Result<(), String> {
     Err(error.message().to_owned())
 }
 
+/// The down file gives the tree before the migration back, and the up file the tree that ends
+/// with it. Both run on that tree, so the migrations after it take no part.
 #[tokio::test]
 async fn the_revision_facts_migration_reverts_to_the_tree_before_it() {
     let (_before_db, before) = before_revision_facts().await;
-    let (_db, queue, admin) = setup().await;
+    let (db, _) = pg::migrated_database(&tree_through(REVISION_FACTS))
+        .await
+        .expect("the test database is migrated through the revision facts");
+    let admin = admin(&db).await;
     let full = catalog_by_name(&admin).await;
     for _ in 0..2 {
         run_migration(
@@ -2757,7 +2774,6 @@ async fn the_revision_facts_migration_reverts_to_the_tree_before_it() {
         .await;
         assert_eq!(catalog_by_name(&admin).await, full);
     }
-    queue.schema_ready().await.expect("the schema is ready");
 }
 
 #[tokio::test]
@@ -2797,21 +2813,90 @@ async fn the_narrowing_rule_refuses_the_revision_facts_where_the_table_exists() 
     );
     assert_eq!(before.2.len(), 1);
 
-    let refused = migrations::apply(db.config(), migrations::embedded()).await;
-    let Err(ApplyError::Narrowing { refusals }) = refused else {
-        panic!("the narrowing rule refuses the migration, not {refused:?}");
-    };
-    assert!(!refusals.is_empty());
-    for refusal in &refusals {
-        assert!(refusal.to_string().contains(REVISION_FACTS), "{refusal}");
+    // In the tree that ends with the facts every refusal is theirs. The rule may refuse a later
+    // migration of the embedded tree too.
+    let through = tree_through(REVISION_FACTS);
+    for (tree, only) in [(&through[..], true), (migrations::embedded(), false)] {
+        let refused = migrations::apply(db.config(), tree).await;
+        let Err(ApplyError::Narrowing { refusals }) = refused else {
+            panic!("the narrowing rule refuses the migration, not {refused:?}");
+        };
+        let theirs = refusals
+            .iter()
+            .filter(|refusal| refusal.to_string().contains(REVISION_FACTS))
+            .count();
+        assert!(theirs > 0, "{refusals:?}");
+        assert!(!only || theirs == refusals.len(), "{refusals:?}");
+        let after = (
+            catalog(&admin).await,
+            ledger(&admin).await,
+            revisions().await,
+            other_rows(&admin).await,
+        );
+        assert_eq!(after, before);
     }
-    let after = (
-        catalog(&admin).await,
-        ledger(&admin).await,
-        revisions().await,
-        other_rows(&admin).await,
-    );
-    assert_eq!(after, before);
+}
+
+/// The migrations the undo file undoes, by version. A later migration over the engine's tables
+/// adds its version here, as the undo file's comment says it does there.
+const UNDONE: [&str; 2] = ["20261215093645", "20261216152253"];
+
+/// One undo step on a database as `before_revision_facts` gives it, or as an earlier step left
+/// it, and the run that applies `tree` after it. The undo step removes the engine's tables and
+/// the undone migrations' ledger rows alone. The run then applies every migration of `tree` that
+/// the ledger does not hold, and gives the catalogue `full`. Returns the applied versions.
+///
+/// The rows of the other tables are compared after the undo step, and after the run when it
+/// applied the undone migrations alone: a later migration may write to those tables itself.
+async fn undo_and_apply(
+    db: &TestDatabase,
+    admin: &Client,
+    tree: &[(&str, &[u8])],
+    full: &[String],
+) -> Vec<String> {
+    let rows = other_rows(admin).await;
+    let mut others = ledger(admin).await;
+    others.retain(|(version, _)| !UNDONE.contains(&version.as_str()));
+
+    assert_eq!(undo(admin).await, Ok(()));
+    assert_eq!(ledger(admin).await, others);
+    assert_eq!(other_rows(admin).await, rows);
+
+    // Run again, it says that there is nothing to undo and changes nothing.
+    let after = catalog(admin).await;
+    let refused = undo(admin).await.expect_err("nothing is left to undo");
+    assert!(refused.starts_with("nothing to undo"), "{refused}");
+    assert_eq!(catalog(admin).await, after);
+    assert_eq!(ledger(admin).await, others);
+
+    let mut pending: Vec<&str> = tree
+        .iter()
+        .filter(|(path, _)| path.ends_with(".up.sql"))
+        .map(|(path, _)| version_of_file(path))
+        .filter(|version| !others.iter().any(|(known, _)| known == version))
+        .collect();
+    pending.sort_unstable();
+    let outcome = migrations::apply(db.config(), tree)
+        .await
+        .expect("the tree applies after the undo step");
+    let applied: Vec<String> = outcome.applied.into_iter().map(|a| a.version).collect();
+    assert_eq!(applied, pending);
+    assert_eq!(catalog(admin).await, full);
+    let mut kept = ledger(admin).await;
+    kept.retain(|(version, _)| !applied.contains(version));
+    assert_eq!(kept, others);
+    if applied == UNDONE {
+        assert_eq!(other_rows(admin).await, rows);
+    }
+    applied
+}
+
+/// The catalogue of a new database that `tree` was applied to.
+async fn fresh_catalog(tree: &[(&str, &[u8])]) -> Vec<String> {
+    let (db, _) = pg::migrated_database(tree)
+        .await
+        .expect("the test database is migrated");
+    catalog(&admin(&db).await).await
 }
 
 #[tokio::test]
@@ -2820,48 +2905,34 @@ async fn after_the_undo_step_the_tree_applies_and_every_other_row_is_still_there
         UNDO_PIPELINE_RUNS.contains(PIPELINE_RUNS_DOWN),
         "the undo file drops what the migration's down file drops"
     );
-    let undone = [&REVISION_FACTS[..14], "20261215093645"];
-    let (_fresh_db, _, fresh) = setup().await;
-    let full = catalog(&fresh).await;
 
-    let (db, admin) = before_revision_facts().await;
-    let rows = other_rows(&admin).await;
+    // The tree that ends with the facts: the undone migrations alone are applied, so every row
+    // of the other tables is compared after the run, whatever the later migrations do.
+    let through = tree_through(REVISION_FACTS);
+    let full = fresh_catalog(&through).await;
+    let (db, database) = before_revision_facts().await;
+    let rows = other_rows(&database).await;
     for table in ["projects", "runners", "job_log", "work_items", "jobs"] {
         assert!(
             rows.iter().any(|row| row.starts_with(&format!("{table} "))),
             "{table} holds a row"
         );
     }
-    let kept = async || -> Vec<(String, String)> {
-        let mut rows = ledger(&admin).await;
-        rows.retain(|(version, _)| !undone.contains(&version.as_str()));
-        rows
-    };
-    let others = kept().await;
+    let applied = undo_and_apply(&db, &database, &through, &full).await;
+    assert_eq!(applied, UNDONE);
 
-    // The first time it undoes the one migration, the second time the facts' migration too.
-    for round in 0..2 {
-        assert_eq!(undo(&admin).await, Ok(()), "round {round}");
-        assert_eq!(ledger(&admin).await, others, "round {round}");
-        assert_eq!(other_rows(&admin).await, rows, "round {round}");
-
-        // Run again, it says that there is nothing to undo and changes nothing.
-        let after = catalog(&admin).await;
-        let refused = undo(&admin).await.expect_err("nothing is left to undo");
-        assert!(refused.starts_with("nothing to undo"), "{refused}");
-        assert_eq!(catalog(&admin).await, after, "round {round}");
-        assert_eq!(ledger(&admin).await, others, "round {round}");
-
-        let outcome = migrations::apply(db.config(), migrations::embedded())
-            .await
-            .expect("the tree applies after the undo step");
-        let mut applied: Vec<&str> = outcome.applied.iter().map(|a| a.version.as_str()).collect();
-        applied.sort_unstable_by(|a, b| b.cmp(a));
-        assert_eq!(applied, undone, "round {round}");
-        assert_eq!(catalog(&admin).await, full, "round {round}");
-        assert_eq!(other_rows(&admin).await, rows, "round {round}");
-        assert_eq!(kept().await, others, "round {round}");
+    // The embedded tree. The first time the undo step undoes the one migration, and the run
+    // applies the later migrations too; the second time it undoes the facts' migration as well,
+    // and the run applies the undone ones alone.
+    let tree = migrations::embedded();
+    let full = fresh_catalog(tree).await;
+    let (db, database) = before_revision_facts().await;
+    let first = undo_and_apply(&db, &database, tree, &full).await;
+    for version in UNDONE {
+        assert!(first.iter().any(|applied| applied == version), "{first:?}");
     }
+    let second = undo_and_apply(&db, &database, tree, &full).await;
+    assert_eq!(second, UNDONE);
 }
 
 #[tokio::test]
@@ -2938,6 +3009,27 @@ async fn schema_ready_needs_the_job_log_follower_table() {
         "the job-log follower's up migration",
     )
     .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_ticket_drafts_table() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        TICKET_DRAFTS_DOWN,
+        "the ticket drafts' down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, TICKET_DRAFTS_UP, "the ticket drafts' up migration").await;
     queue
         .schema_ready()
         .await

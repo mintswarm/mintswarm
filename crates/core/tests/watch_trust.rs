@@ -7,7 +7,7 @@
 
 #![cfg(test)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -470,6 +470,28 @@ async fn components_load_in_labels_mode_only() {
     }
 }
 
+#[tokio::test]
+async fn the_settings_hold_the_component_names_at_the_work_branchs_head() {
+    let config = CONFIG.replacen(
+        "components:\n",
+        "components:\n  docs:\n    paths: [\"docs/**\"]\n",
+        1,
+    );
+    let github = ScriptedGitHub::start(config_at_head(&config)).await;
+    let tokens = Arc::new(FixedTokens::default());
+    let settings = trunk_source(&github, &tokens)
+        .load()
+        .await
+        .expect("the settings load");
+    assert_eq!(
+        settings.component_names,
+        BTreeSet::from(["core".to_owned(), "docs".to_owned()])
+    );
+    assert_eq!(settings.components, None, "the names need no label pattern");
+    assert_eq!(settings.commit, RevId(HEAD.to_owned()));
+    assert_eq!(github.requests(), [branch_request(), contents_request()]);
+}
+
 #[test]
 fn component_labels_name_the_components_in_label_order_once() {
     let pattern = ComponentLabels::parse("component:{name}").expect("one {name}");
@@ -609,6 +631,7 @@ fn trusting(name: &str) -> AdmissionSettings {
         state: None,
         actions: ActionTable::default(),
         components: None,
+        component_names: BTreeSet::new(),
         commit: RevId(HEAD.to_owned()),
         short_title: None,
     }

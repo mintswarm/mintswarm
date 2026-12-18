@@ -224,7 +224,7 @@ pub(crate) fn error(
     )
 }
 
-fn project_not_found(project: &ProjectId) -> Status {
+pub(crate) fn project_not_found(project: &ProjectId) -> Status {
     error(
         Code::NotFound,
         "PROJECT_NOT_FOUND",
@@ -263,7 +263,7 @@ fn store_error(failure: TrackedItemsError) -> Status {
 }
 
 /// A job store error, mapped as [`store_error`] maps a DAG store's.
-fn jobs_error(failure: PgJobQueueError) -> Status {
+pub(crate) fn jobs_error(failure: PgJobQueueError) -> Status {
     let unreachable = match &failure {
         PgJobQueueError::Pool(_) => true,
         PgJobQueueError::Postgres(error) => error.is_closed(),
@@ -274,7 +274,7 @@ fn jobs_error(failure: PgJobQueueError) -> Status {
 
 /// `UNAVAILABLE` for a store that is `unreachable`, `INTERNAL` otherwise, logging `failure`.
 fn read_failed(unreachable: bool, failure: &dyn Display) -> Status {
-    tracing::warn!(error = %failure, "an observe read failed");
+    tracing::warn!(error = %failure, "a Control API read failed");
     if unreachable {
         error(
             Code::Unavailable,

@@ -1,0 +1,327 @@
+//! The Control API's `IntakeService` (design #578, §6): a client drafts a ticket over several
+//! calls and checks it before it is filed in the project's tracker repository.
+//!
+//! [`IntakeService`] holds a [`PgJobQueue`], whose locked transaction, snapshot and action
+//! records it uses, and the projects' loaded [`ProjectAdmission`] settings. The caller's identity
+//! is `session:<uuid>`, and its client the `x-mintswarm-client` metadata, NULL when absent.
+//!
+//! - `DraftTicket` first checks the request itself: exactly one of `parent` and `name` is set and
+//!   well formed, `session` and `request_id` are UUIDs, an update has an `etag`, no text holds a
+//!   NUL character, no issue number is above a `bigint`, and the title and body are within the
+//!   tracker's limits. Then, in one locked transaction, it looks up a replay, checks that the
+//!   project exists (a create) or that the draft exists, is still a draft and has the request's
+//!   etag (an update), writes the draft and records the action. The action's target is the
+//!   project for a create and the draft for an update. A refusal and a replay roll back.
+//! - `ValidateTicket` reads the draft and the issue numbers it names that the work-item DAG holds
+//!   in one snapshot, then the project's settings, and answers the draft with its findings. An
+//!   unknown draft is refused before the settings are looked up, since a project the plane does
+//!   not know has none loaded either.
+//! - `SearchTickets` (#1885) and `SubmitTicket` (#1886) are `UNIMPLEMENTED`.
+//!
+//! The rules a ticket is judged by are pure functions in `intake/ticket.rs`, the store is
+//! `intake/drafts.rs` and its SQL texts `intake/sql.rs`. The replay, the identity and client
+//! fields and the store errors follow the rules every Control API write shares, in
+//! `api_write.rs`.
+
+mod drafts;
+mod sql;
+mod ticket;
+
+use mintswarm_domain::ids::{ConsoleSessionId, ProjectId};
+use mintswarm_proto::control::v1 as pb;
+use mintswarm_proto::job::queue::Holder;
+use prost::Message;
+use tonic::{Code, Request, Response, Status};
+use uuid::Uuid;
+
+use crate::api_write::{End, client_of, decode, invalid_request, locked, uuid_field};
+use crate::observe::{error, jobs_error, project_not_found};
+use crate::queue::{ActionKey, PgJobQueue, PgJobQueueError, Snapshot};
+use crate::watch::{AdmissionLookup, ProjectAdmission};
+use drafts::DraftKey;
+
+pub use ticket::{
+    BODY_MAX_CHARS, BODY_RESERVE_CHARS, TITLE_MAX_CHARS, TicketContent, findings, over_limit,
+    render_body,
+};
+
+/// The full method name of `DraftTicket`, as an action record's `rpc`.
+pub const DRAFT_TICKET_RPC: &str = "/mintswarm.control.v1.IntakeService/DraftTicket";
+
+/// The Control API's ticket drafts over the Postgres job queue's database.
+#[derive(Debug, Clone)]
+pub struct IntakeService {
+    queue: PgJobQueue,
+    admission: ProjectAdmission,
+}
+
+/// What a `DraftTicket` writes: a new draft of a project, or the draft of a key, whose etag the
+/// request gave.
+enum Target {
+    Create(ProjectId),
+    Update(DraftKey, String),
+}
+
+impl Target {
+    /// The resource name the action record is kept under.
+    fn name(&self) -> String {
+        match self {
+            Self::Create(project) => format!("projects/{}", project.0),
+            Self::Update(key, _) => key.name(),
+        }
+    }
+}
+
+/// Whether `segment` can be a project's id: not empty and without a NUL character, which the
+/// database cannot store.
+fn is_project(segment: &str) -> bool {
+    !segment.is_empty() && !segment.contains('\0')
+}
+
+/// The project `parent` names, `projects/{project}`; any other text is `REQUEST_INVALID` naming
+/// `parent`.
+fn project_field(parent: &str) -> Result<ProjectId, Status> {
+    match parent.split('/').collect::<Vec<_>>()[..] {
+        ["projects", project] if is_project(project) => Ok(ProjectId(project.to_owned())),
+        _ => Err(invalid_request("parent")),
+    }
+}
+
+/// The draft `name` names, `projects/{project}/ticketDrafts/{draft}` with a UUID as its last
+/// part; any other text is `REQUEST_INVALID` naming `name`.
+fn draft_field(name: &str) -> Result<DraftKey, Status> {
+    if let ["projects", project, "ticketDrafts", draft] = name.split('/').collect::<Vec<_>>()[..]
+        && is_project(project)
+        && let Ok(id) = Uuid::parse_str(draft)
+    {
+        return Ok(DraftKey {
+            project: project.to_owned(),
+            id,
+        });
+    }
+    Err(invalid_request("name"))
+}
+
+/// The content of `request`, which the store can hold and the tracker accepts: a NUL character
+/// or a number above a `bigint` is `REQUEST_INVALID` naming its field, and text over the
+/// tracker's limits `REQUEST_INVALID` naming `title` or `body`.
+fn content_of(request: pb::DraftTicketRequest) -> Result<TicketContent, Status> {
+    let one = std::slice::from_ref;
+    for (field, texts) in [
+        ("kind", one(&request.kind)),
+        ("title", one(&request.title)),
+        ("problem", one(&request.problem)),
+        ("suggested_approach", one(&request.suggested_approach)),
+        ("non_goals", one(&request.non_goals)),
+        ("acceptance_criteria", &request.acceptance_criteria[..]),
+        ("components", &request.components[..]),
+        ("labels", &request.labels[..]),
+    ] {
+        if texts.iter().any(|text| text.contains('\0')) {
+            return Err(invalid_request(field));
+        }
+    }
+    for (field, numbers) in [
+        ("parent_issue", request.parent_issue.as_slice()),
+        ("blocked_by", request.blocked_by.as_slice()),
+    ] {
+        if numbers.iter().any(|number| i64::try_from(*number).is_err()) {
+            return Err(invalid_request(field));
+        }
+    }
+    let content = TicketContent {
+        kind: request.kind,
+        title: request.title,
+        problem: request.problem,
+        suggested_approach: request.suggested_approach,
+        non_goals: request.non_goals,
+        acceptance_criteria: request.acceptance_criteria,
+        components: request.components,
+        parent: request.parent_issue,
+        blocked_by: request.blocked_by,
+        labels: request.labels,
+        mintswarm_label: request.mintswarm_label,
+    };
+    match over_limit(&content) {
+        Some(field) => Err(invalid_request(field)),
+        None => Ok(content),
+    }
+}
+
+/// `NOT_FOUND` with `DRAFT_NOT_FOUND`.
+fn draft_not_found(key: &DraftKey) -> Status {
+    error(
+        Code::NotFound,
+        "DRAFT_NOT_FOUND",
+        "no such ticket draft",
+        &[("name", key.name())],
+    )
+}
+
+/// The refusal of an update of the draft `key` in `state`; `None` while it is still a draft.
+fn unchangeable(state: pb::TicketDraftState, key: &DraftKey) -> Option<Status> {
+    let (reason, message) = match state {
+        pb::TicketDraftState::Draft => return None,
+        pb::TicketDraftState::Submitted => ("DRAFT_SUBMITTED", "the draft has been filed"),
+        pb::TicketDraftState::Submitting | pb::TicketDraftState::Unspecified => {
+            ("DRAFT_SUBMITTING", "a submit holds the draft")
+        }
+    };
+    Some(error(
+        Code::FailedPrecondition,
+        reason,
+        message,
+        &[("name", key.name())],
+    ))
+}
+
+impl IntakeService {
+    /// The service over `queue`'s database, checking drafts against the settings of `admission`.
+    pub fn new(queue: PgJobQueue, admission: ProjectAdmission) -> Self {
+        Self { queue, admission }
+    }
+
+    /// `DraftTicket`: stores a new draft, or replaces a draft's whole content, and answers it, or
+    /// replays a stored answer.
+    pub async fn draft_ticket(
+        &self,
+        request: Request<pb::DraftTicketRequest>,
+    ) -> Result<Response<pb::TicketDraft>, Status> {
+        let client = client_of(request.metadata());
+        let request = request.into_inner();
+        let target = match (request.parent.is_empty(), request.name.is_empty()) {
+            (true, true) => return Err(invalid_request("parent")),
+            (false, false) => return Err(invalid_request("name")),
+            (false, true) => Target::Create(project_field(&request.parent)?),
+            (true, false) => Target::Update(draft_field(&request.name)?, request.etag.clone()),
+        };
+        let session = uuid_field(&request.session, "session")?;
+        let request_id = uuid_field(&request.request_id, "request_id")?;
+        if matches!(&target, Target::Update(_, etag) if etag.is_empty()) {
+            return Err(invalid_request("etag"));
+        }
+        let content = content_of(request)?;
+        let identity = Holder::Session(ConsoleSessionId(session)).to_string();
+        let target_name = target.name();
+        let key = ActionKey {
+            identity: &identity,
+            rpc: DRAFT_TICKET_RPC,
+            target: &target_name,
+            request_id: &request_id,
+        };
+        let draft = locked(&self.queue, async |tx| {
+            if let Some(stored) = PgJobQueue::replay_in(tx, &key).await? {
+                return Ok(End::Rollback(decode::<pb::TicketDraft>(&stored)));
+            }
+            let written = match &target {
+                Target::Create(project) => {
+                    if !drafts::project_exists(tx, &project.0).await? {
+                        return Ok(End::Rollback(Err(project_not_found(project))));
+                    }
+                    let new = DraftKey {
+                        project: project.0.clone(),
+                        id: Uuid::now_v7(),
+                    };
+                    drafts::insert(tx, &new, &content, &identity).await?
+                }
+                Target::Update(draft, etag) => {
+                    let Some(stored) = drafts::draft(tx.client(), draft).await? else {
+                        return Ok(End::Rollback(Err(draft_not_found(draft))));
+                    };
+                    if let Some(refusal) = unchangeable(stored.state, draft) {
+                        return Ok(End::Rollback(Err(refusal)));
+                    }
+                    if stored.etag() != *etag {
+                        return Ok(End::Rollback(Err(error(
+                            Code::Aborted,
+                            "ETAG_STALE",
+                            "the draft has changed since the etag was read",
+                            &[("name", draft.name())],
+                        ))));
+                    }
+                    drafts::update(tx, draft, &content).await?
+                }
+            };
+            let answer = written.resource();
+            PgJobQueue::record_action_in(tx, &key, client.as_deref(), &answer.encode_to_vec())
+                .await?;
+            Ok(End::Commit(Ok(answer)))
+        })
+        .await?;
+        Ok(Response::new(draft))
+    }
+
+    /// `ValidateTicket`: answers a draft, in any state, with what keeps it from being filed.
+    pub async fn validate_ticket(
+        &self,
+        request: Request<pb::ValidateTicketRequest>,
+    ) -> Result<Response<pb::ValidateTicketResponse>, Status> {
+        let key = draft_field(&request.into_inner().name)?;
+        let snapshot = Snapshot::begin(self.queue.pool())
+            .await
+            .map_err(|failure| jobs_error(failure.into()))?;
+        let read = async {
+            let Some(draft) = drafts::draft(snapshot.client(), &key).await? else {
+                return Ok(None);
+            };
+            let known =
+                drafts::known_issues(snapshot.client(), &key.project, &draft.content).await?;
+            Ok::<_, PgJobQueueError>(Some((draft, known)))
+        }
+        .await;
+        let (draft, known) = snapshot
+            .end(read)
+            .await
+            .map_err(jobs_error)?
+            .ok_or_else(|| draft_not_found(&key))?;
+        let project = ProjectId(key.project);
+        let AdmissionLookup::Loaded(settings) = self.admission.get(&project) else {
+            return Err(error(
+                Code::Unavailable,
+                "PROJECT_SETTINGS_UNAVAILABLE",
+                "the project's settings have not loaded yet",
+                &[("project", project.0)],
+            ));
+        };
+        Ok(Response::new(pb::ValidateTicketResponse {
+            findings: findings(
+                &draft.content,
+                &settings.kinds,
+                &settings.component_names,
+                &known,
+            ),
+            draft: Some(draft.resource()),
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl pb::intake_service_server::IntakeService for IntakeService {
+    async fn draft_ticket(
+        &self,
+        request: Request<pb::DraftTicketRequest>,
+    ) -> Result<Response<pb::TicketDraft>, Status> {
+        Self::draft_ticket(self, request).await
+    }
+
+    async fn validate_ticket(
+        &self,
+        request: Request<pb::ValidateTicketRequest>,
+    ) -> Result<Response<pb::ValidateTicketResponse>, Status> {
+        Self::validate_ticket(self, request).await
+    }
+
+    async fn search_tickets(
+        &self,
+        _request: Request<pb::SearchTicketsRequest>,
+    ) -> Result<Response<pb::SearchTicketsResponse>, Status> {
+        Err(Status::unimplemented("SearchTickets is not served yet"))
+    }
+
+    async fn submit_ticket(
+        &self,
+        _request: Request<pb::SubmitTicketRequest>,
+    ) -> Result<Response<pb::TicketDraft>, Status> {
+        Err(Status::unimplemented("SubmitTicket is not served yet"))
+    }
+}

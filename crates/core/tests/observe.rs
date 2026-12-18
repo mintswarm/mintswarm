@@ -143,6 +143,7 @@ fn settings() -> AdmissionSettings {
         short_title: None,
         actions: ActionTable::default(),
         components: ComponentLabels::parse("component:{name}"),
+        component_names: BTreeSet::new(),
         commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
     }
 }

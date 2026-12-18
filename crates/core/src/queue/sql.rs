@@ -1,7 +1,7 @@
 //! Every SQL text [`PgJobQueue`](super::PgJobQueue), [`LockedTx`](super::LockedTx) and
 //! [`Snapshot`](super::locked::Snapshot) send, the transaction control included, and nowhere
-//! else. The work-item DAG's lock-free reads run in the same `Snapshot`, so its
-//! [`SNAPSHOT_BEGIN`] and [`ROLLBACK`] are here too.
+//! else. The lock-free reads of the work-item DAG and of the ticket drafts run in the same
+//! `Snapshot`, so its [`SNAPSHOT_BEGIN`] and [`ROLLBACK`] are here too.
 //!
 //! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
 //! `assigned_at`, `lease_granted_at`, `refused_at`, `phase2_ready_at` or `last_seen`, it reads
@@ -985,14 +985,15 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261212105750_reconcile_pull_kind` and `20261213020659_priority_reads` widen it and
 /// `20261214195034_actions` and `20261216104722_job_log_follower` add the Control API's action
 /// records and the job-log follower's checkpoint beside it and
-/// `20261216115108_runner_account_nickname` the runners' account nickname, is in place: the
+/// `20261216115108_runner_account_nickname` the runners' account nickname, and
+/// `20261216201304_ticket_drafts` the ticket drafts, is in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL` and `JOB_KIND_PRIORITY_READ`
 /// beside them, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
 /// the pins' `job_config` table, the runners' `revoked_at` and `account_nickname` columns, the
-/// records table, the `field_maps` table, the `job_log_follower` table, the `jobs_status_check`
-/// constraint over the generated `job/v1` names, and the migrations ledger's rows of
+/// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
+/// the `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
 /// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
 /// migrated.
@@ -1030,6 +1031,7 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND to_regclass('mintswarm.field_maps') IS NOT NULL \
      AND to_regclass('mintswarm.actions') IS NOT NULL \
      AND to_regclass('mintswarm.job_log_follower') IS NOT NULL \
+     AND to_regclass('mintswarm.ticket_drafts') IS NOT NULL \
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_status_check' AND conrelid = to_regclass('mintswarm.jobs') \
          AND pg_get_constraintdef(oid) LIKE '%JOB_STATUS_OPEN%') \
@@ -1830,6 +1832,8 @@ mod tests {
             include_str!("../executor/pin.rs"),
             include_str!("../field_maps.rs"),
             include_str!("../field_maps/postgres.rs"),
+            include_str!("../intake.rs"),
+            include_str!("../intake/drafts.rs"),
         ]
         .into_iter()
         .flat_map(string_literals)
@@ -1945,6 +1949,7 @@ mod tests {
             "'mintswarm.field_maps'",
             "'mintswarm.actions'",
             "'mintswarm.job_log_follower'",
+            "'mintswarm.ticket_drafts'",
             "'jobs_status_check'",
             "'%JOB_STATUS_OPEN%'",
             "'mintswarm_migrations.ledger'",
