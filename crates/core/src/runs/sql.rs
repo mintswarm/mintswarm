@@ -125,8 +125,8 @@ pub(super) const RELEASE: &str = concat!(
 );
 
 /// Sets the fenced run's home runner to `$7` and, when `$8` is not null, ends it with the
-/// outcome `$8`. An ended run's outcome is final: ending it again finds no target and writes
-/// nothing.
+/// outcome `$8`, by the ending `$9`, `exit` or `engine`. An ended run's outcome is final: ending
+/// it again finds no target and writes nothing.
 pub(super) const UPDATE_RUN: &str = concat!(
     run_fence!(),
     ", target AS (SELECT 1 FROM mintswarm.pipeline_runs r WHERE r.run_id = $5::uuid \
@@ -134,6 +134,7 @@ pub(super) const UPDATE_RUN: &str = concat!(
      written AS (UPDATE mintswarm.pipeline_runs r SET home_runner = $7::text, \
      outcome = coalesce($8::text, r.outcome), \
      status = CASE WHEN $8::text IS NULL THEN r.status ELSE 'ended' END, \
+     ended_by = CASE WHEN $8::text IS NULL THEN r.ended_by ELSE $9::text END, \
      ended_at = CASE WHEN $8::text IS NULL THEN r.ended_at ELSE ",
     clock!(),
     " END WHERE r.run_id = $5::uuid AND EXISTS (SELECT 1 FROM owner) \
@@ -141,18 +142,29 @@ pub(super) const UPDATE_RUN: &str = concat!(
     fenced_flags!()
 );
 
+/// Sets the closing value of the fenced run to `$7`, or clears it, while the run is active.
+pub(super) const SET_CLOSING: &str = concat!(
+    run_fence!(),
+    ", target AS (SELECT 1 FROM mintswarm.pipeline_runs r \
+     WHERE r.run_id = $5::uuid AND r.status = 'active'), \
+     written AS (UPDATE mintswarm.pipeline_runs r SET closing = $7::text::jsonb \
+     WHERE r.run_id = $5::uuid AND r.status = 'active' AND EXISTS (SELECT 1 FROM owner) \
+     RETURNING 1)",
+    fenced_flags!()
+);
+
 /// Inserts frame `$7` of the fenced run, under parent frame `$8` of the run or none: `$9` the
-/// call path, `$10` the position, `$11` the pass, `$12` the pass targets, `$13` the status and
-/// `$14` the held resets.
+/// call path, `$10` the position, `$11` the pass, `$12` the pass targets, `$13` the status,
+/// `$14` the held resets and `$15` the call place that entered it.
 pub(super) const INSERT_FRAME: &str = concat!(
     run_fence!(),
     ", target AS (SELECT r.run_id FROM mintswarm.pipeline_runs r WHERE r.run_id = $5::uuid AND ",
     frame_of_run!("8"),
     "), written AS (INSERT INTO mintswarm.run_frames \
      (frame_id, run_id, parent_frame, call_path, position, pass, pass_targets, status, \
-     held_resets) \
+     held_resets, entered_by) \
      SELECT $7::uuid, t.run_id, $8::uuid, $9::text, $10::integer, $11::integer, \
-     $12::integer[], $13::text, $14::text::jsonb \
+     $12::integer[], $13::text, $14::text::jsonb, $15::text::jsonb \
      FROM target t WHERE EXISTS (SELECT 1 FROM owner) RETURNING 1)",
     fenced_flags!()
 );
@@ -188,8 +200,8 @@ pub(super) const SET_COUNTER: &str = concat!(
 pub(super) const NEWEST_REVISION: &str =
     "SELECT revision_id FROM mintswarm.run_revisions ORDER BY revision_id DESC LIMIT 1";
 
-/// What a reference to the revision of run `$1` in frame `$2` with call path `$3`, output `$4`
-/// and pass `$5` gives: the revision itself or, when that is a copy, its original, with the facts
+/// What a reference to the revision of run `$1` in frame `$2` with call path `$3`, output `$4`,
+/// pass `$5` and place `$6` gives: the revision itself or, when that is a copy, its original, with the facts
 /// a copy or a response takes over. One step is enough, since a stored `refers_to` never names a
 /// copy. A copy is a row that refers to another and has no job.
 pub(super) const REFERRED_REVISION: &str = "SELECT o.revision_id, o.data_kind, o.summary::text, \
@@ -198,14 +210,14 @@ pub(super) const REFERRED_REVISION: &str = "SELECT o.revision_id, o.data_kind, o
      CASE WHEN v.job_id IS NULL THEN coalesce(v.refers_to, v.revision_id) \
      ELSE v.revision_id END \
      WHERE v.run_id = $1::uuid AND v.frame_id = $2::uuid AND v.call_path = $3::text \
-     AND v.output = $4::text AND v.pass = $5::integer";
+     AND v.output = $4::text AND v.pass = $5::integer AND v.place = $6::text::jsonb";
 
 /// Inserts a revision of the fenced run in its frame `$7`: `$8` the call path, `$9` the
 /// output, `$10` the pass, `$11` the kind, `$12` the sha256, `$13` the validity and `$14` its id.
 /// `$15` tells that the revision it refers to was found, or that it refers to none; without it
 /// there is no target. Its facts are `$16` the data kind, `$17` the job, `$18` the attempt, `$19`
 /// whether it was made at a review cap, `$20` the kind and `$21` the revision judged, `$22` the
-/// revision referred to and `$23` the summary.
+/// revision referred to and `$23` the summary. `$24` is its call place.
 pub(super) const INSERT_REVISION: &str = concat!(
     run_fence!(),
     ", target AS (SELECT f.run_id, f.frame_id FROM mintswarm.run_frames f \
@@ -213,26 +225,49 @@ pub(super) const INSERT_REVISION: &str = concat!(
      written AS (INSERT INTO mintswarm.run_revisions \
      (run_id, frame_id, call_path, output, pass, kind, sha256, validity, revision_id, \
      data_kind, job_id, attempt, at_review_cap, judged_kind, judged_revision, refers_to, \
-     summary, recorded_at) \
+     summary, place, recorded_at) \
      SELECT t.run_id, t.frame_id, $8::text, $9::text, $10::integer, $11::text, $12::text, \
      $13::text, $14::uuid, $16::text, $17::bigint, $18::text, $19::boolean, $20::text, \
-     $21::text, $22::uuid, $23::text::jsonb, ",
+     $21::text, $22::uuid, $23::text::jsonb, $24::text::jsonb, ",
     clock!(),
     " FROM target t WHERE EXISTS (SELECT 1 FROM owner) RETURNING 1)",
     fenced_flags!()
 );
 
 /// Sets the validity of the fenced run's revision in frame `$7` with call path `$8`, output
-/// `$9` and pass `$10` to `$11`.
+/// `$9`, pass `$10` and place `$12` to `$11`.
 pub(super) const SET_VALIDITY: &str = concat!(
     run_fence!(),
     ", target AS (SELECT 1 FROM mintswarm.run_revisions v \
      WHERE v.run_id = $5::uuid AND v.frame_id = $7::uuid AND v.call_path = $8::text \
-     AND v.output = $9::text AND v.pass = $10::integer), \
+     AND v.output = $9::text AND v.pass = $10::integer AND v.place = $12::text::jsonb), \
      written AS (UPDATE mintswarm.run_revisions v SET validity = $11::text \
      WHERE v.run_id = $5::uuid AND v.frame_id = $7::uuid AND v.call_path = $8::text \
-     AND v.output = $9::text AND v.pass = $10::integer AND EXISTS (SELECT 1 FROM owner) \
-     RETURNING 1)",
+     AND v.output = $9::text AND v.pass = $10::integer AND v.place = $12::text::jsonb \
+     AND EXISTS (SELECT 1 FROM owner) RETURNING 1)",
+    fenced_flags!()
+);
+
+/// The newest result's id, of any run.
+pub(super) const NEWEST_RESULT: &str =
+    "SELECT result_id FROM mintswarm.run_results ORDER BY result_id DESC LIMIT 1";
+
+/// Inserts result `$7` of the fenced run in its frame `$8`: `$9` the call path, `$10` the pass,
+/// `$11` the call place, `$12` the job, `$13` the attempt, `$14` the status, `$15` the outcome,
+/// `$16` the cause, `$17` the revisions read, `$18` the revisions produced, `$19` the resources
+/// made, `$20` the reported facts and `$21` whether the job came late.
+pub(super) const INSERT_RESULT: &str = concat!(
+    run_fence!(),
+    ", target AS (SELECT f.run_id, f.frame_id FROM mintswarm.run_frames f \
+     WHERE f.frame_id = $8::uuid AND f.run_id = $5::uuid), \
+     written AS (INSERT INTO mintswarm.run_results \
+     (result_id, run_id, frame_id, call_path, pass, place, job_id, attempt, status, outcome, \
+     cause, read_revisions, produced_revisions, made_resources, facts, late, recorded_at) \
+     SELECT $7::uuid, t.run_id, t.frame_id, $9::text, $10::integer, $11::text::jsonb, \
+     $12::bigint, $13::text, $14::text, $15::text, $16::text::jsonb, $17::uuid[], $18::uuid[], \
+     $19::uuid[], $20::text::jsonb, $21::boolean, ",
+    clock!(),
+    " FROM target t WHERE EXISTS (SELECT 1 FROM owner) RETURNING 1)",
     fenced_flags!()
 );
 
@@ -315,12 +350,12 @@ pub(super) const DROP_PENDING: &str = "DELETE FROM mintswarm.pending_events \
 /// A run.
 pub(super) const RUN: &str = "SELECT run_id, project_id, issue, pipeline, definitions_digest, \
      program_sha256, trigger_kind, trigger_subject::text, lineage, origin_run, home_runner, \
-     outcome, admitted_at, ended_at \
+     outcome, admitted_at, ended_at, closing::text, ended_by \
      FROM mintswarm.pipeline_runs WHERE run_id = $1::uuid";
 
 /// A run's frames, by id.
 pub(super) const FRAMES: &str = "SELECT frame_id, run_id, parent_frame, call_path, position, \
-     pass, pass_targets, status, held_resets::text \
+     pass, pass_targets, status, held_resets::text, entered_by::text \
      FROM mintswarm.run_frames WHERE run_id = $1::uuid ORDER BY frame_id";
 
 /// A frame's counters, by guarded call and then `from`, compared byte by byte.
@@ -328,12 +363,41 @@ pub(super) const COUNTERS: &str = "SELECT guarded_call, from_call, count \
      FROM mintswarm.frame_counters WHERE frame_id = $1::uuid \
      ORDER BY guarded_call COLLATE \"C\", from_call COLLATE \"C\"";
 
-/// A run's revisions, by frame, call path, output and pass.
+/// A run's revisions, by frame, call path, output, pass and place.
 pub(super) const REVISIONS: &str = "SELECT frame_id, call_path, output, pass, kind, sha256, \
      validity, recorded_at, revision_id, data_kind, job_id, attempt, at_review_cap, \
-     judged_kind, judged_revision, refers_to, summary::text \
+     judged_kind, judged_revision, refers_to, summary::text, place::text \
      FROM mintswarm.run_revisions WHERE run_id = $1::uuid \
-     ORDER BY frame_id, call_path COLLATE \"C\", output COLLATE \"C\", pass";
+     ORDER BY frame_id, call_path COLLATE \"C\", output COLLATE \"C\", pass, place";
+
+/// The columns of a result, as `results` and `latest_reader` read them.
+macro_rules! result_columns {
+    () => {
+        "s.result_id, s.run_id, s.frame_id, s.call_path, s.pass, s.place::text, s.job_id, \
+         s.attempt, s.status, s.outcome, s.cause::text, s.read_revisions, \
+         s.produced_revisions, s.made_resources, s.facts::text, s.late, s.recorded_at"
+    };
+}
+
+/// A run's results, in commit order by id.
+pub(super) const RESULTS: &str = concat!(
+    "SELECT ",
+    result_columns!(),
+    " FROM mintswarm.run_results s WHERE s.run_id = $1::uuid ORDER BY s.result_id"
+);
+
+/// The newest result of a run of the work item of project `$1` and issue `$2` that read a
+/// revision of that work item with the sha256 `$3`.
+pub(super) const LATEST_READER: &str = concat!(
+    "SELECT ",
+    result_columns!(),
+    " FROM mintswarm.run_results s JOIN mintswarm.pipeline_runs r ON r.run_id = s.run_id \
+     WHERE r.project_id = $1::text AND r.issue = $2::bigint \
+     AND s.read_revisions && ARRAY(SELECT v.revision_id FROM mintswarm.run_revisions v \
+     JOIN mintswarm.pipeline_runs w ON w.run_id = v.run_id \
+     WHERE w.project_id = $1::text AND w.issue = $2::bigint AND v.sha256 = $3::text) \
+     ORDER BY s.result_id DESC LIMIT 1"
+);
 
 /// A work item's resources, by id.
 pub(super) const RESOURCES: &str = "SELECT resource_id, run_id, effect, resource::text, \
@@ -366,6 +430,7 @@ const ALL: &[&str] = &[
     RAISE_LIMIT,
     RELEASE,
     UPDATE_RUN,
+    SET_CLOSING,
     INSERT_FRAME,
     UPDATE_FRAME,
     SET_COUNTER,
@@ -373,6 +438,8 @@ const ALL: &[&str] = &[
     REFERRED_REVISION,
     INSERT_REVISION,
     SET_VALIDITY,
+    NEWEST_RESULT,
+    INSERT_RESULT,
     INSERT_RESOURCE,
     MOVE_RESOURCE,
     RETIRE_RESOURCE,
@@ -383,6 +450,8 @@ const ALL: &[&str] = &[
     FRAMES,
     COUNTERS,
     REVISIONS,
+    RESULTS,
+    LATEST_READER,
     RESOURCES,
     ADMITTED,
     OWNER,
@@ -392,9 +461,9 @@ const ALL: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::{
-        ALL, DROP_PENDING, GRANT, INSERT_FRAME, INSERT_PENDING, INSERT_RESOURCE, INSERT_REVISION,
-        INSERT_RUN, MOVE_RESOURCE, RAISE_LIMIT, RELEASE, RETIRE_RESOURCE, SET_COUNTER,
-        SET_VALIDITY, UPDATE_FRAME, UPDATE_RUN,
+        ALL, DROP_PENDING, GRANT, INSERT_FRAME, INSERT_PENDING, INSERT_RESOURCE, INSERT_RESULT,
+        INSERT_REVISION, INSERT_RUN, MOVE_RESOURCE, RAISE_LIMIT, RELEASE, RETIRE_RESOURCE,
+        SET_CLOSING, SET_COUNTER, SET_VALIDITY, UPDATE_FRAME, UPDATE_RUN,
     };
 
     /// The statements that stamp a row.
@@ -403,6 +472,7 @@ mod tests {
         GRANT,
         UPDATE_RUN,
         INSERT_REVISION,
+        INSERT_RESULT,
         INSERT_RESOURCE,
         INSERT_PENDING,
     ];
@@ -420,11 +490,13 @@ mod tests {
     const FENCED: &[&str] = &[
         RELEASE,
         UPDATE_RUN,
+        SET_CLOSING,
         INSERT_FRAME,
         UPDATE_FRAME,
         SET_COUNTER,
         INSERT_REVISION,
         SET_VALIDITY,
+        INSERT_RESULT,
         INSERT_RESOURCE,
         MOVE_RESOURCE,
         RETIRE_RESOURCE,
@@ -492,6 +564,7 @@ mod tests {
                 "run_frames",
                 "frame_counters",
                 "run_revisions",
+                "run_results",
                 "run_resources",
                 "run_limits",
                 "work_item_owner",
