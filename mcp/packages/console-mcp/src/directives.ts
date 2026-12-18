@@ -6,7 +6,6 @@ import {
   type JsonValue,
   type MessageInitShape,
 } from "@bufbuild/protobuf";
-import { Code, ConnectError } from "@connectrpc/connect";
 import {
   ReleaseDirectiveRequestSchema,
   type ReleaseDirectiveRequest,
@@ -19,7 +18,7 @@ import {
 import { DirectiveSchema, type Directive } from "@gen/mintswarm/control/v1/resources_pb";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { errorLine, failedResult, refusalOf, type Refusal } from "./errors.js";
+import { errorLine, failedResult, isUnavailable, refusalOf, type Refusal } from "./errors.js";
 import { requestId, type Fence } from "./identity.js";
 import type { HoldLimitRelease, LeaseState, Leases } from "./leases.js";
 import type { Clients } from "./plane.js";
@@ -71,11 +70,6 @@ function refusalJson(refusal: Refusal): JsonObject {
   return refusal.reason === undefined
     ? { code: refusal.code, message: refusal.message }
     : { code: refusal.code, reason: refusal.reason, message: refusal.message };
-}
-
-/** Whether `error` is the plane, or the way to it, being unavailable. */
-function isUnavailable(error: unknown): boolean {
-  return ConnectError.from(error).code === Code.Unavailable;
 }
 
 /** `directive` as proto JSON with proto field names. */
