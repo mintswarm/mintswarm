@@ -47,7 +47,7 @@ Planned:
 | `WorkingTreeReader` | `crates/runner/src/tool/project_setup/working_tree.rs` | a directory walk |
 | `KeeperLocations` | `crates/core/src/keeper_client.rs` | `list_tree_at`, beside `read_file_at` |
 | `HostedLocations` | `crates/core/src/pins.rs` | through `PinHost::list_files` |
-| `PinnedLocations` | `crates/core/src/field_maps.rs` | the recorded rows' paths, which hold no grants |
+| `PinnedLocations` | `crates/core/src/field_maps.rs` | the paths of the item's settings rows, which hold no grants |
 | Test fakes | `crates/config/tests/project_config.rs`, `crates/runner/src/harness/tests/mod.rs`, `crates/server/tests/setup.rs`, `crates/server/tests/keeper_external.rs` | their own files |
 
 On GitHub, listing the permission tree reads only the `permissions/` subtree, recursively; when the result is truncated, it walks the tree's three fixed levels instead.
