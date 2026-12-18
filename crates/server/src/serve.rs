@@ -118,7 +118,7 @@ use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
     AppConfig, ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
-    TokenClient, TokenError, Tools, app_jwt, read_key,
+    TokenClient, TokenError, Tools, app_jwt, plane_installation_permissions, read_key,
 };
 use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
 use mintswarm_proto::control::v1::intake_service_server::IntakeServiceServer;
@@ -1336,8 +1336,9 @@ pub enum KeeperError {
 /// Loads the keeper App for the API at `api_base`: finds its config with [`keeper_config`],
 /// through `lookup` and the home of `key_env`, takes the key store the config names, reads the
 /// private key from it once with `tools`, checks that the key signs an App JWT at the current
-/// time, and builds the token client that mints from that key held in memory, as the App id.
-/// It also reads the bee configs once with [`bee_configs`], for the bee's bot logins. It sends
+/// time, and builds the token client that mints from that key held in memory, as the App id,
+/// limited with [`TokenClient::with_limit`] to [`plane_installation_permissions`]: a mint outside
+/// the plane permission set is refused before any request. It also reads the bee configs once with [`bee_configs`], for the bee's bot logins. It sends
 /// no request. A key rotated in the store, or a bee config changed, is used from the next start.
 pub async fn load_keeper(
     api_base: &str,
@@ -1364,7 +1365,8 @@ pub async fn load_keeper(
     let clock = Clock::system();
     app_jwt(&config, &key, clock.now()).map_err(KeeperError::KeyCheck)?;
     let tokens = TokenClient::with_app_key(api_base, config.app_id, key, clock)
-        .map_err(KeeperError::Client)?;
+        .map_err(KeeperError::Client)?
+        .with_limit(plane_installation_permissions());
     Ok(Keeper {
         tokens: Arc::new(tokens),
         app_id: config.app_id,

@@ -45,6 +45,7 @@ impl MintError {
             Self::Token(error) => match error {
                 TokenError::NoPermissions
                 | TokenError::InvalidName { .. }
+                | TokenError::OutsideLimit { .. }
                 | TokenError::Config(_)
                 | TokenError::KeyStore(_)
                 | TokenError::Jwt(_)
@@ -172,6 +173,9 @@ mod tests {
             MintError::Token(TokenError::InvalidName {
                 what: "permission",
                 value: "Contents".to_owned(),
+            }),
+            MintError::Token(TokenError::OutsideLimit {
+                name: "administration".to_owned(),
             }),
             MintError::Token(TokenError::Config(ConfigError::Read {
                 path: path.clone(),
