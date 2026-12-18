@@ -67,7 +67,7 @@ Every job a sweep plans runs at priority -1, below every other plane job, so the
 
 ## Write path
 
-Every write goes as the keeper App, through a tracker client built per project over one keeper token client: the value, its GitHub issue status under `tracker.state.status: issue_status`, the blocker note, and a decomposed parent's close as completed or reopen, one PATCH of the issue's state. Each write mints a decision-write token, `issues` and `pull_requests` write and `metadata` read, for the project's repository only, and the reads ask for read-only tokens. Before writing a new value the evaluation reads it again: when it moved, it starts again once, and when it moved again it defers and is retried. A value is written only when it differs. A read or write that fails ends the evaluation `failed`, and the job queue retries it.
+Every write goes as the keeper App, through a tracker client built per project over one keeper token client: the value, its GitHub issue status under `tracker.state.status: issue_status`, the blocker note, and a decomposed parent's close as completed or reopen, one PATCH of the issue's state. Each write mints a token of the tracker's write set, the union of the permissions of the clients that token serves: the decision-write set, `issues` and `pull_requests` write and `metadata` read, with `checks` and `statuses` read, for the project's repository only, and the reads ask for read-only tokens. Before writing a new value the evaluation reads it again: when it moved, it starts again once, and when it moved again it defers and is retried. A value is written only when it differs. A read or write that fails ends the evaluation `failed`, and the job queue retries it.
 
 ## Reports
 

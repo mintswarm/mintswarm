@@ -37,8 +37,9 @@ use mintswarm_github::test_fixtures::responder::Responder as SharedResponder;
 use mintswarm_github::{
     CheckRunContent, CheckRunState, CheckRunWrites, Clock, CommentClient, CommentError,
     ContentLimiter, Exhausted, Failure, FieldClient, GitHubReads, GitHubRepoReads, IssueQuery,
-    IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites, RetryPolicy,
-    ReviewWrites, SecretBytes, StatusClient, Token, TokenClient, TokenError, WriteError,
+    IssueState, IssueWrites, Kinds, LabelWrites, MergeClient, NOTE_MARKER, Permissions, PullWrites,
+    RetryPolicy, ReviewWrites, SecretBytes, StatusClient, Token, TokenClient, TokenError,
+    WriteError, plane_installation_permissions,
 };
 use mintswarm_rules::render::decision::refusal;
 use serde_json::Value;
@@ -395,7 +396,7 @@ async fn reuses_the_learned_id_on_a_later_write() {
 }
 
 #[test]
-fn reads_ask_for_read_only_sets_and_decision_writes_for_exactly_the_decision_write_set() {
+fn reads_ask_for_read_only_sets_and_decision_writes_for_a_set_holding_the_decision_write_set() {
     for read in [
         GitHubTracker::<FixedTokens>::read_permissions(),
         GitHubTracker::<FixedTokens>::issue_read_permissions(),
@@ -403,14 +404,61 @@ fn reads_ask_for_read_only_sets_and_decision_writes_for_exactly_the_decision_wri
     ] {
         assert!(read.is_read_only(), "{read:?}");
     }
+    let write = GitHubTracker::<FixedTokens>::permissions();
+    assert_eq!(Permissions::decision_write().outside(&write), None);
     assert_eq!(
-        GitHubTracker::<FixedTokens>::permissions(),
-        Permissions::decision_write()
+        write,
+        Permissions::write(["issues", "pull_requests"])
+            .and(Permissions::read(["checks", "metadata", "statuses"]))
     );
     assert_eq!(
         KeeperClient::write_permissions(),
         Permissions::decision_write()
     );
+}
+
+#[test]
+fn the_tracker_sets_are_the_unions_of_the_clients_each_token_serves() {
+    assert_eq!(
+        GitHubTracker::<FixedTokens>::permissions(),
+        GitHubReads::permissions()
+            .and(IssueWrites::permissions())
+            .and(FieldClient::permissions())
+            .and(StatusClient::permissions())
+            .and(CommentClient::permissions())
+    );
+    assert_eq!(
+        GitHubTracker::<FixedTokens>::read_permissions(),
+        GitHubReads::permissions().and(GitHubRepoReads::permissions())
+    );
+}
+
+#[test]
+fn every_set_the_plane_s_keeper_client_is_asked_for_lies_within_the_plane_set() {
+    let plane = plane_installation_permissions();
+    for (what, permissions) in [
+        ("tracker write", GitHubTracker::<FixedTokens>::permissions()),
+        (
+            "tracker read",
+            GitHubTracker::<FixedTokens>::read_permissions(),
+        ),
+        (
+            "tracker issue read",
+            GitHubTracker::<FixedTokens>::issue_read_permissions(),
+        ),
+        (
+            "tracker thread",
+            GitHubTracker::<FixedTokens>::thread_permissions(),
+        ),
+        ("merge", MergeClient::permissions()),
+        ("review", ReviewWrites::permissions()),
+        ("check run", CheckRunWrites::permissions()),
+        ("repository read", GitHubRepoReads::permissions()),
+        ("keeper write", KeeperClient::write_permissions()),
+        ("labels", LabelWrites::permissions()),
+    ] {
+        assert_eq!(permissions.outside(&plane), None, "{what}");
+    }
 }
 
 #[tokio::test]
@@ -510,7 +558,7 @@ async fn a_repository_read_classes_its_token_error() {
 }
 
 #[tokio::test]
-async fn a_field_write_asks_for_exactly_the_decision_write_set() {
+async fn a_field_write_asks_for_exactly_the_tracker_write_set() {
     let responder = Responder::start().await;
     responder.reply(200, VALUES);
     responder.reply(200, WRITTEN_101);
@@ -525,7 +573,7 @@ async fn a_field_write_asks_for_exactly_the_decision_write_set() {
     assert!(
         asked
             .iter()
-            .all(|permissions| *permissions == Permissions::decision_write()),
+            .all(|permissions| *permissions == GitHubTracker::<FixedTokens>::permissions()),
         "{asked:?}"
     );
 }
@@ -738,7 +786,7 @@ async fn set_issue_type_patches_the_mapped_type_name_and_checks_it() {
 }
 
 #[tokio::test]
-async fn set_issue_state_patches_the_state_under_the_decision_write_token() {
+async fn set_issue_state_patches_the_state_under_the_tracker_write_token() {
     let responder = Responder::start().await;
     responder.reply(200, ISSUE_JSON);
     responder.reply(200, ISSUE_JSON);
@@ -767,10 +815,8 @@ async fn set_issue_state_patches_the_state_under_the_decision_write_token() {
         serde_json::from_str::<Value>(&requests[1].body).unwrap(),
         serde_json::json!({ "state": "open" })
     );
-    assert_eq!(
-        *asked.lock().unwrap(),
-        [Permissions::decision_write(), Permissions::decision_write()]
-    );
+    let write = GitHubTracker::<FixedTokens>::permissions();
+    assert_eq!(*asked.lock().unwrap(), [write.clone(), write]);
 }
 
 #[tokio::test]
@@ -815,7 +861,10 @@ async fn read_sub_issues_lists_the_children_with_their_states() {
         summary(&responder.requests()),
         ["GET /repos/acme/widgets/issues/7/sub_issues?per_page=100&page=1"]
     );
-    assert_eq!(*asked.lock().unwrap(), [Permissions::decision_write()]);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [GitHubTracker::<FixedTokens>::permissions()]
+    );
 }
 
 #[tokio::test]
@@ -1315,9 +1364,9 @@ async fn pr_reads_ask_for_the_read_permissions_only() {
     let read = GitHubTracker::<FixedTokens>::read_permissions();
     let asked = asked.lock().expect("poisoned").clone();
     assert_eq!(asked, [read.clone(), read.clone(), read.clone()]);
-    // No write at all, so no `issues` write.
+    // No write at all.
     assert_ne!(read, GitHubTracker::<FixedTokens>::permissions());
-    assert!(!format!("{read:?}").contains("issues"), "{read:?}");
+    assert!(read.is_read_only(), "{read:?}");
     assert!(!format!("{read:?}").contains("Write"), "{read:?}");
 }
 

@@ -11,8 +11,9 @@
 //! own logins the tracker is given by [`GitHubTracker::with_own_logins`]; without them it
 //! releases none.
 //!
-//! Every issue call asks its [`InstallationTokens`] for one installation token, writing issues
-//! and reading the repository's metadata, and opens a fresh pass of the client it uses, so each
+//! Every issue call asks its [`InstallationTokens`] for one installation token,
+//! [`GitHubTracker::permissions`], the union of the permissions of the clients it serves: the
+//! decision-write set with the reads its calls make. It opens a fresh pass of the client it uses, so each
 //! call reads GitHub again. An issue read, a comment read, an artefact read and a field history
 //! read ask instead for an issues-read token, [`GitHubTracker::issue_read_permissions`], and the pull request, check,
 //! CODEOWNERS and collaborator permission reads for a read-only token,
@@ -283,23 +284,25 @@ impl<T: InstallationTokens> GitHubTracker<T> {
         self
     }
 
-    /// The permissions of the one token every field and issue call asks for, the decision-write
-    /// set [`Permissions::decision_write`]: writing issues and pull requests, and reading the
-    /// repository's metadata. Field reads share it with field writes.
+    /// The permissions of the one token every field and issue call asks for: the union of the
+    /// permissions of the clients it serves, [`GitHubReads`], [`IssueWrites`], [`FieldClient`],
+    /// [`StatusClient`] and [`CommentClient`]. That is the decision-write set
+    /// [`Permissions::decision_write`], writing issues and pull requests and reading the
+    /// repository's metadata, with reading checks and statuses. Field reads share it with field
+    /// writes.
     pub fn permissions() -> Permissions {
-        Permissions::decision_write()
+        GitHubReads::permissions()
+            .and(IssueWrites::permissions())
+            .and(FieldClient::permissions())
+            .and(StatusClient::permissions())
+            .and(CommentClient::permissions())
     }
 
-    /// The permissions of the token the pull request, check and CODEOWNERS reads ask for: read
-    /// only.
+    /// The permissions of the token the pull request, check and CODEOWNERS reads ask for: the
+    /// union of the permissions of the clients it serves, [`GitHubReads`] and
+    /// [`GitHubRepoReads`], read only.
     pub fn read_permissions() -> Permissions {
-        Permissions::read([
-            "pull_requests",
-            "contents",
-            "checks",
-            "statuses",
-            "metadata",
-        ])
+        GitHubReads::permissions().and(GitHubRepoReads::permissions())
     }
 
     /// The permissions of the token an issue read and a comment read ask for: reading issues
@@ -467,7 +470,8 @@ impl<T: InstallationTokens> Issues for GitHubTracker<T> {
         write_issue_type(&self.clients.writes, &token, issue, name).await
     }
 
-    /// Closes or reopens `issue` with one PATCH, under the decision-write token.
+    /// Closes or reopens `issue` with one PATCH, under the token of
+    /// [`GitHubTracker::permissions`], which holds the decision-write set.
     async fn set_issue_state(
         &self,
         issue: IssueNumber,
