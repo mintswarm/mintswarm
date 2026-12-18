@@ -3450,6 +3450,9 @@ mod against_the_simulation {
             loop {
                 self.tick()?;
                 let at = self.index(&target);
+                // The issuer's place is exact only in its site, the chain's root, which is all
+                // that `transfer` reads; its steps are a stand-in, since the view holds no
+                // chain indexes.
                 let issuer = CallPlace {
                     pass: self.state.pass(),
                     site: from.clone(),

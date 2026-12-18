@@ -8,7 +8,7 @@
 use std::fmt;
 
 use super::state::{CounterKey, FrameState, Hold};
-use crate::pipeline::load::{CallPlace, Counter, ProgramFrame};
+use crate::pipeline::load::{CallPlace, Counter, ProgramFrame, site_name};
 use crate::pipeline::{CallSite, Name};
 
 /// A guarded backward transfer, a `restart`, arriving at its target.
@@ -118,11 +118,6 @@ impl fmt::Display for GuardError {
 }
 
 impl std::error::Error for GuardError {}
-
-/// A call site's name in its call list: its `as`, else its `call`.
-fn site_name(site: &CallSite) -> &Name {
-    site.as_.as_ref().unwrap_or(&site.call)
-}
 
 /// The position of the site `name` in `list`, and the site.
 fn site<'p>(list: &'p ProgramFrame, name: &Name) -> Result<(u32, &'p CallSite), GuardError> {

@@ -317,48 +317,106 @@ fn every_other_end_drops_the_hold() {
         assert_eq!(after.pass(), 1, "{end:?}");
         assert_eq!(after.position, state.position, "{end:?}");
     }
+}
 
-    // A restart of another call out of the `exceeded` chain is a transfer, which drops the hold.
-    let ahead = state.transfer(&implement(), &gate_failure(1)).unwrap();
-    let Guarded::Ahead(after) = ahead else {
-        panic!("the gate counter is below its max");
+/// A call list whose inner `exceeded` chain restarts an outer loop: `a`, `b` and `c` are each
+/// guarded from `r`, with the counters `(a, r)`, `(b, r)` and `(c, r)` ranked in that order.
+/// `b`'s `exceeded` chain resets `(b, r)` and restarts `a`, another guarded call, under `a`'s own
+/// `rounds` entry from the same root `r`.
+fn inner_restarts_outer() -> ProgramFrame {
+    serde_json::from_value(json!({
+        "call": null,
+        "sites": [
+            { "call": "w", "as": "a", "rounds": [{ "from": "r", "max": 2, "exceeded": ["skip"] }] },
+            { "call": "w", "as": "b", "rounds": [{ "from": "r", "max": 1, "exceeded": [
+                { "reset": { "call": "b", "rounds": "r" } },
+                { "restart": "a" },
+            ] }] },
+            { "call": "w", "as": "c", "rounds": [{ "from": "r", "max": 1, "exceeded": ["skip"] }] },
+            { "call": "w", "as": "r", "outcome": { "done": [
+                { "reset": { "call": "c", "rounds": "r" } },
+                { "restart": "b" },
+            ] } },
+        ],
+        "counters": [
+            { "guarded": "a", "from": "r", "max": 2, "rank": 0 },
+            { "guarded": "b", "from": "r", "max": 1, "rank": 1 },
+            { "guarded": "c", "from": "r", "max": 1, "rank": 2 },
+        ],
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_restart_of_another_call_drops_the_hold() {
+    let list = inner_restarts_outer();
+    // `r` restarts `b` at its max: the transfer is cancelled, and its reset of `(c, r)`, which
+    // stands at 1, is held.
+    let start = at(3, &[(("a", "r"), 0), (("b", "r"), 1), (("c", "r"), 1)]);
+    let restart_b = Transfer {
+        guarded: name("b"),
+        issuer: place("r", 1),
+        resets: vec![key("c", "r")],
+    };
+    let Guarded::Cancelled { state: holding, .. } = start.transfer(&list, &restart_b).unwrap()
+    else {
+        panic!("`(b, r)` is at its max");
+    };
+    assert_eq!(holding.hold.as_ref().unwrap().resets, [key("c", "r")]);
+
+    // `b`'s `exceeded` chain restarts `a`. The `restart` is written in the chain itself, so no call
+    // of it issued the transfer, and the issuer is `r`, the same root.
+    let issuer = place("r", 1);
+    let restart_a = Transfer {
+        guarded: name("a"),
+        issuer: issuer.clone(),
+        resets: vec![key("b", "r")],
+    };
+
+    let Guarded::Ahead(after) = holding.transfer(&list, &restart_a).unwrap() else {
+        panic!("`(a, r)` is below its max");
     };
     assert_eq!(after.hold, None);
-    assert_eq!(after.counters.get(&key("write_code", "run_gates")), 2);
+    assert_eq!(
+        after.counters.get(&key("c", "r")),
+        1,
+        "the held reset is dropped"
+    );
+    assert_eq!(
+        after.counters.get(&key("b", "r")),
+        0,
+        "the new chain's reset applies"
+    );
+    assert_eq!(after.counters.get(&key("a", "r")), 1);
     assert_eq!(after.pass(), 2);
+    assert_eq!(after.position, 0);
 
-    let mut exhausted = state.clone();
-    exhausted.counters.set(key("write_code", "run_gates"), 2);
-    let issuer = CallPlace {
-        steps: vec![PlaceStep {
-            chain: PlaceChain::Exceeded {
-                guarded: name("write_code"),
-                rounds: 1,
-            },
-            index: 0,
-        }],
-        ..place("run_gates", 1)
-    };
-    let transfer = Transfer {
-        issuer: issuer.clone(),
-        ..gate_failure(1)
-    };
-    let Guarded::Cancelled { state: after, .. } =
-        exhausted.transfer(&implement(), &transfer).unwrap()
+    let mut exhausted = holding.clone();
+    exhausted.counters.set(key("a", "r"), 2);
+    let Guarded::Cancelled {
+        state: after,
+        guarded,
+        rounds,
+    } = exhausted.transfer(&list, &restart_a).unwrap()
     else {
-        panic!("the gate counter is at its max");
+        panic!("`(a, r)` is at its max");
     };
+    assert_eq!((guarded, rounds), (name("a"), 0));
     assert_eq!(
         after.hold,
         Some(Hold {
             issuer,
-            guarded: name("write_code"),
+            guarded: name("a"),
             rounds: 0,
-            resets: Vec::new(),
+            resets: vec![key("b", "r")],
         }),
         "the new chain's resets only"
     );
-    assert_eq!(after.counters, exhausted.counters);
+    assert_eq!(
+        after.counters, exhausted.counters,
+        "the dropped reset keeps `(c, r)` at 1"
+    );
+    assert_eq!(after.pass(), 1);
 }
 
 #[test]
@@ -615,6 +673,15 @@ fn a_suspended_result_that_is_not_late_is_refused() {
 #[test]
 fn an_unknown_key_is_refused() {
     let mut value = serde_json::to_value(whole_state()).unwrap();
+    let mut status = serde_json::to_value(whole_state()).unwrap();
+    assert_eq!(
+        status["results"][3]["end"]["status"]["status"],
+        json!("failed")
+    );
+    status["results"][3]["end"]["status"]["extra"] = json!(1);
+    assert!(serde_json::from_value::<RunState>(status).is_err());
+    let end = json!({ "status": { "status": "failed", "cause": null, "extra": 1 } });
+    assert!(serde_json::from_value::<ResultEnd>(end).is_err());
     value["frames"][0]["state"]["extra"] = json!(1);
     assert!(serde_json::from_value::<RunState>(value).is_err());
 }

@@ -2,8 +2,8 @@
 //! revisions, resources and recorded results, how it is closing, the item's live jobs, and the
 //! run a rematch ended.
 //!
-//! Every type here reads only the JSON it writes: unknown keys are refused, and so are a counter
-//! named twice and a suspended result that is not late.
+//! The readers refuse an unknown key, a counter named twice and a suspended result that is not
+//! late. A key of an `Option` that is left out reads as `None`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -352,7 +352,7 @@ pub struct RecordedResult<F = FrameId, R = ResourceId> {
 
 /// How an invocation ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResultEnd {
     /// With an outcome.
     Outcome(Outcome),

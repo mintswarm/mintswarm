@@ -95,6 +95,7 @@ pub use program::{
     ProgramPlace, ProgramReadError, ProgramVerdict, RepositorySettings, ResolvedSettings, Sha256,
 };
 pub use report::{AutoCall, LeftOut, LoadReport, Safeguard, StatedCall};
+pub(crate) use resolve::site_name;
 pub use routing::{Route, RouteSource, RoutedCall, Routing, RoutingTable};
 pub use security::credentials_under_command;
 pub use settings::{Resolved, VerdictCall};

@@ -244,5 +244,11 @@ pub struct NewResource {
 /// A result the plan records. Its `frame` may be one the plan enters, and its `made` are
 /// indexes into [`Plan::resources`].
 ///
+/// Only a result that the engine gives a call itself, such as a `failed` status with the cause
+/// `provided_absent` when the call's binding cannot be made, stands in a frame the plan enters.
+/// No job has run there, so such a result produces no revision, and its `produced` is empty. A
+/// revision comes from a job's end or is a copy in the parent of the frame it repeats, and both
+/// stand in frames that exist, which is why [`RevisionKey`] names its frame by a [`FrameId`].
+///
 /// As in the state, it ends as [`super::ResultEnd::Suspended`] only when it is late.
 pub type PlannedResult = RecordedResult<FrameRef, usize>;
