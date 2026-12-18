@@ -723,7 +723,7 @@ fn an_unsafe_member_fails() {
     for (archive, reason) in [
         (
             dotdot,
-            "unsafe archive member \"package/../evil.js\": a '..', '.' or empty component",
+            "unsafe archive member \"package/../evil.js\": a '..' or empty component",
         ),
         (link, "unsafe archive member \"package/link.js\": a link"),
     ] {
