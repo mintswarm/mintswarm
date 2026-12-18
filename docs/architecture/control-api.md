@@ -183,7 +183,7 @@ A client drafts a ticket over several calls, checks it, and then files it in the
 
 A draft is stored and answered as the client sent it, its text whole, and only `ValidateTicket` judges its content. Its id is a UUIDv7 the plane mints, its `etag` an opaque version that every update changes, and its `requester` the identity that created it, `session:<uuid>`, which an update keeps. Drafts are not pruned.
 
-**`DraftTicket`** checks the request before it reaches the database, in this order: exactly one of `parent` and `name` is set, and well formed; `session` and `request_id` are UUIDs, read in their canonical text; an update has an `etag`; no text holds a NUL character and no issue number is above a `bigint`; the components, labels and blockers are within the caps; and the title and the body are within the limits. Then, in one locked transaction:
+**`DraftTicket`** checks the request before it reaches the database, in this order: exactly one of `parent` and `name` is set, and well formed; `session` and `request_id` are UUIDs, read in their canonical text; an update has an `etag`; no text holds a NUL character and no issue number is above a `bigint`; the kind, components, labels and blockers are within the caps; and the title and the body are within the limits. Then, in one locked transaction:
 
 1. A replay gets its stored answer, whatever has happened to the draft since.
 2. A create needs the project to exist. An update needs the draft to exist, then its state to be `TICKET_DRAFT_STATE_DRAFT`, and then its `etag` to be the current one, so a draft that is being submitted or has been submitted is refused by its state even when the `etag` is stale too.

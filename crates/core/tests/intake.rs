@@ -488,6 +488,32 @@ fn a_trusted_label_in_any_case_is_reserved() {
         [("labels", "LABEL_RESERVED"), ("labels", "LABEL_RESERVED")]
     );
     assert!(found[0].2.contains("\"MINTSWARM\""), "{}", found[0].2);
+    assert!(found[0].2.contains("mintswarm_label"), "{}", found[0].2);
+    let other = TicketContent {
+        labels: texts(&["Approved"]),
+        ..complete()
+    };
+    let kinds = Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]);
+    let components: BTreeSet<String> = texts(&["core", "docs"]).into_iter().collect();
+    let found = findings(
+        &other,
+        &kinds,
+        &components,
+        &BTreeSet::from([7, 8, 9]),
+        &texts(&["mintswarm", "approved"]),
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].reason, "LABEL_RESERVED");
+    assert!(
+        found[0].message.contains("\"Approved\""),
+        "{}",
+        found[0].message
+    );
+    assert!(
+        !found[0].message.contains("mintswarm_label"),
+        "only the mintswarm label points to mintswarm_label: {}",
+        found[0].message
+    );
     let after_unknown = TicketContent {
         blocked_by: vec![40],
         labels: texts(&["mintswarm"]),

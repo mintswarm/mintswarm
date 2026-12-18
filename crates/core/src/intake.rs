@@ -7,11 +7,11 @@
 //!
 //! - `DraftTicket` first checks the request itself: exactly one of `parent` and `name` is set and
 //!   well formed, `session` and `request_id` are UUIDs, an update has an `etag`, no text holds a
-//!   NUL character, no issue number is above a `bigint`, the components, labels and blockers are
-//!   within the plane's caps of [`ENTRIES_MAX`] entries and [`NAME_MAX_CHARS`] code points a
-//!   name, and the title and body are within the tracker's limits. Then, in one locked transaction, it looks up a replay, checks that the
-//!   project exists (a create) or that the draft exists, is still a draft and has the request's
-//!   etag (an update), writes the draft and records the action. The action's target is the
+//!   NUL character, no issue number is above a `bigint`, the kind, components, labels and
+//!   blockers are within the plane's caps of [`ENTRIES_MAX`] entries and [`NAME_MAX_CHARS`] code
+//!   points a name, and the title and body are within the tracker's limits. Then, in one locked
+//!   transaction, it looks up a replay, checks that the project exists (a create) or that the
+//!   draft exists, is still a draft and has the request's etag (an update), writes the draft and records the action. The action's target is the
 //!   project for a create and the draft for an update. A refusal and a replay roll back.
 //! - `ValidateTicket` reads the draft and the issue numbers it names that the work-item DAG holds
 //!   in one snapshot, then the project's settings, and answers the draft with its findings,

@@ -51,6 +51,9 @@ pub const DETAIL_MAX_BYTES: usize = 8_192;
 /// The longest part of a kind or a component name a finding's message quotes, in code points.
 const QUOTED_MAX_CHARS: usize = 100;
 
+/// The label `mintswarm_label` adds to the filed issue.
+const MINTSWARM_LABEL: &str = "mintswarm";
+
 /// How a keeper record's marker line opens: a copy of `keeper::pr`'s, which a unit test ties to
 /// it.
 const MARKER_OPENING: &str = "<!-- mintswarm:";
@@ -135,9 +138,9 @@ pub fn over_limit(content: &TicketContent) -> Option<&'static str> {
 }
 
 /// The first field of `content` over a cap, in field order: `kind` over [`NAME_MAX_CHARS`],
-/// `components` or `labels` with more than [`ENTRIES_MAX`] entries or one over
-/// [`NAME_MAX_CHARS`], and `blocked_by` with more than [`ENTRIES_MAX`] entries; `None` when all
-/// fit.
+/// `components` with more than [`ENTRIES_MAX`] entries or one over [`NAME_MAX_CHARS`],
+/// `blocked_by` with more than [`ENTRIES_MAX`] entries, and `labels` as `components`; `None` when
+/// all fit.
 pub fn over_cap(content: &TicketContent) -> Option<&'static str> {
     let long = |name: &String| name.chars().count() > NAME_MAX_CHARS;
     let names_over = |names: &[String]| names.len() > ENTRIES_MAX || names.iter().any(long);
@@ -335,8 +338,13 @@ pub fn findings(
                 "labels",
                 "LABEL_RESERVED",
                 format!(
-                    "{} is a trusted label, which the keeper never adds",
-                    quoted(label)
+                    "{} is a trusted label, which a draft cannot ask for as an extra label{}",
+                    quoted(label),
+                    if label.eq_ignore_ascii_case(MINTSWARM_LABEL) {
+                        "; set mintswarm_label for the `mintswarm` label"
+                    } else {
+                        ""
+                    }
                 ),
             )
         }),
