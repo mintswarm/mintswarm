@@ -752,9 +752,8 @@ pub fn route(root: &Path) -> Outcome<()> {
         return Err(format!("the scripted call did not run once: {output}").into());
     }
     for (id, sandboxed) in [("probe-mcp", false), ("probe-command", true)] {
-        let output = finished.output(id);
-        let line = output.lines().find(|line| line.starts_with('{'));
-        let probes: Probes = serde_json::from_str(line.ok_or("no probes in the output")?)?;
+        let probes =
+            Probes::read(&finished.output(id)).map_err(|error| format!("{id}: {error}"))?;
         let problems = probes.inner_problems(sandboxed);
         if !problems.is_empty() {
             return Err(format!("{id}: not in the closed container: {problems:?}").into());

@@ -636,10 +636,8 @@ pub fn route(root: &Path) -> Outcome<()> {
     }
     // Claude Code runs both outside a sandbox of its own.
     for id in ["probe-mcp", "probe-bash"] {
-        // The shell's result holds the probe's standard error too.
-        let result = finished.result(id);
-        let line = result.lines().find(|line| line.starts_with('{'));
-        let probes: Probes = serde_json::from_str(line.ok_or("no probes in the result")?)?;
+        let probes =
+            Probes::read(&finished.result(id)).map_err(|error| format!("{id}: {error}"))?;
         let problems = probes.inner_problems(false);
         if !problems.is_empty() {
             return Err(format!("{id}: not in the closed container: {problems:?}").into());

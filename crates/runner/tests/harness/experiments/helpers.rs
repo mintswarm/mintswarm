@@ -127,6 +127,16 @@ impl Probes {
         })
     }
 
+    /// The probes that `output` of a `probe` command holds. Its standard error can stand before,
+    /// after or on the same line.
+    pub fn read(output: &str) -> Outcome<Probes> {
+        let start = output
+            .find("{\"interfaces\"")
+            .ok_or("no probes in the output")?;
+        let mut values = serde_json::Deserializer::from_str(&output[start..]).into_iter();
+        Ok(values.next().ok_or("no probes in the output")??)
+    }
+
     /// What shows that the process is not in the closed container, whatever sandbox a harness
     /// put round it.
     fn container_problems(&self) -> Vec<String> {
@@ -386,6 +396,15 @@ mod tests {
     fn the_closed_container_has_no_problem() {
         assert_eq!(closed().outer_problems(), Vec::<String>::new());
         assert_eq!(closed().inner_problems(false), Vec::<String>::new());
+    }
+
+    #[test]
+    fn probes_are_read_from_among_other_output() {
+        let json = serde_json::to_string(&closed()).unwrap();
+        for output in [json.clone(), format!("warning: {json}\nmore {{}}")] {
+            assert_eq!(Probes::read(&output).unwrap().uid, "1000");
+        }
+        assert!(Probes::read("warning: {}").is_err());
     }
 
     #[test]
