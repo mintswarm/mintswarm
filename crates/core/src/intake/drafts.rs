@@ -126,7 +126,8 @@ impl StoredDraft {
     }
 }
 
-fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, PgJobQueueError> {
+/// Column `index` of `row`.
+pub(super) fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, PgJobQueueError> {
     row.try_get(index).map_err(PgJobQueueError::Postgres)
 }
 
@@ -410,7 +411,7 @@ pub(super) async fn commit(
 }
 
 /// Runs the read `text` on `client`, the connection of a locked transaction or a snapshot.
-async fn rows(
+pub(super) async fn rows(
     client: &Object,
     text: &str,
     params: &[&(dyn ToSql + Sync)],

@@ -775,7 +775,7 @@ mod tests {
     use crate::job::v1;
     use crate::job::v1::{BlockReason, InteractionKind, JobKind, WorkItemKind};
     use mintswarm_domain::queue::Retries;
-    use mintswarm_domain::records::{Mode, ReviewCaps};
+    use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
 
     /// Plans `row` under facts that make its guard hold, with the blocked job remaining.
     fn plan_for(index: usize, facts: &Facts) -> Option<Planned> {
@@ -808,7 +808,7 @@ mod tests {
 
     /// Every row the default facts, and the facts with every flag set, reach.
     fn reachable() -> Vec<(usize, Planned)> {
-        let mut base = Facts::new(CAPS, Mode::Shadow, Mode::Shadow);
+        let mut base = Facts::new(CAPS, ReviewClear::Major, Mode::Shadow, Mode::Shadow);
         let mut all = Vec::new();
         for flags in [false, true] {
             base.dispatchable = flags;
@@ -866,7 +866,7 @@ mod tests {
 
     #[test]
     fn exhaustion_of_any_kind_escalates() {
-        let facts = Facts::new(CAPS, Mode::Shadow, Mode::Shadow);
+        let facts = Facts::new(CAPS, ReviewClear::Major, Mode::Shadow, Mode::Shadow);
         let item = WorkItem::new(WorkItemKind::Implementation);
         for kind in [Kind::Job(JobKind::Analyse), Kind::Job(JobKind::Push)] {
             let planned = exhausted(kind, item, JobCounters::default(), true, &facts).unwrap();

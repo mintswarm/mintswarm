@@ -10,7 +10,7 @@ use std::fmt;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{self, Deserializer};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::FormError;
 use super::action::{Action, WorkState};
@@ -21,8 +21,9 @@ use super::reserved::CONTROL_WORDS;
 use super::scalar::{NOT_NAMES, Name};
 use super::trigger::Trigger;
 
-/// The format version of a definitions document and of a `pack.yaml`: only `1` is read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// The format version of a definitions document, a `pack.yaml` and the permission documents:
+/// only `1` is read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Version;
 
 impl Version {
@@ -41,6 +42,12 @@ impl<'de> Deserialize<'de> for Version {
             )));
         }
         Ok(Version)
+    }
+}
+
+impl Serialize for Version {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(Self::CURRENT)
     }
 }
 

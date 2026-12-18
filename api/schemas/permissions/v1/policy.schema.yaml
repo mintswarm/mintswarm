@@ -1,0 +1,151 @@
+# Generated from crates/domain/src/permissions (`cargo xtask schemas --api api`); do not edit.
+$defs:
+  AgentPolicy:
+    additionalProperties: false
+    description: What one agent may do.
+    properties:
+      allow:
+        description: "The allow grants, by path."
+        items:
+          $ref: "#/$defs/PolicyRule"
+        type: array
+      capabilities:
+        description: "The capabilities the agent declares, within the ceiling."
+        items:
+          $ref: "#/$defs/Capability"
+        type: array
+        uniqueItems: true
+      credentials:
+        description: "The ceiling's credential targets."
+        items:
+          minLength: 1
+          type: string
+        type: array
+      deny:
+        description: |-
+          The denies: the ceiling's in its order, then the grants' by path. They may name a
+          capability the agent lacks: a read deny also guards search roots.
+        items:
+          $ref: "#/$defs/PolicyRule"
+        type: array
+      network:
+        $ref: "#/$defs/Network"
+        description: "The ceiling's network grant."
+    required:
+      - capabilities
+      - deny
+      - allow
+      - credentials
+      - network
+    type: object
+  Capability:
+    description: |-
+      A kind of action a pipeline agent may take. The runner maps each one to the harness's
+      tools.
+    oneOf:
+      - const: read
+        description: Read files in the worktree.
+        type: string
+      - const: search
+        description: Search file names and contents.
+        type: string
+      - const: shell
+        description: Run shell commands.
+        type: string
+      - const: edit
+        description: Edit and create files in the repository.
+        type: string
+  Network:
+    additionalProperties: false
+    description: "The network grant: the hosts stages may reach."
+    properties:
+      hosts:
+        default: []
+        description: The host names; none when absent.
+        items:
+          minLength: 1
+          type: string
+        type: array
+    type: object
+  PolicyRule:
+    additionalProperties: false
+    description: One rule of a policy. The list that holds it says whether it allows or denies.
+    properties:
+      capability:
+        $ref: "#/$defs/Capability"
+        description: The capability whose uses the matcher covers.
+      exact:
+        description: Whether the matcher takes the whole command instead of a prefix.
+        type: boolean
+      match:
+        description: "The matcher in canonical form, in the capability's language."
+        type: string
+      source:
+        $ref: "#/$defs/RuleSource"
+        description: The file the rule came from.
+    required:
+      - capability
+      - match
+      - exact
+      - source
+    type: object
+  RuleSource:
+    description: "The file a policy's rule came from."
+    oneOf:
+      - additionalProperties: false
+        description: A deny of the ceiling.
+        properties:
+          blob:
+            description: "The lower-case hex sha256 of the file's bytes."
+            type: string
+          kind:
+            const: ceiling
+            type: string
+          path:
+            description: "The path its `job_config` row records."
+            type: string
+        required:
+          - kind
+          - path
+          - blob
+        type: object
+      - additionalProperties: false
+        description: A permission grant.
+        properties:
+          blob:
+            description: "The lower-case hex sha256 of the file's bytes."
+            type: string
+          kind:
+            const: grant
+            type: string
+          path:
+            description: The path relative to the settings location.
+            type: string
+        required:
+          - kind
+          - path
+          - blob
+        type: object
+  Version:
+    const: 1
+    description: The format version; the only version read is 1.
+$id: "https://github.com/mintswarm/mintswarm/blob/master/api/schemas/permissions/v1/policy.schema.yaml"
+$schema: "https://json-schema.org/draft/2020-12/schema"
+additionalProperties: false
+description: |-
+  What each pipeline agent of a project may do, built from the agents' capabilities, the ceiling
+  and the permission grants.
+properties:
+  agents:
+    additionalProperties:
+      $ref: "#/$defs/AgentPolicy"
+    description: "The agents, by name."
+    type: object
+  version:
+    $ref: "#/$defs/Version"
+    description: "The format version, `1`."
+required:
+  - version
+  - agents
+title: Policy
+type: object

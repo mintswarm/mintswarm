@@ -5,7 +5,8 @@
 use mintswarm_domain::ids::{IssueNumber, JobId, LeaseEpoch, WorkItemId};
 use mintswarm_domain::projection::VALUES;
 use mintswarm_domain::queue::{ATTEMPT_CAP, Retries};
-use mintswarm_domain::records::{Mode, ReviewCaps};
+use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
+use mintswarm_domain::review::Severity;
 use mintswarm_proto::job::counters::{
     CounterWrite, Facts, GATE_ROUND_CAP, JobCounterWrite, JobCounters, ReleaseWrite, WorkItem,
 };
@@ -35,6 +36,9 @@ const REVIEW_CAPS: ReviewCaps = ReviewCaps {
     decomposition: 5,
     code: 3,
 };
+
+/// The clear threshold the cases run under, the setting's default.
+const CLEAR: ReviewClear = ReviewClear::Major;
 
 /// The base table, dumped from the transition table before it was re-keyed.
 const BASE_ROWS: &str = include_str!("fixtures/job-table/base-rows.tsv");
@@ -145,7 +149,7 @@ fn escalation_kind() -> Kind {
 fn setup(row: &Row) -> Case {
     let mut item = WorkItem::new(WorkItemKind::Implementation);
     let mut job = JobCounters::default();
-    let mut facts = Facts::new(REVIEW_CAPS, Mode::Shadow, Mode::Shadow);
+    let mut facts = Facts::new(REVIEW_CAPS, CLEAR, Mode::Shadow, Mode::Shadow);
     let mut escalation = None;
     let blocked = Some(analyse());
     if row.from == Kind::Interaction(InteractionKind::Answer) {
@@ -200,11 +204,11 @@ fn setup(row: &Row) -> Case {
         Guard::GateRoundsLeftSummarised => facts.gates_summary_agent = true,
         Guard::GateRoundsExhausted => job.gate_rounds = GATE_ROUND_CAP - 1,
         Guard::ReviewRoundsLeft => {
-            facts.blocking_findings_open = true;
+            facts.heaviest_open_finding = Some(Severity::Major);
             c.review_round = 1;
         }
         Guard::ReviewCapReached => {
-            facts.blocking_findings_open = true;
+            facts.heaviest_open_finding = Some(Severity::Major);
             c.review_round = REVIEW_CAPS.code;
         }
         Guard::NoBlockingFindingsLandingHuman | Guard::LandingModeHuman => {
@@ -455,7 +459,7 @@ fn a_built_in_call_takes_its_stored_executor() {
 
 #[test]
 fn unknown_keys_are_refused() {
-    let facts = Facts::new(REVIEW_CAPS, Mode::Shadow, Mode::Shadow);
+    let facts = Facts::new(REVIEW_CAPS, CLEAR, Mode::Shadow, Mode::Shadow);
     let case = Case {
         item: WorkItem::new(WorkItemKind::Implementation),
         job: JobCounters::default(),
@@ -1141,8 +1145,82 @@ fn the_review_cap_guard_reads_the_code_cap() {
 }
 
 #[test]
+fn the_review_guards_follow_the_clear() {
+    let below = REVIEW_CAPS.code - 1;
+    let at = REVIEW_CAPS.code;
+    let guard = |clear: ReviewClear, heaviest: Option<Severity>, round: u32, landing: Mode| {
+        let row = table()
+            .iter()
+            .find(|row| row.guard == Guard::ReviewRoundsLeft)
+            .expect("a row of the table");
+        let mut case = setup(row);
+        case.facts.clear = clear;
+        case.facts.heaviest_open_finding = heaviest;
+        case.facts.landing_mode = landing;
+        case.item.counters.review_round = round;
+        let planned = plan(&case.input(row, &[])).expect("a planned row");
+        table()[planned.row.expect("a matched row")].guard
+    };
+    let shadow = Mode::Shadow;
+    for severity in [Severity::Minor, Severity::Nit] {
+        let open = Some(severity);
+        // At `nit`, a minor or nit finding keeps the rounds going, and reaches the cap.
+        assert_eq!(
+            guard(ReviewClear::Nit, open, below, shadow),
+            Guard::ReviewRoundsLeft,
+            "{severity:?}"
+        );
+        assert_eq!(
+            guard(ReviewClear::Nit, open, at, shadow),
+            Guard::ReviewCapReached,
+            "{severity:?}"
+        );
+        // At `major`, it leaves the review as the guard did before the clear.
+        for round in [below, at] {
+            assert_eq!(
+                guard(ReviewClear::Major, open, round, shadow),
+                Guard::NoBlockingFindings,
+                "{severity:?} at {round}"
+            );
+            assert_eq!(
+                guard(ReviewClear::Major, open, round, Mode::Human),
+                Guard::NoBlockingFindingsLandingHuman,
+                "{severity:?} at {round}"
+            );
+        }
+    }
+    for severity in [Severity::Blocker, Severity::Major] {
+        assert_eq!(
+            guard(ReviewClear::Major, Some(severity), below, shadow),
+            Guard::ReviewRoundsLeft,
+            "{severity:?}"
+        );
+    }
+    assert_eq!(
+        guard(ReviewClear::Minor, Some(Severity::Nit), below, shadow),
+        Guard::NoBlockingFindings
+    );
+    assert_eq!(
+        guard(ReviewClear::Minor, Some(Severity::Minor), below, shadow),
+        Guard::ReviewRoundsLeft
+    );
+    for clear in [
+        ReviewClear::Blocker,
+        ReviewClear::Major,
+        ReviewClear::Minor,
+        ReviewClear::Nit,
+    ] {
+        assert_eq!(
+            guard(clear, None, below, shadow),
+            Guard::NoBlockingFindings,
+            "{clear:?}"
+        );
+    }
+}
+
+#[test]
 fn exhaustion_plans_one_escalation_blocking_the_job() {
-    let facts = Facts::new(REVIEW_CAPS, Mode::Shadow, Mode::Shadow);
+    let facts = Facts::new(REVIEW_CAPS, CLEAR, Mode::Shadow, Mode::Shadow);
     let item = WorkItem::new(WorkItemKind::Implementation);
     let counters = JobCounters {
         attempts: ATTEMPT_CAP,
@@ -1206,7 +1284,7 @@ fn exhaustion_plans_one_escalation_blocking_the_job() {
 
 #[test]
 fn an_exhausted_pin_plans_no_escalation() {
-    let facts = Facts::new(REVIEW_CAPS, Mode::Shadow, Mode::Shadow);
+    let facts = Facts::new(REVIEW_CAPS, CLEAR, Mode::Shadow, Mode::Shadow);
     let item = WorkItem::new(WorkItemKind::Implementation);
     let counters = JobCounters {
         attempts: ATTEMPT_CAP,

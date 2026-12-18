@@ -205,7 +205,7 @@ enum Event {
 enum EscalationCause {
   // Not set; never sent.
   ESCALATION_CAUSE_UNSPECIFIED = 0;
-  // The review cap was reached with a `blocker` or `major` finding open.
+  // The review cap was reached with a finding at or above `pipeline.clear` open.
   ESCALATION_CAUSE_REVIEW_CAP = 1;
   // A stage failed the attempt cap's number of attempts.
   ESCALATION_CAUSE_ATTEMPTS_EXHAUSTED = 2;

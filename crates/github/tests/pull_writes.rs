@@ -1,5 +1,7 @@
 //! Opening and labelling pull requests against a scripted local server: one open, an ambiguous
-//! create answered by the probe, a probe that finds nothing, a refused head, and labels.
+//! create answered by the probe, a probe that finds nothing, a refused head, and labels; and
+//! requesting reviewers: the request sent, a retry after an ambiguous attempt, a refused login
+//! and an answer of another shape.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -9,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_domain::ids::PrNumber;
+use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
     Clock, ContentLimiter, OpenedPull, PullWriteError, PullWrites, RetryPolicy, Token,
@@ -145,4 +148,83 @@ async fn labels_are_added() {
     assert_eq!(requests[0].path, "/repos/acme/widgets/issues/42/labels");
     let sent: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
     assert_eq!(sent["labels"][0], "mintswarm:glossary");
+}
+
+const REVIEWERS_PATH: &str = "/repos/acme/widgets/pulls/42/requested_reviewers";
+const REQUESTED: &str = r#"{"number": 42, "requested_reviewers": [{"login": "alice"}, {"login": "Bob"}], "requested_teams": []}"#;
+
+fn reviewers() -> Vec<Login> {
+    vec![Login("alice".to_owned()), Login("bob".to_owned())]
+}
+
+#[tokio::test]
+async fn reviewers_are_requested_and_the_answer_read() {
+    let responder = Responder::start().await;
+    responder.reply(201, REQUESTED);
+    let requested = client(&responder)
+        .request_reviewers(&token(), PrNumber(42), &reviewers())
+        .await;
+    assert_eq!(
+        requested,
+        Ok(vec![Login("alice".to_owned()), Login("Bob".to_owned())])
+    );
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, REVIEWERS_PATH);
+    let sent: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(sent, serde_json::json!({ "reviewers": ["alice", "bob"] }));
+}
+
+#[tokio::test]
+async fn a_review_request_is_sent_again_after_an_ambiguous_attempt() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    responder.reply(201, REQUESTED);
+    let requested = client(&responder)
+        .request_reviewers(&token(), PrNumber(42), &reviewers())
+        .await;
+    assert!(requested.is_ok(), "{requested:?}");
+    let requests = responder.requests();
+    assert_eq!(posts(&requests), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.path == REVIEWERS_PATH)
+    );
+}
+
+#[tokio::test]
+async fn a_refused_reviewer_is_unprocessable() {
+    let responder = Responder::start().await;
+    responder.reply(
+        422,
+        r#"{"message":"Reviews may only be requested from collaborators."}"#,
+    );
+    let requested = client(&responder)
+        .request_reviewers(&token(), PrNumber(42), &reviewers())
+        .await;
+    assert!(
+        matches!(requested, Err(PullWriteError::Unprocessable { .. })),
+        "{requested:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_review_answer_of_another_shape_is_unexpected() {
+    for body in [
+        r#"{"number": 42}"#,
+        r#"{"requested_reviewers": [{"id": 1}]}"#,
+        "not json",
+    ] {
+        let responder = Responder::start().await;
+        responder.reply(201, body);
+        let requested = client(&responder)
+            .request_reviewers(&token(), PrNumber(42), &reviewers())
+            .await;
+        assert!(
+            matches!(requested, Err(PullWriteError::Unexpected { .. })),
+            "{body}: {requested:?}"
+        );
+    }
 }

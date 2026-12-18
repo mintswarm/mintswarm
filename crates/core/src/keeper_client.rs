@@ -25,7 +25,13 @@
 //! For the waits on an issue's owner, [`KeeperClient::read_issue`] reads an issue, and the client
 //! is a tracker: [`Collaborators`] for the owner walk, [`CodeOwners`] for the root code owners
 //! an unowned issue is assigned, and [`Assignments`] for the assignment and its release,
-//! through the same GitHub helpers as the plane's tracker.
+//! through the same GitHub helpers as the plane's tracker. Its CODEOWNERS file is read through
+//! [`KeeperClient::read_file_at`], so a commit GitHub does not show is
+//! [`KeeperError::UnknownCommit`] rather than a commit without the file.
+//!
+//! For a pull request's review request, [`KeeperClient::read_pull_author`] reads who opened it,
+//! and the client is [`ReviewRequests`], which requests review from the logins it is given and
+//! checks GitHub's answer as the plane's tracker does.
 //!
 //! For filing a decomposition's children it is the tracker the `file_tickets` built-in runs on:
 //! [`Issues`] (an issue read, a child created with its type and labels, read back and linked
@@ -43,26 +49,28 @@ use std::ffi::OsString;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mintswarm_config::LocationReader;
-use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError};
+use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::project::Location;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
     Comment, Cursor, Dependency, Direction, Issue, IssueRead, IssueState, IssueType, Issues, Link,
-    Links, Login, ParentIssue, RepoRole, SubIssue, SubItem, TrackerBase,
+    Links, Login, ParentIssue, RepoRole, ReviewRequests, SubIssue, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
     CheckRunError, ClientError, Clock, CommentClient, CommentError, ContentLimiter, GitHubReads,
     GitHubRepoReads, IssueList, IssueQuery, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds,
-    MAX_PAGES, NewIssue, Permissions, PullState, PullSummary, PullWriteError, ReadError,
-    RetryPolicy, Token, TokenClient, WriteError, is_commit_id, is_readable_path,
+    MAX_PAGES, NewIssue, Permissions, PullState, PullSummary, PullWriteError, PullWrites,
+    ReadError, RetryPolicy, ReviewWrites, Token, TokenClient, WriteError, is_commit_id,
+    is_readable_path,
 };
 
 use crate::mint::{MintError, MintSource, keeper_token_client};
 use crate::tracker::Listing;
 use crate::tracker::github::{
-    GitHubTrackerError, assign_missing, comment_key, issue_type_name, release_own, write_issue_type,
+    GitHubTrackerError, assign_missing, comment_key, issue_type_name, release_own,
+    request_and_check, write_issue_type,
 };
 use crate::watch::bee_configs;
 
@@ -398,6 +406,18 @@ impl KeeperClient {
         Ok(read.issue)
     }
 
+    /// The login that opened pull request `pr`, read as the keeper with a token for
+    /// [`write_permissions`](Self::write_permissions); `None` when the account was deleted.
+    pub async fn read_pull_author(&self, pr: PrNumber) -> Result<Option<Login>, KeeperError> {
+        let token = self.write_token().await?;
+        let pull = self
+            .reads
+            .read_pull(&token, pr)
+            .await
+            .map_err(KeeperError::PullRead)?;
+        Ok(pull.author)
+    }
+
     /// The name of `issue`'s GitHub type as GitHub gives it, read as the keeper with a token for
     /// [`write_permissions`](Self::write_permissions); `None` when the issue has no type.
     pub async fn read_issue_type(&self, issue: IssueNumber) -> Result<Option<String>, KeeperError> {
@@ -554,11 +574,18 @@ impl Collaborators for KeeperClient {
 }
 
 impl CodeOwners for KeeperClient {
-    /// The CODEOWNERS file at `rev`, read as the plane's tracker reads it, with a token for
-    /// [`GitHubRepoReads::permissions`].
+    /// The CODEOWNERS file at `rev`: the first of [`CODEOWNERS_PATHS`] that holds a file, each
+    /// read in that order through [`KeeperClient::read_file_at`], the shared base-ref reader,
+    /// or `None` when none does. A commit GitHub does not show is
+    /// [`KeeperError::UnknownCommit`].
     async fn read_codeowners(&self, rev: RevId) -> Result<Option<CodeOwnersFile>, Self::Error> {
-        let token = self.token(&GitHubRepoReads::permissions()).await?;
-        Ok(self.reads.repo_reads(&token).codeowners(&rev).await?)
+        for candidate in CODEOWNERS_PATHS {
+            let path = RepoPath(candidate.as_bytes().to_vec());
+            if let Some(text) = self.read_file_at(&rev, &path).await? {
+                return Ok(Some(CodeOwnersFile { path, text }));
+            }
+        }
+        Ok(None)
     }
 
     async fn read_changed_files(&self, pr: PrNumber) -> Result<Vec<ChangedFile>, Self::Error> {
@@ -589,6 +616,23 @@ impl Assignments for KeeperClient {
     async fn release(&self, issue: IssueNumber) -> Result<(), Self::Error> {
         let token = self.write_token().await?;
         Ok(release_own(&self.reads, &self.writes, &token, issue, &self.own_logins).await?)
+    }
+}
+
+impl ReviewRequests for KeeperClient {
+    /// Requests review from `logins` with a token for [`ReviewWrites::permissions`] only, and
+    /// checks GitHub's answer names each of them, as the plane's tracker does; one it does not
+    /// name is [`GitHubTrackerError::ReviewersNotRequested`].
+    async fn request_reviewers(&self, pr: PrNumber, logins: Vec<Login>) -> Result<(), Self::Error> {
+        let pulls = PullWrites::new(
+            &self.api_base,
+            &self.owner,
+            &self.repo,
+            Arc::clone(&self.limiter),
+        )?
+        .with_retry(self.retry);
+        let token = self.token(&ReviewWrites::permissions()).await?;
+        Ok(request_and_check(&pulls, &token, pr, &logins).await?)
     }
 }
 

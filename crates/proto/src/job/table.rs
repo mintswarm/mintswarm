@@ -67,13 +67,14 @@ named_enum! {
         GateRoundsLeftSummarised => "gate_rounds_left_summarised",
         /// The failed round is the last of [`GATE_ROUND_CAP`] for this step.
         GateRoundsExhausted => "gate_rounds_exhausted",
-        /// A `blocker` or `major` finding is open, and the round is below the review cap.
+        /// A finding at or above `pipeline.clear` is open, and the round is below the review cap.
         ReviewRoundsLeft => "review_rounds_left",
-        /// A `blocker` or `major` finding is open, and the round is at the review cap.
+        /// A finding at or above `pipeline.clear` is open, and the round is at the review cap.
         ReviewCapReached => "review_cap_reached",
-        /// No `blocker` or `major` finding is open, and the landing mode runs the landing floor.
+        /// No finding at or above `pipeline.clear` is open, and the landing mode runs the landing
+        /// floor.
         NoBlockingFindings => "no_blocking_findings",
-        /// No `blocker` or `major` finding is open, and the landing mode is `human`.
+        /// No finding at or above `pipeline.clear` is open, and the landing mode is `human`.
         NoBlockingFindingsLandingHuman => "no_blocking_findings_landing_human",
         /// The PR is approved, clean and at the recorded head.
         MergeReady => "merge_ready",
@@ -168,10 +169,12 @@ impl Guard {
             Self::GateRoundsLeft => gates_left && !facts.gates_summary_agent,
             Self::GateRoundsLeftSummarised => gates_left && facts.gates_summary_agent,
             Self::GateRoundsExhausted => !gates_left,
-            Self::ReviewRoundsLeft => facts.blocking_findings_open && below_cap,
-            Self::ReviewCapReached => facts.blocking_findings_open && !below_cap,
-            Self::NoBlockingFindings => !facts.blocking_findings_open && !landing_human,
-            Self::NoBlockingFindingsLandingHuman => !facts.blocking_findings_open && landing_human,
+            Self::ReviewRoundsLeft => facts.findings_open_at_clear() && below_cap,
+            Self::ReviewCapReached => facts.findings_open_at_clear() && !below_cap,
+            Self::NoBlockingFindings => !facts.findings_open_at_clear() && !landing_human,
+            Self::NoBlockingFindingsLandingHuman => {
+                !facts.findings_open_at_clear() && landing_human
+            }
             Self::MergeReady => facts.merge_ready,
             Self::MergedHeadMatches => facts.merged_head_matches,
             Self::MergedHeadDiffers => !facts.merged_head_matches,
@@ -1592,7 +1595,8 @@ mod tests {
         AssignReason, EscalationCause, InteractionKind, JobKind, JobState, WorkItemKind,
     };
     use mintswarm_domain::queue::Retries;
-    use mintswarm_domain::records::{Mode, ReviewCaps};
+    use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
+    use mintswarm_domain::review::Severity;
 
     /// A small deterministic generator, so the overlap check samples the same inputs every run.
     struct XorShift(u64);
@@ -1616,6 +1620,22 @@ mod tests {
 
     fn mode(rng: &mut XorShift) -> Mode {
         Mode::ALL[rng.below(Mode::ALL.len() as u64) as usize]
+    }
+
+    fn clear(rng: &mut XorShift) -> ReviewClear {
+        const ALL: [ReviewClear; 4] = [
+            ReviewClear::Blocker,
+            ReviewClear::Major,
+            ReviewClear::Minor,
+            ReviewClear::Nit,
+        ];
+        ALL[rng.below(ALL.len() as u64) as usize]
+    }
+
+    /// `None` or one of the severities, so open-free inputs keep their share of the samples.
+    fn heaviest_open_finding(rng: &mut XorShift) -> Option<Severity> {
+        let pick = rng.below(Severity::ALL.len() as u64 + 1) as usize;
+        Severity::ALL.get(pick).copied()
     }
 
     /// One sampled guard input, owned.
@@ -1670,6 +1690,7 @@ mod tests {
                 decomposition: rng.below(4) + 1,
                 code: rng.below(4) + 1,
             },
+            clear: clear(rng),
             plan_mode: mode(rng),
             landing_mode: mode(rng),
             dispatchable: rng.flag(),
@@ -1679,7 +1700,7 @@ mod tests {
             decision_auto: rng.flag(),
             gates_summary_agent: rng.flag(),
             pushed_before: rng.flag(),
-            blocking_findings_open: rng.flag(),
+            heaviest_open_finding: heaviest_open_finding(rng),
             trusted_answer: rng.flag(),
             merge_ready: rng.flag(),
             merged_head_matches: rng.flag(),
@@ -1739,7 +1760,7 @@ mod tests {
         let always: Condition = |_| true;
         let plan_floor: Condition = |i| i.facts.plan_mode != Mode::Human;
         let landing_floor: Condition = |i| i.facts.landing_mode != Mode::Human;
-        let no_blocking: Condition = |i| !i.facts.blocking_findings_open;
+        let no_blocking: Condition = |i| !i.facts.findings_open_at_clear();
         let by_review_cap: Condition = |i| i.escalation == Some(EscalationCause::ReviewCap);
         let job = Kind::Job;
         let keys = [
