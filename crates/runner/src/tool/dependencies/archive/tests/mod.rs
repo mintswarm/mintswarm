@@ -1957,3 +1957,122 @@ fn a_packed_archive_that_cannot_be_read_is_refused() {
     );
     assert!(matches!(result, Err(ArchiveError::Packed(_))), "{result:?}");
 }
+
+#[test]
+fn a_source_that_fails_during_the_walk_is_refused() {
+    let gzipped = gz(&tarball(&[
+        dir("pkg/"),
+        file("pkg/a", b"early"),
+        file("pkg/noise", &noise(400_000)),
+    ]));
+    // `open` reads from the start once for the digest; the second read fails halfway.
+    let source = FailingSource {
+        data: Cursor::new(gzipped.clone()),
+        starts: 0,
+        failing: 2,
+        after: gzipped.len() as u64 / 2,
+    };
+    let result = Archive::open(
+        source,
+        &Expected::Checksum(&sha256(&gzipped)),
+        None,
+        &Limits::default(),
+    );
+    assert!(matches!(result, Err(ArchiveError::Packed(_))), "{result:?}");
+}
+
+/// A packed archive held in memory that gives `first` until it has been read from its start
+/// `changing` times, and `then` after.
+struct ChangingSource {
+    first: Cursor<Vec<u8>>,
+    then: Cursor<Vec<u8>>,
+    starts: usize,
+    changing: usize,
+}
+
+impl ChangingSource {
+    fn new(first: &[u8], then: &[u8], changing: usize) -> Self {
+        Self {
+            first: Cursor::new(first.to_vec()),
+            then: Cursor::new(then.to_vec()),
+            starts: 0,
+            changing,
+        }
+    }
+
+    fn current(&mut self) -> &mut Cursor<Vec<u8>> {
+        if self.starts < self.changing {
+            &mut self.first
+        } else {
+            &mut self.then
+        }
+    }
+}
+
+impl Read for ChangingSource {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.current().read(out)
+    }
+}
+
+impl Seek for ChangingSource {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        if to == SeekFrom::Start(0) {
+            self.starts += 1;
+        }
+        self.current().seek(to)
+    }
+}
+
+#[test]
+fn a_source_that_changes_after_the_digest_is_refused() {
+    let checked = gz(&tarball(&crate_members()));
+    // An archive the walk would accept, of a different digest.
+    let swapped = gz(&tarball(&[dir("pkg/"), file("pkg/a", b"other")]));
+    let checksum = sha256(&checked);
+    let integrity = sha512(&checked);
+    for (expected, mismatch) in [
+        (
+            Expected::Checksum(&checksum),
+            ArchiveError::ChecksumMismatch,
+        ),
+        (
+            Expected::Integrity(&integrity),
+            ArchiveError::IntegrityMismatch,
+        ),
+    ] {
+        let source = ChangingSource::new(&checked, &swapped, 2);
+        let result = Archive::open(source, &expected, None, &Limits::default());
+        assert_eq!(result.err(), Some(mismatch));
+    }
+}
+
+#[test]
+fn a_source_that_changes_before_the_load_keeps_nothing() {
+    let members = |build: &[u8]| {
+        vec![
+            dir("pkg-1.0.0/"),
+            file("pkg-1.0.0/Cargo.toml", b"[package]\nname = \"pkg\"\n"),
+            file("pkg-1.0.0/build.rs", build),
+        ]
+    };
+    // The same layout, with other bytes in the file the load reads.
+    let checked = gz(&tarball(&members(b"fn main() {}\n")));
+    let swapped = gz(&tarball(&members(b"fn evil() {}\n")));
+    let source = ChangingSource::new(&checked, &swapped, 3);
+    let mut archive = Archive::open(
+        source,
+        &Expected::Checksum(&sha256(&checked)),
+        None,
+        &Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        archive.load(&["build.rs".to_owned()]),
+        Err(ArchiveError::ChecksumMismatch)
+    );
+    assert_eq!(
+        archive.read("build.rs"),
+        Err(ArchiveError::NotLoaded("build.rs".to_owned()))
+    );
+}

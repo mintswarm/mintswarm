@@ -4,10 +4,11 @@
 //! and checks the digest against the lockfile's `checksum` (SHA-256) or `integrity` (sha512);
 //! nothing is unpacked before it matches. The second unpacks the one gzip stream in chunks under
 //! [`Limits::total`], walks the tar members under the strict rules of `members.rs` and reads the
-//! stream to its end. [`Archive::load`] makes a third pass, only when asked, for the files to be
-//! copied. The memory a pass holds does not grow with the size of the archive: the walk keeps
-//! every member's path and the top-level `Cargo.toml` and `package.json`, and skips the data of
-//! every other file.
+//! stream to its end, hashing the packed bytes again as it reads them; the archive is refused
+//! unless that digest is the first pass's. [`Archive::load`] makes a third pass, only when
+//! asked, for the files to be copied, under the same check. The memory a pass holds does not
+//! grow with the size of the archive: the walk keeps every member's path and the top-level
+//! `Cargo.toml` and `package.json`, and skips the data of every other file.
 //!
 //! What is screened must be what is installed, so the reader accepts only an archive that pnpm
 //! (for an npm package) and Cargo (for a crate) read as it does, and refuses one that can be read
@@ -350,15 +351,77 @@ pub fn check_digest(data: impl Read, expected: &Expected<'_>) -> Result<(), Arch
     digest(data, expected).map(|_| ())
 }
 
+/// A running hash of the packed bytes, of the algorithm the lockfile digest names.
+enum Hasher {
+    Sha256(Sha256),
+    Sha512(Sha512),
+}
+
+impl Hasher {
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Hasher::Sha256(hasher) => hasher.update(bytes),
+            Hasher::Sha512(hasher) => hasher.update(bytes),
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        match self {
+            Hasher::Sha256(hasher) => hasher.finalize().to_vec(),
+            Hasher::Sha512(hasher) => hasher.finalize().to_vec(),
+        }
+    }
+}
+
+/// The digest of the packed bytes that matched the lockfile, which every later pass over them
+/// must give again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Fingerprint {
+    /// Whether it is a SHA-512, of an `integrity`, rather than the SHA-256 of a `checksum`.
+    sha512: bool,
+    /// The digest.
+    digest: Vec<u8>,
+}
+
+impl Fingerprint {
+    /// A new hasher of the same algorithm.
+    fn hasher(&self) -> Hasher {
+        if self.sha512 {
+            Hasher::Sha512(Sha512::new())
+        } else {
+            Hasher::Sha256(Sha256::new())
+        }
+    }
+
+    /// The refusal of bytes that hash to another digest.
+    fn mismatch(&self) -> ArchiveError {
+        if self.sha512 {
+            ArchiveError::IntegrityMismatch
+        } else {
+            ArchiveError::ChecksumMismatch
+        }
+    }
+}
+
 /// Checks the bytes `data` gives against `expected`, reading them in chunks, and gives how many
-/// there were.
-fn digest(mut data: impl Read, expected: &Expected<'_>) -> Result<u64, ArchiveError> {
+/// there were and their digest.
+fn digest(
+    mut data: impl Read,
+    expected: &Expected<'_>,
+) -> Result<(u64, Fingerprint), ArchiveError> {
     match expected {
         Expected::Checksum(checksum) => {
             let mut hasher = Sha256::new();
             let length = hash(&mut data, |chunk| hasher.update(chunk))?;
-            if hex(&hasher.finalize()) == checksum.to_ascii_lowercase() {
-                Ok(length)
+            let actual = hasher.finalize().to_vec();
+            if hex(&actual) == checksum.to_ascii_lowercase() {
+                Ok((
+                    length,
+                    Fingerprint {
+                        sha512: false,
+                        digest: actual,
+                    },
+                ))
             } else {
                 Err(ArchiveError::ChecksumMismatch)
             }
@@ -380,12 +443,15 @@ fn digest(mut data: impl Read, expected: &Expected<'_>) -> Result<u64, ArchiveEr
             }
             let mut hasher = Sha512::new();
             let length = hash(&mut data, |chunk| hasher.update(chunk))?;
-            let actual = hasher.finalize();
-            if digests
-                .iter()
-                .any(|digest| digest.as_slice() == &actual[..])
-            {
-                Ok(length)
+            let actual = hasher.finalize().to_vec();
+            if digests.contains(&actual) {
+                Ok((
+                    length,
+                    Fingerprint {
+                        sha512: true,
+                        digest: actual,
+                    },
+                ))
             } else {
                 Err(ArchiveError::IntegrityMismatch)
             }
@@ -407,6 +473,46 @@ fn hash(data: &mut impl Read, mut update: impl FnMut(&[u8])) -> Result<u64, Arch
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Err(packed(&error)),
         }
+    }
+}
+
+/// A pass over the packed archive that hashes every byte it reads, so that the pass can be
+/// checked against the [`Fingerprint`] of the first.
+struct Hashing<'a> {
+    source: &'a mut dyn Read,
+    hasher: Hasher,
+}
+
+impl<'a> Hashing<'a> {
+    /// A pass over `source`, from where it stands, hashed as `fingerprint` was.
+    fn new(source: &'a mut dyn Read, fingerprint: &Fingerprint) -> Self {
+        Hashing {
+            source,
+            hasher: fingerprint.hasher(),
+        }
+    }
+
+    /// Reads the rest of the source and checks that the whole pass gave `fingerprint`'s digest.
+    ///
+    /// # Errors
+    /// [`Fingerprint::mismatch`] when it did not, and [`ArchiveError::Packed`] when the source
+    /// cannot be read.
+    fn verify(mut self, fingerprint: &Fingerprint) -> Result<(), ArchiveError> {
+        let hasher = &mut self.hasher;
+        hash(&mut self.source, |chunk| hasher.update(chunk))?;
+        if self.hasher.finish() == fingerprint.digest {
+            Ok(())
+        } else {
+            Err(fingerprint.mismatch())
+        }
+    }
+}
+
+impl Read for Hashing<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.source.read(out)?;
+        self.hasher.update(&out[..read]);
+        Ok(read)
     }
 }
 
@@ -621,6 +727,8 @@ pub struct Archive {
     index: Index,
     /// The bounds the archive is read under.
     limits: Limits,
+    /// The digest every pass over `source` must give.
+    fingerprint: Fingerprint,
 }
 
 impl fmt::Debug for Archive {
@@ -637,13 +745,18 @@ impl Archive {
     /// members under every rule, reading the stream to its end. `source` is read from its
     /// start, and kept for [`Archive::load`].
     ///
+    /// `source` must give the same bytes on every pass. The walk's pass hashes every byte it
+    /// reads, reads the source to its end and is checked against the digest of the first pass,
+    /// so a source that changed in between is refused as a mismatch before any index is
+    /// returned.
+    ///
     /// `top` is the required top directory, or `None` for whatever single one the archive has. A
     /// required one means a crate: the archive is then also held to the rules only Cargo needs.
     /// Never give one for an npm package, which may break those rules and still install.
     ///
     /// # Errors
-    /// An [`ArchiveError`]: the digest's, else the gzip stream's first failure, else the first
-    /// rule the tar breaks.
+    /// An [`ArchiveError`]: the digest's, of either pass, else the gzip stream's first failure,
+    /// else the first rule the tar breaks.
     pub fn open(
         source: impl Read + Seek + 'static,
         expected: &Expected<'_>,
@@ -652,17 +765,22 @@ impl Archive {
     ) -> Result<Self, ArchiveError> {
         let mut source: Box<dyn Packed> = Box::new(source);
         source.rewind().map_err(|error| packed(&error))?;
-        if digest(&mut source, expected)? == 0 {
+        let (length, fingerprint) = digest(&mut source, expected)?;
+        if length == 0 {
             return Err(ArchiveError::Truncated);
         }
         source.rewind().map_err(|error| packed(&error))?;
-        let mut tar = Tar::new(&mut *source, limits.total);
+        let mut hashing = Hashing::new(&mut *source, &fingerprint);
+        let mut tar = Tar::new(&mut hashing, limits.total);
         let walked = walk(&mut tar, top, limits);
-        tar.finish()?;
+        let finished = tar.finish();
+        hashing.verify(&fingerprint)?;
+        finished?;
         Ok(Archive {
             index: walked?,
             source,
             limits: *limits,
+            fingerprint,
         })
     }
 
@@ -738,11 +856,16 @@ impl Archive {
     /// are read in one more pass over the packed archive, in the order they lie in the stream;
     /// when every one is kept already, no pass is made.
     ///
+    /// The pass finds each file at the offset the walk recorded, so the source must give the
+    /// bytes it gave [`Archive::open`]. The pass hashes every byte it reads and then the rest of
+    /// the source, and keeps the files only when the digest is the one `open` checked.
+    ///
     /// # Errors
     /// [`ArchiveError::NoFile`] and [`ArchiveError::OverMemberCap`] for a path as
-    /// [`Archive::read`] gives them, before any pass. A file the pass cannot read whole fails the
-    /// load with the gzip stream's failure, or [`ArchiveError::Unreadable`] without one, and
-    /// none of the files it was reading is kept.
+    /// [`Archive::read`] gives them, before any pass. A pass whose digest differs fails with the
+    /// digest's mismatch. Otherwise a file the pass cannot read whole fails the load with the
+    /// gzip stream's failure, or [`ArchiveError::Unreadable`] without one. On any failure none
+    /// of the files the pass was reading is kept.
     pub fn load(&mut self, paths: &[String]) -> Result<(), ArchiveError> {
         let mut wanted: Vec<(Span, &str)> = Vec::new();
         for path in paths {
@@ -757,19 +880,27 @@ impl Archive {
         wanted.sort_by_key(|(span, _)| span.offset);
         wanted.dedup_by_key(|(span, _)| span.offset);
         self.source.rewind().map_err(|error| packed(&error))?;
-        let mut tar = Tar::new(&mut *self.source, self.limits.total);
+        let mut hashing = Hashing::new(&mut *self.source, &self.fingerprint);
+        let mut tar = Tar::new(&mut hashing, self.limits.total);
         let mut loaded = Vec::with_capacity(wanted.len());
+        let mut short = None;
         let mut at = 0usize;
         for (span, path) in wanted {
             let gap = span.offset - at;
             let mut data = vec![0u8; span.size];
             if tar.skip(gap) < gap || tar.fill(&mut data) < span.size {
-                return Err(tar.failure.take().unwrap_or_else(|| {
+                short = Some(tar.failure.take().unwrap_or_else(|| {
                     ArchiveError::Unreadable(format!("{} lies past the end", cut(path)))
                 }));
+                break;
             }
             at = span.offset + span.size;
             loaded.push((path.to_owned(), data));
+        }
+        drop(tar);
+        hashing.verify(&self.fingerprint)?;
+        if let Some(failure) = short {
+            return Err(failure);
         }
         self.index.kept.extend(loaded);
         Ok(())
