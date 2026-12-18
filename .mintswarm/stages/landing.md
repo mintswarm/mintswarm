@@ -189,7 +189,7 @@ envelope:
   confidence: 88
   band: likely-safe
   hard_triggers: []
-  reason: "Every criterion is met inside the footprint, and one stub is unverified."
+  reason: "Every criterion is met as the plan says, and one stub is unverified."
   doubts:
     - statement: "The fake runner may answer as the real tool does."
       consequence: "A reader that breaks on the real tool lands."
