@@ -1,0 +1,89 @@
+//! The permissions of the administration families and of the settings-branch write, design #634
+//! §4 and R12. No call is made here yet: the administration plan's clients make the calls, and
+//! ask for these sets from their [`TokenClient`](crate::TokenClient).
+
+use crate::token::Permissions;
+
+/// Repository administration: branch protection, rulesets and the repository's settings.
+pub struct RepoAdmin;
+
+impl RepoAdmin {
+    /// The repository admin permissions: writing the repository's administration, and reading
+    /// its metadata (R12), as GitHub's branch protection, rulesets and repository endpoints
+    /// (<https://docs.github.com/en/rest/branches/branch-protection>,
+    /// <https://docs.github.com/en/rest/repos/rules>,
+    /// <https://docs.github.com/en/rest/repos/repos#update-a-repository>) ask.
+    pub fn permissions() -> Permissions {
+        Permissions::write(["administration"]).and(Permissions::read(["metadata"]))
+    }
+}
+
+/// Organisation administration: the organisation's issue types and issue fields.
+pub struct OrgAdmin;
+
+impl OrgAdmin {
+    /// The organisation admin permissions: writing the organisation's issue types and issue
+    /// fields (R12), as GitHub's issue types and issue fields endpoints
+    /// (<https://docs.github.com/en/rest/orgs/issue-types>) ask. They are organisation
+    /// permissions, granted on the App's installation on the organisation; neither is a
+    /// repository's `administration`.
+    pub fn permissions() -> Permissions {
+        Permissions::write(["issue_types", "issue_fields"])
+    }
+}
+
+/// The keeper's settings-branch write: the settings-change PR on
+/// `mintswarm-settings-change/<id>` of #630's settings-change flow
+/// (`docs/architecture/permissions.md`, "The settings-change flow").
+pub struct SettingsWrites;
+
+impl SettingsWrites {
+    /// The settings-branch write permissions: writing contents to push the branch, writing pull
+    /// requests to open the settings-change PR, and reading the repository's metadata (R12).
+    /// The write path is #630's settings-change flow; the administration plan's child owns any
+    /// change to this set.
+    pub fn permissions() -> Permissions {
+        Permissions::write(["contents", "pull_requests"]).and(Permissions::read(["metadata"]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OrgAdmin, RepoAdmin, SettingsWrites};
+    use crate::token::Permissions;
+
+    #[test]
+    fn repository_admin_writes_administration_and_reads_metadata() {
+        assert_eq!(
+            RepoAdmin::permissions(),
+            Permissions::write(["administration"]).and(Permissions::read(["metadata"]))
+        );
+    }
+
+    #[test]
+    fn organisation_admin_writes_issue_types_and_issue_fields() {
+        assert_eq!(
+            OrgAdmin::permissions(),
+            Permissions::write(["issue_fields", "issue_types"])
+        );
+    }
+
+    #[test]
+    fn the_settings_write_writes_contents_and_pull_requests_and_reads_metadata() {
+        assert_eq!(
+            SettingsWrites::permissions(),
+            Permissions::write(["contents", "pull_requests"]).and(Permissions::read(["metadata"]))
+        );
+    }
+
+    #[test]
+    fn neither_organisation_admin_nor_the_settings_write_holds_administration() {
+        for permissions in [OrgAdmin::permissions(), SettingsWrites::permissions()] {
+            assert_eq!(
+                Permissions::read(["administration"]).outside(&permissions),
+                Some("administration"),
+                "{permissions:?}"
+            );
+        }
+    }
+}

@@ -125,9 +125,11 @@ impl CommentClient {
     }
 
     /// The permissions a token for its posts asks for, from its
-    /// [`TokenClient`](crate::TokenClient): writing issues, and reading the repository's metadata.
+    /// [`TokenClient`](crate::TokenClient): writing issues and pull requests, and reading the
+    /// repository's metadata. The plane posts and edits comments on pull request numbers too,
+    /// and a pull request's comments rest on its pull requests write.
     pub fn permissions() -> Permissions {
-        Permissions::write(["issues"]).and(Permissions::read(["metadata"]))
+        Permissions::write(["issues", "pull_requests"]).and(Permissions::read(["metadata"]))
     }
 
     /// Posts `body` as a note on `issue` with `token`, once: a keyed comment, through

@@ -208,9 +208,11 @@ impl IssueWrites {
     }
 
     /// The permissions a token for these writes asks for, from its
-    /// [`TokenClient`](crate::TokenClient): writing issues, and reading the repository's metadata.
+    /// [`TokenClient`](crate::TokenClient): writing issues and pull requests, and reading the
+    /// repository's metadata. The plane edits and reacts to comments, and releases assignees,
+    /// on pull request numbers too, which rest on its pull requests write.
     pub fn permissions() -> Permissions {
-        Permissions::write(["issues"]).and(Permissions::read(["metadata"]))
+        Permissions::write(["issues", "pull_requests"]).and(Permissions::read(["metadata"]))
     }
 
     /// Reacts `+1` to the issue comment `comment_id`. A comment that already carries this
