@@ -35,8 +35,8 @@
 //! those of a program nested too deeply give a typed error. Where one path expands two call lists,
 //! each frame and each occurrence's place in it is found by its key. For every call of a run that
 //! the loader's walk finds in the worked example, the four-call construction and the fixtures of
-//! two sequences, of chains, of a call of an action in a chain of its own call, and of a cut and
-//! an uncut call that once met at one path, each of its call places, written and read back,
+//! two sequences, of chains, of a call of an action in a chain of its own call, and of two calls
+//! with one site that meet at one path, each of its call places, written and read back,
 //! resolves to it, and every occurrence of a call of a defined action holds that action; a call
 //! of an action in a chain of its own call is loaded in full, with the calls of its chains.
 
@@ -3172,7 +3172,8 @@ fn a_call_of_an_action_in_a_chain_of_its_own_call_is_loaded_in_full() {
 
 /// The row `p/outer/s` calls the sequence `inner`, whose site `x` calls `c`, and `outer`'s
 /// `after` hook calls `c` as `s` with that same site in its outcome chain, so both calls meet at
-/// `p/outer/s/x`. The loader once cut the hook's, and expanded it first.
+/// `p/outer/s/x` and share one occurrence there, which holds the action whichever call is
+/// expanded first.
 const SHARED_WITH_A_SEQUENCE_SITE: &str = r#"
 version: 1
 agents: { w: {} }
@@ -3190,8 +3191,8 @@ pipelines:
 "#;
 
 /// The row `p/outer/s` calls `c` with `{ call: c, as: x }` in its outcome chain, and `outer`'s
-/// `after` hook calls `b` as `s` with the same chain, so both meet at `p/outer/s/x`. The loader
-/// once cut the row's, and expanded the hook's first.
+/// `after` hook calls `b` as `s` with the same chain, so both meet at `p/outer/s/x` and share one
+/// occurrence there, which holds the action whichever call is expanded first.
 const SHARED_WITH_A_HOOK_CHAIN: &str = r#"
 version: 1
 agents: { w: {} }
@@ -3212,8 +3213,8 @@ pipelines:
 
 /// The action `o`'s `after` hook calls `own` as `s`, and its call site in `p` has an `after`
 /// hook calling `site` as `s`; below both stands `{ call: a, as: x, outcome: { again:
-/// [escalate] } }`, so the two calls meet at `p/o/s/x`. The loader once cut it below the `s`
-/// that calls `a`.
+/// [escalate] } }`, so the two calls meet at `p/o/s/x` and share one occurrence there, which
+/// holds the action whichever call is expanded first.
 fn shared_below_two_hooks(own: &str, site: &str) -> String {
     format!(
         r#"
