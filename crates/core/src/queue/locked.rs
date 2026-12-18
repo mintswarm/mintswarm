@@ -102,13 +102,15 @@ pub struct LockWait {
 /// What a store calls with the [`LockWait`] of each of its locked transactions.
 ///
 /// The callback runs while the transaction holds [`JOB_QUEUE_LOCK_KEY`], or right after its wait
-/// ran out, so whatever it does adds to how long the lock is held: it must not block, and should
-/// only hand the wait on.
+/// ran out, so whatever it does adds to how long the lock is held: it must not block and must not
+/// panic, and should only hand the wait on. A panic unwinds out of the transaction's `begin`, so
+/// the caller gets the panic instead of its result, and the transaction's connection is closed,
+/// which rolls it back and releases the lock.
 #[derive(Clone)]
 pub struct LockReport(Arc<dyn Fn(LockWait) + Send + Sync>);
 
 impl LockReport {
-    /// A report that calls `report` with each wait; `report` must not block.
+    /// A report that calls `report` with each wait; `report` must not block and must not panic.
     pub fn new(report: impl Fn(LockWait) + Send + Sync + 'static) -> Self {
         Self(Arc::new(report))
     }
@@ -217,10 +219,11 @@ impl LockedTx {
     /// limit of `bounds`, the lock as the first statement that reads or writes, and the clock
     /// reading the transaction stamps with, in that order. A failed prologue rolls back.
     ///
-    /// The lock statement is timed alone, from sending it to its answer, and the wait goes to
-    /// the report of `bounds`, if any: granted once the lock is held, and not granted when the
-    /// lock wait ran out, before that error is returned unchanged. A transaction that failed
-    /// before asking for the lock, or whose lock statement failed otherwise, reports nothing.
+    /// The lock statement is prepared first and its execution timed alone, from sending it to
+    /// its answer, and the wait goes to the report of `bounds`, if any: granted once the lock is
+    /// held, and not granted when the lock wait ran out, before that error is returned unchanged.
+    /// A transaction that failed before asking for the lock, or whose lock statement failed
+    /// otherwise, reports nothing.
     pub(crate) async fn begin(pool: &Pool, bounds: &LockBounds) -> Result<Self, TxError> {
         let object = pool.get().await.map_err(TxError::Pool)?;
         let tx = Self {
@@ -231,8 +234,14 @@ impl LockedTx {
             tx.batch(sql::BEGIN).await?;
             tx.execute(sql::SETTINGS, &[&bounds.lock_wait(), &bounds.idle()])
                 .await?;
+            // Prepared before the timer starts, so the wait counts no prepare round trip.
+            let lock = tx.object().prepare_cached(sql::LOCK).await.map_err(pg)?;
             let asked = Instant::now();
-            let locked = tx.execute(sql::LOCK, &[&JOB_QUEUE_LOCK_KEY]).await;
+            let locked = tx
+                .object()
+                .execute(&lock, &[&JOB_QUEUE_LOCK_KEY])
+                .await
+                .map_err(pg);
             let waited = asked.elapsed();
             match &locked {
                 Ok(_) => bounds.report_wait(LockWait {
