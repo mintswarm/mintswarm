@@ -6,23 +6,25 @@
 //!
 //! What is screened must be what is installed, so the reader accepts only an archive that pnpm
 //! (for an npm package) and Cargo (for a crate) read as it does, and refuses one that can be read
-//! in more than one way, even where the installer's own reading is known. It is stricter than
-//! `prefetch.py`, whose member rules it keeps and adds to. The rules were compared with pnpm
-//! 10.12.1 and with Cargo 1.99 and 1.87. Any of these fails the archive as a whole:
+//! in more than one way, even where the installer's own reading is known. The rules were compared
+//! with pnpm 10.12.1 and with Cargo 1.99 and 1.87. Any of these fails the archive as a whole:
 //!
 //! - data after the gzip stream or after the tar end, or no tar end;
-//! - an absolute member, or a `..`, `.` or empty component;
+//! - an absolute member, or a `..` or empty component;
+//! - a `.` component at the start of a name, or at the end of a file's name;
 //! - a backslash;
 //! - a link, or anything other than a regular file or a directory;
-//! - two paths equal once case and Unicode normalisation are ignored;
+//! - two paths equal once case and Unicode normalisation are ignored, except a repeated directory
+//!   spelled the same and a repeated file with the same path and the same bytes;
 //! - more than [`Limits::count`] members;
 //! - a member outside the single top directory;
 //! - anything two readers could take differently, each kind an [`Ambiguity`].
 //!
 //! The lookups ([`Archive::has`], [`Archive::rust_under`]) refuse a looked-up path that matches a
 //! member only when case is ignored, and [`Archive::read`] refuses a member over
-//! [`Limits::member`]. Files are served as slices of the one decompressed buffer. Nothing is
-//! written to disk and nothing from the package is executed.
+//! [`Limits::member`]. Any other `.` component is dropped from a member's path, as both installers
+//! drop it, so a member is known by its path without one. Files are served as slices of the one
+//! decompressed buffer. Nothing is written to disk and nothing from the package is executed.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -84,8 +86,11 @@ pub enum Unsafety {
     Absolute,
     /// A backslash anywhere in the name.
     Backslash,
-    /// An empty, `.` or `..` component.
+    /// An empty or `..` component.
     Component,
+    /// A `.` component at the start of the name, or at the end of a file's name, where the
+    /// installers would not install the member at the path the reader screens.
+    Dot,
     /// A symlink or a hard link.
     Link,
     /// A type other than a regular file or a directory.
@@ -97,7 +102,8 @@ impl fmt::Display for Unsafety {
         f.write_str(match self {
             Unsafety::Absolute => "an absolute path",
             Unsafety::Backslash => "a backslash",
-            Unsafety::Component => "a '..', '.' or empty component",
+            Unsafety::Component => "a '..' or empty component",
+            Unsafety::Dot => "a '.' component at the start, or at the end of a file's name",
             Unsafety::Link => "a link",
             Unsafety::Type => "not a regular file or a directory",
         })
@@ -269,12 +275,14 @@ pub enum ArchiveError {
         /// The top directory, with its trailing `/`.
         top: String,
     },
-    /// Two paths are equal once case and Unicode normalisation are ignored.
+    /// Two paths are equal once `.` components are dropped and case and Unicode normalisation are
+    /// ignored, and they are not a repeated directory spelled the same or a repeated file with
+    /// the same path and the same bytes.
     #[error("archive member {:?} collides with {:?}", cut(.name), cut(.other))]
     Collision {
-        /// The later member's name.
+        /// The later member's name, as the archive spells it.
         name: String,
-        /// The earlier path, relative to the top directory.
+        /// The earlier path, relative to the top directory and without its `.` components.
         other: String,
     },
     /// Bytes other than NUL follow the tar end.
@@ -409,7 +417,12 @@ fn gunzip(data: &[u8], total: u64) -> Result<Vec<u8>, ArchiveError> {
     Ok(out)
 }
 
-/// Why `name`, of the given raw type byte, is unsafe, in the order `prefetch.py` checks.
+/// Why `name`, as the archive spells it and of the given raw type byte, is unsafe: an absolute
+/// name, a backslash, a `..` or empty component, a misplaced `.` component, a link, then a type.
+///
+/// A `.` component is refused first in the name, where pnpm and Cargo do not read it alike, and
+/// last in a file's name, which would make the name of a directory a file's. Only a directory's
+/// name may end in one, which is then the directory before it.
 fn unsafety(name: &str, kind: u8) -> Option<Unsafety> {
     let bytes = name.as_bytes();
     if bytes.first() == Some(&b'/')
@@ -420,8 +433,12 @@ fn unsafety(name: &str, kind: u8) -> Option<Unsafety> {
     if name.contains('\\') {
         return Some(Unsafety::Backslash);
     }
-    if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+    if name.split('/').any(|part| matches!(part, "" | "..")) {
         return Some(Unsafety::Component);
+    }
+    if name.split('/').next() == Some(".") || (kind != b'5' && name.rsplit('/').next() == Some("."))
+    {
+        return Some(Unsafety::Dot);
     }
     if matches!(kind, b'1' | b'2') {
         return Some(Unsafety::Link);
@@ -437,6 +454,13 @@ fn unsafety(name: &str, kind: u8) -> Option<Unsafety> {
 struct Span {
     offset: usize,
     size: usize,
+}
+
+impl Span {
+    /// The bytes of the span in `raw`, or `None` when it does not lie wholly inside it.
+    fn bytes(self, raw: &[u8]) -> Option<&[u8]> {
+        raw.get(self.offset..self.offset.checked_add(self.size)?)
+    }
 }
 
 /// What the walk finds in an archive.
@@ -554,9 +578,7 @@ impl Archive {
             });
         }
         // `walk` checked that the span lies inside the buffer.
-        let end = span.offset + span.size;
-        self.raw
-            .get(span.offset..end)
+        span.bytes(&self.raw)
             .ok_or_else(|| ArchiveError::Unreadable(format!("{path} lies past the end")))
     }
 }
