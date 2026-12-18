@@ -22,12 +22,15 @@ macro_rules! clock {
     };
 }
 
-/// The columns of a draft, read by `drafts::draft`, with the draft aliased `d`.
+/// The columns of a draft, read by `drafts::draft`, with the draft aliased `d`: its content and
+/// stamps, then its submit claim, `claim_identity`, `claim_request_id`, `claimed_at`,
+/// `claim_since` and `orphans`.
 macro_rules! draft_columns {
     () => {
         "d.project_id, d.draft_id, d.version, d.state, d.requester, d.kind, d.title, d.problem, \
          d.suggested_approach, d.non_goals, d.acceptance_criteria, d.components, d.parent, \
-         d.blocked_by, d.labels, d.mintswarm_label, d.issue, d.created_at, d.updated_at"
+         d.blocked_by, d.labels, d.mintswarm_label, d.issue, d.created_at, d.updated_at, \
+         d.claim_identity, d.claim_request_id, d.claimed_at, d.claim_since, d.orphans"
     };
 }
 
@@ -63,6 +66,69 @@ pub(super) const UPDATE: &str = concat!(
     draft_columns!()
 );
 
+/// Claims draft `$2` of project `$1` for a submit: the draft becomes `submitting`, with the
+/// claimer's identity `$4`, its request id `$5`, `claimed_at` at the kept clock, the lookup's
+/// `since` `$6` and no orphans. Fence: the draft is a `draft` at version `$3`. The version is
+/// kept.
+pub(super) const CLAIM: &str = concat!(
+    "UPDATE mintswarm.ticket_drafts AS d SET state = 'submitting', claim_identity = $4::text, \
+     claim_request_id = $5::text, claimed_at = ",
+    clock!(),
+    ", claim_since = $6::text, orphans = '{}', updated_at = ",
+    clock!(),
+    " WHERE d.project_id = $1::text AND d.draft_id = $2::uuid AND d.state = 'draft' \
+     AND d.version = $3::bigint"
+);
+
+/// Takes over the claim on draft `$2` of project `$1`: the identity `$5` and the request id `$6`
+/// replace the held ones, and `claimed_at` restarts at the kept clock. Fence: the draft is
+/// `submitting`, held by identity `$3` with request id `$4`, and its claim is at least
+/// `CLAIM_STALE`, 15 minutes, old. The version, `claim_since` and `orphans` are kept.
+pub(super) const TAKEOVER: &str = concat!(
+    "UPDATE mintswarm.ticket_drafts AS d SET claim_identity = $5::text, \
+     claim_request_id = $6::text, claimed_at = ",
+    clock!(),
+    ", updated_at = ",
+    clock!(),
+    " WHERE d.project_id = $1::text AND d.draft_id = $2::uuid AND d.state = 'submitting' \
+     AND d.claim_identity = $3::text AND d.claim_request_id = $4::text AND d.claimed_at <= ",
+    clock!(),
+    " - interval '15 minutes'"
+);
+
+/// Appends issue number `$3` to the orphans of draft `$2` of project `$1`. Fence: the draft is
+/// `submitting`.
+pub(super) const APPEND_ORPHANS: &str = concat!(
+    "UPDATE mintswarm.ticket_drafts AS d SET orphans = array_append(d.orphans, $3::bigint), \
+     updated_at = ",
+    clock!(),
+    " WHERE d.project_id = $1::text AND d.draft_id = $2::uuid AND d.state = 'submitting'"
+);
+
+/// Releases the claim on draft `$2` of project `$1`: the draft goes back to `draft` with every
+/// claim column cleared. Fence: the draft is `submitting`, held by identity `$3` with request id
+/// `$4`, and has no orphans. The version is kept.
+pub(super) const RELEASE: &str = concat!(
+    "UPDATE mintswarm.ticket_drafts AS d SET state = 'draft', claim_identity = NULL, \
+     claim_request_id = NULL, claimed_at = NULL, claim_since = NULL, orphans = NULL, \
+     updated_at = ",
+    clock!(),
+    " WHERE d.project_id = $1::text AND d.draft_id = $2::uuid AND d.state = 'submitting' \
+     AND d.claim_identity = $3::text AND d.claim_request_id = $4::text AND d.orphans = '{}'"
+);
+
+/// Commits the submit of draft `$2` of project `$1`: the draft becomes `submitted` with the filed
+/// issue number `$6`, and keeps its claim. Fence: the draft is `submitting`, held by identity `$3`
+/// with request id `$4`, and its orphans are exactly `$5`. The version is kept.
+pub(super) const COMMIT: &str = concat!(
+    "UPDATE mintswarm.ticket_drafts AS d SET state = 'submitted', issue = $6::bigint, \
+     updated_at = ",
+    clock!(),
+    " WHERE d.project_id = $1::text AND d.draft_id = $2::uuid AND d.state = 'submitting' \
+     AND d.claim_identity = $3::text AND d.claim_request_id = $4::text \
+     AND d.orphans = $5::bigint[]"
+);
+
 /// Draft `$2` of project `$1`.
 pub(super) const DRAFT: &str = concat!(
     "SELECT ",
@@ -80,26 +146,48 @@ pub(super) const KNOWN_ISSUES: &str = concat!(
 
 /// Every text above, for the tests below.
 #[cfg(test)]
-const ALL: &[&str] = &[PROJECT_EXISTS, INSERT, UPDATE, DRAFT, KNOWN_ISSUES];
+const ALL: &[&str] = &[
+    PROJECT_EXISTS,
+    INSERT,
+    UPDATE,
+    CLAIM,
+    TAKEOVER,
+    APPEND_ORPHANS,
+    RELEASE,
+    COMMIT,
+    DRAFT,
+    KNOWN_ISSUES,
+];
 
 #[cfg(test)]
 mod tests {
-    use super::{ALL, INSERT, UPDATE};
+    use super::{ALL, APPEND_ORPHANS, CLAIM, COMMIT, INSERT, RELEASE, TAKEOVER, UPDATE};
 
     #[test]
     fn every_stamp_is_the_kept_clock() {
         assert_eq!(INSERT.matches(clock!()).count(), 2, "{INSERT}");
-        assert!(
-            UPDATE.contains(concat!("updated_at = ", clock!())),
-            "{UPDATE}"
-        );
-        assert!(
-            !UPDATE.contains("created_at ="),
-            "an update keeps created_at"
-        );
+        for text in [UPDATE, CLAIM, TAKEOVER, APPEND_ORPHANS, RELEASE, COMMIT] {
+            assert!(text.contains(concat!("updated_at = ", clock!())), "{text}");
+            assert!(
+                !text.contains("created_at ="),
+                "an update keeps created_at: {text}"
+            );
+        }
+        for text in [CLAIM, TAKEOVER] {
+            assert!(text.contains(concat!("claimed_at = ", clock!())), "{text}");
+        }
+        let stamping = [
+            INSERT,
+            UPDATE,
+            CLAIM,
+            TAKEOVER,
+            APPEND_ORPHANS,
+            RELEASE,
+            COMMIT,
+        ];
         for text in ALL {
             assert!(!text.contains("::timestamptz"), "{text} binds a time");
-            let stamps = [INSERT, UPDATE].contains(text);
+            let stamps = stamping.contains(text);
             assert_eq!(text.contains(clock!()), stamps, "{text}");
             let lower = text.to_ascii_lowercase();
             for other in ["now()", "statement_timestamp()", "clock_timestamp()"] {
