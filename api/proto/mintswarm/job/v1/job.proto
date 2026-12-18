@@ -399,6 +399,10 @@ enum InteractionKind {
   // One call of a human action at a call site of a pipeline: it waits for a
   // person to answer with one of the action's outcomes.
   INTERACTION_KIND_HUMAN_CALL = 11;
+  // An assumption a stage went ahead on, which a person confirms or overrules.
+  INTERACTION_KIND_ASSUMPTION = 12;
+  // A review GitHub requested of a person or team on a pull request.
+  INTERACTION_KIND_REVIEW_REQUEST = 13;
 }
 
 // Who takes a job. Each job has exactly one; together with the job's
