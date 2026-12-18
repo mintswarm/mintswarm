@@ -16,6 +16,7 @@ use std::time::Duration;
 use mintswarm_core::intake::{KeeperFilers, TicketFiler, TicketFilers};
 use mintswarm_core::keeper::land::{MergeTokens, TrackerToken};
 use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
+use mintswarm_core::mint::MintError;
 use mintswarm_core::tracker::github::{
     GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
 };
@@ -37,8 +38,9 @@ use mintswarm_github::test_fixtures::responder::Responder as SharedResponder;
 use mintswarm_github::{
     CheckRunContent, CheckRunState, CheckRunWrites, Clock, CommentClient, CommentError,
     ContentLimiter, Exhausted, Failure, FieldClient, GitHubReads, GitHubRepoReads, IssueQuery,
-    IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites, RetryPolicy,
-    ReviewWrites, SecretBytes, StatusClient, Token, TokenClient, TokenError, WriteError,
+    IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites, ReadError,
+    RetryPolicy, ReviewWrites, SecretBytes, StatusClient, Token, TokenClient, TokenError,
+    WriteError,
 };
 use mintswarm_rules::render::decision::refusal;
 use serde_json::Value;
@@ -2355,6 +2357,124 @@ fn refused_outright_holds_for_a_403_a_404_and_other_4xx_but_429() {
             !<KeeperClient as TicketFiler>::refused_outright(&error),
             "{error:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn the_keepers_filer_login_is_its_bot() {
+    let (_github, keeper) = minted_keeper().await;
+    assert_eq!(TicketFiler::filer_login(&keeper), Login(BOT.into()));
+}
+
+#[test]
+fn fails_for_good_holds_for_refusals_and_answers_the_plane_cannot_accept() {
+    let endpoint = || "POST /repos/acme/widgets/issues".to_owned();
+    let tracker = |error: GitHubTrackerError| KeeperError::Tracker(error);
+    let mint = |status: u16| {
+        KeeperError::Mint(MintError::Token(TokenError::Status {
+            endpoint: endpoint(),
+            status: status.try_into().expect("a status code"),
+        }))
+    };
+    let read = |error: ReadError| tracker(GitHubTrackerError::Read(error));
+    let exhausted = || Exhausted {
+        endpoint: endpoint(),
+        attempts: 3,
+        last: Failure::Timeout,
+    };
+    let for_good = [
+        tracker(GitHubTrackerError::Write(WriteError::Refused {
+            endpoint: endpoint(),
+        })),
+        tracker(GitHubTrackerError::Write(WriteError::Status {
+            endpoint: endpoint(),
+            status: 422,
+        })),
+        mint(403),
+        mint(404),
+        read(ReadError::Status {
+            endpoint: endpoint(),
+            status: 403,
+        }),
+        read(ReadError::TooManyPages {
+            endpoint: endpoint(),
+        }),
+        KeeperError::Unexpected {
+            endpoint: endpoint(),
+        },
+        tracker(GitHubTrackerError::TypeNotSet {
+            expected: "Task".to_owned(),
+            found: None,
+        }),
+        tracker(GitHubTrackerError::LabelsNotSet {
+            issue: IssueNumber(13),
+            missing: vec!["component:core".to_owned()],
+        }),
+    ];
+    for error in for_good {
+        assert!(
+            <KeeperClient as TicketFiler>::fails_for_good(&error),
+            "{error:?}"
+        );
+    }
+    let may_pass = [
+        tracker(GitHubTrackerError::Write(WriteError::Status {
+            endpoint: endpoint(),
+            status: 429,
+        })),
+        tracker(GitHubTrackerError::Write(
+            WriteError::Exhausted(exhausted()),
+        )),
+        mint(429),
+        mint(502),
+        KeeperError::Mint(MintError::Token(TokenError::Exhausted(exhausted()))),
+        read(ReadError::Status {
+            endpoint: endpoint(),
+            status: 429,
+        }),
+        read(ReadError::Exhausted(exhausted())),
+        read(ReadError::Transport("reset".to_owned())),
+    ];
+    for error in may_pass {
+        assert!(
+            !<KeeperClient as TicketFiler>::fails_for_good(&error),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn gone_holds_for_a_write_answered_404_or_410_only() {
+    let endpoint = || "PATCH /repos/acme/widgets/issues/7".to_owned();
+    let write = |error: WriteError| KeeperError::Tracker(GitHubTrackerError::Write(error));
+    let status = |status: u16| {
+        write(WriteError::Status {
+            endpoint: endpoint(),
+            status,
+        })
+    };
+    for error in [
+        write(WriteError::NotFound {
+            endpoint: endpoint(),
+        }),
+        status(410),
+    ] {
+        assert!(<KeeperClient as TicketFiler>::gone(&error), "{error:?}");
+    }
+    for error in [
+        write(WriteError::Refused {
+            endpoint: endpoint(),
+        }),
+        status(422),
+        status(502),
+        KeeperError::Tracker(GitHubTrackerError::Read(ReadError::NotFound {
+            endpoint: endpoint(),
+        })),
+        KeeperError::Labels(WriteError::NotFound {
+            endpoint: endpoint(),
+        }),
+    ] {
+        assert!(!<KeeperClient as TicketFiler>::gone(&error), "{error:?}");
     }
 }
 

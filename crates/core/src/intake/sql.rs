@@ -159,6 +159,16 @@ pub(super) const COMMIT: &str = concat!(
      AND d.orphans = $5::bigint[]"
 );
 
+/// Whether the claim on draft `$2` of project `$1` is at least `CLAIM_STALE`, 15 minutes, old
+/// by the kept clock, worded as `TAKEOVER`'s fence words it; no row when the draft is not
+/// `submitting`.
+pub(super) const STALE_CLAIM: &str = concat!(
+    "SELECT d.claimed_at <= ",
+    clock!(),
+    " - interval '15 minutes' FROM mintswarm.ticket_drafts d \
+     WHERE d.project_id = $1::text AND d.draft_id = $2::uuid AND d.state = 'submitting'"
+);
+
 /// Draft `$2` of project `$1`.
 pub(super) const DRAFT: &str = concat!(
     "SELECT ",
@@ -220,6 +230,7 @@ const ALL: &[&str] = &[
     APPEND_ORPHANS,
     RELEASE,
     COMMIT,
+    STALE_CLAIM,
     DRAFT,
     KNOWN_ISSUES,
     SEARCH_PROJECT,
@@ -228,7 +239,9 @@ const ALL: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{ALL, APPEND_ORPHANS, CLAIM, COMMIT, INSERT, RELEASE, TAKEOVER, UPDATE};
+    use super::{
+        ALL, APPEND_ORPHANS, CLAIM, COMMIT, INSERT, RELEASE, STALE_CLAIM, TAKEOVER, UPDATE,
+    };
 
     #[test]
     fn every_stamp_is_the_kept_clock() {
@@ -243,6 +256,15 @@ mod tests {
         for text in [CLAIM, TAKEOVER] {
             assert!(text.contains(concat!("claimed_at = ", clock!())), "{text}");
         }
+        // Compares with the kept clock, and stamps nothing.
+        assert!(
+            STALE_CLAIM.contains(concat!("d.claimed_at <= ", clock!())),
+            "{STALE_CLAIM}"
+        );
+        assert!(
+            STALE_CLAIM.starts_with("SELECT ") && !STALE_CLAIM.contains("updated_at"),
+            "{STALE_CLAIM} stamps nothing"
+        );
         let stamping = [
             INSERT,
             UPDATE,
@@ -254,8 +276,8 @@ mod tests {
         ];
         for text in ALL {
             assert!(!text.contains("::timestamptz"), "{text} binds a time");
-            let stamps = stamping.contains(text);
-            assert_eq!(text.contains(clock!()), stamps, "{text}");
+            let reads_clock = stamping.contains(text) || *text == STALE_CLAIM;
+            assert_eq!(text.contains(clock!()), reads_clock, "{text}");
             let lower = text.to_ascii_lowercase();
             for other in ["now()", "statement_timestamp()", "clock_timestamp()"] {
                 assert!(!lower.contains(other), "{text} reads {other}");

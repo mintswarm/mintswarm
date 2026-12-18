@@ -21,7 +21,8 @@
 //! only. When it serves a project with a code repository ([`needs_keeper`]) and the keeper
 //! cannot be loaded, it does not start ([`ServeError::Keeper`]); with no such project it starts
 //! without the keeper. The one keeper token client serves everything the plane reads and
-//! writes as the keeper. [`spawn_trust`] starts one trust loop per project, which reads the
+//! writes as the keeper, the tickets `IntakeService` files in each project's tracked repository
+//! included. [`spawn_trust`] starts one trust loop per project, which reads the
 //! project's trusted authors from its first code repository's work branch through the keeper
 //! App; until a project's read succeeds, its senders are SELF-only. [`spawn_executor`] waits for
 //! the job queue and then runs the instance's plane executor, on standbys and the leader alike,
@@ -57,7 +58,7 @@
 //! [`Limits::stop_deadline`], plus [`STOP_MARGIN`], to drain the queue into the store and the
 //! log, report what is left and stop the API listener.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::error::Error;
 use std::ffi::OsString;
@@ -88,7 +89,7 @@ use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
 use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
-use mintswarm_core::intake::IntakeService;
+use mintswarm_core::intake::{IntakeService, KeeperFilers};
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::job_log::PgJobLog;
 use mintswarm_core::keeper::shape::PgHeadShapes;
@@ -1009,7 +1010,8 @@ pub struct ApiServices {
     pub observe: PgObserve,
     /// The directive writes.
     pub control: ControlService,
-    /// The ticket drafts and the ticket search.
+    /// The ticket drafts, the ticket search and the ticket submits, filed through the keeper's
+    /// filers.
     pub intake: IntakeService,
 }
 
@@ -1017,12 +1019,17 @@ pub struct ApiServices {
 /// over the same queue, failing released jobs under the executor's default retry settings,
 /// granting and renewing a console session's leases for [`control::session_lease`], and naming
 /// URLs on `git`; and the `IntakeService` over the same queue, checking ticket drafts against
-/// the settings of `admission` and searching the tickets of the work-item DAG, with URLs on
-/// `git`.
-pub fn api_services(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost) -> ApiServices {
+/// the settings of `admission`, searching the tickets of the work-item DAG, with URLs on `git`,
+/// and filing submitted tickets through `filers`.
+pub fn api_services(
+    queue: PgJobQueue,
+    admission: ProjectAdmission,
+    git: GitHost,
+    filers: KeeperFilers,
+) -> ApiServices {
     ApiServices {
         observe: observe_service(queue.clone(), admission.clone(), git.clone()),
-        intake: IntakeService::new(queue.clone(), admission, git.clone()),
+        intake: IntakeService::new(queue.clone(), admission, git.clone(), filers),
         control: ControlService::new(
             queue,
             RetrySettings::default(),
@@ -2034,6 +2041,25 @@ async fn serve_plane(
             tracked_repository(project).map(|repository| (project.id().clone(), repository))
         })
         .collect();
+    // The keeper files submitted tickets in each project's tracked repository; without the
+    // keeper every filer is none, and a submit is `TRACKER_FAILED`.
+    let filers = KeeperFilers::new(
+        &config.github.api,
+        RetryPolicy::default(),
+        repositories
+            .iter()
+            .map(|(project, repository)| (project.clone(), repository.clone()))
+            .collect::<BTreeMap<_, _>>(),
+    );
+    let filers = match &keeper {
+        Some(keeper) => filers.with_keeper(
+            Arc::clone(&keeper.tokens),
+            keeper.app_id,
+            keeper.bot.clone(),
+            keeper.bees.clone(),
+        ),
+        None => filers,
+    };
     let tracked = config
         .projects
         .iter()
@@ -2090,7 +2116,7 @@ async fn serve_plane(
     let services = {
         let admission = admission.clone();
         let git = config.github.git.clone();
-        async move { api_services(open_reads.await, admission, git) }
+        async move { api_services(open_reads.await, admission, git, filers) }
     };
     let mut host = tokio::spawn(host_when_open(
         open,
