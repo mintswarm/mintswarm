@@ -23,10 +23,12 @@ pub struct OrgAdmin;
 
 impl OrgAdmin {
     /// The organisation admin permissions: writing the organisation's issue types and issue
-    /// fields (R12), as GitHub's issue types and issue fields endpoints
-    /// (<https://docs.github.com/en/rest/orgs/issue-types>) ask. They are organisation
-    /// permissions, granted on the App's installation on the organisation; neither is a
-    /// repository's `administration`.
+    /// fields (R12). `issue_types` is the permission GitHub's issue types endpoints
+    /// (<https://docs.github.com/en/rest/orgs/issue-types>) ask for. `issue_fields` is R12's
+    /// finding: no GitHub page for it is cited here, and the name is the one the keeper App's
+    /// manifest (`.mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json`) asks for
+    /// beside `issue_types`. They are organisation permissions, granted on the App's installation
+    /// on the organisation; neither is a repository's `administration`.
     pub fn permissions() -> Permissions {
         Permissions::write(["issue_types", "issue_fields"])
     }

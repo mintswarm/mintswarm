@@ -112,7 +112,7 @@ Each operation family in `crates/github` declares its permissions with a `permis
 | Issue field values | `FieldClient::permissions()` | issues write, metadata read (R12) |
 | The settings-branch write: the keeper's settings-change PR on `mintswarm-settings-change/<id>`, of [#630's settings-change flow](permissions.md#the-settings-change-flow) | `SettingsWrites::permissions()` | contents and pull requests write, metadata read (R12); the administration plan's child owns any change to it |
 | Repository admin: branch protection, rulesets and repository settings | `RepoAdmin::permissions()` | administration write, metadata read (R12) |
-| Organisation admin: issue types and issue fields | `OrgAdmin::permissions()` | organisation issue types and issue fields write (R12) |
+| Organisation admin: issue types and issue fields | `OrgAdmin::permissions()` | organisation issue types and issue fields write (R12): `issue_types` as GitHub's [issue types endpoints](https://docs.github.com/en/rest/orgs/issue-types) ask; `issue_fields` is R12's finding, with no GitHub page cited, under the name the keeper App's manifest (`.mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json`) asks for |
 
 The calls of the settings-branch write and of both admin families are planned, in the administration plan; `RulesetClient::create_permissions()` is `RepoAdmin::permissions()`.
 
