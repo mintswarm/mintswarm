@@ -139,7 +139,7 @@ The queue holds live work only, never history.
 - **Absent means not blocking.** A job that is not in the queue blocks nothing; every blocker was planned, so absence always means finished.
 - Failed and cancelled jobs stay in the queue and keep blocking, until they are retried or a person decides. A refused job is never retried: it stays and blocks its dependants until a person cancels or deletes it.
 - Attempt history goes to the attempt log outside the queue, which is never read for readiness. It has two readers: the Control API's `ListStageRuns` ([The reads](#the-reads)), and the [job-log follower](job-log.md#the-job-log-follower), which reads the kind and item of a job already gone from its newest attempt.
-- The engine's state tables are outside this rule. An ended run, its frames, counters and revisions are kept after its work item is gone, and only the project's deletion removes them; pruning them is planned with their live use ([#1253](https://github.com/mintswarm/mintswarm/issues/1253)).
+- The engine's state tables are outside this rule. An ended run, its frames, counters, revisions and results are kept after its work item is gone, and only the project's deletion removes them; pruning them is planned with their live use ([#1253](https://github.com/mintswarm/mintswarm/issues/1253)).
 
 A job's work item is optional, for the service jobs that have none (`job::kind::Kind::may_lack_work_item`): `evaluate`, `sweep`, `sweep_commit`, `reconcile`, `replan`, `reconcile_pull` and `priority_read`, and the plane-wide `prune_attempts`, `github_status_poll`, `prune_job_log` and `prune_runners` (`job::kind::Kind::plane_wide`), so a store's work-item reference is nullable.
 
