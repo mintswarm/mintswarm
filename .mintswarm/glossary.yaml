@@ -876,12 +876,14 @@ terms:
 
   - term: "address round"
     definition: >-
-      The implement stage's answer to a review round, a failed gate round or a human review,
-      giving each open finding a response (fixed, disputed with its reasoning, or left with a
-      reason) and fixing the gate failures.
+      An author stage's answer to a review round, a failed gate round or a human review: the
+      implement stage gives each open finding a response (fixed, disputed with its reasoning, or
+      left with a reason) and fixes the gate failures, and the plan, design and decompose stages
+      return the full revised artefact, ending in a section that gives each finding of the round
+      its response.
     kind: "project"
-    see: ["review round", "finding", "gate round"]
-    refs: [".mintswarm/stages/implement.md"]
+    see: ["review round", "finding", "gate round", "artefact review"]
+    refs: [".mintswarm/stages/implement.md", ".mintswarm/stages/plan.md", ".mintswarm/stages/design.md", ".mintswarm/stages/decompose.md"]
 
   - term: "handoff"
     definition: >-
