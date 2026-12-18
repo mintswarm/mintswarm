@@ -2323,3 +2323,19 @@ terms:
     kind: "project"
     see: ["interaction job", "call site"]
     refs: ["docs/architecture/job-queue.md", "docs/architecture/pipelines.md#action-kinds"]
+
+  - term: "approval group"
+    definition: >-
+      The changed paths of a pull request that one approval settles: those whose last matching
+      CODEOWNERS rule is the same, or those that no rule owns.
+    kind: "project"
+    see: ["covering set"]
+    refs: ["crates/domain/src/approval.rs"]
+    symbols: ["ApprovalGroup"]
+
+  - term: "covering set"
+    definition: >-
+      User code owners chosen so that every approval group a user can cover has one of them, and
+      none can be dropped without leaving such a group uncovered.
+    kind: "project"
+    see: ["approval group"]
