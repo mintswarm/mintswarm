@@ -446,6 +446,31 @@ async fn components_loaded(block: &str) -> Option<ComponentLabels> {
 }
 
 #[tokio::test]
+async fn component_label_follows_the_pattern_and_falls_back_in_field_mode() {
+    let labels =
+        components_loaded("  components:\n    source: labels\n    label: \"component:{name}\"\n")
+            .await;
+    assert_eq!(
+        ComponentLabels::label(labels.as_ref(), "core"),
+        "component:core"
+    );
+    let custom =
+        components_loaded("  components:\n    source: labels\n    label: \"area/{name}-x\"\n")
+            .await;
+    assert_eq!(
+        ComponentLabels::label(custom.as_ref(), "core"),
+        "area/core-x"
+    );
+    let field = components_loaded("  components:\n    source: field\n    field: Component\n").await;
+    assert_eq!(field, None);
+    assert_eq!(
+        ComponentLabels::label(field.as_ref(), "core"),
+        "component:core",
+        "field mode falls back to the field-mode label"
+    );
+}
+
+#[tokio::test]
 async fn components_load_in_labels_mode_only() {
     let labels =
         components_loaded("  components:\n    source: labels\n    label: \"component:{name}\"\n")
