@@ -64,8 +64,8 @@ use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
     CheckRunError, ClientError, Clock, CommentClient, CommentError, ContentLimiter, CreatedIssue,
     GitHubReads, GitHubRepoReads, IssueList, IssueQuery, IssueWrites, KeyStoreEnv, KeyStoreError,
-    Kinds, LabelWrites, MAX_PAGES, NewIssue, Permissions, PullState, PullSummary, PullWriteError, ReadError,
-    RetryPolicy, Token, TokenClient, WriteError, is_commit_id, is_readable_path,
+    Kinds, LabelWrites, MAX_PAGES, NewIssue, Permissions, PullState, PullSummary, PullWriteError,
+    ReadError, RetryPolicy, Token, TokenClient, WriteError, is_commit_id, is_readable_path,
 };
 
 use crate::mint::{MintError, MintSource, keeper_token_client};
