@@ -66,7 +66,7 @@ On GitHub, listing the permission tree reads only the `permissions/` subtree, re
 | `shell` | `Bash`, `BashOutput`, `KillShell` | every command |
 | `edit` | `Edit`, `Write`, `MultiEdit` | `apply_patch` file changes |
 
-The tools `BashOutput`, `KillShell` and `MultiEdit` are planned with [#1870](https://github.com/mintswarm/mintswarm/issues/1870), and the Codex column with [#1871](https://github.com/mintswarm/mintswarm/issues/1871). On Codex, `read` and `search` are always in effect. The recorded version of Claude Code, 2.1.348, offers no `BashOutput`, `KillShell` or `MultiEdit`.
+The tools `BashOutput`, `KillShell` and `MultiEdit` are planned with [#1870](https://github.com/mintswarm/mintswarm/issues/1870), and the Codex column with [#1871](https://github.com/mintswarm/mintswarm/issues/1871). On Codex, `read` and `search` are in effect for every agent when the version's recorded entry lists known-safe commands ([Codex](#codex)). The recorded version of Claude Code, 2.1.348, offers no `BashOutput`, `KillShell` or `MultiEdit`.
 
 - **The agent key** (planned, [#1585](https://github.com/mintswarm/mintswarm/issues/1585)). `agents.<name>.capabilities` is a list of capability names, empty when absent; an unknown name or a duplicate is a phase 1 schema error. Once [#1415](https://github.com/mintswarm/mintswarm/issues/1415) lands, the agent key is the only source, and the policy switches to it.
 - **The interim source** (reader built; its use by the policy, at pin and in the gate, planned, [#1861](https://github.com/mintswarm/mintswarm/issues/1861)). Until then, the policy takes an agent's capabilities from its stage file's frontmatter, with the stage name as the agent name. The reader is `stage_capabilities` in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs), and goes away with `STAGE_FILES`.
@@ -178,7 +178,7 @@ Path capabilities never ask.
 
 **Search uses** (`Grep`, `Glob`).
 
-- A `Glob` pattern, or a `Grep` `glob`, that may leave the search root is denied: one with a brace expansion that holds `..` or starts with `/` or `~`, such as `.{.,x}/*` or `{/etc/*,x}`. A pattern with a backslash is denied too, because it can hide a separator (`\/etc/*`) or a brace, and so is one with a brace or comma in a character class. An alternative that starts with `/` or `~` is denied wherever it is, so a few patterns that stay inside, such as `src/{a,/b}`, are denied as well.
+- A `Glob` pattern, or a `Grep` `glob`, that may leave the search root is denied: one with a brace expansion that holds `..` or starts with `/` or `~`, such as `.{.,x}/*` or `{/etc/*,x}`. A pattern with a backslash is denied too, because it can hide a separator (`\/etc/*`) or a brace. A character class is allowed only when it is closed and holds nothing but ASCII letters, digits, `_` and `-`, as in `app/[id]/page.tsx`. A negated class and one with `--` in it are denied, because they can stand for a separator or a dot (`[!a]etc/*`, `[--9]etc/*`). An alternative that starts with `/` or `~` is denied wherever it is, so a few patterns that stay inside, such as `src/{a,/b}`, are denied as well.
 - The search root is judged as a read path, and both the read denies and the search denies guard it.
 - A search whose root is above a harness credential file is denied, for `Grep` and `Glob` alike.
 - A search whose root is above the worktree is denied, also in an output directory that contains the worktree.
