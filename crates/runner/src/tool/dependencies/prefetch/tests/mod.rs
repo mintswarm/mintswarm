@@ -24,7 +24,7 @@ use super::select::{
     build_time, crate_selection, js_partial, js_strings, normpath, npm_selection, py_space,
     py_word, rust_partial, strip_rust,
 };
-use super::{Copied, Ecosystem, Entry, live_transport, load, refusal, remove, run};
+use super::{Copied, Ecosystem, Entry, live_transport, load, packed_file, refusal, remove, run};
 use crate::tool::dependencies::archive::{Archive, Expected, Limits};
 use crate::tool::dependencies::transport::{
     Method, Refusal, Transport, TransportError, Unavailable,
@@ -1798,4 +1798,17 @@ fn a_leftover_packed_archive_is_not_followed() {
     assert_eq!(records[0]["status"], "fetched", "{}", records[0]);
     assert_eq!(fs::read_to_string(&outside).unwrap(), "kept");
     assert_no_packed_archive(&out);
+}
+
+#[test]
+fn the_packed_file_is_private_unlinked_and_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".archive.partial");
+    let file = packed_file(&path).unwrap();
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(fs::symlink_metadata(&path).is_err());
+    fs::write(&path, "x").unwrap();
+    let error = packed_file(&path).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "x");
 }
