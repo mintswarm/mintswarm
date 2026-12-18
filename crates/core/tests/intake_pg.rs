@@ -20,6 +20,7 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::watch::{AdmissionSettings, ProjectAdmission};
+use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{ProjectId, RevId};
 use mintswarm_domain::tracker::{IssueType, Kinds};
 use mintswarm_proto::control::v1 as pb;
@@ -113,7 +114,7 @@ async fn setup() -> (TestDatabase, IntakeService, Client) {
     );
     (
         db,
-        IntakeService::new(PgJobQueue::new(pool), admission),
+        IntakeService::new(PgJobQueue::new(pool), admission, GitHost::default()),
         admin,
     )
 }

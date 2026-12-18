@@ -961,7 +961,7 @@ pub struct ApiServices {
     pub observe: PgObserve,
     /// The directive writes.
     pub control: ControlService,
-    /// The ticket drafts.
+    /// The ticket drafts and the ticket search.
     pub intake: IntakeService,
 }
 
@@ -969,11 +969,12 @@ pub struct ApiServices {
 /// over the same queue, failing released jobs under the executor's default retry settings,
 /// granting and renewing a console session's leases for [`control::session_lease`], and naming
 /// URLs on `git`; and the `IntakeService` over the same queue, checking ticket drafts against
-/// the settings of `admission`.
+/// the settings of `admission` and searching the tickets of the work-item DAG, with URLs on
+/// `git`.
 pub fn api_services(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost) -> ApiServices {
     ApiServices {
         observe: observe_service(queue.clone(), admission.clone(), git.clone()),
-        intake: IntakeService::new(queue.clone(), admission),
+        intake: IntakeService::new(queue.clone(), admission, git.clone()),
         control: ControlService::new(
             queue,
             RetrySettings::default(),

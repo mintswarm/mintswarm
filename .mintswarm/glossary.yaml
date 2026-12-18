@@ -2484,3 +2484,24 @@ terms:
     see: ["pipeline"]
     not: ["pack"]
     refs: ["docs/architecture/pipelines.md#location-includes-and-overrides"]
+
+  - term: "clear threshold"
+    aliases: ["clear"]
+    definition: >-
+      The lowest finding severity that must be cleared before a reviewed item is ready, set as
+      pipeline.clear and read at the base: blocker, major, minor or nit, and major when absent.
+    kind: "project"
+    see: ["finding", "review cap"]
+    refs: [".mintswarm/config.yaml", ".mintswarm/stages/review.md"]
+    symbols: ["ReviewClear"]
+
+  - term: "guard fact"
+    definition: >-
+      One input to the job table's guards that the domain cannot know by itself, evaluated by
+      the caller and recorded by a planning decision among its guard inputs, such as the review
+      caps, the approval modes, the clear threshold or the heaviest open finding.
+    kind: "project"
+    see: ["clear threshold"]
+    not: ["fact"]
+    refs: ["crates/proto/src/job/counters.rs"]
+    symbols: ["Facts"]

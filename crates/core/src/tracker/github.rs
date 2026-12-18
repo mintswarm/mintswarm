@@ -1,9 +1,9 @@
 //! The GitHub tracker: the capability traits the plane uses ([`Issues`], [`Links`], [`Fields`],
 //! [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
-//! [`ThreadWrites`], [`ReviewApprovals`], [`FieldHistory`] and [`Merges`]) over the
-//! `mintswarm-github` clients, design §9, the sweep's [`Listing`] of issues, and the keeper's
-//! [`CheckRunPosts`].
+//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`FieldHistory`] and [`Merges`])
+//! over the `mintswarm-github` clients, design §9, the sweep's [`Listing`] of issues, and the
+//! keeper's [`CheckRunPosts`].
 //!
 //! A comment is posted as a keyed comment, keyed by its [`comment_key`]: a record's or answer's
 //! `<!-- mintswarm: answer <id> -->` line, else its first key marker, so a retry after a lost
@@ -20,7 +20,8 @@
 //! permission set, [`GitHubTracker::thread_permissions`], since resolving a conversation needs
 //! write access to the repository. An approving review asks for the reviews permission set,
 //! [`ReviewWrites::permissions`], minted inside that call only, and is submitted as the comments
-//! client's login. A check run post asks for [`CheckRunWrites::permissions`], minted inside that
+//! client's login. A review request asks for the same set, and is checked by
+//! [`request_and_check`] against GitHub's answer. A check run post asks for [`CheckRunWrites::permissions`], minted inside that
 //! call only, and is written as the App the `checks` client is built with. A merge asks for no
 //! token: it uses the one its caller passes in, and the tracker mints none;
 //! [`GitHubTracker::merge_token`] mints one for a caller that has none.
@@ -61,7 +62,9 @@ use mintswarm_domain::tracker::{
     RequestedReviewers, Review, ReviewComment, ReviewThread, Reviews, Statuses, SubIssue, SubItem,
     TrackerBase,
 };
-use mintswarm_domain::tracker::{CommentReads, FieldHistory, ReviewApprovals, ThreadWrites};
+use mintswarm_domain::tracker::{
+    CommentReads, FieldHistory, ReviewApprovals, ReviewRequests, ThreadWrites,
+};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     CheckRunContent, CheckRunError, CheckRunState, CheckRunWrites, CommentClient, CommentError,
@@ -181,6 +184,12 @@ pub enum GitHubTrackerError {
     #[error("GitHub left the assignees {logins:?} unchanged")]
     AssigneesUnchanged {
         /// The logins GitHub did not add or remove.
+        logins: Vec<Login>,
+    },
+    /// GitHub's answer to a review request does not name these logins as requested.
+    #[error("GitHub did not request review from {logins:?}")]
+    ReviewersNotRequested {
+        /// The logins sent that its answer does not name.
         logins: Vec<Login>,
     },
     /// GitHub's answer to a type change names another type, or none: the type did not take.
@@ -922,6 +931,44 @@ impl<T: InstallationTokens> ReviewApprovals for GitHubTracker<T> {
                 self.clients.comments.bot(),
             )
             .await?)
+    }
+}
+
+impl<T: InstallationTokens> ReviewRequests for GitHubTracker<T> {
+    /// Requests review from `logins` with a token of [`ReviewWrites::permissions`] minted for
+    /// this call only, and checks the answer with [`request_and_check`].
+    async fn request_reviewers(&self, pr: PrNumber, logins: Vec<Login>) -> Result<(), Self::Error> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &ReviewWrites::permissions())
+            .await?;
+        request_and_check(&self.clients.pulls, &token, pr, &logins).await
+    }
+}
+
+/// Requests review of `pr` from `logins` with `token`, and checks that GitHub's answer names
+/// every login sent, compared without regard to ASCII case; those it does not name are
+/// [`GitHubTrackerError::ReviewersNotRequested`].
+pub(crate) async fn request_and_check(
+    pulls: &PullWrites,
+    token: &Token,
+    pr: PrNumber,
+    logins: &[Login],
+) -> Result<(), GitHubTrackerError> {
+    let requested = pulls.request_reviewers(token, pr, logins).await?;
+    let missing: Vec<Login> = logins
+        .iter()
+        .filter(|login| {
+            !requested
+                .iter()
+                .any(|named| named.0.eq_ignore_ascii_case(&login.0))
+        })
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(GitHubTrackerError::ReviewersNotRequested { logins: missing })
     }
 }
 

@@ -1,9 +1,11 @@
 //! The Control API's `IntakeService` (design #578, §6): a client drafts a ticket over several
-//! calls and checks it before it is filed in the project's tracker repository.
+//! calls and checks it before it is filed in the project's tracker repository, and searches the
+//! project's tickets for one that already exists.
 //!
 //! [`IntakeService`] holds a [`PgJobQueue`], whose locked transaction, snapshot and action
-//! records it uses, and the projects' loaded [`ProjectAdmission`] settings. The caller's identity
-//! is `session:<uuid>`, and its client the `x-mintswarm-client` metadata, NULL when absent.
+//! records it uses, the projects' loaded [`ProjectAdmission`] settings and the [`GitHost`] its
+//! URLs name. The caller's identity is `session:<uuid>`, and its client the
+//! `x-mintswarm-client` metadata, NULL when absent.
 //!
 //! - `DraftTicket` first checks the request itself: exactly one of `parent` and `name` is set and
 //!   well formed, `session` and `request_id` are UUIDs, an update has an `etag`, no text holds a
@@ -11,26 +13,38 @@
 //!   blockers are within the plane's caps of [`ENTRIES_MAX`] entries and [`NAME_MAX_CHARS`] code
 //!   points a name, and the title and body are within the tracker's limits. Then, in one locked
 //!   transaction, it looks up a replay, checks that the project exists (a create) or that the
-//!   draft exists, is still a draft and has the request's etag (an update), writes the draft and records the action. The action's target is the
-//!   project for a create and the draft for an update. A refusal and a replay roll back.
+//!   draft exists, is still a draft and has the request's etag (an update), writes the draft and
+//!   records the action. The action's target is the project for a create and the draft for an
+//!   update. A refusal and a replay roll back.
 //! - `ValidateTicket` reads the draft and the issue numbers it names that the work-item DAG holds
 //!   in one snapshot, then the project's settings, and answers the draft with its findings,
-//!   judged against the project's kinds, component names and trusted labels. An
-//!   unknown draft is refused before the settings are looked up, since a project the plane does
-//!   not know has none loaded either.
-//! - `SearchTickets` (#1885) and `SubmitTicket` (#1886) are `UNIMPLEMENTED`.
+//!   judged against the project's kinds, component names and trusted labels. An unknown draft is
+//!   refused before the settings are looked up, since a project the plane does not know has none
+//!   loaded either.
+//! - `SearchTickets` reads, in one snapshot, the project's tracker repository and a page of its
+//!   full rows there, never a stub, whose title or short title holds the query, case folded in
+//!   the database under ICU, in the order and with the page tokens of `ObserveService`'s
+//!   `ListItems`. The kind, state, open and components filters combine with AND, and the values
+//!   of one with OR. The request is checked first: `parent`, the page size, the kinds and a NUL
+//!   character in the query, states or components, then the page token. A components filter is
+//!   resolved from the project's loaded settings before the read, but an unknown project is
+//!   `PROJECT_NOT_FOUND` before settings that have not loaded are
+//!   `PROJECT_SETTINGS_UNAVAILABLE`, since a project the plane does not know has none loaded.
+//! - `SubmitTicket` (#1886) is `UNIMPLEMENTED`.
 //!
 //! The rules a ticket is judged by are pure functions in `intake/ticket.rs`, with the
 //! [`attribution_line`] a submit ends the filed body with and the findings [`budgeted`] into a
-//! `TICKET_INVALID` detail. The store is
-//! `intake/drafts.rs` and its SQL texts `intake/sql.rs`. The replay, the identity and client
+//! `TICKET_INVALID` detail. The drafts' store is `intake/drafts.rs`, the search's reads
+//! `intake/search.rs`, and their SQL texts `intake/sql.rs`. The replay, the identity and client
 //! fields and the store errors follow the rules every Control API write shares, in
 //! `api_write.rs`.
 
 mod drafts;
+mod search;
 mod sql;
 mod ticket;
 
+use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{ConsoleSessionId, ProjectId};
 use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::job::queue::Holder;
@@ -39,10 +53,17 @@ use tonic::{Code, Request, Response, Status};
 use uuid::Uuid;
 
 use crate::api_write::{End, client_of, decode, invalid_request, locked, uuid_field};
-use crate::observe::{error, jobs_error, project_not_found};
+use crate::observe::page_token::{self, After, Rpc};
+use crate::observe::{
+    after, error, invalid_filter, invalid_token, item_kind, item_state, jobs_error, node_kind,
+    page_size, project_not_found, timestamp,
+};
 use crate::queue::{ActionKey, PgJobQueue, PgJobQueueError, Snapshot};
-use crate::watch::{AdmissionLookup, ProjectAdmission};
+use crate::watch::{AdmissionLookup, ComponentLabels, ProjectAdmission, untrusted};
 use drafts::DraftKey;
+use search::{Components, TicketRow};
+
+pub(crate) use search::TicketFilter;
 
 pub use ticket::{
     BODY_MAX_CHARS, BODY_RESERVE_CHARS, DETAIL_MAX_BYTES, ENTRIES_MAX, NAME_MAX_CHARS,
@@ -53,11 +74,12 @@ pub use ticket::{
 /// The full method name of `DraftTicket`, as an action record's `rpc`.
 pub const DRAFT_TICKET_RPC: &str = "/mintswarm.control.v1.IntakeService/DraftTicket";
 
-/// The Control API's ticket drafts over the Postgres job queue's database.
+/// The Control API's ticket drafts and ticket search over the Postgres job queue's database.
 #[derive(Debug, Clone)]
 pub struct IntakeService {
     queue: PgJobQueue,
     admission: ProjectAdmission,
+    git: GitHost,
 }
 
 /// What a `DraftTicket` writes: a new draft of a project, or the draft of a key, whose etag the
@@ -164,6 +186,43 @@ fn draft_not_found(key: &DraftKey) -> Status {
     )
 }
 
+/// `UNAVAILABLE` with `PROJECT_SETTINGS_UNAVAILABLE`: `project`'s settings have not loaded.
+fn settings_unavailable(project: ProjectId) -> Status {
+    error(
+        Code::Unavailable,
+        "PROJECT_SETTINGS_UNAVAILABLE",
+        "the project's settings have not loaded yet",
+        &[("project", project.0)],
+    )
+}
+
+/// The search's filters of `request`, after its page size: an unset or unknown kind is
+/// `FILTER_INVALID` naming `kinds`, and a NUL character, which no stored text holds,
+/// `FILTER_INVALID` naming its field.
+fn ticket_filter(request: pb::SearchTicketsRequest) -> Result<TicketFilter, Status> {
+    let kinds = request
+        .kinds
+        .iter()
+        .map(|kind| node_kind(*kind).ok_or_else(|| invalid_filter("kinds")))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (field, texts) in [
+        ("query", std::slice::from_ref(&request.query)),
+        ("states", &request.states[..]),
+        ("components", &request.components[..]),
+    ] {
+        if texts.iter().any(|text| text.contains('\0')) {
+            return Err(invalid_filter(field));
+        }
+    }
+    Ok(TicketFilter {
+        query: request.query,
+        kinds,
+        states: request.states,
+        open: request.open,
+        components: request.components,
+    })
+}
+
 /// The refusal of an update of the draft `key` in `state`; `None` while it is still a draft.
 fn unchangeable(state: pb::TicketDraftState, key: &DraftKey) -> Option<Status> {
     let (reason, message) = match state {
@@ -182,9 +241,14 @@ fn unchangeable(state: pb::TicketDraftState, key: &DraftKey) -> Option<Status> {
 }
 
 impl IntakeService {
-    /// The service over `queue`'s database, checking drafts against the settings of `admission`.
-    pub fn new(queue: PgJobQueue, admission: ProjectAdmission) -> Self {
-        Self { queue, admission }
+    /// The service over `queue`'s database, checking drafts against the settings of
+    /// `admission`, naming tickets' components under them, and naming tickets' URLs on `git`.
+    pub fn new(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost) -> Self {
+        Self {
+            queue,
+            admission,
+            git,
+        }
     }
 
     /// `DraftTicket`: stores a new draft, or replaces a draft's whole content, and answers it, or
@@ -282,12 +346,7 @@ impl IntakeService {
             .ok_or_else(|| draft_not_found(&key))?;
         let project = ProjectId(key.project);
         let AdmissionLookup::Loaded(settings) = self.admission.get(&project) else {
-            return Err(error(
-                Code::Unavailable,
-                "PROJECT_SETTINGS_UNAVAILABLE",
-                "the project's settings have not loaded yet",
-                &[("project", project.0)],
-            ));
+            return Err(settings_unavailable(project));
         };
         Ok(Response::new(pb::ValidateTicketResponse {
             findings: findings(
@@ -299,6 +358,98 @@ impl IntakeService {
             ),
             draft: Some(draft.resource()),
         }))
+    }
+
+    /// `SearchTickets`: a page of the project's tickets whose title or short title holds the
+    /// query, newest `tracker_updated_at` first.
+    pub async fn search_tickets(
+        &self,
+        request: Request<pb::SearchTicketsRequest>,
+    ) -> Result<Response<pb::SearchTicketsResponse>, Status> {
+        let mut request = request.into_inner();
+        let project = project_field(&request.parent)?;
+        let limit = page_size(request.page_size)?;
+        let token = std::mem::take(&mut request.page_token);
+        let filter = ticket_filter(request)?;
+        let form = page_token::ticket_filter_form(&filter);
+        let after = match after(&token, Rpc::Tickets, &project.0, &form)? {
+            Some(After::Item(cursor)) => Some(cursor),
+            Some(_) => return Err(invalid_token()),
+            None => None,
+        };
+        let lookup = self.admission.get(&project);
+        let components = Components::resolve(&filter.components, &lookup);
+        let snapshot = Snapshot::begin(self.queue.pool())
+            .await
+            .map_err(|failure| jobs_error(failure.into()))?;
+        let read = async {
+            let Some(repository) = search::project(snapshot.client(), &project.0).await? else {
+                return Ok(Err(project_not_found(&project)));
+            };
+            if components == Components::Unavailable {
+                return Ok(Err(settings_unavailable(project.clone())));
+            }
+            let page = search::page(
+                snapshot.client(),
+                &project.0,
+                &repository,
+                &filter,
+                &components,
+                after.as_ref(),
+                limit,
+            )
+            .await?;
+            Ok::<_, PgJobQueueError>(Ok((repository, page)))
+        }
+        .await;
+        let (repository, page) = snapshot.end(read).await.map_err(jobs_error)??;
+        let pattern = match &lookup {
+            AdmissionLookup::Loaded(settings) => settings.components.as_ref(),
+            AdmissionLookup::NotLoaded => None,
+        };
+        let next_page_token = match page.rows.last() {
+            Some(last) if page.more => page_token::encode(
+                Rpc::Tickets,
+                &project.0,
+                &form,
+                &After::Item(last.cursor.clone()),
+            ),
+            _ => String::new(),
+        };
+        Ok(Response::new(pb::SearchTicketsResponse {
+            tickets: page
+                .rows
+                .into_iter()
+                .map(|row| self.ticket(row, &repository, pattern))
+                .collect(),
+            next_page_token,
+        }))
+    }
+
+    /// The ticket of `row`, an issue of `repository`, its components named under `pattern`.
+    fn ticket(
+        &self,
+        row: TicketRow,
+        repository: &str,
+        pattern: Option<&ComponentLabels>,
+    ) -> pb::Ticket {
+        let number = row.issue.0;
+        pb::Ticket {
+            number,
+            kind: row.kind.map_or(pb::ItemKind::Unspecified, item_kind) as i32,
+            open_state: item_state(row.state) as i32,
+            state: Some(pb::LifecycleState {
+                value: row.msw_state.unwrap_or_default(),
+                source: pb::StateSource::Tracker as i32,
+                since: row.msw_state_since.map(timestamp),
+            }),
+            title: row.title.as_deref().map(untrusted),
+            short_title: row.short_title.unwrap_or_default(),
+            components: pattern
+                .map(|pattern| pattern.of(&row.labels))
+                .unwrap_or_default(),
+            url: format!("https://{}/{repository}/issues/{number}", self.git),
+        }
     }
 }
 
@@ -320,9 +471,9 @@ impl pb::intake_service_server::IntakeService for IntakeService {
 
     async fn search_tickets(
         &self,
-        _request: Request<pb::SearchTicketsRequest>,
+        request: Request<pb::SearchTicketsRequest>,
     ) -> Result<Response<pb::SearchTicketsResponse>, Status> {
-        Err(Status::unimplemented("SearchTickets is not served yet"))
+        Self::search_tickets(self, request).await
     }
 
     async fn submit_ticket(

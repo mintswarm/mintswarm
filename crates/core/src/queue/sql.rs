@@ -1840,6 +1840,7 @@ mod tests {
             include_str!("../field_maps/postgres.rs"),
             include_str!("../intake.rs"),
             include_str!("../intake/drafts.rs"),
+            include_str!("../intake/search.rs"),
         ]
         .into_iter()
         .flat_map(string_literals)

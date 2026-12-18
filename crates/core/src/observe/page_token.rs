@@ -1,15 +1,18 @@
 //! The page tokens of the Control API's list reads (§11): an opaque keyset cursor, bound to the
 //! read it came from.
 //!
+//! The same tokens page `IntakeService`'s `SearchTickets`, whose read is `SearchTickets` and
+//! whose cursor is an item's.
+//!
 //! A token is the URL-safe base64, without padding, of a JSON record
 //! `{ "v": 1, "rpc", "project", "filter", "after" }`:
 //!
 //! - `rpc` names the list read, and `project` the project it read (empty for `ListProjects`);
 //! - `filter` is the hex SHA-256 of the read's canonical filter form ([`item_filter_form`],
-//!   [`pull_filter_form`], [`job_filter_form`], [`run_filter_form`],
+//!   [`ticket_filter_form`], [`pull_filter_form`], [`job_filter_form`], [`run_filter_form`],
 //!   [`directive_filter_form`], [`warning_filter_form`], [`review_log_filter_form`]), so a token
 //!   is refused under any other filter;
-//! - `after` is the cursor: `{ "u", "i" }` for items, `{ "u", "r", "n" }` for pulls,
+//! - `after` is the cursor: `{ "u", "i" }` for items and tickets, `{ "u", "r", "n" }` for pulls,
 //!   `{ "p" }` for projects, `{ "j" }` for jobs, the job id, `{ "s", "a" }` for stage runs,
 //!   the start in integer microseconds and the attempt id, `{ "r", "j" }` for directives,
 //!   a pending directive's rank or 0 for a held one, and the job id, `{ "o", "w" }` for
@@ -31,6 +34,7 @@ use sha2::{Digest, Sha256};
 
 use super::review_log::ReviewLogFilter;
 use super::{DirectiveFilter, JobFilter, RunFilter, WarningFilter};
+use crate::intake::TicketFilter;
 use crate::item_dag::{ItemCursor, ItemFilter, PullCursor, PullFilter, micros};
 use crate::queue::RunCursor;
 use mintswarm_proto::control::v1 as pb;
@@ -61,6 +65,7 @@ pub(crate) fn timestamptz_holds(micros: i64) -> bool {
 pub(crate) enum Rpc {
     Projects,
     Items,
+    Tickets,
     Pulls,
     Jobs,
     StageRuns,
@@ -74,6 +79,7 @@ impl Rpc {
         match self {
             Self::Projects => "ListProjects",
             Self::Items => "ListItems",
+            Self::Tickets => "SearchTickets",
             Self::Pulls => "ListPulls",
             Self::Jobs => "ListJobs",
             Self::StageRuns => "ListStageRuns",
@@ -163,6 +169,22 @@ pub(crate) fn item_filter_form(filter: &ItemFilter) -> Value {
                     .map(|login| login.to_ascii_lowercase())
             ),
         ),
+    ])
+}
+
+/// The canonical form of a ticket search's filter: every field, the kinds, states and
+/// components sorted and once, and the query and `open` as given, `open` `null` when unset. The
+/// query keeps its case, since the store folds it.
+pub(crate) fn ticket_filter_form(filter: &TicketFilter) -> Value {
+    sorted(vec![
+        (
+            "components",
+            set(filter.components.iter().map(String::as_str)),
+        ),
+        ("kinds", set(filter.kinds.iter().map(|kind| kind.as_str()))),
+        ("open", json!(filter.open)),
+        ("query", Value::from(filter.query.as_str())),
+        ("states", set(filter.states.iter().map(String::as_str))),
     ])
 }
 
@@ -371,7 +393,7 @@ pub(crate) fn decode(
     };
     Ok(match rpc {
         Rpc::Projects => After::Project(ProjectId(text(after, "p")?)),
-        Rpc::Items => After::Item(ItemCursor {
+        Rpc::Items | Rpc::Tickets => After::Item(ItemCursor {
             updated_at: updated()?,
             issue: IssueNumber(number(after, "i")?),
         }),
@@ -908,5 +930,91 @@ mod tests {
         for (what, result) in refused {
             assert_eq!(result, Err(InvalidToken), "{what}");
         }
+    }
+
+    #[test]
+    fn ticket_tokens_page_items_and_only_their_own_search() {
+        let ticket = |query: &str, kinds: Vec<NodeKind>, states: &[&str], components: &[&str]| {
+            ticket_filter_form(&TicketFilter {
+                query: query.to_owned(),
+                kinds,
+                states: states.iter().map(|state| (*state).to_owned()).collect(),
+                open: None,
+                components: components
+                    .iter()
+                    .map(|component| (*component).to_owned())
+                    .collect(),
+            })
+        };
+        let form = ticket("Ticket", Vec::new(), &[], &[]);
+        for cursor in [
+            ItemCursor {
+                updated_at: Some(1_800_000_000_000_000),
+                issue: IssueNumber(7),
+            },
+            ItemCursor {
+                updated_at: None,
+                issue: IssueNumber(1),
+            },
+        ] {
+            let after = After::Item(cursor);
+            let token = encode(Rpc::Tickets, "p", &form, &after);
+            assert_eq!(decode(&token, Rpc::Tickets, "p", &form), Ok(after));
+        }
+        let after = After::Item(ItemCursor {
+            updated_at: Some(1),
+            issue: IssueNumber(2),
+        });
+        let searched = encode(Rpc::Tickets, "p", &items(), &after);
+        assert_eq!(
+            decode(&searched, Rpc::Items, "p", &items()),
+            Err(InvalidToken),
+            "a SearchTickets token is no ListItems token"
+        );
+        let listed = encode(Rpc::Items, "p", &items(), &after);
+        assert_eq!(
+            decode(&listed, Rpc::Tickets, "p", &items()),
+            Err(InvalidToken),
+            "a ListItems token is no SearchTickets token"
+        );
+
+        assert_ne!(
+            digest(&ticket("ticket", Vec::new(), &[], &[])),
+            digest(&form),
+            "the query keeps its case"
+        );
+        assert_ne!(
+            digest(&ticket("", Vec::new(), &[], &[])),
+            digest(&form),
+            "another query"
+        );
+        assert_eq!(
+            digest(&ticket(
+                "q",
+                vec![NodeKind::Plan, NodeKind::Design, NodeKind::Plan],
+                &["queued", "done", "queued"],
+                &["docs", "core", "docs"],
+            )),
+            digest(&ticket(
+                "q",
+                vec![NodeKind::Design, NodeKind::Plan],
+                &["done", "queued"],
+                &["core", "docs"],
+            )),
+            "reordered or repeated values share a digest"
+        );
+        assert_ne!(
+            digest(&ticket("q", Vec::new(), &[], &["core"])),
+            digest(&ticket("q", Vec::new(), &[], &["Core"])),
+            "components keep their case"
+        );
+        let open = ticket_filter_form(&TicketFilter {
+            open: Some(true),
+            ..TicketFilter::default()
+        });
+        assert_ne!(
+            digest(&open),
+            digest(&ticket_filter_form(&TicketFilter::default()))
+        );
     }
 }

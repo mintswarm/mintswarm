@@ -1114,6 +1114,31 @@ pub trait ReviewApprovals: TrackerBase {
     ) -> impl Future<Output = Result<Review, Self::Error>> + Send;
 }
 
+/// Requesting a pull request's review from people: the keeper's request of the code owners it
+/// chose.
+///
+/// It is not part of [`Tracker`], and the runner never implements it: only the plane requests
+/// review, so a [`Tracker`] bound alone does not give it.
+///
+/// ```compile_fail
+/// use mintswarm_domain::ids::PrNumber;
+/// use mintswarm_domain::tracker::{Login, ReviewRequests, Tracker};
+///
+/// fn request<T: Tracker>(tracker: &T) {
+///     let _ = tracker.request_reviewers(PrNumber(1), vec![Login("alice".into())]);
+/// }
+/// ```
+pub trait ReviewRequests: TrackerBase {
+    /// Requests review of `pr` from `logins`, whether or not they reviewed it before. A login
+    /// already requested stays requested once. The host's answer must name every login sent,
+    /// compared without regard to ASCII case, or the call fails.
+    fn request_reviewers(
+        &self,
+        pr: PrNumber,
+        logins: Vec<Login>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
 /// The code host. It declares no merge: the runner never merges.
 pub trait CodeHost: Send + Sync {
     type Error: std::error::Error + Send + Sync + 'static;
