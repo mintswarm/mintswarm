@@ -7,18 +7,22 @@
 //!
 //! - `DraftTicket` first checks the request itself: exactly one of `parent` and `name` is set and
 //!   well formed, `session` and `request_id` are UUIDs, an update has an `etag`, no text holds a
-//!   NUL character, no issue number is above a `bigint`, and the title and body are within the
-//!   tracker's limits. Then, in one locked transaction, it looks up a replay, checks that the
+//!   NUL character, no issue number is above a `bigint`, the components, labels and blockers are
+//!   within the plane's caps of [`ENTRIES_MAX`] entries and [`NAME_MAX_CHARS`] code points a
+//!   name, and the title and body are within the tracker's limits. Then, in one locked transaction, it looks up a replay, checks that the
 //!   project exists (a create) or that the draft exists, is still a draft and has the request's
 //!   etag (an update), writes the draft and records the action. The action's target is the
 //!   project for a create and the draft for an update. A refusal and a replay roll back.
 //! - `ValidateTicket` reads the draft and the issue numbers it names that the work-item DAG holds
-//!   in one snapshot, then the project's settings, and answers the draft with its findings. An
+//!   in one snapshot, then the project's settings, and answers the draft with its findings,
+//!   judged against the project's kinds, component names and trusted labels. An
 //!   unknown draft is refused before the settings are looked up, since a project the plane does
 //!   not know has none loaded either.
 //! - `SearchTickets` (#1885) and `SubmitTicket` (#1886) are `UNIMPLEMENTED`.
 //!
-//! The rules a ticket is judged by are pure functions in `intake/ticket.rs`, the store is
+//! The rules a ticket is judged by are pure functions in `intake/ticket.rs`, with the
+//! [`attribution_line`] a submit ends the filed body with and the findings [`budgeted`] into a
+//! `TICKET_INVALID` detail. The store is
 //! `intake/drafts.rs` and its SQL texts `intake/sql.rs`. The replay, the identity and client
 //! fields and the store errors follow the rules every Control API write shares, in
 //! `api_write.rs`.
@@ -41,7 +45,8 @@ use crate::watch::{AdmissionLookup, ProjectAdmission};
 use drafts::DraftKey;
 
 pub use ticket::{
-    BODY_MAX_CHARS, BODY_RESERVE_CHARS, TITLE_MAX_CHARS, TicketContent, findings, over_limit,
+    BODY_MAX_CHARS, BODY_RESERVE_CHARS, DETAIL_MAX_BYTES, ENTRIES_MAX, NAME_MAX_CHARS,
+    TITLE_MAX_CHARS, TicketContent, attribution_line, budgeted, findings, over_cap, over_limit,
     render_body,
 };
 
@@ -102,9 +107,10 @@ fn draft_field(name: &str) -> Result<DraftKey, Status> {
     Err(invalid_request("name"))
 }
 
-/// The content of `request`, which the store can hold and the tracker accepts: a NUL character
-/// or a number above a `bigint` is `REQUEST_INVALID` naming its field, and text over the
-/// tracker's limits `REQUEST_INVALID` naming `title` or `body`.
+/// The content of `request`, which the store can hold and the tracker accepts: a NUL character,
+/// a number above a `bigint` or a list or a name over the plane's caps is `REQUEST_INVALID`
+/// naming its field, and text over the tracker's limits `REQUEST_INVALID` naming `title` or
+/// `body`.
 fn content_of(request: pb::DraftTicketRequest) -> Result<TicketContent, Status> {
     let one = std::slice::from_ref;
     for (field, texts) in [
@@ -142,7 +148,7 @@ fn content_of(request: pb::DraftTicketRequest) -> Result<TicketContent, Status> 
         labels: request.labels,
         mintswarm_label: request.mintswarm_label,
     };
-    match over_limit(&content) {
+    match over_cap(&content).or_else(|| over_limit(&content)) {
         Some(field) => Err(invalid_request(field)),
         None => Ok(content),
     }
@@ -289,6 +295,7 @@ impl IntakeService {
                 &settings.kinds,
                 &settings.component_names,
                 &known,
+                &settings.trust.labels,
             ),
             draft: Some(draft.resource()),
         }))
