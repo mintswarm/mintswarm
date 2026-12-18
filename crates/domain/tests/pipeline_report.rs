@@ -332,6 +332,23 @@ fn check_review_before_merge_is_not_listed() {
 }
 
 #[test]
+fn merge_in_a_chain_of_a_nested_call_of_one_action_is_listed() {
+    let nested = |chain: Value| {
+        json!({
+            "call": "w",
+            "outcome": { "done": [{ "call": "w", "as": "retry", "outcome": { "done": chain } }] },
+        })
+    };
+    let ir = loads(json!({}), only(json!([make(), nested(json!([merge()]))])));
+    assert_eq!(no_review(&ir), ["p/w/retry/merge"]);
+    let ir = loads(
+        json!({}),
+        only(json!([make(), check_review(), nested(json!([merge()]))])),
+    );
+    assert!(no_review(&ir).is_empty(), "{:#?}", report(&ir));
+}
+
+#[test]
 fn check_verdict_before_merge_is_not_listed() {
     let ir = loads(
         json!({}),

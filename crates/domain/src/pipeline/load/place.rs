@@ -249,15 +249,6 @@ pub enum PlaceError {
     UnknownStep(usize),
     /// The program holds no occurrence in the frame for the call at this path.
     NoOccurrence(CallPath),
-    /// The call at this path, the place's own or one on the way to it, is one that the loader cut
-    /// because its action was already being expanded around it. The program holds neither its
-    /// action nor the calls of its chains.
-    ///
-    /// Where a cut and an uncut call with one site, reach and limit level meet at one path, they
-    /// share an occurrence, and whether it holds the action decides for both: without it the uncut
-    /// call gives this too, and with it the cut call resolves as the uncut one does. #1957 covers
-    /// the loader's side of it.
-    CutCall(CallPath),
 }
 
 impl fmt::Display for PlaceError {
@@ -273,11 +264,6 @@ impl fmt::Display for PlaceError {
             PlaceError::NoOccurrence(path) => {
                 write!(f, "the program has no occurrence in the frame for {path}")
             }
-            PlaceError::CutCall(path) => write!(
-                f,
-                "the loader cut the call at {path}, whose action is already being expanded around \
-                 it"
-            ),
         }
     }
 }
@@ -328,7 +314,7 @@ impl CompiledProgram {
         Ok(at)
     }
 
-    /// The call of `site` below `holder` in the frame `key`, unless the loader cut it.
+    /// The call of `site` below `holder` in the frame `key`.
     fn placed<'p>(
         &'p self,
         key: &ProgramFrameKey,
@@ -344,9 +330,6 @@ impl CompiledProgram {
         else {
             return Err(PlaceError::NoOccurrence(path));
         };
-        if occurrence.action.is_none() && self.actions.contains_key(&site.call) {
-            return Err(PlaceError::CutCall(path));
-        }
         let sequence = matches!(
             occurrence.action.as_ref().map(|action| &action.impl_),
             Some(ActionImpl::Sequence { .. })
