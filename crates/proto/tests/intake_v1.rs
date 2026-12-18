@@ -443,6 +443,8 @@ fn each_finding_reason_is_declared() {
         "FIELD_MISSING",
         "COMPONENT_UNKNOWN",
         "ISSUE_UNKNOWN",
+        "TEXT_RESERVED",
+        "LABEL_RESERVED",
     ] {
         assert!(
             text.contains(&format!("`{reason}`, on ")),
