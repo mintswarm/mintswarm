@@ -169,17 +169,17 @@ describe("the session MCP's lifetime", () => {
     expect(await second.exited).toBe(130);
     // No daemon is left, and none is recorded as running.
     await until(
-      () => !alive(old) && starts(main).every((start) => !alive(start.pid)),
+      () => !alive(old) && launches(main).every((launched) => !alive(launched.pid)),
       STOP_MS,
       "every daemon's exit",
     );
-    expect(starts(main)).toHaveLength(count);
+    expect(launches(main)).toHaveLength(count);
 
     const third = await spawnBundle(main.root);
     await until(() => !("replacing" in readMarker(main)), STOP_MS, "the new daemon's record");
     const status = await third.call("runner_status");
     expect(JSON.parse(status.text)).toMatchObject({ runner_version: "v2" });
-    expect(starts(main)).toHaveLength(count + 1);
+    expect(launches(main)).toHaveLength(count + 1);
     expect(readMarker(main)["pid"]).toBe(starts(main).at(-1)?.pid);
     await close(third);
   });

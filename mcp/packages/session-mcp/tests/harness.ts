@@ -169,12 +169,18 @@ function jsonLines<T>(tree: Tree, file: string): T[] {
     .map((line) => JSON.parse(line) as T);
 }
 
-/** The fake's starts in `tree`, oldest first. */
+/**
+ * The fake's starts in `tree`, oldest first. Each is recorded once the fake listens, so a line
+ * proves that it answers.
+ */
 export function starts(tree: Tree): FakeStart[] {
   return jsonLines<FakeStart>(tree, "starts.jsonl");
 }
 
-/** Every fake daemon launched in `tree`, oldest first, also one that never got the lock. */
+/**
+ * Every fake daemon launched in `tree`, oldest first, also one that never got the lock or never
+ * listened.
+ */
 export function launches(tree: Tree): ProcessIdentity[] {
   return jsonLines<ProcessIdentity>(tree, "launches.jsonl");
 }
