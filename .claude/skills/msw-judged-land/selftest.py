@@ -1055,7 +1055,7 @@ msw_as_keeper() {
 }
 # msw_server ARGS: `mintswarm-server ARGS`, logged and echoed. `assign` prints the owner's login
 # and `release` nothing; `request-review` prints the requested login `owner` and exits
-# $MSW_STUB_REVIEW (0 when unset); neither printing merge lines; `approvals commands KIND` prints a stand-in
+# $MSW_STUB_REVIEW (0 when unset); none of them printing merge lines; `approvals commands KIND` prints a stand-in
 # Commands section. For `tool land`, $MSW_STUB_LAND 0
 # (the default) merges, printing the merge lines with `closes: #1`, and anything else refuses with
 # that exit code. With `--judged`, the keeper's approval lines come first, also before a refusal
