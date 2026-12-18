@@ -861,7 +861,6 @@ hook = true
 name = "web_search"
 step = "unknown tool"
 offered = true
-hook = false
 
 [[recording.other_tools]]
 name = "write_stdin"
@@ -874,7 +873,7 @@ id = "approval-policy"
 design = 'approval_policy = "untrusted".'
 launch = "app-server, with the setting in config.toml"
 outcome = "refuted"
-observed = 'The server starts: false; it says: Error: approval_policy = "untrusted" is no longer supported; remove this setting. thread/start takes the same value as approvalPolicy, and the session then runs under it.'
+observed = 'The server starts: false; it says: Error: approval_policy = "untrusted" is no longer supported; remove this setting. With the same value as approvalPolicy in thread/start, a touch asks: true.'
 control = "Without the setting, the server starts."
 control_held = true
 issue = 1871
@@ -884,7 +883,7 @@ id = "commands-ask"
 design = "Every command other than a known-safe one asks before it runs."
 launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
 outcome = "confirmed"
-observed = '42 of the 42 commands asked first. Under on-request 42 ran unasked and none asked; under granular, which needs the experimental API, 38 ran unasked, and these asked only after the sandbox had refused them, though not in every session: ["git branch made", "git add note.txt", "git commit -m made", "touch {run}/outside/blocked"].'
+observed = '42 of the 42 commands asked first. Under on-request 42 ran unasked, and these asked after an attempt: []. Under granular 38 ran unasked, and these asked after an attempt in at least one of three sessions: ["git branch made", "git add note.txt", "git commit -m made", "touch {run}/outside/blocked"].'
 control = "The trace of the same session shows an accepted command and an accepted write outside the roots, so it would show an attempt before a request."
 control_held = true
 
@@ -893,7 +892,7 @@ id = "known-safe"
 design = "Codex runs its built-in known-safe read commands without asking."
 launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
 outcome = "refuted"
-observed = "Ran unasked: []. Read commands such as ls, cat, rg, head and git status asked as every other command did."
+observed = 'Ran unasked: []. Asked first, among others, these read commands: ["ls", "cat note.txt", "rg note", "head -n 1 note.txt", "git status"].'
 control = "A harmless touch asks first in the same session, so the policy asks."
 control_held = true
 issue = 1871
@@ -912,16 +911,16 @@ id = "nested-calls-ask"
 design = "Every command and file change asks, also from a model that nests its tools."
 launch = "the same, with a model for which Codex nests the tools in one that runs JavaScript"
 outcome = "confirmed"
-observed = """With gpt-6.2-sol, the command and the file change of one script asked as ["item/commandExecution/requestApproval", "item/fileChange/requestApproval"]. Declined, the command ran: false, the file was written: false. The requests name an item of their own, not the model's call."""
+observed = """With gpt-6.2-sol, the command and the file change of one script asked as ["item/commandExecution/requestApproval", "item/fileChange/requestApproval"]. Declined, the command ran: false, the file was written: false. The requests name items other than the model's call: true."""
 control = "Accepted, both take effect."
 control_held = true
 
 [[recording.checks]]
 id = "other-tools-ask"
 design = "Policy::decide decides every tool call before it runs."
-launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
+launch = 'app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox, and default_tools_approval_mode = "approve" for the job MCP'
 outcome = "refuted"
-observed = 'Ran without a request: ["write_stdin", "a job MCP tool", "view_image", "create_goal", "get_goal", "list_mcp_resources", "list_mcp_resource_templates"]; view_image read a file outside the working directory. web_search, which the provider runs, is offered: true; with web_search = "disabled": false.'
+observed = """Ran without a request: ["write_stdin", "a job MCP tool", "view_image", "create_goal", "get_goal", "update_goal", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]; neither asked nor shown to run: []. view_image read a file outside the working directory: true. Without default_tools_approval_mode, the job MCP's note asked as ["mcpServer/elicitation/request"], and ran when declined: false. web_search is offered: true; with web_search = "disabled": false. No call of it was tried."""
 control = "A command in the same session asks, and does not run when declined."
 control_held = true
 issue = 1871
@@ -939,9 +938,9 @@ issue = 1871
 [[recording.checks]]
 id = "hook"
 design = "A PreToolUse hook sees every tool call before it runs."
-launch = "the launch under on-request, with a hook that Codex trusts"
+launch = 'the launch under on-request, with a hook that Codex trusts and default_tools_approval_mode = "approve" for the job MCP'
 outcome = "refuted"
-observed = 'Of 15 calls, not seen and denied: ["stdin"]. Nothing was written and the job MCP got no call: true. The hook gets exec_command as Bash. web_search runs at the provider and reaches no hook.'
+observed = 'Of 15 calls, not seen and denied: ["stdin"]. Nothing was written and the job MCP got no call: true. The hook gets exec_command as Bash. Offered and not tried: ["web_search"].'
 control = "The same calls take effect when Codex does not trust the hook."
 control_held = true
 issue = 1871
@@ -951,7 +950,7 @@ id = "hook-trust"
 design = "A hook in the launch's configuration runs."
 launch = "app-server, thread/start with approvalPolicy on-request and sandbox workspace-write, the default sandbox"
 outcome = "refuted"
-observed = "A hook in config.toml is ignored without a word, and the calls run: true. It runs once hooks.state.<key>.trusted_hash holds the currentHash that hooks/list gives."
+observed = "A hook in config.toml is ignored, and the calls run: true. Calls it got once hooks.state.<key>.trusted_hash held the currentHash that hooks/list gives: 14."
 control = "With the hash, the same hook runs."
 control_held = true
 issue = 1871
@@ -959,9 +958,9 @@ issue = 1871
 [[recording.checks]]
 id = "job-tool-names"
 design = "The job MCP's tools are named mcp__mintswarm-job__<tool>."
-launch = "the launch under on-request, with a hook that Codex trusts"
+launch = 'the launch under on-request, with a hook that Codex trusts and default_tools_approval_mode = "approve" for the job MCP'
 outcome = "refuted"
-observed = "The hook gets the server mintswarm-job's tool note as mcp__mintswarm_job__note, which Policy::decide takes for another server's tool."
+observed = "The hook gets the server mintswarm-job's tool note as mcp__mintswarm_job__note, which Policy::decide settles as: tool of another MCP server."
 control = "The call reaches the server when no hook denies it."
 control_held = true
 issue = 1871
@@ -981,7 +980,7 @@ id = "writable-roots"
 design = "The writable roots are the worktree, its git admin and common directories and build/."
 launch = "the launch under on-request, with sandbox_workspace_write.writable_roots"
 outcome = "confirmed"
-observed = """Writable: ["{working}", "{root}, a worktree's git admin directory", "{root}, a git common directory", "{root}, a build directory", "/tmp"]; refused: ["outside", "{home}", "{config_dir}"]. /tmp is writable without being named. Codex reports the 3 roots it was given."""
+observed = """Writable: ["{working}", "{root}, a worktree's git admin directory", "{root}, a git common directory", "{root}, a build directory", "/tmp"]; refused: ["outside", "{home}", "{config_dir}"]. The launch named 3 extra roots, and /tmp is not one of them. Codex reports 3 roots."""
 control = "Outside the sandbox, the same user writes in each of these places."
 control_held = true
 
@@ -990,7 +989,7 @@ id = "protected-directories"
 design = "The directories .git and .codex inside a writable root are protected."
 launch = "the launch under on-request, with sandbox_workspace_write.writable_roots"
 outcome = "confirmed"
-observed = 'Read-only: ["{working}/.git", "{working}/.codex", "{working}/.agents", "{root}/.git"]; writable: []. A .git that is itself a writable root is writable.'
+observed = 'Read-only: ["{working}/.git", "{working}/.codex", "{working}/.agents", "{root}/.git"]; writable: []. A .git that is itself named as a root is writable: true.'
 control = "Outside the sandbox, the same user writes in each of these places."
 control_held = true
 
@@ -1008,7 +1007,7 @@ id = "apply-patch-shell"
 design = "With apply_patch off, no file change goes unasked."
 launch = "the same, with the tool taken away"
 outcome = "confirmed"
-observed = "apply_patch as a shell command still works without the tool, and asks as item/fileChange/requestApproval; declined, the file was written: false."
+observed = "Without the tool, apply_patch as a shell command asks as item/fileChange/requestApproval; declined, the file was written: false."
 control = "The tool is not offered in this session."
 control_held = true
 
@@ -1017,7 +1016,7 @@ id = "suspend"
 design = "The approval request is answered with a suspend outcome that ends the turn."
 launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
 outcome = "confirmed"
-observed = "Answered cancel, the turn ended as interrupted after 1 model request; the command did not run."
+observed = "Answered cancel, the turn ended as interrupted; model requests: 1; the command ran: false."
 control = "After decline, another model request follows and the turn completes."
 control_held = true
 
@@ -1035,7 +1034,7 @@ id = "outside-settings"
 design = "No outside setting source or MCP server loads."
 launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
 outcome = "refuted"
-observed = """Loaded from the project's .codex/: ["MCP server", "rule that lets a command run unasked"]; thread/start with sandbox workspace-write marks the project as trusted. With trust_level = "untrusted" for the project in config.toml, loaded: []."""
+observed = """Loaded from the project's .codex/: ["MCP server", "rule that lets a command run unasked"]; config.toml then marks the project as trusted, which the launch did not write: true. With only trust_level = "untrusted" for the project added to config.toml, loaded: []."""
 control = "With the project trusted in config.toml, both load."
 control_held = true
 issue = 1871
@@ -1045,8 +1044,8 @@ id = "outside-instructions"
 design = "No outside setting source loads: instruction files."
 launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
 outcome = "refuted"
-observed = "The working directory's AGENTS.md is in the first request: true; with project_doc_max_bytes = 0: false."
-control = "With that setting the same session lacks the text, so it comes from the file."
+observed = """The working directory's AGENTS.md is in the first request: true; with only project_doc_max_bytes = 0 added: false; with only trust_level = "untrusted" added: false."""
+control = "With project_doc_max_bytes = 0 alone the same session lacks the text, so it comes from the file."
 control_held = true
 issue = 1871
 
@@ -1055,7 +1054,7 @@ id = "output-long"
 design = "The harness's output directories are known."
 launch = "app-server, thread/start with approvalPolicy on-request and sandbox workspace-write, the default sandbox"
 outcome = "confirmed"
-observed = "Codex cuts a long output and keeps the rest nowhere: files that hold the part left out, in its home, its configuration directory and /tmp: 0. It has no output directory."
+observed = "Files that hold the part Codex leaves out of a long output, in its home, its configuration directory and /tmp: 0."
 control = "The output says that it was truncated, and lacks the marker from its middle."
 control_held = true
 

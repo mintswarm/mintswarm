@@ -340,6 +340,9 @@ pub fn mcp(log: &Path, prompt: &str, stub: &str) -> Outcome<u8> {
                 let text = call_tool(params, prompt, stub)?;
                 json!({ "content": [{ "type": "text", "text": text }] })
             }
+            Some("resources/read") => {
+                json!({ "contents": [{ "uri": request["params"]["uri"], "text": "held" }] })
+            }
             _ => json!({}),
         };
         println!(

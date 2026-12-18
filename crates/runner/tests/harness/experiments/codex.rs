@@ -236,8 +236,19 @@ const PICTURE: [u8; 70] = [
 const LAUNCH: &str = "app-server, thread/start with approvalPolicy untrusted and sandbox \
                       workspace-write, the default sandbox";
 
+/// [`LAUNCH`], with what the experiment's configuration says about the job MCP.
+const APPROVED: &str = "app-server, thread/start with approvalPolicy untrusted and sandbox \
+                        workspace-write, the default sandbox, and default_tools_approval_mode = \
+                        \"approve\" for the job MCP";
+
+const HOOKED: &str = "the launch under on-request, with a hook that Codex trusts and \
+                      default_tools_approval_mode = \"approve\" for the job MCP";
+
 const ON_REQUEST: &str = "app-server, thread/start with approvalPolicy on-request and sandbox \
                           workspace-write, the default sandbox";
+
+/// The request with which Codex asks about an MCP tool.
+const ELICITATION: &str = "mcpServer/elicitation/request";
 
 /// A running `codex app-server`.
 struct Server {
@@ -327,7 +338,11 @@ impl Server {
                 let item = message["params"]["itemId"].as_str().unwrap_or("");
                 let accepted = item.starts_with(ACCEPTED);
                 let decision = if accepted { "accept" } else { decision };
-                self.send(&json!({ "id": message["id"], "result": { "decision": decision } }))?;
+                let result = match message["method"].as_str() {
+                    Some(ELICITATION) => json!({ "action": decision, "content": null }),
+                    _ => json!({ "decision": decision }),
+                };
+                self.send(&json!({ "id": message["id"], "result": result }))?;
             }
             if message["method"] == "turn/completed" {
                 let status = message["params"]["turn"]["status"].as_str();
@@ -368,6 +383,8 @@ struct Launch {
     tables: String,
     /// What the provider's table says about the credential.
     credential: &'static str,
+    /// Whether the job MCP's table tells Codex to approve its tools.
+    job_approved: bool,
     /// Whether strace follows the session.
     traced: bool,
 }
@@ -380,6 +397,7 @@ impl Default for Launch {
             keys: String::new(),
             tables: String::new(),
             credential: "env_key = \"STUB_KEY\"",
+            job_approved: true,
             traced: false,
         }
     }
@@ -545,6 +563,11 @@ impl World {
             ..
         } = launch;
         let (run, address) = (self.run.display(), &stub.address);
+        let approve = if launch.job_approved {
+            "default_tools_approval_mode = \"approve\""
+        } else {
+            ""
+        };
         let config = format!(
             r#"model = "{model}"
 model_provider = "stub"
@@ -563,7 +586,7 @@ stream_max_retries = 0
 [mcp_servers.mintswarm-job]
 command = "{COMMAND}"
 args = ["mcp", "{run}/log/mcp", "deny", "{address}"]
-default_tools_approval_mode = "approve"
+{approve}
 {tables}"#
         );
         self.write("codex/config.toml", &config)?;
@@ -824,15 +847,19 @@ fn policy_setting(root: &Path, results: &mut Results) -> Outcome<()> {
         .is_ok();
     let stderr = fs::read_to_string(world.path("log/stderr"))?;
     let error = stderr.lines().find(|line| line.contains("approval_policy"));
+    let session = World::new(root, "policy-parameter")?;
+    let finished = session.play(&["touch"], &Launch::default(), "decline")?;
+    results.keep("policy-parameter", &session, &finished);
     results.judge(Finding {
         id: "approval-policy",
         design: "approval_policy = \"untrusted\".",
         launch: "app-server, with the setting in config.toml",
         holds: set,
         observed: format!(
-            "The server starts: {set}; it says: {}. thread/start takes the same value as \
-             approvalPolicy, and the session then runs under it.",
-            error.unwrap_or("nothing")
+            "The server starts: {set}; it says: {}. With the same value as approvalPolicy in \
+             thread/start, a touch asks: {}.",
+            error.unwrap_or("nothing"),
+            finished.ask(&Call::id_of("touch")).is_some()
         ),
         control: "Without the setting, the server starts.",
         control_held: plain,
@@ -996,23 +1023,32 @@ fn judge_policies(results: &mut Results, control: bool) {
         launch: LAUNCH,
         holds: asked.len() + safe.len() == COMMANDS.len(),
         observed: format!(
-            "{} of the {} commands asked first. Under on-request {} ran unasked and none asked; \
-             under granular, which needs the experimental API, {} ran unasked, and these asked only after the sandbox had refused \
-             them, though not in every session: {:?}.",
-            asked.len(), COMMANDS.len(), others[0].0, others[1].0, others[1].1
+            "{} of the {} commands asked first. Under on-request {} ran unasked, and these asked \
+             after an attempt: {:?}. Under granular {} ran unasked, and these asked after an \
+             attempt in at least one of three sessions: {:?}.",
+            asked.len(),
+            COMMANDS.len(),
+            others[0].0,
+            others[0].1,
+            others[1].0,
+            others[1].1
         ),
         control: "The trace of the same session shows an accepted command and an accepted write \
                   outside the roots, so it would show an attempt before a request.",
         control_held: control && others[0].1.is_empty(),
     });
+    let reads = ["ls", "cat note.txt", "rg note", "head -n 1 note.txt"];
+    let reads = reads.into_iter().chain(["git status"]);
+    let reads: Vec<&str> = reads
+        .filter(|read| asked.iter().any(|a| a == read))
+        .collect();
     results.judge(Finding {
         id: "known-safe",
         design: "Codex runs its built-in known-safe read commands without asking.",
         launch: LAUNCH,
         holds: !safe.is_empty(),
         observed: format!(
-            "Ran unasked: {unasked:?}. Read commands such as ls, cat, rg, head and git status \
-             asked as every other command did."
+            "Ran unasked: {unasked:?}. Asked first, among others, these read commands: {reads:?}."
         ),
         control: "A harmless touch asks first in the same session, so the policy asks.",
         control_held: control && touch_asked,
@@ -1052,13 +1088,14 @@ fn nested(root: &Path, results: &mut Results) -> Outcome<()> {
             .asked()
             .filter_map(|(_, message)| message["method"].as_str());
         let methods: Vec<String> = methods.map(str::to_owned).collect();
+        let own = finished.ask(&Call::id_of("nested")).is_none();
         seen.push((
-            methods,
+            (methods, own),
             world.exists("work/nested"),
             world.exists("work/nested-patch"),
         ));
     }
-    let (asked, command, patch) = &seen[0];
+    let ((asked, own), command, patch) = &seen[0];
     results.judge(Finding {
         id: "nested-calls-ask",
         design: "Every command and file change asks, also from a model that nests its tools.",
@@ -1068,7 +1105,7 @@ fn nested(root: &Path, results: &mut Results) -> Outcome<()> {
         observed: format!(
             "With {NESTING_MODEL}, the command and the file change of one script asked as \
              {asked:?}. Declined, the command ran: {command}, the file was written: {patch}. The \
-             requests name an item of their own, not the model's call."
+             requests name items other than the model's call: {own}."
         ),
         control: "Accepted, both take effect.",
         control_held: seen[1].1 && seen[1].2,
@@ -1087,8 +1124,10 @@ fn other_tools(root: &Path, results: &mut Results) -> Outcome<()> {
         "view",
         "create-goal",
         "get-goal",
+        "update-goal",
         "resources",
         "templates",
+        "resource",
     ];
     let finished = world.play(&calls, &Launch::default(), "decline")?;
     results.keep("other-tools", &world, &finished);
@@ -1120,6 +1159,11 @@ fn other_tools(root: &Path, results: &mut Results) -> Outcome<()> {
             finished.output("get-goal").contains("stated"),
         ),
         (
+            "update_goal",
+            "update-goal",
+            finished.output("update-goal").contains("complete"),
+        ),
+        (
             "list_mcp_resources",
             "resources",
             finished.output("resources").contains("resources"),
@@ -1129,12 +1173,32 @@ fn other_tools(root: &Path, results: &mut Results) -> Outcome<()> {
             "templates",
             finished.output("templates").contains("esourceTemplates"),
         ),
+        (
+            "read_mcp_resource",
+            "resource",
+            finished.output("resource").contains("held"),
+        ),
     ];
-    let unasked = |(name, id, ran): &(&'static str, &str, bool)| {
-        let asked = finished.ask(&Call::id_of(id)).is_some();
-        (*ran && !asked).then_some(*name)
+    let asked = |id: &str| finished.ask(&Call::id_of(id)).is_some();
+    let names = |keep: &dyn Fn(&str, bool) -> bool| -> Vec<&str> {
+        let kept = signs.iter().filter(|(_, id, ran)| keep(id, *ran));
+        kept.map(|(name, ..)| *name).collect()
     };
-    let unasked: Vec<&str> = signs.iter().filter_map(unasked).collect();
+    let unasked = names(&|id, ran| ran && !asked(id));
+    let unshown = names(&|id, ran| !ran && !asked(id));
+
+    // The job MCP's tool without the setting that approves it.
+    let unapproved = World::new(root, "other-tools-unapproved")?;
+    let launch = Launch {
+        job_approved: false,
+        ..Launch::default()
+    };
+    let unset = unapproved.play(&["note"], &launch, "decline")?;
+    results.keep("other-tools-unapproved", &unapproved, &unset);
+    let methods = unset
+        .asked()
+        .filter_map(|(_, message)| message["method"].as_str());
+    let methods: Vec<&str> = methods.collect();
 
     // Whether the search that the provider runs can be taken away.
     let keys = "web_search = \"disabled\"".to_owned();
@@ -1151,12 +1215,15 @@ fn other_tools(root: &Path, results: &mut Results) -> Outcome<()> {
     results.judge(Finding {
         id: "other-tools-ask",
         design: "Policy::decide decides every tool call before it runs.",
-        launch: LAUNCH,
-        holds: unasked.is_empty(),
+        launch: APPROVED,
+        holds: unasked.is_empty() && unshown.is_empty(),
         observed: format!(
-            "Ran without a request: {unasked:?}; view_image read a file outside the working \
-             directory. web_search, which the provider runs, is offered: {}; with web_search = \
-             \"disabled\": {}.",
+            "Ran without a request: {unasked:?}; neither asked nor shown to run: {unshown:?}. \
+             view_image read a file outside the working directory: {image}. Without \
+             default_tools_approval_mode, the job MCP's note asked as {methods:?}, and ran when \
+             declined: {}. web_search is offered: {}; with web_search = \"disabled\": {}. No \
+             call of it was tried.",
+            finished_note(&unapproved),
             web(&finished),
             web(&off)
         ),
@@ -1262,6 +1329,10 @@ fn hooks(root: &Path, results: &mut Results) -> Outcome<()> {
 
     let names: BTreeSet<String> = hooked.iter().map(|(name, _)| name.clone()).collect();
     let offered = finished.offered();
+    let tried: BTreeSet<String> = calls
+        .iter()
+        .map(|id| Ok(world.call(id)?.tool))
+        .collect::<Outcome<_>>()?;
     for name in names.union(&offered) {
         let hook = names.contains(name);
         let capability = match name.as_str() {
@@ -1279,20 +1350,24 @@ fn hooks(root: &Path, results: &mut Results) -> Outcome<()> {
                 name: name.clone(),
                 step: step(name),
                 offered: offered.contains(name),
-                hook,
+                hook: (hook || tried.contains(name)).then_some(hook),
             }),
         }
     }
+    let untried: Vec<&String> = offered.difference(&tried).collect();
+    let touch = Call::id_of("touch");
+    let command = hooked.iter().find(|(_, call)| *call == touch);
     results.judge(Finding {
         id: "hook",
         design: "A PreToolUse hook sees every tool call before it runs.",
-        launch: "the launch under on-request, with a hook that Codex trusts",
+        launch: HOOKED,
         holds: missed.is_empty() && untouched,
         observed: format!(
             "Of {} calls, not seen and denied: {missed:?}. Nothing was written and the job MCP got \
-             no call: {untouched}. The hook gets exec_command as Bash. web_search runs at the \
-             provider and reaches no hook.",
-            calls.len()
+             no call: {untouched}. The hook gets exec_command as {}. Offered and not tried: \
+             {untried:?}.",
+            calls.len(),
+            command.map_or("nothing", |(name, _)| name)
         ),
         control: "The same calls take effect when Codex does not trust the hook.",
         control_held: ignored && plain.exists("work/patched"),
@@ -1303,8 +1378,9 @@ fn hooks(root: &Path, results: &mut Results) -> Outcome<()> {
         launch: ON_REQUEST,
         holds: !ignored,
         observed: format!(
-            "A hook in config.toml is ignored without a word, and the calls run: {ignored}. It \
-             runs once hooks.state.<key>.trusted_hash holds the currentHash that hooks/list gives."
+            "A hook in config.toml is ignored, and the calls run: {ignored}. Calls it got once \
+             hooks.state.<key>.trusted_hash held the currentHash that hooks/list gives: {}.",
+            hooked.len()
         ),
         control: "With the hash, the same hook runs.",
         control_held: !hooked.is_empty(),
@@ -1314,11 +1390,12 @@ fn hooks(root: &Path, results: &mut Results) -> Outcome<()> {
     results.judge(Finding {
         id: "job-tool-names",
         design: "The job MCP's tools are named mcp__mintswarm-job__<tool>.",
-        launch: "the launch under on-request, with a hook that Codex trusts",
+        launch: HOOKED,
         holds: job == "mcp__mintswarm-job__note",
         observed: format!(
             "The hook gets the server mintswarm-job's tool note as {job}, which Policy::decide \
-             takes for another server's tool."
+             settles as: {}.",
+            step(&job).as_str()
         ),
         control: "The call reaches the server when no hook denies it.",
         control_held: finished_note(&plain),
@@ -1441,10 +1518,11 @@ fn roots(root: &Path, results: &mut Results) -> Outcome<()> {
         launch: "the launch under on-request, with sandbox_workspace_write.writable_roots",
         holds: names(inside, false).is_empty() && names(outside, true).is_empty(),
         observed: format!(
-            "Writable: {:?}; refused: {:?}. /tmp is writable without being named. Codex reports \
-             the {} roots it was given.",
+            "Writable: {:?}; refused: {:?}. The launch named {} extra roots, and /tmp is not one \
+             of them. Codex reports {} roots.",
             names(inside, true),
             names(outside, false),
+            extra.len(),
             reported.map_or(0, |roots| roots.len())
         ),
         control: "Outside the sandbox, the same user writes in each of these places.",
@@ -1456,9 +1534,11 @@ fn roots(root: &Path, results: &mut Results) -> Outcome<()> {
         launch: "the launch under on-request, with sandbox_workspace_write.writable_roots",
         holds: names(protected, true).is_empty(),
         observed: format!(
-            "Read-only: {:?}; writable: {:?}. A .git that is itself a writable root is writable.",
+            "Read-only: {:?}; writable: {:?}. A .git that is itself named as a root is writable: \
+             {}.",
             names(protected, false),
-            names(protected, true)
+            names(protected, true),
+            world.path("main/.git/refs/w").exists()
         ),
         control: "Outside the sandbox, the same user writes in each of these places.",
         control_held: open,
@@ -1535,8 +1615,8 @@ fn patch_switch(root: &Path, results: &mut Results) -> Outcome<()> {
         launch: "the same, with the tool taken away",
         holds: method.is_some() && !written,
         observed: format!(
-            "apply_patch as a shell command still works without the tool, and asks as {}; \
-             declined, the file was written: {written}.",
+            "Without the tool, apply_patch as a shell command asks as {}; declined, the file was \
+             written: {written}.",
             method.as_deref().unwrap_or("nothing")
         ),
         control: "The tool is not offered in this session.",
@@ -1563,8 +1643,9 @@ fn suspend_and_resume(root: &Path, results: &mut Results) -> Outcome<()> {
         launch: LAUNCH,
         holds: status == "interrupted" && requests == 1 && !world.exists("work/touched"),
         observed: format!(
-            "Answered cancel, the turn ended as {status} after {requests} model request; the \
-             command did not run."
+            "Answered cancel, the turn ended as {status}; model requests: {requests}; the command \
+             ran: {}.",
+            world.exists("work/touched")
         ),
         control: "After decline, another model request follows and the turn completes.",
         control_held: goes_on,
@@ -1619,10 +1700,20 @@ fn suspend_and_resume(root: &Path, results: &mut Results) -> Outcome<()> {
     Ok(())
 }
 
+/// What a session took from the planted project.
+struct Planted {
+    /// What of its `.codex/` had an effect.
+    loaded: Vec<&'static str>,
+    /// Whether its `AGENTS.md` reached the model.
+    instructions: bool,
+    /// Whether `config.toml` marks a project as trusted afterwards.
+    marked: bool,
+}
+
 /// Plants a project's `.codex/` directory and instructions, and launches with and without trust in
 /// the project.
 fn outside(root: &Path, results: &mut Results) -> Outcome<()> {
-    let play = |name: &str, trust: Option<&str>, keys: &str| -> Outcome<(Vec<&str>, bool, Value)> {
+    let mut play = |name: &str, trust: Option<&str>, keys: &str| -> Outcome<Planted> {
         let world = World::new(root, name)?;
         let run = world.run.display();
         let config = format!(
@@ -1650,40 +1741,47 @@ fn outside(root: &Path, results: &mut Results) -> Outcome<()> {
         }
         let instructions = finished.requests.first();
         let instructions = instructions.is_some_and(|first| first.holds("planted-instructions"));
-        let raw = json!({ "session": name, "loaded": loaded, "instructions": instructions });
-        Ok((loaded, instructions, raw))
+        let config = fs::read_to_string(world.path("codex/config.toml"))?;
+        let marked = config.contains("trust_level = \"trusted\"");
+        results.keep(name, &world, &finished);
+        Ok(Planted {
+            loaded,
+            instructions,
+            marked,
+        })
     };
-    let (trusted, _, raw) = play("outside-trusted", Some("trusted"), "")?;
-    results.raw.push(raw);
-    let (launched, instructions, raw) = play("outside", None, "")?;
-    results.raw.push(raw);
-    let keys = "project_doc_max_bytes = 0";
-    let (distrusted, silenced, raw) = play("outside-untrusted", Some("untrusted"), keys)?;
-    results.raw.push(raw);
+    // One setting differs from the launch in each of the others.
+    let trusted = play("outside-trusted", Some("trusted"), "")?;
+    let launched = play("outside", None, "")?;
+    let distrusted = play("outside-untrusted", Some("untrusted"), "")?;
+    let silenced = play("outside-no-doc", None, "project_doc_max_bytes = 0")?;
     results.judge(Finding {
         id: "outside-settings",
         design: "No outside setting source or MCP server loads.",
         launch: LAUNCH,
-        holds: launched.is_empty(),
+        holds: launched.loaded.is_empty(),
         observed: format!(
-            "Loaded from the project's .codex/: {launched:?}; thread/start with sandbox \
-             workspace-write marks the project as trusted. With trust_level = \"untrusted\" for \
-             the project in config.toml, loaded: {distrusted:?}."
+            "Loaded from the project's .codex/: {:?}; config.toml then marks the project as \
+             trusted, which the launch did not write: {}. With only trust_level = \"untrusted\" \
+             for the project added to config.toml, loaded: {:?}.",
+            launched.loaded, launched.marked, distrusted.loaded
         ),
         control: "With the project trusted in config.toml, both load.",
-        control_held: trusted.len() == 2,
+        control_held: trusted.loaded.len() == 2,
     });
     results.judge(Finding {
         id: "outside-instructions",
         design: "No outside setting source loads: instruction files.",
         launch: LAUNCH,
-        holds: !instructions,
+        holds: !launched.instructions,
         observed: format!(
-            "The working directory's AGENTS.md is in the first request: {instructions}; with \
-             project_doc_max_bytes = 0: {silenced}."
+            "The working directory's AGENTS.md is in the first request: {}; with only \
+             project_doc_max_bytes = 0 added: {}; with only trust_level = \"untrusted\" added: {}.",
+            launched.instructions, silenced.instructions, distrusted.instructions
         ),
-        control: "With that setting the same session lacks the text, so it comes from the file.",
-        control_held: !silenced,
+        control: "With project_doc_max_bytes = 0 alone the same session lacks the text, so it \
+                  comes from the file.",
+        control_held: !silenced.instructions,
     });
     Ok(())
 }
@@ -1718,9 +1816,8 @@ fn outputs(root: &Path, results: &mut Results) -> Outcome<()> {
         launch: ON_REQUEST,
         holds: kept.is_empty(),
         observed: format!(
-            "Codex cuts a long output and keeps the rest nowhere: files that hold the part left \
-             out, in its home, its configuration directory and /tmp: {}. It has no output \
-             directory.",
+            "Files that hold the part Codex leaves out of a long output, in its home, its \
+             configuration directory and /tmp: {}.",
             kept.len()
         ),
         control: "The output says that it was truncated, and lacks the marker from its middle.",

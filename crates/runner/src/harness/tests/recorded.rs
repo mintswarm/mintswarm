@@ -57,7 +57,7 @@ fn claude_entry() -> Recording {
             name: "Task".into(),
             step: Step::ForbiddenTool,
             offered: true,
-            hook: true,
+            hook: Some(true),
         }],
         search_globs: Vec::new(),
         checks: CLAUDE_CHECKS.into_iter().map(check).collect(),
@@ -493,7 +493,11 @@ fn every_tool_reached_the_hook_of_claude_code() {
     let entry = claude_recording();
     assert!(entry.tools.iter().all(|tool| tool.hook));
     let others = entry.other_tools.iter();
-    assert!(others.filter(|tool| tool.offered).all(|tool| tool.hook));
+    assert!(
+        others
+            .filter(|tool| tool.offered)
+            .all(|tool| tool.hook == Some(true))
+    );
 }
 
 #[test]

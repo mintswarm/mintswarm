@@ -239,8 +239,10 @@ pub struct OtherTool {
     pub step: Step,
     /// Whether the harness offers the model a tool of this name.
     pub offered: bool,
-    /// Whether a call of this name reached the hook under this name.
-    pub hook: bool,
+    /// Whether a call of this name reached the hook under this name; `None` when no scenario
+    /// called it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook: Option<bool>,
 }
 
 fn step_name<S: Serializer>(step: &Step, serializer: S) -> Result<S::Ok, S::Error> {

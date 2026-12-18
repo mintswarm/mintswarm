@@ -894,7 +894,7 @@ fn every_tool(root: &Path, results: &mut Results) -> Outcome<()> {
                 name,
                 step: step(tool),
                 offered: offered.contains(*tool),
-                hook,
+                hook: Some(hook),
             }),
         }
     }
