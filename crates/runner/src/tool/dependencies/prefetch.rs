@@ -529,22 +529,31 @@ fn prefetch(
 ) -> Result<(Value, Vec<Copied>), PackageError> {
     let limits = Limits::default();
     let digest = entry.digest().unwrap_or_default();
-    let (trimmed, archive, selection) = match entry.ecosystem {
+    let (trimmed, mut archive, selection) = match entry.ecosystem {
         Ecosystem::Cargo => {
             let (trimmed, data) = crate_package(transport, &entry.name, &entry.version)?;
             let top = format!("{}-{}", entry.name, entry.version);
-            let archive = Archive::open(&data, &Expected::Checksum(digest), Some(&top), &limits)?;
+            let archive = Archive::open(
+                io::Cursor::new(data),
+                &Expected::Checksum(digest),
+                Some(&top),
+                &limits,
+            )?;
             let selection = crate_selection(&archive)?;
             (trimmed, archive, selection)
         }
         Ecosystem::Npm => {
             let (trimmed, data) = npm_package(transport, &entry.name, &entry.version, digest)?;
-            let archive = Archive::open(&data, &Expected::Integrity(digest), None, &limits)?;
+            let archive = Archive::open(
+                io::Cursor::new(data),
+                &Expected::Integrity(digest),
+                None,
+                &limits,
+            )?;
             let selection = npm_selection(&archive)?;
             (trimmed, archive, selection)
         }
     };
-    let mut copied: Vec<Copied> = Vec::with_capacity(selection.selected.len());
     let mut total = 0u64;
     for path in &selection.selected {
         let size = archive
@@ -561,8 +570,13 @@ fn prefetch(
                 "the selected files are over {COPY_TOTAL} bytes together"
             )));
         }
-        copied.push((path.clone(), archive.read(path)?.to_vec()));
     }
+    archive.load(&selection.selected)?;
+    let copied = selection
+        .selected
+        .iter()
+        .map(|path| Ok((path.clone(), archive.read(path)?.to_vec())))
+        .collect::<Result<Vec<Copied>, ArchiveError>>()?;
     let build_time = build_time(entry.ecosystem, &archive, &copied, &selection)?;
     let metadata = json!({
         "registry": trimmed,

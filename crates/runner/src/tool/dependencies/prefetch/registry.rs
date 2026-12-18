@@ -377,7 +377,8 @@ pub(super) fn npm_package(
     version: &str,
     integrity: &str,
 ) -> Result<Fetched, PackageError> {
-    if let Err(error @ ArchiveError::NoSha512) = check_digest(&[], &Expected::Integrity(integrity))
+    if let Err(error @ ArchiveError::NoSha512) =
+        check_digest(&[][..], &Expected::Integrity(integrity))
     {
         return Err(error.into());
     }

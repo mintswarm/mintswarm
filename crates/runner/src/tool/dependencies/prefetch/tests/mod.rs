@@ -100,7 +100,7 @@ fn integrity(data: &[u8]) -> String {
 /// `data` opened as an archive under its own checksum.
 fn open(data: &[u8], top: Option<&str>) -> Archive {
     Archive::open(
-        data,
+        std::io::Cursor::new(data.to_vec()),
         &Expected::Checksum(&sha256(data)),
         top,
         &Limits::default(),
@@ -1201,8 +1201,9 @@ fn npm_build_time(members: &[(&str, &[u8])]) -> Value {
             .zip(members)
             .map(|(name, (_, data))| Member::File(name, data)),
     );
-    let archive = open(&targz(&all), None);
+    let mut archive = open(&targz(&all), None);
     let selection = npm_selection(&archive).unwrap();
+    archive.load(&selection.selected).unwrap();
     let copied: Vec<Copied> = selection
         .selected
         .iter()

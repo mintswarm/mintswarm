@@ -25,13 +25,14 @@
 //! [`Walk::crate_rules`].
 //!
 //! A decision depends on one block, the data of the extension header before it and the paths so
-//! far, never on a file's contents.
+//! far, never on a file's contents. The walk therefore reads the tar stream once, in order, and
+//! skips the data of every file it does not keep.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::Bound;
 
-use super::{Ambiguity, ArchiveError, Index, Span, cut, fold, unsafety};
+use super::{Ambiguity, ArchiveError, Index, Limits, MANIFESTS, Span, Tar, cut, fold, unsafety};
 
 /// The size of a tar block.
 const BLOCK: usize = 512;
@@ -52,26 +53,34 @@ const CARGO_OK: &str = ".cargo-ok";
 /// The name pnpm loses: it keeps the files as the keys of a plain JavaScript object.
 const PROTO: &str = "__proto__";
 
-/// Walks the members of the tar stream `raw` under every rule.
+/// Walks the members of the tar stream `tar` under every rule, up to its end and the NULs after
+/// it, and keeps the data of the files of [`MANIFESTS`] of at most [`Limits::member`] bytes.
 ///
-/// A `top` is the required top directory of a crate; `None` is for an npm package. `limit` bounds
-/// the members, pax global headers not counted.
-pub(super) fn walk(raw: &[u8], top: Option<&str>, limit: usize) -> Result<Index, ArchiveError> {
+/// A `top` is the required top directory of a crate; `None` is for an npm package.
+/// [`Limits::count`] bounds the members, pax global headers not counted. A stream that ends or
+/// fails early reads as ending there; its failure is the caller's to report.
+pub(super) fn walk(
+    tar: &mut Tar<'_>,
+    top: Option<&str>,
+    limits: &Limits,
+) -> Result<Index, ArchiveError> {
     let mut walk = Walk {
         top: top.map(str::to_owned),
         crate_rules: top.is_some(),
-        limit,
+        limit: limits.count,
         count: 0,
         pending: None,
         paths: Paths::default(),
     };
     let mut files = BTreeMap::new();
+    let mut kept = BTreeMap::new();
     let mut at = 0usize;
     loop {
-        let Some(block) = raw.get(at..).and_then(|rest| rest.first_chunk::<BLOCK>()) else {
+        let mut block = [0u8; BLOCK];
+        if tar.fill(&mut block) < BLOCK {
             return Err(ambiguous(position(at), Ambiguity::NoEnd));
-        };
-        let Some(header) = walk.header(&Block(block), at)? else {
+        }
+        let Some(header) = walk.header(&Block(&block), at)? else {
             break;
         };
         let past = || {
@@ -82,32 +91,59 @@ pub(super) fn walk(raw: &[u8], top: Option<&str>, limit: usize) -> Result<Index,
         // member must also stay below 2 GiB; `Limits::total` keeps the whole stream below that.
         let offset = at + BLOCK;
         let size = usize::try_from(header.size).map_err(|_| past())?;
-        let data = offset
-            .checked_add(size)
-            .and_then(|end| raw.get(offset..end))
-            .ok_or_else(past)?;
-        match header.content {
-            Content::Extension(kind) => walk.extension(kind, header.name, data)?,
+        let padded = size
+            .checked_next_multiple_of(BLOCK)
+            .and_then(|padded| offset.checked_add(padded))
+            .ok_or_else(|| ArchiveError::Unreadable("member size overflows".to_owned()))?;
+        // An extension header's data is at most `EXTENSION_CAP` bytes, and a directory has none.
+        let keep = match &header.content {
+            Content::Extension(_) => true,
             Content::File(path) => {
+                MANIFESTS.contains(&path.as_str()) && header.size <= limits.member
+            }
+            Content::Directory => false,
+        };
+        let data = if keep {
+            let mut data = vec![0u8; size];
+            if tar.fill(&mut data) < size {
+                return Err(past());
+            }
+            Some(data)
+        } else {
+            if tar.skip(size) < size {
+                return Err(past());
+            }
+            None
+        };
+        match header.content {
+            Content::Extension(kind) => {
+                walk.extension(kind, header.name, data.as_deref().unwrap_or_default())?;
+            }
+            Content::File(path) => {
+                if let Some(data) = data {
+                    kept.insert(path.clone(), data);
+                }
                 files.insert(path, Span { offset, size });
             }
             Content::Directory => {}
         }
-        at = size
-            .checked_next_multiple_of(BLOCK)
-            .and_then(|padded| offset.checked_add(padded))
-            .ok_or_else(|| ArchiveError::Unreadable("member size overflows".to_owned()))?;
+        // A stream that ends inside the padding has no end block after the member.
+        if tar.skip(padded - offset - size) < padded - offset - size {
+            return Err(ambiguous(position(padded), Ambiguity::NoEnd));
+        }
+        at = padded;
     }
     // An archive without a counted member, pax global headers aside, has nothing to read.
     if walk.count == 0 {
         return Err(ArchiveError::Unreadable("empty file".to_owned()));
     }
-    if raw[at..].iter().any(|byte| *byte != 0) {
+    if !tar.only_nuls() {
         return Err(ArchiveError::DataAfterEnd);
     }
     Ok(Index {
         files,
         paths: walk.paths,
+        kept,
     })
 }
 
