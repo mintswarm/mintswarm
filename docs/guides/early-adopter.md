@@ -741,6 +741,8 @@ mintswarm-runner --work-dir build/runner join
 printf 'plane_address: http://127.0.0.1:7443\n' > build/runner/runner.yaml
 ```
 
+The daemon asks the Claude Code and the Codex CLI on its `PATH` how much of their accounts' usage limits is used, at its start and then every 15 minutes, without a model turn. Two optional keys of `runner.yaml` change that: `harnesses` names the CLIs to ask, such as `harnesses: {claude: }`, and `usage_poll_interval` the seconds between two polls, from 60 to 86400. `harnesses: {}` turns the polling off. [The usage poll](../architecture/runner-protocol.md#the-usage-poll) says which logins are polled and how the CLIs run.
+
 ### The session plugin
 
 The session plugin brings the watch's events into the session and runs the session MCP, which starts and stops the runner daemon, and beside it the console MCP, which gives the session the plane's observe and directive tools. Its archive needs a tag after `v0.1.0-rc.1`, which has none, and it must be the same tag as the binaries in `MSW_BIN_DIR`. Download and check it, then unpack it beside the binaries:

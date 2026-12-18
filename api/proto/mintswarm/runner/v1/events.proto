@@ -191,12 +191,17 @@ message Usage {
 
   // One usage limit of the account.
   message Limit {
-    // The limit's name, as the harness reports it.
+    // The limit's name, such as `five_hour`, `seven_day` or
+    // `seven_day_opus`.
     string name = 1;
     // How much of the limit is used, in percent.
     double used_percent = 2;
     // When the limit resets.
     google.protobuf.Timestamp resets_at = 3;
+    // When the figure was measured, by the runner's clock. A heartbeat's
+    // limits set it. A `Usage` event's may leave it unset, because the event
+    // has its own `observed_at`.
+    google.protobuf.Timestamp observed_at = 4;
   }
 
   // The cost.

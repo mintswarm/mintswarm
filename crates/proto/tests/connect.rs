@@ -140,6 +140,7 @@ fn heartbeat() -> Heartbeat {
             name: "five_hour".to_owned(),
             used_percent: 42.5,
             resets_at: at(1_800_018_000),
+            observed_at: at(1_800_000_000),
         }],
     }
 }
@@ -1190,6 +1191,7 @@ fn heartbeat_carries_the_design_fields() {
             name,
             used_percent,
             resets_at,
+            observed_at,
         },
     ] = budget.as_slice()
     else {
@@ -1198,6 +1200,7 @@ fn heartbeat_carries_the_design_fields() {
     assert_eq!(name, "five_hour");
     assert!(*used_percent > 0.0);
     assert!(resets_at.is_some());
+    assert!(observed_at.is_some());
 }
 
 /// The oneof name of a lease's state; wildcard-free.

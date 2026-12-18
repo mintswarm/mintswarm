@@ -1122,8 +1122,9 @@ pub(super) const JOB_ONE: &str = concat!(
 /// nickname, capabilities, whether it is live, when it was last seen, whether it is throttled and
 /// until when, NULL for an open-ended throttle or none in force; then the limit's name, its used
 /// percentage, NULL when it is not a number, its reset time, NULL when it is absent or not
-/// readable, and whether that time has passed. A budget that is not an array reads as no limits,
-/// and an element with no text name is left out.
+/// readable, whether that time has passed, and the time the runner measured it, NULL when that is
+/// absent or not readable. A budget that is not an array reads as no limits, and an element with
+/// no text name is left out.
 pub(super) const BUDGET_OF_PROJECT: &str = concat!(
     "SELECT statement_timestamp(), p.project_id IS NOT NULL, r.runner_id, r.account_nickname, \
      r.capabilities::text, ",
@@ -1134,7 +1135,7 @@ pub(super) const BUDGET_OF_PROJECT: &str = concat!(
     runner_throttled!(statement),
     " AND isfinite(r.throttled_until) THEN r.throttled_until END, \
      l.name, l.used_percent, l.resets_at, \
-     coalesce(l.resets_at <= statement_timestamp(), false) \
+     coalesce(l.resets_at <= statement_timestamp(), false), l.observed_at \
      FROM (SELECT $1::text AS project_id) asked \
      LEFT JOIN mintswarm.projects p ON p.project_id = asked.project_id \
      LEFT JOIN mintswarm.runners r ON r.project_id = p.project_id \
@@ -1145,7 +1146,10 @@ pub(super) const BUDGET_OF_PROJECT: &str = concat!(
      THEN (e.v ->> 'used_percent')::double precision END AS used_percent, \
      CASE WHEN ",
     rfc3339!("(e.v ->> 'resets_at')"),
-    " THEN (e.v ->> 'resets_at')::timestamptz END AS resets_at \
+    " THEN (e.v ->> 'resets_at')::timestamptz END AS resets_at, \
+     CASE WHEN ",
+    rfc3339!("(e.v ->> 'observed_at')"),
+    " THEN (e.v ->> 'observed_at')::timestamptz END AS observed_at \
      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.budget) = 'array' \
      THEN r.budget ELSE '[]'::jsonb END) WITH ORDINALITY AS e(v, place) \
      WHERE jsonb_typeof(e.v -> 'name') = 'string') l ON true \

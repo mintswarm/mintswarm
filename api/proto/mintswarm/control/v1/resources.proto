@@ -358,8 +358,8 @@ message StageRun {
 
 // What is left of the harness accounts a project's runners use (design
 // #1892, §4), as the runners last reported it. The plane polls no provider:
-// a figure is as old as the runner's last report of it, and no field says
-// how old that is.
+// a figure is as old as the runner's last measurement of it, whose time is
+// `observed_at`.
 message Budget {
   // The project id.
   string project = 1;
@@ -408,6 +408,10 @@ message AccountLimit {
   // `used_percent` is unset, the latest time any report gives, which may have
   // passed; unset when none gives a readable one.
   google.protobuf.Timestamp resets_at = 3;
+  // When the figure was measured, from the same report as `used_percent`. It
+  // is the runner's clock, which can be ahead of `plane_time`. Unset while
+  // `used_percent` is unset, and when that report holds no readable time.
+  google.protobuf.Timestamp observed_at = 4;
 }
 
 // What one runner last reported of an account.
@@ -420,8 +424,8 @@ message AccountReport {
   // Whether the runner is connected and was seen recently enough to be given
   // work.
   bool live = 3;
-  // When the plane last heard from the runner. It is not the age of a
-  // figure, which the plane does not know.
+  // When the plane last heard from the runner. It is not when a figure was
+  // measured, which is the limit's `observed_at`.
   google.protobuf.Timestamp last_seen = 4;
   // The limits as the runner reported them, by name. Empty when it reported
   // none.
@@ -445,6 +449,9 @@ message ReportedLimit {
   // Whether `resets_at` has passed, so that the figure is out of date and
   // does not count for the account.
   bool reset = 4;
+  // When the runner measured the figure, by the runner's clock; unset when
+  // the report holds no readable time.
+  google.protobuf.Timestamp observed_at = 5;
 }
 
 // Whether a directive is offered or held.

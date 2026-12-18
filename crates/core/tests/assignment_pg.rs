@@ -410,6 +410,7 @@ fn limit(used: f64, resets_at: Option<&str>) -> Limit {
         name: "five_hour".into(),
         used_percent: used,
         resets_at: resets_at.map(str::to_owned),
+        observed_at: None,
     }
 }
 

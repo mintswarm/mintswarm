@@ -696,6 +696,7 @@ fn the_budget_messages_have_their_fields() {
                 ("name", "string"),
                 ("used_percent", "double"),
                 ("resets_at", TIME),
+                ("observed_at", TIME),
             ][..],
         ),
         (
@@ -717,6 +718,7 @@ fn the_budget_messages_have_their_fields() {
                 ("used_percent", "double"),
                 ("resets_at", TIME),
                 ("reset", "bool"),
+                ("observed_at", TIME),
             ][..],
         ),
     ] {

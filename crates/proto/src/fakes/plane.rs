@@ -185,9 +185,10 @@ use crate::common::v1::Secret;
 use crate::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
 use crate::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, ConnectRequest, Directive, GetBlobHeader,
-    GetBlobRequest, GetBlobResponse, MemoryStoreLocation, PlaneAttemptState, ProjectRepository,
-    PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse, StatBlobsRequest,
-    StatBlobsResponse, StepJob, assignment, directive, get_blob_response, put_blob_request,
+    GetBlobRequest, GetBlobResponse, Heartbeat, MemoryStoreLocation, PlaneAttemptState,
+    ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse,
+    StatBlobsRequest, StatBlobsResponse, StepJob, assignment, directive, get_blob_response,
+    put_blob_request,
 };
 
 mod assign;
@@ -602,6 +603,13 @@ impl RunningFakePlane {
     /// dropped connection would.
     pub fn drop_stream(&self, runner_id: &str) {
         self.plane.lock().unregister(runner_id, EndReason::Dropped);
+    }
+
+    /// The runner's last heartbeat, with how many it has sent on accepted
+    /// sessions so far; `None` before the first.
+    pub fn last_heartbeat(&self, runner_id: &str) -> Option<(u64, Heartbeat)> {
+        let mut state = self.plane.lock();
+        state.ledger.runner(runner_id).last_heartbeat.clone()
     }
 
     /// Stores the runner's events without acknowledging them, until its next

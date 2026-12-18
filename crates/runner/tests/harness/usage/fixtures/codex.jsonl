@@ -1,0 +1,2 @@
+{"id":0,"result":{}}
+{"id":1,"result":{"rateLimits":{"primary":{"resetsAt":1893456000,"usedPercent":0,"windowDurationMins":300},"secondary":{"resetsAt":1893542400,"usedPercent":12,"windowDurationMins":10080}},"rateLimitsByLimitId":{"<key:65>":{"primary":{"resetsAt":1893628800,"usedPercent":0,"windowDurationMins":300},"secondary":{"resetsAt":1893715200,"usedPercent":12,"windowDurationMins":10080}}}}}
