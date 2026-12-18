@@ -29,7 +29,8 @@
 //! and checks before they are filed, and the private `api_write` the rules the two services'
 //! writes share. [`runs`] holds the pipeline engine's state tables, its runs, frames,
 //! counters, revisions, resources, limits, ownership and pending events, written under the job
-//! queue's lock with every write of a run fenced by its ownership epoch. [`warnings`] reads the
+//! queue's lock with every write of a run fenced by its ownership epoch, and the Control API's
+//! review log read over its revisions. [`warnings`] reads the
 //! open warnings, the field drift and GitHub outages the Control API lists.
 
 mod api_write;

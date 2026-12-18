@@ -159,6 +159,8 @@ export class FakeObserve {
         ),
       listWarnings: (request, context) =>
         this.answer("listWarnings", request, context.requestHeader, observe.listWarnings.output),
+      listReviewLog: (request, context) =>
+        this.answer("listReviewLog", request, context.requestHeader, observe.listReviewLog.output),
     });
     router.service(WatchService, {
       listWatchEvents: (request, context) =>

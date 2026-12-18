@@ -2,21 +2,20 @@
 
 Each pipeline agent declares agent capabilities within a ceiling that the maintainers own at the definitions location. Permission grants refine those capabilities, one file per rule, at the settings location. The runner decides every tool call against the policy built from them. A shell use that no rule settles becomes a permission request, an interaction job that suspends the attempt until a person answers it. mintswarm changes a location only through PRs bound to a person: the keeper reports the advisory settings check on every PR into a branch that holds a location, and never merges its own PRs while that check fails, so mintswarm cannot change the ceiling. People's own merges are never blocked. This document describes the homes, agent capabilities, the ceiling, permission grants and their matchers, the effective policy, the pinned policy, interception for Claude Code and Codex, permission requests, change authorisations and the two change flows, the settings check, the keeper's merge rule, the post-merge check and protection. The design is [#630](https://github.com/mintswarm/mintswarm/issues/630), §§1–13; the locations themselves are described in [The project record](projects.md#the-record) and [The project's trackers](project-trackers.md#the-settings-location), and the loader in [Pipelines](pipelines.md).
 
-**Status.** The four capability names, the shell lexer and the matchers are built, in [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs). The `capabilities` key of a stage file's frontmatter and the runner's mapping of capabilities to Claude Code tools are built, in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs) and [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs). The wire messages of the permission exchange are defined, and nothing sends or answers them yet ([The runner protocol](runner-protocol.md#permission-requests)). Everything else is planned, and each section names the issue that builds it.
+**Status.** The four capability names, the shell lexer, the matchers, the ceiling, rule and policy documents, the policy build and the decision on a tool call are built, in [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs); nothing runs the build or the decision yet. The `capabilities` key of a stage file's frontmatter and the runner's mapping of capabilities to Claude Code tools are built, in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs) and [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs). The wire messages of the permission exchange are defined, and nothing sends or answers them yet ([The runner protocol](runner-protocol.md#permission-requests)). Everything else is planned, and each section names the issue that builds it.
 
 ## Where it lives
 
 Built:
 
-- [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs), `domain::permissions`: `Capability`, the shell lexer, matchers, canonical forms, cover and rule file names.
+- [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs), `domain::permissions`: `Capability`, the shell lexer, matchers, canonical forms, cover and rule file names; the ceiling, rule and policy types, `build_policy` and `Policy::decide`.
+- [`api/schemas/permissions/v1/`](../../api/schemas/permissions/v1/): the generated schemas of the ceiling, a rule file and the policy.
 - [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs): the stage frontmatter reader, and `stage_capabilities`, which gives the capabilities each stage file declares, by stage name.
 - [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs): `tools`, the mapping of each capability to Claude Code tools.
 - [`api/proto/mintswarm/job/v1/permission.proto`](../../api/proto/mintswarm/job/v1/permission.proto): the permission request, its acknowledgement and answers, and the item rule, as messages; [The runner protocol](runner-protocol.md#permission-requests) describes them.
 
 Planned:
 
-- In `domain::permissions`: the ceiling, rule and policy types, `build_policy` and `Policy::decide` ([#1858](https://github.com/mintswarm/mintswarm/issues/1858)).
-- The schemas under `api/schemas/permissions/v1/` ([#1858](https://github.com/mintswarm/mintswarm/issues/1858)).
 - The ceiling and permission tree homes in `crates/config/src/homes.rs`, and `LocationReader::list` ([#1859](https://github.com/mintswarm/mintswarm/issues/1859)).
 - The policy build at pin, and `--settings` on the gate ([#1861](https://github.com/mintswarm/mintswarm/issues/1861)).
 - `domain::permissions::settings_check`, with its fact gathering beside `crates/core/src/keeper/checks.rs` ([#1862](https://github.com/mintswarm/mintswarm/issues/1862)).
@@ -47,7 +46,7 @@ Planned:
 | `WorkingTreeReader` | `crates/runner/src/tool/project_setup/working_tree.rs` | a directory walk |
 | `KeeperLocations` | `crates/core/src/keeper_client.rs` | `list_tree_at`, beside `read_file_at` |
 | `HostedLocations` | `crates/core/src/pins.rs` | through `PinHost::list_files` |
-| `PinnedLocations` | `crates/core/src/field_maps.rs` | the recorded rows' paths, which hold no grants |
+| `PinnedLocations` | `crates/core/src/field_maps.rs` | the paths of the item's settings rows, which hold no grants |
 | Test fakes | `crates/config/tests/project_config.rs`, `crates/runner/src/harness/tests/mod.rs`, `crates/server/tests/setup.rs`, `crates/server/tests/keeper_external.rs` | their own files |
 
 On GitHub, listing the permission tree reads only the `permissions/` subtree, recursively; when the result is truncated, it walks the tree's three fixed levels instead.
@@ -56,7 +55,7 @@ On GitHub, listing the permission tree reads only the `permissions/` subtree, re
 
 ## Agent capabilities
 
-**Status.** The four capability names `read`, `search`, `shell` and `edit` are built. A pipeline agent declares them in its stage file's frontmatter `capabilities`, a `[ ]` list that the reader refuses when it is not a list, is empty or names an unknown capability. The runner maps each capability to Claude Code's tools: `read` to `Read`, `search` to `Grep` and `Glob`, `shell` to `Bash`, and `edit` to `Edit` and `Write`. The reader of the interim source, `stage_capabilities`, is built too. The rest of this section is planned, each part with its issue, except where a part says it is built.
+**Status.** The four capability names `read`, `search`, `shell` and `edit` are built, and so is the policy's use of them. A pipeline agent declares them in its stage file's frontmatter `capabilities`, a `[ ]` list that the reader refuses when it is not a list, is empty or names an unknown capability. The runner maps each capability to Claude Code's tools: `read` to `Read`, `search` to `Grep` and `Glob`, `shell` to `Bash`, and `edit` to `Edit` and `Write`. The reader of the interim source, `stage_capabilities`, is built too. The rest of this section is planned, each part with its issue, except where a part says it is built.
 
 | Capability | Claude Code tools | Codex |
 | --- | --- | --- |
@@ -70,11 +69,9 @@ The tools `BashOutput`, `KillShell` and `MultiEdit` are planned with [#1870](htt
 - **The agent key** (planned, [#1585](https://github.com/mintswarm/mintswarm/issues/1585)). `agents.<name>.capabilities` is a list of capability names, empty when absent; an unknown name or a duplicate is a phase 1 schema error. Once [#1415](https://github.com/mintswarm/mintswarm/issues/1415) lands, the agent key is the only source, and the policy switches to it.
 - **The interim source** (reader built; its use by the policy, at pin and in the gate, planned, [#1861](https://github.com/mintswarm/mintswarm/issues/1861)). Until then, the policy takes an agent's capabilities from its stage file's frontmatter, with the stage name as the agent name. The reader is `stage_capabilities` in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs), and goes away with `STAGE_FILES`.
 - **One type.** `Capability` in `domain::permissions` is the one type of the four names.
-- **The policy** (planned, [#1858](https://github.com/mintswarm/mintswarm/issues/1858)) gives each agent only the tools of the capabilities it declares, within the ceiling ([The effective policy](#the-effective-policy)).
+- **The policy** gives each agent only the tools of the capabilities it declares, within the ceiling ([The effective policy](#the-effective-policy)).
 
 ## The ceiling
-
-**Status** (planned, [#1858](https://github.com/mintswarm/mintswarm/issues/1858)).
 
 The ceiling, `ceiling.yaml` at the definitions location, holds the capabilities any agent may declare, the denies that win over every permission grant and item rule, the credential targets stages may reach, and the network grant. The example below is illustrative, and is no project's ceiling:
 
@@ -89,16 +86,15 @@ credentials: []                              # credential targets stages may rea
 network: { hosts: ["index.crates.io", "static.crates.io"] }   # the network grant
 ```
 
-- Every key is optional, and an absent ceiling is open.
+- Every key is optional, and an absent ceiling is open: all four capabilities, no denies, no credential targets and no network. An empty `capabilities` list allows none.
+- An unknown key, a version other than 1, a capability listed twice, an empty credential target or host, a key or a file without a value, and a list in place of a mapping are refused, so a limit is never lost unnoticed. A shell deny is a prefix. A deny whose matcher does not parse is a load error that names the capability and the text.
 - The edit denies cover `agents` paths on purpose: the keeper never merges job PRs that change them ([The keeper's merge rule](#the-keepers-merge-rule)).
 - The credential targets and the network grant are enforced by [#550](https://github.com/mintswarm/mintswarm/issues/550).
 - The schemas `api/schemas/permissions/v1/ceiling.schema.yaml`, `rule.schema.yaml` and `policy.schema.yaml` are generated from the serde types, and the `schemas-drift` gate keeps them equal to the types.
 
 ## Permission grants
 
-**Status** (planned, [#1858](https://github.com/mintswarm/mintswarm/issues/1858)).
-
-A permission grant is one file at `permissions/<agent>/<capability>/<name>.yaml` at the settings location, and its path is its identity. It refines a capability its agent declares; a capability needs no grant.
+A permission grant is one file at `permissions/<agent>/<capability>/<name>.yaml` at the settings location, and its path is its identity. It refines a capability its agent declares; a capability needs no grant. `version`, `effect` and `match` are required, and an unknown key is refused.
 
 ```yaml
 version: 1
@@ -156,49 +152,68 @@ Forms the two shells read differently include text glued to `>&-`, a number of t
 
 ## The effective policy
 
-**Status** (planned, [#1858](https://github.com/mintswarm/mintswarm/issues/1858)).
-
-The policy for agent X is the pinned policy blob ([The pinned policy](#the-pinned-policy)) plus the work item's item rules for X. `Policy::decide` judges each call in the order below, and every decision carries a trace. The runner and the plane decide only through `Policy::decide`.
+The policy for agent X is the pinned policy blob ([The pinned policy](#the-pinned-policy)) plus the work item's item rules for X. `Policy::decide` judges each call in the order below, and every decision carries a trace. The runner and the plane decide only through it: the runner calls `decide`, and the plane, which has no worktree and no harness values, calls `decide_shell`, which judges a received command by the same shell rules.
 
 **Tool classes.**
 
-- **Always allowed:** the job MCP's tools other than `permission_prompt` (`save_memory`, `recall`, and the ask tools of [#360](https://github.com/mintswarm/mintswarm/issues/360) and [#926](https://github.com/mintswarm/mintswarm/issues/926)); Claude Code's `TodoWrite`; and `BashOutput` and `KillShell` for an agent with `shell`.
-- **Always denied:** direct calls to `mcp__mintswarm-job__permission_prompt`; `Task`, `WebFetch`, `WebSearch` and `NotebookEdit`; other MCP servers' tools; and any tool name missing from the harness's tool-name table.
+- **Always allowed**, whatever the harness's table says: the job MCP's tools other than `permission_prompt` (`save_memory`, `recall`, and the ask tools of [#360](https://github.com/mintswarm/mintswarm/issues/360) and [#926](https://github.com/mintswarm/mintswarm/issues/926)); Claude Code's `TodoWrite`; and `BashOutput` and `KillShell` for an agent with `shell`.
+- **Always denied**, whatever the table says: direct calls to `mcp__mintswarm-job__permission_prompt`; `Task`, `WebFetch`, `WebSearch` and `NotebookEdit`; other MCP servers' tools, a name such as `mcp__mintswarm-job__x__tool` or `mcp__mintswarm-job___x` included, because it can belong to a server whose name starts like the job MCP's; and any tool name missing from the harness's tool-name table.
+- **Denied for lack of facts:** any other tool of an agent the policy does not hold, and an input that cannot be read, cannot be resolved or does not fit the tool's capability.
 - **Capability tools:** denied with "no capability" when X lacks the capability, and otherwise judged as below.
 
-**Harness inputs.** `Policy::decide` takes three inputs from the harness: its tool-name table, its output directories and its credential files. The harness experiments record their values, and interception passes them in (planned, [#1866](https://github.com/mintswarm/mintswarm/issues/1866) and [#1870](https://github.com/mintswarm/mintswarm/issues/1870)).
+**Harness inputs.** `Policy::decide` takes three inputs from the harness: its tool-name table, which gives each tool's capability; its output directories; and its credential files, Claude Code's `.credentials.json` and Codex's `auth.json`. [Interception](#interception) passes their values in. Credential files belong outside the worktree: one inside it would deny every search from the worktree root.
 
-**Path uses.** The path is first resolved: made absolute from the worktree root, lexically normalised, then realpath on its longest existing prefix with the rest appended. `Policy::decide` stays pure and judges the resolved path; the runner resolves it before it asks (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870)). Then, in order:
+**Path uses.** `Policy::decide` judges a resolved path and stays pure; [Interception](#interception) resolves it. Paths are compared in their exact letter case, by whole segments. In order:
 
-1. The harness output directories that the harness experiments name are readable and never editable. The harness's credential files are denied: Claude Code's `.credentials.json` and Codex's `auth.json`.
-2. Anything else outside the worktree is denied, the main repository's git directory included.
-3. `edit` on `.git` or `.git/**` is denied.
-4. A path matched by a ceiling deny or a deny grant is denied.
-5. Otherwise the use is allowed.
+1. A harness credential file is denied for every use.
+2. Outside the worktree, a path in a harness output directory is readable and never editable. Anything else there is denied, the main repository's git directory included.
+3. In the worktree, the worktree's own rules win over an output directory that overlaps it. `edit` is denied in an output directory below the worktree root, and the steps below still apply to the other uses there. An output directory that is the worktree or contains it changes nothing for the worktree's paths.
+4. `edit` on `.git` or `.git/**` is denied.
+5. A path matched by a ceiling deny or a deny grant of the use's capability is denied.
+6. Otherwise the use is allowed.
 
 Path capabilities never ask.
 
-**Search uses** (`Grep`, `Glob`). The search root is judged as a read path. A `Glob` pattern, or a `Grep` `glob`, containing `..` or a leading `/` is denied. Read denies do not filter search results.
+**Search uses** (`Grep`, `Glob`).
+
+- A `Glob` pattern, or a `Grep` `glob`, containing `..` or a leading `/` is denied.
+- The search root is judged as a read path, and both the read denies and the search denies guard it.
+- A search whose root is above a harness credential file is denied, for `Grep` and `Glob` alike.
+- A search whose root is above the worktree is denied, also in an output directory that contains the worktree.
+- Read denies do not filter search results.
 
 **Shell uses**, in order:
 
-1. A ceiling deny, a deny grant or a deny item rule denies the command; a raw deny matches by digest.
-2. A raw allow item rule allows the command by digest.
-3. An `Unclassified` command is asked.
+1. A ceiling deny, a deny grant or a deny item rule denies the command; a raw deny matches by digest. Without `shell`, every command is denied with "no capability" first.
+2. A raw allow item rule allows the command by digest, unless a deny item rule cannot be judged on the command as the plane received it; then the command is asked (see below).
+3. An `Unclassified` command, and one received redacted, is asked.
 4. An allow grant, or a prefix or exact allow item rule, allows the command.
 5. Otherwise the command is asked, as a [permission request](#permission-requests).
 
-**Denies are not a security boundary.** A shell allow runs whatever the program executes, and read denies do not filter search results. The boundary for credentials and the network is [#550](https://github.com/mintswarm/mintswarm/issues/550)'s.
+**Commands received by the plane.** A [permission request](#permission-requests) says only whether some word of a simple command holds an unquoted glob character, so the plane marks every word of such a command, and no prefix or exact allow matches it. Denies can be missed in the same way, and no matcher judges a redacted command. `decide_shell` therefore has a precondition: the runner has already judged the command with `decide` against the same pinned policy, and asked. The runner meets it, because it sends no request for a denied command and judges the command again when the agent issues it again. Without it, a raw allow could allow a command that a deny of the policy names.
+
+The precondition does not cover the item rules, because one may have been added since the attempt's assignment, and the runner has not judged the command against it. A raw allow therefore does not settle a command that a prefix or exact deny item rule may match: a redacted command when there is any such rule, and a command with marked words when such a rule matches it without the marks. `decide_shell` asks for the command instead. In `decide` the raw allow settles it, because the runner reads each word's own marks and has judged every deny.
+
+**Traces.** A trace names what settled the call: a ceiling deny or a grant with its capability, matcher and source path; an item rule's effect and kind, without its matcher or digest; or the step that decided, such as "no capability". Only a ceiling deny and a grant have a source path. No trace holds the call's path, command, search glob or tool name.
+
+| Decision | Where its trace goes |
+| --- | --- |
+| allow | nowhere |
+| deny | to the harness as the hook's answer, and so to the agent |
+| ask | to the plane in the permission request, and to the person who answers it; it holds only the reason for asking |
+
+**Denies are not a security boundary.** A shell allow runs whatever the program executes, and read denies do not filter search results. On a file system that ignores letter case, a path deny does not stop the creation of a file that does not exist yet under another case: with an `edit` deny of `.claude/**` and no `.claude` directory, an edit of `.CLAUDE/settings.json` is allowed, and creates what the system then finds as `.claude`. A part that exists is judged in its stored case, so its deny holds. The boundary for credentials and the network is [#550](https://github.com/mintswarm/mintswarm/issues/550)'s.
 
 ## The pinned policy
 
-**Status** (planned, [#1861](https://github.com/mintswarm/mintswarm/issues/1861)).
+**Status.** The policy build, `build_policy`, and its errors are built. Running it at pin, in the gate and in the settings check is planned, with the rest of this section ([#1861](https://github.com/mintswarm/mintswarm/issues/1861)).
 
 Phase 9 of the loader keeps its checks on the definitions, `CapabilityBeyondCeiling` and `BadCeiling` among them ([The `check` tool](pipelines.md#the-check-tool)), and the compiled program stays definitions-only. The policy build, `domain::permissions::build_policy(capabilities, ceiling, grants)`, is not part of compilation. It runs at pin, in the gate when given `--settings`, and in the settings check. Its errors name the file and the agent:
 
 | Error | When |
 | --- | --- |
 | `CapabilityBeyondCeiling` | a capability from any source, the interim stage files included, is outside `ceiling.capabilities` |
+| `UnreadableRule` | a file under `permissions/` does not read as a rule, or its path is not `permissions/<agent>/<capability>/<name>.yaml` relative to the settings location |
 | `UnknownAgent`, `UnknownCapability` | a grant names an agent or a capability that does not exist |
 | `UndeclaredCapability` | a grant names a capability its agent does not declare |
 | `BadMatcher` | a matcher does not parse |
@@ -206,15 +221,22 @@ Phase 9 of the loader keeps its checks on the definitions, `CapabilityBeyondCeil
 | `PathAllow` | an allow for a path capability |
 | `DenyShadowed` | an allow is covered by a ceiling deny or a deny grant |
 | `DenyOverlap` | an allow overlaps a deny without being covered by it, such as `git` against `git push` |
-| `Redundant` | an allow covered by another allow, or a deny covered by a ceiling deny |
+| `Redundant` | an allow covered by another allow, where only allows without another error count, or a deny covered by a ceiling deny |
 
-**Tolerated grant errors** are any allow error, and a deny that is `UnknownAgent`, `UnknownCapability`, `UndeclaredCapability`, `MisnamedRule` or `Redundant`.
+**Tolerated grant errors** are:
+
+- any allow error, an unreadable file whose `effect` reads `allow` included;
+- `UnknownAgent` and `UnknownCapability`, whatever the file holds;
+- a deny that is `UndeclaredCapability`, `MisnamedRule` or `Redundant`;
+- an `UnreadableRule` for a file directly in `permissions/`, whatever it holds: a README, and also a rule whose effect is `deny`.
+
+Not tolerated are `CapabilityBeyondCeiling`, a `BadMatcher` deny, an `UnreadableRule` of a known agent whose effect is `deny` or cannot be read, and any grant path outside `permissions/`, which only a caller's mistake produces: the caller strips the settings location's prefix from each path first.
 
 **Severity.** C, D and P are the settings check's path classes ([The settings check](#the-settings-check)).
 
 - **The gate** has no diff, so tolerated grant errors are warnings there. Every other error is an error.
 - **The settings check** has the diff. Tolerated grant errors are errors on a PR that changes P, and warnings on a PR that changes only C or D. A merged C or D change that leaves them raises a [clean-up proposal](#clean-up-proposals).
-- **At pin:** `CapabilityBeyondCeiling` fails the pin permanently. Tolerated allows, and tolerated denies for unknown agents and capabilities, are dropped, each with a `grant_dropped` job-log event. `MisnamedRule` and `Redundant` denies are kept, and only a `BadMatcher` deny fails the pin. A merge that the settings check did not pass reaches the pin under these same rules.
+- **At pin:** `CapabilityBeyondCeiling` fails the pin permanently. Tolerated allows, and tolerated denies for unknown agents and capabilities, are dropped, each with a `grant_dropped` job-log event. So are unreadable allows and files directly in `permissions/`. `UndeclaredCapability`, `MisnamedRule` and `Redundant` denies are kept: a read deny guards search roots even when its agent declares only `search`. Of the grants, these fail the pin: a `BadMatcher` deny, an unreadable file of a known agent that may be a deny, and a grant path outside `permissions/`. A deny directly in `permissions/` does not, although it is lost: its path names no agent, so it is dropped and reported like any other file there. A merge that the settings check did not pass reaches the pin under these same rules.
 
 **The policy blob.** `pin_item` loads the definitions and the ceiling through `load_project_config`, reads the permission tree at the settings commit, and builds the policy. It stores the policy in `mintswarm.blobs` under its RFC 8785 sha256, recorded with the item's pins. The policy has a `version`, and holds per agent its capabilities; its denies and allows, each with its source path and blob, the ceiling's citing its `job_config` row; and the ceiling's network grant and credential targets. The plane and the runner read the policy from this blob, which is the only pinned form of the grants.
 
@@ -225,6 +247,8 @@ Phase 9 of the loader keeps its checks on the definitions, `CapabilityBeyondCeil
 **Status** (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870)).
 
 **Invariant.** `Policy::decide` decides every tool call before it runs, except Codex's known-safe commands ([Codex](#codex)).
+
+**What `Policy::decide` is given.** The harness experiments record the tool-name table, the output directories and the credential files (planned, [#1866](https://github.com/mintswarm/mintswarm/issues/1866)), and interception passes them in. It also resolves each path before it asks: made absolute from the worktree root, lexically normalised, then realpath on its longest existing prefix with the rest appended, which gives existing parts the letter case stored on disk. The worktree, the output directories and the credential files are resolved in the same way. A path it cannot resolve is passed as an unreadable input, which is denied.
 
 **The hook.** A `PreToolUse` hook for Claude Code, or the approval handler for Codex, runs `mintswarm-runner tool permission-hook --job <id> --step <step> --socket <runner dir>/run/tools.sock`. It calls the daemon method `DecidePermission`, and returns `allow`, `deny` with the trace, or `ask`. An unreachable socket means `deny`. The daemon methods and the suspension's wire messages are defined in [The runner protocol](runner-protocol.md#permission-requests). The hook and the methods' behaviour are planned ([#1870](https://github.com/mintswarm/mintswarm/issues/1870)); until then the methods answer `UNIMPLEMENTED` ([The job tools service](job-tools.md#the-methods)).
 

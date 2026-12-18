@@ -1,6 +1,7 @@
 //! The `schemas` task: `api/schemas/fact.schema.json`, generated from `domain::facts::Fact`,
-//! and the tenet, glossary and pipeline schemas (`definitions` and `pipeline-pack`, from
-//! `domain::pipeline`) that `mintswarm_tenets::schemas::all` lists.
+//! and the tenet, glossary, pipeline (`definitions` and `pipeline-pack`, from
+//! `domain::pipeline`) and permission schemas (`ceiling`, `rule` and `policy`, from
+//! `domain::permissions`) that `mintswarm_tenets::schemas::all` lists.
 //!
 //! schemars derives the schema with every subschema inlined; this module then reduces it to the
 //! keyword subset the Python validator reads (`type`, `enum`, `const`, `required`,
@@ -371,21 +372,24 @@ mod tests {
                 .join("schemas/tenets/v1/manifest.schema.yaml")
                 .is_file()
         );
-        for name in PIPELINE_SCHEMAS {
+        for name in DOCUMENT_SCHEMAS {
             assert!(root.path().join(name).is_file(), "{name}");
         }
         assert!(!root.path().join("api").exists());
     }
 
-    /// The pipeline schemas, relative to the `--api` directory.
-    const PIPELINE_SCHEMAS: [&str; 2] = [
+    /// The pipeline and permission schemas, relative to the `--api` directory.
+    const DOCUMENT_SCHEMAS: [&str; 5] = [
         "schemas/pipeline/v1/definitions.schema.yaml",
         "schemas/pipeline/v1/pipeline-pack.schema.yaml",
+        "schemas/permissions/v1/ceiling.schema.yaml",
+        "schemas/permissions/v1/rule.schema.yaml",
+        "schemas/permissions/v1/policy.schema.yaml",
     ];
 
     #[test]
-    fn check_reports_pipeline_schema_drift() {
-        for name in PIPELINE_SCHEMAS {
+    fn check_reports_document_schema_drift() {
+        for name in DOCUMENT_SCHEMAS {
             let root = tempfile::tempdir().unwrap();
             write(root.path()).unwrap();
             check_schemas(root.path()).unwrap();

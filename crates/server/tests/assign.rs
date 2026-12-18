@@ -2,8 +2,8 @@
 //! owner, found up the parent chain for a bot-filed issue, for every owner reason; skips an owner
 //! already assigned; refuses `pr` and `merge` before any request; assigns an unowned issue's root
 //! code owners from CODEOWNERS at `--base`, refuses a `--base` that is not a full commit id, and
-//! fails on an unowned issue with no `--base` or no root code owners, and on a login GitHub
-//! drops. `release` removes the assignments the keeper or the bee made and
+//! fails on an unowned issue with no `--base`, a `--base` GitHub does not show, or no root code
+//! owners, and on a login GitHub drops. `release` removes the assignments the keeper or the bee made and
 //! keeps those a person made, whatever the reason. Every request goes with the keeper's minted
 //! token, an inherited `MSW_TOKEN` is ignored, a keeper config that is the bee's is refused, and
 //! no secret leaks.
@@ -811,4 +811,96 @@ async fn a_base_that_is_not_a_full_commit_id_is_refused_with_no_request() {
             outcome.requests
         );
     }
+}
+
+const NOT_FOUND: &str = r#"{"message": "Not Found"}"#;
+
+/// Scripts an unowned issue 7, the bee's with no parent, and the read mint, up to the first
+/// CODEOWNERS read.
+fn script_unowned_reads(server: &Responder) {
+    script_issue(server, &bee_login());
+    server.reply(404, NOT_FOUND);
+    script_mint(server, KEEPER_TOKEN);
+}
+
+#[tokio::test]
+async fn an_unowned_issue_at_a_base_github_does_not_show_fails_naming_it() {
+    let home = home();
+    let server = Responder::start().await;
+    script_unowned_reads(&server);
+    // The first CODEOWNERS path is missing, and so is the commit.
+    server.reply(404, NOT_FOUND);
+    server.reply(404, NOT_FOUND);
+    let outcome = run_at(
+        &home,
+        &server,
+        Action::Assign,
+        AssignmentReason::Plan,
+        &[],
+        Some(BASE),
+    )
+    .await;
+    assert_failed(&outcome, Action::Assign, FAILED, "unknown base");
+    assert!(outcome.stderr.contains(BASE), "{:?}", outcome.stderr);
+    assert!(
+        !outcome.stderr.contains("root code owners"),
+        "{:?}",
+        outcome.stderr
+    );
+    assert!(
+        posts(&outcome.requests).is_empty(),
+        "{:?}",
+        outcome.requests
+    );
+    let commit = format!("/repos/octo/widgets/commits/{BASE}");
+    assert!(
+        outcome
+            .requests
+            .iter()
+            .any(|request| request.path == commit),
+        "{:?}",
+        outcome.requests
+    );
+}
+
+#[tokio::test]
+async fn an_unowned_issue_at_a_known_base_without_codeowners_keeps_its_line() {
+    let home = home();
+    let server = Responder::start().await;
+    script_unowned_reads(&server);
+    // Each CODEOWNERS path is missing at a commit GitHub shows.
+    for _ in 0..3 {
+        server.reply(404, NOT_FOUND);
+        server.reply(200, format!(r#"{{"sha": "{BASE}"}}"#));
+    }
+    let outcome = run_at(
+        &home,
+        &server,
+        Action::Assign,
+        AssignmentReason::Plan,
+        &[],
+        Some(BASE),
+    )
+    .await;
+    assert_failed(&outcome, Action::Assign, FAILED, "no CODEOWNERS");
+    assert!(
+        outcome
+            .stderr
+            .contains("CODEOWNERS at --base names no root code owners"),
+        "{:?}",
+        outcome.stderr
+    );
+    let reads: Vec<&str> = outcome
+        .requests
+        .iter()
+        .filter(|request| request.path.contains("/contents/"))
+        .map(|request| request.path.as_str())
+        .collect();
+    assert_eq!(reads.len(), 3, "{reads:?}");
+    assert!(reads.iter().all(|path| path.contains(BASE)), "{reads:?}");
+    assert!(
+        posts(&outcome.requests).is_empty(),
+        "{:?}",
+        outcome.requests
+    );
 }

@@ -123,7 +123,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-pub use mintswarm_domain::records::{Mode, ReviewCaps};
+pub use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
 
 use mintswarm_domain::field::{
     FieldMap, FieldMapError, FieldMapSpec, FieldSource, LabelPattern, OptionSpec, SourceSpec,
@@ -164,28 +164,13 @@ pub enum DependencyReview {
     Off,
 }
 
-/// `pipeline.clear`: the lowest finding severity that must be cleared before a PR is
-/// ready, as the dogfood readiness check's `review_config` accepts it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ReviewClear {
-    /// Only blockers.
-    Blocker,
-    /// Blockers and majors; the default.
-    Major,
-    /// Everything but nits.
-    Minor,
-    /// Every finding.
-    Nit,
-}
-
-impl ReviewClear {
-    const NAMES: [(&'static str, ReviewClear); 4] = [
-        ("blocker", ReviewClear::Blocker),
-        ("major", ReviewClear::Major),
-        ("minor", ReviewClear::Minor),
-        ("nit", ReviewClear::Nit),
-    ];
-}
+/// `pipeline.clear`'s names, as the dogfood readiness check's `review_config` accepts them.
+const REVIEW_CLEAR_NAMES: [(&str, ReviewClear); 4] = [
+    ("blocker", ReviewClear::Blocker),
+    ("major", ReviewClear::Major),
+    ("minor", ReviewClear::Minor),
+    ("nit", ReviewClear::Nit),
+];
 
 /// The components and paths whose match sends a plan or a change to a human.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2122,7 +2107,7 @@ fn check_review_at<'a>(
         Some(value) => value
             .as_str()
             .and_then(|name| {
-                ReviewClear::NAMES
+                REVIEW_CLEAR_NAMES
                     .iter()
                     .find(|(known, _)| *known == name)
                     .map(|(_, clear)| *clear)

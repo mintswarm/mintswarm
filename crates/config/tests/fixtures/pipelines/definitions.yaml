@@ -179,6 +179,7 @@ actions:
     impl:
       kind: human
       who: { action: $param.action }              # tracker.actions.<action>
+      approves: [approve]
       prompt: |
         This waits for your approval: {$in.subject}
     inputs:
@@ -203,6 +204,7 @@ actions:
     impl:
       kind: human
       who: { action: approve_pr }                 # CODEOWNERS for the change
+      approves: [approve]
       prompt: |
         The PR is ready for your review.
     inputs: { candidate: candidate }

@@ -358,6 +358,55 @@ pub(super) const PENDING: &str = "SELECT event_id, pipeline, trigger_kind, event
      WHERE project_id = $1::text AND subject_kind = $2::text \
      AND subject_number = $3::bigint AND group_name = $4::text ORDER BY event_id";
 
+/// Whether project `$1` exists.
+pub(super) const LOG_PROJECT: &str =
+    "SELECT EXISTS (SELECT 1 FROM mintswarm.projects WHERE project_id = $1::text)";
+
+/// A page of the review log of project `$1` (design #1893, §4.4 and §6), newest first, with one
+/// row more than the page holds when `$8` is the page size plus one. An entry is a revision
+/// with a job whose data kind is `review_result` or `gate_report`, or `approval_record` made at
+/// a review cap and referring to the review. The data kinds are written as literals, so that the
+/// partial index `run_revisions_log` applies.
+///
+/// The filters: `$2` the issue or null, `$3` the data kinds kept, `$4` the judged kinds or none
+/// for all, `$5` passing or failing rounds or null, `$6` recorded after this many whole
+/// microseconds since the Unix epoch or null, and `$7` the cursor: only ids below it, or null.
+///
+/// Each row: the id, the issue, the run, the pipeline, the call path, the data kind, the kind
+/// and revision judged, the job, the attempt, the time recorded, the summary, the document's
+/// kind and sha256, the review referred to, the round, and the answering address revision's
+/// kind and sha256. The round counts the revisions of the same run, call path and output up to
+/// the entry's id, or, for a cap decision, up to its review's. The answering revision is the
+/// newest `address_data` revision with a job that refers to a review entry.
+pub(super) const REVIEW_LOG: &str = "SELECT v.revision_id, r.issue, v.run_id, r.pipeline, \
+     v.call_path, v.data_kind, v.judged_kind, v.judged_revision, v.job_id, v.attempt, \
+     v.recorded_at, v.summary::text, v.kind, v.sha256, v.refers_to, \
+     (SELECT count(*) FROM mintswarm.run_revisions c \
+     WHERE c.run_id = n.run_id AND c.call_path = n.call_path AND c.output = n.output \
+     AND c.revision_id <= n.revision_id), \
+     a.kind, a.sha256 \
+     FROM mintswarm.run_revisions v \
+     JOIN mintswarm.pipeline_runs r ON r.run_id = v.run_id \
+     JOIN mintswarm.run_revisions n ON n.revision_id = \
+     CASE WHEN v.data_kind = 'approval_record' THEN v.refers_to ELSE v.revision_id END \
+     LEFT JOIN LATERAL (SELECT x.kind, x.sha256 FROM mintswarm.run_revisions x \
+     WHERE x.refers_to = v.revision_id AND x.job_id IS NOT NULL \
+     AND x.data_kind = 'address_data' \
+     ORDER BY x.revision_id DESC LIMIT 1) a ON v.data_kind = 'review_result' \
+     WHERE v.data_kind IN ('review_result', 'gate_report', 'approval_record') \
+     AND v.job_id IS NOT NULL \
+     AND (v.data_kind <> 'approval_record' OR (v.at_review_cap AND v.refers_to IS NOT NULL)) \
+     AND r.project_id = $1::text \
+     AND ($2::bigint IS NULL OR r.issue = $2::bigint) \
+     AND v.data_kind = ANY($3::text[]) \
+     AND (cardinality($4::text[]) = 0 OR v.judged_kind = ANY($4::text[])) \
+     AND ($5::boolean IS NULL OR (v.data_kind <> 'approval_record' \
+     AND (v.summary->>'verdict' IN ('pass', 'passed')) = $5::boolean)) \
+     AND ($6::bigint IS NULL \
+     OR v.recorded_at > timestamptz 'epoch' + $6::bigint * interval '1 microsecond') \
+     AND ($7::uuid IS NULL OR v.revision_id < $7::uuid) \
+     ORDER BY v.revision_id DESC LIMIT $8::bigint";
+
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 const ALL: &[&str] = &[
@@ -387,6 +436,8 @@ const ALL: &[&str] = &[
     ADMITTED,
     OWNER,
     PENDING,
+    LOG_PROJECT,
+    REVIEW_LOG,
 ];
 
 #[cfg(test)]

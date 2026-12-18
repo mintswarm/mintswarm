@@ -161,7 +161,13 @@ impl SenderClasses for ProjectSenders {
 /// `text` as untrusted text: cut at the last UTF-8 boundary at or below [`BODY_LIMIT`] bytes
 /// when it is longer, with `original_length` its byte length, saturating at `u32::MAX`.
 pub fn untrusted(text: &str) -> v1::UntrustedText {
-    let mut end = text.len().min(BODY_LIMIT);
+    untrusted_within(text, BODY_LIMIT)
+}
+
+/// `text` as untrusted text cut at the last UTF-8 boundary at or below `limit` bytes when it is
+/// longer, with `original_length` its byte length, saturating at `u32::MAX`.
+pub(crate) fn untrusted_within(text: &str, limit: usize) -> v1::UntrustedText {
+    let mut end = text.len().min(limit);
     while !text.is_char_boundary(end) {
         end -= 1;
     }

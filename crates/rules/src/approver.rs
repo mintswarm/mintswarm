@@ -16,6 +16,8 @@
 //! - [`root_owners`]: the root code owners, whom the waits of an unowned issue are assigned to.
 //! - [`cover`]: whether the non-bot approvers with write access satisfy every approval group
 //!   of a pull request's changed paths.
+//! - [`covering_set`]: the user code owners to request review from, chosen so that every
+//!   approval group a user can cover has one of them, and none can be dropped.
 //!
 //! Logins are compared without regard to ASCII case. Nothing here reads the tracker; the
 //! caller supplies every read.
@@ -322,6 +324,101 @@ pub fn cover(
         covered: !groups.is_empty() && status.open.is_empty(),
         satisfied: status.satisfied,
         open: status.open,
+    }
+}
+
+/// The reviewers [`covering_set`] chose, and the groups they leave uncovered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoveringSet {
+    /// The chosen logins, sorted by their lower-case form, each spelt as the first group that
+    /// names it spells it.
+    pub chosen: Vec<Login>,
+    /// The indices of the groups no chosen login covers, in group order: those whose user code
+    /// owners are all bots or not `eligible`, or that only teams or e-mail owners own, and the
+    /// unowned group when nobody is chosen.
+    pub uncovered: Vec<usize>,
+}
+
+/// The covering set of `groups`: user code owners chosen so that every group a user can cover
+/// has one of them, and none can be dropped without leaving such a group uncovered.
+///
+/// The candidates of a group are its [`Owner::User`] logins that are not bots and that
+/// `eligible` accepts, compared without regard to ASCII case. Groups with the same candidates
+/// count once. The choice is greedy: the candidate in the most groups still open, ties to the
+/// lowest lower-case login, until none is open. The picks are then gone through in order, and
+/// each one whose groups are all covered by the other picks still kept is dropped. The unowned
+/// group is covered by anyone chosen, since everyone chosen may approve it.
+///
+/// The set is irredundant, not always the smallest: in rare overlaps a smaller one exists.
+pub fn covering_set(groups: &[ApprovalGroup], eligible: impl Fn(&Login) -> bool) -> CoveringSet {
+    let mut candidates: Vec<Login> = Vec::new();
+    let mut sets: Vec<BTreeSet<usize>> = Vec::new();
+    let mut uncovered = Vec::new();
+    let mut unowned = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
+        let approval::Eligibility::Owners(owners) = &group.eligible else {
+            unowned.push(index);
+            continue;
+        };
+        let mut set = BTreeSet::new();
+        for owner in owners {
+            let Owner::User(login) = owner else {
+                continue;
+            };
+            if is_bot(&login.0, None) || !eligible(login) {
+                continue;
+            }
+            let at = match candidates
+                .iter()
+                .position(|seen| seen.0.eq_ignore_ascii_case(&login.0))
+            {
+                Some(at) => at,
+                None => {
+                    candidates.push(login.clone());
+                    candidates.len() - 1
+                }
+            };
+            set.insert(at);
+        }
+        if set.is_empty() {
+            uncovered.push(index);
+        } else if !sets.contains(&set) {
+            sets.push(set);
+        }
+    }
+    let lower = |at: &usize| candidates[*at].0.to_ascii_lowercase();
+    let mut open: Vec<&BTreeSet<usize>> = sets.iter().collect();
+    let mut picks: Vec<usize> = Vec::new();
+    while !open.is_empty() {
+        let best = (0..candidates.len())
+            .map(|at| (open.iter().filter(|set| set.contains(&at)).count(), at))
+            .filter(|(count, _)| *count > 0)
+            .max_by(|(a, at_a), (b, at_b)| a.cmp(b).then_with(|| lower(at_b).cmp(&lower(at_a))));
+        let Some((_, at)) = best else {
+            break;
+        };
+        picks.push(at);
+        open.retain(|set| !set.contains(&at));
+    }
+    let mut kept = picks.clone();
+    for pick in picks {
+        let others: Vec<usize> = kept.iter().copied().filter(|at| *at != pick).collect();
+        let redundant = sets
+            .iter()
+            .filter(|set| set.contains(&pick))
+            .all(|set| others.iter().any(|at| set.contains(at)));
+        if redundant {
+            kept = others;
+        }
+    }
+    kept.sort_by_key(lower);
+    if kept.is_empty() {
+        uncovered.extend(unowned);
+        uncovered.sort_unstable();
+    }
+    CoveringSet {
+        chosen: kept.iter().map(|at| candidates[*at].clone()).collect(),
+        uncovered,
     }
 }
 
