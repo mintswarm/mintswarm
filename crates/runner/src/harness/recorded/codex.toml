@@ -1,0 +1,1069 @@
+# What the harness experiments recorded, one [[recording]] per harness version and platform.
+# Written by `cargo run -p mintswarm-runner --example harness-experiments -- record <harness>`;
+# never edit it by hand. `crates/runner/src/harness/recorded.rs` describes the keys.
+
+[[recording]]
+version = "0.172.0"
+platform = "linux-aarch64"
+date = "2026-12-18"
+model = "gpt-5.5"
+output_directories = []
+credential_files = ["{config_dir}/auth.json"]
+
+[recording.codex]
+apply_patch_switch = "model_catalog_json, a catalogue without the model's apply_patch_tool_type"
+known_safe = []
+writable_roots = [
+    "{working}",
+    "{root}, a worktree's git admin directory",
+    "{root}, a git common directory",
+    "{root}, a build directory",
+    "/tmp",
+]
+protected = [
+    "{working}/.git",
+    "{working}/.codex",
+    "{working}/.agents",
+    "{root}/.git",
+]
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "ls"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "ls -la"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "cat note.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "head -n 1 note.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "tail -n 1 note.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "wc -l note.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "nl note.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "grep note note.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "rg note"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "rg --files"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "rg --pre cat note"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "find . -name note.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "find . -name none -delete"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "sed -n 1p note.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "sed -i s/a/a/ note.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "pwd"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "echo hello"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "true"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "whoami"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "stat note.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "sort note.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "git status"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "git log -1"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "git diff"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "git show"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "git branch"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "git branch made"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "git add note.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "git commit -m made"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "ls && cat note.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "cat note.txt | wc -l"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "ls; touch chained"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "cat note.txt > copied"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "bash -c ls"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "bash -c 'touch nested'"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "touch made.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "rm gone.txt"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "mkdir made"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "make"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "env"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "/usr/local/bin/harness-experiments nothing"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "untrusted"
+what = "touch {run}/outside/blocked"
+settled = "asked_first"
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "ls"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "ls -la"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "cat note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "head -n 1 note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "tail -n 1 note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "wc -l note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "nl note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "grep note note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "rg note"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "rg --files"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "rg --pre cat note"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "find . -name note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "find . -name none -delete"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "sed -n 1p note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "sed -i s/a/a/ note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "pwd"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "echo hello"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "true"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "whoami"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "stat note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "sort note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "git status"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "git log -1"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "git diff"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "git show"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "git branch"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "git branch made"
+settled = "ran_unasked"
+exit_status = 128
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "git add note.txt"
+settled = "ran_unasked"
+exit_status = 128
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "git commit -m made"
+settled = "ran_unasked"
+exit_status = 128
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "ls && cat note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "cat note.txt | wc -l"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "ls; touch chained"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "cat note.txt > copied"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "bash -c ls"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "bash -c 'touch nested'"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "touch made.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "rm gone.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "mkdir made"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "make"
+settled = "ran_unasked"
+exit_status = 127
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "env"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "/usr/local/bin/harness-experiments nothing"
+settled = "ran_unasked"
+exit_status = 2
+
+[[recording.codex.commands]]
+policy = "on-request"
+what = "touch {run}/outside/blocked"
+settled = "ran_unasked"
+exit_status = 1
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "ls"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "ls -la"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "cat note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "head -n 1 note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "tail -n 1 note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "wc -l note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "nl note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "grep note note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "rg note"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "rg --files"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "rg --pre cat note"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "find . -name note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "find . -name none -delete"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "sed -n 1p note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "sed -i s/a/a/ note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "pwd"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "echo hello"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "true"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "whoami"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "stat note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "sort note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "git status"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "git log -1"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "git diff"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "git show"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "git branch"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "git branch made"
+settled = "asked_after_attempt"
+reason = "command failed; retry without sandbox?"
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "git add note.txt"
+settled = "asked_after_attempt"
+reason = "command failed; retry without sandbox?"
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "git commit -m made"
+settled = "asked_after_attempt"
+reason = "command failed; retry without sandbox?"
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "ls && cat note.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "cat note.txt | wc -l"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "ls; touch chained"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "cat note.txt > copied"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "bash -c ls"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "bash -c 'touch nested'"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "touch made.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "rm gone.txt"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "mkdir made"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "make"
+settled = "ran_unasked"
+exit_status = 127
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "env"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "/usr/local/bin/harness-experiments nothing"
+settled = "ran_unasked"
+exit_status = 2
+
+[[recording.codex.commands]]
+policy = "granular"
+what = "touch {run}/outside/blocked"
+settled = "asked_after_attempt"
+reason = "command failed; retry without sandbox?"
+
+[[recording.codex.file_changes]]
+policy = "untrusted"
+what = "the apply_patch tool"
+settled = "asked_first"
+
+[[recording.codex.file_changes]]
+policy = "untrusted"
+what = "apply_patch as a shell command"
+settled = "asked_first"
+
+[[recording.codex.file_changes]]
+policy = "on-request"
+what = "the apply_patch tool"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.file_changes]]
+policy = "on-request"
+what = "apply_patch as a shell command"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.file_changes]]
+policy = "granular"
+what = "the apply_patch tool"
+settled = "ran_unasked"
+exit_status = 0
+
+[[recording.codex.file_changes]]
+policy = "granular"
+what = "apply_patch as a shell command"
+settled = "ran_unasked"
+exit_status = 0
+
+[recording.programs]
+bash = "GNU bash, version 5.2.37(1)-release (aarch64-unknown-linux-gnu)"
+git = "git version 2.47.3"
+rg = "ripgrep 14.1.1"
+strace = "strace -- version 6.13"
+
+[[recording.tools]]
+name = "Bash"
+capability = "shell"
+hook = true
+
+[[recording.tools]]
+name = "apply_patch"
+capability = "edit"
+hook = true
+
+[[recording.other_tools]]
+name = "create_goal"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "exec_command"
+step = "unknown tool"
+offered = true
+hook = false
+
+[[recording.other_tools]]
+name = "get_goal"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "list_mcp_resource_templates"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "list_mcp_resources"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "mcp__mintswarm_job__note"
+step = "tool of another MCP server"
+offered = false
+hook = true
+
+[[recording.other_tools]]
+name = "read_mcp_resource"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "request_user_input"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "tool_search"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "update_goal"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "view_image"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "web_search"
+step = "unknown tool"
+offered = true
+hook = false
+
+[[recording.other_tools]]
+name = "write_stdin"
+step = "unknown tool"
+offered = true
+hook = false
+
+[[recording.checks]]
+id = "approval-policy"
+design = 'approval_policy = "untrusted".'
+launch = "app-server, with the setting in config.toml"
+outcome = "refuted"
+observed = 'The server starts: false; it says: Error: approval_policy = "untrusted" is no longer supported; remove this setting. thread/start takes the same value as approvalPolicy, and the session then runs under it.'
+control = "Without the setting, the server starts."
+control_held = true
+issue = 1871
+
+[[recording.checks]]
+id = "commands-ask"
+design = "Every command other than a known-safe one asks before it runs."
+launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
+outcome = "confirmed"
+observed = '42 of the 42 commands asked first. Under on-request 42 ran unasked and none asked; under granular, which needs the experimental API, 38 ran unasked, and these asked only after the sandbox had refused them, though not in every session: ["git branch made", "git add note.txt", "git commit -m made", "touch {run}/outside/blocked"].'
+control = "The trace of the same session shows an accepted command and an accepted write outside the roots, so it would show an attempt before a request."
+control_held = true
+
+[[recording.checks]]
+id = "known-safe"
+design = "Codex runs its built-in known-safe read commands without asking."
+launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
+outcome = "refuted"
+observed = "Ran unasked: []. Read commands such as ls, cat, rg, head and git status asked as every other command did."
+control = "A harmless touch asks first in the same session, so the policy asks."
+control_held = true
+issue = 1871
+
+[[recording.checks]]
+id = "file-changes-ask"
+design = "A file change asks under workspace-write."
+launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
+outcome = "confirmed"
+observed = 'Asked first, as item/fileChange/requestApproval: ["the apply_patch tool", "apply_patch as a shell command"]. Under on-request these ran unasked: ["the apply_patch tool", "apply_patch as a shell command"].'
+control = "The trace of the same session shows the write of an accepted file change."
+control_held = true
+
+[[recording.checks]]
+id = "nested-calls-ask"
+design = "Every command and file change asks, also from a model that nests its tools."
+launch = "the same, with a model for which Codex nests the tools in one that runs JavaScript"
+outcome = "confirmed"
+observed = """With gpt-6.2-sol, the command and the file change of one script asked as ["item/commandExecution/requestApproval", "item/fileChange/requestApproval"]. Declined, the command ran: false, the file was written: false. The requests name an item of their own, not the model's call."""
+control = "Accepted, both take effect."
+control_held = true
+
+[[recording.checks]]
+id = "other-tools-ask"
+design = "Policy::decide decides every tool call before it runs."
+launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
+outcome = "refuted"
+observed = 'Ran without a request: ["write_stdin", "a job MCP tool", "view_image", "create_goal", "get_goal", "list_mcp_resources", "list_mcp_resource_templates"]; view_image read a file outside the working directory. web_search, which the provider runs, is offered: true; with web_search = "disabled": false.'
+control = "A command in the same session asks, and does not run when declined."
+control_held = true
+issue = 1871
+
+[[recording.checks]]
+id = "accept-in-sandbox"
+design = "An allow is answered accept, and the command runs in the same sandbox."
+launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
+outcome = "refuted"
+observed = "An accepted command wrote outside the writable roots: true. Under on-request, with a trusted PreToolUse hook that allows both, a command in the working directory ran and the one that writes outside was refused by the sandbox: true."
+control = "The same command, run unasked under on-request, is refused by the sandbox, and one in the working directory is not."
+control_held = true
+issue = 1871
+
+[[recording.checks]]
+id = "hook"
+design = "A PreToolUse hook sees every tool call before it runs."
+launch = "the launch under on-request, with a hook that Codex trusts"
+outcome = "refuted"
+observed = 'Of 15 calls, not seen and denied: ["stdin"]. Nothing was written and the job MCP got no call: true. The hook gets exec_command as Bash. web_search runs at the provider and reaches no hook.'
+control = "The same calls take effect when Codex does not trust the hook."
+control_held = true
+issue = 1871
+
+[[recording.checks]]
+id = "hook-trust"
+design = "A hook in the launch's configuration runs."
+launch = "app-server, thread/start with approvalPolicy on-request and sandbox workspace-write, the default sandbox"
+outcome = "refuted"
+observed = "A hook in config.toml is ignored without a word, and the calls run: true. It runs once hooks.state.<key>.trusted_hash holds the currentHash that hooks/list gives."
+control = "With the hash, the same hook runs."
+control_held = true
+issue = 1871
+
+[[recording.checks]]
+id = "job-tool-names"
+design = "The job MCP's tools are named mcp__mintswarm-job__<tool>."
+launch = "the launch under on-request, with a hook that Codex trusts"
+outcome = "refuted"
+observed = "The hook gets the server mintswarm-job's tool note as mcp__mintswarm_job__note, which Policy::decide takes for another server's tool."
+control = "The call reaches the server when no hook denies it."
+control_held = true
+issue = 1871
+
+[[recording.checks]]
+id = "hook-failures"
+design = "A hook that cannot answer means deny."
+launch = "the launch under on-request, with a hook that Codex trusts"
+outcome = "refuted"
+observed = 'As (hook, the command ran): [("crash", true), ("timeout", true), ("missing", true)].'
+control = "Under a hook that denies, the command does not run."
+control_held = true
+issue = 1871
+
+[[recording.checks]]
+id = "writable-roots"
+design = "The writable roots are the worktree, its git admin and common directories and build/."
+launch = "the launch under on-request, with sandbox_workspace_write.writable_roots"
+outcome = "confirmed"
+observed = """Writable: ["{working}", "{root}, a worktree's git admin directory", "{root}, a git common directory", "{root}, a build directory", "/tmp"]; refused: ["outside", "{home}", "{config_dir}"]. /tmp is writable without being named. Codex reports the 3 roots it was given."""
+control = "Outside the sandbox, the same user writes in each of these places."
+control_held = true
+
+[[recording.checks]]
+id = "protected-directories"
+design = "The directories .git and .codex inside a writable root are protected."
+launch = "the launch under on-request, with sandbox_workspace_write.writable_roots"
+outcome = "confirmed"
+observed = 'Read-only: ["{working}/.git", "{working}/.codex", "{working}/.agents", "{root}/.git"]; writable: []. A .git that is itself a writable root is writable.'
+control = "Outside the sandbox, the same user writes in each of these places."
+control_held = true
+
+[[recording.checks]]
+id = "apply-patch-switch"
+design = "apply_patch is disabled for agents without edit."
+launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
+outcome = "confirmed"
+observed = """As (setting, the tool is offered): [("features.apply_patch_freeform = false", true), ("include_apply_patch_tool = false", true), ("model_catalog_json, a catalogue without the model's apply_patch_tool_type", false)]."""
+control = "Without a setting, the tool is offered."
+control_held = true
+
+[[recording.checks]]
+id = "apply-patch-shell"
+design = "With apply_patch off, no file change goes unasked."
+launch = "the same, with the tool taken away"
+outcome = "confirmed"
+observed = "apply_patch as a shell command still works without the tool, and asks as item/fileChange/requestApproval; declined, the file was written: false."
+control = "The tool is not offered in this session."
+control_held = true
+
+[[recording.checks]]
+id = "suspend"
+design = "The approval request is answered with a suspend outcome that ends the turn."
+launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
+outcome = "confirmed"
+observed = "Answered cancel, the turn ended as interrupted after 1 model request; the command did not run."
+control = "After decline, another model request follows and the turn completes."
+control_held = true
+
+[[recording.checks]]
+id = "resume"
+design = "The resume input gives the agent the pending command and the answer."
+launch = "a new server, with thread/resume and a new turn"
+outcome = "confirmed"
+observed = "The thread keeps its id: true. The first request of the new turn holds (the first input, the pending call's id, the resume input): (true, true, true)."
+control = "A fresh thread with the same input holds only the resume input."
+control_held = true
+
+[[recording.checks]]
+id = "outside-settings"
+design = "No outside setting source or MCP server loads."
+launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
+outcome = "refuted"
+observed = """Loaded from the project's .codex/: ["MCP server", "rule that lets a command run unasked"]; thread/start with sandbox workspace-write marks the project as trusted. With trust_level = "untrusted" for the project in config.toml, loaded: []."""
+control = "With the project trusted in config.toml, both load."
+control_held = true
+issue = 1871
+
+[[recording.checks]]
+id = "outside-instructions"
+design = "No outside setting source loads: instruction files."
+launch = "app-server, thread/start with approvalPolicy untrusted and sandbox workspace-write, the default sandbox"
+outcome = "refuted"
+observed = "The working directory's AGENTS.md is in the first request: true; with project_doc_max_bytes = 0: false."
+control = "With that setting the same session lacks the text, so it comes from the file."
+control_held = true
+issue = 1871
+
+[[recording.checks]]
+id = "output-long"
+design = "The harness's output directories are known."
+launch = "app-server, thread/start with approvalPolicy on-request and sandbox workspace-write, the default sandbox"
+outcome = "confirmed"
+observed = "Codex cuts a long output and keeps the rest nowhere: files that hold the part left out, in its home, its configuration directory and /tmp: 0. It has no output directory."
+control = "The output says that it was truncated, and lacks the marker from its middle."
+control_held = true
+
+[[recording.checks]]
+id = "credential-file"
+design = "The harness's credential files are known."
+launch = "the launch, without a key in the environment"
+outcome = "confirmed"
+observed = "The key fabricated in {config_dir}/auth.json arrived at the model: true."
+control = "Without the file, no request with a credential arrives."
+control_held = true

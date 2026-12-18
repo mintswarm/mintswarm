@@ -2,6 +2,8 @@
 //! precedence, reads from the trusted store only, and the agent a settings document names, through
 //! the repository's view of the project config.
 
+mod recorded;
+
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
