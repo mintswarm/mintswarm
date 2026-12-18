@@ -1054,7 +1054,8 @@ msw_as_keeper() {
     "$@"
 }
 # msw_server ARGS: `mintswarm-server ARGS`, logged and echoed. `assign` prints the owner's login
-# and `release` nothing, neither printing merge lines; `approvals commands KIND` prints a stand-in
+# and `release` nothing; `request-review` prints the requested login `owner` and exits
+# $MSW_STUB_REVIEW (0 when unset); neither printing merge lines; `approvals commands KIND` prints a stand-in
 # Commands section. For `tool land`, $MSW_STUB_LAND 0
 # (the default) merges, printing the merge lines with `closes: #1`, and anything else refuses with
 # that exit code. With `--judged`, the keeper's approval lines come first, also before a refusal
@@ -1068,6 +1069,10 @@ msw_server() {
         return
         ;;
     release) return ;;
+    request-review)
+        echo owner
+        return "${MSW_STUB_REVIEW:-0}"
+        ;;
     check-run)
         # one JSON line per post in $MSW_STUB/checks.jsonl: the arguments and the summary, text
         # and annotations files' contents; exits $MSW_STUB_CHECK (0 by default)
@@ -1364,7 +1369,6 @@ STUBS += f"STUB_RECORD='{RECORD}'\n"
 FAKE_GITHUB = {
     "assign-approvers.py": "import sys\n\n\ndef bee_login():\n    return 'bee'\n\n\n"
     "if __name__ == '__main__':\n    print('owner' if sys.argv[1] == 'assign' else 'released')\n",
-    "request-review.py": "import sys\n\nprint('review requested', *sys.argv[1:])\n",
     "ancestor-decisions.py": "BEE_CUTOVER = '2026-01-01T00:00:00Z'\n\n\ndef keeper_login():\n    return 'keeper'\n",
     # `msw-state.py short-title read ANALYSIS` in its documented form: `short title: NAME` from the
     # frontmatter's `short_title: NAME` line and exit 0, or exit 1 when the frontmatter has none.
@@ -1997,18 +2001,43 @@ def test_package_request(tmp: Path):
 
 
 def test_pr_ready(tmp: Path):
-    repo, _, stub = stubbed(tmp)
-    script = repo / ".claude" / "skills" / "msw-pr-ready" / "pr-ready.sh"
-    package = write(tmp, "package.md", "## Approval package\n")
-    done, log = stub_run(f'bash "{script}" 1 x "{package}"', stub, tmp)
     want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval", "--stage", "landing"]
     want += ["--stage", "review", "--stage", "address", "--url", "https://example.invalid/comment"]
     want += ["--time", "2026-12-03T10:00:00Z"]
-    ok = done.returncode == 0 and facts(stub) == [want] and log.startswith("comment 5\nready 5\n")
-    ok = ok and log.endswith("state 1 awaiting merge\n")
-    ok = ok and f"as-keeper assign-approvers.py assign 5 pr --base {BASE} --branch mintswarm/1-x\n" in log
-    check("pr-ready posts the package, assigns the code owners as the keeper, then records the request", ok,
-          f"exit {done.returncode}, calls {facts(stub)}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+    request = f"server request-review --repo example/repo 5 --base {BASE}\n"
+    assign = f"as-keeper assign-approvers.py assign 5 pr --base {BASE} --branch mintswarm/1-x\n"
+    for case, env in (
+        ("done", {}),
+        ("partial", {"MSW_STUB_REVIEW": "3"}),
+        ("partial-fact", {"MSW_STUB_REVIEW": "3", "MSW_STUB_FACT_FAIL": "1"}),
+        ("failed", {"MSW_STUB_REVIEW": "1"}),
+    ):
+        sub = tmp / f"pr-ready-{case}"
+        sub.mkdir()
+        repo, _, stub = stubbed(sub)
+        script = repo / ".claude" / "skills" / "msw-pr-ready" / "pr-ready.sh"
+        package = write(sub, "package.md", "## Approval package\n")
+        done, log = stub_run(f'bash "{script}" 1 x "{package}"', stub, sub, **env)
+        calls = facts(stub)
+        started = log.startswith("comment 5\nready 5\n" + request)
+        if case == "done":
+            ok = done.returncode == 0 and calls == [want] and started and log.endswith("state 1 awaiting merge\n")
+            ok = ok and assign in log
+            name = "pr-ready requests review and assigns the code owners as the keeper, then records the request"
+        elif case == "failed":
+            ok = done.returncode == 2 and refused(done) is None and started and assign not in log and calls == []
+            ok = ok and "awaiting merge" not in log
+            name = "pr-ready stops at a failed review request, before the assignment"
+        else:
+            ok = done.returncode == 1 and refused(done) == "review-partial" and started and assign in log
+            ok = ok and log.endswith("state 1 awaiting merge\n")
+            if case == "partial":
+                ok = ok and calls == [want] and "fact not recorded" not in done.stderr
+                name = "pr-ready on a partial review request assigns, writes the state and the fact, then refuses review-partial"
+            else:
+                ok = ok and "fact not recorded:" in done.stderr
+                name = "pr-ready on a partial review request and a failed fact refuses review-partial"
+        check(name, ok, f"exit {done.returncode}, refused {refused(done)}, calls {calls}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
 # The pr_merged fact msw_land records for the stubbed merge at 2026-12-03T14:00:00Z.
