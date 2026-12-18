@@ -234,6 +234,8 @@ pub enum Outcome {
     NoReport,
     /// Codex answered the question for the limits with an error.
     Refused,
+    /// Codex's app server refused the opening message, so it was asked nothing.
+    NotOpened,
     /// Claude Code's output shows a model turn.
     ModelTurn,
     /// The run ended so, without an answer.
@@ -418,6 +420,9 @@ impl fmt::Display for Polled {
             }
             Polled::Asked(Outcome::NoReport) => f.write_str("the answer holds no report"),
             Polled::Asked(Outcome::Refused) => f.write_str("the question was refused"),
+            Polled::Asked(Outcome::NotOpened) => {
+                f.write_str("the app server refused the opening message")
+            }
             Polled::Asked(Outcome::ModelTurn) => {
                 f.write_str("the poll made a model turn; not polling again before a restart")
             }
@@ -500,10 +505,7 @@ async fn keep_polling(
     latest: watch::Sender<Vec<Limit>>,
     mut log: impl Write,
 ) {
-    let name = match harness {
-        Harness::Claude => "claude",
-        Harness::Codex => "codex",
-    };
+    let name = harness.name();
     let mut last = String::new();
     loop {
         let polled = poll(harness, &setup).await;

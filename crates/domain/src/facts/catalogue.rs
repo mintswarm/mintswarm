@@ -95,6 +95,16 @@ value_enum!(
     }
 );
 
+impl Harness {
+    /// The harness's name, as the catalogue spells it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Harness::Claude => "claude",
+            Harness::Codex => "codex",
+        }
+    }
+}
+
 value_enum!(
     /// `mintswarm.trigger`: what started a run.
     Trigger, "snake_case" {

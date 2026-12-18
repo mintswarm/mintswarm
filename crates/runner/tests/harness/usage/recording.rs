@@ -93,8 +93,13 @@ const FREE: &str = "result text message error reason";
 
 /// What a field name holds, in lower case, when it is about money. Neither its size nor that of
 /// the fields inside it is told.
-const MONEY: [&str; 9] = [
+const MONEY: [&str; 14] = [
     "extra_usage",
+    "usd",
+    "cents",
+    "price",
+    "dollar",
+    "currency",
     "extrausage",
     "spend",
     "spent",
@@ -426,6 +431,7 @@ fn outcome_text(outcome: &Outcome) -> String {
         Outcome::Unreadable(rows) => format!("none of the report's {rows} rows is readable"),
         Outcome::NoReport => "no report found".to_owned(),
         Outcome::Refused => "the question was refused".to_owned(),
+        Outcome::NotOpened => "the app server refused the opening message".to_owned(),
         Outcome::ModelTurn => "the poll made a MODEL TURN".to_owned(),
         Outcome::Ended(exit) => format!("the poll {}", exit_text(*exit)),
     }
@@ -1114,7 +1120,11 @@ async fn mcp_servers(setup: &Setup) -> io::Result<&'static str> {
     let outcome = report(Harness::Codex, &setup).await.outcome;
     let is_answered = matches!(
         outcome,
-        Outcome::Read { .. } | Outcome::Unreadable(_) | Outcome::NoReport | Outcome::Refused
+        Outcome::Read { .. }
+            | Outcome::Unreadable(_)
+            | Outcome::NoReport
+            | Outcome::Refused
+            | Outcome::NotOpened
     );
     Ok(if mark.exists() {
         "started"

@@ -894,7 +894,12 @@ async fn a_login_that_is_not_the_expected_one_shows_its_answer() {
 fn in_a_process(world: &World, more: &[(&str, &str)]) -> std::process::Command {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", "records_for_another_test", "--nocapture"])
+        .args([
+            "--ignored",
+            "--exact",
+            "records_for_another_test",
+            "--nocapture",
+        ])
         .env_clear()
         .env("PATH", world.path("bin"))
         .env("HOME", world.path("home"))
@@ -907,18 +912,27 @@ fn in_a_process(world: &World, more: &[(&str, &str)]) -> std::process::Command {
     command
 }
 
-/// The recorder as the example runs it, for [`in_a_process`]; nothing on its own.
+/// The recorder as the example runs it, for [`in_a_process`] only, which runs it with
+/// `--ignored`. It records only when the stand-ins' directory beside `RECORD_INTO` is the whole
+/// `PATH`, so it cannot reach a real CLI.
 #[tokio::test]
+#[ignore = "run by in_a_process, over the stand-ins"]
 async fn records_for_another_test() {
-    let Some(out) = std::env::var_os("RECORD_INTO") else {
+    let Some(out) = std::env::var_os("RECORD_INTO").map(PathBuf::from) else {
         return;
     };
+    let stand_ins = out.parent().map(|world| world.join("bin").into_os_string());
+    assert_eq!(
+        std::env::var_os("PATH"),
+        stand_ins,
+        "PATH is not the stand-ins'"
+    );
     let mut setup = Setup::new(std::env::vars_os().collect());
     setup.stop = Some(stop_on_signals().unwrap());
     if let Some(seconds) = std::env::var_os("RECORD_DEADLINE") {
         setup.deadline = Duration::from_secs(seconds.to_str().unwrap().parse().unwrap());
     }
-    let recorded = record(&setup, HOST, out.as_ref(), &mut std::io::stdout()).await;
+    let recorded = record(&setup, HOST, &out, &mut std::io::stdout()).await;
     println!("recorded: {:?}", recorded.map_err(|error| error.kind()));
 }
 
@@ -1343,6 +1357,11 @@ fn no_amount_of_money_is_told_by_its_size() {
         "amount",
         "spent",
         "acme_cost",
+        "monthly_limit_cents",
+        "unit_price",
+        "total_usd",
+        "dollars",
+        "currency",
     ] {
         records[0][name] = 123_456.into();
     }
@@ -1360,6 +1379,8 @@ fn no_amount_of_money_is_told_by_its_size() {
             "balance number\n",
             "amount number\n",
             "spent number\n",
+            "monthly_limit_cents number\n",
+            "currency number\n",
             "> number\n",
             "duration whole number, 4 digits before the point",
         ],

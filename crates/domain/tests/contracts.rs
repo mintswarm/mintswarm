@@ -1111,3 +1111,13 @@ fn a_stored_limit_without_its_measurement_time_reads_as_none() {
         }
     );
 }
+
+/// A harness's name is the one serde gives it.
+#[test]
+fn a_harness_name_is_its_serde_name() {
+    use mintswarm_domain::facts::catalogue::Harness;
+    for &harness in Harness::ALL {
+        let serde = serde_json::to_value(harness).unwrap();
+        assert_eq!(serde.as_str(), Some(harness.name()), "{harness:?}");
+    }
+}

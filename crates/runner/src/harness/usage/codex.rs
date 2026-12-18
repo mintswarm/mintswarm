@@ -69,6 +69,8 @@ pub(super) enum Step {
 #[derive(Default)]
 pub(super) struct Conversation {
     asked: bool,
+    /// Whether the app server answered the opening message with an error.
+    refused: bool,
     /// The answer to the question, with its `result` or its `error`.
     answer: Option<Value>,
 }
@@ -91,6 +93,7 @@ impl Conversation {
         match message["id"].as_u64() {
             Some(0) if !self.asked => {
                 if message.get("error").is_some_and(|error| !error.is_null()) {
+                    self.refused = true;
                     return Step::Done;
                 }
                 self.asked = true;
@@ -106,6 +109,9 @@ impl Conversation {
 
     /// What came of the exchange, whose run ended with `exit`.
     pub(super) fn outcome(&self, exit: Exit) -> Outcome {
+        if self.refused && exit != Exit::Stopped {
+            return Outcome::NotOpened;
+        }
         let Some(answer) = self.answer.as_ref().filter(|_| exit != Exit::Stopped) else {
             return Outcome::Ended(exit);
         };

@@ -439,14 +439,6 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
     })
 }
 
-/// The name of `harness` in the config, which is its name in the fact catalogue.
-fn harness_name(harness: Harness) -> &'static str {
-    match harness {
-        Harness::Claude => "claude",
-        Harness::Codex => "codex",
-    }
-}
-
 /// The harnesses the `harnesses` mapping at `path` enables, in the catalogue's order.
 fn harnesses(value: &Value, path: &Path) -> Result<Vec<Harness>, Error> {
     let map = value
@@ -457,7 +449,7 @@ fn harnesses(value: &Value, path: &Path) -> Result<Vec<Harness>, Error> {
         let path = path.key(name);
         let index = Harness::ALL
             .iter()
-            .position(|&harness| harness_name(harness) == name)
+            .position(|&harness| harness.name() == name)
             .ok_or_else(|| Error::schema(&path, "unknown key"))?;
         match settings {
             Value::Null => {}

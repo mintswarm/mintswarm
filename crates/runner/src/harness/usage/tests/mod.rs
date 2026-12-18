@@ -912,7 +912,9 @@ async fn an_app_server_that_gives_no_limits_is_a_failure() {
         while read -r line; do echo "$line" >> "$dir/unexpected"; done; exit 0"#,
     );
     let refused = report(Harness::Codex, &setup).await.outcome;
-    assert_eq!(refused, Outcome::Ended(Exit::Status(Some(0))));
+    assert_eq!(refused, Outcome::NotOpened);
+    let line = Polled::Asked(refused).to_string();
+    assert_eq!(line, "the app server refused the opening message");
     assert_eq!(world.text("unexpected"), "");
     world.script("codex", "read -r line; exit 4");
     let exited = report(Harness::Codex, &setup).await.outcome;
@@ -958,6 +960,7 @@ fn each_outcome_keeps_replaces_or_clears_the_figures() {
         (asked(Outcome::Unreadable(3)), None),
         (asked(Outcome::NoReport), None),
         (asked(Outcome::Refused), None),
+        (asked(Outcome::NotOpened), None),
         (asked(Outcome::Ended(Exit::Missing)), None),
         (asked(Outcome::Ended(Exit::Failed)), None),
         (asked(Outcome::Ended(Exit::Status(Some(1)))), None),
