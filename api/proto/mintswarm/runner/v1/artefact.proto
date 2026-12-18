@@ -631,9 +631,24 @@ enum FindingSeverity {
   FINDING_SEVERITY_NIT = 4;
 }
 
-// One problem a review round raises about a change. Every field is one line;
-// markdown a finding needs goes in the review's prose, under a `### <id>`
-// heading.
+// The stage a finding of an artefact review goes back to, because that stage
+// missed a decision the finding needs.
+enum FindingRoute {
+  // Not set; never written.
+  FINDING_ROUTE_UNSPECIFIED = 0;
+  // The analysis.
+  FINDING_ROUTE_ANALYSIS = 1;
+  // The plan.
+  FINDING_ROUTE_PLAN = 2;
+  // The design.
+  FINDING_ROUTE_DESIGN = 3;
+  // The decomposition.
+  FINDING_ROUTE_DECOMPOSE = 4;
+}
+
+// One problem a review round raises about a change or an artefact. Every field
+// is one line; markdown a finding needs goes in the review's prose, under a
+// `### <id>` heading.
 message Finding {
   // The finding's id, unique in the round. The domain reader alone refuses a
   // blank id and one given twice.
@@ -648,6 +663,9 @@ message Finding {
   string evidence = 5;
   // What would fix it.
   string suggested_fix = 6;
+  // The stage the finding goes back to. Only an artefact review sets it, on a
+  // finding that needs a new decision; a code review leaves it out.
+  optional FindingRoute route = 7;
 }
 
 // The data keys of a review round's frontmatter. The schema cannot require

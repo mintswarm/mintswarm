@@ -362,6 +362,7 @@ mod tests {
             claim: "claim".to_owned(),
             evidence: "evidence".to_owned(),
             suggested_fix: "fix".to_owned(),
+            route: None,
         }
     }
 

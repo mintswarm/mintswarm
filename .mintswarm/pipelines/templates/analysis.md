@@ -23,6 +23,9 @@ glossary:
 
 ## What is asked
 ## What is not asked
+## Acceptance criteria
+| Criterion | Real data | Result |
+| --- | --- | --- |
 ## Existing context
 ## Components
 ## Approaches
