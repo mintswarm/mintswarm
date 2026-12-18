@@ -84,7 +84,8 @@
 //! linked. [`TicketFiler::add_labels`] adds the labels an issue lacks and keeps its others, as
 //! one filing write, so a test can make a label add fail after a create landed. It and
 //! [`Issues::set_issue_type`] date the issue's last update. Its filer login is the filer
-//! [`FakeTracker::with_filer`] names, else its bot.
+//! [`FakeTracker::with_filer`] names, else its bot. [`FakeTracker::delete_issue`] deletes an
+//! issue, as an admin can on GitHub, so a write to it finds it gone.
 //!
 //! [`Links::read_sub_issues`] lists the seeded issues an issue's sub-issue links name, each with
 //! its state and reason; a linked child that was not seeded is left out, as a child the listing
@@ -521,6 +522,9 @@ struct State {
     refuse_create: bool,
     /// Whether the next sub-issue link is refused outright.
     refuse_link: bool,
+    /// The highest number of an issue [`FakeTracker::delete_issue`] deleted, which a create
+    /// never takes again.
+    deleted: u64,
     /// How many listings leave out each issue the fake files.
     lag: usize,
     /// The filed issues listings still leave out, each with the listings left.
@@ -725,10 +729,11 @@ impl State {
         Ok(())
     }
 
-    /// Files `item` under the next free number, authored by `author`, stamped with the fake's
-    /// current time and kept out of the next listings the lag names.
+    /// Files `item` under the next free number, past any deleted, authored by `author`, stamped
+    /// with the fake's current time and kept out of the next listings the lag names.
     fn file(&mut self, item: &SubItem, author: Login) -> Issue {
-        let number = IssueNumber(self.issues.keys().map(|n| n.0).max().unwrap_or(0) + 1);
+        let highest = self.issues.keys().map(|n| n.0).max().unwrap_or(0);
+        let number = IssueNumber(highest.max(self.deleted) + 1);
         let issue = Issue {
             number: number.clone(),
             title: item.title.clone(),
@@ -873,6 +878,7 @@ impl FakeTracker {
                 fail_write: None,
                 refuse_create: false,
                 refuse_link: false,
+                deleted: 0,
                 lag: 0,
                 lagging: HashMap::new(),
                 updated: HashMap::new(),
@@ -1388,6 +1394,15 @@ impl FakeTracker {
         self.state().refuse_link = true;
     }
 
+    /// Deletes `issue`, as an admin deletes an issue on GitHub: every later call on it fails
+    /// with [`FakeTrackerError::NoSuchIssue`], listings leave it out, and no later create takes
+    /// its number. Records no write.
+    pub fn delete_issue(&self, issue: &IssueNumber) {
+        let mut state = self.state();
+        state.issues.remove(issue);
+        state.deleted = state.deleted.max(issue.0);
+    }
+
     /// Dates `issue`'s last update at `time`, RFC 3339, so a listing with a later `since` leaves
     /// it out.
     pub fn set_updated(&self, issue: &IssueNumber, time: &str) {
@@ -1730,6 +1745,12 @@ impl TicketFiler for FakeTracker {
                 | FakeTrackerError::Refused
                 | FakeTrackerError::Unsupported { .. }
         )
+    }
+
+    /// True for [`FakeTrackerError::NoSuchIssue`]: the issue was never seeded or filed, or
+    /// [`FakeTracker::delete_issue`] deleted it.
+    fn gone(error: &FakeTrackerError) -> bool {
+        matches!(error, FakeTrackerError::NoSuchIssue { .. })
     }
 }
 

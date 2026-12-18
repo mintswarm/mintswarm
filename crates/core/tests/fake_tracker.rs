@@ -1718,6 +1718,40 @@ fn fails_for_good_holds_for_refusals_and_unsupported_calls_only() {
     }
 }
 
+#[tokio::test]
+async fn a_deleted_issue_is_gone_to_a_write() {
+    let fake = filing();
+    let filed = TicketFiler::create_item(&fake, child("Filed"))
+        .await
+        .unwrap();
+    fake.delete_issue(&filed.number);
+    let writes = fake.writes().len();
+    let error = fake
+        .set_issue_state(
+            filed.number.clone(),
+            TrackerIssueState::Closed(CloseReason::Duplicate),
+        )
+        .await
+        .unwrap_err();
+    assert!(<FakeTracker as TicketFiler>::gone(&error), "{error:?}");
+    assert_eq!(fake.writes().len(), writes, "nothing was written");
+    let next = TicketFiler::create_item(&fake, child("Next"))
+        .await
+        .unwrap();
+    assert_eq!(
+        next.number.0,
+        filed.number.0 + 1,
+        "no create takes its number"
+    );
+    for error in [
+        FakeTrackerError::CreateRefused,
+        FakeTrackerError::WriteFailed(1),
+        FakeTrackerError::Unreadable { issue: ISSUE },
+    ] {
+        assert!(!<FakeTracker as TicketFiler>::gone(&error), "{error:?}");
+    }
+}
+
 /// The fake served through [`TicketFilers`]: the test keeps the shared fake to read its writes.
 struct FakeFilers(Arc<FakeTracker>);
 

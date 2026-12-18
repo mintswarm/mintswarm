@@ -51,6 +51,11 @@ pub trait TicketFiler: Issues + Links + Listing<Error = <Self as TrackerBase>::E
     /// plane cannot accept, such as a type or labels not set. A rate limit, retries that ran
     /// out, a transport failure and a write whose fate is unknown are not.
     fn fails_for_good(error: &<Self as TrackerBase>::Error) -> bool;
+
+    /// Whether a write to an issue that failed with `error` found the issue gone: the tracker
+    /// answered that it was deleted, or that it is not in the repository, as an issue moved to
+    /// another one is not.
+    fn gone(error: &<Self as TrackerBase>::Error) -> bool;
 }
 
 /// The filers of the projects the plane knows.
@@ -229,5 +234,18 @@ impl TicketFiler for KeeperClient {
             },
             _ => false,
         }
+    }
+
+    /// True for a write GitHub answered with a 410, a deleted issue, or a 404, an issue moved
+    /// out of the repository or deleted before the filer could see it. A 404 cannot tell an
+    /// issue gone from a repository the keeper lost, but a submit writes to an issue only after
+    /// the repository answered its create or lookup.
+    fn gone(error: &KeeperError) -> bool {
+        matches!(
+            error,
+            KeeperError::Tracker(GitHubTrackerError::Write(
+                WriteError::NotFound { .. } | WriteError::Status { status: 410, .. }
+            ))
+        )
     }
 }

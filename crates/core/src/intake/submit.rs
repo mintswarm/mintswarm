@@ -659,11 +659,7 @@ impl<F: TicketFilers> Flow<'_, F> {
                 return Err(self.refused(number).await?);
             };
             for orphan in claim.orphans.iter().filter(|orphan| **orphan != number) {
-                let closed = self
-                    .filer
-                    .set_issue_state(IssueNumber(*orphan), Close::Closed(CloseReason::Duplicate))
-                    .await;
-                closed.map_err(|failure| self.tracker_error(&failure))?;
+                self.close_duplicate(*orphan).await?;
             }
             let orphans = &claim.orphans;
             let committed = locked(&self.service.queue, async |tx| {
@@ -717,12 +713,21 @@ impl<F: TicketFilers> Flow<'_, F> {
         })
         .await?;
         if matches!(found, Refused::Close) {
-            let closed = self
-                .filer
-                .set_issue_state(IssueNumber(number), Close::Closed(CloseReason::Duplicate))
-                .await;
-            closed.map_err(|failure| self.tracker_error(&failure))?;
+            self.close_duplicate(number).await?;
         }
         Ok(submitting(&self.submit.name))
+    }
+
+    /// Closes the issue `number` as a duplicate; an issue the tracker answers is gone, deleted
+    /// or no longer in the repository, counts as closed, since nothing is left to close.
+    async fn close_duplicate(&self, number: u64) -> Result<(), Status> {
+        let closed = self
+            .filer
+            .set_issue_state(IssueNumber(number), Close::Closed(CloseReason::Duplicate))
+            .await;
+        match closed {
+            Err(failure) if !F::Filer::gone(&failure) => Err(self.tracker_error(&failure)),
+            _ => Ok(()),
+        }
     }
 }

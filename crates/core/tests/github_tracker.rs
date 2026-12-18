@@ -2443,6 +2443,41 @@ fn fails_for_good_holds_for_refusals_and_answers_the_plane_cannot_accept() {
     }
 }
 
+#[test]
+fn gone_holds_for_a_write_answered_404_or_410_only() {
+    let endpoint = || "PATCH /repos/acme/widgets/issues/7".to_owned();
+    let write = |error: WriteError| KeeperError::Tracker(GitHubTrackerError::Write(error));
+    let status = |status: u16| {
+        write(WriteError::Status {
+            endpoint: endpoint(),
+            status,
+        })
+    };
+    for error in [
+        write(WriteError::NotFound {
+            endpoint: endpoint(),
+        }),
+        status(410),
+    ] {
+        assert!(<KeeperClient as TicketFiler>::gone(&error), "{error:?}");
+    }
+    for error in [
+        write(WriteError::Refused {
+            endpoint: endpoint(),
+        }),
+        status(422),
+        status(502),
+        KeeperError::Tracker(GitHubTrackerError::Read(ReadError::NotFound {
+            endpoint: endpoint(),
+        })),
+        KeeperError::Labels(WriteError::NotFound {
+            endpoint: endpoint(),
+        }),
+    ] {
+        assert!(!<KeeperClient as TicketFiler>::gone(&error), "{error:?}");
+    }
+}
+
 #[tokio::test]
 async fn add_labels_posts_only_the_given_labels_and_keeps_the_others() {
     let (github, keeper) = minted_keeper().await;

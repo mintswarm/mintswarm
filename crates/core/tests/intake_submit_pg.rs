@@ -2,7 +2,8 @@
 //! a valid draft is filed once with its type, labels, links and attribution line; refusals file
 //! nothing; two submits, a resume, a takeover and claimers taken over in the window between their
 //! fence and their create leave exactly one open issue for the draft; a replay files nothing; and
-//! a create refused outright releases the draft.
+//! a create refused outright releases the draft; and an orphan or a late claimer's own issue
+//! that is gone when it is closed counts as closed.
 //!
 //! The filers are a [`HookedFilers`] whose filer delegates to a [`FakeTracker`]. Before every
 //! tracker call it runs the test's hook for that call, if any, and then checks on a connection of
@@ -268,6 +269,10 @@ impl TicketFiler for HookedFiler {
 
     fn fails_for_good(error: &FakeTrackerError) -> bool {
         <FakeTracker as TicketFiler>::fails_for_good(error)
+    }
+
+    fn gone(error: &FakeTrackerError) -> bool {
+        <FakeTracker as TicketFiler>::gone(error)
     }
 }
 
@@ -1327,6 +1332,44 @@ async fn orphans_reclosed_after_commit_fault() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gone_orphan_counts_as_closed() {
+    let world = setup().await;
+    let draft = drafted(&world, ticket()).await;
+    let claimer = Call::of(&draft);
+    let taker = claimer.another();
+    let name = draft.name.clone();
+    let (service, admin, hooks) = (
+        world.service.clone(),
+        Arc::clone(&world.admin),
+        Arc::clone(&world.hooks),
+    );
+    let (spawned, handle) = oneshot::channel();
+    world.hooks.on("create_item", async move || {
+        age(&admin, &name, 16).await;
+        let (parked, release) = hooks.park("create_item");
+        let running = taker.spawn(&service);
+        parked.await.expect("the taker parks at its create");
+        let _ = spawned.send((running, release));
+    });
+    claimer
+        .send(&world.service)
+        .await
+        .expect_err("the claimer's commit is refused");
+    let (running, release) = handle.await.expect("the taker was spawned");
+    world.fake.delete_issue(&IssueNumber(FIRST));
+    drop(release);
+    let filed = running
+        .await
+        .expect("the taker ends")
+        .expect("it commits past the gone orphan");
+    assert_eq!(filed.issue, FIRST + 1);
+    let committed = row(&world.admin, &draft.name).await;
+    assert_eq!(committed.0, "submitted");
+    assert_eq!(committed.1, Some(i64::try_from(FIRST + 1).unwrap()));
+    assert_eq!(issue(&world.fake, FIRST + 1).await.state, "open");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replay_answers_the_same_number() {
     let world = setup().await;
     let draft = drafted(&world, ticket()).await;
@@ -1469,4 +1512,39 @@ async fn released_draft_late_claimer_closes_own() {
     );
     assert_eq!(row(&world.admin, &draft.name).await.0, "draft");
     assert!(open_filed(&world.fake).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn released_draft_late_claimer_own_gone() {
+    let world = setup().await;
+    let draft = drafted(&world, ticket()).await;
+    let claimer = Call::of(&draft);
+    let taker = claimer.another();
+    let (service, admin, fake) = (
+        world.service.clone(),
+        Arc::clone(&world.admin),
+        Arc::clone(&world.fake),
+    );
+    let name = draft.name.clone();
+    // Past the claimer's fence, the taker takes the claim over and its create is refused; the
+    // claimer's own issue is deleted before it closes it.
+    world.hooks.on("create_item", async move || {
+        age(&admin, &name, 16).await;
+        fake.refuse_create();
+        let status = taker.send(&service).await.expect_err("refused");
+        assert_eq!(refusal(&status), refused(Code::Internal, "TRACKER_FAILED"));
+    });
+    let deleting = Arc::clone(&world.fake);
+    world.hooks.on("set_issue_state", async move || {
+        deleting.delete_issue(&IssueNumber(FIRST));
+    });
+    let status = claimer
+        .send(&world.service)
+        .await
+        .expect_err("the late commit is refused");
+    assert_eq!(
+        refusal(&status),
+        refused(Code::FailedPrecondition, "DRAFT_SUBMITTING")
+    );
+    assert_eq!(row(&world.admin, &draft.name).await.0, "draft");
 }
