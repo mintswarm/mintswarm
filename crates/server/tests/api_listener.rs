@@ -11,8 +11,9 @@
 //! API's services `api_services` builds over a database holding one offered job, and
 //! acknowledges it over gRPC, renews it over HTTP JSON and releases it over HTTP JSON, each
 //! naming its client in `x-mintswarm-client`. A fourth hosts the same services, creates a ticket
-//! draft over gRPC and over HTTP JSON, updates and validates it over HTTP JSON, and searches a
-//! ticket it wrote into the work-item DAG over gRPC and over HTTP JSON.
+//! draft over gRPC and over HTTP JSON, updates and validates it over HTTP JSON, searches a
+//! ticket it wrote into the work-item DAG over gRPC and over HTTP JSON, and submits the invalid
+//! draft over gRPC and over HTTP JSON, which is refused with its findings.
 
 use std::process::{Command, Stdio};
 
@@ -32,7 +33,7 @@ fn serve_refuses_watch_listen() {
 
 #[cfg(feature = "pg-tests")]
 mod pg_tests {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::time::Duration;
@@ -45,6 +46,7 @@ mod pg_tests {
     use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
     use mintswarm_core::executor::replan::Replan;
     use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, Timings};
+    use mintswarm_core::intake::KeeperFilers;
     use mintswarm_core::item_dag::PgItemDag;
     use mintswarm_core::item_dag::trigger::reconcile_job;
     use mintswarm_core::migrations;
@@ -67,6 +69,7 @@ mod pg_tests {
         Dependency, Direction, Issue, IssueType, Kinds, Login, PullDetail,
     };
     use mintswarm_domain::vcs::BranchName;
+    use mintswarm_github::RetryPolicy;
     use mintswarm_proto::control::v1::control_service_client::ControlServiceClient;
     use mintswarm_proto::control::v1::intake_service_client::IntakeServiceClient;
     use mintswarm_proto::control::v1::observe_service_client::ObserveServiceClient;
@@ -487,7 +490,8 @@ mod pg_tests {
             .expect("a port");
         let addr = listener.local_addr().expect("bound");
         let reads = queue_on(&db).await;
-        let services = async move { api_services(reads, admission, GitHost::default()) };
+        let services =
+            async move { api_services(reads, admission, GitHost::default(), no_filers()) };
         let hosted = tokio::spawn(host(
             Arc::new(MemoryWatchLog::new()),
             senders,
@@ -614,6 +618,53 @@ mod pg_tests {
             .expect("the host stops cleanly");
     }
 
+    /// Filers with no keeper and no project: a valid submit is `TRACKER_FAILED`, and nothing is
+    /// sent anywhere.
+    fn no_filers() -> KeeperFilers {
+        KeeperFilers::new(
+            "http://127.0.0.1:9",
+            RetryPolicy::default(),
+            BTreeMap::new(),
+        )
+    }
+
+    /// `POST path` on the API listener at `addr` with the ProtoJSON `body` and the client
+    /// header, answering its HTTP status and its JSON body.
+    async fn post_refused(addr: SocketAddr, path: &str, body: String) -> (u16, serde_json::Value) {
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}{path}"))
+            .header("content-type", "application/json")
+            .header("x-mintswarm-client", CLIENT)
+            .body(body)
+            .send()
+            .await
+            .expect("the API listener answers HTTP");
+        let status = response.status().as_u16();
+        let text = response.text().await.expect("a body");
+        (status, serde_json::from_str(&text).expect("a JSON body"))
+    }
+
+    /// Checks that `details`, a refused submit's in ProtoJSON, are an `ErrorInfo` of
+    /// `TICKET_INVALID` and a `ValidateTicketResponse` whose first finding is `KIND_INVALID`.
+    fn ticket_invalid(details: &serde_json::Value, transport: &str) {
+        assert_eq!(
+            details[0]["@type"], "type.googleapis.com/google.rpc.ErrorInfo",
+            "{transport}: {details}"
+        );
+        assert_eq!(
+            details[0]["reason"], "TICKET_INVALID",
+            "{transport}: {details}"
+        );
+        assert_eq!(
+            details[1]["@type"], "type.googleapis.com/mintswarm.control.v1.ValidateTicketResponse",
+            "{transport}: {details}"
+        );
+        assert_eq!(
+            details[1]["findings"][0]["reason"], "KIND_INVALID",
+            "{transport}: {details}"
+        );
+    }
+
     /// The console session of the directive test.
     const SESSION: &str = "0193b6f0-7c3e-7a52-9c1d-2f4e8a6b5c3d";
 
@@ -705,7 +756,8 @@ mod pg_tests {
             .expect("a port");
         let addr = listener.local_addr().expect("bound");
         let queue = queue_on(&db).await;
-        let services = async move { api_services(queue, admission, GitHost::default()) };
+        let services =
+            async move { api_services(queue, admission, GitHost::default(), no_filers()) };
         let hosted = tokio::spawn(host(
             Arc::new(MemoryWatchLog::new()),
             senders,
@@ -854,7 +906,8 @@ mod pg_tests {
             .expect("a port");
         let addr = listener.local_addr().expect("bound");
         let queue = queue_on(&db).await;
-        let services = async move { api_services(queue, admission, GitHost::default()) };
+        let services =
+            async move { api_services(queue, admission, GitHost::default(), no_filers()) };
         let hosted = tokio::spawn(host(
             Arc::new(MemoryWatchLog::new()),
             senders,
@@ -983,11 +1036,36 @@ mod pg_tests {
             );
             assert_eq!(answer.next_page_token, "", "{transport}");
         }
-        let submitted = grpc
-            .submit_ticket(SubmitTicketRequest::default())
+        let refused = grpc
+            .submit_ticket(SubmitTicketRequest {
+                name: updated.name.clone(),
+                etag: updated.etag.clone(),
+                request_id: "0193b6f0-7c3e-7a52-9c1d-00000000000d".to_owned(),
+                session: SESSION.to_owned(),
+            })
             .await
-            .expect_err("SubmitTicket is not served");
-        assert_eq!(submitted.code(), Code::Unimplemented);
+            .expect_err("an invalid draft is refused");
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+        let status = mintswarm_proto::descriptor_pool()
+            .expect("the descriptors decode")
+            .get_message_by_name("google.rpc.Status")
+            .expect("the pool holds google.rpc.Status");
+        let status = DynamicMessage::decode(status, refused.details()).expect("a Status");
+        let status = serde_json::to_value(&status).expect("ProtoJSON");
+        ticket_invalid(&status["details"], "gRPC");
+        let (code, body) = post_refused(
+            addr,
+            &format!("/v1/{}:submit", updated.name),
+            serde_json::json!({
+                "session": SESSION,
+                "requestId": "0193b6f0-7c3e-7a52-9c1d-00000000000e",
+                "etag": updated.etag,
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(code, 400, "{body}");
+        ticket_invalid(&body["details"], "HTTP JSON");
 
         let recorded: Vec<(String, Option<String>)> = admin
             .query(
