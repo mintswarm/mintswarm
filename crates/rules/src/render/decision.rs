@@ -447,37 +447,38 @@ fn is_head(head: &RevId) -> bool {
     head_of(&head.0).is_some()
 }
 
-/// The merge-ready record at `head`: the head, one line per approving review and one per check;
-/// nothing when `head` is not 40 or 64 lowercase hexadecimal characters.
+/// The merge-ready record at `head`: the head, one line per approving review, then the checks,
+/// one line each, in a `<details>` block summarised as `Checks (N)`, with no block when there are
+/// no checks; nothing when `head` is not 40 or 64 lowercase hexadecimal characters.
 pub fn merge_ready(head: &RevId, reviews: &[Review], checks: &[CheckState]) -> Option<String> {
     if !is_head(head) {
         return None;
     }
     let mut out = Marker::MergeReady.lines();
     out.push_str(&format!("\n{HEAD_LINE}{}\n", span(&head.0)));
-    let mut rows: Vec<String> = reviews
-        .iter()
-        .map(|review| {
-            format!(
-                "- Approved by {} ([review]({}))",
+    if !reviews.is_empty() {
+        out.push('\n');
+        for review in reviews {
+            out.push_str(&format!(
+                "- Approved by {} ([review]({}))\n",
                 span(&review.author.0),
                 review.url
-            )
-        })
-        .collect();
-    rows.extend(checks.iter().map(|check| {
-        format!(
-            "- Check {}: {}",
-            span(&check.name),
-            span(check.conclusion.as_deref().unwrap_or("pending"))
-        )
-    }));
-    if !rows.is_empty() {
-        out.push('\n');
-        for row in rows {
-            out.push_str(&row);
-            out.push('\n');
+            ));
         }
+    }
+    if !checks.is_empty() {
+        out.push_str(&format!(
+            "\n<details><summary>Checks ({})</summary>\n\n",
+            checks.len()
+        ));
+        for check in checks {
+            out.push_str(&format!(
+                "- Check {}: {}\n",
+                span(&check.name),
+                span(check.conclusion.as_deref().unwrap_or("pending"))
+            ));
+        }
+        out.push_str("\n</details>\n");
     }
     Some(out)
 }
