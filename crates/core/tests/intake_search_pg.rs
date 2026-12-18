@@ -12,12 +12,12 @@
 
 #![cfg(all(test, feature = "pg-tests"))]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{ActionTable, Trust};
-use mintswarm_core::intake::IntakeService;
+use mintswarm_core::intake::{IntakeService, KeeperFilers};
 use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
@@ -25,6 +25,7 @@ use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectAdmission
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{ProjectId, RevId};
 use mintswarm_domain::tracker::{IssueType, Kinds};
+use mintswarm_github::RetryPolicy;
 use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::prost_types::Timestamp;
 use tokio_postgres::{Client, NoTls};
@@ -100,7 +101,16 @@ async fn setup() -> (TestDatabase, IntakeService, Client) {
     admission.set(&ProjectId(BARE.to_owned()), settings(None));
     (
         db,
-        IntakeService::new(PgJobQueue::new(pool), admission, GitHost::default()),
+        IntakeService::new(
+            PgJobQueue::new(pool),
+            admission,
+            GitHost::default(),
+            KeeperFilers::new(
+                "http://127.0.0.1:9",
+                RetryPolicy::default(),
+                BTreeMap::new(),
+            ),
+        ),
         admin,
     )
 }

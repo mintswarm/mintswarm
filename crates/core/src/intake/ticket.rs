@@ -159,7 +159,7 @@ pub fn over_cap(content: &TicketContent) -> Option<&'static str> {
 
 /// The work kind `name` is the `tracker.kinds` name of; `None` for any other text, `goal` and
 /// `idea` included.
-fn work_kind(name: &str) -> Option<IssueType> {
+pub(super) fn work_kind(name: &str) -> Option<IssueType> {
     match name {
         "design" => Some(IssueType::Design),
         "plan" => Some(IssueType::Plan),
