@@ -866,11 +866,12 @@ terms:
 
   - term: "finding"
     definition: >-
-      One problem a review round raises about a change: an id, a severity (blocker, major, minor
-      or nit), a location, a claim, evidence and a suggested fix. A round lists the findings
-      still open.
+      One problem a review round raises about a change or an artefact: an id, a severity
+      (blocker, major, minor or nit), a location, a claim, evidence and a suggested fix, and in
+      an artefact review optionally a route, the stage it goes back to. A round lists the
+      findings still open.
     kind: "project"
-    see: ["review round"]
+    see: ["review round", "route back"]
     refs: [".mintswarm/stages/review.md"]
 
   - term: "address round"
@@ -2389,3 +2390,18 @@ terms:
     kind: "project"
     see: ["frame", "pass"]
     refs: ["docs/architecture/pipelines.md#64-loops-and-termination"]
+
+  - term: "artefact review"
+    definition: >-
+      A review round over a plan, a design or a decomposition before it goes to a person, run by
+      the read-only review stage of that artefact kind.
+    kind: "project"
+    see: ["review round", "review cap", "finding"]
+
+  - term: "route back"
+    definition: >-
+      The verdict of an artefact review with a finding that needs a decision an earlier answer
+      does not cover: the finding's route names the stage that missed it, which then raises the
+      question or shows how the answers given resolve it.
+    kind: "project"
+    see: ["artefact review", "finding"]
