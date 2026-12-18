@@ -71,6 +71,7 @@ mod trust;
 
 pub use directive_pending::{DIRECTIVE_PENDING_KIND, pending_events};
 pub use filter::Filter;
+pub(crate) use github::untrusted_within;
 pub use github::{
     BODY_LIMIT, Normalised, ProjectSenders, SenderClasses, Senders, WEBHOOK_KIND, normalise,
     untrusted,

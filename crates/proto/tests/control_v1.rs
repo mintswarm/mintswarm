@@ -17,12 +17,11 @@ use mintswarm_proto::control::v1::{
     AcknowledgeDirectiveRequest, Budget, Directive, GetBudgetRequest, GetItemRequest,
     GetJobRequest, GetPullRequest, Item, Job, ListDirectivesRequest, ListDirectivesResponse,
     ListItemsRequest, ListItemsResponse, ListJobsRequest, ListJobsResponse, ListProjectsRequest,
-    ListProjectsResponse, ListPullsRequest, ListPullsResponse, ListStageRunsRequest,
-    ListReviewLogRequest, ListReviewLogResponse, ListStageRunsResponse, ListWarningsRequest,
-    ListWarningsResponse, Pull,
-    ReleaseDirectiveRequest, ReleaseDirectiveResponse, RenewDirectivesRequest,
-    RenewDirectivesResponse, control_service_client, control_service_server,
-    observe_service_client, observe_service_server,
+    ListProjectsResponse, ListPullsRequest, ListPullsResponse, ListReviewLogRequest,
+    ListReviewLogResponse, ListStageRunsRequest, ListStageRunsResponse, ListWarningsRequest,
+    ListWarningsResponse, Pull, ReleaseDirectiveRequest, ReleaseDirectiveResponse,
+    RenewDirectivesRequest, RenewDirectivesResponse, control_service_client,
+    control_service_server, observe_service_client, observe_service_server,
 };
 use prost_reflect::{DescriptorPool, Kind, MessageDescriptor, Value};
 

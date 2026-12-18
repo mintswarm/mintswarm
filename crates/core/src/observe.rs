@@ -1,14 +1,17 @@
 //! The Control API's `ObserveService` (design #578, §6 and §11): its project, item and pull
 //! reads, served from the work-item DAG's lock-free reads, its job, stage-run, budget and
-//! directive reads, served from the job queue's ([`JobReads`]), and the open warnings
-//! ([`WarningReads`]), served from the field maps and the GitHub status tables.
+//! directive reads, served from the job queue's ([`JobReads`]), the open warnings
+//! ([`WarningReads`]), served from the field maps and the GitHub status tables, and the review
+//! log ([`ReviewLogReads`]), served from the pipeline engine's run revisions and the blob store.
 //!
 //! [`ObserveService`] holds a DAG store, a job store, the [`RetrySettings`] the executor runs
 //! under, the projects' loaded [`ProjectAdmission`] settings, the [`GitHost`] its URLs name and
 //! the window a runner counts as live within.
 //! Each handler is one store read, so each answer is one snapshot of the DAG and its project
-//! tables, of the queue, its attempt log and its runners, or of the tables the open warnings
-//! come from:
+//! tables, of the queue, its attempt log and its runners, of the tables the open warnings
+//! come from, or of the run revisions. The one exception is the review log's `FULL` view, which
+//! opens each entry's stored documents after its snapshot, one at a time; a stored blob never
+//! changes, so they agree with it:
 //!
 //! - `ListProjects` pages the projects by id;
 //! - `ListItems` pages a project's full rows in its tracker repository, newest
@@ -38,7 +41,10 @@
 //!   rank once the job is no longer pending, so one directive taken between two pages skips
 //!   none; more changes ahead of the cursor in the same gap may make a page skip or repeat one;
 //! - `ListWarnings` reads the warnings open for the project and the plane, field drift and GitHub
-//!   outages, and serves them newest opening first (`observe/warnings.rs`).
+//!   outages, and serves them newest opening first (`observe/warnings.rs`);
+//! - `ListReviewLog` pages the project's review rounds, gate rounds and cap decisions from the
+//!   run revisions, newest first, counts by default and findings and gates in the `FULL` view,
+//!   whose pages end before 2 MiB (`observe/review_log.rs`).
 //!
 //! A job's place follows §6: a work item's job names the tracker repository and its issue; a
 //! `reconcile` or `replan` job its payload's repository and its number; an `evaluate` job the
@@ -69,6 +75,7 @@
 
 mod budget;
 mod page_token;
+mod review_log;
 mod warnings;
 
 pub use page_token::{TIMESTAMPTZ_MAX_MICROS, TIMESTAMPTZ_MIN_MICROS};
@@ -102,6 +109,7 @@ use crate::queue::{
     DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedDirectives, ListedJob,
     PgJobQueueError, RunCursor, RunQuery, RunRow,
 };
+use crate::runs::ReviewLogReads;
 use crate::warnings::WarningReads;
 use crate::watch::{AdmissionLookup, ComponentLabels, ProjectAdmission, untrusted};
 use page_token::{After, DirectiveCursor, Rpc};
@@ -1443,7 +1451,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
 impl<D, Q> pb::observe_service_server::ObserveService for ObserveService<D, Q>
 where
     D: ItemDag + 'static,
-    Q: JobReads + WarningReads + 'static,
+    Q: JobReads + WarningReads + ReviewLogReads + 'static,
 {
     async fn list_projects(
         &self,
@@ -1520,6 +1528,13 @@ where
         request: Request<pb::ListWarningsRequest>,
     ) -> Result<Response<pb::ListWarningsResponse>, Status> {
         Self::list_warnings(self, request).await
+    }
+
+    async fn list_review_log(
+        &self,
+        request: Request<pb::ListReviewLogRequest>,
+    ) -> Result<Response<pb::ListReviewLogResponse>, Status> {
+        Self::list_review_log(self, request).await
     }
 }
 
