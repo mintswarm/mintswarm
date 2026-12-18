@@ -145,6 +145,7 @@ mintswarm/
 │   │   ├── job-tools.md          # the runner's local job tools service
 │   │   ├── metrics.md            # factory metrics and facts
 │   │   ├── permissions.md        # agent permissions and ceiling
+│   │   ├── pipeline-engine.md    # the engine's run model
 │   │   ├── pipelines.md          # pipeline definition language
 │   │   ├── project-trackers.md   # tracker roles and mappings
 │   │   ├── projects.md           # project record and routing
