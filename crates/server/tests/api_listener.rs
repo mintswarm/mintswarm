@@ -11,7 +11,8 @@
 //! API's services `api_services` builds over a database holding one offered job, and
 //! acknowledges it over gRPC, renews it over HTTP JSON and releases it over HTTP JSON, each
 //! naming its client in `x-mintswarm-client`. A fourth hosts the same services, creates a ticket
-//! draft over gRPC and over HTTP JSON, and updates and validates it over HTTP JSON.
+//! draft over gRPC and over HTTP JSON, updates and validates it over HTTP JSON, and searches a
+//! ticket it wrote into the work-item DAG over gRPC and over HTTP JSON.
 
 use std::process::{Command, Stdio};
 
@@ -73,7 +74,8 @@ mod pg_tests {
         AcknowledgeDirectiveRequest, DirectiveState, DraftTicketRequest, GetItemRequest, Item,
         ListItemsRequest, ListItemsResponse, ListPullsRequest, ListPullsResponse, PullPhase,
         ReleaseDirectiveResponse, RenewDirectivesResponse, SearchTicketsRequest,
-        SubmitTicketRequest, TicketDraft, ValidateTicketResponse, lease_state,
+        SearchTicketsResponse, SubmitTicketRequest, TicketDraft, ValidateTicketResponse,
+        lease_state,
     };
     use mintswarm_proto::job::kind::Kind;
     use mintswarm_proto::job::queue::{
@@ -621,6 +623,12 @@ mod pg_tests {
     /// The issue of the offered job.
     const OFFERED: u64 = 7;
 
+    /// The issue the intake test's search finds.
+    const SEARCHED: u64 = 11;
+
+    /// The issue the intake test's search passes over.
+    const UNSEARCHED: u64 = 12;
+
     /// An implement job of issue [`OFFERED`], held back by the `capacity` job an assign pass
     /// with no runner raises.
     async fn offered_job(db: &TestDatabase) -> String {
@@ -821,8 +829,23 @@ mod pg_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn intake_service_drafts_and_validates_over_grpc_and_http_json() {
+    async fn intake_service_drafts_validates_and_searches_over_grpc_and_http_json() {
         let db = database().await;
+        let (admin, connection) = db
+            .config()
+            .connect(NoTls)
+            .await
+            .expect("the test database accepts connections");
+        tokio::spawn(connection);
+        admin
+            .batch_execute(&format!(
+                "INSERT INTO mintswarm.item_dag_nodes \
+                 (project_id, repository, issue, depth, state, title, row_version) VALUES \
+                 ('{PROJECT}', '{REPO}', {SEARCHED}, 'full', 'open', 'Widget Search Works', 1), \
+                 ('{PROJECT}', '{REPO}', {UNSEARCHED}, 'full', 'open', 'Something else', 1);"
+            ))
+            .await
+            .expect("the DAG rows are written");
         let (admission, senders) = admission_and_senders();
         let secret = Secret::new(b"an API listener test secret".to_vec()).expect("a secret");
         let (receiver, deliveries) = Receiver::channel(secret, Limits::default());
@@ -921,22 +944,51 @@ mod pg_tests {
         assert_eq!(validated.draft, Some(updated.clone()));
 
         let searched = grpc
-            .search_tickets(SearchTicketsRequest::default())
+            .search_tickets(SearchTicketsRequest {
+                parent: format!("projects/{PROJECT}"),
+                query: "search WORKS".to_owned(),
+                ..SearchTicketsRequest::default()
+            })
             .await
-            .expect_err("SearchTickets is not served");
-        assert_eq!(searched.code(), Code::Unimplemented);
+            .expect("SearchTickets is answered")
+            .into_inner();
+        let over_http: SearchTicketsResponse = http(
+            addr,
+            &format!("/v1/projects/{PROJECT}/tickets:search?query=SEARCH%20works"),
+            "SearchTicketsResponse",
+        )
+        .await
+        .transcode_to()
+        .expect("a SearchTicketsResponse");
+        for (transport, answer) in [("gRPC", &searched), ("HTTP JSON", &over_http)] {
+            let found: Vec<_> = answer
+                .tickets
+                .iter()
+                .map(|ticket| {
+                    (
+                        ticket.number,
+                        ticket.title.as_ref().map(|title| title.text.clone()),
+                        ticket.url.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                found,
+                [(
+                    SEARCHED,
+                    Some("Widget Search Works".to_owned()),
+                    format!("https://github.com/{REPO}/issues/{SEARCHED}"),
+                )],
+                "{transport}"
+            );
+            assert_eq!(answer.next_page_token, "", "{transport}");
+        }
         let submitted = grpc
             .submit_ticket(SubmitTicketRequest::default())
             .await
             .expect_err("SubmitTicket is not served");
         assert_eq!(submitted.code(), Code::Unimplemented);
 
-        let (admin, connection) = db
-            .config()
-            .connect(NoTls)
-            .await
-            .expect("the test database accepts connections");
-        tokio::spawn(connection);
         let recorded: Vec<(String, Option<String>)> = admin
             .query(
                 "SELECT target, client FROM mintswarm.actions ORDER BY id",
@@ -952,7 +1004,7 @@ mod pg_tests {
             recorded,
             [project.clone(), project, updated.name]
                 .map(|target| (target, Some(CLIENT.to_owned()))),
-            "the three writes record the client, and the validation nothing"
+            "the three writes record the client, and the validation and the searches nothing"
         );
 
         receiver.close_queue();

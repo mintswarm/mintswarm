@@ -11,7 +11,8 @@
 //!    carries no `authorization` header;
 //! 3. opens `Connect` with an observer `Hello`, and on a `HelloAccepted` that passes its check
 //!    replaces the facts with the ones it carries and counts the connection;
-//! 4. sends a `Heartbeat` every `heartbeat_seconds` the `HelloAccepted` names;
+//! 4. sends a `Heartbeat` every `heartbeat_seconds` the `HelloAccepted` names, with the latest
+//!    usage limits that [`SessionConfig::limits`] hold;
 //! 5. sends each [`Session::credential`] request numbered by a fresh `request_id`, and hands each
 //!    `CredentialResponse` to the request with that id, an answer that fails its receive check
 //!    as [`CredentialError::Malformed`];
@@ -41,6 +42,7 @@ use mintswarm_proto::check::Receive;
 use mintswarm_proto::link::{self, FromWireError};
 use mintswarm_proto::runner::v1 as wire;
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
+use mintswarm_proto::runner::v1::usage::Limit;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -90,11 +92,14 @@ pub struct SessionConfig {
     pub keep_alive_interval: Duration,
     /// How long a keep-alive ping may go unanswered before the connection is dropped.
     pub keep_alive_timeout: Duration,
+    /// The latest usage limits of each polled harness, which every heartbeat carries; none by
+    /// default.
+    pub limits: Vec<watch::Receiver<Vec<Limit>>>,
 }
 
 impl SessionConfig {
     /// A config for the plane at `plane_address`, with this build's version, one worker, and the
-    /// default backoff, call timeout and keep-alive.
+    /// default backoff, call timeout and keep-alive, and no usage limits.
     pub fn new(plane_address: impl Into<String>) -> Self {
         SessionConfig {
             plane_address: plane_address.into(),
@@ -104,6 +109,7 @@ impl SessionConfig {
             call_timeout: DEFAULT_CALL_TIMEOUT,
             keep_alive_interval: DEFAULT_KEEP_ALIVE_INTERVAL,
             keep_alive_timeout: DEFAULT_KEEP_ALIVE_TIMEOUT,
+            limits: Vec::new(),
         }
     }
 }
@@ -655,7 +661,8 @@ impl Supervisor {
         }
     }
 
-    /// The periodic `Heartbeat`: online, every worker free, no load, no held attempts.
+    /// The periodic `Heartbeat`: online, every worker free, no load, no held attempts, and the
+    /// usage limits as they were last read, each with its own time.
     fn heartbeat(&self) -> wire::ConnectRequest {
         wire::ConnectRequest {
             body: Some(connect_request::Body::Heartbeat(wire::Heartbeat {
@@ -664,6 +671,12 @@ impl Supervisor {
                 workers_total: self.config.workers_total,
                 load: Some(wire::LoadSummary::default()),
                 capabilities_digest: capabilities_digest(),
+                budget: self
+                    .config
+                    .limits
+                    .iter()
+                    .flat_map(|limits| limits.borrow().clone())
+                    .collect(),
                 ..wire::Heartbeat::default()
             })),
         }
@@ -1092,7 +1105,20 @@ mod tests {
             facts: None,
             connections: 0,
         });
-        let supervisor = Supervisor {
+        let limit = |name: &str| Limit {
+            name: name.to_owned(),
+            used_percent: 1.0,
+            ..Limit::default()
+        };
+        let budget = |supervisor: &Supervisor| {
+            let Some(connect_request::Body::Heartbeat(heartbeat)) =
+                supervisor.heartbeat().receive().unwrap().body
+            else {
+                panic!("a heartbeat");
+            };
+            heartbeat.budget
+        };
+        let mut supervisor = Supervisor {
             config: SessionConfig::new("http://127.0.0.1:9"),
             backoff: Backoff::new(MS, MS),
             log: Box::new(std::io::sink()),
@@ -1100,7 +1126,13 @@ mod tests {
             status,
             outbox_epoch: Uuid::now_v7().to_string(),
         };
-        supervisor.heartbeat().receive().unwrap();
+        assert!(budget(&supervisor).is_empty(), "no limits by default");
+        let (first, watched) = watch::channel(vec![limit("a")]);
+        let (_second, also_watched) = watch::channel(vec![limit("b")]);
+        supervisor.config.limits = vec![watched, also_watched];
+        assert_eq!(budget(&supervisor), [limit("a"), limit("b")]);
+        first.send_replace(Vec::new());
+        assert_eq!(budget(&supervisor), [limit("b")]);
         wire::ConnectRequest {
             body: Some(connect_request::Body::Hello(supervisor.hello())),
         }

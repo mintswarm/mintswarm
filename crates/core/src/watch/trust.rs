@@ -43,6 +43,7 @@ use mintswarm_github::{
     AppConfig, ClientError, ConfigError, GitHubReads, GitHubRepoReads, Kinds, TokenError,
     valid_slug,
 };
+use mintswarm_rules::pr_labels;
 
 use super::{ProjectSenders, chain};
 use crate::tracker::github::InstallationTokens;
@@ -106,6 +107,23 @@ impl ComponentLabels {
             prefix: prefix.to_owned(),
             suffix: suffix.to_owned(),
         })
+    }
+
+    /// The label that names the component `name`: the pattern `components` with `name` in place
+    /// of its `{name}`.
+    ///
+    /// With no pattern, [`pr_labels::FIELD_COMPONENT_LABEL`] is used. The pull request label
+    /// rule's `view_of` uses it in field mode and when `tracker.components` names no source or
+    /// is absent. `label` also uses it when the label pattern is one [`parse`](Self::parse)
+    /// refuses, where `view_of` would refuse the config. A pattern `parse` accepts but `view_of`
+    /// refuses, such as a bare `{name}`, is used as written.
+    pub fn label(components: Option<&Self>, name: &str) -> String {
+        match components {
+            Some(pattern) => format!("{}{name}{}", pattern.prefix, pattern.suffix),
+            None => {
+                pr_labels::FIELD_COMPONENT_LABEL.replace(pr_labels::COMPONENT_PLACEHOLDER, name)
+            }
+        }
     }
 
     /// The component names `labels` carry under the pattern, in label order and each once; a

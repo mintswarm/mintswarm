@@ -144,6 +144,15 @@ fn limit(name: &str, used: Option<f64>, resets_at: Option<u64>) -> BudgetLimit {
         used_percent: used,
         resets_at: resets_at.map(at),
         reset: resets_at.is_some_and(|resets_at| resets_at <= NOW),
+        observed_at: None,
+    }
+}
+
+/// `limit` measured at `observed_at`.
+fn measured(limit: BudgetLimit, observed_at: u64) -> BudgetLimit {
+    BudgetLimit {
+        observed_at: Some(at(observed_at)),
+        ..limit
     }
 }
 
@@ -207,7 +216,7 @@ async fn a_report_serves_the_runner_as_it_is_stored() {
                 "r1",
                 "work",
                 vec![
-                    limit("five_hour", Some(80.0), Some(NOW - 1)),
+                    measured(limit("five_hour", Some(80.0), Some(NOW - 1)), NOW + 7),
                     limit("seven_day", None, None),
                 ],
             ),
@@ -227,12 +236,14 @@ async fn a_report_serves_the_runner_as_it_is_stored() {
                     used_percent: Some(80.0),
                     resets_at: stamp(NOW - 1),
                     reset: true,
+                    observed_at: stamp(NOW + 7),
                 },
                 pb::ReportedLimit {
                     name: "seven_day".to_owned(),
                     used_percent: None,
                     resets_at: None,
                     reset: false,
+                    observed_at: None,
                 },
             ],
             throttled: true,
@@ -270,6 +281,64 @@ async fn a_limit_shows_the_highest_figure_with_its_own_reset_time() {
         (Some(0.0), stamp(NOW + 30)),
         "a reported 0 % is a figure"
     );
+}
+
+/// The account's measurement time is that of the figure shown: the highest one, then the latest
+/// reset time, then the newest measurement, where a known time beats none. It is served even when
+/// it lies after the plane's clock.
+#[tokio::test]
+async fn a_limit_shows_when_its_own_figure_was_measured() {
+    let figure = |used, resets_at, observed_at: Option<u64>| {
+        let limit = limit("five_hour", Some(used), Some(resets_at));
+        vec![match observed_at {
+            Some(observed_at) => measured(limit, observed_at),
+            None => limit,
+        }]
+    };
+    for (what, rows, expected) in [
+        (
+            "the highest figure, though an older one",
+            vec![
+                live("r1", "a", figure(40.0, NOW + 90, Some(NOW - 1))),
+                live("r2", "a", figure(70.0, NOW + 30, Some(NOW - 900))),
+            ],
+            stamp(NOW - 900),
+        ),
+        (
+            "the latest reset time among equal figures, though an older one",
+            vec![
+                live("r1", "a", figure(70.0, NOW + 90, Some(NOW - 900))),
+                live("r2", "a", figure(70.0, NOW + 30, Some(NOW - 1))),
+            ],
+            stamp(NOW - 900),
+        ),
+        (
+            "the newest measurement among equal figures and reset times",
+            vec![
+                live("r1", "a", figure(70.0, NOW + 30, Some(NOW - 50))),
+                live("r2", "a", figure(70.0, NOW + 30, Some(NOW + 20))),
+                live("r3", "a", figure(70.0, NOW + 30, Some(NOW - 10))),
+                live("r4", "a", figure(70.0, NOW + 30, None)),
+            ],
+            stamp(NOW + 20),
+        ),
+        (
+            "the shown figure's own unknown time, not another report's",
+            vec![
+                live("r1", "a", figure(40.0, NOW + 30, Some(NOW - 1))),
+                live("r2", "a", figure(70.0, NOW + 30, None)),
+            ],
+            None,
+        ),
+        (
+            "no figure that counts",
+            vec![live("r1", "a", figure(70.0, NOW - 1, Some(NOW - 5)))],
+            None,
+        ),
+    ] {
+        let account = one_account(rows).await;
+        assert_eq!(account.limits[0].observed_at, expected, "{what}");
+    }
 }
 
 #[tokio::test]

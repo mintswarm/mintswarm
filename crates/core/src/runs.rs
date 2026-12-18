@@ -1,18 +1,28 @@
 //! The pipeline engine's state in Postgres (design #952 §8.3): its runs, their frames, the
 //! frames' counters, the runs' revisions, the resources they hold, the PR limits, the
-//! subjects' ownership and the events pending on an owned subject. Nothing reads these tables
-//! live yet; the engine puts them into use.
+//! subjects' ownership and the events pending on an owned subject, and a ninth table beside
+//! design §8.3, the runs' recorded results. Only the Control API's review log reads any of them
+//! live (`runs/log.rs`): `run_revisions`, with their runs from `pipeline_runs`, and it is empty
+//! until the engine writes them. Nothing reads `run_results` live yet.
 //!
 //! - **The lock.** Every write of [`PgRuns`] runs in a locked transaction of the job queue,
 //!   under `JOB_QUEUE_LOCK_KEY`, and stamps its times with the plane's clock the transaction
 //!   kept. A public method takes a transaction of its own. Its `_in` form takes the caller's
 //!   `LockedTx`, and the caller passes every error to `LockedTx::finish`, which rolls back. A
-//!   public read is one read-only snapshot without the lock. The six forms in
+//!   public read is one read-only snapshot without the lock. The eight forms in
 //!   `runs/transaction.rs` read in the caller's locked transaction and see its writes. Every
 //!   statement is in `runs/sql.rs`.
-//! - **Ids.** Run, frame and resource ids are UUIDv7s minted here. A pending event's id and a
-//!   revision's are [`watch::next_id`] of the newest stored one of their kind, read in the same
-//!   locked transaction, so each sorts in commit order by id even when the clock steps back.
+//! - **Ids.** Run, frame and resource ids are UUIDv7s minted here. A pending event's id, a
+//!   revision's and a result's are [`watch::next_id`] of the newest stored one of their kind,
+//!   read in the same locked transaction, so each sorts in commit order by id even when the clock
+//!   steps back.
+//! - **Results.** A finished invocation is recorded as a [`NewResult`], one row per result, kept
+//!   as long as its run: its call, status and outcome, the revisions it read and produced, the
+//!   resources it made, the facts its built-in reported, and whether its job came late. A
+//!   failover adds a row for the attempt it cost. [`PgRuns::latest_reader`] finds the newest
+//!   result that read a revision, by the revision's sha256.
+//! - **Endings.** A run ends once, with an outcome and by an [`EndedBy`]: its root frame's exit
+//!   through [`PgRuns::update_run`], or an engine ending through [`PgRuns::end_by_engine`].
 //! - **Revision facts.** A revision is written with its [`RevisionFacts`], which never change:
 //!   what produced it, what it judged, the revision it refers to, given by key, and its
 //!   document's data kind, with a summary for a `review_result`, a `gate_report` and an
@@ -30,12 +40,15 @@
 //!   the work item, and retires them, which deletes their rows. It also moves a resource it
 //!   created from an interaction to a frame of it. Writes after a run has ended, the cancel
 //!   path's rewind and an interaction's release, are the engine's (#1250, #1253).
-//! - **Uninterpreted values.** Held resets, a run's trigger subject, a resource and a pending
-//!   event are JSON the store keeps as it was given.
+//! - **Uninterpreted values.** Held resets, a run's trigger subject and closing value, a frame's
+//!   `entered_by`, the call place of a revision and of a result, a result's cause and facts, a
+//!   resource and a pending event are JSON the store keeps as it was given. A call place is
+//!   compared only as a whole value.
 //!
 //! The limit check against a group's `max`, ownership yield and hand-back, and pruning are not
 //! here.
 
+mod log;
 mod sql;
 #[cfg_attr(
     not(all(test, feature = "pg-tests")),
@@ -61,6 +74,8 @@ use uuid::Uuid;
 use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, Snapshot, TxError, TxFailure};
 use crate::watch;
 
+pub use log::{LogBody, LogEntry, LogKind, LogPage, LogQuery, ReviewLogReads, StoredDocument};
+
 /// A pipeline run's id, a UUIDv7.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RunId(pub Uuid);
@@ -76,6 +91,10 @@ pub struct ResourceId(pub Uuid);
 /// A revision's id, a UUIDv7 that sorts after every revision recorded before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RevisionId(pub Uuid);
+
+/// A result's id, a UUIDv7 that sorts after every result recorded before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ResultId(pub Uuid);
 
 /// The kind of subject a run owns or a limit counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -160,6 +179,15 @@ pub struct NewRun {
     pub home_runner: Option<RunnerId>,
 }
 
+/// How a run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EndedBy {
+    /// Its root frame's exit.
+    Exit,
+    /// An engine ending: a status nothing caught, a stop or a rematch.
+    Engine,
+}
+
 /// A stored run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunRow {
@@ -173,6 +201,11 @@ pub struct RunRow {
     pub admitted_at: SystemTime,
     /// When it ended.
     pub ended_at: Option<SystemTime>,
+    /// The ending it will end with while active, and who receives what its late jobs make, kept
+    /// as given and kept after the end.
+    pub closing: Option<Value>,
+    /// How it ended, once ended.
+    pub ended_by: Option<EndedBy>,
 }
 
 /// A frame's status.
@@ -208,6 +241,9 @@ pub struct NewFrame {
     pub parent: Option<FrameId>,
     /// The call path of the entering call site.
     pub call_path: String,
+    /// The call place, in the parent frame, of the sequence call that entered it, kept as given;
+    /// `None` for the root frame, which the table refuses to give one.
+    pub entered_by: Option<Value>,
     /// Its first state.
     pub state: FrameState,
 }
@@ -223,6 +259,8 @@ pub struct FrameRow {
     pub parent: Option<FrameId>,
     /// The call path of the entering call site.
     pub call_path: String,
+    /// The call place of the sequence call that entered it; `None` for the root frame.
+    pub entered_by: Option<Value>,
     /// Its state.
     pub state: FrameState,
 }
@@ -260,6 +298,8 @@ pub struct RevisionKey {
     pub output: String,
     /// The pass, from 1.
     pub pass: u32,
+    /// The call place of the call that produced it, kept as given and compared as a whole.
+    pub place: Value,
 }
 
 /// A revision to record.
@@ -379,6 +419,53 @@ pub struct RevisionRow {
     pub recorded_at: SystemTime,
 }
 
+/// A finished invocation's result to record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewResult {
+    /// The frame of the call.
+    pub frame: FrameId,
+    /// The call path of its call site.
+    pub call_path: String,
+    /// The pass of its frame, from 1.
+    pub pass: u32,
+    /// The call place, kept as given.
+    pub place: Value,
+    /// The job that ran it, an interaction job for a human call.
+    pub job: Option<JobId>,
+    /// The attempt that ran it; `None` for a human call.
+    pub attempt: Option<AttemptId>,
+    /// Its status, such as `ok` or `failed`.
+    pub status: String,
+    /// Its outcome, when it has one.
+    pub outcome: Option<String>,
+    /// The cause of its status, kept as given.
+    pub cause: Option<Value>,
+    /// The revisions it read.
+    pub read: Vec<RevisionId>,
+    /// The revisions it produced.
+    pub produced: Vec<RevisionId>,
+    /// The resources it made.
+    pub made: Vec<ResourceId>,
+    /// The facts its built-in reported, such as a pushed head or a committed merge, kept as
+    /// given.
+    pub facts: Value,
+    /// Whether its job came late: it ended after its call was no longer wanted.
+    pub late: bool,
+}
+
+/// A stored result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultRow {
+    /// Its id.
+    pub id: ResultId,
+    /// Its run.
+    pub run: RunId,
+    /// What was recorded.
+    pub result: NewResult,
+    /// When it was recorded.
+    pub recorded_at: SystemTime,
+}
+
 /// A resource's current owner.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ResourceOwner {
@@ -477,7 +564,8 @@ pub enum PgRunsError {
     #[error("the run's ownership fence is stale")]
     Fenced,
     /// The row written or retired is not there, or is not the fenced run's to write or retire, or
-    /// the run ended already and is ended again, or the revision a new one refers to is not there.
+    /// the run ended already and is ended again or given a closing value, or the revision a new
+    /// one refers to is not there.
     #[error(
         "the row written is not there or not the run's, or the revision it refers to is not there"
     )]
@@ -486,7 +574,7 @@ pub enum PgRunsError {
     /// naming another issue.
     #[error("the owner key is not the run's subject")]
     KeyMismatch,
-    /// No pending event or revision id follows the newest one.
+    /// No pending event, revision or result id follows the newest one.
     #[error("cannot make an id that follows the newest one: {0}")]
     Id(String),
 }
@@ -630,6 +718,30 @@ fn job_key(job: &JobId, what: &str) -> Result<i64, PgRunsError> {
         .map_err(|_| out_of_range(format!("{what} {:?}", job.0)))
 }
 
+/// The stored name of how a run ended.
+fn ended_by_name(ended_by: EndedBy) -> &'static str {
+    match ended_by {
+        EndedBy::Exit => "exit",
+        EndedBy::Engine => "engine",
+    }
+}
+
+/// How a run ended, by its stored name.
+fn ended_by(name: &str) -> Result<EndedBy, PgRunsError> {
+    match name {
+        "exit" => Ok(EndedBy::Exit),
+        "engine" => Ok(EndedBy::Engine),
+        other => Err(out_of_range(format!("ended by {other:?}"))),
+    }
+}
+
+/// An optional jsonb column read as text.
+fn json_option(text: Option<String>, what: &str) -> Result<Option<Value>, PgRunsError> {
+    text.as_deref()
+        .map(|text| json_value(text, what))
+        .transpose()
+}
+
 /// The data kind of a stored name.
 fn data_kind(name: &str) -> Result<ArtefactKind, PgRunsError> {
     ArtefactKind::ALL
@@ -677,7 +789,7 @@ fn summary(data: &DataFrontmatter) -> Option<Value> {
 }
 
 /// Whether `commit` is a full commit id: 40 or 64 lower-case hex characters.
-fn is_full_commit(commit: &str) -> bool {
+pub(crate) fn is_full_commit(commit: &str) -> bool {
     matches!(commit.len(), 40 | 64)
         && commit
             .bytes()
@@ -802,11 +914,12 @@ impl<'a> FenceColumns<'a> {
     }
 }
 
-/// A revision key's `pass` beside the fields bound as they are.
+/// A revision key's `pass` and `place` beside the fields bound as they are.
 struct KeyOf<'a> {
     run: Uuid,
     key: &'a RevisionKey,
     pass: i32,
+    place: String,
 }
 
 /// A revision's facts as its columns, checked before the write's own first statement. What comes
@@ -909,6 +1022,7 @@ impl<'a> KeyOf<'a> {
             run: reference.run.0,
             key: &reference.key,
             pass: integer(reference.key.pass, "pass")?,
+            place: json_text(&reference.key.place),
         })
     }
 }
@@ -941,6 +1055,7 @@ fn frame_row(row: &Row) -> Result<FrameRow, PgRunsError> {
         run: RunId(get(row, 1)?),
         parent: get::<Option<Uuid>>(row, 2)?.map(FrameId),
         call_path: get(row, 3)?,
+        entered_by: json_option(get(row, 9)?, "entered by")?,
         state: FrameState {
             position: natural(get(row, 4)?, "position")?,
             pass: natural(get(row, 5)?, "pass")?,
@@ -963,6 +1078,7 @@ fn revision_row(row: &Row) -> Result<RevisionRow, PgRunsError> {
     let judged_kind: Option<String> = get(row, 13)?;
     let judged_revision: Option<String> = get(row, 14)?;
     let summary: Option<String> = get(row, 16)?;
+    let place: String = get(row, 17)?;
     Ok(RevisionRow {
         id: RevisionId(get(row, 8)?),
         revision: NewRevision {
@@ -971,6 +1087,7 @@ fn revision_row(row: &Row) -> Result<RevisionRow, PgRunsError> {
                 call_path: get(row, 1)?,
                 output: get(row, 2)?,
                 pass: natural(get(row, 3)?, "pass")?,
+                place: json_value(&place, "revision place")?,
             },
             kind: get(row, 4)?,
             sha256: get(row, 5)?,
@@ -1013,6 +1130,44 @@ fn run_row(row: &Row) -> Result<RunRow, PgRunsError> {
         outcome: get(row, 11)?,
         admitted_at: get(row, 12)?,
         ended_at: get(row, 13)?,
+        closing: json_option(get(row, 14)?, "closing value")?,
+        ended_by: get::<Option<&str>>(row, 15)?.map(ended_by).transpose()?,
+    })
+}
+
+/// A stored result.
+fn result_row(row: &Row) -> Result<ResultRow, PgRunsError> {
+    let place: String = get(row, 5)?;
+    let facts: String = get(row, 14)?;
+    Ok(ResultRow {
+        id: ResultId(get(row, 0)?),
+        run: RunId(get(row, 1)?),
+        result: NewResult {
+            frame: FrameId(get(row, 2)?),
+            call_path: get(row, 3)?,
+            pass: natural(get(row, 4)?, "pass")?,
+            place: json_value(&place, "result place")?,
+            job: get::<Option<i64>>(row, 6)?.map(|job| JobId(job.to_string())),
+            attempt: get::<Option<String>>(row, 7)?.map(AttemptId),
+            status: get(row, 8)?,
+            outcome: get(row, 9)?,
+            cause: json_option(get(row, 10)?, "cause")?,
+            read: get::<Vec<Uuid>>(row, 11)?
+                .into_iter()
+                .map(RevisionId)
+                .collect(),
+            produced: get::<Vec<Uuid>>(row, 12)?
+                .into_iter()
+                .map(RevisionId)
+                .collect(),
+            made: get::<Vec<Uuid>>(row, 13)?
+                .into_iter()
+                .map(ResourceId)
+                .collect(),
+            facts: json_value(&facts, "result facts")?,
+            late: get(row, 15)?,
+        },
+        recorded_at: get(row, 16)?,
     })
 }
 
@@ -1201,9 +1356,9 @@ impl PgRuns {
         .await
     }
 
-    /// Sets the fenced run's home runner to `home_runner` and, given an `outcome`, ends it. An
-    /// ended run's outcome and end time are final: ending it again is [`PgRunsError::NotFound`]
-    /// and changes nothing.
+    /// Sets the fenced run's home runner to `home_runner` and, given an `outcome`, ends it as its
+    /// root frame's exit ([`EndedBy::Exit`]). An ended run's outcome, ending and end time are
+    /// final: ending it again is [`PgRunsError::NotFound`] and changes nothing.
     pub async fn update_run(
         &self,
         fence: &RunFence,
@@ -1221,9 +1376,71 @@ impl PgRuns {
         home_runner: Option<&RunnerId>,
         outcome: Option<&str>,
     ) -> Result<(), PgRunsError> {
+        Self::write_run(tx, fence, home_runner, outcome, EndedBy::Exit).await
+    }
+
+    /// Sets the fenced run's home runner to `home_runner` and ends it with `outcome` as an
+    /// engine ending, not its root frame's exit. Ending an ended run is
+    /// [`PgRunsError::NotFound`] and changes nothing, as for [`PgRuns::update_run`].
+    pub async fn end_by_engine(
+        &self,
+        fence: &RunFence,
+        home_runner: Option<&RunnerId>,
+        outcome: &str,
+    ) -> Result<(), PgRunsError> {
+        self.locked(async |tx| Self::end_by_engine_in(tx, fence, home_runner, outcome).await)
+            .await
+    }
+
+    /// [`PgRuns::end_by_engine`] in the caller's `tx`.
+    pub(crate) async fn end_by_engine_in(
+        tx: &LockedTx,
+        fence: &RunFence,
+        home_runner: Option<&RunnerId>,
+        outcome: &str,
+    ) -> Result<(), PgRunsError> {
+        Self::write_run(tx, fence, home_runner, Some(outcome), EndedBy::Engine).await
+    }
+
+    /// Sets the fenced run's home runner and, given an `outcome`, ends it by `ending`.
+    async fn write_run(
+        tx: &LockedTx,
+        fence: &RunFence,
+        home_runner: Option<&RunnerId>,
+        outcome: Option<&str>,
+        ending: EndedBy,
+    ) -> Result<(), PgRunsError> {
         let columns = FenceColumns::of(fence)?;
         let home = home_runner.map(|runner| runner.0.as_str());
-        fenced(tx, sql::UPDATE_RUN, &columns.with(&[&home, &outcome])).await
+        let ending = ended_by_name(ending);
+        fenced(
+            tx,
+            sql::UPDATE_RUN,
+            &columns.with(&[&home, &outcome, &ending]),
+        )
+        .await
+    }
+
+    /// Sets the closing value of the fenced run to `closing`, or clears it, while the run is
+    /// active. An ended run is [`PgRunsError::NotFound`] and keeps the value it had.
+    pub async fn set_closing(
+        &self,
+        fence: &RunFence,
+        closing: Option<&Value>,
+    ) -> Result<(), PgRunsError> {
+        self.locked(async |tx| Self::set_closing_in(tx, fence, closing).await)
+            .await
+    }
+
+    /// [`PgRuns::set_closing`] in the caller's `tx`.
+    pub(crate) async fn set_closing_in(
+        tx: &LockedTx,
+        fence: &RunFence,
+        closing: Option<&Value>,
+    ) -> Result<(), PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        let closing = closing.map(json_text);
+        fenced(tx, sql::SET_CLOSING, &columns.with(&[&closing])).await
     }
 
     /// Run `run`, or `None` when there is none.
@@ -1261,6 +1478,7 @@ impl PgRuns {
         let state = StateColumns::of(&frame.state)?;
         let id = Uuid::now_v7();
         let parent = frame.parent.map(|parent| parent.0);
+        let entered_by = frame.entered_by.as_ref().map(json_text);
         fenced(
             tx,
             sql::INSERT_FRAME,
@@ -1273,6 +1491,7 @@ impl PgRuns {
                 &state.pass_targets,
                 &state.status,
                 &state.held_resets,
+                &entered_by,
             ]),
         )
         .await?;
@@ -1408,6 +1627,7 @@ impl PgRuns {
         let mut facts = FactColumns::of(facts)?;
         let key = &revision.key;
         let pass = integer(key.pass, "pass")?;
+        let place = json_text(&key.place);
         let validity = validity_name(revision.validity);
         let newest = tx
             .query_opt(sql::NEWEST_REVISION, &[])
@@ -1416,10 +1636,15 @@ impl PgRuns {
             .transpose()?;
         let id = watch::next_id(newest).map_err(|error| PgRunsError::Id(error.to_string()))?;
         let referred = match &facts.reference {
-            Some(KeyOf { run, key, pass }) => {
+            Some(KeyOf {
+                run,
+                key,
+                pass,
+                place,
+            }) => {
                 tx.query_opt(
                     sql::REFERRED_REVISION,
-                    &[run, &key.frame.0, &key.call_path, &key.output, pass],
+                    &[run, &key.frame.0, &key.call_path, &key.output, pass, place],
                 )
                 .await?
             }
@@ -1451,6 +1676,7 @@ impl PgRuns {
                 &facts.judged_revision,
                 &refers_to,
                 &facts.summary,
+                &place,
             ]),
         )
         .await?;
@@ -1477,16 +1703,24 @@ impl PgRuns {
     ) -> Result<(), PgRunsError> {
         let columns = FenceColumns::of(fence)?;
         let pass = integer(key.pass, "pass")?;
+        let place = json_text(&key.place);
         let validity = validity_name(validity);
         fenced(
             tx,
             sql::SET_VALIDITY,
-            &columns.with(&[&key.frame.0, &key.call_path, &key.output, &pass, &validity]),
+            &columns.with(&[
+                &key.frame.0,
+                &key.call_path,
+                &key.output,
+                &pass,
+                &validity,
+                &place,
+            ]),
         )
         .await
     }
 
-    /// The revisions of `run`, by frame, call path, output and pass.
+    /// The revisions of `run`, by frame, call path, output, pass and place.
     pub async fn revisions(&self, run: RunId) -> Result<Vec<RevisionRow>, PgRunsError> {
         self.snapshot(async |snapshot| {
             snapshot
@@ -1497,6 +1731,106 @@ impl PgRuns {
                 .iter()
                 .map(revision_row)
                 .collect()
+        })
+        .await
+    }
+
+    /// Records `result` of the fenced run, in a frame of it, and returns its id. A job id that is
+    /// no `bigint` is [`PgRunsError::OutOfRange`], and a frame that is not the run's
+    /// [`PgRunsError::NotFound`]; nothing is written then.
+    pub async fn insert_result(
+        &self,
+        fence: &RunFence,
+        result: &NewResult,
+    ) -> Result<ResultId, PgRunsError> {
+        self.locked(async |tx| Self::insert_result_in(tx, fence, result).await)
+            .await
+    }
+
+    /// [`PgRuns::insert_result`] in the caller's `tx`.
+    pub(crate) async fn insert_result_in(
+        tx: &LockedTx,
+        fence: &RunFence,
+        result: &NewResult,
+    ) -> Result<ResultId, PgRunsError> {
+        let columns = FenceColumns::of(fence)?;
+        let pass = integer(result.pass, "pass")?;
+        let place = json_text(&result.place);
+        let job = result
+            .job
+            .as_ref()
+            .map(|job| job_key(job, "job"))
+            .transpose()?;
+        let attempt = result.attempt.as_ref().map(|attempt| attempt.0.as_str());
+        let cause = result.cause.as_ref().map(json_text);
+        let read: Vec<Uuid> = result.read.iter().map(|id| id.0).collect();
+        let produced: Vec<Uuid> = result.produced.iter().map(|id| id.0).collect();
+        let made: Vec<Uuid> = result.made.iter().map(|id| id.0).collect();
+        let facts = json_text(&result.facts);
+        let newest = tx
+            .query_opt(sql::NEWEST_RESULT, &[])
+            .await?
+            .map(|row| get::<Uuid>(&row, 0))
+            .transpose()?;
+        let id = watch::next_id(newest).map_err(|error| PgRunsError::Id(error.to_string()))?;
+        fenced(
+            tx,
+            sql::INSERT_RESULT,
+            &columns.with(&[
+                &id,
+                &result.frame.0,
+                &result.call_path,
+                &pass,
+                &place,
+                &job,
+                &attempt,
+                &result.status,
+                &result.outcome,
+                &cause,
+                &read,
+                &produced,
+                &made,
+                &facts,
+                &result.late,
+            ]),
+        )
+        .await?;
+        Ok(ResultId(id))
+    }
+
+    /// The results of `run`, in commit order by id.
+    pub async fn results(&self, run: RunId) -> Result<Vec<ResultRow>, PgRunsError> {
+        self.snapshot(async |snapshot| {
+            snapshot
+                .client()
+                .query(sql::RESULTS, &[&run.0])
+                .await
+                .map_err(PgRunsError::Postgres)?
+                .iter()
+                .map(result_row)
+                .collect()
+        })
+        .await
+    }
+
+    /// The newest result of a run of the work item of `project` and `issue` that read a revision
+    /// of that work item with `sha256`, or `None` when there is none.
+    pub async fn latest_reader(
+        &self,
+        project: &ProjectId,
+        issue: IssueNumber,
+        sha256: &str,
+    ) -> Result<Option<ResultRow>, PgRunsError> {
+        let number = bigint(issue.0, "issue")?;
+        self.snapshot(async |snapshot| {
+            snapshot
+                .client()
+                .query_opt(sql::LATEST_READER, &[&project.0, &number, &sha256])
+                .await
+                .map_err(PgRunsError::Postgres)?
+                .as_ref()
+                .map(result_row)
+                .transpose()
         })
         .await
     }

@@ -33,8 +33,9 @@ const READY_BOUND: Duration = Duration::from_secs(30);
 const READY_LINE: &str = "mintswarm-runner: running in ";
 
 /// The plane address the tests that start or serve a runner write: loopback, with nothing
-/// listening, so a started daemon keeps retrying in the background.
-const PLANE_ADDRESS: &str = "plane_address: http://127.0.0.1:9\n";
+/// listening, so a started daemon keeps retrying in the background. No harness is enabled, so a
+/// started daemon runs no real CLI.
+const PLANE_ADDRESS: &str = "plane_address: http://127.0.0.1:9\nharnesses: {}\n";
 
 /// Give the joined `dir`'s `runner.yaml` a plane address, as `run` and `add-service` need.
 fn set_plane_address(dir: &Path) {

@@ -7,6 +7,7 @@ use std::time::Duration;
 use mintswarm_config::{
     DEFAULT_GITHUB_API, DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config,
 };
+use mintswarm_domain::facts::catalogue::Harness;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::retry::RetryPolicy;
 
@@ -308,4 +309,51 @@ fn the_runner_github_block_refuses_other_keys_and_bad_values() {
         let error = load_runner_config(text).expect_err(text);
         assert_eq!(error.path(), path, "{text}: {error}");
     }
+}
+
+#[test]
+fn both_harnesses_are_enabled_unless_the_mapping_says_otherwise() {
+    for (text, expected) in [
+        ("{}", &[Harness::Claude, Harness::Codex][..]),
+        ("harnesses: {claude: }\n", &[Harness::Claude]),
+        ("harnesses: {codex: {}}\n", &[Harness::Codex]),
+        (
+            "harnesses:\n  codex:\n  claude: {}\n",
+            &[Harness::Claude, Harness::Codex],
+        ),
+        ("harnesses: {}\n", &[]),
+    ] {
+        let config = load_runner_config(text).expect(text);
+        assert_eq!(config.harnesses(), expected, "{text}");
+    }
+    for (text, path) in [
+        ("harnesses: {gemini: }\n", "harnesses.gemini"),
+        ("harnesses: {Claude: }\n", "harnesses.Claude"),
+        (
+            "harnesses: {claude: {model: opus}}\n",
+            "harnesses.claude.model",
+        ),
+        ("harnesses: {codex: true}\n", "harnesses.codex"),
+        ("harnesses: [claude]\n", "harnesses"),
+        ("harnesses:\n", "harnesses"),
+    ] {
+        let error = load_runner_config(text).expect_err(text);
+        assert_eq!(error.path(), path, "{text}: {error}");
+    }
+}
+
+#[test]
+fn usage_poll_interval_bounds() {
+    for value in ["59", "86401", "0", "-60", "true", "900.5", "'900'"] {
+        let text = format!("usage_poll_interval: {value}\n");
+        let error = load_runner_config(&text).expect_err("out of bounds");
+        assert_eq!(error.path(), "usage_poll_interval", "{value}: {error}");
+    }
+    for seconds in [60, 900, 86_400] {
+        let text = format!("usage_poll_interval: {seconds}\n");
+        let config = load_runner_config(&text).expect("within bounds");
+        assert_eq!(config.usage_poll_interval(), Duration::from_secs(seconds));
+    }
+    let config = load_runner_config("{}").expect("loads");
+    assert_eq!(config.usage_poll_interval(), Duration::from_secs(900));
 }

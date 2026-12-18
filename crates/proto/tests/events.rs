@@ -61,6 +61,7 @@ fn bodies() -> Vec<runner_event::Body> {
                 name: "five_hour".to_owned(),
                 used_percent: 42.5,
                 resets_at: at(1_800_003_600),
+                observed_at: at(1_800_000_005),
             }],
             source: "claude-code".to_owned(),
             observed_at: at(1_800_000_010),

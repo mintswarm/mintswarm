@@ -910,11 +910,12 @@ projects:
         .trim()
         .to_owned();
 
-    // The runner config.
+    // The runner config. No harness is enabled, so the daemon runs no real CLI.
     std::fs::write(
         runner_dir.join("runner.yaml"),
         format!(
             "plane_address: \"{plane}\"
+harnesses: {{}}
 github:
   api: \"{api}\"
   git: \"{git}\"

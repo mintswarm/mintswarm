@@ -13,7 +13,8 @@
 //! and that the worked example's held resets apply on a person's `do_step` and are dropped on
 //! `accept` and `stop`.
 //!
-//! Through `compile`, the worked example compiles; the four-call construction compiles, its view
+//! Through `compile`, the worked example compiles, keeping the approving outcomes of `approve` and
+//! `approve_pr`; the four-call construction compiles, its view
 //! from the compiled program equals the IR's, and its simulation exits after `m` restarts of B;
 //! the worked example split over two documents in either order, and `verdict-settings.yaml` and
 //! its reordered copy against one settings tree in two key orders, give identical bytes and
@@ -39,6 +40,11 @@
 //! with one site that meet at one path, each of its call places, written and read back,
 //! resolves to it, and every occurrence of a call of a defined action holds that action; a call
 //! of an action in a chain of its own call is loaded in full, with the calls of its chains.
+//!
+//! The engine's guard, hold and pass rules agree with the counter simulation on every frame of
+//! the worked example, the four-call construction and a call list whose inner `exceeded` chain
+//! restarts an outer loop, under generated and scripted outcomes, with the frame's state used as
+//! it is and written and read back after every rule.
 
 #![cfg(test)]
 
@@ -1248,6 +1254,21 @@ fn the_worked_example_compiles() {
         "{sha256}"
     );
     assert_eq!(program.pipelines.len(), 7);
+}
+
+#[test]
+fn the_worked_example_keeps_its_approving_outcomes() {
+    let program = compile_worked_example(DEFINITIONS);
+    let approves = |action: &str| -> Vec<String> {
+        let ActionImpl::Human { approves, .. } = &program.actions[&name(action)].impl_ else {
+            panic!("`{action}` is a human action");
+        };
+        approves.iter().map(Outcome::to_string).collect()
+    };
+    assert_eq!(approves("approve"), ["approve"]);
+    assert_eq!(approves("approve_pr"), ["approve"]);
+    assert!(approves("review_cap").is_empty());
+    assert!(approves("external_steps").is_empty());
 }
 
 #[test]
@@ -3247,5 +3268,649 @@ fn every_defined_call_has_its_action(program: &CompiledProgram) {
                 assert!(occurrence.action.is_some(), "{at} has no action");
             }
         }
+    }
+}
+
+/// The engine's rules of one frame against the counter simulation: a driver walks a frame's
+/// routes as `simulate` does, and asks `FrameState::transfer` and `FrameState::end_exceeded` at
+/// each guarded transfer and each end of an `exceeded` chain.
+mod against_the_simulation {
+    use std::collections::BTreeMap;
+
+    use mintswarm_domain::engine::{CounterKey, ExceededEnd, FrameState, Guarded, Transfer};
+    use mintswarm_domain::pipeline::load::ProgramFrame;
+    use mintswarm_domain::pipeline::load::{CallPlace, CompiledProgram, PlaceChain, PlaceStep};
+    use mintswarm_domain::pipeline::testing::{
+        CallView, Control, Ending, EventKind, FrameView, Route, Script, Step, simulate,
+    };
+    use mintswarm_domain::pipeline::{CallPath, Name, Outcome};
+
+    use super::{DEFINITIONS, FOUR_CALL, compile_fixture, compile_worked_example, outcome, path};
+
+    /// The calls and transfers after which both stop.
+    const LIMIT: usize = 60;
+
+    /// The scripts generated for each frame.
+    const SCRIPTS: u64 = 24;
+
+    /// The outcome of each visit of each call, for both the simulation and the driver.
+    #[derive(Debug, Clone, Default)]
+    struct Visits {
+        defaults: BTreeMap<CallPath, Outcome>,
+        overrides: BTreeMap<(CallPath, u32), Outcome>,
+    }
+
+    impl Visits {
+        fn outcome(&self, path: &CallPath, visit: u32) -> Option<&Outcome> {
+            self.overrides
+                .get(&(path.clone(), visit))
+                .or_else(|| self.defaults.get(path))
+        }
+
+        fn script(&self) -> Script {
+            let script = self
+                .defaults
+                .iter()
+                .fold(Script::new(), |script, (path, outcome)| {
+                    script.with_default(path.clone(), outcome.clone())
+                });
+            self.overrides
+                .iter()
+                .fold(script, |script, ((path, visit), outcome)| {
+                    script.with_override(path.clone(), *visit, outcome.clone())
+                })
+        }
+    }
+
+    /// A fixed generator: a linear congruential one, so every run of the test sees the same
+    /// scripts.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, below: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let below = u64::try_from(below).unwrap();
+            usize::try_from((self.0 >> 33) % below).unwrap()
+        }
+    }
+
+    /// Every call of `route`, at any depth.
+    fn route_calls<'v>(route: &'v Route, out: &mut Vec<&'v CallView>) {
+        for step in &route.0 {
+            if let Step::Call(call) = step {
+                calls_of(call, out);
+            }
+        }
+    }
+
+    fn calls_of<'v>(call: &'v CallView, out: &mut Vec<&'v CallView>) {
+        out.push(call);
+        for route in call.outcomes.values() {
+            route_calls(route, out);
+        }
+    }
+
+    /// Every call of `view`: its sites, the calls of their routes and of their `exceeded` chains.
+    fn every_call(view: &FrameView) -> Vec<&CallView> {
+        let mut out = Vec::new();
+        for site in &view.sites {
+            calls_of(&site.call, &mut out);
+            for guard in &site.guards {
+                route_calls(&guard.exceeded, &mut out);
+            }
+        }
+        out
+    }
+
+    /// A script that gives every visit of every call of `view` an outcome the generator seeded
+    /// with `seed` chooses.
+    fn generated(view: &FrameView, seed: u64) -> Visits {
+        let mut rng = Lcg(seed);
+        let mut visits = Visits::default();
+        for call in every_call(view) {
+            let outcomes: Vec<&Outcome> = call.outcomes.keys().collect();
+            if outcomes.is_empty() || visits.defaults.contains_key(&call.path) {
+                continue;
+            }
+            visits
+                .defaults
+                .insert(call.path.clone(), outcomes[0].clone());
+            for visit in 1..=u32::try_from(LIMIT).unwrap() {
+                let chosen = outcomes[rng.next(outcomes.len())].clone();
+                visits.overrides.insert((call.path.clone(), visit), chosen);
+            }
+        }
+        visits
+    }
+
+    /// What the driver and the simulation are compared on, beside the ending.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Ruled {
+        Ahead(usize),
+        Cancelled(usize),
+        DoStep(Name),
+    }
+
+    /// A driven run.
+    #[derive(Debug, Default)]
+    struct Driven {
+        ending: Option<Ending>,
+        transfers: Vec<u32>,
+        counters: Vec<u32>,
+        events: Vec<(Ruled, Vec<u32>)>,
+        /// A `do_step` applied a hold whose reset named a counter above 0.
+        applied_raised: bool,
+        /// An end dropped a hold whose reset named a counter above 0.
+        dropped_raised: bool,
+        /// A transfer out of an `exceeded` chain went ahead.
+        exceeded_ahead: bool,
+        /// A transfer out of an `exceeded` chain was cancelled.
+        exceeded_cancelled: bool,
+    }
+
+    /// Why a drive stopped short of an ending.
+    enum Halt {
+        Limit,
+        Fail,
+    }
+
+    enum Next {
+        At(usize),
+        End(Ending),
+    }
+
+    type Ended = Option<(Control, Vec<usize>)>;
+
+    struct Drive<'a> {
+        view: &'a FrameView,
+        list: &'a ProgramFrame,
+        visits: &'a Visits,
+        read_back: bool,
+        state: FrameState,
+        seen: BTreeMap<CallPath, u32>,
+        steps: usize,
+        driven: Driven,
+    }
+
+    impl Drive<'_> {
+        fn key(&self, counter: usize) -> CounterKey {
+            let view = &self.view.counters[counter];
+            CounterKey {
+                guarded: view.guarded.clone(),
+                from: view.from.clone(),
+            }
+        }
+
+        fn counters(&self) -> Vec<u32> {
+            (0..self.view.counters.len())
+                .map(|counter| self.state.counters.get(&self.key(counter)))
+                .collect()
+        }
+
+        /// Takes `state`, written and read back first when the drive asks for it.
+        fn take(&mut self, state: FrameState) {
+            self.state = if self.read_back {
+                let text = serde_json::to_string(&state).unwrap();
+                let back: FrameState = serde_json::from_str(&text).unwrap();
+                assert_eq!(back, state);
+                back
+            } else {
+                state
+            };
+        }
+
+        fn event(&mut self, ruled: Ruled) {
+            let counters = self.counters();
+            self.driven.events.push((ruled, counters));
+        }
+
+        /// Whether the hold in place names a counter above 0 among its resets.
+        fn hold_raised(&self) -> bool {
+            self.state.hold.as_ref().is_some_and(|hold| {
+                hold.resets
+                    .iter()
+                    .any(|reset| self.state.counters.get(reset) > 0)
+            })
+        }
+
+        fn tick(&mut self) -> Result<(), Halt> {
+            self.steps += 1;
+            if self.steps > LIMIT {
+                Err(Halt::Limit)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn call(&mut self, call: &CallView) -> Result<Ended, Halt> {
+            self.tick()?;
+            let visit = {
+                let count = self.seen.entry(call.path.clone()).or_default();
+                *count += 1;
+                *count
+            };
+            let outcome = self.visits.outcome(&call.path, visit).ok_or(Halt::Fail)?;
+            let route = call.outcomes.get(outcome).ok_or(Halt::Fail)?;
+            self.route(route)
+        }
+
+        fn route(&mut self, route: &Route) -> Result<Ended, Halt> {
+            let mut resets = Vec::new();
+            for step in &route.0 {
+                match step {
+                    Step::Reset(counter) => resets.push(*counter),
+                    Step::Call(call) => {
+                        if let Some(ended) = self.call(call)? {
+                            return Ok(Some(ended));
+                        }
+                    }
+                    Step::Control(control) => return Ok(Some((control.clone(), resets))),
+                }
+            }
+            Ok(None)
+        }
+
+        fn index(&self, name: &Name) -> usize {
+            self.view
+                .sites
+                .iter()
+                .position(|site| site.name == *name)
+                .unwrap()
+        }
+
+        fn control(
+            &mut self,
+            root: usize,
+            control: Control,
+            resets: Vec<usize>,
+        ) -> Result<Next, Halt> {
+            Ok(match control {
+                Control::Skip => Next::At(root + 1),
+                Control::SkipTo(target) => Next::At(self.index(&target)),
+                Control::Restart(target) => return self.transfer(root, target, resets),
+                Control::Exit(outcome) => Next::End(Ending::Exit(outcome)),
+                Control::Stop => Next::End(Ending::Stop),
+                Control::Rematch => Next::End(Ending::Rematch),
+                Control::DoStep => return Err(Halt::Fail),
+            })
+        }
+
+        /// Ends the `exceeded` chain the frame runs with `end`.
+        fn end(&mut self, end: ExceededEnd) {
+            if end == ExceededEnd::DoStep {
+                self.driven.applied_raised |= self.hold_raised();
+            } else {
+                self.driven.dropped_raised |= self.hold_raised();
+            }
+            let state = self.state.end_exceeded(self.list, end).unwrap();
+            self.take(state);
+        }
+
+        fn transfer(
+            &mut self,
+            root: usize,
+            mut target: Name,
+            mut resets: Vec<usize>,
+        ) -> Result<Next, Halt> {
+            let from = self.view.sites[root].name.clone();
+            let mut exceeded: Option<PlaceStep> = None;
+            loop {
+                self.tick()?;
+                let at = self.index(&target);
+                // The issuer's place is exact only in its site, the chain's root, which is all
+                // that `transfer` reads; its steps are a stand-in, since the view holds no
+                // chain indexes.
+                let issuer = CallPlace {
+                    pass: self.state.pass(),
+                    site: from.clone(),
+                    steps: exceeded.iter().cloned().collect(),
+                };
+                let transfer = Transfer {
+                    guarded: target.clone(),
+                    issuer,
+                    resets: resets.iter().map(|reset| self.key(*reset)).collect(),
+                };
+                let guard = self.view.sites[at]
+                    .guards
+                    .iter()
+                    .find(|guard| guard.from == from)
+                    .unwrap();
+                let counter = guard.counter;
+                // A transfer out of an `exceeded` chain drops its hold.
+                self.driven.dropped_raised |= self.hold_raised();
+                match self.state.transfer(self.list, &transfer).unwrap() {
+                    Guarded::Ahead(state) => {
+                        assert_eq!(state.position, u32::try_from(at).unwrap());
+                        self.take(state);
+                        self.driven.transfers[counter] += 1;
+                        self.driven.exceeded_ahead |= exceeded.is_some();
+                        self.event(Ruled::Ahead(counter));
+                        return Ok(Next::At(at));
+                    }
+                    Guarded::Cancelled {
+                        state,
+                        guarded,
+                        rounds,
+                    } => {
+                        assert_eq!(guarded, target);
+                        self.take(state);
+                        self.driven.exceeded_cancelled |= exceeded.is_some();
+                        self.event(Ruled::Cancelled(counter));
+                        let next = match self.route(&guard.exceeded)? {
+                            None => {
+                                self.end(ExceededEnd::FallThrough);
+                                Next::At(root + 1)
+                            }
+                            Some((Control::Skip, _)) => {
+                                self.end(ExceededEnd::Skip);
+                                Next::At(root + 1)
+                            }
+                            Some((Control::DoStep, _)) => {
+                                self.end(ExceededEnd::DoStep);
+                                assert_eq!(self.state.position, u32::try_from(at).unwrap());
+                                self.event(Ruled::DoStep(target.clone()));
+                                Next::At(at)
+                            }
+                            Some((Control::Restart(next), next_resets)) => {
+                                exceeded = Some(PlaceStep {
+                                    chain: PlaceChain::Exceeded { guarded, rounds },
+                                    index: 0,
+                                });
+                                target = next;
+                                resets = next_resets;
+                                continue;
+                            }
+                            Some((Control::SkipTo(next), _)) => {
+                                self.end(ExceededEnd::SkipTo);
+                                Next::At(self.index(&next))
+                            }
+                            Some((Control::Exit(outcome), _)) => {
+                                self.end(ExceededEnd::Exit);
+                                Next::End(Ending::Exit(outcome))
+                            }
+                            Some((Control::Stop, _)) => {
+                                self.end(ExceededEnd::Stop);
+                                Next::End(Ending::Stop)
+                            }
+                            Some((Control::Rematch, _)) => {
+                                self.end(ExceededEnd::Rematch);
+                                Next::End(Ending::Rematch)
+                            }
+                        };
+                        return Ok(next);
+                    }
+                }
+            }
+        }
+
+        fn run(&mut self) -> Result<Ending, Halt> {
+            let mut at = 0;
+            loop {
+                let Some(site) = self.view.sites.get(at) else {
+                    return Ok(Ending::Done);
+                };
+                at = match self.call(&site.call)? {
+                    None => at + 1,
+                    Some((control, resets)) => match self.control(at, control, resets)? {
+                        Next::At(next) => next,
+                        Next::End(ending) => return Ok(ending),
+                    },
+                };
+            }
+        }
+    }
+
+    /// Drives `view`, whose call list is `list`, under `visits`, the state written and read back
+    /// after every rule when `read_back` holds; `None` when a call is unscripted or cannot
+    /// return its scripted outcome.
+    fn drive(
+        view: &FrameView,
+        list: &ProgramFrame,
+        visits: &Visits,
+        read_back: bool,
+    ) -> Option<Driven> {
+        let mut drive = Drive {
+            view,
+            list,
+            visits,
+            read_back,
+            state: FrameState::entered(),
+            seen: BTreeMap::new(),
+            steps: 0,
+            driven: Driven {
+                transfers: vec![0; view.counters.len()],
+                ..Driven::default()
+            },
+        };
+        let ending = match drive.run() {
+            Ok(ending) => ending,
+            Err(Halt::Limit) => Ending::StepLimit,
+            Err(Halt::Fail) => return None,
+        };
+        let applied = drive
+            .driven
+            .events
+            .iter()
+            .filter(|(ruled, _)| !matches!(ruled, Ruled::Cancelled(_)))
+            .count();
+        assert_eq!(
+            drive.state.pass(),
+            u32::try_from(applied + 1).unwrap(),
+            "each transfer ahead and each do_step starts a pass"
+        );
+        drive.driven.counters = drive.counters();
+        drive.driven.ending = Some(ending);
+        Some(drive.driven)
+    }
+
+    /// Runs `visits` on `view` through the simulation and the driver, plainly and with the state
+    /// read back after every rule, asserts that they agree, and gives the plain drive.
+    fn agree(view: &FrameView, list: &ProgramFrame, visits: &Visits, what: &str) -> Option<Driven> {
+        let run = simulate(view, &visits.script(), LIMIT);
+        let plain = drive(view, list, visits, false);
+        let read_back = drive(view, list, visits, true);
+        let (run, plain, read_back) = match (run, plain, read_back) {
+            (Ok(run), Some(plain), Some(read_back)) => (run, plain, read_back),
+            (Err(_), None, None) => return None,
+            (run, plain, _) => panic!("{what}: only one fails: {run:#?} {plain:#?}"),
+        };
+        let events: Vec<(Ruled, Vec<u32>)> = run
+            .trace
+            .iter()
+            .filter_map(|event| {
+                let ruled = match &event.kind {
+                    EventKind::TransferAhead(counter) => Ruled::Ahead(*counter),
+                    EventKind::TransferCancelled(counter) => Ruled::Cancelled(*counter),
+                    EventKind::DoStep(guarded) => Ruled::DoStep(guarded.clone()),
+                    _ => return None,
+                };
+                Some((ruled, event.counters.clone()))
+            })
+            .collect();
+        for driven in [&plain, &read_back] {
+            assert_eq!(driven.ending.as_ref(), Some(&run.ending), "{what}");
+            assert_eq!(driven.transfers, run.transfers, "{what}");
+            assert_eq!(driven.events, events, "{what}");
+            assert_eq!(driven.counters, run.counters, "{what}");
+        }
+        Some(plain)
+    }
+
+    /// Every frame of `program`, with its view.
+    fn frames(program: &CompiledProgram) -> Vec<(FrameView, ProgramFrame)> {
+        let mut out = Vec::new();
+        for (at, frames) in &program.frames {
+            for frame in frames {
+                let view = match &frame.call {
+                    Some(call) => FrameView::from_program_at(program, at, call),
+                    None => FrameView::from_program(program, at),
+                };
+                out.push((view.unwrap_or_else(|e| panic!("{at}: {e}")), frame.clone()));
+            }
+        }
+        out
+    }
+
+    /// What the runs of a test saw, across its scripts.
+    #[derive(Default)]
+    struct Seen {
+        runs: usize,
+        transfers: u32,
+        applied_raised: bool,
+        dropped_raised: bool,
+        exceeded_ahead: bool,
+        exceeded_cancelled: bool,
+    }
+
+    impl Seen {
+        fn add(&mut self, driven: Option<Driven>) {
+            let Some(driven) = driven else {
+                return;
+            };
+            self.runs += 1;
+            self.transfers += driven.transfers.iter().sum::<u32>();
+            self.applied_raised |= driven.applied_raised;
+            self.dropped_raised |= driven.dropped_raised;
+            self.exceeded_ahead |= driven.exceeded_ahead;
+            self.exceeded_cancelled |= driven.exceeded_cancelled;
+        }
+    }
+
+    /// The scripted `review_cap` runs on `implementation/implement`: `run_gates` fails once
+    /// after `review_code`'s counter has reached its `max`, and before the transfer that is
+    /// cancelled, then `review_cap` answers `choice`.
+    fn review_cap_visits(choice: &str) -> Visits {
+        let under = |name: &str| path(&format!("implementation/implement/{name}"));
+        let mut visits = Visits::default();
+        for (call, done) in [
+            ("write_code", "done"),
+            ("run_gates", "pass"),
+            ("push", "done"),
+            ("check_review", "stale"),
+            ("review_code", "change_request"),
+        ] {
+            visits.defaults.insert(under(call), outcome(done));
+        }
+        visits
+            .overrides
+            .insert((under("run_gates"), 6), outcome("fail"));
+        visits
+            .overrides
+            .insert((under("write_code/review_cap"), 1), outcome(choice));
+        if choice == "continue" {
+            visits
+                .overrides
+                .insert((under("check_review"), 7), outcome("current"));
+        }
+        visits
+    }
+
+    #[test]
+    fn the_engine_rules_agree_with_the_simulation() {
+        let mut seen = Seen::default();
+        let program = compile_worked_example(DEFINITIONS);
+        let frames = frames(&program);
+        assert!(frames.len() > 1);
+        for (view, list) in &frames {
+            for seed in 0..SCRIPTS {
+                let what = format!("{} with script {seed}", view.path);
+                let driven = agree(view, list, &generated(view, seed), &what);
+                assert!(driven.is_some(), "{what}");
+                seen.add(driven);
+            }
+        }
+        let implement = path("implementation/implement");
+        let view = FrameView::from_program(&program, &implement).unwrap();
+        let (_, list) = frames
+            .iter()
+            .find(|(candidate, _)| *candidate == view)
+            .unwrap();
+        for choice in ["continue", "accept", "stop"] {
+            let driven = agree(&view, list, &review_cap_visits(choice), choice);
+            assert!(driven.is_some(), "{choice}");
+            seen.add(driven);
+        }
+
+        for m in 1..=4u32 {
+            let text = FOUR_CALL.replace("max: 2", &format!("max: {m}"));
+            let program = compile_fixture("four-call.yaml", &text).unwrap();
+            let view = FrameView::from_program(&program, &path("p")).unwrap();
+            let list = &program.frames[&path("p")][0];
+            for seed in 0..SCRIPTS {
+                let driven = agree(&view, list, &generated(&view, seed), &format!("m = {m}"));
+                assert!(driven.is_some(), "m = {m}");
+                seen.add(driven);
+            }
+        }
+
+        assert!(seen.runs > 0 && seen.transfers > 0);
+        assert!(
+            seen.applied_raised,
+            "a do_step applies a raised counter's reset"
+        );
+        assert!(seen.dropped_raised, "an end drops a raised counter's reset");
+    }
+
+    /// A call list modelled on `an_inner_exceeded_chain_restarting_an_outer_loop_passes`, with a
+    /// third, lowest counter `(c, r)` that `b`'s `exceeded` chain resets before it restarts `a`.
+    const INNER_RESTARTS_OUTER: &str = r#"
+version: 1
+agents:
+  coder: {}
+actions:
+  w:
+    impl: { kind: agent, agent: coder }
+  q:
+    impl: { kind: agent, agent: coder }
+    outcomes: [done, again]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: w
+        as: a
+        rounds: [{ from: r, max: 2, exceeded: [skip] }]
+      - call: w
+        as: b
+        rounds:
+          - from: r
+            max: 1
+            exceeded: [{ reset: { call: c, rounds: r } }, { restart: a }]
+      - call: w
+        as: c
+        rounds: [{ from: r, max: 1, exceeded: [skip] }]
+      - call: q
+        as: r
+        outcome: { done: [{ restart: b }], again: [{ restart: c }] }
+"#;
+
+    #[test]
+    fn a_restart_out_of_an_exceeded_chain_agrees_with_the_simulation() {
+        let program = compile_fixture("inner-restarts-outer.yaml", INNER_RESTARTS_OUTER)
+            .unwrap_or_else(|errors| panic!("{errors:#?}"));
+        let view = FrameView::from_program(&program, &path("p")).unwrap();
+        let list = &program.frames[&path("p")][0];
+        assert_eq!(view.counters.len(), 3);
+        let mut seen = Seen::default();
+        for seed in 0..SCRIPTS * 4 {
+            let driven = agree(
+                &view,
+                list,
+                &generated(&view, seed),
+                &format!("script {seed}"),
+            );
+            assert!(driven.is_some(), "script {seed}");
+            seen.add(driven);
+        }
+        assert!(seen.exceeded_ahead, "a restart out of the chain goes ahead");
+        assert!(
+            seen.exceeded_cancelled,
+            "a restart out of the chain is cancelled"
+        );
+        assert!(seen.dropped_raised, "an end drops a raised counter's reset");
     }
 }

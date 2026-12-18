@@ -312,12 +312,23 @@ fn hostile_notes_stay_inert() {
             merge_ready(
                 &RevId(HEAD40.to_owned()),
                 &[review(hostile)],
-                &[check(hostile, Some(hostile)), check("ci", None)],
+                &[
+                    check(hostile, Some(hostile)),
+                    check("ci", None),
+                    check("</details>", Some("</details>")),
+                ],
             )
             .expect("a head"),
             1,
         ),
     ];
+    let ready = &reasons[3].0;
+    assert_eq!(
+        ready.lines().filter(|line| *line == "</details>").count(),
+        1,
+        "{ready}"
+    );
+    assert_eq!(ready.lines().last(), Some("</details>"), "{ready}");
     let hostile_hint = Hint::NotACommand(hostile.to_owned());
     reasons.push((hint(4, &hostile_hint, Some(PackageKind::Plan)), 1));
     reasons.push((hint(4, &hostile_hint, None), 1));
@@ -387,10 +398,27 @@ fn merge_records_list_reviews_checks_and_reasons() {
         ),
         Some(format!(
             "<!-- mintswarm: merge ready -->\n\nHead: `{HEAD40}`\n\n\
-             - Approved by `zmij` ([review](https://github.com/o/r/pull/9#pullrequestreview-1))\n\
-             - Check `gates-matrix`: `success`\n- Check `ci`: `pending`\n"
+             - Approved by `zmij` ([review](https://github.com/o/r/pull/9#pullrequestreview-1))\n\n\
+             <details><summary>Checks (2)</summary>\n\n\
+             - Check `gates-matrix`: `success`\n- Check `ci`: `pending`\n\n</details>\n"
         ))
     );
+    assert_eq!(
+        merge_ready(&head, &[review("zmij")], &[]),
+        Some(format!(
+            "<!-- mintswarm: merge ready -->\n\nHead: `{HEAD40}`\n\n\
+             - Approved by `zmij` ([review](https://github.com/o/r/pull/9#pullrequestreview-1))\n"
+        ))
+    );
+    let checks_only = merge_ready(&head, &[], &[check("ci", None)]).expect("a head");
+    assert_eq!(
+        checks_only,
+        format!(
+            "<!-- mintswarm: merge ready -->\n\nHead: `{HEAD40}`\n\n\
+             <details><summary>Checks (1)</summary>\n\n- Check `ci`: `pending`\n\n</details>\n"
+        )
+    );
+    assert_eq!(merge_ready_head(&checks_only), Some(head.clone()));
     assert_eq!(
         merge_refused(&head, &["dirty", "a review thread is unresolved"]),
         Some(format!(

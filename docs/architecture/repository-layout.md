@@ -57,14 +57,14 @@ mintswarm/
 │   │           └── local/
 │   │               └── v1/ # runner's local job tools
 │   ├── openapi/            # OpenAPI generated from proto
-│   └── schemas/            # generated JSON Schemas; tenets/, glossary/, pipeline/ in YAML
+│   └── schemas/            # generated JSON Schemas; tenets/, glossary/, pipeline/, permissions/ in YAML
 │
 ├── crates/                 # Rust workspace members
 │   ├── domain/             # shared types and traits
 │   ├── config/             # repository and runner config
 │   ├── github/             # GitHub App client
 │   ├── rules/              # shared pure rules, PR labels
-│   ├── tenets/             # tenet validation, pipeline schemas, rendering
+│   ├── tenets/             # tenet validation, generated schemas, rendering
 │   ├── glossary/           # glossary checks, `mintswarm-glossary`
 │   ├── proto/              # protos and job rules
 │   ├── transcode/          # gRPC and HTTP JSON transcoder
@@ -145,6 +145,7 @@ mintswarm/
 │   │   ├── job-tools.md          # the runner's local job tools service
 │   │   ├── metrics.md            # factory metrics and facts
 │   │   ├── permissions.md        # agent permissions and ceiling
+│   │   ├── pipeline-engine.md    # the engine's run model
 │   │   ├── pipelines.md          # pipeline definition language
 │   │   ├── project-trackers.md   # tracker roles and mappings
 │   │   ├── projects.md           # project record and routing

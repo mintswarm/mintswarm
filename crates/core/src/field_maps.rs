@@ -32,7 +32,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_config::{
-    LocationReader, MappingDocument, ProjectConfigError, TrackerMapping, load_tracker_mapping,
+    LocationKind, LocationReader, MappingDocument, ProjectConfigError, TrackerMapping,
+    load_tracker_mapping,
 };
 use mintswarm_domain::digest::{canonical_json, sha256_hex};
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldMap, FieldOption, FieldRead};
@@ -926,12 +927,14 @@ pub fn entry_sha256(entry: &Value) -> String {
     sha256_hex(&canonical_entry(entry))
 }
 
-/// A [`LocationReader`] over a work item's `job_config` rows and the blob store: a path read at
-/// the pinned commit maps to its row's sha256, and the sha256 to its bytes, with no host call.
+/// A [`LocationReader`] over a work item's settings rows in `job_config` and the blob store: a
+/// path read at the pinned commit maps to its row's sha256, and the sha256 to its bytes, with no
+/// host call.
 ///
-/// A path pinning did not read reads as absent, and so does one it read and found missing (a
-/// row with no sha256). A row whose blob is missing, or a failing store, fails the read; the
-/// cause is kept for [`PinnedLocations::failure`].
+/// A path pinning did not read reads as absent, and so do one it read and found missing (a row
+/// with no sha256) and a file of the definitions location, whose rows are never read: the two
+/// locations can share a path and a commit. A row whose blob is missing, or a failing store,
+/// fails the read; the cause is kept for [`PinnedLocations::failure`].
 #[derive(Debug)]
 pub struct PinnedLocations<'a, B> {
     rows: &'a [ConfigRow],
@@ -974,7 +977,9 @@ impl<B: BlobStore> LocationReader for PinnedLocations<'_, B> {
         let Some(sha256) = self
             .rows
             .iter()
-            .find(|row| row.commit == *commit && row.path == *path)
+            .find(|row| {
+                row.location == LocationKind::Settings && row.commit == *commit && row.path == *path
+            })
             .and_then(|row| row.sha256.clone())
         else {
             return Ok(None);

@@ -790,6 +790,8 @@ fn heartbeat() -> Heartbeat {
             name: "five_hour".to_owned(),
             used_percent: 10.0,
             resets_at: None,
+            // Not required, so a heartbeat whose limits have no measurement time still passes.
+            observed_at: None,
         }],
     }
 }

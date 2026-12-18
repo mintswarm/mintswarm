@@ -4,8 +4,9 @@
 //! [`KeeperClient::new`] checks the keeper's App config with
 //! [`keeper_config`](crate::watch::keeper_config), which refuses a missing config, one with no
 //! usable slug, and the bee's file, slug, App id or client id, before any key is read or request
-//! sent. Every token is minted from that checked config, narrowed to the repository and to the
-//! permissions of the call, so an inherited token such as `MSW_TOKEN` is never read.
+//! sent. Every token its client mints is minted from that checked config, narrowed to the
+//! repository and to the permissions of the call, so an inherited token such as `MSW_TOKEN` is
+//! never read.
 //!
 //! [`KeeperClient::post_comment`] posts a comment once, keyed or not, and checks that the keeper
 //! wrote it. [`KeeperClient::read_file_at`] is the shared base-ref reader: a file's text at a
@@ -25,7 +26,21 @@
 //! For the waits on an issue's owner, [`KeeperClient::read_issue`] reads an issue, and the client
 //! is a tracker: [`Collaborators`] for the owner walk, [`CodeOwners`] for the root code owners
 //! an unowned issue is assigned, and [`Assignments`] for the assignment and its release,
-//! through the same GitHub helpers as the plane's tracker.
+//! through the same GitHub helpers as the plane's tracker. Its CODEOWNERS file is read through
+//! [`KeeperClient::read_file_at`], so a commit GitHub does not show is
+//! [`KeeperError::UnknownCommit`] rather than a commit without the file.
+//!
+//! For a pull request's review request, [`KeeperClient::read_pull_author`] reads who opened it,
+//! and the client is [`ReviewRequests`], which requests review from the logins it is given and
+//! checks GitHub's answer as the plane's tracker does.
+//!
+//! [`KeeperClient::new`] builds the client's own token client from that config, and
+//! [`KeeperClient::with_tokens`] shares one the caller built, such as serve's, reading no key
+//! store; the caller then gives the App id, the bot login and the own logins.
+//!
+//! For a submitted ticket, [`KeeperClient::create_item`] files an issue with no parent, checked
+//! as a decomposition's child is, and [`KeeperClient::add_labels`] adds labels to an existing
+//! issue, keeping its others.
 //!
 //! For filing a decomposition's children it is the tracker the `file_tickets` built-in runs on:
 //! [`Issues`] (an issue read, a child created with its type and labels, read back and linked
@@ -35,34 +50,36 @@
 //! The issue types come from the kinds [`KeeperClient::with_kinds`] gives; without them an issue
 //! read has no type and a create is refused before any request. Every one of these calls mints a
 //! token for [`write_permissions`](KeeperClient::write_permissions), which every filing write
-//! needs. Its own logins, whose
-//! assignments a release removes, are the keeper's bot login and the bot login of each bee
-//! config that loads.
+//! needs. Its own logins, whose assignments a release removes, are, for a client
+//! [`KeeperClient::new`] builds, the keeper's bot login and the bot login of each bee config
+//! that loads.
 
 use std::ffi::OsString;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mintswarm_config::LocationReader;
-use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError};
+use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::project::Location;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
     Comment, Cursor, Dependency, Direction, Issue, IssueRead, IssueState, IssueType, Issues, Link,
-    Links, Login, ParentIssue, RepoRole, SubIssue, SubItem, TrackerBase,
+    Links, Login, ParentIssue, RepoRole, ReviewRequests, SubIssue, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
-    CheckRunError, ClientError, Clock, CommentClient, CommentError, ContentLimiter, GitHubReads,
-    GitHubRepoReads, IssueList, IssueQuery, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds,
-    MAX_PAGES, NewIssue, Permissions, PullState, PullSummary, PullWriteError, ReadError,
-    RetryPolicy, Token, TokenClient, WriteError, is_commit_id, is_readable_path,
+    CheckRunError, ClientError, Clock, CommentClient, CommentError, ContentLimiter, CreatedIssue,
+    GitHubReads, GitHubRepoReads, IssueList, IssueQuery, IssueWrites, KeyStoreEnv, KeyStoreError,
+    Kinds, LabelWrites, MAX_PAGES, NewIssue, Permissions, PullState, PullSummary, PullWriteError,
+    PullWrites, ReadError, RetryPolicy, ReviewWrites, Token, TokenClient, WriteError, is_commit_id,
+    is_readable_path,
 };
 
 use crate::mint::{MintError, MintSource, keeper_token_client};
 use crate::tracker::Listing;
 use crate::tracker::github::{
-    GitHubTrackerError, assign_missing, comment_key, issue_type_name, release_own, write_issue_type,
+    GitHubTrackerError, assign_missing, comment_key, issue_type_name, release_own,
+    request_and_check, write_issue_type,
 };
 use crate::watch::bee_configs;
 
@@ -213,7 +230,7 @@ pub struct KeeperClient {
     pub(crate) owner: String,
     pub(crate) repo: String,
     bot: Login,
-    tokens: TokenClient,
+    tokens: Arc<TokenClient>,
     comments: CommentClient,
     /// Assignee changes and comment edits; it shares the [`ContentLimiter`] of `comments`.
     pub(crate) writes: IssueWrites,
@@ -234,13 +251,15 @@ pub struct KeeperClient {
 }
 
 impl KeeperClient {
-    /// The keeper's client for `owner/repo`, on GitHub at `source`.
+    /// The keeper's client for `owner/repo`, on GitHub at `source`, with a token client of its
+    /// own.
     ///
     /// `lookup` reads the environment for the keeper's config path, and `key_env` is the key
     /// store's environment, whose home directory the default config paths are below. The config
     /// is checked once, and refused before any key is read or request sent; its bot login is the
     /// author every comment must have. Only once it passes are the bee configs read, from the
     /// same paths the check compares against, for the logins a release counts as the plane's.
+    /// The client is then built as [`with_tokens`](Self::with_tokens) builds one.
     pub fn new(
         owner: &str,
         repo: &str,
@@ -259,28 +278,60 @@ impl KeeperClient {
                     .map(mintswarm_github::AppConfig::bot_login),
             )
             .collect();
+        Self::with_tokens(
+            owner,
+            repo,
+            &source.api_base,
+            source.retry,
+            Arc::new(tokens),
+            config.app_id,
+            bot,
+            own_logins,
+        )
+    }
+
+    /// The keeper's client for `owner/repo` on the API at `api_base`, minting with `tokens`, a
+    /// token client the caller shares, such as serve's, as the keeper App `app_id`, whose bot
+    /// login is `bot`. No key store or config is read here: the caller checked them when it
+    /// built `tokens`. `own_logins` are the logins whose assignments a release removes, taken as
+    /// given. Every client retries with `retry`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the repository, the API, the shared token client and the App's identity are \
+                  each given, as no config is read here"
+    )]
+    pub fn with_tokens(
+        owner: &str,
+        repo: &str,
+        api_base: &str,
+        retry: RetryPolicy,
+        tokens: Arc<TokenClient>,
+        app_id: u64,
+        bot: Login,
+        own_logins: Vec<Login>,
+    ) -> Result<Self, KeeperError> {
         let clock = Clock::system();
         let limiter = Arc::new(ContentLimiter::new(clock.clone()));
         let comments = CommentClient::new(
-            &source.api_base,
+            api_base,
             owner,
             repo,
             bot.clone(),
             Arc::clone(&limiter),
             clock,
         )?
-        .with_retry(source.retry);
-        let writes = IssueWrites::new(&source.api_base, owner, repo, Arc::clone(&limiter))?
-            .with_retry(source.retry);
+        .with_retry(retry);
+        let writes =
+            IssueWrites::new(api_base, owner, repo, Arc::clone(&limiter))?.with_retry(retry);
         let reads = GitHubReads::new(
-            &source.api_base,
+            api_base,
             owner,
             repo,
             Kinds::issue_types([]),
             Vec::new(),
             bot.clone(),
         )?
-        .with_retry(source.retry);
+        .with_retry(retry);
         Ok(Self {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
@@ -289,10 +340,10 @@ impl KeeperClient {
             comments,
             writes,
             reads,
-            api_base: source.api_base.clone(),
-            retry: source.retry,
+            api_base: api_base.to_owned(),
+            retry,
             limiter,
-            app_id: config.app_id,
+            app_id,
             own_logins,
         })
     }
@@ -396,6 +447,18 @@ impl KeeperClient {
             .await
             .map_err(GitHubTrackerError::from)?;
         Ok(read.issue)
+    }
+
+    /// The login that opened pull request `pr`, read as the keeper with a token for
+    /// [`write_permissions`](Self::write_permissions); `None` when the account was deleted.
+    pub async fn read_pull_author(&self, pr: PrNumber) -> Result<Option<Login>, KeeperError> {
+        let token = self.write_token().await?;
+        let pull = self
+            .reads
+            .read_pull(&token, pr)
+            .await
+            .map_err(KeeperError::PullRead)?;
+        Ok(pull.author)
     }
 
     /// The name of `issue`'s GitHub type as GitHub gives it, read as the keeper with a token for
@@ -554,11 +617,18 @@ impl Collaborators for KeeperClient {
 }
 
 impl CodeOwners for KeeperClient {
-    /// The CODEOWNERS file at `rev`, read as the plane's tracker reads it, with a token for
-    /// [`GitHubRepoReads::permissions`].
+    /// The CODEOWNERS file at `rev`: the first of [`CODEOWNERS_PATHS`] that holds a file, each
+    /// read in that order through [`KeeperClient::read_file_at`], the shared base-ref reader,
+    /// or `None` when none does. A commit GitHub does not show is
+    /// [`KeeperError::UnknownCommit`].
     async fn read_codeowners(&self, rev: RevId) -> Result<Option<CodeOwnersFile>, Self::Error> {
-        let token = self.token(&GitHubRepoReads::permissions()).await?;
-        Ok(self.reads.repo_reads(&token).codeowners(&rev).await?)
+        for candidate in CODEOWNERS_PATHS {
+            let path = RepoPath(candidate.as_bytes().to_vec());
+            if let Some(text) = self.read_file_at(&rev, &path).await? {
+                return Ok(Some(CodeOwnersFile { path, text }));
+            }
+        }
+        Ok(None)
     }
 
     async fn read_changed_files(&self, pr: PrNumber) -> Result<Vec<ChangedFile>, Self::Error> {
@@ -592,6 +662,23 @@ impl Assignments for KeeperClient {
     }
 }
 
+impl ReviewRequests for KeeperClient {
+    /// Requests review from `logins` with a token for [`ReviewWrites::permissions`] only, and
+    /// checks GitHub's answer names each of them, as the plane's tracker does; one it does not
+    /// name is [`GitHubTrackerError::ReviewersNotRequested`].
+    async fn request_reviewers(&self, pr: PrNumber, logins: Vec<Login>) -> Result<(), Self::Error> {
+        let pulls = PullWrites::new(
+            &self.api_base,
+            &self.owner,
+            &self.repo,
+            Arc::clone(&self.limiter),
+        )?
+        .with_retry(self.retry);
+        let token = self.token(&ReviewWrites::permissions()).await?;
+        Ok(request_and_check(&pulls, &token, pr, &logins).await?)
+    }
+}
+
 /// A tracker error as a keeper error.
 fn tracker(error: impl Into<GitHubTrackerError>) -> KeeperError {
     KeeperError::Tracker(error.into())
@@ -614,40 +701,21 @@ impl KeeperClient {
     }
 }
 
-impl Issues for KeeperClient {
-    async fn fetch_ready(&self) -> Result<Vec<Issue>, Self::Error> {
-        Err(tracker(GitHubTrackerError::Unsupported {
-            operation: "fetch_ready",
-        }))
-    }
-
-    async fn read_issue(
-        &self,
-        issue: IssueNumber,
-        since: Option<Cursor>,
-    ) -> Result<IssueRead, Self::Error> {
-        let token = self.write_token().await?;
-        self.reads
-            .read_issue(&token, issue, since)
-            .await
-            .map_err(tracker)
-    }
-
+impl KeeperClient {
     /// Creates `item` as the keeper with its kind's type and its labels, probing the keeper's
-    /// own listing; checks GitHub's answer holds the type
-    /// ([`GitHubTrackerError::TypeNotSet`]) and every label sent
-    /// ([`GitHubTrackerError::LabelsNotSet`]), and only then links it under `parent`. A kind the
-    /// kinds name no type for, kinds read from labels, and an item without a kind are refused
-    /// before any request.
-    async fn create_sub_item(
+    /// own listing, and checks GitHub's answer holds the type
+    /// ([`GitHubTrackerError::TypeNotSet`]) and every label sent, compared ASCII
+    /// case-insensitively ([`GitHubTrackerError::LabelsNotSet`]). A kind the kinds name no type
+    /// for, kinds read from labels, and an item without a kind (unsupported as `operation`) are
+    /// refused before any request. Answers the token it filed with, the created issue and its
+    /// kind.
+    async fn create_checked(
         &self,
-        parent: IssueNumber,
-        item: SubItem,
-    ) -> Result<Issue, Self::Error> {
+        item: &SubItem,
+        operation: &'static str,
+    ) -> Result<(Token, CreatedIssue, IssueType), KeeperError> {
         let Some(kind) = item.issue_type else {
-            return Err(tracker(GitHubTrackerError::Unsupported {
-                operation: "create_sub_item without an issue type",
-            }));
+            return Err(tracker(GitHubTrackerError::Unsupported { operation }));
         };
         let name = issue_type_name(self.reads.kinds(), kind).map_err(tracker)?;
         let token = self.write_token().await?;
@@ -685,11 +753,12 @@ impl Issues for KeeperClient {
                 missing,
             }));
         }
-        self.writes
-            .add_sub_issue(&token, parent, created.number.clone(), created.id)
-            .await
-            .map_err(tracker)?;
-        Ok(Issue {
+        Ok((token, created, kind))
+    }
+
+    /// The issue the keeper filed as `created` from `item`, of kind `kind`.
+    fn filed(&self, item: SubItem, created: CreatedIssue, kind: IssueType) -> Issue {
+        Issue {
             number: created.number,
             title: item.title,
             body: item.body,
@@ -706,7 +775,82 @@ impl Issues for KeeperClient {
             assignees: Vec::new(),
             updated_at: None,
             closed_at: None,
-        })
+        }
+    }
+
+    /// Creates `item` as the keeper with no parent, checked as
+    /// [`create_sub_item`](Issues::create_sub_item) checks a child, and answers the issue with
+    /// its new number. An item without a kind is refused before any request.
+    pub async fn create_item(&self, item: SubItem) -> Result<Issue, KeeperError> {
+        let (_, created, kind) = self
+            .create_checked(&item, "create_item without an issue type")
+            .await?;
+        Ok(self.filed(item, created, kind))
+    }
+
+    /// Adds `labels` to `issue` as the keeper, with one add and a token for
+    /// [`LabelWrites::permissions`], and answers the labels the issue then carries. There is no
+    /// re-add rule, as [`add_label`](Self::add_label) has: a label already on the issue stays
+    /// there once, whoever added it, and the issue keeps its other labels.
+    pub async fn add_labels(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<Vec<String>, KeeperError> {
+        let token = self.token(&LabelWrites::permissions()).await?;
+        let writes = LabelWrites::new(
+            &self.api_base,
+            &self.owner,
+            &self.repo,
+            Arc::clone(&self.limiter),
+        )?
+        .with_retry(self.retry);
+        let names: Vec<&str> = labels.iter().map(String::as_str).collect();
+        writes
+            .add(&token, issue, &names)
+            .await
+            .map_err(KeeperError::Labels)
+    }
+}
+
+impl Issues for KeeperClient {
+    async fn fetch_ready(&self) -> Result<Vec<Issue>, Self::Error> {
+        Err(tracker(GitHubTrackerError::Unsupported {
+            operation: "fetch_ready",
+        }))
+    }
+
+    async fn read_issue(
+        &self,
+        issue: IssueNumber,
+        since: Option<Cursor>,
+    ) -> Result<IssueRead, Self::Error> {
+        let token = self.write_token().await?;
+        self.reads
+            .read_issue(&token, issue, since)
+            .await
+            .map_err(tracker)
+    }
+
+    /// Creates `item` as the keeper with its kind's type and its labels, probing the keeper's
+    /// own listing; checks GitHub's answer holds the type
+    /// ([`GitHubTrackerError::TypeNotSet`]) and every label sent
+    /// ([`GitHubTrackerError::LabelsNotSet`]), and only then links it under `parent`. A kind the
+    /// kinds name no type for, kinds read from labels, and an item without a kind are refused
+    /// before any request.
+    async fn create_sub_item(
+        &self,
+        parent: IssueNumber,
+        item: SubItem,
+    ) -> Result<Issue, Self::Error> {
+        let (token, created, kind) = self
+            .create_checked(&item, "create_sub_item without an issue type")
+            .await?;
+        self.writes
+            .add_sub_issue(&token, parent, created.number.clone(), created.id)
+            .await
+            .map_err(tracker)?;
+        Ok(self.filed(item, created, kind))
     }
 
     async fn set_issue_type(&self, issue: IssueNumber, kind: IssueType) -> Result<(), Self::Error> {

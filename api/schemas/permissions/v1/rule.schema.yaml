@@ -1,0 +1,43 @@
+# Generated from crates/domain/src/permissions (`cargo xtask schemas --api api`); do not edit.
+$defs:
+  Effect:
+    description: Whether a rule allows or denies what it matches.
+    oneOf:
+      - const: allow
+        description: Allow the use.
+        type: string
+      - const: deny
+        description: "Deny the use, before any allow is considered."
+        type: string
+  Version:
+    const: 1
+    description: The format version; the only version read is 1.
+$id: "https://github.com/mintswarm/mintswarm/blob/master/api/schemas/permissions/v1/rule.schema.yaml"
+$schema: "https://json-schema.org/draft/2020-12/schema"
+additionalProperties: false
+description: |-
+  A permission grant's document. Its path, `permissions/<agent>/<capability>/<name>.yaml`, says
+  which agent and capability it is for.
+properties:
+  effect:
+    $ref: "#/$defs/Effect"
+    description: "Whether the rule allows or denies; `read`, `search` and `edit` take `deny` only."
+  exact:
+    default: false
+    description: "`shell` only: whether the matcher takes the whole command instead of a prefix."
+    type: boolean
+  match:
+    description: "The matcher, in the capability's language."
+    type: string
+  note:
+    description: "Why the rule is there, for people."
+    type: string
+  version:
+    $ref: "#/$defs/Version"
+    description: "The format version, `1`."
+required:
+  - version
+  - effect
+  - match
+title: Rule
+type: object

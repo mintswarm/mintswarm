@@ -633,7 +633,7 @@ pub(super) fn child_path(prefix: &CallPath, site: &CallSite) -> CallPath {
 }
 
 /// A call site's name in its call list: its `as:`, else its `call`.
-pub(super) fn site_name(site: &CallSite) -> &Name {
+pub(crate) fn site_name(site: &CallSite) -> &Name {
     site.as_.as_ref().unwrap_or(&site.call)
 }
 

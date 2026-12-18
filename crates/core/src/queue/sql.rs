@@ -986,14 +986,16 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261214195034_actions` and `20261216104722_job_log_follower` add the Control API's action
 /// records and the job-log follower's checkpoint beside it and
 /// `20261216115108_runner_account_nickname` the runners' account nickname, and
-/// `20261216201304_ticket_drafts` the ticket drafts, is in place: the
+/// `20261216201304_ticket_drafts` the ticket drafts, and as `20261216152253_run_revision_facts`
+/// adds the facts of a revision the review log reads, is in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL` and `JOB_KIND_PRIORITY_READ`
 /// beside them, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
 /// the pins' `job_config` table, the runners' `revoked_at` and `account_nickname` columns, the
 /// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
-/// the `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
+/// the `revision_id` column of `run_revisions`, the
+/// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
 /// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
 /// migrated.
@@ -1032,6 +1034,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND to_regclass('mintswarm.actions') IS NOT NULL \
      AND to_regclass('mintswarm.job_log_follower') IS NOT NULL \
      AND to_regclass('mintswarm.ticket_drafts') IS NOT NULL \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.run_revisions') AND attname = 'revision_id' \
+         AND NOT attisdropped) \
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_status_check' AND conrelid = to_regclass('mintswarm.jobs') \
          AND pg_get_constraintdef(oid) LIKE '%JOB_STATUS_OPEN%') \
@@ -1129,8 +1134,9 @@ pub(super) const JOB_ONE: &str = concat!(
 /// nickname, capabilities, whether it is live, when it was last seen, whether it is throttled and
 /// until when, NULL for an open-ended throttle or none in force; then the limit's name, its used
 /// percentage, NULL when it is not a number, its reset time, NULL when it is absent or not
-/// readable, and whether that time has passed. A budget that is not an array reads as no limits,
-/// and an element with no text name is left out.
+/// readable, whether that time has passed, and the time the runner measured it, NULL when that is
+/// absent or not readable. A budget that is not an array reads as no limits, and an element with
+/// no text name is left out.
 pub(super) const BUDGET_OF_PROJECT: &str = concat!(
     "SELECT statement_timestamp(), p.project_id IS NOT NULL, r.runner_id, r.account_nickname, \
      r.capabilities::text, ",
@@ -1141,7 +1147,7 @@ pub(super) const BUDGET_OF_PROJECT: &str = concat!(
     runner_throttled!(statement),
     " AND isfinite(r.throttled_until) THEN r.throttled_until END, \
      l.name, l.used_percent, l.resets_at, \
-     coalesce(l.resets_at <= statement_timestamp(), false) \
+     coalesce(l.resets_at <= statement_timestamp(), false), l.observed_at \
      FROM (SELECT $1::text AS project_id) asked \
      LEFT JOIN mintswarm.projects p ON p.project_id = asked.project_id \
      LEFT JOIN mintswarm.runners r ON r.project_id = p.project_id \
@@ -1152,7 +1158,10 @@ pub(super) const BUDGET_OF_PROJECT: &str = concat!(
      THEN (e.v ->> 'used_percent')::double precision END AS used_percent, \
      CASE WHEN ",
     rfc3339!("(e.v ->> 'resets_at')"),
-    " THEN (e.v ->> 'resets_at')::timestamptz END AS resets_at \
+    " THEN (e.v ->> 'resets_at')::timestamptz END AS resets_at, \
+     CASE WHEN ",
+    rfc3339!("(e.v ->> 'observed_at')"),
+    " THEN (e.v ->> 'observed_at')::timestamptz END AS observed_at \
      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.budget) = 'array' \
      THEN r.budget ELSE '[]'::jsonb END) WITH ORDINALITY AS e(v, place) \
      WHERE jsonb_typeof(e.v -> 'name') = 'string') l ON true \
@@ -1842,11 +1851,13 @@ mod tests {
             include_str!("../pins.rs"),
             include_str!("../pins/github.rs"),
             include_str!("../runs.rs"),
+            include_str!("../runs/log.rs"),
             include_str!("../executor/pin.rs"),
             include_str!("../field_maps.rs"),
             include_str!("../field_maps/postgres.rs"),
             include_str!("../intake.rs"),
             include_str!("../intake/drafts.rs"),
+            include_str!("../intake/search.rs"),
         ]
         .into_iter()
         .flat_map(string_literals)
@@ -1963,6 +1974,8 @@ mod tests {
             "'mintswarm.actions'",
             "'mintswarm.job_log_follower'",
             "'mintswarm.ticket_drafts'",
+            "'mintswarm.run_revisions'",
+            "'revision_id'",
             "'jobs_status_check'",
             "'%JOB_STATUS_OPEN%'",
             "'mintswarm_migrations.ledger'",

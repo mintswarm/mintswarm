@@ -11,8 +11,12 @@
 //!   limits by name, all bytewise.
 //! - A figure counts when it is known and has not reset. One with no readable reset time counts
 //!   only while its runner is live, since no reset time ends it. An account's limit shows the
-//!   highest figure that counts, with the reset time of the same report, the latest one on a
-//!   tie. When none counts, the share is unknown and the reset time is the latest reported.
+//!   highest figure that counts, with the reset and measurement times of the same report. On a
+//!   tie it is the figure with the latest reset time, then the newest measurement; no time is
+//!   before any time. When none counts, the share and the measurement time are unknown and the
+//!   reset time is the latest reported.
+//! - The measurement time is the runner's, served as reported, even when it lies after the
+//!   plane's clock. Beyond that tie it decides nothing.
 //! - An account is throttled while one of its reports' throttles is in force. One with no known
 //!   end counts only while its runner is live, and then leaves the account's end unknown;
 //!   otherwise the end is the latest of those that count.
@@ -129,21 +133,24 @@ fn account_limit(name: &str, figures: &[Figure<'_>]) -> pb::AccountLimit {
         .max_by(|(a, left), (b, right)| {
             a.total_cmp(b)
                 .then_with(|| left.limit.resets_at.cmp(&right.limit.resets_at))
+                .then_with(|| left.limit.observed_at.cmp(&right.limit.observed_at))
         });
-    let (used_percent, resets_at) = match highest {
-        Some((used, figure)) => (Some(used), figure.limit.resets_at),
+    let (used_percent, resets_at, observed_at) = match highest {
+        Some((used, figure)) => (Some(used), figure.limit.resets_at, figure.limit.observed_at),
         None => (
             None,
             figures
                 .iter()
                 .filter_map(|figure| figure.limit.resets_at)
                 .max(),
+            None,
         ),
     };
     pb::AccountLimit {
         name: name.to_owned(),
         used_percent,
         resets_at: resets_at.map(timestamp),
+        observed_at: observed_at.map(timestamp),
     }
 }
 
@@ -165,6 +172,7 @@ fn report_proto(row: &BudgetRow) -> pb::AccountReport {
                 used_percent: limit.used_percent,
                 resets_at: limit.resets_at.map(timestamp),
                 reset: limit.reset,
+                observed_at: limit.observed_at.map(timestamp),
             })
             .collect(),
         throttled: row.throttled,

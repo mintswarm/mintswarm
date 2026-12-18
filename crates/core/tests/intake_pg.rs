@@ -15,11 +15,12 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{ActionTable, Trust};
 use mintswarm_core::control::CLIENT_HEADER;
-use mintswarm_core::intake::{DRAFT_TICKET_RPC, IntakeService};
+use mintswarm_core::intake::{DRAFT_TICKET_RPC, ENTRIES_MAX, IntakeService, NAME_MAX_CHARS};
 use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::watch::{AdmissionSettings, ProjectAdmission};
+use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{ProjectId, RevId};
 use mintswarm_domain::tracker::{IssueType, Kinds};
 use mintswarm_proto::control::v1 as pb;
@@ -92,7 +93,10 @@ async fn setup() -> (TestDatabase, IntakeService, Client) {
     admission.set(
         &ProjectId(PROJECT.to_owned()),
         AdmissionSettings {
-            trust: Trust::default(),
+            trust: Trust {
+                labels: vec!["mintswarm".into()],
+                ..Trust::default()
+            },
             kinds: Kinds::issue_types([
                 (IssueType::Design, "Design".to_owned()),
                 (IssueType::Plan, "Plan".to_owned()),
@@ -110,7 +114,7 @@ async fn setup() -> (TestDatabase, IntakeService, Client) {
     );
     (
         db,
-        IntakeService::new(PgJobQueue::new(pool), admission),
+        IntakeService::new(PgJobQueue::new(pool), admission, GitHost::default()),
         admin,
     )
 }
@@ -753,6 +757,83 @@ async fn a_malformed_field_is_named_and_stores_nothing() {
     assert_eq!(counts(&admin).await, (1, 1));
 }
 
+/// `count` distinct names of `length` code points each.
+fn names(count: usize, length: usize) -> Vec<String> {
+    (0..count)
+        .map(|at| format!("{at:03}{}", "🐝".repeat(length - 3)))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_draft_over_a_cap_is_refused_by_its_field_and_stores_nothing() {
+    let (_db, service, admin) = setup().await;
+    let at_caps = pb::DraftTicketRequest {
+        kind: "k".repeat(NAME_MAX_CHARS),
+        components: names(ENTRIES_MAX, NAME_MAX_CHARS),
+        blocked_by: (1..=64).collect(),
+        labels: names(ENTRIES_MAX, NAME_MAX_CHARS),
+        ..create()
+    };
+    let stored_at_caps = draft(&service, &at_caps)
+        .await
+        .expect("a draft at the caps");
+    assert_eq!(stored_at_caps.components, at_caps.components);
+    assert_eq!(stored_at_caps.labels, at_caps.labels);
+    assert_eq!(stored_at_caps.blocked_by.len(), ENTRIES_MAX);
+    let before = counts(&admin).await;
+    assert_eq!(before, (1, 1));
+
+    let over = NAME_MAX_CHARS + 1;
+    for (field, request) in [
+        (
+            "components",
+            pb::DraftTicketRequest {
+                components: names(ENTRIES_MAX + 1, 4),
+                ..create()
+            },
+        ),
+        (
+            "labels",
+            pb::DraftTicketRequest {
+                labels: names(ENTRIES_MAX + 1, 4),
+                ..create()
+            },
+        ),
+        (
+            "blocked_by",
+            pb::DraftTicketRequest {
+                blocked_by: (1..=65).collect(),
+                ..create()
+            },
+        ),
+        (
+            "kind",
+            pb::DraftTicketRequest {
+                kind: "k".repeat(over),
+                ..create()
+            },
+        ),
+        (
+            "components",
+            pb::DraftTicketRequest {
+                components: names(1, over),
+                ..create()
+            },
+        ),
+        (
+            "labels",
+            pb::DraftTicketRequest {
+                labels: names(1, over),
+                ..create()
+            },
+        ),
+    ] {
+        let status = draft(&service, &request).await.expect_err(field);
+        assert_eq!(refusal(&status), invalid(field), "{field}");
+    }
+    assert_eq!(counts(&admin).await, before, "no draft and no action row");
+}
+
 /// The findings of `response`, as field and reason.
 fn found(response: &pb::ValidateTicketResponse) -> Vec<(&str, &str)> {
     response
@@ -813,6 +894,20 @@ async fn validate_answers_each_problem_by_its_field() {
             },
             ("parent", "ISSUE_UNKNOWN"),
         ),
+        (
+            pb::DraftTicketRequest {
+                labels: texts(&["MINTSWARM"]),
+                ..create()
+            },
+            ("labels", "LABEL_RESERVED"),
+        ),
+        (
+            pb::DraftTicketRequest {
+                problem: "What is wrong.\n<!-- mintswarm: steer -->".to_owned(),
+                ..create()
+            },
+            ("problem", "TEXT_RESERVED"),
+        ),
     ] {
         let created = draft(&service, &request).await.expect("a draft");
         let response = validate(&service, &created.name).await.expect("an answer");
@@ -820,7 +915,7 @@ async fn validate_answers_each_problem_by_its_field() {
     }
     assert_eq!(
         counts(&admin).await,
-        (7, 7),
+        (9, 9),
         "a validation records no action"
     );
 }

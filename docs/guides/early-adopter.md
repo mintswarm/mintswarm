@@ -280,7 +280,7 @@ These need the organisation's admin rights, so no script runs them. The "Keeper"
 3. **`mintswarm-glossary-branches`.** A ruleset that targets `refs/heads/mintswarm-glossary/**`, with the rules creation, update and non_fast_forward, and the bee as its only bypass actor, set to "Always". `mintswarm-server tool land --glossary` trusts a glossary PR because only the bee can write its branch. Never add the keeper.
 4. **The `mintswarm/**` ruleset.** A ruleset that targets `refs/heads/mintswarm/**` in the same way, with the bee as its only bypass actor, so that only the bee writes factory branches. Never add the keeper: it lands PRs and never writes branches.
 5. **`mintswarm-branch-deletion`.** A ruleset that targets both `refs/heads/mintswarm/**` and `refs/heads/mintswarm-glossary/**` with the deletion rule only, and the bee and the keeper as its bypass actors, set to "Always". GitHub deletes a merged PR's head branch as the actor that merged it, and a ruleset's bypass list covers every rule in it, so deletion sits apart: the keeper may delete the branches of the PRs it merges, and still cannot create or push one. `mintswarm-server tool land` prints `head_branch: deleted` once GitHub has deleted it.
-6. **Code owners.** `request-review.py` and `assign-approvers.py` choose reviewers from CODEOWNERS and exit 2 when a changed path has no user code owner. Commit a `.github/CODEOWNERS` that covers every path, such as `* @alice`.
+6. **Code owners.** `mintswarm-server request-review` and `assign-approvers.py` choose reviewers from CODEOWNERS. `mintswarm-server request-review` requests the others when a changed path has no user code owner, since anyone it chose can approve a path no rule owns, and exits 1 when nobody is left to ask; `assign-approvers.py` exits 2 when a changed path has no user code owner. Commit a `.github/CODEOWNERS` that covers every path, such as `* @alice`.
 7. **`mintswarm-landing`, later.** From the first pre-release after `v0.1.0-rc.1`; with `v0.1.0-rc.1` itself, skip this step, since its tooling posts no `mintswarm/landing` and its `serve` has no skipped poster, and the ruleset would hold every PR pending. This ruleset makes `mintswarm/landing` from the keeper App, and the CI checks your `required_ci` lists from github-actions, required checks on `main`.
    - **The wait.** Wait until the keeper has completed a `mintswarm/landing` on a PR into `main`, and until github-actions has completed a run of each `required_ci` name. Then create the ruleset within seven days of those runs: GitHub offers a check tied to an App only after a recent run of it.
    - **The form.** In the repository's settings, Rules, Rulesets, New branch ruleset:
@@ -635,7 +635,7 @@ docker run -d --name mintswarm-postgres --restart unless-stopped \
   -p 127.0.0.1:5432:5432 -v mintswarm-pgdata:/var/lib/postgresql/data postgres:17
 ```
 
-With Podman, the same command works with `podman` in place of `docker`. `serve` needs Postgres 16 or later.
+With Podman, the same command works with `podman` in place of `docker`. `serve` needs Postgres 16 or later, built with ICU (the default from 16 on).
 
 ### The webhook secret
 
@@ -740,6 +740,8 @@ cd ~/src/widgets
 mintswarm-runner --work-dir build/runner join
 printf 'plane_address: http://127.0.0.1:7443\n' > build/runner/runner.yaml
 ```
+
+The daemon asks the Claude Code and the Codex CLI on its `PATH` how much of their accounts' usage limits is used, at its start and then every 15 minutes, without a model turn. Two optional keys of `runner.yaml` change that: `harnesses` names the CLIs to ask, such as `harnesses: {claude: }`, and `usage_poll_interval` the seconds between two polls, from 60 to 86400. `harnesses: {}` turns the polling off. [The usage poll](../architecture/runner-protocol.md#the-usage-poll) says which logins are polled and how the CLIs run.
 
 ### The session plugin
 
