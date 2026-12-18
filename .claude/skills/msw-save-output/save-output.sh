@@ -5,14 +5,44 @@
 #   transcript, saved with tool save-output --round N.
 #   analysis: publishes the analysis artefact from its result record through the publish helper,
 #   writes the short title, sets the pipeline state to Planning.
-#   plan: runs the dependency screen (tool screen plan) and the plan floor once (kept as floor-run1.json),
-#   sets planning.
+#   plan: sets planning; it runs no screen and no floor.
+# save-output.sh plan-floor ISSUE SLUG : runs the dependency screen (tool screen plan) and the plan
+#   floor once on the job's laid-out inputs/artefacts/plan.md, keeps the floor as floor-run1.json and
+#   sets planning. Run once on the plan that leaves the artefact review rounds (Session procedure,
+#   step 23).
 # Refuses document-invalid, no-job-dir.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 
-[ "$#" -eq 4 ] || [ "$#" -eq 6 ] || msw_fail "usage: save-output.sh analysis|plan|design|decomposition ISSUE SLUG DOCUMENT [--round N]"
+usage="usage: save-output.sh analysis|plan|design|decomposition ISSUE SLUG DOCUMENT [--round N] | plan-floor ISSUE SLUG"
+
+if [ "${1:-}" = plan-floor ]; then
+    [ "$#" -eq 3 ] || msw_fail "$usage"
+    issue="$2" slug="$3"
+    job="$(msw_job_dir "$issue" "$slug")"
+    worktree="$(msw_worktree "$issue" "$slug")"
+    [ -f "$job/inputs/artefacts/plan.md" ] ||
+        msw_fail "no laid-out plan $job/inputs/artefacts/plan.md; save the plan with save-output.sh plan first"
+    msw_fetch
+    base="$(msw_job_base "$job")"
+    components="$(msw_components "$job")"
+    [ -n "$components" ] || msw_fail "inputs/issue.md names no components"
+    (cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" screen plan --plan .mintswarm/job/inputs/artefacts/plan.md \
+        --root . --out .mintswarm/job/outputs/screen.json | tail -1)
+    floor=0
+    (cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" plan-floor --worktree . --plan .mintswarm/job/inputs/artefacts/plan.md --components "$components" \
+        --base "$base" --issue-document .mintswarm/job/inputs/issue.md \
+        --analysis .mintswarm/job/inputs/artefacts/analysis.md --screen .mintswarm/job/outputs/screen.json) || floor=$?
+    echo "plan floor exit $floor"
+    [ -f "$job/outputs/floor.json" ] || msw_fail "the plan floor wrote no floor.json"
+    cp "$job/outputs/floor.json" "$job/outputs/floor-run1.json"
+    msw_state "$issue" planning
+    echo "#$issue plan floor run on $job/inputs/artefacts/plan.md"
+    exit 0
+fi
+
+[ "$#" -eq 4 ] || [ "$#" -eq 6 ] || msw_fail "$usage"
 kind="$1" issue="$2" slug="$3" document="$(msw_abs "$4")" round=1
 if [ "$#" -eq 6 ]; then
     [ "$5" = "--round" ] || msw_fail "unknown option $5"
@@ -43,18 +73,6 @@ analysis)
     msw_state "$issue" planning
     ;;
 plan)
-    base="$(msw_job_base "$job")"
-    components="$(msw_components "$job")"
-    [ -n "$components" ] || msw_fail "inputs/issue.md names no components"
-    (cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" screen plan --plan .mintswarm/job/inputs/artefacts/plan.md \
-        --root . --out .mintswarm/job/outputs/screen.json | tail -1)
-    floor=0
-    (cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" plan-floor --worktree . --plan .mintswarm/job/inputs/artefacts/plan.md --components "$components" \
-        --base "$base" --issue-document .mintswarm/job/inputs/issue.md \
-        --analysis .mintswarm/job/inputs/artefacts/analysis.md --screen .mintswarm/job/outputs/screen.json) || floor=$?
-    echo "plan floor exit $floor"
-    [ -f "$job/outputs/floor.json" ] || msw_fail "the plan floor wrote no floor.json"
-    cp "$job/outputs/floor.json" "$job/outputs/floor-run1.json"
     msw_state "$issue" planning
     ;;
 esac
