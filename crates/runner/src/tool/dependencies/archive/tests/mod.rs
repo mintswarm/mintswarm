@@ -586,17 +586,73 @@ fn different_repeated_file_is_refused() {
         &[b"", b"abc"],
         &[b"abc", b"abc", b"abx"],
     ];
-    for copies in cases {
-        let mut members = vec![dir("pkg/")];
-        let names = ["pkg/./a.js", "pkg/a.js", "pkg/././a.js"];
-        members.extend(
-            names
-                .iter()
-                .zip(copies)
-                .map(|(name, data)| file(name, data)),
-        );
-        let last = names[copies.len() - 1];
-        assert_collision(&members, last, "a.js");
+    // The manifests are kept as the walk reads them, and every other file is skipped.
+    for path in ["a.js", "package.json", "Cargo.toml"] {
+        for copies in cases {
+            let mut members = vec![dir("pkg/")];
+            let names = [
+                format!("pkg/./{path}"),
+                format!("pkg/{path}"),
+                format!("pkg/././{path}"),
+            ];
+            members.extend(
+                names
+                    .iter()
+                    .zip(copies)
+                    .map(|(name, data)| file(name, data)),
+            );
+            let last = &names[copies.len() - 1];
+            assert_collision(&members, last, path);
+        }
+    }
+}
+
+#[test]
+fn manifest_repeat_over_the_member_bound_is_refused() {
+    // One copy is kept and the other, over the bound, is skipped.
+    let limits = Limits {
+        member: 4,
+        ..Limits::default()
+    };
+    for path in ["package.json", "Cargo.toml"] {
+        let name = format!("pkg/./{path}");
+        for copies in [[&b"abc"[..], b"abcdef"], [b"abcdef", b"abc"]] {
+            let members = [
+                dir("pkg/"),
+                file(&format!("pkg/{path}"), copies[0]),
+                file(&name, copies[1]),
+            ];
+            for top in [None, Some("pkg")] {
+                assert_eq!(
+                    open_gz(&gz(&tarball(&members)), top, &limits).err(),
+                    Some(ArchiveError::Collision {
+                        name: name.clone(),
+                        other: path.to_owned(),
+                    }),
+                    "{path} {top:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn identical_manifest_repeat_is_served_once() {
+    for path in ["package.json", "Cargo.toml"] {
+        let members = [
+            dir("pkg/"),
+            file(&format!("pkg/{path}"), b"same"),
+            file(&format!("pkg/./{path}"), b"same"),
+            file(&format!("pkg/{path}"), b"same"),
+        ];
+        for top in [None, Some("pkg")] {
+            let archive = open_gz(&gz(&tarball(&members)), top, &Limits::default())
+                .unwrap_or_else(|error| panic!("{path} {top:?}: {error}"));
+            let files: Vec<&String> = archive.index.files.keys().collect();
+            assert_eq!(files, [path], "{path} {top:?}");
+            // Kept by the walk, so served without a load.
+            assert_eq!(archive.read(path), Ok(&b"same"[..]), "{path} {top:?}");
+        }
     }
 }
 
