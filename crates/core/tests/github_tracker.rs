@@ -7,12 +7,13 @@
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use mintswarm_core::intake::TicketFiler;
+use mintswarm_core::intake::{KeeperFilers, TicketFiler, TicketFilers};
 use mintswarm_core::keeper::land::{MergeTokens, TrackerToken};
 use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
 use mintswarm_core::tracker::github::{
@@ -23,7 +24,7 @@ use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
 use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError, RepoReads};
-use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
     CommentReads, Comments, Cursor, Fields, IssueType, Issues, Links, Login, MergeOutcome, Merged,
@@ -2384,4 +2385,57 @@ async fn add_labels_posts_only_the_given_labels_and_keeps_the_others() {
     );
     let body: Value = serde_json::from_str(&requests[2].body).unwrap();
     assert_eq!(body, serde_json::json!({"labels": ["component:core"]}));
+}
+
+#[tokio::test]
+async fn keeper_filers_file_in_each_projects_tracked_repository() {
+    let github = SharedResponder::start().await;
+    let project = |name: &str| ProjectId(name.to_owned());
+    let kinds = || Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]);
+    let repositories = BTreeMap::from([
+        (project("widgets"), "acme/widgets".to_owned()),
+        (project("broken"), "nowhere".to_owned()),
+    ]);
+    let without = KeeperFilers::new(github.base.clone(), single_attempt(), repositories.clone());
+    assert!(
+        without
+            .filer(&project("widgets"), kinds())
+            .unwrap()
+            .is_none()
+    );
+
+    let filers = without.with_keeper(
+        keeper_tokens(&github),
+        APP_ID,
+        Login(BOT.into()),
+        vec![Login("mintswarm-dev-bee[bot]".into())],
+    );
+    assert!(filers.filer(&project("other"), kinds()).unwrap().is_none());
+    let error = filers.filer(&project("broken"), kinds()).unwrap_err();
+    assert!(matches!(error, KeeperError::Client(_)), "{error:?}");
+
+    script_mint(&github);
+    github.reply(201, FILED);
+    github.reply(201, FILED);
+    for _ in 0..2 {
+        let filer = filers.filer(&project("widgets"), kinds()).unwrap().unwrap();
+        let filed = TicketFiler::create_item(&*filer, submitted())
+            .await
+            .unwrap();
+        assert_eq!(filed.number, IssueNumber(13));
+        assert_eq!(filed.author, Login(BOT.into()));
+    }
+    let [lookup, mint] = mint_requests();
+    assert_eq!(
+        sent(&github),
+        [
+            lookup,
+            mint,
+            format!("POST {ISSUES_PATH}"),
+            format!("POST {ISSUES_PATH}")
+        ],
+        "every filer shares the keeper's one token client"
+    );
+    let body: Value = serde_json::from_str(&github.requests()[2].body).unwrap();
+    assert_eq!(body["type"], "Task", "the filer maps kinds as it was given");
 }

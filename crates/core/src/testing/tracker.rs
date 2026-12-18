@@ -78,7 +78,8 @@
 //! `create_sub_item` files one, and counts one filing write. [`FakeTracker::refuse_create`]
 //! makes the next create, with or without a parent, refused outright, with nothing filed, no
 //! write recorded and no filing write counted. [`TicketFiler::add_labels`] adds the labels an
-//! issue lacks and keeps its others.
+//! issue lacks and keeps its others, as one filing write, so a test can make a label add fail
+//! after a create landed. It and [`Issues::set_issue_type`] date the issue's last update.
 //!
 //! [`Links::read_sub_issues`] lists the seeded issues an issue's sub-issue links name, each with
 //! its state and reason; a linked child that was not seeded is left out, as a child the listing
@@ -1348,8 +1349,8 @@ impl FakeTracker {
         self
     }
 
-    /// Makes the `n`-th filing write from now on, counted from 1 over creates, sub-issue links
-    /// and dependency links, fail with [`FakeTrackerError::WriteFailed`], after the writes before
+    /// Makes the `n`-th filing write from now on, counted from 1 over creates, sub-issue links,
+    /// dependency links and label adds, fail with [`FakeTrackerError::WriteFailed`], after the writes before
     /// it landed. A create counts as a create and then a link, so its link can fail and leave the
     /// issue filed but unlinked.
     pub fn fail_write(&self, n: usize) {
@@ -1573,7 +1574,8 @@ impl Issues for FakeTracker {
         Ok(issue)
     }
 
-    /// Sets the stored issue's type and records the write.
+    /// Sets the stored issue's type, dates its last update at the fake's current time, as
+    /// [`Issues::set_issue_state`] does, and records the write.
     async fn set_issue_type(&self, issue: IssueNumber, kind: IssueType) -> Result<(), Self::Error> {
         let mut state = self.state();
         let (held, _) =
@@ -1584,6 +1586,8 @@ impl Issues for FakeTracker {
                     issue: issue.clone(),
                 })?;
         held.issue_type = Some(kind);
+        let now = state.now.clone();
+        state.updated.insert(issue.clone(), now);
         state.writes.push(FakeWrite::SetIssueType { issue, kind });
         Ok(())
     }
@@ -1645,13 +1649,16 @@ impl TicketFiler for FakeTracker {
     }
 
     /// Adds each of `labels` the issue lacks, compared ASCII case-insensitively, keeping its
-    /// others, and records the write.
+    /// others: one filing write. It dates the issue's last update at the fake's current time, as
+    /// [`Issues::set_issue_state`] does, and records the write.
     async fn add_labels(
         &self,
         issue: IssueNumber,
         labels: &[String],
     ) -> Result<Vec<String>, FakeTrackerError> {
         let mut state = self.state();
+        state.issue(&issue)?;
+        state.filing_write()?;
         let (held, _) =
             state
                 .issues
@@ -1665,6 +1672,8 @@ impl TicketFiler for FakeTracker {
             }
         }
         let carried = held.labels.clone();
+        let now = state.now.clone();
+        state.updated.insert(issue.clone(), now);
         state.writes.push(FakeWrite::AddLabels {
             issue,
             labels: labels.to_vec(),

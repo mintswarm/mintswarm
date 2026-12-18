@@ -112,10 +112,11 @@ impl ComponentLabels {
     /// The label that names the component `name`: the pattern `components` with `name` in place
     /// of its `{name}`.
     ///
-    /// With no pattern, [`pr_labels::FIELD_COMPONENT_LABEL`] is used, as the pull request label
-    /// rule's `view_of` uses it: in field mode, when `tracker.components` names no source or is
-    /// absent, and when its label pattern is one [`parse`](Self::parse) refuses. A pattern
-    /// `parse` accepts but `view_of` refuses, such as a bare `{name}`, is used as written.
+    /// With no pattern, [`pr_labels::FIELD_COMPONENT_LABEL`] is used. The pull request label
+    /// rule's `view_of` uses it in field mode and when `tracker.components` names no source or
+    /// is absent. `label` also uses it when the label pattern is one [`parse`](Self::parse)
+    /// refuses, where `view_of` would refuse the config. A pattern `parse` accepts but `view_of`
+    /// refuses, such as a bare `{name}`, is used as written.
     pub fn label(components: Option<&Self>, name: &str) -> String {
         match components {
             Some(pattern) => format!("{}{name}{}", pattern.prefix, pattern.suffix),

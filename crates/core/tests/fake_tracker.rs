@@ -1695,3 +1695,49 @@ async fn the_fake_is_served_through_ticket_filers() {
     assert_eq!(file_through(&filers, child("Refused")).await, Some(true));
     assert_eq!(fake.writes().len(), 1);
 }
+
+#[tokio::test]
+async fn a_label_add_and_a_type_set_date_the_issues_update() {
+    let fake = filing();
+    for number in [30, 31] {
+        fake.add_issue(Issue {
+            author: Login(FILER.into()),
+            ..issue(number)
+        });
+        fake.set_updated(&IssueNumber(number), "2026-12-01T00:00:00Z");
+    }
+    fake.set_now("2026-12-10T11:00:00Z");
+    TicketFiler::add_labels(&fake, IssueNumber(30), &["component:core".to_owned()])
+        .await
+        .unwrap();
+    fake.set_issue_type(IssueNumber(31), IssueType::Plan)
+        .await
+        .unwrap();
+    let listed = fake
+        .list_issues(&IssueQuery {
+            since: Some("2026-12-10T10:00:00Z".into()),
+            ..by_filer()
+        })
+        .await
+        .unwrap();
+    let numbers: Vec<IssueNumber> = listed.issues.iter().map(|i| i.number.clone()).collect();
+    assert_eq!(numbers, [IssueNumber(30), IssueNumber(31)]);
+}
+
+#[tokio::test]
+async fn a_label_add_after_a_create_can_be_made_to_fail() {
+    let fake = filing();
+    fake.fail_write(2);
+    let filed = TicketFiler::create_item(&fake, child("Filed"))
+        .await
+        .unwrap();
+    assert_eq!(
+        TicketFiler::add_labels(&fake, filed.number.clone(), &["late".to_owned()])
+            .await
+            .unwrap_err(),
+        FakeTrackerError::WriteFailed(2)
+    );
+    let read = fake.read_issue(filed.number, None).await.unwrap();
+    assert!(!read.issue.labels.contains(&"late".to_owned()));
+    assert_eq!(fake.writes().len(), 1, "only the create was written");
+}
