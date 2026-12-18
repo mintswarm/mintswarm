@@ -1219,12 +1219,12 @@ terms:
 
   - term: "marker guard"
     definition: >-
-      The refusal of a text the keeper or a posting built-in sends to GitHub, a comment body or
-      a check run's title, summary, text or annotation title or message, that holds a line
-      opening `<!-- mintswarm:` other than the marker the posting operation adds itself; a check
-      run title is read with its decoded line breaks, before they become spaces. It applies to
-      text from formatting built-ins, to keeper posts on an external pull request and to every
-      keeper check-run write.
+      The refusal of a text the keeper or a posting built-in sends to GitHub, a comment body, an
+      issue body or a check run's title, summary, text or annotation title or message, that
+      holds a line opening `<!-- mintswarm:` other than the marker the posting operation adds
+      itself; a check run title is read with its decoded line breaks, before they become spaces.
+      It applies to text from formatting built-ins, to keeper posts on an external pull request,
+      to every keeper check-run write and to the body a submit files for a ticket draft.
     kind: "project"
     see: ["keeper"]
     refs: ["docs/architecture/pipelines.md#built-in-actions"]
@@ -2507,3 +2507,23 @@ terms:
     not: ["fact"]
     refs: ["crates/proto/src/job/counters.rs"]
     symbols: ["Facts"]
+
+  - term: "attribution line"
+    definition: >-
+      The end of the body of an issue the keeper files for a ticket draft: the steer marker and
+      a line naming the draft's requester, the draft and the client, by which a later submit
+      finds the issue.
+    kind: "project"
+    see: ["ticket draft", "steer", "keeper"]
+    refs: ["docs/architecture/control-api.md#intake"]
+
+  - term: "submit claim"
+    definition: >-
+      A submit's hold on a ticket draft, stored on the draft while it is submitting: the
+      claimer's identity and request id, the plane time it was taken, the tracker-clock time its
+      lookup lists issues from, and the issues filed by claimers it took over from. Another
+      request may take it over once it is older than CLAIM_STALE, and a create the tracker
+      refuses outright releases it.
+    kind: "project"
+    see: ["ticket draft", "plane time", "fence"]
+    refs: ["docs/architecture/control-api.md#intake"]
