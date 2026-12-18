@@ -99,7 +99,7 @@ use mintswarm_core::pins::{PgPins, PinHost};
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
 use mintswarm_core::priority::PgPriority;
 use mintswarm_core::projects::{ProjectRoutes, SharedRepository};
-use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::queue::{LockReport, LockWait, PgJobQueue};
 use mintswarm_core::registry::PgRegistry;
 use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::state_sync::Served;
@@ -305,6 +305,14 @@ pub enum Report {
     },
     /// The job queue did not open, for this reason, and is tried again every second.
     QueueWaiting(String),
+    /// A locked transaction of the job queue or the work-item DAG waited this long for
+    /// `JOB_QUEUE_LOCK_KEY`, and was granted it or not.
+    LockWait {
+        /// The time from asking for the lock to its answer.
+        waited: Duration,
+        /// Whether the lock was granted; false when the wait ran out.
+        granted: bool,
+    },
     /// The plane executor reported an event.
     Executor {
         /// What happened: `queue_failed`, `listen_failed`, `timed_out`, `revoked`, `overdue`,
@@ -539,6 +547,14 @@ struct QueueLine<'a> {
     error: &'a str,
 }
 
+/// A lock wait line.
+#[derive(Serialize)]
+struct LockWaitLine {
+    at: String,
+    job_queue: &'static str,
+    wait_ms: u64,
+}
+
 /// A state-sync line.
 #[derive(Serialize)]
 struct StateSyncLine<'a> {
@@ -633,6 +649,17 @@ impl Report {
                 job_queue: "waiting_to_open",
                 error,
             }),
+            Self::LockWait { waited, granted } => serde_json::to_string(&LockWaitLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                job_queue: if *granted {
+                    "lock_wait"
+                } else {
+                    "lock_not_granted"
+                },
+                // Rounded up, as the stores round their lock bounds, so the line never shows
+                // less than the measured wait.
+                wait_ms: u64::try_from(waited.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX),
+            }),
             Self::Executor {
                 event,
                 step,
@@ -682,6 +709,27 @@ impl Report {
 /// Writes `report` to stderr.
 fn write_report(report: &Report) {
     eprintln!("{}", report.line());
+}
+
+/// A lock report that hands each wait to a writer task, and that task, which writes one
+/// [`Report::LockWait`] line per wait. The report only sends on an unbounded channel, which
+/// never blocks, since it runs under the lock; a wait sent after the writer ended is dropped.
+fn lock_wait_writer() -> (LockReport, JoinSet<()>) {
+    let (waits, mut received) = mpsc::unbounded_channel::<LockWait>();
+    let mut writer = JoinSet::new();
+    writer.spawn(async move {
+        while let Some(wait) = received.recv().await {
+            write_report(&Report::LockWait {
+                waited: wait.waited,
+                granted: wait.granted,
+            });
+        }
+    });
+    let report = LockReport::new(move |wait| {
+        // The writer ended: the plane is stopping, and the line is dropped.
+        let _ = waits.send(wait);
+    });
+    (report, writer)
 }
 
 /// `error` and its sources, joined by `: `.
@@ -945,7 +993,7 @@ pub type PgObserve = ObserveService<PgItemDag, PgJobQueue>;
 /// default timings' lease.
 pub fn observe_service(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost) -> PgObserve {
     ObserveService::new(
-        PgItemDag::new(queue.pool().clone()),
+        queue.item_dag(),
         queue,
         RetrySettings::default(),
         admission,
@@ -1587,7 +1635,7 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
             );
             let handler = Reconcile::new(
                 queue.clone(),
-                PgItemDag::new(queue.pool().clone()),
+                queue.item_dag(),
                 reads,
                 reconcile.admission,
                 reconcile.senders,
@@ -1719,7 +1767,7 @@ fn start_state_sync(
         setup.tables.register(
             handlers,
             queue,
-            PgItemDag::new(queue.pool().clone()),
+            queue.item_dag(),
             reads,
             setup.admission.clone(),
         );
@@ -1855,18 +1903,34 @@ async fn serve_plane(
     })?;
     // The plane events' own watch log: the host's open reports the wait already.
     let open_plane_events = plane::open_watch_log(&database, OPEN_INTERVAL, |_| {})?;
+    // Every locked transaction of the plane's queues and DAGs reports its lock wait here, under
+    // the lock, so the report only sends it on; this task writes the lines outside the lock.
+    // Held until `serve_plane` returns.
+    let (lock_report, _lock_writer) = lock_wait_writer();
     let open_queue = plane::open_job_queue(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::QueueWaiting(chain(error)));
     })?;
     // Each project's priority scores, knee and guard order its runner takes and assigner passes.
     let priority = config.priority.clone();
-    let open_queue = async move { open_queue.await.with_priority(priority) };
+    let queue_report = lock_report.clone();
+    let open_queue = async move {
+        open_queue
+            .await
+            .with_priority(priority)
+            .with_lock_report(queue_report)
+    };
     // The API listener's pool, under the same priority settings, so a session's take charges
     // and its directive read ranks as a runner take does: the executor's queue reports the wait
     // already.
     let open_reads = plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?;
     let api_priority = config.priority.clone();
-    let open_reads = async move { open_reads.await.with_priority(api_priority) };
+    let reads_report = lock_report.clone();
+    let open_reads = async move {
+        open_reads
+            .await
+            .with_priority(api_priority)
+            .with_lock_report(reads_report)
+    };
     let listener = webhooks::bind(config.listen)
         .await
         .map_err(ServeError::Listen)?;
@@ -1895,7 +1959,10 @@ async fn serve_plane(
             &config.github.git,
             listener,
             // The head shapes' own queue: the executor's queue reports the wait already.
-            plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?,
+            {
+                let open = plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?;
+                async move { open.await.with_lock_report(lock_report) }
+            },
         )),
         _ => None,
     };
@@ -2908,6 +2975,27 @@ mod tests {
             (
                 Report::QueueWaiting("not migrated".to_owned()),
                 serde_json::json!({ "job_queue": "waiting_to_open", "error": "not migrated" }),
+            ),
+            (
+                Report::LockWait {
+                    waited: Duration::from_millis(2),
+                    granted: true,
+                },
+                serde_json::json!({ "job_queue": "lock_wait", "wait_ms": 2 }),
+            ),
+            (
+                Report::LockWait {
+                    waited: Duration::from_micros(300_400),
+                    granted: true,
+                },
+                serde_json::json!({ "job_queue": "lock_wait", "wait_ms": 301 }),
+            ),
+            (
+                Report::LockWait {
+                    waited: Duration::from_millis(10_000),
+                    granted: false,
+                },
+                serde_json::json!({ "job_queue": "lock_not_granted", "wait_ms": 10_000 }),
             ),
             (
                 Report::executor(&ExecutorReport::Aborted {

@@ -41,7 +41,9 @@ use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
 
-use super::locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure};
+use crate::item_dag::PgItemDag;
+
+use super::locked::{LockBounds, LockReport, LockedTx, Snapshot, TxError, TxFailure};
 use super::rows::{self, from_bigint, get, job_id, job_key, json_text, to_bigint};
 use super::{
     ActionKey, BudgetLimit, BudgetRow, DELAY_MAX, DirectiveQuery, DirectiveRow, JobReads,
@@ -240,6 +242,7 @@ impl std::fmt::Debug for PgJobQueue {
             .field("pool", &self.pool.status())
             .field("lock_wait_ms", &self.bounds.lock_wait())
             .field("idle_ms", &self.bounds.idle())
+            .field("lock_report", &self.bounds.report().is_some())
             .finish()
     }
 }
@@ -317,13 +320,48 @@ impl PgJobQueue {
     }
 
     /// The queue with a lock wait of `lock_wait` and an idle limit of `idle`, each rounded up to
-    /// whole milliseconds, at least 1 and at most `i32::MAX`.
+    /// whole milliseconds, at least 1 and at most `i32::MAX`, keeping any lock report.
     #[must_use]
     pub fn with_lock_bounds(self, lock_wait: Duration, idle: Duration) -> Self {
         Self {
-            bounds: LockBounds::new(lock_wait, idle),
+            bounds: self.bounds.with_limits(lock_wait, idle),
             ..self
         }
+    }
+
+    /// The queue reporting the lock wait of each of its locked transactions to `report`, which
+    /// runs under the lock and must not block.
+    #[must_use]
+    pub fn with_lock_report(self, report: LockReport) -> Self {
+        Self {
+            bounds: self.bounds.with_report(report),
+            ..self
+        }
+    }
+
+    /// The work-item DAG on the queue's pool, under the queue's lock wait, idle limit and lock
+    /// report.
+    #[must_use]
+    pub fn item_dag(&self) -> PgItemDag {
+        PgItemDag::with_bounds(self.pool.clone(), self.bounds.clone())
+    }
+
+    /// The open interaction jobs of `project`, of `kind` or of every kind, read without the lock
+    /// in one snapshot: every `interactive` job of the project that is not cancelled, so a held
+    /// interaction is left out, blocked ones and `capacity` jobs included. A blocked one has a
+    /// non-empty [`ListedJob::blocked_by`](super::ListedJob::blocked_by). An unknown project
+    /// gives no rows and `known: false`; `INTERACTION_KIND_UNSPECIFIED` is out of range.
+    pub async fn interaction_jobs(
+        &self,
+        project: &ProjectId,
+        kind: Option<InteractionKind>,
+    ) -> Result<ListedJobs, PgJobQueueError> {
+        let kind = kind
+            .map(|kind| rows::kind_name(Kind::Interaction(kind)))
+            .transpose()?;
+        let snapshot = Snapshot::begin(&self.pool).await?;
+        let result = read_interactions(snapshot.client(), project, kind).await;
+        snapshot.end(result).await
     }
 
     /// The plane's clock, Postgres `now()`: the time `HeartbeatAck.plane_time` reports.
@@ -2215,6 +2253,44 @@ async fn read_jobs(
             })
         }
     }
+}
+
+/// The open interaction jobs of `project`, of the stored kind name `kind` or of every kind, on
+/// the snapshot's connection `client`.
+async fn read_interactions(
+    client: &deadpool_postgres::Object,
+    project: &ProjectId,
+    kind: Option<&str>,
+) -> Result<ListedJobs, PgJobQueueError> {
+    let head = client
+        .query_one(
+            &client.prepare_cached(sql::JOBS_PROJECT).await.map_err(pg)?,
+            &[&project.0],
+        )
+        .await
+        .map_err(pg)?;
+    let now: SystemTime = get(&head, 0)?;
+    let known: bool = get(&head, 1)?;
+    let tracker_repository: String = get(&head, 2)?;
+    if !known {
+        return Ok(ListedJobs {
+            known,
+            now,
+            rows: Vec::new(),
+        });
+    }
+    let statement = client
+        .prepare_cached(sql::INTERACTIONS_OF_PROJECT)
+        .await
+        .map_err(pg)?;
+    let rows = client
+        .query(&statement, &[&project.0, &kind])
+        .await
+        .map_err(pg)?
+        .iter()
+        .map(|row| rows::listed_job(row, tracker_repository.clone()))
+        .collect::<Result<_, _>>()?;
+    Ok(ListedJobs { known, now, rows })
 }
 
 /// What the runners of `project` last reported of their accounts, on the snapshot's connection

@@ -660,7 +660,9 @@
               "INTERACTION_KIND_CANCELLED",
               "INTERACTION_KIND_CAPACITY",
               "INTERACTION_KIND_PERMISSION",
-              "INTERACTION_KIND_HUMAN_CALL"
+              "INTERACTION_KIND_HUMAN_CALL",
+              "INTERACTION_KIND_ASSUMPTION",
+              "INTERACTION_KIND_REVIEW_REQUEST"
             ],
             "type": "string"
           },

@@ -1644,4 +1644,49 @@ github:
         );
         assert_eq!(bound_lines(&stderr).len(), 3, "{stderr}");
     }
+
+    #[tokio::test]
+    async fn serve_writes_a_lock_wait_line_for_its_locked_transactions() {
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        wait_ready(&mut serving, listen).await;
+        let (client, connection) = db.config().connect(NoTls).await.expect("a connection");
+        tokio::spawn(connection);
+        // The executor plans its `prune_attempts` job in a locked transaction.
+        let started = Instant::now();
+        loop {
+            let planned: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'JOB_KIND_PRUNE_ATTEMPTS'",
+                    &[],
+                )
+                .await
+                .expect("the test database answers")
+                .get(0);
+            if planned > 0 {
+                break;
+            }
+            if started.elapsed() >= READY_WITHIN {
+                let stderr = serving.kill();
+                panic!("no prune_attempts job within {READY_WITHIN:?}; stderr:\n{stderr}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The writer task writes the line after the transaction hands its wait over.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let stderr = serving.kill();
+        let waits: Vec<serde_json::Value> = stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line["job_queue"] == "lock_wait")
+            .collect();
+        assert!(!waits.is_empty(), "{stderr}");
+        assert!(
+            waits.iter().all(|line| line["wait_ms"].is_u64()),
+            "{stderr}"
+        );
+    }
 }

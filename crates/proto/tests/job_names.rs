@@ -136,6 +136,23 @@ fn the_call_kinds_read_back_by_name() {
 }
 
 #[test]
+fn the_assumption_and_review_request_kinds_read_back_by_name() {
+    for (name, kind) in [
+        (
+            "INTERACTION_KIND_ASSUMPTION",
+            Kind::Interaction(InteractionKind::Assumption),
+        ),
+        (
+            "INTERACTION_KIND_REVIEW_REQUEST",
+            Kind::Interaction(InteractionKind::ReviewRequest),
+        ),
+    ] {
+        assert_eq!(Kind::from_str_name(name), Some(kind), "{name}");
+        assert_eq!(kind.as_str_name(), name);
+    }
+}
+
+#[test]
 fn package_holds_only_the_vocabulary() {
     let (messages, enums) = job_file();
     assert_eq!(messages, 0, "job.proto defines no messages");
