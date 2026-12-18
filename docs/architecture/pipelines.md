@@ -929,13 +929,13 @@ If every job's executor returns, every automatic execution reaches completion, f
   - Each backward transfer in that frame raises it by one and records the transfer's **target position** for the new pass. Backward transfers are a guarded `restart` that goes ahead, a `do_step`, and the failover restart.
   - A cancelled transfer whose `exceeded` chain accepts with `skip` raises nothing.
   - `skip_to` and other forward moves do not change the pass.
-- **The failover restart.** When a run's worktree has to be prepared again on another runner from the branch's last pushed head, the engine restarts the current frame at the first call site of the current pass that ran after the last push, as [the job log](job-log.md) records it. It is a backward transfer for these rules, with that call site as the target:
+- **The failover restart.** When a run's worktree has to be prepared again on another runner from the branch's last pushed head, the engine restarts the current frame at the first call site of the current pass that ran after the last push, as the run's recorded results in `run_results` hold it (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253); [job-queue.md](job-queue.md#the-postgres-store)). It is a backward transfer for these rules, with that call site as the target:
   - the redone call sites' new revisions are the only current ones at or below the target;
   - forward references to their earlier revisions become stale, and resolve again from the redone revisions;
   - revisions above the target stay current.
 - **Revision.** Each output of an invocation is a revision.
   - Its content is immutable, kept in the blob store and addressed by sha256.
-  - It is identified by run, frame, call path, output name and pass.
+  - It is identified by run, frame, call path, output name, pass and call place, which tells apart the outputs of two hooks of one call site that call the same action (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253); [job-queue.md](job-queue.md#the-postgres-store)).
   - The facts stored with it, such as the job that produced it and what it judged, are described with the `run_revisions` table in [job-queue.md](job-queue.md#the-postgres-store). The form of a stored document that holds a built-in kind's data is in [runner-protocol.md](runner-protocol.md#artefact-kinds).
   - Its validity is a stored status: `valid`, `superseded` or `invalidated`.
   - A new revision of the same call path and output in the frame supersedes the previous one.
@@ -1046,9 +1046,9 @@ If every job's executor returns, every automatic execution reaches completion, f
 
   The lifecycle cancel path rewinds the work item's resources with their default rewinds: it closes the PR, keeping its branch, and closes child tickets as not planned.
 - **Rewind chains** run in reverse completion order, like destructors.
-  - They are read from the effect journal, the records of [the job log](job-log.md), at hook granularity.
+  - They are read from the run's recorded results in `run_results`, at hook granularity (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253); [job-queue.md](job-queue.md#the-postgres-store)).
   - Compensation is retried and reconciled. A failed compensation escalates.
-- **Irreversibility** belongs to the committed effect. The journal records a merge as irreversible only when the keeper's merge succeeded.
+- **Irreversibility** belongs to the committed effect. A merge is irreversible only when the keeper's merge succeeded, which is what a recorded result in `run_results` holds as a committed merge (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253); [job-queue.md](job-queue.md#the-postgres-store)).
 
 ### 6.8 Triggers
 
@@ -1139,7 +1139,7 @@ external_pr:                           # planned (#1418)
   - **Pending comment events on a PR.** On release, a pending comment event on a PR subject is checked again against the trigger's `pr` subject (`state`, `labels`, `source` and `base`), and dropped and logged when the PR no longer matches it, when the comment was deleted, or when its author no longer qualifies. A `/reopen` queued on a PR that is still closed therefore still matches a `state: closed` trigger.
   - **`cancel_on`** is legal only with `per: pr`.
     - **`head_moved`.** When the PR's head moves past a run's head, every run of the group on the older head is abandoned.
-    - **`closed`.** When the PR closes, every run of the group is abandoned, except the run whose own `close_pr` closed it, as the effect journal records. That run goes on to its root exit ([6.7](#67-effects-scopes-and-rewind)).
+    - **`closed`.** When the PR closes, every run of the group is abandoned, except the run whose own `close_pr` closed it, as its recorded results in `run_results` hold (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253); [job-queue.md](job-queue.md#the-postgres-store)). That run goes on to its root exit ([6.7](#67-effects-scopes-and-rewind)).
   - An abandoned run runs its rewinds ([6.7](#67-effects-scopes-and-rewind)), and its stale writes are fenced. The persistent effects of the [built-ins](#built-in-actions) are not undone.
 
 ### 6.9 Timeouts and interpolation
