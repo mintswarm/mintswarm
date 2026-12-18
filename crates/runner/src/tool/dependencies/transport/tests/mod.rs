@@ -399,6 +399,182 @@ fn a_registry_transport_refuses_osv() {
     assert_eq!(refusal(&live), Some(Refusal::Host));
 }
 
+/// The chunks a download through `transport` of `url` under `cap` handed to its sink, and its
+/// result.
+fn download(
+    transport: &dyn Transport,
+    url: &str,
+    cap: u64,
+) -> (Vec<Vec<u8>>, Result<(), TransportError>) {
+    let mut chunks = Vec::new();
+    let result = transport.download(url, cap, &mut |chunk: &[u8]| {
+        chunks.push(chunk.to_vec());
+        Ok(())
+    });
+    (chunks, result)
+}
+
+#[test]
+fn a_download_hands_over_each_chunk_as_it_arrives() {
+    let reply = Scripted {
+        status: 200,
+        length: None,
+        chunks: vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()],
+    };
+    let (transport, sender, _) = scripted(&Host::ALL, &[reply]);
+    let url = "https://registry.npmjs.org/x/-/x-1.0.0.tgz";
+    let (chunks, result) = download(&transport, url, 11);
+    result.unwrap();
+    assert_eq!(chunks, [&b"one"[..], b"two", b"three"]);
+    assert_eq!(sender.calls(), vec![(Method::Get, url.to_owned(), None)]);
+}
+
+#[test]
+fn a_download_over_the_cap_is_refused() {
+    let declared = Scripted {
+        status: 200,
+        length: Some(11),
+        chunks: vec![vec![b'x'; 11]],
+    };
+    let chunked = Scripted {
+        status: 200,
+        length: None,
+        chunks: vec![vec![b'x'; 6], vec![b'x'; 5]],
+    };
+    let (transport, _, _) = scripted(&Host::ALL, &[declared]);
+    let (chunks, result) = download(&transport, "https://crates.io/", 10);
+    assert!(matches!(
+        result,
+        Err(TransportError::Refused(Refusal::OverCap))
+    ));
+    assert!(chunks.is_empty());
+    // The chunks within the cap are handed over before the one that passes it is refused.
+    let (transport, _, _) = scripted(&Host::ALL, &[chunked]);
+    let (chunks, result) = download(&transport, "https://crates.io/", 10);
+    assert!(matches!(
+        result,
+        Err(TransportError::Refused(Refusal::OverCap))
+    ));
+    assert_eq!(chunks, [vec![b'x'; 6]]);
+    let exact = Scripted {
+        status: 200,
+        length: None,
+        chunks: vec![vec![b'x'; 6], vec![b'x'; 4]],
+    };
+    let (transport, _, _) = scripted(&Host::ALL, &[exact]);
+    let (chunks, result) = download(&transport, "https://crates.io/", 10);
+    result.unwrap();
+    assert_eq!(chunks.concat(), vec![b'x'; 10]);
+}
+
+#[test]
+fn a_download_follows_the_request_policy() {
+    // Refused before anything is sent.
+    for (url, expected) in [
+        ("http://crates.io/", Refusal::Scheme),
+        ("https://example.com/", Refusal::Host),
+        ("https://crates.io:443/", Refusal::Port),
+        ("https://user@crates.io/", Refusal::Userinfo),
+        ("https://api.osv.dev/v1/vulns/X", Refusal::Host),
+    ] {
+        let (transport, sender, _) = scripted(&Host::REGISTRY, &[]);
+        let (chunks, result) = download(&transport, url, 1024);
+        assert!(
+            matches!(result, Err(TransportError::Refused(refusal)) if refusal == expected),
+            "{url}: {result:?}"
+        );
+        assert!(chunks.is_empty(), "{url}");
+        assert!(sender.calls().is_empty(), "{url}");
+    }
+    // A redirect and a failure status.
+    for (status, redirect) in [(302, true), (404, false)] {
+        let reply = Scripted {
+            status,
+            length: Some(4),
+            chunks: vec![b"body".to_vec()],
+        };
+        let (transport, _, _) = scripted(&Host::ALL, &[reply]);
+        let (chunks, result) = download(&transport, "https://crates.io/", 1024);
+        if redirect {
+            assert!(matches!(
+                result,
+                Err(TransportError::Refused(Refusal::Redirect))
+            ));
+        } else {
+            assert!(matches!(result, Err(TransportError::Status(404))));
+        }
+        assert!(chunks.is_empty(), "{status}");
+    }
+    // The crates.io pause, shared with requests.
+    let (transport, _, clock) = scripted(&Host::ALL, &[]);
+    transport
+        .request(Method::Get, "https://crates.io/a", 1024, None)
+        .unwrap();
+    download(&transport, "https://static.crates.io/b", 1024)
+        .1
+        .unwrap();
+    download(&transport, "https://registry.npmjs.org/c", 1024)
+        .1
+        .unwrap();
+    assert_eq!(clock.sleeps(), vec![CRATES_PAUSE]);
+}
+
+#[test]
+fn a_failed_sink_fails_the_download() {
+    let reply = Scripted {
+        status: 200,
+        length: None,
+        chunks: vec![b"one".to_vec(), b"two".to_vec()],
+    };
+    let (transport, _, _) = scripted(&Host::ALL, &[reply]);
+    let mut seen = 0;
+    let result = transport.download("https://crates.io/", 1024, &mut |_: &[u8]| {
+        seen += 1;
+        Err("no space left".to_owned())
+    });
+    assert!(
+        matches!(&result, Err(TransportError::Sink(reason)) if reason == "no space left"),
+        "{result:?}"
+    );
+    assert_eq!(seen, 1);
+}
+
+/// A transport that implements only [`Transport::request`], giving `body` to every request.
+struct RequestOnly(Vec<u8>);
+
+impl Transport for RequestOnly {
+    fn request(
+        &self,
+        _method: Method,
+        _url: &str,
+        cap: usize,
+        _body: Option<&[u8]>,
+    ) -> Result<Vec<u8>, TransportError> {
+        if self.0.len() > cap {
+            return Err(TransportError::Refused(Refusal::OverCap));
+        }
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn the_provided_download_hands_over_the_whole_body() {
+    let transport = RequestOnly(b"body".to_vec());
+    let (chunks, result) = download(&transport, "https://crates.io/", 4);
+    result.unwrap();
+    assert_eq!(chunks, [b"body".to_vec()]);
+    let (chunks, result) = download(&transport, "https://crates.io/", 3);
+    assert!(matches!(
+        result,
+        Err(TransportError::Refused(Refusal::OverCap))
+    ));
+    assert!(chunks.is_empty());
+    let result = transport.download("https://crates.io/", 4, &mut |_: &[u8]| {
+        Err("full".to_owned())
+    });
+    assert!(matches!(result, Err(TransportError::Sink(_))));
+}
+
 /// The header names and values of the request the live client builds for `method`.
 fn built_headers(method: Method) -> BTreeMap<String, String> {
     let (url, body): (&str, Option<&[u8]>) = match method {
