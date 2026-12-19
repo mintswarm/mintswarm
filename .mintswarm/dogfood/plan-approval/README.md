@@ -31,9 +31,9 @@ The TL;DR (step 1), the assess job's layout (step 2), the dependency screen, the
 
 ## Steps
 
-After the plan stage returns a plan, in this order:
+Every `complete` plan the plan stage returns, `--widened` revisions included, first goes through the artefact review rounds of Session procedure step 23 in `.mintswarm/dogfood/github/README.md`: `msw-plan-review` reviews it, and the plan stage answers in address rounds, before any floor, assessment or package. A `needs_input` plan goes to step 7 there with no review. The plan that leaves the rounds with a `pass` gets its dependency screen and the plan floor's first run from `msw-save-output plan-floor`, before `msw-plan-package` or `msw-judged-plan` runs. Then, in this order:
 
-1. **Post the TL;DR.** Once the plan artifact is published, post one comment on the implementation issue through `bot-gh.sh` (`-F body=@<file>`). This is done in every mode and for every published plan, revisions included. The comment holds a heading line naming the plan's TL;DR, the section's bullets unchanged, and the full `html_url` GitHub returned for the plan artifact. The section is the lines after the plan's first `## TL;DR` line up to the next line starting with `## `. It is usable only when all of these hold (rule 11 of `.mintswarm/stages/plan.md`):
+1. **Post the TL;DR.** Once the plan artifact is published, post one comment on the implementation issue through `bot-gh.sh` (`-F body=@<file>`). This is done in every mode and for every plan that leaves the review rounds, revisions included; a revision published during the rounds gets no TL;DR comment. The comment holds a heading line naming the plan's TL;DR, the section's bullets unchanged, and the full `html_url` GitHub returned for the plan artifact. The section is the lines after the plan's first `## TL;DR` line up to the next line starting with `## `. It is usable only when all of these hold (rule 11 of `.mintswarm/stages/plan.md`):
    - the `## TL;DR` line comes right after the title and summary line, before any other `## ` heading;
    - ignoring blank lines, it has three to six lines, and each starts with `- `; anything else, such as prose, an indented continuation line, a nested bullet, a heading or a fence line, makes it unusable, and nothing is dropped or repaired;
    - every line has an even number of backticks, which pair up into inline code spans;
@@ -86,7 +86,7 @@ The analyse stage states a size under `size` in the analysis frontmatter (`.mint
 
 ## The plan's dependency screen
 
-For every plan the plan stage returns, revisions included and in every mode, the session screens the packages the plan declares, right after laying out the assess job (step 2) and before the floor (step 3). It runs `mintswarm-runner tool screen plan` at the root of the assess job's worktree, through the work-branch checkout's helper ([Running a ported tool](../README.md#running-a-ported-tool)):
+For every plan that leaves the review rounds, revisions included and in every mode, the session screens the packages the plan declares, right after laying out the assess job (step 2) and before the floor (step 3). It runs `mintswarm-runner tool screen plan` at the root of the assess job's worktree, through the work-branch checkout's helper ([Running a ported tool](../README.md#running-a-ported-tool)):
 
 ```
 bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh screen plan \
@@ -151,7 +151,7 @@ The binding list names every artefact the approval binds, one entry per artefact
 
 The comment ends with the Commands section `mintswarm-server approvals commands plan` prints (`render::commands` in `crates/rules`, the plane's own), which lists the commands valid on the issue while the plan waits, each in a code span.
 
-The maintainer approves, asks for changes or rejects; nothing starts implement until they approve. The plane releases the issue on an approval or a rejection it records; for a change request, the session releases it as the keeper with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> release --repo <repo> <issue> plan`, run as Session procedure step 5 in `.mintswarm/dogfood/github/README.md` runs it. Once the issue is released, the session removes it from the attention list with `mcp__mintswarm-session__attention_remove` (step 21 there): for the plane's release, once the plane-facts pass finds its record. A revised plan is assigned again when it is published, and so is a plan that a veto returns to awaiting plan approval.
+The maintainer approves, asks for changes or rejects; nothing starts implement until they approve. The plane releases the issue on an approval or a rejection it records; for a change request, the session releases it as the keeper with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> release --repo <repo> <issue> plan`, run as Session procedure step 5 in `.mintswarm/dogfood/github/README.md` runs it. Once the issue is released, the session removes it from the attention list with `mcp__mintswarm-session__attention_remove` (step 21 there): for the plane's release, once the plane-facts pass finds its record. A revised plan is assigned again when its approval package is posted, and so is a plan that a veto returns to awaiting plan approval.
 
 ### Glossary changes in a package
 
@@ -207,6 +207,7 @@ A maintainer decision taken while a job is in flight, for example one that chang
 2. The decision comment carries the line `<!-- mintswarm: steer -->` and is posted as the keeper, with `mintswarm-server comment`, run as Session procedure step 5 in `.mintswarm/dogfood/github/README.md` runs it (`--body-file <file>`, or `--marker steer` to add the line): a marker comment by the bee does not count as a decision.
 3. Refresh the job's `.mintswarm/job/inputs/issue.md` from the issue, and rerun `tool ancestor-decisions fetch` and `assemble`, before the next stage runs.
 4. If the plan was already through the floor, rerun the floor (step 3) and the decision (step 7) on the refreshed `issue.md`, with the same `screen.json`, or after a fresh screen: both bind the documents and the record they read, so a verdict from before the refresh, or from another record, no longer counts. A `floor.json` of version 1 or 2, from before the floor read the issue document and the analysis or the screen record, also counts as `human` until the floor reruns.
+5. The decision resets the artefact review count: delete the review job's `.mintswarm/job/inputs/review-round.md` (Session procedure, step 23, in `.mintswarm/dogfood/github/README.md`), so the next revision of the plan, design or decomposition is reviewed again from round 1.
 
 ## The review job's mechanical check
 

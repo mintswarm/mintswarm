@@ -35,8 +35,8 @@ tracker:
       - { name: queued, status: Todo }                    # picked up, waiting for a runner
       - { name: blocked, status: Todo }                   # waiting on other issues: open dependencies
       - { name: analysing, status: In progress }          # the analyse stage runs, or its worktree is being prepared
-      - { name: designing, status: In progress }          # the design stage runs
-      - { name: planning, status: In progress }           # re-classification, decomposition, filing children, plan, floor, assessment or decision
+      - { name: designing, status: In progress }          # the design stage runs, or its review and address rounds
+      - { name: planning, status: In progress }           # re-classification, decomposition, filing children, plan, the review and address rounds of a plan or decomposition, floor, assessment or decision
       - { name: awaiting approval, status: In review }    # a plan, decomposition or design waits for a human's approval
       - { name: plan approved, status: In progress }      # a human approved the plan and implement has not started yet
       - { name: implementing, status: In progress }       # implement, its commit, the gates, their summary or the push runs, or a decomposed parent waits on its children

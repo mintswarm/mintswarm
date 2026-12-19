@@ -7,7 +7,17 @@
 #   checkout's build/ort and build/models into the worktree when it has them, so the job's runner
 #   builds and tests need no fetch.
 # new-job.sh --refresh ISSUE SLUG : rebuilds inputs/issue.md, keeping its kind.
-# Refuses job-exists for an existing worktree, no-job-dir for --refresh without one.
+# new-job.sh --review ISSUE SLUG KIND ROUND : makes or refreshes the review job of the author job
+#   ISSUE SLUG for artefact review round ROUND of KIND (plan, design or decomposition), Session
+#   procedure step 23. When its worktree mintswarm-<issue>-<slug>-<kind>-review is missing, adds it
+#   on the branch mintswarm/<issue>-<slug>-<kind>-review at the base in the author job's
+#   inputs/vcs.json, never at origin/<work branch>, and writes the holder record. Every run copies
+#   the author job's inputs/issue.md and inputs/vcs.json, runs the ancestor decisions, updates the
+#   issue's existing Pipeline state to `<Kind> review round <ROUND>` and sets `planning` (plan,
+#   decomposition) or `designing` (design). It publishes no new Pipeline state, sets no
+#   `analysing` and copies no parent artefacts.
+# Refuses job-exists for an existing worktree (but for --review, which runs every round),
+#   no-job-dir for --refresh or --review without the job.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -64,7 +74,39 @@ if [ "${1:-}" = "--refresh" ]; then
     exit 0
 fi
 
-[ "$#" -eq 3 ] || msw_fail "usage: new-job.sh ISSUE SLUG KIND"
+if [ "${1:-}" = "--review" ]; then
+    [ "$#" -eq 5 ] || msw_fail "usage: new-job.sh --review ISSUE SLUG KIND ROUND"
+    issue="$2" slug="$3" kind="$4" round="$5"
+    case "$kind" in
+    plan) title="Plan" state=planning ;;
+    design) title="Design" state=designing ;;
+    decomposition) title="Decomposition" state=planning ;;
+    *) msw_fail "the kind must be plan, design or decomposition" ;;
+    esac
+    [[ "$round" =~ ^[1-9][0-9]*$ ]] || msw_fail "the round must be a positive whole number, not $round"
+    author="$(msw_job_dir "$issue" "$slug")"
+    base="$(msw_job_base "$author")"
+    worktree="$(msw_worktree "$issue" "$slug-$kind-review")"
+    branch="mintswarm/$issue-$slug-$kind-review"
+    job="$worktree/.mintswarm/job"
+    msw_fetch
+    if [ ! -e "$worktree" ]; then
+        git -C "$(msw_main_root)" worktree add -q -B "$branch" "$worktree" "$base" ||
+            msw_fail "cannot add the review worktree at $base"
+        mkdir -p "$job/inputs/artefacts" "$job/outputs"
+        msw_hold "$job" "$MSW_REPO" "$issue" "$branch"
+    fi
+    mkdir -p "$job/inputs/artefacts" "$job/outputs"
+    cp "$author/inputs/issue.md" "$author/inputs/vcs.json" "$job/inputs/" ||
+        msw_fail "cannot copy the author job's issue.md and vcs.json"
+    msw_ancestors "$issue" "$worktree"
+    msw_pipeline_state "$issue" "$title review round $round" "$title review round $round dispatched"
+    msw_state "$issue" "$state"
+    echo "#$issue $kind review round $round base=${base:0:7} worktree=$worktree"
+    exit 0
+fi
+
+[ "$#" -eq 3 ] || msw_fail "usage: new-job.sh ISSUE SLUG KIND | --refresh ISSUE SLUG | --review ISSUE SLUG KIND ROUND"
 issue="$1" slug="$2" kind="$3"
 worktree="$(msw_worktree "$issue" "$slug")"
 branch="mintswarm/$issue-$slug"

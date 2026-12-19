@@ -3,7 +3,7 @@ name: decompose
 description: mintswarm decompose stage. Splits a design or plan issue into child issues — plan issues for groups of work, implementation issues for atomic chunks — with dependencies, and answers artefact review findings in address rounds. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [address-artefact, tracker, memories, outputs]
+includes: [address-artefact, review-route, tracker, memories, outputs]
 ---
 
 # Decompose stage
@@ -19,6 +19,7 @@ You split one design or plan issue into child issues the tracker will hold. Foll
 - `.mintswarm/job/inputs/tracker.md`: the tracker seed, the items of the tracker corpus nearest to the issue, which "Tracker corpus" below says how to use.
 - In a `changes` round: the previous decomposition at `.mintswarm/job/inputs/artefacts/decomposition.md`, and the maintainer's change request under "Decisions and notes" in `issue.md`. Revise the previous decomposition as the request asks rather than starting a new split.
 - In an address round: the review round at `.mintswarm/job/inputs/artefacts/review.md` and the previous decomposition at `.mintswarm/job/inputs/artefacts/decomposition.md`, which "Address rounds" below says how to answer. A `changes` round reads the same `decomposition.md`; the presence of `review.md` tells an address round apart from it.
+- On a route back: `.mintswarm/job/inputs/review-route.md`, which "Route back" below says how to use.
 
 ## Kinds of child
 
@@ -39,6 +40,8 @@ You split one design or plan issue into child issues the tracker will hold. Foll
 10. Search the tracker corpus for work that already exists or relates to the decomposed issue and to each child, and fill `related` in the frontmatter for the decomposed issue, as "Tracker corpus" below describes.
 
 <!-- fragment: address-artefact -->
+
+<!-- fragment: review-route -->
 
 <!-- fragment: tracker -->
 

@@ -20,6 +20,7 @@ Take "Rules of an artefact review" and "Route and verdict" from `.mintswarm/stag
 - `.mintswarm/job/inputs/parent/design.md`: the approved design, when there is one. There is one when `issue.md` or `analysis.md` refers to an approved design, or the issue is a design issue.
 - `.mintswarm/job/inputs/artefacts/decomposition.md`: the decomposition to review. In later rounds it is the revised decomposition, which carries the author's answers to the previous round's findings.
 - `.mintswarm/job/inputs/artefacts/review.md`: the previous review round, in later rounds only.
+- `.mintswarm/job/inputs/review-round.md`: the round and the reviewed artefact, as rule 7 of "Rules of an artefact review" says: a `Round: <n>` line, and a `Reviewed: <kind> <sha256> <artefact number> <html_url>` line naming the published revision under review.
 - `.mintswarm/job/inputs/tracker-seed.md` and `.mintswarm/job/inputs/tracker-calls.jsonl`: the decompose stage's tracker seed and served-results log, when present.
 - `.mintswarm/config.yaml`: the components and their paths, and `pipeline.clear`.
 - `.mintswarm/glossary.yaml`, and the files under `.mintswarm/glossary/` if there are any: the project's vocabulary.
@@ -45,7 +46,7 @@ You do not get the author's reasoning, the floor's verdict or the assessment, on
 
 ## Output
 
-Status: `complete` with any verdict; `failed` only when a required input is missing: the issue, the analysis or the decomposition, the approved design when there is one, or in a later round the previous review.
+Status: `complete` with any verdict; `failed` only when a required input is missing: the issue, the analysis or the decomposition, the approved design when there is one, `.mintswarm/job/inputs/review-round.md`, or in a later round the previous review.
 
 Return `review.md`, with `artefact: review`. The Acceptance criteria table has one row per criterion of the parent. `## Findings` holds the markdown a finding needs, under a `### <id>` heading, and says `None.` when no finding is open; `## Not checked` says `None.` when every check was made. A worked example, with no finding open:
 
@@ -58,6 +59,8 @@ reason: ""
 findings: []
 ---
 # Decomposition review round <n>: <issue title>
+
+Reviewed: <html_url> (sha256 <sha256>)
 
 <one line: verdict and counts by severity>
 
