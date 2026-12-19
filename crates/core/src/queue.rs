@@ -25,10 +25,10 @@
 //!   commit sends none: that of a take that grants nothing, so a listener that takes on each
 //!   notification never wakes itself. A locking transaction that rolls back wakes no one, whether
 //!   its call fails or succeeds: for example an assigner pass that decides nothing, a stale
-//!   `complete`, a `take_offered` that grants nothing, and a Control API call that answers a
-//!   replay, finds its directive already held, refuses, or only reads a draft. Nothing is sent
-//!   when a `not_before` passes either: the executor asks [`PgJobQueue::next_plane_due`], and the
-//!   assigner and a waiting claim have their timers.
+//!   `complete` or `suspend`, a refused `answer`, a `take_offered` that grants nothing, and a
+//!   Control API call that answers a replay, finds its directive already held, refuses, or only
+//!   reads a draft. Nothing is sent when a `not_before` passes either: the executor asks
+//!   [`PgJobQueue::next_plane_due`], and the assigner and a waiting claim have their timers.
 //! - **Records of interactions.** Every interaction job but a `capacity` one has a permanent
 //!   record in `mintswarm.interactions`, written with the job by the one insert, and an outcome in
 //!   `mintswarm.interaction_outcomes`, written by the one deletion (`interactions.rs`), so a record
@@ -63,7 +63,7 @@ mod sql;
     not(all(test, feature = "pg-tests")),
     expect(
         dead_code,
-        reason = "only the tests call these operations until #1086, #807 and #1944 land"
+        reason = "only the tests call these operations until #1086 and #1944 land"
     )
 )]
 mod transaction;
