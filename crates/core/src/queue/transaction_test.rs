@@ -2090,7 +2090,7 @@ async fn an_observed_ending_is_stored_whole() {
     }
 }
 
-/// Answers the interaction of `job` in the caller's transaction, with one plane job as its
+/// Answers the interaction `id` in the caller's transaction, with one plane job as its
 /// successor.
 async fn answer_with_successor(
     tx: &LockedTx,
