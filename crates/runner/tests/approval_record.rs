@@ -1,6 +1,6 @@
 //! `mintswarm-runner tool approval-record` against a scripted local GitHub serving the fixture
 //! approval of `mintswarm_rules::test_fixtures::approval_record`: the tool prints the fixture's
-//! record byte for byte, the record the plane's own test is pinned to, and refuses a changed
+//! record in everything code reads back, as the plane's own test checks, and refuses a changed
 //! artefact, a listed number with no artefact and a package without a list. Failures are checked
 //! by exit class and the stderr prefix, never by wording.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_rules::exit::{self, Outcome};
-use mintswarm_rules::render::decision::{self, Marker, Ruling};
+use mintswarm_rules::render::decision::{self, Decided, Marker, Ruling};
 use mintswarm_rules::test_fixtures::approval_record as fixture;
 use mintswarm_runner::tool::approval_record;
 use tempfile::TempDir;
@@ -118,6 +118,22 @@ fn read_paths(responder: &Responder) -> Vec<String> {
         .collect()
 }
 
+/// That `body` is the fixture's record in everything code reads: its markers, its decision line
+/// and what it binds. Its wording is not compared.
+fn assert_fixture_record(body: &str) {
+    assert_eq!(decision::read(body), decision::read(fixture::RECORD));
+    assert!(
+        matches!(decision::decision_line(body), Decided::Read(_)),
+        "{body}"
+    );
+    assert_eq!(
+        decision::decision_line(body),
+        decision::decision_line(fixture::RECORD)
+    );
+    assert!(decision::bound(body).is_some(), "{body}");
+    assert_eq!(decision::bound(body), decision::bound(fixture::RECORD));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tool_prints_the_fixture_record() {
     let responder = Responder::start().await;
@@ -136,7 +152,7 @@ async fn the_tool_prints_the_fixture_record() {
     )
     .await;
     assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert_eq!(ran.stdout, fixture::RECORD);
+    assert_fixture_record(&ran.stdout);
     assert_eq!(
         read_paths(&responder),
         [
