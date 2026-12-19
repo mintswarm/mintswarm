@@ -1,11 +1,12 @@
 //! The runner's [`LocationReader`] over the git store: it reads a location's files at a commit
-//! with [`Vcs::read_blob`], for the in-tree locations of one code repository only.
+//! with [`Vcs::read_blob`] and lists them with [`Vcs::list_tree`], for the in-tree locations of one
+//! code repository only.
 //!
 //! A location is in the tree of the repository the reader serves when its host and locator are
 //! that repository's, the locator compared in ASCII lower case, and its ref is the repository's
 //! work branch. Any other location, in another repository or on another ref of this one, is
-//! refused with [`RepoReadError::OutOfRepository`] before the store is asked: a read of the
-//! store's tree for it would read the wrong files.
+//! refused with [`RepoReadError::OutOfRepository`] before the store is asked: a read or a listing
+//! of the store's tree for it would give the wrong files.
 
 use std::future::{Future, ready};
 
@@ -51,6 +52,33 @@ impl<'a> GitLocationReader<'a> {
             .read_blob(commit, path)
             .map_err(|error| RepoReadError::Transport(error.to_string()))
     }
+
+    fn list_now(
+        &self,
+        location: &Location,
+        commit: &RevId,
+        dir: &RepoPath,
+    ) -> Result<Vec<RepoPath>, RepoReadError> {
+        if !self.serves(location) {
+            return Err(RepoReadError::OutOfRepository);
+        }
+        let entries = self
+            .store
+            .list_tree(commit)
+            .map_err(|error| RepoReadError::Transport(error.to_string()))?;
+        let mut paths: Vec<RepoPath> = entries
+            .into_iter()
+            .filter(|entry| is_regular(entry.mode) && entry.path.is_inside(dir))
+            .map(|entry| entry.path)
+            .collect();
+        paths.sort();
+        Ok(paths)
+    }
+}
+
+/// Whether the git file mode `mode` is a regular file's, so no symbolic link's or submodule's.
+fn is_regular(mode: u32) -> bool {
+    mode & 0o170_000 == 0o100_000
 }
 
 impl LocationReader for GitLocationReader<'_> {
@@ -61,5 +89,14 @@ impl LocationReader for GitLocationReader<'_> {
         path: &RepoPath,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send {
         ready(self.read_now(location, commit, path))
+    }
+
+    fn list(
+        &self,
+        location: &Location,
+        commit: &RevId,
+        dir: &RepoPath,
+    ) -> impl Future<Output = Result<Vec<RepoPath>, RepoReadError>> + Send {
+        ready(self.list_now(location, commit, dir))
     }
 }

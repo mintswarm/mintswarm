@@ -109,7 +109,8 @@ pub trait PinHost: Send + Sync {
 
     /// The paths of every regular file under directory `dir` in commit `rev` of `repo`,
     /// relative to `dir` and sorted; every file of the commit for an empty `dir`, and none for a
-    /// `dir` that is not there.
+    /// `dir` that is not there. Symbolic links and submodules are left out, and a `dir` that is a
+    /// link, or is reached through one, lists nothing.
     fn list_files(
         &self,
         repo: &HostedRepo,
@@ -118,8 +119,22 @@ pub trait PinHost: Send + Sync {
     ) -> impl Future<Output = Result<Vec<String>, RepoReadError>> + Send;
 }
 
+/// `files`, paths relative to the directory `dir`, as paths from the repository's root.
+pub(crate) fn under_dir(dir: &str, files: Vec<String>) -> Vec<RepoPath> {
+    files
+        .into_iter()
+        .map(|file| {
+            RepoPath(if dir.is_empty() {
+                file.into_bytes()
+            } else {
+                format!("{dir}/{file}").into_bytes()
+            })
+        })
+        .collect()
+}
+
 /// A [`LocationReader`] over a [`PinHost`] that keeps the bytes of each read, by sha256, for
-/// this reader only.
+/// this reader only. A listing goes through [`PinHost::list_files`] and keeps nothing.
 #[derive(Debug)]
 pub struct HostedLocations<'a, H> {
     host: &'a H,
@@ -161,6 +176,18 @@ impl<H: PinHost> LocationReader for HostedLocations<'_, H> {
             }
             Ok(bytes)
         }
+    }
+
+    async fn list(
+        &self,
+        location: &Location,
+        commit: &RevId,
+        dir: &RepoPath,
+    ) -> Result<Vec<RepoPath>, RepoReadError> {
+        let dir = std::str::from_utf8(&dir.0).map_err(|_| RepoReadError::InvalidPath)?;
+        let repo = HostedRepo::of_location(location);
+        let files = self.host.list_files(&repo, commit, dir).await?;
+        Ok(under_dir(dir, files))
     }
 }
 
@@ -473,27 +500,39 @@ async fn location_commit<H: PinHost>(
         })
 }
 
-/// One row per document of `config`, per optional settings document (`trust.yaml` and each
-/// repository settings document) and per single or stage file, present or absent, in no set
-/// order. An absent one has no sha256, at its location's pin. The files the compile reads are
-/// not among them; [`add_file_rows`] adds theirs.
+/// One row per document of `config`, per optional document (`trust.yaml` and each repository
+/// settings document at the settings location, and `ceiling.yaml` at the definitions location)
+/// and per single or stage file, present or absent, in no set order. An absent one has no sha256,
+/// at its location's pin. The files the compile reads are not among them; [`add_file_rows`] adds
+/// theirs.
 fn config_rows(config: &ProjectConfig, pins: &Pins) -> Vec<ConfigRow> {
     let mut sources = vec![config.definitions().source()];
     sources.extend(config.repositories().iter().map(|(_, doc)| doc.source()));
     sources.push(config.settings().source());
     sources.extend(config.mappings().iter().map(|(_, doc)| doc.source()));
+    let ceiling = config.ceiling_document();
     let trust = config.trust_document();
-    let mut optional = vec![(
-        &trust.name,
-        &trust.path,
-        trust.document.as_ref().map(|doc| doc.source()),
-    )];
+    let mut optional = vec![
+        (
+            LocationKind::Definitions,
+            &ceiling.name,
+            &ceiling.path,
+            ceiling.document.as_ref().map(|doc| doc.source()),
+        ),
+        (
+            LocationKind::Settings,
+            &trust.name,
+            &trust.path,
+            trust.document.as_ref().map(|doc| doc.source()),
+        ),
+    ];
     optional.extend(
         config
             .repository_settings_documents()
             .iter()
             .map(|(_, settings)| {
                 (
+                    LocationKind::Settings,
                     &settings.name,
                     &settings.path,
                     settings.document.as_ref().map(|doc| doc.source()),
@@ -501,14 +540,17 @@ fn config_rows(config: &ProjectConfig, pins: &Pins) -> Vec<ConfigRow> {
             }),
     );
     let mut absent = Vec::new();
-    for (name, path, source) in optional {
+    for (kind, name, path, source) in optional {
         match source {
             Some(source) => sources.push(source),
             None => absent.push(ConfigRow {
-                location: LocationKind::Settings,
+                location: kind,
                 document: name.clone(),
                 path: path.clone(),
-                commit: pins.settings.clone(),
+                commit: match kind {
+                    LocationKind::Definitions => pins.definitions.clone(),
+                    LocationKind::Settings => pins.settings.clone(),
+                },
                 sha256: None,
             }),
         }
@@ -785,9 +827,10 @@ async fn put_blob<B: BlobStore>(blobs: &B, sha256: &str, bytes: &[u8]) -> Result
 ///    settings read in step 3, or none when there are none, with the bytes of every pipeline
 ///    document and referenced file read for it; a set that does not parse or compile, or that
 ///    holds imports, fails here with nothing stored;
-/// 5. one row per document, per optional settings document and per single or stage file, with
-///    no sha256 for an absent one, and one per file of step 4 whose path has no definitions row
-///    yet; a file whose name another definitions document has fails here with nothing stored
+/// 5. one row per document, per optional document, `ceiling.yaml` included, and per single or
+///    stage file, with no sha256 for an absent one, and one per file of step 4 whose path has no
+///    definitions row yet; a file whose name another definitions document has fails here with
+///    nothing stored
 ///    ([`PinError::DocumentNameTaken`]);
 /// 6. a [`BlobStore::put`] for every distinct sha256 of the rows, so for every file read, and
 ///    one for the program's canonical bytes under its sha256.

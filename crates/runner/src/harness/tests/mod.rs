@@ -77,6 +77,34 @@ impl LocationReader for MemoryReader {
             .find(|(name, _)| name.as_bytes() == path.0.as_slice())
             .map(|(_, bytes)| bytes.clone())))
     }
+
+    fn list(
+        &self,
+        _: &Location,
+        _: &RevId,
+        dir: &RepoPath,
+    ) -> impl Future<Output = Result<Vec<RepoPath>, RepoReadError>> + Send {
+        let mut paths: Vec<RepoPath> = self
+            .0
+            .iter()
+            .map(|(name, _)| RepoPath(name.as_bytes().to_vec()))
+            .filter(|path| path.is_inside(dir))
+            .collect();
+        paths.sort();
+        ready(Ok(paths))
+    }
+}
+
+#[test]
+fn the_memory_reader_lists_the_files_under_a_directory() {
+    let files = ["f/b.yaml", "f/a/c.yaml", "f2/d.yaml"];
+    let reader = MemoryReader(files.map(|name| (name.to_owned(), Vec::new())).to_vec());
+    let path = |text: &str| RepoPath(text.as_bytes().to_vec());
+    let commit = RevId("1111111111111111111111111111111111111111".to_owned());
+    assert_eq!(
+        block_on(reader.list(record().definitions(), &commit, &path("f"))),
+        Ok(vec![path("f/a/c.yaml"), path("f/b.yaml")])
+    );
 }
 
 /// This repository's config snapshot, as the view of a project whose locations hold it alone.
