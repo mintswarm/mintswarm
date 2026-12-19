@@ -24,7 +24,8 @@
 //! the bot identity, or, with `--hook`, formats them for the pre-commit hook. [`check`]
 //! holds the live checks, each run as a gate on the files given as its arguments:
 //! [`check::config`] checks a repository config and a project setup file and prints what it
-//! resolved from them, [`check::otlp_boundary`] checks that no manifest adds an OTLP crate and no
+//! resolved from them, [`check::experimental`] checks that production code names no path into an
+//! experimental folder, [`check::otlp_boundary`] checks that no manifest adds an OTLP crate and no
 //! source outside the given exceptions names the generated OTLP types, [`check::pipelines`]
 //! checks pipeline definitions and packs against a config's tracker actions and settings, and
 //! [`check::sync`] checks
