@@ -137,6 +137,7 @@ fn settings() -> AdmissionSettings {
             labels: Vec::new(),
             authors: vec![Login("zmij".to_owned())],
             r#match: TrustMatch::Any,
+            ..Trust::default()
         },
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),

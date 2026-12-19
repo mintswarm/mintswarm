@@ -39,6 +39,7 @@ fn trust() -> Trust {
         labels: vec![LABEL.to_owned()],
         authors: vec![Login(MAINTAINER.to_owned())],
         r#match: TrustMatch::Any,
+        ..Trust::default()
     }
 }
 
@@ -103,12 +104,14 @@ fn an_empty_trust_lists_nothing() {
         labels: Vec::new(),
         authors: Vec::new(),
         r#match: TrustMatch::Any,
+        ..Trust::default()
     };
     assert!(queries(&empty, Some(OLD)).is_empty());
     let authors_only = Trust {
         labels: Vec::new(),
         authors: vec![Login(MAINTAINER.to_owned())],
         r#match: TrustMatch::All,
+        ..Trust::default()
     };
     assert!(queries(&authors_only, None).is_empty());
 }

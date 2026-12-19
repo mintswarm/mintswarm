@@ -17,7 +17,7 @@
 //! action names are spelled.
 
 use mintswarm_domain::project::AppRole;
-use mintswarm_domain::tracker::{Issue, Login, RepoRole};
+use mintswarm_domain::tracker::{Issue, LabelSetters, Login, RepoRole, SetBy};
 
 use crate::DocumentKind;
 
@@ -42,8 +42,23 @@ pub struct Trust {
     pub labels: Vec<String>,
     /// `trusted.authors`.
     pub authors: Vec<Login>,
+    /// The logins of the Apps mintswarm itself works as, trusted without being listed. Empty in
+    /// a loaded config, which never names them: [`Trust::with_own`] adds them.
+    pub own: Vec<Login>,
     /// `match`, `any` when absent.
     pub r#match: TrustMatch,
+}
+
+/// Whether an issue passes intake trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eligibility {
+    /// It carries a trusted label that a trusted actor set.
+    Trusted,
+    /// It carries no trusted label, or each one's setter is known not to be trusted or is
+    /// unknown.
+    Untrusted,
+    /// It carries a trusted label whose setter was not read, and no other makes it trusted.
+    Unread,
 }
 
 impl Default for Trust {
@@ -51,12 +66,38 @@ impl Default for Trust {
         Trust {
             labels: Vec::new(),
             authors: Vec::new(),
+            own: Vec::new(),
             r#match: TrustMatch::Any,
         }
     }
 }
 
 impl Trust {
+    /// The trust that also accepts a label set by one of `own`, the logins of the Apps
+    /// mintswarm itself works as, in place of any it held.
+    #[must_use]
+    pub fn with_own(self, own: Vec<Login>) -> Self {
+        Self { own, ..self }
+    }
+
+    /// The trusted labels among an issue's `labels`, as the issue spells them: those whose
+    /// setters decide whether it is eligible.
+    pub fn carried(&self, labels: &[String]) -> Vec<String> {
+        carried(&self.labels, labels).cloned().collect()
+    }
+
+    /// Whether an issue with `labels`, set by `setters`, is eligible for work: it carries a
+    /// trusted label that one of `authors` or `own` set, whoever wrote the issue.
+    ///
+    /// An unknown setter is never trusted. With several trusted labels one trusted setter is
+    /// enough, and the answer is unread when none has one and a setter was not read. Labels and
+    /// logins are compared ASCII case-insensitively, as GitHub treats them.
+    pub fn eligible(&self, labels: &[String], setters: &LabelSetters) -> Eligibility {
+        eligible(&self.labels, labels, setters, |login| {
+            lists(&self.authors, login) || lists(&self.own, login)
+        })
+    }
+
     /// Whether `issue` is trusted, with its author as its owner:
     /// [`Trust::trusts_owner`] over the issue's labels and `Some(&issue.author)`.
     pub fn trusts(&self, issue: &Issue) -> bool {
@@ -146,6 +187,30 @@ impl Default for IntakeTrust {
 }
 
 impl IntakeTrust {
+    /// Whether an issue with `labels`, set by `setters`, is eligible for work, as
+    /// [`Trust::eligible`] decides it: the setter is one of `own`, the Apps mintswarm itself
+    /// works as, or is trusted by these settings.
+    ///
+    /// A non-empty `authors` decides alone which other setters are trusted. With `authors`
+    /// empty, the setter's role on the tracker, from `role_of`, must be known (`Some`) and
+    /// admitted by [`IntakeTrust::permission`]; [`TrustPermission::Off`] admits no one.
+    pub fn eligible(
+        &self,
+        own: &[Login],
+        labels: &[String],
+        setters: &LabelSetters,
+        role_of: impl Fn(&Login) -> Option<RepoRole>,
+    ) -> Eligibility {
+        eligible(&self.labels, labels, setters, |login| {
+            lists(own, login)
+                || if self.authors.is_empty() {
+                    role_of(login).is_some_and(|role| self.permission.admits(role))
+                } else {
+                    lists(&self.authors, login)
+                }
+        })
+    }
+
     /// Whether an issue with `labels`, owned by `owner` whose role on the tracker is
     /// `permission`, is trusted: it carries a trusted label or its owner is a trusted author
     /// under `any`, and both under `all`.
@@ -172,6 +237,39 @@ impl IntakeTrust {
             permission,
         )
     }
+}
+
+/// Whether `logins` names `login`, compared ASCII case-insensitively.
+fn lists(logins: &[Login], login: &Login) -> bool {
+    logins
+        .iter()
+        .any(|listed| listed.0.eq_ignore_ascii_case(&login.0))
+}
+
+/// The labels of `labels` that `trusted` names, compared ASCII case-insensitively.
+fn carried<'a>(trusted: &[String], labels: &'a [String]) -> impl Iterator<Item = &'a String> {
+    labels
+        .iter()
+        .filter(|label| trusted.iter().any(|t| t.eq_ignore_ascii_case(label)))
+}
+
+/// The one intake trust rule: whether an issue with `labels`, set by `setters`, carries one of
+/// the `trusted` labels set by a login `trusts` accepts.
+fn eligible(
+    trusted: &[String],
+    labels: &[String],
+    setters: &LabelSetters,
+    trusts: impl Fn(&Login) -> bool,
+) -> Eligibility {
+    let mut answer = Eligibility::Untrusted;
+    for label in carried(trusted, labels) {
+        match setters.get(label) {
+            Some(SetBy::Known(setter)) if trusts(&setter.login) => return Eligibility::Trusted,
+            Some(_) => {}
+            None => answer = Eligibility::Unread,
+        }
+    }
+    answer
 }
 
 /// The settings the one issue-trust rule reads.

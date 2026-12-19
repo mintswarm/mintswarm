@@ -98,6 +98,7 @@ fn settings() -> Settings {
             labels: vec!["mintswarm".to_owned()],
             authors: Vec::new(),
             r#match: TrustMatch::Any,
+            ..Trust::default()
         },
         state: StateSettings {
             source: field_source(),

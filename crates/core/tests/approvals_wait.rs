@@ -105,6 +105,7 @@ fn settings(source: &FieldSource) -> Settings {
             labels: vec!["mintswarm".to_owned()],
             authors: vec![Login(MAINTAINER.to_owned())],
             r#match: TrustMatch::Any,
+            ..Trust::default()
         },
         state: StateSettings {
             source: source.clone(),

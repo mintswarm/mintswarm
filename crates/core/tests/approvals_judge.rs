@@ -168,6 +168,7 @@ fn case(comments: Vec<Comment>) -> Case {
             labels: Vec::new(),
             authors: vec![Login(OWNER.to_owned())],
             r#match: TrustMatch::Any,
+            ..Trust::default()
         },
         owner: Login(OWNER.to_owned()),
         approver: None,

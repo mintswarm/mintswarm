@@ -223,6 +223,7 @@ fn trust() -> Trust {
         labels: Vec::new(),
         authors: vec![Login(MAINTAINER.to_owned())],
         r#match: TrustMatch::Any,
+        ..Trust::default()
     }
 }
 

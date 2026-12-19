@@ -195,6 +195,7 @@ fn passing() -> World {
             labels: vec!["mintswarm".to_owned()],
             authors: Vec::new(),
             r#match: TrustMatch::Any,
+            ..Trust::default()
         },
         approve_pr: ActionTrust {
             people: People::Codeowners,

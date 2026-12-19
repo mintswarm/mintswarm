@@ -143,6 +143,7 @@ mod pg_tests {
             labels: Vec::new(),
             authors: vec![login(MAINTAINER)],
             r#match: TrustMatch::Any,
+            ..Trust::default()
         }
     }
 

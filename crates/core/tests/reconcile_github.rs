@@ -79,6 +79,7 @@ fn settings() -> AdmissionSettings {
             labels: Vec::new(),
             authors: vec![Login("maintainer".to_owned())],
             r#match: TrustMatch::Any,
+            ..Trust::default()
         },
         kinds: Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]),
         grace: Duration::from_secs(600),

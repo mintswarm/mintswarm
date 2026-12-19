@@ -1266,6 +1266,7 @@ impl IntakeTrust {
             labels: self.labels,
             authors: self.authors,
             r#match: self.r#match,
+            ..Trust::default()
         }
     }
 }

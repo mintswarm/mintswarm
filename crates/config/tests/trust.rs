@@ -7,11 +7,11 @@
 #![cfg(test)]
 
 use mintswarm_config::{
-    Action, ActionTable, ActionTrust, IntakeTrust, People, Trust, TrustMatch, TrustPermission,
-    load_repo_config,
+    Action, ActionTable, ActionTrust, Eligibility, IntakeTrust, People, Trust, TrustMatch,
+    TrustPermission, load_repo_config,
 };
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::tracker::{Issue, Login, RepoRole};
+use mintswarm_domain::tracker::{Issue, LabelSetter, LabelSetters, Login, RepoRole, SetBy, is_bot};
 use serde_json::{Value, json};
 
 const REPO_JSON: &str = include_str!("conformance/repo-config.json");
@@ -65,6 +65,7 @@ fn trust(r#match: TrustMatch) -> Trust {
         labels: vec!["mintswarm".to_owned()],
         authors: vec![Login("zmij".to_owned())],
         r#match,
+        ..Trust::default()
     }
 }
 
@@ -94,6 +95,7 @@ fn ingest_loads_into_trust() {
         Trust {
             labels: Vec::new(),
             authors: Vec::new(),
+            own: Vec::new(),
             r#match: TrustMatch::Any,
         }
     );
@@ -533,6 +535,160 @@ fn logins(names: &[&str]) -> Vec<Login> {
     names.iter().map(|name| Login((*name).to_owned())).collect()
 }
 
+/// Who set each label of an issue: a login, `None` for an unknown setter.
+fn set_by(setters: &[(&str, Option<&str>)]) -> LabelSetters {
+    let mut read = LabelSetters::default();
+    for &(label, login) in setters {
+        let set_by = login.map_or(SetBy::Unknown, |login| {
+            SetBy::Known(LabelSetter {
+                login: Login(login.to_owned()),
+                bot: is_bot(login, None),
+            })
+        });
+        read.insert(label, set_by);
+    }
+    read
+}
+
+#[test]
+fn an_issue_is_eligible_by_who_set_its_trusted_label() {
+    use Eligibility::{Trusted, Unread, Untrusted};
+
+    let trust = Trust {
+        labels: strings(&["mintswarm", "factory"]),
+        authors: logins(&["zmij"]),
+        ..Trust::default()
+    }
+    .with_own(logins(&["mintswarm-dev-bee[bot]"]));
+    let both = &["mintswarm", "factory"][..];
+    for (case, labels, setters, expected) in [
+        (
+            "a listed person",
+            &["mintswarm"][..],
+            &[("mintswarm", Some("zmij"))][..],
+            Trusted,
+        ),
+        (
+            "in another case",
+            &["MintSwarm"],
+            &[("mintswarm", Some("ZMIJ"))],
+            Trusted,
+        ),
+        (
+            "an unlisted one",
+            &["mintswarm"],
+            &[("mintswarm", Some("ann"))],
+            Untrusted,
+        ),
+        (
+            "an own App",
+            &["mintswarm"],
+            &[("mintswarm", Some("mintswarm-dev-bee[bot]"))],
+            Trusted,
+        ),
+        (
+            "a person named like an App's slug",
+            &["mintswarm"],
+            &[("mintswarm", Some("mintswarm-dev-bee"))],
+            Untrusted,
+        ),
+        (
+            "an unknown setter",
+            &["mintswarm"],
+            &[("mintswarm", None)],
+            Untrusted,
+        ),
+        ("a setter not read", &["mintswarm"], &[], Unread),
+        ("no label", &[], &[], Untrusted),
+        (
+            "no trusted label",
+            &["other"],
+            &[("other", Some("zmij"))],
+            Untrusted,
+        ),
+        (
+            "a trusted label that is gone",
+            &["other"],
+            &[("mintswarm", Some("zmij"))],
+            Untrusted,
+        ),
+        (
+            "two, one set well",
+            both,
+            &[("mintswarm", Some("ann")), ("factory", Some("zmij"))],
+            Trusted,
+        ),
+        (
+            "two, one not read",
+            both,
+            &[("mintswarm", Some("ann"))],
+            Unread,
+        ),
+        (
+            "two, one not read beside a good one",
+            both,
+            &[("factory", Some("zmij"))],
+            Trusted,
+        ),
+    ] {
+        let answer = trust.eligible(&strings(labels), &set_by(setters));
+        assert_eq!(answer, expected, "{case}");
+    }
+
+    assert_eq!(trust.carried(&strings(&["other", "Factory"])), ["Factory"]);
+    let set = set_by(&[("mintswarm", Some("zmij"))]);
+    let labels = strings(&["mintswarm"]);
+    let no_labels = Trust {
+        labels: Vec::new(),
+        ..trust.clone()
+    };
+    let no_authors = Trust {
+        authors: Vec::new(),
+        ..trust
+    };
+    for trust in [no_labels, no_authors, Trust::default()] {
+        assert_eq!(trust.eligible(&labels, &set), Untrusted, "{trust:?}");
+    }
+}
+
+#[test]
+fn the_permission_rule_judges_the_setter_when_no_author_is_listed() {
+    let labels = strings(&["mintswarm"]);
+    let own = logins(&["mintswarm-dev-bee[bot]"]);
+    let verdict = |trusted| {
+        if trusted {
+            Eligibility::Trusted
+        } else {
+            Eligibility::Untrusted
+        }
+    };
+    for permission in PERMISSIONS {
+        for role in OWNER_ROLES {
+            let eligible = |authors: &[&str], setter: Option<&str>| {
+                IntakeTrust {
+                    labels: labels.clone(),
+                    permission,
+                    authors: logins(authors),
+                    ..IntakeTrust::default()
+                }
+                .eligible(&own, &labels, &set_by(&[("mintswarm", setter)]), |_| role)
+            };
+            let case = format!("{permission:?}, {role:?}");
+            assert_eq!(
+                eligible(&[], Some("ann")),
+                verdict(at_or_above(role, permission)),
+                "{case}"
+            );
+            // A list decides alone.
+            assert_eq!(eligible(&["zmij"], Some("ann")), verdict(false), "{case}");
+            assert_eq!(eligible(&["zmij"], Some("Zmij")), verdict(true), "{case}");
+            let bee = Some("mintswarm-dev-bee[bot]");
+            assert_eq!(eligible(&["zmij"], bee), verdict(true), "{case}");
+            assert_eq!(eligible(&[], None), verdict(false), "{case}");
+        }
+    }
+}
+
 /// One row of the intake trust table.
 struct Row {
     authors: &'static [&'static str],
@@ -672,6 +828,7 @@ fn legacy_trust_is_the_rule_with_permission_off() {
                     labels: strings(labels),
                     authors: logins(authors),
                     r#match,
+                    ..Trust::default()
                 };
                 let rule = IntakeTrust {
                     labels: strings(labels),
