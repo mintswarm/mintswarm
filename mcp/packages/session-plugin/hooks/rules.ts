@@ -143,12 +143,10 @@ export function decide(event: WatchEventJson, facts: ProjectFacts): Decision {
   }
   if (name === "check_suite" && action === "completed") {
     const branch = detail(event, "head_branch");
-    if (
-      branch !== undefined &&
-      JOB_BRANCH.test(branch) &&
-      attribute(event, "conclusion") !== undefined
-    ) {
-      return { rule: "ci-finished", outcome: "prompt" };
+    const conclusion = attribute(event, "conclusion");
+    if (branch !== undefined && JOB_BRANCH.test(branch) && conclusion !== undefined) {
+      // A newer commit cancels the run of the one it replaced, which asks nothing of the session.
+      return { rule: "ci-finished", outcome: conclusion === "cancelled" ? "toast" : "prompt" };
     }
   }
   if (name === "push" && attribute(event, "head_sha") !== undefined) {
