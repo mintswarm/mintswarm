@@ -25,6 +25,8 @@
 //! [`PullSummary`], which carry no title, body or login, and [`GitHubReads::list_pulls_into`]
 //! those into one base branch. [`GitHubReads::read_timed_check_runs`] reads every check run on a
 //! commit as a [`TimedCheckRun`], with its App's id and slug and when it completed.
+//! [`GitHubReads::list_issue_blockers`] reads the blockers of the open issues of a label or an
+//! author, a hundred issues a page (a read-only GraphQL query).
 //! [`comment_mark`] tells steers and notes from other comments. For the tracker corpus, [`GitHubReads::list_corpus_items`] lists issues
 //! and pull requests since a time, [`GitHubReads::list_corpus_comments`] the repository's
 //! comments since a time, both on every page and outside the ETag cache, and
@@ -131,6 +133,9 @@
 //! [`UserTokenClient`]'s grant revocation, sent once with the App's client credentials, since
 //! a single-use credential must not be sent again.
 //!
+//! A [`Meter`] counts the requests of the work run in its scope and keeps the quota GitHub says is
+//! left, per resource, as [`Metered`].
+//!
 //! `test_fixtures`, behind the `test-fixtures` feature: the recorded and hand-written GitHub
 //! replies under `tests/fixtures/` that other crates' tests replay, the scripted responder
 //! that serves them, and a stateful fake GitHub over a local bare repository that serves the
@@ -151,6 +156,7 @@ mod fields;
 mod git_data;
 mod identity;
 mod installations;
+mod issue_blockers;
 mod jwt;
 mod key_store;
 mod label_events;
@@ -158,6 +164,7 @@ mod labels;
 mod limit;
 mod membership;
 mod merges;
+mod meter;
 mod pull_commits;
 mod pull_request;
 mod pull_state;
@@ -201,6 +208,7 @@ pub use fields::{FieldClient, FieldPass};
 pub use git_data::{EMPTY_TREE, GitDataError, GitDataWrites};
 pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError, valid_slug};
 pub use installations::{UserInstallation, UserInstallationReads};
+pub use issue_blockers::{BLOCKERS_PER_ISSUE, IssueBlockers, IssueFilter};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_jwt};
 pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key};
 pub use label_events::LabelEventReads;
@@ -208,6 +216,7 @@ pub use labels::LabelWrites;
 pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
 pub use membership::{Membership, MembershipReads};
 pub use merges::{MergeClient, MergeError};
+pub use meter::{CORE_RESOURCE, GRAPHQL_RESOURCE, Meter, Metered, Quota};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 pub use mintswarm_domain::tracker::{KindSource, Kinds};
 pub use pull_commits::{MAX_PR_COMMITS, PullCommitReads, PullCommits};
@@ -216,8 +225,8 @@ pub use pull_state::{PullStateWrites, ReopenOutcome};
 pub use pull_writes::{OpenedPull, PullWriteError, PullWrites};
 pub use pulls::{CompareStatus, Comparison, FilePatch, PullState, PullSummary, TimedCheckRun};
 pub use reads::{
-    GitHubReads, IssueList, IssueQuery, IssueState, IssueSummary, MAX_PAGES, NOTE_MARKER, PER_PAGE,
-    ReadError, STEER_MARKER, comment_mark,
+    GitHubReads, IssueDetails, IssueList, IssueQuery, IssueState, IssueSummary, MAX_PAGES,
+    NOTE_MARKER, PER_PAGE, ReadError, STEER_MARKER, comment_mark,
 };
 pub use repo::{GitHubRepoReads, is_commit_id, is_readable_path};
 pub use rest::ClientError;

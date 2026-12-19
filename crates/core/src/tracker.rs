@@ -1,6 +1,7 @@
 //! The plane's tracker adapters: implementations of the capability traits of
 //! [`mintswarm_domain::tracker`] over a tracker's API, design §9, and the plane's own
-//! capabilities beside them: the sweep's [`Listing`] and the keeper's [`CheckRunPosts`].
+//! capabilities beside them: the sweep's [`Listing`] and [`BlockersListing`], and the keeper's
+//! [`CheckRunPosts`].
 
 pub mod github;
 
@@ -9,7 +10,9 @@ use std::time::Duration;
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::tracker::TrackerBase;
-use mintswarm_github::{CheckRunContent, CheckRunState, IssueList, IssueQuery, PullSummary};
+use mintswarm_github::{
+    CheckRunContent, CheckRunState, IssueBlockers, IssueFilter, IssueList, IssueQuery, PullSummary,
+};
 
 /// What kind of failure a tracker read ended in, as a caller that reads the tracker on the
 /// plane's behalf must tell apart.
@@ -47,6 +50,19 @@ pub trait Listing: Send + Sync {
     /// [`MAX_PAGES`](mintswarm_github::MAX_PAGES) pages.
     fn list_open_pulls(&self)
     -> impl Future<Output = Result<Vec<PullSummary>, Self::Error>> + Send;
+}
+
+/// Lists the blockers of a repository's open issues, many issues a request: what a [`Listing`]'s
+/// entries only count.
+pub trait BlockersListing: Listing {
+    /// The blockers of the open issues `filter` names, each with its repository and state. An
+    /// issue or a blocker the tracker does not show is missing from the reply, so a caller
+    /// checks each list against its listing entry's
+    /// [`blocked_by`](mintswarm_domain::tracker::Issue::blocked_by).
+    fn list_issue_blockers(
+        &self,
+        filter: &IssueFilter,
+    ) -> impl Future<Output = Result<IssueBlockers, Self::Error>> + Send;
 }
 
 /// Posts a check run on a commit as the tracker's App: the keeper's skipped poster writes

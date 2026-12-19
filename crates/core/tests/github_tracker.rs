@@ -20,7 +20,9 @@ use mintswarm_core::mint::MintError;
 use mintswarm_core::tracker::github::{
     GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
 };
-use mintswarm_core::tracker::{CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
+use mintswarm_core::tracker::{
+    BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadFailureKind,
+};
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
@@ -28,19 +30,19 @@ use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError,
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
-    CommentReads, Comments, Cursor, Fields, IssueType, Issues, Links, Login, MergeOutcome, Merged,
-    Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers, ReviewApprovals, ReviewRequests,
-    ReviewThread, Reviews, Statuses, SubItem, ThreadWrites,
+    CommentReads, Comments, Cursor, Dependency, Fields, IssueType, Issues, Links, Login,
+    MergeOutcome, Merged, Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers,
+    ReviewApprovals, ReviewRequests, ReviewThread, Reviews, Statuses, SubItem, ThreadWrites,
 };
 use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::test_fixtures::responder::Responder as SharedResponder;
 use mintswarm_github::{
     CheckRunContent, CheckRunState, CheckRunWrites, Clock, CommentClient, CommentError,
-    ContentLimiter, Exhausted, Failure, FieldClient, GitHubReads, GitHubRepoReads, IssueQuery,
-    IssueState, IssueWrites, Kinds, LabelWrites, MergeClient, NOTE_MARKER, Permissions, PullWrites,
-    ReadError, RetryPolicy, ReviewWrites, SecretBytes, StatusClient, Token, TokenClient,
-    TokenError, WriteError, plane_installation_permissions,
+    ContentLimiter, Exhausted, Failure, FieldClient, GitHubReads, GitHubRepoReads, IssueFilter,
+    IssueQuery, IssueState, IssueWrites, Kinds, LabelWrites, MergeClient, NOTE_MARKER, Permissions,
+    PullWrites, ReadError, RetryPolicy, ReviewWrites, SecretBytes, StatusClient, Token,
+    TokenClient, TokenError, WriteError, plane_installation_permissions,
 };
 use mintswarm_rules::render::decision::refusal;
 use serde_json::Value;
@@ -995,6 +997,36 @@ async fn lists_issues_through_the_reads_client_with_the_first_reply_date() {
         "/repos/acme/widgets/issues?state=all&since=2026-11-28T09%3A00%3A00Z\
          &labels=mintswarm&creator=maintainer&per_page=100&page=1"
     );
+}
+
+#[tokio::test]
+async fn lists_blockers_with_a_token_of_the_reads_client_alone() {
+    let responder = Responder::start().await;
+    let reply = r#"{"data":{"repository":{"issues":{
+        "pageInfo":{"hasNextPage":false,"endCursor":null},
+        "nodes":[{"number":7,"blockedBy":{"nodes":[
+            {"number":9,"state":"OPEN","repository":{"nameWithOwner":"acme/other"}}]}}]}}}}"#;
+    responder.reply(200, reply);
+    let (tracker, asked) = recording_tracker(&responder);
+    let filter = IssueFilter::Label("mintswarm".into());
+    let blockers = tracker.list_issue_blockers(&filter).await.unwrap();
+    assert_eq!(
+        blockers,
+        [(
+            ISSUE,
+            vec![Dependency {
+                repository: "acme/other".into(),
+                number: IssueNumber(9),
+                open: true,
+            }]
+        )]
+        .into()
+    );
+    assert_eq!(
+        *asked.lock().expect("poisoned"),
+        [GitHubReads::permissions()]
+    );
+    assert_eq!(summary(&responder.requests()), ["POST /graphql"]);
 }
 
 #[tokio::test]

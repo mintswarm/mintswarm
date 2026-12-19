@@ -14,7 +14,7 @@
 //! [`classify`] only; transient failures are the retry layer's, and end in
 //! [`FieldError::Exhausted`] when its retries run out.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use reqwest::StatusCode;
@@ -181,19 +181,7 @@ impl FieldPass<'_> {
                 self.client.path(issue.0, Resource::FieldValues)
             ))
         })?;
-        let Some(entry) = entries
-            .iter()
-            .find(|entry| entry.get("issue_field_name").and_then(Value::as_str) == Some(name))
-        else {
-            return Ok(None);
-        };
-        let value = entry
-            .get("single_select_option")
-            .and_then(|option| option.get("name"))
-            .and_then(Value::as_str)
-            .or_else(|| entry.get("value").and_then(Value::as_str))
-            .unwrap_or_default();
-        Ok((!value.is_empty()).then(|| value.to_owned()))
+        Ok(named_value(entries, name))
     }
 
     /// Sets the role's field on `issue` to the option `option`, or clears it for `None`.
@@ -399,6 +387,33 @@ impl FieldPass<'_> {
             etags.remove(&(issue, resource));
         }
     }
+}
+
+/// The raw value of the field named `name` among `entries`, an issue's field values as a single
+/// read and an issue listing both give them: the first entry of that name gives its single-select
+/// option's name, or else its text `value`. `None` when no entry has the name or its value is
+/// empty.
+fn named_value(entries: &[Value], name: &str) -> Option<String> {
+    let entry = entries
+        .iter()
+        .find(|entry| entry.get("issue_field_name").and_then(Value::as_str) == Some(name))?;
+    entry
+        .get("single_select_option")
+        .and_then(|option| option.get("name"))
+        .and_then(Value::as_str)
+        .or_else(|| entry.get("value").and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// The raw value of every set field among `entries`, by its name, each as [`named_value`] reads
+/// it.
+pub(crate) fn named_values(entries: &[Value]) -> BTreeMap<String, String> {
+    entries
+        .iter()
+        .filter_map(|entry| entry.get("issue_field_name").and_then(Value::as_str))
+        .filter_map(|name| Some((name.to_owned(), named_value(entries, name)?)))
+        .collect()
 }
 
 /// The resolved id of a field-mode role, or `field_missing` when the caller has none, so it

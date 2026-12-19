@@ -59,7 +59,8 @@
 //! update time for: those it filed, stamped with its current time, and those
 //! [`FakeTracker::set_updated`] dates; it keeps every other seeded issue. A test may make the following
 //! listings fail with [`FakeTracker::fail_listings`], and the pull request listing alone with
-//! [`FakeTracker::fail_pull_listings`].
+//! [`FakeTracker::fail_pull_listings`]. The blockers listing fails with
+//! [`FakeTracker::fail_blockers`], and leaves out what [`FakeTracker::hide_blockers`] names.
 //!
 //! [`FakePulls`] is the sweep's [`PullListing`] of the code repositories: it answers each
 //! repository's seeded open or closed pull requests, records every call's repository, state and
@@ -118,8 +119,8 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    AssignedEvent, CheckRunContent, CheckRunState, IssueList, IssueQuery, PullState, PullSummary,
-    Token, is_commit_id, releasable,
+    AssignedEvent, CheckRunContent, CheckRunState, IssueBlockers, IssueDetails, IssueFilter,
+    IssueList, IssueQuery, PullState, PullSummary, Token, is_commit_id, releasable,
 };
 
 use crate::executor::reconcile::NamedFieldReads;
@@ -127,7 +128,7 @@ use crate::intake::TicketFiler;
 use crate::item_dag::sweep::PullListing;
 use crate::keeper::land::MergeTokens;
 use crate::tracker::github::comment_key;
-use crate::tracker::{CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
+use crate::tracker::{BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
 use crate::watch::AdmissionSettings;
 
 /// The repository the fake's dependencies name, in `owner/name` form.
@@ -510,6 +511,12 @@ struct State {
     /// Whether listings fail.
     fail_listings: bool,
     fail_pull_listings: bool,
+    /// Every blockers listing asked for, in order.
+    blocker_listings: Vec<IssueFilter>,
+    /// Whether blockers listings fail.
+    fail_blockers: bool,
+    /// How many blockers the blockers listing shows of an issue; `None` leaves the issue out.
+    shown_blockers: HashMap<IssueNumber, Option<usize>>,
     /// The login the issues the fake files are authored by; the bot when unset.
     filer: Option<Login>,
     /// The repository a dependency names, in `owner/name` form.
@@ -571,6 +578,35 @@ impl State {
         assignees.dedup_by(|later, earlier| later.login == earlier.login);
         issue.assignees = assignees;
         issue
+    }
+
+    /// What a listing's entry says of the seeded `issue` beside its fields: its status, its
+    /// field-mode roles' values, the parent its links name, and how many of its linked
+    /// sub-issues are closed.
+    fn details(&self, issue: &IssueNumber) -> IssueDetails {
+        let closed = self
+            .links
+            .get(issue)
+            .into_iter()
+            .flatten()
+            .filter(|link| link.kind == LinkKind::SubItem)
+            .filter_map(|link| self.issues.get(&IssueNumber(link.number)))
+            .filter(|(child, _)| !child.state.eq_ignore_ascii_case("open"))
+            .count();
+        IssueDetails {
+            status: self.statuses.get(issue).cloned(),
+            fields: self
+                .fields
+                .iter()
+                .filter(|((at, _), _)| at == issue)
+                .filter_map(|((_, source), value)| match source {
+                    FieldSource::Field { name } => Some((name.clone(), value.clone())),
+                    FieldSource::Labels { .. } => None,
+                })
+                .collect(),
+            parent: self.parent_of(issue),
+            sub_issues_completed: u64::try_from(closed).unwrap_or(u64::MAX),
+        }
     }
 
     /// The issue's field checks: it must be readable and seeded, and carry no injected error.
@@ -872,6 +908,9 @@ impl FakeTracker {
                 listings: Vec::new(),
                 fail_listings: false,
                 fail_pull_listings: false,
+                blocker_listings: Vec::new(),
+                fail_blockers: false,
+                shown_blockers: HashMap::new(),
                 filer: None,
                 repository: FAKE_REPOSITORY.to_owned(),
                 filing_writes: 0,
@@ -1364,6 +1403,23 @@ impl FakeTracker {
         self.state().fail_pull_listings = true;
     }
 
+    /// Every blockers listing asked for, in order, the failed ones included.
+    pub fn blocker_listings(&self) -> Vec<IssueFilter> {
+        self.state().blocker_listings.clone()
+    }
+
+    /// Makes every following blockers listing fail with [`FakeTrackerError::ListingFailed`], or
+    /// answer again.
+    pub fn fail_blockers(&self, fail: bool) {
+        self.state().fail_blockers = fail;
+    }
+
+    /// Makes every following blockers listing show only the first `shown` blockers of `issue`,
+    /// or leave the issue out with `None`, as a refused read would.
+    pub fn hide_blockers(&self, issue: &IssueNumber, shown: Option<usize>) {
+        self.state().shown_blockers.insert(issue.clone(), shown);
+    }
+
     /// The tracker filing issues authored by `login`, as the keeper's bot files them.
     #[must_use]
     pub fn with_filer(self, login: Login) -> Self {
@@ -1510,8 +1566,13 @@ impl Listing for FakeTracker {
             .map(|issue| state.with_assignees(issue))
             .collect();
         issues.sort_by_key(|issue| issue.number.0);
+        let details = issues
+            .iter()
+            .map(|issue| (issue.number.clone(), state.details(&issue.number)))
+            .collect();
         Ok(IssueList {
             issues,
+            details,
             date: state.now.clone(),
         })
     }
@@ -1540,6 +1601,46 @@ impl Listing for FakeTracker {
             .collect();
         pulls.sort_by_key(|pull| pull.number.0);
         Ok(pulls)
+    }
+}
+
+impl BlockersListing for FakeTracker {
+    /// The seeded blockers of each open issue carrying the filter's label or opened by its
+    /// creator, compared as [`Listing::list_issues`] compares them, as far as
+    /// [`FakeTracker::hide_blockers`] shows them.
+    async fn list_issue_blockers(
+        &self,
+        filter: &IssueFilter,
+    ) -> Result<IssueBlockers, FakeTrackerError> {
+        let mut state = self.state();
+        state.blocker_listings.push(filter.clone());
+        if state.fail_blockers {
+            return Err(FakeTrackerError::ListingFailed);
+        }
+        Ok(state
+            .issues
+            .values()
+            .map(|(issue, _)| issue)
+            .filter(|issue| issue.state.eq_ignore_ascii_case("open"))
+            .filter(|issue| match filter {
+                IssueFilter::Label(wanted) => issue
+                    .labels
+                    .iter()
+                    .any(|label| label.eq_ignore_ascii_case(wanted)),
+                IssueFilter::Creator(creator) => creator.0.eq_ignore_ascii_case(&issue.author.0),
+            })
+            .filter_map(|issue| {
+                let mut blockers = state
+                    .blocked_by
+                    .get(&issue.number)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(shown) = state.shown_blockers.get(&issue.number) {
+                    blockers.truncate((*shown)?);
+                }
+                Some((issue.number.clone(), blockers))
+            })
+            .collect())
     }
 }
 

@@ -2,7 +2,7 @@
 //! [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
 //! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`FieldHistory`] and [`Merges`])
-//! over the `mintswarm-github` clients, design §9, the sweep's [`Listing`] of issues, and the
+//! over the `mintswarm-github` clients, design §9, the sweep's [`Listing`] of issues and [`BlockersListing`], and the
 //! keeper's [`CheckRunPosts`].
 //!
 //! A comment is posted as a keyed comment, keyed by its [`comment_key`]: a record's or answer's
@@ -69,16 +69,16 @@ use mintswarm_domain::tracker::{
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     CheckRunContent, CheckRunError, CheckRunState, CheckRunWrites, CommentClient, CommentError,
-    FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads, GitHubRepoReads, IssueList,
-    IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError, NOTE_MARKER, Permissions,
-    PullState, PullSummary, PullWriteError, PullWrites, ReadError, ReviewEvent, ReviewWrites,
-    STEER_MARKER, StatusClient, StatusError, Token, TokenClient, TokenError, WriteError,
-    is_commit_id, is_readable_path, releasable,
+    FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads, GitHubRepoReads, IssueBlockers,
+    IssueFilter, IssueList, IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError,
+    NOTE_MARKER, Permissions, PullState, PullSummary, PullWriteError, PullWrites, ReadError,
+    ReviewEvent, ReviewWrites, STEER_MARKER, StatusClient, StatusError, Token, TokenClient,
+    TokenError, WriteError, is_commit_id, is_readable_path, releasable,
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
 use crate::keeper::land::{MergeTokens, TrackerToken};
-use crate::tracker::{CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
+use crate::tracker::{BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
 use crate::watch::token_read_error;
 
 /// The operator's step for a field whose id cannot be resolved, as the deferral log names it.
@@ -429,6 +429,24 @@ impl<T: InstallationTokens> Listing for GitHubTracker<T> {
             .clients
             .reads
             .list_pulls(&token, PullState::Open, MAX_PAGES)
+            .await?)
+    }
+}
+
+impl<T: InstallationTokens> BlockersListing for GitHubTracker<T> {
+    /// The issue reads' blockers query, under a token of those reads alone.
+    async fn list_issue_blockers(
+        &self,
+        filter: &IssueFilter,
+    ) -> Result<IssueBlockers, Self::Error> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &GitHubReads::permissions())
+            .await?;
+        Ok(self
+            .clients
+            .reads
+            .list_issue_blockers(&token, filter)
             .await?)
     }
 }
