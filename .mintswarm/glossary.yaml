@@ -875,6 +875,7 @@ terms:
     refs: [".mintswarm/stages/review.md"]
 
   - term: "address round"
+    aliases: ["address mode"]
     definition: >-
       An author stage's answer to a review round, a failed gate round or a human review: the
       implement stage gives each open finding a response (fixed, disputed with its reasoning, or
