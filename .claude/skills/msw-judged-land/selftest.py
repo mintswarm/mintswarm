@@ -3202,7 +3202,7 @@ def test_plan_package_refusals(tmp: Path):
     check("plan-package on a failed render checks no package", "package.py:" not in done.stderr, done.stderr)
     stops("a package without the Mode line", "", "no Mode line", template, MSW_STUB_NO_MODE="1")
     stops("a remark with a second Mode line", "- **Mode `judged`:** x\n", "2 Mode lines", template)
-    stops("a remark with a binding list opener", "A line.\n  <!-- mintswarm: bindings -->\n",
+    stops("a remark with a binding list opener in a fence", "```\n  <!-- mintswarm: bindings -->\n```\n",
           "a binding list opener on line", template)  # fmt: skip
     stops("a remark with a closing details tag", "a\n</details>\n", "holds a <details> tag", None)
     stops("a remark with an open code fence", "```\na\n", "a code fence that is not closed", None)
