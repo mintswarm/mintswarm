@@ -113,7 +113,8 @@ function namesItem(event: WatchEventJson): boolean {
  * Decides what `event` becomes, by the first rule that matches. Only `github.webhook` events and
  * the plane's `plane.directive_pending`, `plane.merge_refused`, `plane.item_changed`,
  * `plane.pull_changed` and `plane.job_changed` events match a rule; every other kind is
- * `unmatched`, as is a `plane.job_changed` event whose subject names no work item.
+ * `unmatched`, as is a `plane.job_changed` event whose subject names neither an issue nor a pull
+ * request.
  */
 export function decide(event: WatchEventJson, facts: ProjectFacts): Decision {
   if (event.kind === DIRECTIVE_PENDING_KIND) {

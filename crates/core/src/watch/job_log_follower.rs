@@ -14,11 +14,13 @@
 //!   passes them, and give no event.
 //! - **Locks.** The checkpoint row, then the watch log's lock; never the job queue's lock or the
 //!   job log's head.
-//! - **What a row says of its job.** A live job gives its kind and, through its work item, its
-//!   item. A job already gone gives those of its newest attempt, an item only for a kind that
-//!   always has one. A kind name this plane does not know gives no kind: a live job still gives
-//!   its item, and a job already gone gives none. A job found in neither gives no kind and no
-//!   item. So no row's content makes a pass fail.
+//! - **What a row says of its job.** An interaction's record, which outlives its job, gives its
+//!   kind and its issue or pull request, whether or not the job is live, and the item also when
+//!   this plane does not know the kind's name. Of any other job, a live one gives its kind and,
+//!   through its work item, its item. One already gone gives those of its newest attempt, an item
+//!   only for a kind that always has one. A kind name this plane does not know gives no kind: a
+//!   live job still gives its item, and a job already gone gives none. A job found in none of the
+//!   three gives no kind and no item. So no row's content makes a pass fail.
 //!
 //! Dropping the [`JobLogFollower`] aborts its tasks.
 
@@ -27,14 +29,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::hosting::GitHost;
-use mintswarm_domain::ids::{IssueNumber, JobId};
+use mintswarm_domain::ids::{IssueNumber, JobId, PrNumber};
 use mintswarm_proto::job::kind::Kind;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_postgres::{Config, Row};
 use uuid::Uuid;
 
-use super::job_changed::{Change, event};
+use super::job_changed::{Change, ItemNumber, event};
 use super::merge_refused::PlaneEvent;
 use super::postgres::{PgWatchLog, PgWatchLogError, Tx, append_locked, get};
 use crate::executor::listen;
@@ -60,19 +62,25 @@ const LOCK_CHECKPOINT: &str = "SELECT item_seq FROM mintswarm.job_log_follower F
 const MOVE_CHECKPOINT: &str = "UPDATE mintswarm.job_log_follower SET item_seq = $1::uuid";
 
 /// The next `$2` job-log rows after `$1`, in order, each with whether its job is live, the job's
-/// kind and issue, from the live job and its work item or else from the job's newest attempt,
-/// and the tracker repository of the project that names the issue, empty when there is none.
+/// kind and its issue's or pull request's number, from the interaction's record, or else from the
+/// live job and its work item, or else from the job's newest attempt, the repository of that
+/// number, the record's own in lower case for a pull request and the project's tracker repository,
+/// empty when there is none, for an issue, whether there is a record, and whether the number is a
+/// pull request's.
 const ROWS_AFTER: &str = concat!(
-    "SELECT l.item_seq, l.job_id, l.kind, j.id IS NOT NULL, coalesce(j.kind, a.kind), \
-     coalesce(w.issue, a.issue), ",
+    "SELECT l.item_seq, l.job_id, l.kind, j.id IS NOT NULL, coalesce(i.kind, j.kind, a.kind), \
+     coalesce(i.issue, i.pull, w.issue, a.issue), coalesce(lower(i.repository), ",
     tracker_repository!(),
-    " FROM (SELECT item_seq, job_id, kind FROM mintswarm.job_log \
+    "), i.job_id IS NOT NULL, i.pull IS NOT NULL \
+     FROM (SELECT item_seq, job_id, kind FROM mintswarm.job_log \
      WHERE item_seq > $1::uuid ORDER BY item_seq LIMIT $2::bigint) l \
+     LEFT JOIN mintswarm.interactions i ON i.job_id = l.job_id \
      LEFT JOIN mintswarm.jobs j ON j.id = l.job_id \
      LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
      LEFT JOIN LATERAL (SELECT t.kind, t.project_id, t.issue FROM mintswarm.job_attempts t \
      WHERE j.id IS NULL AND t.job_id = l.job_id ORDER BY t.id DESC LIMIT 1) a ON true \
-     LEFT JOIN mintswarm.projects p ON p.project_id = coalesce(w.project_id, a.project_id) \
+     LEFT JOIN mintswarm.projects p \
+     ON p.project_id = coalesce(i.project_id, w.project_id, a.project_id) \
      ORDER BY l.item_seq"
 );
 
@@ -84,10 +92,19 @@ fn change(row: &Row) -> Result<Option<Change>, PgWatchLogError> {
     let live: bool = get(row, 3)?;
     let job_kind = get::<Option<&str>>(row, 4)?.and_then(Kind::from_str_name);
     let repository: String = get(row, 6)?;
+    let recorded: bool = get(row, 7)?;
+    let is_pull: bool = get(row, 8)?;
     let item = get::<Option<i64>>(row, 5)?
-        .and_then(|issue| u64::try_from(issue).ok())
-        .filter(|_| live || job_kind.is_some_and(|kind| !kind.may_lack_work_item()))
-        .map(|issue| (repository, IssueNumber(issue)));
+        .and_then(|number| u64::try_from(number).ok())
+        .filter(|_| recorded || live || job_kind.is_some_and(|kind| !kind.may_lack_work_item()))
+        .map(|number| {
+            let number = if is_pull {
+                ItemNumber::PullRequest(PrNumber(number))
+            } else {
+                ItemNumber::Issue(IssueNumber(number))
+            };
+            (repository, number)
+        });
     Ok(Some(Change {
         job: JobId(job.to_string()),
         item_seq: get(row, 0)?,

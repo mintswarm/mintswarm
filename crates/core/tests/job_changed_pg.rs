@@ -1,6 +1,6 @@
 //! `plane.job_changed` over Postgres: the job-log follower's passes and its loop append one
 //! event for each job-log row that names a plane job, with its envelope for a live job, a job
-//! already deleted and one found nowhere; a row kind that fails the form check is left out, a
+//! already deleted, one found nowhere and an interaction, which its record names; a row kind that fails the form check is left out, a
 //! row with no plane job gives no event, and a restart, a second follower or a checkpoint set
 //! back neither loses nor doubles an event.
 //!
@@ -20,15 +20,18 @@ use mintswarm_core::watch::{
     Filter, JOB_CHANGED_KIND, JOB_LOG_BATCH, JobLogFollower, JobLogReport, PgWatchLog, Retention,
     WatchLog,
 };
+use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
+use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::queue::Retries;
+use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     Fenced, Holder, JobQueue, LoggedOutcome, NewJob, NewJobScope, NewWorkItem, RetrySettings,
     ServiceScope, Successors, TakeFilter,
 };
-use mintswarm_proto::job::v1::{Executor, JobKind, WorkItemKind};
+use mintswarm_proto::job::v1::{Executor, InteractionKind, JobKind, WorkItemKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use mintswarm_proto::watch::v1;
 use prost::Message;
@@ -139,7 +142,53 @@ async fn service_job(queue: &PgJobQueue, kind: JobKind, issue: Option<u64>) -> i
     insert(queue, new_job(scope, kind)).await
 }
 
-async fn insert(queue: &PgJobQueue, job: NewJob) -> i64 {
+/// Opens a `review_pr` interaction on the work item of `issue`, and gives its job's id.
+async fn interaction(queue: &PgJobQueue, issue: u64) -> i64 {
+    let scope = NewJobScope::Item(NewWorkItem {
+        project: ProjectId(PROJECT.to_owned()),
+        issue: IssueNumber(issue),
+        kind: WorkItemKind::Implementation,
+        parent: None,
+    });
+    let job = NewJob {
+        kind: Kind::Interaction(InteractionKind::ReviewPr),
+        executor: Executor::Interactive,
+        ..new_job(scope, JobKind::Effect)
+    };
+    let record = Some(NewInteraction::default());
+    insert(queue, RecordedJob { job, record }).await
+}
+
+/// Ends the interaction of `job` by deleting the job.
+async fn end_interaction(queue: &PgJobQueue, job: i64) {
+    let rule = EndingRule {
+        ending: DeletionReason::Withdrawn,
+        reason: "the test deletes it".to_owned(),
+        extent: Extent::Item,
+    };
+    let ended = queue
+        .delete(vec![JobId(job.to_string())], rule)
+        .await
+        .expect("the queue answers");
+    assert_eq!(ended.len(), 1);
+}
+
+/// The subject, attributes and summary of every stored event, in log order.
+async fn stored_parts(log: &PgWatchLog) -> Vec<(v1::Subject, HashMap<String, String>, String)> {
+    stored(log)
+        .await
+        .into_iter()
+        .map(|event| {
+            (
+                event.subject.expect("a subject"),
+                event.attributes,
+                event.summary,
+            )
+        })
+        .collect()
+}
+
+async fn insert(queue: &PgJobQueue, job: impl Into<RecordedJob> + Send) -> i64 {
     queue
         .insert(vec![job], Vec::new())
         .await
@@ -395,18 +444,81 @@ async fn each_form_of_job_gives_its_subject_attributes_and_summary() {
             format!("plane.job_changed {UNKNOWN_JOB} priority_changed"),
         ),
     ];
-    let got: Vec<_> = stored(&setup.log)
-        .await
-        .into_iter()
-        .map(|event| {
-            (
-                event.subject.expect("a subject"),
-                event.attributes,
-                event.summary,
+    assert_eq!(stored_parts(&setup.log).await, expected);
+}
+
+/// The rows the queue wrote give their events from the interaction's record: live, ended before
+/// the follower reads any row, on a pull request, and of a kind this plane does not know.
+#[tokio::test]
+async fn an_interaction_names_its_item_and_kind_also_once_it_has_ended() {
+    let setup = setup().await;
+    let live = interaction(&setup.queue, 7).await;
+    let ended = interaction(&setup.queue, 8).await;
+    end_interaction(&setup.queue, ended).await;
+    let on_pull = interaction(&setup.queue, 9).await;
+    end_interaction(&setup.queue, on_pull).await;
+    let unknown = interaction(&setup.queue, 10).await;
+    end_interaction(&setup.queue, unknown).await;
+    for (change, job) in [
+        ("issue = NULL, repository = 'O/Code', pull = 12", on_pull),
+        ("kind = 'INTERACTION_KIND_OF_A_NEWER_PLANE'", unknown),
+    ] {
+        let changed = setup
+            .admin
+            .execute(
+                &format!("UPDATE mintswarm.interactions SET {change} WHERE job_id = $1"),
+                &[&job],
             )
-        })
-        .collect();
-    assert_eq!(got, expected);
+            .await
+            .expect("the record is changed");
+        assert_eq!(changed, 1, "{change}");
+    }
+    follow(&setup.log).await;
+
+    let issue = |job: i64, number: u64| v1::Subject {
+        repository: "o/r".to_owned(),
+        item_kind: v1::ItemKind::Issue.into(),
+        number,
+        url: format!("https://github.com/o/r/issues/{number}"),
+        job_id: job.to_string(),
+        ..v1::Subject::default()
+    };
+    let pull = v1::Subject {
+        repository: "o/code".to_owned(),
+        item_kind: v1::ItemKind::PullRequest.into(),
+        number: 12,
+        url: "https://github.com/o/code/pull/12".to_owned(),
+        job_id: on_pull.to_string(),
+        ..v1::Subject::default()
+    };
+    let known = |subject: v1::Subject, log_kind: &str| {
+        let kind = "INTERACTION_KIND_REVIEW_PR";
+        let summary = format!(
+            "plane.job_changed {}#{} {kind} {log_kind}",
+            subject.repository, subject.number
+        );
+        let attributes = attributes(&[("job_kind", kind), ("log_kind", log_kind)]);
+        (subject, attributes, summary)
+    };
+    let nameless = |log_kind: &str| {
+        (
+            issue(unknown, 10),
+            attributes(&[("log_kind", log_kind)]),
+            format!("plane.job_changed o/r#10 {log_kind}"),
+        )
+    };
+    assert_eq!(
+        stored_parts(&setup.log).await,
+        [
+            known(issue(live, 7), "interaction_opened"),
+            known(issue(ended, 8), "interaction_opened"),
+            known(issue(ended, 8), "interaction_ended"),
+            known(pull.clone(), "interaction_opened"),
+            known(pull, "interaction_ended"),
+            nameless("interaction_opened"),
+            nameless("interaction_ended"),
+        ]
+    );
 }
 
 #[tokio::test]

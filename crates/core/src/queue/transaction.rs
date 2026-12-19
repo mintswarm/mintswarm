@@ -179,7 +179,7 @@ impl PgJobQueue {
             .ok_or_else(|| refused(JobRefusal::NoRecord(job.clone())))?;
         check_reason(outcome.ending, outcome.reason.as_deref())?;
         let successors = insert_in(tx, uncharged(jobs), edges).await?;
-        write_outcome_in(tx, interaction, outcome).await?;
+        write_outcome_in(tx, key, interaction, outcome).await?;
         // The interaction has its outcome, so the rule ends its blockers alone.
         let blockers = EndingRule {
             ending: DeletionReason::Withdrawn,
