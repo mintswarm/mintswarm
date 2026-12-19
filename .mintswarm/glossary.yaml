@@ -161,9 +161,10 @@ terms:
   - term: "hard trigger"
     definition: >-
       A condition an assessment names that sends the artefact to a person whatever its
-      confidence, such as a change that can't be undone by a plain revert. A trigger that
-      pipeline.landing.waived_hard_triggers of the base config lists is the exception: it needs
-      a safety verdict instead.
+      confidence, such as an undeclared step that would itself hit another trigger. A trigger
+      that pipeline.landing.waived_hard_triggers of the base config lists, such as a loss of
+      data for good or a weakened safeguard that the issue did not ask for, is the exception: it
+      needs a safety verdict instead.
     kind: "project"
     see: ["assessment", "safety verdict"]
     refs: [".mintswarm/stages/assess.md"]
