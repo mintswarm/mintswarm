@@ -1740,10 +1740,10 @@ def stubbed(tmp: Path) -> tuple:
     for name, text in FAKE_GITHUB.items():
         (github / name).write_text(text)
     # The plan floor that preconditions.py matches the protected globs with, and the errors it loads.
-    for name in ("plan-approval/floor.py", "errors.py"):
-        target = repo / ".mintswarm" / "dogfood" / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(ROOT / ".mintswarm" / "dogfood" / name, target)
+    plan_floor = repo / ".mintswarm/dogfood/plan-approval/floor.py"
+    plan_floor.parent.mkdir(parents=True)
+    shutil.copy(ROOT / ".mintswarm/dogfood/plan-approval/floor.py", plan_floor)
+    shutil.copy(ROOT / ".mintswarm/dogfood/errors.py", repo / ".mintswarm/dogfood/errors.py")
     shutil.copytree(CHECK_TEMPLATES, repo / ".mintswarm" / "pipelines" / "templates" / "checks")
     job = repo / ".mintswarm" / "worktrees" / "mintswarm-1-x" / ".mintswarm" / "job"
     (job / "inputs").mkdir(parents=True)
