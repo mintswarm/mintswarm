@@ -44,7 +44,9 @@ use std::path::{Path, PathBuf};
 use mintswarm_config::{RepoConfig, load_repo_config};
 use mintswarm_domain::vcs::Vcs;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
-use mintswarm_rules::experimental::{Reference, inside, points_into, references};
+use mintswarm_rules::experimental::{
+    Reference, command_references, inside, points_into, references,
+};
 use serde_json::Value;
 
 use super::{path_flags, read};
@@ -222,7 +224,7 @@ fn command_findings(config: &RepoConfig, text: &str, file: &str) -> Vec<Finding>
     let folders = config.experimental_folders();
     let mut named: Vec<String> = Vec::new();
     for command in commands(config) {
-        for Reference { path, .. } in references(folders, file, &command) {
+        for Reference { path, .. } in command_references(folders, file, &command) {
             if !named.contains(&path) {
                 named.push(path);
             }
@@ -233,7 +235,7 @@ fn command_findings(config: &RepoConfig, text: &str, file: &str) -> Vec<Finding>
     for path in named {
         let before = findings.len();
         for (line, text) in &lines {
-            if references(folders, file, text)
+            if command_references(folders, file, text)
                 .iter()
                 .any(|found| found.path == path)
             {

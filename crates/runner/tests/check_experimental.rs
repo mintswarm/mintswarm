@@ -222,6 +222,19 @@ fn a_folder_named_without_a_slash_is_reported() {
 }
 
 #[test]
+fn an_exclusion_word_in_a_gate_command_hides_nothing() {
+    for (command, path) in [
+        ("bash lab/a.sh", "lab/a.sh"),
+        ("exclude=web bash lab/a.sh", "lab/a.sh"),
+        ("echo ignore: x; cd lab", "lab"),
+    ] {
+        let config = listed().replace("git diff --check", command);
+        let line = config.lines().count();
+        fails(&Repo::new(&config), &[&format!("{CONFIG}:{line}: {path}")]);
+    }
+}
+
+#[test]
 fn what_keeps_the_folder_out_is_not_reported() {
     clean(&Repo::with(&[
         (".gitignore", "lab/out/\n"),

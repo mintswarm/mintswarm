@@ -37,9 +37,14 @@
 //!
 //! - an ignore file, such as `.gitignore`, `.dockerignore` or `x.dockerignore`;
 //! - in TOML, JSON, YAML and `*.config.js`-like files, the string or list of a key such as
-//!   `exclude`, `ignores` or `paths-ignore`;
+//!   `exclude`, `ignores` or `paths-ignore`, but for a string in `package.json` and a list that
+//!   holds a call. In YAML the key opens its line or stands in a flow mapping, and an unquoted
+//!   value ends at the first blank, `;` or `&`, in a flow mapping also at a `,`, `}` or `]`;
 //! - a pattern after `!`, `:^` or `:(exclude)`, the value of `--exclude`, `--exclude-dir`,
-//!   `--ignore` or `--ignore-pattern`, and the pattern of `find`'s `-not -path`.
+//!   `--ignore` or `--ignore-pattern`, and the pattern of `find`'s `-not -path`. A `!` in a
+//!   notebook, which runs a command, and one before an imported path make no pattern.
+//!
+//! [`command_references`] reads a command on its own, where no key keeps a folder out.
 //!
 //! # What is not found
 //!
@@ -47,13 +52,19 @@
 //! - a wildcard or a parent directory that covers the folder, such as `COPY . /src`;
 //! - a bare folder name anywhere else: an argument of another command or option (`cp -r lab /x`,
 //!   `--directory lab`, `python3 -m lab`), of another function (`PathBuf::push`, `open`), a `cwd`
-//!   setting, a Makefile prerequisite, or a key of YAML not named above;
+//!   setting, a Makefile prerequisite, or the value of a YAML key not named above;
+//! - a bare folder name in a configuration file of another kind, such as `members = ["lab"]` in
+//!   `pyproject.toml`, `path = lab` in `.gitmodules` or `"include": ["lab"]` in `jsconfig.json`;
+//! - a path that a key such as `ignore` holds for another purpose, such as the command of a task
+//!   with that name in TOML or YAML;
 //! - a module loaded by name, such as `import_module("lab.model")`, and a name on a later line
 //!   of a Python import;
 //! - `@lab/a` outside a curl option, which looks the same as a package of the npm scope `@lab`.
 
 mod forms;
 mod kept_out;
+
+use std::ops::Range;
 
 use regex::Regex;
 
@@ -99,21 +110,40 @@ pub fn points_into(folders: &[String], file: &str, candidate: &str) -> bool {
 /// Every path into one of `folders` that `text`, the contents of the file `file`, names, in the
 /// order of the text and each once per line.
 pub fn references(folders: &[String], file: &str, text: &str) -> Vec<Reference> {
-    // The file lies outside every folder, so a path into one spells the folder's last segment.
-    let spelt = folders
-        .iter()
-        .filter_map(|folder| folder.rsplit('/').next())
-        .any(|segment| text.contains(segment));
     let name = file.rsplit('/').next().unwrap_or(file);
-    if !spelt || kept_out::ignore_file(name) {
+    if !spelt(folders, text) || kept_out::ignore_file(name) {
         return Vec::new();
     }
-    let lists = kept_out::lists(name, text);
+    search(folders, file, text, &kept_out::lists(name, text))
+}
+
+/// Every path into one of `folders` that `command`, shell text that the file `file` holds, names,
+/// as [`references`] gives them. An exclusion key keeps nothing out of a command, where
+/// `exclude=x` sets a variable.
+pub fn command_references(folders: &[String], file: &str, command: &str) -> Vec<Reference> {
+    if !spelt(folders, command) {
+        return Vec::new();
+    }
+    search(folders, file, command, &[])
+}
+
+/// Whether `text` holds the last segment of one of `folders`, as a path into one does: the file
+/// that names it lies outside every folder.
+fn spelt(folders: &[String], text: &str) -> bool {
+    folders
+        .iter()
+        .filter_map(|folder| folder.rsplit('/').next())
+        .any(|segment| text.contains(segment))
+}
+
+/// The references of `text` that start outside the byte ranges `lists`.
+fn search(folders: &[String], file: &str, text: &str, lists: &[Range<usize>]) -> Vec<Reference> {
+    let name = file.rsplit('/').next().unwrap_or(file);
     let mut candidates = forms::candidates(folders, file, text);
     candidates.retain(|candidate| {
         points_into(folders, file, &candidate.path)
             && !lists.iter().any(|list| list.contains(&candidate.at))
-            && !kept_out::pattern(before(text, candidate.at))
+            && !kept_out::pattern(name, before(text, candidate.at))
     });
     candidates.sort_by_key(|candidate| candidate.at);
     let mut found: Vec<Reference> = Vec::new();

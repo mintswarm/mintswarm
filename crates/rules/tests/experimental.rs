@@ -1,7 +1,9 @@
 //! The experimental dependency rule for a folder `lab`: each form that names a path into it, the
 //! look-alikes that do not, and the line and path each reference gives.
 
-use mintswarm_rules::experimental::{Reference, inside, points_into, references};
+use mintswarm_rules::experimental::{
+    Reference, command_references, inside, points_into, references,
+};
 
 fn lab() -> Vec<String> {
     vec!["lab".to_owned()]
@@ -273,6 +275,14 @@ fn what_keeps_the_folder_out_is_no_dependency() {
         (".github/workflows/a.yml", "paths: ['**', '!lab/**']"),
         ("pnpm-workspace.yaml", "- '!lab/x'"),
         ("a.yaml", "exclude: lab/"),
+        ("a.yaml", "- exclude: lab/x # here"),
+        ("a.yaml", "exclude: ^(web/|lab/)"),
+        ("a.yaml", "on: { push: { paths-ignore: [web, lab] } }"),
+        ("a.yaml", "{ path: web, \"exclude\": \"lab/x\" }"),
+        ("a.yaml", "{ path: web, ignore: lab/x }"),
+        ("web/eslint.config.mjs", "globalIgnores([\"lab/**\"])"),
+        ("web/a.ts", "files: [\"**\", \"!../lab/**\"]"),
+        ("package.json", "\"ignorePatterns\": [\"lab\"]"),
         ("a.sh", "git diff -- . ':!lab/' ':(exclude)lab/x' ':^lab/y'"),
         ("a.sh", "tar --exclude=lab/x --exclude './lab/y' ."),
         ("a.sh", "find . -not -path './lab/*' ! -path \"./lab/x\""),
@@ -300,7 +310,63 @@ fn a_dependency_beside_an_exclusion_is_found() {
         ("a.sh", "if ! lab/a.sh; then", "1: lab/a.sh"),
         ("a.sh", "tar --exclude-from lab/list .", "1: lab/list"),
         ("a.py", "exclude = [\"lab/a\"]", "1: lab/a"),
+        ("w.yml", "- { exclude: web, path: lab }", "1: lab"),
+        (
+            "w.yml",
+            "- { ignore: true, run: \"bash lab/a.sh\" }",
+            "1: lab/a.sh",
+        ),
+        (
+            "w.yml",
+            "with: { exclude: docs, args: lab/a.sh }",
+            "1: lab/a.sh",
+        ),
+        ("w.yml", "run: exclude=web; bash lab/a.sh", "1: lab/a.sh"),
+        (
+            "w.yml",
+            "run: echo \"ignore: ok\" && bash lab/a.sh",
+            "1: lab/a.sh",
+        ),
+        ("w.yml", "run: |\n  ignore=1 bash lab/a.sh", "2: lab/a.sh"),
+        ("w.yml", "[{ignore: web},lab/a.sh]", "1: lab/a.sh"),
+        ("w.yml", "ignore: web; bash lab/a.sh", "1: lab/a.sh"),
+        ("a.ipynb", "\"!lab/run.sh\\n\"", "1: lab/run.sh"),
+        (
+            "web/src/a.ts",
+            "import x from \"!../../lab/a.css\"",
+            "1: ../../lab/a.css",
+        ),
+        (
+            "web/src/a.ts",
+            "require('!../../lab/a.css')",
+            "1: ../../lab/a.css",
+        ),
+        (
+            "package.json",
+            "\"ignore\": \"bash lab/a.sh\"",
+            "1: lab/a.sh",
+        ),
+        (
+            "web/eslint.config.mjs",
+            "globalIgnores([require(\"../lab/a\")])",
+            "1: ../lab/a",
+        ),
     ] {
         assert_eq!(named(file, text), [found], "{file}: {text}");
     }
+}
+
+#[test]
+fn an_exclusion_word_keeps_nothing_out_of_a_command() {
+    for (command, path) in [
+        ("bash lab/a.sh", "lab/a.sh"),
+        ("exclude=web bash lab/a.sh", "lab/a.sh"),
+        ("echo ignore: x; cd lab", "lab"),
+        ("ignore: lab/a.sh", "lab/a.sh"),
+    ] {
+        let found = command_references(&lab(), "c.yaml", command);
+        let paths: Vec<&str> = found.iter().map(|found| found.path.as_str()).collect();
+        assert_eq!(paths, [path], "{command}");
+    }
+    assert!(command_references(&lab(), "c.yaml", "rg --glob '!lab/**'").is_empty());
 }
