@@ -100,6 +100,34 @@ fn what_only_looks_like_the_folder_is_not() {
         ("a.yaml", "working-directory:"),
         ("a.yaml", "name: lab"),
         ("a.toml", "members = [\"lab\"]"),
+        ("package.json", "\"dependencies\": { \"@lab/x\": \"1\" }"),
+        ("web/src/a.ts", "import a from \"@lab/x\";"),
+        ("a.sh", "pnpm add -D @lab/x"),
+        ("a.sh", "# the lab, a lab and cd: lab"),
+        ("a.sh", "cd labs && make -C my-lab; abcd lab; cd tests/lab"),
+        ("a.sh", "git -C \"$lab\" status; cd $lab"),
+        ("a.sh", "cp a lab"),
+        ("a.py", "from tests.lab import run"),
+        ("a.py", "from tests import lab"),
+        ("a.py", "import laboratory, tests.lab, x as lab"),
+        ("a.py", "# import lab results from lab to lab"),
+        ("a.rs", "import lab"),
+        ("a.py", "p = Path(\"tests\") / \"lab\""),
+        ("a.py", "p = ROOT / \"tests\" / \"lab\" / \"a\""),
+        ("a.py", "open(\"lab\"); names = [\"lab\"]"),
+        ("a.ts", "join(root, \"tests\", \"lab\", \"a.js\")"),
+        ("a.ts", "resolve(\"lab\")"),
+        ("a.ts", "join(root, \"lab\" + version)"),
+        ("a.rs", "root.join(\"tests\").join(\"lab\")"),
+        ("a.rs", "Image { name: \"lab\", size: 1 }"),
+        ("Dockerfile", "COPY x lab"),
+        ("Dockerfile", "COPY --from=builder lab /x"),
+        ("Dockerfile", "# COPY lab /x"),
+        ("a.sql", "COPY lab FROM stdin"),
+        ("a.yaml", "- lab notes"),
+        ("a.yaml", "- name: lab"),
+        ("a.yaml", "path: lab notes"),
+        ("a.yaml", "text: \"see [lab](https://x.invalid)\""),
     ] {
         assert_eq!(named(file, text), [""; 0], "{file}: {text}");
     }
@@ -130,5 +158,149 @@ fn inside_compares_whole_segments() {
     assert!(inside(&lab(), "lab") && inside(&lab(), "lab/a/b"));
     for path in ["", "lab2/x", "Lab/x", "a/lab/x"] {
         assert!(!inside(&lab(), path), "{path}");
+    }
+}
+
+#[test]
+fn a_folder_named_without_a_slash_is_found_where_it_is_a_path() {
+    for (file, text, path) in [
+        ("a.sh", "cd lab && bash a.sh", "lab"),
+        ("a.sh", "(cd \"lab\"; make)", "lab"),
+        ("a.sh", "pushd lab", "lab"),
+        ("a.mk", "\t$(MAKE) -C lab", "lab"),
+        ("a.sh", "git -C 'lab' status", "lab"),
+        ("a.sh", "make -Clab", "lab"),
+        ("a.ts", "spawn(\"git\", [\"-C\", \"lab\", \"x\"])", "lab"),
+        ("Dockerfile", "COPY lab /x", "lab"),
+        ("Dockerfile", "add --chown=a:b x lab /x", "lab"),
+        (
+            "docker/Dockerfile.dev",
+            "ONBUILD COPY [\"lab\", \"/x\"]",
+            "lab",
+        ),
+        ("a.py", "import lab", "lab"),
+        ("a.py", "import lab.model", "lab.model"),
+        ("a.py", "    import os, lab.model as m  # here", "lab.model"),
+        ("a.py", "from lab import run", "lab"),
+        ("a.py", "from lab.model import (run, go)", "lab.model"),
+        ("a.py", "try: from ..lab.model import run", "..lab.model"),
+        ("a.py", "from . import a, lab", ".lab"),
+        ("a.py", "p = Path(\"lab\") / \"a.sh\"", "lab"),
+        ("a.py", "p = ROOT / \"lab\" / \"a.sh\"", "lab"),
+        ("a.py", "p = Path(__file__).parent / 'lab'", "lab"),
+        ("a.py", "os.path.join(root, \"lab\", name)", "lab"),
+        ("a.py", "os.chdir(\"lab\")", "lab"),
+        ("a.sh", "bash \"$ROOT\"/\"lab\"/a.sh", "lab"),
+        ("a.ts", "join(root, \"lab\", \"a.js\")", "lab"),
+        ("a.ts", "path.resolve(\"lab\")", "lab"),
+        ("a.ts", "resolve(dirname(url), \"..\", \"lab\")", "../lab"),
+        ("a.rs", "root.join(\"lab\").join(\"a\")", "lab"),
+        ("a.rs", "Path::new(\"lab\").exists()", "lab"),
+        ("pnpm-workspace.yaml", "  - lab", "lab"),
+        ("pnpm-workspace.yaml", "  - lab # here", "lab"),
+        ("a.yaml", "paths: [web, lab]", "lab"),
+        (".github/workflows/a.yml", "    path: lab", "lab"),
+        ("compose.yaml", "build: { context: lab, target: x }", "lab"),
+    ] {
+        assert_eq!(named(file, text), [format!("1: {path}")], "{file}: {text}");
+    }
+}
+
+#[test]
+fn a_path_behind_an_option_or_a_conversion_is_found() {
+    for (file, text, path) in [
+        ("a.sh", "cc -Ilab/include x.c", "lab/include"),
+        ("a.sh", "cc -Llab x.c", "lab"),
+        ("a.sh", "curl -d @lab/a.sh x", "lab/a.sh"),
+        ("a.sh", "curl -d@lab/a.sh x", "lab/a.sh"),
+        ("a.sh", "curl --data-binary \"@lab/a.sh\" x", "lab/a.sh"),
+        ("a.sh", "curl -F file=@lab/a.sh x", "lab/a.sh"),
+        ("a.sh", "printf '%s/lab/a.sh' \"$ROOT\"", "/lab/a.sh"),
+        ("a.c", "printf(\"%-5.3ld/lab/a\", x)", "/lab/a"),
+    ] {
+        assert_eq!(named(file, text), [format!("1: {path}")], "{file}: {text}");
+    }
+}
+
+#[test]
+fn a_form_over_several_lines_is_reported_where_it_names_the_folder() {
+    for (file, text, line) in [
+        ("a.ts", "join(\n  root,\n  \"lab\",\n  \"a.js\",\n)", 3),
+        ("Dockerfile", "COPY a \\\n  # why\n  lab \\\n  /x\nRUN x", 3),
+        ("a.yaml", "a: [\n  web,\n  lab,\n]", 3),
+        ("a.py", "x\r\nimport lab\r\n", 2),
+    ] {
+        assert_eq!(
+            named(file, text),
+            [format!("{line}: lab")],
+            "{file}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_nested_folder_is_found_by_its_parts() {
+    let folders = vec!["web/lab".to_owned()];
+    for (file, text) in [
+        ("a.ts", "join(root, \"web\", \"lab\")"),
+        ("a.py", "ROOT / \"web\" / \"lab\""),
+        ("a.py", "from web import lab"),
+        ("web/a.sh", "cd lab"),
+    ] {
+        assert_eq!(references(&folders, file, text).len(), 1, "{file}: {text}");
+    }
+    assert!(references(&folders, "a.sh", "cd lab").is_empty());
+}
+
+#[test]
+fn what_keeps_the_folder_out_is_no_dependency() {
+    for (file, text) in [
+        (".gitignore", "lab/"),
+        ("web/.prettierignore", "../lab/x"),
+        ("docker/Dockerfile.dockerignore", "lab/**"),
+        ("Cargo.toml", "exclude = [\"lab\", \"lab/x\"]"),
+        ("Cargo.toml", "exclude = [\n  \"x\", # a ] here\n]"),
+        ("Cargo.toml", "exclude = [\n  \"lab\",\n]"),
+        ("tsconfig.json", "\"exclude\": [\"lab\"]"),
+        (
+            "web/eslint.config.mjs",
+            "export default [{ ignores: [\"lab/**\"] }];",
+        ),
+        (
+            ".github/workflows/a.yml",
+            "paths-ignore:\n  - lab\n  # x\n  - 'lab/**'",
+        ),
+        (".github/workflows/a.yml", "paths: ['**', '!lab/**']"),
+        ("pnpm-workspace.yaml", "- '!lab/x'"),
+        ("a.yaml", "exclude: lab/"),
+        ("a.sh", "git diff -- . ':!lab/' ':(exclude)lab/x' ':^lab/y'"),
+        ("a.sh", "tar --exclude=lab/x --exclude './lab/y' ."),
+        ("a.sh", "find . -not -path './lab/*' ! -path \"./lab/x\""),
+    ] {
+        assert_eq!(named(file, text), [""; 0], "{file}: {text}");
+    }
+}
+
+#[test]
+fn a_dependency_beside_an_exclusion_is_found() {
+    for (file, text, found) in [
+        (
+            "Cargo.toml",
+            "exclude = [\"lab\"]\nmembers = [\"lab\"]",
+            "2: lab",
+        ),
+        (
+            "Cargo.toml",
+            "w = { exclude = [\"lab\"], members = [\"lab\"] }",
+            "1: lab",
+        ),
+        ("a.yml", "paths-ignore:\n  - lab\npaths:\n  - lab", "4: lab"),
+        ("a.yml", "- exclude:\n    - lab\n- lab", "3: lab"),
+        ("a.sh", "rg --glob '!lab/**'; bash lab/a.sh", "1: lab/a.sh"),
+        ("a.sh", "if ! lab/a.sh; then", "1: lab/a.sh"),
+        ("a.sh", "tar --exclude-from lab/list .", "1: lab/list"),
+        ("a.py", "exclude = [\"lab/a\"]", "1: lab/a"),
+    ] {
+        assert_eq!(named(file, text), [found], "{file}: {text}");
     }
 }

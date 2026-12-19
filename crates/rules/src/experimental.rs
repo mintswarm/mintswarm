@@ -1,12 +1,28 @@
 //! The experimental dependency rule: the paths a file outside the experimental folders,
 //! `pipeline.experimental_folders`, names inside one of them.
 //!
-//! [`references`] searches a file's text, one line at a time, for candidates:
+//! [`references`] searches a file's text for candidates. A name is a run of letters, digits and
+//! `_-./@*`.
 //!
-//! - in every file, each run of letters, digits and `_-./@*` that holds a `/`;
-//! - in `Cargo.toml`, `package.json`, `tsconfig*.json` and YAML files, a quoted string that is
-//!   exactly a listed folder;
-//! - in YAML files, the value of a `working-directory` key, quoted or not.
+//! In every file:
+//!
+//! - each name that holds a `/`, also without a leading `-I`, `-L`, `-C` or printf conversion
+//!   (`%s/lab/a`), or the `@` before the file of a curl option (`-d @lab/a`);
+//! - what follows `-I`, `-L` or `-C` in the same word, and the argument of `cd`, `pushd` and
+//!   `-C`, also as the next string of an argument list;
+//! - a path built from strings: the arguments of `join`, `joinpath`, `Path`, its variants,
+//!   `Path::new`, `PathBuf::from`, `chdir`, `current_dir`, `path.resolve`, and `resolve` with
+//!   more than one argument, and the operands of `/`. Neighbouring strings are joined, so
+//!   `join(root, "tests", "lab")` is `tests/lab`.
+//!
+//! In one kind of file:
+//!
+//! - Python: the modules of `import` and `from … import`, their dots read as `/`;
+//! - a Dockerfile: the sources of `COPY` and `ADD` that are not copied `--from` another stage;
+//! - `Cargo.toml`, `package.json`, `tsconfig*.json` and YAML: a quoted string that is exactly a
+//!   listed folder;
+//! - YAML: an unquoted list item, and the value of a `working-directory`, `working_dir`, `path`,
+//!   `context`, `build` or `directory` key.
 //!
 //! [`points_into`] decides whether a candidate is a path into a listed folder. A leading `/` is
 //! dropped, and so is a leading variable, `$X` or `${X}`. What is left is joined to the top of
@@ -15,15 +31,39 @@
 //! one of the results is the folder or lies under it. So `../../lab/a`, `crates/x/../../lab/a`
 //! and `$ROOT/lab/a` point into the folder `lab`, and `tests/lab/a` does not.
 //!
-//! A path put together at run time, a wildcard that covers a folder, and a bare folder name in
-//! any other place are not found.
+//! # What keeps a folder out
+//!
+//! These name a folder to leave it out, and are no dependency:
+//!
+//! - an ignore file, such as `.gitignore`, `.dockerignore` or `x.dockerignore`;
+//! - in TOML, JSON, YAML and `*.config.js`-like files, the string or list of a key such as
+//!   `exclude`, `ignores` or `paths-ignore`;
+//! - a pattern after `!`, `:^` or `:(exclude)`, the value of `--exclude`, `--exclude-dir`,
+//!   `--ignore` or `--ignore-pattern`, and the pattern of `find`'s `-not -path`.
+//!
+//! # What is not found
+//!
+//! - a path put together at run time, such as `"la" + "b"`, or read from a variable or a file;
+//! - a wildcard or a parent directory that covers the folder, such as `COPY . /src`;
+//! - a bare folder name anywhere else: an argument of another command or option (`cp -r lab /x`,
+//!   `--directory lab`, `python3 -m lab`), of another function (`PathBuf::push`, `open`), a `cwd`
+//!   setting, a Makefile prerequisite, or a key of YAML not named above;
+//! - a module loaded by name, such as `import_module("lab.model")`, and a name on a later line
+//!   of a Python import;
+//! - `@lab/a` outside a curl option, which looks the same as a package of the npm scope `@lab`.
+
+mod forms;
+mod kept_out;
+
+use regex::Regex;
 
 /// A path into a listed folder, as a file names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reference {
     /// The line that names it, from 1.
     pub line: usize,
-    /// The path as written, without its variable.
+    /// The path as written, without its variable or option; a path built from strings is the
+    /// strings joined, and a Python module keeps its dots.
     pub path: String,
 }
 
@@ -59,85 +99,43 @@ pub fn points_into(folders: &[String], file: &str, candidate: &str) -> bool {
 /// Every path into one of `folders` that `text`, the contents of the file `file`, names, in the
 /// order of the text and each once per line.
 pub fn references(folders: &[String], file: &str, text: &str) -> Vec<Reference> {
+    // The file lies outside every folder, so a path into one spells the folder's last segment.
+    let spelt = folders
+        .iter()
+        .filter_map(|folder| folder.rsplit('/').next())
+        .any(|segment| text.contains(segment));
     let name = file.rsplit('/').next().unwrap_or(file);
-    let yaml = name.ends_with(".yaml") || name.ends_with(".yml");
-    let quoted = yaml
-        || matches!(name, "Cargo.toml" | "package.json")
-        || (name.starts_with("tsconfig") && name.ends_with(".json"));
+    if !spelt || kept_out::ignore_file(name) {
+        return Vec::new();
+    }
+    let lists = kept_out::lists(name, text);
+    let mut candidates = forms::candidates(folders, file, text);
+    candidates.retain(|candidate| {
+        points_into(folders, file, &candidate.path)
+            && !lists.iter().any(|list| list.contains(&candidate.at))
+            && !kept_out::pattern(before(text, candidate.at))
+    });
+    candidates.sort_by_key(|candidate| candidate.at);
     let mut found: Vec<Reference> = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        let mut candidates: Vec<(usize, &str)> =
-            runs(line).filter(|(_, run)| run.contains('/')).collect();
-        if quoted {
-            candidates.extend(quoted_folders(line, folders));
-        }
-        if yaml {
-            candidates.extend(working_directory(line));
-        }
-        candidates.sort_unstable();
-        for (_, candidate) in candidates {
-            let reference = Reference {
-                line: index + 1,
-                path: candidate.to_owned(),
-            };
-            if points_into(folders, file, candidate) && !found.contains(&reference) {
-                found.push(reference);
-            }
+    for candidate in candidates {
+        let reference = Reference {
+            line: text[..candidate.at].matches('\n').count() + 1,
+            path: candidate.shown,
+        };
+        if !found.contains(&reference) {
+            found.push(reference);
         }
     }
     found
 }
 
-/// Whether `c` belongs to a run of path characters.
-fn path_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '@' | '*')
+/// The line of `text` up to the byte `at`.
+fn before(text: &str, at: usize) -> &str {
+    let start = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    &text[start..at]
 }
 
-/// The runs of path characters in `line`, each with the byte it starts at. A run that a `$`
-/// stands before starts after the variable's name.
-fn runs(line: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut at = 0;
-    std::iter::from_fn(move || {
-        let mut start = at + line[at..].find(path_char)?;
-        let end = line[start..]
-            .find(|c| !path_char(c))
-            .map_or(line.len(), |length| start + length);
-        at = end;
-        if line[..start].ends_with('$') {
-            start = line[start..end]
-                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .map_or(end, |length| start + length);
-        }
-        Some((start, &line[start..end]))
-    })
-}
-
-/// The listed folders that `line` holds as a whole quoted string.
-fn quoted_folders<'l>(
-    line: &'l str,
-    folders: &'l [String],
-) -> impl Iterator<Item = (usize, &'l str)> {
-    folders.iter().flat_map(move |folder| {
-        ['"', '\'']
-            .into_iter()
-            .filter_map(move |quote| line.find(&format!("{quote}{folder}{quote}")))
-            .map(move |at| (at + 1, folder.as_str()))
-    })
-}
-
-/// The value of a `working-directory` key on `line`, when it is a run of path characters.
-fn working_directory(line: &str) -> Option<(usize, &str)> {
-    const KEY: &str = "working-directory";
-    let at = line.find(KEY)?;
-    if line[..at].ends_with(path_char) {
-        return None;
-    }
-    let value = line[at + KEY.len()..]
-        .trim_start_matches(['"', '\''])
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start()
-        .trim_start_matches(['"', '\'']);
-    let start = line.len() - value.len();
-    runs(line).find(|(run, _)| *run == start)
+/// The pattern `pattern`, which is a constant of this module.
+fn fixed(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("a constant pattern compiles")
 }
