@@ -8,12 +8,20 @@
 //! - [`record`]: the approval and rejection record of a plan, design or decomposition, which
 //!   repeats the package's binding list right after its digest line, and [`bound`], which reads
 //!   what a record binds back: its binding list, or the one digest of a record without one;
-//! - [`refusal`], [`help`], [`hint`] and [`pr_hint`]: the answers to a comment;
+//! - the stable lines, which code reads back in place of the wording around them:
+//!   [`DecisionLine`], which [`record`] writes and [`decision_line`] reads, and [`RefusalLine`],
+//!   which [`named_refusal`] and [`merge_refused`] write and [`refusal_line`] reads. Each is one
+//!   JSON object in an HTML comment, with `<`, `>` and `@` escaped, so no value can close the
+//!   comment or mention anyone;
+//! - [`decided_by`]: who decided a record and when;
+//! - [`refusal`], [`named_refusal`], [`help`], [`hint`] and [`pr_hint`]: the answers to a comment;
 //! - [`set_back`]: the reply when a hand-set approval is set back to
 //!   [`AWAITING_APPROVAL`](mintswarm_config::AWAITING_APPROVAL);
 //! - [`merge_ready`] and [`merge_refused`]: the merge records on a pull request, for a head of
 //!   40 or 64 lowercase hexadecimal characters only, and [`merge_ready_head`], which reads the
 //!   head a merge-ready record names back;
+//! - [`old_refusal`] and [`old_merge_refusal`]: the texts of refusals posted before they carried
+//!   a stable line, for readers to compare those comments with;
 //! - [`shadow_line`] and [`decide_shadow`]: the maintainer's decision in a shadow record, in
 //!   place of [`PENDING_DECISION`];
 //! - [`decide_artifact`]: the maintainer's decision appended to the `Plan approval decision`
@@ -33,6 +41,7 @@ use mintswarm_domain::ids::RevId;
 pub use mintswarm_domain::records::Ruling;
 use mintswarm_domain::records::{Decision, Json, MaintainerDecision};
 use mintswarm_domain::tracker::{CheckState, Login, Review};
+use serde_json::Value;
 
 use super::{commands, span};
 use crate::command::{
@@ -64,6 +73,16 @@ const STEER: &str = "<!-- mintswarm: steer -->";
 
 /// The marker text of an answer, before the comment id.
 const ANSWER: &str = "answer ";
+
+/// The [`DecisionLine::policy`] of an approval the judged skills post under the maintainer's
+/// standing policy.
+pub const JUDGED_POLICY: &str = "judged-80";
+
+/// The marker text of a decision's stable line, before its JSON object.
+const DECIDED: &str = "decided ";
+
+/// The marker text of a refusal's stable line, before its JSON object.
+const REFUSED: &str = "refused ";
 
 /// The marker text of a set-back, before the package comment id.
 const SET_BACK: &str = "set-back ";
@@ -217,6 +236,153 @@ pub fn answer_of(body: &str) -> Option<u64> {
     }
 }
 
+/// `value` as compact JSON for a stable line, with `<`, `>` and `@` escaped. They can stand only
+/// inside a JSON string, so the escapes change no value.
+fn inert_json(value: impl Into<Value>) -> String {
+    value
+        .into()
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('@', "\\u0040")
+}
+
+/// The stable line of a decision record: who decided what, when, and under which policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecisionLine {
+    /// How it was decided.
+    pub ruling: Ruling,
+    /// The login that decided.
+    pub by: String,
+    /// When, in RFC 3339.
+    pub at: String,
+    /// The delegated policy it was decided under; `None` for a person's own decision.
+    pub policy: Option<String>,
+}
+
+impl DecisionLine {
+    /// The line, ending in LF:
+    /// `<!-- mintswarm: decided {"ruling":…,"by":…,"at":…,"policy":…} -->`.
+    pub fn line(&self) -> String {
+        marker_line(&format!(
+            "{DECIDED}{{\"ruling\":{},\"by\":{},\"at\":{},\"policy\":{}}}",
+            inert_json(self.ruling.word()),
+            inert_json(self.by.as_str()),
+            inert_json(self.at.as_str()),
+            inert_json(self.policy.clone())
+        ))
+    }
+}
+
+/// What [`decision_line`] finds in a decision record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decided {
+    /// There is no line in its place, as in a record posted before records carried it: only then
+    /// may a reader take the record's sentence.
+    Absent,
+    /// The line is there but does not read, or disagrees with the marker: the comment is no
+    /// record, whatever its sentence says.
+    Unusable,
+    /// The line.
+    Read(DecisionLine),
+}
+
+/// The stable line of the decision record `body`; [`Decided::Absent`] when it is no decision
+/// record.
+///
+/// CRLF becomes LF and each line is stripped. The line is looked for on line three, or on line
+/// four when line three is an answer marker, and nowhere else, so a copy in a note never counts.
+/// A line that opens as one is unusable unless it closes as a marker line, holds one JSON object
+/// whose `ruling`, `by` and `at` are strings that are not empty and whose `policy` is `null` or
+/// such a string, and names the marker's ruling. A missing `policy` is unusable too: only an
+/// explicit `null` means a person.
+pub fn decision_line(body: &str) -> Decided {
+    let Some(Marker::Decision { ruling, answer, .. }) = read(body) else {
+        return Decided::Absent;
+    };
+    let text = body.replace("\r\n", "\n");
+    let place = if answer.is_some() { 3 } else { 2 };
+    let Some(rest) = text
+        .split('\n')
+        .nth(place)
+        .and_then(|line| py_strip(line).strip_prefix(MARKER_OPEN))
+        .and_then(|rest| rest.strip_prefix(DECIDED))
+    else {
+        return Decided::Absent;
+    };
+    rest.strip_suffix(MARKER_CLOSE)
+        .and_then(decision_object)
+        .filter(|line| line.ruling == ruling)
+        .map_or(Decided::Unusable, Decided::Read)
+}
+
+/// The decision a stable line's JSON `text` holds, or nothing when it does not read. Each key is
+/// checked by hand, since a derived reader would take a missing `policy` for `null`.
+fn decision_object(text: &str) -> Option<DecisionLine> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let filled = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let word = filled(value.get("ruling")?)?;
+    Some(DecisionLine {
+        ruling: Ruling::ALL.into_iter().find(|r| r.word() == word)?,
+        by: filled(value.get("by")?)?,
+        at: filled(value.get("at")?)?,
+        policy: match value.get("policy")? {
+            Value::Null => None,
+            policy => Some(filled(policy)?),
+        },
+    })
+}
+
+/// The stable line of a refusal: what it was refused for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusalLine {
+    /// The reasons' names, in the order they were found.
+    pub reasons: Vec<String>,
+    /// The names of the missing required CI checks, whole; empty for none.
+    pub missing: Vec<String>,
+}
+
+impl RefusalLine {
+    /// The line, ending in LF: `<!-- mintswarm: refused {"reasons":[…],"missing":[…]} -->`.
+    pub fn line(&self) -> String {
+        marker_line(&format!(
+            "{REFUSED}{{\"reasons\":{},\"missing\":{}}}",
+            inert_json(self.reasons.clone()),
+            inert_json(self.missing.clone())
+        ))
+    }
+}
+
+/// The stable line of the refusal `body`, its second line; nothing when `body` is no answer or
+/// merge refusal, or that line is none, as in a refusal posted before refusals carried it.
+///
+/// CRLF becomes LF and each line is stripped, as [`read`] does.
+pub fn refusal_line(body: &str) -> Option<RefusalLine> {
+    if !matches!(read(body)?, Marker::Answer(_) | Marker::MergeRefused(_)) {
+        return None;
+    }
+    let text = body.replace("\r\n", "\n");
+    let line = py_strip(text.split('\n').nth(1)?);
+    let value: Value = serde_json::from_str(marker_text(line)?.strip_prefix(REFUSED)?).ok()?;
+    let names = |key: &str| -> Option<Vec<String>> {
+        value
+            .get(key)?
+            .as_array()?
+            .iter()
+            .map(|name| name.as_str().map(str::to_owned))
+            .collect()
+    };
+    Some(RefusalLine {
+        reasons: names("reasons")?,
+        missing: names("missing")?,
+    })
+}
+
 /// What a decision record is made of.
 #[derive(Clone, Copy, Debug)]
 pub struct Record<'a> {
@@ -261,8 +427,8 @@ fn note_block(note: &str) -> String {
 /// What opens the line that names the package in a decision record.
 const PACKAGE_LINE: &str = "- Package: ";
 
-/// The approval or rejection record: the [`Marker::Decision`] lines, the ruling with the
-/// approver and time, the package's URL and digest line, the binding list right after the digest
+/// The approval or rejection record: the [`Marker::Decision`] lines, the [`DecisionLine`] of a
+/// person's decision, the ruling with the approver and time in a sentence, the package's URL and digest line, the binding list right after the digest
 /// line as [`binding_list`] renders it, nothing for none, and the note.
 pub fn record(record: &Record<'_>) -> String {
     let marker = Marker::Decision {
@@ -270,9 +436,16 @@ pub fn record(record: &Record<'_>) -> String {
         ruling: record.ruling,
         answer: record.answer,
     };
+    let line = DecisionLine {
+        ruling: record.ruling,
+        by: record.approver.0.clone(),
+        at: record.time.to_owned(),
+        policy: None,
+    };
     format!(
-        "{}\n**{} {}** by {} at {}.\n\n{PACKAGE_LINE}{}\n- {}\n{}\n{}",
+        "{}{}\n**{} {}** by {} at {}.\n\n{PACKAGE_LINE}{}\n- {}\n{}\n{}",
         marker.lines(),
+        line.line(),
         record.kind.label(),
         record.ruling.word(),
         span(&record.approver.0),
@@ -284,12 +457,22 @@ pub fn record(record: &Record<'_>) -> String {
     )
 }
 
-/// Who decided the decision record `body` and when, as [`record`] wrote them; nothing when it is
-/// no decision record or its decision line does not read.
+/// The person who decided the decision record `body` and when; nothing when it is no decision
+/// record, or it was decided under a policy.
+///
+/// Both come from the record's [`DecisionLine`], and an unusable one gives nothing. Only a record
+/// without the line, posted before records carried it, is read by its sentence.
 pub fn decided_by(body: &str) -> Option<(Login, String)> {
     let Marker::Decision { kind, ruling, .. } = read(body)? else {
         return None;
     };
+    match decision_line(body) {
+        Decided::Read(line) => {
+            return line.policy.is_none().then_some((Login(line.by), line.at));
+        }
+        Decided::Unusable => return None,
+        Decided::Absent => {}
+    }
     let opening = format!("**{} {}** by `", kind.label(), ruling.word());
     let text = body.replace("\r\n", "\n");
     let line = text
@@ -379,6 +562,32 @@ pub fn bound(body: &str) -> Option<Bound> {
 
 /// The answer to a command that is not carried out: `Not done: ` and the reason.
 pub fn refusal(answer: u64, reason: &str) -> String {
+    format!(
+        "{}\nNot done: {}\n",
+        Marker::Answer(answer).lines(),
+        span(reason)
+    )
+}
+
+/// The [`refusal`] of a reason that code reads back, with the [`RefusalLine`] holding the reason's
+/// `name` right after the marker.
+pub fn named_refusal(answer: u64, name: &str, reason: &str) -> String {
+    let line = RefusalLine {
+        reasons: vec![name.to_owned()],
+        missing: Vec::new(),
+    };
+    format!(
+        "{}{}\nNot done: {}\n",
+        Marker::Answer(answer).lines(),
+        line.line(),
+        span(reason)
+    )
+}
+
+/// The text of a [`named_refusal`] posted before it carried a [`RefusalLine`]. It is a fixed copy
+/// of comments that exist, not of what is posted now: a change of wording belongs in
+/// [`named_refusal`], never here.
+pub fn old_refusal(answer: u64, reason: &str) -> String {
     format!(
         "{}\nNot done: {}\n",
         Marker::Answer(answer).lines(),
@@ -522,9 +731,26 @@ pub fn merge_ready_head(body: &str) -> Option<RevId> {
     )
 }
 
-/// The merge refusal at `head`: one line per reason; nothing when `head` is not 40 or 64
-/// lowercase hexadecimal characters, so the marker line carries no text but the head.
-pub fn merge_refused(head: &RevId, reasons: &[&str]) -> Option<String> {
+/// The merge refusal at `head`: the `line` that code compares, then one line per reason of
+/// `reasons`, for people; nothing when `head` is not 40 or 64 lowercase hexadecimal characters, so
+/// the marker line carries no text but the head.
+pub fn merge_refused(head: &RevId, line: &RefusalLine, reasons: &[&str]) -> Option<String> {
+    if !is_head(head) {
+        return None;
+    }
+    let mut out = Marker::MergeRefused(head.clone()).lines();
+    out.push_str(&line.line());
+    out.push_str(&format!("\nNot merged at head {}:\n\n", span(&head.0)));
+    for reason in reasons {
+        out.push_str(&format!("- {}\n", span(reason)));
+    }
+    Some(out)
+}
+
+/// The text of a [`merge_refused`] posted before it carried a [`RefusalLine`]; nothing for a head
+/// it refuses. Like [`old_refusal`], it is a fixed copy of comments that exist: a change of
+/// wording belongs in [`merge_refused`], never here.
+pub fn old_merge_refusal(head: &RevId, reasons: &[&str]) -> Option<String> {
     if !is_head(head) {
         return None;
     }

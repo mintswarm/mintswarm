@@ -16,9 +16,11 @@ use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::markdown::scan_fences;
 use mintswarm_rules::render::commands;
 use mintswarm_rules::render::decision::{
-    ArtifactDecision, Bound, Marker, PENDING_DECISION, Record, Ruling, agrees, answer_of, bound,
-    decide_artifact, decide_shadow, decided_by, help, hint, merge_ready, merge_ready_head,
-    merge_refused, pr_hint, read, record, refusal, set_back, shadow_line,
+    ArtifactDecision, Bound, Decided, DecisionLine, JUDGED_POLICY, Marker, PENDING_DECISION,
+    Record, RefusalLine, Ruling, agrees, answer_of, bound, decide_artifact, decide_shadow,
+    decided_by, decision_line, help, hint, merge_ready, merge_ready_head, merge_refused,
+    named_refusal, old_merge_refusal, old_refusal, pr_hint, read, record, refusal, refusal_line,
+    set_back, shadow_line,
 };
 use serde_json::Value;
 
@@ -93,6 +95,43 @@ fn check(name: &str, conclusion: Option<&str>) -> CheckState {
     }
 }
 
+/// A refusal's stable line for the reasons named `reasons`.
+fn refused_for(reasons: &[&str], missing: &[&str]) -> RefusalLine {
+    let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    RefusalLine {
+        reasons: owned(reasons),
+        missing: owned(missing),
+    }
+}
+
+/// The merge refusal at `head` for the one reason `Draft`, worded as `dirty`.
+fn refused_at(head: &RevId) -> Option<String> {
+    merge_refused(head, &refused_for(&["Draft"], &[]), &["dirty"])
+}
+
+/// The `- Package:` line of a record.
+fn package_line(body: &str) -> Option<&str> {
+    body.lines().find(|line| line.starts_with("- Package: "))
+}
+
+/// `body` with its ruling sentence, the line that opens with `**`, reworded.
+fn reworded(body: &str) -> String {
+    let mut found = 0;
+    let lines: Vec<&str> = body
+        .split('\n')
+        .map(|line| {
+            if line.starts_with("**") {
+                found += 1;
+                "Someone settled this; see below."
+            } else {
+                line
+            }
+        })
+        .collect();
+    assert_eq!(found, 1, "{body}");
+    lines.join("\n")
+}
+
 /// The first `n` lines of `body`, each with its LF.
 fn opening(body: &str, n: usize) -> String {
     body.split_inclusive('\n').take(n).collect()
@@ -141,7 +180,7 @@ fn other_bodies() -> Vec<(String, Marker, String)> {
     ];
     for head in [HEAD40.to_owned(), h64] {
         bodies.push((
-            merge_refused(&RevId(head.clone()), &["dirty"]).expect("a head"),
+            refused_at(&RevId(head.clone())).expect("a head"),
             Marker::MergeRefused(RevId(head.clone())),
             format!("<!-- mintswarm: merge refused {head} -->\n"),
         ));
@@ -193,13 +232,24 @@ fn every_record_renders_its_first_lines_and_parses_back() {
 fn record_fields_follow_the_markers() {
     let body = decision_record(PackageKind::Design, Ruling::Rejected, Some(7), "");
     assert_eq!(
-        body,
-        format!(
-            "<!-- mintswarm: design rejected -->\n{STEER}\n<!-- mintswarm: answer 7 -->\n\n\
-             **Design rejected** by `zmij` at `2026-11-26T10:00:00Z`.\n\n\
-             - Package: https://github.com/o/r/issues/5#issuecomment-77\n\
-             - Design sha256: {SHA256}\n\nNote: none.\n"
-        )
+        read(&body),
+        Some(Marker::Decision {
+            kind: PackageKind::Design,
+            ruling: Ruling::Rejected,
+            answer: Some(7),
+        })
+    );
+    assert_eq!(decision_line(&body), by_zmij(Ruling::Rejected, None));
+    assert_eq!(
+        package_line(&body),
+        Some("- Package: https://github.com/o/r/issues/5#issuecomment-77")
+    );
+    assert_eq!(
+        bound(&body),
+        Some(Bound::DigestOnly {
+            kind: ArtefactKind::Design,
+            sha256: SHA256.to_owned(),
+        })
     );
     let noted = decision_record(
         PackageKind::Plan,
@@ -220,9 +270,234 @@ fn a_record_reads_back_who_decided_and_when() {
         let decided = Some((login("zmij"), "2026-11-26T10:00:00Z".to_owned()));
         assert_eq!(decided_by(&body), decided);
         assert_eq!(decided_by(&body.replace('\n', "\r\n")), decided);
-        assert_eq!(decided_by(&body.replace("` at `", "`, `")), None);
+        assert_eq!(decided_by(&reworded(&body)), decided);
+        // Without its line the record is read by its sentence, as one posted before the line was.
+        let old = without_line(&body);
+        assert_eq!(decision_line(&old), Decided::Absent);
+        assert_eq!(decided_by(&old), decided);
+        assert_eq!(decided_by(&old.replace('\n', "\r\n")), decided);
+        assert_eq!(decided_by(&old.replace("` at `", "`, `")), None);
     }
     assert_eq!(decided_by(&refusal(7, "no package")), None);
+}
+
+/// What opens a decision record's stable line.
+const DECIDED_OPEN: &str = "<!-- mintswarm: decided ";
+
+/// The line read from a decision by `zmij` at the time [`decision_record`] uses.
+fn by_zmij(ruling: Ruling, policy: Option<&str>) -> Decided {
+    Decided::Read(DecisionLine {
+        ruling,
+        by: "zmij".to_owned(),
+        at: "2026-11-26T10:00:00Z".to_owned(),
+        policy: policy.map(str::to_owned),
+    })
+}
+
+/// `body` without its stable line, as it was posted before records carried it.
+fn without_line(body: &str) -> String {
+    let kept: String = body
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with(DECIDED_OPEN))
+        .collect();
+    assert_ne!(kept, body);
+    kept
+}
+
+/// `body` with its stable line replaced by `line`.
+fn with_line(body: &str, line: &str) -> String {
+    let mut lines: Vec<&str> = body.split('\n').collect();
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with(DECIDED_OPEN))
+        .expect("a stable line");
+    lines[at] = line;
+    lines.join("\n")
+}
+
+#[test]
+fn every_record_carries_its_stable_line() {
+    for kind in PackageKind::ALL {
+        for ruling in Ruling::ALL {
+            for answer in [None, Some(7)] {
+                let body = decision_record(kind, ruling, answer, "a note");
+                let place = if answer.is_some() { 3 } else { 2 };
+                assert_eq!(
+                    body.lines().nth(place),
+                    Some(
+                        format!(
+                            "{DECIDED_OPEN}{{\"ruling\":\"{}\",\"by\":\"zmij\",\
+                             \"at\":\"2026-11-26T10:00:00Z\",\"policy\":null}} -->",
+                            ruling.word()
+                        )
+                        .as_str()
+                    )
+                );
+                let read = by_zmij(ruling, None);
+                assert_eq!(decision_line(&body), read);
+                assert_eq!(decision_line(&body.replace('\n', "\r\n")), read);
+                assert_eq!(decision_line(&reworded(&body)), read);
+            }
+        }
+    }
+}
+
+/// The lines that open as a stable line of an approval and do not read. The session's self-test
+/// runs the same lines through its two readers (`BAD_DECIDED_LINES` in
+/// `.claude/skills/msw-judged-land/selftest.py`).
+const BAD_LINES: [&str; 12] = [
+    // Broken JSON, an array, and no closing.
+    r#"<!-- mintswarm: decided {"ruling":"approved","by":"zmij" -->"#,
+    r#"<!-- mintswarm: decided ["approved","zmij","2026-11-26T10:00:00Z",null] -->"#,
+    r#"<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null}"#,
+    // `by` missing and empty, `at` a number, and `ruling` missing.
+    r#"<!-- mintswarm: decided {"ruling":"approved","at":"2026-11-26T10:00:00Z","policy":null} -->"#,
+    r#"<!-- mintswarm: decided {"ruling":"approved","by":"","at":"2026-11-26T10:00:00Z","policy":null} -->"#,
+    r#"<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":20261126,"policy":null} -->"#,
+    r#"<!-- mintswarm: decided {"by":"zmij","at":"2026-11-26T10:00:00Z","policy":null} -->"#,
+    // `policy` missing, empty, a number and false.
+    r#"<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z"} -->"#,
+    r#"<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":""} -->"#,
+    r#"<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":80} -->"#,
+    r#"<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":false} -->"#,
+    // Another ruling than the marker's.
+    r#"<!-- mintswarm: decided {"ruling":"rejected","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null} -->"#,
+];
+
+#[test]
+fn a_line_that_does_not_read_is_unusable_whatever_the_sentence_says() {
+    for answer in [None, Some(7)] {
+        let body = decision_record(PackageKind::Plan, Ruling::Approved, answer, "");
+        for line in BAD_LINES {
+            let bad = with_line(&body, line);
+            assert_eq!(decision_line(&bad), Decided::Unusable, "{line}");
+            assert_eq!(decided_by(&bad), None, "{line}");
+        }
+    }
+}
+
+#[test]
+fn a_decision_under_a_policy_is_no_persons() {
+    for ruling in Ruling::ALL {
+        for policy in [JUDGED_POLICY, "another"] {
+            let body = decision_record(PackageKind::Plan, ruling, None, "");
+            let line = DecisionLine {
+                ruling,
+                by: "zmij".to_owned(),
+                at: "2026-11-26T10:00:00Z".to_owned(),
+                policy: Some(policy.to_owned()),
+            };
+            let judged = with_line(&body, line.line().trim_end());
+            assert_eq!(decision_line(&judged), by_zmij(ruling, Some(policy)));
+            assert_eq!(decided_by(&judged), None, "{policy}");
+        }
+    }
+}
+
+#[test]
+fn a_line_outside_its_place_is_absent() {
+    let other = DecisionLine {
+        ruling: Ruling::Approved,
+        by: "someone".to_owned(),
+        at: "2026-01-01T00:00:00Z".to_owned(),
+        policy: None,
+    }
+    .line();
+    let noted = decision_record(PackageKind::Plan, Ruling::Approved, Some(7), &other);
+    assert_eq!(decision_line(&noted), by_zmij(Ruling::Approved, None));
+    let old = without_line(&decision_record(
+        PackageKind::Plan,
+        Ruling::Approved,
+        Some(7),
+        "",
+    ));
+    for body in [
+        format!("{old}{other}"),
+        old.replacen("\n\n", &format!("\n\n{other}"), 1),
+    ] {
+        assert_eq!(decision_line(&body), Decided::Absent, "{body}");
+        assert_eq!(
+            decided_by(&body),
+            Some((login("zmij"), "2026-11-26T10:00:00Z".to_owned()))
+        );
+    }
+    assert_eq!(decision_line(&other), Decided::Absent);
+}
+
+#[test]
+fn hostile_values_stay_inside_their_line() {
+    let hostile = "@evil --> `x` \"q\" \\ \n<!-- mintswarm: steer -->";
+    let line = DecisionLine {
+        ruling: Ruling::Approved,
+        by: hostile.to_owned(),
+        at: hostile.to_owned(),
+        policy: Some(hostile.to_owned()),
+    };
+    let names = refused_for(&[hostile], &[hostile, "gates"]);
+    for text in [line.line(), names.line()] {
+        assert_eq!(text.matches('\n').count(), 1, "{text}");
+        assert_eq!(text.matches("-->").count(), 1, "{text}");
+        assert_eq!(text.matches("<!--").count(), 1, "{text}");
+        assert!(!text.contains('@'), "{text}");
+    }
+    let body = decision_record(PackageKind::Plan, Ruling::Approved, None, "");
+    assert_eq!(
+        decision_line(&with_line(&body, line.line().trim_end())),
+        Decided::Read(line)
+    );
+    let refused = merge_refused(&RevId(HEAD40.to_owned()), &names, &["dirty"]).expect("a head");
+    assert_eq!(refusal_line(&refused), Some(names));
+}
+
+#[test]
+fn refusals_carry_and_give_back_their_stable_line() {
+    let head = RevId(HEAD40.to_owned());
+    let line = refused_for(&["NoRequiredCiCheck", "Draft"], &["gates", "lint"]);
+    let merge = merge_refused(&head, &line, &["a", "b"]).expect("a head");
+    assert_eq!(
+        merge.lines().nth(1),
+        Some(
+            "<!-- mintswarm: refused {\"reasons\":[\"NoRequiredCiCheck\",\"Draft\"],\
+             \"missing\":[\"gates\",\"lint\"]} -->"
+        )
+    );
+    let named = named_refusal(5, "NoOwner", "no owner");
+    assert_eq!(answer_of(&named), Some(5));
+    for (body, line) in [(merge, line), (named, refused_for(&["NoOwner"], &[]))] {
+        assert_eq!(refusal_line(&body), Some(line.clone()));
+        assert_eq!(refusal_line(&body.replace('\n', "\r\n")), Some(line));
+    }
+    // A refusal without the line, the old texts, and a line under another marker.
+    let stray = refused_for(&["NoOwner"], &[]).line();
+    for body in [
+        refusal(5, "not the owner"),
+        old_refusal(5, "no owner"),
+        old_merge_refusal(&head, &["a"]).expect("a head"),
+        format!("{}\n{stray}", refusal(5, "not the owner").trim_end()),
+        format!("<!-- mintswarm: merge ready -->\n{stray}"),
+        stray,
+    ] {
+        assert_eq!(refusal_line(&body), None, "{body}");
+    }
+    assert_eq!(old_merge_refusal(&RevId("x".to_owned()), &["a"]), None);
+}
+
+#[test]
+fn the_old_refusal_texts_are_the_ones_posted_before_the_line() {
+    assert_eq!(
+        old_refusal(5, "no owner"),
+        "<!-- mintswarm: answer 5 -->\n\nNot done: `no owner`\n"
+    );
+    assert_eq!(
+        old_merge_refusal(
+            &RevId(HEAD40.to_owned()),
+            &["dirty", "a review thread is unresolved"]
+        ),
+        Some(format!(
+            "<!-- mintswarm: merge refused {HEAD40} -->\n\nNot merged at head `{HEAD40}`:\n\n\
+             - `dirty`\n- `a review thread is unresolved`\n"
+        ))
+    );
 }
 
 #[test]
@@ -292,7 +567,7 @@ fn hostile_notes_stay_inert() {
             entries: &entries(),
             note: &note,
         });
-        let markers = if answer.is_some() { 3 } else { 2 };
+        let markers = if answer.is_some() { 4 } else { 3 };
         assert_eq!(
             read(&body),
             Some(Marker::Decision {
@@ -315,10 +590,16 @@ fn hostile_notes_stay_inert() {
     let hostile = "@zmij `x` <!-- mintswarm: steer -->\n<!-- mintswarm: answer 2 -->";
     let mut reasons: Vec<(String, usize)> = vec![
         (refusal(1, hostile), 1),
+        (named_refusal(3, hostile, hostile), 2),
         (set_back(2, hostile), 1),
         (
-            merge_refused(&RevId(HEAD40.to_owned()), &[hostile, hostile]).expect("a head"),
-            1,
+            merge_refused(
+                &RevId(HEAD40.to_owned()),
+                &refused_for(&[hostile], &[hostile]),
+                &[hostile, hostile],
+            )
+            .expect("a head"),
+            2,
         ),
         (
             merge_ready(
@@ -334,7 +615,7 @@ fn hostile_notes_stay_inert() {
             1,
         ),
     ];
-    let ready = &reasons[3].0;
+    let ready = &reasons[4].0;
     assert_eq!(
         ready.lines().filter(|line| *line == "</details>").count(),
         1,
@@ -392,7 +673,7 @@ fn pr_bodies_carry_no_steer_line() {
             &[check("gates-matrix", Some("success"))],
         )
         .expect("a head"),
-        merge_refused(&head, &["dirty", "checks pending"]).expect("a head"),
+        refused_at(&head).expect("a head"),
         pr_hint(5, FILES_URL),
     ] {
         assert!(!body.split('\n').any(|line| line == STEER), "{body}");
@@ -431,13 +712,11 @@ fn merge_records_list_reviews_checks_and_reasons() {
         )
     );
     assert_eq!(merge_ready_head(&checks_only), Some(head.clone()));
-    assert_eq!(
-        merge_refused(&head, &["dirty", "a review thread is unresolved"]),
-        Some(format!(
-            "<!-- mintswarm: merge refused {HEAD40} -->\n\nNot merged at head `{HEAD40}`:\n\n\
-             - `dirty`\n- `a review thread is unresolved`\n"
-        ))
-    );
+    let line = refused_for(&["Draft", "UnresolvedThreads"], &[]);
+    let refused =
+        merge_refused(&head, &line, &["dirty", "a review thread is unresolved"]).expect("a head");
+    assert_eq!(read(&refused), Some(Marker::MergeRefused(head)));
+    assert_eq!(refusal_line(&refused), Some(line));
 }
 
 #[test]
@@ -459,7 +738,7 @@ fn merge_ready_head_reads_the_record_back() {
             merge_ready_head(&body.replace('\n', "\r\n")),
             Some(head.clone())
         );
-        let refused = merge_refused(&head, &["dirty"]).expect("a head");
+        let refused = refused_at(&head).expect("a head");
         assert_eq!(merge_ready_head(&refused), None);
     }
     for body in [
@@ -498,12 +777,12 @@ fn merge_records_refuse_a_head_read_would_not_take_back() {
     for head in bad {
         let head = RevId(head);
         assert_eq!(merge_ready(&head, &[review("zmij")], &[]), None, "{head:?}");
-        assert_eq!(merge_refused(&head, &["dirty"]), None, "{head:?}");
+        assert_eq!(refused_at(&head), None, "{head:?}");
     }
     for head in [HEAD40.to_owned(), head64()] {
         let head = RevId(head);
         assert!(merge_ready(&head, &[], &[]).is_some(), "{head:?}");
-        assert!(merge_refused(&head, &[]).is_some(), "{head:?}");
+        assert!(refused_at(&head).is_some(), "{head:?}");
     }
 }
 
@@ -748,7 +1027,7 @@ fn a_record_gives_its_binding_list_back() {
         assert_eq!(bound(&body), Some(Bound::Listed(entries.clone())));
         assert_eq!(bound(&body.replace('\n', "\r\n")), bound(&body));
         assert_eq!(bound(&body).and_then(|b| b.decision_number()), Some(3));
-        assert_inert(&body, if answer.is_some() { 3 } else { 2 });
+        assert_inert(&body, if answer.is_some() { 4 } else { 3 });
     }
 }
 
@@ -857,6 +1136,17 @@ fn the_fixture_record_is_what_record_renders() {
         entries: &entries,
         note: &note,
     });
-    assert_eq!(body, fixture::RECORD);
+    // What code reads, never the wording: an edit of the sentence needs no change to the fixture.
+    assert_eq!(read(&body), read(fixture::RECORD));
+    assert_eq!(
+        body.lines().find(|line| line.starts_with(DECIDED_OPEN)),
+        fixture::RECORD
+            .lines()
+            .find(|line| line.starts_with(DECIDED_OPEN))
+    );
+    assert_eq!(decision_line(&body), decision_line(fixture::RECORD));
+    assert!(matches!(decision_line(&body), Decided::Read(_)), "{body}");
+    assert_eq!(package_line(&body), package_line(fixture::RECORD));
+    assert_eq!(bound(fixture::RECORD), bound(&body));
     assert_eq!(bound(&body), Some(Bound::Listed(entries)));
 }

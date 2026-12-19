@@ -228,8 +228,11 @@ pub enum Reason {
 
 impl Reason {
     /// The reason as one short sentence without a closing full stop: the text a merge refusal
-    /// lists (followed by the missing names for [`Reason::NoRequiredCiCheck`]), and so the key
-    /// of the reason set it was posted for.
+    /// lists (followed by the missing names for [`Reason::NoRequiredCiCheck`]).
+    ///
+    /// These texts are fixed. A refusal posted before refusals carried a stable line is recognised
+    /// by them, so an edit here would make it count as another refusal. Change what a refusal says
+    /// where it is rendered, keyed by the reason's name.
     pub fn summary(self) -> &'static str {
         match self {
             Reason::NoLinkedIssue => "the branch links no issue",

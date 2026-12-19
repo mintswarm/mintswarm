@@ -1,6 +1,7 @@
 <!-- mintswarm: plan approved -->
 <!-- mintswarm: steer -->
 <!-- mintswarm: answer 71 -->
+<!-- mintswarm: decided {"ruling":"approved","by":"maintainer","at":"2026-12-08T10:00:00Z","policy":null} -->
 
 **Plan approved** by `maintainer` at `2026-12-08T10:00:00Z`.
 

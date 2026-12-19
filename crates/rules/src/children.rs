@@ -30,11 +30,15 @@ use std::fmt;
 use mintswarm_domain::tracker::IssueType;
 use mintswarm_domain::{ChildKind, DecompositionChild, KindFrontmatter};
 
+use crate::command::PackageKind;
 use crate::decomposition_floor::{NO_CHILDREN, NOT_A_DECOMPOSITION};
 use crate::frontmatter;
 use crate::markdown::{document_lines, headings_to, py_strip, section};
 use crate::py::repr_str;
-use crate::render::decision::{Marker, read};
+use crate::render::decision::{
+    Decided, DecisionLine, JUDGED_POLICY, Marker, Ruling, decision_line, read,
+};
+use crate::render::span;
 
 /// The placeholder a component label pattern holds once.
 pub const COMPONENT_PLACEHOLDER: &str = "{name}";
@@ -420,19 +424,52 @@ pub fn filed_key(parent: u64, body: &str) -> Option<&str> {
     (!key.is_empty() && !key.contains('`')).then_some(key)
 }
 
+/// The ruling of `line` on a `kind`, with who decided and when, as a child's key line says it.
+fn ruling_sentence(kind: PackageKind, line: &DecisionLine) -> String {
+    format!(
+        "**{} {}** by {} at {}",
+        kind.label(),
+        line.ruling.word(),
+        span(&line.by),
+        span(&line.at)
+    )
+}
+
 /// The sentence a child's key line carries about the approval, read from the decision record
 /// `record_body` at `record_url`; `None` when the body is no decision record.
+///
+/// The record's [`DecisionLine`] is read first, and a line that is unusable gives nothing. An
+/// approval under [`JUDGED_POLICY`] gives its ruling sentence, composed from the line, with the
+/// record's URL, whatever else the record names; a rejection under it, and any other policy, give
+/// nothing. A person's decision, and a record posted before records carried the line, are read as
+/// follows.
 ///
 /// A record that names the approving comment gives `The maintainer approved the decomposition
 /// (<url>).`: the comment its `<!-- mintswarm: answer ID -->` line answers, at `record_url` with
 /// its fragment made `#issuecomment-ID`, or, in an earlier record format, the URL its
-/// `> Approved on the tracker: <url>` line names. Any other record gives its ruling sentence, the
-/// first line after its marker lines that is not blank, with its closing full stop replaced by
-/// ` (<record_url>).`, or ` (<record_url>).` added when it has none.
+/// `> Approved on the tracker: <url>` line names. Any other record gives its ruling sentence with
+/// ` (<record_url>).` after it: composed from the line or, in a record without one, the first line
+/// after its marker lines that is not blank, less its closing full stop.
 pub fn approval_sentence(record_body: &str, record_url: &str) -> Option<String> {
-    let Marker::Decision { answer, .. } = read(record_body)? else {
+    let Marker::Decision { kind, answer, .. } = read(record_body)? else {
         return None;
     };
+    let line = match decision_line(record_body) {
+        Decided::Unusable => return None,
+        Decided::Absent => None,
+        Decided::Read(line) => Some(line),
+    };
+    if let Some(line) = &line
+        && let Some(policy) = &line.policy
+    {
+        let judged = policy == JUDGED_POLICY && line.ruling == Ruling::Approved;
+        return judged.then(|| {
+            format!(
+                "{} under the maintainer's standing {JUDGED_POLICY} policy ({record_url}).",
+                ruling_sentence(kind, line)
+            )
+        });
+    }
     let text = record_body.replace("\r\n", "\n");
     let lines: Vec<&str> = text.split('\n').map(py_strip).collect();
     let comment = match answer {
@@ -448,6 +485,9 @@ pub fn approval_sentence(record_body: &str, record_url: &str) -> Option<String> 
     };
     if let Some(url) = comment {
         return Some(format!("{MAINTAINER_APPROVED} ({url})."));
+    }
+    if let Some(line) = &line {
+        return Some(format!("{} ({record_url}).", ruling_sentence(kind, line)));
     }
     let ruling = lines
         .iter()
