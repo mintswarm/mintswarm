@@ -13,7 +13,7 @@ The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](co
 - [`crates/transcode/`](../../crates/transcode/): `mintswarm-transcode`, which serves a tonic `Routes` as gRPC and as HTTP JSON on one port, and builds the OpenAPI document.
 - [`crates/server/src/serve.rs`](../../crates/server/src/serve.rs): `ApiListener`, `api_services` and `serve_api`, which build the services and the routes and serve them through the transcoder.
 - [`crates/server/src/control_api.rs`](../../crates/server/src/control_api.rs): the API's title and version, and the OpenAPI document that `mintswarm-server check --openapi` writes and checks.
-- [`crates/cli/`](../../crates/cli/): the `mintswarm` CLI, a client of `ObserveService` that links only `mintswarm-proto`; see [The CLI](#the-cli).
+- [`crates/cli/`](../../crates/cli/): the `mintswarm` CLI, a client of `ObserveService` and `IntakeService` that links only `mintswarm-proto`; see [The CLI](#the-cli).
 
 ## The services
 
@@ -146,7 +146,7 @@ A release's `result` is one of `published`, a `Published` with exactly one of `a
 The `actions` table, from the migration `20261214195034_actions`, holds one row per committed write: an acknowledgement that granted a lease, a release that failed the job, a `DraftTicket` that stored or changed a ticket draft, or a `SubmitTicket` that filed one. It is written in the same transaction as that effect, under the job queue's lock, so a write that rolls back records none. A row holds:
 
 - `identity`, the caller's session, `session:<uuid>`, until [#1654](https://github.com/mintswarm/mintswarm/issues/1654) authenticates callers;
-- `client`, the `x-mintswarm-client` header, `console-mcp` from the console MCP, NULL when the call names none;
+- `client`, the `x-mintswarm-client` header, `console-mcp` from the console MCP, `cli` from the CLI, NULL when the call names none;
 - `request_id`, `rpc`, the full method name such as `/mintswarm.control.v1.ControlService/AcknowledgeDirective`, and `target`, what the write changes: the job's id for a directive, the project's name `projects/{project}` for a draft's create, and the draft's name `projects/{project}/ticketDrafts/{draft}` for its update and its submit;
 - `recorded_at`, the plane's clock;
 - `answer`, the encoded protobuf answer.
@@ -371,7 +371,7 @@ The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the 
 
 ## The CLI
 
-`mintswarm`, built from `crates/cli`, is the client people run to read the factory. It is neither `mintswarm-server` nor `mintswarm-runner`, and links no workspace crate but `mintswarm-proto`. Each command makes one `ObserveService` call over gRPC.
+`mintswarm`, built from `crates/cli`, is the client people run to read the factory and to draft, check, search for and file tickets. It is neither `mintswarm-server` nor `mintswarm-runner`, and links no workspace crate but `mintswarm-proto`. Each command makes one `ObserveService` or `IntakeService` call over gRPC. The `tickets` commands send `x-mintswarm-client: cli`.
 
 - **Config.** A TOML file at `--config PATH`, else `$XDG_CONFIG_HOME/mintswarm/cli.toml`, else `$HOME/.config/mintswarm/cli.toml`. A default path that does not exist reads as empty; a `--config` file that does not exist is an error. Unknown keys are refused. Its keys:
   - `address`: the API listener, an `http` URI, `http://127.0.0.1:8788` by default. Any other scheme, `https` included, and a bare `host:port` are refused.
@@ -389,18 +389,29 @@ The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the 
 | `jobs list` | `ListJobs` | `project` |
 | `jobs get ID` | `GetJob` | `job` |
 | `runs list [--item N]` | `ListStageRuns` | `project`, `item` |
+| `tickets draft [--draft NAME --etag E] [content flags]` | `DraftTicket` | `parent` or `name` and `etag`, the content, `session`, `request_id` |
+| `tickets validate NAME` | `ValidateTicket` | `name` |
+| `tickets search [QUERY] [--kind K]... [--state S]... [--open[=BOOL]] [--component C]...` | `SearchTickets` | `parent`, `query`, `kinds`, `states`, `open`, `components` |
+| `tickets submit NAME --etag E` | `SubmitTicket` | `name`, `etag`, `session`, `request_id` |
 
-Every list also takes `--page-size N` and `--page-token T`. `--waiting` and `--linked` alone mean `true`, `=false` means `false`, and leaving them out leaves the filter unset.
+Every list, `tickets search` included, also takes `--page-size N` and `--page-token T`. `--waiting`, `--linked` and `--open` alone mean `true`, `=false` means `false`, and leaving them out leaves the filter unset.
+
+NAME is the draft's full resource name, `projects/{project}/ticketDrafts/{draft}`, as the answer prints it. The content flags of `tickets draft` are `--kind`, `--title`, `--problem`, `--suggested-approach`, `--non-goals`, `--parent-issue N` and `--mintswarm-label`, and the repeatable `--criterion`, `--component`, `--blocked-by N` and `--label`. `tickets search --kind` takes `design`, `plan`, `implementation`, `goal` or `idea`. An update replaces the whole content, so a flag left out clears its field. The writes, `tickets draft` and `tickets submit`, send `--session UUID` and `--request-id UUID`, each a fresh UUIDv7 when unset. The CLI does not retry by itself:
+
+- After `UNAVAILABLE` or `UNREACHABLE`, the same command is sent again with the printed `--session` and `--request-id`, and the same `etag` and content. That replays the stored answer, or resumes a submit it began.
+- After `TRACKER_FAILED` or `DATABASE_FAILED`, the same command with the same ids is sent again once the cause is fixed.
+- `tickets validate NAME` shows the draft's `state`. A draft back in `TICKET_DRAFT_STATE_DRAFT` is changed and submitted with its new `etag`.
+- After `FAILED_PRECONDITION TICKET_INVALID`, the findings come from `tickets validate NAME`.
 
 - **Output.** The answer goes to stdout as ProtoJSON, as the HTTP route writes it, with default values written, pretty-printed. One call gives one page: the next page is asked for with the answer's `nextPageToken`.
-- **Errors.** A failure writes nothing on stdout and one line on stderr, `mintswarm: CLASS: message`, and exits with its class's code:
+- **Errors.** A failure writes nothing on stdout and one line on stderr, `mintswarm: CLASS: message`, and exits with its class's code. A failed `tickets draft` or `tickets submit` ends its line with ` [session S request_id R]`, the ids it sent, on every failure after the command line and config are read: `UNREACHABLE`, an RPC refusal and `INTERNAL`. It never does on `USAGE` or `CONFIG`.
 
 | Class | Exit | When |
 | --- | --- | --- |
 | the gRPC code, such as `NOT_FOUND`, then the `ErrorInfo` reason when there is one, such as `NOT_FOUND ITEM_NOT_FOUND` | 1 | the plane answered the call with an error, `UNAVAILABLE` included |
 | `INTERNAL` | 1 | the CLI could not write the answer |
 | `USAGE`, `CONFIG` | 2 | a bad command line or config; clap's own parse errors keep clap's output |
-| `UNREACHABLE` | 3 | nothing answered at `address`: the connect failed, within its 5-second connect timeout, or no answer came within `timeout` |
+| `UNREACHABLE` | 3 | nothing answered at `address`: the connect failed, within its 5-second connect timeout, or no answer came within `timeout`; a write may still have taken effect |
 
 ## Authentication
 
