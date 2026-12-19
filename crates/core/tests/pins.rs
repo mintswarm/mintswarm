@@ -1,21 +1,21 @@
 //! `pin_item` against the fake host: the bases and location commits it pins, the rows of the
-//! documents it reads and of the files the program references, absent optional documents and
-//! files, the blobs it stores, the compiled program of the pipeline definitions, a tracker
-//! mapping read back over the rows, and how its failures are classed, retried or refused.
-//! Only error classes and codes are checked.
+//! documents it reads and of the files the program references, absent optional documents and files,
+//! the blobs it stores, the compiled program of the pipeline definitions, a tracker mapping read
+//! back over the rows, what the hosted and the pinned reader list, and how its failures are classed,
+//! retried or refused. Only error classes and codes are checked.
 
 #![cfg(test)]
 
 use std::time::Duration;
 
 use mintswarm_config::{
-    LoadContextFromConfig, LocationKind, ProjectConfigError, STAGE_FILES, load_tracker_mapping,
-    parse_yaml,
+    LoadContextFromConfig, LocationKind, LocationReader, ProjectConfigError, STAGE_FILES,
+    load_tracker_mapping, parse_yaml,
 };
 use mintswarm_core::blob::{BlobStore, MemoryBlobs};
 use mintswarm_core::executor::pin::{failure, failure_body};
 use mintswarm_core::field_maps::PinnedLocations;
-use mintswarm_core::pins::{ConfigRow, ItemPins, pin_item};
+use mintswarm_core::pins::{ConfigRow, HostedLocations, ItemPins, pin_item};
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
 use mintswarm_core::testing::host::FakeHost;
 use mintswarm_core::testing::project::{parts, record};
@@ -213,9 +213,9 @@ async fn every_document_read_gets_a_row_with_location_path_commit_and_sha256() {
     let project = one_repo();
     let host = serve(&project, BASE_A);
     let (pins, _) = pinned(&project, &host).await;
-    // Four documents, two absent optional settings documents, three single files and the
-    // stage files.
-    assert_eq!(pins.rows.len(), 4 + 2 + 3 + STAGE_FILES.len());
+    // Four documents, three absent optional documents, three single files and the stage
+    // files.
+    assert_eq!(pins.rows.len(), 4 + 3 + 3 + STAGE_FILES.len());
     let row = |document: &str| {
         pins.rows
             .iter()
@@ -375,6 +375,137 @@ async fn absent_trust_and_repository_settings_get_rows_with_a_null_sha256() {
             "{document}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_ceiling_has_a_definitions_row_present_or_absent() {
+    const CEILING: &str = "deny:\n  shell: [\"rm\"]\n";
+    let project = one_repo();
+    let host = serve(&project, BASE_A);
+    let (pins, _) = pinned(&project, &host).await;
+    let expected = ConfigRow {
+        location: LocationKind::Definitions,
+        document: "ceiling.yaml".to_owned(),
+        path: repo_path(".mintswarm/ceiling.yaml"),
+        commit: RevId(BASE_A.to_owned()),
+        sha256: None,
+    };
+    assert_eq!(rows_at(&pins, ".mintswarm/ceiling.yaml"), [&expected]);
+
+    host.put_file("o/a", BASE_A, ".mintswarm/ceiling.yaml", CEILING);
+    let (pins, blobs) = pinned(&project, &host).await;
+    check_file(&pins, &blobs, "ceiling.yaml", CEILING).await;
+}
+
+fn repo_path(text: &str) -> RepoPath {
+    RepoPath(text.as_bytes().to_vec())
+}
+
+#[tokio::test]
+async fn the_hosted_reader_lists_the_files_under_a_directory() {
+    let project = one_repo();
+    let host = serve(&project, BASE_A);
+    for path in [
+        "permissions/implement/shell/b.yaml",
+        "permissions/a.yaml",
+        "permissions-old/c.yaml",
+    ] {
+        host.put_file("o/a", SETTINGS_HEAD, path, "x");
+    }
+    let reads = HostedLocations::new(&host);
+    let commit = RevId(SETTINGS_HEAD.to_owned());
+    let list = async |dir: RepoPath| reads.list(project.settings(), &commit, &dir).await;
+    assert_eq!(
+        list(repo_path("permissions")).await,
+        Ok(vec![
+            repo_path("permissions/a.yaml"),
+            repo_path("permissions/implement/shell/b.yaml")
+        ])
+    );
+    let root = list(repo_path("")).await.expect("the root lists");
+    assert!(root.contains(&repo_path("settings.yaml")), "{root:?}");
+    assert!(root.contains(&repo_path("permissions/a.yaml")), "{root:?}");
+    assert_eq!(list(repo_path("absent")).await, Ok(Vec::new()));
+    assert_eq!(
+        list(RepoPath(b"\xff".to_vec())).await,
+        Err(RepoReadError::InvalidPath)
+    );
+    assert!(reads.into_read().is_empty());
+}
+
+#[tokio::test]
+async fn the_pinned_reader_lists_the_settings_rows_under_a_directory() {
+    let row =
+        |location, document: &str, path: &str, commit: &str, sha256: Option<&str>| ConfigRow {
+            location,
+            document: document.to_owned(),
+            path: repo_path(path),
+            commit: RevId(commit.to_owned()),
+            sha256: sha256.map(str::to_owned),
+        };
+    let settings = LocationKind::Settings;
+    let rows = [
+        // Two documents split from one file share its path.
+        row(
+            settings,
+            "settings.yaml",
+            "f/config.yaml",
+            SETTINGS_HEAD,
+            Some("1"),
+        ),
+        row(
+            settings,
+            "trust.yaml",
+            "f/config.yaml",
+            SETTINGS_HEAD,
+            Some("1"),
+        ),
+        row(
+            settings,
+            "mappings/x.yaml",
+            "f/mappings/x.yaml",
+            SETTINGS_HEAD,
+            Some("2"),
+        ),
+        row(
+            settings,
+            "mappings/old.yaml",
+            "f/mappings/old.yaml",
+            OTHER_SETTINGS_HEAD,
+            Some("3"),
+        ),
+        row(
+            settings,
+            "repository-settings/a.yaml",
+            "f/repository-settings/a.yaml",
+            SETTINGS_HEAD,
+            None,
+        ),
+        row(settings, "b.yaml", "f2/b.yaml", SETTINGS_HEAD, Some("4")),
+        row(
+            LocationKind::Definitions,
+            "ceiling.yaml",
+            "f/ceiling.yaml",
+            SETTINGS_HEAD,
+            Some("5"),
+        ),
+    ];
+    let blobs = MemoryBlobs::new();
+    let reads = PinnedLocations::new(&rows, &blobs);
+    let project = one_repo();
+    let commit = RevId(SETTINGS_HEAD.to_owned());
+    let list = async |dir: &str| {
+        reads
+            .list(project.settings(), &commit, &repo_path(dir))
+            .await
+            .expect("the rows list")
+    };
+    assert_eq!(
+        list("f").await,
+        [repo_path("f/config.yaml"), repo_path("f/mappings/x.yaml")]
+    );
+    assert_eq!(list("").await.len(), 3);
+    assert!(list("absent").await.is_empty());
 }
 
 #[tokio::test]
@@ -542,7 +673,7 @@ async fn valid_definitions_store_the_program_under_its_sha256() {
     assert_eq!(pins.program, Some(expected.sha256()));
     // The pipeline document has a row and a blob, beside the rows of the configuration.
     check_file(&pins, &blobs, "pipelines/p.yaml", &text).await;
-    assert_eq!(pins.rows.len(), 4 + 2 + 3 + STAGE_FILES.len() + 1);
+    assert_eq!(pins.rows.len(), 4 + 3 + 3 + STAGE_FILES.len() + 1);
 }
 
 #[tokio::test]
@@ -651,7 +782,7 @@ async fn only_the_documents_and_the_referenced_files_are_read() {
     check_file(&pins, &blobs, "pipelines/p.yaml", &text).await;
     check_file(&pins, &blobs, "agents/w.md", fragment).await;
     assert!(rows_at(&pins, ".mintswarm/notes/big.bin").is_empty());
-    assert_eq!(pins.rows.len(), 4 + 2 + 3 + STAGE_FILES.len() + 2);
+    assert_eq!(pins.rows.len(), 4 + 3 + 3 + STAGE_FILES.len() + 2);
 
     // A referenced file that cannot be read fails the pin.
     host.fail_file(
@@ -680,7 +811,7 @@ async fn no_pipeline_definitions_pin_with_no_program() {
     );
     let (pins, blobs) = pinned(&project, &host).await;
     assert_eq!(pins.program, None);
-    assert_eq!(pins.rows.len(), 4 + 2 + 3 + STAGE_FILES.len());
+    assert_eq!(pins.rows.len(), 4 + 3 + 3 + STAGE_FILES.len());
     let readme = sha256_hex(b"# Pipelines\n");
     assert!(!blobs.contains(&readme).await.expect("the store answers"));
     let (plain, plain_blobs) = pinned(&project, &serve(&project, BASE_A)).await;
@@ -766,7 +897,7 @@ async fn a_referenced_stage_file_keeps_its_one_row() {
     let (pins, blobs) = pinned(&project, &host).await;
     check_file(&pins, &blobs, "stages/plan.md", PLAN_STAGE).await;
     // Only the pipeline document adds a row.
-    assert_eq!(pins.rows.len(), 4 + 2 + 3 + STAGE_FILES.len() + 1);
+    assert_eq!(pins.rows.len(), 4 + 3 + 3 + STAGE_FILES.len() + 1);
 }
 
 #[tokio::test]

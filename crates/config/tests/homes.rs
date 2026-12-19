@@ -1,8 +1,9 @@
 //! The home table and the typed documents name the same keys: for each document type, the leaf
 //! paths its derived JSON Schema gives are the rows of `HOMES` homed in that document, with
 //! `<stage>` expanded over every stage and the document's prefix taken off. Also the mapping
-//! scope, the trust and repository settings documents, the project-record home, misplaced keys
-//! named as written in both documents, and actions blocks named by their actions' homes.
+//! scope, the trust and repository settings documents, the ceiling and the tree homes, whose keys
+//! are refused in every document, the project-record home, misplaced keys named as written in both
+//! documents, and actions blocks named by their actions' homes.
 
 #![cfg(test)]
 
@@ -10,9 +11,10 @@ use std::collections::BTreeSet;
 
 use mintswarm_config::{
     DefinitionsDocument, DocumentKind, HOMES, HomeError, LocationKind, Lookup, MappingDocument,
-    RepositoryDocument, RepositorySettingsDocument, Scope, SettingsDocument, Stage, TrustDocument,
-    check_homes, home_of, leaf_paths, parse_yaml, split,
+    RepositoryDocument, RepositorySettingsDocument, Scope, SettingsDocument, Stage, TREE_HOMES,
+    TreeHome, TrustDocument, check_homes, home_of, leaf_paths, load_repo_config, parse_yaml, split,
 };
+use mintswarm_domain::permissions::Ceiling;
 use schemars::{JsonSchema, schema_for};
 use serde_json::Value;
 
@@ -144,6 +146,96 @@ fn repository_settings_document_matches_its_homes() {
     let (leaves, homes) = leaves_of::<RepositorySettingsDocument>(DocumentKind::RepositorySettings);
     assert_eq!(leaves, homes);
     assert_eq!(homes, BTreeSet::from(["actions".to_owned()]));
+}
+
+#[test]
+fn ceiling_document_matches_its_homes() {
+    let (leaves, homes) = leaves_of::<Ceiling>(DocumentKind::Ceiling);
+    assert_eq!(leaves, homes);
+    assert!(homes.contains("deny"), "{homes:?}");
+}
+
+#[test]
+fn ceiling_kind_is_the_seventh_at_the_definitions_location() {
+    let ceiling = DocumentKind::Ceiling;
+    assert_eq!(DocumentKind::ALL.len(), 7);
+    assert_eq!(DocumentKind::ALL.last(), Some(&ceiling));
+    assert_eq!(ceiling.template(), "ceiling.yaml");
+    assert_eq!(ceiling.location_kind(), LocationKind::Definitions);
+    assert_eq!(ceiling.scope(), Scope::Project);
+    assert_eq!(ceiling.prefix(), ["ceiling"]);
+    check_homes(&yaml("deny:\n  shell: [\"rm\"]\n"), ceiling).expect("deny is at home");
+}
+
+#[test]
+fn the_permission_tree_is_the_one_tree_home() {
+    assert_eq!(
+        TREE_HOMES,
+        [TreeHome {
+            key: "permissions",
+            location: LocationKind::Settings,
+            template: "permissions/<agent>/<capability>/<name>.yaml",
+        }]
+    );
+}
+
+/// The `ceiling` and `permissions` blocks every document refuses, whatever they hold: the text,
+/// the key, the home's name and its location.
+fn homed_blocks() -> Vec<(String, &'static str, &'static str, &'static str)> {
+    let homes = [
+        ("ceiling", "ceiling.yaml", "the definitions location"),
+        (
+            "permissions",
+            "permissions/<agent>/<capability>/<name>.yaml",
+            "the settings location",
+        ),
+    ];
+    let mut blocks = Vec::new();
+    for (key, home, location) in homes {
+        for value in ["{ deny: { shell: [\"rm\"] } }", "{ bogus: 1 }", "{}", "~"] {
+            blocks.push((format!("{key}: {value}\n"), key, home, location));
+        }
+    }
+    blocks
+}
+
+/// Checks that `error` is at `key` and names `home` at `location`.
+fn assert_names_home(error: &HomeError, key: &str, home: &str, location: &str, what: &str) {
+    let HomeError::Schema(error) = error else {
+        panic!("{what}: not a schema error: {error}");
+    };
+    assert_eq!(error.path(), key, "{what}");
+    let text = error.to_string();
+    assert!(text.contains(home) && text.contains(location), "{text}");
+}
+
+#[test]
+fn a_ceiling_or_permissions_key_in_any_document_names_its_home() {
+    for (text, key, home, location) in homed_blocks() {
+        for document in DocumentKind::ALL {
+            let what = format!("{text} in {document}");
+            let error = check_homes(&yaml(&text), document).expect_err(&what);
+            assert_names_home(&error, key, home, location, &what);
+        }
+    }
+}
+
+#[test]
+fn split_refuses_ceiling_and_permissions_blocks() {
+    for (text, key, home, location) in homed_blocks() {
+        let error = split(&yaml(&text), None).expect_err(&text);
+        assert_names_home(&error, key, home, location, &text);
+    }
+    let documents = split(&yaml("{}"), None).expect("an empty config splits");
+    assert_eq!(documents.document(DocumentKind::Ceiling), None);
+}
+
+#[test]
+fn the_repository_config_names_the_home_of_ceiling_and_permissions() {
+    for (text, key, home, location) in homed_blocks() {
+        let error = load_repo_config(&text).expect_err(&text);
+        assert_names_home(&HomeError::Schema(error), key, home, location, &text);
+    }
 }
 
 #[test]
