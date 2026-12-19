@@ -111,11 +111,16 @@ fn spawn_run(dir: &Path, home: &Path) -> (Running, Receiver<String>) {
 }
 
 /// Start `mintswarm-runner <global> run` from `cwd`, as [`spawn_run`] does.
+///
+/// Its `PATH` is a directory beside `home` holding only `git`, which the memory store's clone
+/// runs: the daemon's start-up probe runs every other CLI it finds, and some of them, such as
+/// Claude Code and rustup's proxies, write to the home they are given.
 fn spawn_run_with(cwd: &Path, global: &[&str], home: &Path) -> (Running, Receiver<String>) {
     let mut child = Command::new(BIN)
         .args(global)
         .arg("run")
         .current_dir(cwd)
+        .env("PATH", git_only_path(home))
         .env("HOME", home)
         .env(XDG_VAR, home)
         .stdin(Stdio::null())
@@ -134,6 +139,21 @@ fn spawn_run_with(cwd: &Path, global: &[&str], home: &Path) -> (Running, Receive
         }
     });
     (Running(child), rx)
+}
+
+/// A directory beside `home` holding a link to the `git` on this process's `PATH`, and nothing
+/// else.
+fn git_only_path(home: &Path) -> PathBuf {
+    let bin = home.with_file_name("git-only-path");
+    if !bin.exists() {
+        std::fs::create_dir(&bin).unwrap();
+        let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join("git"))
+            .find(|git| git.is_file())
+            .expect("git on the PATH");
+        std::os::unix::fs::symlink(git, bin.join("git")).unwrap();
+    }
+    bin
 }
 
 /// Wait, at most [`READY_BOUND`], for `run` to report that it holds `dir`.
@@ -788,6 +808,18 @@ fn instructions_copy_before_bootstrap_and_mention_lingering() {
 fn run_is_an_owned_entry() {
     assert!(runner_dir::is_owned(std::ffi::OsStr::new("run")));
     assert!(!runner_dir::is_owned(std::ffi::OsStr::new("run.d")));
+}
+
+#[test]
+fn probes_is_an_owned_entry() {
+    assert!(runner_dir::is_owned(std::ffi::OsStr::new(
+        runner_dir::PROBES_DIR
+    )));
+    assert!(!runner_dir::is_owned(std::ffi::OsStr::new("probes.d")));
+    let (_tmp, dir) = runner_dir_with_mode(0o700);
+    std::fs::create_dir(dir.join(runner_dir::PROBES_DIR)).unwrap();
+    claim(&dir).unwrap();
+    assert!(dir.join(runner_dir::RUNNER_YAML).is_file());
 }
 
 #[test]

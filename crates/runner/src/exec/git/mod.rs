@@ -230,8 +230,9 @@ pub struct GitStore {
     host: GitHostSettings,
 }
 
-/// The `tool.git` probe result a store is opened with, until the runner probes git: its result
-/// is `unknown`, with no source and no observation time.
+/// A `tool.git` probe result of `unknown`, with no source and no observation time: what a store is
+/// opened with by a tool that runs without the daemon's probe, such as `tool plan-floor`, and by
+/// the daemon when its start-up probe found no `tool.git` result.
 pub(crate) fn unknown_git_probe() -> ProbeResult {
     ProbeResult {
         id: "tool.git".to_owned(),

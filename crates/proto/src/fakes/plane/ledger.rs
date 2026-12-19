@@ -17,9 +17,10 @@ use super::credentials::Credentials;
 use super::stream::Command;
 use super::{Plane, RESTART_GRACE, Restart, State};
 use crate::runner::v1::{
-    Ack, Directive, Heartbeat, HeartbeatAck, Hello, HelloAccepted, HelloAck, HelloRejected,
-    HelloRejectionStatus, LeaseState, NeedBlobs, PlaneAttemptState, PlaneHeldAttempt, RunnerEvent,
-    SessionLimits, SessionTimings, directive, hello_ack, lease_state, runner_event,
+    Ack, CapabilitiesUpdate, Directive, Heartbeat, HeartbeatAck, Hello, HelloAccepted, HelloAck,
+    HelloRejected, HelloRejectionStatus, LeaseState, NeedBlobs, PlaneAttemptState,
+    PlaneHeldAttempt, RunnerEvent, SessionLimits, SessionTimings, directive, hello_ack,
+    lease_state, runner_event,
 };
 
 /// The largest message either side sends on a stream: 4 MiB.
@@ -163,6 +164,10 @@ pub(super) struct RunnerLedger {
     cursors: HashMap<String, Cursor>,
     /// The last heartbeat and how many there were.
     pub(super) last_heartbeat: Option<(u64, Heartbeat)>,
+    /// The last accepted `Hello`.
+    pub(super) last_hello: Option<Hello>,
+    /// Every `CapabilitiesUpdate` received on an accepted session, in order.
+    pub(super) capabilities_updates: Vec<CapabilitiesUpdate>,
 }
 
 /// One outbox epoch's cursors.
@@ -571,6 +576,7 @@ impl Plane {
             .is_some_and(|epoch| *epoch != hello.outbox_epoch);
         runner.outbox_epoch = Some(hello.outbox_epoch.clone());
         runner.acks_withheld = false;
+        runner.last_hello = Some(hello.clone());
         let seed = if hello.first_unacked_seq == 0 {
             hello.last_seq
         } else {

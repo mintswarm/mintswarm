@@ -9,16 +9,20 @@
 //! 2. on every cycle, sends `Authenticate` at its defaults; the access token becomes the bearer
 //!    only when it is present and the answer passes its receive check, and otherwise `Connect`
 //!    carries no `authorization` header;
-//! 3. opens `Connect` with an observer `Hello`, and on a `HelloAccepted` that passes its check
+//! 3. opens `Connect` with an observer `Hello` carrying the latest probe results and harnesses
+//!    that [`SessionConfig::capabilities`] holds, and on a `HelloAccepted` that passes its check
 //!    replaces the facts with the ones it carries and counts the connection;
 //! 4. sends a `Heartbeat` every `heartbeat_seconds` the `HelloAccepted` names, with the latest
-//!    usage limits that [`SessionConfig::limits`] hold;
-//! 5. sends each [`Session::credential`] request numbered by a fresh `request_id`, and hands each
+//!    usage limits that [`SessionConfig::limits`] hold and the [`probe::digest`] of the latest
+//!    probe results;
+//! 5. sends one `CapabilitiesUpdate` with every result and harness each time the capabilities
+//!    change while a stream is open; a closed sender means they change no more;
+//! 6. sends each [`Session::credential`] request numbered by a fresh `request_id`, and hands each
 //!    `CredentialResponse` to the request with that id, an answer that fails its receive check
 //!    as [`CredentialError::Malformed`];
-//! 6. sends each [`Session::report_head`] as a `HeadPushed` numbered by a fresh `request_id`,
+//! 7. sends each [`Session::report_head`] as a `HeadPushed` numbered by a fresh `request_id`,
 //!    and hands each `HeadRecorded` to the report with that id;
-//! 7. when the stream ends, fails every request still waiting with
+//! 8. when the stream ends, fails every request still waiting with
 //!    [`CredentialError::Disconnected`] or [`ReportError::Disconnected`], and reconnects after the backoff, or after the
 //!    `GoAway`'s `reconnect_after` when it names one; a `HelloRejected{upgrade_required}` ends
 //!    the task in [`SessionState::UpgradeRequired`].
@@ -43,7 +47,6 @@ use mintswarm_proto::link::{self, FromWireError};
 use mintswarm_proto::runner::v1 as wire;
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::usage::Limit;
-use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -51,6 +54,8 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Streaming};
 use uuid::Uuid;
 use wire::{connect_request, connect_response, credential_response, hello_ack};
+
+use crate::probe::{self, Capabilities};
 
 /// The backoff's first delay unless the config says otherwise.
 pub const DEFAULT_BACKOFF_BASE: Duration = Duration::from_secs(1);
@@ -95,11 +100,14 @@ pub struct SessionConfig {
     /// The latest usage limits of each polled harness, which every heartbeat carries; none by
     /// default.
     pub limits: Vec<watch::Receiver<Vec<Limit>>>,
+    /// The latest probe results and harnesses, which `Hello` carries and whose changes go to
+    /// the plane as `CapabilitiesUpdate`s; none, never changing, by default.
+    pub capabilities: watch::Receiver<Capabilities>,
 }
 
 impl SessionConfig {
     /// A config for the plane at `plane_address`, with this build's version, one worker, and the
-    /// default backoff, call timeout and keep-alive, and no usage limits.
+    /// default backoff, call timeout and keep-alive, no usage limits and no capabilities.
     pub fn new(plane_address: impl Into<String>) -> Self {
         SessionConfig {
             plane_address: plane_address.into(),
@@ -110,6 +118,7 @@ impl SessionConfig {
             keep_alive_interval: DEFAULT_KEEP_ALIVE_INTERVAL,
             keep_alive_timeout: DEFAULT_KEEP_ALIVE_TIMEOUT,
             limits: Vec::new(),
+            capabilities: watch::channel(Capabilities::default()).1,
         }
     }
 }
@@ -643,8 +652,10 @@ impl Supervisor {
         }
     }
 
-    /// The observer `Hello` this runner opens every stream with.
-    fn hello(&self) -> wire::Hello {
+    /// The observer `Hello` this runner opens every stream with, with the latest capabilities,
+    /// which are then seen.
+    fn hello(&mut self) -> wire::Hello {
+        let capabilities = self.config.capabilities.borrow_and_update().clone();
         wire::Hello {
             runner_version: self.config.runner_version.clone(),
             protocol_minor: 0,
@@ -657,12 +668,15 @@ impl Supervisor {
                 .into_owned(),
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
+            harnesses: capabilities.harnesses,
+            capabilities: capabilities.results,
             ..wire::Hello::default()
         }
     }
 
-    /// The periodic `Heartbeat`: online, every worker free, no load, no held attempts, and the
-    /// usage limits as they were last read, each with its own time.
+    /// The periodic `Heartbeat`: online, every worker free, no load, no held attempts, the usage
+    /// limits as they were last read, each with its own time, and the digest of the latest probe
+    /// results.
     fn heartbeat(&self) -> wire::ConnectRequest {
         wire::ConnectRequest {
             body: Some(connect_request::Body::Heartbeat(wire::Heartbeat {
@@ -670,7 +684,7 @@ impl Supervisor {
                 workers_free: self.config.workers_total,
                 workers_total: self.config.workers_total,
                 load: Some(wire::LoadSummary::default()),
-                capabilities_digest: capabilities_digest(),
+                capabilities_digest: probe::digest(&self.config.capabilities.borrow().results),
                 budget: self
                     .config
                     .limits
@@ -690,6 +704,8 @@ impl Supervisor {
     ) -> Ended {
         let mut pending = Pending::default();
         let mut heartbeat: Option<tokio::time::Interval> = None;
+        // Whether the capabilities' sender is alive, so that they may still change.
+        let mut capabilities_open = true;
         let ended = loop {
             let tick = async {
                 match heartbeat.as_mut() {
@@ -745,6 +761,21 @@ impl Supervisor {
                 _ = tick => {
                     // A closed stream shows on the inbound side.
                     let _ = outbound.send(self.heartbeat());
+                }
+                changed = self.config.capabilities.changed(), if capabilities_open => {
+                    if changed.is_err() {
+                        capabilities_open = false;
+                        continue;
+                    }
+                    let capabilities = self.config.capabilities.borrow_and_update().clone();
+                    // A closed stream shows on the inbound side.
+                    let _ = outbound.send(wire::ConnectRequest {
+                        body: Some(connect_request::Body::Capabilities(wire::CapabilitiesUpdate {
+                            capabilities: capabilities.results,
+                            harnesses: capabilities.harnesses,
+                        })),
+                    });
+                    self.log(format_args!("the capabilities changed; sent them to the plane"));
                 }
             }
         };
@@ -957,14 +988,6 @@ fn heartbeat_period(seconds: u32) -> Duration {
     } else {
         Duration::from_secs(seconds.into())
     }
-}
-
-/// The capabilities digest of a runner that reports no probe results: the sha256 of nothing.
-fn capabilities_digest() -> String {
-    Sha256::digest([])
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 #[cfg(test)]
