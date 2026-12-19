@@ -53,7 +53,7 @@ const ADDRESS_1: &str = "---\nstatus: complete\nartefact: address\nquestions: []
 
 /// Each check name of the retired `test_landing` and `test_rename`, as the base selftest printed
 /// it, with the test here that holds the case now.
-const RETIRED_CASES: [(&str, &str); 65] = [
+const RETIRED_CASES: [(&str, &str); 63] = [
     (
         "landing clean record passes",
         "a_passing_pr_is_resolved_approved_steered_and_merged_in_order",
@@ -65,14 +65,6 @@ const RETIRED_CASES: [(&str, &str); 65] = [
     (
         "landing waived credentials trigger passes",
         "waived_floor_rules_and_hard_triggers_pass",
-    ),
-    (
-        "landing undeclared-files hit refuses",
-        "each_refusal_writes_nothing",
-    ),
-    (
-        "landing protected hit refuses",
-        "each_refusal_writes_nothing",
     ),
     ("landing checks hit refuses", "each_refusal_writes_nothing"),
     ("landing review hit refuses", "each_refusal_writes_nothing"),
@@ -713,6 +705,36 @@ async fn waived_floor_rules_and_hard_triggers_pass() {
             }),
         ),
         (
+            "an undeclared-files hit",
+            with_record(|record| {
+                record["layers"]["floor"]["rules"] = rules(&["undeclared-files"]);
+            }),
+        ),
+        (
+            "an undeclared-new-files hit",
+            with_record(|record| {
+                record["layers"]["floor"]["rules"] = rules(&["undeclared-new-files"]);
+            }),
+        ),
+        (
+            "a protected hit",
+            with_record(|record| {
+                record["layers"]["floor"]["rules"] = rules(&["protected"]);
+            }),
+        ),
+        (
+            "every waived hit together",
+            with_record(|record| {
+                record["layers"]["floor"]["rules"] = rules(&[
+                    "require-human-paths",
+                    "require-human-components",
+                    "undeclared-files",
+                    "undeclared-new-files",
+                    "protected",
+                ]);
+            }),
+        ),
+        (
             "a credentials trigger",
             with_record(|record| {
                 record["layers"]["judgement"]["hard_triggers"] = json!(["credentials"]);
@@ -818,13 +840,7 @@ async fn each_refusal_writes_nothing() {
         &[Reason::FloorFailed],
     );
     // floor-hit
-    for hit in [
-        "undeclared-files",
-        "protected",
-        "checks",
-        "review",
-        "steers",
-    ] {
+    for hit in ["footprint", "size", "checks", "review", "steers"] {
         add(
             &format!("a {hit} hit"),
             with_record(|record| record["layers"]["floor"]["rules"] = rules(&[hit])),
@@ -1155,7 +1171,7 @@ async fn a_head_that_moves_after_the_writes_leaves_the_approval_reported() {
 fn every_retired_case_has_its_test() {
     let source = include_str!("keeper_judged.rs");
     let names: BTreeSet<&str> = RETIRED_CASES.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names.len(), 65, "the retired cases are 65 distinct names");
+    assert_eq!(names.len(), 63, "the retired cases are 63 distinct names");
     for (case, test) in RETIRED_CASES {
         assert!(
             source.contains(&format!("fn {test}(")),

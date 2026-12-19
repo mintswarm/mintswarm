@@ -49,6 +49,12 @@ or runner-at-base.sh when it is unset). The cases:
   declared gate and what a listed `weakens-safeguard` names; in assess.md
   the likely-safe revert condition excepts what a listed `not-revertible`
   names;
+- size and path reasons: under "## Bands" in landing.md and assess.md one
+  line says that size, unlisted files and paths are never a doubt, a trigger,
+  a band condition or a reason to lower the value, and that the protected
+  list is a separate check; in landing.md the `outside-footprint` trigger is
+  only an undeclared dependency or an entry that cannot be measured, and
+  `needs-review` still names `external_steps`;
 - tracker agreement: in assess.md and assess-decomposition.md the
   `missed-duplicate` line under band 1 names `first_seq`, "at or below",
   `tracker-seed.md` and the query, and assess.md's "## Inputs" lists
@@ -582,6 +588,59 @@ def check_stage_rules() -> None:
         T.check(f"stage rules: landing says {phrase!r}", phrase in text, "")
 
 
+# How the sentence that keeps size and path reasons out of the judgement ends in both judges' Bands.
+NEVER_A_REASON = (
+    "are never, alone or together, a doubt, a hard trigger, a band condition or a reason to lower the value."
+)
+SEPARATE_CHECK = "The protected list, `pipeline.landing.protected_paths`, is a separate check:"
+
+
+def check_size_and_path_reasons() -> None:
+    for name, path, opening, refusal in (
+        (
+            "landing",
+            STAGE,
+            "In your judgement, the size of the plan or the diff, a line overrun, a file the plan does not list "
+            "and a path as such ",
+            "the judged approval refuses a change to a listed file whatever you say, and you do not read that list.",
+        ),
+        (
+            "assess",
+            ASSESS,
+            "In your judgement, the size of the plan, a file or line count over a limit, a file the footprint does "
+            "not declare and a path as such ",
+            "the judged plan check refuses a footprint with a listed file whatever you say, and you do not read "
+            "that list.",
+        ),
+    ):
+        bands_section = section(path.read_text(encoding="utf-8").split("\n"), "## Bands", "## Output")
+        want = f"{opening}{NEVER_A_REASON} {SEPARATE_CHECK} {refusal}"
+        T.check(
+            f"size and paths: {name} says they are never a reason and the protected list is a separate check",
+            bands_section.count(want) == 1,
+            want,
+        )
+    bands_section = section(STAGE.read_text(encoding="utf-8").split("\n"), "## Bands", "## Output")
+    trigger = [line for line in bands_section if line.startswith("   - `outside-footprint`:")]
+    T.check(
+        "size and paths: landing outside-footprint is an undeclared dependency or an unmeasurable entry",
+        trigger
+        == [
+            "   - `outside-footprint`: a dependency appears that `new_dependencies` does not declare, or an entry "
+            "cannot be measured (a binary file or a gitlink)."
+        ],
+        repr(trigger),
+    )
+    starts = [i for i, line in enumerate(bands_section) if line.startswith("3. `needs-review`")]
+    ends = [i for i, line in enumerate(bands_section) if line.startswith("4. ")]
+    review = bands_section[starts[0] : ends[0]] if len(starts) == 1 and len(ends) == 1 else []
+    T.check(
+        "size and paths: landing needs-review names external_steps",
+        "   - `external_steps` is not empty;" in review,
+        repr(review),
+    )
+
+
 DECOMPOSITION_TRIGGERS = (
     "criterion-uncovered",
     "contradicts-design",
@@ -707,6 +766,7 @@ def main() -> int:
     check_consumable()
     check_stage()
     check_stage_rules()
+    check_size_and_path_reasons()
     check_decomposition_stage()
     check_tracker_stage()
     check_stdlib()

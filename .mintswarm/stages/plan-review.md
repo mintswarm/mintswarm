@@ -51,7 +51,7 @@ The routes of a plan review are `analysis` and `plan`.
 
 1. Each acceptance criterion: whether the steps meet it and the check in `## Verification` proves it, with evidence.
 2. The real data behind each criterion's check: open the recorded payloads, fixtures or log that the plan and the analysis name, and see whether the check can pass on them. A check that the data contradicts, or that names no data where it needs some, is a finding.
-3. Scope: steps beyond what was asked, or outside the union of the issue's components' paths and the config's `shared` paths.
+3. Scope: steps beyond what was asked, judged by meaning. A path outside the issue's components is no finding by itself.
 4. Fit: `AGENTS.md`, `CONTRIBUTING.md` and `docs/architecture/`, and whether the plan updates the documents its change makes stale.
 5. The footprint: whether the steps touch exactly the files the frontmatter's `footprint` declares. Look for the derived files a step forgets: fixtures that embed a changed file, generated schemas and rendered agents.
 6. Tests: whether they keep their worth after the change lands. A test that only shows this diff, such as one that a removed line stays removed, is a finding.
