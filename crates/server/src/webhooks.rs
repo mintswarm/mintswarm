@@ -59,7 +59,7 @@ pub const APP_LEVEL: [&str; 4] = [
 ];
 
 /// The events the keeper App subscribes to: the `default_events` of its manifest.
-pub const KEEPER_SUBSCRIBED: [&str; 11] = [
+pub const KEEPER_SUBSCRIBED: [&str; 12] = [
     "check_run",
     "check_suite",
     "issue_comment",
@@ -68,6 +68,7 @@ pub const KEEPER_SUBSCRIBED: [&str; 11] = [
     "pull_request",
     "pull_request_review",
     "pull_request_review_comment",
+    "pull_request_review_thread",
     "push",
     "status",
     "sub_issues",
