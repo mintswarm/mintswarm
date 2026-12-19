@@ -265,6 +265,29 @@ async fn a_command_past_its_timeout_reports_unknown_while_the_others_report() {
 }
 
 #[tokio::test]
+async fn a_timeout_too_long_for_a_deadline_still_reports() {
+    let world = World::new();
+    // As written in YAML: 1e19 seconds, which overflows an `Instant`.
+    let huge =
+        |id: &str, command: &str| tool(id, command, 1.0).replace("timeout: 1\n", "timeout: 1e19\n");
+    let (failing, found) = (huge("failing", "exit 1"), huge("found", "echo v2.0"));
+    assert!(failing.contains("timeout: 1e19"), "{failing}");
+    let merged = merged(&[
+        (ProbeOrigin::Builtin, &failing),
+        (ProbeOrigin::Builtin, &found),
+    ]);
+    let results = run(&merged, &world.setup()).await;
+    assert_eq!(
+        value_of(find(&results, "tool.failing")),
+        ProbeValue::Unknown
+    );
+    assert_eq!(
+        version(&value_of(find(&results, "tool.found"))),
+        Some("2.0")
+    );
+}
+
+#[tokio::test]
 async fn a_script_printing_the_known_form_reports_its_version_and_facts() {
     let world = World::new();
     let definition = r#"
@@ -615,6 +638,34 @@ async fn claude_model_probe_reports_unknown_and_an_empty_model_list() {
     let disabled = probe(&only(merged, "claude"), &[], &world.setup()).await;
     assert!(disabled.harnesses.is_empty());
     assert!(disabled.result("harness.claude.models").is_some());
+}
+
+#[tokio::test]
+async fn a_hanging_login_ends_with_the_harness_probe_timeout() {
+    let world = World::new();
+    world.script(
+        "claude",
+        "case $1 in\n  --version) echo '2.1.330 (Claude Code)' ;;\n  auth) exec sleep 30 ;;\nesac",
+    );
+    let definition = "id: claude\nkind: harness\ndetect:\n  - command: claude --version\n    version_regex: '^\\s*(\\d+(?:\\.\\d+)*)'\ntimeout: 0.5\n";
+    let merged = merged(&[(ProbeOrigin::Builtin, definition)]);
+    let started = Instant::now();
+    let capabilities = probe(&merged, &[Harness::Claude], &world.setup()).await;
+    // The login is ended at what is left of the probe's 0.5 s, and its end takes a moment.
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    let claude = find(&capabilities.results, "harness.claude");
+    assert_eq!(
+        value_of(claude),
+        ProbeValue::Known {
+            version: Some("2.1.330".to_owned()),
+            facts: BTreeMap::new(),
+        }
+    );
+    assert!(!capabilities.harnesses[0].logged_in);
 }
 
 #[tokio::test]

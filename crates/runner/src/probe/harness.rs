@@ -1,22 +1,27 @@
 //! What the harness probes add beyond their definitions: the login facts, the model probe and the
 //! `Harness` list that `Hello` and `CapabilitiesUpdate` carry.
 //!
-//! For each catalogue harness with a result `harness.<name>`:
+//! - **Login facts.** A harness probe whose result is known gains `logged_in` and
+//!   `credential_mode` from [`usage::login`], run in the probe's own task within what is left of
+//!   its definition's timeout (`add_login`): a subscription login gives true and
+//!   `subscription`, a key, token or endpoint variable true and `variable`, another login true
+//!   and `other`, and a logged-out CLI false and `logged_out`. A login that cannot be told, or
+//!   that the timeout cuts off, adds no fact.
 //!
-//! - **Login facts.** A known result gains `logged_in` and `credential_mode` from
-//!   [`usage::login`], run within the harness definition's timeout: a subscription login gives
-//!   true and `subscription`, a key, token or endpoint variable true and `variable`, another login
-//!   true and `other`, and a logged-out CLI false and `logged_out`. A login that cannot be told
-//!   adds no fact.
+//! For each catalogue harness with a result `harness.<name>`, once every probe has run
+//! (`enrich`):
+//!
 //! - **Model probe.** A result `harness.<name>.models` is added as `unknown`, since no harness
 //!   exposes the models it can run, with the harness result's source and time.
 //! - **`Harness`.** A known harness that `runner.yaml` enables is listed with its version, its
-//!   login and an empty model list, which the plane's `misfit` reads as any model.
+//!   login facts and an empty model list, which the plane's `misfit` reads as any model.
+
+use std::time::Instant;
 
 use mintswarm_domain::facts::catalogue::Harness;
+use mintswarm_domain::probe::{Fact, ProbeValue};
 use mintswarm_proto::runner::v1::{self as wire, ProbeResult, probe_result};
 
-use super::Merged;
 use crate::harness::usage::{self, LoginClass, Setup};
 
 /// The fact that tells whether the harness is logged in.
@@ -30,18 +35,42 @@ pub fn models_id(id: &str) -> String {
     format!("{id}.models")
 }
 
-/// Adds the login facts and the model probes to `results`, keeping them sorted by id, and gives
-/// the harnesses of `enabled` that were found.
-pub(super) async fn enrich(
-    results: &mut Vec<ProbeResult>,
-    merged: &Merged,
-    enabled: &[Harness],
+/// Adds the login facts of the catalogue harness named `name` to a known `value`, asking its CLI
+/// no later than `deadline`. Nothing for a name the catalogue does not know or an `unknown`
+/// value.
+pub(super) async fn add_login(
+    name: &str,
+    value: &mut ProbeValue,
+    deadline: Instant,
     setup: &Setup,
-) -> Vec<wire::Harness> {
+) {
+    let Some(harness) = Harness::ALL.iter().copied().find(|h| h.name() == name) else {
+        return;
+    };
+    let ProbeValue::Known { facts, .. } = value else {
+        return;
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return;
+    }
+    let setup = Setup {
+        deadline: left,
+        ..setup.clone()
+    };
+    if let Some((logged_in, mode)) = login_facts(usage::login(harness, &setup).await.class) {
+        facts.insert(LOGGED_IN.to_owned(), Fact::Bool(logged_in));
+        facts.insert(CREDENTIAL_MODE.to_owned(), Fact::Text(mode.to_owned()));
+    }
+}
+
+/// Adds the model probes to `results`, keeping them sorted by id, and gives the harnesses of
+/// `enabled` that were found.
+pub(super) fn enrich(results: &mut Vec<ProbeResult>, enabled: &[Harness]) -> Vec<wire::Harness> {
     let mut harnesses = Vec::new();
     for &harness in Harness::ALL {
         let id = format!("harness.{}", harness.name());
-        let Some(result) = results.iter_mut().find(|result| result.id == id) else {
+        let Some(result) = results.iter().find(|result| result.id == id) else {
             continue;
         };
         let models = ProbeResult {
@@ -50,32 +79,31 @@ pub(super) async fn enrich(
             observed_at: result.observed_at,
             result: Some(probe_result::Result::Unknown(probe_result::Unknown {})),
         };
-        if let Some(probe_result::Result::Known(known)) = &mut result.result {
-            let setup = Setup {
-                deadline: merged
-                    .get(harness.name())
-                    .map_or(setup.deadline, |(_, definition)| definition.timeout()),
-                ..setup.clone()
+        if let Some(probe_result::Result::Known(known)) = &result.result
+            && enabled.contains(&harness)
+        {
+            let logged_in = matches!(
+                known
+                    .facts
+                    .get(LOGGED_IN)
+                    .and_then(|fact| fact.value.as_ref()),
+                Some(probe_result::fact::Value::Flag(true))
+            );
+            let credential_mode = match known
+                .facts
+                .get(CREDENTIAL_MODE)
+                .and_then(|fact| fact.value.as_ref())
+            {
+                Some(probe_result::fact::Value::Text(mode)) => mode.clone(),
+                _ => String::new(),
             };
-            let told = login_facts(usage::login(harness, &setup).await.class);
-            if let Some((logged_in, mode)) = told {
-                known
-                    .facts
-                    .insert(LOGGED_IN.to_owned(), fact_flag(logged_in));
-                known
-                    .facts
-                    .insert(CREDENTIAL_MODE.to_owned(), fact_text(mode));
-            }
-            if enabled.contains(&harness) {
-                let (logged_in, mode) = told.unwrap_or((false, ""));
-                harnesses.push(wire::Harness {
-                    id: harness.name().to_owned(),
-                    version: known.version.clone().unwrap_or_default(),
-                    logged_in,
-                    credential_mode: mode.to_owned(),
-                    models: Vec::new(),
-                });
-            }
+            harnesses.push(wire::Harness {
+                id: harness.name().to_owned(),
+                version: known.version.clone().unwrap_or_default(),
+                logged_in,
+                credential_mode,
+                models: Vec::new(),
+            });
         }
         results.push(models);
     }
@@ -91,17 +119,5 @@ fn login_facts(class: LoginClass) -> Option<(bool, &'static str)> {
         LoginClass::Other => Some((true, "other")),
         LoginClass::LoggedOut => Some((false, "logged_out")),
         LoginClass::Unknown | LoginClass::Ended(_) => None,
-    }
-}
-
-fn fact_flag(flag: bool) -> probe_result::Fact {
-    probe_result::Fact {
-        value: Some(probe_result::fact::Value::Flag(flag)),
-    }
-}
-
-fn fact_text(text: &str) -> probe_result::Fact {
-    probe_result::Fact {
-        value: Some(probe_result::fact::Value::Text(text.to_owned())),
     }
 }

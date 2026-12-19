@@ -9,9 +9,11 @@
 //!   and so is a whole source that defines one id twice; nothing stops the runner.
 //! - **Running.** [`run`] runs every merged definition at once on the current runtime, each with
 //!   its own timeout and the four detection methods (`detect`), and stamps each result with its namespaced id
-//!   `<kind>.<id>`, its source (`builtin`, `machine` or `repository`) and `observed_at`. A probe
-//!   that fails or times out is `unknown`, never an error. [`probe`] adds the harnesses' login
-//!   facts and model probes ([`harness`]) and gives the [`Capabilities`] a `Hello` carries.
+//!   `<kind>.<id>`, its source (`builtin`, `machine` or `repository`) and `observed_at`. A
+//!   harness probe that finds its harness adds the login facts within what is left of its own
+//!   timeout ([`harness`]), so no probe outlasts its timeout and the run lasts at most the
+//!   longest one. A probe that fails or times out is `unknown`, never an error. [`probe`] adds
+//!   the model probes and gives the [`Capabilities`] a `Hello` carries.
 //! - **Change.** [`digest`] and the store's change flag compare the id, the source and the
 //!   result, never `observed_at`, so a run that finds the same values changes nothing.
 //! - **Schedule.** The daemon probes at its start, before the memory store's clone opens with the
@@ -40,7 +42,7 @@ use mintswarm_config::{
 };
 use mintswarm_domain::facts::catalogue::Harness;
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::probe::{Fact, ProbeValue};
+use mintswarm_domain::probe::{Fact, ProbeKind, ProbeValue};
 use mintswarm_domain::vcs::Vcs;
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::runner::v1::{self as wire, ProbeResult, probe_result};
@@ -270,7 +272,11 @@ pub async fn run(merged: &Merged, setup: &Setup) -> Vec<ProbeResult> {
     for (origin, definition) in merged.values() {
         let (origin, definition, setup) = (*origin, definition.clone(), setup.clone());
         running.spawn(async move {
-            let value = detect::detect(&definition, &setup).await;
+            let deadline = detect::deadline(definition.timeout());
+            let mut value = detect::detect(&definition, deadline, &setup).await;
+            if definition.kind() == ProbeKind::Harness {
+                harness::add_login(definition.id(), &mut value, deadline, &setup).await;
+            }
             ProbeResult {
                 id: format!("{}.{}", definition.kind(), definition.id()),
                 source: origin.name().to_owned(),
@@ -294,7 +300,7 @@ pub async fn run(merged: &Merged, setup: &Setup) -> Vec<ProbeResult> {
 /// of `enabled` that were found.
 pub async fn probe(merged: &Merged, enabled: &[Harness], setup: &Setup) -> Capabilities {
     let mut results = run(merged, setup).await;
-    let harnesses = harness::enrich(&mut results, merged, enabled, setup).await;
+    let harnesses = harness::enrich(&mut results, enabled);
     Capabilities { results, harnesses }
 }
 

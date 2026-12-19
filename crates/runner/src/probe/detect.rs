@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mintswarm_config::{DetectMethod, ProbeDefinition};
 use mintswarm_domain::probe::ProbeValue;
@@ -32,9 +32,24 @@ use crate::harness::usage::{self, Exit, Setup};
 /// The characters that make a `path` a glob.
 const GLOB_CHARS: [char; 2] = ['*', '?'];
 
-/// What `definition` finds with the setup's environment, within its timeout.
-pub(super) async fn detect(definition: &ProbeDefinition, setup: &Setup) -> ProbeValue {
-    let deadline = Instant::now() + definition.timeout();
+/// How far off a deadline is when a definition's timeout does not fit after now: a year.
+const FAR: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// The deadline `timeout` from now; [`FAR`] from now when the sum overflows, as a timeout of
+/// `1e19` seconds, which a definition may give, does.
+pub(super) fn deadline(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout)
+        .or_else(|| now.checked_add(FAR))
+        .unwrap_or(now)
+}
+
+/// What `definition` finds with the setup's environment, before `deadline`.
+pub(super) async fn detect(
+    definition: &ProbeDefinition,
+    deadline: Instant,
+    setup: &Setup,
+) -> ProbeValue {
     for method in definition.detect() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
