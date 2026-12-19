@@ -4,7 +4,7 @@
   "packageManager": "pnpm@10.12.1",
   "scripts": {
     "typecheck": "pnpm --filter @mintswarm/api generate && tsc --noEmit && tsc --noEmit -p packages/api",
-    "lint": "eslint .",
+    "lint": "pnpm --filter @mintswarm/api generate && eslint .",
     "format": "prettier --check .",
     "test": "pnpm --filter @mintswarm/api test && pnpm --filter @mintswarm/ui test",
     "build": "pnpm --filter @mintswarm/ui build"
