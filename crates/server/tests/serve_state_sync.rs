@@ -103,7 +103,7 @@ fn field_source() -> FieldSource {
 fn admission_settings() -> AdmissionSettings {
     AdmissionSettings {
         trust: Trust {
-            labels: Vec::new(),
+            labels: vec!["mintswarm".to_owned()],
             authors: vec![Login(MAINTAINER.to_owned())],
             r#match: TrustMatch::Any,
             ..Trust::default()
@@ -144,7 +144,7 @@ fn seed(fake: &FakeTracker, number: u64, open: bool, value: &str, blockers: &[(u
         title: format!("Issue {number}"),
         body: String::new(),
         state: if open { "open" } else { "closed" }.to_owned(),
-        labels: Vec::new(),
+        labels: vec!["mintswarm".to_owned()],
         issue_type: Some(IssueType::Implementation),
         type_name: None,
         author: Login(MAINTAINER.to_owned()),

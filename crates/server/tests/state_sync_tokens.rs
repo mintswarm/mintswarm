@@ -107,6 +107,12 @@ const DONE_VALUES: &str = r#"[
    "single_select_option":{"id":3013,"name":"done","color":"purple"}}
 ]"#;
 
+/// The label event that shows who set issue 7's trusted label: the maintainer.
+const SETTERS: &str = r#"{"data":{"repository":{"issue":{"timelineItems":{
+  "pageInfo":{"hasPreviousPage":false,"startCursor":null},
+  "nodes":[{"__typename":"LabeledEvent","label":{"name":"mintswarm"},
+    "actor":{"__typename":"User","login":"maintainer"}}]}}}}}"#;
+
 /// Issue 7's blocker, issue 12, open.
 const BLOCKERS: &str = r#"[{
   "id": 3000012, "number": 12, "state": "open", "title": "Blocker",
@@ -154,6 +160,7 @@ fn active_script() -> Vec<(u16, &'static str)> {
     vec![
         (200, ISSUE),
         (200, "[]"),
+        (200, SETTERS),
         (200, BLOCKERS),
         (200, IMPLEMENTING_VALUES),
         (201, NOTE),
@@ -166,6 +173,7 @@ fn parent_script() -> Vec<(u16, &'static str)> {
     vec![
         (200, PARENT),
         (200, "[]"),
+        (200, SETTERS),
         (200, "[]"),
         (200, IMPLEMENTING_VALUES),
         (200, SUB_ISSUES),
@@ -185,6 +193,7 @@ fn queued_script() -> Vec<(u16, &'static str)> {
     vec![
         (200, ISSUE),
         (200, "[]"),
+        (200, SETTERS),
         (200, BLOCKERS),
         (200, QUEUED_VALUES),
         (200, QUEUED_VALUES),
@@ -220,7 +229,7 @@ fn state() -> StateSettings {
 
 fn trust() -> Trust {
     Trust {
-        labels: Vec::new(),
+        labels: vec!["mintswarm".to_owned()],
         authors: vec![Login(MAINTAINER.to_owned())],
         r#match: TrustMatch::Any,
         ..Trust::default()

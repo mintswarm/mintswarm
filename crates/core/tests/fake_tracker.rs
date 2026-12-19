@@ -6,7 +6,9 @@
 use std::sync::Arc;
 
 use mintswarm_core::intake::{TicketFiler, TicketFilers};
-use mintswarm_core::testing::tracker::{FakeMerge, FakeTracker, FakeTrackerError, FakeWrite};
+use mintswarm_core::testing::tracker::{
+    FakeCall, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
+};
 use mintswarm_core::tracker::Listing;
 use mintswarm_domain::field::{
     FieldChange, FieldChangeKind, FieldError, FieldFinding, FieldRead, FieldRef, FieldSource,
@@ -17,10 +19,10 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, Assignee, AssignmentReason, Assignments, ChangedFile, CheckRun,
     CheckState, CheckSuite, CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits,
-    Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue, IssueType, Issues, Link,
-    LinkKind, Links, Login, MergeOutcome, Merged, Merges, ParentIssue, PullDetail, Reactions,
-    RepoRole, RequestedReviewers, Review, ReviewComment, ReviewRequests, ReviewThread, Reviews,
-    Statuses, SubItem,
+    Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue, IssueType, Issues,
+    LabelHistory, LabelSetter, Link, LinkKind, Links, Login, MergeOutcome, Merged, Merges,
+    ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, ReviewComment,
+    ReviewRequests, ReviewThread, Reviews, SetBy, Statuses, SubItem,
 };
 use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
@@ -1879,4 +1881,27 @@ async fn a_review_request_on_an_unseeded_pull_is_no_such_pull() {
         "{result:?}"
     );
     assert!(fake.writes().is_empty());
+}
+
+#[tokio::test]
+async fn an_issues_author_set_its_labels_unless_a_test_says_otherwise() {
+    let fake = FakeTracker::new(Login(BOT.to_owned()));
+    fake.add_issue(issue(7));
+    let labels = ["mintswarm".to_owned()];
+    let by = |login: &str| {
+        Some(SetBy::Known(LabelSetter {
+            login: Login(login.to_owned()),
+            bot: false,
+        }))
+    };
+    let setters = fake.read_label_setters(ISSUE, &labels).await.unwrap();
+    assert_eq!(setters.get("mintswarm").cloned(), by("maintainer"));
+    for set_by in [by("mallory"), Some(SetBy::Unknown)] {
+        fake.put_label_setter(&ISSUE, "mintswarm", set_by.clone().unwrap());
+        let setters = fake.read_label_setters(ISSUE, &labels).await.unwrap();
+        assert_eq!(setters.get("mintswarm").cloned(), set_by);
+    }
+    fake.fail_next_call(FakeCall::ReadLabelSetters);
+    fake.read_label_setters(ISSUE, &labels).await.unwrap_err();
+    assert_eq!(fake.setter_reads(), vec![ISSUE; 4]);
 }

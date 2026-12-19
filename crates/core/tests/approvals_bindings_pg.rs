@@ -96,7 +96,7 @@ fn settings() -> Settings {
         peer_logins: Vec::new(),
         trust: Trust {
             labels: vec!["mintswarm".to_owned()],
-            authors: Vec::new(),
+            authors: vec![Login(fixture::APPROVER.to_owned())],
             r#match: TrustMatch::Any,
             ..Trust::default()
         },

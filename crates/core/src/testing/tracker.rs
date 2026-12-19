@@ -4,7 +4,8 @@
 //! [`FakeTracker`] implements the capability traits the GitHub tracker does ([`Issues`], [`Links`],
 //! [`Fields`], [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
-//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`FieldHistory`] and [`Merges`]),
+//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`FieldHistory`],
+//! [`LabelHistory`] and [`Merges`]),
 //! and refuses what it does: an option the role's map does not list, a status the repository does not have, a
 //! comment without a key line (whatever its mark; the note marker is not needed), a CODEOWNERS read
 //! at a revision that is not a full commit id, and `fetch_ready`, which it does not support.
@@ -120,7 +121,7 @@ use mintswarm_domain::tracker::{
     ArtifactReads, Assignee, AssignmentReason, Assignments, CloseReason,
 };
 use mintswarm_domain::tracker::{
-    CommentReads, FieldHistory, ReviewApprovals, ReviewRequests, ThreadWrites,
+    CommentReads, FieldHistory, LabelHistory, ReviewApprovals, ReviewRequests, ThreadWrites,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
@@ -327,6 +328,8 @@ impl FakeChange {
 pub enum FakeCall {
     /// [`Issues::read_issue`].
     ReadIssue,
+    /// [`LabelHistory::read_label_setters`].
+    ReadLabelSetters,
     /// [`Collaborators::read_parent`].
     ReadParent,
     /// [`Collaborators::read_permission`].
@@ -576,6 +579,8 @@ struct State {
     label_setters: HashMap<IssueNumber, LabelSetters>,
     /// The issues whose labels' setters the blockers listings do not show.
     hidden_setters: HashSet<IssueNumber>,
+    /// The issues [`LabelHistory::read_label_setters`] was called for, in order.
+    setter_reads: Vec<IssueNumber>,
     /// The login the issues the fake files are authored by; the bot when unset.
     filer: Option<Login>,
     /// The repository a dependency names, in `owner/name` form.
@@ -996,6 +1001,7 @@ impl FakeTracker {
                 shown_blockers: HashMap::new(),
                 label_setters: HashMap::new(),
                 hidden_setters: HashSet::new(),
+                setter_reads: Vec::new(),
                 filer: None,
                 repository: FAKE_REPOSITORY.to_owned(),
                 filing_writes: 0,
@@ -1525,6 +1531,11 @@ impl FakeTracker {
         setters.insert(label, set_by);
         setters.merge(std::mem::take(kept));
         *kept = setters;
+    }
+
+    /// The issues whose labels' setters were read alone, in order, failed reads included.
+    pub fn setter_reads(&self) -> Vec<IssueNumber> {
+        self.state().setter_reads.clone()
     }
 
     /// Makes every following blockers listing leave out who set `issue`'s label, as when its
@@ -2612,6 +2623,25 @@ impl CommentReads for FakeTracker {
             .flat_map(|(_, comments)| comments.iter())
             .find(|comment| comment.id == id)
             .cloned())
+    }
+}
+
+impl LabelHistory for FakeTracker {
+    /// The setter of each of `labels` on the seeded issue, whether or not it carries the label.
+    async fn read_label_setters(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<LabelSetters, Self::Error> {
+        let mut state = self.state();
+        state.setter_reads.push(issue.clone());
+        state.call(FakeCall::ReadLabelSetters)?;
+        let (read, _) = state.issue(&issue)?;
+        let mut setters = LabelSetters::default();
+        for label in labels {
+            setters.insert(label, state.label_setter(read, label));
+        }
+        Ok(setters)
     }
 }
 

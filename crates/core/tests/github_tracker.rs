@@ -30,9 +30,10 @@ use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError,
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
-    CommentReads, Comments, Cursor, Dependency, Fields, IssueType, Issues, LabelSetter, Links,
-    Login, MergeOutcome, Merged, Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers,
-    ReviewApprovals, ReviewRequests, ReviewThread, Reviews, SetBy, Statuses, SubItem, ThreadWrites,
+    CommentReads, Comments, Cursor, Dependency, Fields, IssueType, Issues, LabelHistory,
+    LabelSetter, Links, Login, MergeOutcome, Merged, Merges, ParentIssue, Reactions, RepoRole,
+    RequestedReviewers, ReviewApprovals, ReviewRequests, ReviewThread, Reviews, SetBy, Statuses,
+    SubItem, ThreadWrites,
 };
 use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
@@ -395,6 +396,38 @@ async fn reuses_the_learned_id_on_a_later_write() {
         requests[1].body.contains(r#""value":"L""#),
         "{}",
         requests[1].body
+    );
+}
+
+#[tokio::test]
+async fn who_set_an_issues_labels_is_read_with_the_issue_read_token() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        r#"{"data": {"repository": {"issue": {"timelineItems": {
+            "pageInfo": {"hasPreviousPage": false, "startCursor": null},
+            "nodes": [{
+                "__typename": "LabeledEvent",
+                "label": {"name": "mintswarm"},
+                "actor": {"__typename": "Bot", "login": "mintswarm-dev-bee"}
+            }]
+        }}}}}"#,
+    );
+    let (tracker, asked) = recording_tracker(&responder);
+    let setters = tracker
+        .read_label_setters(ISSUE, &["mintswarm".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(
+        setters.get("mintswarm"),
+        Some(&SetBy::Known(LabelSetter {
+            login: Login("mintswarm-dev-bee[bot]".to_owned()),
+            bot: true,
+        }))
+    );
+    assert_eq!(
+        asked.lock().unwrap().as_slice(),
+        [GitHubTracker::<FixedTokens>::issue_read_permissions()]
     );
 }
 

@@ -8,9 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use mintswarm_config::{
-    AWAITING_APPROVAL, Action, ActionTable, ActionTrust, People, Stage, Trust, TrustMatch,
-};
+use mintswarm_config::{AWAITING_APPROVAL, Action, ActionTable, ActionTrust, People, Stage};
 use mintswarm_core::approvals::judge::{
     Approver, ApproverNotRead, Binding, Facts, Judged, Refusal, Verdict, deciders, decision_before,
     judge, latest_package, needs_approver, placed,
@@ -149,7 +147,7 @@ fn owner_rows() -> ActionTable {
 struct Case {
     comments: Vec<Comment>,
     issue: Issue,
-    trust: Trust,
+    trusted: bool,
     owner: Login,
     approver: Option<Approver<'static>>,
     role: RepoRole,
@@ -164,12 +162,7 @@ fn case(comments: Vec<Comment>) -> Case {
     Case {
         comments,
         issue: issue(OWNER),
-        trust: Trust {
-            labels: Vec::new(),
-            authors: vec![Login(OWNER.to_owned())],
-            r#match: TrustMatch::Any,
-            ..Trust::default()
-        },
+        trusted: true,
         owner: Login(OWNER.to_owned()),
         approver: None,
         role: RepoRole::Write,
@@ -189,7 +182,7 @@ impl Case {
         judge(&Facts {
             issue: &self.issue,
             comments: &self.comments,
-            trust: &self.trust,
+            trusted: self.trusted,
             approver,
             state: &self.state,
             history: self.history.as_deref(),
@@ -493,7 +486,7 @@ fn each_check_has_its_own_refusal() {
     assert_eq!(refusal_of(&flagged, 11), Refusal::Bot);
 
     let mut untrusted = case(vec![package(10, 0), approve()]);
-    untrusted.trust.authors.clear();
+    untrusted.trusted = false;
     assert_eq!(refusal_of(&untrusted, 11), Refusal::Untrusted);
 
     let mut no_row = case(vec![package(10, 0), approve()]);
@@ -757,7 +750,7 @@ fn an_approve_without_the_approver_read_is_an_error() {
     assert!(help.run().is_ok());
     let mut untrusted = case(vec![package(10, 0), comment(11, OWNER, 5, "approve")]);
     untrusted.approver = Some(Approver::NotRead);
-    untrusted.trust.authors.clear();
+    untrusted.trusted = false;
     assert_eq!(untrusted.classes(), [(11, Class::Check(2))]);
 }
 

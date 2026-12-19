@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use mintswarm_config::{ActionTable, Trust, TrustMatch};
+use mintswarm_config::{ActionTable, Eligibility, Trust, TrustMatch};
 use mintswarm_core::executor::reconcile::ReconcileReads;
 use mintswarm_core::executor::reconcile::github::GitHubReconcileReads;
 use mintswarm_core::tracker::github::InstallationTokens;
@@ -76,7 +76,7 @@ impl InstallationTokens for RecordingTokens {
 fn settings() -> AdmissionSettings {
     AdmissionSettings {
         trust: Trust {
-            labels: Vec::new(),
+            labels: vec!["mintswarm".to_owned()],
             authors: vec![Login("maintainer".to_owned())],
             r#match: TrustMatch::Any,
             ..Trust::default()
@@ -141,6 +141,34 @@ async fn the_issue_read_is_one_get_and_no_comments() {
             .iter()
             .all(|request| !request.path.contains("/comments"))
     );
+    assert_eq!(tokens.asked(), [GitHubReads::permissions()]);
+}
+
+#[tokio::test]
+async fn who_set_the_labels_is_one_request_with_the_read_only_token() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        r#"{"data": {"repository": {"issue": {"timelineItems": {
+            "pageInfo": {"hasPreviousPage": false, "startCursor": null},
+            "nodes": [{
+                "__typename": "LabeledEvent",
+                "label": {"name": "mintswarm"},
+                "actor": {"__typename": "User", "login": "maintainer"}
+            }]
+        }}}}}"#,
+    );
+    let tokens = Arc::new(RecordingTokens::default());
+    let labels = ["mintswarm".to_owned()];
+    let setters = reads(&responder, &tokens)
+        .read_label_setters(REPO, &settings(), ISSUE, &labels)
+        .await
+        .unwrap();
+    assert_eq!(
+        settings().trust.eligible(&labels, &setters),
+        Eligibility::Trusted
+    );
+    assert_eq!(responder.requests().len(), 1);
     assert_eq!(tokens.asked(), [GitHubReads::permissions()]);
 }
 

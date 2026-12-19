@@ -8,14 +8,37 @@ pub mod github;
 use std::future::Future;
 use std::time::Duration;
 
+use mintswarm_config::{Eligibility, Trust};
 use mintswarm_domain::field::FieldError;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::retry::{Exhausted, Failure};
-use mintswarm_domain::tracker::TrackerBase;
+use mintswarm_domain::tracker::{Issue, LabelHistory, TrackerBase};
 use mintswarm_github::{
     CheckRunContent, CheckRunState, IssueFilter, IssueList, IssueQuery, OpenIssues, PullSummary,
 };
+
+/// Whether `issue` passes the intake trust `trust`, with the setters of its trusted labels read
+/// now: the one way a single issue is judged. An issue that carries no trusted label fails it
+/// with no request. A failed read is an error, never an answer.
+pub async fn is_eligible<T: LabelHistory>(
+    tracker: &T,
+    trust: &Trust,
+    issue: &Issue,
+) -> Result<bool, T::Error> {
+    let carried = trust.carried(&issue.labels);
+    if carried.is_empty() {
+        return Ok(false);
+    }
+    let setters = tracker
+        .read_label_setters(issue.number.clone(), &carried)
+        .await?;
+    Ok(trust.eligible(&issue.labels, &setters) == Eligibility::Trusted)
+}
+
+/// Why an issue that fails intake trust is refused, with what makes it pass.
+pub const UNTRUSTED_ISSUE: &str = "the issue is not trusted: a trusted actor must set its \
+     trusted label, and a label that is already there must be removed and set again";
 
 /// What kind of failure a tracker read ended in, as a caller that reads the tracker on the
 /// plane's behalf must tell apart.

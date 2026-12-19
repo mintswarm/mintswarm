@@ -65,7 +65,7 @@ use mintswarm_domain::item_dag::pull::PullKey;
 use mintswarm_domain::item_graph::ItemRef;
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, Direction,
-    FieldHistory, Fields, Issues, Links, Login, Reactions, Statuses,
+    FieldHistory, Fields, Issues, LabelHistory, Links, Login, Reactions, Statuses,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::kind::Kind;
@@ -982,6 +982,7 @@ where
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + LabelHistory
         + CodeOwners
         + RepoReads,
     T::Error: ReadFailure,
@@ -1343,6 +1344,7 @@ where
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + LabelHistory
         + CodeOwners
         + RepoReads
         + Send

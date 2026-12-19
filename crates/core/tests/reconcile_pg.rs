@@ -27,10 +27,10 @@ use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
-use mintswarm_core::testing::tracker::FakeTracker;
+use mintswarm_core::testing::tracker::{FakeCall, FakeTracker};
 use mintswarm_core::watch::{
-    AdmissionSettings, ITEM_CHANGED_KIND, PULL_CHANGED_KIND, ProjectAdmission, ProjectSenders,
-    Senders, TRANSIENT_RETRY_MIN,
+    AdmissionLookup, AdmissionSettings, ITEM_CHANGED_KIND, PULL_CHANGED_KIND, ProjectAdmission,
+    ProjectSenders, Senders, TRANSIENT_RETRY_MIN,
 };
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldSource};
@@ -42,7 +42,8 @@ use mintswarm_domain::item_dag::{
 };
 use mintswarm_domain::retry::{Exhausted, Failure};
 use mintswarm_domain::tracker::{
-    Assignee, Dependency, Direction, Issue, IssueType, Kinds, Link, LinkKind, Login,
+    Assignee, Dependency, Direction, Issue, IssueType, Kinds, LabelSetter, Link, LinkKind, Login,
+    SetBy,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -61,6 +62,7 @@ const REPO: &str = "o/r";
 const TRUSTED_LABEL: &str = "trusted";
 const MAINTAINER: &str = "zmij";
 const BEE: &str = "mintswarm-dev-bee[bot]";
+const KEEPER: &str = "keeper[bot]";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
 /// The ending a test's deletions give.
@@ -91,6 +93,7 @@ fn trust(r#match: TrustMatch) -> Trust {
         r#match,
         ..Trust::default()
     }
+    .with_own(vec![login(KEEPER), login(BEE)])
 }
 
 fn settings(r#match: TrustMatch, kinds: Kinds) -> AdmissionSettings {
@@ -107,7 +110,8 @@ fn settings(r#match: TrustMatch, kinds: Kinds) -> AdmissionSettings {
     }
 }
 
-/// An open issue `number` in [`REPO`], of GitHub type `Design`, `Plan` or `Task` by `kind`.
+/// An open issue `number` in [`REPO`], of GitHub type `Design`, `Plan` or `Task` by `kind`, with
+/// `labels` and the trusted label, which its author set.
 fn issue(number: u64, labels: &[&str], kind: Option<IssueType>, author: &str) -> Issue {
     let type_name = kind.map(|kind| match kind {
         IssueType::Design => "Design",
@@ -119,7 +123,10 @@ fn issue(number: u64, labels: &[&str], kind: Option<IssueType>, author: &str) ->
         title: format!("Issue {number}"),
         body: String::new(),
         state: "open".to_owned(),
-        labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+        labels: std::iter::once(&TRUSTED_LABEL)
+            .chain(labels)
+            .map(|label| (*label).to_owned())
+            .collect(),
         issue_type: kind,
         type_name: type_name.map(str::to_owned),
         author: login(author),
@@ -466,7 +473,7 @@ async fn trusted_typed_open_issue_gets_a_full_admissible_row_and_one_replan() {
     assert_eq!(row.issue_type.as_deref(), Some("Task"));
     assert_eq!(row.kind, Some(NodeKind::Implementation));
     assert!(item_dag::is_work(row));
-    assert!(row.labels.is_empty());
+    assert_eq!(row.labels, [TRUSTED_LABEL]);
     let provenance = row.provenance.as_ref().expect("provenance");
     assert_eq!(provenance.author, login(MAINTAINER));
     assert!(!provenance.author_is_bot);
@@ -497,10 +504,9 @@ async fn untrusted_unadmitted_unpointed_issue_writes_nothing() {
 #[tokio::test]
 async fn trusted_untyped_and_triage_issues_are_work_without_a_kind() {
     let fx = Fixture::with_kinds(goal_and_idea_types()).await;
-    // An untyped issue trusted by its label, and a Triage issue trusted by its author: Triage
-    // maps to no kind, so both have none, and both are work.
-    fx.tracker
-        .add_issue(issue(1, &[TRUSTED_LABEL], None, "alice"));
+    // An untyped issue and a Triage one, both trusted: Triage maps to no kind, so both have none,
+    // and both are work.
+    fx.tracker.add_issue(issue(1, &[], None, MAINTAINER));
     fx.tracker.add_issue(typed(2, &[], Some("Triage")));
     for (number, issue_type) in [(1, None), (2, Some("Triage"))] {
         fx.run(number).await.unwrap();
@@ -617,7 +623,7 @@ async fn stub_upgraded_in_place_keeps_incoming_edges() {
     assert_eq!(before.issue_type, None);
 
     fx.tracker
-        .add_issue(issue(2, &[TRUSTED_LABEL], Some(IssueType::Plan), "alice"));
+        .add_issue(issue(2, &[], Some(IssueType::Plan), MAINTAINER));
     fx.run(2).await.unwrap();
     let stub = fx.row(&key(2)).await.unwrap();
     assert_eq!(stub.item.row.depth, Depth::Full);
@@ -674,34 +680,103 @@ async fn self_filed_issue_takes_parent_owner_other_bot_none() {
     assert_eq!(parent.item.row.depth, Depth::Stub);
     assert_eq!(parent.item.row.state, ItemState::Open);
 
-    // (3) Another bot's issue with the trusted label, under `match: any`: a full row, no owner.
-    fx.tracker.add_issue(issue(
-        30,
-        &[TRUSTED_LABEL],
-        Some(IssueType::Implementation),
-        "other-app[bot]",
-    ));
+    // (3) Another bot's issue whose trusted label the maintainer set: a full row, no owner.
+    let filed = || issue(30, &[], Some(IssueType::Implementation), "other-app[bot]");
+    fx.tracker.add_issue(filed());
+    label_set_by(&fx.tracker, 30, Some(MAINTAINER));
     fx.run(30).await.unwrap();
     let row = fx.row(&key(30)).await.unwrap().item.row;
     assert_eq!(row.depth, Depth::Full);
     assert_eq!(row.provenance.expect("provenance").owner, None);
 
-    // (4) The same issue under `match: all` fails the author half: it is not trusted, so it is
-    // neither admissible nor given a row.
-    let all = Fixture::with_match(TrustMatch::All).await;
-    all.tracker.add_issue(issue(
-        30,
-        &[TRUSTED_LABEL],
-        Some(IssueType::Implementation),
-        "other-app[bot]",
-    ));
-    all.run(30).await.unwrap();
-    assert!(
-        all.row(&key(30))
-            .await
-            .is_none_or(|stored| !stored.item.row.admissible)
+    // (4) The same issue whose label that bot set itself is not trusted, so it is neither
+    // admissible nor given a row.
+    let own = Fixture::new().await;
+    own.tracker.add_issue(filed());
+    own.run(30).await.unwrap();
+    assert!(own.row(&key(30)).await.is_none());
+    assert!(own.replans().await.is_empty());
+}
+
+/// Has `login` set the trusted label of issue `number`; `None` when who set it is unknown.
+fn label_set_by(fake: &FakeTracker, number: u64, login: Option<&str>) {
+    fake.put_label_setter(
+        &IssueNumber(number),
+        TRUSTED_LABEL,
+        login.map_or(SetBy::Unknown, |login| {
+            SetBy::Known(LabelSetter {
+                login: Login(login.to_owned()),
+                bot: login.ends_with("[bot]"),
+            })
+        }),
     );
-    assert!(all.replans().await.is_empty());
+}
+
+#[tokio::test]
+async fn who_set_the_label_admits_an_issue_and_its_author_does_not() {
+    let fx = Fixture::new().await;
+    for (number, author, setter, admitted) in [
+        (40, "alice", Some(MAINTAINER), true),
+        (41, MAINTAINER, Some("alice"), false),
+        (42, MAINTAINER, None, false),
+        // A person named like the bee's slug is not the bee.
+        (43, MAINTAINER, Some("bee"), false),
+    ] {
+        fx.tracker
+            .add_issue(issue(number, &[], Some(IssueType::Implementation), author));
+        label_set_by(&fx.tracker, number, setter);
+        fx.run(number).await.unwrap();
+        let row = fx.row(&key(number)).await;
+        assert_eq!(
+            row.is_some_and(|stored| stored.item.row.admissible),
+            admitted,
+            "#{number} by {author}, labelled by {setter:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_issues_the_planes_apps_file_are_admitted_with_no_listed_author() {
+    let fx = Fixture::new().await;
+    // A child the keeper filed under the maintainer's plan, and a follow-up the bee filed with
+    // no parent. Each App set the labels of what it filed, and neither is a listed author.
+    fx.tracker
+        .add_issue(issue(50, &[], Some(IssueType::Plan), MAINTAINER));
+    fx.tracker
+        .add_issue(issue(51, &[], Some(IssueType::Implementation), KEEPER));
+    fx.tracker.set_links(
+        &IssueNumber(51),
+        vec![Link {
+            kind: LinkKind::Parent,
+            number: 50,
+        }],
+    );
+    fx.tracker
+        .add_issue(issue(52, &[], Some(IssueType::Implementation), BEE));
+    assert_eq!(trust_authors(&fx), [login(MAINTAINER)]);
+    for number in [51, 52] {
+        fx.run(number).await.unwrap();
+        let row = fx.row(&key(number)).await.expect("a row").item.row;
+        assert!(row.admissible, "#{number}");
+    }
+}
+
+/// The authors the fixture's loaded trust lists.
+fn trust_authors(fx: &Fixture) -> Vec<Login> {
+    let AdmissionLookup::Loaded(settings) = fx.admission.get(&project()) else {
+        panic!("the settings are loaded");
+    };
+    settings.trust.authors.clone()
+}
+
+#[tokio::test]
+async fn a_failed_read_of_who_set_the_label_fails_the_attempt_and_writes_nothing() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(trusted(1));
+    fx.tracker.fail_next_call(FakeCall::ReadLabelSetters);
+    let failure = fx.run(1).await.unwrap_err();
+    assert_eq!(failure.outcome, AttemptOutcomeKind::Failed);
+    assert_eq!(fx.count("item_dag_nodes").await, 0);
 }
 
 #[tokio::test]
@@ -803,19 +878,16 @@ async fn blockers_and_parent_become_edges_with_stub_states_and_stale_edges_go() 
 #[tokio::test]
 async fn inadmissible_since_set_on_admitted_row_and_cleared_on_return() {
     let fx = Fixture::new().await;
-    let labelled = issue(
-        1,
-        &[TRUSTED_LABEL],
-        Some(IssueType::Implementation),
-        "alice",
-    );
+    let labelled = issue(1, &[], Some(IssueType::Implementation), "alice");
+    label_set_by(&fx.tracker, 1, Some(MAINTAINER));
     fx.tracker.add_issue(labelled.clone());
     fx.run(1).await.unwrap();
     fx.admit(&key(1)).await;
     fx.clear_replans().await;
 
-    fx.tracker
-        .add_issue(issue(1, &[], Some(IssueType::Implementation), "alice"));
+    let mut unlabelled = labelled.clone();
+    unlabelled.labels.clear();
+    fx.tracker.add_issue(unlabelled);
     fx.run(1).await.unwrap();
     let stored = fx.row(&key(1)).await.unwrap();
     assert!(stored.item.row.admitted);
@@ -901,10 +973,13 @@ async fn blocker_close_replans_admitted_blocked_row_label_change_does_not() {
     );
 
     fx.clear_replans().await;
-    blocked.labels = vec!["extra".to_owned()];
+    blocked.labels.push("extra".to_owned());
     fx.tracker.add_issue(blocked);
     fx.run(1).await.unwrap();
-    assert_eq!(fx.row(&key(1)).await.unwrap().item.row.labels, ["extra"]);
+    assert_eq!(
+        fx.row(&key(1)).await.unwrap().item.row.labels,
+        ["extra", TRUSTED_LABEL]
+    );
     assert!(fx.replans().await.is_empty());
 }
 
@@ -978,7 +1053,10 @@ async fn two_upserts_while_leased_give_one_rerun_and_last_read_wins() {
     let done = handler.run(taken.job).await.unwrap();
     fx.complete(taken.fence, done).await;
     assert_eq!(fx.count("jobs WHERE kind = 'JOB_KIND_RECONCILE'").await, 0);
-    assert_eq!(fx.row(&key(1)).await.unwrap().item.row.labels, ["last"]);
+    assert_eq!(
+        fx.row(&key(1)).await.unwrap().item.row.labels,
+        ["last", TRUSTED_LABEL]
+    );
 }
 
 #[tokio::test]
@@ -1860,7 +1938,7 @@ async fn a_raised_item_version_appends_one_item_changed_for_it() {
         "the insert and the stub it created"
     );
 
-    blocked.labels = vec!["extra".to_owned()];
+    blocked.labels.push("extra".to_owned());
     fx.tracker.add_issue(blocked);
     fx.run(1).await.unwrap();
     assert_eq!(

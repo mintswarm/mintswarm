@@ -29,12 +29,12 @@
 //! 5. A `merge_ready` pull request is read again, waiting as the land operation does while GitHub
 //!    has not worked out whether it is mergeable. A head other than the evaluated one is
 //!    [`Outcome::HeadMoved`], refused with [`Reason::HeadNotApproved`]. Otherwise every fact
-//!    [`evaluate`] judges is read again: the linked issue and its `msw-state`, the reviews, the
+//!    [`evaluate`] judges is read again: the linked issue, its `msw-state` and its intake trust, the reviews, the
 //!    review threads, the requested reviewers, the approval groups (the CODEOWNERS file at the
 //!    base branch's current tip over the changed files), each approver's role, and the check runs,
 //!    the check suites and the statuses at the head, through the reader [`read`] shares. Only the
 //!    base config is kept from the
-//!    caller (the repository, the base branch, its required CI checks, `tracker.ingest` and the
+//!    caller (the repository, the base branch, its required CI checks and the
 //!    `approve_pr` and `merge` rows) with the caller's `same_shape`. [`evaluate`] runs again on those fresh facts; its
 //!    reasons, and [`Reason::ChangedDuringChecks`] when a field of the pull request the land
 //!    operation compares changed or the base branch's tip is no longer [`Request::base_rev`], are
@@ -100,7 +100,7 @@ use mintswarm_domain::hosting::{RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Assignments, CheckRun, CheckState, CheckSuite, CodeOwners, Collaborators, CombinedStatus,
-    Comment, Comments, Fields, Issue, Issues, Login, Merges, PullDetail, RepoRole,
+    Comment, Comments, Fields, Issue, Issues, LabelHistory, Login, Merges, PullDetail, RepoRole,
     RequestedReviewers, Review, ReviewThread, Reviews, is_bot, skips_keeper_check,
 };
 use mintswarm_domain::vcs::BranchName;
@@ -115,7 +115,7 @@ use super::land::{
 };
 use super::landing_success::{self, LandingCheck};
 use super::pipeline_pull::is_pipeline_pull;
-use crate::tracker::CheckRunPosts;
+use crate::tracker::{CheckRunPosts, is_eligible};
 
 /// What [`merge`] is asked to do.
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +127,8 @@ pub struct Request<'a> {
     pub keeper: &'a Login,
     /// The `msw-state` role's field, read again on the linked issue before the merge.
     pub state: &'a FieldRef,
+    /// Intake trust, which the linked issue must pass again before the merge.
+    pub trust: &'a Trust,
     /// The base branch's tip the caller read [`Facts::groups`]' CODEOWNERS file at; a tip that
     /// moved since refuses [`Reason::ChangedDuringChecks`].
     pub base_rev: &'a RevId,
@@ -140,13 +142,23 @@ pub struct Request<'a> {
 
 /// The capabilities [`merge`] reads and writes through.
 pub trait MergeTracker:
-    Reviews + Issues + Fields + Collaborators + CodeOwners + RepoReads + Comments + Assignments + Merges
+    Reviews
+    + Issues
+    + LabelHistory
+    + Fields
+    + Collaborators
+    + CodeOwners
+    + RepoReads
+    + Comments
+    + Assignments
+    + Merges
 {
 }
 
 impl<T> MergeTracker for T where
     T: Reviews
         + Issues
+        + LabelHistory
         + Fields
         + Collaborators
         + CodeOwners
@@ -424,7 +436,7 @@ impl<T: MergeTracker> Writer<'_, T> {
 }
 
 /// The base config a [`Read`] is judged against: the repository, the base branch, the
-/// repository's required CI checks, `tracker.ingest` and the `approve_pr` and `merge` rows of
+/// repository's required CI checks, and the `approve_pr` and `merge` rows of
 /// `tracker.actions`.
 #[derive(Clone, Copy, Debug)]
 pub struct Config<'a> {
@@ -434,8 +446,6 @@ pub struct Config<'a> {
     pub base: &'a BranchName,
     /// The repository's required CI check names, which guard 5 requires from `github-actions`.
     pub required_ci: &'a [String],
-    /// `tracker.ingest`, which the linked issue must pass.
-    pub ingest: &'a Trust,
     /// The `approve_pr` row of `tracker.actions`.
     pub approve_pr: &'a ActionTrust,
     /// The `merge` row of `tracker.actions`.
@@ -449,11 +459,21 @@ impl<'a> Config<'a> {
             repo: facts.repo,
             base: facts.base,
             required_ci: facts.required_ci,
-            ingest: facts.ingest,
             approve_pr: facts.approve_pr,
             merge: facts.merge,
         }
     }
+}
+
+/// The linked issue as [`read`] found it.
+#[derive(Clone, Debug)]
+pub struct Linked {
+    /// The issue.
+    pub issue: Issue,
+    /// Its `msw-state` value; `None` when it is unset or in conflict.
+    pub state: Option<String>,
+    /// Whether it passes intake trust.
+    pub trusted: bool,
 }
 
 /// Every fact [`evaluate`] judges, read from the tracker by [`read`] and owned.
@@ -475,9 +495,8 @@ pub struct Read {
     pub suites: Vec<CheckSuite>,
     /// The commit statuses at the head.
     pub statuses: CombinedStatus,
-    /// The linked issue and its `msw-state`, `None` for a state that is unset or in conflict;
-    /// `None` when no issue was asked for.
-    pub linked: Option<(Issue, Option<String>)>,
+    /// The linked issue; `None` when no issue was asked for.
+    pub linked: Option<Linked>,
     /// The base branch's tip the CODEOWNERS file was read at.
     pub base_rev: RevId,
     /// The approval groups of the changed paths at `base_rev`.
@@ -495,11 +514,11 @@ impl Read {
             base: config.base,
             required_ci: config.required_ci,
             pull: &self.pull,
-            linked: self.linked.as_ref().map(|(issue, state)| LinkedIssue {
-                issue,
-                state: state.as_deref(),
+            linked: self.linked.as_ref().map(|linked| LinkedIssue {
+                issue: &linked.issue,
+                state: linked.state.as_deref(),
+                trusted: linked.trusted,
             }),
-            ingest: config.ingest,
             approve_pr: config.approve_pr,
             merge: config.merge,
             reviews: &self.reviews,
@@ -519,7 +538,7 @@ impl Read {
 
 /// Reads every fact [`evaluate`] judges for `pull`, which the caller has read: its
 /// conversation comments, then what [`merge`]'s re-read reads, `linked`'s issue and its
-/// `msw-state` in `state` among them, and the CODEOWNERS file at `base`'s current tip.
+/// `msw-state` in `state` among them, with whether the issue passes `trust`, and the CODEOWNERS file at `base`'s current tip.
 ///
 /// # Errors
 ///
@@ -530,6 +549,7 @@ pub async fn read<T: MergeTracker>(
     pull: PullDetail,
     linked: Option<IssueNumber>,
     state: &FieldRef,
+    trust: &Trust,
     base: &BranchName,
 ) -> Result<Read, MergeError<T::Error>> {
     let comments = tracker
@@ -537,7 +557,7 @@ pub async fn read<T: MergeTracker>(
         .await
         .map_err(MergeError::Tracker)?
         .comments;
-    let mut read = reread(tracker, pull, linked, state, base).await?;
+    let mut read = reread(tracker, pull, linked, state, trust, base).await?;
     read.comments = comments;
     Ok(read)
 }
@@ -548,6 +568,7 @@ async fn reread<T: MergeTracker>(
     pull: PullDetail,
     linked: Option<IssueNumber>,
     state: &FieldRef,
+    trust: &Trust,
     base: &BranchName,
 ) -> Result<Read, MergeError<T::Error>> {
     let tracker_error = MergeError::Tracker;
@@ -584,6 +605,9 @@ async fn reread<T: MergeTracker>(
                 .await
                 .map_err(tracker_error)?
                 .issue;
+            let trusted = is_eligible(tracker, trust, &issue)
+                .await
+                .map_err(tracker_error)?;
             let state = match tracker
                 .read_field(number, state)
                 .await
@@ -592,7 +616,11 @@ async fn reread<T: MergeTracker>(
                 FieldRead::Value(value) => Some(value.name),
                 FieldRead::Unset | FieldRead::Conflict(_) => None,
             };
-            Some((issue, state))
+            Some(Linked {
+                issue,
+                state,
+                trusted,
+            })
         }
         None => None,
     };
@@ -835,7 +863,15 @@ where
     }
     let pr = &pull.number;
     let linked = facts.linked.map(|linked| linked.issue.number.clone());
-    let fresh = reread(tracker, fresh, linked, request.state, facts.base).await?;
+    let fresh = reread(
+        tracker,
+        fresh,
+        linked,
+        request.state,
+        request.trust,
+        facts.base,
+    )
+    .await?;
     let again = evaluate(&Facts {
         comments: facts.comments,
         same_shape: facts.same_shape,

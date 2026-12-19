@@ -57,8 +57,8 @@ use mintswarm_domain::queue::Retries;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
     Comment, CommentEdits, Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue,
-    IssueRead, IssueState, IssueType, Issues, Kinds, Link, Links, Login, ParentIssue, PullDetail,
-    Reactions, RepoRole, Statuses, SubIssue, SubItem, TrackerBase,
+    IssueRead, IssueState, IssueType, Issues, Kinds, LabelHistory, LabelSetters, Link, Links,
+    Login, ParentIssue, PullDetail, Reactions, RepoRole, Statuses, SubIssue, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{IssueFilter, IssueList, IssueQuery, OpenIssues, PullSummary};
@@ -266,6 +266,16 @@ impl Issues for Hooked {
         state: IssueState,
     ) -> Result<(), Self::Error> {
         self.inner.set_issue_state(issue, state).await
+    }
+}
+
+impl LabelHistory for Hooked {
+    async fn read_label_setters(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<LabelSetters, Self::Error> {
+        self.inner.read_label_setters(issue, labels).await
     }
 }
 

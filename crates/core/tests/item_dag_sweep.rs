@@ -26,7 +26,9 @@ use mintswarm_domain::item_dag::{
     RowWrite, Surface, TrackedItem, TrackerFields, diff,
 };
 use mintswarm_domain::time::parse_utc_seconds;
-use mintswarm_domain::tracker::{Dependency, Issue, IssueType, Kinds, Login};
+use mintswarm_domain::tracker::{
+    Dependency, Issue, IssueType, Kinds, LabelSetter, LabelSetters, Login, SetBy,
+};
 use mintswarm_github::{IssueBlockers, IssueDetails, IssueFilter, IssueQuery, IssueState};
 use serde_json::json;
 
@@ -232,6 +234,8 @@ struct Sweep {
     settings: AdmissionSettings,
     listed: BTreeMap<IssueNumber, ListedIssue>,
     blockers: IssueBlockers,
+    /// Who set the trusted label of each open issue, as far as the batch shows it.
+    setters: BTreeMap<IssueNumber, LabelSetters>,
     rows: BTreeMap<IssueNumber, TrackedItem>,
     complete: bool,
     evaluates: bool,
@@ -254,6 +258,7 @@ impl Sweep {
             },
             listed: BTreeMap::new(),
             blockers: IssueBlockers::new(),
+            setters: BTreeMap::new(),
             rows: BTreeMap::new(),
             complete: true,
             evaluates: true,
@@ -261,12 +266,32 @@ impl Sweep {
         }
     }
 
-    /// Lists `issue`, its entry counting `blockers`, which the query gives.
+    /// Lists `issue`, its entry counting `blockers`, which the query gives, with the trusted
+    /// label of an open one set by the maintainer.
     fn list(&mut self, mut issue: ListedIssue, blockers: &[Dependency]) {
         issue.issue.blocked_by = blockers.len() as u64;
         let number = issue.issue.number.clone();
         self.blockers.insert(number.clone(), blockers.to_vec());
+        if issue.issue.state == "open" {
+            self.set_by(number.0, LABEL, Some(MAINTAINER));
+        }
         self.listed.insert(number, issue);
+    }
+
+    /// Has the batch show `login` as who set `label` on issue `number`; `None` for an unknown
+    /// setter.
+    fn set_by(&mut self, number: u64, label: &str, login: Option<&str>) {
+        let set_by = login.map_or(SetBy::Unknown, |login| {
+            SetBy::Known(LabelSetter {
+                login: Login(login.to_owned()),
+                bot: false,
+            })
+        });
+        let setters = self.setters.entry(IssueNumber(number)).or_default();
+        let mut changed = LabelSetters::default();
+        changed.insert(label, set_by);
+        changed.merge(std::mem::take(setters));
+        *setters = changed;
     }
 
     /// Lists `issue` with its row stored from the same facts.
@@ -354,6 +379,7 @@ impl Sweep {
             listed: &self.listed,
             complete: self.complete,
             blockers: &self.blockers,
+            setters: &self.setters,
             rows: &self.rows,
             updated_since: self.since,
         })
@@ -812,4 +838,153 @@ fn an_issue_the_plane_filed_takes_its_owner_from_its_parent() {
     assert_eq!(sweep.choices(), [(1, Rule::Changed, Jobs::Pair)]);
     sweep.rows.clear();
     assert_eq!(sweep.choices(), [(1, Rule::Changed, Jobs::Pair)]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The trusted label's setter.
+
+/// What a sweep knows of who set the trusted label of one issue.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Setter {
+    Trusted,
+    Outsider,
+    Unknown,
+    /// The batch does not show it.
+    Unread,
+}
+
+impl Setter {
+    const UNTRUSTED: [Setter; 2] = [Setter::Outsider, Setter::Unknown];
+
+    fn of(self, sweep: &mut Sweep, number: u64, label: &str) {
+        match self {
+            Setter::Trusted => sweep.set_by(number, label, Some(MAINTAINER)),
+            Setter::Outsider => sweep.set_by(number, label, Some("mallory")),
+            Setter::Unknown => sweep.set_by(number, label, None),
+            Setter::Unread => {}
+        }
+    }
+}
+
+/// A sweep over `issue` alone with no row, its trusted label set as `setter` says.
+fn unstored(issue: ListedIssue, setter: Setter) -> Sweep {
+    let number = issue.issue.number.0;
+    let mut sweep = Sweep::new();
+    sweep.list(issue, &[]);
+    sweep.setters.clear();
+    setter.of(&mut sweep, number, LABEL);
+    sweep
+}
+
+#[test]
+fn the_labels_setter_decides_an_issue_with_no_row_and_its_author_does_not() {
+    for author in [MAINTAINER, "mallory"] {
+        for (setter, chosen, unread) in [
+            (Setter::Trusted, true, 0),
+            (Setter::Outsider, false, 0),
+            (Setter::Unknown, false, 0),
+            (Setter::Unread, false, 1),
+        ] {
+            let mut issue = listed(1, "implementing");
+            issue.issue.author = Login(author.to_owned());
+            let compared = unstored(issue, setter).compare();
+            assert_eq!(
+                compared.choices.len(),
+                usize::from(chosen),
+                "{author} {setter:?}"
+            );
+            assert_eq!(compared.unread_setters, unread, "{author} {setter:?}");
+        }
+    }
+}
+
+#[test]
+fn an_unread_setter_keeps_the_rows_answer() {
+    let mut sweep = unchanged(listed(1, "implementing"), &[]);
+    sweep.setters.clear();
+    assert_eq!(sweep.compare(), Comparison::default(), "an admissible row");
+    // Another change is still seen.
+    sweep.entry(1).issue.title = "Renamed".to_owned();
+    assert_eq!(sweep.choices(), [(1, Rule::Changed, Jobs::Pair)]);
+
+    // An admitted row whose issue lost trust stays untrusted.
+    let mut sweep = unchanged(listed(1, "implementing"), &[]);
+    sweep.row(1).row.admitted = true;
+    sweep.row(1).row.admissible = false;
+    sweep.setters.clear();
+    assert_eq!(
+        sweep.compare(),
+        Comparison::default(),
+        "an inadmissible row"
+    );
+
+    // A row of a kind that is not work is never admissible, so it counts as trusted.
+    let mut goal = listed(1, "none");
+    goal.issue.issue_type = None;
+    goal.issue.type_name = Some("Bug".to_owned());
+    let mut sweep = unchanged(goal, &[]);
+    assert!(!sweep.row(1).row.admissible);
+    sweep.setters.clear();
+    assert_eq!(sweep.compare(), Comparison::default(), "no work kind");
+}
+
+#[test]
+fn a_known_untrusted_setter_changes_an_admissible_row() {
+    for setter in Setter::UNTRUSTED {
+        let mut sweep = unchanged(listed(1, "implementing"), &[]);
+        sweep.setters.clear();
+        setter.of(&mut sweep, 1, LABEL);
+        assert_eq!(
+            sweep.choices(),
+            [(1, Rule::Changed, Jobs::Pair)],
+            "{setter:?}"
+        );
+    }
+}
+
+#[test]
+fn of_two_trusted_labels_one_trusted_setter_is_enough() {
+    const SECOND: &str = "also-trusted";
+    for (first, second, choices, unread) in [
+        (Setter::Trusted, Setter::Unread, 1, 0),
+        (Setter::Unread, Setter::Trusted, 1, 0),
+        (Setter::Outsider, Setter::Trusted, 1, 0),
+        (Setter::Unread, Setter::Outsider, 0, 1),
+        (Setter::Outsider, Setter::Unread, 0, 1),
+        (Setter::Outsider, Setter::Unknown, 0, 0),
+    ] {
+        let mut issue = listed(1, "implementing");
+        issue.issue.labels.push(SECOND.to_owned());
+        let mut sweep = unstored(issue, first);
+        sweep.settings.trust.labels.push(SECOND.to_owned());
+        second.of(&mut sweep, 1, SECOND);
+        let compared = sweep.compare();
+        assert_eq!(compared.choices.len(), choices, "{first:?} {second:?}");
+        assert_eq!(compared.unread_setters, unread, "{first:?} {second:?}");
+    }
+}
+
+#[test]
+fn a_closed_issue_with_no_row_gets_its_reconcile_whatever_the_setter() {
+    let mut issue = listed(1, "implementing");
+    issue.issue.state = "closed".to_owned();
+    issue.issue.closed_at = Some(UPDATED.to_owned());
+    let sweep = unstored(issue, Setter::Unread);
+    assert_eq!(sweep.choices(), [(1, Rule::Changed, Jobs::Reconcile)]);
+    assert_eq!(sweep.compare().unread_setters, 0);
+}
+
+#[test]
+fn a_plane_filed_child_of_an_unknown_parent_gets_the_pair_only_when_trusted() {
+    for (setter, expected) in [
+        (Setter::Trusted, vec![(1, Rule::Changed, Jobs::Pair)]),
+        (Setter::Outsider, Vec::new()),
+        (Setter::Unread, Vec::new()),
+    ] {
+        let mut child = listed(1, "implementing");
+        child.issue.author = Login(BEE.to_owned());
+        child.issue.author_is_bot = true;
+        child.details.parent = Some(IssueNumber(9));
+        assert_eq!(unstored(child, setter).choices(), expected, "{setter:?}");
+    }
 }

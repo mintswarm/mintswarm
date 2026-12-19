@@ -14,8 +14,10 @@
 //!   [`Listing`](crate::tracker::Listing), a hundred a request, in the order [`queries`] gives:
 //!   every one, open or closed, without a checkpoint, and the open ones plus every one updated
 //!   since with one. One more batched query per trusted label or author reads the open ones'
-//!   blockers ([`BlockersListing`]). It then
-//!   reads the repository's full rows and [`compare`]s: an issue gets jobs only when its row
+//!   blockers and who set the label ([`BlockersListing`]). It then
+//!   reads the repository's full rows, and who set the trusted label of at most [`SETTER_READS`]
+//!   open issues that have no row and whose setter lies outside that query's window, and
+//!   [`compare`]s: an issue gets jobs only when its row
 //!   differs, when a rule asks for a check, or when it was updated since the last sweep's
 //!   listing. They are the pair, its `reconcile` and the `evaluate` it blocks, or one of the
 //!   two. An `evaluate` has [`Entry::swept`]: the state-sync cause
@@ -77,12 +79,13 @@
 
 pub mod compare;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use mintswarm_config::{Trust, TrustMatch};
+use mintswarm_config::{Eligibility, Trust, TrustMatch};
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
 use mintswarm_domain::interaction::{EndingRule, Extent};
@@ -90,7 +93,7 @@ use mintswarm_domain::item_dag::pull::PullKey;
 use mintswarm_domain::item_dag::{ItemKey, TrackedItem};
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::time::parse_utc_seconds;
-use mintswarm_domain::tracker::Login;
+use mintswarm_domain::tracker::{LabelHistory, Login};
 use mintswarm_github::{
     IssueFilter, IssueQuery, IssueState, MAX_PAGES, Meter, OpenIssues, PullState, PullSummary,
 };
@@ -230,6 +233,10 @@ pub fn queries(trust: &Trust, since: Option<&str>) -> Vec<IssueQuery> {
         None => listing(IssueState::All, None),
     }
 }
+
+/// How many issues with no row a sweep reads the whole label history of, when its batch does not
+/// show who set their trusted label.
+pub const SETTER_READS: usize = 10;
 
 /// How many pages of closed pull requests a sweep reads per code repository.
 pub const CLOSED_PULL_PAGES: u32 = 3;
@@ -379,6 +386,8 @@ struct Listed {
     answered: bool,
     /// The open issues' blockers, and who set each trusted label on them.
     open: OpenIssues,
+    /// The trusted labels whose blockers query answered, and so says who set them.
+    read_labels: Vec<String>,
     /// Every open pull request of the tracker repository; none for a project that does not
     /// evaluate.
     pulls: Vec<IssueNumber>,
@@ -409,6 +418,7 @@ async fn list<L: BlockersListing, C: CheckpointStore>(
         complete: true,
         answered: true,
         open: OpenIssues::default(),
+        read_labels: Vec::new(),
         pulls: Vec::new(),
         date: None,
         clean,
@@ -435,7 +445,12 @@ async fn list<L: BlockersListing, C: CheckpointStore>(
     }
     for filter in filters(&sweep.trust) {
         match sweep.listing.list_issue_blockers(&filter).await {
-            Ok(open) => listed.open.merge(open),
+            Ok(open) => {
+                listed.open.merge(open);
+                if let IssueFilter::Label(label) = filter {
+                    listed.read_labels.push(label);
+                }
+            }
             Err(error) => {
                 lines.failed("blockers query", &error);
                 listed.clean = false;
@@ -777,7 +792,7 @@ struct Found {
 
 impl<L, C, D, P> Sweep<L, C, D, P>
 where
-    L: BlockersListing,
+    L: BlockersListing + LabelHistory,
     C: CheckpointStore,
     D: ItemDag,
     P: PullListing,
@@ -791,7 +806,7 @@ where
         found: &mut Found,
     ) -> Result<Value, AttemptFailure> {
         let failed = |_| AttemptFailure::failed();
-        let listed = list(&self.sweep, &self.lines).await;
+        let mut listed = list(&self.sweep, &self.lines).await;
         run.clean = listed.clean;
         found.issues = listed.issues.len();
         let rows = full_rows(&*self.dag, &self.project)
@@ -800,6 +815,7 @@ where
                 self.lines.failed("row read", &error);
                 AttemptFailure::failed()
             })?;
+        self.read_setters(&mut listed, &rows).await;
         let tracker = self.sweep.repository.to_ascii_lowercase();
         found.comparison = compare(&Batch {
             project: &self.project,
@@ -810,6 +826,7 @@ where
             listed: &listed.issues,
             complete: listed.complete,
             blockers: &listed.open.blockers,
+            setters: &listed.open.setters,
             rows: &rows,
             updated_since: last_listing(payload).or(listed.since.as_deref()),
         });
@@ -865,6 +882,57 @@ where
             next.insert(LISTED.to_owned(), time.into());
         }
         Ok(Value::Object(next))
+    }
+
+    /// Reads, into `listed`, who set the trusted labels of the open issues with no row in `rows`
+    /// whose setter the batch did not show and no other label makes trusted, from each issue's
+    /// whole label history: at most [`SETTER_READS`] issues, the most recently updated first. It
+    /// asks only for labels whose query answered, so a failed query causes no read here. A failed
+    /// read leaves its issue unread, and the run as clean as it was.
+    async fn read_setters(&self, listed: &mut Listed, rows: &BTreeMap<IssueNumber, TrackedItem>) {
+        let trust = &self.settings.trust;
+        let mut asked: Vec<(Option<u64>, IssueNumber, Vec<String>)> = listed
+            .issues
+            .iter()
+            .filter(|(number, entry)| {
+                compare::is_open(&entry.issue)
+                    && !rows.contains_key(number)
+                    && compare::eligibility(trust, &entry.issue, &listed.open.setters)
+                        == Eligibility::Unread
+            })
+            .filter_map(|(number, entry)| {
+                let known = listed.open.setters.get(number);
+                let mut labels = trust.carried(&entry.issue.labels);
+                labels.retain(|label| {
+                    let answered = |read: &String| read.eq_ignore_ascii_case(label);
+                    known.is_none_or(|setters| setters.get(label).is_none())
+                        && listed.read_labels.iter().any(answered)
+                });
+                let updated = entry.issue.updated_at.as_deref();
+                let updated = updated.and_then(parse_utc_seconds);
+                (!labels.is_empty()).then(|| (updated, number.clone(), labels))
+            })
+            .collect();
+        asked.sort_by_key(|(updated, _, _)| Reverse(*updated));
+        for (_, number, labels) in asked.into_iter().take(SETTER_READS) {
+            let read = self
+                .sweep
+                .listing
+                .read_label_setters(number.clone(), &labels);
+            match read.await {
+                Ok(setters) => listed
+                    .open
+                    .setters
+                    .entry(number)
+                    .or_default()
+                    .merge(setters),
+                Err(error) => {
+                    let repository = self.sweep.repository.as_str();
+                    tracing::warn!(target: "state_sync", repository, issue = number.0, %error,
+                        "who set the issue's trusted label cannot be read, so it is passed over");
+                }
+            }
+        }
     }
 
     /// Inserts the `sweep_commit` of a clean run that listed at `date`, with its edges, in one
@@ -958,6 +1026,7 @@ where
             "quota": quota,
             "issues": found.issues,
             "unread_blockers": found.comparison.unread,
+            "unread_setters": found.comparison.unread_setters,
             "chosen": chosen,
             "jobs": run.planned.len(),
         })
@@ -966,7 +1035,7 @@ where
 
 impl<L, C, D, P> PlaneJobHandler for SweepHandler<L, C, D, P>
 where
-    L: BlockersListing + 'static,
+    L: BlockersListing + LabelHistory + 'static,
     C: CheckpointStore + 'static,
     D: ItemDag + 'static,
     P: PullListing + 'static,
@@ -985,7 +1054,9 @@ where
     ///   how many were answered 304, `not_modified`;
     /// - `quota`: per rate limit resource, `core` for REST and `graphql`, the lowest
     ///   `remaining` GitHub named and its `limit`;
-    /// - `issues`, the number listed, and `unread_blockers`, how many have unread blockers;
+    /// - `issues`, the number listed, `unread_blockers`, how many have unread blockers, and
+    ///   `unread_setters`, how many have no row and a trusted label whose setter is unread, so
+    ///   they were passed over;
     /// - `chosen`: how many issues each [`Rule`] chose, by its name;
     /// - `jobs`: the distinct jobs planned, pull requests' included.
     ///

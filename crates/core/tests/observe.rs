@@ -134,7 +134,7 @@ async fn seed_pulls(dag: &MemoryItemDag, rows: impl IntoIterator<Item = PullRow>
 fn settings() -> AdmissionSettings {
     AdmissionSettings {
         trust: Trust {
-            labels: Vec::new(),
+            labels: vec!["mintswarm".to_owned()],
             authors: vec![Login("zmij".to_owned())],
             r#match: TrustMatch::Any,
             ..Trust::default()

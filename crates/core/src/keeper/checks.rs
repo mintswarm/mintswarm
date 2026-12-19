@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 
-use mintswarm_config::{AWAITING_MERGE, ActionTrust, Trust};
+use mintswarm_config::{AWAITING_MERGE, ActionTrust};
 use mintswarm_domain::approval::ApprovalGroup;
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::tracker::{
@@ -50,6 +50,8 @@ pub struct LinkedIssue<'a> {
     pub issue: &'a Issue,
     /// Its `msw-state` value; `None` when it has none.
     pub state: Option<&'a str>,
+    /// Whether it passes intake trust, as the same read found.
+    pub trusted: bool,
 }
 
 /// What [`evaluate`] reads of one pull request and its surroundings.
@@ -67,8 +69,6 @@ pub struct Facts<'a> {
     /// The issue its branch names (see [`linked_issue`]); `None` when it has none or it could
     /// not be found.
     pub linked: Option<LinkedIssue<'a>>,
-    /// `tracker.ingest`, which the linked issue must pass.
-    pub ingest: &'a Trust,
     /// The `approve_pr` row of `tracker.actions`.
     pub approve_pr: &'a ActionTrust,
     /// The `merge` row of `tracker.actions`, read at the base: its `apps` are the keeper Apps,
@@ -115,7 +115,7 @@ pub struct Facts<'a> {
 pub enum Reason {
     /// The branch names no issue, no issue was supplied, or the supplied one is another.
     NoLinkedIssue,
-    /// The linked issue is not trusted by `tracker.ingest`.
+    /// The linked issue does not pass intake trust.
     IssueUntrusted,
     /// The linked issue's `msw-state` is not `awaiting merge`.
     IssueNotAwaitingMerge,
@@ -233,7 +233,10 @@ impl Reason {
     pub fn summary(self) -> &'static str {
         match self {
             Reason::NoLinkedIssue => "the branch links no issue",
-            Reason::IssueUntrusted => "the linked issue is not trusted",
+            Reason::IssueUntrusted => {
+                "the linked issue is not trusted: a trusted actor must set its trusted label, \
+                 and a label that is already there must be removed and set again"
+            }
             Reason::IssueNotAwaitingMerge => "the linked issue is not awaiting merge",
             Reason::NotOpen => "the pull request is not open",
             Reason::Draft => "the pull request is a draft",
@@ -460,7 +463,7 @@ fn check_linked(facts: &Facts<'_>, reasons: &mut Reasons) {
         reasons.push(Reason::NoLinkedIssue);
         return;
     };
-    reasons.push_if(!facts.ingest.trusts(linked.issue), Reason::IssueUntrusted);
+    reasons.push_if(!linked.trusted, Reason::IssueUntrusted);
     reasons.push_if(
         linked.state != Some(AWAITING_MERGE),
         Reason::IssueNotAwaitingMerge,

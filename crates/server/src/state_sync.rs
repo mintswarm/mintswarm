@@ -88,7 +88,7 @@ use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, FieldHistory,
-    Fields, Issues, Links, Login, Reactions, Statuses, TrackerBase,
+    Fields, Issues, LabelHistory, Links, Login, Reactions, Statuses, TrackerBase,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
@@ -174,6 +174,7 @@ where
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + LabelHistory
         + CodeOwners
         + RepoReads
         + BlockersListing
@@ -555,6 +556,7 @@ pub async fn load_projects_after<P, S>(
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + LabelHistory
         + BlockersListing
         + MergeTracker
         + MergeTokens<P::Tracker>
@@ -608,6 +610,7 @@ pub async fn load_projects<P>(
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + LabelHistory
         + BlockersListing
         + MergeTracker
         + MergeTokens<P::Tracker>

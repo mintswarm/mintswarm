@@ -91,7 +91,8 @@ impl IssueFilter {
 
 impl GitHubReads {
     /// The blockers of each open issue `filter` names, and who set the label it lists by, as the
-    /// module documentation says, oldest issue first a page at a time. An issue two pages show is kept once, as first read.
+    /// module documentation says, oldest issue first a page at a time. An issue two pages show is
+    /// kept once, as first read.
     pub async fn list_issue_blockers(
         &self,
         token: &Token,

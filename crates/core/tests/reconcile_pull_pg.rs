@@ -77,7 +77,7 @@ fn pull_key(repository: &str, number: u64) -> PullKey {
 fn settings() -> AdmissionSettings {
     AdmissionSettings {
         trust: Trust {
-            labels: Vec::new(),
+            labels: vec!["mintswarm".to_owned()],
             authors: vec![login("zmij")],
             r#match: TrustMatch::Any,
             ..Trust::default()

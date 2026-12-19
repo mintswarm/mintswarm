@@ -8,8 +8,14 @@
 //! - **Closed issues** are judged by [`Rule::Changed`] alone, and get the `reconcile` alone: a
 //!   swept evaluation of a closed issue writes nothing. A row closed with the entry's own
 //!   `updated_at` is unchanged.
+//! - **Trust** is judged by who set an issue's trusted labels, as the batch read them. An issue
+//!   with no row that is not trusted gets nothing, whoever its owner is.
+//! - **Unread setters.** The batch holds the setters of open issues only, as far back as its
+//!   window reaches. When a trusted label's setter is not among them, an issue with a row keeps
+//!   the row's answer, so a refused read never looks like a change. An open issue with no row gets
+//!   nothing and is counted, and a closed one gets its `reconcile`, which reads the setter.
 //! - **Open and trusted only.** [`Rule::Decides`] to [`Rule::Approval`] and [`Rule::Updated`]
-//!   apply to issues [`Trust::trusts`](mintswarm_config::Trust::trusts) accepts, since an
+//!   apply to trusted issues, since an
 //!   evaluation skips every other one, and only in a project with `tracker.state`. Without it an
 //!   issue gets the `reconcile` alone in place of the pair.
 //! - **The value** is read as the approvals evaluation reads it: an unset one is `none`, and the
@@ -26,14 +32,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_config::{
-    AWAITING_APPROVAL, BLOCKED, DONE, IMPLEMENTING, PLAN_APPROVED, QUEUED, StateSettings,
-    StatusMode,
+    AWAITING_APPROVAL, BLOCKED, DONE, Eligibility, IMPLEMENTING, PLAN_APPROVED, QUEUED,
+    StateSettings, StatusMode, Trust,
 };
 use mintswarm_domain::field::{FieldRead, FieldSource, FieldValue, read_labels};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{ItemKey, ItemState, Observed, RowWrite, TrackedItem, diff};
 use mintswarm_domain::time::parse_utc_seconds;
-use mintswarm_domain::tracker::{Dependency, Issue, IssueType, ParentIssue};
+use mintswarm_domain::tracker::{Dependency, Issue, IssueType, LabelSetters, ParentIssue};
 use mintswarm_github::{IssueBlockers, IssueDetails};
 
 use crate::approvals::write::approvals_value;
@@ -77,6 +83,8 @@ pub struct Batch<'a> {
     pub complete: bool,
     /// The blockers read of the open issues.
     pub blockers: &'a IssueBlockers,
+    /// Who set the trusted labels of the open issues, as far as they were read.
+    pub setters: &'a BTreeMap<IssueNumber, LabelSetters>,
     /// The repository's full rows.
     pub rows: &'a BTreeMap<IssueNumber, TrackedItem>,
     /// The time [`Rule::Updated`] starts at, RFC 3339; with `None` it covers every issue.
@@ -167,6 +175,9 @@ pub struct Comparison {
     pub choices: Vec<Choice>,
     /// How many open issues have unread blockers, whichever rule chose them.
     pub unread: usize,
+    /// How many open issues have no row and a trusted label whose setter is unread, so nothing
+    /// was chosen for them.
+    pub unread_setters: usize,
     /// Whether more than [`UNREAD_LIMIT`] issues match [`Rule::Unread`], so none was chosen by
     /// it.
     pub over_limit: bool,
@@ -176,11 +187,15 @@ pub struct Comparison {
 pub fn compare(batch: &Batch<'_>) -> Comparison {
     let mut choices = BTreeMap::new();
     let mut unread = 0;
+    let mut unread_setters = 0;
     let mut waiting = BTreeSet::new();
     for (number, listed) in batch.listed {
         let judged = batch.judge_entry(number, listed);
         if judged.unread {
             unread += 1;
+        }
+        if judged.unread_setter {
+            unread_setters += 1;
         }
         if judged.rule == Some(Rule::Unread) {
             waiting.insert(number);
@@ -195,7 +210,7 @@ pub fn compare(batch: &Batch<'_>) -> Comparison {
             let updated = batch
                 .listed
                 .get(number)
-                .is_some_and(|listed| batch.updated(listed));
+                .is_some_and(|listed| batch.updated(number, listed));
             if updated {
                 choices.insert(number, (Rule::Updated, Jobs::Evaluate));
             } else {
@@ -220,6 +235,7 @@ pub fn compare(batch: &Batch<'_>) -> Comparison {
             })
             .collect(),
         unread,
+        unread_setters,
         over_limit,
     }
 }
@@ -230,6 +246,8 @@ struct EntryJudged {
     rule: Option<Rule>,
     /// Whether its blockers are unread.
     unread: bool,
+    /// Whether nothing was judged because a trusted label's setter is unread.
+    unread_setter: bool,
 }
 
 /// The blockers an issue is compared with.
@@ -262,14 +280,31 @@ impl Batch<'_> {
     /// The first rule that holds for the listed issue `number`.
     fn judge_entry(&self, number: &IssueNumber, listed: &ListedIssue) -> EntryJudged {
         let row = self.rows.get(number);
-        let found = |rule, unread| EntryJudged { rule, unread };
-        let Some(judged) = self.judged(listed, row) else {
+        let found = |rule, unread| EntryJudged {
+            rule,
+            unread,
+            unread_setter: false,
+        };
+        let Some(trusted) = self.trusted(number, listed) else {
+            // Only an open issue has its labels' setters in the batch: `reconcile` reads a
+            // closed one's.
+            return if is_open(&listed.issue) {
+                EntryJudged {
+                    rule: None,
+                    unread: false,
+                    unread_setter: true,
+                }
+            } else {
+                found(Some(Rule::Changed), false)
+            };
+        };
+        if row.is_none() && !trusted {
+            return found(None, false);
+        }
+        let Some(judged) = self.judged(listed, row, trusted) else {
             // Whose issue it is cannot be told without its parent: `reconcile` reads it.
             return found(Some(Rule::Changed), false);
         };
-        if row.is_none() && !judged.trusted {
-            return found(None, false);
-        }
         if !is_open(&listed.issue) {
             return found(
                 (!closed_alike(&listed.issue, row)).then_some(Rule::Changed),
@@ -285,27 +320,49 @@ impl Batch<'_> {
         if !unread && row.is_some_and(|row| self.foreign_state_moved(row, &blockers.list)) {
             return found(Some(Rule::BlockerState), unread);
         }
-        let asked = self
-            .state()
-            .filter(|_| self.settings.trust.trusts(&listed.issue))
-            .and_then(|state| {
-                let value = value_of(state, listed)?;
-                let open = (!unread).then(|| open_blockers(&blockers.list, total));
-                self.asks(state, &value, listed, row, open)
-            });
+        let asked = self.state().filter(|_| trusted).and_then(|state| {
+            let value = value_of(state, listed)?;
+            let open = (!unread).then(|| open_blockers(&blockers.list, total));
+            self.asks(state, &value, listed, row, open)
+        });
         if asked.is_some() {
             return found(asked, unread);
         }
         if unread {
             return found(Some(Rule::Unread), unread);
         }
-        found(self.updated(listed).then_some(Rule::Updated), unread)
+        found(
+            self.updated(number, listed).then_some(Rule::Updated),
+            unread,
+        )
     }
 
-    /// `reconcile`'s judgement of `listed`, whose row is `row`. The author of a parent with no
+    /// Whether the listed issue `number` passes intake trust. With a trusted label whose setter
+    /// is unread, and no other that makes it trusted, the answer is its row's, and `None` when it
+    /// has no row.
+    fn trusted(&self, number: &IssueNumber, listed: &ListedIssue) -> Option<bool> {
+        match eligibility(&self.settings.trust, &listed.issue, self.setters) {
+            Eligibility::Trusted => Some(true),
+            Eligibility::Untrusted => Some(false),
+            // A row of no work kind is never admissible, so it does not tell; every row an
+            // issue keeps without being admitted came from a trusted read.
+            Eligibility::Unread => self.rows.get(number).map(|item| {
+                let work = item.row.kind.and_then(|kind| kind.work());
+                item.row.admissible || work.is_none()
+            }),
+        }
+    }
+
+    /// `reconcile`'s judgement of `listed`, whose row is `row` and whose intake trust answer is
+    /// `trusted`. The author of a parent with no
     /// full row comes from the parent's own entry; without one, the row's owner stands while
     /// the parent is the row's, and otherwise nothing can be judged: `None`.
-    fn judged(&self, listed: &ListedIssue, row: Option<&TrackedItem>) -> Option<Judged> {
+    fn judged(
+        &self,
+        listed: &ListedIssue,
+        row: Option<&TrackedItem>,
+        trusted: bool,
+    ) -> Option<Judged> {
         let issue = &listed.issue;
         let parent = listed.details.parent.as_ref();
         let parent_row = parent.and_then(|number| self.rows.get(number));
@@ -330,8 +387,8 @@ impl Batch<'_> {
         Some(judge(
             self.senders,
             self.repository,
-            self.settings,
             issue,
+            trusted,
             || {
                 kept.unwrap_or_else(|| {
                     parent_owner(self.senders, self.repository, author.as_ref(), parent_row)
@@ -481,13 +538,13 @@ impl Batch<'_> {
 
     /// Whether [`Rule::Updated`] holds for `listed`: an open, trusted issue with a configured
     /// value, updated at or after the rule's time. A time that cannot be read counts as after.
-    fn updated(&self, listed: &ListedIssue) -> bool {
+    fn updated(&self, number: &IssueNumber, listed: &ListedIssue) -> bool {
         let Some(state) = self.state() else {
             return false;
         };
         let time = |text: Option<&str>| text.and_then(parse_utc_seconds);
         is_open(&listed.issue)
-            && self.settings.trust.trusts(&listed.issue)
+            && self.trusted(number, listed) == Some(true)
             && value_of(state, listed).is_some()
             && time(self.updated_since)
                 .zip(time(listed.issue.updated_at.as_deref()))
@@ -495,7 +552,19 @@ impl Batch<'_> {
     }
 }
 
-fn is_open(issue: &Issue) -> bool {
+/// Whether `issue` passes the intake trust `trust`, by the setters the batch read.
+pub(super) fn eligibility(
+    trust: &Trust,
+    issue: &Issue,
+    setters: &BTreeMap<IssueNumber, LabelSetters>,
+) -> Eligibility {
+    match setters.get(&issue.number) {
+        Some(setters) => trust.eligible(&issue.labels, setters),
+        None => trust.eligible(&issue.labels, &LabelSetters::default()),
+    }
+}
+
+pub(super) fn is_open(issue: &Issue) -> bool {
     issue_state(issue) == ItemState::Open
 }
 
