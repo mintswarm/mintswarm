@@ -345,7 +345,7 @@ After a rebase round, fetch the branch's old tip and add `--force-with-lease=<sh
 
 Then route on its frontmatter's `verdict`:
 
-- `clean`: the re-review has passed; the kept round reads as a passed review round on the merge head (`.mintswarm/dogfood/landing/README.md`, "Collect the facts").
+- `clean`: the re-review has passed; the kept round reads as a passed review round on the merge head (`.mintswarm/dogfood/landing/README.md`, "Collect the facts"). It confirms no earlier fix and accepts no dispute: when the last review before the merge was not `pass`, run that review's next round as well, as if there had been no merge, or the landing judge sends the PR to a person.
 - `investigate`: lay the triage out with `tool job-inputs` (**Job inputs**) on `.mintswarm/job/outputs/merge-triage.result.json`, which puts it at `.mintswarm/job/inputs/artefacts/merge-triage.md`, write `.mintswarm/job/inputs/merge-review.md` holding the one line `Points: artefacts/merge-triage.md`, and dispatch `msw-review` as review round N+1. It judges only the triage's points, never the whole change, and its findings go through the usual post-review and address loop; each later review round of that loop gets the same `merge-review.md`.
 - `failed`: re-run the triage once with the failure named. When it fails again, write `merge-review.md` holding `Points: resolutions.md` and dispatch `msw-review` scoped to the resolutions, each listed resolution a point, and keep no triage round.
 

@@ -60,7 +60,9 @@ or runner-at-base.sh when it is unset). The cases:
   approved the plan, and no other line counts them; `likely-safe` and `safe`
   need a last round that is `pass` and `current` and an answer to every
   earlier finding, `process-not-passed` still names a last round that did not
-  pass, and `needs-review` a disputed or badly fixed finding;
+  pass, and `needs-review` a disputed or badly fixed finding; a `clean` merge
+  triage after a full review that passed is enough, and after one that ended
+  `changes_required` it is not;
 - safety verdicts: landing.md and assess.md name the two config keys among
   their inputs, and their "## Safety verdicts" says what needs a verdict,
   both results, that "cannot tell" is `unsafe`, that an unsafe verdict
@@ -688,8 +690,9 @@ def check_review_rounds() -> None:
                 "the last review round is `pass` and `current`",
                 "it lists no finding at or above `pipeline.clear`",
                 "no blocker or major finding was disputed",
-                "every finding of an earlier round is answered: fixed, disputed and not raised again by a later "
-                "round, or, below `pipeline.clear`, left with a reason.",
+                "every finding of an earlier round is answered: fixed or disputed, and judged again by a later review "
+                "that is `pass` where the paragraph on merge triages asks for it, or, below `pipeline.clear`, left "
+                "with a reason.",
                 "a finding they do not show dealt with is unanswered",
             ),
         ),
@@ -705,6 +708,27 @@ def check_review_rounds() -> None:
             "needs-review",
             "   - an earlier blocker or major finding",
             ("an earlier blocker or major finding was disputed, or its fix does not match what was asked;",),
+        ),
+        (
+            "needs-review, after a merge",
+            "   - the last review of the whole change",
+            (
+                "the last review of the whole change is not `pass`, or a finding is unanswered because only a merge "
+                "triage or a review of other points followed it;",
+            ),
+        ),
+        (
+            "the paragraph on merge triages",
+            "A merge triage judges only a merge,",
+            (
+                "neither confirms a fix or accepts a dispute of any other finding",
+                "is therefore answered only when a later review that judges it again, of the whole change or of the "
+                "same points, is `pass`, whatever the address answer says.",
+                "The last review of the whole change must itself be `pass`, though it need not be `current`.",
+                "A review of the whole change that passed, then a conflicting merge and a `clean` triage, meets this.",
+                "A review of the whole change that ended `changes_required`, then a `clean` triage, does not.",
+                "when you cannot tell, take it as scoped.",
+            ),
         ),
     ):
         lines = [line for line in bands_section if line.startswith(prefix)]

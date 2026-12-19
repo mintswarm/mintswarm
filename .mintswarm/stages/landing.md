@@ -103,6 +103,8 @@ In your judgement, the size of the plan or the diff, a line overrun, a file the 
 
 The number of review rounds before a pass, whoever approved the plan, is never a doubt, a hard trigger, a band condition or a reason to lower the value. What a round found can still be a doubt when you can name it: a disputed finding, or a fix that does not match what its finding asked.
 
+A merge triage judges only a merge, and a scoped review only the points of one, so neither confirms a fix or accepts a dispute of any other finding. A blocker or major finding, or one at or above `pipeline.clear`, is therefore answered only when a later review that judges it again, of the whole change or of the same points, is `pass`, whatever the address answer says. The last review of the whole change must itself be `pass`, though it need not be `current`. A review of the whole change that passed, then a conflicting merge and a `clean` triage, meets this. A review of the whole change that ended `changes_required`, then a `clean` triage, does not. A review that follows an `investigate` triage is scoped until one passes, and so is one that judges only conflict resolutions; when you cannot tell, take it as scoped.
+
 Your confidence rests on three grounds:
 
 - **Plan compliance:** the change complies with the approved plan: its steps, its declared dependencies and the changes it declares, not its list of files.
@@ -135,6 +137,7 @@ Pick exactly one band. Check them in this order and take the first whose conditi
    - an unresolved doubt would change whether the change does what the plan says.
 3. `needs-review` (shown as Needs review), confidence 50 to 79, when none of the above holds and any of these holds:
    - an earlier blocker or major finding was disputed, or its fix does not match what was asked;
+   - the last review of the whole change is not `pass`, or a finding is unanswered because only a merge triage or a review of other points followed it;
    - a kept gate round failed;
    - a steer is listed: `steers` is not `[]`, or `ancestors.md` lists an ancestor decision given or edited after `approval.approved_at`;
    - a broad catch-all appears: a catch-everything handler, a swallowed error, `|| true`;
@@ -146,7 +149,7 @@ The conditions of `likely-safe` and `safe`:
 
 - every acceptance criterion is `yes`;
 - no undeclared dependency, no entry that cannot be measured, no disabled check or weakened assertion other than a removed or loosened gate that a plan approved by a human declared, or a weakening a listed `weakens-safeguard` trigger names, and no broad catch-all appears;
-- review passed: the last review round is `pass` and `current`, it lists no finding at or above `pipeline.clear` and, whatever the setting, no blocker or major finding, no blocker or major finding was disputed, and every finding of an earlier round is answered: fixed, disputed and not raised again by a later round, or, below `pipeline.clear`, left with a reason. A kept round without an `address.md` is not by itself an unanswered finding: the diff and the later rounds show whether it was dealt with, and a finding they do not show dealt with is unanswered;
+- review passed: the last review round is `pass` and `current`, it lists no finding at or above `pipeline.clear` and, whatever the setting, no blocker or major finding, no blocker or major finding was disputed, and every finding of an earlier round is answered: fixed or disputed, and judged again by a later review that is `pass` where the paragraph on merge triages asks for it, or, below `pipeline.clear`, left with a reason. A kept round without an `address.md` is not by itself an unanswered finding: the diff and the later rounds show whether it was dealt with, and a finding they do not show dealt with is unanswered;
 - there is no steer: `steers` is `[]`, and `ancestors.md` lists no ancestor decision given or edited after `approval.approved_at`;
 - no review is re-requested: `review_requests` is `[]`;
 - every consistency check holds;
