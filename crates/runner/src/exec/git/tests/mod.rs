@@ -22,8 +22,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use mintswarm_domain::ids::{RepoKey, RevId};
-use mintswarm_domain::probe::{ProbeResult, ProbeValue};
 use mintswarm_domain::vcs::{DiffOpts, RefOrId, Remote, RepoPath, RevRange, Vcs};
+use mintswarm_proto::prost_types::Timestamp;
+use mintswarm_proto::runner::v1::{ProbeResult, probe_result};
 use tempfile::TempDir;
 
 use super::env::{DROPPED_ENV, FIXED_ENV};
@@ -32,15 +33,20 @@ use super::{GitError, GitStore};
 /// A `tool.git` probe result of `version`, or `unknown`.
 pub(crate) fn git_probe(version: Option<&str>) -> ProbeResult {
     ProbeResult {
-        namespace: "tool.git".parse().unwrap(),
-        value: match version {
-            Some(version) => ProbeValue::Known {
+        id: "tool.git".to_owned(),
+        source: String::new(),
+        // 2026-11-25T00:00:00Z.
+        observed_at: Some(Timestamp {
+            seconds: 1_795_564_800,
+            nanos: 0,
+        }),
+        result: Some(match version {
+            Some(version) => probe_result::Result::Known(probe_result::Known {
                 version: Some(version.to_owned()),
                 facts: Default::default(),
-            },
-            None => ProbeValue::Unknown,
-        },
-        observed_at: "2026-11-25T00:00:00Z".to_owned(),
+            }),
+            None => probe_result::Result::Unknown(probe_result::Unknown {}),
+        }),
     }
 }
 

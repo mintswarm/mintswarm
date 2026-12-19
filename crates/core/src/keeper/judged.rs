@@ -5,10 +5,14 @@
 //! [`approve_judged`] runs every guard before its first write:
 //!
 //! 1. It reads the landing decision record, the issue's `decision` artefact by its number, and
-//!    checks it against the pull request, the approved head and the [`Policy`]
-//!    ([`policy::check_record`]).
-//! 2. It reads the changed files and checks them ([`policy::check_files`]): at least one, and a
-//!    safe verdict in the record on each protected one, on either side of a rename.
+//!    the changed files, and checks the record against the pull request, the approved head and
+//!    the [`Policy`] ([`policy::check_record`]). When every changed path, on both sides of a
+//!    rename, lies in an experimental folder of the policy ([`policy::only_experimental`]), the
+//!    experimental exemption applies: the judgement and every floor rule but those on the checks,
+//!    the review, the steers and the review requests are ignored, and nothing else is.
+//! 2. It checks the changed files ([`policy::check_files`]): at least one, and a safe
+//!    verdict in the record on each protected one, on either side of a rename, in an
+//!    experimental folder too.
 //! 3. It runs [`land::check`], the land operation's pull, head, check, status and thread guards
 //!    with the answered threads counted as resolved, writing nothing, and with the judged steer
 //!    guard in place of the approval steer guard: no steer but the keeper's approval steer of
@@ -19,7 +23,8 @@
 //! dry run that passes ends with [`Outcome::Passed`] and nothing written. Otherwise it writes, in
 //! this order: it resolves the answered bot threads ([`resolve_answered`]), posts the keeper's
 //! approving review at the head, citing the record ([`ReviewApprovals::approve`]), posts the
-//! approval steer naming the head, the policy and the record ([`Comments::post_comment`]), and
+//! approval steer naming the head, the policy and the record ([`Comments::post_comment`]), both
+//! naming the experimental exemption as their ground when it applied, and
 //! runs [`land::land`] unchanged, which finds that steer, mints the merge token, sets
 //! `mintswarm/landing` to `success` unless the keeper's own run is already `success` (as the
 //! session's judged verdict leaves it), and squash-merges, setting the check back if the merge
@@ -35,7 +40,7 @@ use mintswarm_config::ActionTrust;
 use mintswarm_domain::SafetyVerdict;
 use mintswarm_domain::hosting::artefact_url;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
-use mintswarm_domain::tracker::{Comment, Comments, Login, Review, ReviewApprovals};
+use mintswarm_domain::tracker::{ChangedFile, Comment, Comments, Login, Review, ReviewApprovals};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::STEER_MARKER;
 
@@ -137,22 +142,22 @@ pub trait JudgedTracker: LandTracker + ReviewApprovals + Comments + CheckRunPost
 
 impl<T> JudgedTracker for T where T: LandTracker + ReviewApprovals + Comments + CheckRunPosts {}
 
-/// The approving review's body.
-pub fn review_body(policy: &Policy, record_url: &str) -> String {
+/// The approving review's body, for a change that took the experimental exemption when `exempt`.
+pub fn review_body(policy: &Policy, exempt: bool, record_url: &str) -> String {
     format!(
         "Judged landing approval by the keeper under {}: {record_url}",
-        policy.name()
+        policy.name(exempt)
     )
 }
 
 /// The approval steer's body: the steer marker, [`APPROVAL_MARKER`] and `Approved head: SHA`
-/// first, then the policy and the record.
-pub fn steer_body(sha: &RevId, policy: &Policy, record_url: &str) -> String {
+/// first, then the policy, with the experimental exemption when `exempt`, and the record.
+pub fn steer_body(sha: &RevId, policy: &Policy, exempt: bool, record_url: &str) -> String {
     format!(
         "{STEER_MARKER}\n{APPROVAL_MARKER}\nApproved head: {}\n\n> Approved by the keeper under {} \
          (landing record: {record_url}).\n",
         sha.0,
-        policy.name()
+        policy.name(exempt)
     )
 }
 
@@ -184,18 +189,22 @@ where
         .read_artifact(request.issue.clone(), request.record)
         .await
         .map_err(LandError::Tracker)?;
-    let (mut refusals, verdicts): (Vec<Refusal>, Vec<SafetyVerdict>) =
-        match policy::parse_record(&artifact.body) {
-            Ok(record) => (
-                policy::check_record(&record, &request.pr, request.sha, request.policy),
-                policy::usable_verdicts(&record).to_vec(),
-            ),
-            Err(refusal) => (vec![refusal], Vec::new()),
-        };
     let files = tracker
         .read_changed_files(request.pr.clone())
         .await
         .map_err(LandError::Tracker)?;
+    let exempt = policy::only_experimental(
+        &request.policy.experimental_folders,
+        files.iter().flat_map(ChangedFile::paths),
+    );
+    let (mut refusals, verdicts): (Vec<Refusal>, Vec<SafetyVerdict>) =
+        match policy::parse_record(&artifact.body) {
+            Ok(record) => (
+                policy::check_record(&record, &request.pr, request.sha, request.policy, exempt),
+                policy::usable_verdicts(&record).to_vec(),
+            ),
+            Err(refusal) => (vec![refusal], Vec::new()),
+        };
     refusals.extend(policy::check_files(&files, &verdicts, request.policy));
     let land_request = request.land();
     let checked = land::check(tracker, &land_request).await?;
@@ -229,14 +238,14 @@ where
         .approve(
             request.pr.clone(),
             request.sha.clone(),
-            review_body(request.policy, &report.record_url),
+            review_body(request.policy, exempt, &report.record_url),
         )
         .await
         .map_err(LandError::Tracker)?;
     let steer = tracker
         .post_comment(
             IssueNumber(request.pr.0),
-            steer_body(request.sha, request.policy, &report.record_url),
+            steer_body(request.sha, request.policy, exempt, &report.record_url),
         )
         .await
         .map_err(LandError::Tracker)?;

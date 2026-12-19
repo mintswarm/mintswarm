@@ -15,7 +15,11 @@
 #   (msw_lay_returns), so an edit in the worktree does not count.
 # Refuses unsafe-verdict while a return of the landing is open, before the check, the removal of
 #   landing.md and every other step; no-plan-approval when no keeper `plan approved` record is on the issue; no-job-dir;
-#   pr-not-found.
+#   pr-not-found; plan-exemption-lost, before the landing floor, when every path of the approved plan
+#   lies in an experimental folder and a path of the diff does not: the plan was approved under the
+#   experimental exemption, so it is revised to name the outside files and approved again. The folders
+#   are pipeline.experimental_folders at the base the plan's approval read, subject.base.commit of
+#   outputs/decision.json, else at the diff's base.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -74,6 +78,15 @@ msw_ancestors "$issue" "$worktree"
 
 plan=.mintswarm/job/held/artefacts/plan.md
 [ -f "$plan" ] || plan=.mintswarm/job/inputs/artefacts/plan.md
+approved_base="$base"
+if [ -f .mintswarm/job/outputs/decision.json ]; then
+    approved_base="$(jq -er '.subject.base.commit' .mintswarm/job/outputs/decision.json)" || msw_fail "outputs/decision.json names no base"
+fi
+config="$(git show "$approved_base:.mintswarm/config.yaml")" || msw_fail "no config at $approved_base"
+yq '.pipeline.experimental_folders // [] | .[]' <<<"$config" >"$checks/experimental"
+git -c core.quotePath=false diff --no-renames --name-only "origin/$MSW_WORK_BRANCH...HEAD" >"$checks/paths"
+MSW_REFUSE_HINT="revise the plan to name the files outside the experimental folders, then take it through its review rounds, floor and approval" \
+    msw_check python3 -I "$(msw_helper preconditions.py)" experimental --plan "$plan" --folders "$checks/experimental" --paths "$checks/paths"
 floor=0
 msw_tool --head "origin/$MSW_WORK_BRANCH" landing-floor --worktree . --plan "$plan" --components "$components" --base "$base" \
     --head "$head" --facts .mintswarm/job/inputs/landing/facts.json || floor=$?

@@ -9,6 +9,12 @@ It checks, with no network and no credential:
   decomposition checks, its retired `landing` subcommand refused as usage, each refusal by its `refused:` code alone, never its wording,
   with the `related-stop` refusal of a plan or a decomposition whose related list holds a
   `duplicate` or `contradicts` row, with or without its question;
+- the experimental exemption: the plans `preconditions.py plan --experimental` passes on their
+  paths alone and those it still refuses; `preconditions.py experimental`'s `plan-exemption-lost`;
+  the exemption's line in `judged-plan.sh`'s approval record, beside an unchanged ruling line; and
+  `landing-pre.sh`, which refuses when the diff of a wholly experimental plan leaves the folders,
+  also once the work branch no longer lists them, and goes on once `judged-plan.sh` has approved
+  a revised plan, whose copy replaces the held one;
 - the protected-path parity: every entry of the retired `PROTECTED` list, as written, upper-cased,
   under a prefix and as the old side of a rename, refused `missing-verdict` by `preconditions.py
   plan` without a safety verdict and passed with a safe one, with the globs of `pipeline.landing.protected_paths` in the live `.mintswarm/config.yaml`,
@@ -342,10 +348,13 @@ def related_rows(*rows) -> list:
     return [{"item": item, "relation": relation, "evidence": "A case."} for item, relation in rows]
 
 
-def plan_text(files=("crates/runner/src/lib.rs",), questions=(), related=None) -> str:
+def plan_text(files=("crates/runner/src/lib.rs",), questions=(), related=None, manifests=()) -> str:
     """A plan whose frontmatter, written as one JSON object, which is YAML, holds its questions, a footprint of
-    `files`, a size, empty glossary changes and, when given, the related rows."""
+    `files` and a new dependency in each of `manifests`, a size, empty glossary changes and, when given, the related rows.
+    """
     footprint = {"files": list(files), "new_files": [], "estimated_lines": 1, "production_lines": 1}
+    if manifests:
+        footprint["new_dependencies"] = [{"name": "left-pad", "manifest": manifest} for manifest in manifests]
     frontmatter = {
         "status": "needs_input" if questions else "complete",
         "artefact": "plan",
@@ -660,7 +669,7 @@ def test_landing_verdicts(tmp: Path):
     waived = write(tmp, "waived", "credentials\n")
 
     def case(name, refusal=None, paths=("AGENTS.md", "README.md"), verdicts=(), triggers=(), status="usable",
-             judged=None, head=HEAD):  # fmt: skip
+             judged=None, head=HEAD, folders=None):  # fmt: skip
         document = write(tmp, "landing.md", judged_document("landing", list(verdicts), 90, triggers))
         layer = {"status": status, "sha256": judged or digest_of(document), "hard_triggers": list(triggers)}
         if verdicts:
@@ -668,6 +677,8 @@ def test_landing_verdicts(tmp: Path):
         rec = {"subject": {"head": {"commit": head}}, "layers": {"judgement": layer}}
         argv = ["verdicts", "--record", write(tmp, "landing.json", rec), "--landing", document, "--head", HEAD]
         argv += ["--paths", write(tmp, "paths", "".join(f"{p}\n" for p in paths)), "--protected", protected]
+        if folders is not None:
+            argv += ["--experimental", write(tmp, "experimental", folders)]
         expect(f"verdicts of a landing, {name}", argv + ["--waived", waived], refusal)
 
     safe, unsafe = verdict("safe", "AGENTS.md"), verdict("unsafe", "AGENTS.md")
@@ -682,6 +693,19 @@ def test_landing_verdicts(tmp: Path):
          verdicts=[verdict("safe", "credentials")])  # fmt: skip
     case("an unwaived trigger, which the keeper refuses", paths=("README.md",), triggers=("not-revertible",))
     case("an unusable judgement", "missing-verdict", status="unusable", verdicts=[safe])
+    lab, inside = "AGENTS.md\nlab/b/**\n", ("lab/a.rs", "lab/b/c.ts")
+    write(tmp, "protected", lab)
+    trigger = dict(paths=inside, triggers=("credentials",), folders="lab\n")
+    covered = verdict("safe", "lab/b/c.ts")
+    other = verdict("unsafe", "credentials")
+    case("a protected path of an experimental change without a verdict", "missing-verdict", **trigger)
+    case("a protected path of an experimental change, judged unsafe", "unsafe-verdict",
+         verdicts=[verdict("unsafe", "lab/b/c.ts")], **trigger)  # fmt: skip
+    case("only the protected path of an experimental change counts", verdicts=[covered, other], **trigger)
+    case("an experimental change without a protected path", verdicts=[other], **dict(trigger, paths=("lab/a.rs",)))
+    case("a path outside the folders ends the exemption", "unsafe-verdict", verdicts=[covered, other],
+         **dict(trigger, paths=(*inside, "README.md")))  # fmt: skip
+    case("no folder, no exemption", "unsafe-verdict", verdicts=[covered, other], **dict(trigger, folders=""))
     case("a verdict of an unknown result", "unreadable-input", verdicts=[dict(safe, result="unknown")])
     for what, other in (("another document", {"judged": "0" * 64}), ("another head", {"head": BASE})):
         for name, verdicts in (("safe", [safe]), ("unsafe", [unsafe]), ("missing", [])):
@@ -692,6 +716,119 @@ def test_landing_verdicts(tmp: Path):
     argv += ["--paths", str(tmp / "paths"), "--protected", protected]
     expect("verdicts of a landing without its record", argv + ["--waived", waived], "unreadable-input")
     expect("verdicts of a landing without --waived", argv, "usage")
+
+
+def test_experimental_plan(tmp: Path):
+    with show_with(show_binary(tmp)):
+        experimental_cases(tmp)
+
+
+EXEMPT_RULES = ("footprint", "external-steps", "blocking-questions")
+
+
+def exempt_floor(*hits: str, reasons: dict = None, without: str = None) -> dict:
+    """A usable floor layer with a result for each rule an exempt plan answers to but `without`."""
+    names = [*EXEMPT_RULES, *(hit for hit in hits if hit not in EXEMPT_RULES)]
+    rules = [
+        {"rule": n, "result": "hit" if n in hits else "clean", "reasons": (reasons or {}).get(n, ["x"])}
+        for n in names
+        if n != without
+    ]
+    return {"status": "usable", "problems": [], "rules": rules, "not_evaluated": []}
+
+
+def experimental_cases(tmp: Path):
+    """`preconditions.py plan` with `lab` as the one experimental folder, and `experimental` on a diff."""
+    question = "Which store keeps the keys?"
+    folders = write(tmp, "experimental", "lab\n")
+    inside = plan_text(["lab/a.rs", "lab/b/c.ts"], manifests=["lab/Cargo.toml"])
+    low = dict(plan_judgement(10), hard_triggers=["weakens-safeguard"])
+
+    def case(name, refusal=None, text=inside, layer=None, judged=low, protected="AGENTS.md\n", given=folders, qa=(),
+             verdicts=()):  # fmt: skip
+        rec = {
+            "tool": P.PLAN_TOOL,
+            "version": 5,
+            "subject": {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": BASE}},
+            "layers": {"floor": layer or exempt_floor(), "judgement": judged},
+        }
+        write(tmp, "plan.result.json", {"questions": [{"kind": "must_decide", "question": question}]})
+        assessment = write(tmp, "assessment.md", judged_document("assessment", list(verdicts)))
+        rec["layers"]["judgement"] = dict(judged, sha256=digest_of(assessment))
+        argv = ["plan", "--record", write(tmp, "decision.json", rec), "--plan", write(tmp, "plan.md", text)]
+        argv += ["--assessment", assessment]
+        argv += ["--analysis", write(tmp, "analysis.md", "# Analysis\n"), "--base", BASE]
+        argv += ["--qa", write(tmp, "qa.json", [list(qa)]), "--keeper", "k", "--bee", "b"]
+        argv += ["--cutover", "2026-12-01T00:00:00Z", "--protected", write(tmp, "globs", protected)]
+        code, out, refused = run(argv + (["--experimental", given] if given else []))
+        if refusal is None:
+            ok = code == 0 and out == "experimental exemption\n"
+        else:
+            ok = code == 1 and out == "" and refused == refusal
+        check(f"experimental plan {name}", ok, f"exit {code}, {out!r}, refused {refused}, wanted {refusal}")
+
+    unusable = {"status": "unusable", "problems": ["x"], "confidence": None, "hard_triggers": None}
+    case("with confidence 10 and an unwaived trigger passes")
+    case("with confidence 10 alone passes", judged=plan_judgement(10))
+    case("with an unusable judgement passes", judged=unusable)
+    case("with an unwaived hard trigger passes", judged=dict(plan_judgement(92), hard_triggers=["weakens-safeguard"]))
+    case("with a first-of-kind hit passes", layer=exempt_floor("first-of-kind"))
+    others = ("dependency-screen", "tests-none", "overridden-assumptions", "acceptance-criteria")
+    case("with every other unwaived hit passes", layer=exempt_floor(*others))
+    case("with another rule not evaluated passes", layer=dict(exempt_floor(), not_evaluated=["first-of-kind"]))
+    asked = {"blocking-questions": [f"plan: blocking question (must_decide): {question}"]}
+    asking = exempt_floor("blocking-questions", reasons=asked)
+    record = f"<!-- mintswarm: steer -->\n**Q&A record**\n\n| {question} | a | **a** |\n"
+    answered = [{"user": {"login": "k"}, "body": record, "created_at": "2026-12-02T10:00:00Z"}]
+    case("with an answered question passes", layer=asking, qa=answered)
+    case("with an unanswered question refuses", "unanswered-question", layer=asking)
+    outside = ["lab/a.rs", "crates/runner/src/lib.rs"]
+    case("with an outside file refuses", "low-confidence", text=plan_text(outside))
+    case(
+        "with an outside dependency manifest refuses",
+        "low-confidence",
+        text=plan_text(["lab/a.rs"], manifests=["Cargo.toml"]),
+    )
+    for path in ("lab2/a", "Lab/a", "lab", "lab/../crates/a", "a/lab/b"):
+        case(f"naming {path} refuses", "low-confidence", text=plan_text([path]))
+    case("naming no file refuses", "low-confidence", text=plan_text([]))
+    case("without a folder list refuses", "low-confidence", given=None)
+    case("with an empty folder list refuses", "low-confidence", given=write(tmp, "none", ""))
+    case("with a first-of-kind hit and an outside file refuses", "floor-hit", text=plan_text(outside),
+         layer=exempt_floor("first-of-kind"))  # fmt: skip
+    case("with an external-steps hit refuses", "floor-hit", layer=exempt_floor("external-steps"))
+    case("with a footprint hit refuses", "floor-hit", layer=exempt_floor("footprint"))
+    rows = related_rows(("#12", "duplicate"))
+    case("with a duplicate row refuses", "related-stop", text=plan_text(["lab/a.rs"], related=rows))
+    # A protected file in an experimental folder keeps its safety verdict; nothing else of the judgement counts.
+    safe, unsafe = verdict("safe", "lab/b/c.ts"), verdict("unsafe", "lab/b/c.ts")
+    waived, broken = dict(low, hard_triggers=["credentials"]), verdict("unsafe", "credentials", "lab/a.rs")
+    for name, refusal, judged, verdicts in (
+        ("no verdict refuses", "missing-verdict", low, ()),
+        ("an unusable judgement refuses", "missing-verdict", unusable, (safe,)),
+        ("an unsafe verdict refuses", "unsafe-verdict", low, (unsafe,)),
+        ("a safe and an unsafe verdict refuses", "unsafe-verdict", low, (safe, unsafe)),
+        ("a safe verdict passes", None, low, (safe,)),
+        ("a safe verdict beside an unsafe one on other subjects passes", None, waived, (safe, broken)),
+    ):
+        case(f"with a protected file and {name}", refusal, protected="lab/b/**\n", judged=judged, verdicts=verdicts)
+    case("with an unjudged waived trigger passes", judged=waived)
+    case("with an unusable floor layer refuses", "floor-hit", layer={"status": "unusable", "problems": ["x"]})
+    case("with a floor layer without rules refuses", "floor-hit", layer=dict(exempt_floor(), rules=[]))
+    for rule in EXEMPT_RULES:
+        case(f"with {rule} not evaluated refuses", "floor-hit", layer=dict(exempt_floor(), not_evaluated=[rule]))
+        case(f"with no result for {rule} refuses", "floor-hit", layer=exempt_floor(without=rule))
+
+    def diff(name, refusal, text, *paths):
+        argv = ["experimental", "--plan", write(tmp, "plan.md", text), "--folders", folders]
+        expect(
+            f"experimental {name}", [*argv, "--paths", write(tmp, "paths", "".join(f"{p}\n" for p in paths))], refusal
+        )
+
+    diff("refuses an outside path of an exempt plan", "plan-exemption-lost", inside, "lab/a.rs", "Cargo.lock")
+    diff("passes a diff inside the folders", None, inside, "lab/a.rs", "lab/new.rs")
+    diff("passes any diff of a plan that names an outside file", None, plan_text(outside), "lab/a.rs", "Cargo.lock")
+    expect("experimental without --paths refuses usage", ["experimental", "--plan", "x", "--folders", "y"], "usage")
 
 
 def test_protected_parity(tmp: Path):
@@ -1353,8 +1490,8 @@ print(json.dumps(record))' "$STUB_LANDING" "$1" "$2"
 # .mintswarm/job/outputs/floor.json under the shell's directory; ancestor-decisions fetch|assemble
 # ARGS...: logs it;
 # new-packages ARGS...: nothing; ship ARGS...: logs `ship`; landing-facts fetch|assemble ARGS...: logs
-# it, and assemble writes facts holding one running check, so landing-pre.sh waits with exit 3, or no
-# check when $MSW_STUB_CHECKS_DONE is set; landing-floor ARGS...: logs it;
+# it, and assemble writes $MSW_STUB_FACTS (else facts holding one running check, so landing-pre.sh
+# waits with exit 3); landing-floor ARGS...: logs `landing-floor`;
 # template render ARGS...: msw_stub_template;
 # landing-decision --worktree DIR ARGS...: logs `landing-decision` and its arguments, --worktree
 # included, writes $MSW_STUB_LANDING as landing.json, else msw_stub_record, and prints a comment;
@@ -1432,6 +1569,10 @@ msw_tool() {
         return
     fi
     if [ "${1:-}" = new-packages ]; then return; fi
+    if [ "${1:-}" = landing-floor ]; then
+        msw_stub_log "landing-floor"
+        return
+    fi
     if [ "${1:-}" = ship ]; then
         msw_stub_log "ship"
         return
@@ -1440,15 +1581,9 @@ msw_tool() {
         msw_stub_log "landing-facts $2"
         if [ "$2" = assemble ]; then
             mkdir -p .mintswarm/job/inputs/landing
-            printf '%s\n' '{"checks": [{"name": "ci", "conclusion": null, "source": "check-run", "app": "ci"}]}' \
-                >.mintswarm/job/inputs/landing/facts.json
-            [ -z "${MSW_STUB_CHECKS_DONE:-}" ] || printf '{"checks": []}\n' >.mintswarm/job/inputs/landing/facts.json
+            printf '%s\n' "${MSW_STUB_FACTS:-$STUB_FACTS}" >.mintswarm/job/inputs/landing/facts.json
         fi
         return
-    fi
-    if [ "${1:-}" = landing-floor ]; then
-        msw_stub_log "landing-floor"
-        return 1
     fi
     if [ "${1:-}" = frontmatter ] && [ "${2:-}" = render ]; then
         if [ -n "${MSW_STUB_REAL:-}" ]; then
@@ -1570,6 +1705,9 @@ STUB_LANDING = json.dumps(
     }
 )
 STUBS += f"STUB_LANDING='{STUB_LANDING}'\n"
+# The landing facts the stubbed assembly writes by default: one check that still runs.
+STUB_FACTS = '{"checks": [{"name": "ci", "conclusion": null, "source": "check-run", "app": "ci"}]}'
+STUBS += f"STUB_FACTS='{STUB_FACTS}'\n"
 # The record tool approval-record prints, as the plane's and the tool's tests pin it.
 RECORD = ROOT / "crates" / "rules" / "tests" / "fixtures" / "approval-record" / "record.md"
 STUBS += f"STUB_RECORD='{RECORD}'\n"
@@ -1731,7 +1869,7 @@ def test_save_output_plan(tmp: Path):
           done.returncode == 2 and refused(done) is None and "inputs/artefacts/plan.md" in done.stderr and log == "",
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
     (job / "inputs" / "artefacts").mkdir(parents=True, exist_ok=True)
-    (job / "inputs" / "artefacts" / "plan.md").write_text(plan_document())
+    (job / "inputs" / "artefacts" / "plan.md").write_text(plan_text(["AGENTS.md"]))
     done, log = stub_run(f'bash "{script}" plan-floor 1 x', stub, tmp)
     run1, floor_ = job / "outputs" / "floor-run1.json", job / "outputs" / "floor.json"
     same = run1.is_file() and floor_.is_file() and run1.read_text() == floor_.read_text()
@@ -2782,6 +2920,107 @@ def test_judged_plan_facts(tmp: Path):
               f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
+RULING = re.compile(
+    r"^\*\*Plan approved\*\* by `keeper` at `[^`]+` under the maintainer's standing judged-80 policy\.$", re.M
+)
+
+
+def test_experimental_exemption(tmp: Path):
+    """judged-plan.sh names the exemption of a wholly experimental plan in its approval record, and
+    landing-pre.sh holds the diff to it until a revised plan is approved."""
+    repo, job, stub, assessment = plan_job(tmp)
+    commit = ("-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q")
+    config = repo / ".mintswarm" / "config.yaml"
+    sections = "pipeline:\n  landing:\n    protected_paths: [AGENTS.md, lab/AGENTS.md]\n"
+    config.write_text(sections + "  experimental_folders: [lab]\n")
+    git(repo, *commit, "-m", "config", ".mintswarm/config.yaml")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    skills = repo / ".claude" / "skills"
+    artefacts, held = job / "inputs" / "artefacts", job / "held" / "artefacts"
+    (job / "inputs" / "issue.md").write_text("# x\n\n- **Components:** agents\n")
+    (stub / "shadow-id").write_text("2026-12-08T10:00:01Z\tmaintainer\n")
+    env, rounds = state_env(tmp)
+    rounds.mkdir(parents=True)
+    env = dict(env, MSW_RUST_BIN=show_binary(tmp), MSW_STUB_FACTS='{"checks": []}')
+
+    assessment = str(tmp / "judged.md")
+
+    def judged(text: str, judgement_: dict, verdicts=()) -> tuple:
+        write(job / "inputs", "vcs.json", {"base": base})
+        (artefacts / "plan.md").write_text(text)
+        rec = json.loads((stub / "decision.json").read_text())
+        rec["subject"] = {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": base}}
+        rec["layers"] = {"floor": exempt_floor("require-human-paths"), "judgement": judgement_}
+        write(stub, "decision.json", rec)
+        triggers = judgement_["hard_triggers"]
+        write(tmp, "judged.md", judged_document("assessment", list(verdicts), judgement_["confidence"], triggers))
+        return stub_run(f'bash "{skills}/msw-judged-plan/judged-plan.sh" 1 x "{assessment}"', stub, tmp, **env)
+
+    def landing(name: str, refusal: str = None):
+        done, log = stub_run(f'bash "{skills}/msw-landing-pre/landing-pre.sh" 1 x', stub, tmp, **env)
+        floored = "landing-floor" in log.splitlines()
+        want = (1, refusal, False) if refusal else (0, None, True)
+        check(f"landing-pre.sh {name}", (done.returncode, refused(done), floored) == want,
+              f"exit {done.returncode}, refused {refused(done)}, floor {floored}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+    low = dict(plan_judgement(10), hard_triggers=["weakens-safeguard"])
+    inside, wider = plan_text(["lab/a.sh"]), plan_text(["lab/a.sh", "run.sh"])
+    done, log = judged(inside, low)
+    ok = done.returncode == 0 and log.endswith("state 1 plan approved\nstate 1 implementing\n")
+    line = [x for x in log.splitlines() if "xperimental exemption" in x and not x.startswith("pipeline-state")]
+    ok = ok and len(RULING.findall(log)) == 1 and len(line) == 1 and line[0].startswith("- Experimental exemption: ")
+    check("judged-plan approves an exempt plan and names the exemption on a line of its own", ok,
+          f"exit {done.returncode}, {log[-600:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    check("judged-plan keeps no held copy where the job has none", not held.exists())
+    guarded = plan_text(["lab/a.sh", "lab/AGENTS.md"])
+    for name, result, refusal in (
+        ("without a verdict", (), "missing-verdict"),
+        ("with a safe verdict", [verdict("safe", "lab/AGENTS.md")], None),
+        ("with an unsafe verdict", [verdict("unsafe", "lab/AGENTS.md")], "unsafe-verdict"),
+    ):
+        done, log = judged(guarded, low, result)
+        approved = "state 1 plan approved" in log.splitlines()
+        check(f"judged-plan on a protected file in an experimental folder {name}",
+              refused(done) == refusal and approved == (refusal is None),
+              f"exit {done.returncode}, refused {refused(done)}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    done, log = judged(wider, low)
+    check("judged-plan refuses the same judgement with a file outside",
+          refused(done) == "low-confidence" and "record" not in log.splitlines(), f"exit {done.returncode}")  # fmt: skip
+
+    # The approved plan is the held copy, and the diff at first stays inside the folder.
+    held.mkdir(parents=True)
+    judged(inside, low)
+    check("judged-plan replaces the held copy with the plan it approved",
+          (held / "plan.md").is_file() and (held / "plan.md").read_text() == inside)  # fmt: skip
+    git(repo, "update-ref", "refs/remotes/origin/feat/1-x", "HEAD")
+    git(repo, "checkout", "-q", "-b", "job")
+    (repo / "lab").mkdir()
+    (repo / "lab" / "a.sh").write_text("true\n")
+    git(repo, "add", "lab/a.sh")
+    git(repo, *commit, "-m", "inside")
+    landing("goes on when the diff stays in the folders")
+    (repo / "run.sh").write_text("true\n")
+    git(repo, "add", "run.sh")
+    git(repo, *commit, "-m", "outside")
+    landing("refuses when the diff leaves the folders", "plan-exemption-lost")
+    # The work branch stops listing the folder, and the job is brought level with it.
+    git(repo, "checkout", "-q", "-b", "work", "origin/feat/1-x")
+    config.write_text(sections)
+    git(repo, *commit, "-m", "unlisted", ".mintswarm/config.yaml")
+    git(repo, "update-ref", "refs/remotes/origin/feat/1-x", "HEAD")
+    git(repo, "checkout", "-q", "job")
+    git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "merge", "-q", "--no-edit", "work")
+    landing("refuses also after the work branch dropped the folder", "plan-exemption-lost")
+    (job / "outputs" / "decision.json").unlink()
+    landing("reads the folders at the diff's base without a decision record")
+    git(repo, "checkout", "-q", "-B", "feat/1-x", "job")
+    done, _ = judged(wider, plan_judgement(92))
+    check("judged-plan approves the revised plan by the ordinary rules",
+          done.returncode == 0 and (held / "plan.md").read_text() == wider,
+          f"exit {done.returncode}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    landing("goes on once the revised plan is approved")
+
+
 def test_judged_decomposition_facts(tmp: Path):
     """judged-decomposition.sh files through `mintswarm-server tool file-tickets`, records each `fact`
     line, runs a partial round again up to three rounds, and escalates any other exit."""
@@ -3510,12 +3749,12 @@ class LandingCase:
         write(self.job / "inputs", "vcs.json", {"base": base})
         (self.job / "inputs" / "issue.md").write_text("# x\n\n- **Components:** agents\n")
         (self.job / "inputs" / "artefacts").mkdir()
-        (self.job / "inputs" / "artefacts" / "plan.md").write_text(plan_document())
+        (self.job / "inputs" / "artefacts" / "plan.md").write_text(plan_text(["AGENTS.md"]))
         (self.stub / "shadow-id").write_text("2026-12-08T10:00:01Z\tmaintainer\n")
         if not draft:
             (self.stub / "draft").write_text("false\n")
         env, rounds = state_env(tmp)
-        self.env = {**env, "MSW_RUST_BIN": show_binary(tmp), "MSW_STUB_CHECKS_DONE": "1", "MSW_STUB_LAND": "1"}
+        self.env = {**env, "MSW_RUST_BIN": show_binary(tmp), "MSW_STUB_FACTS": '{"checks": []}', "MSW_STUB_LAND": "1"}
         self.returns = rounds.parent / "returns"
         self.skills = self.repo / ".claude" / "skills"
         self.package = write(tmp, "package.md", "## Approval package\n")
@@ -3758,7 +3997,7 @@ def test_pr_ready_verdicts(tmp: Path):
     # A safe landing at one commit, then another commit.
     later = case.change(3)
     stops("on a commit made after the landing", "digest-mismatch")
-    done, log = case.pre(MSW_STUB_CHECKS_DONE="")
+    done, log = case.pre(MSW_STUB_FACTS="")
     check("landing-pre waits at the new head", done.returncode == 3, shown(done, log))
     stops("after a landing-pre run that waited at the new head", "digest-mismatch")
     case.pre()
@@ -4006,6 +4245,7 @@ def main() -> int:
             test_landing_retired,
             test_plan,
             test_landing_verdicts,
+            test_experimental_plan,
             test_protected_parity,
             test_decomposition,
             test_band,
@@ -4042,6 +4282,7 @@ def main() -> int:
             test_plan_package_facts,
             test_plan_package_needs_the_analysis_record,
             test_judged_plan_facts,
+            test_experimental_exemption,
             test_judged_decomposition_facts,
             test_judged_decomposition_related_stop,
             test_judged_decomposition_needs_the_analysis_record,

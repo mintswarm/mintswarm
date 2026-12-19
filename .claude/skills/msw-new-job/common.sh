@@ -1075,9 +1075,10 @@ msw_plan_verdicts() {
     config="$(git -C "$(msw_worktree "$1" "$2")" show "$base:.mintswarm/config.yaml")" || msw_fail "no config at the job base"
     MSW_VERDICT_TMP="$(mktemp -d)"
     yq '.pipeline.landing.protected_paths // [] | .[]' <<<"$config" >"$MSW_VERDICT_TMP/protected"
+    yq '.pipeline.experimental_folders // [] | .[]' <<<"$config" >"$MSW_VERDICT_TMP/experimental"
     msw_route_verdict "$1" "$2" plan "$job/outputs/assessment.md" "$(msw_sha256 "$plan")" \
         --record "$job/outputs/decision.json" --plan "$plan" --assessment "$job/outputs/assessment.md" \
-        --base "$base" --protected "$MSW_VERDICT_TMP/protected"
+        --base "$base" --protected "$MSW_VERDICT_TMP/protected" --experimental "$MSW_VERDICT_TMP/experimental"
 }
 
 # msw_landing_verdicts ISSUE SLUG: msw_route_verdict on the landing, with outputs/landing.json bound
@@ -1094,11 +1095,13 @@ msw_landing_verdicts() {
         msw_fail "no merge base of origin/$MSW_WORK_BRANCH and $head"
     MSW_VERDICT_TMP="$(mktemp -d)"
     yq '.pipeline.landing.protected_paths // [] | .[]' <<<"$config" >"$MSW_VERDICT_TMP/protected"
+    yq '.pipeline.experimental_folders // [] | .[]' <<<"$config" >"$MSW_VERDICT_TMP/experimental"
     yq '.pipeline.landing.waived_hard_triggers // [] | .[]' <<<"$config" >"$MSW_VERDICT_TMP/waived"
     msw_changed_paths "$base" "$head" >"$MSW_VERDICT_TMP/paths" || msw_fail "cannot read the paths changed up to $head"
     msw_route_verdict "$1" "$2" landing "$job/outputs/landing.md" "$head" \
         --record "$job/outputs/landing.json" --landing "$job/outputs/landing.md" --head "$head" \
-        --paths "$MSW_VERDICT_TMP/paths" --protected "$MSW_VERDICT_TMP/protected" --waived "$MSW_VERDICT_TMP/waived"
+        --paths "$MSW_VERDICT_TMP/paths" --protected "$MSW_VERDICT_TMP/protected" --waived "$MSW_VERDICT_TMP/waived" \
+        --experimental "$MSW_VERDICT_TMP/experimental"
 }
 
 # msw_answer_return ISSUE SLUG ADDRESS: after an address round, keeps its saved document ADDRESS as

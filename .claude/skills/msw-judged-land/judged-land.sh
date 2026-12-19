@@ -5,7 +5,10 @@
 #   outputs/landing-record.binding. The keeper's judged approval checks the record and the PR
 #   (a usable floor whose hits are waived, confidence at the threshold, no unwaived hard trigger,
 #   the record bound to the PR head, green checks, and a safe verdict of the landing judge on each
-#   changed path of the protected list and on each waived hard trigger) before any write; only then does it resolve the answered bot threads, post the keeper's APPROVE review
+#   changed path of the protected list and on each waived hard trigger) before any write. For a PR
+#   wholly in the folders of pipeline.experimental_folders it ignores the judgement, but for the
+#   verdicts on protected paths, and every floor rule but checks, review, steers and
+#   review-requests. Only then does it resolve the answered bot threads, post the keeper's APPROVE review
 #   and approval steer and land the PR. msw_land passes the job's address and review artefact
 #   numbers and, once merged, records pr_merged and the item root. Then finish.sh, and last the
 #   keeper's review, from the subcommand's `approved:` lines, as the landing's decision_taken by

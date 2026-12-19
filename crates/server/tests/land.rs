@@ -1435,6 +1435,7 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
         "body": mintswarm_core::keeper::judged::steer_body(
             &mintswarm_domain::ids::RevId(SHA.to_owned()),
             &policy(),
+            false,
             &record_url(),
         ),
         "created_at": "2026-12-02T09:31:00Z", "updated_at": "2026-12-02T09:31:00Z",
@@ -1684,6 +1685,43 @@ async fn judged_reads_the_policy_at_base_only() {
             "{}",
             outcome.stderr
         );
+    }
+}
+
+#[tokio::test]
+async fn judged_reads_the_experimental_folders_at_base_only() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    // The scripted PR changes crates/runner/src/lib.rs only. Its record needs the exemption, and
+    // the folder is listed by a later commit and the worktree, not by the first base.
+    let listed_config = REPO_CONFIG.replacen(
+        "  non_production:",
+        "  experimental_folders: [crates/runner/src]\n  non_production:",
+        1,
+    );
+    let listed = commit(repository.dir.path(), &listed_config);
+    let mut rules = landing_record(&[], 10, &["weakens-safeguard"]);
+    for rule in ["checks", "review", "review-requests"] {
+        rules = rules.replacen(
+            "\"rules\":[",
+            &format!("\"rules\":[{{\"rule\":\"{rule}\",\"result\":\"clean\",\"reasons\":[]}},"),
+            1,
+        );
+    }
+    for (base, code) in [(repository.first.clone(), FAILED), (listed, 0)] {
+        let server = Responder::start().await;
+        script_judged_checks(&server, &rules);
+        let request = land::Request {
+            base,
+            dry_run: true,
+            ..judged_request(&home, &repository)
+        };
+        let outcome = run(&home, &server, &request).await;
+        assert_eq!(outcome.code, code, "stderr {:?}", outcome.stderr);
+        assert_eq!(writes(&outcome), Vec::<String>::new());
+        let refused = outcome.stderr.matches("refused: ").count();
+        assert_eq!(refused, if code == FAILED { 2 } else { 0 });
     }
 }
 

@@ -24,7 +24,8 @@ use std::sync::Arc;
 use std::{env, fs};
 
 use mintswarm_domain::ids::{RepoKey, RevId};
-use mintswarm_domain::probe::{ProbeResult, ProbeValue};
+use mintswarm_proto::prost_types::Timestamp;
+use mintswarm_proto::runner::v1::{ProbeResult, probe_result};
 use mintswarm_runner::exec::git::{GitStore, store_path};
 use mintswarm_runner::exec::tools::{RequestRecord, RequestSink, ToolDir, TrackerJob};
 
@@ -350,9 +351,14 @@ fn the_client_answers_with_only_its_path() {
     let state = dir.path().join("state");
     let path = store_path(&state, &RepoKey::new("repo").expect("a repo key"));
     let probe = ProbeResult {
-        namespace: "tool.git".parse().expect("a probe namespace"),
-        value: ProbeValue::Unknown,
-        observed_at: "2026-11-26T00:00:00Z".to_owned(),
+        id: "tool.git".to_owned(),
+        source: String::new(),
+        // 2026-11-26T00:00:00Z.
+        observed_at: Some(Timestamp {
+            seconds: 1_795_651_200,
+            nanos: 0,
+        }),
+        result: Some(probe_result::Result::Unknown(probe_result::Unknown {})),
     };
     let store = GitStore::create(&path, &probe).expect("a new store");
 

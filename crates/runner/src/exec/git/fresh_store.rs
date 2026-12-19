@@ -16,8 +16,8 @@ use std::path::Path;
 use std::process::Stdio;
 
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::probe::ProbeResult;
 use mintswarm_domain::records::BaseRef;
+use mintswarm_proto::runner::v1::ProbeResult;
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::py::repr_str;
 use tempfile::TempDir;

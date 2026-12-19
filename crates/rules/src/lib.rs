@@ -47,6 +47,8 @@
 //! - [`gate_paths`]: the gate paths rule, the paths a gate's command loads that its `paths` do
 //!   not cover, the package names that name no workspace member, and the reads of each crate's
 //!   Rust sources that leave the crate.
+//! - [`experimental`]: the experimental dependency rule, the paths a file outside the experimental
+//!   folders names inside one of them.
 //! - [`readiness`]: the readiness check, `readiness/check.py`'s static signals over a commit's
 //!   tree and config, with its gate-command grammar, verdict and printed lines.
 //! - [`guideline_pack`]: the guideline pack rules of `defaults/packs/README.md` over a pack root's
@@ -82,6 +84,7 @@ pub mod cla;
 pub mod command;
 pub mod decomposition_floor;
 pub mod exit;
+pub mod experimental;
 pub mod field;
 pub mod frontmatter;
 pub mod gate_paths;

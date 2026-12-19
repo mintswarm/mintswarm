@@ -1,6 +1,7 @@
 //! `mintswarm-runner tool check <name>`: the live checks, each a tool run as a gate that
-//! validates files given as arguments and reads nothing else: [`config`] checks a repository
-//! config and a project setup file, [`otlp_boundary`] checks that the generated OTLP types stay
+//! validates files given as arguments, or the commit of a checkout given as one, and reads nothing
+//! else: [`config`] checks a repository config and a project setup file, [`experimental`] checks
+//! that production code names no path into an experimental folder, [`otlp_boundary`] checks that the generated OTLP types stay
 //! inside the paths the gate excepts, [`pipelines`] checks pipeline definitions and packs
 //! against a config's tracker actions and settings, and [`sync`] checks that files which repeat
 //! one another agree.
@@ -14,6 +15,7 @@
 //! arguments.
 
 pub mod config;
+pub mod experimental;
 pub mod otlp_boundary;
 pub mod pipelines;
 pub mod sync;
@@ -26,6 +28,8 @@ use mintswarm_rules::exit::{Outcome, Unusable};
 
 /// The usage line, appended to the refusal of a missing or unknown check.
 pub const USAGE: &str = "usage: mintswarm-runner tool check config --config FILE --setup FILE; \
+                         mintswarm-runner tool check experimental --worktree DIR --config FILE \
+                         [--markdown PATH...]; \
                          mintswarm-runner tool check otlp-boundary --manifests PATH... \
                          --sources PATH... [--except PATH...]; \
                          mintswarm-runner tool check pipelines --definitions DIR --packs DIR... \
@@ -44,6 +48,7 @@ pub fn run(
 ) -> Outcome {
     match argv.first().and_then(|name| name.to_str()) {
         Some("config") => config::run(&argv[1..], cwd, stdout, stderr),
+        Some("experimental") => experimental::run(&argv[1..], cwd, stdout, stderr),
         Some("otlp-boundary") => otlp_boundary::run(&argv[1..], cwd, stdout, stderr),
         Some("pipelines") => pipelines::run(&argv[1..], cwd, stdout, stderr),
         Some("sync") => sync::run(&argv[1..], cwd, stdout, stderr),
