@@ -16,12 +16,17 @@
 //!   in microseconds since the Unix epoch so that it reads back exactly whatever the session's
 //!   `TimeZone` and `DateStyle`, and stamps and compares with that one instant, so a wait for the
 //!   lock neither shortens a lease nor back-dates a stamp, as `now()`, the transaction's start,
-//!   would. The lock-free `renew` and expiry probe read `statement_timestamp()`.
+//!   would. The lock-free `renew`, expiry probe and read of when the next plane job is due read
+//!   `statement_timestamp()`.
 //!   [`PgJobQueue::plane_time`] reads `now()` in a statement on its own, the same clock, the source
 //!   of `HeartbeatAck.plane_time`. Attempt ids are minted by Postgres in the grant.
-//! - **One notification.** Every locking transaction sends `NOTIFY msw_jobs` before it commits,
-//!   so listeners wake once the change is visible. An assigner pass that decides nothing, a
-//!   stale `complete` and every call that fails roll back instead, so they wake no one.
+//! - **One notification.** A locking transaction sends `NOTIFY msw_jobs` before it commits, so
+//!   listeners wake once the change is visible, and it does so also when it changed nothing,
+//!   with these exceptions, which wake no one. A take that grants nothing commits without the
+//!   notification, so a listener that takes on each one never wakes itself. An assigner pass
+//!   that decides nothing, a stale `complete`, a refused `take_offered` and every call that
+//!   fails roll back. Nothing is sent when a `not_before` passes either: the executor asks
+//!   [`PgJobQueue::next_plane_due`], and the assigner and a waiting claim have their timers.
 //! - **Presence without the lock.** The runner presence writes and reads (`presence.rs`) are
 //!   single statements on registered runners' rows that take no lock, since presence is not
 //!   queue state. They stamp
