@@ -30,9 +30,10 @@ use mintswarm_domain::corpus::{
     Status, documents,
 };
 use mintswarm_domain::ids::{IssueNumber, RepoKey, RevId, TrackerKey};
-use mintswarm_domain::probe::{ProbeResult, ProbeValue};
 use mintswarm_domain::project::TrackerRole;
 use mintswarm_domain::tracker::Login;
+use mintswarm_proto::prost_types::Timestamp;
+use mintswarm_proto::runner::v1::{ProbeResult, probe_result};
 use mintswarm_runner::corpus::apply::{Change, CommentMeta, Edge, EdgeKind, ItemRecord};
 use mintswarm_runner::corpus::embed::{EmbedError, Embedder, ModelId, normalise};
 use mintswarm_runner::corpus::store::{CorpusWriter, SourceKind};
@@ -996,9 +997,14 @@ fn tool_dir(world: &World, log: TrackerLog, attempt: &str) -> (ToolDir, TempDir)
     let state = TempDir::new().unwrap();
     let path = store_path(state.path(), &RepoKey::new("repo").unwrap());
     let probe = ProbeResult {
-        namespace: "tool.git".parse().unwrap(),
-        value: ProbeValue::Unknown,
-        observed_at: "2026-11-26T00:00:00Z".to_owned(),
+        id: "tool.git".to_owned(),
+        source: String::new(),
+        // 2026-11-26T00:00:00Z.
+        observed_at: Some(Timestamp {
+            seconds: 1_795_651_200,
+            nanos: 0,
+        }),
+        result: Some(probe_result::Result::Unknown(probe_result::Unknown {})),
     };
     let store = GitStore::create(&path, &probe).unwrap();
     let missing = RevId("0".repeat(40));
