@@ -21,8 +21,10 @@
 //!   two. An `evaluate` has [`Entry::swept`]: the state-sync cause
 //!   [`Cause::Sweep`](crate::state_sync::rule::Cause::Sweep) and the approvals cause, so a
 //!   command posted while the plane was down is judged. A project that does not evaluate, one
-//!   without `tracker.state`, gets `reconcile` jobs alone. An unchanged project gets none, so a
-//!   restart's sweep costs its listings.
+//!   without `tracker.state`, gets `reconcile` jobs alone. In an unchanged
+//!   project only the open issues at `awaiting approval` or `plan approved` get one, so a sweep
+//!   of it, a restart's included, costs its listings, the evaluations of those issues and of the
+//!   open pull requests, and the reconciles of the stubs, below.
 //! - **The open pull requests.** When the project evaluates, the sweep lists the open pull
 //!   requests of the tracker repository and plans the `evaluate` of every one with the PR cause
 //!   ([`Entry::pull`]), so the keeper evaluates it: it merges a pipeline pull request that is
