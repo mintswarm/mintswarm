@@ -88,7 +88,7 @@ pub struct RunnerPresence {
     pub load: f64,
     /// The jobs whose kept worker it still holds.
     pub suspended_kept: Vec<JobId>,
-    /// The harnesses it can drive, with their models.
+    /// The harnesses it can drive, with their models; a harness with no models fits any model.
     pub harnesses: Vec<HarnessInfo>,
     /// Its capability probes' results.
     pub probes: Vec<ProbeSummary>,
@@ -169,7 +169,8 @@ impl fmt::Display for Misfit {
 
 /// Why the live `runner` does not fit a job of `project` with `requirements`, `None` when the
 /// requirements did not read; `None` when it fits. The checks a store can see without the
-/// requirements come first: mode, state, project, throttle and budget.
+/// requirements come first: mode, state, project, throttle and budget. A harness whose model
+/// list is empty has unknown models and fits any model.
 pub fn misfit(
     requirements: Option<&Requirements>,
     project: Option<&ProjectId>,
@@ -217,8 +218,11 @@ pub fn misfit(
         }
         None => runner.harnesses.iter().collect(),
     };
+    // An empty model list means the harness's models are unknown, which reads as any model.
     if let Some(model) = &requirements.model
-        && !harnesses.iter().any(|h| h.models.contains(model))
+        && !harnesses
+            .iter()
+            .any(|h| h.models.is_empty() || h.models.contains(model))
     {
         return Some(Misfit::MissingModel {
             model: model.clone(),

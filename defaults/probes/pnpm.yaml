@@ -1,0 +1,7 @@
+# pnpm; `10.12.1`.
+id: pnpm
+kind: tool
+detect:
+  - command: pnpm --version
+    version_regex: '^\s*(\d+(?:\.\d+)*)'
+timeout: 10

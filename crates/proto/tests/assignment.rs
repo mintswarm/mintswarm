@@ -252,6 +252,36 @@ fn every_misfit_is_found_and_never_fits() {
 }
 
 #[test]
+fn an_empty_model_list_reads_as_any_model() {
+    let p = project();
+    let unknown = |id: &str| HarnessInfo {
+        id: id.into(),
+        version: "2.0".into(),
+        models: vec![],
+    };
+    let named = read(json!({"harness": "claude", "model": "sonnet"})).expect("reads");
+    let unnamed = read(json!({"model": "sonnet"})).expect("reads");
+    let runner = RunnerPresence {
+        harnesses: vec![unknown("claude")],
+        ..presence("a")
+    };
+    assert_eq!(misfit(Some(&named), Some(&p), &runner), None);
+    assert_eq!(misfit(Some(&unnamed), Some(&p), &runner), None);
+    let listed = RunnerPresence {
+        harnesses: vec![HarnessInfo {
+            models: vec!["opus".into()],
+            ..unknown("claude")
+        }],
+        ..presence("a")
+    };
+    let expected = Some(Misfit::MissingModel {
+        model: "sonnet".into(),
+    });
+    assert_eq!(misfit(Some(&named), Some(&p), &listed), expected);
+    assert_eq!(misfit(Some(&unnamed), Some(&p), &listed), expected);
+}
+
+#[test]
 fn score_ranks_kept_then_free_then_load_then_record_then_id() {
     let mut j = job("1");
     j.last_executor = Some(Holder::Runner(rid("b")));

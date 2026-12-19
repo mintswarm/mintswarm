@@ -1,0 +1,8 @@
+# The C++ compiler. clang writes `Apple clang version 17.0.0 (...)` or `clang version 18.1.3`,
+# gcc writes `c++ (Ubuntu 13.2.0-4ubuntu3) 13.2.0` or `c++ (GCC) 14.2.1 20240910`.
+id: cxx
+kind: toolchain
+detect:
+  - command: c++ --version
+    version_regex: '(?:clang version |^\S*\+\+ \(.*\) )(\d+(?:\.\d+)*)'
+timeout: 10

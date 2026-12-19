@@ -1,0 +1,7 @@
+# git, which every trusted store and worktree needs; `git version 2.47.1`.
+id: git
+kind: tool
+detect:
+  - command: git --version
+    version_regex: 'git version (\d+(?:\.\d+)*)'
+timeout: 10

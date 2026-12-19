@@ -140,7 +140,8 @@ message Harness {
   bool logged_in = 3;
   // How the harness holds its credentials; the values are #152's.
   string credential_mode = 4;
-  // The models the harness offers.
+  // The models the harness offers. An empty list means they are unknown, and
+  // reads as any model.
   repeated string models = 5;
 }
 

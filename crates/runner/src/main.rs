@@ -1,5 +1,5 @@
-//! The `mintswarm-runner` binary: `join`, `run` and `add-service` in the runner directory, and the
-//! ported dogfood tools under `tool`.
+//! The `mintswarm-runner` binary: `join`, `run`, `add-service` and `probe` in the runner
+//! directory, and the ported dogfood tools under `tool`.
 //!
 //! Every subcommand runs as `mintswarm-runner [--work-dir DIR] <subcommand>`. The work directory,
 //! the current directory unless `--work-dir` names another, is the runner directory: every
@@ -21,8 +21,11 @@ use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::corpus::embed::{Embedder, model_dir};
 use mintswarm_runner::daemon;
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
+use mintswarm_runner::exec::store::{OutboxMode, Store, StoreError, SystemClock};
+use mintswarm_runner::harness::usage::Setup;
 use mintswarm_runner::journal::{self, JOURNAL_ENV};
 use mintswarm_runner::popular_names;
+use mintswarm_runner::probe;
 use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::ancestor_decisions;
 use mintswarm_runner::tool::dependencies::{new_packages, prefetch, screen};
@@ -61,6 +64,8 @@ enum Command {
     Run,
     /// Write a systemd unit or launchd plist that runs the work directory
     AddService,
+    /// Run the capability probes of the work directory's runner and print what they found
+    Probe,
     /// Run a ported dogfood tool, with the command line of its Python script
     #[command(subcommand)]
     Tool(Tool),
@@ -788,6 +793,68 @@ fn add_service(dir: &Path) -> Result<Verdict, Unusable> {
     Ok(Verdict::Clean)
 }
 
+/// `mintswarm-runner probe`: run the built-in and machine probes of the runner directory on a
+/// current-thread tokio runtime, with this process's environment, and print one line per result
+/// in id order: its id, its source, then its version and facts, `known` when it has neither, or
+/// `unknown`.
+///
+/// It then records them in the store and prints `changed` or `unchanged`. While another runner,
+/// such as the daemon, holds the directory's lock, it prints that they were not stored instead.
+/// What the probes found never makes it fail.
+fn probe_command(dir: &Path) -> Result<Verdict, Unusable> {
+    let config = runner_dir::read_config(dir).map_err(|err| Unusable::new(chain(&err)))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| Unusable::new(format!("cannot start the tokio runtime: {err}")))?;
+    let capabilities = runtime.block_on(async {
+        let merged = probe::local(dir, &mut io::stderr());
+        let setup = Setup::new(std::env::vars_os().collect());
+        probe::probe(&merged, config.harnesses(), &setup, &mut io::stderr()).await
+    });
+    for result in &capabilities.results {
+        println!("{}", probe_line(result));
+    }
+    let recorded = Store::open(dir, SystemClock, OutboxMode::Suppressed)
+        .and_then(|mut store| store.record_probes(&capabilities.results));
+    match recorded {
+        Ok(true) => println!("changed"),
+        Ok(false) => println!("unchanged"),
+        Err(StoreError::Locked { .. }) => println!(
+            "not stored: another runner holds the runner directory; its own probes store theirs"
+        ),
+        Err(err) => return Err(Unusable::new(chain(&err))),
+    }
+    Ok(Verdict::Clean)
+}
+
+/// One result as `probe` prints it.
+fn probe_line(result: &mintswarm_proto::runner::v1::ProbeResult) -> String {
+    use mintswarm_domain::probe::{Fact, ProbeValue};
+
+    let mut line = format!("{} {}", result.id, result.source);
+    match probe::value_of(result) {
+        ProbeValue::Unknown => line.push_str(" unknown"),
+        ProbeValue::Known { version, facts } => {
+            if version.is_none() && facts.is_empty() {
+                line.push_str(" known");
+            }
+            if let Some(version) = version {
+                line.push_str(&format!(" {version}"));
+            }
+            for (name, fact) in facts {
+                let value = match fact {
+                    Fact::Bool(flag) => flag.to_string(),
+                    Fact::Integer(integer) => integer.to_string(),
+                    Fact::Text(text) => text,
+                };
+                line.push_str(&format!(" {name}={value}"));
+            }
+        }
+    }
+    line
+}
+
 /// Print an unusable outcome's message to standard error.
 fn report(outcome: Outcome) -> Outcome {
     if let Err(err) = &outcome {
@@ -806,6 +873,7 @@ fn main() -> ExitCode {
         Command::Join => report(join(&work_dir)),
         Command::Run => report(run(&work_dir)),
         Command::AddService => report(add_service(&work_dir)),
+        Command::Probe => report(probe_command(&work_dir)),
         Command::Tool(Tool::SaveOutput { .. }) => {
             // clap drops a `--` separator, which save-output.py rejects; the tool checks the
             // arguments after `tool save-output` exactly as given

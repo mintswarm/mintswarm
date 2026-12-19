@@ -1,0 +1,9 @@
+# Flutter; `Flutter 3.24.0 • channel stable • ...`. Its first run can be slow, so it
+# has the most time of the built-ins, which keeps the daemon's start-up probe under the 30 s the
+# session waits for its ready line.
+id: flutter
+kind: toolchain
+detect:
+  - command: flutter --version
+    version_regex: 'Flutter (\d+(?:\.\d+)*)'
+timeout: 20

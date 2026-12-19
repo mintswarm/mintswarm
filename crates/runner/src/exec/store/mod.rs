@@ -1,5 +1,5 @@
 //! The runner's local state, design §12: a locked runner directory, the SQLite database with the
-//! tables of §12, the content-addressed blob store, the outbox and leases.
+//! tables of §12, the content-addressed blob store, the outbox, leases and the probe results.
 //!
 //! [`Store::open`] takes an exclusive lock on the runner directory and holds it for the store's
 //! lifetime, so one runner process at a time owns it. The lock is an advisory `flock`, which
@@ -11,6 +11,7 @@
 mod blobs;
 mod leases;
 mod outbox;
+mod probes;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mintswarm_proto::runner::v1::ProbeResult;
 use rusqlite::{Connection, TransactionBehavior};
 use rustix::fs::FlockOperation;
 use rustix::io::Errno;
@@ -391,6 +393,19 @@ impl Store {
     /// The live lease on `resource`, if there is one.
     pub fn lease(&self, resource: &LeaseResource) -> Result<Option<Lease>, StoreError> {
         leases::lease(&self.conn, self.ctx.clock.now_ms(), resource)
+    }
+
+    /// Replace the probe results with `results`, in one transaction: each with its id, its
+    /// source, its result in the domain `ProbeValue` JSON form and `observed_at` in unix
+    /// milliseconds. True exactly when an id was added or dropped or a source or result differs;
+    /// a new `observed_at` alone is no change.
+    pub fn record_probes(&mut self, results: &[ProbeResult]) -> Result<bool, StoreError> {
+        self.transaction(|tx| probes::record(tx.connection(), results))
+    }
+
+    /// The stored probe results, sorted by id.
+    pub fn probes(&self) -> Result<Vec<ProbeResult>, StoreError> {
+        probes::list(&self.conn)
     }
 }
 

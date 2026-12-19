@@ -184,11 +184,11 @@ use crate::check::{Receive, ReceiveError};
 use crate::common::v1::Secret;
 use crate::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
 use crate::runner::v1::{
-    AuthenticateRequest, AuthenticateResponse, ConnectRequest, Directive, GetBlobHeader,
-    GetBlobRequest, GetBlobResponse, Heartbeat, MemoryStoreLocation, PlaneAttemptState,
-    ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse,
-    StatBlobsRequest, StatBlobsResponse, StepJob, assignment, directive, get_blob_response,
-    put_blob_request,
+    AuthenticateRequest, AuthenticateResponse, CapabilitiesUpdate, ConnectRequest, Directive,
+    GetBlobHeader, GetBlobRequest, GetBlobResponse, Heartbeat, Hello, MemoryStoreLocation,
+    PlaneAttemptState, ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest,
+    RegisterResponse, StatBlobsRequest, StatBlobsResponse, StepJob, assignment, directive,
+    get_blob_response, put_blob_request,
 };
 
 mod assign;
@@ -610,6 +610,18 @@ impl RunningFakePlane {
     pub fn last_heartbeat(&self, runner_id: &str) -> Option<(u64, Heartbeat)> {
         let mut state = self.plane.lock();
         state.ledger.runner(runner_id).last_heartbeat.clone()
+    }
+
+    /// The runner's last accepted `Hello`; `None` before the first.
+    pub fn last_hello(&self, runner_id: &str) -> Option<Hello> {
+        let mut state = self.plane.lock();
+        state.ledger.runner(runner_id).last_hello.clone()
+    }
+
+    /// Every `CapabilitiesUpdate` the runner sent on an accepted session, in order.
+    pub fn capabilities_updates(&self, runner_id: &str) -> Vec<CapabilitiesUpdate> {
+        let mut state = self.plane.lock();
+        state.ledger.runner(runner_id).capabilities_updates.clone()
     }
 
     /// Stores the runner's events without acknowledging them, until its next

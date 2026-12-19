@@ -21,7 +21,8 @@ pub struct HarnessInfo {
     /// `claude` or `codex`.
     pub id: String,
     pub version: String,
-    /// The models the runner can run on this harness.
+    /// The models the runner can run on this harness. An empty list means they are unknown, and
+    /// reads as any model.
     #[serde(default)]
     pub models: Vec<String>,
 }
