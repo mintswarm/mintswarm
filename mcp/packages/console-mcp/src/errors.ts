@@ -41,6 +41,11 @@ export function codeName(code: Code): string {
   return CODE_NAMES[code];
 }
 
+/** Whether `error` is the plane, or the way to it, being unavailable. */
+export function isUnavailable(error: unknown): boolean {
+  return ConnectError.from(error).code === Code.Unavailable;
+}
+
 /** The reason of the first `ErrorInfo` in the Control API's domain that `error` carries. */
 function reason(error: ConnectError): string | undefined {
   return error.findDetails(ErrorInfoSchema).find((info) => info.domain === ERROR_DOMAIN)?.reason;

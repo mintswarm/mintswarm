@@ -39,6 +39,9 @@ import { LIMITS, ManualScheduler, temporaryRoot } from "./harness.js";
 /** The directive tools, served beside the observe tools. */
 const DIRECTIVE_TOOL_NAMES = ["directive_acknowledge", "directive_list", "directive_release"];
 
+/** The ticket tools, served after the directive tools. */
+const TICKET_TOOL_NAMES = ["draft_ticket", "validate_ticket", "search_tickets", "submit_ticket"];
+
 /** The console MCP over the plane at `url`, composed by `startConsole` with no parent identity. */
 function composed(url: URL): ReturnType<typeof startConsole> {
   return startConsole({
@@ -313,10 +316,16 @@ describe("the console MCP against a scripted ObserveService", () => {
     fake.reset();
   });
 
-  it("lists the observe tools and the directive tools, each with an object input schema", async () => {
+  it("lists the observe, directive and ticket tools, each with an object input schema", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).sort()).toEqual(
-      [...Object.keys(CASES), "tail_events", "get_event", ...DIRECTIVE_TOOL_NAMES].sort(),
+      [
+        ...Object.keys(CASES),
+        "tail_events",
+        "get_event",
+        ...DIRECTIVE_TOOL_NAMES,
+        ...TICKET_TOOL_NAMES,
+      ].sort(),
     );
     for (const tool of tools) {
       expect(tool.inputSchema.type).toBe("object");
@@ -324,7 +333,9 @@ describe("the console MCP against a scripted ObserveService", () => {
       expect(tool.description).toMatch(
         DIRECTIVE_TOOL_NAMES.includes(tool.name)
           ? /(Observe|Control)Service\./
-          : /(Observe|Watch)Service\./,
+          : TICKET_TOOL_NAMES.includes(tool.name)
+            ? /IntakeService\./
+            : /(Observe|Watch)Service\./,
       );
     }
   });

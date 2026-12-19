@@ -1,6 +1,6 @@
 # Session plugin
 
-The session plugin, `mintswarm-session`, is the dogfood session's Claude Code plugin. It carries the session MCP, which starts, stops and restarts the runner daemon the checkout's sessions share and talks to it for the model, the console MCP, which gives the session the plane's observe and directive tools, and the session module, which turns the plane's events into toasts for the person and prompts for the agent, under three opt-ins each session sets for itself, keeps from each session the events on items only other live sessions watch, and keeps the session's attention list in a pane. The design is [#1293](https://github.com/mintswarm/mintswarm/issues/1293).
+The session plugin, `mintswarm-session`, is the dogfood session's Claude Code plugin. It carries the session MCP, which starts, stops and restarts the runner daemon the checkout's sessions share and talks to it for the model, the console MCP, which gives the session the plane's observe, directive and ticket tools, and the session module, which turns the plane's events into toasts for the person and prompts for the agent, under three opt-ins each session sets for itself, keeps from each session the events on items only other live sessions watch, and keeps the session's attention list in a pane. The design is [#1293](https://github.com/mintswarm/mintswarm/issues/1293).
 
 ## Where it lives
 
