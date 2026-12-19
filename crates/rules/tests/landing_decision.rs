@@ -6,6 +6,7 @@
 //! Each test starts from a usable case under `judged`: a clean verdict bound to the inputs, usable
 //! facts and a safe landing document at 96, and changes one thing.
 
+use mintswarm_domain::SafetyResult;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{
     ApprovalRef, BaseRef, Decision, Json, KickoffRecord, LandingDecisionRecord, LayerStatus, Mode,
@@ -1283,6 +1284,57 @@ fn the_record_binds_the_inputs_and_writes_its_text() {
     let back: LandingDecisionRecord =
         serde_json::from_str(decided.text()).expect("the text is the record");
     assert_eq!(&back, record);
+}
+
+#[test]
+fn the_record_carries_a_usable_document_s_safety_verdicts() {
+    let usable = landing_doc(96, "safe", &[], "the change does what it says");
+    let with_verdicts = |document: &str, reason: &str| {
+        document.replacen(
+            "\n---\n# Landing",
+            &format!(
+                "\nsafety_verdicts:\n  - {{subjects: [AGENTS.md, credentials], result: safe, \
+                 reason: {reason}}}\n  - {{subjects: [Makefile], result: unsafe, reason: It \
+                 skips a gate.}}\n---\n# Landing"
+            ),
+            1,
+        )
+    };
+    let run = |document: String| {
+        let mut case = Case::new();
+        case.landing = Some(Some(document));
+        case.run().expect("usable input")
+    };
+
+    let decided = run(with_verdicts(&usable, "Only wording."));
+    let verdicts = &decided.record().layers.judgement.safety_verdicts;
+    assert_eq!(verdicts.len(), 2);
+    assert_eq!(verdicts[0].subjects, ["AGENTS.md", "credentials"]);
+    assert_eq!(verdicts[0].result, SafetyResult::Safe);
+    assert_eq!(verdicts[0].reason, "Only wording.");
+    assert_eq!(verdicts[1].result, SafetyResult::Unsafe);
+    let back: LandingDecisionRecord =
+        serde_json::from_str(decided.text()).expect("the text is the record");
+    assert_eq!(&back, decided.record());
+
+    // Without verdicts the key is left out, so the record keeps its earlier form.
+    assert!(!run(usable.clone()).text().contains("safety_verdicts"));
+
+    // A document whose envelope breaks the rules, or with a blank reason, gives none.
+    let unusable = [
+        with_verdicts(
+            &landing_doc(96, "blocked", &[], "the change does what it says"),
+            "Only wording.",
+        ),
+        with_verdicts(&usable, "\" \""),
+    ];
+    for document in unusable {
+        let decided = run(document);
+        let judgement = &decided.record().layers.judgement;
+        assert_eq!(judgement.status, LayerStatus::Unusable);
+        assert!(judgement.safety_verdicts.is_empty());
+        assert!(!decided.text().contains("safety_verdicts"));
+    }
 }
 
 // --- the comment ---------------------------------------------------------------------------
