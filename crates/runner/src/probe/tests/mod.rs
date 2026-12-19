@@ -287,14 +287,15 @@ async fn a_timeout_too_long_for_a_deadline_still_reports() {
     );
 }
 
+/// A probe task that panics with `message` instead of giving a result.
+async fn boom(message: &'static str) -> ProbeResult {
+    panic!("{message}")
+}
+
 #[tokio::test]
 async fn a_probe_task_that_panics_reports_unknown() {
     let mut running = JoinSet::new();
-    let task = running.spawn(async {
-        panic!("a probe task that panics");
-        #[allow(unreachable_code)]
-        stamped(String::new(), String::new(), ProbeValue::Unknown)
-    });
+    let task = running.spawn(boom("a probe task that panics"));
     let tasks = HashMap::from([(task.id(), ("tool.broken".to_owned(), "machine".to_owned()))]);
     let done = running.join_next_with_id().await.unwrap();
     let mut log = Vec::new();
@@ -308,11 +309,7 @@ async fn a_probe_task_that_panics_reports_unknown() {
 
     // A task the map does not name gives only the warning.
     let mut running = JoinSet::new();
-    running.spawn(async {
-        panic!("an unknown task that panics");
-        #[allow(unreachable_code)]
-        stamped(String::new(), String::new(), ProbeValue::Unknown)
-    });
+    running.spawn(boom("an unknown task that panics"));
     let done = running.join_next_with_id().await.unwrap();
     let mut log = Vec::new();
     assert!(settled(done, &HashMap::new(), &mut log).is_none());
