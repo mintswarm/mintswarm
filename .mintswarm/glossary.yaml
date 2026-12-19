@@ -694,11 +694,12 @@ terms:
   - term: "approval package"
     aliases: ["package record"]
     definition: >-
-      The comment that asks a person to approve a plan, a decomposition or a change. For a plan
-      or a decomposition it gives the artefact and its digest, the size, the floor and
-      assessment results where they ran, the mode and the commands that answer it; for a change
-      it is the ready-for-review comment on its pull request, which states the modes and links
-      the plan and the records that ran.
+      The comment that asks a person to approve a plan, a decomposition or a change. It opens
+      with the decision asked for and folds what is not needed to decide. For a plan or a
+      decomposition it gives the artefact and its digest, the size, the floor and assessment
+      results where they ran, the mode and the commands that answer it; for a change it is the
+      ready-for-review comment on its pull request, which states the modes and links the plan
+      and the records that ran.
     kind: "project"
     see: ["approval mode"]
     refs: [".mintswarm/dogfood/plan-approval/README.md"]
