@@ -51,6 +51,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use mintswarm_domain::field::FieldChange;
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef, FieldSource};
@@ -1145,6 +1146,20 @@ impl<T: InstallationTokens> CheckRunPosts for GitHubTracker<T> {
                     | PullWriteError::Unprocessable { .. }
             ))
         )
+    }
+
+    /// The wait of a call that ended with no attempt, its lookup's or its write's.
+    fn unsent_wait(error: &GitHubTrackerError) -> Option<Duration> {
+        match error {
+            GitHubTrackerError::CheckRun(CheckRunError::Write(PullWriteError::Exhausted(
+                Exhausted {
+                    attempts: 0,
+                    last: Failure::RateLimited { wait },
+                    ..
+                },
+            ))) => *wait,
+            _ => None,
+        }
     }
 }
 

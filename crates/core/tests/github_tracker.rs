@@ -42,11 +42,12 @@ use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, Su
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::test_fixtures::responder::Responder as SharedResponder;
 use mintswarm_github::{
-    CheckRunContent, CheckRunState, CheckRunWrites, Clock, CommentClient, CommentError,
-    ContentLimiter, Exhausted, Failure, FieldClient, GitHubReads, GitHubRepoReads, IssueFilter,
-    IssueQuery, IssueState, IssueWrites, Kinds, LabelWrites, MergeClient, MergeError, NOTE_MARKER,
-    Permissions, PullWrites, ReadError, RetryPolicy, ReviewWrites, SecretBytes, StatusClient,
-    Token, TokenClient, TokenError, WriteError, plane_installation_permissions,
+    CheckRunContent, CheckRunError, CheckRunState, CheckRunWrites, Clock, CommentClient,
+    CommentError, ContentLimiter, Exhausted, Failure, FieldClient, GitHubReads, GitHubRepoReads,
+    IssueFilter, IssueQuery, IssueState, IssueWrites, Kinds, LabelWrites, MergeClient, MergeError,
+    NOTE_MARKER, Permissions, PullWriteError, PullWrites, ReadError, RetryPolicy, ReviewWrites,
+    SecretBytes, StatusClient, Token, TokenClient, TokenError, WriteError,
+    plane_installation_permissions,
 };
 use mintswarm_rules::render::decision::refusal;
 use serde_json::Value;
@@ -2956,4 +2957,52 @@ async fn a_login_the_answer_leaves_out_is_not_requested() {
         ),
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn a_check_run_post_in_a_long_pause_ends_unsent_and_may_be_made_again() {
+    let github = SharedResponder::start().await;
+    script_limit(&github, "600");
+    let tracker = shared_tracker(&github);
+    // Another write of the tracker meets the limit; the next reply answers the post's lookup.
+    let limited = tracker
+        .post_comment(
+            ISSUE,
+            "<!-- mintswarm: answer 1 -->\n\nA comment.".to_owned(),
+        )
+        .await;
+    assert!(
+        matches!(
+            limited,
+            Err(GitHubTrackerError::Comment(CommentError::Exhausted(_)))
+        ),
+        "{limited:?}"
+    );
+    github.reply(200, r#"{"total_count": 0, "check_runs": []}"#);
+    let content = CheckRunContent::new("a title".to_owned(), "a summary");
+    let error = at_once(tracker.post_check_run(
+        RevId("a".repeat(40)),
+        "mintswarm/landing",
+        CheckRunState::Success,
+        &content,
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            GitHubTrackerError::CheckRun(CheckRunError::Write(PullWriteError::Exhausted(
+                exhausted
+            ))) if unsent(exhausted)
+        ),
+        "{error:?}"
+    );
+    let wait = GitHubTracker::<FixedTokens>::unsent_wait(&error);
+    assert!(wait.is_some_and(|wait| wait > Duration::ZERO), "{wait:?}");
+    assert!(!GitHubTracker::<FixedTokens>::refused_for_good(&error));
+    assert!(error.may_clear());
+    // The limited comment and the post's lookup; the run itself was never sent.
+    let sent = sent(&github);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].starts_with("GET "), "{sent:?}");
 }

@@ -14,7 +14,10 @@
 //!   event.
 //!
 //! Each write is tried once more when its failure may clear, and never when the host refused it
-//! for good ([`CheckRunPosts::refused_for_good`]).
+//! for good ([`CheckRunPosts::refused_for_good`]). Through a rate limit's long pause
+//! [`post_success`] fails at once, so no merge follows on facts read before the pause, while
+//! [`restore`] waits the pause out: a later evaluation takes the `success` it finds for the
+//! state to keep, so nothing else would set the run back.
 //!
 //! [`is_keeper_landing`] is the skipped poster's wider matcher: the keeper's own run or one by
 //! any App `tracker.actions.merge.apps` lists.
@@ -163,8 +166,9 @@ pub async fn post_success<T: CheckRunPosts>(tracker: &T, sha: &RevId) -> Result<
 
 /// Sets [`LANDING_CHECK`] on `sha` of `pr` back to `before`'s state ([`Before::restored`]),
 /// titled with the state's fixed title and [`RESTORED_SUMMARY`], tried once more when the
-/// failure may clear: [`LandingCheck::Restored`], or [`LandingCheck::RestoreFailed`] after the
-/// `landing_check_restore_failed` warning.
+/// failure may clear, and again after each wait a post was too long paused to be sent in
+/// ([`CheckRunPosts::unsent_wait`]): [`LandingCheck::Restored`], or
+/// [`LandingCheck::RestoreFailed`] after the `landing_check_restore_failed` warning.
 pub async fn restore<T: CheckRunPosts>(
     tracker: &T,
     pr: &PrNumber,
@@ -172,7 +176,14 @@ pub async fn restore<T: CheckRunPosts>(
     before: Before,
 ) -> LandingCheck {
     let state = before.restored();
-    match post_with_retry(tracker, sha, state, RESTORED_SUMMARY).await {
+    let posted = loop {
+        let posted = post_with_retry(tracker, sha, state, RESTORED_SUMMARY).await;
+        match posted.as_ref().err().and_then(T::unsent_wait) {
+            Some(wait) => tokio::time::sleep(wait).await,
+            None => break posted,
+        }
+    };
+    match posted {
         Ok(()) => LandingCheck::Restored(state),
         Err(error) => {
             tracing::warn!(

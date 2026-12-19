@@ -4,6 +4,8 @@
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
+use std::time::Duration;
+
 use mintswarm_core::keeper::landing_success::{
     Before, LandingCheck, before, is_keeper_landing, own_slug, post_success, restore,
 };
@@ -219,4 +221,34 @@ async fn the_restore_is_tried_once_more_and_reports_a_failure() {
     let landing = restore(&fake, &PrNumber(1), &head(), Before::Absent).await;
     assert_eq!(landing, LandingCheck::RestoreFailed);
     assert!(fake.posted_check_runs().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_pause_fails_the_success_post_at_once_and_delays_the_restore() {
+    const PAUSE: Duration = Duration::from_secs(600);
+    let fake = FakeTracker::new(keeper());
+    fake.pause_check_posts(PAUSE);
+    let start = tokio::time::Instant::now();
+    let error = post_success(&fake, &head()).await.unwrap_err();
+    assert!(
+        matches!(error, FakeTrackerError::CheckPostPaused { .. }),
+        "{error:?}"
+    );
+    assert_eq!(start.elapsed(), Duration::ZERO);
+
+    // Nothing later sets the run back, so the restore waits the pause out, also when its first
+    // try failed another way.
+    for script in [vec![], vec![Some(false)]] {
+        let fake = FakeTracker::new(keeper());
+        fake.script_check_posts(script);
+        fake.pause_check_posts(PAUSE);
+        let start = tokio::time::Instant::now();
+        let landing = restore(&fake, &PrNumber(1), &head(), Before::Absent).await;
+        assert_eq!(
+            landing,
+            LandingCheck::Restored(CheckRunState::ActionRequired)
+        );
+        assert!(start.elapsed() >= PAUSE);
+        assert_eq!(fake.posted_check_runs().len(), 1);
+    }
 }

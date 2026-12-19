@@ -1507,6 +1507,22 @@ async fn a_post_that_may_clear_is_an_error_the_queue_retries() {
     assert!(merges(&fake).is_empty());
     assert!(fake.posted_check_runs().is_empty());
 
+    // A long pause of the keeper's writes ends the post unsent, and is no refusal either.
+    let world = passing();
+    let fake = fake_of(&world);
+    fake.pause_check_posts(Duration::from_secs(600));
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_merge(&fake, &CountingTokens::default(), &world),
+    )
+    .await
+    .expect("the landing waited out the pause")
+    .unwrap_err();
+    assert!(matches!(error, MergeError::LandingCheck(_)), "{error:?}");
+    assert!(merges(&fake).is_empty());
+    assert!(fake.posted_check_runs().is_empty());
+    assert_eq!(refusals(&fake, &head()), 0);
+
     // A refusal for good is a merge refusal.
     let world = passing();
     let fake = fake_of(&world);

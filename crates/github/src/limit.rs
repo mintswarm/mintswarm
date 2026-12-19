@@ -113,13 +113,14 @@ impl ContentLimiter {
         Ok(())
     }
 
-    /// Waits for a grant for the first attempt of the write `endpoint` (its method and path), for
-    /// at most `total` in all, the time the write itself may take. When the next wait does not
+    /// Waits for a grant for the first attempt of the write `method` `path`, for at most
+    /// `total` in all, the time the write itself may take. When the next wait does not
     /// fit, the write ends at once, unsent, as [`Exhausted`] with no attempts and that wait.
     pub(crate) async fn first_grant(
         &self,
         total: Duration,
-        endpoint: &str,
+        method: &str,
+        path: &str,
     ) -> Result<(), Exhausted> {
         // `None` when the total is too long for the clock to reach: no bound in practice.
         let end = Instant::now().checked_add(total);
@@ -132,7 +133,7 @@ impl ContentLimiter {
             };
             if !fits {
                 return Err(Exhausted {
-                    endpoint: endpoint.to_owned(),
+                    endpoint: format!("{method} {path}"),
                     attempts: 0,
                     last: Failure::RateLimited { wait: Some(wait) },
                 });
