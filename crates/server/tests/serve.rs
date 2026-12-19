@@ -1043,6 +1043,7 @@ mod pg_tests {
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::time::{Duration, Instant};
 
+    use mintswarm_core::queue::JOB_QUEUE_LOCK_KEY;
     use mintswarm_core::testing::pg;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -1703,8 +1704,36 @@ github:
         assert_eq!(bound_lines(&stderr).len(), 3, "{stderr}");
     }
 
+    /// Waits within [`READY_WITHIN`] until some session of `client`'s database waits for the job
+    /// queue's lock, or until none does, as `waiting` says.
+    async fn wait_for_lock_waiter(client: &tokio_postgres::Client, waiting: bool) {
+        let started = Instant::now();
+        loop {
+            let found: bool = client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                     AND NOT granted AND objsubid = 1 \
+                     AND ((classid::bigint << 32) | objid::bigint) = $1 \
+                     AND database = (SELECT oid FROM pg_database \
+                     WHERE datname = current_database()))",
+                    &[&JOB_QUEUE_LOCK_KEY],
+                )
+                .await
+                .expect("the test database answers")
+                .get(0);
+            if found == waiting {
+                return;
+            }
+            assert!(
+                started.elapsed() < READY_WITHIN,
+                "a waiter for the lock is {found}, not {waiting}, after {READY_WITHIN:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     #[tokio::test]
-    async fn serve_writes_a_lock_wait_line_for_its_locked_transactions() {
+    async fn serve_writes_a_lock_wait_line_only_for_a_long_wait() {
         let db = pg::database().await.expect("a test database");
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
@@ -1733,8 +1762,24 @@ github:
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // The executor takes on the notification and waits for the lock held here.
+        client
+            .execute("SELECT pg_advisory_lock($1)", &[&JOB_QUEUE_LOCK_KEY])
+            .await
+            .expect("the lock is granted");
+        client
+            .batch_execute("NOTIFY msw_jobs")
+            .await
+            .expect("the test database answers");
+        wait_for_lock_waiter(&client, true).await;
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        client
+            .execute("SELECT pg_advisory_unlock($1)", &[&JOB_QUEUE_LOCK_KEY])
+            .await
+            .expect("the lock is released");
+        wait_for_lock_waiter(&client, false).await;
         // The writer task writes the line after the transaction hands its wait over.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
         let stderr = serving.kill();
         let waits: Vec<serde_json::Value> = stderr
             .lines()
@@ -1743,7 +1788,9 @@ github:
             .collect();
         assert!(!waits.is_empty(), "{stderr}");
         assert!(
-            waits.iter().all(|line| line["wait_ms"].is_u64()),
+            waits
+                .iter()
+                .all(|line| line["wait_ms"].as_u64().is_some_and(|ms| ms >= 1_000)),
             "{stderr}"
         );
     }

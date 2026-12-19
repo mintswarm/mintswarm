@@ -308,7 +308,8 @@ pub enum Report {
     /// The job queue did not open, for this reason, and is tried again every second.
     QueueWaiting(String),
     /// A locked transaction of the job queue or the work-item DAG waited this long for
-    /// `JOB_QUEUE_LOCK_KEY`, and was granted it or not.
+    /// `JOB_QUEUE_LOCK_KEY`, and was granted it or not. `serve` reports only a wait of
+    /// one second or more, or one that was not granted.
     LockWait {
         /// The time from asking for the lock to its answer.
         waited: Duration,
@@ -713,9 +714,19 @@ fn write_report(report: &Report) {
     eprintln!("{}", report.line());
 }
 
-/// A lock report that hands each wait to a writer task, and that task, which writes one
-/// [`Report::LockWait`] line per wait. The report only sends on an unbounded channel, which
-/// never blocks, since it runs under the lock; a wait sent after the writer ended is dropped.
+/// The shortest granted lock wait that gets a line: a tenth of the queue's default lock wait.
+const LOCK_WAIT_REPORTED: Duration = Duration::from_secs(1);
+
+/// Whether `wait` gets a line: the lock was not granted, or was after [`LOCK_WAIT_REPORTED`] or
+/// longer. An ordinary wait gets none, so the plane's transactions never fill its log.
+fn is_reported(wait: LockWait) -> bool {
+    !wait.granted || wait.waited >= LOCK_WAIT_REPORTED
+}
+
+/// A lock report that hands each wait [`is_reported`] accepts to a writer task, and that task,
+/// which writes one [`Report::LockWait`] line per wait it is handed; the report drops every other
+/// wait. It only sends on an unbounded channel, which never blocks, since it runs under the lock;
+/// a wait sent after the writer ended is dropped.
 fn lock_wait_writer() -> (LockReport, JoinSet<()>) {
     let (waits, mut received) = mpsc::unbounded_channel::<LockWait>();
     let mut writer = JoinSet::new();
@@ -728,8 +739,10 @@ fn lock_wait_writer() -> (LockReport, JoinSet<()>) {
         }
     });
     let report = LockReport::new(move |wait| {
-        // The writer ended: the plane is stopping, and the line is dropped.
-        let _ = waits.send(wait);
+        if is_reported(wait) {
+            // The writer ended: the plane is stopping, and the line is dropped.
+            let _ = waits.send(wait);
+        }
     });
     (report, writer)
 }
@@ -2993,6 +3006,19 @@ mod tests {
             assert!(at.is_string(), "{line}");
             assert_eq!(value, expected, "{line}");
         }
+    }
+
+    #[test]
+    fn only_a_long_or_ungranted_lock_wait_is_reported() {
+        let reported = |waited_ms, granted| {
+            super::is_reported(mintswarm_core::queue::LockWait {
+                waited: Duration::from_millis(waited_ms),
+                granted,
+            })
+        };
+        assert!(!reported(999, true));
+        assert!(reported(1_000, true));
+        assert!(reported(3, false));
     }
 
     #[test]

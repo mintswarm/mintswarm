@@ -6,7 +6,9 @@
 //! A transaction owns its pooled connection and sends `BEGIN`, `COMMIT` and `ROLLBACK` itself.
 //! [`LockedTx::begin`] sends `BEGIN`, the local lock wait and idle limit, the lock as the first
 //! statement that reads or writes, and the clock reading; holding a `LockedTx` therefore
-//! proves the lock was taken. [`LockedTx::commit`] sends `NOTIFY msw_jobs` and `COMMIT`.
+//! proves the lock was taken. [`LockedTx::commit`] and a successful [`LockedTx::finish`] send
+//! `NOTIFY msw_jobs` and `COMMIT`; [`LockedTx::commit_quiet`], for a take that granted nothing,
+//! sends `COMMIT` alone.
 //!
 //! An error that leaves the session healthy rolls back and returns the connection to the pool;
 //! a transport error, a failed `ROLLBACK` or a transaction dropped while open takes the
@@ -326,6 +328,15 @@ impl LockedTx {
     /// takes the connection out of the pool.
     pub(crate) async fn commit(self) -> Result<(), TxError> {
         self.finish(Ok(())).await
+    }
+
+    /// Commits without waking any listener, for a transaction that changed nothing a listener
+    /// acts on. A failed commit leaves the transaction open, so the drop takes the connection
+    /// out of the pool.
+    pub(crate) async fn commit_quiet(mut self) -> Result<(), TxError> {
+        self.batch(sql::COMMIT).await?;
+        self.open = false;
+        Ok(())
     }
 
     /// Rolls the transaction back. A failed rollback leaves it open, so the drop takes the

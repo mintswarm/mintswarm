@@ -393,12 +393,11 @@ terms:
   - term: "admission"
     aliases: ["admitted"]
     definition: >-
-      The control plane's decision that a work item enters work: the item is trusted under
-      tracker.ingest, judged on its labels and its item provenance, and has a work kind (design,
-      plan or implementation) mapped under tracker.kinds; the planner is then told to plan its
-      jobs.
+      The control plane's decision that a work item enters work: the item passes intake trust
+      and has a work kind (design, plan or implementation) mapped under tracker.kinds; the
+      planner is then told to plan its jobs.
     kind: "project"
-    see: ["work item", "de-admission", "planner", "item provenance", "replan"]
+    see: ["work item", "de-admission", "planner", "intake trust", "replan"]
 
   - term: "de-admission"
     definition: >-
@@ -694,11 +693,12 @@ terms:
   - term: "approval package"
     aliases: ["package record"]
     definition: >-
-      The comment that asks a person to approve a plan, a decomposition or a change. For a plan
-      or a decomposition it gives the artefact and its digest, the size, the floor and
-      assessment results where they ran, the mode and the commands that answer it; for a change
-      it is the ready-for-review comment on its pull request, which states the modes and links
-      the plan and the records that ran.
+      The comment that asks a person to approve a plan, a decomposition or a change. It opens
+      with the decision asked for and folds what is not needed to decide. For a plan or a
+      decomposition it gives the artefact and its digest, the size, the floor and assessment
+      results where they ran, the mode and the commands that answer it; for a change it is the
+      ready-for-review comment on its pull request, which states the modes and links the plan
+      and the records that ran.
     kind: "project"
     see: ["approval mode"]
     refs: [".mintswarm/dogfood/plan-approval/README.md"]
@@ -1081,10 +1081,11 @@ terms:
     definition: >-
       The comment posted when a plan, a design or a decomposition is approved or rejected, by a
       person or under a delegated policy: its decision marker and steer line, the answer marker
-      of the command it answers, who decided and when, the package's URL and digest line, the
-      binding list, and the note. It is the commit point of the decision.
+      of the command it answers, the stable line with who decided and when, the same in a
+      sentence, the package's URL and digest line, the binding list, and the note. It is the
+      commit point of the decision.
     kind: "project"
-    see: ["approval package", "binding list", "keeper"]
+    see: ["approval package", "binding list", "keeper", "stable line"]
     not: ["decision record"]
     refs: ["crates/rules/src/render/decision.rs"]
 
@@ -1490,10 +1491,10 @@ terms:
   - term: "merge refusal"
     definition: >-
       The keeper's comment on an open factory pull request that a person approved but that is
-      not ready to merge. It names the head and each reason, and is posted once per head and
-      reason set.
+      not ready to merge. It names the head and each reason, holds the reasons' names and any
+      missing check names in a stable line, and is posted once per head and reason set.
     kind: "project"
-    see: ["merge-ready record", "keeper"]
+    see: ["merge-ready record", "keeper", "stable line"]
     refs: ["crates/core/src/keeper/merge.rs"]
     symbols: ["merge_refused"]
 
@@ -2607,3 +2608,58 @@ terms:
     kind: "project"
     see: ["protected path", "hard trigger", "assessment", "address round"]
     refs: [".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md"]
+
+  - term: "stable line"
+    definition: >-
+      A line of a fixed form that code writes into a posted comment for code to read back, such
+      as the ruling, the approver and the time of an approval record, or the reasons of a merge
+      refusal. It is an HTML comment, so a person does not see it, and the wording around it can
+      change without breaking a reader.
+    kind: "project"
+    see: ["approval record", "merge refusal"]
+    refs: ["docs/architecture/approvals.md"]
+
+  - term: "probe result"
+    definition: >-
+      What one capability probe found on a runner, under the probe's namespaced id: unknown, or
+      known with an optional version and named facts, and when it was observed. It is the
+      generated `ProbeResult` message, contract C7, that runners report in their capabilities.
+    kind: "project"
+    refs: ["docs/architecture/runner-protocol.md", "api/proto/mintswarm/runner/v1/connect.proto"]
+    symbols: ["ProbeResult"]
+
+  - term: "intake trust"
+    definition: >-
+      The rule that says which issues may enter work: an issue is eligible when it carries a
+      trusted label whose label setter is a trusted actor, whoever wrote the issue.
+    kind: "project"
+    see: ["label setter", "trusted actor", "admission"]
+    refs: ["docs/architecture/project-trackers.md#intake-trust"]
+
+  - term: "label setter"
+    definition: >-
+      Who put a label that an issue carries now on it: the actor of the latest event that added
+      the label, when no later event removed it; unknown when the tracker shows no such event or
+      names no actor.
+    kind: "project"
+    see: ["intake trust", "trusted actor"]
+
+  - term: "trusted actor"
+    definition: >-
+      Someone whose setting of a trusted label takes an issue into work: an account the
+      project's intake trust lists, or one of the Apps mintswarm itself works as, which are
+      never listed.
+    kind: "project"
+    see: ["intake trust", "label setter", "bee", "keeper"]
+
+  - term: "interaction ending"
+    aliases: ["ending"]
+    definition: >-
+      How an interaction stopped waiting, which is answered, deadline, observed, closed or
+      withdrawn. It is kept with the interaction's record after its job is deleted, and a
+      deadline or withdrawn ending also has a reason.
+    kind: "project"
+    see: ["interaction job"]
+    not: ["outcome"]
+    refs: ["docs/architecture/job-queue.md#interaction-records"]
+    symbols: ["InteractionEnding", "EndingRule"]

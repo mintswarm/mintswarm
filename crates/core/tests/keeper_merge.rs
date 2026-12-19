@@ -1016,7 +1016,7 @@ async fn refusals_posted_before_the_stable_line_are_recognised() {
 /// texts of comments that exist: a change to one belongs in what a refusal renders now, not here
 /// and not in [`Reason::summary`]. A reason added later needs no entry, since no such comment
 /// names it.
-const POSTED_SUMMARIES: [(Reason, &str); 52] = [
+const POSTED_SUMMARIES: [(Reason, &str); 51] = [
     (Reason::NoLinkedIssue, "the branch links no issue"),
     (Reason::IssueUntrusted, "the linked issue is not trusted"),
     (
@@ -1156,10 +1156,6 @@ const POSTED_SUMMARIES: [(Reason, &str); 52] = [
         "the landing judgement's confidence is too low",
     ),
     (Reason::NoChanges, "the pull request changes no file"),
-    (
-        Reason::ProtectedPath,
-        "the pull request changes a protected path",
-    ),
     (
         Reason::ChangedDuringChecks,
         "the pull request changed during the checks",

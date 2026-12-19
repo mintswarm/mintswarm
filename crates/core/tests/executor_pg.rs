@@ -2,7 +2,8 @@
 //! instances, cancellation on a revoked lease and on renewals that hang, `not_before`,
 //! attempt-log pruning, the one `prune_attempts` job and its re-opening once exhausted by a
 //! failure or a lost lease, the re-opening of exhausted jobs of a handler kind that asks for it
-//! and never of a refused one, and the job queue's opening once the leader has migrated.
+//! and never of a refused one, how often an idle executor takes and how soon it takes a job that
+//! becomes due or is added, and the job queue's opening once the leader has migrated.
 //!
 //! Every wait polls with a bounded deadline; the timings are short, with margins for a loaded
 //! machine. Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -10,7 +11,7 @@
 #![cfg(all(test, feature = "pg-tests"))]
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -22,16 +23,16 @@ use mintswarm_core::executor::{
 };
 use mintswarm_core::migrations;
 use mintswarm_core::plane;
-use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
+use mintswarm_core::queue::{LockReport, PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
 use mintswarm_domain::queue::{Retries, RetryClass};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AttemptFailure, Holder, Job, JobQueue, JobScope, NewJob, NewJobScope, NewWorkItem,
+    AttemptFailure, Edge, Holder, Job, JobQueue, JobScope, NewJob, NewJobScope, NewWorkItem,
     RetrySettings, ServiceScope, TakeFilter,
 };
-use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus, WorkItemKind};
+use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkItemKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -541,6 +542,195 @@ async fn a_delayed_job_waits_for_not_before() {
         .expect("unpoisoned")
         .expect("the handler ran");
     assert!(entered >= not_before, "{entered:?} < {not_before:?}");
+}
+
+/// Starts an executor on `queue` with `handlers`, no repeating job and a poll of `poll`, and
+/// waits until its `LISTEN` is in place, so that no notification sent from now on is missed.
+async fn listening_executor(
+    db: &TestDatabase,
+    admin: &Client,
+    queue: &PgJobQueue,
+    handlers: Handlers,
+    poll: Duration,
+) -> PlaneExecutor {
+    let executor = PlaneExecutor::start(
+        queue.clone(),
+        db.config().clone(),
+        handlers,
+        Vec::new(),
+        RetrySettings::default(),
+        Timings { poll, ..TIMINGS },
+        |_: &ExecutorReport<'_>| {},
+    );
+    until("the LISTEN", async || {
+        scalar(
+            admin,
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+             WHERE datname = current_database() AND query = 'LISTEN msw_jobs' \
+             AND state = 'idle')",
+            &[],
+        )
+        .await
+    })
+    .await;
+    executor
+}
+
+/// When `id` is due, by the database's clock.
+async fn not_before_of(admin: &Client, id: &JobId) -> SystemTime {
+    scalar(
+        admin,
+        "SELECT not_before FROM mintswarm.jobs WHERE id = $1",
+        &[&key(id)],
+    )
+    .await
+}
+
+/// With no job it can run, an executor takes at most once per poll. Each locked transaction is a
+/// take: an idle expiry pass stops at its lock-free probe, and no repeating job is planned.
+#[tokio::test]
+async fn an_idle_executor_takes_at_most_once_per_poll() {
+    const POLL: Duration = Duration::from_millis(200);
+    let (db, admin) = setup().await;
+    let setup_queue = queue_on(&db);
+    let ids = setup_queue
+        .insert(
+            vec![
+                NewJob {
+                    delay: Duration::from_secs(3600),
+                    ..effect(1)
+                },
+                effect(1),
+                effect(2),
+                effect(3),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    setup_queue
+        .link(Edge {
+            blocked: ids[1].clone(),
+            blocker: ids[0].clone(),
+            reason: BlockReason::Pipeline,
+        })
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE mintswarm.work_items SET paused = true \
+             WHERE id = (SELECT work_item_id FROM mintswarm.jobs WHERE id = $1)",
+            &[&key(&ids[2])],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_FAILED', attempts = $2 WHERE id = $1",
+            &[
+                &key(&ids[3]),
+                &i32::try_from(Retries::default().max_attempts).unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let takes = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&takes);
+    let queue = queue_on(&db).with_lock_report(LockReport::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    let handler = ClockAtEntry {
+        queue: setup_queue,
+        entered: Arc::default(),
+    };
+    let _executor =
+        listening_executor(&db, &admin, &queue, effect_handlers(handler.clone()), POLL).await;
+    tokio::time::sleep(POLL * 2).await;
+
+    let started = Instant::now();
+    let before = takes.load(Ordering::SeqCst);
+    tokio::time::sleep(POLL * 10).await;
+    let taken = takes.load(Ordering::SeqCst) - before;
+    let polls = started.elapsed().as_millis() / POLL.as_millis();
+    // One more for the take at the window's edge, and one for the wake `listen` sends after its
+    // `LISTEN`, should a stalled machine deliver it this late.
+    assert!(taken >= 2, "{taken} takes in {polls} polls");
+    assert!(
+        u128::from(taken) <= polls + 2,
+        "{taken} takes in {polls} polls"
+    );
+    assert!(handler.entered.lock().expect("unpoisoned").is_none());
+}
+
+/// Nothing announces a `not_before` that passes: the executor wakes for it by itself.
+#[tokio::test]
+async fn a_job_that_becomes_due_is_taken_before_the_poll() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let handler = ClockAtEntry {
+        queue: queue.clone(),
+        entered: Arc::default(),
+    };
+    let _executor = listening_executor(
+        &db,
+        &admin,
+        &queue,
+        effect_handlers(handler.clone()),
+        Duration::from_secs(60),
+    )
+    .await;
+    let id = queue
+        .insert(
+            vec![NewJob {
+                delay: Duration::from_secs(1),
+                ..effect(1)
+            }],
+            vec![],
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    let not_before = not_before_of(&admin, &id).await;
+    until("the run", async || {
+        handler.entered.lock().expect("unpoisoned").is_some()
+    })
+    .await;
+    let entered = handler
+        .entered
+        .lock()
+        .expect("unpoisoned")
+        .expect("the handler ran");
+    let late = entered
+        .duration_since(not_before)
+        .expect("not before it is due");
+    assert!(late <= Duration::from_secs(5), "{late:?} late");
+}
+
+#[tokio::test]
+async fn a_job_added_while_the_executor_waits_is_taken_at_once() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let handler = ClockAtEntry {
+        queue: queue.clone(),
+        entered: Arc::default(),
+    };
+    let _executor = listening_executor(
+        &db,
+        &admin,
+        &queue,
+        effect_handlers(handler.clone()),
+        Duration::from_secs(60),
+    )
+    .await;
+    let inserted = Instant::now();
+    queue.insert(vec![effect(1)], vec![]).await.unwrap();
+    until("the run", async || {
+        handler.entered.lock().expect("unpoisoned").is_some()
+    })
+    .await;
+    let waited = inserted.elapsed();
+    assert!(waited <= Duration::from_secs(5), "{waited:?}");
 }
 
 #[tokio::test]

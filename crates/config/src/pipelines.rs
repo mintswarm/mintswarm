@@ -1,17 +1,22 @@
 //! Reads a definitions directory and a directory of pipeline packs into the pipeline loader's
 //! input, each YAML file through [`parse_yaml`], and builds the loader's context from project
-//! values: [`LoadContextFromConfig::from_documents`] is the one builder, which
-//! [`LoadContextFromConfig::from_config`] calls with a parsed project config's settings documents
-//! and [`read_load_context`] with those it reads from a settings directory.
+//! values. [`LoadContextFromConfig::from_documents`] builds the settings side of the context and
+//! leaves the ceiling open: [`LoadContextFromConfig::from_config`] calls it with a parsed project
+//! config's settings documents and adds the config's ceiling, and [`read_load_context`] calls it
+//! with the documents of a settings directory, to which the `check` tool adds the ceiling that
+//! [`read_ceiling`] gives.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::RepoKey;
+use mintswarm_domain::permissions::Ceiling;
 use mintswarm_domain::pipeline::load::{
-    DocumentSet, LoadContext, PackInput, RepositorySettings, ResolvedSettings, document_set,
+    ContextCeiling, DocumentSet, LoadContext, PackInput, RepositorySettings, ResolvedSettings,
+    document_set,
 };
 use mintswarm_domain::pipeline::{FormError, PackWord};
 use serde_json::{Value, json};
@@ -19,14 +24,15 @@ use serde_json::{Value, json};
 use crate::homes::{Lookup, home_of};
 use crate::{CONFIG_FILE, DocumentKind, HomeError, ProjectConfig, parse_yaml, split};
 
-/// The one builder of the pipeline loader's [`LoadContext`] from project values, which the pin
-/// and the `check` tool use; the agent capabilities extend it with what they read from the
-/// config.
+/// Builds the pipeline loader's [`LoadContext`] from project values. The pin takes all of it from
+/// [`Self::from_config`]; the `check` tool takes the settings side from [`Self::from_documents`],
+/// through [`read_load_context`], and the ceiling from [`read_ceiling`].
 pub trait LoadContextFromConfig {
-    /// The context of the settings documents and the repository documents: its tracker action
+    /// The settings side of the context, of the settings documents and the repository documents,
+    /// with the ceiling left open: its tracker action
     /// names are the union of the keys of the `actions` mapping of `settings` and of each of
     /// `repository_settings`, and its settings tree, which `$setting.<path>` references name, is
-    /// `settings` as given. It is the only place a context is built from project values.
+    /// `settings` as given.
     ///
     /// Its resolved settings, which the compiled program holds, are read from `settings` and from
     /// each of `repositories`, a repository document, `repositories/<repo-key>.yaml`, with its
@@ -45,7 +51,8 @@ pub trait LoadContextFromConfig {
     /// repository settings document, which the split divides `tracker.actions` between; its
     /// settings tree is `settings.yaml` as read, and its resolved settings come from
     /// `settings.yaml` and the repository documents. It is [`Self::from_documents`] over those
-    /// documents.
+    /// documents, with the config's ceiling added: the one `ceiling.yaml` holds, or the open one
+    /// when the project has none.
     fn from_config(config: &ProjectConfig) -> LoadContext;
 }
 
@@ -96,6 +103,7 @@ impl LoadContextFromConfig for LoadContext {
             &repository_settings,
             &repositories,
         )
+        .with_ceiling(ContextCeiling::Read(config.ceiling()))
     }
 }
 
@@ -327,7 +335,12 @@ fn walk(root: &Path) -> Result<Walked, PipelinesReadError> {
 
 fn read_yaml(path: &Path) -> Result<Value, PipelinesReadError> {
     let text = fs::read_to_string(path).map_err(io(path))?;
-    parse_yaml(&text).map_err(|source| PipelinesReadError::Yaml {
+    yaml(path, &text)
+}
+
+/// `text`, the content of `path`, as YAML.
+fn yaml(path: &Path, text: &str) -> Result<Value, PipelinesReadError> {
+    parse_yaml(text).map_err(|source| PipelinesReadError::Yaml {
         path: path.to_owned(),
         source,
     })
@@ -345,6 +358,42 @@ pub fn read_definitions(dir: &Path) -> Result<DocumentSet, PipelinesReadError> {
         documents,
         listing,
         contents,
+    })
+}
+
+/// Reads the ceiling of the definitions directory `dir`, its `ceiling.yaml`, for the loader's
+/// context:
+///
+/// - an absent file is the open ceiling;
+/// - a path that is not a plain file, a symbolic link included, is refused, so that it never
+///   reads as absent;
+/// - YAML that is no ceiling document, a file without content included, is refused with why.
+///
+/// # Errors
+///
+/// A file that cannot be read or is not YAML.
+pub fn read_ceiling(dir: &Path) -> Result<ContextCeiling, PipelinesReadError> {
+    let path = dir.join(DocumentKind::Ceiling.template());
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(ContextCeiling::default()),
+        Err(error) => return Err(io(&path)(error)),
+        Ok(metadata) if !metadata.is_file() => {
+            return Ok(ContextCeiling::Refused("it is not a plain file".to_owned()));
+        }
+        Ok(_) => {}
+    }
+    // Blank lines and comments hold no YAML document, which the parser refuses; here they are the
+    // null document, so that a ceiling that lost its content is a refused ceiling.
+    let text = fs::read_to_string(&path).map_err(io(&path))?;
+    let blank = |line: &str| line.trim().is_empty() || line.trim_start().starts_with('#');
+    let document = if text.lines().all(blank) {
+        Value::Null
+    } else {
+        yaml(&path, &text)?
+    };
+    Ok(match Ceiling::load(Some(document)) {
+        Ok(ceiling) => ContextCeiling::Read(ceiling),
+        Err(error) => ContextCeiling::Refused(error.to_string()),
     })
 }
 

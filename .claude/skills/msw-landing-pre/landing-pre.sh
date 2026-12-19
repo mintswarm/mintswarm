@@ -11,8 +11,11 @@
 #   no conclusion or a pending commit status). Keeper check runs outside
 #   tracker.actions.merge.required_checks are not in the facts. A wait, not a refusal; run it again
 #   after the checks complete.
-# Refuses no-plan-approval when no keeper `plan approved` record is on the issue, or the last one
-#   names no approver, as when its stable line does not read; no-job-dir;
+# It lays out every kept return of the job again from the runner state as inputs/returns/
+#   (msw_lay_returns), so an edit in the worktree does not count.
+# Refuses unsafe-verdict while a return of the landing is open, before the check, the removal of
+#   landing.md and every other step; no-plan-approval when no keeper `plan approved` record is on
+#   the issue, or the last one names no approver, as when its stable line does not read; no-job-dir;
 #   pr-not-found; plan-exemption-lost, before the landing floor, when every path of the approved plan
 #   lies in an experimental folder and a path of the diff does not: the plan was approved under the
 #   experimental exemption, so it is revised to name the outside files and approved again. The folders
@@ -26,6 +29,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 issue="$1" slug="$2"
 job="$(msw_job_dir "$issue" "$slug")"
 worktree="$(msw_worktree "$issue" "$slug")"
+msw_refuse_open_return "$issue" "$slug" landing
 components="$(msw_components "$job")"
 [ -n "$components" ] || msw_fail "inputs/issue.md names no components"
 pr="$(msw_pr "$issue" "$slug")"
@@ -94,7 +98,7 @@ if [ -f .mintswarm/job/outputs/decision.json ]; then
 fi
 config="$(git show "$approved_base:.mintswarm/config.yaml")" || msw_fail "no config at $approved_base"
 yq '.pipeline.experimental_folders // [] | .[]' <<<"$config" >"$checks/experimental"
-git -c core.quotePath=false diff --no-renames --name-only "origin/$MSW_WORK_BRANCH...HEAD" >"$checks/paths"
+git diff --no-renames --name-only -z "origin/$MSW_WORK_BRANCH...HEAD" >"$checks/paths"
 MSW_REFUSE_HINT="revise the plan to name the files outside the experimental folders, then take it through its review rounds, floor and approval" \
     msw_check python3 -I "$(msw_helper preconditions.py)" experimental --plan "$plan" --folders "$checks/experimental" --paths "$checks/paths"
 floor=0

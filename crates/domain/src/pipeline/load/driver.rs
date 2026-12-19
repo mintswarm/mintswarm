@@ -12,8 +12,8 @@ use super::routing::RoutingTable;
 use super::settings::VerdictCall;
 use super::termination::LoopTable;
 use super::{
-    EntryRef, LoadContext, LoadError, LoadFailure, LoadInput, SourceFile, assignment, parse,
-    report, resolve, routing, security, termination, typecheck, wellformed,
+    EntryRef, LoadContext, LoadError, LoadFailure, LoadInput, SourceFile, assignment, capabilities,
+    parse, report, resolve, routing, security, termination, typecheck, wellformed,
 };
 use crate::pipeline::action::Action;
 use crate::pipeline::agent::{Agent, CustomKind};
@@ -49,7 +49,8 @@ impl Phase {
     /// Phase 8: check reachability, a way out of every human call, the sequences' declared
     /// outputs on `done` and the issue triggers' precedence.
     pub const WELL_FORMED: Phase = Phase(8);
-    /// Phase 9: check that no credential-bearing provider reaches a `command` action.
+    /// Phase 9: check that no credential-bearing provider reaches a `command` action, and that no
+    /// agent declares a capability outside the project's ceiling.
     pub const SECURITY: Phase = Phase(9);
     /// Phase 10: the report, always last.
     pub const REPORT: Phase = Phase(10);
@@ -85,9 +86,10 @@ impl Driver {
     }
 
     /// A driver with the standard checks of phases 1 to 9 and the report up to `last`, `last`
-    /// included, and the later phases empty. Phase 9 reads the [`PROVIDER_TABLE`].
+    /// included, and the later phases empty. Phase 9 reads the [`PROVIDER_TABLE`] and the context's
+    /// ceiling.
     pub fn through(last: Phase) -> Driver {
-        let standard: [(Phase, fn() -> Check); 10] = [
+        let standard: [(Phase, fn() -> Check); 11] = [
             (Phase::PARSE, || Box::new(parse::parse)),
             (Phase::RESOLVE, || Box::new(resolve::resolve)),
             (Phase::EXPAND, || Box::new(expand::expand)),
@@ -98,6 +100,9 @@ impl Driver {
             (Phase::WELL_FORMED, || Box::new(wellformed::well_formed)),
             (Phase::SECURITY, || {
                 security::credentials_under_command(&PROVIDER_TABLE)
+            }),
+            (Phase::SECURITY, || {
+                Box::new(capabilities::within_the_ceiling)
             }),
             (Phase::REPORT, || Box::new(report::report)),
         ];

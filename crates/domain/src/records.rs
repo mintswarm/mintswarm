@@ -10,6 +10,7 @@ use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 
+use crate::assessment::SafetyVerdict;
 use crate::ids::{IssueNumber, PrNumber, RevId};
 use crate::review::Severity;
 
@@ -718,6 +719,10 @@ pub struct LandingJudgementLayer {
     pub hard_triggers: Vec<String>,
     pub doubts: Vec<Doubt>,
     pub reasons: Vec<String>,
+    /// The document's safety verdicts, when the layer is usable; left out of the record when
+    /// there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub safety_verdicts: Vec<SafetyVerdict>,
 }
 
 /// The two layers of a landing decision.
@@ -821,5 +826,8 @@ pub struct LandingDecisionRecord {
 
 impl LandingDecisionRecord {
     pub const TOOL: &'static str = "mintswarm-landing-decision";
+    /// The version; the judgement layer's `safety_verdicts` needs no new one, since a record
+    /// without the key reads as giving no verdict and the keeper then refuses a change that
+    /// needs one.
     pub const VERSION: u32 = 5;
 }

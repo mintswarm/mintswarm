@@ -67,7 +67,9 @@ pub use action_result::{ResultArtefact, ResultData, ResultStatus};
 pub use analysis::{AnalysisData, AnalysisSplit, SplitReason};
 pub use approval_data::{ApprovalBinding, ApprovalPackageData, ApprovalRecordData};
 pub use artefact::ArtefactKind;
-pub use assessment::{AssessmentData, AssessmentEnvelope, LandingData, VerdictData};
+pub use assessment::{
+    AssessmentData, AssessmentEnvelope, LandingData, SafetyResult, SafetyVerdict, VerdictData,
+};
 pub use decomposition::{ChildKind, DecompositionChild, DecompositionData};
 pub use design::DesignData;
 pub use feedback_kinds::{ReviewResultData, SteerData, SteerSource};

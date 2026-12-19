@@ -4,8 +4,11 @@
 //!
 //! - **Take loop.** Each pass takes up to the free slots of [`Timings::max_running`], of the
 //!   kinds the executor has handlers for, so a job it cannot run is never taken. A pass runs on
-//!   a `NOTIFY msw_jobs` (`listen.rs`), on a finished job, or every [`Timings::poll`] as the
-//!   fallback when notifications are lost.
+//!   a `NOTIFY msw_jobs` (`listen.rs`), on a finished job, when the next job is due, or every
+//!   [`Timings::poll`] as the fallback when notifications are lost. A take that grants nothing
+//!   sends no notification, so an idle loop never wakes itself; and nothing announces a
+//!   `not_before` that passes, so after such a take the loop asks the queue when its next job
+//!   is due ([`PgJobQueue::next_plane_due`]) and waits no longer than that.
 //! - **Handlers.** Each taken job runs in its own task under its kind's [`PlaneJobHandler`].
 //!   [`Done`] completes the job with its successors; an [`AttemptFailure`] or a panic fails it
 //!   under the kind's [`Retries`], waiting at least the failure's host wait before a retry; a
@@ -191,7 +194,8 @@ pub struct Timings {
     /// How often expired leases are taken back.
     pub expiry_tick: Duration,
     /// The longest wait between take passes, the fallback when a notification is lost, and the
-    /// wait before the notification connection is opened again.
+    /// wait before the notification connection is opened again. After a take that grants nothing
+    /// the next pass comes sooner when a job is due sooner.
     pub poll: Duration,
     /// The most jobs that run at once.
     pub max_running: u32,
@@ -508,19 +512,30 @@ async fn take_loop(shared: Arc<Shared>, notify: Arc<Notify>) {
         while jobs.try_join_next().is_some() {}
         let busy = u32::try_from(lock(&shared.running).len()).unwrap_or(u32::MAX);
         let free = shared.timings.max_running.saturating_sub(busy);
-        if free > 0 && !kinds.is_empty() {
-            take_pass(&shared, &kinds, free, &mut jobs).await;
-        }
+        let wait = if free > 0 && !kinds.is_empty() {
+            take_pass(&shared, &kinds, free, &mut jobs).await
+        } else {
+            shared.timings.poll
+        };
         tokio::select! {
             () = notify.notified() => {}
-            () = tokio::time::sleep(shared.timings.poll) => {}
+            () = tokio::time::sleep(wait) => {}
             Some(_) = jobs.join_next(), if !jobs.is_empty() => {}
         }
     }
 }
 
-/// One take of up to `free` jobs of `kinds`, each started in `jobs`.
-async fn take_pass(shared: &Arc<Shared>, kinds: &[Kind], free: u32, jobs: &mut JoinSet<()>) {
+/// One take of up to `free` jobs of `kinds`, each started in `jobs`. Returns how long to wait
+/// for the next pass when nothing else asks for one: after a take that granted nothing, until
+/// the next job of `kinds` is due, at most a poll; after any other, a poll, since a take that
+/// granted something notifies and so brings the next pass itself.
+async fn take_pass(
+    shared: &Arc<Shared>,
+    kinds: &[Kind],
+    free: u32,
+    jobs: &mut JoinSet<()>,
+) -> Duration {
+    let poll = shared.timings.poll;
     let filter = TakeFilter {
         executor: Executor::Plane,
         runner: None,
@@ -540,9 +555,21 @@ async fn take_pass(shared: &Arc<Shared>, kinds: &[Kind], free: u32, jobs: &mut J
                 step: Step::Take,
                 error: &error,
             });
-            return;
+            return poll;
         }
     };
+    if taken.is_empty() {
+        return match shared.queue.next_plane_due(kinds, &shared.retries).await {
+            Ok(due) => due.map_or(poll, |due| due.min(poll)),
+            Err(error) => {
+                (shared.report)(&ExecutorReport::QueueFailed {
+                    step: Step::Take,
+                    error: &error,
+                });
+                poll
+            }
+        };
+    }
     for taken in taken {
         let Some(handler) = shared.handlers.get(&taken.job.kind).cloned() else {
             continue;
@@ -563,6 +590,7 @@ async fn take_pass(shared: &Arc<Shared>, kinds: &[Kind], free: u32, jobs: &mut J
             },
         );
     }
+    poll
 }
 
 /// Aborts the handler task it holds when dropped, so aborting the job's task aborts its handler.

@@ -11,9 +11,10 @@
 //!   and keeps for the rest of the transaction, read back as `clock!()`. All of a primitive's
 //!   stamps are one instant, and a wait for the lock neither shortens a lease nor back-dates a
 //!   stamp, as `now()`, the transaction's start, before the lock wait, would;
-//! - in the lock-free [`RENEW`], [`RENEW_HELD`], [`ANY_EXPIRED`], [`PRUNE_ATTEMPTS`],
-//!   [`ANY_TO_ASSIGN`], the presence writes, [`RUNNER_ROW`] and the Control API's
-//!   [`JOBS_PROJECT`], [`JOB_ONE`] and [`BUDGET_OF_PROJECT`], `statement_timestamp()`, the time that statement began.
+//! - in the lock-free [`RENEW`], [`RENEW_HELD`], [`ANY_EXPIRED`], [`NEXT_PLANE_DUE`],
+//!   [`PRUNE_ATTEMPTS`], [`ANY_TO_ASSIGN`], the presence writes, [`RUNNER_ROW`] and the Control
+//!   API's [`JOBS_PROJECT`], [`JOB_ONE`] and [`BUDGET_OF_PROJECT`], `statement_timestamp()`, the
+//!   time that statement began.
 //!
 //! A window is written `<clock> + make_interval(secs => -$n::double precision) < column`, with
 //! the bound in seconds. A runner-supplied time is read only after `rfc3339!` holds, inside a
@@ -62,6 +63,24 @@ macro_rules! at_clock {
     };
     (statement) => {
         "statement_timestamp()"
+    };
+}
+
+/// Whether the job `j`, of the work item `w` or none, is ready as `Job::ready` reads it but for
+/// its `not_before`: `o` its kind's override of `max_attempts`, if any, and `$default` the
+/// parameter with the default one. [`TAKE`] and [`NEXT_PLANE_DUE`] share it: a job the second
+/// called due and the first refused would make the executor take without pause.
+macro_rules! ready_but_for_time {
+    ($default:literal) => {
+        concat!(
+            "j.status IN ('JOB_STATUS_OPEN', 'JOB_STATUS_FAILED') \
+             AND NOT coalesce(w.paused, false) \
+             AND j.refused_at IS NULL \
+             AND j.attempts < coalesce(o.max_attempts, ",
+            $default,
+            "::bigint) \
+             AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id)"
+        )
     };
 }
 
@@ -442,15 +461,11 @@ pub(super) const TAKE: &str = concat!(
      SELECT j.id FROM mintswarm.jobs j \
      LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
      LEFT JOIN overrides o ON o.kind = j.kind \
-     WHERE j.executor = $1 \
-     AND j.status IN ('JOB_STATUS_OPEN', 'JOB_STATUS_FAILED') \
-     AND j.not_before <= ",
+     WHERE j.executor = $1 AND ",
+    ready_but_for_time!("$3"),
+    " AND j.not_before <= ",
     clock!(),
-    " AND NOT coalesce(w.paused, false) \
-     AND j.refused_at IS NULL \
-     AND j.attempts < coalesce(o.max_attempts, $3::bigint) \
-     AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
-     AND ($2::text IS NULL OR j.assigned_runner = $2::text) \
+    " AND ($2::text IS NULL OR j.assigned_runner = $2::text) \
      AND ($9::text[] IS NULL OR j.kind = ANY($9::text[])) \
      ORDER BY j.priority DESC, j.open_since, j.id \
      LIMIT $6) \
@@ -772,6 +787,22 @@ pub(super) const ITEM_EDGES: &str = "WITH item AS (\
 /// The lock-free probe for an expired lease.
 pub(super) const ANY_EXPIRED: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.jobs \
      WHERE status = 'JOB_STATUS_LEASED' AND lease_expires_at <= statement_timestamp())";
+
+/// The seconds until the earliest `not_before` of the plane jobs of the kinds `$4` that [`TAKE`]
+/// would pick but for `not_before`, zero or less when one has passed and NULL when there is no
+/// such job: `$1` the default `max_attempts`, `$2` and `$3` the per-kind overrides' kinds and
+/// maxima. It takes no lock, so it reads the clock as `statement_timestamp()`.
+pub(super) const NEXT_PLANE_DUE: &str = concat!(
+    "WITH overrides(kind, max_attempts) AS (\
+     SELECT * FROM unnest($2::text[], $3::bigint[])) \
+     SELECT extract(epoch FROM min(j.not_before) - statement_timestamp())::double precision \
+     FROM mintswarm.jobs j \
+     LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     LEFT JOIN overrides o ON o.kind = j.kind \
+     WHERE j.executor = 'EXECUTOR_PLANE' AND ",
+    ready_but_for_time!("$1"),
+    " AND j.kind = ANY($4::text[])"
+);
 
 /// Takes back every expired lease (design 8.4), mirroring `Job::expire`, and logs each lost
 /// attempt as `ATTEMPT_OUTCOME_KIND_LOST`, `AttemptOutcomeKind::Lost`: `$1` and `$2` are the
@@ -1462,6 +1493,7 @@ pub(super) const ALL: &[&str] = &[
     PRESENCE_HEARTBEAT,
     RUNNER_ROW,
     ANY_TO_ASSIGN,
+    NEXT_PLANE_DUE,
     ASSIGN_CANDIDATES,
     LIVE_RUNNERS,
     PENDING_ASSIGNMENTS,
@@ -1491,8 +1523,8 @@ mod tests {
 
     use super::{
         ALL, ANY_EXPIRED, ANY_TO_ASSIGN, BUDGET_OF_PROJECT, CLOCK, EXPIRE, JOB_ONE, JOBS_PROJECT,
-        LOG_REASSIGNED, PLANE_TIME, PRESENCE_HEARTBEAT, PRESENCE_HELLO, PRUNE_ATTEMPTS, RENEW,
-        RENEW_HELD, RUNNER_ROW, RUNNER_STATS, SCHEMA_READY, STAGE_RUNS,
+        LOG_REASSIGNED, NEXT_PLANE_DUE, PLANE_TIME, PRESENCE_HEARTBEAT, PRESENCE_HELLO,
+        PRUNE_ATTEMPTS, RENEW, RENEW_HELD, RUNNER_ROW, RUNNER_STATS, SCHEMA_READY, STAGE_RUNS,
     };
 
     /// The columns only the plane's clock may stamp or be compared with.
@@ -1793,6 +1825,7 @@ mod tests {
                 PRESENCE_HEARTBEAT,
                 RUNNER_ROW,
                 ANY_TO_ASSIGN,
+                NEXT_PLANE_DUE,
                 JOBS_PROJECT,
                 JOB_ONE,
                 BUDGET_OF_PROJECT,

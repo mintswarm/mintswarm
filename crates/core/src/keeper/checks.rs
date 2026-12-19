@@ -217,8 +217,9 @@ pub enum Reason {
     LowConfidence,
     /// A judged landing's pull request changes no file.
     NoChanges,
-    /// A judged landing's pull request changes a protected path, on either side of a rename.
-    ProtectedPath,
+    /// A judged landing's judgement gives an unsafe verdict, or no safe one on a protected path
+    /// the pull request changes, on either side of a rename, or on a waived hard trigger it lists.
+    SafetyVerdict,
     /// A field of the pull request changed between the checks and the merge.
     ChangedDuringChecks,
     /// The keeper could not set the pipeline pull request's `mintswarm/landing` to `success`
@@ -298,7 +299,9 @@ impl Reason {
             Reason::HardTrigger => "the landing judgement holds a hard trigger",
             Reason::LowConfidence => "the landing judgement's confidence is too low",
             Reason::NoChanges => "the pull request changes no file",
-            Reason::ProtectedPath => "the pull request changes a protected path",
+            Reason::SafetyVerdict => {
+                "the judgement gives no safe verdict on a protected path or a waived hard trigger"
+            }
             Reason::ChangedDuringChecks => "the pull request changed during the checks",
             Reason::LandingCheckNotPosted => {
                 "the keeper could not set mintswarm/landing to success"
