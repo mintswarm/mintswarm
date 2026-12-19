@@ -192,6 +192,17 @@ impl Drop for Batch {
     }
 }
 
+/// The bytes of each of the blobs `ids`, in order, read in one `git cat-file --batch`.
+pub fn read_blobs(store: &GitStore, ids: &[&RevId]) -> Result<Vec<Vec<u8>>, GitError> {
+    let mut batch = Batch::start(store)?;
+    let blobs = ids
+        .iter()
+        .map(|id| batch.blob(&id.0))
+        .collect::<Result<_, _>>()?;
+    batch.finish()?;
+    Ok(blobs)
+}
+
 /// Write `rev`'s tree read-only at `dest`, which must not exist; design §8 "Snapshots".
 pub(super) fn materialise(
     store: &GitStore,

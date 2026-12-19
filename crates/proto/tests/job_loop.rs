@@ -13,7 +13,7 @@ use mintswarm_proto::job::counters::{
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::{
     BlockedFate, ChildDependency, EscalationPayload, FiledChild, PlanEnd, PlanInput, Planned,
-    PlannedEdge, ResumeTarget, enter, executor_of, exhausted, job_executor, plan,
+    PlannedEdge, PlannedJob, ResumeTarget, enter, executor_of, exhausted, job_executor, plan,
 };
 use mintswarm_proto::job::queue::{Job, JobScope};
 use mintswarm_proto::job::specified;
@@ -25,7 +25,7 @@ use mintswarm_proto::job::v1::{
     BlockReason, EscalationCause, Executor, InteractionKind, JobKind, JobState, JobStatus,
     WorkItemKind,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::SystemTime;
 
@@ -143,6 +143,11 @@ fn analyse() -> Kind {
 
 fn escalation_kind() -> Kind {
     Kind::Interaction(InteractionKind::Escalation)
+}
+
+/// The escalation read back from the subject and the payload `job` is planned with.
+fn planned_escalation(job: &PlannedJob) -> Option<EscalationPayload> {
+    EscalationPayload::from_parts(job.subject.as_ref()?, &job.payload)
 }
 
 /// A case under which `row.guard` holds, with the blocked job remaining.
@@ -1218,6 +1223,69 @@ fn the_review_guards_follow_the_clear() {
     }
 }
 
+/// An escalation's cause is planned for its record and its resume kind for its job, for every
+/// cause, and the two read back as the escalation; no other job has a subject.
+#[test]
+fn an_escalation_is_planned_in_two_parts() {
+    let mut causes = BTreeSet::new();
+    for row in table() {
+        let planned = plan_row(row);
+        for job in planned.jobs.iter().chain(&planned.effects) {
+            if job.kind != escalation_kind() {
+                assert_eq!(job.subject, None, "{}", job.kind);
+                continue;
+            }
+            let escalation = planned_escalation(job).expect("a planned escalation");
+            let cause = escalation.cause.as_str_name();
+            assert_eq!(job.subject, Some(json!({ "cause": cause })));
+            let resume = escalation.resume.as_str_name();
+            assert_eq!(job.payload, json!({ "resume": resume }));
+            causes.insert(cause);
+        }
+    }
+    let every: BTreeSet<&str> = specified::<EscalationCause>()
+        .map(|cause| cause.as_str_name())
+        .collect();
+    assert_eq!(causes, every);
+}
+
+#[test]
+fn an_escalation_reads_back_only_from_both_known_names() {
+    for cause in specified::<EscalationCause>() {
+        for resume in cause.resume_candidates() {
+            let escalation = EscalationPayload { cause, resume };
+            let read = EscalationPayload::from_parts(&escalation.subject(), &escalation.payload());
+            assert_eq!(read, Some(escalation));
+        }
+    }
+    let subject = json!({ "cause": "ESCALATION_CAUSE_GATE_CAP" });
+    let payload = json!({ "resume": "JOB_KIND_IMPLEMENT" });
+    assert!(EscalationPayload::from_parts(&subject, &payload).is_some());
+    for other in [
+        json!({}),
+        json!({ "cause": null }),
+        json!({ "cause": "gate_cap" }),
+        json!({ "cause": "ESCALATION_CAUSE_UNSPECIFIED" }),
+    ] {
+        assert_eq!(
+            EscalationPayload::from_parts(&other, &payload),
+            None,
+            "{other}"
+        );
+    }
+    for other in [
+        json!({}),
+        json!({ "resume": "implement" }),
+        json!({ "resume": "JOB_KIND_UNSPECIFIED" }),
+    ] {
+        assert_eq!(
+            EscalationPayload::from_parts(&subject, &other),
+            None,
+            "{other}"
+        );
+    }
+}
+
 #[test]
 fn exhaustion_plans_one_escalation_blocking_the_job() {
     let facts = Facts::new(REVIEW_CAPS, CLEAR, Mode::Shadow, Mode::Shadow);
@@ -1236,7 +1304,7 @@ fn exhaustion_plans_one_escalation_blocking_the_job() {
         let job = &planned.jobs[0];
         assert_eq!(job.kind, escalation_kind());
         assert_eq!(
-            EscalationPayload::from_value(&job.payload),
+            planned_escalation(job),
             Some(EscalationPayload {
                 cause: EscalationCause::AttemptsExhausted,
                 resume: kind

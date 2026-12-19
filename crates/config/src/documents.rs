@@ -64,6 +64,9 @@ pub struct RepositoryPipeline {
     /// The path globs whose lines are not production lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_production: Option<Vec<String>>,
+    /// The folders that hold experimental code, which production code never depends on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental_folders: Option<Vec<String>>,
     /// The repository's gate definitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gates: Option<RepositoryGates>,

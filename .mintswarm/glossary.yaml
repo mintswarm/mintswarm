@@ -161,9 +161,11 @@ terms:
   - term: "hard trigger"
     definition: >-
       A condition an assessment names that sends the artefact to a person whatever its
-      confidence, such as a change that can't be undone by a plain revert.
+      confidence, such as a change that can't be undone by a plain revert. A trigger that
+      pipeline.landing.waived_hard_triggers of the base config lists is the exception: it needs
+      a safety verdict instead.
     kind: "project"
-    see: ["assessment"]
+    see: ["assessment", "safety verdict"]
     refs: [".mintswarm/stages/assess.md"]
 
   - term: "shadow"
@@ -181,9 +183,10 @@ terms:
     aliases: ["judged mode"]
     definition: >-
       An approval mode in which an artefact is approved without a person when the floor is
-      clean, the assessment names no hard trigger and its confidence reaches the threshold.
+      clean, the assessment names no unwaived hard trigger, its confidence reaches the threshold
+      and each protected path and waived hard trigger has a safe safety verdict.
     kind: "project"
-    see: ["approval mode"]
+    see: ["approval mode", "safety verdict"]
     not: ["shadow"]
     refs: [".mintswarm/dogfood/plan-approval/README.md"]
 
@@ -877,13 +880,13 @@ terms:
   - term: "address round"
     aliases: ["address mode"]
     definition: >-
-      An author stage's answer to a review round, a failed gate round or a human review: the
-      implement stage gives each open finding a response (fixed, disputed with its reasoning, or
-      left with a reason) and fixes the gate failures, and the plan, design and decompose stages
-      return the full revised artefact, ending in a section that gives each finding of the round
-      its response.
+      An author stage's answer to a review round, a failed gate round, a human review or a
+      judge's unsafe safety verdict: the implement stage gives each open finding or unsafe entry
+      a response (fixed, disputed with its reasoning, or, for a finding, left with a reason) and
+      fixes the gate failures, and the plan, design and decompose stages return the full revised
+      artefact, with a section that gives each point of the round its response.
     kind: "project"
-    see: ["review round", "finding", "gate round", "artefact review"]
+    see: ["review round", "finding", "gate round", "artefact review", "safety verdict"]
     refs: [".mintswarm/stages/implement.md", ".mintswarm/stages/plan.md", ".mintswarm/stages/design.md", ".mintswarm/stages/decompose.md"]
 
   - term: "handoff"
@@ -1339,10 +1342,10 @@ terms:
   - term: "protected path"
     definition: >-
       A path matched by a glob in pipeline.landing.protected_paths of the base config: a file
-      that the judged approval paths run or trust, so a change to it always goes to a person,
-      whatever the floor, the triggers and the confidence say.
+      that the judged approval paths run or trust. The judge must give a safety verdict on every
+      change to it; the match alone never sends the change to a person.
     kind: "project"
-    see: ["judged", "keeper"]
+    see: ["safety verdict", "judged", "keeper"]
     refs: [".mintswarm/config.yaml"]
 
   - term: "PR commit"
@@ -2576,3 +2579,31 @@ terms:
     see: ["keeper", "installation token"]
     refs: ["docs/architecture/authentication.md"]
     symbols: ["plane_installation_permissions"]
+
+  - term: "experimental folder"
+    definition: >-
+      A folder that pipeline.experimental_folders of the base config names. Production code
+      never depends on what it holds, which a gate checks on every change.
+    kind: "project"
+    see: ["experimental exemption"]
+    refs: [".mintswarm/config.yaml"]
+
+  - term: "experimental exemption"
+    definition: >-
+      The rule that a plan or a pull request whose every path lies in an experimental folder is
+      approved without a person, whatever its confidence and hard triggers say. Review, the
+      checks, the protected paths, a person's own steer, a plan's open questions and its
+      external steps still count.
+    kind: "project"
+    see: ["experimental folder", "judged", "protected path", "footprint", "steer"]
+    refs: [".mintswarm/config.yaml"]
+
+  - term: "safety verdict"
+    definition: >-
+      A judge's stated result, safe or unsafe, with its reason, on a change to a protected path
+      or one that fires a waived hard trigger. The judged approval paths approve nothing without
+      a safe one, and an unsafe one returns the work to the stage that made it, at most three
+      times before a person decides.
+    kind: "project"
+    see: ["protected path", "hard trigger", "assessment", "address round"]
+    refs: [".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md"]

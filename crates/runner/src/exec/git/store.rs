@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use mintswarm_domain::ids::{JobId, RepoKey, RevId};
-use mintswarm_domain::probe::{Check, ProbeResult, ProbeValue, VersionRequirement};
+use mintswarm_domain::probe::{Version, VersionRequirement};
 use mintswarm_domain::retry::RetryPolicy;
+use mintswarm_proto::runner::v1::{ProbeResult, probe_result};
 
 use super::env::success;
 use super::read::id_text;
@@ -432,24 +433,25 @@ fn check_version(git: &ProbeResult) -> Result<Vec<String>, GitError> {
         requirement: GIT_REQUIREMENT.to_owned(),
         found,
     };
-    if git.namespace.to_string() != GIT_PROBE {
-        return Err(refuse(format!("(a `{}` probe result)", git.namespace)));
+    if git.id != GIT_PROBE {
+        return Err(refuse(format!("(a `{}` probe result)", git.id)));
     }
     let requirement =
         VersionRequirement::parse(GIT_REQUIREMENT).map_err(|error| refuse(error.to_string()))?;
-    match requirement.check(&git.value) {
-        Check::Satisfied => Ok(Vec::new()),
-        Check::Unsatisfied => Err(refuse(match &git.value {
-            ProbeValue::Known {
-                version: Some(version),
-                ..
-            } => version.clone(),
-            _ => "of unknown version".to_owned(),
-        })),
-        Check::Unknown => Ok(vec![format!(
-            "the git version is unknown; the store needs git {GIT_REQUIREMENT}"
-        )]),
+    if let Some(probe_result::Result::Known(probe_result::Known {
+        version: Some(written),
+        ..
+    })) = &git.result
+        && let Some(version) = Version::extract(written)
+    {
+        if requirement.matches(&version) {
+            return Ok(Vec::new());
+        }
+        return Err(refuse(written.clone()));
     }
+    Ok(vec![format!(
+        "the git version is unknown; the store needs git {GIT_REQUIREMENT}"
+    )])
 }
 
 /// Whether a file exists with content; anything but a regular file counts as content.

@@ -11,7 +11,8 @@
 //! whose settings tree is `settings.yaml`, its `approval` knobs included, which the config checks,
 //! whose resolved settings take each program key from its home document, which a compiled
 //! program holds, and which equals `LoadContext::from_documents` over the loaded documents. Also
-//! `stage_capabilities` over the stage files of a loaded config.
+//! `stage_capabilities` over the stage files of a loaded config, and `ceiling.yaml`, read from its
+//! own file beside the documents or the transitional `config.yaml` and refused without content.
 
 #![cfg(test)]
 
@@ -32,6 +33,7 @@ use mintswarm_config::{
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
+use mintswarm_domain::permissions::{Capability, Ceiling};
 use mintswarm_domain::pipeline::load::{
     DocumentSet, LoadContext, LoadInput, RepositorySettings, ResolvedSettings, compile,
 };
@@ -92,6 +94,21 @@ impl LocationReader for FakeReader {
             .files
             .get(&(location.repository.clone(), commit.0.clone(), path))
             .cloned()))
+    }
+
+    fn list(
+        &self,
+        location: &Location,
+        commit: &RevId,
+        dir: &RepoPath,
+    ) -> impl Future<Output = Result<Vec<RepoPath>, RepoReadError>> + Send {
+        ready(Ok(self
+            .files
+            .keys()
+            .filter(|(repository, at, _)| *repository == location.repository && *at == commit.0)
+            .map(|(_, _, path)| RepoPath(path.as_bytes().to_vec()))
+            .filter(|path| path.is_inside(dir))
+            .collect()))
     }
 }
 
@@ -2449,4 +2466,164 @@ fn split_carries_required_checks_to_the_repository_settings() {
         settings.value().pointer("/actions/merge/required_checks"),
         Some(&json!(["mintswarm/cla"]))
     );
+}
+
+#[test]
+fn the_fake_lists_the_files_under_a_directory() {
+    let project = one_repo();
+    let mut reader = FakeReader::default();
+    let location = project.definitions();
+    for name in ["ceiling.yaml", "stages/plan.md", "stages-old/plan.md"] {
+        reader.put(location, DEFINITIONS_PIN, name, "x");
+    }
+    reader.put(location, SETTINGS_PIN, "stages/review.md", "x");
+    let list = |dir: &str| {
+        block_on(reader.list(
+            location,
+            &RevId(DEFINITIONS_PIN.to_owned()),
+            &RepoPath(dir.as_bytes().to_vec()),
+        ))
+        .expect("the listing")
+    };
+    assert_eq!(
+        list(".mintswarm/stages"),
+        [RepoPath(b".mintswarm/stages/plan.md".to_vec())]
+    );
+    assert_eq!(list("").len(), 3);
+    assert!(list(".mintswarm/absent").is_empty());
+}
+
+const CEILING: &str = "version: 1\ncapabilities: [read, shell]\ndeny:\n  shell: [\"rm\"]\n";
+
+/// The documents of [`one_repo`] with `ceiling.yaml` holding `text`.
+fn with_ceiling(project: &ProjectRecord, text: &str) -> FakeReader {
+    let mut reader = documents(project, &[("a", REPOSITORY)], SETTINGS);
+    reader.put(project.definitions(), DEFINITIONS_PIN, "ceiling.yaml", text);
+    reader
+}
+
+#[test]
+fn the_ceiling_is_loaded_with_its_source() {
+    let project = one_repo();
+    let mut reader = with_ceiling(&project, CEILING);
+    // A file at the settings location is never read.
+    reader.put(project.settings(), SETTINGS_PIN, "ceiling.yaml", "~\n");
+    let config = load(&reader, &project).expect("the documents load");
+    let ceiling = config.ceiling();
+    assert_eq!(
+        ceiling.capabilities,
+        BTreeSet::from([Capability::Read, Capability::Shell])
+    );
+    assert_eq!(ceiling.deny[&Capability::Shell].len(), 1);
+
+    let optional = config.ceiling_document();
+    assert_eq!(optional.name, "ceiling.yaml");
+    assert_eq!(optional.path, RepoPath(b".mintswarm/ceiling.yaml".to_vec()));
+    let document = optional.document.as_ref().expect("the ceiling");
+    assert_eq!(*document.typed(), ceiling);
+    let source = document.source();
+    assert_eq!(source.name, "ceiling.yaml");
+    assert_eq!(source.kind, LocationKind::Definitions);
+    assert_eq!(source.location, *project.definitions());
+    assert_eq!(source.path, optional.path);
+    assert_eq!(source.commit, RevId(DEFINITIONS_PIN.to_owned()));
+    assert_eq!(source.sha256, sha256_hex(CEILING.as_bytes()));
+    assert_eq!(reader.reads_of("ceiling.yaml"), 0);
+}
+
+#[test]
+fn an_absent_ceiling_is_open_and_keeps_its_path() {
+    let project = one_repo();
+    let reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    let config = load(&reader, &project).expect("the documents load");
+    assert_eq!(config.ceiling(), Ceiling::open());
+    let optional = config.ceiling_document();
+    assert_eq!(optional.name, "ceiling.yaml");
+    assert_eq!(optional.path, RepoPath(b".mintswarm/ceiling.yaml".to_vec()));
+    assert!(optional.document.is_none());
+    assert_eq!(reader.reads_of(".mintswarm/ceiling.yaml"), 1);
+}
+
+#[test]
+fn a_ceiling_beside_the_transitional_config_is_loaded() {
+    let project = project(&["a"], ("o/a", ".mintswarm"), ("o/a", ".mintswarm"));
+    let mut reader = config_only(&project);
+    let config = load(&reader, &project).expect("the config loads");
+    assert_eq!(config.ceiling(), Ceiling::open());
+
+    reader.put(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        "ceiling.yaml",
+        CEILING,
+    );
+    let config = load(&reader, &project).expect("the config and the ceiling load");
+    assert_eq!(config.ceiling().deny[&Capability::Shell].len(), 1);
+    let document = config.ceiling_document().document.as_ref();
+    let source = document.expect("the ceiling").source();
+    assert_eq!(source.path, RepoPath(b".mintswarm/ceiling.yaml".to_vec()));
+    assert_eq!(source.sha256, sha256_hex(CEILING.as_bytes()));
+}
+
+/// The error of a load refused in the document `name`.
+fn refused_in(reader: &FakeReader, project: &ProjectRecord, name: &str, what: &str) -> String {
+    let error = load(reader, project).expect_err(what);
+    let ProjectConfigError::Document { document, .. } = &error else {
+        panic!("{what}: not a document error: {error}");
+    };
+    assert_eq!(document, name, "{what}");
+    error.to_string()
+}
+
+#[test]
+fn a_ceiling_without_content_is_refused() {
+    let project = one_repo();
+    for text in ["", "# deny: { shell: [\"rm\"] }\n", "~\n"] {
+        refused_in(
+            &with_ceiling(&project, text),
+            &project,
+            "ceiling.yaml",
+            text,
+        );
+    }
+}
+
+#[test]
+fn a_malformed_ceiling_is_refused() {
+    let project = one_repo();
+    for text in [
+        "deny: null\n",
+        "deny: { shell: [\"rm\"] }\ndeny: {}\n",
+        "bogus: 1\n",
+        "deny: { shell: [\"\"] }\n",
+    ] {
+        refused_in(
+            &with_ceiling(&project, text),
+            &project,
+            "ceiling.yaml",
+            text,
+        );
+    }
+}
+
+#[test]
+fn a_transitional_config_with_a_ceiling_or_permissions_block_is_refused() {
+    let project = one_repo();
+    for (block, home) in [
+        ("ceiling: {}\n", "ceiling.yaml at the definitions location"),
+        (
+            "permissions: {}\n",
+            "permissions/<agent>/<capability>/<name>.yaml at the settings location",
+        ),
+    ] {
+        let mut reader = config_only(&project);
+        reader.put(
+            project.definitions(),
+            DEFINITIONS_PIN,
+            "config.yaml",
+            &format!("{CONFIG_YAML}{block}"),
+        );
+        let text = refused_in(&reader, &project, "config.yaml", block);
+        assert!(text.contains(home), "{text}");
+    }
 }

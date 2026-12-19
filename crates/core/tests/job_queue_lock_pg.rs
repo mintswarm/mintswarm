@@ -19,7 +19,9 @@ use mintswarm_core::queue::{
     JOB_QUEUE_LOCK_KEY, LockReport, LockWait, PgJobQueue, PgJobQueueError,
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId};
+use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -43,6 +45,15 @@ const RETRIES: Retries = Retries {
 
 /// The statement every locking transaction waits in.
 const LOCK_STATEMENT: &str = "SELECT pg_advisory_xact_lock($1)";
+
+/// The ending a test's deletions give.
+fn withdrawn() -> EndingRule {
+    EndingRule {
+        ending: DeletionReason::Withdrawn,
+        reason: "the test deletes it".to_owned(),
+        extent: Extent::Run,
+    }
+}
 
 fn pool_on(db: &TestDatabase, size: usize) -> Pool {
     Pool::builder(Manager::new(db.config().clone(), NoTls))
@@ -247,7 +258,10 @@ async fn calls(queue: &PgJobQueue) -> Vec<(&'static str, Call)> {
             "expire",
             Box::pin(async move { g.expire(settings()).await.map(drop) }),
         ),
-        ("delete", Box::pin(async move { h.delete(deleted).await })),
+        (
+            "delete",
+            Box::pin(async move { h.delete(deleted, withdrawn()).await.map(drop) }),
+        ),
         (
             "log_attempt",
             Box::pin(async move { i.log_attempt(record).await }),

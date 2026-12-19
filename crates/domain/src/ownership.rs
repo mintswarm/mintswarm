@@ -26,18 +26,55 @@ pub enum Actor {
     Plane,
 }
 
-/// Where the change was asked for.
+/// Where a person asked for a change or gave an answer: the closed set of client names, each
+/// stored and serialised as [`Client::as_str`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum Client {
     /// The web UI.
+    #[serde(rename = "ui")]
     Ui,
+    /// The console MCP of a coding-agent session.
+    #[serde(rename = "console-mcp")]
+    ConsoleMcp,
     /// The command line.
+    #[serde(rename = "cli")]
     Cli,
-    /// A coding-agent session.
-    Session,
     /// The tracker.
+    #[serde(rename = "tracker")]
     Tracker,
+    /// A requested action of a check run on the code host.
+    #[serde(rename = "check_action")]
+    CheckAction,
+}
+
+impl Client {
+    /// Every client.
+    pub const ALL: &'static [Self] = &[
+        Self::Ui,
+        Self::ConsoleMcp,
+        Self::Cli,
+        Self::Tracker,
+        Self::CheckAction,
+    ];
+
+    /// The client's name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ui => "ui",
+            Self::ConsoleMcp => "console-mcp",
+            Self::Cli => "cli",
+            Self::Tracker => "tracker",
+            Self::CheckAction => "check_action",
+        }
+    }
+
+    /// The client of this name, or `None` for any other text.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|client| client.as_str() == name)
+    }
 }
 
 /// A requested change of owner.

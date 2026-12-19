@@ -806,6 +806,10 @@ async fn a_commit_check_at_a_moving_ref_is_refused_before_any_request() {
 const TREE_A: &str = "1111111111111111111111111111111111111111";
 /// The sha of the tree of `a/b` in the listing tests.
 const TREE_B: &str = "2222222222222222222222222222222222222222";
+/// The sha of the tree of a directory at the second level of the truncated listing tests.
+const TREE_C: &str = "3333333333333333333333333333333333333333";
+/// The sha of another tree of the first level of the truncated listing tests.
+const TREE_D: &str = "4444444444444444444444444444444444444444";
 
 /// A trees answer holding `entries`, truncated or not.
 fn tree_answer(entries: &[Value], truncated: bool) -> String {
@@ -963,26 +967,167 @@ async fn a_missing_or_non_directory_location_lists_nothing() {
     assert_eq!(responder.requests().len(), 1);
 }
 
-#[tokio::test]
-async fn a_truncated_subtree_is_too_large() {
-    let responder = Responder::start().await;
+/// Scripts the walk to `permissions`, whose tree is [`TREE_A`], and its recursive answer, which
+/// is truncated.
+fn script_truncated(responder: &Responder) {
     responder.reply(
         200,
-        tree_answer(&[entry(".mintswarm", "040000", "tree", TREE_A)], false),
+        tree_answer(&[entry("permissions", "040000", "tree", TREE_A)], false),
     );
     responder.reply(
         200,
-        tree_answer(&[entry("pipelines/a.yaml", "100644", "blob", HEAD)], true),
+        tree_answer(&[entry("a.yaml", "100644", "blob", HEAD)], true),
+    );
+}
+
+#[tokio::test]
+async fn a_truncated_subtree_is_walked_three_levels() {
+    let responder = Responder::start().await;
+    script_truncated(&responder);
+    // The directory's own tree, level one.
+    responder.reply(
+        200,
+        tree_answer(
+            &[
+                entry("a.yaml", "100644", "blob", HEAD),
+                entry("implement", "040000", "tree", TREE_B),
+                entry("link", "120000", "blob", HEAD),
+                entry("review", "040000", "tree", TREE_D),
+                entry("vendored", "160000", "commit", HEAD),
+            ],
+            false,
+        ),
+    );
+    // `implement`, then its `shell`, then `review`.
+    responder.reply(
+        200,
+        tree_answer(
+            &[
+                entry("notes.yaml", "100644", "blob", HEAD),
+                entry("shell", "040000", "tree", TREE_C),
+            ],
+            false,
+        ),
+    );
+    responder.reply(
+        200,
+        tree_answer(
+            &[
+                entry("build.yaml", "100755", "blob", HEAD),
+                entry("link.yaml", "120000", "blob", HEAD),
+                entry("vendored", "160000", "commit", HEAD),
+            ],
+            false,
+        ),
+    );
+    responder.reply(
+        200,
+        tree_answer(&[entry("z.yaml", "100644", "blob", HEAD)], false),
+    );
+    let reads = client(&responder);
+    let token = token();
+    let listing = reads
+        .repo_reads(&token)
+        .list_files(&commit(), "permissions")
+        .await
+        .unwrap();
+    assert_eq!(
+        listing,
+        [
+            "a.yaml",
+            "implement/notes.yaml",
+            "implement/shell/build.yaml",
+            "review/z.yaml"
+        ]
+    );
+    let paths: Vec<_> = responder.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        paths,
+        [
+            trees_path(COMMIT),
+            recursive_path(TREE_A),
+            trees_path(TREE_A),
+            trees_path(TREE_B),
+            trees_path(TREE_C),
+            trees_path(TREE_D)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_truncated_walk_is_too_large() {
+    // A directory at the third level, before the rest of the walk.
+    let responder = Responder::start().await;
+    script_truncated(&responder);
+    responder.reply(
+        200,
+        tree_answer(
+            &[
+                entry("implement", "040000", "tree", TREE_B),
+                entry("review", "040000", "tree", TREE_D),
+            ],
+            false,
+        ),
+    );
+    responder.reply(
+        200,
+        tree_answer(&[entry("shell", "040000", "tree", TREE_C)], false),
+    );
+    responder.reply(
+        200,
+        tree_answer(&[entry("deeper", "040000", "tree", HEAD)], false),
     );
     let reads = client(&responder);
     let token = token();
     let error = reads
         .repo_reads(&token)
-        .list_files(&commit(), ".mintswarm")
+        .list_files(&commit(), "permissions")
         .await
         .unwrap_err();
     assert!(matches!(error, RepoReadError::TooLarge), "{error:?}");
+    assert_eq!(responder.requests().len(), 5);
 
+    // A truncated answer in the walk itself.
+    let responder = Responder::start().await;
+    script_truncated(&responder);
+    responder.reply(
+        200,
+        tree_answer(&[entry("implement", "040000", "tree", TREE_B)], true),
+    );
+    let reads = client(&responder);
+    let error = reads
+        .repo_reads(&token)
+        .list_files(&commit(), "permissions")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RepoReadError::TooLarge), "{error:?}");
+    assert_eq!(responder.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn a_linked_directory_lists_nothing() {
+    // The listed directory is a link, then a directory on the way to it is one.
+    for dir in ["permissions", "permissions/implement"] {
+        let responder = Responder::start().await;
+        responder.reply(
+            200,
+            tree_answer(&[entry("permissions", "120000", "blob", HEAD)], false),
+        );
+        let reads = client(&responder);
+        let token = token();
+        let listing = reads
+            .repo_reads(&token)
+            .list_files(&commit(), dir)
+            .await
+            .unwrap();
+        assert!(listing.is_empty(), "{dir}: {listing:?}");
+        assert_eq!(responder.requests().len(), 1, "{dir}");
+    }
+}
+
+#[tokio::test]
+async fn a_truncated_subtree_is_too_large() {
+    let token = token();
     // A truncated walk answer that lacks the segment cannot tell a missing location.
     let responder = Responder::start().await;
     responder.reply(

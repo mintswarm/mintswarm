@@ -14,7 +14,10 @@
 //! A directory is listed through `git/trees`, reading only its own subtree recursively, so the
 //! size of the repository around it plays no part: the walk reads `git/trees/{sha}` without
 //! recursion once per segment of the directory's path, from the commit down, to find the
-//! directory's tree, and then that tree with `recursive=1`.
+//! directory's tree, and then that tree with `recursive=1`. When GitHub truncates that recursive
+//! answer, the directory's tree is read again without recursion, and its subtrees after it, three
+//! levels deep; a directory that goes deeper, or a truncated answer in this walk, is refused as
+//! [`RepoReadError::TooLarge`], so a listing is never cut short.
 
 use std::future::Future;
 
@@ -110,13 +113,17 @@ impl GitHubRepoReads<'_> {
 
     /// The paths of every regular file under directory `dir` in commit `rev`, relative to
     /// `dir` and sorted: every file of the commit for an empty `dir`. Symbolic links and
-    /// submodules are left out, and a `dir` that is missing or is not a directory lists nothing.
+    /// submodules are left out, and a `dir` that is missing or is not a directory lists nothing;
+    /// so does a `dir` that is a symbolic link, or is reached through one.
     ///
     /// `rev` must be a full commit id, or the read fails with [`RepoReadError::InvalidRev`], and
     /// a `dir` that is neither empty nor a readable path ([`is_readable_path`]) fails with
     /// [`RepoReadError::InvalidPath`], both before a request. The walk to `dir`'s tree reads one
-    /// tree per segment without recursion; a truncated answer that lacks the next segment, or a
-    /// truncated answer for `dir`'s own recursive tree, is [`RepoReadError::TooLarge`]. A 404 is
+    /// tree per segment without recursion; a truncated answer that lacks the next segment is
+    /// [`RepoReadError::TooLarge`]. When the recursive answer for `dir`'s own tree is truncated,
+    /// the files are read by walking that tree without recursion, depth first, three levels deep:
+    /// files at any of the three levels are listed, and a directory at the third level, or a
+    /// truncated answer in the walk, is [`RepoReadError::TooLarge`] at once. A 404 is
     /// [`RepoReadError::Inaccessible`] and an answer of another shape
     /// [`RepoReadError::Unexpected`].
     pub async fn list_files(&self, rev: &RevId, dir: &str) -> Result<Vec<String>, RepoReadError> {
@@ -142,34 +149,47 @@ impl GitHubRepoReads<'_> {
             if entry.get("type").and_then(Value::as_str) != Some("tree") {
                 return Ok(Vec::new());
             }
-            tree_sha = entry
-                .get("sha")
-                .and_then(Value::as_str)
-                .filter(|sha| is_commit_id(sha))
-                .ok_or(RepoReadError::Unexpected)?
-                .to_owned();
+            tree_sha = entry_sha(entry)?.to_owned();
         }
         let (entries, truncated) = self.tree(&tree_sha, true).await?;
-        if truncated {
-            return Err(RepoReadError::TooLarge);
-        }
-        let mut paths = Vec::new();
-        for entry in &entries {
-            let kind = entry
-                .get("type")
-                .and_then(Value::as_str)
-                .ok_or(RepoReadError::Unexpected)?;
-            let mode = entry.get("mode").and_then(Value::as_str);
-            if kind != "blob" || mode == Some(SYMLINK_MODE) {
-                continue;
+        let mut paths = if truncated {
+            self.walk_files(tree_sha).await?
+        } else {
+            let mut paths = Vec::new();
+            for entry in &entries {
+                paths.extend(regular_file(entry)?.map(str::to_owned));
             }
-            let path = entry
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or(RepoReadError::Unexpected)?;
-            paths.push(path.to_owned());
-        }
+            paths
+        };
         paths.sort();
+        Ok(paths)
+    }
+
+    /// The regular files under tree `sha`, relative to it and in no order, read without recursion
+    /// and depth first, [`WALK_LEVELS`] levels deep. A directory at the last level, or a truncated
+    /// answer, is [`RepoReadError::TooLarge`] with no further request.
+    async fn walk_files(&self, sha: String) -> Result<Vec<String>, RepoReadError> {
+        let mut paths = Vec::new();
+        // The trees left to read, the next one last: each tree, the prefix of its entries' paths
+        // and the level they are at.
+        let mut pending = vec![(sha, String::new(), 1)];
+        while let Some((sha, prefix, level)) = pending.pop() {
+            let (entries, truncated) = self.tree(&sha, false).await?;
+            if truncated {
+                return Err(RepoReadError::TooLarge);
+            }
+            for entry in entries.iter().rev() {
+                if let Some(path) = regular_file(entry)? {
+                    paths.push(format!("{prefix}{path}"));
+                } else if entry.get("type").and_then(Value::as_str) == Some("tree") {
+                    if level == WALK_LEVELS {
+                        return Err(RepoReadError::TooLarge);
+                    }
+                    let inner = format!("{prefix}{}/", entry_path(entry)?);
+                    pending.push((entry_sha(entry)?.to_owned(), inner, level + 1));
+                }
+            }
+        }
         Ok(paths)
     }
 
@@ -274,6 +294,40 @@ impl RepoReads for GitHubRepoReads<'_> {
 
 /// The git mode of a symbolic link, which a tree lists as a blob.
 const SYMLINK_MODE: &str = "120000";
+
+/// How many levels of a directory are walked when its recursive listing is truncated.
+const WALK_LEVELS: usize = 3;
+
+/// The path of a tree's entry, relative to the tree.
+fn entry_path(entry: &Value) -> Result<&str, RepoReadError> {
+    entry
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or(RepoReadError::Unexpected)
+}
+
+/// The object id of a tree's entry.
+fn entry_sha(entry: &Value) -> Result<&str, RepoReadError> {
+    entry
+        .get("sha")
+        .and_then(Value::as_str)
+        .filter(|sha| is_commit_id(sha))
+        .ok_or(RepoReadError::Unexpected)
+}
+
+/// The path of a tree's entry when it is a regular file, and `None` for a directory, a symbolic
+/// link or a submodule.
+fn regular_file(entry: &Value) -> Result<Option<&str>, RepoReadError> {
+    let kind = entry
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or(RepoReadError::Unexpected)?;
+    let mode = entry.get("mode").and_then(Value::as_str);
+    if kind != "blob" || mode == Some(SYMLINK_MODE) {
+        return Ok(None);
+    }
+    entry_path(entry).map(Some)
+}
 
 /// `path` as percent-encoded segments joined by `/`, or [`RepoReadError::InvalidPath`] when it
 /// is not UTF-8, is empty, or has an empty, `.` or `..` segment (a leading or trailing `/` makes

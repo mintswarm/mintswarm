@@ -27,7 +27,7 @@
 mod postgres;
 mod sql;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -939,6 +939,10 @@ pub fn entry_sha256(entry: &Value) -> String {
 /// with no sha256) and a file of the definitions location, whose rows are never read: the two
 /// locations can share a path and a commit. A row whose blob is missing, or a failing store,
 /// fails the read; the cause is kept for [`PinnedLocations::failure`].
+///
+/// A listing gives the paths of the settings rows at the commit that have a sha256. The rows are
+/// the documents pinning read, and permission grants are never among them, so the permission tree
+/// is not to be read through this reader.
 #[derive(Debug)]
 pub struct PinnedLocations<'a, B> {
     rows: &'a [ConfigRow],
@@ -993,6 +997,27 @@ impl<B: BlobStore> LocationReader for PinnedLocations<'_, B> {
             Ok(None) => Err(self.fail(ResolveError::MissingBlob { sha256 })),
             Err(error) => Err(self.fail(ResolveError::Blob(error.to_string()))),
         }
+    }
+
+    async fn list(
+        &self,
+        _location: &Location,
+        commit: &RevId,
+        dir: &RepoPath,
+    ) -> Result<Vec<RepoPath>, RepoReadError> {
+        // Documents split from one `config.yaml` share its path.
+        let paths: BTreeSet<&RepoPath> = self
+            .rows
+            .iter()
+            .filter(|row| {
+                row.location == LocationKind::Settings
+                    && row.commit == *commit
+                    && row.sha256.is_some()
+                    && row.path.is_inside(dir)
+            })
+            .map(|row| &row.path)
+            .collect();
+        Ok(paths.into_iter().cloned().collect())
     }
 }
 

@@ -93,6 +93,38 @@ impl LocationReader for Recorder {
         self.reads.lock().unwrap().push((path, text.clone()));
         ready(Ok(text.map(String::into_bytes)))
     }
+
+    fn list(
+        &self,
+        _location: &Location,
+        _commit: &RevId,
+        dir: &RepoPath,
+    ) -> impl Future<Output = Result<Vec<RepoPath>, RepoReadError>> + Send {
+        let config = RepoPath(b".mintswarm/config.yaml".to_vec());
+        ready(Ok(Some(config)
+            .filter(|path| path.is_inside(dir))
+            .into_iter()
+            .collect()))
+    }
+}
+
+#[tokio::test]
+async fn the_recorder_lists_its_one_file() {
+    let record = load_project_setup(&setup_text())
+        .unwrap()
+        .into_record()
+        .unwrap();
+    let recorder = Recorder::default();
+    let path = |text: &str| RepoPath(text.as_bytes().to_vec());
+    let base = RevId(BASE.to_owned());
+    for (dir, files) in [(".mintswarm", 1), ("", 1), (".mint", 0)] {
+        let listed = recorder
+            .list(record.definitions(), &base, &path(dir))
+            .await
+            .unwrap();
+        assert_eq!(listed, vec![path(".mintswarm/config.yaml"); files], "{dir}");
+    }
+    assert!(recorder.reads.into_inner().unwrap().is_empty());
 }
 
 /// Scripts the read mint and the project config load at [`BASE`] as the keeper reads it: each

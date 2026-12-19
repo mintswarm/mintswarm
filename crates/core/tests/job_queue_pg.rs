@@ -16,10 +16,13 @@ use mintswarm_core::migrations::{self, ApplyError};
 use mintswarm_core::queue::{JobReads, JobSelect, PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
+use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
+use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
 use mintswarm_proto::job::counters::{Facts, ItemCounters, JobCounters, WorkItem};
+use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::{EscalationPayload, PlanInput, plan};
 use mintswarm_proto::job::queue::{
@@ -46,6 +49,15 @@ const RETRIES: Retries = Retries {
     max_attempts: 3,
     backoff_seconds: 30,
 };
+
+/// The ending a test's deletions give.
+fn withdrawn() -> EndingRule {
+    EndingRule {
+        ending: DeletionReason::Withdrawn,
+        reason: "the test deletes it".to_owned(),
+        extent: Extent::Run,
+    }
+}
 
 /// A pool on `db`. A checkout waits at most 5 seconds, so a lost permit fails instead of
 /// hanging.
@@ -290,7 +302,7 @@ async fn complete_swaps_the_job_for_its_successors() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors {
-                jobs: vec![plane_job(1, JobKind::Gates)],
+                jobs: vec![plane_job(1, JobKind::Gates).into()],
                 edges: vec![edge(EdgeEnd::Job(r.clone()), EdgeEnd::New(0))],
                 repeat_after: None,
                 carry: None,
@@ -366,7 +378,10 @@ async fn complete_with_a_cycle_in_its_successors_changes_nothing() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors {
-                jobs: vec![plane_job(1, JobKind::Gates), plane_job(1, JobKind::Push)],
+                jobs: vec![
+                    plane_job(1, JobKind::Gates).into(),
+                    plane_job(1, JobKind::Push).into(),
+                ],
                 edges: vec![
                     edge(EdgeEnd::New(0), EdgeEnd::New(1)),
                     edge(EdgeEnd::New(1), EdgeEnd::New(0)),
@@ -605,9 +620,15 @@ async fn last_job_takes_its_work_item() {
         .await
         .unwrap();
     assert_eq!(items().await, 1, "one work item for both jobs");
-    queue.delete(vec![jobs[0].clone()]).await.unwrap();
+    queue
+        .delete(vec![jobs[0].clone()], withdrawn())
+        .await
+        .unwrap();
     assert_eq!(items().await, 1);
-    queue.delete(vec![jobs[1].clone()]).await.unwrap();
+    queue
+        .delete(vec![jobs[1].clone()], withdrawn())
+        .await
+        .unwrap();
     assert_eq!(items().await, 0);
 
     // The same for complete.
@@ -659,7 +680,7 @@ async fn delete_rolls_back_as_one_transaction() {
         .unwrap();
     let (j, d) = (jobs[0].clone(), jobs[1].clone());
     raise_on(&admin, "jobs", "UPDATE OF open_since").await;
-    let failed = queue.delete(vec![j.clone()]).await;
+    let failed = queue.delete(vec![j.clone()], withdrawn()).await;
     assert!(
         matches!(failed, Err(PgJobQueueError::Postgres(_))),
         "{failed:?}"
@@ -700,7 +721,7 @@ async fn complete_rolls_back_as_one_transaction() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors {
-                jobs: vec![plane_job(3, JobKind::Prepare)],
+                jobs: vec![plane_job(3, JobKind::Prepare).into()],
                 edges: vec![],
                 repeat_after: None,
                 carry: None,
@@ -937,7 +958,7 @@ async fn every_kind_round_trips_through_an_insert_and_a_take() {
             if kind.plane_wide() {
                 job.scope = NewJobScope::Plane;
             }
-            job
+            recorded(job)
         })
         .collect();
     let inserted = queue.insert(jobs, vec![]).await.unwrap();
@@ -978,6 +999,7 @@ async fn call_kinds_keep_the_executor_they_are_given() {
             executor: *executor,
             ..plane_job(issue, JobKind::Implement)
         })
+        .map(recorded)
         .collect();
     let inserted = queue.insert(jobs, vec![]).await.unwrap();
     let mut expected: Vec<(i64, Kind, Executor)> = inserted
@@ -1005,6 +1027,15 @@ async fn call_kinds_keep_the_executor_they_are_given() {
     listed.sort_by_key(|(id, ..)| *id);
     expected.sort_by_key(|(id, ..)| *id);
     assert_eq!(listed, expected);
+}
+
+/// `job`, with a record when its kind has one.
+fn recorded(job: NewJob) -> RecordedJob {
+    let record = job.kind.has_record().then(|| NewInteraction {
+        subject: json!({}),
+        ..NewInteraction::default()
+    });
+    RecordedJob { job, record }
 }
 
 /// An interactive job of `kind` on the work item of issue `issue`.
@@ -1041,7 +1072,7 @@ async fn interaction_jobs(queue: &PgJobQueue, admin: &Client) -> BTreeMap<&'stat
         reason: BlockReason::BlockedBy,
     };
     let inserted = queue
-        .insert(jobs, vec![blocked])
+        .insert(jobs.into_iter().map(recorded).collect(), vec![blocked])
         .await
         .expect("the test database answers");
     let names = [
@@ -1078,7 +1109,7 @@ async fn interaction_jobs(queue: &PgJobQueue, admin: &Client) -> BTreeMap<&'stat
         parent: None,
     });
     let [other_id] = queue
-        .insert(vec![other], vec![])
+        .insert(vec![recorded(other)], vec![])
         .await
         .expect("the test database answers")
         .try_into()
@@ -1089,12 +1120,15 @@ async fn interaction_jobs(queue: &PgJobQueue, admin: &Client) -> BTreeMap<&'stat
 
 /// The listed jobs as (id, kind, executor, blocked), in order of id.
 fn listed_interactions(
-    listed: &mintswarm_core::queue::ListedJobs,
+    listed: &mintswarm_core::queue::ListedInteractions,
 ) -> Vec<(i64, Kind, Executor, bool)> {
     let mut rows: Vec<_> = listed
         .rows
         .iter()
         .map(|row| {
+            let has_record = row.record.is_some();
+            let row = &row.listed;
+            assert_eq!(has_record, row.job.kind.has_record());
             (
                 key(&row.job.id),
                 row.job.kind,
@@ -1116,7 +1150,7 @@ async fn interaction_listing_by_kind_returns_the_open_interactive_jobs_of_that_k
     let review_request = Kind::Interaction(InteractionKind::ReviewRequest);
 
     let listed = queue
-        .interaction_jobs(&project, Some(InteractionKind::Assumption))
+        .interaction_jobs(&project, Some(InteractionKind::Assumption), None)
         .await
         .unwrap();
     assert!(listed.known);
@@ -1139,12 +1173,12 @@ async fn interaction_listing_by_kind_returns_the_open_interactive_jobs_of_that_k
     let blocked = listed
         .rows
         .iter()
-        .find(|row| row.job.id == jobs["blocked_assumption"])
+        .find(|row| row.listed.job.id == jobs["blocked_assumption"])
         .unwrap();
-    assert_eq!(blocked.blocked_by, vec![jobs["blocker"].clone()]);
+    assert_eq!(blocked.listed.blocked_by, vec![jobs["blocker"].clone()]);
 
     let listed = queue
-        .interaction_jobs(&project, Some(InteractionKind::ReviewRequest))
+        .interaction_jobs(&project, Some(InteractionKind::ReviewRequest), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1158,7 +1192,11 @@ async fn interaction_listing_by_kind_returns_the_open_interactive_jobs_of_that_k
     );
 
     let other = queue
-        .interaction_jobs(&ProjectId("q".into()), Some(InteractionKind::Assumption))
+        .interaction_jobs(
+            &ProjectId("q".into()),
+            Some(InteractionKind::Assumption),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1172,14 +1210,14 @@ async fn interaction_listing_by_kind_returns_the_open_interactive_jobs_of_that_k
     );
 
     let unknown = queue
-        .interaction_jobs(&ProjectId("unknown".into()), None)
+        .interaction_jobs(&ProjectId("unknown".into()), None, None)
         .await
         .unwrap();
     assert!(!unknown.known);
     assert!(unknown.rows.is_empty());
     assert!(matches!(
         queue
-            .interaction_jobs(&project, Some(InteractionKind::Unspecified))
+            .interaction_jobs(&project, Some(InteractionKind::Unspecified), None)
             .await,
         Err(PgJobQueueError::OutOfRange(_))
     ));
@@ -1190,7 +1228,7 @@ async fn interaction_listing_without_a_kind_returns_every_kind_capacity_included
     let (_db, queue, admin) = setup().await;
     let jobs = interaction_jobs(&queue, &admin).await;
     let listed = queue
-        .interaction_jobs(&ProjectId(PROJECT.into()), None)
+        .interaction_jobs(&ProjectId(PROJECT.into()), None, None)
         .await
         .unwrap();
     let mut expected: Vec<(i64, Kind, Executor, bool)> = [
@@ -2230,7 +2268,7 @@ async fn a_live_edge_end_on_a_deleted_job_is_skipped() {
         .await
         .unwrap();
     let (gone, live) = (jobs[0].clone(), jobs[1].clone());
-    queue.delete(vec![gone.clone()]).await.unwrap();
+    queue.delete(vec![gone.clone()], withdrawn()).await.unwrap();
     let commit = queue
         .insert(
             vec![service(JobKind::SweepCommit, None, None, json!({}))],
@@ -2513,6 +2551,11 @@ const RUN_TABLES_UP: &str =
 const RUN_TABLES_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261218094106_run_tables.down.sql");
 
+const INTERACTION_RECORDS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261219165617_interaction_records.up.sql");
+const INTERACTION_RECORDS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261219165617_interaction_records.down.sql");
+
 /// The file an operator runs to undo [`PIPELINE_RUNS_UP`], as `docs/architecture/job-queue.md`
 /// says.
 const UNDO_PIPELINE_RUNS: &str = include_str!("../operations/undo_pipeline_runs.sql");
@@ -2636,6 +2679,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        INTERACTION_RECORDS_DOWN,
+        "the interaction records' down migration",
+    )
+    .await;
     run_migration(&admin, RUN_TABLES_DOWN, "the run tables' down migration").await;
     run_migration(
         &admin,
@@ -2854,6 +2903,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     .await;
     run_migration(&admin, TICKET_DRAFTS_UP, "the ticket drafts' up migration").await;
     run_migration(&admin, RUN_TABLES_UP, "the run tables' up migration").await;
+    run_migration(
+        &admin,
+        INTERACTION_RECORDS_UP,
+        "the interaction records' up migration",
+    )
+    .await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -3331,6 +3386,32 @@ async fn schema_ready_needs_the_job_log_follower_table() {
         &admin,
         JOB_LOG_FOLLOWER_UP,
         "the job-log follower's up migration",
+    )
+    .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_interaction_records() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        INTERACTION_RECORDS_DOWN,
+        "the interaction records' down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        INTERACTION_RECORDS_UP,
+        "the interaction records' up migration",
     )
     .await;
     queue
@@ -4454,7 +4535,7 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
         let value: Value = serde_json::from_str(&stored(&admin, "jobs", "payload", *id).await)
             .expect("the payload is JSON");
         assert_eq!(
-            EscalationPayload::from_value(&value),
+            EscalationPayload::from_parts(&value, &value),
             Some(*payload),
             "{id}"
         );

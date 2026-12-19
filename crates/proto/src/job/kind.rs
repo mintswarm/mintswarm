@@ -230,6 +230,17 @@ impl Kind {
             )
         )
     }
+
+    /// Whether a job of this kind has a permanent record of what a person is shown and how it
+    /// ended: true for every interaction kind except `capacity`, which no person answers, and for
+    /// no job kind. The executor does not tell: a store goes by the kind alone.
+    pub const fn has_record(self) -> bool {
+        match self {
+            Self::Job(_)
+            | Self::Interaction(InteractionKind::Capacity | InteractionKind::Unspecified) => false,
+            Self::Interaction(_) => true,
+        }
+    }
 }
 
 impl std::fmt::Display for Kind {

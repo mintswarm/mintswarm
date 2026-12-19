@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """The fail-closed checks the judged session skills run before they act.
 
-    preconditions.py plan --record F --plan F --analysis F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME --protected F
+    preconditions.py plan --record F --plan F --analysis F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME --protected F [--experimental F]
+    preconditions.py experimental --plan F --folders F --paths F
     preconditions.py decomposition --decomposition F --assessment F --floor-exit N
     preconditions.py identities
 
 The msw-judged-land skill owns this file; msw-judged-plan and msw-judged-decomposition call it
-from here, so the policy has one copy, and msw-record-approval and msw-land read the keeper's
-login from its `identities`. Landing is not checked here:
-msw-judged-land runs `mintswarm-server tool land --judged`, which reads its policy from the
-base config.
+from here, so the policy has one copy, msw-record-approval and msw-land read the keeper's
+login from its `identities`, and msw-landing-pre holds a diff to its plan's experimental
+exemption with `experimental`. Landing is not checked here: msw-judged-land runs
+`mintswarm-server tool land --judged`, which reads its policy from the base config.
 
 Each subcommand exits 0 with what its caller needs on stdout; 1 with one `refused: <code>` line
 and a human message on stderr; 2 with `refused: usage`. Any input it cannot read refuses
@@ -29,6 +30,17 @@ with `matching` of `.mintswarm/dogfood/plan-approval/floor.py`; those are the fi
 paths run or trust, and every change to them goes to the maintainer. No waiver covers a `duplicate` or `contradicts` row in a plan's or a decomposition's
 `related` list either, whether or not a question names it: such a row goes to a person in every
 mode, and refuses `related-stop`.
+
+The experimental exemption: a plan whose every footprint path (`files`, `new_files` and the
+manifests of `new_dependencies`) lies in a folder of `pipeline.experimental_folders` needs no
+person's approval. The caller writes the folders of the base config to the `--experimental` file,
+one per line; without the file, or with none in it, no plan is exempt. For an exempt plan the
+judgement is ignored, an unusable one included, and so is every floor rule but `footprint`,
+`external-steps` and `blocking-questions`: the floor layer must be usable and hold a result for each
+of the three, an answered `blocking-questions` hit is the only hit that passes, and every other check
+above still counts. `plan` then prints `experimental exemption`, and nothing for any other plan it
+passes. `experimental` refuses `plan-exemption-lost` when every footprint path of the plan lies in a
+folder of `--folders` and a path of `--paths`, the diff's, one per line, does not.
 
 `plan` checks the plan approval
 decision record against the plan, the job base, the plan's related list and the issue's comments. `decomposition` checks
@@ -66,6 +78,7 @@ CODES = (
     "hard-trigger",
     # changes
     "protected-path",
+    "plan-exemption-lost",
     # plan Q&A
     "unanswered-question",
     # related list
@@ -88,6 +101,8 @@ WAIVED_FLOOR_RULES = (
     "limit-new-files",
     "gate-changes",
 )
+# The plan floor rules that still count for a plan in experimental folders only.
+EXEMPT_FLOOR_RULES = ("footprint", "external-steps", "blocking-questions")
 PLAN_TOOL = "mintswarm-approval-decision"
 PLAN_VERSIONS = (5,)
 STEER = "<!-- mintswarm: steer -->"
@@ -124,6 +139,22 @@ def strict_json(path: str):
     return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=pairs, parse_constant=constant)
 
 
+def lines(path: str) -> list:
+    """The lines of PATH that are not empty."""
+    return [line for line in Path(path).read_text(encoding="utf-8").splitlines() if line]
+
+
+def only_experimental(folders: list, paths: list) -> bool:
+    """Whether there is a path and each lies strictly under one of the folders, compared by segment
+    and by case. A path with an empty, `.` or `..` segment lies under none."""
+
+    def inside(path: str) -> bool:
+        plain = not any(segment in ("", ".", "..") for segment in path.split("/"))
+        return plain and any(path.startswith(f"{folder}/") for folder in folders)
+
+    return bool(paths) and all(inside(path) for path in paths)
+
+
 def protected_globs(path: str) -> list:
     """The protected globs in PATH, one per line; a file that holds none raises ValueError, which
     refuses `unreadable-input`."""
@@ -158,15 +189,24 @@ def check_judgement(layer, need_status: bool = True):
         refuse("hard-trigger", f"hard triggers outside the waived {WAIVED_TRIGGERS}: {', '.join(unwaived)}")
 
 
-def floor_hits(layer) -> list:
-    """The hit rules of a usable floor layer; refuses floor-hit for an unusable one."""
+def floor_hits(layer, exempt: bool = False) -> list:
+    """The hit rules of a usable floor layer; refuses floor-hit for an unusable one. For an exempt
+    plan only EXEMPT_FLOOR_RULES count, and one without a result refuses floor-hit."""
     if not isinstance(layer, dict) or layer.get("status") != "usable":
         refuse("floor-hit", "the floor layer is not usable")
-    if layer.get("not_evaluated"):
-        refuse("floor-hit", f"floor rules not evaluated: {layer['not_evaluated']}")
+    skipped = layer.get("not_evaluated") or []
+    if exempt:
+        skipped = [rule for rule in EXEMPT_FLOOR_RULES if rule in skipped]
+    if skipped:
+        refuse("floor-hit", f"floor rules not evaluated: {skipped}")
     rules = layer.get("rules")
     if not isinstance(rules, list) or not rules:
         refuse("floor-hit", "the floor layer has no rules")
+    if exempt:
+        rules = [rule for rule in rules if isinstance(rule, dict) and rule.get("rule") in EXEMPT_FLOOR_RULES]
+        missing = [name for name in EXEMPT_FLOOR_RULES if name not in [rule["rule"] for rule in rules]]
+        if missing:
+            refuse("floor-hit", f"floor rules without a result: {', '.join(missing)}")
     hits = []
     for rule in rules:
         if not isinstance(rule, dict) or rule.get("result") not in ("hit", "clean"):
@@ -302,8 +342,8 @@ def qa_records(items: list, keeper: str, bee: str, cutover: str) -> list:
     return bodies
 
 
-def footprint_files(path: str) -> list:
-    """`files` and `new_files` of the plan's frontmatter footprint, read through `tool frontmatter show`."""
+def footprint_of(path: str) -> dict:
+    """The plan's frontmatter footprint, read through `tool frontmatter show`."""
     try:
         shown = subprocess.run(frontmatter_command(path), capture_output=True)
     except OSError as exc:
@@ -314,7 +354,29 @@ def footprint_files(path: str) -> list:
     footprint = frontmatter.get("footprint") if isinstance(frontmatter, dict) else None
     if not isinstance(footprint, dict):
         raise ValueError("the plan has no footprint")
+    return footprint
+
+
+def footprint_files(footprint: dict) -> list:
+    """`files` and `new_files` of the footprint."""
     return list(footprint.get("files") or []) + list(footprint.get("new_files") or [])
+
+
+def plan_paths(path: str) -> list:
+    """Every path the plan's footprint names: its files and the manifests of its new dependencies."""
+    footprint = footprint_of(path)
+    return footprint_files(footprint) + [dep["manifest"] for dep in footprint.get("new_dependencies") or []]
+
+
+def exempt_plan(path: str, folders: list) -> bool:
+    """Whether the experimental exemption covers the plan. One whose footprint does not read is not
+    exempt, and is refused as any other."""
+    if not folders:
+        return False
+    try:
+        return only_experimental(folders, plan_paths(path))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
 
 
 def plan(args: dict) -> str:
@@ -327,7 +389,8 @@ def plan(args: dict) -> str:
             "base-mismatch", f"the decision record read the base {rec['subject']['base']['commit']}, not the job base"
         )
     check_related(args["--plan"], "plan")
-    for hit in floor_hits(rec["layers"]["floor"]):
+    exempt = exempt_plan(args["--plan"], lines(args["--experimental"]) if "--experimental" in args else [])
+    for hit in floor_hits(rec["layers"]["floor"], exempt):
         if hit in WAIVED_FLOOR_RULES:
             continue
         if hit != "blocking-questions":
@@ -337,8 +400,22 @@ def plan(args: dict) -> str:
         open_ = [q for q in questions if not any(flat(q) in flat(body) for body in records)]
         if not questions or open_:
             refuse("unanswered-question", f"no Q&A record answers: {open_ or 'the blocking questions'}")
-    check_judgement(rec["layers"]["judgement"])
-    check_protected(footprint_files(args["--plan"]), protected_globs(args["--protected"]), "the plan's footprint")
+    if not exempt:
+        check_judgement(rec["layers"]["judgement"])
+    files = footprint_files(footprint_of(args["--plan"]))
+    check_protected(files, protected_globs(args["--protected"]), "the plan's footprint")
+    return "experimental exemption\n" if exempt else ""
+
+
+def experimental(args: dict) -> str:
+    folders = lines(args["--folders"])
+    outside = [path for path in lines(args["--paths"]) if not only_experimental(folders, [path])]
+    if outside and only_experimental(folders, plan_paths(args["--plan"])):
+        refuse(
+            "plan-exemption-lost",
+            "the plan was approved as wholly experimental and the diff leaves the experimental folders: "
+            + ", ".join(outside),
+        )
     return ""
 
 
@@ -384,14 +461,15 @@ FORMS = {
     "plan": [
         (
             ("--record", "--plan", "--analysis", "--base", "--qa", "--keeper", "--bee", "--cutover", "--protected"),
-            (),
+            ("--experimental",),
             (),
         ),
     ],
+    "experimental": [(("--plan", "--folders", "--paths"), (), ())],
     "decomposition": [(("--decomposition", "--assessment", "--floor-exit"), (), ())],
     "identities": [((), (), ())],
 }
-RUN = {"plan": plan, "decomposition": decomposition, "identities": identities}
+RUN = {"plan": plan, "experimental": experimental, "decomposition": decomposition, "identities": identities}
 
 
 def parse(argv: list) -> tuple:

@@ -19,12 +19,14 @@ use std::fmt;
 use std::future::Future;
 use std::time::{Duration, SystemTime};
 
+use crate::job::interaction::{EndedInteraction, RecordedJob};
 use crate::job::kind::Kind;
 use crate::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkItemKind};
 use crate::runner::v1::AttemptOutcomeKind;
 use mintswarm_domain::ids::{
     AttemptId, ConsoleSessionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
+use mintswarm_domain::interaction::EndingRule;
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use serde_json::Value;
@@ -529,8 +531,8 @@ pub struct NewEdge {
 /// completed job's successors. An edge's [`EdgeEnd::New`] indexes `jobs`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Successors {
-    /// The jobs to insert.
-    pub jobs: Vec<NewJob>,
+    /// The jobs to insert, each interaction with its record.
+    pub jobs: Vec<RecordedJob>,
     /// The edges to insert.
     pub edges: Vec<NewEdge>,
     /// When set, the completed job is not deleted but re-opened, with the same id and key and
@@ -888,9 +890,14 @@ pub trait JobQueue: Send + Sync {
     /// a job with no work item whose kind is not [`Kind::may_lack_work_item`], and a job whose
     /// scope is [`NewJobScope::Plane`] exactly when its kind is not [`Kind::plane_wide`]. Each
     /// job's `not_before` is the store's clock plus its `delay`.
+    ///
+    /// A job whose kind [has a record](Kind::has_record) comes with one, and the two are written
+    /// together. Refuses such a job without a record, and a record on any other job, before
+    /// anything is written. The interactions of one request, named by their asking job and its
+    /// `request_id`, share one row for it, also across calls, and the first content stays.
     fn insert(
         &self,
-        jobs: Vec<NewJob>,
+        jobs: Vec<impl Into<RecordedJob> + Send>,
         edges: Vec<NewEdge>,
     ) -> impl Future<Output = Result<Vec<JobId>, Self::Error>> + Send;
 
@@ -905,7 +912,15 @@ pub trait JobQueue: Send + Sync {
     /// later repeat; a `failed` holder's stays, so its retry backoff and any host `retry_after`
     /// hold. Otherwise only the payload merges: the holder's kind, scope and priority stay.
     /// Refuses a job with no key, and a key held by a job of another kind.
-    fn coalesce(&self, job: NewJob) -> impl Future<Output = Result<Coalesced, Self::Error>> + Send;
+    ///
+    /// The record rule of [`JobQueue::insert`] holds whether or not the key is held. An
+    /// interaction that holds the key keeps its id and its record, and no second one is written.
+    /// An `escalation` also keeps its payload, since its resume kind belongs to the cause its
+    /// record holds.
+    fn coalesce(
+        &self,
+        job: impl Into<RecordedJob> + Send,
+    ) -> impl Future<Output = Result<Coalesced, Self::Error>> + Send;
 
     /// Adds a blocking edge; refuses one that would close a cycle.
     fn link(&self, edge: Edge) -> impl Future<Output = Result<(), Self::Error>> + Send;
@@ -942,13 +957,19 @@ pub trait JobQueue: Send + Sync {
     /// The successors are written before the job is deleted, so a job they block, such as a work
     /// item's `release`, is never left with no blocker in between.
     ///
+    /// The question sets and permission requests that the job itself asked and that are still
+    /// open end as withdrawn, whether the job is deleted or re-opened, and so do the interactions
+    /// that block a job it deletes, as [`JobQueue::delete`] says for a deletion inside a run. The
+    /// job's open assumptions stay. A job that is itself an interaction with a record is refused,
+    /// with nothing written: this call does not say how it ends.
+    ///
     /// **`continue_for`.** With `None`, nothing more happens and [`Completed::continued`] is
     /// empty. With a [`ContinueFor`], a fenced job whose lease holder is not
     /// [`Holder::Session`] of its session is [`Fenced::Stale`], before anything is written.
     /// Otherwise, in the same transaction, after the successors are written and the job ended,
     /// the session is granted a lease of `lease` on each candidate that qualifies. The candidates
-    /// are the successors and the jobs the deletion of the completed job left; a re-opened job is
-    /// not one. A candidate qualifies when it:
+    /// are the successors and the jobs that the deletion of the completed job and of the
+    /// interactions it withdrew left; a re-opened job leaves none. A candidate qualifies when it:
     ///
     /// - belongs to the completed job's work item and is a runner job, stored with the runner
     ///   executor;
@@ -1039,9 +1060,27 @@ pub trait JobQueue: Send + Sync {
         retries: RetrySettings,
     ) -> impl Future<Output = Result<Vec<Expired>, Self::Error>> + Send;
 
-    /// Deletes `jobs` with their edges, and every work item left with no job. A job left with
-    /// no blocker gets a new `open_since`.
-    fn delete(&self, jobs: Vec<JobId>) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// Deletes `jobs` and the interactions that block them, with their edges, and every work item
+    /// left with no job. A job left with no blocker gets a new `open_since`.
+    ///
+    /// The interactions that block a deleted job go with it, and so do those that block these.
+    /// With [`Extent::Run`], an `escalation` and a `cancelled` interaction stay, also when `jobs`
+    /// names them; with [`Extent::Item`] they go too.
+    ///
+    /// Each deleted interaction with a record ends in the same transaction. One that `jobs` names
+    /// gets the ending of `rule`, also when it blocks another of them. One that only goes along is
+    /// withdrawn, whatever `rule` says, so a caller that ends a human call as `deadline` names
+    /// that call alone. Both get the rule's reason. Refuses an empty reason, before anything is
+    /// written. Returns the interactions it ended, in ascending order of job; a `capacity` job has
+    /// no record and is not among them.
+    ///
+    /// [`Extent::Run`]: mintswarm_domain::interaction::Extent::Run
+    /// [`Extent::Item`]: mintswarm_domain::interaction::Extent::Item
+    fn delete(
+        &self,
+        jobs: Vec<JobId>,
+        rule: EndingRule,
+    ) -> impl Future<Output = Result<Vec<EndedInteraction>, Self::Error>> + Send;
 
     /// Appends `record` to the attempt log, for the outcomes no other primitive logs, such as
     /// `suspended`, `reassigned` and `dropped`.

@@ -10,11 +10,12 @@
 //!
 //! [`KeeperClient::post_comment`] posts a comment once, keyed or not, and checks that the keeper
 //! wrote it. [`KeeperClient::read_file_at`] is the shared base-ref reader: a file's text at a
-//! commit, read through the tracker and never from a worktree.
+//! commit, read through the tracker and never from a worktree. [`KeeperClient::list_tree_at`]
+//! lists the files under a directory at a commit in the same way.
 //!
 //! [`KeeperLocations`] serves the client's repository to the config loaders as a
-//! [`LocationReader`] over [`KeeperClient::read_file_at`], one load at a time, so a tracker's
-//! mapping is read at a base commit through the same reader.
+//! [`LocationReader`] over [`KeeperClient::read_file_at`] and [`KeeperClient::list_tree_at`], one
+//! load at a time, so a tracker's mapping is read at a base commit through the same reader.
 //!
 //! For a re-classification, [`KeeperClient::read_issue_type`] reads an issue's GitHub type,
 //! [`KeeperClient::set_issue_type`] sets it and checks GitHub's answer, and
@@ -76,6 +77,7 @@ use mintswarm_github::{
 };
 
 use crate::mint::{MintError, MintSource, keeper_token_client};
+use crate::pins::under_dir;
 use crate::tracker::Listing;
 use crate::tracker::github::{
     GitHubTrackerError, assign_missing, comment_key, issue_type_name, release_own,
@@ -437,6 +439,38 @@ impl KeeperClient {
         }
     }
 
+    /// The regular files under the directory `dir` in commit `rev`, sorted, as paths from the
+    /// repository's root: every file of the commit for an empty `dir`. It is listed by
+    /// [`GitHubRepoReads::list_files`], which says what a listing leaves out, as the keeper
+    /// through the tracker, with a token for [`GitHubRepoReads::permissions`] only.
+    ///
+    /// A listing GitHub answers as inaccessible is followed by a check of the commit with
+    /// [`GitHubRepoReads::has_commit`], and a commit GitHub does not show is
+    /// [`KeeperError::UnknownCommit`]. A revision that is not a full commit id, or a `dir` that is
+    /// neither empty nor a path a read can take, is refused before any request.
+    pub async fn list_tree_at(
+        &self,
+        rev: &RevId,
+        dir: &RepoPath,
+    ) -> Result<Vec<RepoPath>, KeeperError> {
+        if !is_commit_id(&rev.0) {
+            return Err(RepoReadError::InvalidRev.into());
+        }
+        if !dir.0.is_empty() && !is_readable_path(dir) {
+            return Err(RepoReadError::InvalidPath.into());
+        }
+        let dir = std::str::from_utf8(&dir.0).map_err(|_| RepoReadError::InvalidPath)?;
+        let token = self.token(&GitHubRepoReads::permissions()).await?;
+        let reads = self.reads.repo_reads(&token);
+        match reads.list_files(rev, dir).await {
+            Ok(files) => Ok(under_dir(dir, files)),
+            Err(RepoReadError::Inaccessible) if !reads.has_commit(rev).await? => {
+                Err(KeeperError::UnknownCommit { rev: rev.clone() })
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// `issue` as the keeper reads it, with a token for [`write_permissions`](Self::write_permissions):
     /// the issue itself, its author and whether a bot filed it, read through the tracker.
     pub async fn read_issue(&self, issue: IssueNumber) -> Result<Issue, KeeperError> {
@@ -520,12 +554,12 @@ impl KeeperClient {
 }
 
 /// The keeper's repository as a [`LocationReader`], built for one load: each read goes through
-/// [`KeeperClient::read_file_at`].
+/// [`KeeperClient::read_file_at`], and each listing through [`KeeperClient::list_tree_at`].
 ///
 /// A location in another repository is [`RepoReadError::OutOfRepository`], and nothing is sent.
 /// A [`KeeperError::Read`] is passed through as the read's error. Any other [`KeeperError`], such
 /// as a refused mint or a commit GitHub does not show, cannot be told as a read error: the first
-/// is kept, the read fails with [`RepoReadError::Unexpected`], and
+/// is kept, the read or listing fails with [`RepoReadError::Unexpected`], and
 /// [`into_error`](Self::into_error) gives it after the load.
 #[derive(Debug)]
 pub struct KeeperLocations<'a> {
@@ -542,7 +576,7 @@ impl<'a> KeeperLocations<'a> {
         }
     }
 
-    /// The first keeper error a read kept, if any.
+    /// The first keeper error a read or a listing kept, if any.
     pub fn into_error(self) -> Option<KeeperError> {
         self.error.into_inner()
     }
@@ -560,6 +594,22 @@ impl LocationReader for KeeperLocations<'_> {
         }
         match self.keeper.read_file_at(commit, path).await {
             Ok(text) => Ok(text.map(String::into_bytes)),
+            Err(KeeperError::Read(error)) => Err(error),
+            Err(error) => Err(self.error.keep(error)),
+        }
+    }
+
+    async fn list(
+        &self,
+        location: &Location,
+        commit: &RevId,
+        dir: &RepoPath,
+    ) -> Result<Vec<RepoPath>, RepoReadError> {
+        if !in_repository(location, &self.keeper.owner, &self.keeper.repo) {
+            return Err(RepoReadError::OutOfRepository);
+        }
+        match self.keeper.list_tree_at(commit, dir).await {
+            Ok(files) => Ok(files),
             Err(KeeperError::Read(error)) => Err(error),
             Err(error) => Err(self.error.keep(error)),
         }

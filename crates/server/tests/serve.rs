@@ -1434,6 +1434,7 @@ github:
     #[tokio::test]
     async fn serve_leaves_ready_calls_untaken() {
         use mintswarm_domain::ids::{IssueNumber, ProjectId};
+        use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
         use mintswarm_proto::job::kind::Kind;
         use mintswarm_proto::job::queue::{
             JobQueue, NewJob, NewJobScope, NewWorkItem, ServiceScope,
@@ -1489,6 +1490,13 @@ github:
                 issue: Some(IssueNumber(9001)),
             }),
         ));
+        let jobs: Vec<RecordedJob> = jobs
+            .into_iter()
+            .map(|job| {
+                let record = job.kind.has_record().then(NewInteraction::default);
+                RecordedJob { job, record }
+            })
+            .collect();
         let mut calls: Vec<i64> = queue
             .insert(jobs, Vec::new())
             .await

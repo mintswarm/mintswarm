@@ -4,8 +4,8 @@
 //! `Snapshot`, so its [`SNAPSHOT_BEGIN`] and [`ROLLBACK`] are here too.
 //!
 //! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
-//! `assigned_at`, `lease_granted_at`, `refused_at`, `phase2_ready_at` or `last_seen`, it reads
-//! the Postgres clock:
+//! `assigned_at`, `lease_granted_at`, `refused_at`, `phase2_ready_at`, `last_seen`, `opened_at`,
+//! `closed_at` or `deadline_at`, it reads the Postgres clock:
 //!
 //! - in a locking transaction, the one reading [`CLOCK`] takes right after the lock is granted
 //!   and keeps for the rest of the transaction, read back as `clock!()`. All of a primitive's
@@ -26,8 +26,8 @@
 //! it is a Postgres reading the plane served on the previous page and sets only where the page
 //! starts. The tests at the end of this file check that rule over
 //! `ALL`, check which statements read which clock, check that only [`PLANE_TIME`], a statement
-//! on its own, reads `now()`, and check that `postgres.rs`, `locked.rs` and the work-item DAG's
-//! `item_dag/postgres.rs` hold no SQL text of their own.
+//! on its own, reads `now()`, and check that `postgres.rs`, `interactions.rs`, `locked.rs` and the
+//! work-item DAG's `item_dag/postgres.rs` hold no SQL text of their own.
 //!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
 
@@ -361,10 +361,88 @@ pub(super) const REFRESH_OPEN_SINCE: &str = concat!(
 pub(super) const DELETE_JOBS: &str =
     "DELETE FROM mintswarm.jobs WHERE id = ANY($1) RETURNING work_item_id";
 
-/// Deletes those of the work items `$1` that are left with no job.
-pub(super) const DELETE_EMPTY_WORK_ITEMS: &str = "DELETE FROM mintswarm.work_items w \
+/// Deletes those of the work items `$1` that are left with no job, and closes the assumptions of
+/// each one's project and issue at the plane's clock: nobody can overrule them any more. One that
+/// is closed already keeps its time.
+pub(super) const DELETE_EMPTY_WORK_ITEMS: &str = concat!(
+    "WITH emptied AS (\
+     DELETE FROM mintswarm.work_items w \
      WHERE w.id = ANY($1) \
-     AND NOT EXISTS (SELECT 1 FROM mintswarm.jobs j WHERE j.work_item_id = w.id)";
+     AND NOT EXISTS (SELECT 1 FROM mintswarm.jobs j WHERE j.work_item_id = w.id) \
+     RETURNING w.project_id, w.issue) \
+     UPDATE mintswarm.interactions i SET closed_at = ",
+    clock!(),
+    " FROM emptied e \
+     WHERE i.project_id = e.project_id AND i.issue = e.issue \
+     AND i.kind = 'INTERACTION_KIND_ASSUMPTION' AND i.closed_at IS NULL"
+);
+
+/// The jobs a deletion of the jobs `$1` takes: those, the interactions that block them, the ones
+/// that block these, and so on. A job of one of the kinds `$2` is left out at every level, but
+/// when `$3` holds, the jobs `$1` themselves are taken whatever their kind. Gives each job's id,
+/// kind, whether it is one of `$1`, its record's id and whether that has an outcome, in order of
+/// id. An absent job gives no row.
+pub(super) const DELETION: &str = "WITH RECURSIVE going(id) AS (\
+     SELECT j.id FROM mintswarm.jobs j \
+     WHERE j.id = ANY($1::bigint[]) AND ($3::boolean OR NOT (j.kind = ANY($2::text[]))) \
+     UNION \
+     SELECT j.id FROM going \
+     JOIN mintswarm.job_blocks b ON b.blocked_id = going.id \
+     JOIN mintswarm.jobs j ON j.id = b.blocker_id \
+     WHERE starts_with(j.kind, 'INTERACTION_KIND_') AND NOT (j.kind = ANY($2::text[]))) \
+     SELECT j.id, j.kind, j.id = ANY($1::bigint[]), i.interaction_id, \
+     EXISTS (SELECT 1 FROM mintswarm.interaction_outcomes o \
+     WHERE o.interaction_id = i.interaction_id) \
+     FROM going JOIN mintswarm.jobs j ON j.id = going.id \
+     LEFT JOIN mintswarm.interactions i ON i.job_id = j.id ORDER BY j.id";
+
+/// The newest interaction's id; no row when there is none.
+pub(super) const NEWEST_INTERACTION: &str = "SELECT i.interaction_id FROM mintswarm.interactions i \
+     ORDER BY i.interaction_id DESC LIMIT 1";
+
+/// The newest ask's id; no row when there is none.
+pub(super) const NEWEST_ASK: &str =
+    "SELECT a.ask_id FROM mintswarm.asks a ORDER BY a.ask_id DESC LIMIT 1";
+
+/// The ask that job `$1` made under request id `$2`; no row when there is none.
+pub(super) const ASK_FIND: &str =
+    "SELECT a.ask_id FROM mintswarm.asks a WHERE a.job_id = $1 AND a.request_id = $2";
+
+/// Records ask `$1` at the plane's clock: project `$2`, issue `$3`, kind `$4`, the asking job
+/// `$5`, its attempt `$6`, the request id `$7`, the agent `$8` and the request `$9`.
+pub(super) const INSERT_ASK: &str = concat!(
+    "INSERT INTO mintswarm.asks \
+     (ask_id, project_id, issue, kind, job_id, attempt_id, request_id, agent, request, asked_at) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, ",
+    clock!(),
+    ")"
+);
+
+/// Records interaction `$1`, opened at the plane's clock: project `$2`, issue `$3`, kind `$4`, its
+/// job `$5`, its run `$6`, call path `$7`, ask `$8` and question `$9`, each or NULL, the subject
+/// `$10` and the assigned logins `$11`. Its deadline is that clock plus `$12` seconds, or none
+/// when `$12` is NULL.
+pub(super) const INSERT_INTERACTION: &str = concat!(
+    "INSERT INTO mintswarm.interactions \
+     (interaction_id, project_id, issue, kind, job_id, run_id, call_path, ask_id, question_id, \
+      subject, assigned_logins, deadline_at, opened_at) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::jsonb, $11, ",
+    clock!(),
+    " + make_interval(secs => $12), ",
+    clock!(),
+    ")"
+);
+
+/// Records how interaction `$1` ended, at the plane's clock: the ending `$2`, the outcome's name
+/// `$3`, the answer `$4`, the reason `$5`, the person's identity `$6` and login `$7`, the client
+/// `$8` and the source URL `$9`.
+pub(super) const INSERT_OUTCOME: &str = concat!(
+    "INSERT INTO mintswarm.interaction_outcomes \
+     (interaction_id, ending, outcome, answer, reason, identity, login, client, source_url, at) \
+     VALUES ($1, $2, $3, $4::text::jsonb, $5, $6, $7, $8, $9, ",
+    clock!(),
+    ")"
+);
 
 /// The ready selection (design 7) and the grant (design 8.1) in one statement, mirroring
 /// `Job::ready` and `Job::grant`:
@@ -499,11 +577,17 @@ pub(super) const SAVE_PRIORITY_SHARE: &str = concat!(
 );
 
 /// The leased job fenced by attempt `$1` and epoch `$2`, with the project and number its attempt
-/// row records; both are NULL for a plane-wide job.
+/// row records, both NULL for a plane-wide job, and the jobs of the question sets and permission
+/// requests it asked itself that are still open.
 pub(super) const FENCED_JOB: &str = concat!(
     "SELECT ",
     job_columns!(),
-    ", coalesce(j.project_id, w.project_id), coalesce(j.issue, w.issue) \
+    ", coalesce(j.project_id, w.project_id), coalesce(j.issue, w.issue), \
+     ARRAY(SELECT q.id FROM mintswarm.asks a \
+     JOIN mintswarm.interactions i ON i.ask_id = a.ask_id \
+     JOIN mintswarm.jobs q ON q.id = i.job_id \
+     WHERE a.job_id = j.id \
+     AND i.kind IN ('INTERACTION_KIND_ANSWER', 'INTERACTION_KIND_PERMISSION') ORDER BY q.id) \
      FROM mintswarm.jobs j LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
      WHERE j.lease_attempt = $1 AND j.lease_epoch = $2 AND j.status = 'JOB_STATUS_LEASED'"
 );
@@ -552,13 +636,15 @@ pub(super) const REPEAT_EXHAUSTED: &str = concat!(
 pub(super) const COALESCE_FIND: &str = "SELECT id, kind, status, refused_at IS NOT NULL \
      FROM mintswarm.jobs WHERE coalesce_key = $1";
 
-/// Merges payload `$2` into job `$1`'s, key by key with the new values winning, and sets
+/// Merges payload `$2` into job `$1`'s, key by key with the new values winning, but leaves an
+/// escalation's alone, whose resume kind belongs to the cause its record holds. It sets
 /// `rerun` when the job is leased, so it runs once more when its attempt completes. An `open`
 /// job's `not_before` becomes the earlier of its own and the plane's clock plus `$3` seconds; a
 /// `failed` job's keeps its retry backoff, and a leased job's is left alone.
 pub(super) const COALESCE_MERGE: &str = concat!(
     "UPDATE mintswarm.jobs \
-     SET payload = payload || $2::text::jsonb, rerun = rerun OR status = 'JOB_STATUS_LEASED', \
+     SET payload = CASE WHEN kind = 'INTERACTION_KIND_ESCALATION' THEN payload \
+     ELSE payload || $2::text::jsonb END, rerun = rerun OR status = 'JOB_STATUS_LEASED', \
      not_before = CASE WHEN status = 'JOB_STATUS_OPEN' THEN least(not_before, ",
     clock!(),
     " + make_interval(secs => $3)) ELSE not_before END \
@@ -637,10 +723,11 @@ pub(super) const FAIL_REFUSE: &str = concat!(
     " WHERE id = $1"
 );
 
-/// How each of the jobs `$1` stands: its id, status, whether it is refused and whether an edge
-/// blocks it. An absent job gives no row.
+/// How each of the jobs `$1` stands: its id, status, whether it is refused, whether an edge
+/// blocks it, its kind and the id of its interaction record, or NULL. An absent job gives no row.
 pub(super) const JOB_STANDINGS: &str = "SELECT j.id, j.status, j.refused_at IS NOT NULL, \
-     EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
+     EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id), j.kind, \
+     (SELECT i.interaction_id FROM mintswarm.interactions i WHERE i.job_id = j.id) \
      FROM mintswarm.jobs j WHERE j.id = ANY($1::bigint[])";
 
 /// Suspends the leased job `$1`: the lease goes and the job joins the open list, with its
@@ -673,10 +760,11 @@ pub(super) const REOPEN: &str = concat!(
 pub(super) const REPLACE_PAYLOAD: &str =
     "UPDATE mintswarm.jobs SET payload = $2::text::jsonb WHERE id = $1";
 
-/// The `capacity` jobs that block any of the jobs `$1`.
-pub(super) const CAPACITY_BLOCKERS: &str = "SELECT DISTINCT b.blocker_id \
-     FROM mintswarm.job_blocks b \
-     WHERE b.blocked_id = ANY($1::bigint[]) AND b.reason = 'BLOCK_REASON_CAPACITY'";
+/// The record's subject and the payload of the escalation job `$1`; no row for a job that is gone
+/// or of another kind.
+pub(super) const ESCALATION: &str = "SELECT i.subject::text, j.payload::text \
+     FROM mintswarm.jobs j JOIN mintswarm.interactions i ON i.job_id = j.id \
+     WHERE j.id = $1 AND j.kind = 'INTERACTION_KIND_ESCALATION'";
 
 /// The live jobs of the work item of project `$1` and number `$2`, oldest first.
 pub(super) const ITEM_JOBS: &str = concat!(
@@ -1018,14 +1106,16 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// records and the job-log follower's checkpoint beside it and
 /// `20261216115108_runner_account_nickname` the runners' account nickname, and
 /// `20261216201304_ticket_drafts` the ticket drafts, and as `20261216152253_run_revision_facts`
-/// adds the facts of a revision the review log reads, is in place: the
+/// adds the facts of a revision the review log reads and `20261219165617_interaction_records` the
+/// interactions' records, is in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL` and `JOB_KIND_PRIORITY_READ`
 /// beside them, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
 /// the pins' `job_config` table, the runners' `revoked_at` and `account_nickname` columns, the
 /// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
-/// the `revision_id` column of `run_revisions`, the
+/// the `revision_id` column of `run_revisions`, the `asks`, `interactions` and
+/// `interaction_outcomes` tables, the
 /// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
 /// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
@@ -1065,6 +1155,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND to_regclass('mintswarm.actions') IS NOT NULL \
      AND to_regclass('mintswarm.job_log_follower') IS NOT NULL \
      AND to_regclass('mintswarm.ticket_drafts') IS NOT NULL \
+     AND to_regclass('mintswarm.asks') IS NOT NULL \
+     AND to_regclass('mintswarm.interactions') IS NOT NULL \
+     AND to_regclass('mintswarm.interaction_outcomes') IS NOT NULL \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.run_revisions') AND attname = 'revision_id' \
          AND NOT attisdropped) \
@@ -1102,6 +1195,17 @@ macro_rules! listed_job_columns {
     };
 }
 
+/// The columns of an interaction's record `i` and its outcome `o`, read by
+/// [`crate::queue::rows::interaction`]; each is NULL where the row has none.
+macro_rules! interaction_columns {
+    () => {
+        "i.interaction_id, i.project_id, i.issue, i.repository, i.pull, i.kind, i.job_id, \
+         i.run_id, i.call_path, i.ask_id, i.question_id, i.subject::text, i.assigned_logins, \
+         i.deadline_at, i.opened_at, i.closed_at, o.ending, o.outcome, o.answer::text, o.reason, \
+         o.identity, o.login, o.client, o.source_url, o.at"
+    };
+}
+
 /// The decision tracker's locator of the project `p`, in ASCII lower case; empty when there is
 /// none.
 macro_rules! tracker_repository {
@@ -1132,15 +1236,33 @@ pub(super) const JOBS_OF_PROJECT: &str = concat!(
 );
 
 /// The open interaction jobs of project `$1`, through their work item or their own scope, with
-/// the listed columns: every `interactive` job that is not cancelled, of the kind named `$2`, or
-/// of every kind when `$2` is NULL.
+/// the listed columns and their records: every `interactive` job that is not cancelled, of the kind
+/// named `$2`, or of every kind when `$2` is NULL, and whose record assigns the login `$3`,
+/// compared without case, or whatever it assigns when `$3` is NULL. The record is NULL for a
+/// `capacity` job, which no login selects.
 pub(super) const INTERACTIONS_OF_PROJECT: &str = concat!(
     listed_job_columns!(),
+    ", ",
+    interaction_columns!(),
     " FROM mintswarm.jobs j \
      LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     LEFT JOIN mintswarm.interactions i ON i.job_id = j.id \
+     LEFT JOIN mintswarm.interaction_outcomes o ON o.interaction_id = i.interaction_id \
      WHERE (j.project_id = $1 OR w.project_id = $1) \
      AND j.executor = 'EXECUTOR_INTERACTIVE' AND j.status <> 'JOB_STATUS_CANCELLED' \
-     AND ($2::text IS NULL OR j.kind = $2)"
+     AND ($2::text IS NULL OR j.kind = $2) \
+     AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM unnest(i.assigned_logins) AS l(login) \
+     WHERE lower(l.login) = lower($3::text)))"
+);
+
+/// The record of interaction `$1` with its outcome, whether or not its job is gone; no row when
+/// there is none.
+pub(super) const INTERACTION_ONE: &str = concat!(
+    "SELECT ",
+    interaction_columns!(),
+    " FROM mintswarm.interactions i \
+     LEFT JOIN mintswarm.interaction_outcomes o ON o.interaction_id = i.interaction_id \
+     WHERE i.interaction_id = $1"
 );
 
 /// The job `$1`, of any project or plane-wide, with the listed columns, its project's tracker
@@ -1325,6 +1447,13 @@ pub(super) const ALL: &[&str] = &[
     REFRESH_OPEN_SINCE,
     DELETE_JOBS,
     DELETE_EMPTY_WORK_ITEMS,
+    DELETION,
+    NEWEST_INTERACTION,
+    NEWEST_ASK,
+    ASK_FIND,
+    INSERT_ASK,
+    INSERT_INTERACTION,
+    INSERT_OUTCOME,
     TAKE,
     KEPT_CLOCK,
     STAMP_PHASE2_READY,
@@ -1350,7 +1479,7 @@ pub(super) const ALL: &[&str] = &[
     SUSPEND,
     REOPEN,
     REPLACE_PAYLOAD,
-    CAPACITY_BLOCKERS,
+    ESCALATION,
     ITEM_JOBS,
     ITEM_EDGES,
     ANY_EXPIRED,
@@ -1375,6 +1504,7 @@ pub(super) const ALL: &[&str] = &[
     JOBS_PROJECT,
     JOBS_OF_PROJECT,
     INTERACTIONS_OF_PROJECT,
+    INTERACTION_ONE,
     JOB_ONE,
     BUDGET_OF_PROJECT,
     STAGE_RUNS,
@@ -1407,6 +1537,9 @@ mod tests {
         "refused_at",
         "phase2_ready_at",
         "last_seen",
+        "opened_at",
+        "closed_at",
+        "deadline_at",
     ];
 
     /// The reading a locking transaction keeps, as `clock!()` expands.
@@ -1875,6 +2008,7 @@ mod tests {
     fn the_store_holds_no_sql_text_of_its_own() {
         let found: Vec<(String, Vec<&str>)> = [
             include_str!("postgres.rs"),
+            include_str!("interactions.rs"),
             include_str!("locked.rs"),
             include_str!("presence.rs"),
             include_str!("transaction.rs"),
@@ -2007,6 +2141,9 @@ mod tests {
             "'mintswarm.actions'",
             "'mintswarm.job_log_follower'",
             "'mintswarm.ticket_drafts'",
+            "'mintswarm.asks'",
+            "'mintswarm.interactions'",
+            "'mintswarm.interaction_outcomes'",
             "'mintswarm.run_revisions'",
             "'revision_id'",
             "'jobs_status_check'",

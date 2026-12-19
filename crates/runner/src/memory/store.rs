@@ -24,8 +24,8 @@ use mintswarm_domain::ids::RevId;
 use mintswarm_domain::plane::{
     CredentialBinding, CredentialRequest, CredentialTarget, MemoryStoreLocation,
 };
-use mintswarm_domain::probe::ProbeResult;
 use mintswarm_domain::vcs::{RefOrId, Remote, Vcs};
+use mintswarm_proto::runner::v1::ProbeResult;
 
 #[cfg(test)]
 use super::save::SaveHook;
