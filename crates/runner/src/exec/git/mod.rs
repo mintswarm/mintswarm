@@ -31,13 +31,13 @@ use mintswarm_config::RunnerConfig;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::plane::Credential;
-use mintswarm_domain::probe::{ProbeResult, ProbeValue};
 use mintswarm_domain::retry::RetryPolicy;
 use mintswarm_domain::vcs::{
     BranchName, ChangeSet, CommitInfo, DiffOpts, FetchReport, Identity, MergeOutcome, PushOutcome,
     RebaseOutcome, RefOrId, Remote, RemoteHead, RepoPath, RevRange, TreeEntry, TreeMode, Vcs,
     Workspace,
 };
+use mintswarm_proto::runner::v1::{ProbeResult, probe_result};
 
 pub use bundle::{
     BundleError, Documents, LandingBinding, LandingInputs, decomposition_floor_bundle,
@@ -230,13 +230,14 @@ pub struct GitStore {
     host: GitHostSettings,
 }
 
-/// The `tool.git` probe result a store is opened with, until the runner probes git: its value is
-/// [`ProbeValue::Unknown`].
+/// The `tool.git` probe result a store is opened with, until the runner probes git: its result
+/// is `unknown`, with no source and no observation time.
 pub(crate) fn unknown_git_probe() -> ProbeResult {
     ProbeResult {
-        namespace: "tool.git".parse().expect("tool.git is a probe namespace"),
-        value: ProbeValue::Unknown,
-        observed_at: String::new(),
+        id: "tool.git".to_owned(),
+        source: String::new(),
+        observed_at: None,
+        result: Some(probe_result::Result::Unknown(probe_result::Unknown {})),
     }
 }
 

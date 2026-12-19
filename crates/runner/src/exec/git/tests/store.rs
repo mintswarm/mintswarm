@@ -9,8 +9,8 @@ use std::process::{Command, Output, Stdio};
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{JobId, RepoKey, RevId};
 use mintswarm_domain::plane::Credential;
-use mintswarm_domain::probe::ProbeValue;
 use mintswarm_domain::vcs::{RefOrId, Remote, Vcs};
+use mintswarm_proto::runner::v1::probe_result;
 
 use super::super::fetch::credential_command;
 use super::super::{
@@ -259,17 +259,32 @@ fn open_checks_git_version() {
     assert!(unknown.warnings()[0].contains(">= 2.45"));
 
     let mut no_version = git_probe(None);
-    no_version.value = ProbeValue::Known {
+    no_version.result = Some(probe_result::Result::Known(probe_result::Known {
         version: None,
         facts: Default::default(),
-    };
+    }));
     assert_eq!(
         GitStore::open(&path, &no_version).unwrap().warnings().len(),
         1
     );
 
+    let mut no_result = git_probe(None);
+    no_result.result = None;
+    assert_eq!(
+        GitStore::open(&path, &no_result).unwrap().warnings().len(),
+        1
+    );
+
+    assert_eq!(
+        GitStore::open(&path, &git_probe(Some("not a version")))
+            .unwrap()
+            .warnings()
+            .len(),
+        1
+    );
+
     let mut other = git_probe(Some("2.50.0"));
-    other.namespace = "tool.bash".parse().unwrap();
+    other.id = "tool.bash".to_owned();
     assert!(matches!(
         GitStore::open(&path, &other),
         Err(GitError::Version { .. })
