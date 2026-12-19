@@ -1112,6 +1112,25 @@ async fn a_failed_set_back_is_tried_again_but_not_its_status() {
         fake.fail_next_call(call);
         assert_failed(&run(&fake, 38).await, "status", false);
     }
+
+    // Only a current package's delivery finishes it: one that is not current opens no wait.
+    for (body, retry) in [
+        (package(38, PackageKind::Plan).body, true),
+        (
+            format!("{}\nNo digest.\n", PackageKind::Plan.marker()),
+            false,
+        ),
+    ] {
+        let fake = issue(38, PLAN_APPROVED, PackageKind::Plan);
+        command(&fake, 38, 12, BOT, 6, &body);
+        fake.put_status(&IssueNumber(38), IN_PROGRESS);
+        fake.fail_next_call(FakeCall::SetStatus);
+        assert_failed(&run_opened(&fake, 38, None).await, "status write", retry);
+        let line = run_opened(&fake, 38, None).await;
+        assert_eq!(line["outcome"], "judged", "{line}");
+        let status = if retry { WAITING } else { IN_PROGRESS };
+        assert_eq!(fake.status(&IssueNumber(38)).as_deref(), Some(status));
+    }
 }
 
 #[tokio::test]

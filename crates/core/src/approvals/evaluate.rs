@@ -121,8 +121,9 @@ const COMMAND_FIRST: &str =
 ///   ([`ReadFailure::may_clear`]), so the `evaluate` job is tried again and finishes what is
 ///   left. A refusal and an item not found are lasting, of a write as of a read, as are an
 ///   unconfigured value and a labels conflict. It is also `false`, whatever failed, where the
-///   next evaluation would not take the step up: the status repair after a set-back under
-///   [`ApprovalCause::Triggered`], and a late decision's plan steps.
+///   next evaluation would not take the step up: the status repair after a set-back, unless the
+///   cause is [`ApprovalCause::Opened`] and the latest package is current, and a late decision's
+///   plan steps.
 ///
 /// `blobs` is where the canonical bytes of an approval's listed artefacts are put.
 /// `work_branch` is the branch whose head CODEOWNERS is read at for the root code owners of an
@@ -556,9 +557,10 @@ where
                 )
                 .await
                 .map_err(|failed| {
-                    // Only an opening goes on from `awaiting approval`, so no other evaluation
-                    // repairs the status after it was written.
-                    if cause != ApprovalCause::Opened && effects.wrote.contains(&"value") {
+                    // Only an opening, which needs a current package, goes on from `awaiting
+                    // approval`, so no other evaluation repairs the status after it was written.
+                    let opens = cause == ApprovalCause::Opened && current.is_some();
+                    if !opens && effects.wrote.contains(&"value") {
                         failed.lasting()
                     } else {
                         failed

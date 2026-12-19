@@ -89,11 +89,11 @@ The second evaluation finishes what the first left, a write that landed although
 
 - an answered command is skipped;
 - a recorded decision's steps run while the value is in its window, its target included. A record made from a `plan approved` label is finished as one that answers a command is, with the person and time it names;
-- a package delivery finds the issue already `awaiting approval` with the package undecided, and repairs the status and assigns the owner, each only when it is not so already.
+- a delivery of a current package finds the issue already `awaiting approval` with the package undecided, and repairs the status and assigns the owner, each only when it is not so already.
 
 Two failures carry `retry: false` whatever failed, because the next evaluation would not take the step up, and a clean second run would hide them:
 
-- the status repair after a set-back, unless a package delivery is being evaluated;
+- the status repair after a set-back, unless a delivery of a current package is being evaluated;
 - the plan steps of a late decision, judged after the value moved on.
 
 The write just before either step, the set-back's value and the late decision's record, is tried again when it may clear, so if it landed although it failed, the step after it is left undone.
