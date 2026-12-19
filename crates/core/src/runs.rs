@@ -585,6 +585,7 @@ impl From<TxError> for PgRunsError {
             TxError::Pool(error) => Self::Pool(error),
             TxError::Postgres(error) => Self::Postgres(error),
             TxError::Lock(error) => Self::Lock(error),
+            error @ TxError::LogId(_) => Self::Id(error.to_string()),
         }
     }
 }

@@ -46,7 +46,9 @@ use tokio_postgres::error::SqlState;
 
 use crate::item_dag::PgItemDag;
 
-use super::interactions::{Deleted, Named, RecordWriter, check_record, check_records, delete_in};
+use super::interactions::{
+    Deleted, Named, RecordWriter, check_record, check_records, delete_in, refresh_open_since_in,
+};
 use super::locked::{LockBounds, LockReport, LockedTx, Snapshot, TxError, TxFailure};
 use super::rows::{self, from_bigint, get, job_id, job_key, json_text, to_bigint};
 use super::{
@@ -98,7 +100,8 @@ pub enum PgJobQueueError {
     /// The database refused a statement, or the connection failed.
     #[error("the job queue's database failed")]
     Postgres(#[source] tokio_postgres::Error),
-    /// The lock wait ran out (SQLSTATE `55P03`); the call can be retried.
+    /// The wait for the queue's lock, or for the job log's head row, ran out (SQLSTATE `55P03`);
+    /// the call can be retried.
     #[error("the job queue's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
     /// The edge would close a cycle; nothing changed.
@@ -171,6 +174,7 @@ impl From<TxError> for PgJobQueueError {
             TxError::Pool(error) => Self::Pool(error),
             TxError::Postgres(error) => Self::Postgres(error),
             TxError::Lock(error) => Self::Lock(error),
+            error @ TxError::LogId(_) => Self::OutOfRange(error.to_string()),
         }
     }
 }
@@ -2055,9 +2059,12 @@ impl JobQueue for PgJobQueue {
         let blocked = job_key(&blocked)?;
         let blocker = job_key(&blocker)?;
         self.locked(async |tx| {
-            tx.execute(sql::DELETE_EDGE, &[&blocked, &blocker]).await?;
-            tx.execute(sql::REFRESH_OPEN_SINCE, &[&vec![blocked]])
-                .await?;
+            let removed = tx.execute(sql::DELETE_EDGE, &[&blocked, &blocker]).await?;
+            let freed = refresh_open_since_in(tx, &[blocked]).await?;
+            // An edge that was not there held nothing back.
+            if removed > 0 {
+                tx.interactions_freed(freed);
+            }
             Ok(())
         })
         .await

@@ -6,9 +6,15 @@
 //! A transaction owns its pooled connection and sends `BEGIN`, `COMMIT` and `ROLLBACK` itself.
 //! [`LockedTx::begin`] sends `BEGIN`, the local lock wait and idle limit, the lock as the first
 //! statement that reads or writes, and the clock reading; holding a `LockedTx` therefore
-//! proves the lock was taken. [`LockedTx::commit`] and a successful [`LockedTx::finish`] send
-//! `NOTIFY msw_jobs` and `COMMIT`; [`LockedTx::commit_quiet`], for a take that granted nothing,
-//! sends `COMMIT` alone.
+//! proves the lock was taken. [`LockedTx::commit`] and a successful [`LockedTx::finish`] append
+//! the job-log rows of the transaction's interaction changes and send `NOTIFY msw_jobs` and
+//! `COMMIT`; [`LockedTx::commit_quiet`], for a take that granted nothing, sends `COMMIT` alone.
+//!
+//! The operations report each interaction they open, end or leave with no blocker
+//! ([`LockedTx::interaction_opened`] and its two siblings). The transaction keeps them in memory
+//! and appends their rows only once it has succeeded, so the job log's head row is the last lock
+//! it takes, however many operations a caller composes, and a transaction without such a change
+//! never takes it.
 //!
 //! An error that leaves the session healthy rolls back and returns the connection to the pool;
 //! a transport error, a failed `ROLLBACK` or a transaction dropped while open takes the
@@ -20,7 +26,8 @@
 //! snapshot is dropped while open, the connection is taken out of the pool and closed, so no
 //! transaction is left open on a pooled connection.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use deadpool_postgres::{Object, Pool, PoolError};
@@ -29,6 +36,16 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
 use super::{JOB_QUEUE_LOCK_KEY, LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, sql};
+use crate::job_log::{PgJobLogError, append_interactions_in};
+
+/// The job-log row kind of an interaction that opened.
+pub(crate) const INTERACTION_OPENED: &str = "interaction_opened";
+
+/// The job-log row kind of an open interaction that lost its last blocker.
+pub(crate) const INTERACTION_UNBLOCKED: &str = "interaction_unblocked";
+
+/// The job-log row kind of an interaction that ended.
+pub(crate) const INTERACTION_ENDED: &str = "interaction_ended";
 
 /// Why a statement of a [`LockedTx`] failed.
 #[derive(Debug, thiserror::Error)]
@@ -39,9 +56,13 @@ pub(crate) enum TxError {
     /// The database refused a statement, or the connection failed.
     #[error("the database failed")]
     Postgres(#[source] tokio_postgres::Error),
-    /// The lock wait ran out (SQLSTATE `55P03`); the call can be retried.
+    /// The wait for the queue's lock, or for the job log's head row, ran out (SQLSTATE `55P03`);
+    /// the call can be retried.
     #[error("the job queue's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
+    /// No `item_seq` can be made for the transaction's job-log rows.
+    #[error("cannot append to the job log: {0}")]
+    LogId(String),
 }
 
 impl TxError {
@@ -51,6 +72,7 @@ impl TxError {
         match self {
             Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
             Self::Pool(_) => false,
+            Self::LogId(_) => true,
         }
     }
 
@@ -196,12 +218,23 @@ impl LockBounds {
     }
 }
 
+/// The interaction changes of one transaction, as its operations report them.
+#[derive(Debug, Default)]
+struct InteractionChanges {
+    /// The jobs of the interactions that opened or ended, with the row kind, in order.
+    written: Vec<(i64, &'static str)>,
+    /// The jobs of the interactions that a deleted job or edge left with no blocker.
+    freed: BTreeSet<i64>,
+}
+
 /// A READ COMMITTED transaction holding [`JOB_QUEUE_LOCK_KEY`], owning its pooled connection.
 pub(crate) struct LockedTx {
     /// Always `Some` until `Drop` takes it.
     object: Option<Object>,
     /// Set from before `BEGIN` is sent until `COMMIT` or `ROLLBACK` succeeds.
     open: bool,
+    /// What [`LockedTx::finish`] appends to the job log; never locked across an `await`.
+    changes: Mutex<InteractionChanges>,
 }
 
 impl Drop for LockedTx {
@@ -231,6 +264,7 @@ impl LockedTx {
         let tx = Self {
             object: Some(object),
             open: true,
+            changes: Mutex::default(),
         };
         let prologue = async {
             tx.batch(sql::BEGIN).await?;
@@ -323,17 +357,69 @@ impl LockedTx {
         object.query_opt(&statement, params).await.map_err(pg)
     }
 
-    /// Wakes every listener once the transaction commits, and commits. A failure rolls back
-    /// when the session stays healthy, and otherwise leaves the transaction open, so the drop
-    /// takes the connection out of the pool.
+    /// Runs `change` on the kept interaction changes.
+    fn with_changes<T>(&self, change: impl FnOnce(&mut InteractionChanges) -> T) -> T {
+        change(&mut self.changes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Reports that the interaction of job `key`, which has a record, opened in this transaction.
+    pub(super) fn interaction_opened(&self, key: i64) {
+        self.with_changes(|changes| changes.written.push((key, INTERACTION_OPENED)));
+    }
+
+    /// Reports that the interaction of job `key` ended in this transaction.
+    pub(super) fn interaction_ended(&self, key: i64) {
+        self.with_changes(|changes| changes.written.push((key, INTERACTION_ENDED)));
+    }
+
+    /// Reports that the interactions of the jobs `keys`, which have records, were left with no
+    /// blocker. Whether one gets a row is decided by how it stands when the transaction finishes.
+    pub(super) fn interactions_freed(&self, keys: impl IntoIterator<Item = i64>) {
+        self.with_changes(|changes| changes.freed.extend(keys));
+    }
+
+    /// Appends the job-log rows of the transaction's interaction changes: one for each that opened
+    /// or ended, in the order they did, then one, in order of job, for each freed interaction that
+    /// did neither here, still exists and is still blocked by nothing. Locks the job log's head
+    /// row when there is a row to append, and no statement follows but the notification and the
+    /// commit.
+    async fn log_changes(&self) -> Result<(), TxError> {
+        let InteractionChanges { written, mut freed } = self.with_changes(std::mem::take);
+        for (key, _) in &written {
+            freed.remove(key);
+        }
+        let mut rows = written;
+        if !freed.is_empty() {
+            let freed: Vec<i64> = freed.into_iter().collect();
+            for row in self.query(sql::UNBLOCKED, &[&freed]).await? {
+                let key = row.try_get(0).map_err(pg)?;
+                rows.push((key, INTERACTION_UNBLOCKED));
+            }
+        }
+        append_interactions_in(self.object(), &rows)
+            .await
+            .map_err(|error| match error {
+                PgJobLogError::Query(error) => pg(error),
+                error => TxError::LogId(error.to_string()),
+            })
+    }
+
+    /// Appends the job-log rows of the transaction's interaction changes, wakes every listener
+    /// once the transaction commits, and commits. A failure rolls back when the session stays
+    /// healthy, and otherwise leaves the transaction open, so the drop takes the connection out
+    /// of the pool.
     pub(crate) async fn commit(self) -> Result<(), TxError> {
         self.finish(Ok(())).await
     }
 
     /// Commits without waking any listener, for a transaction that changed nothing a listener
-    /// acts on. A failed commit leaves the transaction open, so the drop takes the connection
-    /// out of the pool.
+    /// acts on, and so no interaction. A failed commit leaves the transaction open, so the drop
+    /// takes the connection out of the pool.
     pub(crate) async fn commit_quiet(mut self) -> Result<(), TxError> {
+        debug_assert!(
+            self.with_changes(|changes| changes.written.is_empty() && changes.freed.is_empty()),
+            "a quiet commit loses the job-log rows of its interaction changes"
+        );
         self.batch(sql::COMMIT).await?;
         self.open = false;
         Ok(())
@@ -347,12 +433,23 @@ impl LockedTx {
         Ok(())
     }
 
-    /// Ends the transaction after `result`: notify and commit on success, rollback on an error
-    /// that leaves the session healthy. Any other error, or a failed notification, commit or
-    /// rollback, leaves it open, so the drop takes the connection out of the pool.
+    /// What a successful transaction sends before its commit.
+    async fn log_and_notify(&self) -> Result<(), TxError> {
+        self.log_changes().await?;
+        self.batch(sql::NOTIFY).await
+    }
+
+    /// Ends the transaction after `result`. On success it appends the job-log rows of the
+    /// interaction changes, with the job log's head row as the transaction's last lock, notifies
+    /// and commits. On an error, or when the append or the notification fails, it rolls back if
+    /// the session stays healthy. Any other error, or a failed commit or rollback, leaves it open,
+    /// so the drop takes the connection out of the pool.
+    ///
+    /// The wait for the head row has the transaction's lock wait, and one that runs out is
+    /// [`TxError::Lock`], as for the queue's lock.
     pub(crate) async fn finish<T, E: TxFailure>(mut self, result: Result<T, E>) -> Result<T, E> {
         let error = match result {
-            Ok(value) => match self.batch(sql::NOTIFY).await {
+            Ok(value) => match self.log_and_notify().await {
                 Ok(()) => {
                     self.batch(sql::COMMIT).await?;
                     self.open = false;

@@ -8,7 +8,8 @@
 //!   Each append locks the one-row `job_log_head` `FOR UPDATE` as the last lock of its
 //!   transaction, takes the id after the head's with [`next_id`], inserts and advances the head.
 //!   A second appender waits for the first to commit and then gets a later id, so `item_seq`
-//!   order is commit order. The head is never pruned, so the sequence stays monotonic whatever
+//!   order is commit order. A locked transaction of the job queue appends the rows of its
+//!   interaction changes as one batch, with consecutive ids. The head is never pruned, so the sequence stays monotonic whatever
 //!   retention deletes.
 //! - **Dedupe.** A runner's event is unique on its outbox position: `runner_id`, `outbox_epoch`
 //!   and `runner_seq`. Storing a position again leaves the one row and reports
@@ -29,7 +30,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
-use deadpool_postgres::{Pool, PoolError};
+use deadpool_postgres::{Object, Pool, PoolError};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, LeaseEpoch, ProjectId, RunnerId};
 use tokio_postgres::{IsolationLevel, Transaction};
 use uuid::Uuid;
@@ -72,6 +73,20 @@ const ADVANCE_HEAD: &str = "UPDATE mintswarm.job_log_head SET item_seq = $1::uui
 
 /// Notifies a stored event, with its `<job_id>:<item_seq>` payload as `$1`.
 const NOTIFY: &str = "SELECT pg_notify('msw_job_log', $1::text)";
+
+/// Stores one plane event per interaction change, advances the head and notifies each stored event,
+/// in one statement: the `item_seq`s `$1`, ascending, with the jobs `$2` and the row kinds `$3` at
+/// the same places, and the last `item_seq` as `$4`. The project and the issue come from the
+/// interaction's record.
+const APPEND_INTERACTIONS: &str = "WITH added AS (\
+         SELECT * FROM unnest($1::uuid[], $2::bigint[], $3::text[]) AS a(item_seq, job_id, kind)), \
+     stored AS (\
+         INSERT INTO mintswarm.job_log (item_seq, job_id, project_id, issue, kind, body) \
+         SELECT a.item_seq, a.job_id, i.project_id, i.issue, a.kind, ''::bytea \
+         FROM added a LEFT JOIN mintswarm.interactions i ON i.job_id = a.job_id), \
+     head AS (UPDATE mintswarm.job_log_head SET item_seq = $4::uuid) \
+     SELECT pg_notify('msw_job_log', o.job_id || ':' || o.item_seq) \
+     FROM (SELECT a.job_id, a.item_seq FROM added a ORDER BY a.item_seq) o";
 
 /// Moves the watermark of runner `$1`, outbox epoch `$2` to seq `$3` when `$3` is the next seq:
 /// 1 with no row, the stored seq plus one otherwise.
@@ -380,6 +395,54 @@ async fn watermark(tx: &Transaction<'_>, position: &Position<'_>) -> Result<(), 
     Ok(())
 }
 
+/// Appends one plane event with no body per entry of `rows`, a job and a row kind, in order, in the
+/// transaction open on `object`. Each names its interaction's project and issue, from the record
+/// written with the job. No rows send no statement and lock nothing.
+///
+/// The contract is [`PgJobLog::append_in`]'s, with two differences:
+///
+/// 1. The transaction must be READ COMMITTED, which is not checked: the one caller,
+///    [`LockedTx::finish`](crate::queue::LockedTx::finish), began it so itself.
+/// 2. The rows are stored, the head moved and the notifications sent in one statement, so the
+///    head row is locked for two round trips whatever the number of rows. Both statements are
+///    prepared before the lock.
+///
+/// The head lock is the last lock of the transaction: the caller takes no other one before it
+/// commits. Commit or rollback is the caller's.
+pub(crate) async fn append_interactions_in(
+    object: &Object,
+    rows: &[(i64, &'static str)],
+) -> Result<(), PgJobLogError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let prepare = async |text| {
+        object
+            .prepare_cached(text)
+            .await
+            .map_err(PgJobLogError::Query)
+    };
+    let lock = prepare(LOCK_HEAD).await?;
+    let append = prepare(APPEND_INTERACTIONS).await?;
+    let mut last: Option<Uuid> = object
+        .query_one(&lock, &[])
+        .await
+        .map_err(PgJobLogError::Query)?
+        .get(0);
+    let mut seqs = Vec::with_capacity(rows.len());
+    for _ in rows {
+        let item_seq = next_id(last).map_err(PgJobLogError::Id)?;
+        seqs.push(item_seq);
+        last = Some(item_seq);
+    }
+    let (jobs, kinds): (Vec<i64>, Vec<&str>) = rows.iter().copied().unzip();
+    object
+        .execute(&append, &[&seqs, &jobs, &kinds, &last])
+        .await
+        .map_err(PgJobLogError::Query)?;
+    Ok(())
+}
+
 /// The job log over one database.
 #[derive(Clone, Debug)]
 pub struct PgJobLog {
@@ -648,8 +711,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        ACKED, ADVANCE_HEAD, EVENTS, INSERT, ISOLATION, LOCK_HEAD, LOCK_WAIT, NOTIFY, Notification,
-        PRUNE, PgJobLogError, STORED, WATERMARK, to_bigint,
+        ACKED, ADVANCE_HEAD, APPEND_INTERACTIONS, EVENTS, INSERT, ISOLATION, LOCK_HEAD, LOCK_WAIT,
+        NOTIFY, Notification, PRUNE, PgJobLogError, STORED, WATERMARK, to_bigint,
     };
 
     const ALL: &[&str] = &[
@@ -660,6 +723,7 @@ mod tests {
         STORED,
         ADVANCE_HEAD,
         NOTIFY,
+        APPEND_INTERACTIONS,
         WATERMARK,
         ACKED,
         PRUNE,
@@ -726,7 +790,7 @@ mod tests {
                     assert!(!rest.starts_with("job_log"), "{keyword}in {text}");
                 }
             }
-            if text.contains("job_log") && !text.contains("pg_notify") {
+            if text.contains("job_log") && text != &NOTIFY {
                 assert!(text.contains("mintswarm.job_log"), "{text}");
             }
         }

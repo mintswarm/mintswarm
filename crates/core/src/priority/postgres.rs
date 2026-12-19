@@ -42,6 +42,7 @@ impl From<TxError> for PgPriorityError {
             TxError::Pool(error) => Self::Pool(error),
             TxError::Postgres(error) => Self::Postgres(error),
             TxError::Lock(error) => Self::Lock(error),
+            error @ TxError::LogId(_) => Self::OutOfRange(error.to_string()),
         }
     }
 }
