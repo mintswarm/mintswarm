@@ -1,0 +1,7 @@
+# The Claude Code harness; `2.1.330 (Claude Code)`. The runner adds its login facts.
+id: claude
+kind: harness
+detect:
+  - command: claude --version
+    version_regex: '^\s*(\d+(?:\.\d+)*)'
+timeout: 10

@@ -24,6 +24,8 @@ mintswarm-glossary = { path = "../glossary" }
 # `tool fact append` encodes journal lines with `proto::otlp`.
 mintswarm-proto = { path = "../proto" }
 mintswarm-rules = { path = "../rules" }
+# The version regexes of the capability probes in `src/probe`.
+regex = { workspace = true }
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process", "system"] }

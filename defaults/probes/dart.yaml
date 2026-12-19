@@ -1,0 +1,7 @@
+# The Dart SDK; `Dart SDK version: 3.12.2 (stable) (...) on "macos_arm64"`.
+id: dart
+kind: toolchain
+detect:
+  - command: dart --version
+    version_regex: 'Dart SDK version: (\d+(?:\.\d+)*)'
+timeout: 10
