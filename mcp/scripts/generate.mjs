@@ -1,4 +1,5 @@
-// Generates the TypeScript that the mcp/ packages import through their @gen/* alias.
+// Generates the TypeScript that the mcp/ packages import through their @gen/* alias, and
+// web/packages/api through @gen/es/*, its watch.v1 JSON types.
 //
 //   node mcp/scripts/generate.mjs
 //
@@ -19,8 +20,8 @@
 // then links build/gen/node_modules to mcp/node_modules, so the generated code resolves
 // @bufbuild/protobuf by plain node resolution.
 //
-// This is the one place the generate command is written: the packages' scripts and the
-// typescript-typecheck, typescript-lint and typescript-test gates run this file.
+// This is the one place the generate command is written: the mcp/ packages' scripts,
+// web/packages/api's scripts and every gate that needs build/gen/es run this file.
 //
 // Exits with buf's status, and 2 when web/node_modules/.bin/buf is missing: run
 // .mintswarm/dogfood/web-install.sh first.

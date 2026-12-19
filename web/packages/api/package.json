@@ -1,0 +1,19 @@
+{
+  "name": "@mintswarm/api",
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "generate": "node ../../../mcp/scripts/generate.mjs && node ../../scripts/generate.mjs",
+    "test": "pnpm run generate && vitest run",
+    "build:probe": "pnpm run generate && node tests/interop/build.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "esbuild": "0.28.2",
+    "vite": "7.3.8",
+    "vitest": "5.1.1"
+  }
+}

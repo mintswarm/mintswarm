@@ -346,6 +346,11 @@ pipeline:
         command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && node mcp/packages/session-plugin/build.mjs && make -f Makefile cargo-nextest -- -p mintswarm-server --features mintswarm-server/listener-interop"
         crates: [mintswarm-server]
         paths: ["mcp/**", "api/proto/**", ".mintswarm/dogfood/web-install.sh", "web/package.json", "web/pnpm-lock.yaml"]
+      # The web client's subscribe test: builds the subscribe probe, then runs it against the watch service.
+      - name: rust-test-web-api-interop
+        command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && node web/scripts/generate.mjs && node web/packages/api/tests/interop/build.mjs && make -f Makefile cargo-nextest -- -p mintswarm-server --features mintswarm-server/web-api-interop --test web_api_subscribe"
+        crates: [mintswarm-server]
+        paths: ["web/packages/api/**", "web/scripts/**", "web/package.json", "web/pnpm-lock.yaml", "web/pnpm-workspace.yaml", "web/tsconfig.json", "mcp/scripts/**", "mcp/package.json", "mcp/pnpm-lock.yaml", "api/**", ".mintswarm/dogfood/web-install.sh"]
       # The memory store end to end: builds the runner and both MCP bundles, then runs them against the fake GitHub on a Postgres of its own.
       - name: rust-test-memory-e2e
         command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && node mcp/packages/session-mcp/build.mjs && node mcp/packages/job-mcp/build.mjs && make -f Makefile cargo-build -- -p mintswarm-runner && make -f Makefile cargo-nextest -- -p mintswarm-server --features mintswarm-server/memory-e2e --test memory_e2e"
@@ -394,16 +399,16 @@ pipeline:
         paths: [".mintswarm/dogfood/dependencies/**", "defaults/dependencies/popular-names.json", ".mintswarm/dogfood/runner-at-base.sh"]
       # The typescript-* gates check both pnpm workspaces: mcp/ first, from the root, then web/.
       - name: typescript-typecheck
-        command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && ./mcp/node_modules/.bin/tsc --noEmit -p mcp && cd ./web && ./node_modules/.bin/tsc --noEmit"
+        command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && node web/scripts/generate.mjs && ./mcp/node_modules/.bin/tsc --noEmit -p mcp && cd ./web && ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/tsc --noEmit -p packages/api"
         paths: &web ["web/**", "mcp/**", "api/**", ".mintswarm/dogfood/web-install.sh"]
       - name: typescript-lint
-        command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && ./mcp/node_modules/.bin/eslint --config mcp/eslint.config.mjs mcp && cd ./web && ./node_modules/.bin/eslint ."
+        command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && node web/scripts/generate.mjs && ./mcp/node_modules/.bin/eslint --config mcp/eslint.config.mjs mcp && cd ./web && ./node_modules/.bin/eslint ."
         paths: *web
       - name: typescript-format
         command: "bash .mintswarm/dogfood/web-install.sh && ./mcp/node_modules/.bin/prettier --check --ignore-path mcp/.prettierignore mcp && cd ./web && ./node_modules/.bin/prettier --check ."
         paths: *web
       - name: typescript-test
-        command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && ./mcp/packages/console-mcp/node_modules/.bin/vitest run --root mcp/packages/console-mcp && ./mcp/packages/session-plugin/node_modules/.bin/vitest run --root mcp/packages/session-plugin && ./mcp/packages/session-mcp/node_modules/.bin/vitest run --root mcp/packages/session-mcp && cd ./web/apps/ui && ./node_modules/.bin/vitest run"
+        command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && node web/scripts/generate.mjs && ./mcp/packages/console-mcp/node_modules/.bin/vitest run --root mcp/packages/console-mcp && ./mcp/packages/session-plugin/node_modules/.bin/vitest run --root mcp/packages/session-plugin && ./mcp/packages/session-mcp/node_modules/.bin/vitest run --root mcp/packages/session-mcp && ./web/packages/api/node_modules/.bin/vitest run --root web/packages/api && cd ./web/apps/ui && ./node_modules/.bin/vitest run"
         crates: [mintswarm-proto]
         paths: ["web/**", "mcp/**", "api/**", ".mintswarm/dogfood/web-install.sh", ".claude-plugin/**"]
       - name: commit-selftest

@@ -14,6 +14,7 @@ The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](co
 - [`crates/server/src/serve.rs`](../../crates/server/src/serve.rs): `ApiListener`, `api_services` and `serve_api`, which build the services and the routes and serve them through the transcoder.
 - [`crates/server/src/control_api.rs`](../../crates/server/src/control_api.rs): the API's title and version, and the OpenAPI document that `mintswarm-server check --openapi` writes and checks.
 - [`crates/cli/`](../../crates/cli/): the `mintswarm` CLI, a client of `ObserveService` and `IntakeService` that links only `mintswarm-proto`; see [The CLI](#the-cli).
+- [`web/packages/api/`](../../web/packages/api/): `@mintswarm/api`, the TypeScript client. `createClient` has one function for each `ObserveService` route, generated from the OpenAPI document by [`web/scripts/generate.mjs`](../../web/scripts/generate.mjs), and `subscribe` reads the watch route; see [The watch stream](#the-watch-stream).
 
 ## The services
 

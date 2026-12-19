@@ -3,10 +3,10 @@
   "type": "module",
   "packageManager": "pnpm@10.12.1",
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "lint": "eslint .",
+    "typecheck": "pnpm --filter @mintswarm/api generate && tsc --noEmit && tsc --noEmit -p packages/api",
+    "lint": "pnpm --filter @mintswarm/api generate && eslint .",
     "format": "prettier --check .",
-    "test": "pnpm --filter @mintswarm/ui test",
+    "test": "pnpm --filter @mintswarm/api test && pnpm --filter @mintswarm/ui test",
     "build": "pnpm --filter @mintswarm/ui build"
   },
   "devDependencies": {
@@ -16,6 +16,7 @@
     "eslint": "9.39.5",
     "eslint-plugin-react": "7.37.5",
     "eslint-plugin-react-hooks": "7.1.1",
+    "openapi-typescript": "7.13.0",
     "prettier": "3.10.1",
     "typescript": "6.0.3",
     "typescript-eslint": "8.73.0"
