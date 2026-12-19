@@ -78,7 +78,7 @@ function subjectKeys(event: WatchEventJson, repository: string): string[] {
  * The event's item keys: its subject's number, a check suite's branch and pull requests, a
  * push's ref, and a merge refusal's pull request, linked issue and head branch. The plane's
  * `plane.item_changed`, `plane.pull_changed` and `plane.job_changed` events have their subject's
- * number; a job change that names no work item has no key.
+ * number; a job change that names neither an issue nor a pull request has no key.
  */
 export function eventKeys(event: WatchEventJson): string[] {
   const repository = event.subject?.repository ?? "";
