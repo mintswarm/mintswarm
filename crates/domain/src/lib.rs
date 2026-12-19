@@ -28,6 +28,7 @@ pub mod glossary;
 pub mod handoff;
 pub mod hosting;
 pub mod ids;
+pub mod interaction;
 pub mod item_dag;
 pub mod item_graph;
 pub mod landing_kinds;

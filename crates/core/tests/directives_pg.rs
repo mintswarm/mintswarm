@@ -38,13 +38,16 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_core::watch::ProjectAdmission;
 use mintswarm_core::watch::pending_events;
+use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{
     AttemptId, ConsoleSessionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
 };
+use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::plane::{Fence, HarnessInfo, Heartbeat, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_proto::control::v1 as pb;
+use mintswarm_proto::job::interaction::RecordedJob;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AssignSettings, Completed, ContinueFor, Edge, EdgeEnd, Fenced, Holder, JobQueue, LoggedOutcome,
@@ -72,6 +75,15 @@ const SESSION: &str = "0193b6f0-7c3e-7a52-9c1d-2f4e8a6b5c3d";
 const OTHER_SESSION: &str = "0193b6f0-7c3e-7a52-9c1d-000000000000";
 
 type Service = ObserveService<PgItemDag, PgJobQueue>;
+
+/// The ending a test's deletions give.
+fn withdrawn() -> EndingRule {
+    EndingRule {
+        ending: DeletionReason::Withdrawn,
+        reason: "the test deletes it".to_owned(),
+        extent: Extent::Run,
+    }
+}
 
 fn settings() -> RetrySettings {
     RetrySettings {
@@ -1198,7 +1210,7 @@ async fn acknowledge_refusals_by_readiness_and_offer() {
 
     let deleted = offered(&queue, 5, 1).await;
     queue
-        .delete(vec![deleted.clone()])
+        .delete(vec![deleted.clone()], withdrawn())
         .await
         .expect("the job is deleted");
     let blocker = insert(&queue, runner_job(6, JobKind::Plan, 1, json!({}))).await;
@@ -1546,8 +1558,8 @@ async fn grant_setup(queue: &PgJobQueue, admin: &Client) -> (Fence, JobId, Succe
         .expect("the queue answers");
     let successors = Successors {
         jobs: vec![
-            runner_job(1, JobKind::Plan, 0, json!({})),
-            runner_job(2, JobKind::Plan, 0, json!({})),
+            runner_job(1, JobKind::Plan, 0, json!({})).into(),
+            runner_job(2, JobKind::Plan, 0, json!({})).into(),
         ],
         ..Successors::default()
     };
@@ -1605,7 +1617,7 @@ async fn continue_for_grants_a_runner_built_in_call() {
     let (_db, queue, _service, admin) = setup().await;
     let (_, fence) = session_held(&queue, &admin, 1).await;
     let successors = Successors {
-        jobs: vec![runner_job(1, JobKind::BuiltinCall, 0, json!({}))],
+        jobs: vec![runner_job(1, JobKind::BuiltinCall, 0, json!({})).into()],
         ..Successors::default()
     };
 
@@ -1623,7 +1635,7 @@ async fn continue_for_leaves_a_fitting_successor_to_the_assign_pass() {
     let (_, fence) = session_held(&queue, &admin, 1).await;
     join(&queue, "r1", "claude").await;
     let successors = Successors {
-        jobs: vec![runner_job(1, JobKind::Plan, 0, json!({}))],
+        jobs: vec![runner_job(1, JobKind::Plan, 0, json!({})).into()],
         ..Successors::default()
     };
 
@@ -1654,7 +1666,9 @@ async fn continue_for_grants_no_blocked_probing_or_foreign_harness_successor() {
         ..runner_job(1, JobKind::Decompose, 0, json!({}))
     };
     let successors = Successors {
-        jobs: vec![plain, blocked, probing, codex, plane, delayed],
+        jobs: [plain, blocked, probing, codex, plane, delayed]
+            .map(RecordedJob::from)
+            .to_vec(),
         edges: vec![NewEdge {
             blocked: EdgeEnd::New(1),
             blocker: EdgeEnd::New(0),
@@ -1681,7 +1695,7 @@ async fn continued_grant_charges_as_a_take() {
     let (_grant_db, grant_queue, _, grant_admin) = setup().await;
     let (_take_db, take_queue, _, take_admin) = setup().await;
     let entry = || Successors {
-        jobs: vec![runner_job(1, JobKind::Implement, 2, json!({}))],
+        jobs: vec![runner_job(1, JobKind::Implement, 2, json!({})).into()],
         ..Successors::default()
     };
 

@@ -83,7 +83,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{Trust, TrustMatch};
+use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
+use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::item_dag::pull::PullKey;
 use mintswarm_domain::item_dag::{ItemKey, TrackedItem};
 use mintswarm_domain::queue::RetryClass;
@@ -909,7 +911,15 @@ where
             .next()
             .ok_or_else(AttemptFailure::failed)?;
         if let Some(previous) = previous {
-            self.queue.delete(vec![previous]).await.map_err(failed)?;
+            let rule = EndingRule {
+                ending: DeletionReason::Withdrawn,
+                reason: "a later sweep superseded it".to_owned(),
+                extent: Extent::Run,
+            };
+            self.queue
+                .delete(vec![previous], rule)
+                .await
+                .map_err(failed)?;
         }
         Ok(Some(id))
     }

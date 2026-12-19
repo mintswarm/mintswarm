@@ -15,9 +15,11 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_config::PrioritySettings;
+use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::{
-    AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
+    AttemptId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
+use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::priority::ShareState;
@@ -26,6 +28,7 @@ use mintswarm_proto::job::assignment::{self, Candidate, RunnerPresence, StatsTab
 use mintswarm_proto::job::claim_order::{
     self, ClaimCandidate, PHASE_TWO_KINDS, classify, level_of,
 };
+use mintswarm_proto::job::interaction::{EndedInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::offer::offered;
 use mintswarm_proto::job::planner::job_executor;
@@ -43,11 +46,13 @@ use tokio_postgres::error::SqlState;
 
 use crate::item_dag::PgItemDag;
 
+use super::interactions::{Deleted, Named, RecordWriter, check_record, check_records, delete_in};
 use super::locked::{LockBounds, LockReport, LockedTx, Snapshot, TxError, TxFailure};
 use super::rows::{self, from_bigint, get, job_id, job_key, json_text, to_bigint};
 use super::{
-    ActionKey, BudgetLimit, BudgetRow, DELAY_MAX, DirectiveQuery, DirectiveRow, JobReads,
-    JobSelect, ListedBudget, ListedDirectives, ListedJobs, ListedRuns, OfferedTake, RunQuery, sql,
+    ActionKey, BudgetLimit, BudgetRow, DELAY_MAX, DirectiveQuery, DirectiveRow, InteractionRecord,
+    JobReads, JobSelect, ListedBudget, ListedDirectives, ListedInteraction, ListedInteractions,
+    ListedJobs, ListedRuns, OfferedTake, RunQuery, sql,
 };
 
 /// Why an operation in a caller's locked transaction refused a job or a fence that is in the
@@ -73,6 +78,15 @@ pub enum JobRefusal {
     /// The job to re-open failed with the never-retry class, so its `refused_at` is set.
     #[error("job {} is never retried", .0.0)]
     NeverRetry(JobId),
+    /// The job is an interaction with a record, and the call would end it without saying how.
+    #[error("interaction job {} would end without an ending", .0.0)]
+    NoEnding(JobId),
+    /// An ending that needs a reason, `deadline` or `withdrawn`, is given none.
+    #[error("the ending has no reason")]
+    NoReason,
+    /// The job to end as an interaction has no record.
+    #[error("job {} has no interaction record", .0.0)]
+    NoRecord(JobId),
 }
 
 /// Why a [`PgJobQueue`] call failed.
@@ -106,6 +120,12 @@ pub enum PgJobQueueError {
     /// does.
     #[error("a {0} job cannot have that scope")]
     KindScope(Kind),
+    /// A job whose kind has an interaction record was given without one; nothing is written.
+    #[error("a {0} job needs an interaction record")]
+    MissingRecord(Kind),
+    /// A job whose kind has no interaction record was given one; nothing is written.
+    #[error("a {0} job takes no interaction record")]
+    UnexpectedRecord(Kind),
     /// A coalesce was asked for a job with no coalesce key.
     #[error("a {0} job with no coalesce key cannot be coalesced")]
     NoCoalesceKey(Kind),
@@ -271,6 +291,17 @@ pub(super) struct FencedJob {
     started_at: SystemTime,
     project: Option<String>,
     issue: Option<i64>,
+    /// The jobs of the question sets and permission requests it asked that are still open.
+    asked: Vec<i64>,
+}
+
+/// How an ended job's interactions end: withdrawn, since it no longer waits for them.
+pub(super) fn job_ended() -> EndingRule {
+    EndingRule {
+        ending: DeletionReason::Withdrawn,
+        reason: "the job has ended".to_owned(),
+        extent: Extent::Run,
+    }
 }
 
 /// A job that [`PgJobQueue::end_leased_in`] ended, for [`PgJobQueue::continue_in`], which takes
@@ -280,8 +311,11 @@ pub(super) struct FencedJob {
 pub(crate) struct EndedJob {
     item: Option<WorkItemId>,
     successors: Vec<JobId>,
-    /// The jobs its deletion left; none when it was re-opened.
+    /// The jobs its deletion and that of the interactions it withdrew left; none when it was
+    /// re-opened.
     left: Vec<i64>,
+    /// The interactions that went with it.
+    withdrawn: Vec<EndedInteraction>,
     continue_for: Option<ContinueFor>,
 }
 
@@ -289,6 +323,16 @@ impl EndedJob {
     /// The successors' ids, in order, for the writes the caller makes before the grants.
     pub(crate) fn successors(&self) -> &[JobId] {
         &self.successors
+    }
+
+    /// The interactions that ended as withdrawn with the job: its own open question sets and
+    /// permission requests and, when it was deleted, those that blocked it.
+    #[cfg_attr(
+        not(all(test, feature = "pg-tests")),
+        expect(dead_code, reason = "only the tests read it until #1944 lands")
+    )]
+    pub(crate) fn withdrawn(&self) -> &[EndedInteraction] {
+        &self.withdrawn
     }
 }
 
@@ -346,22 +390,43 @@ impl PgJobQueue {
         PgItemDag::with_bounds(self.pool.clone(), self.bounds.clone())
     }
 
-    /// The open interaction jobs of `project`, of `kind` or of every kind, read without the lock
-    /// in one snapshot: every `interactive` job of the project that is not cancelled, so a held
-    /// interaction is left out, blocked ones and `capacity` jobs included. A blocked one has a
-    /// non-empty [`ListedJob::blocked_by`](super::ListedJob::blocked_by). An unknown project
-    /// gives no rows and `known: false`; `INTERACTION_KIND_UNSPECIFIED` is out of range.
+    /// The open interaction jobs of `project`, of `kind` or of every kind, each with its record,
+    /// read without the lock in one snapshot: every `interactive` job of the project that is not
+    /// cancelled, so a held interaction is left out, blocked ones and `capacity` jobs included. A
+    /// blocked one has a non-empty [`ListedJob::blocked_by`](super::ListedJob::blocked_by). With
+    /// `login`, only those whose record assigns that tracker login, compared without case, and so
+    /// never a `capacity` job, which has no record. An unknown project gives no rows and
+    /// `known: false`; `INTERACTION_KIND_UNSPECIFIED` is out of range.
     pub async fn interaction_jobs(
         &self,
         project: &ProjectId,
         kind: Option<InteractionKind>,
-    ) -> Result<ListedJobs, PgJobQueueError> {
+        login: Option<&str>,
+    ) -> Result<ListedInteractions, PgJobQueueError> {
         let kind = kind
             .map(|kind| rows::kind_name(Kind::Interaction(kind)))
             .transpose()?;
         let snapshot = Snapshot::begin(&self.pool).await?;
-        let result = read_interactions(snapshot.client(), project, kind).await;
+        let result = read_interactions(snapshot.client(), project, kind, login).await;
         snapshot.end(result).await
+    }
+
+    /// The record of the interaction `id`, with its outcome once its job has gone, read without
+    /// the lock in one statement; `None` when there is none, or `id` is not a UUID.
+    pub async fn interaction(
+        &self,
+        id: &InteractionId,
+    ) -> Result<Option<InteractionRecord>, PgJobQueueError> {
+        let Ok(id) = uuid::Uuid::parse_str(&id.0) else {
+            return Ok(None);
+        };
+        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
+        let statement = object
+            .prepare_cached(sql::INTERACTION_ONE)
+            .await
+            .map_err(pg)?;
+        let row = object.query_opt(&statement, &[&id]).await.map_err(pg)?;
+        row.map_or(Ok(None), |row| rows::interaction(&row, 0))
     }
 
     /// The plane's clock, Postgres `now()`: the time `HeartbeatAck.plane_time` reports.
@@ -384,7 +449,9 @@ impl PgJobQueue {
     /// `job_log_follower` table of `20261216104722_job_log_follower`, the
     /// `runners.account_nickname` column of `20261216115108_runner_account_nickname`, the
     /// `ticket_drafts` table of `20261216201304_ticket_drafts`, the `run_revisions.revision_id`
-    /// column of `20261216152253_run_revision_facts`, which the review log reads, the jobs'
+    /// column of `20261216152253_run_revision_facts`, which the review log reads, the `asks`,
+    /// `interactions` and `interaction_outcomes` tables of `20261219165617_interaction_records`,
+    /// the jobs'
     /// statuses stored by their generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
     /// `20261205134030_assign_reason_names`, which change data only. Fails with
@@ -598,7 +665,7 @@ impl PgJobQueue {
         if offered(&listed.job, listed.paused, capacity_only, kind_retries, now).is_none() {
             return Ok(refused(OfferRefusal::NotFound));
         }
-        delete_in(tx, &[job_key(capacity)?]).await?;
+        delete_in(tx, &[job_key(capacity)?], Named::ByExtent, None).await?;
         let (kinds, maxima, default) = overrides(retries)?;
         let claim = Claim {
             project,
@@ -641,6 +708,13 @@ impl PgJobQueue {
     /// is never left with no blocker. A job of the same work item that is not a successor is
     /// inserted before this call when the item has no other job left: the item otherwise goes
     /// with its pins and pause flag. The caller rolls back on every error.
+    ///
+    /// The question sets and permission requests that the job itself asked and that are still
+    /// open when the call starts are withdrawn, also when the job is re-opened, and with a job it
+    /// deletes the interactions that block it, as a deletion inside a run; [`EndedJob::withdrawn`]
+    /// lists them. A leased job that is itself an interaction with a record is
+    /// [`JobRefusal::NoEnding`], before anything is written: [`PgJobQueue::end_interaction_in`]
+    /// ends it.
     pub(crate) async fn end_leased_in(
         tx: &LockedTx,
         fence: &Fence,
@@ -657,19 +731,32 @@ impl PgJobQueue {
         {
             return Err(PgJobQueueError::Refused(JobRefusal::Stale));
         }
+        if job.kind.has_record() {
+            return Err(PgJobQueueError::Refused(JobRefusal::NoEnding(job_id(
+                job.key,
+            ))));
+        }
         let ids = insert_in(tx, uncharged(successors.jobs), successors.edges).await?;
-        let (reopened, left) = match successors.repeat_after {
+        let reopened = match successors.repeat_after {
             _ if job.rerun => {
                 tx.execute(sql::RERUN, &[&job.key]).await?;
-                (true, Vec::new())
+                true
             }
             Some(delay) => {
                 tx.execute(sql::REPEAT, &[&job.key, &seconds(delay)])
                     .await?;
-                (true, Vec::new())
+                true
             }
-            None => (false, delete_in(tx, &[job.key]).await?),
+            None => false,
         };
+        let mut going = job.asked.clone();
+        if !reopened {
+            going.push(job.key);
+        }
+        let mut deleted = Deleted::default();
+        if !going.is_empty() {
+            deleted = delete_in(tx, &going, Named::ByExtent, Some(&job_ended())).await?;
+        }
         if reopened && let Some(carry) = &successors.carry {
             let base = json_text(&carry.base);
             let taken = json_text(&carry.taken);
@@ -679,14 +766,15 @@ impl PgJobQueue {
         Ok(EndedJob {
             item: job.item,
             successors: ids,
-            left,
+            left: if reopened { Vec::new() } else { deleted.left },
+            withdrawn: deleted.ended,
             continue_for,
         })
     }
 
     /// Makes the continued grants of the job that [`PgJobQueue::end_leased_in`] `ended`, in the
     /// same locked transaction `tx`, as the caller's last write to the queue. The candidates are
-    /// the job's successors, the jobs its deletion left and the caller's own `inserted` ones,
+    /// the job's successors, the jobs its deletion and its withdrawals left and the caller's own `inserted` ones,
     /// each judged as it stands now: the runner jobs of the ended job's work item with no blocker
     /// at all that the offer rule accepts and no live runner of the project fits are taken for
     /// the session, through [`PgJobQueue::claim_in`] as a console session's take is. With none,
@@ -844,14 +932,16 @@ impl PgJobQueue {
     /// lock or notification of its own.
     pub(crate) async fn coalesce_in(
         tx: &LockedTx,
-        job: NewJob,
+        job: impl Into<RecordedJob>,
     ) -> Result<Coalesced, PgJobQueueError> {
+        let RecordedJob { job, record } = job.into();
         let Some(key) = job.coalesce_key.clone() else {
             return Err(PgJobQueueError::NoCoalesceKey(job.kind));
         };
+        check_record(job.kind, record.as_ref())?;
         let payload = json_text(&job.payload);
         let Some(row) = tx.query_opt(sql::COALESCE_FIND, &[&key]).await? else {
-            let ids = insert_in(tx, vec![job.into()], Vec::new()).await?;
+            let ids = insert_in(tx, vec![RecordedJob { job, record }.into()], Vec::new()).await?;
             let id = ids
                 .into_iter()
                 .next()
@@ -1311,29 +1401,36 @@ async fn scope_columns(
     }
 }
 
-/// A job to insert with the failures already counted against its retries; a [`NewJob`] alone
-/// converts into one with none.
+/// A job to insert with the failures already counted against its retries; a [`RecordedJob`], or a
+/// [`NewJob`] with no record, converts into one with none.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ChargedJob {
-    /// The job.
-    pub(crate) job: NewJob,
+    /// The job, with the record of an interaction.
+    pub(crate) job: RecordedJob,
     /// Its starting `attempts`.
     pub(crate) attempts: u32,
 }
 
-impl From<NewJob> for ChargedJob {
-    fn from(job: NewJob) -> Self {
+impl From<RecordedJob> for ChargedJob {
+    fn from(job: RecordedJob) -> Self {
         Self { job, attempts: 0 }
     }
 }
 
-/// `jobs`, each with no counted failure.
-pub(super) fn uncharged(jobs: Vec<NewJob>) -> Vec<ChargedJob> {
-    jobs.into_iter().map(ChargedJob::from).collect()
+impl From<NewJob> for ChargedJob {
+    fn from(job: NewJob) -> Self {
+        RecordedJob::from(job).into()
+    }
 }
 
-/// Inserts `jobs`, each with its starting attempts, and `edges` in the open transaction and
-/// gives the new jobs' ids.
+/// `jobs`, each with no counted failure.
+pub(super) fn uncharged(jobs: Vec<impl Into<RecordedJob>>) -> Vec<ChargedJob> {
+    jobs.into_iter().map(|job| job.into().into()).collect()
+}
+
+/// Inserts `jobs`, each with its starting attempts and an interaction's record, and `edges` in
+/// the open transaction and gives the new jobs' ids. A missing or an unexpected record is refused
+/// before the first write.
 pub(super) async fn insert_in(
     tx: &LockedTx,
     jobs: Vec<ChargedJob>,
@@ -1348,8 +1445,11 @@ pub(super) async fn insert_in(
             }
         }
     }
+    check_records(&jobs)?;
+    let mut records = RecordWriter::default();
     let mut keys = Vec::with_capacity(jobs.len());
     for ChargedJob { job, attempts } in &jobs {
+        let RecordedJob { job, record } = job;
         let attempts = i32::try_from(*attempts)
             .map_err(|_| PgJobQueueError::OutOfRange(format!("attempts {attempts}")))?;
         let (work_item, project, issue) = scope_columns(tx, job).await?;
@@ -1379,7 +1479,11 @@ pub(super) async fn insert_in(
                 }
                 _ => error.into(),
             })?;
-        keys.push(get::<i64>(&row, 0)?);
+        let key: i64 = get(&row, 0)?;
+        if let Some(record) = record {
+            records.write(tx, key, job.kind, &job.scope, record).await?;
+        }
+        keys.push(key);
     }
     for edge in &edges {
         let (Some(blocked), Some(blocker)) = (
@@ -1459,29 +1563,6 @@ pub(super) async fn link_in(
     Ok(())
 }
 
-/// Deletes the jobs `keys` in the open transaction, with every work item left with no job, and
-/// gives a new `open_since` to every job left with no blocker. Gives the keys of the jobs the
-/// deleted ones blocked, whether or not they are left with no blocker.
-pub(super) async fn delete_in(tx: &LockedTx, keys: &[i64]) -> Result<Vec<i64>, PgJobQueueError> {
-    let keys = keys.to_vec();
-    let dependants: Vec<i64> = tx
-        .query(sql::DEPENDANTS, &[&keys])
-        .await?
-        .iter()
-        .map(|row| get(row, 0))
-        .collect::<Result<_, _>>()?;
-    let items: Vec<i64> = tx
-        .query(sql::DELETE_JOBS, &[&keys])
-        .await?
-        .iter()
-        .map(|row| get::<Option<i64>>(row, 0))
-        .filter_map(Result::transpose)
-        .collect::<Result<_, _>>()?;
-    tx.execute(sql::DELETE_EMPTY_WORK_ITEMS, &[&items]).await?;
-    tx.execute(sql::REFRESH_OPEN_SINCE, &[&dependants]).await?;
-    Ok(dependants)
-}
-
 /// The leased job `fence` names, or `None` when the fence is not its current one.
 pub(super) async fn fenced_in(
     tx: &LockedTx,
@@ -1516,6 +1597,7 @@ pub(super) async fn fenced_in(
         started_at,
         project: get(&row, rows::JOB_COLUMNS)?,
         issue: get(&row, rows::JOB_COLUMNS + 1)?,
+        asked: get(&row, rows::JOB_COLUMNS + 2)?,
     }))
 }
 
@@ -1773,7 +1855,7 @@ async fn decide_and_write(
         .map(job_key)
         .collect::<Result<Vec<_>, _>>()?;
     if !deleted.is_empty() {
-        delete_in(tx, &deleted).await?;
+        delete_in(tx, &deleted, Named::ByExtent, None).await?;
     }
     for assigned in &decision.assign {
         let key = job_key(&assigned.job)?;
@@ -1891,16 +1973,21 @@ impl JobQueue for PgJobQueue {
 
     async fn insert(
         &self,
-        jobs: Vec<NewJob>,
+        jobs: Vec<impl Into<RecordedJob> + Send>,
         edges: Vec<NewEdge>,
     ) -> Result<Vec<JobId>, PgJobQueueError> {
-        self.locked(async |tx| insert_in(tx, uncharged(jobs), edges).await)
+        let jobs = uncharged(jobs);
+        self.locked(async |tx| insert_in(tx, jobs, edges).await)
             .await
     }
 
-    async fn coalesce(&self, job: NewJob) -> Result<Coalesced, PgJobQueueError> {
-        if job.coalesce_key.is_none() {
-            return Err(PgJobQueueError::NoCoalesceKey(job.kind));
+    async fn coalesce(
+        &self,
+        job: impl Into<RecordedJob> + Send,
+    ) -> Result<Coalesced, PgJobQueueError> {
+        let job: RecordedJob = job.into();
+        if job.job.coalesce_key.is_none() {
+            return Err(PgJobQueueError::NoCoalesceKey(job.job.kind));
         }
         self.locked(async |tx| Self::coalesce_in(tx, job).await)
             .await
@@ -2121,10 +2208,17 @@ impl JobQueue for PgJobQueue {
             .collect()
     }
 
-    async fn delete(&self, jobs: Vec<JobId>) -> Result<(), PgJobQueueError> {
+    async fn delete(
+        &self,
+        jobs: Vec<JobId>,
+        rule: EndingRule,
+    ) -> Result<Vec<EndedInteraction>, PgJobQueueError> {
         let keys = jobs.iter().map(job_key).collect::<Result<Vec<_>, _>>()?;
-        self.locked(async |tx| delete_in(tx, &keys).await.map(drop))
-            .await
+        self.locked(async |tx| {
+            let deleted = delete_in(tx, &keys, Named::ByExtent, Some(&rule)).await?;
+            Ok(deleted.ended)
+        })
+        .await
     }
 
     async fn log_attempt(&self, record: AttemptRecord) -> Result<(), PgJobQueueError> {
@@ -2255,13 +2349,14 @@ async fn read_jobs(
     }
 }
 
-/// The open interaction jobs of `project`, of the stored kind name `kind` or of every kind, on
-/// the snapshot's connection `client`.
+/// The open interaction jobs of `project`, of the stored kind name `kind` or of every kind, that
+/// assign `login` or whomever they assign, on the snapshot's connection `client`.
 async fn read_interactions(
     client: &deadpool_postgres::Object,
     project: &ProjectId,
     kind: Option<&str>,
-) -> Result<ListedJobs, PgJobQueueError> {
+    login: Option<&str>,
+) -> Result<ListedInteractions, PgJobQueueError> {
     let head = client
         .query_one(
             &client.prepare_cached(sql::JOBS_PROJECT).await.map_err(pg)?,
@@ -2273,7 +2368,7 @@ async fn read_interactions(
     let known: bool = get(&head, 1)?;
     let tracker_repository: String = get(&head, 2)?;
     if !known {
-        return Ok(ListedJobs {
+        return Ok(ListedInteractions {
             known,
             now,
             rows: Vec::new(),
@@ -2284,13 +2379,18 @@ async fn read_interactions(
         .await
         .map_err(pg)?;
     let rows = client
-        .query(&statement, &[&project.0, &kind])
+        .query(&statement, &[&project.0, &kind, &login])
         .await
         .map_err(pg)?
         .iter()
-        .map(|row| rows::listed_job(row, tracker_repository.clone()))
-        .collect::<Result<_, _>>()?;
-    Ok(ListedJobs { known, now, rows })
+        .map(|row| {
+            Ok(ListedInteraction {
+                listed: rows::listed_job(row, tracker_repository.clone())?,
+                record: rows::interaction(row, rows::LISTED_JOB_COLUMNS)?,
+            })
+        })
+        .collect::<Result<_, PgJobQueueError>>()?;
+    Ok(ListedInteractions { known, now, rows })
 }
 
 /// What the runners of `project` last reported of their accounts, on the snapshot's connection
