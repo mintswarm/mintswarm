@@ -249,7 +249,7 @@ def ready_config() -> dict:
                 "implementation": {"issue_type": "Task"},
             },
             "components": {"source": "labels", "label": "component:{name}"},
-            "ingest": {"trusted": {"labels": ["mintswarm"], "authors": ["owner"]}, "match": "any"},
+            "ingest": {"trusted": {"labels": ["mintswarm"], "authors": ["owner"]}},
         },
         "components": {
             "agents": {
@@ -715,16 +715,16 @@ GAP_CASES = [
         {"tracker-kinds": "has no {name}"},
     ),
     (
-        "no trusted labels or authors",
-        m_set("tracker", "ingest", "trusted", {"labels": [], "authors": []}),
+        "no trusted label, though an author is listed",
+        m_set("tracker", "ingest", "trusted", {"labels": [""], "authors": ["owner"]}),
         {"trusted-ingest"},
-        {"trusted-ingest": "no labels and no authors"},
+        {"trusted-ingest": "tracker.ingest.trusted lists no labels, so no issue is trusted to start a job"},
     ),
     (
-        "match all with no authors",
-        m_all(m_set("tracker", "ingest", "match", "all"), m_set("tracker", "ingest", "trusted", "authors", [])),
+        "trusted labels that are no list",
+        m_set("tracker", "ingest", "trusted", "labels", "mintswarm"),
         {"trusted-ingest"},
-        {"trusted-ingest": "match is all but trusted.authors is empty"},
+        {"trusted-ingest": "tracker.ingest.trusted.labels is not a list of strings"},
     ),
     (
         "an uncovered file",
@@ -1826,6 +1826,11 @@ GAP_CASES = [
 ]
 
 READY_CASES = [
+    *(
+        (f"an ingest match of {value!r}, which is not read", m_set("tracker", "ingest", "match", value), {})
+        for value in ("any", "all", "some")
+    ),
+    ("a trusted label and no author", m_set("tracker", "ingest", "trusted", {"labels": ["mintswarm"]}), {}),
     # (name, mutation, {signal: reason fragment of a pass})
     *[(f"pipeline.clear: {value}", m_set("pipeline", "clear", value), {}) for value in ("blocker", "minor", "nit")],
     ("no pipeline.clear", m_del("pipeline", "clear"), {}),
