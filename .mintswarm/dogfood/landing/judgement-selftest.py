@@ -104,7 +104,8 @@ or runner-at-base.sh when it is unset). The cases:
   unusable triggers are exactly criterion-uncovered, contradicts-design,
   outside-scope, missed-duplicate and work-dropped; its worked example's
   frontmatter envelope has the five envelope keys and the stage holds no json
-  fence; "## Inputs" lists exactly the seven inputs and says the decomposer's
+  fence; "## Inputs" lists exactly the seven inputs of every run, and the
+  earlier returns when there are any, and says the decomposer's
   reasoning is never received; the template has the five dimension headings; and "## Bands"
   says require_human and floor hits do not lower the confidence.
 
@@ -1067,7 +1068,9 @@ def check_decomposition_stage() -> None:
     )
     inputs = section(lines, "## Inputs", "## Reading")
     paths = [m.group(1) for line in inputs if (m := re.match(r"- `([^`]+)`:", line))]
-    T.check("decomposition: exactly the seven inputs", paths == DECOMPOSITION_INPUTS, repr(paths))
+    T.check("decomposition: exactly the seven inputs of every run", paths == DECOMPOSITION_INPUTS, repr(paths))
+    returns = [line for line in inputs if line.startswith("- `.mintswarm/job/inputs/returns/`, only when ")]
+    T.check("decomposition: and the earlier returns when there are any", len(returns) == 1, repr(returns))
     T.check(
         "decomposition: never the decomposer's reasoning",
         "decomposer's reasoning" in "\n".join(inputs),
