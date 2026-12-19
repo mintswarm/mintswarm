@@ -2,7 +2,7 @@
 
 Each pipeline agent declares agent capabilities within a ceiling that the maintainers own at the definitions location. Permission grants refine those capabilities, one file per rule, at the settings location. The runner decides every tool call against the policy built from them. A shell use that no rule settles becomes a permission request, an interaction job that suspends the attempt until a person answers it. mintswarm changes a location only through PRs bound to a person: the keeper reports the advisory settings check on every PR into a branch that holds a location, and never merges its own PRs while that check fails, so mintswarm cannot change the ceiling. People's own merges are never blocked. This document describes the homes, agent capabilities, the ceiling, permission grants and their matchers, the effective policy, the pinned policy, interception for Claude Code and Codex, permission requests, change authorisations and the two change flows, the settings check, the keeper's merge rule, the post-merge check and protection. The design is [#630](https://github.com/mintswarm/mintswarm/issues/630), §§1–13; the locations themselves are described in [The project record](projects.md#the-record) and [The project's trackers](project-trackers.md#the-settings-location), and the loader in [Pipelines](pipelines.md).
 
-**Status.** The four capability names, the shell lexer, the matchers, the ceiling, rule and policy documents, the policy build and the decision on a tool call are built, in [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs); nothing runs the build or the decision yet. The `capabilities` key of a stage file's frontmatter and the runner's mapping of capabilities to Claude Code tools are built, in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs) and [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs). The wire messages of the permission exchange are defined, and nothing sends or answers them yet ([The runner protocol](runner-protocol.md#permission-requests)). Everything else is planned, and each section names the issue that builds it.
+**Status.** The four capability names, the shell lexer, the matchers, the ceiling, rule and policy documents, the policy build and the decision on a tool call are built, in [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs); nothing runs the build or the decision yet. What each harness version does where interception relies on it is recorded, in [`recorded/claude.toml`](../../crates/runner/src/harness/recorded/claude.toml) and [`recorded/codex.toml`](../../crates/runner/src/harness/recorded/codex.toml), and `harness_inputs` in [`recorded.rs`](../../crates/runner/src/harness/recorded.rs) turns an entry into the harness inputs of one attempt; nothing calls it yet. The `capabilities` key of a stage file's frontmatter and the runner's mapping of capabilities to Claude Code tools are built, in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs) and [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs). The wire messages of the permission exchange are defined, and nothing sends or answers them yet ([The runner protocol](runner-protocol.md#permission-requests)). Everything else is planned, and each section names the issue that builds it.
 
 ## Where it lives
 
@@ -12,6 +12,8 @@ Built:
 - [`api/schemas/permissions/v1/`](../../api/schemas/permissions/v1/): the generated schemas of the ceiling, a rule file and the policy.
 - [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs): the stage frontmatter reader, and `stage_capabilities`, which gives the capabilities each stage file declares, by stage name.
 - [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs): `tools`, the mapping of each capability to Claude Code tools.
+- [`crates/runner/src/harness/recorded.rs`](../../crates/runner/src/harness/recorded.rs): `recording`, the recorded facts of a harness version on a platform, and `harness_inputs`, the [harness inputs](#the-effective-policy) of one attempt; the facts are in [`recorded/`](../../crates/runner/src/harness/recorded/).
+- [`crates/runner/tests/harness/experiments/`](../../crates/runner/tests/harness/experiments/): the [harness experiments](#interception) that write them.
 - [`api/proto/mintswarm/job/v1/permission.proto`](../../api/proto/mintswarm/job/v1/permission.proto): the permission request, its acknowledgement and answers, and the item rule, as messages; [The runner protocol](runner-protocol.md#permission-requests) describes them.
 
 Planned:
@@ -64,7 +66,7 @@ On GitHub, listing the permission tree reads only the `permissions/` subtree, re
 | `shell` | `Bash`, `BashOutput`, `KillShell` | every command |
 | `edit` | `Edit`, `Write`, `MultiEdit` | `apply_patch` file changes |
 
-The tools `BashOutput`, `KillShell` and `MultiEdit` are planned with [#1870](https://github.com/mintswarm/mintswarm/issues/1870), and the Codex column with [#1871](https://github.com/mintswarm/mintswarm/issues/1871). On Codex, `read` and `search` are always in effect.
+The tools `BashOutput`, `KillShell` and `MultiEdit` are planned with [#1870](https://github.com/mintswarm/mintswarm/issues/1870), and the Codex column with [#1871](https://github.com/mintswarm/mintswarm/issues/1871). On Codex, `read` and `search` are in effect for every agent when the version's recorded entry lists known-safe commands ([Codex](#codex)). The recorded version of Claude Code, 2.1.348, offers no `BashOutput`, `KillShell` or `MultiEdit`.
 
 - **The agent key** (planned, [#1585](https://github.com/mintswarm/mintswarm/issues/1585)). `agents.<name>.capabilities` is a list of capability names, empty when absent; an unknown name or a duplicate is a phase 1 schema error. Once [#1415](https://github.com/mintswarm/mintswarm/issues/1415) lands, the agent key is the only source, and the policy switches to it.
 - **The interim source** (reader built; its use by the policy, at pin and in the gate, planned, [#1861](https://github.com/mintswarm/mintswarm/issues/1861)). Until then, the policy takes an agent's capabilities from its stage file's frontmatter, with the stage name as the agent name. The reader is `stage_capabilities` in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs), and goes away with `STAGE_FILES`.
@@ -161,7 +163,7 @@ The policy for agent X is the pinned policy blob ([The pinned policy](#the-pinne
 - **Denied for lack of facts:** any other tool of an agent the policy does not hold, and an input that cannot be read, cannot be resolved or does not fit the tool's capability.
 - **Capability tools:** denied with "no capability" when X lacks the capability, and otherwise judged as below.
 
-**Harness inputs.** `Policy::decide` takes three inputs from the harness: its tool-name table, which gives each tool's capability; its output directories; and its credential files, Claude Code's `.credentials.json` and Codex's `auth.json`. [Interception](#interception) passes their values in. Credential files belong outside the worktree: one inside it would deny every search from the worktree root.
+**Harness inputs.** `Policy::decide` takes three inputs from the harness: its tool-name table, which gives each tool's capability; its output directories; and its credential files, Claude Code's `.credentials.json` and Codex's `auth.json`. Their values are recorded per harness version and platform, and `harness_inputs` in [`recorded.rs`](../../crates/runner/src/harness/recorded.rs) fills them in from the attempt's directories and session; [Interception](#interception) passes them in. Credential files belong outside the worktree: one inside it would deny every search from the worktree root.
 
 **Path uses.** `Policy::decide` judges a resolved path and stays pure; [Interception](#interception) resolves it. Paths are compared in their exact letter case, by whole segments. In order:
 
@@ -176,7 +178,7 @@ Path capabilities never ask.
 
 **Search uses** (`Grep`, `Glob`).
 
-- A `Glob` pattern, or a `Grep` `glob`, containing `..` or a leading `/` is denied.
+- A `Glob` pattern, or a `Grep` `glob`, that may leave the search root is denied: one with a brace expansion that holds `..` or starts with `/` or `~`, such as `.{.,x}/*` or `{/etc/*,x}`. A pattern with a backslash is denied too, because it can hide a separator (`\/etc/*`) or a brace. A character class is allowed only when it is closed and holds nothing but ASCII letters, digits, `_` and `-`, as in `app/[id]/page.tsx`. A negated class and one with `--` in it are denied, because they can stand for a separator or a dot (`[!a]etc/*`, `[--9]etc/*`). An alternative that starts with `/` or `~` is denied wherever it is, so a few patterns that stay inside, such as `src/{a,/b}`, are denied as well.
 - The search root is judged as a read path, and both the read denies and the search denies guard it.
 - A search whose root is above a harness credential file is denied, for `Grep` and `Glob` alike.
 - A search whose root is above the worktree is denied, also in an output directory that contains the worktree.
@@ -246,9 +248,9 @@ Not tolerated are `CapabilityBeyondCeiling`, a `BadMatcher` deny, an `Unreadable
 
 **Status** (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870)).
 
-**Invariant.** `Policy::decide` decides every tool call before it runs, except Codex's known-safe commands ([Codex](#codex)).
+**Invariant.** `Policy::decide` decides every tool call before it runs, except a command that Codex's recorded entry lists as known-safe ([Codex](#codex)).
 
-**What `Policy::decide` is given.** The harness experiments record the tool-name table, the output directories and the credential files (planned, [#1866](https://github.com/mintswarm/mintswarm/issues/1866)), and interception passes them in. It also resolves each path before it asks: made absolute from the worktree root, lexically normalised, then realpath on its longest existing prefix with the rest appended, which gives existing parts the letter case stored on disk. The worktree, the output directories and the credential files are resolved in the same way. A path it cannot resolve is passed as an unreadable input, which is denied.
+**What `Policy::decide` is given.** Interception calls `harness_inputs` in [`recorded.rs`](../../crates/runner/src/harness/recorded.rs) for the tool-name table, the output directories and the credential files that the [harness experiments](#interception) recorded, and passes them in. A version or platform without an entry has no values. It also resolves each path before it asks: made absolute from the worktree root, lexically normalised, then realpath on its longest existing prefix with the rest appended, which gives existing parts the letter case stored on disk. The worktree, the output directories and the credential files are resolved in the same way. A path it cannot resolve is passed as an unreadable input, which is denied.
 
 **The hook.** A `PreToolUse` hook for Claude Code, or the approval handler for Codex, runs `mintswarm-runner tool permission-hook --job <id> --step <step> --socket <runner dir>/run/tools.sock`. It calls the daemon method `DecidePermission`, and returns `allow`, `deny` with the trace, or `ask`. An unreachable socket means `deny`. The daemon methods and the suspension's wire messages are defined in [The runner protocol](runner-protocol.md#permission-requests). The hook and the methods' behaviour are planned ([#1870](https://github.com/mintswarm/mintswarm/issues/1870)); until then the methods answer `UNIMPLEMENTED` ([The job tools service](job-tools.md#the-methods)).
 
@@ -260,6 +262,14 @@ Not tolerated are `CapabilityBeyondCeiling`, a `BadMatcher` deny, an `Unreadable
 - `--mcp-config <attempt>/mcp.json --strict-mcp-config`, for the job MCP only;
 - `--permission-prompt-tool mcp__mintswarm-job__permission_prompt`, a tool left out of the agent's tool list;
 - `--agents` with the agent inline, and `--append-system-prompt` with the project instructions.
+
+**Recorded behaviour**, Claude Code 2.1.348 on Linux arm64 ([`claude.toml`](../../crates/runner/src/harness/recorded/claude.toml), which has each check with its control). These settings do not do what the launch above needs, and [#1870](https://github.com/mintswarm/mintswarm/issues/1870) acts on them:
+
+- A hook that crashes, times out or whose program is missing does not deny: a `Read` runs, and a `Write` goes to the prompt tool, as they do without a hook (`hook-failures`).
+- `--agents` defines the inline agent and does not run the session as it; `--agent <name>` beside it does (`agents-flag`).
+- `Grep` and `Glob` in the inline agent's tools are offered only when `--tools` names them too (`agent-tools`).
+- Machine-wide managed settings, `/etc/claude-code/managed-settings.json`, load whatever the launch says (`managed-settings`).
+- Whether a search glob can leave the root through braces, `~` or a backslash is not shown. None of those tried did. But a control found nothing either: `../*` for `Glob` (`brace-glob-glob`), and both `../*` and the absolute glob for `Grep` (`brace-glob-grep`). `Policy::decide` denies every such glob ([The effective policy](#the-effective-policy)).
 
 **The shell's state.** Either harness's shell starts with default options, and with no alias or function that replaces a command name, as the lexer assumes ([Matchers](#matchers)).
 
@@ -277,15 +287,16 @@ Per-attempt launches come with [#1019](https://github.com/mintswarm/mintswarm/is
 
 **The request.** The runner builds the permission request from the lexer's result (one simple command's argv, a compound command's simple commands and redirections, or an `Unclassified` command's raw text), the raw command's sha256, the mapped suggestion and the trace, with the attempt and the agent. A span-returning scrubber, `scrub_tokens`, shared with `crates/runner/src/memory/check.rs` and limited to its token rules (GitHub tokens, AWS keys and private keys), redacts what the plane receives: matches become `[redacted]`, and the environment is never sent. The runner computes digests and exact argvs from the unredacted command, and the plane stores and matches only those, never the redacted text.
 
-**Harness experiments** ([#1866](https://github.com/mintswarm/mintswarm/issues/1866)) confirm, per harness version:
+**Harness experiments.** The example `harness-experiments` of `mintswarm-runner`, in [`crates/runner/tests/harness/experiments/`](../../crates/runner/tests/harness/experiments/), drives the real harnesses against a scripted model, in a container that has no network and nothing of the host in it, with no login. It is run by hand, never by a gate: `record` writes the entry of a harness version, and `check` compares one with a new run. The entries are for Linux on arm64. macOS has none, and nothing recorded is proven for it. Each entry records:
 
 - the tool-name table;
-- that every call reaches the hook or an approval request, apart from the pinned known-safe list;
+- whether every call reaches the hook or an approval request, and which commands Codex runs without one;
 - the suspend outcome and the resume input;
-- that `ask` reaches the prompt tool in headless mode, and that the prompt tool resolves for the inline agent;
-- that no outside setting source or MCP server loads, while the agent and the instructions do;
+- whether `ask` reaches the prompt tool in headless mode, for the inline agent;
+- whether an outside setting source or MCP server loads, and whether the agent and the instructions do;
+- for Claude Code, which search globs leave the search root;
 - the harness output directories and credential files;
-- Codex's file-change asks, writable roots and `apply_patch` switch.
+- Codex's file-change asks, writable roots and `apply_patch` switch, under its default sandbox.
 
 ### Codex
 
@@ -300,9 +311,20 @@ Per-attempt launches come with [#1019](https://github.com/mintswarm/mintswarm/is
 - `apply_patch` is disabled for agents without `edit`. If it cannot be disabled, Codex runs no such agent.
 - Exec-policy amendments are suggestions only.
 
+**Recorded behaviour**, Codex 0.172.0 on Linux arm64 with its default sandbox ([`codex.toml`](../../crates/runner/src/harness/recorded/codex.toml), which has each check with its control, and how each command was settled under each policy). These settings do not do what the launch above needs, and [#1871](https://github.com/mintswarm/mintswarm/issues/1871) acts on them:
+
+- `approval_policy = "untrusted"` in `config.toml` stops the server from starting. `thread/start` takes it as `approvalPolicy`, and every command and file change tried then asks first (`approval-policy`).
+- None of the 42 commands tried is known-safe: `ls`, `cat`, `rg`, `head` and `git status` ask as the others do (`known-safe`).
+- A command answered `accept` runs outside the sandbox. Under `on-request`, a command that a trusted hook allows stays inside it (`accept-in-sandbox`).
+- `write_stdin`, `view_image` and the goal and resource tools ask nothing, and `view_image` reads files outside the worktree. The job MCP's tools ask nothing when their server has `default_tools_approval_mode = "approve"`, as in the experiments; without it, a call asks as `mcpServer/elicitation/request`. `web_search` is offered unless `web_search = "disabled"`, and no call of it was tried (`other-tools-ask`).
+- A `PreToolUse` hook saw each call tried before it ran, but for `write_stdin`; `web_search` was not tried (`hook`). It runs only once `hooks.state` holds its hash, and is ignored until then (`hook-trust`). One that crashes, times out or whose program is missing does not deny (`hook-failures`).
+- The hook gets the job MCP's tools as `mcp__mintswarm_job__<tool>`, which `Policy::decide` takes for another server's (`job-tool-names`).
+- `thread/start` with `workspace-write` marks the project as trusted, so its `.codex/` loads: an MCP server starts, and a rule lets commands run unasked. `trust_level = "untrusted"` for the project alone keeps both out (`outside-settings`).
+- The working directory's `AGENTS.md` loads. Either `project_doc_max_bytes = 0` or `trust_level = "untrusted"` alone keeps it out (`outside-instructions`).
+
 **Known exceptions**, accepted because denies are not a boundary:
 
-- **Known-safe commands.** Codex runs its built-in known-safe read commands (`ls`, `cat`, `rg`, `head`, `git status` and others) without asking. They are recorded from the event stream as observed, and a deny that matches one is reported at launch as unenforced for Codex. Every Codex agent therefore has `read` and `search` in effect.
+- **Known-safe commands.** The exception covers only the commands that the version's recorded entry lists as known-safe, because Codex was seen to run them without asking; the entry of 0.172.0 lists none. A deny that matches one is reported at launch as unenforced for Codex, and with such a list every Codex agent has `read` and `search` in effect.
 - **File changes.** If file changes do not ask under `workspace-write`, edit denies are reported as unenforced for Codex.
 - **Anything else** that runs without asking means the Codex adapter gives no agent `shell` or `edit` until a Codex setting or an upstream change closes the gap.
 

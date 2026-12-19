@@ -144,7 +144,7 @@ named_enum! {
         /// Denied: the input cannot be read, or is not one of the tool's capability.
         UnfitInput => "input that does not fit the tool",
         /// Denied: a search glob that may leave the search root.
-        EscapingGlob => "search glob with `..` or a leading `/`",
+        EscapingGlob => "search glob that may leave the search root",
         /// Denied: a harness credential file, or a search that would read one.
         CredentialFile => "harness credential file",
         /// Denied: an edit in a harness output directory.
@@ -217,8 +217,7 @@ impl Policy {
                 policy.decide_path(capability, path, worktree, harness)
             }
             (Capability::Search, ToolInput::Search(SearchUse { root, glob })) => {
-                let escapes = |glob: &String| glob.contains("..") || glob.starts_with('/');
-                if glob.as_ref().is_some_and(escapes) {
+                if glob.as_deref().is_some_and(may_leave_root) {
                     return deny(Step::EscapingGlob);
                 }
                 policy.decide_path(capability, root, worktree, harness)
@@ -375,6 +374,81 @@ impl AgentPolicy {
             None => Decision::Ask(AskReason::Unmatched),
         }
     }
+}
+
+/// Whether a search glob may reach a path outside the search root: one of its brace expansions
+/// may hold `..` or start with `/` or `~`. A backslash counts too, because it can hide a
+/// separator, as in `\/etc/*`, or a brace; and so does a `[` that opens no [`plain_class`]. An
+/// alternative that starts with `/` or `~` counts anywhere, although a glob such as
+/// `src/{a,/b}` stays inside.
+fn may_leave_root(glob: &str) -> bool {
+    /// What may hold of the text before a character, in some expansion.
+    #[derive(Clone, Copy)]
+    struct Before {
+        empty: bool,
+        ends_in_dot: bool,
+    }
+    impl Before {
+        fn or(self, other: Before) -> Before {
+            Before {
+                empty: self.empty || other.empty,
+                ends_in_dot: self.ends_in_dot || other.ends_in_dot,
+            }
+        }
+    }
+
+    let mut before = Before {
+        empty: true,
+        ends_in_dot: false,
+    };
+    // For each open group, what holds before it, and what holds after the alternatives so far.
+    let mut groups: Vec<(Before, Option<Before>)> = Vec::new();
+    let mut opens_alternative = false;
+    let mut chars = glob.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => return true,
+            '/' | '~' if before.empty || opens_alternative => return true,
+            '.' if before.ends_in_dot => return true,
+            '[' => match plain_class(chars.as_str()) {
+                Some(rest) => chars = rest.chars(),
+                None => return true,
+            },
+            _ => {}
+        }
+        opens_alternative = c == '{' || (c == ',' && !groups.is_empty());
+        if c == '{' {
+            groups.push((before, None));
+            continue;
+        }
+        if let (',' | '}', Some((entry, after))) = (c, groups.last_mut()) {
+            let joined = after.map_or(before, |after| after.or(before));
+            if c == ',' {
+                *after = Some(joined);
+                before = *entry;
+            } else {
+                before = joined;
+                groups.pop();
+            }
+            continue;
+        }
+        before = Before {
+            empty: false,
+            ends_in_dot: c == '.',
+        };
+    }
+    false
+}
+
+/// What follows the character class whose text after `[` is `text`, when the class can stand only
+/// for characters that are no separator, dot, `~`, brace or comma: it is closed, and holds ASCII
+/// letters, digits, `_` and `-` only. Not plain are a negated class, which can stand for all
+/// others, and one with `--`, where a range may start, as in `[--9]`, which holds `.` and `/`.
+fn plain_class(text: &str) -> Option<&str> {
+    let (members, rest) = text.split_once(']')?;
+    let known = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let plain = !members.is_empty() && members.chars().all(known) && !members.contains("--");
+    plain.then_some(rest)
 }
 
 /// The commands with no word marked as holding an unquoted glob character.

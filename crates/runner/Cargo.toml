@@ -76,5 +76,13 @@ tokio-rustls = { workspace = true }
 name = "record_usage"
 path = "tests/harness/usage/record.rs"
 
+# The harness experiments: drives the real harnesses against a scripted model in a container, and
+# writes the facts that `src/harness/recorded.rs` embeds. Run by hand; its unit tests need neither
+# Docker nor a harness.
+[[example]]
+name = "harness-experiments"
+path = "tests/harness/experiments/main.rs"
+test = true
+
 [lints]
 workspace = true
