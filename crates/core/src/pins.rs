@@ -7,8 +7,9 @@
 //!   reads the definitions and settings at both commits through
 //!   [`load_project_config`], stage files included, over a [`PinHost`]. It then lists the
 //!   definitions location at its commit, reads its pipeline documents ([`document_set`]) and
-//!   compiles them against the pinned settings ([`LoadContextFromConfig::from_config`]), so a
-//!   `$setting` reference resolves at the settings commit, and puts the program's canonical
+//!   compiles them against the pinned settings and the ceiling at the definitions commit
+//!   ([`LoadContextFromConfig::from_config`]), so a `$setting` reference resolves at the settings
+//!   commit and an agent that declares a capability beyond that ceiling fails the pin, and puts the program's canonical
 //!   bytes into a [`BlobStore`] under their sha256, which [`ItemPins::program`] records; with no
 //!   pipeline document there is no program. Of the location's other files it reads only those
 //!   the program's manifest references, kind schemas included, so an unreferenced file is never
@@ -667,7 +668,7 @@ struct CompiledDefinitions {
 }
 
 /// The compiled program of the definitions of `record` at `pins.definitions`, against the
-/// settings of `config`, with the bytes of every file read for it, or `None` when the
+/// pinned settings and the ceiling at the definitions commit, both of `config`, with the bytes of every file read for it, or `None` when the
 /// location holds no pipeline document. It lists the location through `host`, reads and
 /// parses the document set ([`document_set`]), and refuses a set with imports before
 /// compiling. It compiles twice, with no packs: first against the listing with [`UNREAD`] for
@@ -824,7 +825,7 @@ async fn put_blob<B: BlobStore>(blobs: &B, sha256: &str, bytes: &[u8]) -> Result
 ///    documents as read, and actions a `config.yaml` split names by slug stay unmapped, for
 ///    [`ProjectConfig::actions`] to name when they are read;
 /// 4. the compiled program of the pipeline documents at the definitions commit, against the
-///    settings read in step 3, or none when there are none, with the bytes of every pipeline
+///    pinned settings and the ceiling at the definitions commit, both read in step 3, or none when there are none, with the bytes of every pipeline
 ///    document and referenced file read for it; a set that does not parse or compile, or that
 ///    holds imports, fails here with nothing stored;
 /// 5. one row per document, per optional document, `ceiling.yaml` included, and per single or
