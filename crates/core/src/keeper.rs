@@ -25,8 +25,8 @@
 //! pull request whose branch names no issue, which is then skipped.
 //!
 //! [`rerequest`] is the keeper's repeated review request: on an open, non-draft pipeline pull
-//! request, a person whose approval was dismissed is asked to review again, once for each
-//! dismissal, with a comment that says why.
+//! request, a person with write access whose approval was dismissed is asked to review again, once
+//! for each dismissal, with a comment that says why.
 //!
 //! [`pipeline_pull`] is the one rule for a pipeline pull request, a `mintswarm/` head by the
 //! bee, until the engine derives them (#1616). [`skipped`] is the keeper's skipped poster: on

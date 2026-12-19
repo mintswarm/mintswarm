@@ -8,17 +8,17 @@
 //!    evaluation. With none known the poster is off, and every pull request goes on.
 //! 3. A pull request whose head branch names no issue ([`checks::linked_issue`]), a glossary
 //!    branch among them, is skipped. Only an open, non-draft pipeline pull request among them is
-//!    read further: step 6's rule runs on its own reads of the reviews and the requested
-//!    reviewers ([`rerequest::read_and_run`]) before the skip.
+//!    read further: step 6's rule runs on its own reads of the reviews, the requested reviewers
+//!    and the roles it needs ([`rerequest::read_and_run`]) before the skip.
 //! 4. Only a linked pull request waits as the land operation does while GitHub has not worked
 //!    out whether an open one is mergeable, starting from the first read and reading again only
 //!    while its mergeability is unknown.
 //! 5. Read every fact the keeper's checks judge through [`merge::read`], and leave out the
 //!    conversation comments created before `approvals.since` by anyone but the plane's own
 //!    logins ([`Settings::counts`]).
-//! 6. Ask each person whose approval was dismissed to review again ([`rerequest::run`]), and count
-//!    those requested among the requested reviewers the checks judge, so this run and the next
-//!    one judge the same facts.
+//! 6. Ask each person with write access whose approval was dismissed to review again
+//!    ([`rerequest::run`]), and count those requested among the requested reviewers the checks
+//!    judge, so this run and the next one judge the same facts.
 //! 7. Read the heads the approved shape joins to the pull request's head
 //!    ([`HeadShapes::kept_chain`]) as `same_shape`, so an approval anchored at one of them
 //!    counts; with no store, or a read that fails, the list is empty.
@@ -128,7 +128,15 @@ where
         Err(error) => return failed(&pr, &error),
     };
     read.comments.retain(|comment| settings.counts(comment));
-    let asked = rerequest::run(tracker, &read.pull, &read.reviews, &read.requested, bees).await;
+    let asked = rerequest::run(
+        tracker,
+        &read.pull,
+        &read.reviews,
+        &read.requested,
+        &read.roles,
+        bees,
+    )
+    .await;
     asked.add_to(&mut read.requested.users);
     let config = Config {
         repo: &settings.repository,

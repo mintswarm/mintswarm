@@ -8,11 +8,14 @@
 //! 1. The pull request [`applies`]: it is open, not a draft, and a pipeline pull request
 //!    ([`is_pipeline_pull`]).
 //! 2. The person's deciding review, as the keeper's checks pick it, is `DISMISSED`, and its author
-//!    is no bot.
+//!    is no bot and has write access to the repository, without which their approval cannot
+//!    count.
 //! 3. The pull request's timeline shows that review dismissed from the state `approved`.
-//! 4. No request of the person's review comes after that dismissal in the timeline, and their
-//!    review is not requested now. Timeline order decides, never times, so a person who removed
-//!    the request is not asked again for the same dismissal.
+//! 4. Nothing after that dismissal in the timeline answers it, and the person's review is not
+//!    requested now. A later request of their review answers it, so a person who removed the
+//!    request is not asked again for the same dismissal. So does their later approval or change
+//!    request, which the timeline can show although the reviews, read before it, do not.
+//!    Timeline order decides, never times.
 //!
 //! The timeline is read only when somebody passes 2 and is not requested now. A dismissal it does
 //! not show yet asks nobody; the next evaluation decides.
@@ -22,9 +25,11 @@
 //! again at the next evaluation; a failed comment is not posted later, because the timeline then
 //! shows the request as made. Every failure is an entry of [`Asked::entries`] and nothing more.
 
+use std::collections::BTreeMap;
+
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::tracker::{
-    Login, PullDetail, RequestedReviewers, Review, ReviewTimelineEvent, is_bot,
+    Login, PullDetail, RepoRole, RequestedReviewers, Review, ReviewTimelineEvent, is_bot,
 };
 use mintswarm_rules::render::decision::review_again;
 use serde_json::{Value, json};
@@ -35,6 +40,8 @@ use super::pipeline_pull::is_pipeline_pull;
 
 /// The earlier state of a dismissed approval, as the timeline spells it.
 const APPROVED: &str = "approved";
+/// The state of a review that asks for changes, as the timeline spells it.
+const CHANGES_REQUESTED: &str = "changes_requested";
 
 /// What [`run`] did.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -90,8 +97,20 @@ pub fn applies(pull: &PullDetail, bees: &[Login]) -> bool {
     pull.state == "open" && !pull.draft && is_pipeline_pull(pull, bees)
 }
 
-/// [`run`] on its own reads of the reviews and the requested reviewers, made only when the rule
-/// [`applies`] to `pull`.
+/// The deciding reviews that are `DISMISSED`, of people whose review is not requested now.
+fn dismissed<'r>(reviews: &'r [Review], requested: &RequestedReviewers) -> Vec<&'r Review> {
+    deciding(reviews)
+        .into_iter()
+        .map(|index| &reviews[index])
+        .filter(|review| review.state == "DISMISSED")
+        .filter(|review| !review.author_is_bot && !is_bot(&review.author.0, None))
+        .filter(|review| !holds(&requested.users, &review.author))
+        .collect()
+}
+
+/// [`run`] on its own reads of the reviews, the requested reviewers and the role of each person
+/// with a dismissed review who is not requested now, made only when the rule [`applies`] to
+/// `pull`.
 pub async fn read_and_run<T: MergeTracker>(
     tracker: &T,
     pull: &PullDetail,
@@ -108,30 +127,38 @@ pub async fn read_and_run<T: MergeTracker>(
         Ok(requested) => requested,
         Err(error) => return Asked::unread("requested reviewers", &error),
     };
-    run(tracker, pull, &reviews, &requested, bees).await
+    let mut roles = BTreeMap::new();
+    for review in dismissed(&reviews, &requested) {
+        match tracker.read_permission(review.author.clone()).await {
+            Ok(role) => roles.insert(review.author.clone(), role),
+            Err(error) => return Asked::unread("permission", &error),
+        };
+    }
+    run(tracker, pull, &reviews, &requested, &roles, bees).await
 }
 
 /// Asks each person whose approval of `pull` was dismissed to review again, as the module doc
-/// describes, from `reviews`, every review in host order, and `requested`, the reviewers
-/// requested now, with `bees`, the bee's logins.
+/// describes, from `reviews`, every review in host order, `requested`, the reviewers requested
+/// now, and `roles`, each reviewer's role, with `bees`, the bee's logins. A login missing from
+/// `roles` has [`RepoRole::NoAccess`].
 pub async fn run<T: MergeTracker>(
     tracker: &T,
     pull: &PullDetail,
     reviews: &[Review],
     requested: &RequestedReviewers,
+    roles: &BTreeMap<Login, RepoRole>,
     bees: &[Login],
 ) -> Asked {
     let mut asked = Asked::default();
     if !applies(pull, bees) {
         return asked;
     }
-    let dismissed: Vec<&Review> = deciding(reviews)
-        .into_iter()
-        .map(|index| &reviews[index])
-        .filter(|review| review.state == "DISMISSED")
-        .filter(|review| !review.author_is_bot && !is_bot(&review.author.0, None))
-        .filter(|review| !holds(&requested.users, &review.author))
-        .collect();
+    let mut dismissed = dismissed(reviews, requested);
+    dismissed.retain(|review| {
+        roles
+            .get(&review.author)
+            .is_some_and(|role| role.can_write())
+    });
     if dismissed.is_empty() {
         return asked;
     }
@@ -176,7 +203,8 @@ pub async fn run<T: MergeTracker>(
 }
 
 /// The commit that dismissed `review`, itself `None` when no push did, when `timeline` shows the
-/// review dismissed as an approval and no later request of its author; `None` otherwise.
+/// review dismissed as an approval and nothing later that answers it: a request of its author's
+/// review, or their own approval or change request. `None` otherwise.
 fn unanswered_dismissal<'t>(
     timeline: &'t [ReviewTimelineEvent],
     review: &Review,
@@ -194,9 +222,21 @@ fn unanswered_dismissal<'t>(
                 } if *id == review.id && was.eq_ignore_ascii_case(APPROVED) => Some((at, commit)),
                 _ => None,
             })?;
-    let asked_since = timeline[at + 1..].iter().any(|event| {
-        matches!(event, ReviewTimelineEvent::Requested { login }
-            if login.0.eq_ignore_ascii_case(&review.author.0))
+    let answered = timeline[at + 1..].iter().any(|event| {
+        let login = match event {
+            ReviewTimelineEvent::Requested { login } => login,
+            ReviewTimelineEvent::Reviewed { login, state }
+                if [APPROVED, CHANGES_REQUESTED]
+                    .iter()
+                    .any(|answer| state.eq_ignore_ascii_case(answer)) =>
+            {
+                login
+            }
+            ReviewTimelineEvent::Reviewed { .. } | ReviewTimelineEvent::Dismissed { .. } => {
+                return false;
+            }
+        };
+        login.0.eq_ignore_ascii_case(&review.author.0)
     });
-    (!asked_since).then_some(dismissing)
+    (!answered).then_some(dismissing)
 }

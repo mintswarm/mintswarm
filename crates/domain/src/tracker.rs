@@ -1139,13 +1139,22 @@ pub trait ReviewRequests: TrackerBase {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
-/// An event of a pull request's timeline that says whose review was requested or dismissed.
+/// An event of a pull request's timeline that says whose review was requested, submitted or
+/// dismissed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewTimelineEvent {
     /// A person's or bot's review was requested.
     Requested {
         /// Who was asked.
         login: Login,
+    },
+    /// A review was submitted.
+    Reviewed {
+        /// Who reviewed.
+        login: Login,
+        /// The review's state now, not when it was submitted, as the host's timeline spells it,
+        /// such as `approved`, or `dismissed` for one dismissed since.
+        state: String,
     },
     /// A review was dismissed.
     Dismissed {
@@ -1158,7 +1167,8 @@ pub enum ReviewTimelineEvent {
     },
 }
 
-/// Reading which reviews of a pull request were requested and dismissed, in what order.
+/// Reading which reviews of a pull request were requested, submitted and dismissed, in what
+/// order.
 ///
 /// It is not part of [`Tracker`], and the runner never implements it: only the plane asks for a
 /// review again, so a [`Tracker`] bound alone does not give it.
@@ -1172,8 +1182,8 @@ pub enum ReviewTimelineEvent {
 /// }
 /// ```
 pub trait ReviewTimeline: TrackerBase {
-    /// The review requests and dismissals of `pr`, in timeline order. Requests of a team are
-    /// left out.
+    /// The review requests, reviews and dismissals of `pr`, in timeline order. Requests of a team
+    /// and reviews whose author the host no longer names are left out.
     fn read_review_timeline(
         &self,
         pr: PrNumber,

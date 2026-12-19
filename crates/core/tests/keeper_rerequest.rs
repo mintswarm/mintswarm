@@ -79,6 +79,13 @@ fn requested(name: &str) -> ReviewTimelineEvent {
     ReviewTimelineEvent::Requested { login: login(name) }
 }
 
+fn reviewed(name: &str, state: &str) -> ReviewTimelineEvent {
+    ReviewTimelineEvent::Reviewed {
+        login: login(name),
+        state: state.to_owned(),
+    }
+}
+
 /// An open pipeline pull request with its head at `a…`.
 fn pull() -> PullDetail {
     PullDetail {
@@ -450,6 +457,88 @@ async fn a_request_the_person_removed_is_not_made_again() {
         vec![dismissed(1, "approved"), requested("Ada")],
     );
     assert_asks_nobody(&fake).await;
+}
+
+#[tokio::test]
+async fn a_newer_review_the_reviews_read_missed_answers_the_dismissal() {
+    for state in ["approved", "changes_requested"] {
+        let fake = fake(
+            pull(),
+            vec![review(1, ADA, "DISMISSED")],
+            vec![dismissed(1, "approved"), reviewed("Ada", state)],
+        );
+        assert_asks_nobody(&fake).await;
+        assert_eq!(fake.review_timeline_reads(), 1, "{state}");
+    }
+}
+
+#[tokio::test]
+async fn a_review_that_does_not_answer_the_dismissal_leaves_it_to_be_asked() {
+    for timeline in [
+        // Ada's reviews before the dismissal, as GitHub lists them.
+        vec![
+            reviewed(ADA, "approved"),
+            reviewed(ADA, "dismissed"),
+            dismissed(1, "approved"),
+        ],
+        vec![dismissed(1, "approved"), reviewed(ADA, "commented")],
+        vec![dismissed(1, "approved"), reviewed(BOB, "approved")],
+    ] {
+        let fake = fake(pull(), vec![review(1, ADA, "DISMISSED")], timeline);
+        run(&fake).await;
+        assert_eq!(requests(&fake), [ADA]);
+        assert_eq!(explained(&fake), [1]);
+    }
+}
+
+#[tokio::test]
+async fn a_person_without_write_access_is_not_asked() {
+    for branch in ["mintswarm/569-a-change", "mintswarm/no-issue"] {
+        for role in [RepoRole::Triage, RepoRole::Read, RepoRole::NoAccess] {
+            let fake = dismissed_approval(PullDetail {
+                branch: BranchName(branch.to_owned()),
+                ..pull()
+            });
+            fake.set_role(login(ADA), role);
+            assert_asks_nobody(&fake).await;
+            assert_eq!(fake.review_timeline_reads(), 0, "{branch} {role:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_person_without_write_access_does_not_stop_the_other() {
+    for branch in ["mintswarm/569-a-change", "mintswarm/no-issue"] {
+        let fake = fake(
+            PullDetail {
+                branch: BranchName(branch.to_owned()),
+                ..pull()
+            },
+            vec![review(1, ADA, "DISMISSED"), review(2, BOB, "DISMISSED")],
+            vec![dismissed(1, "approved"), dismissed(2, "approved")],
+        );
+        fake.set_role(login(ADA), RepoRole::Read);
+        let evaluation = run(&fake).await;
+        assert_eq!(entries(&evaluation), [json!([BOB, 2, "requested"])]);
+        assert_eq!(requests(&fake), [BOB], "{branch}");
+        assert_eq!(explained(&fake), [2], "{branch}");
+        // Each role is read once: the linked path asks from the roles the merge checks read.
+        assert_eq!(fake.permission_reads(), 2, "{branch}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_role_read_of_an_unlinked_pull_request_asks_nobody() {
+    let fake = dismissed_approval(PullDetail {
+        branch: BranchName("mintswarm/no-issue".to_owned()),
+        ..pull()
+    });
+    fake.fail_permission(login(ADA));
+    let evaluation = run(&fake).await;
+    assert!(!evaluation.retry, "{evaluation:?}");
+    assert_eq!(entries(&evaluation), [json!([null, null, "failed"])]);
+    assert!(requests(&fake).is_empty());
+    assert!(explained(&fake).is_empty());
 }
 
 #[tokio::test]

@@ -80,8 +80,8 @@
 //! [`GitHubReads::read_label_history`] reads an issue's changes of the labels of one pattern, and
 //! [`GitHubReads::read_field_history`] its changes of one single-select issue field (a read-only
 //! GraphQL query), each as [`FieldChange`](mintswarm_domain::field::FieldChange)s in timeline
-//! order, and [`GitHubReads::read_review_timeline`] reads a pull request's review requests and
-//! dismissals as
+//! order, and [`GitHubReads::read_review_timeline`] reads a pull request's review requests,
+//! reviews and dismissals as
 //! [`ReviewTimelineEvent`](mintswarm_domain::tracker::ReviewTimelineEvent)s, in timeline order
 //! too.
 //! [`EditHistoryReads`] reads the edit history of its body or of a comment on it through
