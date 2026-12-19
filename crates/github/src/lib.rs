@@ -25,8 +25,8 @@
 //! [`PullSummary`], which carry no title, body or login, and [`GitHubReads::list_pulls_into`]
 //! those into one base branch. [`GitHubReads::read_timed_check_runs`] reads every check run on a
 //! commit as a [`TimedCheckRun`], with its App's id and slug and when it completed.
-//! [`GitHubReads::list_issue_blockers`] reads the blockers of the open issues of a label or an
-//! author, with who set that label, a hundred issues a page (a read-only GraphQL query), and
+//! [`GitHubReads::list_issue_blockers`] reads the blockers of the open issues that carry a
+//! label, with who set that label, a hundred issues a page (a read-only GraphQL query), and
 //! [`GitHubReads::read_label_setters`] who set the labels of one issue, from its label events.
 //! [`comment_mark`] tells steers and notes from other comments. For the tracker corpus, [`GitHubReads::list_corpus_items`] lists issues
 //! and pull requests since a time, [`GitHubReads::list_corpus_comments`] the repository's

@@ -34,7 +34,7 @@
 //!    base branch's current tip over the changed files), each approver's role, and the check runs,
 //!    the check suites and the statuses at the head, through the reader [`read`] shares. Only the
 //!    base config is kept from the
-//!    caller (the repository, the base branch, its required CI checks and the
+//!    caller (the repository, the base branch, its required CI checks, `tracker.ingest` and the
 //!    `approve_pr` and `merge` rows) with the caller's `same_shape`. [`evaluate`] runs again on those fresh facts; its
 //!    reasons, and [`Reason::ChangedDuringChecks`] when a field of the pull request the land
 //!    operation compares changed or the base branch's tip is no longer [`Request::base_rev`], are
