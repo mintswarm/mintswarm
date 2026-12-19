@@ -38,8 +38,8 @@ Every `complete` plan the plan stage returns, `--widened` revisions included, fi
 1. **Post the TL;DR.** Once the plan artifact is published, post one comment on the implementation issue through `bot-gh.sh` (`-F body=@<file>`). This is done in every mode and for every plan that leaves the review rounds, revisions included; a revision published during the rounds gets no TL;DR comment. The comment holds a heading line naming the plan's TL;DR, the section's bullets unchanged, and the full `html_url` GitHub returned for the plan artifact. The section is the lines after the plan's first `## TL;DR` line up to the next line starting with `## `. It is usable only when all of these hold (rule 11 of `.mintswarm/stages/plan.md`):
    - the `## TL;DR` line comes right after the title and summary line, before any other `## ` heading;
    - ignoring blank lines, it has three to six lines, and each starts with `- `; anything else, such as prose, an indented continuation line, a nested bullet, a heading or a fence line, makes it unusable, and nothing is dropped or repaired;
-   - every line has an even number of backticks, which pair up into inline code spans;
-   - outside those code spans, no line holds `@`, `<`, `>`, `](`, a bare GitHub reference (`#` followed by a digit, `owner/repo#N`, `GH-` followed by a digit) or a run of 40 hexadecimal characters; text inside a code span is exempt from these checks;
+   - every line has an even number of backticks, none doubled or after a backslash, which pair up into inline code spans;
+   - outside those code spans, no line holds `@`, `<`, `>`, `](`, `][`, `]:`, a backslash before a punctuation character, an HTML entity, a bare GitHub reference (`#` followed by a digit, `owner/repo#N`, `GH-` followed by a digit) or a run of 40 hexadecimal characters; text inside a code span is exempt from these checks;
    - no line holds a URL (`://` or `www.`), inside a code span or not.
 
    Otherwise the comment says instead that the plan has no usable TL;DR and links only the plan artifact; the plan's text is then not posted.

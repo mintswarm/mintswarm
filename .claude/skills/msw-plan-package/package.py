@@ -184,10 +184,7 @@ FENCE_LIKE = re.compile(r"(?:[ \t>]|[-*+][ \t]|[0-9]{1,9}[.)][ \t])*(?:`{3}|~{3}
 # A code span that is one beyond doubt, wherever the text stands.
 CODE_SPAN = re.compile(r"(?m)(?:^|(?<=[ \t]))`[^`|\n]+`")
 
-# A comment closed where both Markdown and a browser close it: `<!-->` and `--!>` end one early.
-COMMENT = re.compile(r"<!--(?!-?>)(?:(?!--!?>).)*-->")
-
-# A tag, a declaration or an instruction, but not a link in angle brackets such as <https://a.b>.
+# A tag, a comment, a declaration or an instruction, but not a link in angle brackets such as <https://a.b>.
 HTML = re.compile(r"<(?![a-z][a-z0-9+.-]{1,31}:[^\s<>]*>)[a-z/!?][a-z0-9]*", re.I)
 
 
@@ -215,9 +212,9 @@ def raw_problem(text: str):
     """What in the session's own Markdown could end a fold early or hide the text after it, or None.
 
     It refuses a fence that is not closed or not at the start of its line, a `details` tag, a comment
-    that does not close on the line it opens on and, outside fences, any other HTML, since an
-    element, a quoted attribute or a declaration left open takes in what follows. A link in angle
-    brackets is no HTML. A one-backtick code span on one line may name any of these, but only in a
+    that does not close on the line it opens on and, outside fences, any HTML at all, closed comments
+    included, since an element, a quoted attribute or a declaration left open takes in what follows,
+    and a `<!--` may open no comment. A link in angle brackets is no HTML. A one-backtick code span on one line may name any of these, but only in a
     text with no other backtick and no `<`, since anything else can pair with the span's backticks
     and leave what it holds live."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -234,7 +231,7 @@ def raw_problem(text: str):
             if "-->" not in line[opener.end() :]:
                 return "a comment <!-- that does not close on its own line"
     for line in outside:
-        found = HTML.search(COMMENT.sub("", line))
+        found = HTML.search(line)
         if found:
             return f"HTML, at {found.group(0)}"
     return None

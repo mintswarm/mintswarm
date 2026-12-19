@@ -143,6 +143,7 @@ import importlib.util
 import io
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -3444,7 +3445,7 @@ def test_package_text():
         ("a tag in a code span", "Put it in a `</details>` block."),
         ("a comment in a code span", "`<!--` opens a comment."),
         ("a closed fence", "a\n\n```sh\nb\n```\nc"),
-        ("a comment on one line", "a <!-- b --> c"),
+        ("a closed comment in a closed fence", "```\n<!-- a -->\n```"),
         ("CRLF line ends", "```\r\na\r\n```\r\n"),
         ("other tags in a code span", "Not `<pre>` nor `<?x`."),
         ("other tags in a closed fence", "```rust\nVec<T> <pre>\n```"),
@@ -3479,14 +3480,40 @@ def test_package_text():
         ("an open CDATA section", "<![CDATA[", html),
         ("an open declaration", "<!DOCTYPE x", html),
         ("an open quoted attribute", '<div title="', html),
-        ("a tag after a closed comment", "<!-- a --><pre>", html),
-        ("a tag after a comment that ends at once", "<!--> <pre> -->", html),
-        ("a tag after a comment that a browser ends early", "<!-- a --!> <pre> -->", html),
+        ("a comment on one line", "a <!-- b --> c", html),
+        ("a tag after an opener in a code span", "Not `<!-- a` but <table> -->", html),
+        ("a tag after an escaped opener", "\\<!-- <table> -->", html),
         ("a tag after a closed fence", "```\na\n```\n<pre>", html),
         ("a tag in a span after a bracket", "(`<pre>`)", html),
     ):
         found = package.raw_problem(text) or "nothing"
         check(f"raw_problem refuses {name}", want in found, found)
+    draw = random.Random(2062)
+    pieces = [" `<b>`", "`", "``", "\\", "<!--", "-->", "<table>", "</b", "<?", " ", " ", "x", "\n", "\n\nx "]
+    texts = ["x " + "".join(draw.choices(pieces, k=draw.randint(1, 9))) for _ in range(20000)]
+    accepted = [text for text in texts if package.raw_problem(text) is None]
+    live = [text for text in accepted if live_html(text)]
+    check("raw_problem accepts no random text with live HTML", not live, repr(live[:5]))
+    spans = sum("<" in text for text in accepted)
+    check("raw_problem accepts some random texts that name HTML in a code span", spans > 100, str(spans))
+
+
+def live_html(text: str) -> bool:
+    """Whether a text without fences holds HTML that Markdown leaves live, read as Markdown does:
+    paragraph by paragraph, an escape first, then a code span between two equal runs of backticks."""
+    for paragraph in text.split("\n\n"):
+        at = 0
+        while at < len(paragraph):
+            run = re.compile("`*").match(paragraph, at).group(0)
+            if run:
+                at += len(run)
+                close = re.compile(f"(?<!`){run}(?!`)").search(paragraph, at)
+                at = close.end() if close else at
+            elif re.compile(r"<[a-z/!?]", re.I).match(paragraph, at):
+                return True
+            else:
+                at += 2 if paragraph[at] == "\\" else 1
+    return False
 
 
 FOLD = re.compile(r"<details><summary>([^\n]*)</summary>\n\n(.*?)\n</details>", re.S)
@@ -3511,7 +3538,7 @@ def render_package(tmp: Path, kind: str, data: dict) -> subprocess.CompletedProc
         "template",
         "render",
         "--definitions",
-        str(PACKAGE_TEMPLATES.parents[2]),
+        str(definitions(tmp)),
         "--strict",
     ]
     argv += [
@@ -4991,10 +5018,12 @@ def test_readme_checks():
 
 
 def definitions(tmp: Path) -> Path:
-    """A definitions directory holding only the check templates, so the render reads nothing else."""
+    """A definitions directory holding only the check and package templates, which the gates cover: a
+    render parses every template of its directory."""
     root = tmp / "definitions"
     if not root.exists():
-        shutil.copytree(CHECK_TEMPLATES, root / "pipelines" / "templates" / "checks")
+        for templates in (CHECK_TEMPLATES, PACKAGE_TEMPLATES):
+            shutil.copytree(templates, root / "pipelines" / "templates" / templates.name)
     return root
 
 
