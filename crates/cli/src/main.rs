@@ -1,20 +1,24 @@
-//! `mintswarm`, the client people run to read the factory through the Control API.
+//! `mintswarm`, the client people run to read the factory and file tickets through the Control
+//! API.
 //!
-//! Each command makes one `mintswarm.control.v1.ObserveService` call over gRPC to the plane's
-//! API listener, whose address comes from the CLI's own config (see [`config`]), and prints the
-//! answer on stdout as ProtoJSON with default values written. A failure prints one line on
-//! stderr and exits with its class's code (see [`error`]).
+//! Each command makes one `mintswarm.control.v1.ObserveService` or
+//! `mintswarm.control.v1.IntakeService` call over gRPC to the plane's API listener, whose
+//! address comes from the CLI's own config (see [`config`]), and prints the answer on stdout as
+//! ProtoJSON with default values written. A failure prints one line on stderr and exits with
+//! its class's code (see [`error`]). The `tickets` commands draft, check, search for and file
+//! tickets (see [`tickets`]).
 
 mod commands;
 mod config;
 mod error;
+mod tickets;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
-/// Read the mintswarm factory through the Control API
+/// Read the mintswarm factory and file tickets through the Control API
 #[derive(Debug, Parser)]
 #[command(name = "mintswarm", version, arg_required_else_help = true)]
 struct Cli {
@@ -47,6 +51,9 @@ enum Command {
     /// A project's stage runs
     #[command(subcommand)]
     Runs(Runs),
+    /// Draft, check, search for and file tickets
+    #[command(subcommand)]
+    Tickets(Box<Tickets>),
 }
 
 /// `projects` verbs.
@@ -121,6 +128,119 @@ enum Runs {
         #[command(flatten)]
         page: Page,
     },
+}
+
+/// `tickets` verbs.
+#[derive(Debug, Subcommand)]
+enum Tickets {
+    /// Create a ticket draft, or with --draft and --etag replace a draft's whole content: a
+    /// flag left out clears its field (DraftTicket)
+    Draft {
+        /// The draft to update, its full name projects/{project}/ticketDrafts/{draft}
+        #[arg(long, value_name = "NAME", requires = "etag")]
+        draft: Option<String>,
+        /// The draft's current etag, for an update
+        #[arg(long, value_name = "E", requires = "draft")]
+        etag: Option<String>,
+        #[command(flatten)]
+        content: Content,
+        #[command(flatten)]
+        identity: Identity,
+    },
+    /// Check a draft and show its findings and state (ValidateTicket)
+    Validate {
+        /// The draft's full name, projects/{project}/ticketDrafts/{draft}
+        name: String,
+    },
+    /// Search the project's tickets by title (SearchTickets)
+    Search {
+        /// The text to search the titles for
+        query: Option<String>,
+        /// Only tickets of this kind; repeat for any of several
+        #[arg(long = "kind", value_name = "KIND", value_enum)]
+        kinds: Vec<TicketKind>,
+        /// Only tickets in this lifecycle state; repeat for any of several
+        #[arg(long = "state", value_name = "STATE")]
+        states: Vec<String>,
+        /// Only open tickets (alone: true), or only closed ones (=false)
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        open: Option<bool>,
+        /// Only tickets of this component; repeat for any of several
+        #[arg(long = "component", value_name = "COMPONENT")]
+        components: Vec<String>,
+        #[command(flatten)]
+        page: Page,
+    },
+    /// File a draft as a ticket and show it with its issue number (SubmitTicket)
+    Submit {
+        /// The draft's full name, projects/{project}/ticketDrafts/{draft}
+        name: String,
+        /// The draft's current etag
+        #[arg(long, value_name = "E")]
+        etag: String,
+        #[command(flatten)]
+        identity: Identity,
+    },
+}
+
+/// A ticket's kind, as `tickets search --kind` takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum TicketKind {
+    Design,
+    Plan,
+    Implementation,
+    Goal,
+    Idea,
+}
+
+/// A draft's content; an update sends it whole, so a flag left out clears its field.
+#[derive(Debug, Args)]
+struct Content {
+    /// The ticket's kind
+    #[arg(long, value_name = "KIND")]
+    kind: Option<String>,
+    /// The ticket's title
+    #[arg(long, value_name = "TEXT")]
+    title: Option<String>,
+    /// The problem the ticket solves
+    #[arg(long, value_name = "TEXT")]
+    problem: Option<String>,
+    /// The suggested approach
+    #[arg(long, value_name = "TEXT")]
+    suggested_approach: Option<String>,
+    /// What the ticket leaves out
+    #[arg(long, value_name = "TEXT")]
+    non_goals: Option<String>,
+    /// An acceptance criterion; repeat for each
+    #[arg(long = "criterion", value_name = "TEXT")]
+    criteria: Vec<String>,
+    /// A component the ticket touches; repeat for each
+    #[arg(long = "component", value_name = "COMPONENT")]
+    components: Vec<String>,
+    /// The issue number of the ticket's parent
+    #[arg(long, value_name = "N")]
+    parent_issue: Option<u64>,
+    /// The issue number of a ticket this one waits on; repeat for each
+    #[arg(long = "blocked-by", value_name = "N")]
+    blocked_by: Vec<u64>,
+    /// A label for the ticket; repeat for each
+    #[arg(long = "label", value_name = "LABEL")]
+    labels: Vec<String>,
+    /// Give the ticket the mintswarm label, so the factory takes it in
+    #[arg(long)]
+    mintswarm_label: bool,
+}
+
+/// The identity a write sends; a retry of a failed write passes the ids it printed, so the
+/// plane replays or resumes it.
+#[derive(Debug, Args)]
+struct Identity {
+    /// The session the write is sent under: a fresh UUIDv7 when unset
+    #[arg(long, value_name = "UUID")]
+    session: Option<uuid::Uuid>,
+    /// The write's request id: a fresh UUIDv7 when unset
+    #[arg(long, value_name = "UUID")]
+    request_id: Option<uuid::Uuid>,
 }
 
 /// The paging flags every list takes; one call returns one page.
