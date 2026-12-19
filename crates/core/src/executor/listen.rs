@@ -1,8 +1,9 @@
 //! The wakeups of the plane's loops: a connection of its own that runs `LISTEN` on one channel.
-//! The executor, the assigner and the runner link listen on [`QUEUE_CHANNEL`], which every
-//! locking transaction of the queue notifies before it commits (A3 of #753), and the job-log
-//! follower on the job log's [`CHANNEL`](crate::job_log::CHANNEL). Polling is the fallback: a
-//! lost notification only delays a pass until the next poll.
+//! The executor, the assigner and the runner link listen on [`QUEUE_CHANNEL`], which a locking
+//! transaction of the queue notifies before it commits (A3 of #753), unless it is a take that
+//! granted nothing; the job-log follower listens on the job log's
+//! [`CHANNEL`](crate::job_log::CHANNEL). Polling is the fallback: a lost notification only
+//! delays a pass until the next poll.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,8 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio_postgres::{AsyncMessage, Config, NoTls};
 
-/// The channel the job queue's locking transactions notify.
+/// The channel the job queue's locking transactions notify when they commit, all but a take that
+/// granted nothing.
 pub const QUEUE_CHANNEL: &str = "msw_jobs";
 
 /// Listens for `channel`, a plain lower-case identifier, on the database of `config` and wakes

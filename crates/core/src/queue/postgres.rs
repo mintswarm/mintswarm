@@ -1061,6 +1061,9 @@ impl PgJobQueue {
     /// admitted phase-2 entry to its level in the project's stride schedule, saved in the same
     /// transaction. A take that admits no entry leaves the schedule as stored. The grants come
     /// back in claim order. A plane take goes by priority, then age in the open list.
+    ///
+    /// A take that grants nothing, whatever the reason, commits without `NOTIFY msw_jobs`: the
+    /// `phase2_ready_at` stamps it wrote stay, and it wakes no listener, its own caller included.
     pub async fn take_unless_revoked(
         &self,
         filter: TakeFilter,
@@ -1103,7 +1106,7 @@ impl PgJobQueue {
         let limit = i64::from(filter.limit);
         let lease = seconds(lease);
         let rows = self
-            .locked(async |tx| {
+            .locked_take(async |tx| {
                 if let Some(runner) = &runner {
                     let registered = tx.query(sql::SHARE_RUNNER, &[runner]).await?;
                     let Some(row) = registered.first() else {
@@ -1159,6 +1162,38 @@ impl PgJobQueue {
             });
         }
         Ok(Some(taken.into_iter().map(|(_, taken)| taken).collect()))
+    }
+
+    /// How long until the next job a plane take of `kinds` under `retries` could grant is due:
+    /// zero when one is due already, `None` when only another change of the queue can make one
+    /// ready. It is read without the lock, and both ends are the Postgres clock's. No
+    /// notification is sent when a `not_before` passes, so a caller waiting for work sleeps no
+    /// longer than this.
+    pub async fn next_plane_due(
+        &self,
+        kinds: &[Kind],
+        retries: &RetrySettings,
+    ) -> Result<Option<Duration>, PgJobQueueError> {
+        let selected = kinds
+            .iter()
+            .map(|kind| rows::kind_name(*kind).map(str::to_owned))
+            .collect::<Result<Vec<String>, _>>()?;
+        let (overridden, maxima, default) = overrides(retries)?;
+        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
+        let statement = object
+            .prepare_cached(sql::NEXT_PLANE_DUE)
+            .await
+            .map_err(pg)?;
+        let row = object
+            .query_one(&statement, &[&default, &overridden, &maxima, &selected])
+            .await
+            .map_err(pg)?;
+        get::<Option<f64>>(&row, 0)?
+            .map(|due| {
+                Duration::try_from_secs_f64(due.max(0.0))
+                    .map_err(|_| PgJobQueueError::OutOfRange(format!("a job due in {due} s")))
+            })
+            .transpose()
     }
 
     /// The settings of `project`: its own, or the defaults.
@@ -1307,6 +1342,22 @@ impl PgJobQueue {
         let tx = LockedTx::begin(&self.pool, &self.bounds).await?;
         let result = body(&tx).await;
         tx.finish(result).await
+    }
+
+    /// Runs a take's `body` as [`PgJobQueue::locked`] does, except that a body that granted no
+    /// row commits without the notification.
+    async fn locked_take(
+        &self,
+        body: impl AsyncFnOnce(&LockedTx) -> Result<Option<Vec<tokio_postgres::Row>>, PgJobQueueError>,
+    ) -> Result<Option<Vec<tokio_postgres::Row>>, PgJobQueueError> {
+        let tx = LockedTx::begin(&self.pool, &self.bounds).await?;
+        match body(&tx).await {
+            Ok(rows) if rows.as_ref().is_none_or(Vec::is_empty) => {
+                tx.commit_quiet().await?;
+                Ok(rows)
+            }
+            result => tx.finish(result).await,
+        }
     }
 }
 
