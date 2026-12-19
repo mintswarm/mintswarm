@@ -48,7 +48,7 @@ exp/3-claude-headless-interrupt
 - Keep branches short-lived: aim to merge within a few days. Large work lands in steps behind a disabled code path or config flag, not on a long-running branch.
 - Rebase on `master` to pick up changes; do not merge `master` into your branch.
 - Force-push your own topic branch freely (`--force-with-lease`); never anyone else's.
-- `exp/*` branches hold spikes. They never merge: the findings go to the spike's issue, and what they settle goes into `docs/architecture/` through a normal PR.
+- `exp/*` branches hold spikes that are thrown away. They never merge: the findings go to the spike's issue, and what they settle goes into `docs/architecture/` through a normal PR. Experimental code worth keeping lands in [`experiments/`](experiments/README.md) instead, through a PR that touches nothing else and needs no person's approval. Production code never depends on it.
 
 ### Reserved prefix
 
