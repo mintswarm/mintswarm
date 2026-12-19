@@ -10,10 +10,11 @@
 //! [`SWEEP_PRIORITY`], below every other plane job, and a triggered planner that merges into one
 //! raises it. One run plans:
 //!
-//! - **The issues.** It lists the tracker repository's trusted issues through a [`Listing`], a
-//!   hundred a request, in the order [`queries`] gives: every one, open or closed, without a
-//!   checkpoint, and the open ones plus every one updated since with one. One more batched query
-//!   per trusted label or author reads the open ones' blockers ([`BlockersListing`]). It then
+//! - **The issues.** It lists the tracker repository's trusted issues through a
+//!   [`Listing`](crate::tracker::Listing), a hundred a request, in the order [`queries`] gives:
+//!   every one, open or closed, without a checkpoint, and the open ones plus every one updated
+//!   since with one. One more batched query per trusted label or author reads the open ones'
+//!   blockers ([`BlockersListing`]). It then
 //!   reads the repository's full rows and [`compare`]s: an issue gets jobs only when its row
 //!   differs, when a rule asks for a check, or when it was updated since the last sweep's
 //!   listing. They are the pair, its `reconcile` and the `evaluate` it blocks, or one of the

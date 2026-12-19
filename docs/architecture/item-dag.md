@@ -178,7 +178,7 @@ The sweep is a project's periodic reconciliation pass: the DAG's first fill on a
 
 An attempt fails, to be tried again, while the project's settings have not loaded, and when the tracker repository's rows cannot be read.
 
-Exhausted `sweep` and `sweep_commit` jobs re-open `PENDING_RETRY` later, as `reconcile`'s do. A cancelled or refused `reconcile`, `reconcile_pull` or `evaluate` holds the checkpoint back until a person decides on it.
+Exhausted `sweep` and `sweep_commit` jobs re-open `PENDING_RETRY` later, as `reconcile`'s do. A cancelled or refused `reconcile`, `reconcile_pull` or `evaluate` that a run plans again keeps that run from being clean, until a person decides on it.
 
 ### The sweep's rules
 
