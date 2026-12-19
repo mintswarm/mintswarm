@@ -11,7 +11,7 @@ It checks, with no network and no credential:
   `duplicate` or `contradicts` row, with or without its question;
 - the experimental exemption: the plans `preconditions.py plan --experimental` passes on their
   paths alone and those it still refuses; `preconditions.py experimental`'s `plan-exemption-lost`;
-  the exemption's line in `judged-plan.sh`'s approval record, beside an unchanged ruling line; and
+  the exemption's line in `judged-plan.sh`'s approval record, beside its stable line; and
   `landing-pre.sh`, which refuses when the diff of a wholly experimental plan leaves the folders,
   also once the work branch no longer lists them, and goes on once `judged-plan.sh` has approved
   a revised plan, whose copy replaces the held one;
@@ -1967,6 +1967,11 @@ BAD_DECIDED_LINES = (
     '<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":false} -->',
     # Another ruling than the marker's.
     '<!-- mintswarm: decided {"ruling":"rejected","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null} -->',
+    # Another key: a plain one, and values the JSON parsers do not agree on.
+    r'<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null,"note":"x"} -->',
+    r'<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null,"note":NaN} -->',
+    r'<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null,"note":1e999} -->',
+    r'<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null,"note":"\ud800"} -->',
 )
 
 # Two records posted before records carried the stable line, as the tracker holds them: the plan
@@ -2068,6 +2073,8 @@ def test_record_approval(tmp: Path):
         *((f"the bad stable line {line[len(DECIDED_OPEN):]!r} above a valid sentence",
            with_line(decision_body("plan", "approved", answer), line), "keeper", 1)
           for line in BAD_DECIDED_LINES for answer in (None, 71)),
+        ("a lone surrogate in the stable line's approver",
+         with_line(decision_body("plan", "approved", 71), decided_line("approved", "\ud800")), "keeper", 1),
         *((f"the policy {policy} with a {ruling} ruling above a valid sentence",
            with_line(decision_body("plan", ruling, 71), decided_line(ruling, "keeper", policy)), "keeper", 1)
           for policy, ruling in (("judged-80", "rejected"), ("another", "approved"), ("another", "rejected"))),
@@ -2128,15 +2135,16 @@ def test_decided_line(tmp: Path):
           ok and json.loads(inner)["by"] == hostile, repr(done.stdout))  # fmt: skip
 
 
-def posted_decision(log: str) -> dict:
-    """The stable line of the approval record in a stub log, when it stands right after the steer
-    line and its time is the sentence's; None otherwise."""
+def posted_judged(log: str) -> bool:
+    """Whether the approval record in a stub log holds, right after its steer line, the stable line
+    of the keeper's judged-80 approval. The sentence under it is not read."""
     lines = log.splitlines()
     at = next((i for i, line in enumerate(lines) if line.endswith(" approved -->")), None)
     if at is None or lines[at + 1] != "<!-- mintswarm: steer -->" or not lines[at + 2].startswith(DECIDED_OPEN):
-        return None
+        return False
     data = json.loads(lines[at + 2][len(DECIDED_OPEN) : -len(" -->")])
-    return data if f"at `{data['at']}`" in lines[at + 3] else None
+    timed = re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", data.pop("at"))
+    return bool(timed) and data == {"ruling": "approved", "by": "keeper", "policy": "judged-80"}
 
 
 def test_landing_pre_reads_the_record(tmp: Path):
@@ -2153,6 +2161,8 @@ def test_landing_pre_reads_the_record(tmp: Path):
         f"keeper=keeper issue=1\n{statement}\nprintf '%s\\n' \"$approval\""
     )
     record = RECORD.read_text()
+    placed = with_line(decision_body("plan", "approved", 71), decided_line("approved", "someone"))
+    huge = placed.replace("answer 71 ", f"answer {'9' * 23} ")
     judged = with_line(
         decision_body("plan", "approved", None, "keeper"), decided_line("approved", "keeper", "judged-80")
     )
@@ -2164,6 +2174,10 @@ def test_landing_pre_reads_the_record(tmp: Path):
         ("the keeper from a reworded judged record", reworded(judged), "keeper"),
         ("the approver of a stored record without the stable line", STORED_PLAN, "zmij"),
         ("the sentence's approver when the line stands only in a note", noted, "owner"),
+        ("the sentence's approver under an answer marker of 0", placed.replace("answer 71 ", "answer 0 "), "owner"),
+        ("the line under an answer marker longer than 64 bits", huge, "someone"),
+        *((f"the line after {space!r}", placed.replace(DECIDED_OPEN, space + DECIDED_OPEN), "someone")
+          for space in ("\u00a0", "\u0085", "\x1c")),
         *((f"no approver from the bad stable line {line[len(DECIDED_OPEN):]!r}",
            with_line(decision_body("plan", "approved", answer), line), "")
           for line in BAD_DECIDED_LINES for answer in (None, 71)),
@@ -2862,20 +2876,13 @@ def test_judged_plan_facts(tmp: Path):
         want += ["--url", "https://example.invalid/record", "--time", "2026-12-03T11:00:00Z"]
         want += ["--actor-kind", "delegated", "--actor", "keeper", "--verdict", "approved"]
         ok = facts(stub) == [want] and log.endswith("state 1 plan approved\nstate 1 implementing\n")
-        line = posted_decision(log)
-        ok = ok and line is not None and (line["ruling"], line["by"], line["policy"]) == (
-            "approved", "keeper", "judged-80")  # fmt: skip
+        ok = ok and posted_judged(log)
         if fail == "0":
             ok = ok and done.returncode == 0
         else:
             ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
         check(f"judged-plan {name}", ok,
               f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
-
-
-RULING = re.compile(
-    r"^\*\*Plan approved\*\* by `keeper` at `[^`]+` under the maintainer's standing judged-80 policy\.$", re.M
-)
 
 
 def test_experimental_exemption(tmp: Path):
@@ -2917,7 +2924,7 @@ def test_experimental_exemption(tmp: Path):
     done, log = judged(inside, low)
     ok = done.returncode == 0 and log.endswith("state 1 plan approved\nstate 1 implementing\n")
     line = [x for x in log.splitlines() if "xperimental exemption" in x and not x.startswith("pipeline-state")]
-    ok = ok and len(RULING.findall(log)) == 1 and len(line) == 1 and line[0].startswith("- Experimental exemption: ")
+    ok = ok and posted_judged(log) and len(line) == 1 and line[0].startswith("- Experimental exemption: ")
     check("judged-plan approves an exempt plan and names the exemption on a line of its own", ok,
           f"exit {done.returncode}, {log[-600:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
     check("judged-plan keeps no held copy where the job has none", not held.exists())
@@ -3022,9 +3029,7 @@ def test_judged_decomposition_facts(tmp: Path):
             ok = ok and posted.startswith(package_head("decomposition", ("decomposition", "analysis")))
             ok = ok and f"- Decomposition sha256: {STUB_SHA}\n" in log
             ok = ok and "MSW_TOKEN" not in log
-            line = posted_decision(log)
-            ok = ok and line is not None and (line["ruling"], line["by"], line["policy"]) == (
-                "approved", "keeper", "judged-80")  # fmt: skip
+            ok = ok and posted_judged(log)
             ok = ok and f"as-keeper msw-state.py verdict set 1 decomp likely-safe --base {base}\n" in log
             ok = ok and "server release --repo example/repo 1 decomposition\n" in log
         else:

@@ -293,19 +293,19 @@ pub enum Decided {
 /// CRLF becomes LF and each line is stripped. The line is looked for on line three, or on line
 /// four when line three is an answer marker, and nowhere else, so a copy in a note never counts.
 /// A line that opens as one is unusable unless it closes as a marker line, holds one JSON object
-/// whose `ruling`, `by` and `at` are strings that are not empty and whose `policy` is `null` or
-/// such a string, and names the marker's ruling. A missing `policy` is unusable too: only an
-/// explicit `null` means a person.
+/// with the keys `ruling`, `by`, `at` and `policy` and no other, the first three strings that are
+/// not empty and `policy` `null` or such a string, and names the marker's ruling. A missing
+/// `policy` is unusable too: only an explicit `null` means a person.
 pub fn decision_line(body: &str) -> Decided {
-    let Some(Marker::Decision { ruling, answer, .. }) = read(body) else {
+    let Some(Marker::Decision { ruling, .. }) = read(body) else {
         return Decided::Absent;
     };
     let text = body.replace("\r\n", "\n");
-    let place = if answer.is_some() { 3 } else { 2 };
-    let Some(rest) = text
-        .split('\n')
-        .nth(place)
-        .and_then(|line| py_strip(line).strip_prefix(MARKER_OPEN))
+    let mut lines = text.split('\n').skip(2).map(py_strip).peekable();
+    lines.next_if(|line| is_answer_line(line));
+    let Some(rest) = lines
+        .next()
+        .and_then(|line| line.strip_prefix(MARKER_OPEN))
         .and_then(|rest| rest.strip_prefix(DECIDED))
     else {
         return Decided::Absent;
@@ -316,10 +316,22 @@ pub fn decision_line(body: &str) -> Decided {
         .map_or(Decided::Unusable, Decided::Read)
 }
 
+/// Whether a stripped `line` is an answer marker for a positive id of any length. The session's
+/// shell readers find the stable line by the same form.
+fn is_answer_line(line: &str) -> bool {
+    marker_text(line)
+        .and_then(|text| text.strip_prefix(ANSWER))
+        .is_some_and(|id| {
+            id.bytes().all(|c| c.is_ascii_digit()) && !id.is_empty() && !id.starts_with('0')
+        })
+}
+
 /// The decision a stable line's JSON `text` holds, or nothing when it does not read. Each key is
-/// checked by hand, since a derived reader would take a missing `policy` for `null`.
+/// checked by hand, since a derived reader would take a missing `policy` for `null`. Another key
+/// is refused: the readers' JSON parsers differ on odd values, so none may hide under one.
 fn decision_object(text: &str) -> Option<DecisionLine> {
     let value: Value = serde_json::from_str(text).ok()?;
+    let value = value.as_object().filter(|keys| keys.len() == 4)?;
     let filled = |value: &Value| {
         value
             .as_str()

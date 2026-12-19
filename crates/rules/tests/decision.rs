@@ -114,21 +114,15 @@ fn package_line(body: &str) -> Option<&str> {
     body.lines().find(|line| line.starts_with("- Package: "))
 }
 
-/// `body` with its ruling sentence, the line that opens with `**`, reworded.
+/// `body` with its ruling sentence, the first line after its marker lines that is not blank,
+/// reworded.
 fn reworded(body: &str) -> String {
-    let mut found = 0;
-    let lines: Vec<&str> = body
-        .split('\n')
-        .map(|line| {
-            if line.starts_with("**") {
-                found += 1;
-                "Someone settled this; see below."
-            } else {
-                line
-            }
-        })
-        .collect();
-    assert_eq!(found, 1, "{body}");
+    let mut lines: Vec<&str> = body.split('\n').collect();
+    let sentence = lines
+        .iter()
+        .position(|line| !line.is_empty() && !line.starts_with("<!-- mintswarm: "))
+        .expect("a ruling sentence");
+    lines[sentence] = "Someone settled this; see below.";
     lines.join("\n")
 }
 
@@ -271,8 +265,8 @@ fn a_record_reads_back_who_decided_and_when() {
         assert_eq!(decided_by(&body), decided);
         assert_eq!(decided_by(&body.replace('\n', "\r\n")), decided);
         assert_eq!(decided_by(&reworded(&body)), decided);
-        // Without its line the record is read by its sentence, as one posted before the line was.
-        let old = without_line(&body);
+        // A record posted before records carried the line is read by its sentence.
+        let old = old_record(ruling, answer);
         assert_eq!(decision_line(&old), Decided::Absent);
         assert_eq!(decided_by(&old), decided);
         assert_eq!(decided_by(&old.replace('\n', "\r\n")), decided);
@@ -294,14 +288,19 @@ fn by_zmij(ruling: Ruling, policy: Option<&str>) -> Decided {
     })
 }
 
-/// `body` without its stable line, as it was posted before records carried it.
-fn without_line(body: &str) -> String {
-    let kept: String = body
-        .split_inclusive('\n')
-        .filter(|line| !line.starts_with(DECIDED_OPEN))
-        .collect();
-    assert_ne!(kept, body);
-    kept
+/// A plan record by `zmij` as it was posted before records carried the stable line: a fixed copy of
+/// the old wording, which a change to what [`record`] renders leaves alone.
+fn old_record(ruling: Ruling, answer: Option<u64>) -> String {
+    let word = ruling.word();
+    let answer = answer.map_or_else(String::new, |id| {
+        format!("<!-- mintswarm: answer {id} -->\n")
+    });
+    format!(
+        "<!-- mintswarm: plan {word} -->\n{STEER}\n{answer}\n\
+         **Plan {word}** by `zmij` at `2026-11-26T10:00:00Z`.\n\n\
+         - Package: https://github.com/o/r/issues/5#issuecomment-77\n\
+         - Plan sha256: {SHA256}\n\nNote: none.\n"
+    )
 }
 
 /// `body` with its stable line replaced by `line`.
@@ -345,7 +344,7 @@ fn every_record_carries_its_stable_line() {
 /// The lines that open as a stable line of an approval and do not read. The session's self-test
 /// runs the same lines through its two readers (`BAD_DECIDED_LINES` in
 /// `.claude/skills/msw-judged-land/selftest.py`).
-const BAD_LINES: [&str; 12] = [
+const BAD_LINES: [&str; 16] = [
     // Broken JSON, an array, and no closing.
     r#"<!-- mintswarm: decided {"ruling":"approved","by":"zmij" -->"#,
     r#"<!-- mintswarm: decided ["approved","zmij","2026-11-26T10:00:00Z",null] -->"#,
@@ -362,6 +361,11 @@ const BAD_LINES: [&str; 12] = [
     r#"<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":false} -->"#,
     // Another ruling than the marker's.
     r#"<!-- mintswarm: decided {"ruling":"rejected","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null} -->"#,
+    // Another key: a plain one, and values the JSON parsers do not agree on.
+    r#"<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null,"note":"x"} -->"#,
+    r#"<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null,"note":NaN} -->"#,
+    r#"<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null,"note":1e999} -->"#,
+    r#"<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null,"note":"\ud800"} -->"#,
 ];
 
 #[test]
@@ -405,12 +409,7 @@ fn a_line_outside_its_place_is_absent() {
     .line();
     let noted = decision_record(PackageKind::Plan, Ruling::Approved, Some(7), &other);
     assert_eq!(decision_line(&noted), by_zmij(Ruling::Approved, None));
-    let old = without_line(&decision_record(
-        PackageKind::Plan,
-        Ruling::Approved,
-        Some(7),
-        "",
-    ));
+    let old = old_record(Ruling::Approved, Some(7));
     for body in [
         format!("{old}{other}"),
         old.replacen("\n\n", &format!("\n\n{other}"), 1),
@@ -422,6 +421,26 @@ fn a_line_outside_its_place_is_absent() {
         );
     }
     assert_eq!(decision_line(&other), Decided::Absent);
+}
+
+#[test]
+fn the_place_follows_an_answer_marker_of_any_positive_id() {
+    let body = decision_record(PackageKind::Plan, Ruling::Approved, Some(7), "");
+    let answer = |id: &str| {
+        body.replace(
+            "<!-- mintswarm: answer 7 -->",
+            &format!("<!-- mintswarm: answer {id} -->"),
+        )
+    };
+    let read = by_zmij(Ruling::Approved, None);
+    assert_eq!(decision_line(&answer("99999999999999999999999")), read);
+    for id in ["0", "07", "x"] {
+        assert_eq!(decision_line(&answer(id)), Decided::Absent, "{id}");
+    }
+    for space in ['\u{a0}', '\u{85}', '\u{1c}'] {
+        let spaced = body.replace(DECIDED_OPEN, &format!("{space}{DECIDED_OPEN}"));
+        assert_eq!(decision_line(&spaced), read, "{space:?}");
+    }
 }
 
 #[test]

@@ -45,12 +45,12 @@ keeper="$(sed -n 2p <<<"$ids")"
 # shellcheck disable=SC2016 # a jq program: its $ and backticks are jq's
 approver_jq='def approver:
     def filled: type == "string" and . != "";
-    [gsub("\r\n"; "\n") | split("\n")[] | gsub("^\\s+|\\s+$"; "")] as $lines
+    [gsub("\r\n"; "\n") | split("\n")[] | gsub("^[\\p{Z}\\x09-\\x0d\\x1c-\\x1f\u0085]+|[\\p{Z}\\x09-\\x0d\\x1c-\\x1f\u0085]+$"; "")] as $lines
     | (if ($lines[2] // "") | test("^<!-- mintswarm: answer [1-9][0-9]* -->$") then $lines[3] else $lines[2] end // "") as $line
     | if $line | startswith("<!-- mintswarm: decided ") then
         (if $line | endswith(" -->") then $line | ltrimstr("<!-- mintswarm: decided ") | rtrimstr(" -->") | try fromjson catch null else null end) as $data
-        | if ($data | type) == "object" and $data.ruling == "approved" and ($data.by | filled) and ($data.at | filled)
-            and ($data | has("policy")) and ($data.policy == null or ($data.policy | filled)) then $data.by else "" end
+        | if ($data | type) == "object" and ($data | keys) == ["at", "by", "policy", "ruling"] and $data.ruling == "approved" and ($data.by | filled) and ($data.at | filled)
+            and ($data.policy == null or ($data.policy | filled)) then $data.by else "" end
       else capture("approved\\*\\* by `(?<l>[^`]+)`").l // "" end;'
 approval="$(msw_gh api --paginate "repos/{owner}/{repo}/issues/$issue/comments?per_page=100" \
     --jq "$approver_jq .[] | select(.user.login == \"$keeper\") | select(.body | startswith(\"<!-- mintswarm: plan approved -->\")) | [.created_at, (.body | approver)] | @tsv" | tail -1)"

@@ -61,11 +61,15 @@ if decided.startswith(opening):
     # The stable line decides alone: the sentence under it is never read, also when the line is bad.
     try:
         data = json.loads(decided[len(opening):-len(closing)]) if decided.endswith(closing) else None
-    except ValueError:
+        # A lone surrogate, which json.loads takes, is no text: this raises a ValueError.
+        json.dumps(data, ensure_ascii=False).encode()
+    except (ValueError, RecursionError):
         data = None
-    if not isinstance(data, dict) or not all(filled(data.get(key)) for key in ("ruling", "by", "at")):
+    if not isinstance(data, dict) or set(data) != {"ruling", "by", "at", "policy"}:
         sys.exit(0)
-    if data["ruling"] != marker.group(2) or "policy" not in data:
+    if not all(filled(data.get(key)) for key in ("ruling", "by", "at")):
+        sys.exit(0)
+    if data["ruling"] != marker.group(2):
         sys.exit(0)
     if data["policy"] is None:
         approver = data["by"]
