@@ -510,6 +510,8 @@ impl World {
             PgItemDag::new(self.queue.pool().clone()),
             Arc::clone(&self.pulls),
             self.admission.clone(),
+            ProjectSenders::default(),
+            Arc::new(|_: &str| {}),
         );
         let mut handlers = Handlers::new();
         let mut kinds = vec![JobKind::Evaluate];

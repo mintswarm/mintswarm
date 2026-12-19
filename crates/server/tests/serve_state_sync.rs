@@ -287,6 +287,17 @@ async fn world() -> World {
 }
 
 impl World {
+    /// Puts each line in the world's.
+    fn sink(&self) -> mintswarm_core::state_sync::queue::Sink {
+        let lines = Arc::clone(&self.lines);
+        Arc::new(move |line: &str| {
+            lines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(serde_json::from_str(line).expect("a line is JSON"));
+        })
+    }
+
     /// Starts the loader on `loaded`, building over the world's fake tracker.
     fn start_loader(&mut self, loaded: mpsc::UnboundedReceiver<ProjectId>) {
         self.start_loader_with(loaded, None);
@@ -298,7 +309,6 @@ impl World {
         loaded: mpsc::UnboundedReceiver<ProjectId>,
         priority: Option<PrioritySetup<FakeTracker>>,
     ) {
-        let lines = Arc::clone(&self.lines);
         let setup = LoadSetup {
             builder: FakeBuilder {
                 fake: Arc::clone(&self.fake),
@@ -318,12 +328,7 @@ impl World {
             commands_since: None,
             tables: self.tables.clone(),
             relay: self.relay.clone(),
-            sink: Arc::new(move |line: &str| {
-                lines
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(serde_json::from_str(line).expect("a line is JSON"));
-            }),
+            sink: self.sink(),
             priority,
         };
         let reports = collect(&self.reports);
@@ -365,6 +370,8 @@ impl World {
             PgItemDag::new(self.queue.pool().clone()),
             Arc::clone(&self.pulls),
             self.admission.clone(),
+            ProjectSenders::default(),
+            self.sink(),
         );
         let mut handlers = Handlers::new();
         for kind in kinds {
@@ -749,6 +756,13 @@ async fn a_project_is_swept_when_its_trust_loads() {
     })
     .await;
     assert_eq!(world.lines_of(3)[0]["cause"], "sweep");
+    let swept = world
+        .lines
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|line| line["evaluator"] == "sweep" && line["issues"] == 1);
+    assert!(swept, "the sweep gave its line");
     assert_eq!(
         world.state_sync_reports(),
         [

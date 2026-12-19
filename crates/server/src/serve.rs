@@ -104,6 +104,7 @@ use mintswarm_core::queue::{LockReport, LockWait, PgJobQueue};
 use mintswarm_core::registry::PgRegistry;
 use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::state_sync::Served;
+use mintswarm_core::state_sync::queue::Sink;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
     GitHubTrustSource, Ingest, IngestError, JOB_LOG_TICK, JobLogFollower, JobLogReport,
@@ -1628,6 +1629,7 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
             state_sync,
             state_sync_log,
             priority,
+            reconcile.senders.clone(),
             &queue,
             &mut handlers,
             &report,
@@ -1749,7 +1751,8 @@ fn start_priority<H: PinHost + 'static>(
 }
 
 /// Registers state-sync's handlers in `handlers`, the sweep's over the work-item DAG in the
-/// queue's database and the tracker reads, and starts the relay's drain and, with the keeper and
+/// queue's database and the tracker reads, with `senders` classing issues' authors as
+/// `reconcile`'s do, and starts the relay's drain and, with the keeper and
 /// the reads, the loader, on `queue`, which fills `priority` when given; dropping the returned
 /// set stops them. The loader first waits for `watch_log`, when given, and sets the tables'
 /// plane-event appender over it.
@@ -1757,6 +1760,7 @@ fn start_state_sync(
     setup: StateSyncSetup,
     watch_log: Option<Pin<Box<dyn Future<Output = PgWatchLog> + Send>>>,
     priority: Option<PrioritySetup<KeeperTracker>>,
+    senders: ProjectSenders,
     queue: &PgJobQueue,
     handlers: &mut Handlers,
     report: &Arc<impl Fn(&Report) + Send + Sync + 'static>,
@@ -1773,12 +1777,15 @@ fn start_state_sync(
         }
     });
     if let (Some(keeper), Some(reads)) = (setup.keeper, setup.reads) {
+        let sink: Sink = Arc::new(|line: &str| eprintln!("{line}"));
         setup.tables.register(
             handlers,
             queue,
             queue.item_dag(),
             reads,
             setup.admission.clone(),
+            senders,
+            Arc::clone(&sink),
         );
         let builder = GitHubBuilder::new(
             &setup.api_base,
@@ -1797,7 +1804,7 @@ fn start_state_sync(
             commands_since: setup.commands_since,
             tables: setup.tables,
             relay: setup.relay,
-            sink: Arc::new(|line: &str| eprintln!("{line}")),
+            sink,
             priority,
         };
         let report = Arc::clone(report);
@@ -3156,7 +3163,15 @@ mod tests {
         };
         let mut handlers = super::Handlers::new();
         let report = Arc::new(|_: &Report| {});
-        let tasks = super::start_state_sync(setup, None, None, &queue, &mut handlers, &report);
+        let tasks = super::start_state_sync(
+            setup,
+            None,
+            None,
+            mintswarm_core::watch::ProjectSenders::default(),
+            &queue,
+            &mut handlers,
+            &report,
+        );
         assert!(
             handlers.is_empty(),
             "{:?}",

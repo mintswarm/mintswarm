@@ -12,7 +12,7 @@
 
 #![cfg(all(test, feature = "pg-tests"))]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -24,13 +24,15 @@ use mintswarm_config::{
 };
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
+use mintswarm_core::executor::reconcile::{NamedFieldReads, Reconcile, TrackerReads};
 use mintswarm_core::executor::{
     Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
 };
-use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::item_dag::sweep::{SweepCommitHandler, SweepHandler, SweepProject, plan_sweep};
 use mintswarm_core::item_dag::trigger::reconcile_job;
+use mintswarm_core::item_dag::{ItemDag, PgItemDag};
 use mintswarm_core::migrations;
+use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::state_sync::queue::{
@@ -41,22 +43,25 @@ use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeTrackerError};
-use mintswarm_core::tracker::Listing;
-use mintswarm_core::watch::{Normalised, ProjectAdmission, WEBHOOK_KIND, untrusted};
+use mintswarm_core::tracker::{BlockersListing, Listing};
+use mintswarm_core::watch::{
+    AdmissionSettings, Normalised, ProjectAdmission, ProjectSenders, Senders, WEBHOOK_KIND,
+    untrusted,
+};
 use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::item_dag::pull::{PullKey, reconcile_pull_key};
-use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
+use mintswarm_domain::item_dag::{ItemKey, ItemState, reconcile_key};
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
     Comment, CommentEdits, Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue,
-    IssueRead, IssueState, IssueType, Issues, Link, Links, Login, ParentIssue, PullDetail,
+    IssueRead, IssueState, IssueType, Issues, Kinds, Link, Links, Login, ParentIssue, PullDetail,
     Reactions, RepoRole, Statuses, SubIssue, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
-use mintswarm_github::{IssueList, IssueQuery, PullSummary};
+use mintswarm_github::{IssueBlockers, IssueFilter, IssueList, IssueQuery, PullSummary};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     Coalesced, Holder, Job, JobQueue, JobScope, LoggedOutcome, RetrySettings, ServiceScope,
@@ -191,6 +196,25 @@ impl Listing for Hooked {
 
     async fn list_open_pulls(&self) -> Result<Vec<PullSummary>, Self::Error> {
         self.inner.list_open_pulls().await
+    }
+}
+
+impl BlockersListing for Hooked {
+    async fn list_issue_blockers(
+        &self,
+        filter: &IssueFilter,
+    ) -> Result<IssueBlockers, Self::Error> {
+        self.inner.list_issue_blockers(filter).await
+    }
+}
+
+impl NamedFieldReads for Hooked {
+    async fn read_named_fields(
+        &self,
+        issue: IssueNumber,
+        names: &[String],
+    ) -> Result<Vec<Option<String>>, FieldError> {
+        self.inner.read_named_fields(issue, names).await
     }
 }
 
@@ -628,13 +652,16 @@ async fn world() -> World {
         .await
         .expect("the test database accepts connections");
     tokio::spawn(connection);
-    for project in [PROJECT, OTHER_PROJECT] {
+    for (project, repository) in [(PROJECT, REPO), (OTHER_PROJECT, OTHER_REPO)] {
         admin
-            .execute(
+            .batch_execute(&format!(
                 "INSERT INTO mintswarm.projects \
-                 (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
-                &[&project],
-            )
+                 (project_id, name, weight, row_version, decision_tracker) \
+                 VALUES ('{project}', '{project}', 1, 1, 'issues'); \
+                 INSERT INTO mintswarm.project_trackers \
+                 (project_id, tracker_key, kind, locator, role, mapping) \
+                 VALUES ('{project}', 'issues', 'github', '{repository}', 'tracking', 'default');"
+            ))
             .await
             .expect("the test database answers");
     }
@@ -658,6 +685,33 @@ async fn world() -> World {
         q,
         db,
     }
+}
+
+/// The loaded settings of both projects.
+fn admission() -> ProjectAdmission {
+    let admission = ProjectAdmission::default();
+    for project in [PROJECT, OTHER_PROJECT] {
+        let settings = AdmissionSettings {
+            trust: trust(),
+            kinds: Kinds::issue_types([]),
+            grace: Duration::from_secs(600),
+            state: Some(settings(REPO).state),
+            actions: mintswarm_config::ActionTable::default(),
+            commit: RevId("c".repeat(40)),
+            short_title: None,
+            components: None,
+            component_names: BTreeSet::new(),
+        };
+        admission.set(&ProjectId(project.to_owned()), settings);
+    }
+    admission
+}
+
+fn senders() -> ProjectSenders {
+    ProjectSenders::new(
+        Senders::new(&Trust::default(), vec![Login(BOT.to_owned())]),
+        ProjectRoutes::default(),
+    )
 }
 
 /// Retries with a 1 s backoff, so a retried evaluation runs soon.
@@ -712,6 +766,16 @@ impl World {
 
     /// An executor serving `served`, on a queue of its own, with a settle delay of `settle`.
     fn executor(&self, served: &[&Served], settle: Duration) -> PlaneExecutor {
+        self.executor_with(served, settle, Arc::new(Reconciled))
+    }
+
+    /// [`World::executor`] with `reconcile` running the `reconcile` jobs.
+    fn executor_with(
+        &self,
+        served: &[&Served],
+        settle: Duration,
+        reconcile: Arc<dyn PlaneJobHandler>,
+    ) -> PlaneExecutor {
         let queue = PgJobQueue::new(pool_on(&self.db));
         let evaluate = EvaluateHandler::new(
             queue.clone(),
@@ -724,7 +788,8 @@ impl World {
             queue.clone(),
             PgItemDag::new(queue.pool().clone()),
             Arc::new(FakePulls::new()),
-            ProjectAdmission::default(),
+            admission(),
+            senders(),
             served.iter().map(|served| {
                 (
                     served.project.clone(),
@@ -753,7 +818,7 @@ impl World {
         );
         handlers.insert(Kind::Job(JobKind::Sweep), Arc::new(sweep));
         handlers.insert(Kind::Job(JobKind::SweepCommit), Arc::new(commit));
-        handlers.insert(Kind::Job(JobKind::Reconcile), Arc::new(Reconciled));
+        handlers.insert(Kind::Job(JobKind::Reconcile), reconcile);
         PlaneExecutor::start(
             queue,
             self.db.config().clone(),
@@ -1191,6 +1256,121 @@ async fn a_sweep_corrects_drift_and_stores_its_checkpoint_after_its_evaluations(
     );
 }
 
+#[tokio::test]
+async fn one_sweep_picks_up_every_change_whose_delivery_was_lost() {
+    let world = world().await;
+    let fake = &world.p.tracker.inner;
+    let queue = PgJobQueue::new(pool_on(&world.db));
+    let dag = PgItemDag::new(queue.pool().clone());
+    let reconcile = Reconcile::new(
+        queue.clone(),
+        dag.clone(),
+        Arc::new(TrackerReads::new(Arc::clone(&world.p.tracker))),
+        admission(),
+        senders(),
+        HashMap::from([(world.p.project.clone(), REPO.to_owned())]),
+    );
+    seed(fake, 20, true, PLANNING, &[]);
+    seed(fake, 21, true, BLOCKED, &[(20, true)]);
+    seed(fake, 22, true, BLOCKED, &[(23, true)]);
+    for number in [23, 24, 25] {
+        seed(fake, number, true, PLANNING, &[]);
+    }
+    let _executor = world.executor_with(&[&world.p], SETTLE, Arc::new(reconcile));
+    let plan = async || {
+        plan_sweep(&world.queue, &world.p.project)
+            .await
+            .expect("the sweep is planned");
+    };
+    let checkpoint = async |time: &str| {
+        let stored = world.p.store.load(REPO).await;
+        stored.expect("the store answers").as_deref() == Some(time)
+    };
+    plan().await;
+    until("the first fill", async || checkpoint(FIRST).await).await;
+
+    // While the plane is down: #20 closes, #22 loses its blocker, #26 is filed, and #24 and #25
+    // get a command. #25's later label delivery arrives, and brings its row up to date.
+    let down = "2026-11-29T10:30:00Z";
+    let after = "2026-11-29T11:00:00Z";
+    fake.set_now(down);
+    fake.set_issue_state(
+        IssueNumber(20),
+        IssueState::Closed(mintswarm_domain::tracker::CloseReason::Completed),
+    )
+    .await
+    .expect("#20 closes");
+    seed(fake, 21, true, BLOCKED, &[(20, false)]);
+    seed(fake, 22, true, BLOCKED, &[]);
+    seed(fake, 26, true, BLOCKED, &[]);
+    for number in [24, 25] {
+        let mut issue = fake
+            .read_issue(IssueNumber(number), None)
+            .await
+            .expect("a seeded issue")
+            .issue;
+        issue.updated_at = Some(down.to_owned());
+        if number == 25 {
+            issue.labels.push("urgent".to_owned());
+        }
+        fake.add_issue(issue);
+        fake.add_comment(
+            &IssueNumber(number),
+            Comment {
+                id: 1000 + number,
+                author: Login(MAINTAINER.to_owned()),
+                author_is_bot: false,
+                body: "Approve".to_owned(),
+                created_at: down.to_owned(),
+                updated_at: down.to_owned(),
+                url: format!("https://github.com/{REPO}/issues/{number}#issuecomment-1"),
+            },
+        );
+    }
+    let key = |number| ItemKey::new(world.p.project.clone(), REPO, IssueNumber(number));
+    let stored = async |number| {
+        dag.item(&key(number))
+            .await
+            .expect("the DAG answers")
+            .map(|stored| stored.item)
+    };
+    world
+        .queue
+        .coalesce(reconcile_job(&key(25), TRIGGERED_PRIORITY))
+        .await
+        .expect("the reconcile is planned");
+    until("#25's row", async || {
+        let row = stored(25).await.expect("#25 has a row").row;
+        row.labels.contains(&"urgent".to_owned())
+    })
+    .await;
+    let answered = |number: u64| {
+        fake.comments(&IssueNumber(number))
+            .iter()
+            .any(|comment| comment.author.0 == BOT)
+    };
+    assert!(!answered(24) && !answered(25));
+
+    fake.set_now(after);
+    plan().await;
+    until("the second checkpoint", async || checkpoint(after).await).await;
+    assert_eq!(
+        stored(20).await.expect("#20 has a row").row.state,
+        ItemState::Closed
+    );
+    assert!(stored(22).await.expect("#22 has a row").blockers.is_empty());
+    assert!(stored(26).await.is_some(), "the new issue");
+    for number in [21, 22, 26] {
+        assert_eq!(
+            world.field(&world.p, number).as_deref(),
+            Some(QUEUED),
+            "#{number}"
+        );
+    }
+    assert!(answered(24), "a command");
+    assert!(answered(25), "a command followed by a delivery");
+}
+
 /// An open pull request `pr` on branch `branch`.
 fn pull(pr: u64, branch: &str) -> PullDetail {
     PullDetail {
@@ -1228,7 +1408,8 @@ impl World {
             queue.clone(),
             PgItemDag::new(queue.pool().clone()),
             Arc::new(FakePulls::new()),
-            ProjectAdmission::default(),
+            admission(),
+            senders(),
             [(
                 served.project.clone(),
                 SweepProject {
