@@ -12,11 +12,23 @@ Run:
 bash .claude/skills/msw-plan-package/plan-package.sh ISSUE SLUG ASSESSMENT NOTE_FILE [--widened]
 ```
 
-ASSESSMENT is the assess stage's saved document or transcript. NOTE_FILE holds the package's own lines (approach and footprint in brief, size, glossary changes, and the open questions, rendered from the plan's frontmatter with `runner-at-base.sh frontmatter render <plan path> --key questions`), as `.mintswarm/dogfood/plan-approval/README.md` ("The approval package") lists them, but not the related list: the script appends the plan's related list, rendered by `tool frontmatter render --key related`, after the list items, and ends the package with the Commands section `mintswarm-server approvals commands plan` prints, so NOTE_FILE leaves both out. The script publishes the plan artefact, the plan's assessment artefact and, again, the analysis (from `inputs/artefacts/analysis.result.json`; identical bytes reuse its round) from their result records through the publish helper (`.mintswarm/dogfood/github/publish.sh`), all before any comment is posted, runs `tool plan-decision` once into `outputs/decision.json`, publishes it as the plan's `decision` artefact with its kind given, posts the shadow record and the TL;DR comment as the bee, records the plan verdict band, posts the package with the plan's sha256 from the plan's binding line on its second line, the binding list (the plan's, the analysis's and the decision's binding lines, without their URLs) directly below that digest line, and the floor's hits and the confidence, assigns the issue's owner, writes the pipeline state and sets `awaiting approval` (Session procedure, steps 9 and 16).
+ASSESSMENT is the assess stage's saved document or transcript. NOTE_FILE is an optional remark in Markdown, shown in a folded block of its own: give `""` or an empty file for none, which is the usual case, since the package already holds what `.mintswarm/dogfood/plan-approval/README.md` ("The approval package") lists. The script publishes the plan artefact, the plan's assessment artefact and, again, the analysis (from `inputs/artefacts/analysis.result.json`; identical bytes reuse its round) from their result records through the publish helper (`.mintswarm/dogfood/github/publish.sh`), all before any comment is posted, runs `tool plan-decision` once into `outputs/decision.json`, publishes it as the plan's `decision` artefact with its kind given, posts the shadow record and the TL;DR comment as the bee, records the plan verdict band, posts the package with the plan's sha256 from the plan's binding line on its second line and the binding list (the plan's, the analysis's and the decision's binding lines, without their URLs) directly below that digest line, assigns the issue's owner, writes the pipeline state and sets `awaiting approval` (Session procedure, steps 9 and 16).
 
 Run it only after `msw-save-output plan-floor` has run on the plan that left the artefact review rounds (Session procedure, step 23), `--widened` revisions included: the package reads that run's `outputs/screen.json` and `outputs/floor-run1.json`.
 
 A job without `inputs/artefacts/analysis.result.json` fails before the script publishes or posts anything.
+
+**Wording:** the package's text and order are the template `.mintswarm/pipelines/templates/packages/plan.md` of this checkout, rendered over the data `package.py plan` gathers; edit the template to change them. The script writes the lines the plane reads: those down to the end of the binding list, the Mode line and the Commands section `mintswarm-server approvals commands plan` prints.
+
+**What a remark may not hold**, since it could end its block early or hide what follows:
+
+- a `<details>` or `</details>` tag;
+- a code fence that is not closed, or that is not at the start of its line, as in a list item;
+- a comment `<!--` that does not close on the line it opens on.
+
+A remark may name a tag or `<!--` in a code span of one backtick on each side, on one line, at the start of the line or after a space, as long as the remark has no other backtick and no other `<`.
+
+**When no package is posted:** a refused remark, a template that does not render, and a package without its one Mode line or with a second binding list opener exit 2, naming the remark's file or the template. Nobody is assigned and the issue does not become `awaiting approval`. Fix the remark or the template and run the skill again; the shadow record and the TL;DR comment, which come first, are then posted again.
 
 **Safety verdicts:** right after the plan decision, before it refreshes the held copy, posts a comment or assigns anyone, and with `--widened` too, it checks the assessment's safety verdicts, so the package never carries a plan whose return or rerun is due (`.mintswarm/dogfood/github/README.md`, "Returned verdicts"):
 
@@ -35,4 +47,4 @@ After three answered returns, or when the rerun still lacks a verdict, the scrip
 
 Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.
 
-This skill's directory owns `plan-record.sh` (the decision and its records, shared with msw-judged-plan) and `package.py` (band, TL;DR and floor-hit text).
+This skill's directory owns `plan-record.sh` (the decision and its records, shared with msw-judged-plan) and `package.py` (the band, the TL;DR comment, the data of the plan and PR packages, and the check of the finished plan package).
