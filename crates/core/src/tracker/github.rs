@@ -1,7 +1,8 @@
 //! The GitHub tracker: the capability traits the plane uses ([`Issues`], [`Links`], [`Fields`],
 //! [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
-//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`FieldHistory`] and [`Merges`])
+//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`ReviewTimeline`], [`FieldHistory`]
+//! and [`Merges`])
 //! over the `mintswarm-github` clients, design §9, the sweep's [`Listing`] of issues and [`BlockersListing`], and the
 //! keeper's [`CheckRunPosts`].
 //!
@@ -15,8 +16,8 @@
 //! [`GitHubTracker::permissions`], the union of the permissions of the clients it serves: the
 //! decision-write set with the reads its calls make. It opens a fresh pass of the client it uses, so each
 //! call reads GitHub again. An issue read, a comment read, an artefact read and a field history
-//! read ask instead for an issues-read token, [`GitHubTracker::issue_read_permissions`], and the pull request, check,
-//! CODEOWNERS and collaborator permission reads for a read-only token,
+//! read ask instead for an issues-read token, [`GitHubTracker::issue_read_permissions`], and the pull request,
+//! review timeline, check, CODEOWNERS and collaborator permission reads for a read-only token,
 //! [`GitHubTracker::read_permissions`]. A thread's reply and resolution asks for the merge's
 //! permission set, [`GitHubTracker::thread_permissions`], since resolving a conversation needs
 //! write access to the repository. An approving review asks for the reviews permission set,
@@ -64,7 +65,8 @@ use mintswarm_domain::tracker::{
     TrackerBase,
 };
 use mintswarm_domain::tracker::{
-    CommentReads, FieldHistory, ReviewApprovals, ReviewRequests, ThreadWrites,
+    CommentReads, FieldHistory, ReviewApprovals, ReviewRequests, ReviewTimeline,
+    ReviewTimelineEvent, ThreadWrites,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
@@ -358,8 +360,8 @@ impl<T: InstallationTokens> GitHubTracker<T> {
             .and(CommentClient::permissions())
     }
 
-    /// The permissions of the token the pull request, check and CODEOWNERS reads ask for: the
-    /// union of the permissions of the clients it serves, [`GitHubReads`] and
+    /// The permissions of the token the pull request, review timeline, check and CODEOWNERS reads
+    /// ask for: the union of the permissions of the clients it serves, [`GitHubReads`] and
     /// [`GitHubRepoReads`], read only.
     pub fn read_permissions() -> Permissions {
         GitHubReads::permissions().and(GitHubRepoReads::permissions())
@@ -1026,6 +1028,16 @@ impl<T: InstallationTokens> ReviewRequests for GitHubTracker<T> {
             .token(&self.owner, &self.repo, &ReviewWrites::permissions())
             .await?;
         request_and_check(&self.clients.pulls, &token, pr, &logins).await
+    }
+}
+
+impl<T: InstallationTokens> ReviewTimeline for GitHubTracker<T> {
+    async fn read_review_timeline(
+        &self,
+        pr: PrNumber,
+    ) -> Result<Vec<ReviewTimelineEvent>, Self::Error> {
+        let token = self.read_token().await?;
+        Ok(self.clients.reads.read_review_timeline(&token, pr).await?)
     }
 }
 

@@ -1,0 +1,126 @@
+{
+  "action": "dismissed",
+  "pull_request": {
+    "active_lock_reason": null,
+    "assignee": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "maintainer",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "assignees": [
+      {
+        "gravatar_id": "",
+        "id": 1000000,
+        "login": "maintainer",
+        "node_id": "U_placeholder1000000",
+        "site_admin": false,
+        "type": "User",
+        "user_view_type": "public"
+      }
+    ],
+    "author_association": "CONTRIBUTOR",
+    "auto_merge": null,
+    "base": {
+      "label": "mintswarm:master",
+      "ref": "master",
+      "sha": "4a26eb4dcbbf10548df1b825bbb161fef53c147e",
+      "user": {
+        "gravatar_id": "",
+        "id": 358664561,
+        "login": "mintswarm",
+        "node_id": "O_kgDOFWDJcQ",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "closed_at": null,
+    "created_at": "2026-12-18T01:08:06Z",
+    "draft": false,
+    "head": {
+      "label": "mintswarm:mintswarm/1903-prefetch-large-archives",
+      "ref": "mintswarm/1903-prefetch-large-archives",
+      "sha": "d3910c51c2900c7dc81631028b4e9545fa3b8f1a",
+      "user": {
+        "gravatar_id": "",
+        "id": 358664561,
+        "login": "mintswarm",
+        "node_id": "O_kgDOFWDJcQ",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "id": 5898610818,
+    "labels": [
+      {
+        "archived_at": null,
+        "archived_by": null,
+        "color": "006b75",
+        "default": false,
+        "description": "mintswarm verdict",
+        "id": 13224814947,
+        "name": "msw-verdict:likely-safe",
+        "node_id": "LA_kwDOV2fQ7M8AAAADFEKpYw"
+      }
+    ],
+    "locked": false,
+    "merge_commit_sha": null,
+    "merged_at": null,
+    "milestone": null,
+    "node_id": "PR_kwDOV2fQ7M8AAAABX5Wogg",
+    "number": 2008,
+    "requested_reviewers": [],
+    "requested_teams": [],
+    "state": "open",
+    "title": "fix(runner): a change",
+    "updated_at": "2026-12-18T11:36:41Z",
+    "user": {
+      "gravatar_id": "",
+      "id": 359856778,
+      "login": "mintswarm-dev-bee[bot]",
+      "node_id": "BOT_kgDOFXL6ig",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    }
+  },
+  "repository": {
+    "default_branch": "master",
+    "full_name": "mintswarm/mintswarm",
+    "id": 1466421484,
+    "name": "mintswarm",
+    "node_id": "R_kgDOV2fQ7A"
+  },
+  "review": {
+    "author_association": "CONTRIBUTOR",
+    "commit_id": "eaa834c27f38c219cf7eb61f5e17959f7f2bdb4d",
+    "id": 6409543192,
+    "node_id": "PRR_kwDOV2fQ7M8AAAABfgneGA",
+    "state": "dismissed",
+    "submitted_at": "2026-12-18T11:19:17Z",
+    "updated_at": "2026-12-18T11:36:41Z",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "maintainer",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    }
+  },
+  "sender": {
+    "gravatar_id": "",
+    "id": 359856778,
+    "login": "mintswarm-dev-bee[bot]",
+    "node_id": "BOT_kgDOFXL6ig",
+    "site_admin": false,
+    "type": "Bot",
+    "user_view_type": "public"
+  }
+}

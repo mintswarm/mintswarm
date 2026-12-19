@@ -101,7 +101,8 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Assignments, CheckRun, CheckState, CheckSuite, CodeOwners, Collaborators, CombinedStatus,
     Comment, Comments, Fields, Issue, Issues, Login, Merges, PullDetail, RepoRole,
-    RequestedReviewers, Review, ReviewThread, Reviews, is_bot, skips_keeper_check,
+    RequestedReviewers, Review, ReviewRequests, ReviewThread, ReviewTimeline, Reviews, is_bot,
+    skips_keeper_check,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_rules::render::decision::{
@@ -122,6 +123,8 @@ use crate::tracker::CheckRunPosts;
 pub struct Request<'a> {
     /// The facts the caller read, the keeper's own earlier comments among
     /// [`Facts::comments`], and the heads the approved shape joins to the head as `same_shape`.
+    /// A login whose review the caller just requested again
+    /// ([`rerequest`](super::rerequest)) counts among [`Facts::requested`].
     pub facts: Facts<'a>,
     /// The keeper's bot login: the comments it wrote are its own.
     pub keeper: &'a Login,
@@ -138,9 +141,20 @@ pub struct Request<'a> {
     pub bees: &'a [Login],
 }
 
-/// The capabilities [`merge`] reads and writes through.
+/// The capabilities the keeper's evaluation reads and writes through: [`merge`], and the repeated
+/// review request ([`rerequest`](super::rerequest)) before it.
 pub trait MergeTracker:
-    Reviews + Issues + Fields + Collaborators + CodeOwners + RepoReads + Comments + Assignments + Merges
+    Reviews
+    + Issues
+    + Fields
+    + Collaborators
+    + CodeOwners
+    + RepoReads
+    + Comments
+    + Assignments
+    + Merges
+    + ReviewRequests
+    + ReviewTimeline
 {
 }
 
@@ -154,6 +168,8 @@ impl<T> MergeTracker for T where
         + Comments
         + Assignments
         + Merges
+        + ReviewRequests
+        + ReviewTimeline
 {
 }
 

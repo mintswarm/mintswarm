@@ -20,7 +20,13 @@
 //! with a merge token minted for the one call; a refusal is answered once per head and reason
 //! set. [`evaluate`] is the keeper's evaluation of one pull request on its `evaluate` job: it
 //! reads the pull request once and, for a pipeline pull request, the facts through
-//! [`merge::read`], and runs [`merge`] with a merge token the tracker mints itself.
+//! [`merge::read`], asks for dismissed approvals again through [`rerequest`], and then runs
+//! [`merge`] with a merge token the tracker mints itself. [`rerequest`] also runs for a pipeline
+//! pull request whose branch names no issue, which is then skipped.
+//!
+//! [`rerequest`] is the keeper's repeated review request: on an open, non-draft pipeline pull
+//! request, a person whose approval was dismissed is asked to review again, once for each
+//! dismissal, with a comment that says why.
 //!
 //! [`pipeline_pull`] is the one rule for a pipeline pull request, a `mintswarm/` head by the
 //! bee, until the engine derives them (#1616). [`skipped`] is the keeper's skipped poster: on
@@ -48,6 +54,7 @@ pub mod landing_success;
 pub mod merge;
 pub mod pipeline_pull;
 pub mod pr;
+pub mod rerequest;
 pub mod review;
 pub mod shape;
 pub mod skipped;
