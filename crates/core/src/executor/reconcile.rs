@@ -56,7 +56,7 @@ use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldSource, 
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{
     self, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemState, Observed, ObservedIssue,
-    ReplanCause, RowWrite, Surface, TrackerFields, diff,
+    ReplanCause, RowWrite, Surface, TrackedItem, TrackerFields, diff,
 };
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::retry::Failure;
@@ -376,13 +376,20 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
         let mut fields = None;
         if !names.is_empty() {
             let current = self.dag.item(key).await.map_err(dag_failure)?;
-            let predicted = self.judge(
+            let predicted = judge(
+                &self.senders,
                 own,
                 settings,
                 &issue,
-                parent.as_ref(),
-                parent_row.as_ref(),
-                current.as_ref(),
+                || {
+                    parent_owner(
+                        &self.senders,
+                        own,
+                        parent.as_ref(),
+                        parent_row.as_ref().map(|stored| &stored.item),
+                    )
+                },
+                current.as_ref().map(|stored| &stored.item),
             );
             if predicted.full {
                 let read = self
@@ -467,20 +474,24 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     Some(parent_key) => items.item(parent_key).await?,
                     None => None,
                 };
-                let Judged {
-                    provenance,
-                    trusted,
-                    full: makes_full,
-                } = self.judge(
+                let current = current.as_ref().map(|stored| &stored.item);
+                let judged = judge(
+                    &self.senders,
                     own,
                     settings,
                     &full.issue,
-                    full.parent.as_ref(),
-                    parent_row.as_ref(),
-                    current.as_ref(),
+                    || {
+                        parent_owner(
+                            &self.senders,
+                            own,
+                            full.parent.as_ref(),
+                            parent_row.as_ref().map(|stored| &stored.item),
+                        )
+                    },
+                    current,
                 );
                 check_fields(
-                    makes_full,
+                    judged.full,
                     !field_names(settings).is_empty(),
                     full.fields.as_ref(),
                 )?;
@@ -495,29 +506,16 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 if let (Some(parent_key), Some(state)) = (&parent_key, full.parent_state) {
                     stub_states.insert(parent_key.clone(), state);
                 }
-                let listed = u64::try_from(full.blockers.len()).unwrap_or(u64::MAX);
-                let (issue_type, kind) = item_dag::node_type(&settings.kinds, &full.issue);
-                let observed = Observed::Issue(ObservedIssue {
-                    key: key.clone(),
-                    state: issue_state(&full.issue),
-                    issue_type,
-                    kind,
-                    labels: full.issue.labels.clone(),
-                    provenance,
-                    trusted,
-                    unread_blockers: full.issue.blocked_by.saturating_sub(listed),
-                    blockers: full.blockers,
-                    parent: parent_key.clone(),
-                    tracker: tracker_fields(
-                        settings,
-                        &full.issue,
-                        full.fields.as_ref(),
-                        current
-                            .as_ref()
-                            .and_then(|stored| stored.item.row.tracker.as_ref()),
-                    ),
-                });
-                Some(observed)
+                Some(Observed::Issue(observe(
+                    key,
+                    settings,
+                    &full.issue,
+                    full.blockers,
+                    parent_key,
+                    full.fields.as_ref(),
+                    judged,
+                    current,
+                )))
             }
             Read::Gone => Some(Observed::Stub {
                 key: key.clone(),
@@ -664,80 +662,6 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
         }
         Ok(count)
     }
-
-    /// The one judge of a full read, over the rows the caller read (lock-free before the lock,
-    /// locked under it): the provenance, the trust answer, and whether the read makes a full row.
-    fn judge(
-        &self,
-        own: &str,
-        settings: &AdmissionSettings,
-        issue: &Issue,
-        parent: Option<&ParentIssue>,
-        parent_row: Option<&StoredItem>,
-        current: Option<&StoredItem>,
-    ) -> Judged {
-        let provenance = self.provenance(own, issue, parent, parent_row);
-        let trusted = settings
-            .trust
-            .trusts_owner(&issue.labels, provenance.owner.as_ref());
-        let full = item_dag::makes_full_row(trusted, current.map(|stored| &stored.item));
-        Judged {
-            provenance,
-            trusted,
-            full,
-        }
-    }
-
-    /// The provenance of `issue`, read in the project's repository `own`, with its owner under
-    /// D5: the person who filed it; for an issue the plane filed, the owner of its parent row
-    /// when that row is full, and otherwise the owner the rule gives `parent`'s author; and none
-    /// for any other bot.
-    fn provenance(
-        &self,
-        own: &str,
-        issue: &Issue,
-        parent: Option<&ParentIssue>,
-        parent_row: Option<&StoredItem>,
-    ) -> ItemProvenance {
-        let is_self = |login: &Login, bot: bool| {
-            self.senders.class_of(own, &login.0, bot) == ActorClass::Self_
-        };
-        let author_is_self = is_self(&issue.author, issue.author_is_bot);
-        let parent_owner = if !author_is_self {
-            None
-        } else if let Some(row) = parent_row.filter(|row| row.item.row.depth == Depth::Full) {
-            row.item
-                .row
-                .provenance
-                .as_ref()
-                .and_then(|provenance| provenance.owner.clone())
-        } else {
-            parent.and_then(|parent| {
-                let author = parent.author.as_ref()?;
-                item_owner(
-                    author,
-                    parent.author_is_bot,
-                    is_self(author, parent.author_is_bot),
-                    None,
-                )
-            })
-        };
-        ItemProvenance {
-            author: issue.author.clone(),
-            author_is_bot: issue.author_is_bot,
-            surface: if author_is_self {
-                Surface::Plane
-            } else {
-                Surface::Tracker
-            },
-            owner: item_owner(
-                &issue.author,
-                issue.author_is_bot,
-                author_is_self,
-                parent_owner.as_ref(),
-            ),
-        }
-    }
 }
 
 impl<R: ReconcileReads + 'static> PlaneJobHandler for Reconcile<R> {
@@ -764,7 +688,7 @@ struct FullRead {
 
 /// What a read of the field-mode roles gave.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum FieldValues {
+pub(crate) enum FieldValues {
     /// The values, one per [`field_names`] entry, each `None` when unset.
     Read(Vec<Option<String>>),
     /// A field-class finding: the read counts as made, and the row keeps the values it holds.
@@ -772,12 +696,120 @@ enum FieldValues {
     Kept(FieldFinding),
 }
 
-/// What [`Reconcile::judge`] decides of a full read.
-struct Judged {
-    provenance: ItemProvenance,
-    trusted: bool,
+/// What [`judge`] decides of a full read.
+#[derive(Debug)]
+pub(crate) struct Judged {
+    pub(crate) provenance: ItemProvenance,
+    pub(crate) trusted: bool,
     /// Whether the read makes a full row ([`item_dag::makes_full_row`]).
-    full: bool,
+    pub(crate) full: bool,
+}
+
+/// Whether the project `own` routes to classes `login` as one of the plane's own.
+pub(crate) fn is_self(senders: &ProjectSenders, own: &str, login: &Login, bot: bool) -> bool {
+    senders.class_of(own, &login.0, bot) == ActorClass::Self_
+}
+
+/// The one judge of a full read of `issue`, in the project's repository `own`, whose row is
+/// `current`: the provenance, the trust answer, and whether the read makes a full row. The owner
+/// follows D5: the person who filed the issue; for an issue the plane filed, the one
+/// `parent_owner` gives; and none for any other bot.
+pub(crate) fn judge(
+    senders: &ProjectSenders,
+    own: &str,
+    settings: &AdmissionSettings,
+    issue: &Issue,
+    parent_owner: impl FnOnce() -> Option<Login>,
+    current: Option<&TrackedItem>,
+) -> Judged {
+    let author_is_self = is_self(senders, own, &issue.author, issue.author_is_bot);
+    let parent_owner = if author_is_self { parent_owner() } else { None };
+    let provenance = ItemProvenance {
+        author: issue.author.clone(),
+        author_is_bot: issue.author_is_bot,
+        surface: if author_is_self {
+            Surface::Plane
+        } else {
+            Surface::Tracker
+        },
+        owner: item_owner(
+            &issue.author,
+            issue.author_is_bot,
+            author_is_self,
+            parent_owner.as_ref(),
+        ),
+    };
+    let trusted = settings
+        .trust
+        .trusts_owner(&issue.labels, provenance.owner.as_ref());
+    Judged {
+        provenance,
+        trusted,
+        full: item_dag::makes_full_row(trusted, current),
+    }
+}
+
+/// The owner an issue the plane filed takes from its parent under D5: the owner of the parent's
+/// row when that row is full, and otherwise the one the rule gives `parent`'s author.
+pub(crate) fn parent_owner(
+    senders: &ProjectSenders,
+    own: &str,
+    parent: Option<&ParentIssue>,
+    parent_row: Option<&TrackedItem>,
+) -> Option<Login> {
+    if let Some(item) = parent_row.filter(|item| item.row.depth == Depth::Full) {
+        return item
+            .row
+            .provenance
+            .as_ref()
+            .and_then(|provenance| provenance.owner.clone());
+    }
+    let parent = parent?;
+    let author = parent.author.as_ref()?;
+    item_owner(
+        author,
+        parent.author_is_bot,
+        is_self(senders, own, author, parent.author_is_bot),
+        None,
+    )
+}
+
+/// The observed issue [`diff`] compares with the row `current`: `issue` as `judged`, with the
+/// `blockers` read of it, its `parent` and the field-mode roles' values `fields`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one read of the issue, or what the reads are judged with"
+)]
+pub(crate) fn observe(
+    key: &ItemKey,
+    settings: &AdmissionSettings,
+    issue: &Issue,
+    blockers: Vec<Dependency>,
+    parent: Option<ItemKey>,
+    fields: Option<&FieldValues>,
+    judged: Judged,
+    current: Option<&TrackedItem>,
+) -> ObservedIssue {
+    let listed = u64::try_from(blockers.len()).unwrap_or(u64::MAX);
+    let (issue_type, kind) = item_dag::node_type(&settings.kinds, issue);
+    ObservedIssue {
+        key: key.clone(),
+        state: issue_state(issue),
+        issue_type,
+        kind,
+        labels: issue.labels.clone(),
+        provenance: judged.provenance,
+        trusted: judged.trusted,
+        unread_blockers: issue.blocked_by.saturating_sub(listed),
+        blockers,
+        parent,
+        tracker: tracker_fields(
+            settings,
+            issue,
+            fields,
+            current.and_then(|item| item.row.tracker.as_ref()),
+        ),
+    }
 }
 
 /// What the reads outside the lock found.
@@ -889,7 +921,7 @@ fn roles(settings: &AdmissionSettings) -> [Option<&FieldSource>; 2] {
 }
 
 /// The field names of the roles in field mode, in [`roles`] order.
-fn field_names(settings: &AdmissionSettings) -> Vec<String> {
+pub(crate) fn field_names(settings: &AdmissionSettings) -> Vec<String> {
     roles(settings)
         .into_iter()
         .flatten()
@@ -959,7 +991,7 @@ fn tracker_fields(
 }
 
 /// An RFC 3339 `YYYY-MM-DDTHH:MM:SSZ` time as a [`SystemTime`]; `None` in any other form.
-fn utc_time(text: &str) -> Option<SystemTime> {
+pub(crate) fn utc_time(text: &str) -> Option<SystemTime> {
     parse_utc_seconds(text).map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
@@ -1058,7 +1090,7 @@ fn parent_of(edges: &BTreeSet<Edge>) -> Option<ItemKey> {
 }
 
 /// The key of a dependency in `project`.
-fn dependency_key(project: &ProjectId, dependency: &Dependency) -> ItemKey {
+pub(crate) fn dependency_key(project: &ProjectId, dependency: &Dependency) -> ItemKey {
     ItemKey::new(
         project.clone(),
         dependency.repository.clone(),
@@ -1067,7 +1099,7 @@ fn dependency_key(project: &ProjectId, dependency: &Dependency) -> ItemKey {
 }
 
 /// The state an issue read gives: open or closed.
-fn issue_state(issue: &Issue) -> ItemState {
+pub(crate) fn issue_state(issue: &Issue) -> ItemState {
     ItemState::from_open(issue.state.eq_ignore_ascii_case("open"))
 }
 
