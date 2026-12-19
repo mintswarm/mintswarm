@@ -2607,3 +2607,12 @@ terms:
     kind: "project"
     see: ["protected path", "hard trigger", "assessment", "address round"]
     refs: [".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md"]
+
+  - term: "probe result"
+    definition: >-
+      What one capability probe found on a runner, under the probe's namespaced id: unknown, or
+      known with an optional version and named facts, and when it was observed. It is the
+      generated `ProbeResult` message, contract C7, that runners report in their capabilities.
+    kind: "project"
+    refs: ["docs/architecture/runner-protocol.md", "api/proto/mintswarm/runner/v1/connect.proto"]
+    symbols: ["ProbeResult"]
