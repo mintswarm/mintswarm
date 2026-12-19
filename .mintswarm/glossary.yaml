@@ -2576,3 +2576,21 @@ terms:
     see: ["keeper", "installation token"]
     refs: ["docs/architecture/authentication.md"]
     symbols: ["plane_installation_permissions"]
+
+  - term: "experimental folder"
+    definition: >-
+      A folder that pipeline.experimental_folders of the base config names. Production code
+      never depends on what it holds, which a gate checks on every change.
+    kind: "project"
+    see: ["experimental exemption"]
+    refs: [".mintswarm/config.yaml"]
+
+  - term: "experimental exemption"
+    definition: >-
+      The rule that a plan or a pull request whose every path lies in an experimental folder is
+      approved without a person, whatever its confidence and hard triggers say. Review, the
+      checks, the protected paths, a person's own steer, a plan's open questions and its
+      external steps still count.
+    kind: "project"
+    see: ["experimental folder", "judged", "protected path", "footprint", "steer"]
+    refs: [".mintswarm/config.yaml"]
