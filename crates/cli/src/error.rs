@@ -9,6 +9,10 @@
 //! | `UNREACHABLE` | 3 |
 //! | the gRPC code, then the `ErrorInfo` reason when there is one | 1 |
 //! | `INTERNAL` | 1 |
+//!
+//! A failed write, `tickets draft` or `tickets submit`, ends its line with the ids it sent,
+//! ` [session S request_id R]`, so that a retry can send them again. It does so on every
+//! failure after the command line and config are read, and never on `USAGE` or `CONFIG`.
 
 use tonic::Code;
 use tonic_types::StatusExt as _;
@@ -37,6 +41,16 @@ pub enum Error {
     /// The CLI could not write the plane's answer.
     #[error("{0}")]
     Internal(String),
+    /// A write failed with `error`, after sending `session` and `request_id`.
+    #[error("{error} [session {session} request_id {request_id}]")]
+    Sent {
+        /// The session the write sent.
+        session: String,
+        /// The request id the write sent.
+        request_id: String,
+        /// Why the write failed.
+        error: Box<Error>,
+    },
 }
 
 impl Error {
@@ -46,6 +60,7 @@ impl Error {
             Self::Usage(_) | Self::Config(_) => 2,
             Self::Unreachable { .. } => 3,
             Self::Rpc(_) | Self::Internal(_) => 1,
+            Self::Sent { error, .. } => error.exit_code(),
         }
     }
 
@@ -57,6 +72,7 @@ impl Error {
             Self::Config(_) => "CONFIG".to_owned(),
             Self::Unreachable { .. } => "UNREACHABLE".to_owned(),
             Self::Internal(_) => "INTERNAL".to_owned(),
+            Self::Sent { error, .. } => error.class(),
             Self::Rpc(status) => {
                 let code = code_name(status.code());
                 match status.get_details_error_info() {
@@ -116,6 +132,38 @@ mod tests {
     fn rpc_class_without_details_is_the_code() {
         let error = Error::Rpc(Status::invalid_argument("bad"));
         assert_eq!(error.class(), "INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn sent_keeps_the_class_and_code() {
+        let sent = |error: Error| Error::Sent {
+            session: "s".to_owned(),
+            request_id: "r".to_owned(),
+            error: Box::new(error),
+        };
+        let stale = sent(Error::Rpc(Status::with_error_details(
+            Code::Aborted,
+            "stale",
+            ErrorDetails::with_error_info("ETAG_STALE", "mintswarm.dev", HashMap::new()),
+        )));
+        assert_eq!(
+            (stale.class(), stale.exit_code()),
+            ("ABORTED ETAG_STALE".to_owned(), 1)
+        );
+        assert!(stale.to_string().ends_with(" [session s request_id r]"));
+        let unreachable = sent(Error::Unreachable {
+            address: String::new(),
+            reason: String::new(),
+        });
+        assert_eq!(
+            (unreachable.class(), unreachable.exit_code()),
+            ("UNREACHABLE".to_owned(), 3)
+        );
+        assert!(
+            unreachable
+                .to_string()
+                .ends_with(" [session s request_id r]")
+        );
     }
 
     #[test]

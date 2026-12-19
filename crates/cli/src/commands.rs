@@ -1,5 +1,5 @@
-//! The read commands: each builds one request, makes its one `ObserveService` call and prints
-//! the answer.
+//! The commands: each builds one request, makes its one `ObserveService` or `IntakeService`
+//! call and prints the answer. The ticket commands are in [`crate::tickets`].
 
 use std::io::Write as _;
 use std::time::Duration;
@@ -16,7 +16,7 @@ use tonic::{Response, Status};
 
 use crate::config::Config;
 use crate::error::Error;
-use crate::{Cli, Command, Items, Jobs, Page, Projects, Pulls, Runs};
+use crate::{Cli, Command, Items, Jobs, Page, Projects, Pulls, Runs, tickets};
 
 /// How long the connect to the plane may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,9 +44,11 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 page_token,
             };
             print(
-                &call(&config, |mut client| async move {
-                    client.list_projects(request).await
-                })
+                &call(
+                    &config,
+                    ObserveServiceClient::new,
+                    |mut client| async move { client.list_projects(request).await },
+                )
                 .await?,
             )
         }
@@ -65,9 +67,11 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 ..ListItemsRequest::default()
             };
             print(
-                &call(&config, |mut client| async move {
-                    client.list_items(request).await
-                })
+                &call(
+                    &config,
+                    ObserveServiceClient::new,
+                    |mut client| async move { client.list_items(request).await },
+                )
                 .await?,
             )
         }
@@ -78,9 +82,11 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 ..GetItemRequest::default()
             };
             print(
-                &call(&config, |mut client| async move {
-                    client.get_item(request).await
-                })
+                &call(
+                    &config,
+                    ObserveServiceClient::new,
+                    |mut client| async move { client.get_item(request).await },
+                )
                 .await?,
             )
         }
@@ -94,9 +100,11 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 ..ListPullsRequest::default()
             };
             print(
-                &call(&config, |mut client| async move {
-                    client.list_pulls(request).await
-                })
+                &call(
+                    &config,
+                    ObserveServiceClient::new,
+                    |mut client| async move { client.list_pulls(request).await },
+                )
                 .await?,
             )
         }
@@ -109,9 +117,11 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 number,
             };
             print(
-                &call(&config, |mut client| async move {
-                    client.get_pull(request).await
-                })
+                &call(
+                    &config,
+                    ObserveServiceClient::new,
+                    |mut client| async move { client.get_pull(request).await },
+                )
                 .await?,
             )
         }
@@ -124,18 +134,22 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 ..ListJobsRequest::default()
             };
             print(
-                &call(&config, |mut client| async move {
-                    client.list_jobs(request).await
-                })
+                &call(
+                    &config,
+                    ObserveServiceClient::new,
+                    |mut client| async move { client.list_jobs(request).await },
+                )
                 .await?,
             )
         }
         Command::Jobs(Jobs::Get { id }) => {
             let request = GetJobRequest { job: id };
             print(
-                &call(&config, |mut client| async move {
-                    client.get_job(request).await
-                })
+                &call(
+                    &config,
+                    ObserveServiceClient::new,
+                    |mut client| async move { client.get_job(request).await },
+                )
                 .await?,
             )
         }
@@ -149,17 +163,20 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 ..ListStageRunsRequest::default()
             };
             print(
-                &call(&config, |mut client| async move {
-                    client.list_stage_runs(request).await
-                })
+                &call(
+                    &config,
+                    ObserveServiceClient::new,
+                    |mut client| async move { client.list_stage_runs(request).await },
+                )
                 .await?,
             )
         }
+        Command::Tickets(command) => tickets::run(&config, project, command).await,
     }
 }
 
 /// The request's `page_size` and `page_token`, unset when the flags are absent.
-fn paging(page: Page) -> (i32, String) {
+pub(crate) fn paging(page: Page) -> (i32, String) {
     (
         page.page_size.unwrap_or_default(),
         page.page_token.unwrap_or_default(),
@@ -178,16 +195,20 @@ fn split_repository(repository: &str) -> Result<(String, String), Error> {
     }
 }
 
-/// Connects to the plane at `config.address` and makes the one call `rpc` makes on the client,
-/// all within `config.timeout`; expiry is [`Error::Unreachable`], since nothing answered.
-async fn call<F, Fut, M>(config: &Config, rpc: F) -> Result<M, Error>
+/// Connects to the plane at `config.address`, builds the service client with `client` and
+/// makes the one call `rpc` makes on it, all within `config.timeout`; expiry is
+/// [`Error::Unreachable`], since nothing answered.
+pub(crate) async fn call<C, Fut, M>(
+    config: &Config,
+    client: impl FnOnce(Channel) -> C,
+    rpc: impl FnOnce(C) -> Fut,
+) -> Result<M, Error>
 where
-    F: FnOnce(ObserveServiceClient<Channel>) -> Fut,
     Fut: Future<Output = Result<Response<M>, Status>>,
 {
     let answer = async {
-        let client = connect(&config.address).await?;
-        rpc(client).await.map_err(Error::Rpc)
+        let channel = connect(&config.address).await?;
+        rpc(client(channel)).await.map_err(Error::Rpc)
     };
     match tokio::time::timeout(config.timeout, answer).await {
         Ok(answer) => answer.map(Response::into_inner),
@@ -200,18 +221,17 @@ where
 
 /// Connects to the plane at `address`, eagerly, so a plane that does not answer is told apart
 /// from one that refuses the call.
-async fn connect(address: &str) -> Result<ObserveServiceClient<Channel>, Error> {
+async fn connect(address: &str) -> Result<Channel, Error> {
     let unreachable = |reason: String| Error::Unreachable {
         address: address.to_owned(),
         reason,
     };
-    let channel = Endpoint::from_shared(address.to_owned())
+    Endpoint::from_shared(address.to_owned())
         .map_err(|error| unreachable(chain(&error)))?
         .connect_timeout(CONNECT_TIMEOUT)
         .connect()
         .await
-        .map_err(|error| unreachable(chain(&error)))?;
-    Ok(ObserveServiceClient::new(channel))
+        .map_err(|error| unreachable(chain(&error)))
 }
 
 /// `error` and its sources, joined by `: `.
@@ -228,7 +248,7 @@ fn chain(error: &dyn std::error::Error) -> String {
 
 /// Writes `message` on stdout as pretty ProtoJSON with default values written, as the HTTP
 /// route writes it, followed by a newline.
-fn print<M: Message + Name>(message: &M) -> Result<(), Error> {
+pub(crate) fn print<M: Message + Name>(message: &M) -> Result<(), Error> {
     let pool = mintswarm_proto::descriptor_pool().map_err(Error::Internal)?;
     let name = M::full_name();
     let descriptor = pool

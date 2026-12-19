@@ -34,10 +34,12 @@ toml = { workspace = true }
 tonic = { workspace = true }
 # The `ErrorInfo` reason of an RPC error.
 tonic-types = { workspace = true }
+# The fresh UUIDv7 session and request ids of the ticket writes.
+uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# The tests' stub `ObserveService` on loopback, and the built binary run as a child process.
+# The tests' stub `ObserveService` and `IntakeService` on loopback, and the built binary run as a child process.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "process"] }
 # The stub's `TcpListenerStream`.
 tokio-stream = { workspace = true, features = ["net"] }
