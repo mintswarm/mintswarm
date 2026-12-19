@@ -11,9 +11,10 @@
 show` ($MSW_RUST_BIN when set, else runner-at-base.sh of this checkout), an absent or null
 `hard_triggers` or `doubts` read as empty; when the tool cannot run, refuses the frontmatter or shows
 no envelope, it prints `unusable|unusable|`. `tldr` takes the section right after the plan's
-summary line when it is `## TL;DR` with three to six one-line `- ` bullets, none holding a URL,
-an unpaired backtick, or, outside code spans, `@`, `<`, `>`, `](`, a bare `#N`, `owner/repo#N`,
-`GH-N` or a 40-hex SHA; otherwise it says the plan has no usable TL;DR.
+summary line when it is `## TL;DR` with three to six one-line `- ` bullets, none holding a URL, a
+backtick that is unpaired, doubled or after a backslash, or, outside code spans, `@`, `<`, `>`,
+`](`, `][`, `]:`, a bare `#N`, `owner/repo#N`, `GH-N`, a 40-hex SHA, an escaped punctuation
+character or an HTML entity; otherwise it says the plan has no usable TL;DR.
 
 `plan` and `pr` gather facts and hold no wording: the templates under
 .mintswarm/pipelines/templates/packages/ do. Every key is always there, an absent fact as null or [],
@@ -30,10 +31,12 @@ is there, and the session's DATA_FILE: `change`, a list of texts, and `links`, w
 optional `others`, a list of `label` and `url`; and, both optional, `decision`, a text, and
 `external_steps`, a list of texts.
 
-Text a model wrote goes through `plain`, which breaks every form GitHub links; the engine escapes HTML. The
-session's own Markdown, the remark and the texts of DATA_FILE, is printed raw, so `raw_problem`
-refuses what would end a fold early or hide the text after it. A refusal, like any unusable input,
-is exit 2 with the file named.
+Text a model wrote goes through `plain`, which breaks every form GitHub links; the engine escapes HTML.
+Footprint paths, which the template shows in a code fence, keep their text (`literal`). The TL;DR
+bullets and the session's own Markdown, the remark and the texts of DATA_FILE, are printed raw, so
+`safe_bullet` makes a TL;DR with a doubtful bullet unusable, and `raw_problem` refuses session text
+that could end a fold early or hide the text after it. A refusal, like any unusable input, is exit 2
+with the file named.
 
 `check` wants one Mode line, MODE_LINE itself, and one binding list opener, on the third line, as the
 plane's readers in crates/rules find them; it exits 1 with the problem otherwise.
@@ -65,6 +68,7 @@ LINKED = re.compile(
     r"@"  # a mention or a mail address
     r"|\](?=[(\[:])"  # a Markdown link, a reference link or a link definition
     r"|:(?=//)"  # a bare URL
+    r"|\\(?=[!-/:-@\[-`{-~]|$)"  # an escape, which Markdown drops, joining the form around it
     r"|www(?=\.)"
     r"|#(?=\d)|GH-(?=\d)"  # an issue reference
     r"|(?<![0-9a-z])[0-9a-f](?=[0-9a-f]{6,39}(?![0-9a-z]))",  # a commit
@@ -130,13 +134,19 @@ def tldr_bullets(path: str):
     bullets = [line for line in lines[heading + 1 : end] if line.strip()]
     if not 3 <= len(bullets) <= 6 or not all(line.startswith("- ") for line in bullets):
         return None
-    for line in bullets:
-        bare = re.sub(r"`[^`]*`", "", line)
-        if line.count("`") % 2 or re.search(r"://|www\.", line):
-            return None
-        if re.search(r"@|<|>|\]\(|#\d|[\w.-]+/[\w.-]+#\d|GH-\d|\b[0-9a-f]{40}\b", bare):
-            return None
-    return bullets
+    return bullets if all(safe_bullet(line) for line in bullets) else None
+
+
+def safe_bullet(line: str) -> bool:
+    """Whether a bullet may be printed raw. Each is a block of its own, so when every backtick stands
+    alone, none after a backslash, and no `<` is outside the spans, they pair from left to right
+    in Markdown as they do here, and what a span holds is code beyond doubt."""
+    if line.count("`") % 2 or re.search(r"``|\\`|://|www\.", line, re.I):
+        return False
+    bare = re.sub(r"`[^`]*`", " ", line)
+    if re.search(r"[@<>]|\][(\[:]|#\d|GH-\d|\b[0-9a-f]{40}\b", bare, re.I):
+        return False
+    return not re.search(r"\\[!-/:-@\[-`{-~]|&#?\w+;", bare)
 
 
 def tldr(path: str, url: str) -> str:
@@ -148,11 +158,16 @@ def tldr(path: str, url: str) -> str:
 # --- text ----------------------------------------------------------------
 
 
+def literal(text) -> str:
+    """Text without line breaks, control or format characters, for a code fence, where nothing links."""
+    return "".join(c for c in str(text) if unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp"))
+
+
 def plain(text) -> str:
     """Text a model wrote on one line, without control or format characters, every form GitHub links
-    broken by a zero-width space."""
-    flat = " ".join(str(text).split())
-    flat = "".join(c for c in flat if unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp"))
+    and every Markdown escape broken by a zero-width space. Emphasis, strike-through, emoji codes and
+    `$` maths stay live: they change how the text looks, and neither notify, link nor hide."""
+    flat = literal(" ".join(str(text).split()))
     return LINKED.sub(lambda m: m.group(0) + ZERO_WIDTH_SPACE, " ".join(flat.split()))
 
 
@@ -169,10 +184,17 @@ FENCE_LIKE = re.compile(r"(?:[ \t>]|[-*+][ \t]|[0-9]{1,9}[.)][ \t])*(?:`{3}|~{3}
 # A code span that is one beyond doubt, wherever the text stands.
 CODE_SPAN = re.compile(r"(?m)(?:^|(?<=[ \t]))`[^`|\n]+`")
 
+# A comment closed where both Markdown and a browser close it: `<!-->` and `--!>` end one early.
+COMMENT = re.compile(r"<!--(?!-?>)(?:(?!--!?>).)*-->")
 
-def fence_problem(lines: list):
-    """The first code fence that is not closed or not at the start of its line, or None."""
-    fence = None
+# A tag, a declaration or an instruction, but not a link in angle brackets such as <https://a.b>.
+HTML = re.compile(r"<(?![a-z][a-z0-9+.-]{1,31}:[^\s<>]*>)[a-z/!?][a-z0-9]*", re.I)
+
+
+def scan_fences(lines: list) -> tuple:
+    """The first code fence that is not closed or not at the start of its line, or None, and the
+    lines outside every fence."""
+    fence, outside = None, []
     for line in lines:
         if fence is not None:
             closes = re.fullmatch(r" {0,3}(`{3,}|~{3,})[ \t]*", line)
@@ -183,19 +205,23 @@ def fence_problem(lines: list):
         if opens:
             fence = opens.group(0)
         elif FENCE_LIKE.match(line):
-            return "a code fence that is not at the start of its line"
-    return None if fence is None else "a code fence that is not closed"
+            return "a code fence that is not at the start of its line", outside
+        else:
+            outside.append(line)
+    return None if fence is None else "a code fence that is not closed", outside
 
 
 def raw_problem(text: str):
     """What in the session's own Markdown could end a fold early or hide the text after it, or None.
 
-    It refuses a fence that is not closed or not at the start of its line, a `details` tag, and a
-    comment that does not close on the line it opens on. A one-backtick code span on one line may
-    name a tag or a comment, but only in a text with no other backtick and no `<`, since anything
-    else can pair with the span's backticks and leave what it holds live."""
+    It refuses a fence that is not closed or not at the start of its line, a `details` tag, a comment
+    that does not close on the line it opens on and, outside fences, any other HTML, since an
+    element, a quoted attribute or a declaration left open takes in what follows. A link in angle
+    brackets is no HTML. A one-backtick code span on one line may name any of these, but only in a
+    text with no other backtick and no `<`, since anything else can pair with the span's backticks
+    and leave what it holds live."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    problem = fence_problem(lines)
+    problem, outside = scan_fences(lines)
     if problem:
         return problem
     rest = CODE_SPAN.sub("", "\n".join(lines))
@@ -207,6 +233,10 @@ def raw_problem(text: str):
         for opener in re.finditer("<!--", line):
             if "-->" not in line[opener.end() :]:
                 return "a comment <!-- that does not close on its own line"
+    for line in outside:
+        found = HTML.search(COMMENT.sub("", line))
+        if found:
+            return f"HTML, at {found.group(0)}"
     return None
 
 
@@ -304,7 +334,7 @@ def footprint_data(footprint: dict) -> dict:
     files, new = footprint.get("files") or [], footprint.get("new_files") or []
     paths = files + [path for path in new if path not in files]
     return {
-        "files": [{"path": plain(path), "new": path in new} for path in paths],
+        "files": [{"path": literal(path), "new": path in new} for path in paths],
         "new_files": len(new),
         "estimated_lines": footprint.get("estimated_lines"),
         "production_lines": footprint.get("production_lines"),

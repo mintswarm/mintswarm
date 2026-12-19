@@ -24,9 +24,10 @@ A job without `inputs/artefacts/analysis.result.json` fails before the script pu
 
 - a `<details>` or `</details>` tag;
 - a code fence that is not closed, or that is not at the start of its line, as in a list item;
-- a comment `<!--` that does not close on the line it opens on.
+- a comment `<!--` that does not close on the line it opens on;
+- outside a closed code fence, any other HTML, such as `<pre>`, `<?` or `<!DOCTYPE`; a link as `<https://…>` is fine.
 
-A remark may name a tag or `<!--` in a code span of one backtick on each side, on one line, at the start of the line or after a space, as long as the remark has no other backtick and no other `<`.
+A remark may name a tag, `<!--` or other HTML in a code span of one backtick on each side, on one line, at the start of the line or after a space, as long as the remark has no other backtick and no other `<`.
 
 **When no package is posted:** a refused remark, a template that does not render, and a package without its one Mode line or with a second binding list opener exit 2, naming the remark's file or the template. Nobody is assigned and the issue does not become `awaiting approval`. Fix the remark or the template and run the skill again; the shadow record and the TL;DR comment, which come first, are then posted again.
 

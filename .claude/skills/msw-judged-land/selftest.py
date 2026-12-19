@@ -3205,6 +3205,7 @@ def test_plan_package_refusals(tmp: Path):
           "a binding list opener on line", template)  # fmt: skip
     stops("a remark with a closing details tag", "a\n</details>\n", "holds a <details> tag", None)
     stops("a remark with an open code fence", "```\na\n", "a code fence that is not closed", None)
+    stops("a remark with an open pre block", "<pre>\nx\n", "holds HTML, at <pre", None)
     stops("a remark with a comment closed on a later line", "<!-- a\n-->\n", "a comment <!--", None)
     done, log = stub_run(f'bash "{script}" 1 x "{assessment}" "{tmp}/absent.md"', stub, tmp)
     check("plan-package on a remark file that does not exist fails before it publishes anything",
@@ -3256,6 +3257,11 @@ LINKED_FORMS = {
     "a www address": ("see www.example.invalid", f"see www{SPACED}.example.invalid"),
     "an issue reference": ("like #12 and o/r#3", f"like #{SPACED}12 and o/r#{SPACED}3"),
     "a GH reference": ("like GH-12", f"like GH-{SPACED}12"),
+    "a GH reference with an escaped hyphen": ("like GH\\-12", f"like GH\\{SPACED}-12"),
+    "a URL with an escaped slash": ("see https:\\//a.invalid", f"see https:\\{SPACED}//a.invalid"),
+    "a link with an escaped bracket": ("a [b\\](c)", f"a [b\\{SPACED}]{SPACED}(c)"),
+    "a doubled backslash": ("a \\\\# b", f"a \\{SPACED}\\{SPACED}# b"),
+    "a backslash at the end": ("a \\", f"a \\{SPACED}"),
     "a short commit": ("in abcdef1.", f"in a{SPACED}bcdef1."),
     "a full commit": ("in " + "ab" * 20, f"in a{SPACED}b" + "ab" * 19),
 }
@@ -3301,6 +3307,20 @@ def test_package_data(tmp: Path):
         rest = ["Changes: a.", "Approach: b."] + (["Left out: c."] if want is None else [])
         check(f"package data with {name}", (data["decision"], data["tldr"]) == (want, rest), str(data))
     data = case.data(tldr_section("Maintainer: see https://example.invalid."))
+    for name, bullet in (
+        ("a tag between escaped backticks", "Maintainer: pick \\`<details>\\` now."),
+        ("a tag among unequal backtick runs", "Maintainer: pick `a`` <details> ``` now."),
+        ("a mention between escaped backticks", "Maintainer: ask \\`@owner\\` now."),
+        ("a mention as an HTML entity", "Maintainer: ask &#64;owner now."),
+        ("an issue reference with an escaped hyphen", "Maintainer: see GH\\-1."),
+    ):
+        found = case.data(tldr_section(bullet))
+        check(
+            f"package data refuses a TL;DR with {name}", found["decision"] is None and found["tldr"] is None, str(found)
+        )
+    found = case.data(tldr_section("Maintainer: pick `<details>` or (`@owner`, `#1`)."))
+    check("package data keeps a TL;DR that names such forms in code spans",
+          found["decision"] == "pick `<details>` or (`@owner`, `#1`).", str(found))  # fmt: skip
     check("package data with an unusable TL;DR holds neither its bullets nor its decision",
           data["decision"] is None and data["tldr"] is None, str(data))  # fmt: skip
 
@@ -3386,13 +3406,22 @@ def test_package_data(tmp: Path):
     data = case.data(footprint=footprint)
     shown_ = data["footprint"]
     for name, found in (
-        ("a path", [shown_["files"][0]["path"]]),
         ("a declared package", [data["packages"][0]["name"], data["packages"][0]["manifest"]]),
         ("an external step", shown_["external_steps"]),
         ("a gate change", shown_["gate_changes"]),
         ("an overridden assumption", list(shown_["overridden_assumptions"][0].values())),
     ):
         check(f"package data breaks a mention and a URL in {name}", set(found) == {broken}, str(found))
+    migration = "crates/a@2/20261219120000_x.sql"
+    files = {
+        "files": [migration, hostile, "a\n\u202eb.rs"],
+        "new_files": [],
+        "estimated_lines": 1,
+        "production_lines": 1,
+    }
+    paths = [file["path"] for file in case.data(footprint=files)["footprint"]["files"]]
+    check("package data keeps a path as it is, without line breaks and format characters",
+          paths == [migration, hostile, "ab.rs"], str(paths))  # fmt: skip
     items = ["#1", "owner/repo#1", "@owner #1", "https://example.invalid/1"]
     data = [row["item"] for row in case.data(related=related_rows(*[(i, "overlaps") for i in items]))["related"]]
     check("package data links only a related item that is an issue reference whole",
@@ -3417,9 +3446,13 @@ def test_package_text():
         ("a closed fence", "a\n\n```sh\nb\n```\nc"),
         ("a comment on one line", "a <!-- b --> c"),
         ("CRLF line ends", "```\r\na\r\n```\r\n"),
+        ("other tags in a code span", "Not `<pre>` nor `<?x`."),
+        ("other tags in a closed fence", "```rust\nVec<T> <pre>\n```"),
+        ("a link in angle brackets", "See <https://example.invalid/a?b=c>."),
+        ("a less-than sign", "a < b, a <- b and a <3"),
     ):
         check(f"raw_problem accepts {name}", package.raw_problem(text) is None, str(package.raw_problem(text)))
-    tag, fence, comment = "<details> tag", "a code fence", "a comment <!--"
+    tag, fence, comment, html = "<details> tag", "a code fence", "a comment <!--", "HTML, at <"
     for name, text, want in (
         ("a tag between lone backticks in two paragraphs", "a ` b\n\n</details>\n\nc ` d", tag),
         ("a tag in a span after a line with a lone backtick", "a ` b\nc `</details>` d", tag),
@@ -3439,6 +3472,18 @@ def test_package_text():
         ("a second opener after a closed comment", "<!-- a --> <!-- b", comment),
         ("an opener that shares its closer", "<!-->", comment),
         ("an open comment in a closed fence", "```\n<!-- a\n```", comment),
+        ("an open pre block", "<pre>\nx", html),
+        ("an open script in capitals", "<SCRIPT>", html),
+        ("an open textarea in a list item", "- a <textarea>", html),
+        ("an open instruction", "<?x", html),
+        ("an open CDATA section", "<![CDATA[", html),
+        ("an open declaration", "<!DOCTYPE x", html),
+        ("an open quoted attribute", '<div title="', html),
+        ("a tag after a closed comment", "<!-- a --><pre>", html),
+        ("a tag after a comment that ends at once", "<!--> <pre> -->", html),
+        ("a tag after a comment that a browser ends early", "<!-- a --!> <pre> -->", html),
+        ("a tag after a closed fence", "```\na\n```\n<pre>", html),
+        ("a tag in a span after a bracket", "(`<pre>`)", html),
     ):
         found = package.raw_problem(text) or "nothing"
         check(f"raw_problem refuses {name}", want in found, found)
@@ -3460,7 +3505,15 @@ def in_order(text: str, *parts: str) -> bool:
 
 def render_package(tmp: Path, kind: str, data: dict) -> subprocess.CompletedProcess:
     """The real strict render of a package template over data."""
-    argv = [REAL["MSW_STUB_REAL"], "tool", "template", "render", "--definitions", str(ROOT / ".mintswarm"), "--strict"]
+    argv = [
+        REAL["MSW_STUB_REAL"],
+        "tool",
+        "template",
+        "render",
+        "--definitions",
+        str(PACKAGE_TEMPLATES.parents[2]),
+        "--strict",
+    ]
     argv += [
         "--template",
         f"pipelines/templates/packages/{kind}.md",
@@ -3613,10 +3666,8 @@ def test_packages_real(tmp: Path):
     wording edit in the checkout's template reaches the next package, and the parsed lines stay
     those of the fixture."""
     repo, job, stub, assessment = plan_job(tmp)
-    hostile = "ask @owner, see [b](c) or https://example.invalid, <b>bold</b>"
-    plain = (
-        f"ask &#64;{SPACED}owner, see [b]{SPACED}(c) or https:{SPACED}//example.invalid, &#60;b&#62;bold&#60;/b&#62;"
-    )
+    hostile = "ask @owner, see [b](c), GH\\-1 or https://example.invalid, <b>bold</b>"
+    plain = f"ask &#64;{SPACED}owner, see [b]{SPACED}(c), GH\\{SPACED}-1 or https:{SPACED}//example.invalid, &#60;b&#62;bold&#60;/b&#62;"
     layer = {
         "reasons": [f"Why: {hostile}"],
         "doubts": [dict.fromkeys(("statement", "consequence", "resolution"), hostile)],
