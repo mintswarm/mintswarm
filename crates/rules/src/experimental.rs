@@ -38,8 +38,11 @@
 //! - an ignore file, such as `.gitignore`, `.dockerignore` or `x.dockerignore`;
 //! - in TOML, JSON, YAML and `*.config.js`-like files, the string or list of a key such as
 //!   `exclude`, `ignores` or `paths-ignore`, but for a string in `package.json` and a list that
-//!   holds a call. In YAML the key opens its line or stands in a flow mapping, and an unquoted
-//!   value ends at the first blank, `;` or `&`, in a flow mapping also at a `,`, `}` or `]`;
+//!   holds a call outside its comments. A triple-quoted TOML string counts up to its closing
+//!   quotes. In YAML the key opens its line or stands in a flow mapping. A block value, after
+//!   `|` or `>`, counts as far as its lines are indented deeper than the key. An unquoted value
+//!   ends at the first `;`, `&` or blank, but for a blank beside a comma; in a flow mapping it
+//!   ends at any blank, and also at a `,`, `}` or `]`;
 //! - a pattern after `!`, `:^` or `:(exclude)`, the value of `--exclude`, `--exclude-dir`,
 //!   `--ignore` or `--ignore-pattern`, and the pattern of `find`'s `-not -path`. A `!` in a
 //!   notebook, which runs a command, and one before an imported path make no pattern.

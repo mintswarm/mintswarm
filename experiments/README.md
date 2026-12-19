@@ -3,7 +3,7 @@
 Experimental code worth keeping lives here: prototypes, measurements and try-outs. `.mintswarm/config.yaml` lists this folder under `pipeline.experimental_folders`, which has two effects:
 
 - **No person's approval.** A plan or a PR whose every file is in here is approved without a person, whatever its assessment says. One file outside, and the change is judged like any other. Review and the checks always run.
-- **Nothing depends on it.** The `experimental-check` gate refuses a file outside this folder that names a path into it: a path with a slash, the argument of `cd`, `-C`, `COPY` or `ADD`, a Python import, a YAML list item, the value of a YAML `working-directory`, `working_dir`, `path`, `context`, `build` or `directory` key, a quoted string in `Cargo.toml`, `package.json` or `tsconfig*.json`, or a path built with `join`, `Path` or `/`. An ignore file, an `exclude` list or a `!` pattern may name the folder.
+- **Nothing depends on it.** The `experimental-check` gate refuses a file outside this folder that names a path into it: a path with a slash, the argument of `cd`, `-C`, `COPY` or `ADD`, a Python import, a YAML list item, the value of a YAML `working-directory`, `working_dir`, `path`, `context`, `build` or `directory` key, a quoted string in `Cargo.toml`, `package.json` or `tsconfig*.json`, or a path built with `join`, `Path` or `/`. An ignore file, an `exclude` list or a `!` pattern may name the folder. A YAML `exclude` value whose patterns are separated by blanks alone must be quoted or written as a list, since the gate reads what follows a blank there as a command.
 
 The gate does not see everything, so review looks for what it misses:
 

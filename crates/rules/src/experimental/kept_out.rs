@@ -26,6 +26,19 @@ static YAML_KEY: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
+/// The indicator of a YAML block value, the rest of its line included.
+static BLOCK_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| fixed(r"^[|>][-+0-9]*[ \t]*(?:[ \t]#[^\n]*)?(?:\r?\n|$)"));
+
+/// An unquoted YAML value outside a flow mapping. A blank ends it, but for one beside a comma,
+/// which carries a list of patterns on; so a command after it stays outside.
+static PLAIN_VALUE: LazyLock<Regex> =
+    LazyLock::new(|| fixed(r"^[^\s;&,]*(?:[ \t]*,[ \t]*[^\s;&,]*)*"));
+
+/// A triple-quoted TOML string, which may end in up to two quotes of its own.
+static TRIPLE_QUOTED: LazyLock<Regex> =
+    LazyLock::new(|| fixed(r#"(?s)^(?:'''.*?'{3,5}|"""(?:\\.|[^\\])*?"{3,5})"#));
+
 /// What stands right before a pattern that leaves its matches out.
 static BEFORE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     fixed(
@@ -62,7 +75,8 @@ pub(super) fn pattern(name: &str, before: &str) -> bool {
 pub(super) fn lists(name: &str, text: &str) -> Vec<Range<usize>> {
     let extension = name.rsplit('.').next().unwrap_or(name);
     let yaml = matches!(extension, "yaml" | "yml");
-    if !yaml && !matches!(extension, "toml" | "json" | "jsonc") && !name.contains(".config.") {
+    let toml = extension == "toml";
+    if !yaml && !toml && !matches!(extension, "json" | "jsonc") && !name.contains(".config.") {
         return Vec::new();
     }
     let keys: &Regex = if yaml { &YAML_KEY } else { &KEY };
@@ -71,27 +85,30 @@ pub(super) fn lists(name: &str, text: &str) -> Vec<Range<usize>> {
             let start = key.get(0)?.end();
             let rest = &text[start..];
             let line = rest.find('\n').unwrap_or(rest.len());
+            // A key that opens a list item stands after the item's dash.
+            let column = || {
+                let key_line = before(text, start);
+                key_line.len() - key_line.trim_start_matches([' ', '\t', '-']).len()
+            };
+            let flow = key.name("flow").is_some();
             let length = match rest.chars().next() {
-                Some('[') => list_length(rest)?,
+                Some('[') => list_length(rest, yaml, toml)?,
+                _ if toml && triple_quoted(rest) => triple_length(rest)?,
                 // A string in package.json may be the command of a script with such a name.
                 Some('"') if name == "package.json" => return None,
                 Some(quote @ ('"' | '\'')) => rest[1..line].find(quote)? + 2,
                 _ if !yaml => return None,
                 _ if rest[..line].trim().is_empty() || rest.starts_with('#') => {
-                    // A key that opens a list item stands after the item's dash.
-                    let key_line = before(text, start);
-                    let key = key_line.trim_start_matches([' ', '\t', '-']);
-                    line + items_length(&rest[line..], key_line.len() - key.len())
+                    line + items_length(&rest[line..], column())
                 }
-                _ => {
-                    let flow = key.name("flow").is_some();
-                    let ends = |c: char| {
-                        c.is_whitespace()
-                            || matches!(c, ';' | '&')
-                            || (flow && matches!(c, ',' | '}' | ']'))
-                    };
+                _ if flow => {
+                    let ends = |c: char| c.is_whitespace() || ";&,}]".contains(c);
                     rest.find(ends).unwrap_or(rest.len())
                 }
+                _ => match BLOCK_HEADER.find(rest) {
+                    Some(header) => header.len() + block_length(&rest[header.len()..], column()),
+                    None => PLAIN_VALUE.find(rest)?.len(),
+                },
             };
             Some(start..start + length)
         })
@@ -99,15 +116,20 @@ pub(super) fn lists(name: &str, text: &str) -> Vec<Range<usize>> {
 }
 
 /// The length of the bracketed list `text` starts with; `None` when it does not close, or holds
-/// a call, whose argument may be a path that is read.
-fn list_length(text: &str) -> Option<usize> {
+/// a call outside its comments, whose argument may be a path that is read.
+fn list_length(text: &str, yaml: bool, toml: bool) -> Option<usize> {
     let mut depth = 0;
     let mut at = 0;
     while let Some(c) = text[at..].chars().next() {
+        if let Some(comment) = comment_length(text, at, yaml || toml) {
+            at += comment;
+            continue;
+        }
         match c {
             '[' => depth += 1,
             ']' => depth -= 1,
             '(' if text[..at].ends_with(char::is_alphanumeric) => return None,
+            _ if toml && triple_quoted(&text[at..]) => at += triple_length(&text[at..])? - 1,
             '"' | '\'' => at += string_length(&text[at..]).unwrap_or(1) - 1,
             _ => {}
         }
@@ -117,6 +139,34 @@ fn list_length(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// The length of the comment that starts at the byte `at` of `text`, after a blank: one behind
+/// `#` in a language where `hash` holds, otherwise one behind `//` or between `/*` and `*/`.
+fn comment_length(text: &str, at: usize, hash: bool) -> Option<usize> {
+    let rest = &text[at..];
+    if !text[..at].ends_with(char::is_whitespace) {
+        return None;
+    }
+    if rest.starts_with("/*") && !hash {
+        return rest.find("*/").map(|end| end + 2);
+    }
+    // What follows a backtick may be a template string.
+    let opens = match hash {
+        true => rest.starts_with('#'),
+        false => rest.starts_with("//") && !before(text, at).contains('`'),
+    };
+    opens.then(|| rest.find('\n').unwrap_or(rest.len()))
+}
+
+/// Whether `text` starts with the quotes of a triple-quoted TOML string.
+fn triple_quoted(text: &str) -> bool {
+    text.starts_with("'''") || text.starts_with(r#"""""#)
+}
+
+/// The length of the triple-quoted TOML string `text` starts with, when it closes.
+fn triple_length(text: &str) -> Option<usize> {
+    TRIPLE_QUOTED.find(text).map(|string| string.len())
 }
 
 /// The length of the string `text` starts with, its quotes included, when it closes on its line.
@@ -136,6 +186,17 @@ fn items_length(text: &str, column: usize) -> usize {
             item.is_empty()
                 || item.starts_with('#')
                 || (item.starts_with('-') && line.len() - line.trim_start().len() >= column)
+        })
+        .map(str::len)
+        .sum()
+}
+
+/// The length of the lines at the start of `text`, below the header of a YAML block value, that
+/// belong to the value of a key at `column`: the blank ones and those indented deeper.
+fn block_length(text: &str, column: usize) -> usize {
+    text.split_inclusive('\n')
+        .take_while(|line| {
+            line.trim().is_empty() || line.len() - line.trim_start_matches(' ').len() > column
         })
         .map(str::len)
         .sum()

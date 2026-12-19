@@ -240,7 +240,35 @@ fn what_keeps_the_folder_out_is_not_reported() {
         (".gitignore", "lab/out/\n"),
         (".prettierignore", "lab/\n"),
         ("Cargo.toml", "[workspace]\nexclude = [\"lab\"]\n"),
+        ("a.yml", "exclude: |\n  lab/a|\n  web/b\n"),
+        ("pyproject.toml", "exclude = '''\n^lab/\n'''\n"),
     ]));
+}
+
+#[test]
+fn a_command_below_an_exclusion_over_several_lines_is_reported() {
+    let config = listed().replace(
+        "\"git diff --check\"",
+        "|\n          ignore: |\n            web\n          bash lab/a.sh",
+    );
+    let repo = Repo::new(&config);
+    repo.write("a.yml", "exclude: |\n  lab/x\nrun: bash lab/a.sh\n");
+    repo.write(
+        "b.yml",
+        "run: |\n  exclude: |\n    lab/x\n  bash lab/a.sh\n",
+    );
+    repo.write("c.toml", "exclude = '''\n^lab/\n'''\nrun = \"lab/a.sh\"\n");
+    repo.commit();
+    let line = config.lines().count();
+    fails(
+        &repo,
+        &[
+            &format!("{CONFIG}:{line}: lab/a.sh"),
+            "a.yml:3: lab/a.sh",
+            "b.yml:4: lab/a.sh",
+            "c.toml:4: lab/a.sh",
+        ],
+    );
 }
 
 #[test]
