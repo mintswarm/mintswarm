@@ -2651,3 +2651,15 @@ terms:
       never listed.
     kind: "project"
     see: ["intake trust", "label setter", "bee", "keeper"]
+
+  - term: "interaction ending"
+    aliases: ["ending"]
+    definition: >-
+      How an interaction stopped waiting, which is answered, deadline, observed, closed or
+      withdrawn. It is kept with the interaction's record after its job is deleted, and a
+      deadline or withdrawn ending also has a reason.
+    kind: "project"
+    see: ["interaction job"]
+    not: ["outcome"]
+    refs: ["docs/architecture/job-queue.md#interaction-records"]
+    symbols: ["InteractionEnding", "EndingRule"]
