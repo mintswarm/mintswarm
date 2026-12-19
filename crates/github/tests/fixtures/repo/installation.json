@@ -1,0 +1,52 @@
+{
+  "id": 4242,
+  "account": {
+    "login": "mintswarm",
+    "id": 1001,
+    "node_id": "MDEyOk9yZ2FuaXphdGlvbjEwMDE=",
+    "url": "https://api.github.com/orgs/mintswarm",
+    "repos_url": "https://api.github.com/orgs/mintswarm/repos",
+    "events_url": "https://api.github.com/orgs/mintswarm/events",
+    "hooks_url": "https://api.github.com/orgs/mintswarm/hooks",
+    "issues_url": "https://api.github.com/orgs/mintswarm/issues",
+    "members_url": "https://api.github.com/orgs/mintswarm/members{/member}",
+    "public_members_url": "https://api.github.com/orgs/mintswarm/public_members{/member}",
+    "avatar_url": "https://avatars.githubusercontent.com/u/1001?v=4",
+    "description": ""
+  },
+  "access_tokens_url": "https://api.github.com/app/installations/4242/access_tokens",
+  "repositories_url": "https://api.github.com/installation/repositories",
+  "html_url": "https://github.com/organizations/mintswarm/settings/installations/4242",
+  "app_id": 987654,
+  "target_id": 1001,
+  "target_type": "Organization",
+  "permissions": {
+    "actions": "write",
+    "checks": "write",
+    "contents": "write",
+    "issue_fields": "write",
+    "issue_types": "write",
+    "issues": "write",
+    "members": "read",
+    "metadata": "read",
+    "pull_requests": "write",
+    "statuses": "read"
+  },
+  "events": [
+    "check_run",
+    "issue_comment",
+    "issues",
+    "pull_request",
+    "pull_request_review",
+    "push"
+  ],
+  "single_file_name": null,
+  "has_multiple_single_files": false,
+  "single_file_paths": [],
+  "repository_selection": "selected",
+  "created_at": "2026-11-20T10:00:00Z",
+  "updated_at": "2026-11-20T10:00:00Z",
+  "app_slug": "mintswarm-dev-keeper",
+  "suspended_at": null,
+  "suspended_by": null
+}

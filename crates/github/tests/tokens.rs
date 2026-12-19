@@ -13,7 +13,10 @@ use std::time::Duration;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use mintswarm_domain::ids::{InstallationId, RevId};
 use mintswarm_domain::plane::CredentialBinding;
-use mintswarm_github::{Clock, Permissions, RetryPolicy, TokenClient, TokenError};
+use mintswarm_github::{
+    AppConfig, Clock, Permissions, RetryPolicy, TokenClient, TokenError,
+    plane_installation_permissions,
+};
 use serde::Deserialize;
 use support::{Capture, Fakes, Home, Responder};
 
@@ -1080,4 +1083,180 @@ async fn the_installation_lookup_maps_a_404_to_a_status() {
         }
         other => panic!("unexpected error: {other}"),
     }
+}
+
+/// A client like [`setup`]'s, built by `TokenClient::new`, then limited to the plane set.
+async fn setup_limited() -> Setup {
+    let setup = setup().await;
+    Setup {
+        client: setup.client.with_limit(plane_installation_permissions()),
+        ..setup
+    }
+}
+
+#[tokio::test]
+async fn a_client_limited_to_the_plane_set_refuses_what_lies_outside_it_before_any_request() {
+    let setup = setup_limited().await;
+    for permissions in [
+        Permissions::write(["administration"]).and(Permissions::read(["metadata"])),
+        Permissions::read(["administration"]),
+        Permissions::write(["actions"]),
+        // A name the set holds, asked for above its level.
+        Permissions::write(["statuses"]),
+    ] {
+        let error = setup
+            .client
+            .token("mintswarm", "mintswarm", &permissions)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TokenError::OutsideLimit { .. }), "{error}");
+        let error = setup
+            .client
+            .token_for_installation(&installation(4242), "mintswarm", "mintswarm", &permissions)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TokenError::OutsideLimit { .. }), "{error}");
+    }
+    assert!(setup.server.requests().is_empty());
+    assert!(format!("{:?}", setup.client).contains("tokens: 0"));
+}
+
+#[tokio::test]
+async fn a_client_limited_to_the_plane_set_mints_a_merge_token() {
+    let setup = setup_limited().await;
+    script_mint(&setup.server, TOKEN);
+    let token = setup
+        .client
+        .token("mintswarm", "mintswarm", &Permissions::merge())
+        .await
+        .unwrap();
+    assert_eq!(token.expose(), TOKEN);
+    let requests = setup.server.requests();
+    assert_eq!(requests.len(), 2);
+    let body: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(
+        body["permissions"],
+        serde_json::json!({"contents": "write", "metadata": "read", "pull_requests": "write"})
+    );
+}
+
+/// Mints `permissions` with `client`, which `server` answers, and checks the set was asked for.
+async fn mints(client: &TokenClient, server: &Responder, permissions: &Permissions) {
+    let before = server.requests().len();
+    script_mint(server, TOKEN);
+    let token = client
+        .token("mintswarm", "mintswarm", permissions)
+        .await
+        .unwrap();
+    assert_eq!(token.expose(), TOKEN);
+    let requests = server.requests();
+    assert_eq!(requests.len(), before + 2);
+    assert_eq!(
+        requests[before + 1].path,
+        "/app/installations/4242/access_tokens"
+    );
+}
+
+#[tokio::test]
+async fn clients_built_without_a_limit_mint_merge_contents_and_administration_tokens() {
+    let setup = setup().await;
+    // `TokenClient::new`, as the bee's client is built.
+    let by_path = &setup.client;
+    // `TokenClient::with_app_config`, as `mintswarm-server token` builds the keeper's.
+    let config = AppConfig::load(&setup._home.put_app_config(CLIENT_ID, SERVICE)).unwrap();
+    let by_config = TokenClient::with_app_config(
+        setup.server.base.clone(),
+        config,
+        setup._fakes.tools.clone(),
+        setup._home.env.clone(),
+        Clock::from_fn(|| NOW),
+    )
+    .unwrap()
+    .with_retry(RetryPolicy {
+        attempts: 1,
+        ..RetryPolicy::default()
+    });
+    for client in [by_path, &by_config] {
+        assert!(format!("{client:?}").contains("limit: None"));
+        for permissions in [
+            Permissions::merge(),
+            Permissions::write(["contents"]),
+            Permissions::write(["administration"]).and(Permissions::read(["metadata"])),
+        ] {
+            mints(client, &setup.server, &permissions).await;
+        }
+    }
+}
+
+const INSTALLATION: &str = include_str!("fixtures/repo/installation.json");
+
+#[tokio::test]
+async fn the_installation_permission_read_returns_every_granted_permission_and_mints_nothing() {
+    let setup = setup().await;
+    setup.server.reply(200, INSTALLATION);
+    let read = setup
+        .client
+        .installation_permissions("mintswarm", "mintswarm")
+        .await
+        .unwrap();
+    assert_eq!(read.id, installation(4242));
+    let granted: Vec<(&str, &str)> = read
+        .permissions
+        .iter()
+        .map(|(name, level)| (name.as_str(), level.as_str()))
+        .collect();
+    assert_eq!(
+        granted,
+        [
+            ("actions", "write"),
+            ("checks", "write"),
+            ("contents", "write"),
+            ("issue_fields", "write"),
+            ("issue_types", "write"),
+            ("issues", "write"),
+            ("members", "read"),
+            ("metadata", "read"),
+            ("pull_requests", "write"),
+            ("statuses", "read"),
+        ]
+    );
+    assert_eq!(read.level("issues"), Some("write"));
+    assert_eq!(read.level("administration"), None);
+
+    let requests = setup.server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/repos/mintswarm/mintswarm/installation");
+    assert!(
+        requests[0]
+            .header("authorization")
+            .is_some_and(|value| value.starts_with("Bearer "))
+    );
+    assert!(format!("{:?}", setup.client).contains("tokens: 0"));
+}
+
+#[tokio::test]
+async fn an_installation_reply_without_permissions_is_refused() {
+    let setup = setup().await;
+    setup.server.reply(200, r#"{"id": 4242}"#);
+    let error = setup
+        .client
+        .installation_permissions("mintswarm", "mintswarm")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TokenError::Response { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn the_installation_permission_read_refuses_invalid_names_before_any_request() {
+    let setup = setup().await;
+    for (owner, repo) in [("mint/swarm", "mintswarm"), ("mintswarm", "..")] {
+        let error = setup
+            .client
+            .installation_permissions(owner, repo)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TokenError::InvalidName { .. }), "{error}");
+    }
+    assert!(setup.server.requests().is_empty());
 }

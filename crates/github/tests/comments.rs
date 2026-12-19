@@ -120,10 +120,10 @@ fn comment(id: u64, created_at: &str) -> Comment {
 }
 
 #[test]
-fn a_post_token_asks_for_issues_write_and_metadata_read() {
+fn a_post_token_asks_for_issues_and_pull_requests_write_and_metadata_read() {
     assert_eq!(
         CommentClient::permissions(),
-        Permissions::write(["issues"]).and(Permissions::read(["metadata"]))
+        Permissions::write(["issues", "pull_requests"]).and(Permissions::read(["metadata"]))
     );
 }
 

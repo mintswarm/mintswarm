@@ -446,8 +446,9 @@ async fn a_delivered_close_posts_the_note_and_patches_the_issue_closed_as_comple
     let minted = github.minted();
     for set in [
         json!({"issues": "read", "metadata": "read"}),
-        json!({"issues": "write", "pull_requests": "write", "metadata": "read"}),
-        json!({"pull_requests": "read", "contents": "read", "checks": "read",
+        json!({"checks": "read", "issues": "write", "pull_requests": "write",
+               "statuses": "read", "metadata": "read"}),
+        json!({"issues": "read", "pull_requests": "read", "contents": "read", "checks": "read",
                "statuses": "read", "metadata": "read"}),
     ] {
         assert!(minted.contains(&set), "{set} not in {minted:?}");

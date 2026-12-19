@@ -27,6 +27,7 @@ use serde_json::Value;
 use mintswarm_domain::retry::RetryPolicy;
 use mintswarm_domain::vcs::BranchName;
 
+use crate::admin::RepoAdmin;
 use crate::limit::ContentLimiter;
 use crate::pull_writes::{PullWriteError, pull_write_success};
 use crate::reads::{GitHubReads, ReadError, str_at, u64_at, unexpected};
@@ -385,10 +386,10 @@ impl RulesetClient {
         Permissions::read(["metadata"])
     }
 
-    /// The permissions an installation token for [`RulesetClient::create`] asks for: writing the
-    /// repository's administration, and reading its metadata.
+    /// The permissions an installation token for [`RulesetClient::create`] asks for: the
+    /// repository admin set, [`RepoAdmin::permissions`].
     pub fn create_permissions() -> Permissions {
-        Permissions::write(["administration"]).and(Permissions::read(["metadata"]))
+        RepoAdmin::permissions()
     }
 
     /// The rulesets that apply to the repository, its organisation's included, as GitHub lists

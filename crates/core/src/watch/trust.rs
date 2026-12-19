@@ -287,6 +287,7 @@ pub fn token_error(error: &TokenError) -> TrustError {
         TokenError::Status { .. } => permanent("token_status", error),
         TokenError::NoPermissions => permanent("token_no_permissions", error),
         TokenError::InvalidName { .. } => permanent("token_invalid_name", error),
+        TokenError::OutsideLimit { .. } => permanent("token_outside_limit", error),
         TokenError::Config(_) => permanent("token_config", error),
         TokenError::KeyStore(_) => permanent("token_key_store", error),
         TokenError::Jwt(_) => permanent("token_jwt", error),
@@ -785,6 +786,12 @@ mod tests {
                 TokenError::InvalidName {
                     what: "owner",
                     value: "-o".to_owned(),
+                },
+                false,
+            ),
+            (
+                TokenError::OutsideLimit {
+                    name: "administration".to_owned(),
                 },
                 false,
             ),

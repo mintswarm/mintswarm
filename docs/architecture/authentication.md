@@ -1,6 +1,6 @@
 # Authentication
 
-Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, the GitHub write calls in `crates/github` that a person's actions use, and the envoy's user-token client there, `UserTokenClient`. Planned: the plane side behind the contracts, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
+Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, the GitHub write calls in `crates/github` that a person's actions use, the installation permissions of each operation family and the plane's limit on them, and the envoy's user-token client there, `UserTokenClient`. Planned: the plane side behind the contracts, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
 
 ## Packages
 
@@ -100,6 +100,42 @@ These calls in `crates/github` make the label, field and review writes a person'
 Labels are an issue resource, and a pull request's number is its issue number, so the label calls serve both. GitHub's [labels endpoints](https://docs.github.com/en/rest/issues/labels) accept either issues write or pull requests write, on issues and pull requests alike, so the labels permissions hold issues write. The [reviews endpoints](https://docs.github.com/en/rest/pulls/reviews) take pull requests write.
 
 Label and field writes return no event id in any case, so echo linking matches their events by repository, item, kind, value, user and time window. A review returns its `id`, which links its event directly.
+
+## Installation permissions
+
+Each operation family in `crates/github` declares its permissions with a `permissions()` function beside the client that makes its calls, or, for a family whose calls are not built yet, in `crates/github/src/admin.rs`. These are the one source the clients mint from. Besides those of the clients above, the families R12 names are:
+
+| Family | Function | Permissions (R12) |
+| --- | --- | --- |
+| Labels on issues and pull requests | `LabelWrites::permissions()` | issues write, metadata read (R12) |
+| Reviews | `ReviewWrites::permissions()` | pull requests write, metadata read (R12) |
+| Issue field values | `FieldClient::permissions()` | issues write, metadata read (R12) |
+| The settings-branch write: the keeper's settings-change PR on `mintswarm-settings-change/<id>`, of [#630's settings-change flow](permissions.md#the-settings-change-flow) | `SettingsWrites::permissions()` | contents and pull requests write, metadata read (R12); the administration plan's child owns any change to it |
+| Repository admin: branch protection, rulesets and repository settings | `RepoAdmin::permissions()` | administration write, metadata read (R12) |
+| Organisation admin: issue types and issue fields | `OrgAdmin::permissions()` | organisation issue types and issue fields write (R12): `issue_types` as GitHub's [issue types endpoints](https://docs.github.com/en/rest/orgs/issue-types) ask; `issue_fields` is R12's finding, with no GitHub page cited, under the name the keeper App's manifest (`.mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json`) asks for |
+
+The calls of the settings-branch write and of both admin families are planned, in the administration plan; `RulesetClient::create_permissions()` is `RepoAdmin::permissions()`.
+
+### The plane permission set
+
+`plane_installation_permissions()` is the union of the `permissions()` of every client the control plane's installation tokens serve: `GitHubReads`, `GitHubRepoReads`, `CommentClient`, `IssueWrites`, `FieldClient`, `StatusClient`, `MergeClient`, `PullWrites`, `ReviewWrites`, `CheckRunWrites`, `LabelWrites` and `SettingsWrites`. It is contents, pull requests, issues and checks write, and statuses and metadata read, and it never holds administration.
+
+`serve` builds the keeper's token client limited to that set, with `TokenClient::with_limit`. A token asking for any permission outside the set, or above its level, is refused as `TokenError::OutsideLimit` before the token cache or any request. The plane's tracker, its keeper module and the keeper's filing (`KeeperFilers`, which `IntakeService`'s submit files through on that client) all mint within it. The bee's token client and the keeper's client behind `mintswarm-server token` are built without a limit.
+
+`CommentClient` and `IssueWrites` declare pull requests write beside issues write, since the plane comments, reacts and releases assignees on pull request numbers too. `GitHubTracker::permissions()` and `read_permissions()` are the unions of the clients each token serves.
+
+### Reading the granted permissions
+
+`TokenClient::installation_permissions(owner, repo)` reads the permissions the App's installation on a repository was granted (R14), with one `GET /repos/{owner}/{repo}/installation` signed with a fresh App JWT, and mints nothing. It returns a `RepoInstallation`: the installation's `id`, and its `permissions`, each name with its level as GitHub gives it, such as `issues` at `write`. The reply's other fields, such as `account`, `app_id`, `target_type`, `repository_selection`, `events` and `suspended_at`, are not read.
+
+GitHub announces changes to an installation's permissions and repositories with App-level webhook events (R14):
+
+| Event | Actions | Announces |
+| --- | --- | --- |
+| [`installation`](https://docs.github.com/en/webhooks/webhook-events-and-payloads#installation) | `created`, `deleted`, `suspend`, `unsuspend`, `new_permissions_accepted` | the App installed, uninstalled, suspended or unsuspended, and new permissions accepted by the account |
+| [`installation_repositories`](https://docs.github.com/en/webhooks/webhook-events-and-payloads#installation_repositories) | `added`, `removed` | repositories added to or removed from the installation |
+
+Refreshing the read on these events is planned ([#670](https://github.com/mintswarm/mintswarm/issues/670)).
 
 ## GitHub user tokens
 

@@ -101,6 +101,14 @@
 //! [`UserInstallation`]s with each App's id and granted permissions, and each one's
 //! repositories.
 //!
+//! [`RepoAdmin`], [`OrgAdmin`] and [`SettingsWrites`] declare the permissions of repository
+//! administration, organisation administration and the keeper's settings-branch write (R12),
+//! whose calls the administration plan adds. [`plane_installation_permissions`] is the union of
+//! the permissions of every client the plane's installation tokens serve, and
+//! [`TokenClient::with_limit`] limits a client to it. [`TokenClient::installation_permissions`]
+//! reads the permissions the App's installation on a repository was granted, as a
+//! [`RepoInstallation`].
+//!
 //! [`GitHubReads::read_assignees`] and [`GitHubReads::read_assigned_events`] read an issue's
 //! assignees and its [`AssignedEvent`]s, and [`releasable`] names the assignments the plane's own
 //! logins, or the App one of them acts as, made, keeping those a person made.
@@ -128,6 +136,7 @@
 //! that serves them, and a stateful fake GitHub over a local bare repository that serves the
 //! memory chain's REST calls, the device flow and git.
 
+mod admin;
 mod assignees;
 mod catalogue;
 mod check_runs;
@@ -171,6 +180,7 @@ mod user_token;
 mod workflow_runs;
 mod writes;
 
+pub use admin::{OrgAdmin, RepoAdmin, SettingsWrites};
 pub use assignees::{AssignedEvent, releasable};
 pub use catalogue::GitHubFieldCatalogue;
 pub use check_runs::{
@@ -223,7 +233,7 @@ pub use signature::{Verdict, WebhookSecret, parse_signature, verify};
 pub use status::{StatusClient, StatusError, StatusPass};
 pub use token::{
     Access, CONNECT_TIMEOUT, Clock, GITHUB_API, Permissions, PermissionsError, REFRESH_MARGIN_SECS,
-    REQUEST_TIMEOUT, TokenClient, TokenError,
+    REQUEST_TIMEOUT, RepoInstallation, TokenClient, TokenError, plane_installation_permissions,
 };
 pub use user_token::{
     DeviceAuthorisation, DevicePoll, GITHUB_WEB, GitHubUser, GrantRevocation, NEVER_EXPIRES,

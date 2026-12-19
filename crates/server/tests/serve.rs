@@ -14,9 +14,11 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_config::load_plane_config;
+use mintswarm_core::keeper_client::KeeperClient;
 use mintswarm_core::plane::Readiness;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::project::record;
+use mintswarm_core::tracker::github::GitHubTracker;
 use mintswarm_core::watch::{
     AppendOutcome, BEE_CONFIG_VAR, Cursor, Filter, KEEPER_CONFIG_VAR, MemoryWatchLog, Page,
     ProjectAdmission, ProjectSenders, Pruned, Retention, Senders, StoreFailure, WEBHOOK_KIND,
@@ -25,6 +27,7 @@ use mintswarm_core::watch::{
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::test_fixtures::responder::Responder;
+use mintswarm_github::{LabelWrites, Permissions, TokenClient, TokenError};
 use mintswarm_proto::watch::v1::ActorClass;
 use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
 use mintswarm_proto::watch::v1::{
@@ -789,6 +792,53 @@ async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_pro
     assert_eq!(loops.len(), 2);
     loops.abort_all();
     while loops.join_next().await.is_some() {}
+}
+
+#[tokio::test]
+async fn the_loaded_keeper_mints_only_within_the_plane_permission_set() {
+    let home = support::Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    let keeper = load_with(&server.base, &home, &[])
+        .await
+        .expect("the keeper loads");
+
+    let error = keeper
+        .tokens
+        .token(
+            "acme",
+            "widgets",
+            &Permissions::write(["administration"]).and(Permissions::read(["metadata"])),
+        )
+        .await
+        .expect_err("administration is outside the limit");
+    assert!(
+        matches!(error, TokenError::OutsideLimit { .. }),
+        "{error:?}"
+    );
+    assert!(server.requests().is_empty(), "refused before any request");
+
+    // Every set the plane mints passes the limit and fails only on reaching GitHub, which
+    // answers the installation lookup with a 404.
+    let sets = [
+        GitHubTracker::<TokenClient>::permissions(),
+        GitHubTracker::<TokenClient>::read_permissions(),
+        KeeperClient::write_permissions(),
+        LabelWrites::permissions(),
+    ];
+    for permissions in &sets {
+        server.reply(404, r#"{"message": "Not Found"}"#);
+        let error = keeper
+            .tokens
+            .token("acme", "widgets", permissions)
+            .await
+            .expect_err("the lookup is answered 404");
+        assert!(
+            matches!(error, TokenError::Status { .. }),
+            "{permissions:?}: {error:?}"
+        );
+    }
+    assert_eq!(server.requests().len(), sets.len());
 }
 
 #[test]

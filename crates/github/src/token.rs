@@ -158,6 +158,15 @@ impl Permissions {
         Ok(Self(permissions))
     }
 
+    /// The first name, in name order, that `limit` lacks or holds at a lower level than this
+    /// set asks for it; `None` when the set lies within `limit`.
+    pub fn outside(&self, limit: &Permissions) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(name, access)| limit.0.get(*name).is_none_or(|held| held < *access))
+            .map(|(name, _)| name.as_str())
+    }
+
     /// Whether no permission is asked for.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -183,6 +192,36 @@ impl Permissions {
             .map(|(name, access)| (name.clone(), serde_json::Value::from(access.as_str())))
             .collect()
     }
+}
+
+/// The `permissions()` of every client the plane's installation tokens serve, the keeper's
+/// token client in the control plane: the reads, the record and comment writes, the issue
+/// fields and statuses, the merge, pull request and review writes, the check runs, the labels,
+/// and the settings-branch write of #630's settings-change flow.
+const PLANE_CLIENTS: [fn() -> Permissions; 12] = [
+    crate::reads::GitHubReads::permissions,
+    crate::repo::GitHubRepoReads::permissions,
+    crate::comments::CommentClient::permissions,
+    crate::writes::IssueWrites::permissions,
+    crate::fields::FieldClient::permissions,
+    crate::status::StatusClient::permissions,
+    crate::merges::MergeClient::permissions,
+    crate::pull_writes::PullWrites::permissions,
+    crate::reviews::ReviewWrites::permissions,
+    crate::check_runs::CheckRunWrites::permissions,
+    crate::labels::LabelWrites::permissions,
+    crate::admin::SettingsWrites::permissions,
+];
+
+/// The plane permission set: the union of the permissions of every client the plane's
+/// installation tokens serve, which the keeper's token client in the control plane is limited
+/// to with [`TokenClient::with_limit`]. It never holds `administration`.
+pub fn plane_installation_permissions() -> Permissions {
+    PLANE_CLIENTS
+        .iter()
+        .fold(Permissions::default(), |union, permissions| {
+            union.and(permissions())
+        })
 }
 
 /// Why a JSON text is not a permission set, for [`Permissions::from_json`]. No variant carries
@@ -283,6 +322,13 @@ pub enum TokenError {
         /// The name.
         value: String,
     },
+    /// A permission asked for lies outside the client's limit, set with
+    /// [`TokenClient::with_limit`]; it is refused before any request.
+    #[error("the permission '{name}' is outside the client's limit")]
+    OutsideLimit {
+        /// The permission's name.
+        name: String,
+    },
     /// The App configuration could not be used.
     #[error(transparent)]
     Config(#[from] ConfigError),
@@ -381,13 +427,15 @@ struct LoadedKey {
 
 /// Mints installation tokens as one App: the App configured at an `app_config_path`, whose key
 /// is read from a key store ([`TokenClient::new`]), or the App whose id and private key are
-/// held in memory ([`TokenClient::with_app_key`]).
+/// held in memory ([`TokenClient::with_app_key`]). A client may be limited to a permission set
+/// with [`TokenClient::with_limit`]; one built without is unlimited.
 pub struct TokenClient {
     rest: Rest,
     api_base: String,
     key: KeySource,
     clock: Clock,
     cache: Mutex<Cache>,
+    limit: Option<Permissions>,
 }
 
 impl fmt::Debug for TokenClient {
@@ -404,6 +452,7 @@ impl fmt::Debug for TokenClient {
             KeySource::Memory { app_id, .. } => out.field("app_id", app_id),
         };
         out.field("clock", &self.clock)
+            .field("limit", &self.limit)
             .field("cache", &cache)
             .finish_non_exhaustive()
     }
@@ -412,6 +461,29 @@ impl fmt::Debug for TokenClient {
 #[derive(Deserialize)]
 struct Installation {
     id: u64,
+    /// The permissions the installation was granted, each name with its level as GitHub gives
+    /// it.
+    #[serde(default)]
+    permissions: Option<BTreeMap<String, String>>,
+}
+
+/// The App's installation on one repository, as `GET /repos/{owner}/{repo}/installation`
+/// answers, with the permissions it was granted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoInstallation {
+    /// The installation's id.
+    pub id: InstallationId,
+    /// The permissions the installation was granted, by name, each at its level as GitHub gives
+    /// it, such as `issues` at `write`; any level is kept.
+    pub permissions: BTreeMap<String, String>,
+}
+
+impl RepoInstallation {
+    /// The level the installation holds permission `name` at, such as `read` or `write`, or
+    /// `None` when it holds none.
+    pub fn level(&self, name: &str) -> Option<&str> {
+        self.permissions.get(name).map(String::as_str)
+    }
 }
 
 #[derive(Deserialize)]
@@ -454,6 +526,7 @@ impl TokenClient {
             })),
             clock,
             cache: Mutex::new(Cache::default()),
+            limit: None,
         })
     }
 
@@ -475,6 +548,7 @@ impl TokenClient {
             key: KeySource::Loaded(Box::new(LoadedKey { config, tools, env })),
             clock,
             cache: Mutex::new(Cache::default()),
+            limit: None,
         })
     }
 
@@ -495,6 +569,7 @@ impl TokenClient {
             key: KeySource::Memory { app_id, key },
             clock,
             cache: Mutex::new(Cache::default()),
+            limit: None,
         })
     }
 
@@ -505,8 +580,19 @@ impl TokenClient {
         self
     }
 
+    /// The client limited to `limit`: a token asking for any permission `limit` lacks, or holds
+    /// at a lower level, is refused as [`TokenError::OutsideLimit`] before the cache or any
+    /// request. The control plane limits the keeper's client to
+    /// [`plane_installation_permissions`].
+    #[must_use]
+    pub fn with_limit(mut self, limit: Permissions) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
     /// An installation token for `owner/repo` with `permissions` only, each at its level: the
-    /// cached one while more than [`REFRESH_MARGIN_SECS`] remain, otherwise a new one.
+    /// cached one while more than [`REFRESH_MARGIN_SECS`] remain, otherwise a new one. A set
+    /// outside the client's limit is refused as [`TokenError::OutsideLimit`] before any request.
     pub async fn token(
         &self,
         owner: &str,
@@ -514,6 +600,7 @@ impl TokenClient {
         permissions: &Permissions,
     ) -> Result<Token, TokenError> {
         validate(owner, repo, permissions)?;
+        self.within_limit(permissions)?;
         let key = CacheKey::Lookup {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
@@ -557,12 +644,50 @@ impl TokenClient {
             })
     }
 
+    /// The App's installation on `owner/repo` with the permissions it was granted, from one
+    /// `GET /repos/{owner}/{repo}/installation` with a freshly signed App JWT (R14). It mints no
+    /// token and leaves the token cache alone. An invalid owner or repository name is refused as
+    /// [`TokenError::InvalidName`] before any request, and a reply without `permissions` is
+    /// [`TokenError::Response`].
+    pub async fn installation_permissions(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<RepoInstallation, TokenError> {
+        validate_names(owner, repo)?;
+        let jwt = self.app_jwt(self.clock.now()).await?;
+        let installation = self.read_installation(&jwt, owner, repo).await?;
+        let endpoint = || format!("GET /repos/{owner}/{repo}/installation");
+        let id = i64::try_from(installation.id)
+            .map(InstallationId)
+            .map_err(|_| TokenError::Response {
+                endpoint: endpoint(),
+                what: "the installation id is out of range",
+            })?;
+        let permissions = installation
+            .permissions
+            .ok_or_else(|| TokenError::Response {
+                endpoint: endpoint(),
+                what: "the installation lists no permissions",
+            })?;
+        Ok(RepoInstallation { id, permissions })
+    }
+
     /// The installation id `GET /repos/{owner}/{repo}/installation` answers, asked for with
     /// `jwt`.
     async fn lookup(&self, jwt: &Token, owner: &str, repo: &str) -> Result<u64, TokenError> {
+        Ok(self.read_installation(jwt, owner, repo).await?.id)
+    }
+
+    /// `GET /repos/{owner}/{repo}/installation`'s answer, asked for with `jwt`.
+    async fn read_installation(
+        &self,
+        jwt: &Token,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Installation, TokenError> {
         let path = format!("/repos/{owner}/{repo}/installation");
-        let installation: Installation = self.call(&path, jwt, None).await?;
-        Ok(installation.id)
+        self.call(&path, jwt, None).await
     }
 
     /// An installation token from the installation `installation`, for `owner/repo` with
@@ -574,7 +699,8 @@ impl TokenClient {
     /// (GitHub's names are case-insensitive), or the token is refused as
     /// [`TokenError::Response`] and neither logged as minted nor cached. A token cached here is
     /// never returned by [`TokenClient::token`], nor for another installation. An id that is not
-    /// positive is refused as [`TokenError::InvalidName`] before any request.
+    /// positive is refused as [`TokenError::InvalidName`], and a set outside the client's limit as
+    /// [`TokenError::OutsideLimit`], before any request.
     pub async fn token_for_installation(
         &self,
         installation: &InstallationId,
@@ -590,6 +716,7 @@ impl TokenClient {
                 value: installation.0.to_string(),
             })?;
         validate(owner, repo, permissions)?;
+        self.within_limit(permissions)?;
         let key = CacheKey::Installation {
             installation: id,
             owner: owner.to_owned(),
@@ -621,6 +748,20 @@ impl TokenClient {
             },
         )
         .await
+    }
+
+    /// Refuses `permissions` when the client has a limit it lies outside.
+    fn within_limit(&self, permissions: &Permissions) -> Result<(), TokenError> {
+        match self
+            .limit
+            .as_ref()
+            .and_then(|limit| permissions.outside(limit))
+        {
+            Some(name) => Err(TokenError::OutsideLimit {
+                name: name.to_owned(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// The token in `key`'s slot while more than [`REFRESH_MARGIN_SECS`] remain, after calling
@@ -908,7 +1049,56 @@ fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Permissions, PermissionsError, http_date_to_rfc3339, parse_utc};
+    use super::{
+        PLANE_CLIENTS, Permissions, PermissionsError, http_date_to_rfc3339, parse_utc,
+        plane_installation_permissions,
+    };
+
+    #[test]
+    fn the_plane_set_is_the_union_of_its_clients() {
+        assert_eq!(
+            plane_installation_permissions(),
+            Permissions::write(["checks", "contents", "issues", "pull_requests"])
+                .and(Permissions::read(["metadata", "statuses"]))
+        );
+    }
+
+    #[test]
+    fn every_plane_client_lies_within_the_plane_set() {
+        let plane = plane_installation_permissions();
+        for (index, permissions) in PLANE_CLIENTS.iter().enumerate() {
+            assert_eq!(permissions().outside(&plane), None, "client {index}");
+        }
+    }
+
+    #[test]
+    fn administration_lies_outside_the_plane_set_at_either_level() {
+        let plane = plane_installation_permissions();
+        for permissions in [
+            Permissions::read(["administration"]),
+            Permissions::write(["administration"]),
+        ] {
+            assert_eq!(permissions.outside(&plane), Some("administration"));
+        }
+    }
+
+    #[test]
+    fn outside_names_a_missing_or_lower_permission() {
+        let limit = Permissions::write(["issues"]).and(Permissions::read(["metadata"]));
+        assert_eq!(
+            Permissions::read(["issues", "metadata"]).outside(&limit),
+            None
+        );
+        assert_eq!(limit.outside(&limit), None);
+        assert_eq!(
+            Permissions::write(["metadata"]).outside(&limit),
+            Some("metadata")
+        );
+        assert_eq!(
+            Permissions::read(["contents", "issues"]).outside(&limit),
+            Some("contents")
+        );
+    }
 
     #[test]
     fn parses_utc_times() {
