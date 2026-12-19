@@ -106,7 +106,7 @@ An old record, with only a digest line and no `decision` entry, writes no decisi
 
 ## Stable lines
 
-Code never reads the wording of a record or a refusal. What it reads back stands in a stable line: one JSON object in an HTML comment, which a person does not see, so the text around it can change without breaking a reader. `<`, `>` and `@` are written as `\u003c`, `\u003e` and `\u0040`, so no value closes the comment or mentions anyone.
+Code never reads a record's ruling sentence, its note or a refusal's text, so those can change without breaking a reader. Who decided what, and why something was refused, stand in a stable line: one JSON object in an HTML comment, which a person does not see. A record's other fixed lines are still read and keep their form: its marker lines, its `- Package:` line, the digest line directly after it and the [binding list](#the-binding-list). `<`, `>` and `@` are written as `\u003c`, `\u003e` and `\u0040`, so no value closes the comment or mentions anyone.
 
 ```text
 <!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-12-19T15:23:36Z","policy":null} -->
@@ -119,10 +119,14 @@ Every approval and rejection record holds it, directly after the steer line or, 
 
 Every reader applies one rule, after making CRLF into LF and stripping each line:
 
-1. **Place.** The line is looked for on line three, or on line four when line three is an answer marker, and nowhere else. A copy in a note never counts.
+1. **Place.** The line is looked for on line three, or on line four when line three is an answer marker (a positive id without a leading zero), and nowhere else. A copy in a note never counts.
 2. **Absent.** The line there does not open with `<!-- mintswarm: decided `, as in a record posted before records carried it. Only then is the record's sentence read.
-3. **Unusable.** The line opens so, but it does not end with ` -->`, the text between is not one JSON object, `ruling`, `by` or `at` is missing, empty or not a string, `policy` is missing or is neither `null` nor a string that is not empty, or the ruling is not the marker's. The comment is then no record, and its sentence is not consulted.
+3. **Unusable.** The line opens so, but it does not end with ` -->`, the text between is not one JSON object with the keys `ruling`, `by`, `at` and `policy` and no other, `ruling`, `by` or `at` is empty or not a string, `policy` is neither `null` nor a string that is not empty, or the ruling is not the marker's. The comment is then no record, and its sentence is not consulted.
 4. **Read.** Anything else. Only an explicit `policy: null` means a person.
+
+A new key therefore goes to every reader before any writer.
+
+The rule is written three times: `decision::decision_line` in Rust, Python in `record-approval.sh` and jq in `landing-pre.sh`. The same bad lines are tested through all three. Their JSON parsers still differ on two shapes, which no writer makes and which are accepted: a value holding a lone surrogate escape such as `"\ud800"`, which only `landing-pre.sh` may take, and a repeated key whose earlier value not every parser reads, such as `NaN` or `1e999`.
 
 What each reader does with a line that reads, by its policy and ruling:
 
