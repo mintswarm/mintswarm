@@ -1081,10 +1081,11 @@ terms:
     definition: >-
       The comment posted when a plan, a design or a decomposition is approved or rejected, by a
       person or under a delegated policy: its decision marker and steer line, the answer marker
-      of the command it answers, who decided and when, the package's URL and digest line, the
-      binding list, and the note. It is the commit point of the decision.
+      of the command it answers, the stable line with who decided and when, the same in a
+      sentence, the package's URL and digest line, the binding list, and the note. It is the
+      commit point of the decision.
     kind: "project"
-    see: ["approval package", "binding list", "keeper"]
+    see: ["approval package", "binding list", "keeper", "stable line"]
     not: ["decision record"]
     refs: ["crates/rules/src/render/decision.rs"]
 
@@ -1490,10 +1491,10 @@ terms:
   - term: "merge refusal"
     definition: >-
       The keeper's comment on an open factory pull request that a person approved but that is
-      not ready to merge. It names the head and each reason, and is posted once per head and
-      reason set.
+      not ready to merge. It names the head and each reason, holds the reasons' names and any
+      missing check names in a stable line, and is posted once per head and reason set.
     kind: "project"
-    see: ["merge-ready record", "keeper"]
+    see: ["merge-ready record", "keeper", "stable line"]
     refs: ["crates/core/src/keeper/merge.rs"]
     symbols: ["merge_refused"]
 
@@ -2607,3 +2608,13 @@ terms:
     kind: "project"
     see: ["protected path", "hard trigger", "assessment", "address round"]
     refs: [".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md"]
+
+  - term: "stable line"
+    definition: >-
+      A line of a fixed form that code writes into a posted comment for code to read back, such
+      as the ruling, the approver and the time of an approval record, or the reasons of a merge
+      refusal. It is an HTML comment, so a person does not see it, and the wording around it can
+      change without breaking a reader.
+    kind: "project"
+    see: ["approval record", "merge refusal"]
+    refs: ["docs/architecture/approvals.md"]
