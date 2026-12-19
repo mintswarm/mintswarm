@@ -136,8 +136,9 @@ terms:
   - term: "widening"
     aliases: ["footprint widening"]
     definition: >-
-      A change to an approved plan's footprint. It unbinds the plan's approval, which has to be
-      given again.
+      A change to an approved plan's footprint. Before implementation it unbinds the plan's
+      approval, which has to be given again. At landing, a changed file that the plan does not
+      list is no reason to ask a person.
     kind: "project"
     see: ["footprint"]
 
