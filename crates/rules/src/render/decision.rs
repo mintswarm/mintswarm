@@ -1,5 +1,5 @@
-//! The records the plane posts when it judges a command or a merge, design #548 §7, and the
-//! readers of their markers.
+//! The records the plane posts when it judges a command or a merge, or asks a person for their
+//! review again, design #548 §7, and the readers of their markers.
 //!
 //! - [`Marker`] and [`read`]: the opening marker lines of every record, of which [`Marker`] is
 //!   the only writer, written by [`Marker::lines`] and read back by [`read`] and [`answer_of`];
@@ -14,6 +14,7 @@
 //! - [`merge_ready`] and [`merge_refused`]: the merge records on a pull request, for a head of
 //!   40 or 64 lowercase hexadecimal characters only, and [`merge_ready_head`], which reads the
 //!   head a merge-ready record names back;
+//! - [`review_again`]: the comment that says why a person's review was requested again;
 //! - [`shadow_line`] and [`decide_shadow`]: the maintainer's decision in a shadow record, in
 //!   place of [`PENDING_DECISION`];
 //! - [`decide_artifact`]: the maintainer's decision appended to the `Plan approval decision`
@@ -25,8 +26,9 @@
 //! [`bound`] reads the lines right after the record's `- Package:` line, which come before the
 //! note, so a binding list in a note never counts either.
 //!
-//! The bodies on a pull request ([`merge_ready`], [`merge_refused`] and [`pr_hint`]) never carry a
-//! `<!-- mintswarm: steer -->` line: on a pull request that line withdraws an approval.
+//! The bodies on a pull request ([`merge_ready`], [`merge_refused`], [`pr_hint`] and
+//! [`review_again`]) never carry a `<!-- mintswarm: steer -->` line: on a pull request that line
+//! withdraws an approval.
 
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::ids::RevId;
@@ -74,6 +76,9 @@ const MERGE_READY: &str = "merge ready";
 /// The marker text of a merge refusal, before the head.
 const MERGE_REFUSED: &str = "merge refused ";
 
+/// The marker text of a comment on a repeated review request, before the dismissed review's id.
+const REVIEW_AGAIN: &str = "review again ";
+
 /// The fewest backticks of the note's fence.
 const MIN_FENCE: usize = 3;
 
@@ -98,6 +103,9 @@ pub enum Marker {
     MergeReady,
     /// A merge refusal at a head: `<!-- mintswarm: merge refused <head sha> -->`.
     MergeRefused(RevId),
+    /// A comment on a repeated review request, with the id of the dismissed review:
+    /// `<!-- mintswarm: review again <review id> -->`.
+    ReviewAgain(u64),
 }
 
 /// One marker line with `text` inside, ending in LF.
@@ -127,6 +135,7 @@ impl Marker {
             Marker::SetBack(id) => marker_line(&format!("{SET_BACK}{id}")),
             Marker::MergeReady => marker_line(MERGE_READY),
             Marker::MergeRefused(head) => marker_line(&format!("{MERGE_REFUSED}{}", head.0)),
+            Marker::ReviewAgain(id) => marker_line(&format!("{REVIEW_AGAIN}{id}")),
         }
     }
 }
@@ -202,6 +211,9 @@ pub fn read(body: &str) -> Option<Marker> {
     }
     if let Some(head) = first.strip_prefix(MERGE_REFUSED) {
         return head_of(head).map(Marker::MergeRefused);
+    }
+    if let Some(id) = first.strip_prefix(REVIEW_AGAIN) {
+        return id_of(id).map(Marker::ReviewAgain);
     }
     None
 }
@@ -534,6 +546,28 @@ pub fn merge_refused(head: &RevId, reasons: &[&str]) -> Option<String> {
         out.push_str(&format!("- {}\n", span(reason)));
     }
     Some(out)
+}
+
+/// The comment that says why the review of `login` was requested again: their approval, the review
+/// of id `review`, given at the commit `approved`, was dismissed, by the push of the commit
+/// `dismissing` when a push dismissed it.
+pub fn review_again(
+    review: u64,
+    login: &Login,
+    approved: Option<&RevId>,
+    dismissing: Option<&RevId>,
+) -> String {
+    let given = approved.map_or_else(String::new, |commit| {
+        format!(" of commit {}", span(&commit.0))
+    });
+    let by = dismissing.map_or_else(String::new, |commit| {
+        format!(" when commit {} was pushed", span(&commit.0))
+    });
+    format!(
+        "{}\nReview requested again from {}: their approval{given} was dismissed{by}.\n",
+        Marker::ReviewAgain(review).lines(),
+        span(&login.0)
+    )
 }
 
 /// Whether the maintainer's ruling agrees with the judged decision: an approval with `auto`, a
