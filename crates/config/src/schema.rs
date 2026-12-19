@@ -53,8 +53,9 @@
 //!
 //! The `pipeline.experimental_folders` check is the loader's own as well: a list of literal folders,
 //! empty when absent or null. An entry is refused when it is blank or listed twice, is absolute,
-//! ends in `/`, has an empty, `.` or `..` segment, holds a glob character or a backslash, or lies
-//! in `.mintswarm` or `.git`, so a change to the list itself is never inside a listed folder.
+//! ends in `/`, has an empty, `.` or `..` segment, holds a character other than a letter, a digit
+//! and `_-./@`, which the experimental dependency check could not find, or lies in `.mintswarm` or
+//! `.git`, so a change to the list itself is never inside a listed folder.
 //!
 //! The `tracker.kinds` check is the loader's own as well, and builds the [`Kinds`] an issue's kind
 //! is resolved through. `source` is `issue_types` or `labels`, `issue_types` when absent. Each of
@@ -932,6 +933,16 @@ fn check_experimental_folders(value: Option<&Value>, path: &Path) -> Result<Vec<
             format!(
                 "holds {folder:?}: a folder is relative, with no trailing \"/\" and no empty, \
                  \".\" or \"..\" segment"
+            )
+        } else if let Some(c) = folder
+            .chars()
+            .find(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '@')))
+        {
+            // The characters of a path in `mintswarm_rules::experimental`, which would never
+            // find a folder named with another one.
+            format!(
+                "holds {folder:?}: a folder holds only letters, digits, \"_\", \"-\", \".\", \"@\" and \
+                 \"/\", not {c:?}"
             )
         } else if matches!(segments[0], ".mintswarm" | ".git") {
             format!("holds {folder:?}: {} is never experimental", segments[0])

@@ -33,7 +33,16 @@ fn absent_null_and_empty_name_no_folder() {
 
 #[test]
 fn literal_folders_are_read_back_as_written() {
-    let folders = ["experiments", "web/lab", "lab.d", "Lab", ".lab", "lab"];
+    let folders = [
+        "experiments",
+        "web/lab",
+        "lab.d",
+        "Lab",
+        ".lab",
+        "lab",
+        "@lab/my_lab-2",
+        "лаб",
+    ];
     let config = load(Some(json!(folders))).expect("the config loads");
     assert_eq!(config.experimental_folders(), folders);
 }
@@ -67,6 +76,12 @@ fn anything_else_is_refused_at_the_key() {
         "lab}",
         "!lab",
         "lab\\a",
+        "my lab",
+        "c++lab",
+        "lab:a",
+        "lab's",
+        "$lab",
+        "lab\n",
         ".mintswarm",
         ".mintswarm/lab",
         ".git",
