@@ -15,10 +15,15 @@
 //! 2. the floor layer: usable, every rule evaluated and at least one rule
 //!    ([`Reason::FloorFailed`]), and no unwaived hit ([`Reason::FloorHit`]);
 //! 3. the judgement: usable with a confidence at or above the threshold
-//!    ([`Reason::LowConfidence`]), and no unwaived hard trigger ([`Reason::HardTrigger`]);
-//! 4. the changed files: at least one ([`Reason::NoChanges`]), and none whose path, or whose path
-//!    before a rename, a protected glob matches, compared case-insensitively
-//!    ([`Reason::ProtectedPath`]).
+//!    ([`Reason::LowConfidence`]), no unwaived hard trigger ([`Reason::HardTrigger`]), no unsafe
+//!    safety verdict, and a safe one on each waived hard trigger it lists
+//!    ([`Reason::SafetyVerdict`]);
+//! 4. the changed files: at least one ([`Reason::NoChanges`]), and a safe verdict on each whose
+//!    path, or whose path before a rename, a protected glob matches, compared case-insensitively
+//!    ([`Reason::SafetyVerdict`]).
+//!
+//! A subject is covered when a safe verdict names it and no unsafe one does. An unusable
+//! judgement gives no verdict, so it covers nothing.
 //!
 //! Protected globs are matched with the plan floor's glob semantics
 //! ([`mintswarm_rules::glob::matching`]).
@@ -27,6 +32,7 @@ use mintswarm_config::{Mode, RepoConfig};
 use mintswarm_domain::ids::{PrNumber, RevId};
 use mintswarm_domain::records::{LandingDecisionRecord, LayerStatus, Verdict};
 use mintswarm_domain::tracker::ChangedFile;
+use mintswarm_domain::{SafetyResult, SafetyVerdict};
 use mintswarm_rules::glob::matching;
 
 use crate::keeper::checks::{Reason, Refusal};
@@ -41,9 +47,9 @@ pub struct Policy {
     pub threshold: u64,
     /// The landing floor rules whose hits it waives.
     pub waived_floor_rules: Vec<String>,
-    /// The landing judgement's hard triggers it waives.
+    /// The landing judgement's hard triggers it waives, each on a safe verdict.
     pub waived_hard_triggers: Vec<String>,
-    /// Globs over the files it never approves a change to.
+    /// Globs over the files it approves a change to only on a safe verdict.
     pub protected_paths: Vec<String>,
 }
 
@@ -219,7 +225,28 @@ fn check_floor(record: &LandingDecisionRecord, policy: &Policy, refusals: &mut V
     }
 }
 
-/// The judgement: usable, a confidence at or above the threshold, and no unwaived trigger.
+/// The safety verdicts of `record`: those of its judgement when that is usable, else none.
+pub fn usable_verdicts(record: &LandingDecisionRecord) -> &[SafetyVerdict] {
+    let judgement = &record.layers.judgement;
+    if judgement.status == LayerStatus::Usable {
+        &judgement.safety_verdicts
+    } else {
+        &[]
+    }
+}
+
+/// Whether a safe verdict names `subject` and no unsafe one does.
+fn covered(subject: &str, verdicts: &[SafetyVerdict]) -> bool {
+    let mut results = verdicts
+        .iter()
+        .filter(|verdict| verdict.subjects.iter().any(|named| named == subject))
+        .map(|verdict| verdict.result)
+        .peekable();
+    results.peek().is_some() && results.all(|result| result == SafetyResult::Safe)
+}
+
+/// The judgement: usable, a confidence at or above the threshold, no unwaived trigger, no unsafe
+/// verdict, and a safe one on each waived trigger it lists.
 fn check_judgement(record: &LandingDecisionRecord, policy: &Policy, refusals: &mut Vec<Refusal>) {
     let judgement = &record.layers.judgement;
     if judgement.status != LayerStatus::Usable {
@@ -243,23 +270,50 @@ fn check_judgement(record: &LandingDecisionRecord, policy: &Policy, refusals: &m
             )),
         }
     }
-    let unwaived: Vec<&str> = judgement
+    let (waived, unwaived): (Vec<&str>, Vec<&str>) = judgement
         .hard_triggers
         .iter()
         .map(String::as_str)
-        .filter(|trigger| {
-            !policy
+        .partition(|trigger| {
+            policy
                 .waived_hard_triggers
                 .iter()
                 .any(|waived| waived == trigger)
-        })
-        .collect();
+        });
     if !unwaived.is_empty() {
         refusals.push(refusal(
             Reason::HardTrigger,
             format!(
                 "hard triggers the policy does not waive: {}",
                 unwaived.join(", ")
+            ),
+        ));
+    }
+    let verdicts = usable_verdicts(record);
+    let unsafe_subjects: Vec<&str> = verdicts
+        .iter()
+        .filter(|verdict| verdict.result == SafetyResult::Unsafe)
+        .flat_map(|verdict| verdict.subjects.iter().map(String::as_str))
+        .collect();
+    if !unsafe_subjects.is_empty() {
+        refusals.push(refusal(
+            Reason::SafetyVerdict,
+            format!(
+                "the judgement finds the change unsafe: {}",
+                unsafe_subjects.join(", ")
+            ),
+        ));
+    }
+    let uncovered: Vec<&str> = waived
+        .into_iter()
+        .filter(|trigger| !covered(trigger, verdicts))
+        .collect();
+    if !uncovered.is_empty() {
+        refusals.push(refusal(
+            Reason::SafetyVerdict,
+            format!(
+                "waived hard triggers without a safe verdict: {}",
+                uncovered.join(", ")
             ),
         ));
     }
@@ -277,19 +331,27 @@ pub fn protected_hits<'f>(files: &'f [ChangedFile], globs: &[String]) -> Vec<&'f
     hits
 }
 
-/// The refusals of the changed `files` under `policy`: none changed, or a protected one.
-pub fn check_files(files: &[ChangedFile], policy: &Policy) -> Vec<Refusal> {
+/// The refusals of the changed `files` under `policy`: none changed, or a protected one that no
+/// safe verdict of `verdicts` covers.
+pub fn check_files(
+    files: &[ChangedFile],
+    verdicts: &[SafetyVerdict],
+    policy: &Policy,
+) -> Vec<Refusal> {
     if files.is_empty() {
         return vec![refusal(Reason::NoChanges, "the PR changes no file")];
     }
-    let hits = protected_hits(files, &policy.protected_paths);
+    let hits: Vec<&str> = protected_hits(files, &policy.protected_paths)
+        .into_iter()
+        .filter(|path| !covered(path, verdicts))
+        .collect();
     if hits.is_empty() {
         return Vec::new();
     }
     vec![refusal(
-        Reason::ProtectedPath,
+        Reason::SafetyVerdict,
         format!(
-            "the change touches protected paths, which always go to a person: {}",
+            "the change touches protected paths without a safe verdict: {}",
             hits.join(", ")
         ),
     )]

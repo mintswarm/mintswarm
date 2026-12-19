@@ -120,151 +120,151 @@ const RETIRED_CASES: [(&str, &str); 63] = [
     ),
     (
         "landing a change to .claude/skills/x.txt refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .claude/settings.json refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/config.yaml refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/stages.md refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/stages/x.txt refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .claude/agents/x.txt refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/render-agents.py refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/landing/x.txt refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/plan-approval/x.txt refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/decomposition-approval/x.txt refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/dependencies/x.txt refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/save-output.py refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/runner-at-base.sh refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/project-setup.py refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/project-setup.yaml refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to crates/core/src/keeper/x.txt refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to crates/core/src/tracker/github.rs refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to crates/core/src/mint.rs refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to crates/core/src/watch/trust.rs refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to crates/github/src/token.rs refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to crates/github/src/pulls.rs refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to crates/github/src/reads.rs refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to crates/github/src/pull_writes.rs refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to crates/github/src/merges.rs refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to crates/server/src/land.rs refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to crates/server/src/main.rs refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/github/keeper-gh.sh refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/github/bot-gh.sh refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/github/common.sh refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/github/key-store.sh refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/github/assign-approvers.py refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/github/ancestor-decisions.py refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .mintswarm/dogfood/github/reclassify.py refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .github/CODEOWNERS refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to .github/workflows/x.txt refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to AGENTS.md refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing a change to CLAUDE.md refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
         "landing unreadable record refuses",
@@ -292,7 +292,7 @@ const RETIRED_CASES: [(&str, &str); 63] = [
     ),
     (
         "landing a rename out of a protected path refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
+        "a_protected_change_lands_only_with_a_safe_verdict",
     ),
 ];
 
@@ -421,6 +421,16 @@ fn record() -> Value {
         },
         "agents": {"implement": agent, "review": agent, "landing": agent},
     })
+}
+
+/// A safe verdict on `subjects`, as the record holds it.
+fn safe(subjects: &[&str]) -> Value {
+    json!({"subjects": subjects, "result": "safe", "reason": "the check still refuses"})
+}
+
+/// An unsafe verdict on `subjects`.
+fn unsafe_on(subjects: &[&str]) -> Value {
+    json!({"subjects": subjects, "result": "unsafe", "reason": "it drops the check"})
 }
 
 fn run(id: u64, name: &str, suite: Option<u64>) -> CheckRun {
@@ -738,6 +748,7 @@ async fn waived_floor_rules_and_hard_triggers_pass() {
             "a credentials trigger",
             with_record(|record| {
                 record["layers"]["judgement"]["hard_triggers"] = json!(["credentials"]);
+                record["layers"]["judgement"]["safety_verdicts"] = json!([safe(&["credentials"])]);
             }),
         ),
         (
@@ -853,6 +864,7 @@ async fn each_refusal_writes_nothing() {
             &format!("a {trigger} trigger"),
             with_record(|record| {
                 record["layers"]["judgement"]["hard_triggers"] = json!(["credentials", trigger]);
+                record["layers"]["judgement"]["safety_verdicts"] = json!([safe(&["credentials"])]);
             }),
             &[Reason::HardTrigger],
         );
@@ -882,14 +894,14 @@ async fn each_refusal_writes_nothing() {
         },
         &[Reason::NoChanges],
     );
-    // protected-path
+    // safety-verdict
     add(
-        "a protected path",
+        "a protected path without a verdict",
         Spec {
             files: vec![changed("AGENTS.md", None)],
             ..passing()
         },
-        &[Reason::ProtectedPath],
+        &[Reason::SafetyVerdict],
     );
     // checks-not-green
     add(
@@ -978,54 +990,126 @@ async fn every_refusal_is_listed_at_once() {
         &[
             Reason::LowConfidence,
             Reason::FloorHit,
-            Reason::ProtectedPath,
+            Reason::SafetyVerdict,
             Reason::NoRequiredCiCheck,
         ],
     )
     .await;
 }
 
+/// The passing spec with `file` as its only change and `verdicts` in its record.
+fn changing(file: ChangedFile, verdicts: &Value) -> Spec {
+    Spec {
+        files: vec![file],
+        ..with_record(|record| {
+            record["layers"]["judgement"]["safety_verdicts"] = verdicts.clone();
+        })
+    }
+}
+
+/// Asserts that a change of `file`, whose protected path is `path`, is refused without a verdict
+/// and with an unsafe one, naming the path, and lands with a safe one.
+async fn needs_a_safe_verdict(path: &str, file: &ChangedFile) {
+    let judged = [safe(&[path]), unsafe_on(&[path])];
+    for (name, verdicts) in [
+        ("no verdict", json!([])),
+        ("an unsafe verdict", json!([judged[1]])),
+        ("a safe and an unsafe verdict", json!(judged)),
+        (
+            "a safe verdict on another path",
+            json!([safe(&["README.md"])]),
+        ),
+    ] {
+        let spec = changing(file.clone(), &verdicts);
+        refuses(&format!("{path}: {name}"), &spec, &[Reason::SafetyVerdict]).await;
+        let (result, _) = run_spec(&spec).await;
+        let Outcome::Refused(refusals) = result.unwrap().outcome else {
+            panic!("{path}: {name} not refused");
+        };
+        assert!(
+            refusals.iter().all(|refusal| refusal.detail.contains(path)),
+            "{path}: {refusals:?}"
+        );
+    }
+    let (result, _) = run_spec(&changing(
+        file.clone(),
+        &json!([safe(&["README.md", path])]),
+    ))
+    .await;
+    let outcome = result.unwrap().outcome;
+    assert!(matches!(outcome, Outcome::Merged(_)), "{path}: {outcome:?}");
+}
+
 #[tokio::test]
-async fn a_protected_change_is_refused_with_a_clean_floor_and_no_triggers() {
+async fn a_protected_change_lands_only_with_a_safe_verdict() {
     let globs = policy().protected_paths;
     assert_eq!(globs.len(), 43, "{globs:?}");
     for glob in globs {
         let path = glob.replace("**", "x.txt");
-        let spec = Spec {
-            files: vec![changed(&path, None)],
-            ..passing()
-        };
-        refuses(&path, &spec, &[Reason::ProtectedPath]).await;
+        needs_a_safe_verdict(&path, &changed(&path, None)).await;
         let upper = path.to_uppercase();
-        let spec = Spec {
-            files: vec![changed(&upper, None)],
-            ..passing()
-        };
-        refuses(&upper, &spec, &[Reason::ProtectedPath]).await;
+        needs_a_safe_verdict(&upper, &changed(&upper, None)).await;
     }
-    let renamed = Spec {
-        files: vec![changed(
-            "p.py",
-            Some(".claude/skills/msw-judged-land/preconditions.py"),
-        )],
-        ..passing()
+    let old = ".claude/skills/msw-judged-land/preconditions.py";
+    needs_a_safe_verdict(old, &changed("p.py", Some(old))).await;
+}
+
+#[tokio::test]
+async fn a_waived_trigger_lands_only_with_a_safe_verdict() {
+    let judged = |triggers: Value, verdicts: Value| {
+        with_record(|record| {
+            record["layers"]["judgement"]["hard_triggers"] = triggers;
+            record["layers"]["judgement"]["safety_verdicts"] = verdicts;
+        })
     };
+    let credentials = || json!(["credentials"]);
+    for (name, verdicts) in [
+        ("no verdict", json!([])),
+        ("an unsafe verdict", json!([unsafe_on(&["credentials"])])),
+        ("a safe verdict on a path", json!([safe(&["AGENTS.md"])])),
+    ] {
+        refuses(
+            name,
+            &judged(credentials(), verdicts),
+            &[Reason::SafetyVerdict],
+        )
+        .await;
+    }
     refuses(
-        "a rename out of a protected path",
-        &renamed,
-        &[Reason::ProtectedPath],
+        "an unsafe verdict on a subject that needs none",
+        &judged(json!([]), json!([unsafe_on(&["README.md"])])),
+        &[Reason::SafetyVerdict],
     )
     .await;
-    let (result, _) = run_spec(&renamed).await;
-    let Outcome::Refused(refusals) = result.unwrap().outcome else {
-        panic!("not refused");
-    };
-    assert!(
-        refusals[0]
-            .detail
-            .contains(".claude/skills/msw-judged-land/preconditions.py"),
-        "{refusals:?}"
+    refuses(
+        "an unwaived trigger with a safe verdict",
+        &judged(
+            json!(["weakens-safeguard"]),
+            json!([safe(&["weakens-safeguard"])]),
+        ),
+        &[Reason::HardTrigger],
+    )
+    .await;
+    let mut unusable = changing(changed("AGENTS.md", None), &json!([safe(&["AGENTS.md"])]));
+    unusable.record = unusable.record.replace(
+        r#""stage":"landing","status":"usable""#,
+        r#""stage":"landing","status":"unusable""#,
     );
+    refuses(
+        "an unusable judgement's verdict",
+        &unusable,
+        &[Reason::LowConfidence, Reason::SafetyVerdict],
+    )
+    .await;
+    let mut unreadable = passing();
+    unreadable.files = vec![changed("AGENTS.md", None)];
+    unreadable.record = "{not json".to_owned();
+    refuses(
+        "an unreadable record",
+        &unreadable,
+        &[Reason::RecordTool, Reason::SafetyVerdict],
+    )
+    .await;
 }
 
 #[tokio::test]

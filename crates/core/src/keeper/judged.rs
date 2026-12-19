@@ -7,8 +7,8 @@
 //! 1. It reads the landing decision record, the issue's `decision` artefact by its number, and
 //!    checks it against the pull request, the approved head and the [`Policy`]
 //!    ([`policy::check_record`]).
-//! 2. It reads the changed files and checks them ([`policy::check_files`]): at least one, and
-//!    none protected, on either side of a rename.
+//! 2. It reads the changed files and checks them ([`policy::check_files`]): at least one, and a
+//!    safe verdict in the record on each protected one, on either side of a rename.
 //! 3. It runs [`land::check`], the land operation's pull, head, check, status and thread guards
 //!    with the answered threads counted as resolved, writing nothing, and with the judged steer
 //!    guard in place of the approval steer guard: no steer but the keeper's approval steer of
@@ -32,6 +32,7 @@ pub mod policy;
 use std::time::Duration;
 
 use mintswarm_config::ActionTrust;
+use mintswarm_domain::SafetyVerdict;
 use mintswarm_domain::hosting::artefact_url;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{Comment, Comments, Login, Review, ReviewApprovals};
@@ -183,15 +184,19 @@ where
         .read_artifact(request.issue.clone(), request.record)
         .await
         .map_err(LandError::Tracker)?;
-    let mut refusals: Vec<Refusal> = match policy::parse_record(&artifact.body) {
-        Ok(record) => policy::check_record(&record, &request.pr, request.sha, request.policy),
-        Err(refusal) => vec![refusal],
-    };
+    let (mut refusals, verdicts): (Vec<Refusal>, Vec<SafetyVerdict>) =
+        match policy::parse_record(&artifact.body) {
+            Ok(record) => (
+                policy::check_record(&record, &request.pr, request.sha, request.policy),
+                policy::usable_verdicts(&record).to_vec(),
+            ),
+            Err(refusal) => (vec![refusal], Vec::new()),
+        };
     let files = tracker
         .read_changed_files(request.pr.clone())
         .await
         .map_err(LandError::Tracker)?;
-    refusals.extend(policy::check_files(&files, request.policy));
+    refusals.extend(policy::check_files(&files, &verdicts, request.policy));
     let land_request = request.land();
     let checked = land::check(tracker, &land_request).await?;
     if let Outcome::Refused(found) = checked.outcome {
