@@ -2618,3 +2618,41 @@ terms:
     kind: "project"
     see: ["approval record", "merge refusal"]
     refs: ["docs/architecture/approvals.md"]
+
+  - term: "assigner"
+    definition: >-
+      The control plane's loop that gives each ready runner job to a live runner that fits it,
+      or raises a capacity job when none does; it runs a pass on each job-queue notification and
+      on a tick.
+    kind: "project"
+    see: ["job queue", "claim"]
+    refs: ["docs/architecture/job-queue.md#assignment"]
+    symbols: ["Assigner"]
+
+  - term: "plane executor"
+    definition: >-
+      The control plane's loop that takes the plane jobs it has handlers for, runs each outside
+      the job queue's lock, renews their leases, and completes or fails them.
+    kind: "project"
+    see: ["job queue", "lease"]
+    not: ["executor"]
+    refs: ["docs/architecture/job-queue.md#the-plane-executor"]
+    symbols: ["PlaneExecutor"]
+
+  - term: "take"
+    definition: >-
+      The job queue's operation that selects ready jobs for one holder and grants each a lease,
+      in one locked transaction; an empty take grants none.
+    kind: "project"
+    see: ["lease", "claim", "locked transaction"]
+    refs: ["docs/architecture/job-queue.md#the-jobqueue-contract"]
+    symbols: ["TakeFilter"]
+
+  - term: "lock wait"
+    definition: >-
+      The time a locked transaction waits for the job queue's advisory lock, from asking for it
+      to its answer; a wait that reaches its limit ends without the lock.
+    kind: "project"
+    see: ["locked transaction", "job queue"]
+    refs: ["docs/architecture/job-queue.md#the-lock-rule"]
+    symbols: ["LockWait"]
