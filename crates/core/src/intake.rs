@@ -3,9 +3,10 @@
 //! project's tickets for one that already exists.
 //!
 //! [`IntakeService`] holds a [`PgJobQueue`], whose locked transaction, snapshot and action
-//! records it uses, the projects' loaded [`ProjectAdmission`] settings and the [`GitHost`] its
-//! URLs name. The caller's identity is `session:<uuid>`, and its client the
-//! `x-mintswarm-client` metadata, NULL when absent.
+//! records it uses, the projects' loaded [`ProjectAdmission`] settings, the [`GitHost`] its
+//! URLs name, the [`TicketFilers`] a submit files through ([`KeeperFilers`] in `serve`) and the
+//! pause between a submit's listing reads. The caller's identity is `session:<uuid>`, and its
+//! client the `x-mintswarm-client` metadata, NULL when absent.
 //!
 //! - `DraftTicket` first checks the request itself: exactly one of `parent` and `name` is set and
 //!   well formed, `session` and `request_id` are UUIDs, an update has an `etag`, no text holds a
@@ -30,12 +31,18 @@
 //!   resolved from the project's loaded settings before the read, but an unknown project is
 //!   `PROJECT_NOT_FOUND` before settings that have not loaded are
 //!   `PROJECT_SETTINGS_UNAVAILABLE`, since a project the plane does not know has none loaded.
-//! - `SubmitTicket` (#1886) is `UNIMPLEMENTED`.
+//! - `SubmitTicket` files a valid draft as an issue in the project's tracker repository, as the
+//!   keeper, and answers the submitted draft with its number. It claims the draft, looks a
+//!   resumed or taken-over claim's issue up by its attribution line, creates the issue with no
+//!   parent when none is found, links it, closes the issues of taken-over claimers as
+//!   duplicates and commits under fences, each draft change in its own locked transaction and
+//!   no tracker call while one is held; a create the tracker refuses outright releases the
+//!   draft. Its flow is `intake/submit.rs`.
 //!
 //! The rules a ticket is judged by are pure functions in `intake/ticket.rs`, with the
 //! [`attribution_line`] a submit ends the filed body with and the findings [`budgeted`] into a
 //! `TICKET_INVALID` detail. The drafts' store is `intake/drafts.rs`, the search's reads
-//! `intake/search.rs`, and their SQL texts `intake/sql.rs`. The replay, the identity and client
+//! `intake/search.rs`, the filers `intake/filer.rs`, and the SQL texts `intake/sql.rs`. The replay, the identity and client
 //! fields and the store errors follow the rules every Control API write shares, in
 //! `api_write.rs`.
 
@@ -43,7 +50,12 @@ mod drafts;
 mod filer;
 mod search;
 mod sql;
+mod submit;
 mod ticket;
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
 
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{ConsoleSessionId, ProjectId};
@@ -63,6 +75,7 @@ use crate::queue::{ActionKey, PgJobQueue, PgJobQueueError, Snapshot};
 use crate::watch::{AdmissionLookup, ComponentLabels, ProjectAdmission, untrusted};
 use drafts::DraftKey;
 use search::{Components, TicketRow};
+use submit::Pause;
 
 pub(crate) use search::TicketFilter;
 
@@ -77,12 +90,40 @@ pub use ticket::{
 /// The full method name of `DraftTicket`, as an action record's `rpc`.
 pub const DRAFT_TICKET_RPC: &str = "/mintswarm.control.v1.IntakeService/DraftTicket";
 
-/// The Control API's ticket drafts and ticket search over the Postgres job queue's database.
-#[derive(Debug, Clone)]
-pub struct IntakeService {
+/// The full method name of `SubmitTicket`, as an action record's `rpc`.
+pub const SUBMIT_TICKET_RPC: &str = "/mintswarm.control.v1.IntakeService/SubmitTicket";
+
+/// The Control API's ticket drafts, ticket search and ticket submits over the Postgres job
+/// queue's database, filing through the filers `F`.
+pub struct IntakeService<F = KeeperFilers> {
     queue: PgJobQueue,
     admission: ProjectAdmission,
     git: GitHost,
+    filers: Arc<F>,
+    /// The pause between a submit's listing reads.
+    pause: Pause,
+}
+
+impl<F> Clone for IntakeService<F> {
+    fn clone(&self) -> Self {
+        Self {
+            queue: self.queue.clone(),
+            admission: self.admission.clone(),
+            git: self.git.clone(),
+            filers: Arc::clone(&self.filers),
+            pause: Arc::clone(&self.pause),
+        }
+    }
+}
+
+impl<F> fmt::Debug for IntakeService<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IntakeService")
+            .field("queue", &self.queue)
+            .field("admission", &self.admission)
+            .field("git", &self.git)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a `DraftTicket` writes: a new draft of a project, or the draft of a key, whose etag the
@@ -189,6 +230,16 @@ fn draft_not_found(key: &DraftKey) -> Status {
     )
 }
 
+/// `ABORTED` with `ETAG_STALE`: the request's etag is not draft `key`'s current one.
+fn etag_stale(key: &DraftKey) -> Status {
+    error(
+        Code::Aborted,
+        "ETAG_STALE",
+        "the draft has changed since the etag was read",
+        &[("name", key.name())],
+    )
+}
+
 /// `UNAVAILABLE` with `PROJECT_SETTINGS_UNAVAILABLE`: `project`'s settings have not loaded.
 fn settings_unavailable(project: ProjectId) -> Status {
     error(
@@ -243,15 +294,32 @@ fn unchangeable(state: pb::TicketDraftState, key: &DraftKey) -> Option<Status> {
     ))
 }
 
-impl IntakeService {
+impl<F: TicketFilers> IntakeService<F> {
     /// The service over `queue`'s database, checking drafts against the settings of
-    /// `admission`, naming tickets' components under them, and naming tickets' URLs on `git`.
-    pub fn new(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost) -> Self {
+    /// `admission`, naming tickets' components under them, naming tickets' URLs on `git`, and
+    /// filing submitted tickets through `filers`. A submit's listing reads pause with
+    /// `tokio::time::sleep` until [`with_pause`](Self::with_pause) gives another pause.
+    pub fn new(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost, filers: F) -> Self {
         Self {
             queue,
             admission,
             git,
+            filers: Arc::new(filers),
+            pause: Arc::new(|wait| Box::pin(tokio::time::sleep(wait))),
         }
+    }
+
+    /// The service pausing between a submit's listing reads with `pause`.
+    #[must_use]
+    pub fn with_pause(
+        mut self,
+        pause: impl Fn(Duration) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.pause = Arc::new(pause);
+        self
     }
 
     /// `DraftTicket`: stores a new draft, or replaces a draft's whole content, and answers it, or
@@ -305,12 +373,7 @@ impl IntakeService {
                         return Ok(End::Rollback(Err(refusal)));
                     }
                     if stored.etag() != *etag {
-                        return Ok(End::Rollback(Err(error(
-                            Code::Aborted,
-                            "ETAG_STALE",
-                            "the draft has changed since the etag was read",
-                            &[("name", draft.name())],
-                        ))));
+                        return Ok(End::Rollback(Err(etag_stale(draft))));
                     }
                     drafts::update(tx, draft, &content).await?
                 }
@@ -454,10 +517,21 @@ impl IntakeService {
             url: format!("https://{}/{repository}/issues/{number}", self.git),
         }
     }
+
+    /// `SubmitTicket`: files the draft as an issue in the project's tracker repository and
+    /// answers the submitted draft, or replays a stored answer.
+    pub async fn submit_ticket(
+        &self,
+        request: Request<pb::SubmitTicketRequest>,
+    ) -> Result<Response<pb::TicketDraft>, Status> {
+        submit::submit_ticket(self, request)
+            .await
+            .map(Response::new)
+    }
 }
 
 #[tonic::async_trait]
-impl pb::intake_service_server::IntakeService for IntakeService {
+impl<F: TicketFilers + 'static> pb::intake_service_server::IntakeService for IntakeService<F> {
     async fn draft_ticket(
         &self,
         request: Request<pb::DraftTicketRequest>,
@@ -481,8 +555,8 @@ impl pb::intake_service_server::IntakeService for IntakeService {
 
     async fn submit_ticket(
         &self,
-        _request: Request<pb::SubmitTicketRequest>,
+        request: Request<pb::SubmitTicketRequest>,
     ) -> Result<Response<pb::TicketDraft>, Status> {
-        Err(Status::unimplemented("SubmitTicket is not served yet"))
+        Self::submit_ticket(self, request).await
     }
 }

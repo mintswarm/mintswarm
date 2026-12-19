@@ -1599,7 +1599,7 @@ async fn judged_reads_the_policy_at_base_only() {
         repository.dir.path(),
         &REPO_CONFIG
             .replace(
-                "waived_floor_rules: [require-human-paths, require-human-components]",
+                "waived_floor_rules: [require-human-paths, require-human-components, undeclared-files, undeclared-new-files, protected]",
                 "waived_floor_rules: []",
             )
             .replace(

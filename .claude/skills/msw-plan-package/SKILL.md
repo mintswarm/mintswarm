@@ -20,7 +20,7 @@ A job without `inputs/artefacts/analysis.result.json` fails before the script pu
 
 **Facts:** last, it records the package as the plan's `decision_requested` (`tool fact request --kind plan_approval --stage plan`, the package's URL and GitHub's `created_at`). Every fact call runs; when one fails, the script prints `fact not recorded: …` and, after its last tracker write, refuses `fact-not-recorded`: the tracker writes stand, and only the fact is missing.
 
-`--widened` publishes the edited plan as the next plan round and refreshes the held copy the landing stage reads. A widened footprint always needs a new approval.
+`--widened` publishes the edited plan as the next plan round and refreshes the held copy the landing stage reads.
 
 **Attention list:** once the script has assigned the owner, call `mcp__mintswarm-session__attention_add` with the issue's full URL and `plan approval` (Session procedure, step 21, in `.mintswarm/dogfood/github/README.md`).
 
