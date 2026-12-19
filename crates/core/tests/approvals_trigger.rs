@@ -1,5 +1,5 @@
 //! The approvals and PR triggers: design #548 §5's table of deliveries, the `SELF` filter and
-//! its package exception, the label filters, the recorded deliveries through the normaliser,
+//! its package and dismissal exceptions, the label filters, the recorded deliveries through the normaliser,
 //! the sender a `plan approved` label carries, and the merge with a state-sync cause.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
@@ -486,6 +486,18 @@ fn recorded_deliveries_queue_through_the_normaliser() {
         )
         .is_empty()
     );
+
+    // The bee's push dismissed a person's approval, so the bee sends the dismissal, and it still
+    // queues its pull request.
+    let dismissed = normalised(
+        "pull_request_review",
+        &fixture("pull_request_review.dismissed"),
+    );
+    assert_eq!(
+        dismissed.actor.as_ref().map(Actor::class),
+        Some(ActorClass::Self_)
+    );
+    assert_eq!(reduce(&dismissed, REPO, Some(LABEL)), pull(2008));
 
     // The suite is sent by the runner's App, and still queues its pull request.
     let suite = fixture("check_suite.completed");

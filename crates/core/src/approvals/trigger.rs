@@ -6,10 +6,11 @@
 //! [`item_dag::trigger`](crate::item_dag::trigger) gives. An issue gets an approvals cause,
 //! a pull request the PR cause; both share the repository's number space.
 //!
-//! The plane's own comments and reviews, a `SELF` sender's, plan nothing, with one exception:
+//! The plane's own comments and reviews, a `SELF` sender's, plan nothing, with two exceptions:
 //! a newly posted approval package plans its issue with [`ApprovalCause::Opened`], so the wait
-//! opens on that delivery. Other `SELF` deliveries (labels, pushes, check suites) plan as any
-//! sender's do.
+//! opens on that delivery, and a dismissed review plans its pull request whoever sent it, since
+//! the sender of a dismissal caused by a push is the pusher, often the bee. Other `SELF`
+//! deliveries (labels, pushes, check suites) plan as any sender's do.
 //!
 //! A `labeled` delivery of the `plan approved` label also carries its [`Sender`] on the entry,
 //! so the evaluation can judge who set the value by hand: the delivery's actor, and the time the
@@ -96,9 +97,10 @@ fn sender(event: &v1::WatchEvent) -> Option<Sender> {
 ///   sees it.
 /// - `check_suite` `completed` gives each pull request its `pull_requests` detail names.
 ///
-/// A `SELF` comment, review or review comment gives nothing, except an `issue_comment`
-/// `created` on an issue whose body is an approval package, current or not, which gives the
-/// issue with [`ApprovalCause::Opened`]. Number 0 is never planned.
+/// A `SELF` comment, review or review comment gives nothing, with two exceptions: an
+/// `issue_comment` `created` on an issue whose body is an approval package, current or not, gives
+/// the issue with [`ApprovalCause::Opened`], and a `pull_request_review` `dismissed` gives its
+/// pull request whoever sent it. Number 0 is never planned.
 pub fn reduce(
     event: &v1::WatchEvent,
     repository: &str,
@@ -167,11 +169,8 @@ pub fn reduce(
                 None
             }
         }
-        ("pull_request_review", "submitted" | "dismissed") | ("pull_request_review_comment", _)
-            if !own =>
-        {
-            pull()
-        }
+        ("pull_request_review", "dismissed") => pull(),
+        ("pull_request_review", "submitted") | ("pull_request_review_comment", _) if !own => pull(),
         ("pull_request", "opened" | "reopened" | "synchronize" | "ready_for_review") => pull(),
         ("pull_request", "edited") => {
             if detail("base_changed").is_some_and(|changed| changed == "true") {

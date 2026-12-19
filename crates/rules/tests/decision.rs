@@ -20,7 +20,7 @@ use mintswarm_rules::render::decision::{
     Record, RefusalLine, Ruling, agrees, answer_of, bound, decide_artifact, decide_shadow,
     decided_by, decision_line, help, hint, merge_ready, merge_ready_head, merge_refused,
     named_refusal, old_merge_refusal, old_refusal, pr_hint, read, record, refusal, refusal_line,
-    set_back, shadow_line,
+    review_again, set_back, shadow_line,
 };
 use serde_json::Value;
 
@@ -170,6 +170,11 @@ fn other_bodies() -> Vec<(String, Marker, String)> {
             merge_ready(&RevId(HEAD40.to_owned()), &[review("zmij")], &[]).expect("a head"),
             Marker::MergeReady,
             "<!-- mintswarm: merge ready -->\n".to_owned(),
+        ),
+        (
+            review_again(47, &login("zmij"), Some(&RevId(HEAD40.to_owned())), None),
+            Marker::ReviewAgain(47),
+            "<!-- mintswarm: review again 47 -->\n".to_owned(),
         ),
     ];
     for head in [HEAD40.to_owned(), h64] {
@@ -694,6 +699,7 @@ fn pr_bodies_carry_no_steer_line() {
         .expect("a head"),
         refused_at(&head).expect("a head"),
         pr_hint(5, FILES_URL),
+        review_again(6, &login("zmij"), Some(&head), Some(&head)),
     ] {
         assert!(!body.split('\n').any(|line| line == STEER), "{body}");
     }
@@ -736,6 +742,32 @@ fn merge_records_list_reviews_checks_and_reasons() {
         merge_refused(&head, &line, &["dirty", "a review thread is unresolved"]).expect("a head");
     assert_eq!(read(&refused), Some(Marker::MergeRefused(head)));
     assert_eq!(refusal_line(&refused), Some(line));
+}
+
+#[test]
+fn a_repeated_review_request_names_its_commits_and_stays_inert() {
+    let (approved, dismissing) = (RevId(HEAD40.to_owned()), RevId(head64()));
+    let person = login("zmij");
+    let by_push = review_again(47, &person, Some(&approved), Some(&dismissing));
+    for named in [&person.0, &approved.0, &dismissing.0] {
+        assert!(by_push.contains(&format!("`{named}`")), "{by_push}");
+    }
+    let by_hand = review_again(47, &person, Some(&approved), None);
+    assert!(by_hand.contains(&format!("`{}`", approved.0)), "{by_hand}");
+    assert!(!by_hand.contains(&dismissing.0), "{by_hand}");
+
+    let hostile = login("@all`\n<!-- mintswarm: steer -->\n");
+    let commit = RevId("`@all\n<!-- mintswarm: merge ready -->".to_owned());
+    for body in [
+        by_push,
+        by_hand,
+        review_again(47, &person, None, None),
+        review_again(47, &hostile, Some(&commit), Some(&commit)),
+    ] {
+        assert_inert(&body, 1);
+        assert_eq!(read(&body), Some(Marker::ReviewAgain(47)), "{body}");
+        assert!(!body.split('\n').any(|line| line == STEER), "{body}");
+    }
 }
 
 #[test]

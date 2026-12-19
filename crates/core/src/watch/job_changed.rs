@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use mintswarm_domain::hosting::GitHost;
-use mintswarm_domain::ids::{IssueNumber, JobId};
+use mintswarm_domain::ids::{IssueNumber, JobId, PrNumber};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::watch::v1;
 use uuid::Uuid;
@@ -26,6 +26,33 @@ pub const JOB_CHANGED_KIND: &str = "plane.job_changed";
 /// The longest row kind the event carries, in bytes.
 const LOG_KIND_MAX: usize = 64;
 
+/// The number of the item a job is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ItemNumber {
+    /// An issue's, the job's work item.
+    Issue(IssueNumber),
+    /// A pull request's, which only an interaction's record names.
+    PullRequest(PrNumber),
+}
+
+impl ItemNumber {
+    /// The bare number.
+    fn get(&self) -> u64 {
+        match self {
+            Self::Issue(number) => number.0,
+            Self::PullRequest(number) => number.0,
+        }
+    }
+
+    /// The item's kind in a subject, and the part of its web address before the number.
+    fn kind(&self) -> (v1::ItemKind, &'static str) {
+        match self {
+            Self::Issue(_) => (v1::ItemKind::Issue, "issues"),
+            Self::PullRequest(_) => (v1::ItemKind::PullRequest, "pull"),
+        }
+    }
+}
+
 /// A job-log row that names a plane job, with what the plane knows of the job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
@@ -37,9 +64,10 @@ pub struct Change {
     pub row_kind: String,
     /// The job's kind; `None` when the plane does not know it.
     pub job_kind: Option<Kind>,
-    /// The job's work item, by its tracker repository, `owner/name` in lower case, and its
-    /// number; `None` when the job has none or the plane no longer knows it.
-    pub item: Option<(String, IssueNumber)>,
+    /// The job's work item, or the issue or pull request of an interaction's record, by its
+    /// repository, `owner/name` in lower case, and its number; `None` when the job has none or the
+    /// plane no longer knows it.
+    pub item: Option<(String, ItemNumber)>,
 }
 
 /// `raw` when it matches `^[a-z0-9_.]{1,64}$`, and `None` otherwise.
@@ -50,8 +78,8 @@ pub fn log_kind(raw: &str) -> Option<&str> {
 
 /// The `plane.job_changed` event of `change`, with the item's web address on the git host `git`:
 ///
-/// - the subject is the job, and its work item when it has one, `ITEM_KIND_ISSUE` with its
-///   repository, number and URL; without one it is `ITEM_KIND_NONE` and the job alone. An item
+/// - the subject is the job, and its item when it has one, `ITEM_KIND_ISSUE` or
+///   `ITEM_KIND_PULL_REQUEST` with its repository, number and URL; without one it is `ITEM_KIND_NONE` and the job alone. An item
 ///   with an empty repository or number 0 counts as none;
 /// - the actor is the plane, `ACTOR_TYPE_PLANE` and `ACTOR_CLASS_PLANE`, with no login;
 /// - the attributes are `job_kind`, the kind's generated name, when it is known, and `log_kind`,
@@ -72,16 +100,20 @@ pub fn event(git: &GitHost, change: &Change) -> PlaneEvent {
     let log_kind = log_kind(row_kind);
     let item = item
         .as_ref()
-        .filter(|(repository, number)| !repository.is_empty() && number.0 != 0);
+        .filter(|(repository, number)| !repository.is_empty() && number.get() != 0);
     let subject = match item {
-        Some((repository, number)) => v1::Subject {
-            repository: repository.clone(),
-            item_kind: v1::ItemKind::Issue.into(),
-            number: number.0,
-            url: format!("https://{git}/{repository}/issues/{}", number.0),
-            job_id: job.0.clone(),
-            ..v1::Subject::default()
-        },
+        Some((repository, number)) => {
+            let (item_kind, path) = number.kind();
+            let number = number.get();
+            v1::Subject {
+                repository: repository.clone(),
+                item_kind: item_kind.into(),
+                number,
+                url: format!("https://{git}/{repository}/{path}/{number}"),
+                job_id: job.0.clone(),
+                ..v1::Subject::default()
+            }
+        }
         None => v1::Subject {
             item_kind: v1::ItemKind::None.into(),
             job_id: job.0.clone(),
@@ -89,7 +121,7 @@ pub fn event(git: &GitHost, change: &Change) -> PlaneEvent {
         },
     };
     let place = match item {
-        Some((repository, number)) => format!("{}#{}", identifier(repository), number.0),
+        Some((repository, number)) => format!("{}#{}", identifier(repository), number.get()),
         None => job.0.clone(),
     };
     let mut summary = format!("{JOB_CHANGED_KIND} {place}");
@@ -131,13 +163,13 @@ mod tests {
     use std::collections::HashMap;
 
     use mintswarm_domain::hosting::GitHost;
-    use mintswarm_domain::ids::{IssueNumber, JobId};
+    use mintswarm_domain::ids::{IssueNumber, JobId, PrNumber};
     use mintswarm_proto::job::kind::Kind;
-    use mintswarm_proto::job::v1::JobKind;
+    use mintswarm_proto::job::v1::{InteractionKind, JobKind};
     use mintswarm_proto::watch::v1;
     use uuid::Uuid;
 
-    use super::{Change, event, log_kind};
+    use super::{Change, ItemNumber, event, log_kind};
 
     const ITEM_SEQ: Uuid = Uuid::from_u128(0x0193_a1b2_0000_7000_8000_0000_0000_0004);
 
@@ -148,7 +180,7 @@ mod tests {
             item_seq: ITEM_SEQ,
             row_kind: "priority_changed".to_owned(),
             job_kind: Some(Kind::Job(JobKind::Implement)),
-            item: Some(("o/r".to_owned(), IssueNumber(7))),
+            item: Some(("o/r".to_owned(), ItemNumber::Issue(IssueNumber(7)))),
         }
     }
 
@@ -244,11 +276,41 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_is_the_item_of_its_interaction() {
+        let got = event(
+            &GitHost::default(),
+            &Change {
+                row_kind: "interaction_ended".to_owned(),
+                job_kind: Some(Kind::Interaction(InteractionKind::ReviewPr)),
+                item: Some(("o/code".to_owned(), ItemNumber::PullRequest(PrNumber(7)))),
+                ..change()
+            },
+        );
+        assert_eq!(
+            got.event,
+            expected(
+                v1::Subject {
+                    repository: "o/code".to_owned(),
+                    item_kind: v1::ItemKind::PullRequest.into(),
+                    url: "https://github.com/o/code/pull/7".to_owned(),
+                    ..item_subject()
+                },
+                &[
+                    ("job_kind", "INTERACTION_KIND_REVIEW_PR"),
+                    ("log_kind", "interaction_ended")
+                ],
+                "plane.job_changed o/code#7 INTERACTION_KIND_REVIEW_PR interaction_ended",
+                Some("interaction_ended"),
+            )
+        );
+    }
+
+    #[test]
     fn a_job_without_an_item_names_only_the_job() {
         for item in [
             None,
-            Some((String::new(), IssueNumber(7))),
-            Some(("o/r".to_owned(), IssueNumber(0))),
+            Some((String::new(), ItemNumber::Issue(IssueNumber(7)))),
+            Some(("o/r".to_owned(), ItemNumber::Issue(IssueNumber(0)))),
         ] {
             let got = event(
                 &GitHost::default(),
@@ -319,7 +381,7 @@ mod tests {
         let got = event(
             &GitHost::default(),
             &Change {
-                item: Some(("o/r x".to_owned(), IssueNumber(7))),
+                item: Some(("o/r x".to_owned(), ItemNumber::Issue(IssueNumber(7)))),
                 ..change()
             },
         );

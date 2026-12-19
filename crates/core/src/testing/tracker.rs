@@ -4,7 +4,8 @@
 //! [`FakeTracker`] implements the capability traits the GitHub tracker does ([`Issues`], [`Links`],
 //! [`Fields`], [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
-//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`FieldHistory`] and [`Merges`]),
+//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`ReviewTimeline`], [`FieldHistory`]
+//! and [`Merges`]),
 //! and refuses what it does: an option the role's map does not list, a status the repository does not have, a
 //! comment without a key line (whatever its mark; the note marker is not needed), a CODEOWNERS read
 //! at a revision that is not a full commit id, and `fetch_ready`, which it does not support.
@@ -33,8 +34,12 @@
 //! resolution is recorded, and resolves the seeded thread, unless the test made it refuse that
 //! thread with [`FakeTracker::refuse_thread`]. An approving review is recorded and added to the
 //! pull request's reviews, by the bot at the fake's current time. A review request is recorded
-//! on every call, and adds each login not yet requested to the pull request's requested
-//! reviewers. A test may make one login's
+//! on every call that succeeds, and adds each login not yet requested to the pull request's
+//! requested reviewers and, as [`ReviewTimelineEvent::Requested`], to its review timeline, which
+//! [`FakeTracker::add_review_timeline`] seeds and [`FakeTracker::review_timeline_reads`] counts
+//! the reads of. [`FakeTracker::fail_next_call`] fails the next review request, review timeline
+//! read or comment post once, and the calls after it succeed; a failed request records nothing.
+//! A test may make one login's
 //! permission read fail with [`FakeTracker::fail_permission`]. Pull request reads are counted
 //! ([`FakeTracker::pull_reads`]), and a test may make a commit's check run reads fail with
 //! [`FakeTracker::fail_check_reads`].
@@ -115,7 +120,8 @@ use mintswarm_domain::tracker::{
     ArtifactReads, Assignee, AssignmentReason, Assignments, CloseReason,
 };
 use mintswarm_domain::tracker::{
-    CommentReads, FieldHistory, ReviewApprovals, ReviewRequests, ThreadWrites,
+    CommentReads, FieldHistory, ReviewApprovals, ReviewRequests, ReviewTimeline,
+    ReviewTimelineEvent, ThreadWrites,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
@@ -179,7 +185,8 @@ pub enum FakeWrite {
         sha: RevId,
         body: String,
     },
-    /// [`ReviewRequests::request_reviewers`], recorded on every call, a repeated one included.
+    /// [`ReviewRequests::request_reviewers`], recorded on every call that succeeds, a repeated one
+    /// included; a failed one records nothing.
     RequestReview { pr: PrNumber, logins: Vec<Login> },
     /// The issue [`Issues::create_sub_item`] filed, with what it was filed with.
     CreateIssue {
@@ -342,6 +349,10 @@ pub enum FakeCall {
     EditComment,
     /// [`CommentEdits::update_artifact`].
     UpdateArtifact,
+    /// [`ReviewRequests::request_reviewers`].
+    RequestReviewers,
+    /// [`ReviewTimeline::read_review_timeline`].
+    ReadReviewTimeline,
 }
 
 /// Why a fake tracker call failed.
@@ -509,6 +520,10 @@ struct State {
     review_comments: HashMap<PrNumber, Vec<ReviewComment>>,
     review_threads: HashMap<PrNumber, Vec<ReviewThread>>,
     requested_reviewers: HashMap<PrNumber, RequestedReviewers>,
+    /// Each pull request's review requests and dismissals, in timeline order.
+    review_timelines: HashMap<PrNumber, Vec<ReviewTimelineEvent>>,
+    /// How many times [`ReviewTimeline::read_review_timeline`] was called, failed reads included.
+    review_timeline_reads: usize,
     changed_files: HashMap<PrNumber, Vec<ChangedFile>>,
     check_runs: HashMap<RevId, Vec<CheckRun>>,
     /// The commits whose check run reads fail.
@@ -938,6 +953,8 @@ impl FakeTracker {
                 review_comments: HashMap::new(),
                 review_threads: HashMap::new(),
                 requested_reviewers: HashMap::new(),
+                review_timelines: HashMap::new(),
+                review_timeline_reads: 0,
                 changed_files: HashMap::new(),
                 check_runs: HashMap::new(),
                 failing_check_reads: HashSet::new(),
@@ -1272,6 +1289,20 @@ impl FakeTracker {
         self.state()
             .requested_reviewers
             .insert(pr.clone(), requested);
+    }
+
+    /// Adds `events` at the end of `pr`'s review timeline.
+    pub fn add_review_timeline(&self, pr: &PrNumber, events: Vec<ReviewTimelineEvent>) {
+        self.state()
+            .review_timelines
+            .entry(pr.clone())
+            .or_default()
+            .extend(events);
+    }
+
+    /// How many times [`ReviewTimeline::read_review_timeline`] was called, failed reads included.
+    pub fn review_timeline_reads(&self) -> usize {
+        self.state().review_timeline_reads
     }
 
     /// Seeds the files `pr` changes, replacing any.
@@ -2628,12 +2659,16 @@ impl ReviewApprovals for FakeTracker {
 
 impl ReviewRequests for FakeTracker {
     /// Adds each of `logins` not yet among the seeded pull request `pr`'s requested users,
-    /// compared without regard to ASCII case, and records the write; a pull request that was
-    /// not seeded is [`FakeTrackerError::NoSuchPull`].
+    /// compared without regard to ASCII case, there and at the end of its review timeline, and
+    /// records the write. A failed request records nothing; a pull request that was not seeded is
+    /// [`FakeTrackerError::NoSuchPull`].
     async fn request_reviewers(&self, pr: PrNumber, logins: Vec<Login>) -> Result<(), Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::RequestReviewers)?;
         state.pull(&pr)?;
+        let state = &mut *state;
         let requested = state.requested_reviewers.entry(pr.clone()).or_default();
+        let timeline = state.review_timelines.entry(pr.clone()).or_default();
         for login in &logins {
             if !requested
                 .users
@@ -2641,10 +2676,28 @@ impl ReviewRequests for FakeTracker {
                 .any(|user| user.0.eq_ignore_ascii_case(&login.0))
             {
                 requested.users.push(login.clone());
+                timeline.push(ReviewTimelineEvent::Requested {
+                    login: login.clone(),
+                });
             }
         }
         state.writes.push(FakeWrite::RequestReview { pr, logins });
         Ok(())
+    }
+}
+
+impl ReviewTimeline for FakeTracker {
+    /// The seeded pull request `pr`'s review timeline, empty when none was added; a pull request
+    /// that was not seeded is [`FakeTrackerError::NoSuchPull`].
+    async fn read_review_timeline(
+        &self,
+        pr: PrNumber,
+    ) -> Result<Vec<ReviewTimelineEvent>, Self::Error> {
+        let mut state = self.state();
+        state.review_timeline_reads += 1;
+        state.call(FakeCall::ReadReviewTimeline)?;
+        state.pull(&pr)?;
+        Ok(state.review_timelines.get(&pr).cloned().unwrap_or_default())
     }
 }
 

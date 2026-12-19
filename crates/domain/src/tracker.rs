@@ -1114,8 +1114,8 @@ pub trait ReviewApprovals: TrackerBase {
     ) -> impl Future<Output = Result<Review, Self::Error>> + Send;
 }
 
-/// Requesting a pull request's review from people: the keeper's request of the code owners it
-/// chose.
+/// Requesting a pull request's review from people: the code owners the keeper chose, or a person
+/// whose approval was dismissed, who need not be one of them.
 ///
 /// It is not part of [`Tracker`], and the runner never implements it: only the plane requests
 /// review, so a [`Tracker`] bound alone does not give it.
@@ -1137,6 +1137,57 @@ pub trait ReviewRequests: TrackerBase {
         pr: PrNumber,
         logins: Vec<Login>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
+/// An event of a pull request's timeline that says whose review was requested, submitted or
+/// dismissed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewTimelineEvent {
+    /// A person's or bot's review was requested.
+    Requested {
+        /// Who was asked.
+        login: Login,
+    },
+    /// A review was submitted.
+    Reviewed {
+        /// Who reviewed.
+        login: Login,
+        /// The review's state now, not when it was submitted, as the host's timeline spells it,
+        /// such as `approved`, or `dismissed` for one dismissed since.
+        state: String,
+    },
+    /// A review was dismissed.
+    Dismissed {
+        /// The review's id, as [`Review::id`].
+        review: u64,
+        /// The review's state before the dismissal, as the host spells it, such as `approved`.
+        was: String,
+        /// The commit whose push dismissed the review; `None` when no push did.
+        commit: Option<RevId>,
+    },
+}
+
+/// Reading which reviews of a pull request were requested, submitted and dismissed, in what
+/// order.
+///
+/// It is not part of [`Tracker`], and the runner never implements it: only the plane asks for a
+/// review again, so a [`Tracker`] bound alone does not give it.
+///
+/// ```compile_fail
+/// use mintswarm_domain::ids::PrNumber;
+/// use mintswarm_domain::tracker::{ReviewTimeline, Tracker};
+///
+/// fn read<T: Tracker>(tracker: &T) {
+///     let _ = tracker.read_review_timeline(PrNumber(1));
+/// }
+/// ```
+pub trait ReviewTimeline: TrackerBase {
+    /// The review requests, reviews and dismissals of `pr`, in timeline order. Requests of a team
+    /// and reviews whose author the host no longer names are left out.
+    fn read_review_timeline(
+        &self,
+        pr: PrNumber,
+    ) -> impl Future<Output = Result<Vec<ReviewTimelineEvent>, Self::Error>> + Send;
 }
 
 /// The code host. It declares no merge: the runner never merges.
