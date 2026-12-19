@@ -2664,3 +2664,12 @@ terms:
     not: ["outcome"]
     refs: ["docs/architecture/job-queue.md#interaction-records"]
     symbols: ["InteractionEnding", "EndingRule"]
+
+  - term: "settled thread"
+    definition: >-
+      A review thread of the bee on a pull request whose finding needs no more work: an address
+      round answered it fixed, or a later review round passed without raising it again. It can
+      be resolved with a reply that names that round.
+    kind: "project"
+    see: ["finding", "address round", "review round", "merge refusal"]
+    refs: ["crates/core/src/keeper/threads.rs"]
