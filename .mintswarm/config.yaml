@@ -251,8 +251,9 @@ pipeline:
       - name: whitespace
         command: "python3 -I .mintswarm/dogfood/project-setup.py diff-check"
       # Any file outside the experimental folders may gain a path into them, so every change selects it.
+      # Each --markdown names Markdown that agents run commands from.
       - name: experimental-check
-        command: "make -f Makefile cargo-build -- -p mintswarm-runner && build/target/debug/mintswarm-runner tool check experimental --worktree . --config .mintswarm/config.yaml"
+        command: "make -f Makefile cargo-build -- -p mintswarm-runner && build/target/debug/mintswarm-runner tool check experimental --worktree . --config .mintswarm/config.yaml --markdown .claude/agents --markdown .claude/skills --markdown .mintswarm/stages --markdown .mintswarm/pipelines --markdown defaults"
       - name: agents-drift
         command: "python3 .mintswarm/dogfood/render-agents.py --check"
         paths: [".mintswarm/dogfood/render-agents.py", ".mintswarm/stages/**", ".claude/agents/**"]
