@@ -393,12 +393,11 @@ terms:
   - term: "admission"
     aliases: ["admitted"]
     definition: >-
-      The control plane's decision that a work item enters work: the item is trusted under
-      tracker.ingest, judged on its labels and its item provenance, and has a work kind (design,
-      plan or implementation) mapped under tracker.kinds; the planner is then told to plan its
-      jobs.
+      The control plane's decision that a work item enters work: the item passes intake trust
+      and has a work kind (design, plan or implementation) mapped under tracker.kinds; the
+      planner is then told to plan its jobs.
     kind: "project"
-    see: ["work item", "de-admission", "planner", "item provenance", "replan"]
+    see: ["work item", "de-admission", "planner", "intake trust", "replan"]
 
   - term: "de-admission"
     definition: >-
@@ -2628,3 +2627,27 @@ terms:
     kind: "project"
     refs: ["docs/architecture/runner-protocol.md", "api/proto/mintswarm/runner/v1/connect.proto"]
     symbols: ["ProbeResult"]
+
+  - term: "intake trust"
+    definition: >-
+      The rule that says which issues may enter work: an issue is eligible when it carries a
+      trusted label whose label setter is a trusted actor, whoever wrote the issue.
+    kind: "project"
+    see: ["label setter", "trusted actor", "admission"]
+    refs: ["docs/architecture/project-trackers.md#intake-trust"]
+
+  - term: "label setter"
+    definition: >-
+      Who put a label that an issue carries now on it: the actor of the latest event that added
+      the label, when no later event removed it; unknown when the tracker shows no such event or
+      names no actor.
+    kind: "project"
+    see: ["intake trust", "trusted actor"]
+
+  - term: "trusted actor"
+    definition: >-
+      Someone whose setting of a trusted label takes an issue into work: an account the
+      project's intake trust lists, or one of the Apps mintswarm itself works as, which are
+      never listed.
+    kind: "project"
+    see: ["intake trust", "label setter", "bee", "keeper"]
