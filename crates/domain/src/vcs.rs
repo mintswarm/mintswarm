@@ -28,6 +28,30 @@ pub enum RefOrId {
 #[serde(transparent)]
 pub struct RepoPath(pub Vec<u8>);
 
+impl RepoPath {
+    /// Whether the path is inside the directory `dir`, at any depth, comparing whole segments
+    /// byte by byte. An empty `dir` is the root and holds every path; a path is not inside
+    /// itself.
+    ///
+    /// ```
+    /// use mintswarm_domain::vcs::RepoPath;
+    ///
+    /// let path = |text: &str| RepoPath(text.as_bytes().to_vec());
+    /// assert!(path("a/b").is_inside(&path("a")));
+    /// assert!(path("a/b/c").is_inside(&path("a/b")));
+    /// assert!(!path("ab/c").is_inside(&path("a")));
+    /// assert!(!path("a").is_inside(&path("a")));
+    /// assert!(path("a").is_inside(&path("")));
+    /// ```
+    pub fn is_inside(&self, dir: &RepoPath) -> bool {
+        dir.0.is_empty()
+            || self
+                .0
+                .strip_prefix(dir.0.as_slice())
+                .is_some_and(|rest| rest.starts_with(b"/"))
+    }
+}
+
 /// An entry of a tree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeEntry {
