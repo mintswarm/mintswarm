@@ -345,11 +345,13 @@ After a rebase round, fetch the branch's old tip and add `--force-with-lease=<sh
 
 Then route on its frontmatter's `verdict`:
 
-- `clean`: the re-review has passed; the kept round reads as a passed review round on the merge head (`.mintswarm/dogfood/landing/README.md`, "Collect the facts"). It confirms no earlier fix and accepts no dispute: when the last review before the merge was not `pass`, run that review's next round as well, as if there had been no merge, or the landing judge sends the PR to a person.
+- `clean`: the re-review has passed; the kept round reads as a passed review round on the merge head (`.mintswarm/dogfood/landing/README.md`, "Collect the facts").
 - `investigate`: lay the triage out with `tool job-inputs` (**Job inputs**) on `.mintswarm/job/outputs/merge-triage.result.json`, which puts it at `.mintswarm/job/inputs/artefacts/merge-triage.md`, write `.mintswarm/job/inputs/merge-review.md` holding the one line `Points: artefacts/merge-triage.md`, and dispatch `msw-review` as review round N+1. It judges only the triage's points, never the whole change, and its findings go through the usual post-review and address loop; each later review round of that loop gets the same `merge-review.md`.
 - `failed`: re-run the triage once with the failure named. When it fails again, write `merge-review.md` holding `Points: resolutions.md` and dispatch `msw-review` scoped to the resolutions, each listed resolution a point, and keep no triage round.
 
 The scoped review is keyed on `merge-review.md` alone: a review round without it reviews the whole change. When the merge re-review ends, on a `clean` triage kept or on a scoped review round that passes and is kept, remove `merge.patch`, `resolutions.md`, `work-branch.patch` and `merge-review.md` from `.mintswarm/job/inputs/`, and `merge-triage.md` with its `merge-triage.result.json` from `.mintswarm/job/inputs/artefacts/`, so no leftover input reaches a later round.
+
+Whichever route it took, the merge re-review confirms no earlier fix and accepts no earlier dispute. When the last review of the whole change before the merge, or a scoped review of an earlier merge after it, was not `pass`, run a review round of the whole change next, without `merge-review.md`; otherwise the landing judge sends the PR to a person.
 
 A kept merge triage round takes a review round number but does not count against `pipeline.review.max_rounds`: the cap covers the rounds of the review stage only, those whose kept directory holds `review.md`, and after a landing return only those numbered above the `review_round` in the newest landing return's `return.json` (**Returned verdicts**). The scoped review rounds after it count as any review round.
 
