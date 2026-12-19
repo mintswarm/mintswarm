@@ -10,7 +10,8 @@
 //! `LoadContext::from_config`, whose tracker action names are the config's `tracker.actions`,
 //! whose settings tree is `settings.yaml`, its `approval` knobs included, which the config checks,
 //! whose resolved settings take each program key from its home document, which a compiled
-//! program holds, and which equals `LoadContext::from_documents` over the loaded documents. Also
+//! program holds, whose ceiling is the config's, and which equals `LoadContext::from_documents`
+//! over the loaded documents of a config without a ceiling. Also
 //! `stage_capabilities` over the stage files of a loaded config, and `ceiling.yaml`, read from its
 //! own file beside the documents or the transitional `config.yaml` and refused without content.
 
@@ -35,7 +36,8 @@ use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
 use mintswarm_domain::permissions::{Capability, Ceiling};
 use mintswarm_domain::pipeline::load::{
-    DocumentSet, LoadContext, LoadInput, RepositorySettings, ResolvedSettings, compile,
+    ContextCeiling, DocumentSet, LoadContext, LoadInput, RepositorySettings, ResolvedSettings,
+    compile,
 };
 use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
 use mintswarm_domain::vcs::RepoPath;
@@ -2563,6 +2565,30 @@ fn a_ceiling_beside_the_transitional_config_is_loaded() {
     let source = document.expect("the ceiling").source();
     assert_eq!(source.path, RepoPath(b".mintswarm/ceiling.yaml".to_vec()));
     assert_eq!(source.sha256, sha256_hex(CEILING.as_bytes()));
+}
+
+#[test]
+fn from_config_yields_the_ceiling_or_the_open_one() {
+    let project = one_repo();
+    let mut reader = with_ceiling(&project, CEILING);
+    // A file at the settings location gives nothing.
+    reader.put(project.settings(), SETTINGS_PIN, "ceiling.yaml", "{}\n");
+    let config = load(&reader, &project).expect("the documents load");
+    let ContextCeiling::Read(ceiling) = LoadContext::from_config(&config).ceiling else {
+        panic!("the ceiling is read");
+    };
+    assert_eq!(
+        ceiling.capabilities,
+        BTreeSet::from([Capability::Read, Capability::Shell])
+    );
+    assert_eq!(ceiling, config.ceiling());
+
+    let absent = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    let config = load(&absent, &project).expect("the documents load");
+    assert_eq!(
+        LoadContext::from_config(&config).ceiling,
+        ContextCeiling::Read(Ceiling::open())
+    );
 }
 
 /// The error of a load refused in the document `name`.
