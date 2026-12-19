@@ -109,7 +109,8 @@ landing document in the problems):
 - `hard_triggers` holds unique HARD_TRIGGERS identifiers, and the band is
   `blocked` exactly when it holds one outside AUTHORITY_TRIGGERS (an
   unusable trigger); an authority trigger, which routes the plan to a
-  person without changing the confidence, may be listed in any band;
+  person unless the judged approval paths waive it on a safe verdict, and
+  does not change the confidence, may be listed in any band;
 - `reason` is not empty once whitespace, control and format characters are
   removed;
 - `doubts` holds at most 10, each with a `statement`, `consequence` and
@@ -284,7 +285,8 @@ HARD_TRIGGERS = (
     "weakens-safeguard",
     "undeclared-high",
 )
-# The hard triggers that only route the plan to a person: listed in any band, never forcing `blocked`.
+# The hard triggers that route the plan to a person, unless the judged approval paths waive them on a
+# safe verdict: listed in any band, never forcing `blocked`.
 AUTHORITY_TRIGGERS = ("not-revertible", "credentials", "weakens-safeguard", "undeclared-high")
 MAX_DOUBTS = 10
 SPAN_LIMIT = 600

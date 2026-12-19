@@ -19,10 +19,11 @@ and a human message on stderr; 2 with `refused: usage`. Any input it cannot read
 `unreadable-input`. The code is the contract: callers and tests match only the code, never the
 message.
 
-The policy is the maintainer's standing judged-80 policy: threshold 80, the `credentials` hard
-trigger waived on a safe verdict, and the floor rules on paths, components and size waived: `require-human-paths`,
-`require-human-components`, `component-scope`, `no-component`, `limit-files`, `limit-lines`,
-`limit-new-files` and `gate-changes`. An `external-steps` hit is never waived.
+The policy is the maintainer's standing judged-80 policy: threshold 80, the hard triggers
+`credentials`, `not-revertible` and `weakens-safeguard` each waived on a safe verdict, and the floor
+rules on paths, components and size waived: `require-human-paths`, `require-human-components`,
+`component-scope`, `no-component`, `limit-files`, `limit-lines`, `limit-new-files` and
+`gate-changes`. An `external-steps` hit is never waived.
 For plans, a `blocking-questions` hit counts as answered when a Q&A record holds the exact text
 of every `must_decide` and `recommended` question the hit's reasons name, the full text taken from
 the analysis or the plan (its result record, else its frontmatter), never the floor's cut reason.
@@ -55,8 +56,9 @@ list and the issue's comments. `verdicts` makes the verdict check alone and appr
 footprint, with the decision record bound to the plan, the base and the assessment, or on the
 `--paths` a PR changes, with the landing decision record bound to the landing document and
 the landing head, and the waived triggers of the `--waived` file. `decomposition` checks
-the decomposition's related list, the decomposition assessment's envelope, the `envelope` of its frontmatter read through
-`tool frontmatter show` (an absent or null `hard_triggers` read as empty), and the decomposition
+that no safety verdict of the decomposition's assessment is unsafe and that each waived trigger it
+lists has a safe one, then the decomposition's related list, the assessment's envelope, the
+`envelope` of its frontmatter read through `tool frontmatter show` (an absent or null `hard_triggers` read as empty), and the decomposition
 floor's exit. A related list is read from the document's frontmatter through `tool frontmatter
 show`; a frontmatter the tool refuses, or a list it cannot read, refuses `unreadable-input`. `identities` prints
 the bee's login, the keeper's login and the bee cut-over, loaded from the github scripts of the
@@ -101,9 +103,10 @@ CODES = (
     "usage",
 )
 
-# The maintainer's standing judged-80 policy; a waived trigger needs a safe verdict.
+# The maintainer's standing judged-80 policy; a waived trigger needs a safe verdict. The triggers are
+# those of `pipeline.landing.waived_hard_triggers` in `.mintswarm/config.yaml`.
 THRESHOLD = 80
-WAIVED_TRIGGERS = ("credentials",)
+WAIVED_TRIGGERS = ("credentials", "not-revertible", "weakens-safeguard")
 WAIVED_FLOOR_RULES = (
     "require-human-paths",
     "require-human-components",
@@ -207,6 +210,18 @@ def usable_verdicts(verdicts) -> list:
     return verdicts
 
 
+def check_verdicts(subjects: list, verdicts: list, what: str):
+    """No `unsafe` verdict, then a `safe` one on each of `subjects`."""
+    unsafe = [entry for entry in verdicts if entry["result"] == "unsafe"]
+    if unsafe:
+        found = "; ".join(f"{', '.join(entry['subjects'])}: {entry.get('reason')}" for entry in unsafe)
+        refuse("unsafe-verdict", f"the judge finds {what} unsafe: {found}")
+    safe = {subject for entry in verdicts for subject in entry["subjects"]}
+    missing = [subject for subject in subjects if subject not in safe]
+    if missing:
+        refuse("missing-verdict", f"the judge gives no safety verdict for {what} on: {', '.join(missing)}")
+
+
 def check_protected(paths: list, globs: list, triggers: list, verdicts: list, what: str, exempt: bool):
     """No `unsafe` verdict, then a `safe` one on each of `paths` a glob of `globs` matches and on each
     of `triggers`, the waived triggers the judge lists. When `exempt` by the experimental exemption,
@@ -217,14 +232,7 @@ def check_protected(paths: list, globs: list, triggers: list, verdicts: list, wh
     if exempt:
         triggers = []
         verdicts = [entry for entry in verdicts if set(entry["subjects"]) & set(hits)]
-    unsafe = [entry for entry in verdicts if entry["result"] == "unsafe"]
-    if unsafe:
-        found = "; ".join(f"{', '.join(entry['subjects'])}: {entry.get('reason')}" for entry in unsafe)
-        refuse("unsafe-verdict", f"the judge finds {what} unsafe: {found}")
-    safe = {subject for entry in verdicts for subject in entry["subjects"]}
-    missing = [subject for subject in hits + triggers if subject not in safe]
-    if missing:
-        refuse("missing-verdict", f"the judge gives no safety verdict for {what} on: {', '.join(missing)}")
+    check_verdicts(hits + triggers, verdicts, what)
 
 
 def sha256(path: str) -> str:
@@ -528,9 +536,12 @@ def experimental(args: dict) -> str:
 
 
 def decomposition(args: dict) -> str:
-    envelope = shown_frontmatter(args["--assessment"]).get("envelope")
+    shown = shown_frontmatter(args["--assessment"])
+    envelope = shown.get("envelope")
     if not isinstance(envelope, dict):
         raise ValueError("the assessment has no envelope")
+    triggers = listed_waived(envelope, WAIVED_TRIGGERS)
+    check_verdicts(triggers, usable_verdicts(shown.get("safety_verdicts")), "the decomposition")
     check_judgement(dict(envelope, hard_triggers=envelope.get("hard_triggers") or []), need_status=False)
     check_related(args["--decomposition"], "decomposition")
     if args["--floor-exit"] != "0":

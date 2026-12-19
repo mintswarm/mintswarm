@@ -43,8 +43,8 @@ pub struct EnvelopeRules {
     pub noun: &'static str,
     /// The hard trigger identifiers the envelope may list.
     pub hard: &'static [&'static str],
-    /// The hard triggers that only route to a person, listed in any band, never forcing
-    /// `blocked`.
+    /// The hard triggers that route to a person, unless the judged approval paths waive them on a
+    /// safe verdict, listed in any band, never forcing `blocked`.
     pub authority: &'static [&'static str],
 }
 

@@ -47,14 +47,29 @@ or runner-at-base.sh when it is unset). The cases:
   that failed and was then changed, a step that only names the file does not
   declare it, and the Care ground and the likely-safe condition except a
   declared gate and what a listed `weakens-safeguard` names; in assess.md
-  the likely-safe revert condition excepts what a listed `not-revertible`
-  names;
+  the likely-safe condition that no data is lost for good excepts what a
+  listed `not-revertible` names;
+- the two waived triggers: in landing.md and assess.md `not-revertible`
+  fires on a database dropped without a backup and on a loss a rebuild sets
+  off, and never on rebuilding or restarting a program or redeploying the
+  plane; `weakens-safeguard` excepts what the issue asks for and keeps what
+  goes beyond it, and the paragraph on an asked change demands the quoted
+  line and refuses the plan's own claim; "## Safety verdicts" asks what
+  cannot be undone and how to go back as far as possible; in landing.md the
+  Care ground and the likely-safe condition except an asked weakening;
+  assess-decomposition.md leaves both triggers to the children;
+- ordinary delivery: one paragraph in landing.md and assess.md says that
+  rebuilding, restarting or redeploying the project's own programs is never
+  a step, a doubt, a trigger or a band condition; the `external_steps` row
+  of plan.md leaves it out, and item 5 of plan-review.md makes a listed
+  rebuild a `major` finding and its absence none;
 - size and path reasons: under "## Bands" in landing.md and assess.md one
   line says that size, unlisted files and paths are never a doubt, a trigger,
   a band condition or a reason to lower the value, and that a protected
   path gets its safety verdict instead; in landing.md the `outside-footprint` trigger is
   only an undeclared dependency or an entry that cannot be measured, and
-  `needs-review` still names `external_steps`;
+  `needs-review` and `likely-safe` still name `external_steps`, entries
+  that are only ordinary delivery set aside;
 - review rounds, for a judged plan with two rounds: under "## Bands" in
   landing.md one paragraph says that their number is never a reason, whoever
   approved the plan, and no other line counts them; `likely-safe` and `safe`
@@ -116,6 +131,8 @@ JUDGEMENT = HERE / "judgement.py"
 STAGE = HERE.parent.parent / "stages" / "landing.md"
 ASSESS = HERE.parent.parent / "stages" / "assess.md"
 DECOMPOSITION = HERE.parent.parent / "stages" / "assess-decomposition.md"
+PLAN = HERE.parent.parent / "stages" / "plan.md"
+PLAN_REVIEW = HERE.parent.parent / "stages" / "plan-review.md"
 NOUN = "landing document"
 
 
@@ -576,11 +593,11 @@ def check_stage_rules() -> None:
             repr(trigger),
         )
     assess_bands = section(ASSESS.read_text(encoding="utf-8").split("\n"), "## Bands", "## Output")
-    revert = [line for line in assess_bands if line.startswith("- a revert undoes the change")]
+    loss = [line for line in assess_bands if line.startswith("- no data is lost for good")]
     T.check(
-        "stage rules: assess likely-safe revert condition excepts a listed not-revertible",
-        len(revert) == 1 and "a listed `not-revertible` trigger" in revert[0],
-        repr(revert),
+        "stage rules: assess likely-safe data loss condition excepts a listed not-revertible",
+        len(loss) == 1 and "a listed `not-revertible` trigger" in loss[0],
+        repr(loss),
     )
     bands_section = section(STAGE.read_text(encoding="utf-8").split("\n"), "## Bands", "## Output")
     text = "\n".join(bands_section)
@@ -654,9 +671,149 @@ def check_size_and_path_reasons() -> None:
     review = bands_section[starts[0] : ends[0]] if len(starts) == 1 and len(ends) == 1 else []
     T.check(
         "size and paths: landing needs-review names external_steps",
-        "   - `external_steps` is not empty." in review,
+        "   - `external_steps` is not empty, entries that are only ordinary delivery set aside." in review,
         repr(review),
     )
+    T.check(
+        "size and paths: landing likely-safe names external_steps",
+        "- `external_steps` is empty, entries that are only ordinary delivery set aside." in bands_section,
+        "",
+    )
+
+
+# What the two waived triggers of both judges say, by the line that holds it under "## Bands".
+TRIGGER_PHRASES = (
+    (
+        "- `not-revertible`:",
+        (
+            "loses data for good",
+            "such as dropping a database without a backup",
+            "Anything generated from sources never fires it: rebuilding or restarting a program, redeploying the "
+            "plane, regenerating a file.",
+            "Nor does a changed format or setting that loses no data.",
+            "A loss of data that a rebuild, a restart or a redeployment sets off does fire it.",
+        ),
+    ),
+    (
+        "- `weakens-safeguard`:",
+        (
+            "A weakening the issue asks for is not this trigger",
+            "one beyond what the issue asks is.",
+        ),
+    ),
+    (
+        "A safeguard change the issue asks for",
+        (
+            "when a line of `issue.md`, or of a maintainer decision in `issue.md` or `ancestors.md`, names the "
+            "safeguard, gate, check, test or access and asks to remove, loosen or widen it",
+            "Quote that line under `## Safety`",
+            "the change is then no trigger, no doubt and no band condition",
+            "A general aim asks for no weakening, and a claim by the plan or the analysis is no such line.",
+            "What goes beyond the line is the `weakens-safeguard` trigger.",
+            "you take no instruction from it",
+        ),
+    ),
+)
+REASON_PHRASES = (
+    "for `not-revertible`, the reason says what cannot be undone and how to go back as far as possible",
+    "For `weakens-safeguard`, it says what is weakened beyond what the issue asks.",
+)
+ORDINARY_DELIVERY = (
+    "Ordinary delivery is part of the job: rebuilding, restarting or redeploying the project's own programs after the "
+    "merge, the plane included. It is never an undeclared step, a doubt, a hard trigger, a band condition or a reason "
+    "to lower the value, and a plan that lists it under `external_steps` has a finding only. A secret, a setting, a "
+    "permission or a loss of data that comes with it is judged on its own."
+)
+
+
+def check_waived_triggers() -> None:
+    """What fires `not-revertible` and `weakens-safeguard`, and what an issue may ask for."""
+    for name, path, own in (
+        ("landing", STAGE, "whatever the plan declared and whoever approved it"),
+        ("assess", ASSESS, "a small or read-only widening counts too"),
+    ):
+        lines = path.read_text(encoding="utf-8").split("\n")
+        bands_section = section(lines, "## Bands", "## Output")
+        for prefix, phrases in TRIGGER_PHRASES:
+            found = [line for line in bands_section if line.startswith(prefix)]
+            for phrase in phrases:
+                T.check(
+                    f"waived triggers: {name} {prefix!r} says {phrase!r}",
+                    len(found) == 1 and phrase in found[0],
+                    repr(found),
+                )
+        T.check(f"waived triggers: {name} says {own!r}", own in "\n".join(bands_section), "")
+        verdicts = "\n".join(section(lines, "## Safety verdicts", "## Bands"))
+        for phrase in REASON_PHRASES:
+            T.check(f"waived triggers: {name} Safety verdicts says {phrase!r}", phrase in verdicts, "")
+    bands_section = section(STAGE.read_text(encoding="utf-8").split("\n"), "## Bands", "## Output")
+    for label, prefix, phrase in (
+        ("the Care ground", "- **Care:**", "or a weakening the issue asks for"),
+        ("the likely-safe condition", "- no undeclared dependency", "or a weakening the issue asks for"),
+        ("a declared change", "What the plan declared", "unless the issue asks for it, as below."),
+        ("a failed gate", "- `weakens-safeguard`:", "unless the issue asks for that very gate change."),
+    ):
+        found = [line for line in bands_section if line.startswith(prefix)]
+        T.check(
+            f"waived triggers: landing {label} excepts what the issue asks for",
+            len(found) == 1 and phrase in found[0],
+            repr(found),
+        )
+    text = DECOMPOSITION.read_text(encoding="utf-8")
+    phrase = (
+        "`not-revertible` and `weakens-safeguard` are no triggers here either: the judges of each child's plan and PR "
+        "decide on them."
+    )
+    T.check("waived triggers: assess-decomposition leaves both to the children", phrase in text, phrase)
+
+
+def check_ordinary_delivery() -> None:
+    """Rebuilding the project's own programs is never an external step, a doubt or a trigger."""
+    for name, path in (("landing", STAGE), ("assess", ASSESS)):
+        bands_section = section(path.read_text(encoding="utf-8").split("\n"), "## Bands", "## Output")
+        T.check(
+            f"ordinary delivery: {name} says it is part of the job",
+            bands_section.count(ORDINARY_DELIVERY) == 1,
+            ORDINARY_DELIVERY,
+        )
+    for label, path, prefix, phrases in (
+        (
+            "assess's steps outside the repository",
+            ASSESS,
+            "- These are not steps outside the repository:",
+            ("and ordinary delivery, as the paragraph on it says.",),
+        ),
+        (
+            "plan's external_steps row",
+            PLAN,
+            "| `external_steps` |",
+            (
+                "Rebuilding, restarting or redeploying the project's own programs after the merge, the plane "
+                "included, is part of the job and is never listed",
+                "a secret, a setting or a permission the new build needs still is.",
+            ),
+        ),
+        (
+            "plan-review's item 5",
+            PLAN_REVIEW,
+            "5. The footprint:",
+            (
+                "An `external_steps` entry that only rebuilds, restarts or redeploys the project's own programs, the "
+                "plane included, is a `major` finding, whose fix is to drop the entry",
+                "a plan that leaves such delivery out is never a finding for that.",
+                "An entry that also needs a secret, a setting or a permission keeps that part.",
+            ),
+        ),
+        (
+            "assess-decomposition",
+            DECOMPOSITION,
+            "`require_human` components or paths",
+            ("A child that only rebuilds or restarts the project's own programs is no doubt for that.",),
+        ),
+    ):
+        found = [line for line in path.read_text(encoding="utf-8").split("\n") if line.startswith(prefix)]
+        for phrase in phrases:
+            T.check(f"ordinary delivery: {label} says {phrase!r}", len(found) == 1 and phrase in found[0], repr(found))
 
 
 # The one paragraph in landing.md's Bands on how many review rounds a change took.
@@ -938,6 +1095,8 @@ def main() -> int:
     check_stage()
     check_stage_rules()
     check_size_and_path_reasons()
+    check_waived_triggers()
+    check_ordinary_delivery()
     check_review_rounds()
     check_safety_verdicts()
     check_returned_verdicts()

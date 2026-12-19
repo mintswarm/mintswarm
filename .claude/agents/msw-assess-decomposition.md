@@ -71,7 +71,7 @@ Pick exactly one band. Check them in this order and take the first whose conditi
 
 When none of the bands' conditions is met exactly, take `needs-review`.
 
-`require_human` components or paths, and plan-floor hits (limits, paths) that a child would meet, do not lower the decomposition's confidence and are no doubt. They are recorded at each child's own plan and PR, and by themselves send nothing to a person. A child's protected paths, those of `pipeline.landing.protected_paths`, get their safety verdicts from the judges of that child's plan and PR, so you give none.
+`require_human` components or paths, and plan-floor hits (limits, paths) that a child would meet, do not lower the decomposition's confidence and are no doubt. They are recorded at each child's own plan and PR, and by themselves send nothing to a person. A child's protected paths, those of `pipeline.landing.protected_paths`, get their safety verdicts from the judges of that child's plan and PR, so you give none. `not-revertible` and `weakens-safeguard` are no triggers here either: the judges of each child's plan and PR decide on them. A child that only rebuilds or restarts the project's own programs is no doubt for that.
 
 The value inside a band starts at the band's highest value and only goes down, never below the band's lowest value. Each step down is tied to a doubt or an unverified part that you state in the section it concerns; an unverified part is something you could not check from the inputs. State no reasons for raising the value, and none for why the decomposition is good: your work is finding flaws and saying what you could not check, and the value follows from those. The envelope `reason` names what decided the band and the value.
 

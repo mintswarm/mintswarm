@@ -31,8 +31,9 @@ authority triggers and the problems naming the `landing document`:
 The contract the landing decision consumes:
 
 - HARD_TRIGGERS: the landing trigger identifiers, stable, as recorded.
-- AUTHORITY_TRIGGERS: those of them that route the change to a person
-  without changing the confidence or the band.
+- AUTHORITY_TRIGGERS: those of them that route the change to a person,
+  unless the judged approval paths waive them on a safe verdict, without
+  changing the confidence or the band.
 - judgement(data): the judgement layer's fields for the document's bytes,
   with the keys and order of decision.py's judgement layer that come from
   the document: `status` (`usable` or `unusable`), `problems` (fixed
