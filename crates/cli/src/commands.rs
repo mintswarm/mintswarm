@@ -171,7 +171,7 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 .await?,
             )
         }
-        Command::Tickets(command) => tickets::run(&config, project, command).await,
+        Command::Tickets(command) => tickets::run(&config, project, *command).await,
     }
 }
 

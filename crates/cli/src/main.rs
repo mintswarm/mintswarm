@@ -52,7 +52,7 @@ enum Command {
     Runs(Runs),
     /// Draft, check, search for and file tickets
     #[command(subcommand)]
-    Tickets(Tickets),
+    Tickets(Box<Tickets>),
 }
 
 /// `projects` verbs.
