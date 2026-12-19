@@ -1216,7 +1216,8 @@ async fn drain<S: WatchLog>(
 
 /// Starts one trust loop per record of `projects`, each reading the project's trust from the
 /// head of its first code repository's work branch on the API at `api_base` as the keeper App,
-/// whose installation tokens `tokens` mints and whose bot login is `bot`, setting its entries in
+/// whose installation tokens `tokens` mints and whose bot login is `bot`, with it and `bees`, the
+/// bee's bot logins, trusted to set a trusted label, setting its entries in
 /// `senders` and `admission` once it loads, and then sending the project's id on `loaded`
 /// ([`trust_task`]). The loops run until the returned set is dropped.
 ///
@@ -1236,6 +1237,7 @@ pub fn spawn_trust<T: InstallationTokens + 'static>(
     loaded: &mpsc::UnboundedSender<ProjectId>,
     tokens: &Arc<T>,
     bot: &Login,
+    bees: &[Login],
     report: impl Fn(&Report) + Clone + Send + Sync + 'static,
 ) -> JoinSet<()> {
     let mut loops = JoinSet::new();
@@ -1251,6 +1253,7 @@ pub fn spawn_trust<T: InstallationTokens + 'static>(
             &repository.repository,
             repository.setup.work_branch.clone(),
             bot.clone(),
+            bees,
         ) {
             Ok(source) => source,
             Err(error) => {
@@ -1316,7 +1319,7 @@ pub async fn trust_task(
 
 /// The keeper App as `serve` holds it: its installation-token client, which mints from the
 /// private key held in the process's memory only, its App id and bot login, and the bee's bot
-/// logins, which the pipeline pull request rule reads.
+/// logins, which the pipeline pull request rule and intake trust read.
 #[derive(Debug, Clone)]
 pub struct Keeper {
     /// The keeper's installation-token client.
@@ -1326,7 +1329,8 @@ pub struct Keeper {
     /// The keeper's bot login, `<slug>[bot]`.
     pub bot: Login,
     /// The bot login of each bee config that loads ([`bee_configs`]), in its order; empty when
-    /// none does, and the keeper's skipped poster is then off.
+    /// none does, and the keeper's skipped poster is then off and no issue whose trusted label the
+    /// bee set is eligible.
     pub bees: Vec<Login>,
 }
 
@@ -2039,6 +2043,7 @@ async fn serve_plane(
             &loaded,
             &keeper.tokens,
             &keeper.bot,
+            &keeper.bees,
             write_report,
         ),
         // Without the keeper no project has a code repository to read its trust from.

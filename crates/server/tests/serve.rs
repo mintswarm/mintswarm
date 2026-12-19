@@ -787,6 +787,7 @@ async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_pro
         &tokio::sync::mpsc::unbounded_channel().0,
         &keeper.tokens,
         &keeper.bot,
+        &keeper.bees,
         |_: &Report| {},
     );
     assert_eq!(loops.len(), 2);
