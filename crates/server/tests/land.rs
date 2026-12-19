@@ -1943,6 +1943,37 @@ async fn a_refused_merge_call_sets_mintswarm_landing_back_to_action_required() {
 }
 
 #[tokio::test]
+async fn a_wait_before_mintswarm_landing_is_set_back_is_one_line_on_stderr() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_passing(&server, SHA);
+    server.reply(200, pull(false));
+    script_checks(&server, false, SHA);
+    script_mint(&server, MERGE_TOKEN);
+    script_success_post(&server, None);
+    server.reply(405, r#"{"message": "Pull Request is not mergeable"}"#);
+    server.reply_with(429, &[("retry-after", "1")], "{}");
+    // The second try waits that pause out itself, and meets the limit again.
+    server.reply_with(429, &[("retry-after", "1")], "{}");
+    script_restore(&server);
+    let outcome = run(&home, &server, &request(&home, &repository)).await;
+    assert_eq!(outcome.code, FAILED, "stderr {:?}", outcome.stderr);
+    let lines: Vec<&str> = outcome.stderr.lines().collect();
+    assert!(
+        lines[0].starts_with(&format!("{PREFIX}waiting 1 s ")),
+        "{lines:?}"
+    );
+    assert!(lines[0].contains(SHA), "{lines:?}");
+    assert!(lines[1].starts_with(&format!("{PREFIX}refused: ")));
+    let last = outcome.requests.last().unwrap();
+    assert_eq!(last.path, format!("/repos/{REPO}/check-runs/31"));
+    let body: serde_json::Value = serde_json::from_str(&last.body).unwrap();
+    assert_eq!(body["conclusion"], "action_required");
+}
+
+#[tokio::test]
 async fn a_refused_check_run_post_exits_1_and_sends_no_put() {
     let home = Home::new();
     home.put_keeper();

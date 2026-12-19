@@ -2803,7 +2803,7 @@ impl CheckRunPosts for FakeTracker {
         matches!(error, FakeTrackerError::CheckPostFailed { for_good: true })
     }
 
-    fn unsent_wait(error: &FakeTrackerError) -> Option<Duration> {
+    fn rate_limit_wait(error: &FakeTrackerError) -> Option<Duration> {
         match error {
             FakeTrackerError::CheckPostPaused { wait } => Some(*wait),
             _ => None,

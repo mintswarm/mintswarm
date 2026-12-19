@@ -86,7 +86,7 @@ use super::checks::steers::{self, SteerFacts};
 use super::checks::{
     BRANCH_PREFIX, Reason, Reasons, Refusal, check_pull, check_runs, check_statuses, check_threads,
 };
-use super::landing_success::{self, Before, LandingCheck};
+use super::landing_success::{self, Before, LandingCheck, OnWait};
 use super::pipeline_pull::is_pipeline_pull;
 use super::threads::{Answered, Resolution, resolve_answered};
 use crate::mint::{MintError, MintSource, keeper_token_client};
@@ -177,6 +177,8 @@ pub struct Request<'a> {
     pub dry_run: bool,
     /// The wait between reads of a pull request whose mergeability is not known yet.
     pub retry_delay: Duration,
+    /// What is told of each wait before `mintswarm/landing` is set back.
+    pub on_wait: OnWait<'a>,
 }
 
 /// How a landing ended.
@@ -622,6 +624,7 @@ where
         title,
         request.retry_delay,
         landing,
+        request.on_wait,
     )
     .await?;
     let stays = if check == Some(LandingCheck::RestoreFailed) {
@@ -695,7 +698,8 @@ pub(super) enum Squashed {
 /// `landing` is [`Before::Success`], whose failure is [`Squashed::LandingNotPosted`] with no
 /// merge asked for; the merge call; the read-back. After a post, a merge that landed nothing,
 /// [`Squashed::HeadMoved`], [`Squashed::NotMergeable`], [`LandError::Merge`] or
-/// [`LandError::NotMerged`], sets the check back ([`landing_success::restore`]). A read-back
+/// [`LandError::NotMerged`], sets the check back ([`landing_success::restore`]), telling `on_wait`
+/// of each rate limit's wait it makes first. A read-back
 /// that fails sets nothing back, since the merge may have landed. Beside an `Ok` outcome comes
 /// what became of the check, `None` when `landing` is `None` or the post failed; on the two
 /// error exits a failed restore shows only in the `landing_check_restore_failed` log event.
@@ -705,6 +709,10 @@ pub(super) enum Squashed {
 /// [`LandError::Tracker`] when the token or the read-back fails, [`LandError::Merge`] when the
 /// merge fails and cannot have landed, and [`LandError::NotMerged`] when the pull request does
 /// not read merged.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one input of the merge call or its check"
+)]
 pub(super) async fn squash<T, M>(
     tracker: &T,
     tokens: &M,
@@ -713,6 +721,7 @@ pub(super) async fn squash<T, M>(
     title: &str,
     delay: Duration,
     landing: Option<Before>,
+    on_wait: OnWait<'_>,
 ) -> Result<(Squashed, Option<LandingCheck>), LandError<T::Error>>
 where
     T: Merges + Reviews + RepoReads + CheckRunPosts,
@@ -738,7 +747,9 @@ where
     }
     let posted = check == Some(LandingCheck::Posted);
     let set_back = async |check: Option<LandingCheck>| match (posted, landing) {
-        (true, Some(before)) => Some(landing_success::restore(tracker, pr, sha, before).await),
+        (true, Some(before)) => {
+            Some(landing_success::restore(tracker, pr, sha, before, on_wait).await)
+        }
         _ => check,
     };
     let title = format!("{title} (#{})", pr.0);

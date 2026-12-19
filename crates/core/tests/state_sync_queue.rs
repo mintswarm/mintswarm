@@ -26,7 +26,9 @@ use mintswarm_core::state_sync::queue::{
     Entry, Evaluated, Evaluator, SETTLE, SettleNeed, completion, evaluate_key, settle_marker,
 };
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
-use mintswarm_core::testing::tracker::{FakeCall, FakeTracker, FakeTrackerError, FakeWrite};
+use mintswarm_core::testing::tracker::{
+    FakeCall, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
+};
 use mintswarm_core::tracker::ReadFailure;
 use mintswarm_core::watch::{
     AppendOutcome, Filter, MERGE_REFUSED_KIND, MemoryWatchLog, Normalised, PlaneEvents, Senders,
@@ -2492,4 +2494,29 @@ async fn a_refusal_without_an_appender_is_reported_off() {
     let evaluator = keeper_rig(&fake, None, &lines);
     evaluator.run(IssueNumber(42), &Entry::pull()).await;
     assert_eq!(lines.lock().unwrap()[0]["plane_event"], "off");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_before_the_landing_check_is_set_back_is_a_line_of_its_own() {
+    let fake = Arc::new(tracker());
+    let head = seed_ready_pull(&fake, 40, 4);
+    let mut pull = fake.pull(&PrNumber(40)).unwrap();
+    pull.author = Some(Login(PIPELINE_BEE.to_owned()));
+    fake.add_pull(pull);
+    fake.script_merge(&PrNumber(40), FakeMerge::NotMergeable);
+    // The success post lands, and the pause holds back the post that sets the check back.
+    fake.script_check_posts(vec![None]);
+    fake.pause_check_posts(Duration::from_secs(600));
+    let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let evaluator = keeper_rig(&fake, None, &lines);
+    evaluator.run(IssueNumber(40), &Entry::pull()).await;
+
+    let lines = lines.lock().unwrap().clone();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["evaluator"], "keeper-merge");
+    assert_eq!(lines[0]["event"], "landing_check_restore_waits");
+    assert_eq!(lines[0]["pr"], 40);
+    assert_eq!(lines[0]["head"], head.0.as_str());
+    assert_eq!(lines[0]["wait_secs"], 600);
+    assert_eq!(lines[1]["landing_check"], "restored", "{lines:?}");
 }

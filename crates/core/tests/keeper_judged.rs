@@ -23,6 +23,7 @@ use mintswarm_core::keeper::judged::{
     Policy, PolicyError, Report, Request, approve_judged, steer_body,
 };
 use mintswarm_core::keeper::land::{HeldToken, LandError, Outcome};
+use mintswarm_core::keeper::landing_success::OnWait;
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::testing::tracker::{FakeChange, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
@@ -623,6 +624,7 @@ async fn run_spec(spec: &Spec) -> (Result<Report, LandError<FakeTrackerError>>, 
         merge: &merge,
         dry_run: spec.dry_run,
         retry_delay: Duration::ZERO,
+        on_wait: OnWait(&|_| {}),
     };
     let tokens = HeldToken(Token::new(MERGE_TOKEN.to_owned(), u64::MAX));
     let result = approve_judged(&fake, &tokens, &request).await;
@@ -1442,6 +1444,7 @@ async fn a_head_that_moves_after_the_writes_leaves_the_approval_reported() {
         merge: &merge,
         dry_run: false,
         retry_delay: Duration::ZERO,
+        on_wait: OnWait(&|_| {}),
     };
     let tokens = HeldToken(Token::new(MERGE_TOKEN.to_owned(), u64::MAX));
     let report = approve_judged(&fake, &tokens, &request).await.unwrap();

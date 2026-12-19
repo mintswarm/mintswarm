@@ -136,8 +136,8 @@ pub trait CheckRunPosts: TrackerBase {
     /// tells a merge's fate from its error.
     fn refused_for_good(error: &Self::Error) -> bool;
 
-    /// The wait a rate limit asks for, when a post failed with `error` before anything was sent
-    /// because that wait was too long for one call; `None` for any other failure. A caller whose
-    /// post no later run makes waits it out and posts again.
-    fn unsent_wait(error: &Self::Error) -> Option<Duration>;
+    /// The wait the host named, when a post that failed with `error` ended on a rate limit, sent
+    /// or not; `None` for any other failure. A caller whose post no later run makes waits it out
+    /// and posts again, which is safe since a post reads the run first.
+    fn rate_limit_wait(error: &Self::Error) -> Option<Duration>;
 }

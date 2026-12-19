@@ -17,6 +17,7 @@ use mintswarm_config::{
 use mintswarm_core::keeper::checks::{Facts, LinkedIssue, Reason};
 use mintswarm_core::keeper::evaluate as keeper_evaluate;
 use mintswarm_core::keeper::land::{HeadBranch, MergeTokens};
+use mintswarm_core::keeper::landing_success::OnWait;
 use mintswarm_core::keeper::merge::{MergeError, Outcome, Posted, Refusal, Report, Request, merge};
 use mintswarm_core::keeper::shape::{HeadShape, HeadShapes, MemoryHeadShapes};
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
@@ -391,6 +392,7 @@ async fn run_merge_with_bees(
         base_rev: &base,
         retry_delay: Duration::ZERO,
         bees,
+        on_wait: OnWait(&|_| {}),
     };
     merge(fake, tokens, &request).await
 }
@@ -1091,6 +1093,7 @@ async fn run_evaluate_with(
         &[],
         head_shapes,
         Duration::ZERO,
+        OnWait(&|_| {}),
     )
     .await
 }

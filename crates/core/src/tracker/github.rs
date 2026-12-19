@@ -1148,12 +1148,11 @@ impl<T: InstallationTokens> CheckRunPosts for GitHubTracker<T> {
         )
     }
 
-    /// The wait of a call that ended with no attempt, its lookup's or its write's.
-    fn unsent_wait(error: &GitHubTrackerError) -> Option<Duration> {
+    /// The wait of a call whose last failure is a rate limit, its lookup's or its write's.
+    fn rate_limit_wait(error: &GitHubTrackerError) -> Option<Duration> {
         match error {
             GitHubTrackerError::CheckRun(CheckRunError::Write(PullWriteError::Exhausted(
                 Exhausted {
-                    attempts: 0,
                     last: Failure::RateLimited { wait },
                     ..
                 },

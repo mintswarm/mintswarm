@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use mintswarm_core::intake::{KeeperFilers, TicketFiler, TicketFilers};
 use mintswarm_core::keeper::land::{MergeTokens, TrackerToken};
+use mintswarm_core::keeper::landing_success::{Before, LandingCheck, OnWait, RestoreWait, restore};
 use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
 use mintswarm_core::mint::MintError;
 use mintswarm_core::pins::github::GitHubPinHost;
@@ -2997,7 +2998,7 @@ async fn a_check_run_post_in_a_long_pause_ends_unsent_and_may_be_made_again() {
         ),
         "{error:?}"
     );
-    let wait = GitHubTracker::<FixedTokens>::unsent_wait(&error);
+    let wait = GitHubTracker::<FixedTokens>::rate_limit_wait(&error);
     assert!(wait.is_some_and(|wait| wait > Duration::ZERO), "{wait:?}");
     assert!(!GitHubTracker::<FixedTokens>::refused_for_good(&error));
     assert!(error.may_clear());
@@ -3005,4 +3006,38 @@ async fn a_check_run_post_in_a_long_pause_ends_unsent_and_may_be_made_again() {
     let sent = sent(&github);
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert!(sent[1].starts_with("GET "), "{sent:?}");
+}
+
+#[tokio::test]
+async fn a_restore_waits_when_its_second_try_meets_the_rate_limit() {
+    let github = SharedResponder::start().await;
+    github.reply(502, r#"{"message":"Bad gateway"}"#);
+    script_limit(&github, "1");
+    github.reply(200, r#"{"total_count": 0, "check_runs": []}"#);
+    github.reply(
+        201,
+        r#"{"id": 31, "status": "completed", "conclusion": "action_required",
+            "output": {"title": "T", "summary": "S", "annotations_count": 0}}"#,
+    );
+    let tracker = shared_tracker(&github);
+    // The requests GitHub had seen when each wait was told.
+    let told = Mutex::new(Vec::new());
+    let on_wait = |wait: &RestoreWait| {
+        let seen = github.requests().len();
+        told.lock().unwrap().push((wait.secs(), seen));
+    };
+    let landing = restore(
+        &tracker,
+        &PR,
+        &RevId(HEAD.to_owned()),
+        Before::Absent,
+        OnWait(&on_wait),
+    )
+    .await;
+    assert_eq!(
+        landing,
+        LandingCheck::Restored(CheckRunState::ActionRequired)
+    );
+    assert_eq!(*told.lock().unwrap(), [(1, 2)]);
+    assert_eq!(github.requests().len(), 4);
 }
