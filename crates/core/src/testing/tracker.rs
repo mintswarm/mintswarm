@@ -59,7 +59,8 @@
 //! update time for: those it filed, stamped with its current time, and those
 //! [`FakeTracker::set_updated`] dates; it keeps every other seeded issue. A test may make the following
 //! listings fail with [`FakeTracker::fail_listings`], and the pull request listing alone with
-//! [`FakeTracker::fail_pull_listings`].
+//! [`FakeTracker::fail_pull_listings`]. The blockers listing fails with
+//! [`FakeTracker::fail_blockers`], and leaves out what [`FakeTracker::hide_blockers`] names.
 //!
 //! [`FakePulls`] is the sweep's [`PullListing`] of the code repositories: it answers each
 //! repository's seeded open or closed pull requests, records every call's repository, state and
@@ -118,8 +119,8 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    AssignedEvent, CheckRunContent, CheckRunState, IssueList, IssueQuery, PullState, PullSummary,
-    Token, is_commit_id, releasable,
+    AssignedEvent, CheckRunContent, CheckRunState, IssueBlockers, IssueDetails, IssueFilter,
+    IssueList, IssueQuery, PullState, PullSummary, Token, is_commit_id, releasable,
 };
 
 use crate::executor::reconcile::NamedFieldReads;
@@ -127,7 +128,7 @@ use crate::intake::TicketFiler;
 use crate::item_dag::sweep::PullListing;
 use crate::keeper::land::MergeTokens;
 use crate::tracker::github::comment_key;
-use crate::tracker::{CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
+use crate::tracker::{BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
 use crate::watch::AdmissionSettings;
 
 /// The repository the fake's dependencies name, in `owner/name` form.
@@ -316,6 +317,33 @@ impl FakeChange {
     }
 }
 
+/// A tracker call a test can make fail once with [`FakeTracker::fail_next_call`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FakeCall {
+    /// [`Issues::read_issue`].
+    ReadIssue,
+    /// [`Collaborators::read_parent`].
+    ReadParent,
+    /// [`Collaborators::read_permission`].
+    ReadPermission,
+    /// [`Statuses::read_status`].
+    ReadStatus,
+    /// [`Statuses::set_status`].
+    SetStatus,
+    /// [`Comments::post_comment`].
+    PostComment,
+    /// [`Assignments::assign`].
+    Assign,
+    /// [`Assignments::release`].
+    Release,
+    /// [`Reactions::react_plus_one`].
+    React,
+    /// [`CommentEdits::edit_comment`].
+    EditComment,
+    /// [`CommentEdits::update_artifact`].
+    UpdateArtifact,
+}
+
 /// Why a fake tracker call failed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FakeTrackerError {
@@ -352,6 +380,9 @@ pub enum FakeTrackerError {
     /// The GitHub tracker does not support the operation yet, so neither does the fake.
     #[error("the fake tracker does not support {operation}")]
     Unsupported { operation: &'static str },
+    /// The test made this call fail with [`FakeTracker::fail_next_call`]; nothing was written.
+    #[error("the call failed: {0:?}")]
+    CallFailed(FakeCall),
     /// The test made listings fail.
     #[error("the listing failed")]
     ListingFailed,
@@ -407,6 +438,24 @@ impl ReadFailure for FakeTrackerError {
             _ => ReadFailureKind::Other,
         }
     }
+
+    /// The failures a test scripts as passing faults may clear; a refusal, an unknown item and a
+    /// call the fake does not support are lasting, as GitHub's are.
+    fn may_clear(&self) -> bool {
+        match self {
+            Self::CheckPostFailed { for_good } => !for_good,
+            Self::Unreadable { .. }
+            | Self::MergeLost { .. }
+            | Self::CallFailed(_)
+            | Self::ListingFailed
+            | Self::WriteFailed(_)
+            | Self::ArtifactReadFailed { .. }
+            | Self::PermissionFailed { .. }
+            | Self::RateLimited { .. }
+            | Self::CheckReadFailed { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -422,6 +471,8 @@ struct State {
     /// The issues whose reads hit a rate limit, with the host's wait.
     rate_limited: HashMap<IssueNumber, Option<Duration>>,
     field_errors: HashMap<IssueNumber, FieldError>,
+    /// The calls that fail the next time they are made, once.
+    failing_calls: HashMap<FakeCall, FakeTrackerError>,
     /// The issues whose next field write fails, once, with the error it fails with.
     failing_field_writes: HashMap<IssueNumber, FieldError>,
     /// The labels conflicts a role's field reads as, until it is written.
@@ -510,6 +561,12 @@ struct State {
     /// Whether listings fail.
     fail_listings: bool,
     fail_pull_listings: bool,
+    /// Every blockers listing asked for, in order.
+    blocker_listings: Vec<IssueFilter>,
+    /// Whether blockers listings fail.
+    fail_blockers: bool,
+    /// How many blockers the blockers listing shows of an issue; `None` leaves the issue out.
+    shown_blockers: HashMap<IssueNumber, Option<usize>>,
     /// The login the issues the fake files are authored by; the bot when unset.
     filer: Option<Login>,
     /// The repository a dependency names, in `owner/name` form.
@@ -534,6 +591,14 @@ struct State {
 }
 
 impl State {
+    /// Fails `call` when the test made it fail; the failure is used up.
+    fn call(&mut self, call: FakeCall) -> Result<(), FakeTrackerError> {
+        match self.failing_calls.remove(&call) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     /// The issue, unless it is rate limited, unknown or unreadable.
     fn issue(&self, issue: &IssueNumber) -> Result<&(Issue, Vec<Comment>), FakeTrackerError> {
         if let Some(wait) = self.rate_limited.get(issue) {
@@ -571,6 +636,35 @@ impl State {
         assignees.dedup_by(|later, earlier| later.login == earlier.login);
         issue.assignees = assignees;
         issue
+    }
+
+    /// What a listing's entry says of the seeded `issue` beside its fields: its status, its
+    /// field-mode roles' values, the parent its links name, and how many of its linked
+    /// sub-issues are closed.
+    fn details(&self, issue: &IssueNumber) -> IssueDetails {
+        let closed = self
+            .links
+            .get(issue)
+            .into_iter()
+            .flatten()
+            .filter(|link| link.kind == LinkKind::SubItem)
+            .filter_map(|link| self.issues.get(&IssueNumber(link.number)))
+            .filter(|(child, _)| !child.state.eq_ignore_ascii_case("open"))
+            .count();
+        IssueDetails {
+            status: self.statuses.get(issue).cloned(),
+            fields: self
+                .fields
+                .iter()
+                .filter(|((at, _), _)| at == issue)
+                .filter_map(|((_, source), value)| match source {
+                    FieldSource::Field { name } => Some((name.clone(), value.clone())),
+                    FieldSource::Labels { .. } => None,
+                })
+                .collect(),
+            parent: self.parent_of(issue),
+            sub_issues_completed: u64::try_from(closed).unwrap_or(u64::MAX),
+        }
     }
 
     /// The issue's field checks: it must be readable and seeded, and carry no injected error.
@@ -822,6 +916,7 @@ impl FakeTracker {
                 unreadable: HashSet::new(),
                 rate_limited: HashMap::new(),
                 field_errors: HashMap::new(),
+                failing_calls: HashMap::new(),
                 failing_field_writes: HashMap::new(),
                 conflicts: HashMap::new(),
                 field_changes: HashMap::new(),
@@ -872,6 +967,9 @@ impl FakeTracker {
                 listings: Vec::new(),
                 fail_listings: false,
                 fail_pull_listings: false,
+                blocker_listings: Vec::new(),
+                fail_blockers: false,
+                shown_blockers: HashMap::new(),
                 filer: None,
                 repository: FAKE_REPOSITORY.to_owned(),
                 filing_writes: 0,
@@ -991,6 +1089,17 @@ impl FakeTracker {
     /// Makes every read of `issue` hit a rate limit, with the host's `wait`.
     pub fn rate_limited(&self, issue: &IssueNumber, wait: Duration) {
         self.state().rate_limited.insert(issue.clone(), Some(wait));
+    }
+
+    /// Makes the next `call` on any item fail with [`FakeTrackerError::CallFailed`], once, as a
+    /// transient fault would.
+    pub fn fail_next_call(&self, call: FakeCall) {
+        self.fail_next_call_with(call, FakeTrackerError::CallFailed(call));
+    }
+
+    /// Makes the next `call` on any item fail with `error`, once; nothing is written.
+    pub fn fail_next_call_with(&self, call: FakeCall, error: FakeTrackerError) {
+        self.state().failing_calls.insert(call, error);
     }
 
     /// Makes the next [`Fields::set_field`] of `issue` fail with `error`, once; reads and later
@@ -1364,6 +1473,23 @@ impl FakeTracker {
         self.state().fail_pull_listings = true;
     }
 
+    /// Every blockers listing asked for, in order, the failed ones included.
+    pub fn blocker_listings(&self) -> Vec<IssueFilter> {
+        self.state().blocker_listings.clone()
+    }
+
+    /// Makes every following blockers listing fail with [`FakeTrackerError::ListingFailed`], or
+    /// answer again.
+    pub fn fail_blockers(&self, fail: bool) {
+        self.state().fail_blockers = fail;
+    }
+
+    /// Makes every following blockers listing show only the first `shown` blockers of `issue`,
+    /// or leave the issue out with `None`, as a refused read would.
+    pub fn hide_blockers(&self, issue: &IssueNumber, shown: Option<usize>) {
+        self.state().shown_blockers.insert(issue.clone(), shown);
+    }
+
     /// The tracker filing issues authored by `login`, as the keeper's bot files them.
     #[must_use]
     pub fn with_filer(self, login: Login) -> Self {
@@ -1510,8 +1636,13 @@ impl Listing for FakeTracker {
             .map(|issue| state.with_assignees(issue))
             .collect();
         issues.sort_by_key(|issue| issue.number.0);
+        let details = issues
+            .iter()
+            .map(|issue| (issue.number.clone(), state.details(&issue.number)))
+            .collect();
         Ok(IssueList {
             issues,
+            details,
             date: state.now.clone(),
         })
     }
@@ -1543,6 +1674,46 @@ impl Listing for FakeTracker {
     }
 }
 
+impl BlockersListing for FakeTracker {
+    /// The seeded blockers of each open issue carrying the filter's label or opened by its
+    /// creator, compared as [`Listing::list_issues`] compares them, as far as
+    /// [`FakeTracker::hide_blockers`] shows them.
+    async fn list_issue_blockers(
+        &self,
+        filter: &IssueFilter,
+    ) -> Result<IssueBlockers, FakeTrackerError> {
+        let mut state = self.state();
+        state.blocker_listings.push(filter.clone());
+        if state.fail_blockers {
+            return Err(FakeTrackerError::ListingFailed);
+        }
+        Ok(state
+            .issues
+            .values()
+            .map(|(issue, _)| issue)
+            .filter(|issue| issue.state.eq_ignore_ascii_case("open"))
+            .filter(|issue| match filter {
+                IssueFilter::Label(wanted) => issue
+                    .labels
+                    .iter()
+                    .any(|label| label.eq_ignore_ascii_case(wanted)),
+                IssueFilter::Creator(creator) => creator.0.eq_ignore_ascii_case(&issue.author.0),
+            })
+            .filter_map(|issue| {
+                let mut blockers = state
+                    .blocked_by
+                    .get(&issue.number)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(shown) = state.shown_blockers.get(&issue.number) {
+                    blockers.truncate((*shown)?);
+                }
+                Some((issue.number.clone(), blockers))
+            })
+            .collect())
+    }
+}
+
 impl Issues for FakeTracker {
     async fn fetch_ready(&self) -> Result<Vec<Issue>, Self::Error> {
         Err(FakeTrackerError::Unsupported {
@@ -1558,6 +1729,7 @@ impl Issues for FakeTracker {
         since: Option<Cursor>,
     ) -> Result<IssueRead, Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::ReadIssue)?;
         state.issue_reads += 1;
         let (read, comments) = state.issue(&issue)?.clone();
         let read = state.with_assignees(read);
@@ -1868,13 +2040,15 @@ impl Links for FakeTracker {
 
 impl Statuses for FakeTracker {
     async fn read_status(&self, issue: IssueNumber) -> Result<Option<String>, Self::Error> {
-        let state = self.state();
+        let mut state = self.state();
+        state.call(FakeCall::ReadStatus)?;
         state.issue(&issue)?;
         Ok(state.statuses.get(&issue).cloned())
     }
 
     async fn set_status(&self, issue: IssueNumber, status: String) -> Result<(), Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::SetStatus)?;
         state.issue(&issue)?;
         if let Some(known) = &state.known_statuses
             && !known.contains(&status)
@@ -1895,6 +2069,7 @@ impl Comments for FakeTracker {
             return Err(FakeTrackerError::Unmarked);
         }
         let mut state = self.state();
+        state.call(FakeCall::PostComment)?;
         state.issue(&issue)?;
         let id = state.next_comment;
         state.next_comment += 1;
@@ -1925,6 +2100,7 @@ impl Assignments for FakeTracker {
         reason: AssignmentReason,
     ) -> Result<(), Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::Assign)?;
         state.issue(&issue)?;
         let mut added: Vec<Login> = Vec::new();
         for login in who {
@@ -1972,6 +2148,7 @@ impl Assignments for FakeTracker {
     /// Removes the assignees [`releasable`] names with the fake's own logins.
     async fn release(&self, issue: IssueNumber) -> Result<(), Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::Release)?;
         state.issue(&issue)?;
         let current = state.assignees.get(&issue).cloned().unwrap_or_default();
         let events = state
@@ -2020,6 +2197,7 @@ impl Reactions for FakeTracker {
     /// Records the reaction on every call; the comment keeps one `+1` however often it is made.
     async fn react_plus_one(&self, comment_id: u64) -> Result<(), Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::React)?;
         state.comment_mut(comment_id)?;
         state.reacted.insert(comment_id);
         state.writes.push(FakeWrite::React {
@@ -2033,6 +2211,7 @@ impl CommentEdits for FakeTracker {
     /// Sets the comment's body and stamps its `updated_at` with the fake's current time.
     async fn edit_comment(&self, comment_id: u64, body: String) -> Result<Comment, Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::EditComment)?;
         let now = state.now.clone();
         let comment = state.comment_mut(comment_id)?;
         comment.body.clone_from(&body);
@@ -2052,6 +2231,7 @@ impl CommentEdits for FakeTracker {
         body: String,
     ) -> Result<Artifact, Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::UpdateArtifact)?;
         let key = (issue.clone(), number);
         let refused = state.refused_artifacts.contains(&key);
         let Some(artifact) = state.artifacts.get_mut(&key) else {
@@ -2074,6 +2254,7 @@ impl CommentEdits for FakeTracker {
 impl Collaborators for FakeTracker {
     async fn read_permission(&self, login: Login) -> Result<RepoRole, Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::ReadPermission)?;
         state.permission_reads += 1;
         if state.failing_permissions.contains(&login) {
             return Err(FakeTrackerError::PermissionFailed { login });
@@ -2090,6 +2271,7 @@ impl Collaborators for FakeTracker {
     /// not seeded is [`FakeTrackerError::NoSuchIssue`].
     async fn read_parent(&self, issue: IssueNumber) -> Result<Option<ParentIssue>, Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::ReadParent)?;
         state.parent_reads += 1;
         state.issue(&issue)?;
         let Some(number) = state.links.get(&issue).and_then(|links| {

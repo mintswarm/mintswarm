@@ -17,8 +17,8 @@ use mintswarm_rules::markdown::scan_fences;
 use mintswarm_rules::render::commands;
 use mintswarm_rules::render::decision::{
     ArtifactDecision, Bound, Marker, PENDING_DECISION, Record, Ruling, agrees, answer_of, bound,
-    decide_artifact, decide_shadow, help, hint, merge_ready, merge_ready_head, merge_refused,
-    pr_hint, read, record, refusal, set_back, shadow_line,
+    decide_artifact, decide_shadow, decided_by, help, hint, merge_ready, merge_ready_head,
+    merge_refused, pr_hint, read, record, refusal, set_back, shadow_line,
 };
 use serde_json::Value;
 
@@ -211,6 +211,18 @@ fn record_fields_follow_the_markers() {
         noted.ends_with("\n\nNote:\n\n```\nline one\nline two\n```\n"),
         "{noted}"
     );
+}
+
+#[test]
+fn a_record_reads_back_who_decided_and_when() {
+    for (ruling, answer) in [(Ruling::Approved, None), (Ruling::Rejected, Some(7))] {
+        let body = decision_record(PackageKind::Plan, ruling, answer, "a note");
+        let decided = Some((login("zmij"), "2026-11-26T10:00:00Z".to_owned()));
+        assert_eq!(decided_by(&body), decided);
+        assert_eq!(decided_by(&body.replace('\n', "\r\n")), decided);
+        assert_eq!(decided_by(&body.replace("` at `", "`, `")), None);
+    }
+    assert_eq!(decided_by(&refusal(7, "no package")), None);
 }
 
 #[test]

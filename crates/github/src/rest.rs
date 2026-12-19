@@ -9,6 +9,9 @@
 //! GraphQL (`POST` [`GRAPHQL_PATH`]) answers a rate limit with a success status and an error of
 //! type `RATE_LIMITED`, design §13, so such a reply is marked rate-limited here and the retry
 //! layer treats it as it treats a 429. Only GraphQL bodies are looked into.
+//!
+//! [`Http`] counts every request it sends, and the quota each reply names, on the
+//! [`Meter`](crate::Meter) of the scope it runs in, if any.
 
 use reqwest::StatusCode;
 use reqwest::header::{
@@ -20,6 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mintswarm_domain::field::FieldError;
 use mintswarm_domain::retry::{Failure, RetryPolicy};
 
+use crate::meter::{self, QuotaHeaders};
 use crate::retry::{Attempt, Request, Retrying, Transport};
 
 use crate::token::{CONNECT_TIMEOUT, REQUEST_TIMEOUT};
@@ -193,7 +197,13 @@ impl Transport for Http {
                 .header(CONTENT_TYPE, "application/json")
                 .body(body.to_string());
         }
-        let response = builder.send().await.map_err(|error| send_failure(&error))?;
+        let graphql = request.path == GRAPHQL_PATH;
+        let sent = builder.send().await.map_err(|error| send_failure(&error));
+        // A request that was not built, or had no connection, was never sent.
+        if !matches!(sent, Err(Failure::Request | Failure::Connect)) {
+            meter::count_sent(graphql);
+        }
+        let response = sent?;
         let status = response.status();
         let header = |name| {
             response
@@ -203,8 +213,19 @@ impl Transport for Http {
                 .map(str::to_owned)
         };
         let etag = header(ETAG);
-        let exhausted = header(HeaderName::from_static("x-ratelimit-remaining"))
+        let remaining = header(HeaderName::from_static("x-ratelimit-remaining"));
+        let exhausted = remaining
+            .as_deref()
             .is_some_and(|remaining| remaining.trim() == "0");
+        meter::note_reply(
+            graphql,
+            status == StatusCode::NOT_MODIFIED,
+            QuotaHeaders {
+                remaining,
+                limit: header(HeaderName::from_static("x-ratelimit-limit")),
+                resource: header(HeaderName::from_static("x-ratelimit-resource")),
+            },
+        );
         let retry_after = header(RETRY_AFTER)
             .and_then(|value| value.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
@@ -224,7 +245,7 @@ impl Transport for Http {
         let rate_limited = status == StatusCode::TOO_MANY_REQUESTS
             || (status == StatusCode::FORBIDDEN
                 && (exhausted || has_retry_after || error_text(&body).contains("rate limit")))
-            || (request.path == GRAPHQL_PATH && status.is_success() && graphql_rate_limited(&body));
+            || (graphql && status.is_success() && graphql_rate_limited(&body));
         Ok(Reply {
             endpoint,
             status,

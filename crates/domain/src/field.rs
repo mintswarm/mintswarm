@@ -524,6 +524,9 @@ pub enum FieldError {
     Field(FieldFinding),
     /// A transport or unexpected-answer error; not drift.
     Transport(String),
+    /// The tracker refused the call for good in a way that is not drift, or the call was refused
+    /// before it was sent.
+    Refused(String),
     /// A transient failure, such as a server error or a rate limit, that went on until the
     /// call's retries ran out; not drift.
     Exhausted(Exhausted),
@@ -540,6 +543,7 @@ impl fmt::Display for FieldError {
         match self {
             Self::Field(finding) => write!(f, "field error: {finding}"),
             Self::Transport(detail) => write!(f, "transport error: {detail}"),
+            Self::Refused(detail) => write!(f, "refused: {detail}"),
             Self::Exhausted(exhausted) => write!(f, "transport error: {exhausted}"),
         }
     }

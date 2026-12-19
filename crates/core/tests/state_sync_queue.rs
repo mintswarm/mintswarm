@@ -26,7 +26,7 @@ use mintswarm_core::state_sync::queue::{
     Entry, Evaluated, Evaluator, SETTLE, SettleNeed, completion, evaluate_key, settle_marker,
 };
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
-use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite};
+use mintswarm_core::testing::tracker::{FakeCall, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_core::tracker::ReadFailure;
 use mintswarm_core::watch::{
     AppendOutcome, Filter, MERGE_REFUSED_KIND, MemoryWatchLog, Normalised, PlaneEvents, Senders,
@@ -1734,6 +1734,24 @@ async fn a_failed_artefact_read_retries_the_evaluation() {
     assert!(rig.fake.writes().iter().any(|write| matches!(write,
         FakeWrite::PostComment { body, .. } if body.starts_with("<!-- mintswarm: plan approved -->"))));
     assert!(rig.blobs.contains(SHA).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_failed_answer_is_posted_once_by_the_second_evaluation() {
+    let fake = tracker();
+    seed(&fake, 4, true, AWAITING_APPROVAL, &[]);
+    fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
+    fake.add_comment(&IssueNumber(4), plan_package(10, 4));
+    fake.add_comment(&IssueNumber(4), comment_on(11, 4, MAINTAINER, 5, "help"));
+    fake.fail_next_call(FakeCall::PostComment);
+    let rig = rig(fake);
+    let entry = delivered(&[comment_event(4)], 4);
+    assert!(rig.evaluator.run(IssueNumber(4), &entry).await.retry);
+    assert_eq!(posts(&rig.fake.writes(), 4), 0);
+    for _ in 0..2 {
+        assert!(!rig.evaluator.run(IssueNumber(4), &entry).await.retry);
+        assert_eq!(posts(&rig.fake.writes(), 4), 1);
+    }
 }
 
 #[tokio::test]

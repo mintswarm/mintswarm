@@ -10,8 +10,9 @@
 //!   transaction. Reads on the handle see its own writes.
 //! - **Lock-free reads.** [`ItemDag::item`] and [`ItemDag::open_blockers`] serve callers
 //!   outside a transaction, as do the sweep's two project-wide reads: [`ItemDag::active_set`],
-//!   the rows a sweep reconciles whatever the tracker lists, and [`ItemDag::pull_stamps`], the
-//!   times and link of every pull row; [`ItemDag::projects`], [`ItemDag::list`],
+//!   the rows a sweep checks whatever the tracker lists, its stubs reconciled each time, and
+//!   [`ItemDag::pull_stamps`], the times and link of every pull row; [`ItemDag::projects`],
+//!   [`ItemDag::list`], which also gives a sweep the full rows it compares,
 //!   [`ItemDag::pulls`] and [`ItemDag::pull`] serve the Control API's reads. They take no lock
 //!   and read the last committed state, each call in one snapshot: in Postgres one
 //!   `REPEATABLE READ READ ONLY` transaction, in memory one read of the committed state. Such a

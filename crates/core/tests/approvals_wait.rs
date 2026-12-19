@@ -537,14 +537,7 @@ async fn a_package_delivery_opens_the_wait_from_the_lifecycle_window() {
 #[tokio::test]
 async fn outside_the_window_a_package_delivery_opens_nothing() {
     let source = field_source();
-    for value in [
-        NONE,
-        "queued",
-        "blocked",
-        AWAITING_APPROVAL,
-        "implementing",
-        "done",
-    ] {
+    for value in [NONE, "queued", "blocked", "implementing", "done"] {
         let fake = issue(21, value, PackageKind::Plan, &source);
         let line = run(&fake, 21, &source, ApprovalCause::Opened, None).await;
         let writes = fake.writes();
@@ -566,6 +559,28 @@ async fn outside_the_window_a_package_delivery_opens_nothing() {
     let writes = fake.writes();
     assert!(!writes.iter().any(is_set_field), "{line}");
     assert!(!writes.iter().any(is_assign), "{line}");
+}
+
+#[tokio::test]
+async fn a_package_on_an_issue_already_awaiting_finishes_its_opening() {
+    let source = field_source();
+    let fake = issue(21, AWAITING_APPROVAL, PackageKind::Plan, &source);
+    fake.put_status(&IssueNumber(21), IN_PROGRESS);
+    let line = run(&fake, 21, &source, ApprovalCause::Opened, None).await;
+    assert_eq!(
+        fake.writes(),
+        [
+            set_status(21, IN_REVIEW),
+            assign(21, AssignmentReason::Plan)
+        ],
+        "{line}"
+    );
+    assert_eq!(line["outcome"], "judged", "{line}");
+
+    // No other delivery does.
+    let fake = issue(21, AWAITING_APPROVAL, PackageKind::Plan, &source);
+    let line = run(&fake, 21, &source, ApprovalCause::Triggered, None).await;
+    assert!(fake.writes().is_empty(), "{line}");
 }
 
 #[tokio::test]

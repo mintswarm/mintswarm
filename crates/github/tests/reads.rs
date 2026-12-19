@@ -14,8 +14,8 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
-    Exhausted, Failure, GitHubReads, IssueQuery, IssueState, IssueSummary, Kinds, NOTE_MARKER,
-    ReadError, RetryPolicy, STEER_MARKER, Token, comment_mark,
+    Exhausted, Failure, GitHubReads, IssueDetails, IssueQuery, IssueState, IssueSummary, Kinds,
+    NOTE_MARKER, ReadError, RetryPolicy, STEER_MARKER, Token, comment_mark,
 };
 use support::{Request, Responder};
 
@@ -27,6 +27,7 @@ const PULL: &str = include_str!("fixtures/reads/pull.json");
 const BLOCKED_BY: &str = include_str!("fixtures/reads/blocked-by.json");
 const BLOCKING: &str = include_str!("fixtures/reads/blocking.json");
 const ISSUES_LIST: &str = include_str!("fixtures/reads/issues-list.json");
+const ISSUES_LIST_DETAILS: &str = include_str!("fixtures/reads/issues-list-details.json");
 const PERMISSION: &str = include_str!("fixtures/reads/permission.json");
 const PERMISSION_NONE: &str = include_str!("fixtures/reads/permission-none.json");
 const PARENT_NONE: &str = include_str!("fixtures/reads/parent-none.json");
@@ -1472,6 +1473,94 @@ async fn the_listing_sends_its_query_follows_pages_and_drops_pull_requests() {
         ]
     );
     assert_token_only_in_authorization(&requests);
+}
+
+/// The listing [`ISSUES_LIST_DETAILS`] with `change` made to its last entry.
+async fn list_details(
+    change: impl FnOnce(&mut serde_json::Value),
+) -> Result<std::collections::BTreeMap<IssueNumber, IssueDetails>, ReadError> {
+    let responder = Responder::start().await;
+    let mut entries: Vec<serde_json::Value> = serde_json::from_str(ISSUES_LIST_DETAILS).unwrap();
+    change(entries.last_mut().unwrap());
+    responder.reply_with(
+        200,
+        &[("date", FIRST_DATE)],
+        serde_json::Value::from(entries).to_string(),
+    );
+    Ok(client(&responder)
+        .list_issues(&token(), &full_query())
+        .await?
+        .details)
+}
+
+#[tokio::test]
+async fn a_listing_gives_each_entrys_status_fields_parent_and_completed_sub_issues() {
+    let details = list_details(|_| {}).await.unwrap();
+    let state = |value: &str| [("msw-state".to_owned(), value.to_owned())].into();
+    assert_eq!(
+        details,
+        [
+            (
+                IssueNumber(16),
+                IssueDetails {
+                    status: Some("Todo".to_owned()),
+                    fields: state("blocked"),
+                    parent: None,
+                    sub_issues_completed: 0,
+                }
+            ),
+            (
+                IssueNumber(25),
+                IssueDetails {
+                    status: Some("In progress".to_owned()),
+                    fields: state("implementing"),
+                    parent: None,
+                    sub_issues_completed: 6,
+                }
+            ),
+            (
+                IssueNumber(3),
+                IssueDetails {
+                    status: Some("In progress".to_owned()),
+                    fields: state("implementing"),
+                    parent: None,
+                    sub_issues_completed: 0,
+                }
+            ),
+            // A `null` status, a text value and an empty one, which reads as unset.
+            (
+                IssueNumber(2041),
+                IssueDetails {
+                    status: None,
+                    fields: [("msw-short-title".to_owned(), "Batched sweeps".to_owned())].into(),
+                    parent: Some(IssueNumber(25)),
+                    sub_issues_completed: 0,
+                }
+            ),
+        ]
+        .into()
+    );
+}
+
+#[tokio::test]
+async fn a_listed_parent_url_that_names_no_issue_is_refused() {
+    for url in [
+        "https://api.github.com/repos/acme/widgets/issues/",
+        "https://api.github.com/repos/acme/widgets/pulls/7",
+        "https://api.github.com/repos/acme/widgets/issues/7/parent",
+    ] {
+        let error = list_details(|entry| entry["parent_issue_url"] = url.into())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ReadError::Unexpected { .. }),
+            "{url}: {error:?}"
+        );
+    }
+    let none = list_details(|entry| entry["parent_issue_url"] = serde_json::Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(none[&IssueNumber(2041)].parent, None);
 }
 
 #[tokio::test]

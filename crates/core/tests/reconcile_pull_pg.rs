@@ -476,6 +476,10 @@ impl ReadFailure for LimitedError {
             retry_after: Some(Duration::from_secs(90)),
         }
     }
+
+    fn may_clear(&self) -> bool {
+        true
+    }
 }
 
 impl PullReads for Limited {

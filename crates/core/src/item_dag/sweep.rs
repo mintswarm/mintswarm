@@ -10,21 +10,29 @@
 //! [`SWEEP_PRIORITY`], below every other plane job, and a triggered planner that merges into one
 //! raises it. One run plans:
 //!
-//! - **The trusted listing.** It lists the tracker repository's trusted issues through a
-//!   [`Listing`] in the order [`queries`] gives: every one, open or closed, without a
-//!   checkpoint, and the open ones plus every one updated since with one. Each listed number
-//!   gets the pair, its `reconcile` and the `evaluate` it blocks, with [`Entry::swept`]: the
-//!   state-sync cause [`Cause::Sweep`](crate::state_sync::rule::Cause::Sweep) and the approvals
-//!   cause, so a command posted while the plane was down is judged. A project that does not
-//!   evaluate, one without `tracker.state`, gets the `reconcile` alone. When the project
-//!   evaluates, the sweep then lists the open pull requests and plans the `evaluate` of every
-//!   one with the PR cause ([`Entry::pull`]), so the keeper evaluates it: it merges a pipeline
-//!   pull request that is ready, and its skipped poster marks one into the work branch that no
-//!   pipeline lands, a delivery lost while the plane was down included.
-//! - **The active set.** It reads [`ItemDag::active_set`], the rows admitted or admissible and
-//!   the stubs blocking an admitted open row, whatever the listings gave. A full row of the
-//!   tracker repository the listing did not pair gets the pair, and every other one a
-//!   `reconcile`.
+//! - **The issues.** It lists the tracker repository's trusted issues through a
+//!   [`Listing`](crate::tracker::Listing), a hundred a request, in the order [`queries`] gives:
+//!   every one, open or closed, without a checkpoint, and the open ones plus every one updated
+//!   since with one. One more batched query per trusted label or author reads the open ones'
+//!   blockers ([`BlockersListing`]). It then
+//!   reads the repository's full rows and [`compare`]s: an issue gets jobs only when its row
+//!   differs, when a rule asks for a check, or when it was updated since the last sweep's
+//!   listing. They are the pair, its `reconcile` and the `evaluate` it blocks, or one of the
+//!   two. An `evaluate` has [`Entry::swept`]: the state-sync cause
+//!   [`Cause::Sweep`](crate::state_sync::rule::Cause::Sweep) and the approvals cause, so a
+//!   command posted while the plane was down is judged. A project that does not evaluate, one
+//!   without `tracker.state`, gets `reconcile` jobs alone. In an unchanged
+//!   project only the open issues at `awaiting approval` or `plan approved` get one, so a sweep
+//!   of it, a restart's included, costs its listings, the evaluations of those issues and of the
+//!   open pull requests, and the reconciles of the stubs, below.
+//! - **The open pull requests.** When the project evaluates, the sweep lists the open pull
+//!   requests of the tracker repository and plans the `evaluate` of every one with the PR cause
+//!   ([`Entry::pull`]), so the keeper evaluates it: it merges a pipeline pull request that is
+//!   ready, and its skipped poster marks one into the work branch that no pipeline lands, a
+//!   delivery lost while the plane was down included.
+//! - **The active set's stubs.** It reads [`ItemDag::active_set`] and plans the `reconcile` of
+//!   each of its rows that is not a full row of the tracker repository: the stubs that block an
+//!   admitted open row, which no listing need give. The full rows are the comparison's.
 //! - **The pull listing.** For each of the project's code repositories it lists the open pull
 //!   requests, from at most [`MAX_PAGES`] pages, and the closed ones, most recently updated
 //!   first, from at most [`CLOSED_PULL_PAGES`] pages, through a [`PullListing`]; a closed one
@@ -35,21 +43,39 @@
 //!   clock, of a repository whose two listings both answered or that is no longer one of the
 //!   project's code repositories, unless the run planned its `reconcile_pull`.
 //!
-//! When the checkpoint read, every listing and DAG read, and the deletion succeeded, the
-//! project's settings had loaded for a project with code repositories, no job it planned was held by a cancelled or refused job, and
-//! a listing gave a `Date`, the run is clean: it inserts one `sweep_commit` job carrying the
+//! When the checkpoint read, every listing, query and active set read, and the deletion
+//! succeeded, no more than [`UNREAD_LIMIT`](compare::UNREAD_LIMIT) issues were left with unread
+//! blockers to plan for, no job it planned was held by a cancelled or refused job, and a listing
+//! gave a `Date`, the run is clean: it inserts one `sweep_commit` job carrying the
 //! first listing's `Date`, blocked by a `pipeline` edge on each distinct `evaluate`,
 //! `reconcile` and `reconcile_pull` job it planned, with live-only ends, so one already finished
 //! blocks nothing. The [`SweepCommitHandler`] runs it once every one of them has finished, and
 //! stores the `Date` as the project's checkpoint through a [`CheckpointStore`]. A job that keeps
 //! failing keeps blocking its sweep's commit. Each sweep that plans a commit deletes the previous
-//! one, which the sweep's payload names: the new sweep lists the old one's issues and every open
-//! one, so the old commit is superseded.
+//! one, which the sweep's payload names: the new sweep plans again whatever still differs, and
+//! an evaluation still waiting stays on the queue, so the old commit is superseded.
+//!
+//! The `sweep` job's payload also names the `Date` of the last listing whose jobs are all on the
+//! queue ([`last_listing`]), from which the next sweep takes the issues updated since
+//! ([`Rule::Updated`](compare::Rule::Updated)); with none it takes them from the checkpoint. A
+//! restart keeps the payload and the queued jobs, so a restart's sweep does not plan those
+//! evaluations again even before the checkpoint moves. The `Date` moves on when every issue
+//! listing succeeded and no listed issue's `evaluate` was held by a cancelled or refused job;
+//! otherwise the old one stays, so nothing updated since it is passed over.
+//!
+//! **The log line.** Each run counts the GitHub requests it sends with a [`Meter`] and gives one
+//! JSON line to its [`Sink`], with the quota left: see [`SweepHandler::run`]. It does not count
+//! the requests the planned jobs make later. A failed listing, query, read or deletion gives a
+//! line of its own.
+//!
+//! An attempt fails while the project's settings have not loaded, before it reads anything.
 //!
 //! Every handler fails the attempt for a project it does not serve, and its exhausted jobs are
 //! re-opened [`PENDING_RETRY`] later. Each reads its projects from a [`Served`] table, which
 //! [`SweepHandler::shared`] and [`SweepCommitHandler::shared`] take from a caller that fills it
 //! as projects load.
+
+pub mod compare;
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
@@ -58,35 +84,49 @@ use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{Trust, TrustMatch};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
-use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::item_dag::pull::PullKey;
+use mintswarm_domain::item_dag::{ItemKey, TrackedItem};
+use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::{IssueQuery, IssueState, MAX_PAGES, PullState, PullSummary};
+use mintswarm_github::{
+    IssueBlockers, IssueFilter, IssueQuery, IssueState, MAX_PAGES, Meter, PullState, PullSummary,
+};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Carry, Coalesced, EdgeEnd, Job, JobQueue, JobScope, NewEdge, NewJob,
     NewJobScope, ServiceScope, Successors,
 };
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Map, Value, json};
 
 use super::trigger::reconcile_job;
-use super::{ItemDag, LockedItems, PullStamp, TrackedItems};
+use super::{
+    ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, LockedItems, PullStamp, TrackedItems,
+    TrackedItemsError,
+};
 use crate::executor::reconcile::pull::reconcile_pull_job;
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
 use crate::queue::{PgJobQueue, PgJobQueueError};
 use crate::state_sync::Served;
-use crate::state_sync::queue::{Entry, PENDING_RETRY, SWEEP_PRIORITY, plan_evaluate, plan_pair};
+use crate::state_sync::queue::{
+    Entry, PENDING_RETRY, SWEEP_PRIORITY, Sink, plan_evaluate, plan_pair,
+};
 use crate::state_sync::store::CheckpointStore;
-use crate::tracker::Listing;
-use crate::watch::{AdmissionLookup, AdmissionSettings, ProjectAdmission};
+use crate::tracker::BlockersListing;
+use crate::watch::{
+    AdmissionLookup, AdmissionSettings, ProjectAdmission, ProjectSenders, TRANSIENT_RETRY_MIN,
+};
+use compare::{Batch, Comparison, Jobs, ListedIssue, Rule, compare};
 
 /// How long after a sweep its project is swept again.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// The payload key of a `sweep` job's last commit, and of a `sweep_commit` job's checkpoint.
+/// The payload keys of a `sweep` job's last commit and last listing, and of a `sweep_commit`
+/// job's checkpoint.
 const COMMIT: &str = "commit";
+const LISTED: &str = "listed";
 const SINCE: &str = "since";
 
 /// The coalesce key of `project`'s one `sweep` job: `sweep:<project>`.
@@ -135,35 +175,47 @@ pub fn last_commit(payload: &Value) -> Option<JobId> {
         .map(|id| JobId(id.to_owned()))
 }
 
+/// The `Date` a `sweep` job's payload names, of the last listing whose jobs are all on the queue:
+/// `{"listed": "<RFC 3339>"}`.
+pub fn last_listing(payload: &Value) -> Option<&str> {
+    payload.get(LISTED).and_then(Value::as_str)
+}
+
+/// The filters a sweep's issues are listed by under `trust`, in order: each trusted label, then
+/// under `match: any` each trusted author.
+pub fn filters(trust: &Trust) -> Vec<IssueFilter> {
+    let authors: &[Login] = match trust.r#match {
+        TrustMatch::Any => &trust.authors,
+        TrustMatch::All => &[],
+    };
+    let labels = trust.labels.iter().cloned().map(IssueFilter::Label);
+    labels
+        .chain(authors.iter().cloned().map(IssueFilter::Creator))
+        .collect()
+}
+
 /// The listings of one sweep under `trust`, in order, with the checkpoint `since`.
 ///
-/// Each trusted label is one listing, and under `match: any` so is each trusted author, after
-/// the labels; under `match: all` there are labels only, and the evaluation's trust check
-/// filters the authors. With a checkpoint, the `state=open` listings come first, then the same
+/// Each of the [`filters`] is one listing; under `match: all` there are labels only, and the
+/// comparison's trust check filters the authors. With a checkpoint, the `state=open` listings come first, then the same
 /// listings with `state=all` since the checkpoint. Without one there are only the `state=all`
 /// listings with no `since`, which hold every open issue too. An empty trust list gives none.
 pub fn queries(trust: &Trust, since: Option<&str>) -> Vec<IssueQuery> {
-    let mut filters: Vec<(Vec<String>, Option<Login>)> = trust
-        .labels
-        .iter()
-        .map(|label| (vec![label.clone()], None))
-        .collect();
-    if trust.r#match == TrustMatch::Any {
-        filters.extend(
-            trust
-                .authors
-                .iter()
-                .map(|author| (Vec::new(), Some(author.clone()))),
-        );
-    }
+    let filters = filters(trust);
     let listing = |state: IssueState, since: Option<&str>| {
         filters
             .iter()
-            .map(move |(labels, creator)| IssueQuery {
-                state,
-                since: since.map(str::to_owned),
-                labels: labels.clone(),
-                creator: creator.clone(),
+            .map(move |filter| {
+                let (labels, creator) = match filter {
+                    IssueFilter::Label(label) => (vec![label.clone()], None),
+                    IssueFilter::Creator(login) => (Vec::new(), Some(login.clone())),
+                };
+                IssueQuery {
+                    state,
+                    since: since.map(str::to_owned),
+                    labels,
+                    creator,
+                }
             })
             .collect::<Vec<_>>()
     };
@@ -204,7 +256,7 @@ pub trait PullListing: Send + Sync {
 pub struct SweepProject<L, C> {
     /// The tracker repository, `owner/name`, which keys the checkpoint.
     pub repository: String,
-    /// Lists the repository's issues.
+    /// Lists the repository's issues and their blockers.
     pub listing: Arc<L>,
     /// Keeps the checkpoint.
     pub store: Arc<C>,
@@ -224,7 +276,9 @@ pub struct SweepHandler<L, C, D, P> {
     dag: Arc<D>,
     pulls: Arc<P>,
     admission: ProjectAdmission,
+    senders: ProjectSenders,
     projects: Served<SweepProject<L, C>>,
+    sink: Sink,
 }
 
 impl<L, C, D, P> std::fmt::Debug for SweepHandler<L, C, D, P> {
@@ -237,29 +291,33 @@ impl<L, C, D, P> std::fmt::Debug for SweepHandler<L, C, D, P> {
 
 impl<L, C, D, P> SweepHandler<L, C, D, P> {
     /// The handler of the projects of `projects`, planning on `queue`, reading the DAG `dag`,
-    /// listing pull requests with `pulls` under each project's settings in `admission`.
+    /// listing pull requests with `pulls` under each project's settings in `admission`, and
+    /// classing authors with `senders`.
     pub fn new(
         queue: PgJobQueue,
         dag: D,
         pulls: Arc<P>,
         admission: ProjectAdmission,
+        senders: ProjectSenders,
         projects: impl IntoIterator<Item = (ProjectId, SweepProject<L, C>)>,
     ) -> Self {
         let table = Served::default();
         for (project, sweep) in projects {
             table.set(&project, sweep);
         }
-        Self::shared(queue, dag, pulls, admission, table)
+        Self::shared(queue, dag, pulls, admission, senders, table)
     }
 
     /// The handler of the projects `projects` holds when each job runs, planning on `queue`,
     /// reading the DAG `dag`, listing pull requests with `pulls` under each project's settings
-    /// in `admission`.
+    /// in `admission`, classing authors with `senders` as `reconcile` does, and writing each line
+    /// as a `tracing` event.
     pub fn shared(
         queue: PgJobQueue,
         dag: D,
         pulls: Arc<P>,
         admission: ProjectAdmission,
+        senders: ProjectSenders,
         projects: Served<SweepProject<L, C>>,
     ) -> Self {
         Self {
@@ -267,14 +325,57 @@ impl<L, C, D, P> SweepHandler<L, C, D, P> {
             dag: Arc::new(dag),
             pulls,
             admission,
+            senders,
             projects,
+            sink: Arc::new(|line: &str| tracing::info!(target: "state_sync", "{line}")),
         }
+    }
+
+    /// The handler writing each sweep's lines to `sink` instead.
+    #[must_use]
+    pub fn with_sink(mut self, sink: Sink) -> Self {
+        self.sink = sink;
+        self
+    }
+}
+
+/// The lines one run gives, for its project.
+struct Lines {
+    sink: Sink,
+    project: ProjectId,
+    repository: String,
+}
+
+impl Lines {
+    /// Says that `step` failed with `error`, which keeps the checkpoint where it is.
+    fn failed(&self, step: &str, error: &dyn std::fmt::Display) {
+        let repository = self.repository.as_str();
+        tracing::warn!(target: "state_sync", repository, step, %error,
+            "a sweep step failed, so the checkpoint is not moved");
+        self.give(&json!({
+            "evaluator": "sweep",
+            "project": self.project.0,
+            "repository": repository,
+            "outcome": "step_failed",
+            "step": step,
+            "detail": error.to_string(),
+        }));
+    }
+
+    fn give(&self, line: &Value) {
+        (self.sink)(&line.to_string());
     }
 }
 
 /// What one sweep's issue and open pull request listings gave.
 struct Listed {
-    issues: Vec<IssueNumber>,
+    /// Every issue listed, as the last listing that gave it did.
+    issues: BTreeMap<IssueNumber, ListedIssue>,
+    /// Whether every listing that gives the open issues answered.
+    complete: bool,
+    /// Whether every issue listing answered.
+    answered: bool,
+    blockers: IssueBlockers,
     /// Every open pull request of the tracker repository; none for a project that does not
     /// evaluate.
     pulls: Vec<IssueNumber>,
@@ -284,64 +385,106 @@ struct Listed {
     clean: bool,
 }
 
-/// Loads the checkpoint and runs the listings of `sweep`. A failed checkpoint read lists with no
-/// `since`; it and a failed listing each make the sweep not clean. The open pull requests are
-/// listed only when the project evaluates.
-async fn list<L: Listing, C: CheckpointStore>(sweep: &SweepProject<L, C>) -> Listed {
-    let repository = sweep.repository.as_str();
+/// Loads the checkpoint and runs the listings of `sweep`, then its blockers queries. A failed
+/// checkpoint read lists with no `since`; it and a failed listing or query each make the sweep
+/// not clean. The open pull requests are listed only when the project evaluates.
+async fn list<L: BlockersListing, C: CheckpointStore>(
+    sweep: &SweepProject<L, C>,
+    lines: &Lines,
+) -> Listed {
     let mut clean = true;
-    let since = match sweep.store.load(repository).await {
+    let since = match sweep.store.load(&sweep.repository).await {
         Ok(since) => since,
         Err(error) => {
-            tracing::warn!(target: "state_sync", repository, %error,
-                "the sweep's checkpoint cannot be read, so it lists everything");
+            lines.failed("checkpoint read", &error);
             clean = false;
             None
         }
     };
-    let mut date = None;
-    let mut seen = HashSet::new();
-    let mut issues = Vec::new();
-    for query in queries(&sweep.trust, since.as_deref()) {
+    let mut listed = Listed {
+        issues: BTreeMap::new(),
+        complete: true,
+        answered: true,
+        blockers: IssueBlockers::new(),
+        pulls: Vec::new(),
+        date: None,
+        clean,
+        since,
+    };
+    for query in queries(&sweep.trust, listed.since.as_deref()) {
         match sweep.listing.list_issues(&query).await {
-            Ok(list) => {
-                date.get_or_insert(list.date);
+            Ok(mut list) => {
+                listed.date.get_or_insert(list.date);
                 for issue in list.issues {
-                    if seen.insert(issue.number.0) {
-                        issues.push(issue.number);
-                    }
+                    let details = list.details.remove(&issue.number).unwrap_or_default();
+                    listed
+                        .issues
+                        .insert(issue.number.clone(), ListedIssue { issue, details });
                 }
             }
             Err(error) => {
-                tracing::warn!(target: "state_sync", repository, ?query, %error,
-                    "a sweep listing failed, so the checkpoint is not moved");
-                clean = false;
+                lines.failed("issue listing", &error);
+                listed.complete &= query.since.is_some();
+                listed.answered = false;
+                listed.clean = false;
             }
         }
     }
-    let mut pulls = Vec::new();
+    for filter in filters(&sweep.trust) {
+        match sweep.listing.list_issue_blockers(&filter).await {
+            Ok(blockers) => listed.blockers.extend(blockers),
+            Err(error) => {
+                lines.failed("blockers query", &error);
+                listed.clean = false;
+            }
+        }
+    }
     if sweep.evaluates {
         match sweep.listing.list_open_pulls().await {
-            Ok(listed) => {
-                for pull in listed {
-                    if seen.insert(pull.number.0) {
-                        pulls.push(IssueNumber(pull.number.0));
-                    }
-                }
+            Ok(pulls) => {
+                listed
+                    .pulls
+                    .extend(pulls.into_iter().map(|pull| IssueNumber(pull.number.0)));
             }
             Err(error) => {
-                tracing::warn!(target: "state_sync", repository, %error,
-                    "the sweep's pull request listing failed, so the checkpoint is not moved");
-                clean = false;
+                lines.failed("open pull request listing", &error);
+                listed.clean = false;
             }
         }
     }
-    Listed {
-        issues,
-        pulls,
-        since,
-        date,
-        clean,
+    listed
+}
+
+/// How many rows one page of [`full_rows`] holds.
+const ROW_PAGE: usize = 500;
+
+/// The full rows of `project` in its tracker repository, by number, with their children.
+async fn full_rows<D: ItemDag>(
+    dag: &D,
+    project: &ProjectId,
+) -> Result<BTreeMap<IssueNumber, TrackedItem>, TrackedItemsError> {
+    let mut rows = BTreeMap::new();
+    let mut after = None;
+    loop {
+        let page = dag
+            .list(&ItemQuery {
+                project: project.clone(),
+                select: ItemSelect::Page {
+                    filter: ItemFilter::default(),
+                    after,
+                    limit: ROW_PAGE,
+                },
+                incoming: true,
+            })
+            .await?;
+        after = page.rows.last().map(|row| ItemCursor::of(&row.stored));
+        rows.extend(page.rows.into_iter().map(|row| {
+            let item = row.stored.item;
+            (item.row.key.issue().clone(), item)
+        }));
+        if !page.more || after.is_none() {
+            return Ok(rows);
+        }
     }
 }
 
@@ -353,6 +496,9 @@ struct Run {
     planned: Vec<JobId>,
     seen: HashSet<JobId>,
     clean: bool,
+    /// Whether a listed issue's `evaluate` was held by a cancelled or refused job, so what it
+    /// was planned for is not on the queue.
+    evaluate_held: bool,
 }
 
 impl Run {
@@ -369,14 +515,30 @@ impl Run {
         }
     }
 
-    /// Plans the pair of `key`, with [`Entry::swept`] when the project evaluates and the
-    /// `reconcile` alone otherwise.
-    async fn pair(&mut self, key: &ItemKey, evaluates: bool) -> Result<(), PgJobQueueError> {
-        let entry = evaluates.then(Entry::swept);
-        let pair = plan_pair(&self.queue, key, entry.as_ref(), SWEEP_PRIORITY).await?;
-        self.note(&pair.reconcile);
-        if let Some(evaluate) = &pair.evaluate {
+    /// Plans `jobs` for the issue of `key`, an `evaluate` with [`Entry::swept`].
+    async fn issue(&mut self, key: &ItemKey, jobs: Jobs) -> Result<(), PgJobQueueError> {
+        let entry = Entry::swept();
+        let evaluate = match jobs {
+            Jobs::Reconcile => return self.reconcile(key).await,
+            Jobs::Pair => {
+                let pair = plan_pair(&self.queue, key, Some(&entry), SWEEP_PRIORITY).await?;
+                self.note(&pair.reconcile);
+                pair.evaluate
+            }
+            Jobs::Evaluate => Some(
+                plan_evaluate(
+                    &self.queue,
+                    &self.project,
+                    key.issue().clone(),
+                    &entry,
+                    SWEEP_PRIORITY,
+                )
+                .await?,
+            ),
+        };
+        if let Some(evaluate) = &evaluate {
             self.note(evaluate);
+            self.evaluate_held |= matches!(evaluate, Coalesced::Unchanged(_));
         }
         Ok(())
     }
@@ -459,20 +621,20 @@ struct PullsListed {
 
 /// Lists the pull requests of `repositories` (folded) under the project's `settings` and plans
 /// the `reconcile_pull` of each one that `moved` against the project's pull stamps. A failed
-/// stamp read lists nothing; without settings no repository is listed, and none answers.
+/// stamp read lists nothing.
 async fn list_pulls<D: ItemDag, P: PullListing>(
     run: &mut Run,
+    lines: &Lines,
     dag: &D,
     pulls: &P,
-    settings: Option<&AdmissionSettings>,
+    settings: &AdmissionSettings,
     repositories: &[String],
     since: Option<&str>,
 ) -> Result<Option<PullsListed>, PgJobQueueError> {
     let stamps = match dag.pull_stamps(&run.project).await {
         Ok(stamps) => stamps,
         Err(error) => {
-            tracing::warn!(target: "state_sync", project = run.project.0, %error,
-                "the sweep cannot read the pull rows, so it lists no pull request");
+            lines.failed("pull row read", &error);
             run.clean = false;
             return Ok(None);
         }
@@ -481,18 +643,6 @@ async fn list_pulls<D: ItemDag, P: PullListing>(
         stamps.iter().map(|stamp| (&stamp.key, stamp)).collect();
     let mut answered = HashSet::new();
     let mut planned = HashSet::new();
-    let Some(settings) = settings else {
-        if !repositories.is_empty() {
-            tracing::warn!(target: "state_sync", project = run.project.0,
-                "the project's settings have not loaded, so the sweep lists no pull request");
-            run.clean = false;
-        }
-        return Ok(Some(PullsListed {
-            answered,
-            planned,
-            stamps,
-        }));
-    };
     for repository in repositories {
         let mut listed = Vec::new();
         let mut ok = true;
@@ -505,8 +655,7 @@ async fn list_pulls<D: ItemDag, P: PullListing>(
                     state == PullState::Open || !before_checkpoint(&pull.updated_at, since)
                 })),
                 Err(error) => {
-                    tracing::warn!(target: "state_sync", repository, ?state, %error,
-                        "a sweep pull request listing failed, so the checkpoint is not moved");
+                    lines.failed(&format!("pull request listing of {repository}"), &error);
                     ok = false;
                 }
             }
@@ -549,6 +698,7 @@ fn past_window(closed_at: Option<SystemTime>, date: u64) -> bool {
 /// candidate is read again under the lock and deleted only while it still qualifies. Gives
 /// whether the deletion succeeded.
 async fn delete_stale<D: ItemDag>(
+    lines: &Lines,
     dag: &D,
     listed: &PullsListed,
     configured: &[String],
@@ -586,8 +736,7 @@ async fn delete_stale<D: ItemDag>(
     match result {
         Ok(()) => true,
         Err(error) => {
-            tracing::warn!(target: "state_sync", %error,
-                "the sweep cannot delete the old pull rows, so the checkpoint is not moved");
+            lines.failed("deletion of old pull rows", &error);
             false
         }
     }
@@ -604,21 +753,234 @@ fn folded(repositories: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// What one run reads and plans with, for the project it sweeps.
+struct Sweep<L, C, D, P> {
+    queue: PgJobQueue,
+    dag: Arc<D>,
+    pulls: Arc<P>,
+    senders: ProjectSenders,
+    settings: Arc<AdmissionSettings>,
+    project: ProjectId,
+    sweep: Arc<SweepProject<L, C>>,
+    lines: Lines,
+}
+
+/// What a run read and chose, for its line.
+#[derive(Default)]
+struct Found {
+    issues: usize,
+    comparison: Comparison,
+}
+
+impl<L, C, D, P> Sweep<L, C, D, P>
+where
+    L: BlockersListing,
+    C: CheckpointStore,
+    D: ItemDag,
+    P: PullListing,
+{
+    /// Lists, compares and plans as the module documentation says, and gives the payload of the
+    /// next `sweep`, after one whose payload is `payload`.
+    async fn run(
+        &self,
+        payload: &Value,
+        run: &mut Run,
+        found: &mut Found,
+    ) -> Result<Value, AttemptFailure> {
+        let failed = |_| AttemptFailure::failed();
+        let listed = list(&self.sweep, &self.lines).await;
+        run.clean = listed.clean;
+        found.issues = listed.issues.len();
+        let rows = full_rows(&*self.dag, &self.project)
+            .await
+            .map_err(|error| {
+                self.lines.failed("row read", &error);
+                AttemptFailure::failed()
+            })?;
+        let tracker = self.sweep.repository.to_ascii_lowercase();
+        found.comparison = compare(&Batch {
+            project: &self.project,
+            repository: &tracker,
+            settings: &self.settings,
+            senders: &self.senders,
+            evaluates: self.sweep.evaluates,
+            listed: &listed.issues,
+            complete: listed.complete,
+            blockers: &listed.blockers,
+            rows: &rows,
+            updated_since: last_listing(payload).or(listed.since.as_deref()),
+        });
+        run.clean &= !found.comparison.over_limit;
+        let mut planned = HashSet::new();
+        for choice in &found.comparison.choices {
+            let key = ItemKey::new(self.project.clone(), tracker.as_str(), choice.issue.clone());
+            run.issue(&key, choice.jobs).await.map_err(failed)?;
+            planned.insert(key);
+        }
+        for number in listed.pulls {
+            run.pull_evaluate(number).await.map_err(failed)?;
+        }
+        match self.dag.active_set(&self.project).await {
+            Ok(active) => {
+                for item in active {
+                    let compared = item.full && item.key.repository() == tracker;
+                    if !compared && !planned.contains(&item.key) {
+                        run.reconcile(&item.key).await.map_err(failed)?;
+                    }
+                }
+            }
+            Err(error) => {
+                self.lines.failed("active set read", &error);
+                run.clean = false;
+            }
+        }
+        let configured = folded(&self.sweep.code_repositories);
+        let pulls_listed = list_pulls(
+            run,
+            &self.lines,
+            &*self.dag,
+            &*self.pulls,
+            &self.settings,
+            &configured,
+            listed.since.as_deref(),
+        )
+        .await
+        .map_err(failed)?;
+        let date = listed.date.as_deref().and_then(parse_utc_seconds);
+        if let (Some(pulls_listed), Some(date)) = (pulls_listed, date)
+            && !delete_stale(&self.lines, &*self.dag, &pulls_listed, &configured, date).await
+        {
+            run.clean = false;
+        }
+        let mut next = Map::new();
+        if let Some(commit) = self.commit(payload, run, listed.date.as_deref()).await? {
+            next.insert(COMMIT.to_owned(), commit.0.into());
+        }
+        let moves = listed.answered && !run.evaluate_held;
+        let time = listed.date.as_deref().filter(|_| moves);
+        if let Some(time) = time.or(last_listing(payload)) {
+            next.insert(LISTED.to_owned(), time.into());
+        }
+        Ok(Value::Object(next))
+    }
+
+    /// Inserts the `sweep_commit` of a clean run that listed at `date`, with its edges, in one
+    /// call, and deletes the previous commit `payload` names. Gives the commit the next sweep
+    /// supersedes.
+    async fn commit(
+        &self,
+        payload: &Value,
+        run: &Run,
+        date: Option<&str>,
+    ) -> Result<Option<JobId>, AttemptFailure> {
+        let previous = last_commit(payload);
+        let Some(date) = date.filter(|_| run.clean) else {
+            return Ok(previous);
+        };
+        let failed = |_| AttemptFailure::failed();
+        let edges = run
+            .planned
+            .iter()
+            .map(|blocker| NewEdge {
+                blocked: EdgeEnd::New(0),
+                blocker: EdgeEnd::Live(blocker.clone()),
+                reason: BlockReason::Pipeline,
+            })
+            .collect();
+        let commit = NewJob {
+            scope: NewJobScope::Service(ServiceScope {
+                project: self.project.clone(),
+                issue: None,
+            }),
+            kind: Kind::Job(JobKind::SweepCommit),
+            executor: Executor::Plane,
+            requirements: Value::Object(Map::new()),
+            payload: commit_payload(date),
+            priority: 0,
+            delay: Duration::ZERO,
+            coalesce_key: None,
+        };
+        let id = self
+            .queue
+            .insert(vec![commit], edges)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .next()
+            .ok_or_else(AttemptFailure::failed)?;
+        if let Some(previous) = previous {
+            self.queue.delete(vec![previous]).await.map_err(failed)?;
+        }
+        Ok(Some(id))
+    }
+
+    /// The run's one line, after it ended `completed` or not, with what `meter` counted.
+    fn line(&self, meter: &Meter, run: &Run, found: &Found, completed: bool) -> Value {
+        let metered = meter.read();
+        let quota: Map<String, Value> = metered
+            .quotas
+            .iter()
+            .map(|(resource, quota)| {
+                let left = json!({ "remaining": quota.remaining, "limit": quota.limit });
+                (resource.clone(), left)
+            })
+            .collect();
+        let choices = &found.comparison.choices;
+        let chosen: Map<String, Value> = Rule::ALL
+            .into_iter()
+            .map(|rule| {
+                let count = choices.iter().filter(|choice| choice.rule == rule).count();
+                (rule.as_str().to_owned(), count.into())
+            })
+            .collect();
+        json!({
+            "evaluator": "sweep",
+            "project": self.project.0,
+            "repository": self.sweep.repository,
+            "outcome": if completed { "swept" } else { "failed" },
+            "clean": completed && run.clean,
+            "requests": {
+                "rest": metered.rest,
+                "graphql": metered.graphql,
+                "not_modified": metered.not_modified,
+            },
+            "quota": quota,
+            "issues": found.issues,
+            "unread_blockers": found.comparison.unread,
+            "chosen": chosen,
+            "jobs": run.planned.len(),
+        })
+    }
+}
+
 impl<L, C, D, P> PlaneJobHandler for SweepHandler<L, C, D, P>
 where
-    L: Listing + 'static,
+    L: BlockersListing + 'static,
     C: CheckpointStore + 'static,
     D: ItemDag + 'static,
     P: PullListing + 'static,
 {
-    /// Lists and plans as the module documentation says and, when the run is clean, inserts its
-    /// `sweep_commit` with its edges in one call and deletes the previous commit. Completes to
-    /// run again after [`SWEEP_INTERVAL`], its payload naming its last commit. A queue error, or
-    /// a job of a project it does not serve, fails the attempt.
+    /// Lists, compares and plans as the module documentation says and, when the run is clean,
+    /// inserts its `sweep_commit` with its edges in one call and deletes the previous commit.
+    /// Completes to run again after [`SWEEP_INTERVAL`], its payload naming its last commit and
+    /// last listing. A failed read of the DAG's rows, a queue error, a project whose settings
+    /// have not loaded, or a job of a project it does not serve, fails the attempt.
+    ///
+    /// The run's JSON line holds:
+    ///
+    /// - `evaluator` (`sweep`), `project` and `repository`;
+    /// - `outcome`: `swept`, or `failed` when the attempt failed; and `clean`;
+    /// - `requests`: the `rest` and `graphql` requests the sweep sent, retries included, and
+    ///   how many were answered 304, `not_modified`;
+    /// - `quota`: per rate limit resource, `core` for REST and `graphql`, the lowest
+    ///   `remaining` GitHub named and its `limit`;
+    /// - `issues`, the number listed, and `unread_blockers`, how many have unread blockers;
+    /// - `chosen`: how many issues each [`Rule`] chose, by its name;
+    /// - `jobs`: the distinct jobs planned, pull requests' included.
+    ///
+    /// Each failed step gives a line of its own before it, with `outcome` `step_failed`, the
+    /// `step` and a `detail`.
     fn run(&self, job: Job) -> HandlerFuture {
-        let queue = self.queue.clone();
-        let dag = Arc::clone(&self.dag);
-        let pulls = Arc::clone(&self.pulls);
         let scope = match &job.scope {
             JobScope::Service(ServiceScope {
                 project,
@@ -629,120 +991,56 @@ where
                 .map(|sweep| (project.clone(), sweep, self.admission.get(project))),
             _ => None,
         };
-        Box::pin(async move {
-            let Some((project, sweep, admission)) = scope else {
-                return Err(AttemptFailure::failed());
-            };
-            let failed = |_| AttemptFailure::failed();
-            let listed = list(&sweep).await;
-            let mut run = Run {
-                queue: queue.clone(),
+        let Some((project, sweep, admission)) = scope else {
+            return Box::pin(async { Err(AttemptFailure::failed()) });
+        };
+        let AdmissionLookup::Loaded(settings) = admission else {
+            return Box::pin(async {
+                Err(AttemptFailure {
+                    outcome: AttemptOutcomeKind::Failed,
+                    retry_after: Some(TRANSIENT_RETRY_MIN),
+                    class: RetryClass::Retryable,
+                })
+            });
+        };
+        let sweep = Sweep {
+            queue: self.queue.clone(),
+            dag: Arc::clone(&self.dag),
+            pulls: Arc::clone(&self.pulls),
+            senders: self.senders.clone(),
+            settings,
+            lines: Lines {
+                sink: Arc::clone(&self.sink),
                 project: project.clone(),
+                repository: sweep.repository.clone(),
+            },
+            project,
+            sweep,
+        };
+        Box::pin(async move {
+            let mut run = Run {
+                queue: sweep.queue.clone(),
+                project: sweep.project.clone(),
                 planned: Vec::new(),
                 seen: HashSet::new(),
-                clean: listed.clean,
+                clean: true,
+                evaluate_held: false,
             };
-            let tracker = sweep.repository.to_ascii_lowercase();
-            let mut paired = HashSet::new();
-            for number in listed.issues {
-                let key = ItemKey::new(project.clone(), tracker.as_str(), number);
-                run.pair(&key, sweep.evaluates).await.map_err(failed)?;
-                paired.insert(key);
-            }
-            for number in listed.pulls {
-                run.pull_evaluate(number).await.map_err(failed)?;
-            }
-            match dag.active_set(&project).await {
-                Ok(active) => {
-                    for item in active {
-                        if paired.contains(&item.key) {
-                            continue;
-                        }
-                        if item.full && item.key.repository() == tracker {
-                            run.pair(&item.key, sweep.evaluates).await.map_err(failed)?;
-                        } else {
-                            run.reconcile(&item.key).await.map_err(failed)?;
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(target: "state_sync", repository = sweep.repository, %error,
-                        "the sweep cannot read the active set, so the checkpoint is not moved");
-                    run.clean = false;
-                }
-            }
-            let configured = folded(&sweep.code_repositories);
-            let settings = match &admission {
-                AdmissionLookup::Loaded(settings) => Some(&**settings),
-                AdmissionLookup::NotLoaded => None,
-            };
-            let pulls_listed = list_pulls(
-                &mut run,
-                &*dag,
-                &*pulls,
-                settings,
-                &configured,
-                listed.since.as_deref(),
-            )
-            .await
-            .map_err(failed)?;
-            let date = listed.date.as_deref().and_then(parse_utc_seconds);
-            if let (Some(pulls_listed), Some(date)) = (pulls_listed, date)
-                && !delete_stale(&*dag, &pulls_listed, &configured, date).await
-            {
-                run.clean = false;
-            }
-            let previous = last_commit(&job.payload);
-            let mut commit = previous.clone();
-            if run.clean
-                && let Some(date) = listed.date
-            {
-                let edges = run
-                    .planned
-                    .into_iter()
-                    .map(|blocker| NewEdge {
-                        blocked: EdgeEnd::New(0),
-                        blocker: EdgeEnd::Live(blocker),
-                        reason: BlockReason::Pipeline,
-                    })
-                    .collect();
-                let new_commit = NewJob {
-                    scope: NewJobScope::Service(ServiceScope {
-                        project: project.clone(),
-                        issue: None,
-                    }),
-                    kind: Kind::Job(JobKind::SweepCommit),
-                    executor: Executor::Plane,
-                    requirements: Value::Object(Map::new()),
-                    payload: commit_payload(&date),
-                    priority: 0,
-                    delay: Duration::ZERO,
-                    coalesce_key: None,
-                };
-                let id = queue
-                    .insert(vec![new_commit], edges)
-                    .await
-                    .map_err(failed)?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(AttemptFailure::failed)?;
-                if let Some(previous) = previous {
-                    queue.delete(vec![previous]).await.map_err(failed)?;
-                }
-                commit = Some(id);
-            } else {
-                tracing::warn!(target: "state_sync", repository = sweep.repository,
-                    "the sweep is not clean, so it plans no checkpoint");
-            }
-            let base =
-                commit.map_or_else(|| Value::Object(Map::new()), |id| json!({ "commit": id.0 }));
+            let mut found = Found::default();
+            let meter = Meter::new();
+            let result = meter
+                .scope(sweep.run(&job.payload, &mut run, &mut found))
+                .await;
+            sweep
+                .lines
+                .give(&sweep.line(&meter, &run, &found, result.is_ok()));
             Ok(Done {
                 usage: Value::Null,
                 successors: Successors {
                     repeat_after: Some(SWEEP_INTERVAL),
                     carry: Some(Carry {
                         taken: job.payload,
-                        base,
+                        base: result?,
                     }),
                     ..Successors::default()
                 },

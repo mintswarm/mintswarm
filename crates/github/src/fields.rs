@@ -10,11 +10,11 @@
 //! A [`FieldClient`] is bound to one repository and keeps an ETag cache across passes. A
 //! [`FieldPass`] is one pass over issues with one token: every role of an issue is read from one
 //! response per resource, and the next pass revalidates it with `If-None-Match`. Field-class
-//! refusals become [`FieldError::Field`] and every other refusal [`FieldError::Transport`], in
+//! refusals become [`FieldError::Field`] and every other refusal [`FieldError::Refused`], in
 //! [`classify`] only; transient failures are the retry layer's, and end in
 //! [`FieldError::Exhausted`] when its retries run out.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use reqwest::StatusCode;
@@ -181,19 +181,7 @@ impl FieldPass<'_> {
                 self.client.path(issue.0, Resource::FieldValues)
             ))
         })?;
-        let Some(entry) = entries
-            .iter()
-            .find(|entry| entry.get("issue_field_name").and_then(Value::as_str) == Some(name))
-        else {
-            return Ok(None);
-        };
-        let value = entry
-            .get("single_select_option")
-            .and_then(|option| option.get("name"))
-            .and_then(Value::as_str)
-            .or_else(|| entry.get("value").and_then(Value::as_str))
-            .unwrap_or_default();
-        Ok((!value.is_empty()).then(|| value.to_owned()))
+        Ok(named_value(entries, name))
     }
 
     /// Sets the role's field on `issue` to the option `option`, or clears it for `None`.
@@ -273,6 +261,7 @@ impl FieldPass<'_> {
             Ok(FieldRead::Value(got)) if got.name == value => Ok(()),
             Err(
                 error @ (FieldError::Transport(_)
+                | FieldError::Refused(_)
                 | FieldError::Exhausted(_)
                 | FieldError::Field(FieldFinding::FieldRecreated)),
             ) => Err(error),
@@ -401,6 +390,33 @@ impl FieldPass<'_> {
     }
 }
 
+/// The raw value of the field named `name` among `entries`, an issue's field values as a single
+/// read and an issue listing both give them: the first entry of that name gives its single-select
+/// option's name, or else its text `value`. `None` when no entry has the name or its value is
+/// empty.
+fn named_value(entries: &[Value], name: &str) -> Option<String> {
+    let entry = entries
+        .iter()
+        .find(|entry| entry.get("issue_field_name").and_then(Value::as_str) == Some(name))?;
+    entry
+        .get("single_select_option")
+        .and_then(|option| option.get("name"))
+        .and_then(Value::as_str)
+        .or_else(|| entry.get("value").and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// The raw value of every set field among `entries`, by its name, each as [`named_value`] reads
+/// it.
+pub(crate) fn named_values(entries: &[Value]) -> BTreeMap<String, String> {
+    entries
+        .iter()
+        .filter_map(|entry| entry.get("issue_field_name").and_then(Value::as_str))
+        .filter_map(|name| Some((name.to_owned(), named_value(entries, name)?)))
+        .collect()
+}
+
 /// The resolved id of a field-mode role, or `field_missing` when the caller has none, so it
 /// resolves the id by the field's name ([`FieldError::should_resolve_again`]).
 fn resolved(field_id: Option<u64>) -> Result<u64, FieldError> {
@@ -514,9 +530,10 @@ pub(crate) enum Op {
 
 /// The error for a reply that is not a success: the only place statuses become errors. Rate
 /// limits and server errors never get here, as the retry layer retries them and ends in
-/// [`FieldError::Exhausted`]; any such reply would be [`FieldError::Transport`].
+/// [`FieldError::Exhausted`]; a server error that did would be [`FieldError::Transport`]. Any
+/// other status is GitHub's final answer, [`FieldError::Refused`].
 pub(crate) fn classify(reply: &Reply, op: Op) -> FieldError {
-    let transport = || FieldError::Transport(format!("{}: {}", reply.endpoint, reply.status));
+    let detail = || format!("{}: {}", reply.endpoint, reply.status);
     let text = error_text(&reply.body);
     match reply.status.as_u16() {
         404 | 422 if text.contains("option") => FieldError::Field(FieldFinding::OptionMissing),
@@ -526,7 +543,8 @@ pub(crate) fn classify(reply: &Reply, op: Op) -> FieldError {
             Op::Write => FieldFinding::WriteRejected,
             Op::Read => FieldFinding::FieldMissing,
         }),
-        _ => transport(),
+        _ if reply.status.is_server_error() => FieldError::Transport(detail()),
+        _ => FieldError::Refused(detail()),
     }
 }
 
@@ -563,6 +581,10 @@ mod tests {
 
     fn is_transport(error: &FieldError) -> bool {
         matches!(error, FieldError::Transport(_))
+    }
+
+    fn is_refused(error: &FieldError) -> bool {
+        matches!(error, FieldError::Refused(_))
     }
 
     #[test]
@@ -606,7 +628,7 @@ mod tests {
             classify(&reply(422, body), Op::Write),
             field(FieldFinding::WriteRejected)
         );
-        assert!(is_transport(&classify(&reply(422, body), Op::Read)));
+        assert!(is_refused(&classify(&reply(422, body), Op::Read)));
         let forbidden = r#"{"message":"Resource not accessible by integration"}"#;
         assert_eq!(
             classify(&reply(403, forbidden), Op::Write),
@@ -617,12 +639,12 @@ mod tests {
             field(FieldFinding::FieldMissing)
         );
         for op in [Op::Read, Op::Write] {
-            assert!(is_transport(&classify(
+            assert!(is_refused(&classify(
                 &reply(404, r#"{"message":"Not Found"}"#),
                 op
             )));
-            assert!(is_transport(&classify(&reply(401, ""), op)));
-            assert!(is_transport(&classify(&reply(409, "not json"), op)));
+            assert!(is_refused(&classify(&reply(401, ""), op)));
+            assert!(is_refused(&classify(&reply(409, "not json"), op)));
         }
     }
 

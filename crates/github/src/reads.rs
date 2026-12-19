@@ -21,6 +21,7 @@
 //! [`ReadError::Exhausted`]. After a rate-limited reply that names a wait, the client sends nothing
 //! until that long has passed.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -37,9 +38,11 @@ use mintswarm_domain::tracker::{
 };
 
 use crate::etag::{ETAG_CACHE_LIMIT, EtagCache};
+use crate::fields::named_values;
 use crate::pulls::graphql_data;
 use crate::rest::{ClientError, GRAPHQL_PATH, Reply, Rest, check_names, path_segment};
 use crate::secret::Token;
+use crate::status::status_name;
 use crate::token::{Permissions, http_date_to_rfc3339, parse_utc};
 
 /// Items asked for per page.
@@ -184,9 +187,29 @@ pub struct IssueQuery {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssueList {
     pub issues: Vec<Issue>,
+    /// What each listed issue's entry says beside its [`Issue`], by its number.
+    pub details: BTreeMap<IssueNumber, IssueDetails>,
     /// The first reply's `Date`, as `YYYY-MM-DDTHH:MM:SSZ`: a checkpoint for the next listing's
     /// `since` on GitHub's clock, not this host's.
     pub date: String,
+}
+
+/// What a listing's entry says of an issue beside its [`Issue`], mapped as the single reads map
+/// it: [`FieldPass::read_named`](crate::FieldPass::read_named) the field values and
+/// [`StatusPass::read_status`](crate::StatusPass::read_status) the status.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IssueDetails {
+    /// The name of its status; `None` when it has none.
+    pub status: Option<String>,
+    /// The raw value of each field set on it, by the field's name: a single-select option's name
+    /// or a text. A listing cannot tell a deleted field from an unset one.
+    pub fields: BTreeMap<String, String>,
+    /// Its parent's number, the one at the end of `parent_issue_url`; `None` when it has no
+    /// parent.
+    pub parent: Option<IssueNumber>,
+    /// How many of its sub-issues are completed, from `sub_issues_summary.completed`; 0 without
+    /// the summary.
+    pub sub_issues_completed: u64,
 }
 
 /// An issue as a listing shows it, without its title, body or any login.
@@ -426,8 +449,8 @@ impl GitHubReads {
             .collect()
     }
 
-    /// The repository's issues that `query` asks for, without pull requests, and GitHub's clock
-    /// at the first reply.
+    /// The repository's issues that `query` asks for, without pull requests, each with its
+    /// [`IssueDetails`], and GitHub's clock at the first reply.
     ///
     /// The date is the first reply's `Date` even when that reply is a 304 served from the ETag
     /// cache; a reply without a `Date` in IMF-fixdate form is [`ReadError::Unexpected`]. A label
@@ -444,12 +467,21 @@ impl GitHubReads {
             .as_deref()
             .and_then(http_date_to_rfc3339)
             .ok_or_else(|| unexpected(&endpoint))?;
-        let issues = items
+        let mut issues = Vec::with_capacity(items.len());
+        let mut details = BTreeMap::new();
+        for item in items
             .iter()
             .filter(|item| item.get("pull_request").is_none_or(Value::is_null))
-            .map(|item| self.map_issue(item, &endpoint).map(|(issue, _)| issue))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(IssueList { issues, date })
+        {
+            let (issue, _) = self.map_issue(item, &endpoint)?;
+            details.insert(issue.number.clone(), map_issue_details(item, &endpoint)?);
+            issues.push(issue);
+        }
+        Ok(IssueList {
+            issues,
+            details,
+            date,
+        })
     }
 
     /// The repository's issues that `query` asks for, without pull requests, each as an
@@ -1072,6 +1104,31 @@ fn repository_at(body: &Value, endpoint: &str) -> Result<String, ReadError> {
         .filter(|(owner, name)| check_names(owner, name).is_ok())
         .ok_or_else(|| unexpected(endpoint))?;
     Ok(format!("{owner}/{name}"))
+}
+
+/// What one entry of an issue listing says beside its [`Issue`].
+fn map_issue_details(body: &Value, endpoint: &str) -> Result<IssueDetails, ReadError> {
+    let bad = || unexpected(endpoint);
+    let fields = match body.get("issue_field_values") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Array(entries)) => named_values(entries),
+        Some(_) => return Err(bad()),
+    };
+    let parent = match opt_str_at(body, "parent_issue_url", endpoint)? {
+        None => None,
+        Some(url) => Some(
+            url.rsplit_once("/issues/")
+                .and_then(|(_, number)| number.parse().ok())
+                .map(IssueNumber)
+                .ok_or_else(bad)?,
+        ),
+    };
+    Ok(IssueDetails {
+        status: status_name(body).ok_or_else(bad)?,
+        fields,
+        parent,
+        sub_issues_completed: summary_total_at(body, "sub_issues_summary", "completed", endpoint)?,
+    })
 }
 
 /// One entry of an issue listing as an [`IssueSummary`].

@@ -2,7 +2,7 @@
 //! [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
 //! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`FieldHistory`] and [`Merges`])
-//! over the `mintswarm-github` clients, design §9, the sweep's [`Listing`] of issues, and the
+//! over the `mintswarm-github` clients, design §9, the sweep's [`Listing`] of issues and [`BlockersListing`], and the
 //! keeper's [`CheckRunPosts`].
 //!
 //! A comment is posted as a keyed comment, keyed by its [`comment_key`]: a record's or answer's
@@ -69,16 +69,16 @@ use mintswarm_domain::tracker::{
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     CheckRunContent, CheckRunError, CheckRunState, CheckRunWrites, CommentClient, CommentError,
-    FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads, GitHubRepoReads, IssueList,
-    IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError, NOTE_MARKER, Permissions,
-    PullState, PullSummary, PullWriteError, PullWrites, ReadError, ReviewEvent, ReviewWrites,
-    STEER_MARKER, StatusClient, StatusError, Token, TokenClient, TokenError, WriteError,
-    is_commit_id, is_readable_path, releasable,
+    FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads, GitHubRepoReads, IssueBlockers,
+    IssueFilter, IssueList, IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError,
+    NOTE_MARKER, Permissions, PullState, PullSummary, PullWriteError, PullWrites, ReadError,
+    ReviewEvent, ReviewWrites, STEER_MARKER, StatusClient, StatusError, Token, TokenClient,
+    TokenError, WriteError, is_commit_id, is_readable_path, releasable,
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
 use crate::keeper::land::{MergeTokens, TrackerToken};
-use crate::tracker::{CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
+use crate::tracker::{BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
 use crate::watch::token_read_error;
 
 /// The operator's step for a field whose id cannot be resolved, as the deferral log names it.
@@ -243,6 +243,66 @@ impl ReadFailure for GitHubTrackerError {
             _ => ReadFailureKind::Other,
         }
     }
+
+    /// A call whose retries ran out, a read without a usable answer, a GraphQL error that is no
+    /// known refusal and a token that could not be had may clear; every refusal, GitHub's or the
+    /// client's own, is lasting, as is anything else.
+    fn may_clear(&self) -> bool {
+        match self {
+            Self::Token(error) => token_may_clear(error),
+            Self::RepoRead(error) => error.may_clear(),
+            Self::Read(ReadError::Transport(_)) => true,
+            Self::Read(ReadError::GraphQl { types, .. })
+            | Self::Status(StatusError::GraphQl { types, .. }) => graphql_may_clear(types),
+            Self::Read(ReadError::Exhausted(exhausted))
+            | Self::Status(StatusError::Exhausted(exhausted))
+            | Self::Comment(CommentError::Exhausted(exhausted))
+            | Self::Write(WriteError::Exhausted(exhausted))
+            | Self::PullWrite(PullWriteError::Exhausted(exhausted))
+            | Self::Merge(MergeError::Exhausted(exhausted))
+            | Self::CheckRun(CheckRunError::Write(PullWriteError::Exhausted(exhausted))) => {
+                exhausted.may_clear()
+            }
+            Self::Read(_)
+            | Self::Status(_)
+            | Self::Comment(_)
+            | Self::Write(_)
+            | Self::PullWrite(_)
+            | Self::Merge(_)
+            | Self::CheckRun(_)
+            | Self::AssigneesUnchanged { .. }
+            | Self::ReviewersNotRequested { .. }
+            | Self::TypeNotSet { .. }
+            | Self::LabelsNotSet { .. }
+            | Self::KindNotMapped { .. }
+            | Self::KindLabels
+            | Self::Unsupported { .. } => false,
+        }
+    }
+}
+
+/// Whether a GraphQL reply with errors of `types` may be answered otherwise later: not when each
+/// is a refusal. GitHub also answers a passing fault of its own with a success status and an
+/// error, which has another type or none, kept as an empty one.
+fn graphql_may_clear(types: &[String]) -> bool {
+    !types.iter().all(|kind| {
+        matches!(
+            kind.as_str(),
+            "NOT_FOUND" | "FORBIDDEN" | "INSUFFICIENT_SCOPES" | "UNPROCESSABLE"
+        )
+    })
+}
+
+/// Whether a token that could not be had may be had later: not when the client refused to ask
+/// for it.
+fn token_may_clear(error: &TokenError) -> bool {
+    match error {
+        TokenError::NoPermissions
+        | TokenError::InvalidName { .. }
+        | TokenError::OutsideLimit { .. } => false,
+        TokenError::Exhausted(exhausted) => exhausted.may_clear(),
+        _ => true,
+    }
 }
 
 /// The plane's tracker over one GitHub repository.
@@ -345,7 +405,8 @@ impl<T: InstallationTokens> GitHubTracker<T> {
     async fn field_token(&self) -> Result<Token, FieldError> {
         self.token().await.map_err(|error| match error {
             TokenError::Exhausted(exhausted) => FieldError::Exhausted(exhausted),
-            other => FieldError::Transport(other.to_string()),
+            other if token_may_clear(&other) => FieldError::Transport(other.to_string()),
+            other => FieldError::Refused(other.to_string()),
         })
     }
 
@@ -429,6 +490,24 @@ impl<T: InstallationTokens> Listing for GitHubTracker<T> {
             .clients
             .reads
             .list_pulls(&token, PullState::Open, MAX_PAGES)
+            .await?)
+    }
+}
+
+impl<T: InstallationTokens> BlockersListing for GitHubTracker<T> {
+    /// The issue reads' blockers query, under a token of those reads alone.
+    async fn list_issue_blockers(
+        &self,
+        filter: &IssueFilter,
+    ) -> Result<IssueBlockers, Self::Error> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &GitHubReads::permissions())
+            .await?;
+        Ok(self
+            .clients
+            .reads
+            .list_issue_blockers(&token, filter)
             .await?)
     }
 }
@@ -1122,8 +1201,9 @@ pub(crate) fn note_key(body: &str) -> Option<&str> {
 mod tests {
     use std::time::Duration;
 
+    use mintswarm_domain::hosting::RepoReadError;
     use mintswarm_domain::retry::{Exhausted, Failure};
-    use mintswarm_github::ReadError;
+    use mintswarm_github::{CommentError, ReadError, StatusError, TokenError, WriteError};
     use mintswarm_rules::render::decision::refusal;
 
     use mintswarm_domain::tracker::{IssueType, Kinds};
@@ -1194,6 +1274,95 @@ mod tests {
             operation: "read_issue",
         };
         assert_eq!(unsupported.read_failure(), ReadFailureKind::Other);
+    }
+
+    #[test]
+    fn only_a_failure_that_is_no_refusal_may_clear() {
+        let endpoint = || "PATCH /repos/o/r/issues/comments/1".to_owned();
+        let gave_up = |last| Exhausted {
+            endpoint: endpoint(),
+            attempts: 3,
+            last,
+        };
+        let types = |types: &[&str]| types.iter().map(|kind| (*kind).to_owned()).collect();
+        let read_errors = |kinds: &[&str]| ReadError::GraphQl {
+            endpoint: "POST /graphql".to_owned(),
+            types: types(kinds),
+        };
+        let status_errors = |kinds: &[&str]| StatusError::GraphQl {
+            endpoint: "POST /graphql".to_owned(),
+            types: types(kinds),
+        };
+        let passing: [GitHubTrackerError; 12] = [
+            read_errors(&[""]).into(),
+            read_errors(&["INTERNAL"]).into(),
+            status_errors(&[""]).into(),
+            status_errors(&["NOT_FOUND", ""]).into(),
+            exhausted(Failure::RateLimited { wait: None }),
+            ReadError::Transport("down".to_owned()).into(),
+            WriteError::Exhausted(gave_up(Failure::Status(502))).into(),
+            CommentError::Exhausted(gave_up(Failure::Reset)).into(),
+            StatusError::Exhausted(gave_up(Failure::Timeout)).into(),
+            TokenError::Exhausted(gave_up(Failure::Connect)).into(),
+            RepoReadError::Transport("down".to_owned()).into(),
+            RepoReadError::RateLimited { retry_after: None }.into(),
+        ];
+        for error in passing {
+            assert!(error.may_clear(), "{error:?}");
+        }
+        let name = || "issues".to_owned();
+        let lasting: [GitHubTrackerError; 18] = [
+            read_errors(&["NOT_FOUND"]).into(),
+            read_errors(&["INSUFFICIENT_SCOPES"]).into(),
+            status_errors(&["FORBIDDEN"]).into(),
+            status_errors(&["UNPROCESSABLE", "NOT_FOUND"]).into(),
+            ReadError::NotFound {
+                endpoint: endpoint(),
+            }
+            .into(),
+            ReadError::Status {
+                endpoint: endpoint(),
+                status: 403,
+            }
+            .into(),
+            WriteError::NotFound {
+                endpoint: endpoint(),
+            }
+            .into(),
+            WriteError::Refused {
+                endpoint: endpoint(),
+            }
+            .into(),
+            WriteError::Status {
+                endpoint: endpoint(),
+                status: 422,
+            }
+            .into(),
+            WriteError::DuplicateName {
+                endpoint: endpoint(),
+            }
+            .into(),
+            WriteError::Exhausted(gave_up(Failure::Request)).into(),
+            CommentError::NotFound {
+                endpoint: endpoint(),
+            }
+            .into(),
+            CommentError::Status {
+                endpoint: endpoint(),
+                status: 403,
+            }
+            .into(),
+            StatusError::UnknownStatus { name: name() }.into(),
+            TokenError::OutsideLimit { name: name() }.into(),
+            RepoReadError::Inaccessible.into(),
+            GitHubTrackerError::AssigneesUnchanged { logins: Vec::new() },
+            GitHubTrackerError::Unsupported {
+                operation: "read_issue",
+            },
+        ];
+        for error in lasting {
+            assert!(!error.may_clear(), "{error:?}");
+        }
     }
 
     #[test]
