@@ -1,0 +1,149 @@
+[
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 359856778,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_kgDOFXL6ig",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    },
+    "commit_id": null,
+    "created_at": "2026-12-18T02:43:26Z",
+    "event": "review_requested",
+    "id": 39800058332,
+    "node_id": "RRE_lADOV2fQ7M8AAAABprV02s8AAAAJRESx3A",
+    "requested_reviewer": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "ada",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "review_requester": {
+      "gravatar_id": "",
+      "id": 359856778,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_kgDOFXL6ig",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    }
+  },
+  {
+    "author_association": "CONTRIBUTOR",
+    "commit_id": "eaa834c27f38c219cf7eb61f5e17959f7f2bdb4d",
+    "event": "reviewed",
+    "id": 6407884470,
+    "node_id": "PRR_kwDOV2fQ7M8AAAABffCOtg",
+    "state": "approved",
+    "submitted_at": "2026-12-18T09:23:57Z",
+    "updated_at": "2026-12-18T09:23:57Z",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "ada",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    }
+  },
+  {
+    "author_association": "CONTRIBUTOR",
+    "commit_id": "eaa834c27f38c219cf7eb61f5e17959f7f2bdb4d",
+    "event": "reviewed",
+    "id": 6409543192,
+    "node_id": "PRR_kwDOV2fQ7M8AAAABfgneGA",
+    "state": "dismissed",
+    "submitted_at": "2026-12-18T11:19:17Z",
+    "updated_at": "2026-12-18T11:36:41Z",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "ada",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    }
+  },
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 359856778,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_kgDOFXL6ig",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    },
+    "commit_id": null,
+    "created_at": "2026-12-18T11:36:41Z",
+    "dismissed_review": {
+      "dismissal_commit_id": "d3910c51c2900c7dc81631028b4e9545fa3b8f1a",
+      "dismissal_message": null,
+      "review_id": 6409543192,
+      "state": "approved"
+    },
+    "event": "review_dismissed",
+    "id": 39842124180,
+    "node_id": "RDE_lADOV2fQ7M8AAAABprV02s8AAAAJRsaRlA"
+  },
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 359856778,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_kgDOFXL6ig",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    },
+    "commit_id": null,
+    "created_at": "2026-12-18T19:14:30Z",
+    "event": "review_requested",
+    "id": 39887907886,
+    "node_id": "RRE_lADOV2fQ7M8AAAABprV02s8AAAAJSYEsLg",
+    "requested_reviewer": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "ada",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "review_requester": {
+      "gravatar_id": "",
+      "id": 359856778,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_kgDOFXL6ig",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    }
+  },
+  {
+    "author_association": "CONTRIBUTOR",
+    "commit_id": "541dff5932c42720f7ea5a2752f533ba756e4beb",
+    "event": "reviewed",
+    "id": 6416646485,
+    "node_id": "PRR_kwDOV2fQ7M8AAAABfnZBVQ",
+    "state": "approved",
+    "submitted_at": "2026-12-18T19:14:35Z",
+    "updated_at": "2026-12-18T19:14:35Z",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "ada",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    }
+  }
+]
