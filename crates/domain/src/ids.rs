@@ -133,6 +133,16 @@ id!(
     ResourceId(String)
 );
 id!(
+    /// An interaction, by its permanent record: a UUIDv7 that the plane mints when the interaction
+    /// opens, as its text. It names the interaction also after its job has gone.
+    InteractionId(String)
+);
+id!(
+    /// One request an attempt made of a person: a UUIDv7 that the plane mints with the first
+    /// interaction of the request, as its text.
+    AskId(String)
+);
+id!(
     /// A login provider, by the id the server config gives it.
     ProviderId(String)
 );
