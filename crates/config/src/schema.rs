@@ -13,8 +13,8 @@
 //! path.
 //!
 //! The stage settings sit under `pipeline`, which holds two kinds of key: the shared keys
-//! `agent`, `clear`, `reviewers`, `non_production`, `retries` and `deadmission_grace_seconds`,
-//! owned by no stage, and one block per [`Stage`], keyed by [`Stage::name`]. A block is
+//! `agent`, `clear`, `reviewers`, `non_production`, `experimental_folders`, `retries` and
+//! `deadmission_grace_seconds`, owned by no stage, and one block per [`Stage`], keyed by [`Stage::name`]. A block is
 //! a mapping or null, null reading as an empty block that is present. Each block allows `agent`,
 //! which falls back key by key to `pipeline.agent`, and the stage's own keys, which `block_keys`
 //! gives: `pipeline.design.store`, `pipeline.plan.approval`, `pipeline.gates.*`,
@@ -50,6 +50,11 @@
 //! The `pipeline.deadmission_grace_seconds` check is the loader's own too: a non-negative integer
 //! of seconds, the de-admission grace, [`DEFAULT_DEADMISSION_GRACE`] (600 seconds) when absent.
 //! Null, a negative number, a fraction, a string or a bool is refused at the key's path.
+//!
+//! The `pipeline.experimental_folders` check is the loader's own as well: a list of literal folders,
+//! empty when absent or null. An entry is refused when it is blank or listed twice, is absolute,
+//! ends in `/`, has an empty, `.` or `..` segment, holds a glob character or a backslash, or lies
+//! in `.mintswarm` or `.git`, so a change to the list itself is never inside a listed folder.
 //!
 //! The `tracker.kinds` check is the loader's own as well, and builds the [`Kinds`] an issue's kind
 //! is resolved through. `source` is `issue_types` or `labels`, `issue_types` when absent. Each of
@@ -303,6 +308,7 @@ pub struct RepoConfig {
     value: Value,
     plan_approval: PlanApproval,
     non_production: Vec<String>,
+    experimental_folders: Vec<String>,
     landing: Landing,
     dependency_review: DependencyReview,
     review_caps: ReviewCaps,
@@ -386,11 +392,12 @@ pub(crate) const TRACKER_KEYS: [&str; 10] = [
     "actions",
 ];
 /// The `pipeline` keys owned by no stage. No [`Stage`] is named after one of them.
-pub(crate) const SHARED_KEYS: [&str; 6] = [
+pub(crate) const SHARED_KEYS: [&str; 7] = [
     "agent",
     "clear",
     "reviewers",
     "non_production",
+    "experimental_folders",
     "retries",
     "deadmission_grace_seconds",
 ];
@@ -514,6 +521,10 @@ impl RepoConfig {
             None => NON_PRODUCTION.iter().map(|&glob| glob.to_owned()).collect(),
             Some(value) => string_list(value, &pipeline_path.key("non_production"))?,
         };
+        let experimental_folders = check_experimental_folders(
+            pipeline.get("experimental_folders"),
+            &pipeline_path.key("experimental_folders"),
+        )?;
         let landing = check_landing_at(
             block(Stage::Landing),
             &block_path(Stage::Landing),
@@ -549,6 +560,7 @@ impl RepoConfig {
             value,
             plan_approval,
             non_production,
+            experimental_folders,
             landing,
             dependency_review,
             review_caps,
@@ -610,6 +622,12 @@ impl RepoConfig {
     /// built-in globs when absent.
     pub fn non_production(&self) -> &[String] {
         &self.non_production
+    }
+
+    /// `pipeline.experimental_folders`, the folders whose code production never depends on and a
+    /// change wholly inside which needs no person's approval; empty when absent or null.
+    pub fn experimental_folders(&self) -> &[String] {
+        &self.experimental_folders
     }
 
     /// `pipeline.landing`.
@@ -896,6 +914,33 @@ fn optional_string_list(value: Option<&Value>, path: &Path) -> Result<Vec<String
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(value) => string_list(value, path),
     }
+}
+
+/// `pipeline.experimental_folders`: distinct literal folders from the top of the repository, each
+/// refused at the key for the reason it is not one.
+fn check_experimental_folders(value: Option<&Value>, path: &Path) -> Result<Vec<String>, Error> {
+    let folders = optional_string_list(value, path)?;
+    for (index, folder) in folders.iter().enumerate() {
+        let segments: Vec<&str> = folder.split('/').collect();
+        let problem = if folder.trim().is_empty() {
+            "holds a blank folder".to_owned()
+        } else if folders[..index].contains(folder) {
+            format!("lists {folder:?} twice")
+        } else if folder.contains(['*', '?', '[', ']', '{', '}', '!', '\\']) {
+            format!("holds {folder:?}, which is not a literal folder")
+        } else if segments.iter().any(|s| matches!(*s, "" | "." | "..")) {
+            format!(
+                "holds {folder:?}: a folder is relative, with no trailing \"/\" and no empty, \
+                 \".\" or \"..\" segment"
+            )
+        } else if matches!(segments[0], ".mintswarm" | ".git") {
+            format!("holds {folder:?}: {} is never experimental", segments[0])
+        } else {
+            continue;
+        };
+        return Err(Error::schema(path, problem));
+    }
+    Ok(folders)
 }
 
 /// A mapping with only the keys `scalars` (strings) and `lists` (string lists).
