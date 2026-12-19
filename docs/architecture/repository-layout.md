@@ -131,6 +131,7 @@ mintswarm/
 ├── tests/
 │   └── e2e/                # end-to-end system tests
 ├── xtask/                  # `cargo xtask` repository tasks
+├── experiments/            # experimental code, never depended on
 │
 ├── docs/
 │   ├── architecture/       # approved target architecture
@@ -210,7 +211,7 @@ Not in this repository: the commercial crates, the Node BFF and the deployment c
 - **Build tree:** all build output goes only under the git-ignored `build/` at the repository root, never next to sources: Cargo's under `build/target` (set in `.cargo/config.toml`), Vite's build and cache under `build/web/ui` and `build/cache/vite` (set in `web/apps/ui/vite.config.ts`), the generated TypeScript under `build/gen/es/` (written by `mcp/scripts/generate.mjs`), the console MCP's esbuild bundle under `build/mcp/console-mcp/`, its Vite cache under `build/cache/vite-console-mcp`, its session identity records under `build/console-mcp/sessions/` and its tests' roots and fake runner under `build/cache/console-mcp-test/`, the session plugin's session listener bundle under `build/mcp/session-plugin/` and its Vite cache under `build/cache/vite-session-plugin`, the job MCP's esbuild bundle under `build/mcp/job-mcp/` and its Vite cache under `build/cache/vite-job-mcp`, and the session MCP's esbuild bundle under `build/mcp/session-mcp/`, its Vite cache under `build/cache/vite-session-mcp` and its tests' fake runner under `build/cache/session-mcp-test/`. The session MCP keeps the runner daemon's record, log and lock under `build/session-mcp/`. The pinned inputs a runner build and its tests read also live there, fetched once per checkout and never by a build: the static onnxruntime under `build/ort` (`cargo xtask ort-fetch`, which `ORT_LIB_LOCATION` in `.cargo/config.toml` points at) and the embedding model files under `build/models` (`cargo xtask model-fetch`). `cargo xtask pack tooling` writes the tooling archive and its checksum under `build/dist/`, and `cargo xtask pack plugin` the plugin archive and its checksum. Dependency installs such as `node_modules/` are not build output.
 - **Docker:** every image builds from the repo root as context; `.dockerignore` keeps `build/` and `node_modules/` out. Runner images, when they come, go in `docker/runner/`.
 - **`defaults/` is data.** Prompts carry a template version that ends up in each `StageJob`.
-- **Spikes never land.** Experimental code lives on `exp/*` branches; its findings go to the spike's issue, and what they settle goes into these documents.
+- **Experimental code lands only in an experimental folder**, one that `pipeline.experimental_folders` lists, here `experiments/`. Production code never depends on it, which the `experimental-check` gate checks on every change, and a change wholly inside needs no person's approval. A spike that is thrown away stays on an `exp/*` branch; its findings go to the spike's issue, and what they settle goes into these documents.
 
 ## Decisions
 

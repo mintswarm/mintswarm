@@ -229,6 +229,7 @@ pub const HOMES: &[Home] = &[
     row("components.<name>.domain", R),
     row("shared", R),
     row("pipeline.non_production", R),
+    row("pipeline.experimental_folders", R),
     row("pipeline.gates.tests", R),
     row("pipeline.gates.run", R),
     row("pipeline.gates.run_all", R),
