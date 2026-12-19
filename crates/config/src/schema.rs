@@ -144,7 +144,7 @@ use serde_json::{Map, Value};
 
 use crate::activity::check_activity;
 use crate::cla::{Cla, check_contributions};
-use crate::homes::{DocumentKind, HomeError};
+use crate::homes::{DocumentKind, HomeError, refuse_homed_blocks};
 use crate::state::{check_options, check_state_section};
 use crate::{
     Action, ActionTable, ActionTrust, ActivityRule, Error, IntakeTrust, Path, People,
@@ -480,6 +480,7 @@ impl RepoConfig {
     ) -> Result<Self, Error> {
         let root = Path::root();
         let top = mapping(&value, &root)?;
+        refuse_homed_blocks(top)?;
         known(top, &root, &TOP_KEYS)?;
         let Tracker {
             trust,

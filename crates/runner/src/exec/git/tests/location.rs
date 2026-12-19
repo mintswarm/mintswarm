@@ -1,5 +1,6 @@
 //! The git location reader on scratch repositories: it refuses a location outside the tree of
-//! its repository before any store read, reads an in-tree path at a commit, and serves the
+//! its repository before any store read, reads an in-tree path at a commit, lists the regular
+//! files under a directory, and serves the
 //! project config loader, whose view of a transitional `config.yaml` is that file's config.
 
 use std::path::Path;
@@ -48,6 +49,15 @@ fn config_path() -> String {
 /// A scratch repository on `master` with `files` committed and the setup file for
 /// `acme/widgets` written in its work tree; its store and the commit.
 fn scratch(dir: &Path, files: &[(&str, &str)]) -> (GitStore, RevId) {
+    scratch_with_links(dir, files, &[])
+}
+
+/// [`scratch`] with `links` committed too, each a path and the target of the symbolic link there.
+fn scratch_with_links(
+    dir: &Path,
+    files: &[(&str, &str)],
+    links: &[(&str, &str)],
+) -> (GitStore, RevId) {
     let git = |args: &[&str]| {
         let mut command = fixture_command(None);
         command.current_dir(dir);
@@ -58,6 +68,10 @@ fn scratch(dir: &Path, files: &[(&str, &str)]) -> (GitStore, RevId) {
         let full = dir.join(path);
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
         std::fs::write(full, body).unwrap();
+        git(&["add", "--", path]);
+    }
+    for (path, target) in links {
+        std::os::unix::fs::symlink(target, dir.join(path)).unwrap();
         git(&["add", "--", path]);
     }
     git(&["commit", "-q", "-m", "base"]);
@@ -89,6 +103,56 @@ fn read(
     block_on(reader.read(location, commit, &RepoPath(path.as_bytes().to_vec())))
 }
 
+fn list(
+    reader: &GitLocationReader<'_>,
+    location: &Location,
+    commit: &RevId,
+    dir: &str,
+) -> Result<Vec<RepoPath>, RepoReadError> {
+    block_on(reader.list(location, commit, &RepoPath(dir.as_bytes().to_vec())))
+}
+
+#[test]
+fn a_directory_lists_its_regular_files_at_the_commit() {
+    let dir = TempDir::new().unwrap();
+    let (store, commit) = scratch_with_links(
+        dir.path(),
+        &[
+            ("permissions/implement/shell/b.yaml", "x"),
+            ("permissions/a.yaml", "x"),
+            ("permissions-old/c.yaml", "x"),
+        ],
+        &[
+            ("permissions/link.yaml", "a.yaml"),
+            ("permissions/review", "implement"),
+            ("linked", "permissions"),
+        ],
+    );
+    // A file that is not committed is not at the commit.
+    std::fs::write(dir.path().join("permissions/new.yaml"), "x").unwrap();
+    let record = record();
+    let reader = GitLocationReader::new(&store, &record.repositories()[0]);
+    let list = |at: &str| list(&reader, record.definitions(), &commit, at).unwrap();
+    let path = |text: &str| RepoPath(text.as_bytes().to_vec());
+    let under = [
+        path("permissions/a.yaml"),
+        path("permissions/implement/shell/b.yaml"),
+    ];
+    assert_eq!(list("permissions"), under);
+    let mut all = vec![path("permissions-old/c.yaml")];
+    all.extend(under);
+    assert_eq!(list(""), all);
+    // A missing directory, a file, a linked directory and one reached through a link.
+    for at in [
+        "absent",
+        "permissions/a.yaml",
+        "linked",
+        "permissions/review/shell",
+    ] {
+        assert!(list(at).is_empty(), "{at}");
+    }
+}
+
 #[test]
 fn a_location_outside_the_tree_is_refused_before_any_read() {
     let dir = TempDir::new().unwrap();
@@ -103,6 +167,11 @@ fn a_location_outside_the_tree_is_refused_before_any_read() {
     for location in [other_repository, other_ref] {
         assert_eq!(
             read(&reader, &location, &commit, &config_path()),
+            Err(RepoReadError::OutOfRepository),
+            "{location:?}"
+        );
+        assert_eq!(
+            list(&reader, &location, &commit, SETUP_LOCATION),
             Err(RepoReadError::OutOfRepository),
             "{location:?}"
         );

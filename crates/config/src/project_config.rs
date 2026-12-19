@@ -2,20 +2,22 @@
 //! documents from its definitions and settings locations at their pinned commits, through one
 //! [`LocationReader`], and checks them together.
 //!
-//! The documents are `definitions.yaml`, one `repositories/<repo-key>.yaml` per code repository
-//! and `settings.yaml`, and one `mappings/<mapping-name>.yaml` per mapping name the project's
-//! trackers name, all required; `trust.yaml` and one `repository-settings/<repo-key>.yaml` per
-//! code repository at the settings location, each optional, an absent one trusting no one; and
-//! the single files `stages.md`, `tenets.yaml` and `glossary.yaml`, then the stage files
-//! `stages/<stage>.md` ([`STAGE_FILES`](crate::STAGE_FILES)), at the definitions location, each
-//! optional. A mapping is read once, however many trackers name it. Every key is checked
-//! against its home ([`HOMES`](crate::HOMES)), component names must be unique across the
-//! repository files, and each repository's documents then go through the repository config's
-//! checks together, as one disjoint union, never an overlay. Intake trust is checked in
-//! `trust.yaml`, and the actions in `settings.yaml` `actions` and the repository settings
-//! documents, which name App roles. [`load_tracker_mapping`] reads and checks one tracker's
-//! mapping alone. [`load_formatters`] and [`document_formatters`] are the formatter-only entry
-//! points: they read and check `pipeline.gates.format` of its one home document alone.
+//! The documents are `definitions.yaml`, one `repositories/<repo-key>.yaml` per code repository and
+//! `settings.yaml`, and one `mappings/<mapping-name>.yaml` per mapping name the project's trackers
+//! name, all required; `trust.yaml` and one `repository-settings/<repo-key>.yaml` per code
+//! repository at the settings location, each optional, an absent one trusting no one; `ceiling.yaml`
+//! at the definitions location, optional too, an absent one being the open ceiling, and always read
+//! from its own file, beside a transitional `config.yaml` too; and the single files `stages.md`,
+//! `tenets.yaml` and `glossary.yaml`, then the stage files `stages/<stage>.md`
+//! ([`STAGE_FILES`](crate::STAGE_FILES)), at the definitions location, each optional. A mapping is
+//! read once, however many trackers name it. Every key is checked against its home
+//! ([`HOMES`](crate::HOMES)), component names must be unique across the repository files, and each
+//! repository's documents then go through the repository config's checks together, as one disjoint
+//! union, never an overlay. Intake trust is checked in `trust.yaml`, and the actions in
+//! `settings.yaml` `actions` and the repository settings documents, which name App roles.
+//! [`load_tracker_mapping`] reads and checks one tracker's mapping alone. [`load_formatters`] and
+//! [`document_formatters`] are the formatter-only entry points: they read and check
+//! `pipeline.gates.format` of its one home document alone.
 //!
 //! Once every check passes, the loader keeps one [`RepoView`] per code repository: that checked
 //! union, with the mapping of the repository's tracker merged under `tracker` and `tracker.kind`
@@ -42,6 +44,7 @@ use std::future::Future;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
+use mintswarm_domain::permissions::Ceiling;
 use mintswarm_domain::project::{AppRole, CodeRepository, Location, ProjectRecord, Tracker};
 use mintswarm_domain::role::roles;
 use mintswarm_domain::vcs::RepoPath;
@@ -63,7 +66,8 @@ use crate::schema::{
 };
 use crate::{Error, Formatter, IntakeTrust, Path, RepoConfig, RoleActionTable, parse_yaml};
 
-/// Reads a file at a commit of a location, without a clone.
+/// Reads a file, or lists the files under a directory, at a commit of a location, without a
+/// clone.
 pub trait LocationReader: Send + Sync {
     /// The bytes of the file at `path`, a path from the repository's root, in commit `commit` of
     /// `location`'s repository; `None` when there is no file there.
@@ -73,6 +77,26 @@ pub trait LocationReader: Send + Sync {
         commit: &RevId,
         path: &RepoPath,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send;
+
+    /// The regular files under the directory `dir`, at any depth, in commit `commit` of
+    /// `location`'s repository: sorted, each as a path from the repository's root, which
+    /// [`read`](LocationReader::read) takes. `dir` is a path from the repository's root too, and
+    /// an empty one is the whole commit.
+    ///
+    /// Symbolic links and submodules are left out, and a `dir` that is missing, or is a file,
+    /// lists nothing. On GitHub and git, a `dir` that is a symbolic link, or is reached through
+    /// one, lists nothing either; the working tree reader refuses it. The working tree reader also
+    /// leaves out nested repositories: every file under a directory below `dir` that holds a
+    /// `.git` entry, files the outer repository tracks included.
+    ///
+    /// An empty or short answer therefore does not prove that the repository has no other files
+    /// under `dir`.
+    fn list(
+        &self,
+        location: &Location,
+        commit: &RevId,
+        dir: &RepoPath,
+    ) -> impl Future<Output = Result<Vec<RepoPath>, RepoReadError>> + Send;
 }
 
 /// The commits a load reads each location at.
@@ -148,17 +172,17 @@ pub struct SingleFile {
     pub entry: Option<FileEntry>,
 }
 
-/// One of the optional documents at the settings location, `trust.yaml` or a repository settings
-/// document: present with its document, or absent.
+/// One of the optional documents, `trust.yaml` or a repository settings document at the settings
+/// location or `ceiling.yaml` at the definitions location: present with its document, or absent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OptionalDocument<T> {
-    /// The document's name under the settings location, such as `trust.yaml` or
-    /// `repository-settings/mintswarm.yaml`.
+    /// The document's name under its location, such as `trust.yaml`,
+    /// `repository-settings/mintswarm.yaml` or `ceiling.yaml`.
     pub name: String,
     /// The document's own path, from the repository's root, whether or not it is present; one
     /// split from `config.yaml` records that file's path in its source instead.
     pub path: RepoPath,
-    /// The document, or `None` when the settings commit holds none.
+    /// The document, or `None` when its location's commit holds none.
     pub document: Option<Document<T>>,
 }
 
@@ -197,6 +221,7 @@ pub struct ProjectConfig {
     actions: Result<RoleActionTable, ProjectConfigError>,
     repository_settings: Vec<(RepoKey, OptionalDocument<RepositorySettingsDocument>)>,
     repository_actions: Result<Vec<(RepoKey, RoleActionTable)>, ProjectConfigError>,
+    ceiling: OptionalDocument<Ceiling>,
     files: Vec<SingleFile>,
     views: Vec<(RepoKey, RepoView)>,
 }
@@ -302,6 +327,24 @@ impl ProjectConfig {
         &self,
     ) -> &[(RepoKey, OptionalDocument<RepositorySettingsDocument>)] {
         &self.repository_settings
+    }
+
+    /// The project's ceiling: the one `ceiling.yaml` holds, or the open ceiling when the file is
+    /// absent.
+    ///
+    /// Absent is what the reader takes as no file, which can include a path that is a directory,
+    /// a submodule or a symbolic link, and what a reader returns for a symbolic link is loaded as
+    /// a file's bytes are: the loader cannot tell these cases from a plain file or a missing one.
+    pub fn ceiling(&self) -> Ceiling {
+        match &self.ceiling.document {
+            Some(document) => document.typed.clone(),
+            None => Ceiling::open(),
+        }
+    }
+
+    /// `ceiling.yaml` with its name and path, present or absent.
+    pub fn ceiling_document(&self) -> &OptionalDocument<Ceiling> {
+        &self.ceiling
     }
 
     /// The single files, then the stage files, each present or absent.
@@ -593,16 +636,21 @@ impl<R: LocationReader> At<'_, R> {
 
 /// The YAML text `bytes` as a value, a null document reading as an empty mapping.
 fn parse_document(name: &str, bytes: &[u8]) -> Result<Value, ProjectConfigError> {
+    match parse_text(name, bytes)? {
+        Value::Null => Ok(Value::Object(Map::new())),
+        value => Ok(value),
+    }
+}
+
+/// The YAML text `bytes` as a value, a null document reading as null.
+fn parse_text(name: &str, bytes: &[u8]) -> Result<Value, ProjectConfigError> {
     let document_error = |error| ProjectConfigError::Document {
         document: name.to_owned(),
         error,
     };
     let text = std::str::from_utf8(bytes)
         .map_err(|_| document_error(Error::yaml(&Path::root(), "is not UTF-8 text")))?;
-    match parse_yaml(text).map_err(document_error)? {
-        Value::Null => Ok(Value::Object(Map::new())),
-        value => Ok(value),
-    }
+    parse_yaml(text).map_err(document_error)
 }
 
 /// A home check failure of `document`, as the loader reports it.
@@ -780,6 +828,23 @@ async fn read_definitions<R: LocationReader>(
             ))
         }
     }
+}
+
+/// `ceiling.yaml` of the definitions commit of `at`, parsed, or `None` when absent: read from its
+/// own file whichever [`DefinitionsShape`] the commit has. A null document stays null, which the
+/// home check refuses, so that a ceiling that lost its content is not read as an open one.
+async fn read_ceiling<R: LocationReader>(
+    at: &At<'_, R>,
+) -> Result<Option<Raw>, ProjectConfigError> {
+    let name = DocumentKind::Ceiling.template();
+    let (path, bytes) = at.read(name).await?;
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    Ok(Some(Raw {
+        value: parse_text(name, &bytes)?,
+        source: at.source(name, &path, &bytes),
+    }))
 }
 
 /// How a settings commit is read.
@@ -1059,8 +1124,9 @@ fn finish<T: DeserializeOwned>(raw: Raw) -> Result<Document<T>, ProjectConfigErr
 ///
 /// 1. reads `definitions.yaml`, every repository file, `settings.yaml` and the mapping each tracker
 ///    names, each required and each mapping once, in the order the record's trackers first name
-///    them, `trust.yaml` and each repository's `repository-settings/<repo-key>.yaml`, each
-///    optional, at its kind's pin under its location's path, then the single files and the stage
+///    them, `ceiling.yaml`, `trust.yaml` and each repository's
+///    `repository-settings/<repo-key>.yaml`, each optional, at its kind's pin under its location's
+///    path, `ceiling.yaml` always from its own file, then the single files and the stage
 ///    files, each optional; a kind whose project document is absent but whose location holds
 ///    `config.yaml` is split from it instead, every derived document recording `config.yaml`'s path
 ///    and sha256, which only a project with one repository and one tracker may do, and the settings
@@ -1068,7 +1134,8 @@ fn finish<T: DeserializeOwned>(raw: Raw) -> Result<Document<T>, ProjectConfigErr
 ///    with `apps`, a slug with no pair is refused, and without them actions that name a slug are
 ///    left unmapped, so that [`ProjectConfig::actions`] and [`ProjectConfig::repository_actions`]
 ///    fail naming it;
-/// 2. parses each as YAML, a null document reading as an empty mapping;
+/// 2. parses each as YAML, a null document reading as an empty mapping, except in `ceiling.yaml`,
+///    where it is refused;
 /// 3. refuses any key homed in another document, naming its home, and any key with no home;
 /// 4. checks the intake trust of `trust.yaml`, and each actions block, of `settings.yaml` and
 ///    of each repository settings document: an action in the wrong document is refused naming
@@ -1106,6 +1173,7 @@ pub async fn load_project_config<R: LocationReader>(
         commit: &pins.settings,
     };
     let (definitions, repositories) = read_definitions(&definitions_at, project).await?;
+    let ceiling = read_ceiling(&definitions_at).await?;
     let shape = settings_shape(&settings_at, project, apps).await?;
     let settings = shape.settings(&settings_at)?;
     let trust_name = DocumentKind::Trust.template();
@@ -1152,6 +1220,9 @@ pub async fn load_project_config<R: LocationReader>(
     check_document(&definitions, DocumentKind::Definitions)?;
     for repository in &repositories {
         check_document(repository, DocumentKind::Repository)?;
+    }
+    if let Some(ceiling) = &ceiling {
+        check_document(ceiling, DocumentKind::Ceiling)?;
     }
     check_document(&settings, DocumentKind::Settings)?;
     for (_, mapping) in &mappings {
@@ -1285,7 +1356,8 @@ pub async fn load_project_config<R: LocationReader>(
                 DocumentKind::Settings
                 | DocumentKind::Mapping
                 | DocumentKind::Trust
-                | DocumentKind::RepositorySettings => settings.source.name.clone(),
+                | DocumentKind::RepositorySettings
+                | DocumentKind::Ceiling => settings.source.name.clone(),
             };
             return Err(ProjectConfigError::Document { document, error });
         }
@@ -1318,6 +1390,7 @@ pub async fn load_project_config<R: LocationReader>(
         ));
     }
 
+    let ceiling_name = DocumentKind::Ceiling.template();
     let repository_keys = project
         .repositories()
         .iter()
@@ -1358,6 +1431,11 @@ pub async fn load_project_config<R: LocationReader>(
             })
             .collect::<Result<_, ProjectConfigError>>()?,
         repository_actions,
+        ceiling: OptionalDocument {
+            name: ceiling_name.to_owned(),
+            path: RepoPath(under(project.definitions(), ceiling_name).into_bytes()),
+            document: ceiling.map(finish).transpose()?,
+        },
         files,
         views,
     })

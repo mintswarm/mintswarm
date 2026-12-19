@@ -373,6 +373,21 @@ impl LocationReader for Reader {
             .get(&(location.repository.clone(), path))
             .cloned()))
     }
+
+    fn list(
+        &self,
+        location: &Location,
+        _commit: &RevId,
+        dir: &RepoPath,
+    ) -> impl Future<Output = Result<Vec<RepoPath>, RepoReadError>> + Send {
+        ready(Ok(self
+            .files
+            .keys()
+            .filter(|(repository, _)| *repository == location.repository)
+            .map(|(_, path)| RepoPath(path.as_bytes().to_vec()))
+            .filter(|path| path.is_inside(dir))
+            .collect()))
+    }
 }
 
 /// Runs a future that never waits.
@@ -384,6 +399,31 @@ fn block_on<F: Future>(future: F) -> F::Output {
             return output;
         }
     }
+}
+
+#[test]
+fn the_fake_lists_the_files_under_a_directory() {
+    let workspace = Workspace::new(DOGFOOD.as_bytes());
+    assert_eq!(workspace.run(false).code, 0);
+    let project = record(&workspace.setup_string());
+    let mut reader = Reader::default();
+    let location = Location {
+        path: "factory".to_owned(),
+        ..project.settings().clone()
+    };
+    for name in ["mappings/b.yaml", "mappings/a.yaml", "mappings-old/c.yaml"] {
+        reader.put(&location, name, b"x".to_vec());
+    }
+    let commit = RevId("1111111111111111111111111111111111111111".to_owned());
+    let path = |text: &str| RepoPath(text.as_bytes().to_vec());
+    let listed = block_on(reader.list(&location, &commit, &path("factory/mappings")));
+    assert_eq!(
+        listed,
+        Ok(vec![
+            path("factory/mappings/a.yaml"),
+            path("factory/mappings/b.yaml")
+        ])
+    );
 }
 
 #[test]

@@ -6,7 +6,7 @@
 //! none and writes nothing on an equal body, `--external` refuses a foreign marker before any
 //! request, and a record holding another marker posts as before without it; and the base-ref
 //! reader returns a file's text at the commit it is given,
-//! never the worktree's.
+//! never the worktree's, and lists the files under a directory at one.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -17,11 +17,14 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
+use mintswarm_config::LocationReader;
+use mintswarm_core::keeper_client::{KeeperClient, KeeperError, KeeperLocations};
 use mintswarm_core::mint::MintSource;
+use mintswarm_domain::hosting::{Host, RepoReadError};
 use mintswarm_domain::ids::RevId;
+use mintswarm_domain::project::Location;
 use mintswarm_domain::time::format_utc_seconds;
-use mintswarm_domain::vcs::RepoPath;
+use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_github::{RetryPolicy, STEER_MARKER};
 use mintswarm_server::comment::{self, FAILED, Marker, REFUSED};
@@ -808,4 +811,124 @@ async fn without_external_a_record_holding_another_marker_posts_as_before() {
     let posted = creates(&outcome.requests);
     assert_eq!(posted.len(), 1);
     assert_eq!(json(&posted[0].body), serde_json::json!({ "body": body }));
+}
+
+/// A trees answer holding `entries`, each a path, a mode, a type and a sha.
+fn tree(entries: &[(&str, &str, &str, &str)]) -> String {
+    let entries: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|(path, mode, kind, sha)| {
+            serde_json::json!({ "path": path, "mode": mode, "type": kind, "sha": sha })
+        })
+        .collect();
+    serde_json::json!({ "tree": entries, "truncated": false }).to_string()
+}
+
+#[tokio::test]
+async fn the_keeper_lists_the_files_under_a_directory_at_a_commit() {
+    const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const UNKNOWN: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const TREE: &str = "1111111111111111111111111111111111111111";
+    const BLOB: &str = "2222222222222222222222222222222222222222";
+    let home = Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    script_mint(&server, KEEPER_TOKEN);
+    let root = tree(&[
+        ("permissions", "040000", "tree", TREE),
+        ("permissions-old", "040000", "tree", BLOB),
+    ]);
+    server.reply(200, root.clone());
+    server.reply(
+        200,
+        tree(&[
+            ("implement", "040000", "tree", BLOB),
+            ("implement/shell/b.yaml", "100644", "blob", BLOB),
+            ("a.yaml", "100644", "blob", BLOB),
+            ("link.yaml", "120000", "blob", BLOB),
+        ]),
+    );
+    // A missing directory, then a commit GitHub does not show.
+    server.reply(200, root);
+    server.reply(404, r#"{"message": "Not Found"}"#);
+    server.reply(404, r#"{"message": "Not Found"}"#);
+
+    let keeper = KeeperClient::new(
+        "octo",
+        "widgets",
+        &source(&home, &server, 1),
+        |_: &str| None::<OsString>,
+        home.key_env(),
+    )
+    .expect("the keeper client");
+    let location = |repository: &str| Location {
+        host: Host::Github,
+        repository: repository.to_owned(),
+        git_ref: BranchName("main".to_owned()),
+        path: String::new(),
+        installation_id: None,
+    };
+    let path = |text: &str| RepoPath(text.as_bytes().to_vec());
+    let rev = |text: &str| RevId(text.to_owned());
+    let locations = KeeperLocations::new(&keeper);
+    let list = async |repository: &str, commit: &str, dir: &str| {
+        locations
+            .list(&location(repository), &rev(commit), &path(dir))
+            .await
+    };
+
+    // Refused before any request.
+    assert_eq!(
+        list("octo/gadgets", COMMIT, "permissions").await,
+        Err(RepoReadError::OutOfRepository)
+    );
+    assert_eq!(
+        list(REPO, "main", "permissions").await,
+        Err(RepoReadError::InvalidRev)
+    );
+    assert_eq!(
+        list(REPO, COMMIT, "permissions/").await,
+        Err(RepoReadError::InvalidPath)
+    );
+    assert!(server.requests().is_empty());
+
+    assert_eq!(
+        list("Octo/Widgets", COMMIT, "permissions").await,
+        Ok(vec![
+            path("permissions/a.yaml"),
+            path("permissions/implement/shell/b.yaml")
+        ])
+    );
+    assert_eq!(list(REPO, COMMIT, "absent").await, Ok(Vec::new()));
+    assert_eq!(
+        list(REPO, UNKNOWN, "permissions").await,
+        Err(RepoReadError::Unexpected)
+    );
+    let error = locations.into_error().expect("the keeper error is kept");
+    assert!(
+        matches!(&error, KeeperError::UnknownCommit { rev } if rev.0 == UNKNOWN),
+        "{error:?}"
+    );
+
+    let requests = server.requests();
+    let minted = mints(&requests);
+    assert_eq!(minted.len(), 1, "one read token for every listing");
+    assert_eq!(
+        json(&minted[0].body)["permissions"],
+        serde_json::json!({"contents": "read", "metadata": "read"})
+    );
+    let reads: Vec<&str> = requests[2..]
+        .iter()
+        .map(|request| request.path.as_str())
+        .collect();
+    assert_eq!(
+        reads,
+        [
+            format!("/repos/octo/widgets/git/trees/{COMMIT}"),
+            format!("/repos/octo/widgets/git/trees/{TREE}?recursive=1"),
+            format!("/repos/octo/widgets/git/trees/{COMMIT}"),
+            format!("/repos/octo/widgets/git/trees/{UNKNOWN}"),
+            format!("/repos/octo/widgets/commits/{UNKNOWN}"),
+        ]
+    );
 }

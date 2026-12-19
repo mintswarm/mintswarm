@@ -46,10 +46,10 @@ use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
 /// The rows a pinned item stores: the definitions and settings rows the fixture
-/// serves (4 + 2 + 3) plus one per stage file, so a new stage needs no edit here. It counts an
+/// serves (4 + 3 + 3) plus one per stage file, so a new stage needs no edit here. It counts an
 /// item without pipeline definitions: each pipeline document, and each referenced file without a
 /// row of its own, adds one.
-const PINNED_ROWS: i64 = (4 + 2 + 3 + STAGE_FILES.len()) as i64;
+const PINNED_ROWS: i64 = (4 + 3 + 3 + STAGE_FILES.len()) as i64;
 
 const PROJECT: &str = "p";
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

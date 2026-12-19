@@ -8,7 +8,12 @@
 //! any other document is refused with an error naming its home ([`check_homes`]), and today's
 //! single `config.yaml` is split into the documents through the same table ([`split`]). The keys
 //! of [`RECORD_HOMES`] are homed in the project record, outside every document, and are refused
-//! in each.
+//! in each. A tree home ([`TREE_HOMES`]) is a directory of files at a location, a home outside
+//! every document too: its key is refused in each.
+//!
+//! The keys `ceiling` and `permissions` at the root of a document are refused whatever they
+//! hold, a null or empty block included, with an error naming their home: the file
+//! `ceiling.yaml`, which holds its keys at its own root, and the permission tree.
 //!
 //! A row's pattern is a key path whose segments are keys, `<name>` for any component name or
 //! `<stage>` for any [`Stage::name`](crate::Stage::name). A key at a row's path is a home leaf:
@@ -97,23 +102,28 @@ pub enum DocumentKind {
     /// `repository-settings/<repo-key>.yaml`: one code repository's factory settings, the
     /// actions that act on it. It is apart from the repository file, which holds definitions.
     RepositorySettings,
+    /// `ceiling.yaml`: the project's ceiling, the hard limit on its agents, a factory definition.
+    Ceiling,
 }
 
 impl DocumentKind {
-    /// Every document kind, in the order the loader reads them.
-    pub const ALL: [DocumentKind; 6] = [
+    /// Every document kind.
+    pub const ALL: [DocumentKind; 7] = [
         DocumentKind::Definitions,
         DocumentKind::Repository,
         DocumentKind::Settings,
         DocumentKind::Mapping,
         DocumentKind::Trust,
         DocumentKind::RepositorySettings,
+        DocumentKind::Ceiling,
     ];
 
     /// The kind of location the document is kept at.
     pub fn location_kind(self) -> LocationKind {
         match self {
-            DocumentKind::Definitions | DocumentKind::Repository => LocationKind::Definitions,
+            DocumentKind::Definitions | DocumentKind::Repository | DocumentKind::Ceiling => {
+                LocationKind::Definitions
+            }
             DocumentKind::Settings
             | DocumentKind::Mapping
             | DocumentKind::Trust
@@ -124,9 +134,10 @@ impl DocumentKind {
     /// What the document is about.
     pub fn scope(self) -> Scope {
         match self {
-            DocumentKind::Definitions | DocumentKind::Settings | DocumentKind::Trust => {
-                Scope::Project
-            }
+            DocumentKind::Definitions
+            | DocumentKind::Settings
+            | DocumentKind::Trust
+            | DocumentKind::Ceiling => Scope::Project,
             DocumentKind::Repository | DocumentKind::RepositorySettings => Scope::Repository,
             DocumentKind::Mapping => Scope::Mapping,
         }
@@ -142,18 +153,21 @@ impl DocumentKind {
             DocumentKind::Mapping => "mappings/<mapping-name>.yaml",
             DocumentKind::Trust => "trust.yaml",
             DocumentKind::RepositorySettings => "repository-settings/<repo-key>.yaml",
+            DocumentKind::Ceiling => "ceiling.yaml",
         }
     }
 
     /// The keys a document's home paths start with, which the document leaves out: `tracker`
     /// for a tracker mapping, whose sections sit at its root, for `trust.yaml`, whose `ingest` is
     /// `tracker.ingest`, and for a repository settings document, whose `actions` is
-    /// `tracker.actions`; none for the other documents.
+    /// `tracker.actions`; `ceiling` for `ceiling.yaml`, whose `deny` is `ceiling.deny`; none for
+    /// the other documents.
     pub fn prefix(self) -> &'static [&'static str] {
         match self {
             DocumentKind::Mapping | DocumentKind::Trust | DocumentKind::RepositorySettings => {
                 &["tracker"]
             }
+            DocumentKind::Ceiling => &["ceiling"],
             DocumentKind::Definitions | DocumentKind::Repository | DocumentKind::Settings => &[],
         }
     }
@@ -216,8 +230,8 @@ const fn row(pattern: &'static str, document: DocumentKind) -> Home {
 }
 
 use DocumentKind::{
-    Definitions as D, Mapping as M, Repository as R, RepositorySettings as RS, Settings as S,
-    Trust as T,
+    Ceiling as C, Definitions as D, Mapping as M, Repository as R, RepositorySettings as RS,
+    Settings as S, Trust as T,
 };
 
 /// The home table: every key path the documents may hold, with its document.
@@ -272,7 +286,30 @@ pub const HOMES: &[Home] = &[
     row("tracker.decomp_verdict", M),
     row("tracker.short_title", M),
     row("tracker.fields", M),
+    row("ceiling.version", C),
+    row("ceiling.capabilities", C),
+    row("ceiling.deny", C),
+    row("ceiling.credentials", C),
+    row("ceiling.network", C),
 ];
+
+/// One tree home: a directory of files at a location, outside every document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeHome {
+    /// The key refused in every document, which is also the directory's name.
+    pub key: &'static str,
+    /// The kind of location the directory is at.
+    pub location: LocationKind,
+    /// The files' path under the location's path, with a `<…>` for each free segment.
+    pub template: &'static str,
+}
+
+/// The tree homes: the permission tree, whose files are the project's permission grants.
+pub const TREE_HOMES: &[TreeHome] = &[TreeHome {
+    key: "permissions",
+    location: LocationKind::Settings,
+    template: "permissions/<agent>/<capability>/<name>.yaml",
+}];
 
 /// The key paths homed in the project record, outside every document: refused in each.
 pub const RECORD_HOMES: &[&str] = &["tracker.kind"];
@@ -415,6 +452,39 @@ pub(crate) fn record_text(found: &str, key: &str) -> String {
         "{found}: {key} is part of the project record: its home is the project record, not a \
          document"
     )
+}
+
+/// Refuses a `ceiling` key, then the key of a tree home ([`TREE_HOMES`]), at the root `root` of a
+/// document, whatever it holds: null, an empty block and a block with unknown keys too. The
+/// error is at the key and names its home.
+pub(crate) fn refuse_homed_blocks(root: &Map<String, Value>) -> Result<(), Error> {
+    let ceiling = DocumentKind::Ceiling;
+    for key in ceiling.prefix() {
+        if root.contains_key(*key) {
+            let location = ceiling.location_kind();
+            return Err(Error::schema(
+                &Path::root().key(key),
+                format!(
+                    "a {noun} whose home is {ceiling} at {location}, at that file's root",
+                    noun = location.noun(),
+                ),
+            ));
+        }
+    }
+    for tree in TREE_HOMES {
+        if root.contains_key(tree.key) {
+            return Err(Error::schema(
+                &Path::root().key(tree.key),
+                format!(
+                    "a {noun} whose home is the files {template} at {location}",
+                    noun = tree.location.noun(),
+                    template = tree.template,
+                    location = tree.location,
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `path`, a `config.yaml` key path, as written in `document`: without its prefix.
@@ -617,6 +687,9 @@ fn first_action(value: &Value) -> Option<(&str, Action)> {
 ///
 /// An actions block outside its document names, when its first key is an action, that action's
 /// home ([`Action::home`]) at `actions.<name>`, and otherwise the block's own home at `actions`.
+///
+/// A `ceiling` or `permissions` key at the document's root is refused before any other, in
+/// `ceiling.yaml` too and whatever it holds, as [`HomeError::Schema`] at the key, naming its home.
 pub fn check_homes(value: &Value, document: DocumentKind) -> Result<(), HomeError> {
     struct Check(DocumentKind);
     impl Check {
@@ -691,6 +764,7 @@ pub fn check_homes(value: &Value, document: DocumentKind) -> Result<(), HomeErro
             }
         }
     }
+    refuse_homed_blocks(root_mapping(value)?).map_err(HomeError::Schema)?;
     walk_document(value, document, &mut Check(document))
 }
 
@@ -772,7 +846,8 @@ pub struct UnmappedApp {
 impl SplitDocuments {
     /// The document of kind `kind`: `settings.yaml` with the project actions in it when they
     /// are mapped, and the repository settings document only when they are; `None` for that
-    /// document otherwise.
+    /// document otherwise. `None` for `ceiling.yaml`: the split refuses a `ceiling` block, so no
+    /// ceiling comes from one.
     pub fn document(&self, kind: DocumentKind) -> Option<Value> {
         match kind {
             DocumentKind::Definitions => Some(self.definitions.clone()),
@@ -798,6 +873,7 @@ impl SplitDocuments {
                 .as_ref()
                 .ok()
                 .map(|actions| actions.repository_settings.clone()),
+            DocumentKind::Ceiling => None,
         }
     }
 }
@@ -808,7 +884,8 @@ impl SplitDocuments {
 /// Keys homed in the project record ([`RECORD_HOMES`]) go to no document, nor do null and empty
 /// blocks at the fixed-name levels. A key with no home of its own is refused as `unknown key` at
 /// its path, even one that has a home under `tracker`, and so is a root `actions`, whose home
-/// is `settings.yaml`, not `config.yaml`.
+/// is `settings.yaml`, not `config.yaml`. A root `ceiling` or `permissions` is refused before
+/// anything is split, whatever it holds, as [`HomeError::Schema`] naming its home.
 ///
 /// A present `tracker.actions` is checked as `config.yaml` checks it, with or without `pairs`,
 /// a failure being [`HomeError::Schema`]. Its rows are then divided by [`Action::home`] between
@@ -822,7 +899,7 @@ pub fn split(
 ) -> Result<SplitDocuments, HomeError> {
     #[derive(Default)]
     struct Split {
-        documents: [Map<String, Value>; 6],
+        documents: [Map<String, Value>; 7],
     }
     impl Split {
         fn of(&mut self, document: DocumentKind) -> &mut Map<String, Value> {
@@ -882,7 +959,9 @@ pub fn split(
         }
     }
     let mut split = Split::default();
-    walk(root_mapping(value)?, &[], 0, &mut split)?;
+    let root = root_mapping(value)?;
+    refuse_homed_blocks(root).map_err(HomeError::Schema)?;
+    walk(root, &[], 0, &mut split)?;
     let [
         definitions,
         repository,
@@ -890,6 +969,7 @@ pub fn split(
         mapping,
         trust,
         mut repository_settings,
+        _, // `ceiling.yaml`, whose keys were refused above.
     ] = split.documents;
     let actions = match repository_settings.remove("actions") {
         None => Ok(SplitActions {
