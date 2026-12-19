@@ -3,8 +3,9 @@
 //! [`Policy::from_config`] reads the policy from the repository config at the base: the threshold
 //! of the [`KNOB`] approval knob, `approval.landing`, which must be in `judged` mode, and the
 //! waived floor rules, the waived hard triggers and the protected path globs of
-//! `pipeline.landing`. A missing knob, a knob in another mode or no protected path is a
-//! [`PolicyError`], so a missing or weakened policy never reads as leave to approve.
+//! `pipeline.landing`, and the folders of `pipeline.experimental_folders`. A missing knob, a knob
+//! in another mode or no protected path is a [`PolicyError`], so a missing or weakened policy
+//! never reads as leave to approve.
 //!
 //! [`check_record`] checks a landing decision record, as [`parse_record`] reads it, against the
 //! pull request, its head and the policy; [`check_files`] checks the changed files. Each returns
@@ -22,6 +23,15 @@
 //!
 //! Protected globs are matched with the plan floor's glob semantics
 //! ([`mintswarm_rules::glob::matching`]).
+//!
+//! # The experimental exemption
+//!
+//! A pull request whose every changed path lies in an experimental folder ([`only_experimental`])
+//! needs no person's approval. For it [`check_record`] ignores the judgement, an unusable one
+//! included, and every floor rule but [`EXEMPT_FLOOR_RULES`]: the floor layer must be usable, and
+//! each of those rules evaluated ([`Reason::FloorFailed`]) without an unwaived hit
+//! ([`Reason::FloorHit`]). The record's tool, version, pull request and head, and the changed
+//! files, are checked as for any other.
 
 use mintswarm_config::{Mode, RepoConfig};
 use mintswarm_domain::ids::{PrNumber, RevId};
@@ -34,6 +44,9 @@ use crate::keeper::checks::{Reason, Refusal};
 /// The approval knob the judged landing reads: `approval.landing`.
 pub const KNOB: &str = "landing";
 
+/// The landing floor rules that still count for a change in experimental folders only.
+pub const EXEMPT_FLOOR_RULES: [&str; 4] = ["checks", "review", "steers", "review-requests"];
+
 /// The judged landing policy, as the base config gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
@@ -45,6 +58,8 @@ pub struct Policy {
     pub waived_hard_triggers: Vec<String>,
     /// Globs over the files it never approves a change to.
     pub protected_paths: Vec<String>,
+    /// The folders a change wholly inside which takes the experimental exemption.
+    pub experimental_folders: Vec<String>,
 }
 
 /// Why the base config gives no usable judged landing policy.
@@ -89,11 +104,19 @@ impl Policy {
             waived_floor_rules: landing.waived_floor_rules.clone(),
             waived_hard_triggers: landing.waived_hard_triggers.clone(),
             protected_paths: landing.protected_paths.clone(),
+            experimental_folders: config.experimental_folders().to_vec(),
         })
     }
 
-    /// The policy as the keeper's review and steer name it.
-    pub fn name(&self) -> String {
+    /// The policy as the keeper's review and steer name it, with the experimental exemption when
+    /// the change is `exempt`.
+    pub fn name(&self, exempt: bool) -> String {
+        if exempt {
+            return format!(
+                "the experimental exemption of the judged landing policy approval.{KNOB}: every \
+                 changed path lies in an experimental folder"
+            );
+        }
         format!(
             "the judged landing policy approval.{KNOB} (threshold {})",
             self.threshold
@@ -106,6 +129,23 @@ fn refusal(reason: Reason, detail: impl Into<String>) -> Refusal {
         reason,
         detail: detail.into(),
     }
+}
+
+/// Whether `paths` holds at least one path and each lies strictly under one of `folders`,
+/// compared by segment and by case. A path with an empty, `.` or `..` segment lies under none.
+pub fn only_experimental<'p>(folders: &[String], paths: impl IntoIterator<Item = &'p str>) -> bool {
+    let inside = |path: &str| {
+        let plain = path
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."));
+        plain
+            && folders.iter().any(|folder| {
+                path.strip_prefix(folder.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+    };
+    let mut paths = paths.into_iter().peekable();
+    paths.peek().is_some() && paths.all(inside)
 }
 
 /// The landing decision record in `body`, or why it does not read as one: a refusal of
@@ -126,12 +166,14 @@ pub fn parse_record(body: &str) -> Result<LandingDecisionRecord, Refusal> {
     })
 }
 
-/// The refusals of `record` for pull request `pr` at `sha` under `policy`.
+/// The refusals of `record` for pull request `pr` at `sha` under `policy`, with the experimental
+/// exemption when the change is `exempt`.
 pub fn check_record(
     record: &LandingDecisionRecord,
     pr: &PrNumber,
     sha: &RevId,
     policy: &Policy,
+    exempt: bool,
 ) -> Vec<Refusal> {
     let mut refusals = Vec::new();
     if record.tool != LandingDecisionRecord::TOOL
@@ -166,13 +208,21 @@ pub fn check_record(
             ),
         ));
     }
-    check_floor(record, policy, &mut refusals);
-    check_judgement(record, policy, &mut refusals);
+    check_floor(record, policy, exempt, &mut refusals);
+    if !exempt {
+        check_judgement(record, policy, &mut refusals);
+    }
     refusals
 }
 
-/// The floor layer: usable, every rule evaluated, at least one rule, and no unwaived hit.
-fn check_floor(record: &LandingDecisionRecord, policy: &Policy, refusals: &mut Vec<Refusal>) {
+/// The floor layer: usable, every rule evaluated, at least one rule, and no unwaived hit. For an
+/// `exempt` change only [`EXEMPT_FLOOR_RULES`] count, and each must have a result.
+fn check_floor(
+    record: &LandingDecisionRecord,
+    policy: &Policy,
+    exempt: bool,
+    refusals: &mut Vec<Refusal>,
+) {
     let floor = &record.layers.floor;
     if floor.status != LayerStatus::Usable {
         refusals.push(refusal(
@@ -181,12 +231,24 @@ fn check_floor(record: &LandingDecisionRecord, policy: &Policy, refusals: &mut V
         ));
         return;
     }
-    if !floor.not_evaluated.is_empty() {
+    let not_evaluated: Vec<&str> = if exempt {
+        let evaluated = |name: &str| {
+            !floor.not_evaluated.iter().any(|rule| rule == name)
+                && floor.rules.iter().any(|rule| rule.rule == name)
+        };
+        EXEMPT_FLOOR_RULES
+            .into_iter()
+            .filter(|name| !evaluated(name))
+            .collect()
+    } else {
+        floor.not_evaluated.iter().map(String::as_str).collect()
+    };
+    if !not_evaluated.is_empty() {
         refusals.push(refusal(
             Reason::FloorFailed,
             format!(
                 "landing floor rules not evaluated: {}",
-                floor.not_evaluated.join(", ")
+                not_evaluated.join(", ")
             ),
         ));
     }
@@ -201,6 +263,7 @@ fn check_floor(record: &LandingDecisionRecord, policy: &Policy, refusals: &mut V
         .iter()
         .filter(|rule| rule.result == Verdict::Hit)
         .map(|rule| rule.rule.as_str())
+        .filter(|rule| !exempt || EXEMPT_FLOOR_RULES.contains(rule))
         .filter(|rule| {
             !policy
                 .waived_floor_rules
@@ -299,7 +362,7 @@ pub fn check_files(files: &[ChangedFile], policy: &Policy) -> Vec<Refusal> {
 mod tests {
     use mintswarm_domain::tracker::ChangedFile;
 
-    use super::protected_hits;
+    use super::{only_experimental, protected_hits};
 
     /// The `PROTECTED` entries of the retired landing check of `preconditions.py`, each with the
     /// glob that replaced it in `pipeline.landing.protected_paths`: an entry ending in `/`
@@ -439,6 +502,30 @@ mod tests {
                 assert_eq!(protected_hits(&into, &globs), [path.as_str()], "{path} in");
             }
         }
+    }
+
+    #[test]
+    fn only_experimental_needs_every_path_strictly_inside_a_folder() {
+        let folders = ["lab".to_owned(), "web/lab".to_owned()];
+        let only = |paths: &[&str]| only_experimental(&folders, paths.iter().copied());
+        assert!(only(&["lab/x"]));
+        assert!(only(&["lab/a/b.rs", "web/lab/x"]));
+        for paths in [
+            &[][..],
+            &["lab"],
+            &["lab/"],
+            &["lab2/x"],
+            &["Lab/x"],
+            &["web/x"],
+            &["a/lab/x"],
+            &["lab/../crates/x"],
+            &["lab/./x"],
+            &["lab/x", "crates/x"],
+            &["crates/x", "lab/x"],
+        ] {
+            assert!(!only(paths), "{paths:?}");
+        }
+        assert!(!only_experimental(&[], ["lab/x"]));
     }
 
     #[test]
