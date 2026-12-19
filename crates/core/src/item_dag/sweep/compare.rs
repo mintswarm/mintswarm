@@ -15,9 +15,8 @@
 //!   the row's answer, so a refused read never looks like a change. An open issue with no row gets
 //!   nothing and is counted, and a closed one gets its `reconcile`, which reads the setter.
 //! - **Open and trusted only.** [`Rule::Decides`] to [`Rule::Approval`] and [`Rule::Updated`]
-//!   apply to trusted issues, since an
-//!   evaluation skips every other one, and only in a project with `tracker.state`. Without it an
-//!   issue gets the `reconcile` alone in place of the pair.
+//!   apply to trusted issues, since an evaluation skips every other one, and only in a project
+//!   with `tracker.state`. Without it an issue gets the `reconcile` alone in place of the pair.
 //! - **The value** is read as the approvals evaluation reads it: an unset one is `none`, and the
 //!   labels pair `awaiting approval` and `plan approved` is `plan approved`. An unconfigured
 //!   value and any other label conflict ask for nothing, since both evaluators only stop at them.
@@ -354,9 +353,9 @@ impl Batch<'_> {
     }
 
     /// `reconcile`'s judgement of `listed`, whose row is `row` and whose intake trust answer is
-    /// `trusted`. The author of a parent with no
-    /// full row comes from the parent's own entry; without one, the row's owner stands while
-    /// the parent is the row's, and otherwise nothing can be judged: `None`.
+    /// `trusted`. The author of a parent with no full row comes from the parent's own entry;
+    /// without one, the row's owner stands while the parent is the row's, and otherwise nothing
+    /// can be judged: `None`.
     fn judged(
         &self,
         listed: &ListedIssue,

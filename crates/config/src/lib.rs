@@ -107,7 +107,7 @@ pub use state::{
 };
 pub use trust::{
     Action, ActionTable, ActionTrust, Eligibility, IntakeTrust, People, RoleActionTable,
-    RoleActionTrust, Trust, TrustMatch, TrustPermission,
+    RoleActionTrust, Trust, TrustPermission,
 };
 pub use yaml::parse_yaml;
 

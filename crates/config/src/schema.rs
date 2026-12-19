@@ -4,10 +4,9 @@
 //! validate are checked as they check them, one check for each of theirs:
 //! `plan-approval/floor.py` `validate_config`, `landing/floor.py` `validate_landing`,
 //! `dependencies/new-packages.py` `review_mode`, `report-gates.py` `resolve`,
-//! `readiness/check.py` `review_config`, `readiness/check.py` `trusted_ingest` for
-//! `tracker.ingest.match`, and `github/msw-state.py` `settings`, which covers `tracker.state`,
-//! `tracker.plan_verdict`, `tracker.decomp_verdict` and `tracker.short_title`. A change to any of
-//! those, or to the config's keys, changes this module in the same change. The
+//! `readiness/check.py` `review_config`, and `github/msw-state.py` `settings`, which covers
+//! `tracker.state`, `tracker.plan_verdict`, `tracker.decomp_verdict` and `tracker.short_title`. A
+//! change to any of those, or to the config's keys, changes this module in the same change. The
 //! `tracker.state.options` check is `state.rs` `check_options`, and the shared cases in
 //! `tests/conformance/tracker-state.json` hold it and `settings` to the same outcome and key
 //! path.
@@ -36,9 +35,6 @@
 //! - a `field_id` under `tracker.state`, `tracker.plan_verdict`, `tracker.decomp_verdict` or
 //!   `tracker.short_title`, which `msw-state.py` ignores: field ids are resolved per account and
 //!   are not configuration.
-//!
-//! It is looser in one place: a missing `tracker.ingest.match` reads as `any`, where
-//! `trusted_ingest` reports it as not any or all.
 //!
 //! The `pipeline.gates.format` check is the loader's own: no dogfood tool checks it.
 //!
@@ -148,8 +144,8 @@ use crate::homes::{DocumentKind, HomeError, refuse_homed_blocks};
 use crate::state::{check_options, check_state_section};
 use crate::{
     Action, ActionTable, ActionTrust, ActivityRule, Error, IntakeTrust, Path, People,
-    RoleActionTable, RoleActionTrust, Stage, StateSettings, StatusMode, Trust, TrustMatch,
-    TrustPermission, parse_yaml, shlex_split,
+    RoleActionTable, RoleActionTrust, Stage, StateSettings, StatusMode, Trust, TrustPermission,
+    parse_yaml, shlex_split,
 };
 
 /// `pipeline.gates.summary`: whether an agent summarises gate failures.
@@ -1200,7 +1196,8 @@ fn kind_entry(
     Ok(Some(string(name, &name_path)?.to_owned()))
 }
 
-/// An ingest block, built into an [`IntakeTrust`]. A missing `match` reads as `any`.
+/// An ingest block, built into an [`IntakeTrust`]. A `match` key is accepted and not read, so a
+/// config that still holds one loads.
 /// `trusted.permission` is allowed only when `permission` is true, and then reads as `write`
 /// when absent; otherwise it is an unknown key, and the result's permission is `write` too.
 fn check_ingest_at(value: &Value, path: &Path, permission: bool) -> Result<IntakeTrust, Error> {
@@ -1242,20 +1239,6 @@ fn check_ingest_at(value: &Value, path: &Path, permission: bool) -> Result<Intak
             };
         }
     }
-    if let Some(value) = map.get("match") {
-        let found = value
-            .as_str()
-            .and_then(|name| TrustMatch::NAMES.iter().find(|(known, _)| *known == name));
-        trust.r#match = match found {
-            Some((_, found)) => *found,
-            None => {
-                return Err(Error::schema(
-                    &path.key("match"),
-                    format!("must be any or all, not {value}"),
-                ));
-            }
-        };
-    }
     Ok(trust)
 }
 
@@ -1265,7 +1248,6 @@ impl IntakeTrust {
         Trust {
             labels: self.labels,
             authors: self.authors,
-            r#match: self.r#match,
             ..Trust::default()
         }
     }

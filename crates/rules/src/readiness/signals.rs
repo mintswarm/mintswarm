@@ -6,13 +6,13 @@
 //! `landing-config` to [`check_landing`], `report-formats` to [`check_report`], `review-config`
 //! to [`check_review`] and `trusted-ingest` to [`check_ingest`]. A failing check's error becomes
 //! one reason, `<path>: <message>` and the consequence. trusted-ingest and plan-approval-config
-//! then add readiness's own conditions: no trusted label and no trusted author, empty strings
-//! dropped, or one empty list under `match: all`; and `components` not a non-empty mapping.
+//! then add readiness's own conditions: no trusted label, empty strings dropped; and
+//! `components` not a non-empty mapping.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_config::{
-    TrustMatch, check_ingest, check_landing, check_plan_approval, check_report, check_review,
+    check_ingest, check_landing, check_plan_approval, check_report, check_review,
 };
 use serde_json::{Map, Value};
 
@@ -144,20 +144,11 @@ fn trusted_ingest(context: &Context<'_>) -> Vec<String> {
         Ok(trust) => trust,
         Err(error) => return vec![format!("{error}, so no issue is trusted to start a job")],
     };
-    let labels = trust.labels.iter().any(|label| !label.is_empty());
-    let authors = trust.authors.iter().any(|author| !author.0.is_empty());
-    if !labels && !authors {
+    if trust.labels.iter().all(String::is_empty) {
         return vec![
-            "tracker.ingest.trusted lists no labels and no authors, so no issue is trusted to \
-             start a job"
+            "tracker.ingest.trusted lists no labels, so no issue is trusted to start a job"
                 .to_owned(),
         ];
-    }
-    if trust.r#match == TrustMatch::All && !(labels && authors) {
-        let empty = if labels { "authors" } else { "labels" };
-        return vec![format!(
-            "tracker.ingest.match is all but trusted.{empty} is empty, so no issue is trusted"
-        )];
     }
     Vec::new()
 }

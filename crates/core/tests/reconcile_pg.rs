@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, StateOption, StateSettings, StatusMode, Trust, TrustMatch};
+use mintswarm_config::{ActionTable, StateOption, StateSettings, StatusMode, Trust};
 use mintswarm_core::executor::priority_read::plan_priority_read;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::replan::Replan;
@@ -86,19 +86,18 @@ fn login(name: &str) -> Login {
     Login(name.to_owned())
 }
 
-fn trust(r#match: TrustMatch) -> Trust {
+fn trust() -> Trust {
     Trust {
         labels: vec![TRUSTED_LABEL.to_owned()],
         authors: vec![login(MAINTAINER)],
-        r#match,
         ..Trust::default()
     }
     .with_own(vec![login(KEEPER), login(BEE)])
 }
 
-fn settings(r#match: TrustMatch, kinds: Kinds) -> AdmissionSettings {
+fn settings(kinds: Kinds) -> AdmissionSettings {
     AdmissionSettings {
-        trust: trust(r#match),
+        trust: trust(),
         kinds,
         grace: Duration::from_secs(600),
         state: None,
@@ -205,19 +204,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        Self::with_match(TrustMatch::Any).await
-    }
-
-    async fn with_match(r#match: TrustMatch) -> Self {
-        Self::with(r#match, Kinds::issue_types([])).await
+        Self::with_kinds(Kinds::issue_types([])).await
     }
 
     /// A fixture whose loaded settings read the kinds as `kinds`.
     async fn with_kinds(kinds: Kinds) -> Self {
-        Self::with(TrustMatch::Any, kinds).await
-    }
-
-    async fn with(r#match: TrustMatch, kinds: Kinds) -> Self {
         let (db, _) = pg::migrated_database(migrations::embedded())
             .await
             .expect("the test database is migrated");
@@ -237,12 +228,12 @@ impl Fixture {
             .build()
             .expect("the pool settings are valid");
         let admission = ProjectAdmission::default();
-        admission.set(&project(), settings(r#match, kinds));
+        admission.set(&project(), settings(kinds));
         let routes = ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)])
             .expect("no repository is shared");
         let senders =
             ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]), routes);
-        senders.set(&project(), &trust(r#match));
+        senders.set(&project(), &trust());
         Self {
             _db: db,
             admin,
@@ -1400,7 +1391,7 @@ fn with_roles(fx: &Fixture, state: FieldSource, short_title: FieldSource) {
         AdmissionSettings {
             state: Some(state_settings(state)),
             short_title: Some(short_title),
-            ..settings(TrustMatch::Any, Kinds::issue_types([]))
+            ..settings(Kinds::issue_types([]))
         },
     );
 }

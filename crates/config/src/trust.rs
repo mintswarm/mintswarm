@@ -1,14 +1,14 @@
 //! Whom the plane trusts, design §5.3 (B4) and design #900 §7–§8, in two forms:
 //!
 //! - The legacy tables under `tracker` in today's `config.yaml`. `tracker.ingest` says which
-//!   issues are trusted to start a job: [`Trust::trusts_owner`] is its issue-trust predicate,
-//!   over an issue's labels and its owner, and [`Trust::trusts`] calls it with the issue's author.
+//!   issues are trusted to start a job: [`Trust::eligible`] is its predicate, over an issue's
+//!   labels and who set them. Who wrote the issue does not count.
 //!   `tracker.actions` says who is trusted with each decision action, an [`ActionTable`] with one
 //!   [`ActionTrust`] row per [`Action`], whose `apps` are App slugs.
-//! - The intake trust of `trust.yaml`, an [`IntakeTrust`], which adds a permission rule: an
-//!   owner with at least the configured [`TrustPermission`] on the tracker is trusted, unless a
-//!   non-empty author list replaces that rule. The legacy predicate is the same rule with the
-//!   permission rule off.
+//! - The intake trust of `trust.yaml`, an [`IntakeTrust`], which adds a permission rule: whoever
+//!   has at least the configured [`TrustPermission`] on the tracker may set the trusted label,
+//!   unless a non-empty author list replaces that rule. [`IntakeTrust::eligible`] decides by the
+//!   same rule over labels and setters.
 //! - The role-named action tables of `settings.yaml` `actions` and each
 //!   `repository-settings/<repo-key>.yaml`, a [`RoleActionTable`] of [`RoleActionTrust`] rows
 //!   whose `apps` are [`AppRole`]s. [`Action::home`] says which document each action belongs in.
@@ -17,36 +17,20 @@
 //! action names are spelled.
 
 use mintswarm_domain::project::AppRole;
-use mintswarm_domain::tracker::{Issue, LabelSetters, Login, RepoRole, SetBy};
+use mintswarm_domain::tracker::{LabelSetters, Login, RepoRole, SetBy};
 
 use crate::DocumentKind;
 
-/// `tracker.ingest.match`: how the trusted labels and authors combine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrustMatch {
-    /// A trusted label or a trusted author is enough.
-    Any,
-    /// Both a trusted label and a trusted author are needed.
-    All,
-}
-
-impl TrustMatch {
-    pub(crate) const NAMES: [(&'static str, TrustMatch); 2] =
-        [("any", TrustMatch::Any), ("all", TrustMatch::All)];
-}
-
 /// `tracker.ingest`, typed. The default trusts nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Trust {
     /// `trusted.labels`.
     pub labels: Vec<String>,
-    /// `trusted.authors`.
+    /// `trusted.authors`: the people who may set a trusted label.
     pub authors: Vec<Login>,
     /// The logins of the Apps mintswarm itself works as, trusted without being listed. Empty in
     /// a loaded config, which never names them: [`Trust::with_own`] adds them.
     pub own: Vec<Login>,
-    /// `match`, `any` when absent.
-    pub r#match: TrustMatch,
 }
 
 /// Whether an issue passes intake trust.
@@ -59,17 +43,6 @@ pub enum Eligibility {
     Untrusted,
     /// It carries a trusted label whose setter was not read, and no other makes it trusted.
     Unread,
-}
-
-impl Default for Trust {
-    fn default() -> Self {
-        Trust {
-            labels: Vec::new(),
-            authors: Vec::new(),
-            own: Vec::new(),
-            r#match: TrustMatch::Any,
-        }
-    }
 }
 
 impl Trust {
@@ -97,37 +70,10 @@ impl Trust {
             lists(&self.authors, login) || lists(&self.own, login)
         })
     }
-
-    /// Whether `issue` is trusted, with its author as its owner:
-    /// [`Trust::trusts_owner`] over the issue's labels and `Some(&issue.author)`.
-    pub fn trusts(&self, issue: &Issue) -> bool {
-        self.trusts_owner(&issue.labels, Some(&issue.author))
-    }
-
-    /// Whether an issue with `labels`, owned by `owner`, is trusted: it carries a trusted label
-    /// or its owner is a trusted author under `any`, and both under `all`. The one issue-trust
-    /// predicate.
-    ///
-    /// An issue with no owner (`None`) never has a trusted author, so under `any` only a label
-    /// can trust it and under `all` nothing does. Labels and logins are compared ASCII
-    /// case-insensitively, as GitHub treats them. An empty list matches nothing.
-    pub fn trusts_owner(&self, labels: &[String], owner: Option<&Login>) -> bool {
-        trusted(
-            Rule {
-                labels: &self.labels,
-                permission: TrustPermission::Off,
-                authors: &self.authors,
-                r#match: self.r#match,
-            },
-            labels,
-            owner,
-            None,
-        )
-    }
 }
 
-/// `ingest.trusted.permission` in `trust.yaml`: the least permission on the tracker an owner
-/// needs to be a trusted author, when the author list is empty.
+/// `ingest.trusted.permission` in `trust.yaml`: the least permission on the tracker that trusts
+/// whoever set a trusted label, when the author list is empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustPermission {
     /// Write access or higher.
@@ -149,7 +95,7 @@ impl TrustPermission {
         ("none", TrustPermission::Off),
     ];
 
-    /// Whether an owner with the role `role` on the tracker has at least this permission.
+    /// Whether the role `role` on the tracker has at least this permission.
     pub fn admits(self, role: RepoRole) -> bool {
         match self {
             TrustPermission::Write => {
@@ -171,8 +117,6 @@ pub struct IntakeTrust {
     pub permission: TrustPermission,
     /// `trusted.authors`: when not empty, it replaces the permission rule.
     pub authors: Vec<Login>,
-    /// `match`, `any` when absent.
-    pub r#match: TrustMatch,
 }
 
 impl Default for IntakeTrust {
@@ -181,7 +125,6 @@ impl Default for IntakeTrust {
             labels: Vec::new(),
             permission: TrustPermission::Off,
             authors: Vec::new(),
-            r#match: TrustMatch::Any,
         }
     }
 }
@@ -209,33 +152,6 @@ impl IntakeTrust {
                     lists(&self.authors, login)
                 }
         })
-    }
-
-    /// Whether an issue with `labels`, owned by `owner` whose role on the tracker is
-    /// `permission`, is trusted: it carries a trusted label or its owner is a trusted author
-    /// under `any`, and both under `all`.
-    ///
-    /// The owner is a trusted author when listed in a non-empty `authors`, which decides alone.
-    /// With `authors` empty, the owner's role must be known (`Some`) and admitted by
-    /// [`IntakeTrust::permission`]; [`TrustPermission::Off`] admits no one. An issue with no owner
-    /// never has a trusted author. Labels and logins are compared ASCII case-insensitively.
-    pub fn trusts_owner(
-        &self,
-        labels: &[String],
-        owner: Option<&Login>,
-        permission: Option<RepoRole>,
-    ) -> bool {
-        trusted(
-            Rule {
-                labels: &self.labels,
-                permission: self.permission,
-                authors: &self.authors,
-                r#match: self.r#match,
-            },
-            labels,
-            owner,
-            permission,
-        )
     }
 }
 
@@ -270,40 +186,6 @@ fn eligible(
         }
     }
     answer
-}
-
-/// The settings the one issue-trust rule reads.
-struct Rule<'a> {
-    labels: &'a [String],
-    permission: TrustPermission,
-    authors: &'a [Login],
-    r#match: TrustMatch,
-}
-
-/// The one issue-trust rule, which [`Trust::trusts_owner`] calls with the permission rule off and
-/// [`IntakeTrust::trusts_owner`] with its own.
-fn trusted(
-    rule: Rule<'_>,
-    labels: &[String],
-    owner: Option<&Login>,
-    permission: Option<RepoRole>,
-) -> bool {
-    let label = labels
-        .iter()
-        .any(|label| rule.labels.iter().any(|t| t.eq_ignore_ascii_case(label)));
-    let author = owner.is_some_and(|owner| {
-        if rule.authors.is_empty() {
-            permission.is_some_and(|role| rule.permission.admits(role))
-        } else {
-            rule.authors
-                .iter()
-                .any(|t| t.0.eq_ignore_ascii_case(&owner.0))
-        }
-    });
-    match rule.r#match {
-        TrustMatch::Any => label || author,
-        TrustMatch::All => label && author,
-    }
 }
 
 /// A decision action whose actor the plane checks against `tracker.actions`.

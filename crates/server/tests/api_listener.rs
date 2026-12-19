@@ -40,7 +40,6 @@ mod pg_tests {
 
     use mintswarm_config::{
         ActionTable, PLANNING, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
-        TrustMatch,
     };
     use mintswarm_core::executor::reconcile::pull::{ReconcilePull, reconcile_pull_job};
     use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
@@ -142,7 +141,6 @@ mod pg_tests {
         Trust {
             labels: vec!["mintswarm".to_owned()],
             authors: vec![login(MAINTAINER)],
-            r#match: TrustMatch::Any,
             ..Trust::default()
         }
     }

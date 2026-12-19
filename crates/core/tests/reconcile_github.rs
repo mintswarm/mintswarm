@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use mintswarm_config::{ActionTable, Eligibility, Trust, TrustMatch};
+use mintswarm_config::{ActionTable, Eligibility, Trust};
 use mintswarm_core::executor::reconcile::ReconcileReads;
 use mintswarm_core::executor::reconcile::github::GitHubReconcileReads;
 use mintswarm_core::tracker::github::InstallationTokens;
@@ -78,7 +78,6 @@ fn settings() -> AdmissionSettings {
         trust: Trust {
             labels: vec!["mintswarm".to_owned()],
             authors: vec![Login("maintainer".to_owned())],
-            r#match: TrustMatch::Any,
             ..Trust::default()
         },
         kinds: Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]),

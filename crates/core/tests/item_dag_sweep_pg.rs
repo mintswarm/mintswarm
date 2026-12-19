@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
-    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
 };
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
@@ -104,7 +104,6 @@ fn trust() -> Trust {
     Trust {
         labels: vec![LABEL.to_owned()],
         authors: vec![Login("maintainer".to_owned())],
-        r#match: TrustMatch::Any,
         ..Trust::default()
     }
 }
@@ -347,10 +346,7 @@ impl World {
                     repository: REPO.to_owned(),
                     listing,
                     store: Arc::clone(&self.store),
-                    trust: Trust {
-                        authors: Vec::new(),
-                        ..trust()
-                    },
+                    trust: trust(),
                     code_repositories: code.iter().map(|&code| code.to_owned()).collect(),
                     evaluates,
                 },

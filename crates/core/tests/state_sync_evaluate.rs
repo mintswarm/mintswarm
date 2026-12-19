@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{
     ActionTable, BLOCKED, DONE, IMPLEMENTING, NONE, PLANNING, QUEUED, REQUIRED_OPTIONS,
-    StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    StateOption, StateSettings, StatusMode, Trust,
 };
 use mintswarm_core::approvals::trigger::reduce as approvals_reduce;
 use mintswarm_core::blob::MemoryBlobs;
@@ -66,7 +66,6 @@ fn settings(status: StatusMode) -> Settings {
         trust: Trust {
             labels: vec!["mintswarm".to_owned()],
             authors: vec![Login(MAINTAINER.to_owned())],
-            r#match: TrustMatch::Any,
             ..Trust::default()
         },
         state: StateSettings {

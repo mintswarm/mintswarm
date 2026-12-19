@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use mintswarm_config::{
     ActionTable, BLOCKED, DONE, NONE, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings,
-    StatusMode, Trust, TrustMatch,
+    StatusMode, Trust,
 };
 use mintswarm_core::state_sync::evaluate::evaluate;
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
@@ -231,7 +231,6 @@ fn trust() -> Trust {
     Trust {
         labels: vec!["mintswarm".to_owned()],
         authors: vec![Login(MAINTAINER.to_owned())],
-        r#match: TrustMatch::Any,
         ..Trust::default()
     }
 }

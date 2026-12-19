@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{
-    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
 };
 use mintswarm_core::item_dag::sweep::compare::{
     Batch, Choice, Comparison, Jobs, ListedIssue, Rule, UNREAD_LIMIT, compare,
@@ -40,37 +40,33 @@ fn trust() -> Trust {
     Trust {
         labels: vec![LABEL.to_owned()],
         authors: vec![Login(MAINTAINER.to_owned())],
-        r#match: TrustMatch::Any,
         ..Trust::default()
     }
 }
 
-fn query(state: IssueState, since: Option<&str>, by: By) -> IssueQuery {
-    let (labels, creator) = match by {
-        By::Label => (vec![LABEL.to_owned()], None),
-        By::Author => (Vec::new(), Some(Login(MAINTAINER.to_owned()))),
-    };
+fn query(state: IssueState, since: Option<&str>, label: &str) -> IssueQuery {
     IssueQuery {
         state,
         since: since.map(str::to_owned),
-        labels,
-        creator,
+        labels: vec![label.to_owned()],
+        creator: None,
     }
 }
 
-#[derive(Clone, Copy)]
-enum By {
-    Label,
-    Author,
+/// [`trust`] with a second trusted label.
+fn two_labels() -> Trust {
+    let mut trust = trust();
+    trust.labels.push("also-trusted".to_owned());
+    trust
 }
 
 #[test]
-fn a_sweep_without_a_checkpoint_lists_all_with_no_since() {
+fn a_sweep_without_a_checkpoint_lists_all_with_no_since_once_a_label() {
     assert_eq!(
-        queries(&trust(), None),
+        queries(&two_labels(), None),
         vec![
-            query(IssueState::All, None, By::Label),
-            query(IssueState::All, None, By::Author),
+            query(IssueState::All, None, LABEL),
+            query(IssueState::All, None, "also-trusted"),
         ]
     );
 }
@@ -78,44 +74,25 @@ fn a_sweep_without_a_checkpoint_lists_all_with_no_since() {
 #[test]
 fn a_sweep_with_a_checkpoint_lists_open_then_all_since_it() {
     assert_eq!(
-        queries(&trust(), Some(OLD)),
+        queries(&two_labels(), Some(OLD)),
         vec![
-            query(IssueState::Open, None, By::Label),
-            query(IssueState::Open, None, By::Author),
-            query(IssueState::All, Some(OLD), By::Label),
-            query(IssueState::All, Some(OLD), By::Author),
+            query(IssueState::Open, None, LABEL),
+            query(IssueState::Open, None, "also-trusted"),
+            query(IssueState::All, Some(OLD), LABEL),
+            query(IssueState::All, Some(OLD), "also-trusted"),
         ]
     );
 }
 
 #[test]
-fn under_match_all_only_the_labels_are_listed() {
-    let all = Trust {
-        r#match: TrustMatch::All,
-        ..trust()
-    };
-    assert_eq!(
-        queries(&all, None),
-        vec![query(IssueState::All, None, By::Label)]
-    );
-}
-
-#[test]
-fn an_empty_trust_lists_nothing() {
-    let empty = Trust {
-        labels: Vec::new(),
-        authors: Vec::new(),
-        r#match: TrustMatch::Any,
-        ..Trust::default()
-    };
-    assert!(queries(&empty, Some(OLD)).is_empty());
+fn a_trust_with_no_label_lists_nothing() {
+    assert!(queries(&Trust::default(), Some(OLD)).is_empty());
     let authors_only = Trust {
         labels: Vec::new(),
-        authors: vec![Login(MAINTAINER.to_owned())],
-        r#match: TrustMatch::All,
-        ..Trust::default()
+        ..trust()
     };
     assert!(queries(&authors_only, None).is_empty());
+    assert!(filters(&authors_only).is_empty());
 }
 
 #[test]
@@ -137,14 +114,10 @@ fn the_sweep_key_and_payloads() {
 
 #[test]
 fn the_blockers_are_queried_by_the_listings_filters() {
-    let label = IssueFilter::Label(LABEL.to_owned());
-    let author = IssueFilter::Creator(Login(MAINTAINER.to_owned()));
-    assert_eq!(filters(&trust()), [label.clone(), author]);
-    let all = Trust {
-        r#match: TrustMatch::All,
-        ..trust()
-    };
-    assert_eq!(filters(&all), [label]);
+    assert_eq!(
+        filters(&two_labels()),
+        [LABEL, "also-trusted"].map(|label| IssueFilter::Label(label.to_owned()))
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

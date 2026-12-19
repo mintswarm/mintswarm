@@ -100,7 +100,7 @@
 //! records [`FakeWrite::SetIssueState`]. [`FakeTracker::fail_next_field_write`] fails the next
 //! [`Fields::set_field`] of an issue once, and no read.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -1734,8 +1734,8 @@ impl Listing for FakeTracker {
 }
 
 impl BlockersListing for FakeTracker {
-    /// The seeded blockers of each open issue carrying the filter's label or opened by its
-    /// creator, compared as [`Listing::list_issues`] compares them, as far as
+    /// The seeded blockers of each open issue carrying the filter's label, compared as
+    /// [`Listing::list_issues`] compares labels, as far as
     /// [`FakeTracker::hide_blockers`] shows them, and who set the filter's label on each, unless
     /// [`FakeTracker::hide_label_setters`] hides it.
     async fn list_issue_blockers(
@@ -1744,6 +1744,7 @@ impl BlockersListing for FakeTracker {
     ) -> Result<OpenIssues, FakeTrackerError> {
         let mut state = self.state();
         state.blocker_listings.push(filter.clone());
+        let IssueFilter::Label(label) = filter;
         if state.fail_blockers {
             return Err(FakeTrackerError::ListingFailed);
         }
@@ -1753,12 +1754,11 @@ impl BlockersListing for FakeTracker {
             .values()
             .map(|(issue, _)| issue)
             .filter(|issue| issue.state.eq_ignore_ascii_case("open"))
-            .filter(|issue| match filter {
-                IssueFilter::Label(wanted) => issue
+            .filter(|issue| {
+                issue
                     .labels
                     .iter()
-                    .any(|label| label.eq_ignore_ascii_case(wanted)),
-                IssueFilter::Creator(creator) => creator.0.eq_ignore_ascii_case(&issue.author.0),
+                    .any(|carried| carried.eq_ignore_ascii_case(label))
             })
             .collect();
         let blockers = open
@@ -1775,18 +1775,15 @@ impl BlockersListing for FakeTracker {
                 Some((issue.number.clone(), blockers))
             })
             .collect();
-        let setters = match filter {
-            IssueFilter::Label(label) => open
-                .iter()
-                .filter(|issue| !state.hidden_setters.contains(&issue.number))
-                .map(|issue| {
-                    let mut setters = LabelSetters::default();
-                    setters.insert(label, state.label_setter(issue, label));
-                    (issue.number.clone(), setters)
-                })
-                .collect(),
-            IssueFilter::Creator(_) => BTreeMap::new(),
-        };
+        let setters = open
+            .iter()
+            .filter(|issue| !state.hidden_setters.contains(&issue.number))
+            .map(|issue| {
+                let mut setters = LabelSetters::default();
+                setters.insert(label, state.label_setter(issue, label));
+                (issue.number.clone(), setters)
+            })
+            .collect();
         Ok(OpenIssues { blockers, setters })
     }
 }

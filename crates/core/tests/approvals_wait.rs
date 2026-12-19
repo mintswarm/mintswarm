@@ -8,7 +8,7 @@
 
 use mintswarm_config::{
     AWAITING_APPROVAL, Action, ActionTable, ActionTrust, NONE, PLAN_APPROVED, PLANNING, People,
-    StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    StateOption, StateSettings, StatusMode, Trust,
 };
 use mintswarm_core::approvals::evaluate::evaluate;
 use mintswarm_core::approvals::judge::Refusal;
@@ -104,7 +104,6 @@ fn settings(source: &FieldSource) -> Settings {
         trust: Trust {
             labels: vec!["mintswarm".to_owned()],
             authors: vec![Login(MAINTAINER.to_owned())],
-            r#match: TrustMatch::Any,
             ..Trust::default()
         },
         state: StateSettings {

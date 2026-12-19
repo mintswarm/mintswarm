@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::Value;
 
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::tracker::{Dependency, LabelSetters, Login, SetBy, deciding_change};
+use mintswarm_domain::tracker::{Dependency, LabelSetters, SetBy, deciding_change};
 
 use crate::label_setters::{Events, events_connection};
 use crate::reads::{GitHubReads, MAX_PAGES, PER_PAGE, ReadError, str_at, u64_at, unexpected};
@@ -40,8 +40,6 @@ pub const LABEL_EVENTS_PER_ISSUE: usize = 60;
 pub enum IssueFilter {
     /// Those carrying this label.
     Label(String),
-    /// Those opened by this login.
-    Creator(Login),
 }
 
 /// The blockers read of each open issue, by its number.
@@ -69,23 +67,9 @@ impl OpenIssues {
 
 impl IssueFilter {
     /// The label the issues are listed by.
-    fn label(&self) -> Option<&str> {
-        match self {
-            Self::Label(label) => Some(label),
-            Self::Creator(_) => None,
-        }
-    }
-
-    /// The type of the query's `$filter` variable, the argument it filters by, and its value.
-    fn parts(&self) -> (&'static str, &'static str, Value) {
-        match self {
-            Self::Label(label) => ("[String!]", "labels: $filter", serde_json::json!([label])),
-            Self::Creator(Login(login)) => (
-                "String!",
-                "filterBy: { createdBy: $filter }",
-                login.as_str().into(),
-            ),
-        }
+    fn label(&self) -> &str {
+        let Self::Label(label) = self;
+        label
     }
 }
 
@@ -98,6 +82,7 @@ impl GitHubReads {
         token: &Token,
         filter: &IssueFilter,
     ) -> Result<OpenIssues, ReadError> {
+        let label = filter.label();
         let mut found = OpenIssues::default();
         let mut after: Option<String> = None;
         for _ in 0..MAX_PAGES {
@@ -113,9 +98,6 @@ impl GitHubReads {
                 if let Some((number, listed)) = issue_blockers(node, endpoint)? {
                     found.blockers.entry(number).or_insert(listed);
                 }
-                let Some(label) = filter.label() else {
-                    continue;
-                };
                 let refused = errors
                     .iter()
                     .filter_map(|error| refused_event(error, index))
@@ -140,12 +122,11 @@ impl GitHubReads {
 
     /// The GraphQL request for the page of `filter`'s issues after the cursor `after`.
     fn blockers_request(&self, filter: &IssueFilter, after: Option<&str>) -> Value {
-        let (kind, argument, value) = filter.parts();
         let events = events_connection(LABEL_EVENTS_PER_ISSUE, None);
         let query = format!(
-            "query($owner: String!, $repo: String!, $filter: {kind}, $after: String) \
+            "query($owner: String!, $repo: String!, $labels: [String!], $after: String) \
              {{ repository(owner: $owner, name: $repo) \
-             {{ issues(first: {PER_PAGE}, after: $after, states: OPEN, {argument}, \
+             {{ issues(first: {PER_PAGE}, after: $after, states: OPEN, labels: $labels, \
              orderBy: {{ field: CREATED_AT, direction: ASC }}) \
              {{ pageInfo {{ hasNextPage endCursor }} nodes {{ number \
              blockedBy(first: {BLOCKERS_PER_ISSUE}) \
@@ -156,7 +137,7 @@ impl GitHubReads {
             "variables": {
                 "owner": self.owner(),
                 "repo": self.repo(),
-                "filter": value,
+                "labels": [filter.label()],
                 "after": after,
             },
         })

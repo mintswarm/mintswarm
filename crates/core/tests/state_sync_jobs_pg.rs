@@ -20,7 +20,7 @@ use std::time::Duration;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
     BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
-    Trust, TrustMatch,
+    Trust,
 };
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
@@ -485,7 +485,6 @@ fn trust() -> Trust {
     Trust {
         labels: vec![LABEL.to_owned()],
         authors: vec![Login(MAINTAINER.to_owned())],
-        r#match: TrustMatch::Any,
         ..Trust::default()
     }
 }

@@ -369,8 +369,8 @@ pub struct MappingDocument {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrustDocument {
-    /// Which issues are trusted for intake: the trusted labels, the permission rule, the author
-    /// list that replaces it, and `match`.
+    /// Which issues are trusted for intake: the trusted labels, and who may set them, by the
+    /// permission rule or the author list that replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingest: Option<Value>,
 }

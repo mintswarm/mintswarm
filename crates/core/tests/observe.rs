@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_config::{ActionTable, PrioritySettings, Trust, TrustMatch};
+use mintswarm_config::{ActionTable, PrioritySettings, Trust};
 use mintswarm_core::field_maps::DriftEntry;
 use mintswarm_core::item_dag::{
     Bookkeeping, ItemDag, ItemWrite, LockedItems, Mark, MemoryItemDag, ProjectView, PullWrite,
@@ -136,7 +136,6 @@ fn settings() -> AdmissionSettings {
         trust: Trust {
             labels: vec!["mintswarm".to_owned()],
             authors: vec![Login("zmij".to_owned())],
-            r#match: TrustMatch::Any,
             ..Trust::default()
         },
         kinds: Kinds::issue_types([]),

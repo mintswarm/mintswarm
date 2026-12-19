@@ -122,30 +122,15 @@ async fn two_pages_are_read_and_an_issue_on_both_is_kept_once() {
         })
         .collect();
     let query = bodies[0]["query"].as_str().unwrap();
-    assert!(query.contains("states: OPEN, labels: $filter"), "{query}");
+    assert!(query.contains("states: OPEN, labels: $labels"), "{query}");
     assert_eq!(
         bodies[0]["variables"],
-        json!({ "owner": "acme", "repo": "widgets", "filter": ["mintswarm"], "after": null })
+        json!({ "owner": "acme", "repo": "widgets", "labels": ["mintswarm"], "after": null })
     );
     assert_eq!(
         bodies[1]["variables"]["after"],
         "Y3Vyc29yOnYyOpK0MjAyNi0xMS0yNFQxMzozMjowNlrPAAAAAYhfnQI="
     );
-}
-
-#[tokio::test]
-async fn an_author_is_asked_for_by_the_creator_filter() {
-    let responder = Responder::start().await;
-    responder.reply(200, page(json!([]), None).to_string());
-    let creator = IssueFilter::Creator(Login("zmij".to_owned()));
-    assert!(read(&responder, &creator).await.unwrap().is_empty());
-    let body: Value = serde_json::from_str(&responder.requests()[0].body).unwrap();
-    let query = body["query"].as_str().unwrap();
-    assert!(
-        query.contains("filterBy: { createdBy: $filter }"),
-        "{query}"
-    );
-    assert_eq!(body["variables"]["filter"], "zmij");
 }
 
 #[tokio::test]

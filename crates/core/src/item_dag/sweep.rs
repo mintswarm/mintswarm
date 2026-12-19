@@ -10,15 +10,14 @@
 //! [`SWEEP_PRIORITY`], below every other plane job, and a triggered planner that merges into one
 //! raises it. One run plans:
 //!
-//! - **The issues.** It lists the tracker repository's trusted issues through a
+//! - **The issues.** It lists the tracker repository's issues that carry a trusted label through a
 //!   [`Listing`](crate::tracker::Listing), a hundred a request, in the order [`queries`] gives:
 //!   every one, open or closed, without a checkpoint, and the open ones plus every one updated
-//!   since with one. One more batched query per trusted label or author reads the open ones'
-//!   blockers and who set the label ([`BlockersListing`]). It then
-//!   reads the repository's full rows, and who set the trusted label of at most [`SETTER_READS`]
-//!   open issues that have no row and whose setter lies outside that query's window, and
-//!   [`compare`]s: an issue gets jobs only when its row
-//!   differs, when a rule asks for a check, or when it was updated since the last sweep's
+//!   since with one. One more batched query per trusted label reads the open ones' blockers and
+//!   who set the label ([`BlockersListing`]). It then reads the repository's full rows, and who
+//!   set the trusted label of at most [`SETTER_READS`] open issues that have no row and whose
+//!   setter lies outside that query's window, and [`compare`]s: an issue gets jobs only when its
+//!   row differs, when a rule asks for a check, or when it was updated since the last sweep's
 //!   listing. They are the pair, its `reconcile` and the `evaluate` it blocks, or one of the
 //!   two. An `evaluate` has [`Entry::swept`]: the state-sync cause
 //!   [`Cause::Sweep`](crate::state_sync::rule::Cause::Sweep) and the approvals cause, so a
@@ -85,7 +84,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use mintswarm_config::{Eligibility, Trust, TrustMatch};
+use mintswarm_config::{Eligibility, Trust};
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
 use mintswarm_domain::interaction::{EndingRule, Extent};
@@ -93,7 +92,7 @@ use mintswarm_domain::item_dag::pull::PullKey;
 use mintswarm_domain::item_dag::{ItemKey, TrackedItem};
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::time::parse_utc_seconds;
-use mintswarm_domain::tracker::{LabelHistory, Login};
+use mintswarm_domain::tracker::LabelHistory;
 use mintswarm_github::{
     IssueFilter, IssueQuery, IssueState, MAX_PAGES, Meter, OpenIssues, PullState, PullSummary,
 };
@@ -186,41 +185,28 @@ pub fn last_listing(payload: &Value) -> Option<&str> {
     payload.get(LISTED).and_then(Value::as_str)
 }
 
-/// The filters a sweep's issues are listed by under `trust`, in order: each trusted label, then
-/// under `match: any` each trusted author.
+/// The filters a sweep's issues are listed by under `trust`: each trusted label, in order. An
+/// issue without one is never trusted, so no other listing is needed.
 pub fn filters(trust: &Trust) -> Vec<IssueFilter> {
-    let authors: &[Login] = match trust.r#match {
-        TrustMatch::Any => &trust.authors,
-        TrustMatch::All => &[],
-    };
-    let labels = trust.labels.iter().cloned().map(IssueFilter::Label);
-    labels
-        .chain(authors.iter().cloned().map(IssueFilter::Creator))
-        .collect()
+    let labels = trust.labels.iter().cloned();
+    labels.map(IssueFilter::Label).collect()
 }
 
 /// The listings of one sweep under `trust`, in order, with the checkpoint `since`.
 ///
-/// Each of the [`filters`] is one listing; under `match: all` there are labels only, and the
-/// comparison's trust check filters the authors. With a checkpoint, the `state=open` listings come first, then the same
-/// listings with `state=all` since the checkpoint. Without one there are only the `state=all`
-/// listings with no `since`, which hold every open issue too. An empty trust list gives none.
+/// Each of the [`filters`] is one listing; the comparison judges who set the label. With a
+/// checkpoint, the `state=open` listings come first, then the same listings with `state=all`
+/// since the checkpoint. Without one there are only the `state=all` listings with no `since`,
+/// which hold every open issue too. With no trusted label there is none.
 pub fn queries(trust: &Trust, since: Option<&str>) -> Vec<IssueQuery> {
-    let filters = filters(trust);
     let listing = |state: IssueState, since: Option<&str>| {
-        filters
-            .iter()
-            .map(move |filter| {
-                let (labels, creator) = match filter {
-                    IssueFilter::Label(label) => (vec![label.clone()], None),
-                    IssueFilter::Creator(login) => (Vec::new(), Some(login.clone())),
-                };
-                IssueQuery {
-                    state,
-                    since: since.map(str::to_owned),
-                    labels,
-                    creator,
-                }
+        filters(trust)
+            .into_iter()
+            .map(|IssueFilter::Label(label)| IssueQuery {
+                state,
+                since: since.map(str::to_owned),
+                labels: vec![label],
+                creator: None,
             })
             .collect::<Vec<_>>()
     };
@@ -447,9 +433,8 @@ async fn list<L: BlockersListing, C: CheckpointStore>(
         match sweep.listing.list_issue_blockers(&filter).await {
             Ok(open) => {
                 listed.open.merge(open);
-                if let IssueFilter::Label(label) = filter {
-                    listed.read_labels.push(label);
-                }
+                let IssueFilter::Label(label) = filter;
+                listed.read_labels.push(label);
             }
             Err(error) => {
                 lines.failed("blockers query", &error);

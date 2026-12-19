@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use mintswarm_config::{
     AWAITING_MERGE, Action, ActionTable, ActionTrust, People, StateOption, StateSettings,
-    StatusMode, Trust, TrustMatch,
+    StatusMode, Trust,
 };
 use mintswarm_core::keeper::checks::{Facts, LinkedIssue, Reason};
 use mintswarm_core::keeper::evaluate as keeper_evaluate;
@@ -202,7 +202,6 @@ fn passing() -> World {
         ingest: Trust {
             labels: vec!["mintswarm".to_owned()],
             authors: vec![login(OWNER)],
-            r#match: TrustMatch::Any,
             ..Trust::default()
         },
         approve_pr: ActionTrust {
