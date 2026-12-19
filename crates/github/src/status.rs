@@ -265,17 +265,20 @@ fn map_issue_status(body: &Value, endpoint: &str) -> Result<IssueStatus, StatusE
         .filter(|id| !id.is_empty())
         .ok_or_else(|| unexpected(endpoint))?
         .to_owned();
-    let status = match body.get("status") {
-        None | Some(Value::Null) => None,
-        Some(status) => Some(
-            status
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| unexpected(endpoint))?
-                .to_owned(),
-        ),
-    };
+    let status = status_name(body).ok_or_else(|| unexpected(endpoint))?;
     Ok(IssueStatus { node_id, status })
+}
+
+/// The `status.name` of a REST issue, as a single read and an issue listing both give it:
+/// `Some(None)` for a `null` or absent status, and `None` for a status without a name.
+pub(crate) fn status_name(body: &Value) -> Option<Option<String>> {
+    match body.get("status") {
+        None | Some(Value::Null) => Some(None),
+        Some(status) => status
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| Some(name.to_owned())),
+    }
 }
 
 /// The `(id, name)` pairs of `data.node.repository.planningStatuses.nodes`.

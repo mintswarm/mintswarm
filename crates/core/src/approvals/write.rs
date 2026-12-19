@@ -9,8 +9,8 @@
 //!    artefact on the issue (a read that fails as not found) and a put the store refuses are
 //!    lasting: the command is answered with a refusal naming the entry, or a `plan approved`
 //!    label set back with it, and nothing else is written. Any other read failure and a store
-//!    failure may clear: the evaluation fails with nothing written on the tracker, and its
-//!    `evaluate` job is tried again. A reject approves nothing, and is neither checked nor
+//!    failure fail the evaluation with nothing written on the tracker, and its `evaluate` job is
+//!    tried again when the failure may clear. A reject approves nothing, and is neither checked nor
 //!    stored;
 //! 2. [`react`]: `+1` on the command comment;
 //! 3. [`post_record`]: the approval or rejection record, keyed by its answer line, the commit
@@ -41,12 +41,22 @@
 //! is posted, but the value, the status and the release stay inside the window. The completion
 //! pass keeps the window, so a crash between a late record and its plan steps is not finished.
 //!
+//! A step that fails stops the evaluation with a [`Failed`], which says whether the failure may
+//! clear ([`ReadFailure::may_clear`], for reads and writes alike). A failure that may clear has
+//! the `evaluate` job tried again, and the second evaluation finishes what the first left: an
+//! answered command is skipped, a recorded decision's shared steps run inside its window, and an
+//! opening goes on from `awaiting approval`. A failure after which the next evaluation would not
+//! take the step up is made lasting by the caller ([`Failed::lasting`]), so that a clean second
+//! run does not hide it: the status repair after a set-back, and a late decision's plan steps.
+//!
 //! A refusal, a help and a near miss each get one answer, [`answer`], and no reaction.
 //!
 //! A `plan approved` that no record lets stand is put back by [`set_back`]: one set-back answer
 //! per current package, then `msw-state` back to `awaiting approval`. [`approvals_value`] reads
 //! the labels pair a label picker leaves, `awaiting approval` and `plan approved`, as
 //! `plan approved`, and [`set_value`] resolves it to one label.
+
+use std::fmt;
 
 use mintswarm_config::AWAITING_APPROVAL;
 use mintswarm_config::{NONE, PLAN_APPROVED, PLANNING, StateSettings};
@@ -68,7 +78,7 @@ use mintswarm_rules::render::decision::{
 use super::judge::{Binding, Verdict, latest_package};
 use crate::blob::{BlobStore, PutError};
 use crate::state_sync::Settings;
-use crate::state_sync::evaluate::{Stop, repair_status, value_of};
+use crate::state_sync::evaluate::{StatusError, Stop, repair_status, value_of};
 use crate::tracker::{ReadFailure, ReadFailureKind};
 
 /// What the evaluation's line records of the effects.
@@ -85,10 +95,44 @@ pub(crate) struct Effects {
     pub(crate) failures: Vec<String>,
     /// Why the sequence was deferred: the value moved out of the window before its write.
     pub(crate) deferred: Option<String>,
-    /// Whether the evaluation failed in a way that may clear, so its job is tried again: a
-    /// [`check_and_store`] that [`Checked::Failed`], or a failed read of the `msw-state`
-    /// history.
+}
+
+/// A step's failure, which stops the evaluation.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Failed {
+    /// What failed, for the line.
+    pub(crate) detail: String,
+    /// Whether it may clear and the next evaluation would take the step up, so the job is tried
+    /// again.
     pub(crate) retry: bool,
+}
+
+impl Failed {
+    /// The failure of the tracker call `step`, tried again when `error` may clear.
+    pub(crate) fn tracker<E: ReadFailure + fmt::Display>(step: &str, error: &E) -> Self {
+        Self {
+            detail: format!("{step}: {error}"),
+            retry: error.may_clear(),
+        }
+    }
+
+    /// The same failure, not tried again.
+    pub(crate) fn lasting(self) -> Self {
+        Self {
+            retry: false,
+            ..self
+        }
+    }
+}
+
+/// A lasting failure with this detail.
+impl From<String> for Failed {
+    fn from(detail: String) -> Self {
+        Self {
+            detail,
+            retry: false,
+        }
+    }
 }
 
 impl Effects {
@@ -131,8 +175,8 @@ pub(crate) struct Decided<'a> {
     /// The command comment the record answers; `None` for a record made from a label.
     pub(crate) command_id: Option<u64>,
     /// Who decided and when, in RFC 3339; `None` when the command comment is no longer among
-    /// the comments read.
-    pub(crate) approver: Option<(&'a Login, &'a str)>,
+    /// the comments read, or a label's record does not name them.
+    pub(crate) approver: Option<(Login, String)>,
     /// The record comment's URL.
     pub(crate) record_url: String,
     /// The number of the record's `decision` entry, the artefact step 6 edits; `None` when the
@@ -160,7 +204,7 @@ fn is_own(login: &Login, self_logins: &[Login]) -> bool {
 
 /// The decision a record left for the latest package, for completion: only when the latest
 /// package is current, and the latest decision record by one of `self_logins` answers a
-/// command, follows the package and has its kind. Otherwise nothing.
+/// command or is a label's plan approval, follows the package and has its kind. Otherwise nothing.
 pub(crate) fn recorded<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Option<Decided<'a>> {
     let package = latest_package(comments, self_logins)?;
     package.binding()?;
@@ -176,19 +220,25 @@ pub(crate) fn recorded<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Op
             _ => None,
         })
         .max_by(|a, b| order(a.0).cmp(&order(b.0)))?;
-    let command_id = answer?;
     if kind != package.kind || order(record) <= order(package.comment) {
+        return None;
+    }
+    // A label makes plan approvals only.
+    if answer.is_none() && (kind, ruling) != (PackageKind::Plan, Ruling::Approved) {
         return None;
     }
     Some(Decided {
         kind,
         ruling,
         package: package.comment,
-        command_id: Some(command_id),
-        approver: comments
-            .iter()
-            .find(|comment| comment.id == command_id)
-            .map(|command| (&command.author, command.created_at.as_str())),
+        command_id: answer,
+        approver: match answer {
+            Some(id) => comments
+                .iter()
+                .find(|comment| comment.id == id)
+                .map(|command| (command.author.clone(), command.created_at.clone())),
+            None => decision::decided_by(&record.body),
+        },
         record_url: record.url.clone(),
         decision: decision_of(&record.body),
     })
@@ -201,8 +251,8 @@ pub(crate) enum Checked {
     Stored,
     /// A lasting fault, answered with this reason, which names the entry.
     Refused(String),
-    /// A fault that may clear; the evaluation fails with this detail and is tried again.
-    Failed(String),
+    /// A read or a store that failed, which fails the evaluation.
+    Failed(Failed),
 }
 
 /// Step 1: every artefact of `entries` read from `issue` by its number and put in canonical form,
@@ -233,7 +283,10 @@ where
                 ));
             }
             Err(error) => {
-                return Checked::Failed(format!("`{kind}` artefact {number} read: {error}"));
+                return Checked::Failed(Failed::tracker(
+                    &format!("`{kind}` artefact {number} read"),
+                    &error,
+                ));
             }
         }
     }
@@ -259,11 +312,14 @@ where
                 ));
             }
             Err(PutError::Store(error)) => {
-                return Checked::Failed(format!(
-                    "`{}` artefact {} store: {error}",
-                    entry.kind.as_str(),
-                    entry.number
-                ));
+                return Checked::Failed(Failed {
+                    detail: format!(
+                        "`{}` artefact {} store: {error}",
+                        entry.kind.as_str(),
+                        entry.number
+                    ),
+                    retry: true,
+                });
             }
         }
     }
@@ -272,15 +328,15 @@ where
 }
 
 /// Step 2: `+1` on the command comment.
-pub(crate) async fn react<T: Reactions>(
+pub(crate) async fn react<T: Reactions<Error: ReadFailure>>(
     tracker: &T,
     comment: u64,
     effects: &mut Effects,
-) -> Result<(), String> {
+) -> Result<(), Failed> {
     tracker
         .react_plus_one(comment)
         .await
-        .map_err(|error| format!("reaction: {error}"))?;
+        .map_err(|error| Failed::tracker("reaction", &error))?;
     effects.wrote("react", None);
     Ok(())
 }
@@ -292,7 +348,7 @@ pub(crate) async fn react<T: Reactions>(
     clippy::too_many_arguments,
     reason = "each is one part of the record or the effects it adds to"
 )]
-pub(crate) async fn post_record<T: Comments>(
+pub(crate) async fn post_record<T: Comments<Error: ReadFailure>>(
     tracker: &T,
     issue: &IssueNumber,
     answer: Option<u64>,
@@ -302,7 +358,7 @@ pub(crate) async fn post_record<T: Comments>(
     binding: &Binding,
     note: &str,
     effects: &mut Effects,
-) -> Result<Comment, String> {
+) -> Result<Comment, Failed> {
     let body = decision::record(&Record {
         kind: binding.kind,
         ruling,
@@ -317,19 +373,19 @@ pub(crate) async fn post_record<T: Comments>(
     let record = tracker
         .post_comment(issue.clone(), body)
         .await
-        .map_err(|error| format!("record post: {error}"))?;
+        .map_err(|error| Failed::tracker("record post", &error))?;
     effects.wrote("record", Some(ruling));
     Ok(record)
 }
 
 /// The one answer to a refused command, a help or a near miss; nothing for any other verdict.
-pub(crate) async fn answer<T: Comments>(
+pub(crate) async fn answer<T: Comments<Error: ReadFailure>>(
     tracker: &T,
     issue: &IssueNumber,
     comment: u64,
     verdict: &Verdict,
     effects: &mut Effects,
-) -> Result<(), String> {
+) -> Result<(), Failed> {
     let body = match verdict {
         Verdict::Refused(refusal) => decision::refusal(comment, &refusal.reason()),
         Verdict::Help { context } => decision::help(comment, *context),
@@ -339,7 +395,7 @@ pub(crate) async fn answer<T: Comments>(
     tracker
         .post_comment(issue.clone(), body)
         .await
-        .map_err(|error| format!("answer post: {error}"))?;
+        .map_err(|error| Failed::tracker("answer post", &error))?;
     effects.wrote("answer", None);
     Ok(())
 }
@@ -361,9 +417,10 @@ pub(crate) async fn complete<T>(
     state: &str,
     decided: &Decided<'_>,
     effects: &mut Effects,
-) -> Result<(), String>
+) -> Result<(), Failed>
 where
     T: Fields + Statuses + Assignments + CommentEdits + ArtifactReads,
+    T::Error: ReadFailure,
 {
     let target = target_of(decided.kind, decided.ruling);
     let window = |value: &str| in_window(value, decided.kind, decided.ruling);
@@ -386,7 +443,7 @@ where
     tracker
         .release(issue.clone())
         .await
-        .map_err(|error| format!("release: {error}"))?;
+        .map_err(|error| Failed::tracker("release", &error))?;
     effects.release_called = true;
     plan_steps(tracker, settings, issue, comments, decided, effects).await
 }
@@ -400,9 +457,10 @@ pub(crate) async fn plan_steps<T>(
     comments: &[Comment],
     decided: &Decided<'_>,
     effects: &mut Effects,
-) -> Result<(), String>
+) -> Result<(), Failed>
 where
     T: CommentEdits + ArtifactReads,
+    T::Error: ReadFailure,
 {
     if decided.kind != PackageKind::Plan {
         return Ok(());
@@ -443,6 +501,21 @@ pub(crate) fn approvals_value(
     value_of(read, state).map(|value| (value, false))
 }
 
+/// Reads `issue`'s `msw-state` value as [`approvals_value`] does. An unconfigured value and a
+/// labels conflict are lasting failures.
+pub(crate) async fn read_value<T: Fields>(
+    tracker: &T,
+    state: &StateSettings,
+    issue: &IssueNumber,
+) -> Result<(String, bool), Failed> {
+    let read = tracker.read_field(issue.clone(), &state.field_ref()).await;
+    let retry = read.as_ref().is_err_and(ReadFailure::may_clear);
+    approvals_value(read, state).map_err(|stop| Failed {
+        detail: stop.detail(),
+        retry,
+    })
+}
+
 /// Step 4: `msw-state` set to `target` when it differs or reads as the labels pair, then the
 /// status repaired. Gives whether the sequence goes on: not when the value read again left the
 /// window, which defers it. The writes carry `ruling`'s event; with none, they log no event.
@@ -454,16 +527,13 @@ pub(crate) async fn set_value<T>(
     in_window: &impl Fn(&str) -> bool,
     ruling: Option<Ruling>,
     effects: &mut Effects,
-) -> Result<bool, String>
+) -> Result<bool, Failed>
 where
     T: Fields + Statuses,
+    T::Error: ReadFailure,
 {
     let field = settings.state.field_ref();
-    let (again, pair) = approvals_value(
-        tracker.read_field(issue.clone(), &field).await,
-        &settings.state,
-    )
-    .map_err(|stop| stop.detail())?;
+    let (again, pair) = read_value(tracker, &settings.state, issue).await?;
     if !in_window(&again) {
         effects.deferred = Some(format!(
             "the value moved to {again:?} before the {target:?} write"
@@ -474,10 +544,16 @@ where
         tracker
             .set_field(issue.clone(), &field, Some(target))
             .await
-            .map_err(|error| format!("field write: {error}"))?;
+            .map_err(|error| Failed::tracker("field write", &error))?;
         effects.wrote("value", ruling);
     }
-    if let Some(repair) = repair_status(tracker, &settings.state, issue, target).await?
+    let repaired = repair_status(tracker, &settings.state, issue, target)
+        .await
+        .map_err(|error| match &error {
+            StatusError::Read(source) => Failed::tracker("status read", source),
+            StatusError::Write(source) => Failed::tracker("status write", source),
+        })?;
+    if let Some(repair) = repaired
         && repair.wrote
     {
         effects.wrote("status", ruling);
@@ -497,9 +573,10 @@ pub(crate) async fn set_back<T>(
     package: Option<&Comment>,
     reason: &str,
     effects: &mut Effects,
-) -> Result<bool, String>
+) -> Result<bool, Failed>
 where
     T: Comments + Fields + Statuses,
+    T::Error: ReadFailure,
 {
     if let Some(package) = package {
         let self_logins = settings.self_logins();
@@ -511,7 +588,7 @@ where
             tracker
                 .post_comment(issue.clone(), decision::set_back(package.id, reason))
                 .await
-                .map_err(|error| format!("set-back post: {error}"))?;
+                .map_err(|error| Failed::tracker("set-back post", &error))?;
             effects.wrote("set_back", None);
         }
     }
@@ -530,7 +607,7 @@ where
 
 /// Step 6, in shadow mode: the maintainer decision line of the shadow record at `link`, a
 /// comment by one of `self_logins`, filled when it is still pending.
-async fn fill_shadow<T: CommentEdits>(
+async fn fill_shadow<T: CommentEdits<Error: ReadFailure>>(
     tracker: &T,
     self_logins: &[Login],
     comments: &[Comment],
@@ -538,7 +615,7 @@ async fn fill_shadow<T: CommentEdits>(
     judged: Decision,
     decided: &Decided<'_>,
     effects: &mut Effects,
-) -> Result<(), String> {
+) -> Result<(), Failed> {
     let Some(shadow) = comments
         .iter()
         .find(|comment| is_own(&comment.author, self_logins) && comment.url == link)
@@ -555,7 +632,7 @@ async fn fill_shadow<T: CommentEdits>(
     tracker
         .edit_comment(shadow.id, body)
         .await
-        .map_err(|error| format!("shadow edit: {error}"))?;
+        .map_err(|error| Failed::tracker("shadow edit", &error))?;
     effects.wrote("shadow", Some(decided.ruling));
     Ok(())
 }
@@ -569,11 +646,12 @@ async fn write_artifact<T>(
     judged: Decision,
     decided: &Decided<'_>,
     effects: &mut Effects,
-) -> Result<(), String>
+) -> Result<(), Failed>
 where
     T: ArtifactReads + CommentEdits,
+    T::Error: ReadFailure,
 {
-    let Some((approver, time)) = decided.approver else {
+    let Some((approver, time)) = &decided.approver else {
         effects.failures.push(match decided.command_id {
             Some(id) => format!("command comment {id} not found"),
             None => format!("approver of {} not found", decided.record_url),
@@ -590,11 +668,11 @@ where
     let artifact = tracker
         .read_artifact(issue.clone(), number)
         .await
-        .map_err(|error| format!("artefact read: {error}"))?;
+        .map_err(|error| Failed::tracker("artefact read", &error))?;
     let maintainer = MaintainerDecision {
         ruling: decided.ruling,
         approver: approver.0.clone(),
-        time: time.to_owned(),
+        time: time.clone(),
         agrees: agrees(decided.ruling, judged),
         record: decided.record_url.clone(),
     };
@@ -603,7 +681,7 @@ where
             tracker
                 .update_artifact(issue.clone(), number, body)
                 .await
-                .map_err(|error| format!("artefact write: {error}"))?;
+                .map_err(|error| Failed::tracker("artefact write", &error))?;
             effects.wrote("artifact", Some(decided.ruling));
         }
         ArtifactDecision::AlreadyDecided => {}

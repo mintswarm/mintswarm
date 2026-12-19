@@ -285,15 +285,26 @@ pub(crate) struct StatusRepair {
     pub(crate) wrote: bool,
 }
 
+/// Why [`repair_status`] failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StatusError<E: std::error::Error + 'static> {
+    /// The status could not be read.
+    #[error("status read: {0}")]
+    Read(#[source] E),
+    /// The status could not be written.
+    #[error("status write: {0}")]
+    Write(#[source] E),
+}
+
 /// Under `status: issue_status`, sets `issue`'s status to the one the value `name` sets, when
 /// the status read differs. `None` when nothing is read: under `status: off`, or when the value
-/// sets no status. An error is the failure's detail.
+/// sets no status.
 pub(crate) async fn repair_status<T: Statuses>(
     tracker: &T,
     state: &StateSettings,
     issue: &IssueNumber,
     name: &str,
-) -> Result<Option<StatusRepair>, String> {
+) -> Result<Option<StatusRepair>, StatusError<T::Error>> {
     if state.status != StatusMode::IssueStatus {
         return Ok(None);
     }
@@ -303,7 +314,7 @@ pub(crate) async fn repair_status<T: Statuses>(
     let before = tracker
         .read_status(issue.clone())
         .await
-        .map_err(|error| format!("status read: {error}"))?;
+        .map_err(StatusError::Read)?;
     if before.as_deref() == Some(status.as_str()) {
         return Ok(Some(StatusRepair {
             after: before.clone(),
@@ -314,7 +325,7 @@ pub(crate) async fn repair_status<T: Statuses>(
     tracker
         .set_status(issue.clone(), status.clone())
         .await
-        .map_err(|error| format!("status write: {error}"))?;
+        .map_err(StatusError::Write)?;
     Ok(Some(StatusRepair {
         before,
         after: Some(status),
@@ -522,7 +533,7 @@ where
         if let Some(name) = target
             && let Some(repair) = repair_status(tracker, &settings.state, issue, name)
                 .await
-                .map_err(Stop::Failed)?
+                .map_err(|error| Stop::Failed(error.to_string()))?
         {
             line.status_before = repair.before;
             line.status_after = repair.after;

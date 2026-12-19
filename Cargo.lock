@@ -1904,6 +1904,7 @@ dependencies = [
  "toml",
  "tonic",
  "tonic-types",
+ "uuid",
 ]
 
 [[package]]

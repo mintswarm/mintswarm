@@ -77,10 +77,10 @@ use mintswarm_core::state_sync::rule::Cause;
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
 use mintswarm_core::state_sync::{Served, Settings};
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
-use mintswarm_core::tracker::{CheckRunPosts, Listing, ReadFailure};
+use mintswarm_core::tracker::{BlockersListing, CheckRunPosts, ReadFailure};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, HandOff, Normalised, PlaneEvents, ProjectAdmission,
-    WatchLog, appender,
+    ProjectSenders, WatchLog, appender,
 };
 use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
@@ -176,7 +176,7 @@ where
         + FieldHistory
         + CodeOwners
         + RepoReads
-        + Listing
+        + BlockersListing
         + Send
         + Sync
         + 'static,
@@ -187,7 +187,11 @@ where
     /// Puts the `evaluate`, `sweep` and `sweep_commit` handlers over these tables in
     /// `handlers`, planning on `queue`; the sweep reads the work-item DAG `dag` and lists the
     /// code repositories' pull requests with `pulls`, under each project's settings in
-    /// `admission`.
+    /// `admission`, classes issues' authors with `senders`, and gives its lines to `sink`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one thing the handlers read, plan or report through"
+    )]
     pub fn register<D, P>(
         &self,
         handlers: &mut Handlers,
@@ -195,6 +199,8 @@ where
         dag: D,
         pulls: Arc<P>,
         admission: ProjectAdmission,
+        senders: ProjectSenders,
+        sink: Sink,
     ) where
         D: ItemDag + 'static,
         P: PullListing + 'static,
@@ -208,13 +214,17 @@ where
         );
         handlers.insert(
             Kind::Job(JobKind::Sweep),
-            Arc::new(SweepHandler::shared(
-                queue.clone(),
-                dag,
-                pulls,
-                admission,
-                self.sweeps.clone(),
-            )),
+            Arc::new(
+                SweepHandler::shared(
+                    queue.clone(),
+                    dag,
+                    pulls,
+                    admission,
+                    senders,
+                    self.sweeps.clone(),
+                )
+                .with_sink(sink),
+            ),
         );
         handlers.insert(
             Kind::Job(JobKind::SweepCommit),
@@ -460,7 +470,7 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub tables: Tables<P::Tracker, P::Blobs, P::Store>,
     /// The relay, marked for a project whose start sweep cannot be planned.
     pub relay: DeliveryRelay,
-    /// Where each evaluation's line goes.
+    /// Where each evaluation's line goes; the sweeps' go to the one [`Tables::register`] takes.
     pub sink: Sink,
     /// The priority reads, when the plane runs `priority_read` jobs: each loaded project's
     /// entry goes in its table, with the project's own tracker, and its `priority_read` is
@@ -545,7 +555,7 @@ pub async fn load_projects_after<P, S>(
         + CommentEdits
         + ArtifactReads
         + FieldHistory
-        + Listing
+        + BlockersListing
         + MergeTracker
         + MergeTokens<P::Tracker>
         + CheckRunPosts
@@ -598,7 +608,7 @@ pub async fn load_projects<P>(
         + CommentEdits
         + ArtifactReads
         + FieldHistory
-        + Listing
+        + BlockersListing
         + MergeTracker
         + MergeTokens<P::Tracker>
         + CheckRunPosts

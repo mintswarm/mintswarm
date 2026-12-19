@@ -15,7 +15,6 @@ test-fixtures = [
     "dep:base64",
     "dep:tokio-rustls",
     "tokio/net",
-    "tokio/rt",
     "tokio/rt-multi-thread",
 ]
 
@@ -31,7 +30,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["process", "time", "io-util", "sync", "macros"] }
+tokio = { workspace = true, features = ["process", "time", "io-util", "sync", "macros", "rt"] }
 tokio-rustls = { workspace = true, optional = true }
 tracing = { workspace = true }
 

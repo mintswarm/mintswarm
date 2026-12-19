@@ -35,8 +35,8 @@
 //! the project's [`Evaluator`], which fans out, then runs state-sync, then approvals when
 //! [`Evaluator::with_approvals`] switches them on. It plans the
 //! issues a fan-out names, fails the attempt when state-sync ended `failed` or `deferred`, or when
-//! the approvals line asks for a `retry` (its check and store of an approval's listed artefacts
-//! failed in a way that may clear), so the queue retries it, and otherwise completes. After a fresh triggered evaluation the job
+//! the approvals line asks for a `retry` (one of its reads or writes failed in a way that may
+//! clear, and the next evaluation can finish the step), so the queue retries it, and otherwise completes. After a fresh triggered evaluation the job
 //! re-opens [`SETTLE`] later for its settle repeat: its payload becomes the settle marker
 //! `triggered: {repeat, due}`, with `due` on the plane's clock, `settle_fan_out` when the
 //! fan-out failed, so the repeat reads the blocked issues again, and `settle_children` when the
@@ -914,8 +914,8 @@ impl StateSync {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Evaluated {
     /// Whether the evaluation is tried again: state-sync ended `failed` or `deferred`, or the
-    /// approvals line's `retry` is `true`, its check and store having failed in a way that may
-    /// clear.
+    /// approvals line's `retry` is `true`, a read or write having failed in a way that may clear,
+    /// or the keeper's evaluation asks for it.
     pub retry: bool,
     /// The issues a fan-out names, each with its entry.
     pub fan_out: Vec<(IssueNumber, Entry)>,

@@ -440,7 +440,7 @@ async fn bad_gateway_and_rate_limits_are_exhausted() {
 }
 
 #[tokio::test]
-async fn an_unrelated_not_found_is_transport() {
+async fn an_unrelated_not_found_is_refused() {
     let responder = Responder::start().await;
     responder.reply(404, r#"{"message":"Not Found"}"#);
     let error = client(&responder)
@@ -450,7 +450,7 @@ async fn an_unrelated_not_found_is_transport() {
         .unwrap_err();
     assert_eq!(
         error,
-        FieldError::Transport(format!("GET {VALUES_PATH}: 404 Not Found"))
+        FieldError::Refused(format!("GET {VALUES_PATH}: 404 Not Found"))
     );
 }
 
@@ -499,7 +499,7 @@ async fn a_cleared_value_already_gone_after_a_retry_is_done() {
         .set_field(ISSUE, &size(), EFFORT_ID, None)
         .await
         .unwrap_err();
-    assert!(matches!(error, FieldError::Transport(_)), "{error}");
+    assert!(matches!(error, FieldError::Refused(_)), "{error}");
 }
 
 #[tokio::test]
@@ -668,7 +668,7 @@ async fn a_refused_label_add_removes_nothing() {
 }
 
 #[tokio::test]
-async fn a_label_removal_on_a_missing_issue_is_transport() {
+async fn a_label_removal_on_a_missing_issue_is_refused() {
     let responder = Responder::start().await;
     responder.reply(200, LABELS_CONFLICT);
     responder.reply(404, r#"{"message":"Not Found"}"#);
@@ -677,7 +677,7 @@ async fn a_label_removal_on_a_missing_issue_is_transport() {
         .set_field(ISSUE, &effort_labels(), None, None)
         .await
         .unwrap_err();
-    assert!(matches!(error, FieldError::Transport(_)), "{error}");
+    assert!(matches!(error, FieldError::Refused(_)), "{error}");
     assert_eq!(writes(&responder), [write("DELETE", "/effort%3AS")]);
 }
 

@@ -1,0 +1,53 @@
+{
+  "data": {
+    "repository": {
+      "issues": {
+        "pageInfo": {
+          "hasNextPage": true,
+          "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0xMS0yNFQxMzozMjowNlrPAAAAAYhfnQI="
+        },
+        "nodes": [
+          {
+            "number": 16,
+            "blockedBy": {
+              "nodes": [
+                {
+                  "number": 329,
+                  "state": "OPEN",
+                  "repository": {
+                    "nameWithOwner": "mintswarm/mintswarm"
+                  }
+                },
+                {
+                  "number": 10,
+                  "state": "CLOSED",
+                  "repository": {
+                    "nameWithOwner": "mintswarm/mintswarm"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 25,
+            "blockedBy": {
+              "nodes": []
+            }
+          },
+          {
+            "number": 3,
+            "blockedBy": {
+              "nodes": []
+            }
+          },
+          {
+            "number": 3,
+            "blockedBy": {
+              "nodes": []
+            }
+          }
+        ]
+      }
+    }
+  }
+}

@@ -137,6 +137,14 @@ pub struct Exhausted {
     pub last: Failure,
 }
 
+impl Exhausted {
+    /// Whether a later call may succeed: not when the request could not be built, which fails
+    /// the same way every time.
+    pub fn may_clear(&self) -> bool {
+        self.last != Failure::Request
+    }
+}
+
 impl fmt::Display for Exhausted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
