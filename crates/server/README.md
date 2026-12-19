@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log, serves that log to watch clients and keeps each issue's `msw-state` in step from them, judges the approvals given on the tracker, merges the factory pull requests a person approved and, as the keeper, files the ticket drafts submitted through the Control API in each project's tracker repository; `state-sync` applies the `msw-state` rule once to the issues it is given, through a running `serve`; `approvals` judges the approvals of the issues and the pull requests it is given once, through a running `serve`, and `approvals commands` prints a package's Commands section; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `request-review` requests a pull request's review from a covering set of its code owners as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper, `tool land` landing a pull request as the keeper through the keeper's land operation, and `tool close-issue` closing an issue a merged pull request delivered, or another issue replaced, as the keeper; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user; and `project setup landing` requires `mintswarm/landing` and the always-run CI checks on a repository's work branch through a ruleset made as the envoy's signed-in user.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log, serves that log to watch clients and keeps each issue's `msw-state` in step from them, judges the approvals given on the tracker, merges the factory pull requests a person approved and, as the keeper, files the ticket drafts submitted through the Control API in each project's tracker repository; `state-sync` applies the `msw-state` rule once to the issues it is given, through a running `serve`; `approvals` judges the approvals of the issues and the pull requests it is given once, through a running `serve`, and `approvals commands` prints a package's Commands section; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `request-review` requests a pull request's review from a covering set of its code owners as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper, `tool land` landing a pull request as the keeper through the keeper's land operation, `tool close-issue` closing an issue a merged pull request delivered, or another issue replaced, as the keeper, and `tool settle-threads` resolving a pull request's settled review threads as the keeper before approval is asked; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user; and `project setup landing` requires `mintswarm/landing` and the always-run CI checks on a repository's work branch through a ruleset made as the envoy's signed-in user.
 
 ## Running the control plane
 
@@ -702,6 +702,31 @@ Exit codes:
 - `1`: a guard refused, GitHub refused the merge call (the keeper removed from the ruleset's bypass list, the kill switch, among them), or reaching GitHub failed.
 - `2`: a bad argument, an unusable setup file, a refused keeper config or no bee config, a `--base` whose `.mintswarm/config.yaml` cannot be read or does not load, a keeper slug not in its merge.apps, or any other refusal before GitHub is reached. Nothing is minted.
 
+### Settling a pull request's review threads as the keeper: `tool settle-threads`
+
+```sh
+mintswarm-server tool settle-threads PR --repo OWNER/NAME --issue N [--address-artefact N]... [--review-artefact N]...
+```
+
+It resolves the settled review threads of pull request `PR`, as the keeper of the config `MSW_KEEPER_CONFIG` names, before its approval is asked. `msw-pr-ready` runs it. The rule and the replies are `tool land`'s (`crates/core/src/keeper/threads.rs`): only open threads of the bee count, a thread whose finding an address round answered `fixed` gets `Fixed in SHA (address round N).`, SHA being the pull request's head, and one that a later review round without findings accepted gets a reply that names that round and links to it. A thread whose reply is already posted is only resolved. It then reads the threads again and says which are still open.
+
+- `PR`: the pull request, 1 or more.
+- `--repo OWNER/NAME`: the repository it is in.
+- `--issue N`: the issue the pull request is for, whose artefacts the options below name.
+- `--address-artefact N`: an address round's artefact on the issue, by number; given once for each.
+- `--review-artefact N`: a review round's artefact on the issue, by number; given once for each.
+
+It reads no setup file and no project config. Before anything is minted it checks the arguments, refuses the keeper's config as the other keeper subcommands do, and needs a bee config, for the bee's login.
+
+On stdout it prints one `resolved: THREAD (FINDING)` line for each thread it resolved. On stderr it prints one line for each artefact it could not use, then one `mintswarm-server tool settle-threads: open: THREAD (FINDING, by AUTHOR)` line for each thread still open. `FINDING` is `no finding` when the thread names none, and `AUTHOR` is `unknown` when the host names none.
+
+It mints what `tool land` mints for the same step: the read-only set for the pull request and its threads, the issues-read set for the artefacts, and `pull_requests` and `contents` write with `metadata` read for the replies and resolutions. No token is ever printed. Exit codes:
+
+- `0`: no thread is open.
+- `1`: reaching GitHub failed or GitHub refused, or the lines could not be written to stdout.
+- `2`: a bad argument, a refused keeper config or no bee config, or any other refusal before GitHub is reached. Nothing is minted.
+- `3`: another thread is open; the settled ones are resolved all the same.
+
 ### Closing a delivered or replaced issue as the keeper: `tool close-issue`
 
 ```sh
@@ -953,6 +978,7 @@ In the keeper App's settings (**Settings → Developer settings → GitHub Apps 
    - Pull request
    - Pull request review
    - Pull request review comment
+   - Pull request review thread
    - Check suite
    - Check run
    - Status

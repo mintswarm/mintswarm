@@ -35,7 +35,7 @@ use mintswarm_server::setup_landing;
 use mintswarm_server::setup_memories;
 use mintswarm_server::state_sync;
 use mintswarm_server::token;
-use mintswarm_server::tool::{close_issue, file_tickets};
+use mintswarm_server::tool::{close_issue, file_tickets, settle_threads};
 use mintswarm_server::webhooks::{
     self, DEFAULT_IN_FLIGHT, DEFAULT_QUEUED, DEFAULT_READ_TIMEOUT, DEFAULT_SECRET_ENV, DeliveryLog,
     Limits, PATH, Receiver, SecretSource, Stopped,
@@ -257,6 +257,15 @@ enum ToolAction {
     /// already closed, 1 for a refusal (one `refused:` line) or a failure reaching GitHub, 2 for
     /// a bad argument, setup or keeper config, or a refusal before GitHub is reached
     CloseIssue(CloseIssueArgs),
+    /// Resolve the settled review threads of pull request PR as the keeper, with the config
+    /// MSW_KEEPER_CONFIG names, before its approval is asked: each open thread of the bee whose
+    /// finding an address round answered fixed, or that a later review round without findings
+    /// accepted, gets a reply naming that round and is resolved, as `tool land` does it. A
+    /// `resolved:` line is printed per thread resolved, and an `open:` line on stderr per thread
+    /// still open. Exit 0 when no thread is open, 3 when another thread is open, 1 for a failure
+    /// reaching GitHub or answered by it, 2 for a bad argument, keeper or bee config, or a refusal
+    /// before GitHub is reached
+    SettleThreads(SettleThreadsArgs),
 }
 
 /// The `tool close-issue` options.
@@ -282,6 +291,26 @@ struct CloseIssueArgs {
     /// Close as not planned: the issue that replaced it
     #[arg(long, value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
     superseded_by: Option<u64>,
+}
+
+/// The `tool settle-threads` options.
+#[derive(Debug, Args)]
+struct SettleThreadsArgs {
+    /// The pull request number
+    #[arg(value_name = "PR", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    pr: u64,
+    /// The repository the pull request is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The issue the pull request is for
+    #[arg(long, value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    issue: u64,
+    /// An address artefact of the issue, by number, whose fixed findings' threads are resolved
+    #[arg(long = "address-artefact", value_name = "N")]
+    address_artefact: Vec<u64>,
+    /// A review artefact of the issue, by number; the latest passing one accepts open disputes
+    #[arg(long = "review-artefact", value_name = "N")]
+    review_artefact: Vec<u64>,
 }
 
 /// The `tool file-tickets` options.
@@ -1234,6 +1263,9 @@ fn main() -> ExitCode {
         Command::Tool(ToolArgs {
             action: ToolAction::CloseIssue(args),
         }) => run_close_issue(args),
+        Command::Tool(ToolArgs {
+            action: ToolAction::SettleThreads(args),
+        }) => run_settle_threads(args),
     }
 }
 
@@ -1291,6 +1323,36 @@ fn run_close_issue(args: CloseIssueArgs) -> ExitCode {
         tools: Tools::default(),
     };
     let code = runtime.block_on(close_issue::run(
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `tool settle-threads` against GitHub's API with the process's environment: exit 0, 1, 2 or
+/// 3 as the subcommand's help says.
+fn run_settle_threads(args: SettleThreadsArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server tool settle-threads: cannot start the runtime");
+        return ExitCode::from(settle_threads::REFUSED);
+    };
+    let request = settle_threads::Request {
+        pr: args.pr,
+        repo: args.repo,
+        issue: args.issue,
+        address: args.address_artefact,
+        review: args.review_artefact,
+    };
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(settle_threads::run(
         &request,
         &source,
         |name| std::env::var_os(name),

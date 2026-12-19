@@ -1,5 +1,6 @@
-//! The bot review threads the keeper resolves before it lands a pull request: those an address
-//! round answered `fixed`, and those a later passing review round accepted.
+//! The bot review threads the keeper resolves before it lands a pull request, and `tool
+//! settle-threads` before approval is asked: those an address round answered `fixed`, and those a
+//! later passing review round accepted.
 //!
 //! Only open threads whose first comment is by the bee count, and a thread's finding and round
 //! are read by the rule in [`mintswarm_domain::review_threads`], which the runner's address

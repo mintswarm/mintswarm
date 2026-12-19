@@ -1,5 +1,5 @@
-//! The rule that reads the bee's review threads, shared by the keeper's landing and the
-//! runner's address round.
+//! The rule that reads the bee's review threads, shared by the keeper's landing, its `tool
+//! settle-threads` before approval is asked, and the runner's address round.
 //!
 //! Only threads whose first comment is by the bee count. GitHub's GraphQL names an App without
 //! its `[bot]` suffix, so the author is compared with the bee's login with or without it,
