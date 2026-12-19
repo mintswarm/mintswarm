@@ -2,7 +2,7 @@
 
 Each pipeline agent declares agent capabilities within a ceiling that the maintainers own at the definitions location. Permission grants refine those capabilities, one file per rule, at the settings location. The runner decides every tool call against the policy built from them. A shell use that no rule settles becomes a permission request, an interaction job that suspends the attempt until a person answers it. mintswarm changes a location only through PRs bound to a person: the keeper reports the advisory settings check on every PR into a branch that holds a location, and never merges its own PRs while that check fails, so mintswarm cannot change the ceiling. People's own merges are never blocked. This document describes the homes, agent capabilities, the ceiling, permission grants and their matchers, the effective policy, the pinned policy, interception for Claude Code and Codex, permission requests, change authorisations and the two change flows, the settings check, the keeper's merge rule, the post-merge check and protection. The design is [#630](https://github.com/mintswarm/mintswarm/issues/630), §§1–13; the locations themselves are described in [The project record](projects.md#the-record) and [The project's trackers](project-trackers.md#the-settings-location), and the loader in [Pipelines](pipelines.md).
 
-**Status.** The four capability names, the shell lexer, the matchers, the ceiling, rule and policy documents, the policy build and the decision on a tool call are built, in [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs); nothing runs the build or the decision yet. What each harness version does where interception relies on it is recorded, in [`recorded/claude.toml`](../../crates/runner/src/harness/recorded/claude.toml) and [`recorded/codex.toml`](../../crates/runner/src/harness/recorded/codex.toml), and `harness_inputs` in [`recorded.rs`](../../crates/runner/src/harness/recorded.rs) turns an entry into the harness inputs of one attempt; nothing calls it yet. The `capabilities` key of a stage file's frontmatter and the runner's mapping of capabilities to Claude Code tools are built, in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs) and [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs). The wire messages of the permission exchange are defined, and nothing sends or answers them yet ([The runner protocol](runner-protocol.md#permission-requests)). Everything else is planned, and each section names the issue that builds it.
+**Status.** The four capability names, the shell lexer, the matchers, the ceiling, rule and policy documents, the policy build and the decision on a tool call are built, in [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs); nothing runs the build or the decision yet. The [homes](#homes) of the ceiling and the permission tree, the loading of the ceiling and `LocationReader::list` are built, in [`crates/config/src/homes.rs`](../../crates/config/src/homes.rs) and [`crates/config/src/project_config.rs`](../../crates/config/src/project_config.rs). What each harness version does where interception relies on it is recorded, in [`recorded/claude.toml`](../../crates/runner/src/harness/recorded/claude.toml) and [`recorded/codex.toml`](../../crates/runner/src/harness/recorded/codex.toml), and `harness_inputs` in [`recorded.rs`](../../crates/runner/src/harness/recorded.rs) turns an entry into the harness inputs of one attempt; nothing calls it yet. The `capabilities` key of a stage file's frontmatter and the runner's mapping of capabilities to Claude Code tools are built, in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs) and [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs). The wire messages of the permission exchange are defined, and nothing sends or answers them yet ([The runner protocol](runner-protocol.md#permission-requests)). Everything else is planned, and each section names the issue that builds it.
 
 ## Where it lives
 
@@ -10,6 +10,8 @@ Built:
 
 - [`crates/domain/src/permissions.rs`](../../crates/domain/src/permissions.rs), `domain::permissions`: `Capability`, the shell lexer, matchers, canonical forms, cover and rule file names; the ceiling, rule and policy types, `build_policy` and `Policy::decide`.
 - [`api/schemas/permissions/v1/`](../../api/schemas/permissions/v1/): the generated schemas of the ceiling, a rule file and the policy.
+- [`crates/config/src/homes.rs`](../../crates/config/src/homes.rs): the homes of the ceiling, `DocumentKind::Ceiling`, and of the permission tree, `TREE_HOMES`.
+- [`crates/config/src/project_config.rs`](../../crates/config/src/project_config.rs): the loading of the ceiling, and `LocationReader::list`, which lists a directory of a location.
 - [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs): the stage frontmatter reader, and `stage_capabilities`, which gives the capabilities each stage file declares, by stage name.
 - [`crates/runner/src/harness/claude.rs`](../../crates/runner/src/harness/claude.rs): `tools`, the mapping of each capability to Claude Code tools.
 - [`crates/runner/src/harness/recorded.rs`](../../crates/runner/src/harness/recorded.rs): `recording`, the recorded facts of a harness version on a platform, and `harness_inputs`, the [harness inputs](#the-effective-policy) of one attempt; the facts are in [`recorded/`](../../crates/runner/src/harness/recorded/).
@@ -18,7 +20,6 @@ Built:
 
 Planned:
 
-- The ceiling and permission tree homes in `crates/config/src/homes.rs`, and `LocationReader::list` ([#1859](https://github.com/mintswarm/mintswarm/issues/1859)).
 - The policy build at pin, and `--settings` on the gate ([#1861](https://github.com/mintswarm/mintswarm/issues/1861)).
 - `domain::permissions::settings_check`, with its fact gathering beside `crates/core/src/keeper/checks.rs` ([#1862](https://github.com/mintswarm/mintswarm/issues/1862)).
 - The answer table, narrowing, the raw-allow test, `scrub_tokens` and `item_permission_rules` ([#1869](https://github.com/mintswarm/mintswarm/issues/1869)).
@@ -27,7 +28,7 @@ Planned:
 
 ## Homes
 
-**Status** (planned, [#1859](https://github.com/mintswarm/mintswarm/issues/1859)). The reader of the interim stage-file source is built, in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs).
+**Status.** The homes of the ceiling and the permission tree, the loading of the ceiling and `LocationReader::list` are built. Nothing reads the permission tree yet: only the policy build will ([#1861](https://github.com/mintswarm/mintswarm/issues/1861)). The reader of the interim stage-file source is built, in [`crates/config/src/stage_definition.rs`](../../crates/config/src/stage_definition.rs).
 
 | Content | Location | Path under the location | Owner (CODEOWNERS) |
 | --- | --- | --- | --- |
@@ -36,11 +37,11 @@ Planned:
 | Permission grants | settings | `permissions/<agent>/<capability>/<name>.yaml` | maintainers |
 | Other factory settings | settings | `settings.yaml`, `mappings/`, `trust.yaml`, `repository-settings/`; for this project the transitional `config.yaml` | as those files |
 
-**The ceiling's home.** `crates/config/src/homes.rs` has `DocumentKind::Ceiling`, one of the seven entries of `ALL`: its template is `ceiling.yaml`, its location `Definitions`, its scope `Project` and its prefix `["ceiling"]`, with the rows `ceiling.version`, `ceiling.capabilities`, `ceiling.deny`, `ceiling.credentials` and `ceiling.network`. The ceiling is a loader document: `load_project_config` loads it as an `OptionalDocument`, and `pin_item` records it in `job_config` like every other document. A `ceiling:` block anywhere else is refused, and the error names its home. `split` and `Transitional::new` refuse a `ceiling` or a `permissions` key in the transitional `config.yaml`.
+**The ceiling's home.** `crates/config/src/homes.rs` has `DocumentKind::Ceiling`, one of the seven entries of `ALL`: its template is `ceiling.yaml`, its location `Definitions`, its scope `Project` and its prefix `["ceiling"]`, with the rows `ceiling.version`, `ceiling.capabilities`, `ceiling.deny`, `ceiling.credentials` and `ceiling.network`. The ceiling is a loader document: `load_project_config` loads it as an `OptionalDocument`, and `pin_item` records it in `job_config` like every other document. It is read from its own file beside the transitional `config.yaml` too. A `ceiling:` block in any document, an empty one included, is refused, and the error names its home. `split` and `Transitional::new` refuse a `ceiling` or a `permissions` key in the transitional `config.yaml`.
 
-**The permission tree** is not a loader document. It is a file-tree home in `TREE_HOMES`, `("permissions", LocationKind::Settings, "permissions/<agent>/<capability>/<name>.yaml")`. Only the policy build reads it ([The pinned policy](#the-pinned-policy)), and it is not recorded in `job_config`. A `permissions` key in any document is refused.
+**The permission tree** is not a loader document. It is a file-tree home, the one entry of `TREE_HOMES`: its key is `permissions`, its location `Settings` and its template `permissions/<agent>/<capability>/<name>.yaml`. Only the policy build reads it (planned, [#1861](https://github.com/mintswarm/mintswarm/issues/1861); [The pinned policy](#the-pinned-policy)), and it is not recorded in `job_config`. A `permissions` key in any document is refused, with an empty block too, and the error names its home.
 
-**Listing.** `LocationReader::list(location, commit, dir) -> Vec<RepoPath>` lists a directory at a commit:
+**Listing.** `LocationReader::list(location, commit, dir) -> Vec<RepoPath>` gives the regular files under a directory at a commit, at any depth, as sorted paths from the repository's root. A directory that is missing, or is a file, lists nothing.
 
 | Implementor | Where | How it lists |
 | --- | --- | --- |
@@ -51,7 +52,15 @@ Planned:
 | `PinnedLocations` | `crates/core/src/field_maps.rs` | the paths of the item's settings rows, which hold no grants |
 | Test fakes | `crates/config/tests/project_config.rs`, `crates/runner/src/harness/tests/mod.rs`, `crates/server/tests/setup.rs`, `crates/server/tests/keeper_external.rs` | their own files |
 
-On GitHub, listing the permission tree reads only the `permissions/` subtree, recursively; when the result is truncated, it walks the tree's three fixed levels instead.
+On GitHub, listing the permission tree reads only the `permissions/` subtree, recursively; when the result is truncated, it walks the tree's three fixed levels instead. The walk refuses, as too large, a directory at the third level and a truncated answer of its own, so a listing is never cut short.
+
+A listing leaves out, with no error:
+
+- **links, for every reader:** a symbolic link or a submodule under the directory, and whatever is behind it;
+- **everything, for a linked directory on GitHub and git:** when the listed directory is a symbolic link, or is reached through one, they list nothing, and the working tree reader refuses it;
+- **nested repositories, for the working tree reader:** every file under a directory below the listed one that holds a `.git` entry, files the outer repository tracks included.
+
+An empty or short answer therefore does not prove that there are no permission grants, or no others. The policy build has to report these cases as errors ([#1861](https://github.com/mintswarm/mintswarm/issues/1861)).
 
 **This project** keeps both locations at `.mintswarm` on `master`, so its ceiling is `.mintswarm/ceiling.yaml` and its permission grants are under `.mintswarm/permissions/`. Elsewhere the separate settings location stays the default, and onboarding offers it.
 
@@ -89,7 +98,11 @@ network: { hosts: ["index.crates.io", "static.crates.io"] }   # the network gran
 ```
 
 - Every key is optional, and an absent ceiling is open: all four capabilities, no denies, no credential targets and no network. An empty `capabilities` list allows none.
-- An unknown key, a version other than 1, a capability listed twice, an empty credential target or host, a key or a file without a value, and a list in place of a mapping are refused, so a limit is never lost unnoticed. A shell deny is a prefix. A deny whose matcher does not parse is a load error that names the capability and the text.
+- An unknown key, a version other than 1, a capability listed twice, an empty credential target or host, a key or a file without a value, and a list in place of a mapping are refused, so no limit in the file's content is lost unnoticed. A shell deny is a prefix. A deny whose matcher does not parse is a load error that names the capability and the text.
+- **Known limit.** A `ceiling.yaml` that is not a plain file can be read as absent, so as open, or as another ceiling. [#1861](https://github.com/mintswarm/mintswarm/issues/1861) closes this, before the policy is enforced. Until then:
+  - on GitHub, a directory, a submodule or a symbolic link that GitHub does not resolve reads as absent, and a link it does resolve loads its target's bytes, although the target may lie outside the path only the maintainers own;
+  - the git reader reads a directory or a submodule as absent, and parses a symbolic link's target text as the ceiling: an ordinary path is refused, but a link whose target is `{}` loads as an open ceiling;
+  - the working tree reader refuses a directory, a submodule and a link.
 - The edit denies cover `agents` paths on purpose: the keeper never merges job PRs that change them ([The keeper's merge rule](#the-keepers-merge-rule)).
 - The credential targets and the network grant are enforced by [#550](https://github.com/mintswarm/mintswarm/issues/550).
 - The schemas `api/schemas/permissions/v1/ceiling.schema.yaml`, `rule.schema.yaml` and `policy.schema.yaml` are generated from the serde types, and the `schemas-drift` gate keeps them equal to the types.
@@ -208,7 +221,7 @@ The precondition does not cover the item rules, because one may have been added 
 
 ## The pinned policy
 
-**Status.** The policy build, `build_policy`, and its errors are built. Running it at pin, in the gate and in the settings check is planned, with the rest of this section ([#1861](https://github.com/mintswarm/mintswarm/issues/1861)).
+**Status.** The policy build, `build_policy`, and its errors are built, and the pin already loads the ceiling and records it in `job_config`. Running the build at pin, in the gate and in the settings check is planned, with the rest of this section ([#1861](https://github.com/mintswarm/mintswarm/issues/1861)).
 
 Phase 9 of the loader keeps its checks on the definitions, `CapabilityBeyondCeiling` and `BadCeiling` among them ([The `check` tool](pipelines.md#the-check-tool)), and the compiled program stays definitions-only. The policy build, `domain::permissions::build_policy(capabilities, ceiling, grants)`, is not part of compilation. It runs at pin, in the gate when given `--settings`, and in the settings check. Its errors name the file and the agent:
 
