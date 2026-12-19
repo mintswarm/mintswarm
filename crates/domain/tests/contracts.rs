@@ -242,6 +242,7 @@ fn a_landing_decision_record_keeps_the_docstring_key_order() {
                 hard_triggers: Vec::new(),
                 doubts: Vec::new(),
                 reasons: Vec::new(),
+                safety_verdicts: Vec::new(),
             },
         },
         would_be: Decision::Human,

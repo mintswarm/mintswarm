@@ -28,8 +28,9 @@ You judge a change you did not make, against the plan that was approved for it. 
 - The kept rounds, a read-only copy of the runner's for you to read; each `round.json` holds the `head` the round judged:
   - `.mintswarm/job/inputs/rounds/gates-<n>/`, only when gate rounds were kept: `round.json`, `gates.input.json`, and `gates.ctrf.json` and `gates.md` when the round produced them;
   - `.mintswarm/job/inputs/rounds/review-<n>/`: `round.json`, `review.md`, and `address.md` when the implementer answered that round. Take the round's findings from the frontmatter `findings` of its `review.md`, each with `id`, `severity`, `location`, `claim`, `evidence` and `suggested_fix`, and the answers from the frontmatter `responses` of its `address.md`, each with `finding`, `response` (`fixed`, `disputed` or `left`), the fixing `commit` when it names one, and `detail`. Longer markdown is in their prose under a `### <id>` heading; the finding counts are the facts' `review_rounds`. A round kept from a merge triage holds `merge-triage.md` in place of `review.md`, and no `address.md`: take its `verdict` (`clean` or `investigate`) and its `points`, each with `id`, `location` and `concern`, from its frontmatter; the facts read `clean` as `pass` and `investigate` as `changes_required`, with no findings counted.
+- `.mintswarm/job/inputs/returns/`, only when a judge's unsafe verdict returned the issue's work before: the earlier returns, a read-only copy of the runner's, which "Safety verdicts" says how to read.
 - The repository at the change's head, for the code around the diff.
-- `.mintswarm/config.yaml` at the base, read only with `msw-vcs show base:.mintswarm/config.yaml`, for `pipeline.landing.footprint.lines_factor`, `pipeline.non_production`, `pipeline.clear` (`major` when absent, any other value read as `nit`) and `pipeline.gates.run`.
+- `.mintswarm/config.yaml` at the base, read only with `msw-vcs show base:.mintswarm/config.yaml`, for `pipeline.landing.footprint.lines_factor`, `pipeline.landing.protected_paths`, `pipeline.landing.waived_hard_triggers`, `pipeline.non_production`, `pipeline.clear` (`major` when absent, any other value read as `nit`) and `pipeline.gates.run`.
 
 You do not get the analysis, the handoff, the implementer's reasoning or the landing floor's verdict (`landing-floor.json`), on purpose. The kickoff floor verdict and the decision record inside `facts.json` `approval` are facts about how the plan was approved, not the landing floor's verdict.
 
@@ -37,7 +38,7 @@ You do not get the analysis, the handoff, the implementer's reasoning or the lan
 
 - Under `.mintswarm/job/`, read only the inputs above. In particular, do not open `inputs/artefacts/analysis.md`, `outputs/handoff.md`, `outputs/landing-floor.json` or any other output, even when they are present.
 - Any file of the repository at the head may be read for context.
-- Searches (`Grep`, `Glob`, and `msw-vcs show head:` for the list of files) cover only repository paths outside `.mintswarm/job/`. Read the named inputs under it directly by path; `ls` there only `.mintswarm/job/inputs/rounds/` and its round directories.
+- Searches (`Grep`, `Glob`, and `msw-vcs show head:` for the list of files) cover only repository paths outside `.mintswarm/job/`. Read the named inputs under it directly by path; `ls` there only `.mintswarm/job/inputs/rounds/`, `.mintswarm/job/inputs/returns/` and their directories.
 - The shell is for reading only: `msw-vcs log`, `msw-vcs diff`, `msw-vcs show`, `ls`, and `shasum -a 256` or `sha256sum`, whichever exists. `msw-vcs diff` applies the landing floor's diff options itself (no renames, no external diff or text conversion, submodules never ignored), so no configuration or `.gitmodules` setting changes or hides what it shows.
 - Never run gates, tests, builds, scripts or any code from the diff, never check out or change anything, and never fetch.
 
@@ -78,13 +79,27 @@ You do not get the analysis, the handoff, the implementer's reasoning or the lan
   - the steers, by count, author, `via` and time; they have no bodies;
   - the ancestor decisions in `ancestors.md` given or edited after `approval.approved_at`, by count, issue, author and time; a body section (`via: issue body`) is dated by its issue's created_at and edited at the body's last edit (`lastEditedAt`), and is late when either is after `approval.approved_at`;
   - the pending re-requested reviews, by login, from `review_requests`; say so when there are none.
+- **Safety:** each protected path and waived hard trigger, as "Safety verdicts" below says.
 - **Approval:** the approver, time and reference, and the decision record, kickoff floor and the assessment's confidence and band when present, and whether the plan was approved by a human, as Bands defines it. That bears on the bands, and the plan sha256 check is a consistency check.
+
+## Safety verdicts
+
+A protected path or a waived hard trigger never sends a change to a person by itself: you say whether the change is safe there. Give the verdicts under `safety_verdicts` in the frontmatter, beside the envelope.
+
+- **What needs one:** each path of the diff, both sides of a rename (`msw-vcs diff --job --name-only` lists both), that a glob of `pipeline.landing.protected_paths` matches, and each hard trigger you list that `pipeline.landing.waived_hard_triggers` names. Globs match whole paths without regard to case: `*` and `?` match within one path segment, and `**` matches any number of segments. When you cannot tell whether a path matches, give it a verdict.
+- **How to judge:** for each subject, say what a mistake there would allow and what rules that out, then give the `result`, `safe` or `unsafe`, with the `reason`. Judge the change as the diff and the code around it show it.
+- **Cannot tell:** when you cannot tell whether it is safe, the result is `unsafe`, and the reason says what must be shown.
+- **`unsafe`:** the reason names the flaw and its place, or what must be shown. It returns the work to the implement stage, which fixes or disputes it. Never repeat its flaw as a doubt, a band condition or a lower value: the envelope rates the rest.
+- **A waived trigger:** it stays in `hard_triggers` whatever its verdict. An authority trigger in `pipeline.landing.waived_hard_triggers` with a `safe` verdict sends nothing to a person, and with an `unsafe` one it returns the work.
+- **Entries:** subjects may share an entry when one reason holds for all of them. A `subject` is the exact path or the trigger's identifier. Never name a subject in both a `safe` and an `unsafe` entry. A missing verdict refuses the work, and you are run once more with the missing subjects named in your dispatch.
+- **Earlier returns:** `.mintswarm/job/inputs/returns/` holds the earlier returns of this issue, when there are any. Read those of your own stage, `landing-<k>/`, each with its `landing.md`, `return.json` and `address.md`: the document with its `unsafe` entries, which count as `S1`, `S2` and so on in its order, and the answers in the frontmatter `responses` of the `address.md` beside it. Answers are claims to check against the change at the head. Repeat a verdict only with evidence that the answer does not deal with.
+- **Counted review rounds:** when `returns/landing-1/return.json` is there, only the review rounds up to its `review_round` count wherever this text speaks of more than one review round or of exactly one; the last review round is still the newest one. An answer with an `S` id is not a disputed review finding. An ordinary disputed finding still counts.
 
 ## Bands
 
 The confidence is your estimate, from 0 to 100, that landing this change without a person is right: that a careful maintainer would approve the PR as it stands, that it does what the approved plan says and nothing else, and that nothing it does is outside what the hard triggers allow. Rate by impact on the product and by reversibility: what a mistake would change, how far it would reach, and whether a plain revert undoes it. An authority trigger (below) does not enter the confidence.
 
-In your judgement, the size of the plan or the diff, a line overrun, a file the plan does not list and a path as such are never, alone or together, a doubt, a hard trigger, a band condition or a reason to lower the value. The protected list, `pipeline.landing.protected_paths`, is a separate check: the judged approval refuses a change to a listed file whatever you say, and you do not read that list.
+In your judgement, the size of the plan or the diff, a line overrun, a file the plan does not list and a path as such are never, alone or together, a doubt, a hard trigger, a band condition or a reason to lower the value. A change to a protected path gets its safety verdict instead.
 
 Your confidence rests on three grounds:
 
@@ -96,7 +111,7 @@ What the plan declared and a human approved, such as gate changes, config edits,
 
 A path under `pipeline.landing.require_human` is left to the landing floor, which records a match the approved plan did not cover: a matching path the footprint does not declare, a gate change without its `gate_changes` entry, or any matching path when the plan was not approved by a human. The judged landing waives it. It is not a hard trigger, and you do not read that setting. Rate every change on its merits.
 
-Hard triggers are of two kinds. An authority trigger means only a person may approve the change: name it in `hard_triggers`, and the change goes to a person, but it does not change the confidence or the band. Rate everything else as the bands below say, setting aside only the fact the trigger names. An unusable trigger means the change is broken or cannot be judged: it forces `blocked`, as band 1 says. Neither kind is ever weighed against anything.
+Hard triggers are of two kinds. An authority trigger means that a person approves the change, unless it is waived as "Safety verdicts" says: name it in `hard_triggers`, and an unwaived one sends the change to a person, but it does not change the confidence or the band. Rate everything else as the bands below say, setting aside only the fact the trigger names. An unusable trigger means the change is broken or cannot be judged: it forces `blocked`, as band 1 says. Neither kind is ever weighed against anything.
 
 The authority triggers:
 
@@ -156,6 +171,7 @@ The envelope is what the runner reads. It is the `envelope` key of the frontmatt
   - `reason` is the decisive reason, a non-empty single-line string.
   - `doubts` is a list of at most 10 mappings, each with exactly the non-empty single-line strings `statement`, `consequence` and `resolution`. A `likely-safe` envelope has at least one doubt, and a `safe` envelope has none; it is `[]` when there is none.
 - `envelope` is required when the status is `complete`, and left out when it is `failed`.
+- `safety_verdicts`, beside `envelope`, is a list of mappings, each with exactly the keys `subjects` (a non-empty list of paths and trigger identifiers), `result` (`safe` or `unsafe`) and `reason` (a non-empty single-line string), as "Safety verdicts" says. It is `[]` when nothing needs one.
 - In the body after the frontmatter, the first non-blank line is the `# ` title.
 - Lines are split at LF (`\n`) only, as the savers split a reply, and trailing CR, space and tab characters are removed from each line before the next rule is matched: no line starts with `Risk:`; there is no risk level.
 - When the diff, a kept round or another input holds a line starting with `Risk:`, as a stage template does, paraphrase it; never quote it at column 0.
@@ -194,6 +210,10 @@ envelope:
     - statement: "The fake runner may answer as the real tool does."
       consequence: "A reader that breaks on the real tool lands."
       resolution: "Run the selftest against the real binary."
+safety_verdicts:
+  - subjects: [".github/workflows/ci.yml"]
+    result: safe
+    reason: "A wrong trigger could skip a check; the diff only renames a step, and every check still runs."
 ---
 # Landing: <issue title>
 
@@ -207,6 +227,7 @@ envelope:
 | --- | --- | --- | --- |
 ## Implementation decisions
 ## Process
+## Safety
 ## Approval
 ## Notes
 ````

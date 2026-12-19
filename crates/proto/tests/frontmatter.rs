@@ -8,7 +8,8 @@
 //! refuse it on any other kind. Both readers refuse a decomposition without `children`, or with
 //! them `null`, since the field is `present`. The divergences the domain alone refuses
 //! are pinned here: a complete assessment or landing document
-//! without `envelope`, an envelope band that is none of the five band identifiers, and an
+//! without `envelope`, an envelope band that is none of the five band identifiers, a safety
+//! verdict without a subject or a reason, or whose result is neither `safe` nor `unsafe`, and an
 //! analysis that is not failed without `split`, `size` or `short_title`, or whose size value, size
 //! reasons, proposed split or short title break the rules the schema cannot express, and a plan
 //! that is not failed without `footprint` or `size`, or whose footprint or size breaks the rules
@@ -58,7 +59,8 @@ use std::collections::BTreeSet;
 
 use mintswarm_domain::artefact::{NullRule, StringRule, message_rules};
 use mintswarm_domain::{
-    ArtefactKind, FindingRoute, FrontmatterError, Header, KindFrontmatter, read_data, read_kind,
+    ArtefactKind, FindingRoute, FrontmatterError, Header, KindFrontmatter, SafetyResult, read_data,
+    read_kind,
 };
 use mintswarm_proto::prost_types::field_descriptor_proto::{Label, Type};
 use mintswarm_proto::prost_types::{DescriptorProto, FieldDescriptorProto, FileDescriptorProto};
@@ -660,7 +662,7 @@ fn judged_kinds() -> Vec<(ArtefactKind, Value)> {
     judged
 }
 
-/// A named change to the envelope of the minimal assessment or landing sample.
+/// A named change to the envelope or a safety verdict of an assessment or landing sample.
 type EnvelopeMutation = (&'static str, fn(&mut Value));
 
 #[test]
@@ -750,6 +752,121 @@ fn only_the_domain_refuses_an_unknown_band() {
             assert!(
                 matches!(domain(kind, &value), Err(FrontmatterError::Data(_))),
                 "{kind:?}: {band}"
+            );
+        }
+    }
+}
+
+/// The minimal assessment or landing sample with one safe and one unsafe verdict.
+fn with_safety_verdicts(kind: ArtefactKind) -> Value {
+    yaml(
+        &(minimal(kind)
+            + "safety_verdicts:\n\
+               \x20 - { subjects: [crates/core/src/keeper/checks.rs, credentials], result: safe, \
+               reason: The check still refuses. }\n\
+               \x20 - { subjects: [Makefile], result: unsafe, reason: The gate is skipped. }\n"),
+    )
+}
+
+#[test]
+fn both_readers_accept_the_safety_verdicts() {
+    for (kind, schema) in judged_kinds() {
+        let value = with_safety_verdicts(kind);
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{kind:?}");
+        let read = domain(kind, &value).expect("the safety verdicts read");
+        let verdicts = read.safety_verdicts().expect("a judged kind");
+        assert_eq!(
+            verdicts
+                .iter()
+                .map(|verdict| (verdict.subjects.len(), verdict.result))
+                .collect::<Vec<_>>(),
+            [(2, SafetyResult::Safe), (1, SafetyResult::Unsafe)],
+            "{kind:?}"
+        );
+
+        let mut null = value;
+        null["safety_verdicts"] = Value::Null;
+        for value in [null, yaml(&minimal(kind))] {
+            assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{kind:?}");
+            let read = domain(kind, &value).expect("an absent or null list reads");
+            assert_eq!(read.safety_verdicts(), Some(&[][..]), "{kind:?}");
+        }
+    }
+}
+
+#[test]
+fn both_readers_refuse_the_safety_verdict_mutations() {
+    let mutations: [EnvelopeMutation; 4] = [
+        ("an unknown key", |verdict| {
+            verdict["extra"] = Value::Bool(true);
+        }),
+        ("no result", |verdict| {
+            verdict.as_object_mut().expect("a verdict").remove("result");
+        }),
+        ("no reason", |verdict| {
+            verdict.as_object_mut().expect("a verdict").remove("reason");
+        }),
+        ("a line break in the reason", |verdict| {
+            verdict["reason"] = Value::from("one\ntwo");
+        }),
+    ];
+    for (kind, schema) in judged_kinds() {
+        for (name, mutate) in mutations {
+            let mut value = with_safety_verdicts(kind);
+            mutate(&mut value["safety_verdicts"][0]);
+            assert!(
+                !problems(&value, &schema).is_empty(),
+                "{kind:?}: the schema accepts {name}"
+            );
+            let error = domain(kind, &value).expect_err(name);
+            let expected = match name {
+                "a line break in the reason" => matches!(error, FrontmatterError::LineBreak { .. }),
+                _ => matches!(error, FrontmatterError::Data(_)),
+            };
+            assert!(expected, "{kind:?}: {name} gave {error:?}");
+        }
+    }
+}
+
+/// A divergence between the two readers: the schema reads a safety verdict's result as any
+/// single-line string and cannot refuse an empty list or a blank value.
+#[test]
+fn only_the_domain_refuses_the_safety_verdict_divergences() {
+    let mutations: [EnvelopeMutation; 6] = [
+        ("an unknown result", |verdict| {
+            verdict["result"] = Value::from("unknown");
+        }),
+        ("a capitalised result", |verdict| {
+            verdict["result"] = Value::from("Safe");
+        }),
+        ("no subjects", |verdict| {
+            verdict["subjects"] = Value::Array(Vec::new());
+        }),
+        ("absent subjects", |verdict| {
+            verdict
+                .as_object_mut()
+                .expect("a verdict")
+                .remove("subjects");
+        }),
+        ("a blank subject", |verdict| {
+            verdict["subjects"][1] = Value::from(" ");
+        }),
+        ("a blank reason", |verdict| {
+            verdict["reason"] = Value::from(" ");
+        }),
+    ];
+    for (kind, schema) in judged_kinds() {
+        for (name, mutate) in mutations {
+            let mut value = with_safety_verdicts(kind);
+            mutate(&mut value["safety_verdicts"][0]);
+            assert_eq!(
+                problems(&value, &schema),
+                Vec::<String>::new(),
+                "{kind:?}: {name}"
+            );
+            assert!(
+                matches!(domain(kind, &value), Err(FrontmatterError::Data(_))),
+                "{kind:?}: {name}"
             );
         }
     }

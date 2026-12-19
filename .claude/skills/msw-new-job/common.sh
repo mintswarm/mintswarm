@@ -178,6 +178,12 @@ msw_rounds_dir() {
     printf '%s/mintswarm/jobs/mintswarm-%s-%s/rounds\n' "${XDG_STATE_HOME:-$HOME/.local/state}" "$1" "$2"
 }
 
+# msw_returns_dir ISSUE SLUG: the runner-state directory the job's returns for an unsafe verdict are
+# kept in, beside its rounds.
+msw_returns_dir() {
+    printf '%s/returns\n' "$(dirname "$(msw_rounds_dir "$1" "$2")")"
+}
+
 # msw_gh ARGS...: gh as the bee; msw_keeper ARGS...: gh as the keeper.
 msw_gh() {
     msw_setup
@@ -194,9 +200,10 @@ msw_pr() {
     msw_gh pr list --head "mintswarm/$1-$2" --state all --json number --jq '.[0].number // empty'
 }
 
-# msw_changed_paths BASE HEAD_SHA: the changed paths, renames listed as a deletion and an addition.
+# msw_changed_paths BASE HEAD_SHA: the changed paths, each as it is and ended by a NUL, renames listed
+# as a deletion and an addition.
 msw_changed_paths() {
-    git -C "$MSW_ROOT" diff --no-renames --name-only "$1" "$2"
+    git -C "$MSW_ROOT" diff --no-renames --name-only -z "$1" "$2"
 }
 
 # msw_mint_as ROLE PERMS_JSON: a token of ROLE (bee or keeper) into msw_token, never echoed.
@@ -884,6 +891,274 @@ msw_landing_verdict() {
         "$job/outputs/landing.json" landing-title.md "" "session=$checks/session.json" \
         "landing=$job/outputs/landing.json"
     rm -rf "$checks"
+}
+
+# The returns of the work for an unsafe safety verdict (.mintswarm/dogfood/github/README.md, Session
+# procedure, "Returned verdicts"). Each is kept as returns/<stage>-<k>/ in the runner state
+# (msw_returns_dir), where no stage can reset it, with <stage> being plan or landing: the judge's
+# document and return.json, with the document's name and sha256, for a plan the plan's sha256 and
+# for a landing review_round, the number of the newest kept review round (0 without one). The
+# number of directories is the count. A return is open until it is answered: a plan return while
+# the job's plan is still the one it names, a landing return until it holds address.md.
+
+# MSW_RETURN_LIMIT: the returns each stage may have; the next unsafe verdict goes to a person.
+MSW_RETURN_LIMIT=3
+
+# msw_sha256 FILE: the sha256 of FILE.
+msw_sha256() {
+    shasum -a 256 "$1" | cut -c1-64
+}
+
+# msw_newest_return ISSUE SLUG STAGE: the number of the newest kept return of STAGE, 0 without one.
+msw_newest_return() {
+    local n
+    n="$(find "$(msw_returns_dir "$1" "$2")" -mindepth 1 -maxdepth 1 -name "$3-*" 2>/dev/null | sed "s|.*/$3-||" |
+        grep -E '^[1-9][0-9]*$' | sort -n | tail -1)" || n=""
+    printf '%s\n' "${n:-0}"
+}
+
+# msw_return_field RETURN KEY: the value of KEY in RETURN/return.json; exit 2 when it has none. Read it
+# with an assignment and `|| exit 2`, so that an unreadable record never counts as an answer.
+msw_return_field() {
+    jq -er --arg key "$2" '.[$key]' "$1/return.json" || msw_fail "cannot read $2 of $1/return.json"
+}
+
+# msw_lay_returns ISSUE SLUG STAGE: makes the job's inputs match the runner state: inputs/returns/ is
+# a read-only copy of every kept return, absent without one, and inputs/return-STAGE.md is the
+# judge's document of the newest return of STAGE exactly while that return is open. Sets
+# MSW_OPEN_RETURN to its number, or to nothing when it is answered or there is none.
+msw_lay_returns() {
+    local job returns n kept document judged open=1
+    MSW_OPEN_RETURN=""
+    job="$(msw_job_dir "$1" "$2")"
+    returns="$(msw_returns_dir "$1" "$2")"
+    if [ -d "$job/inputs/returns" ]; then
+        chmod -R u+w "$job/inputs/returns"
+        rm -rf "$job/inputs/returns"
+    fi
+    n="$(msw_newest_return "$1" "$2" "$3")"
+    if [ -n "$(find "$returns" -mindepth 1 -maxdepth 1 -name '[a-z]*-[0-9]*' 2>/dev/null)" ]; then
+        mkdir -p "$job/inputs/returns"
+        cp -R "$returns"/[a-z]*-[0-9]* "$job/inputs/returns/"
+        chmod -R a-w "$job/inputs/returns"
+    fi
+    kept="$returns/$3-$n"
+    if [ "$n" = 0 ]; then
+        open=0
+    elif [ "$3" = plan ]; then
+        judged="$(msw_return_field "$kept" plan_sha256)" || exit 2
+        if [ -f "$job/inputs/artefacts/plan.md" ] &&
+            [ "$(msw_sha256 "$job/inputs/artefacts/plan.md")" != "$judged" ]; then
+            open=0
+        fi
+    elif [ -f "$kept/address.md" ]; then
+        open=0
+    fi
+    if [ "$open" = 1 ]; then
+        document="$(msw_return_field "$kept" document)" || exit 2
+        cp "$kept/$document" "$job/inputs/return-$3.md"
+        MSW_OPEN_RETURN="$n"
+    else
+        rm -f "$job/inputs/return-$3.md"
+    fi
+}
+
+# msw_refuse_open_return ISSUE SLUG STAGE: refuses unsafe-verdict, naming its number, while a return
+# of STAGE is open, whatever another judge run says. It first makes the writes of that return
+# which a stopped run left out, all from the kept copy: the laid-out inputs, the removal of the
+# note of a missing verdict, for a plan the removal of the review job's inputs/review-round.md,
+# so that the next revision is reviewed from round 1, and, once, the Pipeline state, whose mark is
+# .mintswarm/job/return-state-STAGE. Every script that leads to a judge or away from one calls it
+# before any other effect.
+msw_refuse_open_return() {
+    local issue="$1" slug="$2" stage="$3" job n name next
+    msw_lay_returns "$issue" "$slug" "$stage"
+    [ -n "$MSW_OPEN_RETURN" ] || return 0
+    n="$MSW_OPEN_RETURN"
+    job="$(msw_job_dir "$issue" "$slug")"
+    rm -f "$job/verdict-rerun-$stage"
+    if [ "$stage" = plan ]; then
+        rm -f "$(msw_worktree "$issue" "$slug-plan-review")/.mintswarm/job/inputs/review-round.md"
+        name="Plan" next="run the plan stage and save its revised plan with msw-save-output plan"
+    else
+        name="Landing" next="run the implement stage and send its address document with msw-address"
+    fi
+    if [ "$(cat "$job/return-state-$stage" 2>/dev/null || true)" != "$n" ]; then
+        msw_pipeline_state "$issue" "$name returned, unsafe verdict $n of $MSW_RETURN_LIMIT" \
+            "The judge found the work unsafe; return $n of $MSW_RETURN_LIMIT to the stage that made it"
+        printf '%s\n' "$n" >"$job/return-state-$stage"
+    fi
+    msw_refuse unsafe-verdict "return $n of $MSW_RETURN_LIMIT of #$issue ($stage) is open: the judge found the work unsafe, see $job/inputs/return-$stage.md; $next"
+}
+
+# msw_keep_return ISSUE SLUG STAGE DOCUMENT KEY N: keeps DOCUMENT as return N of STAGE, written
+# beside it and renamed into place, so a half-written return is never counted.
+msw_keep_return() {
+    local returns new name round=0
+    returns="$(msw_returns_dir "$1" "$2")"
+    new="$returns/.new-$3"
+    name="$(basename "$4")"
+    rm -rf "$new"
+    mkdir -p "$new"
+    cp "$4" "$new/$name"
+    if [ "$3" = plan ]; then
+        jq -n --arg document "$name" --arg sha256 "$(msw_sha256 "$4")" --arg plan "$5" \
+            '{document: $document, sha256: $sha256, plan_sha256: $plan}' >"$new/return.json"
+    else
+        round="$(msw_newest_round "$1" "$2" | cut -d' ' -f1)" || round=0
+        jq -n --arg document "$name" --arg sha256 "$(msw_sha256 "$4")" --argjson round "${round:-0}" \
+            '{document: $document, sha256: $sha256, review_round: $round}' >"$new/return.json"
+    fi
+    mv "$new" "$returns/$3-$6"
+}
+
+# msw_route_verdict ISSUE SLUG STAGE DOCUMENT KEY ARGS...: routes the judge's DOCUMENT by its safety
+# verdicts, `preconditions.py verdicts ARGS`, when no return of STAGE is open. KEY is the plan's
+# sha256 or the landing head. It returns when the caller may go on: the check passes, or the work
+# takes the route to a person, since the returns or the judge's one rerun are used up. Else:
+#   - unsafe-verdict on the document of the newest return, which was answered: exit 2, as the judge
+#     must run again;
+#   - any other unsafe-verdict below MSW_RETURN_LIMIT: the document is kept as the next return and
+#     msw_refuse_open_return refuses;
+#   - missing-verdict: refuses it, so that the judge runs once more with the missing subjects
+#     named. .mintswarm/job/verdict-rerun-STAGE holds KEY and the sha256 of the document that
+#     lacked them, so the same document asks for the same rerun, and another one at KEY has used
+#     the rerun up;
+#   - any other refusal passes through, with nothing kept and no note written.
+# It removes the directory MSW_VERDICT_TMP, which holds its caller's inputs, after the check.
+msw_route_verdict() {
+    local issue="$1" slug="$2" stage="$3" document="$4" key="$5" err status=0 code message n returned="" sha note
+    shift 5
+    err="$(mktemp)"
+    python3 -I "$(msw_helper preconditions.py)" verdicts "$@" 2>"$err" || status=$?
+    code="$(sed -n 's/^refused: //p' "$err" | head -1)"
+    message="$(grep -v '^refused: ' "$err" || true)"
+    rm -rf "$err" "${MSW_VERDICT_TMP:?}"
+    [ "$status" -ne 0 ] || return 0
+    sha="$(msw_sha256 "$document")"
+    case "$code" in
+    unsafe-verdict)
+        n="$(msw_newest_return "$issue" "$slug" "$stage")"
+        if [ "$n" != 0 ]; then
+            returned="$(msw_return_field "$(msw_returns_dir "$issue" "$slug")/$stage-$n" sha256)" || exit 2
+        fi
+        if [ "$returned" = "$sha" ]; then
+            msw_fail "return $n ($stage) was answered, but $document is still the document that made it: run the judge again"
+        fi
+        if [ "$n" -ge "$MSW_RETURN_LIMIT" ]; then
+            printf 'unsafe verdict after %s returns (%s): the work goes to a person\n%s\n' "$n" "$stage" "$message"
+            return 0
+        fi
+        msw_keep_return "$issue" "$slug" "$stage" "$document" "$key" "$((n + 1))"
+        msw_refuse_open_return "$issue" "$slug" "$stage"
+        msw_fail "return $((n + 1)) ($stage) is kept but not open"
+        ;;
+    missing-verdict)
+        note="$(msw_job_dir "$issue" "$slug")/verdict-rerun-$stage"
+        if [ -f "$note" ] && [ "$(cut -d' ' -f1 "$note")" = "$key" ] && [ "$(cut -d' ' -f2 "$note")" != "$sha" ]; then
+            printf 'verdict still missing after the rerun of the judge (%s): the work goes to a person\n%s\n' "$stage" "$message"
+            return 0
+        fi
+        printf '%s %s\n' "$key" "$sha" >"$note"
+        msw_refuse missing-verdict "$message; run the judge once more, naming these subjects in its dispatch"
+        ;;
+    *) msw_refuse "${code:-unreadable-input}" "${message:-preconditions.py exited $status}" ;;
+    esac
+}
+
+# msw_plan_policy ISSUE SLUG BASE DIR: writes the policy a plan's safety verdicts are checked against,
+# one entry per line: DIR/experimental, the experimental folders at the job base BASE, and
+# DIR/protected, the protected globs at BASE. A base from before the key
+# pipeline.landing.protected_paths has no such globs, so those of the work branch's config count
+# then. Only an absent key falls back: a config that does not read, or whose sections or list have
+# another shape, refuses unreadable-input.
+msw_plan_policy() {
+    local config absent globs at="the job base $3"
+    absent='tag == "!!map" and ((has("pipeline") | not) or ((.pipeline | tag) == "!!map" and
+        ((.pipeline | has("landing") | not) or ((.pipeline.landing | tag) == "!!map" and
+        (.pipeline.landing | has("protected_paths") | not)))))'
+    globs='(.pipeline.landing.protected_paths | tag) == "!!seq" and
+        (.pipeline.landing.protected_paths | all_c(tag == "!!str"))'
+    config="$(git -C "$(msw_worktree "$1" "$2")" show "$3:.mintswarm/config.yaml")" || msw_fail "no config at the job base"
+    yq '.pipeline.experimental_folders // [] | .[]' <<<"$config" >"$4/experimental" ||
+        msw_refuse unreadable-input "cannot read the experimental folders of the config at $at"
+    if [ "$(yq "$absent" <<<"$config" || true)" = true ]; then
+        msw_setup
+        at="origin/$MSW_WORK_BRANCH"
+        config="$(git -C "$MSW_ROOT" show "$at:.mintswarm/config.yaml")" || msw_fail "no config at $at"
+    fi
+    [ "$(yq "$globs" <<<"$config" || true)" = true ] ||
+        msw_refuse unreadable-input "the config at $at holds no usable list pipeline.landing.protected_paths"
+    yq '.pipeline.landing.protected_paths[]' <<<"$config" >"$4/protected" ||
+        msw_refuse unreadable-input "cannot read the protected globs of the config at $at"
+}
+
+# msw_plan_verdicts ISSUE SLUG: msw_route_verdict on the plan, with the decision record and the
+# assessment plan_decide saved and the policy msw_plan_policy reads.
+msw_plan_verdicts() {
+    local job base plan
+    job="$(msw_job_dir "$1" "$2")"
+    base="$(msw_job_base "$job")"
+    plan="$job/inputs/artefacts/plan.md"
+    MSW_VERDICT_TMP="$(mktemp -d)"
+    msw_plan_policy "$1" "$2" "$base" "$MSW_VERDICT_TMP"
+    msw_route_verdict "$1" "$2" plan "$job/outputs/assessment.md" "$(msw_sha256 "$plan")" \
+        --record "$job/outputs/decision.json" --plan "$plan" --assessment "$job/outputs/assessment.md" \
+        --base "$base" --protected "$MSW_VERDICT_TMP/protected" --experimental "$MSW_VERDICT_TMP/experimental"
+}
+
+# msw_landing_verdicts ISSUE SLUG: msw_route_verdict on the landing, with outputs/landing.json bound
+# to outputs/landing.md and the head of landing-head, the policy of the work branch's config, as
+# the keeper reads it, and the paths changed up to that head.
+msw_landing_verdicts() {
+    local job head base config
+    msw_setup
+    job="$(msw_job_dir "$1" "$2")"
+    head="$(cat "$job/landing-head")"
+    config="$(git -C "$MSW_ROOT" show "origin/$MSW_WORK_BRANCH:.mintswarm/config.yaml")" ||
+        msw_fail "no config at origin/$MSW_WORK_BRANCH"
+    base="$(git -C "$MSW_ROOT" merge-base "origin/$MSW_WORK_BRANCH" "$head")" ||
+        msw_fail "no merge base of origin/$MSW_WORK_BRANCH and $head"
+    MSW_VERDICT_TMP="$(mktemp -d)"
+    yq '.pipeline.landing.protected_paths // [] | .[]' <<<"$config" >"$MSW_VERDICT_TMP/protected"
+    yq '.pipeline.experimental_folders // [] | .[]' <<<"$config" >"$MSW_VERDICT_TMP/experimental"
+    yq '.pipeline.landing.waived_hard_triggers // [] | .[]' <<<"$config" >"$MSW_VERDICT_TMP/waived"
+    msw_changed_paths "$base" "$head" >"$MSW_VERDICT_TMP/paths" || msw_fail "cannot read the paths changed up to $head"
+    msw_route_verdict "$1" "$2" landing "$job/outputs/landing.md" "$head" \
+        --record "$job/outputs/landing.json" --landing "$job/outputs/landing.md" --head "$head" \
+        --paths "$MSW_VERDICT_TMP/paths" --protected "$MSW_VERDICT_TMP/protected" --waived "$MSW_VERDICT_TMP/waived" \
+        --experimental "$MSW_VERDICT_TMP/experimental"
+}
+
+# msw_answer_return ISSUE SLUG ADDRESS: after an address round, keeps its saved document ADDRESS as
+# address.md in the open landing return when it answers every unsafe entry, S1, S2, … in the
+# document's order, `fixed` or `disputed`; otherwise it says that the return is still open. Then it
+# lays the returns out again, so a rerun ends in the same state. Nothing without an open return.
+msw_answer_return() {
+    local kept tmp n open
+    msw_lay_returns "$1" "$2" landing
+    [ -n "$MSW_OPEN_RETURN" ] || return 0
+    n="$MSW_OPEN_RETURN"
+    kept="$(msw_returns_dir "$1" "$2")/landing-$n"
+    tmp="$(mktemp -d)"
+    if (cd "$MSW_ROOT" && msw_tool --head "origin/$(msw_work_branch)" frontmatter show "$kept/landing.md") >"$tmp/judged.json" &&
+        (cd "$MSW_ROOT" && msw_tool --head "origin/$(msw_work_branch)" frontmatter show "$3") >"$tmp/address.json"; then
+        open="$(jq -rn --slurpfile judged "$tmp/judged.json" --slurpfile address "$tmp/address.json" '
+            [$judged[0].safety_verdicts[]? | select(.result == "unsafe")] | [range(length) | "S\(. + 1)"]
+            - [$address[0].responses[]? | select(.response == "fixed" or .response == "disputed") | .finding]
+            | join(", ")')" || open="all"
+    else
+        open="all, as a frontmatter does not read"
+    fi
+    rm -rf "$tmp"
+    if [ -n "$open" ]; then
+        echo "return $n (landing) is still open: $3 does not answer its unsafe entries ($open)"
+        return 0
+    fi
+    cp "$3" "$kept/.address.md"
+    mv "$kept/.address.md" "$kept/address.md"
+    msw_lay_returns "$1" "$2" landing
+    echo "return $n (landing) is answered"
 }
 
 # msw_abs PATH: PATH made absolute against the shell's directory.

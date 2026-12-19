@@ -15,6 +15,9 @@
 #   commit that round reviewed, titled with the new commit, the address frontmatter as its text and
 #   the round's address artefact as its details URL. Any other round prints `no address check:
 #   <reason>`. address-due is removed once tool address succeeds.
+#   While a return of the landing is open (msw_answer_return), a document that answers every unsafe
+#   entry by its S id is kept as that return's answer, and inputs/return-landing.md goes; after any
+#   other round the script says that the return is still open.
 # Refuses no-job-dir.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
@@ -56,6 +59,7 @@ bound="$(sed -n 's/^step address-artefact: //p' "$out" | awk 'NF == 4')"
 [ -z "$bound" ] || printf '%s\n' "$bound" >>"$job/address-bindings"
 [ "$code" -eq 0 ] || msw_fail "tool address exited $code; rerun the skill to resume at the failed step"
 rm -f "$job/address-due"
+msw_answer_return "$issue" "$slug" "$job/outputs/address.md"
 msw_post_gates "$issue" "$slug"
 if [ "$due" = 1 ]; then
     name="mintswarm-$issue-$slug"

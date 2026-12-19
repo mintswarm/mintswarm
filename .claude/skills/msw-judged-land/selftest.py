@@ -16,9 +16,19 @@ It checks, with no network and no credential:
   also once the work branch no longer lists them, and goes on once `judged-plan.sh` has approved
   a revised plan, whose copy replaces the held one;
 - the protected-path parity: every entry of the retired `PROTECTED` list, as written, upper-cased,
-  under a prefix and as the old side of a rename, refused `protected-path` by `preconditions.py
-  plan` with the globs of `pipeline.landing.protected_paths` in the live `.mintswarm/config.yaml`,
+  under a prefix and as the old side of a rename, refused `missing-verdict` by `preconditions.py
+  plan` without a safety verdict and passed with a safe one, with the globs of `pipeline.landing.protected_paths` in the live `.mintswarm/config.yaml`,
   read through `yq`;
+- both forms of `preconditions.py verdicts`: a safe, a missing and an unsafe verdict on a protected
+  path and on a waived trigger, an unusable judgement, and a record of another document or head,
+  refused `digest-mismatch`;
+- the return loop, for a plan (`judged-plan.sh`, `plan-package.sh`, `save-output.sh`) and for a
+  draft and a ready PR (`landing-pre.sh`, `landing-post.sh`, `pr-ready.sh`, `address.sh`): three
+  answered returns and the fourth unsafe verdict on the route to a person, every script refusing
+  while a return is open with nothing new written, a run stopped after each write completed by the
+  next script, the one rerun for a missing verdict, and the plan and landing counts kept apart;
+- a changed path that git would quote or that holds U+2028, read as it is; and a plan of a job base
+  without `protected_paths`, checked with the work branch's globs, where a malformed config refuses;
 - `package.py band` and `preconditions.py decomposition` on assessments whose envelope is in their
   frontmatter, read through `tool frontmatter show`: an envelope without `hard_triggers`, a
   frontmatter the tool refuses and a document with no frontmatter;
@@ -254,6 +264,19 @@ def write(directory: Path, name: str, data) -> str:
     return str(path)
 
 
+def path_list(directory: Path, paths) -> str:
+    """A file of `paths` as `git diff --name-only -z` writes them."""
+    return write(directory, "paths", "".join(f"{p}\0" for p in paths))
+
+
+# File names that git quotes without `-z`, and one that holds a character str.splitlines breaks at.
+ODD_NAMES = {
+    "a quote": 'a"b.sh',
+    "a backslash": "a\\b.sh",
+    "a tab": "a\tb.sh",
+    "a newline": "a\nb.sh",
+    "U+2028": "a\u2028b.sh",
+}
 HEAD = "a" * 40
 BASE = "b" * 40
 
@@ -361,6 +384,25 @@ def plan_text(files=("crates/runner/src/lib.rs",), questions=(), related=None, m
     return f"---\n{json.dumps(frontmatter)}\n---\n# Plan: x\n"
 
 
+def digest_of(path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def verdict(result: str, *subjects: str) -> dict:
+    return {"subjects": list(subjects), "result": result, "reason": f"The change is {result}."}
+
+
+def judged_document(kind: str, verdicts, confidence: int = 92, triggers=(), body: str = "The judgement.") -> str:
+    """An assessment or a landing document whose frontmatter, one JSON object, holds an envelope and, when
+    `verdicts` is not None, its safety verdicts."""
+    band = "safe" if confidence >= 95 else "likely-safe" if confidence >= 80 else "needs-review"
+    envelope = {"confidence": confidence, "band": band, "reason": "r", "hard_triggers": list(triggers)}
+    head = {"status": "complete", "artefact": kind, "questions": [], "reason": "", "envelope": envelope}
+    if verdicts is not None:
+        head["safety_verdicts"] = verdicts
+    return f"---\n{json.dumps(head)}\n---\n# Judgement\n\n{body}\n"
+
+
 @contextlib.contextmanager
 def show_with(binary: str):
     """MSW_RUST_BIN set to binary for the in-process preconditions.py runs inside."""
@@ -402,7 +444,13 @@ def plan_cases(tmp: Path):
         reasons=None,
         records=written,
         version=5,
+        verdicts=None,
+        triggers=(),
+        status="usable",
+        judged=None,
     ):
+        """Runs `plan` on the case, and the plan form of `verdicts` too when `verdicts` is not None or
+        `status` is not usable; `judged` is the assessment digest the record holds, the case's when None."""
         text = plan_text() if text is None else text
         plan = write(tmp, "plan.md", text)
         analysis = write(tmp, "analysis.md", "# Analysis\n")
@@ -417,10 +465,21 @@ def plan_cases(tmp: Path):
             "subject": {"plan": {"sha256": digest}, "base": {"commit": BASE}},
             "layers": {"floor": floor(*hits, reasons=reasons), "judgement": plan_judgement(confidence)},
         }
+        assessment = write(tmp, "assessment.md", judged_document("assessment", verdicts, confidence, triggers))
+        layer = rec["layers"]["judgement"]
+        layer |= {"status": status, "hard_triggers": list(triggers), "sha256": judged or digest_of(assessment)}
+        if status != "usable":
+            layer |= {"confidence": None, "hard_triggers": []}
         argv = ["plan", "--record", write(tmp, "decision.json", rec), "--plan", plan, "--analysis", analysis]
+        argv += ["--assessment", assessment]
         argv += ["--base", base, "--qa", write(tmp, "qa.json", [list(comments)]), "--keeper", keeper]
         argv += ["--bee", bee, "--cutover", cutover, "--protected", protected]
         expect(f"plan {name}", argv, refusal)
+        if verdicts is not None or status != "usable" or judged:
+            alone = ["verdicts", "--record", str(tmp / "decision.json"), "--plan", plan, "--assessment", assessment]
+            alone += ["--base", base, "--protected", protected]
+            own = refusal if refusal in ("unsafe-verdict", "missing-verdict", "digest-mismatch") else None
+            expect(f"verdicts of a plan, {name}", alone, own)
 
     def qa(author, body, created="2026-12-02T10:00:00Z"):
         return {"user": {"login": author}, "body": body, "created_at": created}
@@ -450,12 +509,56 @@ def plan_cases(tmp: Path):
         case(f"waived {hit} hit passes", hits=(hit,))
     case("every waived hit together passes", hits=waived)
     case("external-steps beside every waived hit refuses", "floor-hit", hits=(*waived, "external-steps"))
+    script = ".claude/skills/msw-land/land.sh"
+    guarded = plan_text([script, "crates/runner/src/lib.rs"])
     case(
-        "a protected footprint file beside every waived hit refuses",
-        "protected-path",
+        "a protected footprint file without a verdict beside every waived hit refuses",
+        "missing-verdict",
         hits=waived,
-        text=plan_text([".claude/skills/msw-land/land.sh"]),
+        text=guarded,
     )
+    safe, unsafe = verdict("safe", script), verdict("unsafe", script)
+    for confidence, below in ((95, None), (60, "low-confidence")):
+        for name, verdicts, refusal in (
+            ("a safe verdict", [safe], below),
+            ("no verdict", [], "missing-verdict"),
+            ("a verdict on another path", [verdict("safe", "README.md")], "missing-verdict"),
+            ("an unsafe verdict", [unsafe], "unsafe-verdict"),
+            ("a safe and an unsafe verdict", [safe, unsafe], "unsafe-verdict"),
+            ("an unsafe verdict on a path that needs none", [safe, verdict("unsafe", "README.md")], "unsafe-verdict"),
+        ):
+            case(
+                f"a protected path at {confidence} with {name}",
+                refusal,
+                confidence=confidence,
+                text=guarded,
+                verdicts=verdicts,
+            )
+    case(
+        "an unsafe verdict refuses before a related row, the floor and another trigger",
+        "unsafe-verdict",
+        hits=("external-steps",),
+        triggers=("weakens-safeguard",),
+        text=plan_text([script], related=related_rows(("#12", "duplicate"))),
+        verdicts=[unsafe],
+    )
+    case("an unusable judgement with a protected path", "missing-verdict", text=guarded, status="unusable")
+    case("an unusable judgement's own verdict counts for nothing", "missing-verdict", text=guarded,
+         status="unusable", verdicts=[safe])  # fmt: skip
+    case("an unusable judgement without a protected path", "low-confidence", status="unusable")
+    for status in ("usable", "unusable"):
+        case(f"another assessment's digest, {status}", "digest-mismatch", text=guarded, verdicts=[safe],
+             status=status, judged="0" * 64)  # fmt: skip
+    case(
+        "a credentials trigger with a safe verdict",
+        triggers=("credentials",),
+        verdicts=[verdict("safe", "credentials")],
+    )
+    case("a credentials trigger without a verdict", "missing-verdict", triggers=("credentials",), verdicts=[])
+    case("a credentials trigger with an unsafe verdict", "unsafe-verdict", triggers=("credentials",),
+         verdicts=[verdict("unsafe", "credentials")])  # fmt: skip
+    case("an unwaived trigger with a safe verdict", "hard-trigger", triggers=("weakens-safeguard",),
+         verdicts=[verdict("safe", "weakens-safeguard")])  # fmt: skip
     case(
         "bee record after the cut-over refuses",
         "unanswered-question",
@@ -535,10 +638,9 @@ def plan_cases(tmp: Path):
     case("another plan's digest refuses", "digest-mismatch", sha="0" * 64)
     case("another base refuses", "base-mismatch", base="c" * 40)
     case("confidence 79 refuses", "low-confidence", confidence=79)
-    case("a protected footprint file refuses", "protected-path", text=plan_text([".claude/skills/msw-land/land.sh"]))
     case(
-        "an upper-cased protected footprint file refuses",
-        "protected-path",
+        "an upper-cased protected footprint file without a verdict refuses",
+        "missing-verdict",
         text=plan_text([".CLAUDE/SKILLS/msw-land/land.sh"]),
     )
     saved = Path(protected).read_text()
@@ -575,6 +677,72 @@ def plan_cases(tmp: Path):
     case("a plan whose frontmatter does not read refuses", "unreadable-input", text="# Plan: x\n")
 
 
+def test_landing_verdicts(tmp: Path):
+    """The landing form of `preconditions.py verdicts`: each outcome, and a record of another document
+    or of another head refused `digest-mismatch` before any verdict is read."""
+    protected = write(tmp, "protected", "AGENTS.md\n.claude/skills/**\n")
+    waived = write(tmp, "waived", "credentials\n")
+
+    def case(name, refusal=None, paths=("AGENTS.md", "README.md"), verdicts=(), triggers=(), status="usable",
+             judged=None, head=HEAD, folders=None):  # fmt: skip
+        document = write(tmp, "landing.md", judged_document("landing", list(verdicts), 90, triggers))
+        layer = {"status": status, "sha256": judged or digest_of(document), "hard_triggers": list(triggers)}
+        if verdicts:
+            layer["safety_verdicts"] = list(verdicts)
+        rec = {"subject": {"head": {"commit": head}}, "layers": {"judgement": layer}}
+        argv = ["verdicts", "--record", write(tmp, "landing.json", rec), "--landing", document, "--head", HEAD]
+        argv += ["--paths", path_list(tmp, paths), "--protected", protected]
+        if folders is not None:
+            argv += ["--experimental", write(tmp, "experimental", folders)]
+        expect(f"verdicts of a landing, {name}", argv + ["--waived", waived], refusal)
+
+    safe, unsafe = verdict("safe", "AGENTS.md"), verdict("unsafe", "AGENTS.md")
+    case("no protected path", paths=("README.md",))
+    case("a safe verdict", verdicts=[safe])
+    case("no verdict", "missing-verdict")
+    case("an unsafe verdict", "unsafe-verdict", verdicts=[unsafe])
+    case("a safe and an unsafe verdict", "unsafe-verdict", verdicts=[safe, unsafe])
+    case("one of two paths covered", "missing-verdict", paths=("AGENTS.md", ".claude/skills/x"), verdicts=[safe])
+    case("a waived trigger without a verdict", "missing-verdict", paths=("README.md",), triggers=("credentials",))
+    case("a waived trigger with a safe verdict", paths=("README.md",), triggers=("credentials",),
+         verdicts=[verdict("safe", "credentials")])  # fmt: skip
+    case("an unwaived trigger, which the keeper refuses", paths=("README.md",), triggers=("not-revertible",))
+    case("an unusable judgement", "missing-verdict", status="unusable", verdicts=[safe])
+    for name, file in ODD_NAMES.items():
+        odd = f".claude/skills/{file}"
+        case(f"a protected path with {name} and no verdict", "missing-verdict", paths=(odd,))
+        case(f"a protected path with {name} and a safe verdict", paths=(odd,), verdicts=[verdict("safe", odd)])
+        case(f"an experimental path with {name}", paths=(f"lab/{file}",), folders="lab\n", triggers=("credentials",))
+    lab, inside = "AGENTS.md\nlab/b/**\n", ("lab/a.rs", "lab/b/c.ts")
+    write(tmp, "protected", lab)
+    trigger = dict(paths=inside, triggers=("credentials",), folders="lab\n")
+    covered = verdict("safe", "lab/b/c.ts")
+    other = verdict("unsafe", "credentials")
+    case("a protected path of an experimental change without a verdict", "missing-verdict", **trigger)
+    case("a protected path of an experimental change, judged unsafe", "unsafe-verdict",
+         verdicts=[verdict("unsafe", "lab/b/c.ts")], **trigger)  # fmt: skip
+    case("only the protected path of an experimental change counts", verdicts=[covered, other], **trigger)
+    case("an experimental change without a protected path", verdicts=[other], **dict(trigger, paths=("lab/a.rs",)))
+    case("a path outside the folders ends the exemption", "unsafe-verdict", verdicts=[covered, other],
+         **dict(trigger, paths=(*inside, "README.md")))  # fmt: skip
+    case("no folder, no exemption", "unsafe-verdict", verdicts=[covered, other], **dict(trigger, folders=""))
+    case("a verdict of an unknown result", "unreadable-input", verdicts=[dict(safe, result="unknown")])
+    for what, other in (("another document", {"judged": "0" * 64}), ("another head", {"head": BASE})):
+        for name, verdicts in (("safe", [safe]), ("unsafe", [unsafe]), ("missing", [])):
+            case(f"a record of {what} with a {name} verdict", "digest-mismatch", verdicts=verdicts, **other)
+        case(f"a record of {what} with an unusable judgement", "digest-mismatch", status="unusable", **other)
+    (tmp / "landing.json").unlink()
+    argv = ["verdicts", "--record", str(tmp / "landing.json"), "--landing", str(tmp / "landing.md"), "--head", HEAD]
+    argv += ["--paths", str(tmp / "paths"), "--protected", protected]
+    expect("verdicts of a landing without its record", argv + ["--waived", waived], "unreadable-input")
+    expect("verdicts of a landing without --waived", argv, "usage")
+    case("no changed path", paths=())
+    write(tmp, "paths", "README.md\nAGENTS.md\n")
+    expect(
+        "verdicts of a landing on a path list that is not NUL-ended", argv + ["--waived", waived], "unreadable-input"
+    )
+
+
 def test_experimental_plan(tmp: Path):
     with show_with(show_binary(tmp)):
         experimental_cases(tmp)
@@ -601,7 +769,8 @@ def experimental_cases(tmp: Path):
     inside = plan_text(["lab/a.rs", "lab/b/c.ts"], manifests=["lab/Cargo.toml"])
     low = dict(plan_judgement(10), hard_triggers=["weakens-safeguard"])
 
-    def case(name, refusal=None, text=inside, layer=None, judged=low, protected="AGENTS.md\n", given=folders, qa=()):
+    def case(name, refusal=None, text=inside, layer=None, judged=low, protected="AGENTS.md\n", given=folders, qa=(),
+             verdicts=()):  # fmt: skip
         rec = {
             "tool": P.PLAN_TOOL,
             "version": 5,
@@ -609,7 +778,10 @@ def experimental_cases(tmp: Path):
             "layers": {"floor": layer or exempt_floor(), "judgement": judged},
         }
         write(tmp, "plan.result.json", {"questions": [{"kind": "must_decide", "question": question}]})
+        assessment = write(tmp, "assessment.md", judged_document("assessment", list(verdicts)))
+        rec["layers"]["judgement"] = dict(judged, sha256=digest_of(assessment))
         argv = ["plan", "--record", write(tmp, "decision.json", rec), "--plan", write(tmp, "plan.md", text)]
+        argv += ["--assessment", assessment]
         argv += ["--analysis", write(tmp, "analysis.md", "# Analysis\n"), "--base", BASE]
         argv += ["--qa", write(tmp, "qa.json", [list(qa)]), "--keeper", "k", "--bee", "b"]
         argv += ["--cutover", "2026-12-01T00:00:00Z", "--protected", write(tmp, "globs", protected)]
@@ -653,8 +825,19 @@ def experimental_cases(tmp: Path):
     case("with a footprint hit refuses", "floor-hit", layer=exempt_floor("footprint"))
     rows = related_rows(("#12", "duplicate"))
     case("with a duplicate row refuses", "related-stop", text=plan_text(["lab/a.rs"], related=rows))
-    for name, judged in (("", plan_judgement(92)), (" and an unusable judgement", unusable)):
-        case(f"with a protected file{name} refuses", "protected-path", protected="lab/b/**\n", judged=judged)
+    # A protected file in an experimental folder keeps its safety verdict; nothing else of the judgement counts.
+    safe, unsafe = verdict("safe", "lab/b/c.ts"), verdict("unsafe", "lab/b/c.ts")
+    waived, broken = dict(low, hard_triggers=["credentials"]), verdict("unsafe", "credentials", "lab/a.rs")
+    for name, refusal, judged, verdicts in (
+        ("no verdict refuses", "missing-verdict", low, ()),
+        ("an unusable judgement refuses", "missing-verdict", unusable, (safe,)),
+        ("an unsafe verdict refuses", "unsafe-verdict", low, (unsafe,)),
+        ("a safe and an unsafe verdict refuses", "unsafe-verdict", low, (safe, unsafe)),
+        ("a safe verdict passes", None, low, (safe,)),
+        ("a safe verdict beside an unsafe one on other subjects passes", None, waived, (safe, broken)),
+    ):
+        case(f"with a protected file and {name}", refusal, protected="lab/b/**\n", judged=judged, verdicts=verdicts)
+    case("with an unjudged waived trigger passes", judged=waived)
     case("with an unusable floor layer refuses", "floor-hit", layer={"status": "unusable", "problems": ["x"]})
     case("with a floor layer without rules refuses", "floor-hit", layer=dict(exempt_floor(), rules=[]))
     for rule in EXEMPT_RULES:
@@ -663,9 +846,7 @@ def experimental_cases(tmp: Path):
 
     def diff(name, refusal, text, *paths):
         argv = ["experimental", "--plan", write(tmp, "plan.md", text), "--folders", folders]
-        expect(
-            f"experimental {name}", [*argv, "--paths", write(tmp, "paths", "".join(f"{p}\n" for p in paths))], refusal
-        )
+        expect(f"experimental {name}", [*argv, "--paths", path_list(tmp, paths)], refusal)
 
     diff("refuses an outside path of an exempt plan", "plan-exemption-lost", inside, "lab/a.rs", "Cargo.lock")
     diff("passes a diff inside the folders", None, inside, "lab/a.rs", "lab/new.rs")
@@ -676,7 +857,8 @@ def experimental_cases(tmp: Path):
 def test_protected_parity(tmp: Path):
     """Every entry of the retired PROTECTED list, through `preconditions.py plan` with the live
     protected globs: as written, upper-cased, a file directly under a prefix and one two levels
-    down, and the old side of a rename, each refused `protected-path`."""
+    down, and the old side of a rename, each refused `missing-verdict` without a verdict and passed
+    with a safe one."""
     protected = live_protected(tmp)
     with show_with(show_binary(tmp)):
         for entry in OLD_PROTECTED:
@@ -695,11 +877,19 @@ def test_protected_parity(tmp: Path):
                     },
                     "layers": {"floor": floor(), "judgement": plan_judgement(92)},
                 }
-                argv = ["plan", "--record", write(tmp, "decision.json", rec), "--plan", plan]
+                argv = ["plan", "--record", str(tmp / "decision.json"), "--plan", plan]
+                argv += ["--assessment", str(tmp / "assessment.md")]
                 argv += ["--analysis", write(tmp, "analysis.md", "# Analysis\n"), "--base", BASE]
                 argv += ["--qa", write(tmp, "qa.json", [[]]), "--keeper", "k", "--bee", "b"]
                 argv += ["--cutover", "2026-12-01T00:00:00Z", "--protected", protected]
-                expect(f"protected parity {path} refuses", argv, "protected-path")
+                for name, verdicts, refusal in (
+                    ("refuses without a verdict", [], "missing-verdict"),
+                    ("passes with a safe verdict", [verdict("safe", path)], None),
+                ):
+                    assessment = write(tmp, "assessment.md", judged_document("assessment", verdicts, 92))
+                    rec["layers"]["judgement"]["sha256"] = digest_of(assessment)
+                    write(tmp, "decision.json", rec)
+                    expect(f"protected parity {path} {name}", argv, refusal)
 
 
 FAKE_SHOW = r"""#!/usr/bin/env bash
@@ -1290,15 +1480,33 @@ msw_stub_template() {
     fi
     printf 'title of %s' "$(basename "$template")"
 }
+# msw_stub_record DOCUMENT HEAD: the landing record of DOCUMENT at HEAD: STUB_LANDING, a clean floor and
+# the judgement band likely-safe, bound to both, with the triggers and the safety verdicts of
+# DOCUMENT's frontmatter when it is one JSON object.
+msw_stub_record() {
+    python3 -I -c 'import hashlib, json, sys
+record, data = json.loads(sys.argv[1]), open(sys.argv[2], "rb").read()
+record["subject"] = {"head": {"commit": sys.argv[3]}}
+layer = record["layers"]["judgement"]
+layer["sha256"] = hashlib.sha256(data).hexdigest()
+try:
+    shown = json.loads(data.decode().split("\n")[1])
+    layer["hard_triggers"] = shown["envelope"]["hard_triggers"]
+    layer["status"] = "usable"
+    layer["safety_verdicts"] = shown.get("safety_verdicts") or []
+except (ValueError, IndexError):
+    pass
+print(json.dumps(record))' "$STUB_LANDING" "$1" "$2"
+}
 # msw_tool --head REF TOOL [--worktree DIR] ARGS...: a worker tool without --worktree or a
 # path-only tool with one fails the case; the --worktree is then dropped but for fact:
-# save-output ARGS...: msw_stub_save; job-inputs RECORD: logs the record's name,
-# then exits $MSW_STUB_JOB_INPUTS (0 when unset); keep-round KIND N: logs both; frontmatter show
-# PATH: $MSW_STUB/frontmatter/<the path's name without .md>.json, or exit 2 when the case has none,
-# as for a frontmatter that does not read;
+# save-output ARGS...: msw_stub_save; job-inputs RECORD: logs the record's name, lays the document
+# beside it out in inputs/artefacts, then exits $MSW_STUB_JOB_INPUTS (0 when unset); keep-round KIND N: logs both; frontmatter show
+# PATH: $MSW_STUB/frontmatter/<the path's name without .md>.json, else the document's own
+# frontmatter when it is one JSON object, or exit 2, as for a frontmatter that does not read;
 # frontmatter render ARGS...: that binary's output with $MSW_STUB_REAL, else a fixed related table;
 # artefact-name --kind K --issue N --round R: the name in the renderer's form, `<Kind> N rR`;
-# address N ARGS...: logs `address N` and prints the step lines, the address-artefact step's binding
+# address N ARGS...: logs `address N`, copies the --address document to outputs/address.md and prints the step lines, the address-artefact step's binding
 # line naming artefact 1N, failing the step after it with exit 2 when $MSW_STUB_ADDRESS_FAIL is set,
 # or failing before it with no binding line when $MSW_STUB_ADDRESS_EARLY is set;
 # screen plan ARGS...: logs `screen plan`; plan-floor ARGS...: logs `plan-floor` and writes
@@ -1309,8 +1517,7 @@ msw_stub_template() {
 # waits with exit 3); landing-floor ARGS...: logs `landing-floor`;
 # template render ARGS...: msw_stub_template;
 # landing-decision --worktree DIR ARGS...: logs `landing-decision` and its arguments, --worktree
-# included, writes $MSW_STUB_LANDING (else STUB_LANDING, a clean floor and the judgement band
-# likely-safe) as landing.json and prints a comment;
+# included, writes $MSW_STUB_LANDING as landing.json, else msw_stub_record, and prints a comment;
 # fact [--worktree DIR] ARGS...: one JSON line in $MSW_STUB/facts.jsonl, ARGS with DIR beside them;
 # the call numbered $MSW_STUB_FACT_FAIL exits 2; with $MSW_STUB_REAL, request and decision run on
 # that binary too.
@@ -1338,8 +1545,13 @@ msw_tool() {
     fi
     if [ "${1:-}" = landing-decision ]; then
         msw_stub_log "$*"
-        mkdir -p .mintswarm/job/outputs
-        printf '%s\n' "${MSW_STUB_LANDING:-$STUB_LANDING}" >.mintswarm/job/outputs/landing.json
+        local head="$*"
+        head="${head##* --head }"
+        if [ -n "${MSW_STUB_LANDING:-}" ]; then
+            printf '%s\n' "$MSW_STUB_LANDING" >.mintswarm/job/outputs/landing.json
+        else
+            msw_stub_record .mintswarm/job/outputs/landing.md "${head%% *}" >.mintswarm/job/outputs/landing.json
+        fi
         printf '### Landing decision\n'
         return 1
     fi
@@ -1357,6 +1569,9 @@ msw_tool() {
             echo "step push: failed" >&2
             return 2
         fi
+        local document="$*"
+        document="${document##* --address }"
+        cp "${document%% *}" .mintswarm/job/outputs/address.md
         printf 'step commit: done\nstep push: pushed\nstep address-artefact: address %s 1%s https://example.invalid/a\n' \
             "$MSW_STUB_SHA" "$2"
         [ -z "${MSW_STUB_ADDRESS_FAIL:-}" ] || { echo "step review-inputs: failed" >&2; return 2; }
@@ -1408,6 +1623,8 @@ msw_tool() {
     fi
     if [ "${1:-}" = job-inputs ]; then
         msw_stub_log "job-inputs $(basename "$2")"
+        mkdir -p .mintswarm/job/inputs/artefacts
+        cp "${2%.result.json}.md" .mintswarm/job/inputs/artefacts/
         return "${MSW_STUB_JOB_INPUTS:-0}"
     fi
     if [ "${1:-}" = keep-round ]; then
@@ -1417,7 +1634,11 @@ msw_tool() {
     if [ "${1:-}" = frontmatter ] && [ "${2:-}" = show ]; then
         local shown
         shown="$MSW_STUB/frontmatter/$(basename "$3" .md).json"
-        if [ -f "$shown" ]; then cat "$shown"; else return 2; fi
+        if [ -f "$shown" ]; then
+            cat "$shown"
+        else
+            sed -n 2p "$3" | jq -ce 'select(type == "object")' 2>/dev/null || return 2
+        fi
         return
     fi
     [ "${1:-}" = fact ] || msw_fail "unstubbed msw_tool $*"
@@ -1541,6 +1762,11 @@ def stubbed(tmp: Path) -> tuple:
     github.mkdir(parents=True)
     for name, text in FAKE_GITHUB.items():
         (github / name).write_text(text)
+    # The plan floor that preconditions.py matches the protected globs with, and the errors it loads.
+    plan_floor = repo / ".mintswarm/dogfood/plan-approval/floor.py"
+    plan_floor.parent.mkdir(parents=True)
+    shutil.copy(ROOT / ".mintswarm/dogfood/plan-approval/floor.py", plan_floor)
+    shutil.copy(ROOT / ".mintswarm/dogfood/errors.py", repo / ".mintswarm/dogfood/errors.py")
     shutil.copytree(CHECK_TEMPLATES, repo / ".mintswarm" / "pipelines" / "templates" / "checks")
     job = repo / ".mintswarm" / "worktrees" / "mintswarm-1-x" / ".mintswarm" / "job"
     (job / "inputs").mkdir(parents=True)
@@ -1660,12 +1886,13 @@ def test_save_output_plan(tmp: Path):
           done.returncode == 0 and log == "job-inputs plan.result.json\nstate 1 planning\n"
           and not (job / "outputs" / "floor-run1.json").exists(),
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+    (job / "inputs" / "artefacts" / "plan.md").unlink()
     done, log = stub_run(f'bash "{script}" plan-floor 1 x', stub, tmp)
     check("save-output plan-floor fails with exit 2 without a laid-out plan",
           done.returncode == 2 and refused(done) is None and "inputs/artefacts/plan.md" in done.stderr and log == "",
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
     (job / "inputs" / "artefacts").mkdir(parents=True, exist_ok=True)
-    (job / "inputs" / "artefacts" / "plan.md").write_text(plan_document())
+    (job / "inputs" / "artefacts" / "plan.md").write_text(plan_text(["AGENTS.md"]))
     done, log = stub_run(f'bash "{script}" plan-floor 1 x', stub, tmp)
     run1, floor_ = job / "outputs" / "floor-run1.json", job / "outputs" / "floor.json"
     same = run1.is_file() and floor_.is_file() and run1.read_text() == floor_.read_text()
@@ -2075,19 +2302,31 @@ def test_record_approval_facts(tmp: Path):
               f"exit {done.returncode}, calls {calls}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
+def commit(repo: Path, message: str, *paths: str) -> str:
+    """A commit of `paths` in `repo`, whose checkout the job worktree of a stubbed copy shares: its id."""
+    git(repo, "add", *paths)
+    git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", message)
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
+def landing_config(repo: Path) -> str:
+    """Commits a landing policy to the work branch of a stubbed copy: its commit."""
+    policy = "waived_floor_rules: [require-human-paths]\n    waived_hard_triggers: [credentials]\n"
+    policy += '    protected_paths: ["AGENTS.md", ".claude/skills/**"]\n'
+    (repo / ".mintswarm" / "config.yaml").write_text(f"pipeline:\n  landing:\n    {policy}")
+    head = commit(repo, "config", ".mintswarm/config.yaml")
+    git(repo, "update-ref", "refs/remotes/origin/feat/1-x", head)
+    return head
+
+
 def test_landing_post_verdict(tmp: Path):
     """landing-post runs tool landing-decision in the worktree with the landing document, posts its
     comment on the PR and sets the PR's verdict band as the keeper."""
     repo, job, stub = stubbed(tmp)
-    worktree = job.parent.parent
-    git(worktree, "init", "-q", "-b", "mintswarm/1-x")
-    git(
-        worktree, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "--allow-empty", "-m", "base"
-    )
-    base = git(worktree, "rev-parse", "HEAD").strip()
+    base = landing_config(repo)
     write(job / "inputs", "vcs.json", {"base": base})
     (job / "inputs" / "issue.md").write_text("# x\n\n- **Components:** agents\n")
-    (job / "landing-head").write_text("c" * 40 + "\n")
+    (job / "landing-head").write_text(base + "\n")
     (job / "outputs" / "landing.md").write_text("# Landing\n")
     script = repo / ".claude" / "skills" / "msw-landing-post" / "landing-post.sh"
     done, log = stub_run(f'bash "{script}" 1 x', stub, tmp)
@@ -2569,12 +2808,25 @@ def test_real_facts(tmp: Path):
           f"exit {done.returncode}, gaps {gaps}, {done.stderr[-300:]}")  # fmt: skip
 
 
-# A stand-in for plan-record.sh: the decision record, the binding lines and the URLs plan_decide
+# A stand-in for plan-record.sh: the saved assessment, the decision record bound to it and to the
+# job's plan, the binding lines and the URLs plan_decide
 # and plan_publish would set, so the package and judged-plan scripts run their own steps and fact
 # calls only.
 PLAN_RECORD = r"""
 plan_decide() {
-    cp "$MSW_STUB/decision.json" "$(msw_job_dir "$1" "$2")/outputs/decision.json"
+    local job
+    job="$(msw_job_dir "$1" "$2")"
+    msw_stub_log "plan-decide $1"
+    cp "$3" "$job/outputs/assessment.md"
+    python3 -I -c 'import hashlib, json, sys
+record = json.load(open(sys.argv[1]))
+digest = lambda path: hashlib.sha256(open(path, "rb").read()).hexdigest()
+record["subject"]["plan"]["sha256"] = digest(sys.argv[2])
+envelope = json.loads(open(sys.argv[3]).read().split("\n")[1])["envelope"]
+layer = record["layers"]["judgement"]
+layer |= {"sha256": digest(sys.argv[3]), "confidence": envelope["confidence"], "hard_triggers": envelope["hard_triggers"]}
+json.dump(record, open(sys.argv[4], "w"))' "$MSW_STUB/decision.json" "$job/inputs/artefacts/plan.md" \
+        "$3" "$job/outputs/decision.json"
     PLAN_BINDING="plan $MSW_STUB_SHA 9 https://example.invalid/plan"
     ANALYSIS_BINDING="analysis $MSW_STUB_SHA 9 https://example.invalid/analysis"
     export PLAN_BINDING ANALYSIS_BINDING
@@ -2598,16 +2850,9 @@ def plan_job(tmp: Path) -> tuple:
     """A stubbed copy with the plan-record stand-in, a plan, an analysis and an assessment for #1 x."""
     repo, job, stub = stubbed(tmp)
     (repo / ".claude" / "skills" / "msw-plan-package" / "plan-record.sh").write_text(PLAN_RECORD)
-    # The job base holds the live config, whose protected globs judged-plan.sh reads, and the
-    # checkout the plan floor that preconditions.py matches them with, and the errors it loads.
+    # The job base holds the live config, whose protected globs the plan scripts read.
     shutil.copy(ROOT / ".mintswarm" / "config.yaml", repo / ".mintswarm" / "config.yaml")
-    plan_floor = repo / ".mintswarm/dogfood/plan-approval/floor.py"
-    plan_floor.parent.mkdir(parents=True)
-    shutil.copy(ROOT / ".mintswarm/dogfood/plan-approval/floor.py", plan_floor)
-    shutil.copy(ROOT / ".mintswarm/dogfood/errors.py", repo / ".mintswarm/dogfood/errors.py")
-    git(repo, "add", ".mintswarm/config.yaml")
-    git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", "config")
-    base = git(repo, "rev-parse", "HEAD").strip()
+    base = commit(repo, "config", ".mintswarm/config.yaml")
     write(job / "inputs", "vcs.json", {"base": base})
     (job / "inputs" / "artefacts").mkdir()
     text = plan_text()
@@ -2634,7 +2879,7 @@ def test_plan_package_facts(tmp: Path):
     repo, _, stub, assessment = plan_job(tmp)
     note = write(tmp, "note.md", "- **Size:** S.\n")
     script = repo / ".claude" / "skills" / "msw-plan-package" / "plan-package.sh"
-    done, log = stub_run(f'bash "{script}" 1 x "{assessment}" "{note}"', stub, tmp)
+    done, log = stub_run(f'bash "{script}" 1 x "{assessment}" "{note}"', stub, tmp, MSW_RUST_BIN=show_binary(tmp))
     want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", "plan_approval", "--stage", "plan"]
     want += ["--url", "https://example.invalid/comment", "--time", "2026-12-03T10:00:00Z"]
     ok = done.returncode == 0 and facts(stub) == [want] and log.endswith("state 1 awaiting approval\n")
@@ -2709,7 +2954,7 @@ def test_experimental_exemption(tmp: Path):
     repo, job, stub, assessment = plan_job(tmp)
     commit = ("-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q")
     config = repo / ".mintswarm" / "config.yaml"
-    sections = "pipeline:\n  landing:\n    protected_paths: [AGENTS.md]\n"
+    sections = "pipeline:\n  landing:\n    protected_paths: [AGENTS.md, lab/AGENTS.md]\n"
     config.write_text(sections + "  experimental_folders: [lab]\n")
     git(repo, *commit, "-m", "config", ".mintswarm/config.yaml")
     base = git(repo, "rev-parse", "HEAD").strip()
@@ -2721,13 +2966,17 @@ def test_experimental_exemption(tmp: Path):
     rounds.mkdir(parents=True)
     env = dict(env, MSW_RUST_BIN=show_binary(tmp), MSW_STUB_FACTS='{"checks": []}')
 
-    def judged(text: str, judgement_: dict) -> tuple:
+    assessment = str(tmp / "judged.md")
+
+    def judged(text: str, judgement_: dict, verdicts=()) -> tuple:
         write(job / "inputs", "vcs.json", {"base": base})
         (artefacts / "plan.md").write_text(text)
         rec = json.loads((stub / "decision.json").read_text())
         rec["subject"] = {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": base}}
         rec["layers"] = {"floor": exempt_floor("require-human-paths"), "judgement": judgement_}
         write(stub, "decision.json", rec)
+        triggers = judgement_["hard_triggers"]
+        write(tmp, "judged.md", judged_document("assessment", list(verdicts), judgement_["confidence"], triggers))
         return stub_run(f'bash "{skills}/msw-judged-plan/judged-plan.sh" 1 x "{assessment}"', stub, tmp, **env)
 
     def landing(name: str, refusal: str = None):
@@ -2746,6 +2995,17 @@ def test_experimental_exemption(tmp: Path):
     check("judged-plan approves an exempt plan and names the exemption on a line of its own", ok,
           f"exit {done.returncode}, {log[-600:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
     check("judged-plan keeps no held copy where the job has none", not held.exists())
+    guarded = plan_text(["lab/a.sh", "lab/AGENTS.md"])
+    for name, result, refusal in (
+        ("without a verdict", (), "missing-verdict"),
+        ("with a safe verdict", [verdict("safe", "lab/AGENTS.md")], None),
+        ("with an unsafe verdict", [verdict("unsafe", "lab/AGENTS.md")], "unsafe-verdict"),
+    ):
+        done, log = judged(guarded, low, result)
+        approved = "state 1 plan approved" in log.splitlines()
+        check(f"judged-plan on a protected file in an experimental folder {name}",
+              refused(done) == refusal and approved == (refusal is None),
+              f"exit {done.returncode}, refused {refused(done)}, {done.stderr.strip()[-300:]}")  # fmt: skip
     done, log = judged(wider, low)
     check("judged-plan refuses the same judgement with a file outside",
           refused(done) == "low-confidence" and "record" not in log.splitlines(), f"exit {done.returncode}")  # fmt: skip
@@ -2759,7 +3019,9 @@ def test_experimental_exemption(tmp: Path):
     git(repo, "checkout", "-q", "-b", "job")
     (repo / "lab").mkdir()
     (repo / "lab" / "a.sh").write_text("true\n")
-    git(repo, "add", "lab/a.sh")
+    for file in ODD_NAMES.values():
+        (repo / "lab" / file).write_text("true\n")
+    git(repo, "add", "lab")
     git(repo, *commit, "-m", "inside")
     landing("goes on when the diff stays in the folders")
     (repo / "run.sh").write_text("true\n")
@@ -3180,12 +3442,7 @@ def test_landing_check(tmp: Path):
     a ready one (a repeat landing pass); pr-ready.sh posts success or action_required from the
     judged dry run."""
     repo, job, stub = stubbed(tmp)
-    config = repo / ".mintswarm" / "config.yaml"
-    config.write_text("pipeline:\n  landing:\n    waived_floor_rules: [require-human-paths]\n")
-    git(repo, "add", ".mintswarm/config.yaml")
-    git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", "config")
-    git(repo, "update-ref", "refs/remotes/origin/feat/1-x", "HEAD")
-    head = git(job.parent.parent, "rev-parse", "HEAD").strip()
+    head = landing_config(repo)
     (job / "inputs" / "issue.md").write_text("# x\n\n- **Components:** agents\n")
     skills = repo / ".claude" / "skills"
     pre = f'bash "{skills}/msw-landing-pre/landing-pre.sh" 1 x'
@@ -3200,13 +3457,15 @@ def test_landing_check(tmp: Path):
     ok = ok and found and found[0]["external-id"] == "mintswarm-1-x/landing"
     check("landing-pre.sh posts mintswarm/landing in_progress on the head, also on a run that waits", ok,
           f"exit {done.returncode}, posts {found}, {done.stderr.strip()[-300:]}")  # fmt: skip
-    (job / "landing-head").write_text("c" * 40 + "\n")
+    (job / "landing-head").write_text(head + "\n")
     (job / "outputs" / "landing.md").write_text("# Landing\n")
+    digest = digest_of(job / "outputs" / "landing.md")
     post = f'bash "{skills}/msw-landing-post/landing-post.sh" 1 x'
 
     def landing(status: str, *rules) -> str:
         floor = {"status": status, "rules": [{"rule": r, "result": res, "reasons": []} for r, res in rules]}
-        return json.dumps({"layers": {"floor": floor, "judgement": {"band": "likely-safe", "confidence": 88}}})
+        layers = {"floor": floor, "judgement": {"band": "likely-safe", "confidence": 88, "sha256": digest}}
+        return json.dumps({"subject": {"head": {"commit": head}}, "layers": layers})
 
     for name, record, want in (
         ("an unwaived hit", landing("usable", ("footprint", "hit"), ("require-human-paths", "hit")), "failure"),
@@ -3219,7 +3478,7 @@ def test_landing_check(tmp: Path):
         kept = (job / "outputs" / "landing.json").read_text()
         ok = done.returncode == 0 and kept == record + "\n"
         if want:
-            ok = ok and len(found) == 1 and found[0]["state"] == want and found[0]["sha"] == "c" * 40
+            ok = ok and len(found) == 1 and found[0]["state"] == want and found[0]["sha"] == head
             ok = ok and found and found[0]["details-url"] == "https://example.invalid/artefact/1"
             ok = ok and found and found[0]["text"] == record + "\n"
             floor = sessions(stub)[-1].get("floor") if sessions(stub) else None
@@ -3235,9 +3494,9 @@ def test_landing_check(tmp: Path):
         done, log = stub_run(post, stub, tmp, MSW_STUB_LAND=code)
         found = posts(stub, "mintswarm/landing")
         dry = [line for line in log.splitlines() if line.startswith("server tool land ")]
-        ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == want and found[0]["sha"] == "c" * 40
+        ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == want and found[0]["sha"] == head
         ok = ok and found and found[0]["details-url"] == "https://example.invalid/artefact/1"
-        ok = ok and found and found[0]["text"] == STUB_LANDING + "\n"
+        ok = ok and found and found[0]["text"] == (job / "outputs" / "landing.json").read_text()
         ok = ok and len(dry) == 1 and " --judged 9 " in dry[0] and dry[0].endswith(" --dry-run")
         check(f"landing-post.sh on a repeat pass over a ready PR posts mintswarm/landing {want} when the dry run exits {code}",
               ok, f"exit {done.returncode}, posts {found}, dry {dry}, {done.stderr.strip()[-300:]}")  # fmt: skip
@@ -3259,7 +3518,7 @@ def test_landing_check(tmp: Path):
         done, log = stub_run(ready, stub, tmp, MSW_STUB_LAND=code)
         found = posts(stub, "mintswarm/landing")
         dry = [line for line in log.splitlines() if line.startswith("server tool land ")]
-        ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == want and found[0]["sha"] == "c" * 40
+        ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == want and found[0]["sha"] == head
         ok = ok and found and found[0]["details-url"] == "https://example.invalid/l"
         ok = ok and len(dry) == 1 and " --judged 7 " in dry[0] and dry[0].endswith(" --dry-run")
         check(f"pr-ready.sh posts mintswarm/landing {want} when the judged dry run exits {code}", ok,
@@ -3268,6 +3527,589 @@ def test_landing_check(tmp: Path):
     done, log = stub_run(ready, stub, tmp)
     check("pr-ready.sh posts no landing verdict after a floor hit",
           done.returncode == 0 and not posts(stub) and "tool land" not in log, f"exit {done.returncode}")  # fmt: skip
+
+
+def tree(*roots: Path) -> dict:
+    """Every file under roots with its content, for comparing the state two runs leave."""
+    return {str(path): path.read_text() for root in roots for path in sorted(root.rglob("*")) if path.is_file()}
+
+
+def returns_kept(env: dict, stage: str) -> list:
+    """The kept returns of `stage`, by name, and no half-written one beside them."""
+    returns = Path(env["XDG_STATE_HOME"]) / "mintswarm" / "jobs" / "mintswarm-1-x" / "returns"
+    return sorted(p.name for p in returns.iterdir() if p.name.startswith((stage, "."))) if returns.is_dir() else []
+
+
+def person_writes(log: str, stub: Path) -> list:
+    """What sends work to a person or approves it, of the last stub_run."""
+    words = ("record", "comment ", "ready ", "server assign", "server request-review", "state 1 awaiting", "state 1 plan approved", "plan-publish")  # fmt: skip
+    found = [line for line in log.splitlines() if line.startswith(words)]
+    return found + [call["state"] for call in posts(stub, "mintswarm/landing") if call["state"] != "in_progress"]
+
+
+PLAN_SCRIPT = ".claude/skills/msw-land/land.sh"
+
+
+class PlanCase:
+    """A stubbed plan job on a protected path, its scripts and its documents."""
+
+    def __init__(self, tmp: Path, hits=("require-human-paths",), confidence: int = 92):
+        self.tmp, self.confidence = tmp, confidence
+        self.repo, self.job, self.stub, _ = plan_job(tmp)
+        rec = json.loads((self.stub / "decision.json").read_text())
+        rec["layers"]["floor"] = floor(*hits)
+        write(self.stub, "decision.json", rec)
+        self.env = {**state_env(tmp)[0], "MSW_RUST_BIN": show_binary(tmp)}
+        self.state = tmp / "state"
+        self.skills = self.repo / ".claude" / "skills"
+        self.note = write(tmp, "note.md", "- **Size:** S.\n")
+        self.review = self.repo / ".mintswarm/worktrees/mintswarm-1-x-plan-review/.mintswarm/job/inputs/review-round.md"
+        (self.job / "inputs" / "issue.md").write_text("# x\n\n- **Issue:** #1\n- **Components:** agents\n")
+
+    def run(self, command: str) -> tuple:
+        return stub_run(f"bash {self.skills}/{command}", self.stub, self.tmp, **self.env)
+
+    def save(self, n: int) -> tuple:
+        document = write(self.tmp, "plan-document.md", plan_text([PLAN_SCRIPT]) + f"\nRevision {n}.\n")
+        return self.run(f'msw-save-output/save-output.sh plan 1 x "{document}"')
+
+    def assessment(self, body: str, *verdicts) -> str:
+        return write(self.tmp, "judged.md", judged_document("assessment", list(verdicts), self.confidence, body=body))
+
+    def judged(self, document: str) -> tuple:
+        return self.run(f'msw-judged-plan/judged-plan.sh 1 x "{document}"')
+
+    def package(self, document: str, option: str = "") -> tuple:
+        return self.run(f'msw-plan-package/plan-package.sh 1 x "{document}" "{self.note}" {option}')
+
+    def floor(self) -> tuple:
+        return self.run("msw-save-output/save-output.sh plan-floor 1 x")
+
+    def files(self) -> dict:
+        kept = tree(self.job / "inputs", self.state)
+        kept |= {p.name: p.read_text() for p in self.job.iterdir() if p.is_file()}
+        return kept | ({"review-round": self.review.read_text()} if self.review.exists() else {})
+
+
+def returned(done, n: int) -> bool:
+    return done.returncode == 1 and refused(done) == "unsafe-verdict" and f"return {n} of 3 " in done.stderr
+
+
+def shown(done, log: str) -> str:
+    return f"exit {done.returncode}, refused {refused(done)}, log {log[-300:]!r}, {done.stderr.strip()[-400:]}"
+
+
+SAFE_PLAN, UNSAFE_PLAN = verdict("safe", PLAN_SCRIPT), verdict("unsafe", PLAN_SCRIPT)
+
+
+def test_plan_returns(tmp: Path):
+    """An unsafe plan goes back to the plan stage three times, whichever script ran, and the fourth
+    time to a person; while a return is open every script refuses, with nothing new written."""
+    case = PlanCase(tmp)
+    answer = case.job / "inputs" / "return-plan.md"
+    for n in (1, 2, 3):
+        case.save(n)
+        case.review.parent.mkdir(parents=True, exist_ok=True)
+        case.review.write_text("Round: 2\n")
+        document = case.assessment(f"Unsafe {n}.", UNSAFE_PLAN)
+        # the second return is made by plan-package.sh, the others by judged-plan.sh
+        done, log = case.package(document) if n == 2 else case.judged(document)
+        ok = returned(done, n) and returns_kept(case.env, "plan") == [f"plan-{k}" for k in range(1, n + 1)]
+        ok = ok and log == f"plan-decide 1\npipeline-state 1 Plan returned, unsafe verdict {n} of 3\n"
+        ok = ok and answer.read_text() == Path(document).read_text() and not case.review.exists()
+        check(f"plan return {n} goes to the plan stage and to no person", ok, shown(done, log))
+        before = case.files()
+        for name, again in (
+            ("the same document", document),
+            ("a second unsafe document", case.assessment("Other.", UNSAFE_PLAN) if n == 1 else None),
+            ("a safe document", "safe"),
+            ("a document without a verdict", "missing" if n == 1 else None),
+        ):
+            if again is None:
+                continue
+            if again == "safe":
+                again = case.assessment("Safe.", SAFE_PLAN)
+            elif again == "missing":
+                again = case.assessment("Missing.")
+            elif name == "the same document":
+                again = case.assessment(f"Unsafe {n}.", UNSAFE_PLAN)
+            for script, run in (
+                ("judged-plan", lambda d: case.judged(d)),
+                ("plan-package", lambda d: case.package(d)),
+                ("plan-package --widened", lambda d: case.package(d, "--widened")),
+            ):
+                done, log = run(again)
+                check(f"{script} on the open plan return {n} refuses {name} and writes nothing",
+                      returned(done, n) and log == "" and case.files() == before, shown(done, log))  # fmt: skip
+        done, log = case.floor()
+        check(f"plan-floor on the open plan return {n} runs no screen and no floor",
+              returned(done, n) and log == "" and case.files() == before, shown(done, log))  # fmt: skip
+        done, log = case.save(n)
+        check(
+            f"a plan saved unchanged leaves return {n} open", done.returncode == 0 and answer.exists(), shown(done, log)
+        )
+    case.save(4)
+    check("a changed plan answers the return", not answer.exists())
+    inputs = case.job / "inputs" / "returns"
+    check("the returns are laid out for the judge, read only",
+          sorted(p.name for p in inputs.iterdir()) == ["plan-1", "plan-2", "plan-3"]
+          and not os.stat(inputs / "plan-1" / "assessment.md").st_mode & 0o222)  # fmt: skip
+    done, log = case.judged(case.assessment("Unsafe 3.", UNSAFE_PLAN))
+    check("the document of an answered return is not judged twice",
+          done.returncode == 2 and refused(done) is None and "run the judge again" in done.stderr
+          and len(returns_kept(case.env, "plan")) == 3 and not person_writes(log, case.stub), shown(done, log))  # fmt: skip
+    document = case.assessment("Unsafe 4.", UNSAFE_PLAN)
+    done, log = case.judged(document)
+    check("the fourth unsafe verdict keeps no return and is not approved",
+          done.returncode == 1 and refused(done) == "unsafe-verdict" and "msw-plan-package" in done.stderr
+          and len(returns_kept(case.env, "plan")) == 3 and not person_writes(log, case.stub), shown(done, log))  # fmt: skip
+    done, log = case.package(document)
+    check("the fourth unsafe verdict goes to a person",
+          done.returncode == 0 and log.endswith("state 1 awaiting approval\n")
+          and len(returns_kept(case.env, "plan")) == 3, shown(done, log))  # fmt: skip
+    (case.state / "mintswarm/jobs/mintswarm-1-x/returns/plan-3/return.json").write_text("{}\n")
+    done, log = case.judged(document)
+    check("an unreadable return record stops the script", done.returncode == 2 and log == "", shown(done, log))
+
+
+def test_plan_return_resumed(tmp: Path):
+    """A run that stopped after any write of a return is completed by the next script of the stage,
+    with the same files, the same number and one kept return."""
+    case = PlanCase(tmp)
+    case.save(1)
+    document = case.assessment("Unsafe.", UNSAFE_PLAN)
+    case.judged(document)
+    want = case.files()
+    returns, mark = case.job / "inputs" / "returns", case.job / "return-state-plan"
+    note, answer = case.job / "verdict-rerun-plan", case.job / "inputs" / "return-plan.md"
+
+    def undo(written: int):
+        """The files after the first `written` writes: the kept copy, the laid-out inputs, the note's
+        removal, the review round's removal and the Pipeline state."""
+        mark.unlink(missing_ok=True)
+        if written < 4:
+            case.review.parent.mkdir(parents=True, exist_ok=True)
+            case.review.write_text("Round: 2\n")
+        if written < 3:
+            note.write_text("x y\n")
+        if written < 2:
+            answer.unlink()
+            subprocess.run(["chmod", "-R", "u+w", str(returns)], check=True)
+            shutil.rmtree(returns)
+
+    for written in (1, 2, 3, 4):
+        for name, run in (
+            ("judged-plan", lambda: case.judged(document)),
+            ("plan-package", lambda: case.package(document)),
+            ("plan-floor", case.floor),
+        ):
+            undo(written)
+            done, log = run()
+            check(f"{name} completes a plan return stopped after write {written}",
+                  returned(done, 1) and case.files() == want and log.startswith("pipeline-state 1 Plan returned")
+                  and log.count("\n") == 1 and returns_kept(case.env, "plan") == ["plan-1"], shown(done, log))  # fmt: skip
+
+
+def test_plan_missing_verdict(tmp: Path):
+    """The first missing verdict asks for a rerun, the same document asks again, and another document
+    that still lacks it goes on."""
+    case = PlanCase(tmp)
+    case.save(1)
+    first, second = case.assessment("First."), None
+    for name in ("the first missing verdict asks for a rerun", "the same document asks again"):
+        for run in (case.judged, case.package):
+            done, log = run(first)
+            check(f"plan: {name}", done.returncode == 1 and refused(done) == "missing-verdict"
+                  and PLAN_SCRIPT in done.stderr and "run the judge once more" in done.stderr
+                  and log == "plan-decide 1\n" and not returns_kept(case.env, "plan"), shown(done, log))  # fmt: skip
+    second = case.assessment("Second.")
+    done, log = case.judged(second)
+    check("plan: a verdict missing after the rerun is not approved",
+          done.returncode == 1 and refused(done) == "missing-verdict" and "msw-plan-package" in done.stderr
+          and not person_writes(log, case.stub), shown(done, log))  # fmt: skip
+    done, log = case.package(second)
+    check("plan: a verdict missing after the rerun goes to a person",
+          done.returncode == 0 and log.endswith("state 1 awaiting approval\n"), shown(done, log))  # fmt: skip
+    case.save(2)
+    done, log = case.judged(first)
+    check("plan: a changed plan has its own rerun", refused(done) == "missing-verdict" and "once more" in done.stderr,
+          shown(done, log))  # fmt: skip
+    done, log = case.judged(case.assessment("Safe.", SAFE_PLAN))
+    check("plan: a safe verdict on the protected path is approved",
+          done.returncode == 0 and log.endswith("state 1 plan approved\nstate 1 implementing\n"), shown(done, log))  # fmt: skip
+
+
+def test_plan_base_without_globs(tmp: Path):
+    """A job base whose config has no protected_paths key takes the globs of the work branch's config;
+    one whose config is malformed, or a work branch without the key, refuses."""
+    live = (ROOT / ".mintswarm" / "config.yaml").read_text()
+    old = "pipeline:\n  landing:\n    waived_hard_triggers: [credentials]\n"
+    listed = "pipeline:\n  landing:\n    protected_paths: "
+
+    def case(name: str, base_text: str, work_text: str) -> PlanCase:
+        sub = tmp / re.sub(r"\W+", "-", name)
+        sub.mkdir()
+        job = PlanCase(sub)
+        commits = []
+        for text in (base_text, work_text):
+            (job.repo / ".mintswarm" / "config.yaml").write_text(text)
+            git(job.repo, "add", ".mintswarm/config.yaml")
+            git(job.repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "--allow-empty", "-m", "c")  # fmt: skip
+            commits.append(git(job.repo, "rev-parse", "HEAD").strip())
+        git(job.repo, "update-ref", "refs/remotes/origin/feat/1-x", commits[1])
+        write(job.job / "inputs", "vcs.json", {"base": commits[0]})
+        rec = json.loads((job.stub / "decision.json").read_text())
+        rec["subject"]["base"]["commit"] = commits[0]
+        write(job.stub, "decision.json", rec)
+        job.save(1)
+        return job
+
+    for name, text in (("no landing key", "pipeline:\n  components: {}\n"), ("no protected_paths key", old)):
+        job = case(name, text, live)
+        for script, run in (("judged-plan", job.judged), ("plan-package", job.package)):
+            done, log = run(job.assessment("Missing."))
+            check(f"{script} on a base with {name} asks for the verdict the work branch's globs need",
+                  refused(done) == "missing-verdict" and PLAN_SCRIPT in done.stderr
+                  and not person_writes(log, job.stub), shown(done, log))  # fmt: skip
+        safe = job.assessment("Safe.", SAFE_PLAN)
+        done, log = job.package(safe)
+        check(f"plan-package on a base with {name} posts the package",
+              done.returncode == 0 and log.endswith("state 1 awaiting approval\n"), shown(done, log))  # fmt: skip
+        done, log = job.judged(safe)
+        check(f"judged-plan on a base with {name} approves on a safe verdict",
+              done.returncode == 0 and "state 1 plan approved" in log.splitlines(), shown(done, log))  # fmt: skip
+    for name, base_text, work_text in (
+        ("an empty list", listed + "[]\n", live),
+        ("a null list", listed + "\n", live),
+        ("a mapping for the list", listed + "{a: AGENTS.md}\n", live),
+        ("a number in the list", listed + "[AGENTS.md, 1]\n", live),
+        ("a text for the landing section", "pipeline:\n  landing: x\n", live),
+        ("a list for the pipeline section", "pipeline: [x]\n", live),
+        ("an empty config", "", live),
+        ("a config that is not YAML", "pipeline: [\n", live),
+        ("no key on either side", old, old),
+        ("no key and a malformed work branch", old, listed + "x\n"),
+    ):
+        job = case(name, base_text, work_text)
+        for script, run in (("judged-plan", job.judged), ("plan-package", job.package)):
+            done, log = run(job.assessment("Safe.", SAFE_PLAN))
+            check(f"{script} refuses with {name}",
+                  done.returncode == 1 and refused(done) == "unreadable-input"
+                  and not person_writes(log, job.stub), shown(done, log))  # fmt: skip
+
+
+def test_plan_package_returns(tmp: Path):
+    """plan-package.sh alone, with judged-plan.sh never run, returns an unsafe plan, whatever its
+    confidence, its floor or --widened, and posts the package after three answered returns."""
+    for name, hits, confidence, option in (
+        ("at confidence 60 and with an external step", ("external-steps",), 60, ""),
+        ("with --widened", ("require-human-paths",), 92, "--widened"),
+    ):
+        sub = tmp / f"case-{confidence}"
+        sub.mkdir()
+        case = PlanCase(sub, hits, confidence)
+        held = case.job / "held" / "artefacts" / "plan.md"
+        held.parent.mkdir(parents=True)
+        held.write_text("held\n")
+        for n in (1, 2, 3):
+            case.save(n)
+            done, log = case.package(case.assessment(f"Unsafe {n}.", UNSAFE_PLAN), option)
+            check(f"plan-package alone returns an unsafe plan {name}, return {n}",
+                  returned(done, n) and not person_writes(log, case.stub) and held.read_text() == "held\n",
+                  shown(done, log))  # fmt: skip
+        case.save(4)
+        done, log = case.package(case.assessment("Unsafe 4.", UNSAFE_PLAN), option)
+        check(f"plan-package alone posts the package {name} after three answered returns",
+              done.returncode == 0 and log.endswith("state 1 awaiting approval\n"), shown(done, log))  # fmt: skip
+
+
+class LandingCase:
+    """A stubbed job with a PR that changes AGENTS.md, a protected path, its scripts and documents."""
+
+    def __init__(self, tmp: Path, draft: bool = True):
+        self.tmp = tmp
+        self.repo, self.job, self.stub = stubbed(tmp)
+        base = landing_config(self.repo)
+        write(self.job / "inputs", "vcs.json", {"base": base})
+        (self.job / "inputs" / "issue.md").write_text("# x\n\n- **Components:** agents\n")
+        (self.job / "inputs" / "artefacts").mkdir()
+        (self.job / "inputs" / "artefacts" / "plan.md").write_text(plan_text(["AGENTS.md"]))
+        (self.stub / "shadow-id").write_text("2026-12-08T10:00:01Z\tmaintainer\n")
+        if not draft:
+            (self.stub / "draft").write_text("false\n")
+        env, rounds = state_env(tmp)
+        self.env = {**env, "MSW_RUST_BIN": show_binary(tmp), "MSW_STUB_FACTS": '{"checks": []}', "MSW_STUB_LAND": "1"}
+        self.returns = rounds.parent / "returns"
+        self.skills = self.repo / ".claude" / "skills"
+        self.package = write(tmp, "package.md", "## Approval package\n")
+        self.landing = self.job / "outputs" / "landing.md"
+        self.answer = self.job / "inputs" / "return-landing.md"
+        self.change(1)
+        keep_round(rounds, "review", 1, "e" * 40, "review.md")
+        keep_round(rounds, "review", 2, "e" * 40, "merge-triage.md")
+
+    def change(self, n: int) -> str:
+        (self.repo / "AGENTS.md").write_text(f"Change {n}.\n")
+        return commit(self.repo, f"change {n}", "AGENTS.md")
+
+    def run(self, command: str, **env: str) -> tuple:
+        return stub_run(f"bash {self.skills}/{command}", self.stub, self.tmp, **{**self.env, **env})
+
+    def pre(self, **env: str) -> tuple:
+        return self.run("msw-landing-pre/landing-pre.sh 1 x", **env)
+
+    def judge(self, body: str, *verdicts):
+        self.landing.write_text(judged_document("landing", list(verdicts), body=body))
+
+    def post(self, **env: str) -> tuple:
+        return self.run("msw-landing-post/landing-post.sh 1 x", **env)
+
+    def ready(self, **env: str) -> tuple:
+        return self.run(f'msw-pr-ready/pr-ready.sh 1 x "{self.package}"', **env)
+
+    def address(self, *responses, **env: str) -> tuple:
+        head = {"status": "complete", "artefact": "address", "responses": list(responses)}
+        document = write(self.tmp, "address.md", f"---\n{json.dumps(head)}\n---\n# Address round 1: x\n")
+        return self.run(f'msw-address/address.sh 1 x 1 "t" "{document}"', **env)
+
+    def files(self) -> dict:
+        kept = tree(self.job, self.returns)
+        return {name: text for name, text in kept.items() if not name.endswith("/address-bindings")}
+
+
+SAFE_PR, UNSAFE_PR = verdict("safe", "AGENTS.md"), verdict("unsafe", "AGENTS.md")
+FIXED = {"finding": "S1", "response": "fixed", "detail": "The check is back."}
+DISPUTED = {"finding": "S1", "response": "disputed", "detail": "The check still runs."}
+
+
+def quiet(case, done, log: str) -> bool:
+    """No package, no ready PR, no assignment and no verdict check of the last run."""
+    return done.returncode != 0 and not person_writes(log, case.stub) and "server tool land " not in log
+
+
+def test_landing_returns(tmp: Path):
+    """An unsafe PR, draft or ready, goes back to the implement stage three times and the fourth time to
+    a person; while a return is open every landing script refuses, with nothing new written."""
+    for draft in (True, False):
+        what = "a draft PR" if draft else "a ready PR"
+        sub = tmp / ("draft" if draft else "ready")
+        sub.mkdir()
+        case = LandingCase(sub, draft)
+        for n in (1, 2, 3):
+            done, log = case.pre()
+            check(f"landing-pre lays out the inputs for pass {n} of {what}",
+                  done.returncode == 0 and not case.landing.exists(), shown(done, log))  # fmt: skip
+            case.judge(f"Unsafe {n}.", UNSAFE_PR)
+            document = case.landing.read_text()
+            done, log = case.post()
+            ok = returned(done, n) and quiet(case, done, log) and case.answer.is_file()
+            ok = ok and case.answer.read_text() == document
+            ok = ok and returns_kept(case.env, "landing") == [f"landing-{k}" for k in range(1, n + 1)]
+            ok = ok and log.endswith(f"pipeline-state 1 Landing returned, unsafe verdict {n} of 3\n")
+            kept = case.returns / f"landing-{n}" / "return.json"
+            record = json.loads(kept.read_text()) if kept.is_file() else None
+            ok = ok and record == {"document": "landing.md", "sha256": digest_of(case.landing), "review_round": 2}
+            check(f"landing return {n} of {what} goes to implement and to no person", ok, shown(done, log))
+            for name, verdicts in (
+                ("the same document", None),
+                ("a second unsafe document", [UNSAFE_PR]),
+                ("a safe document", [SAFE_PR]),
+                ("a document without a verdict", []),
+            ):
+                if verdicts is not None:
+                    case.judge("Again.", *verdicts)
+                before = case.files()
+                for script, run in (("landing-post", case.post), ("landing-pre", case.pre), ("pr-ready", case.ready)):
+                    done, log = run()
+                    check(f"{script} on the open return {n} of {what} refuses {name} and writes nothing",
+                          returned(done, n) and log == "" and not posts(case.stub) and case.files() == before,
+                          shown(done, log))  # fmt: skip
+            # A gate or rebase round runs and pushes, and leaves the return open.
+            done, log = case.address()
+            check(f"an address round that answers no S id leaves return {n} of {what} open",
+                  done.returncode == 0 and log.startswith("address 1\n") and case.answer.exists()
+                  and "still open" in done.stdout, shown(done, log))  # fmt: skip
+            left = {"finding": "S1", "response": "left", "detail": "No."}
+            case.address(left)
+            check(f"an S id answered left leaves return {n} of {what} open", case.answer.exists())
+            if n != 2:
+                case.change(n + 1)
+            done, log = case.address(FIXED if n != 2 else DISPUTED)
+            kept = case.returns / f"landing-{n}" / "address.md"
+            check(f"an answer to return {n} of {what} is kept and removes its file",
+                  done.returncode == 0 and kept.is_file() and not case.answer.exists()
+                  and (case.job / "inputs" / "returns" / f"landing-{n}" / "address.md").is_file(),
+                  shown(done, log))  # fmt: skip
+            before = case.files()
+            done, log = case.address(FIXED if n != 2 else DISPUTED)
+            check(f"the answer of return {n} of {what} run again ends in the same state",
+                  done.returncode == 0 and case.files() == before, shown(done, log))  # fmt: skip
+            case.judge(f"Unsafe {n}.", UNSAFE_PR)
+            done, log = case.post()
+            check(f"the document of the answered return {n} of {what} is not judged twice",
+                  done.returncode == 2 and "run the judge again" in done.stderr and quiet(case, done, log)
+                  and len(returns_kept(case.env, "landing")) == n, shown(done, log))  # fmt: skip
+        case.pre()
+        case.judge("Unsafe 4.", UNSAFE_PR)
+        done, log = case.post()
+        states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
+        check(f"the fourth unsafe verdict on {what} takes the route to a person",
+              done.returncode == 0 and "goes to a person" in done.stdout and len(returns_kept(case.env, "landing")) == 3
+              and states == ([] if draft else ["action_required"]), shown(done, log) + str(states))  # fmt: skip
+        done, log = case.ready()
+        states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
+        check(f"pr-ready passes the fourth unsafe verdict on {what} to a person",
+              done.returncode == 0 and "comment 5" in log and states == ["action_required"], shown(done, log))  # fmt: skip
+
+
+def test_landing_return_resumed(tmp: Path):
+    """A run that stopped after any write of a landing return is completed by the next script."""
+    case = LandingCase(tmp)
+    case.pre()
+    case.judge("Unsafe.", UNSAFE_PR)
+    case.post()
+    want = case.files()
+    laid, mark = case.job / "inputs" / "returns", case.job / "return-state-landing"
+    for written in (1, 2, 3):
+        for name, run in (("landing-post", case.post), ("landing-pre", case.pre), ("pr-ready", case.ready)):
+            mark.unlink()
+            if written < 3:
+                (case.job / "verdict-rerun-landing").write_text("x y\n")
+            if written < 2:
+                case.answer.unlink()
+                subprocess.run(["chmod", "-R", "u+w", str(laid)], check=True)
+                shutil.rmtree(laid)
+            done, log = run()
+            check(f"{name} completes a landing return stopped after write {written}",
+                  returned(done, 1) and log == "pipeline-state 1 Landing returned, unsafe verdict 1 of 3\n"
+                  and case.files() == want, shown(done, log))  # fmt: skip
+    # An answer whose run stopped before the inputs were laid out again.
+    (case.returns / "landing-1" / "address.md").write_text("x\n")
+    case.address()
+    check("the next address round removes the file of an answered return", not case.answer.exists())
+
+
+def test_landing_missing_verdict(tmp: Path):
+    """The rerun for a missing landing verdict, also after a return and a dispute at the same head."""
+    case = LandingCase(tmp)
+    case.pre()
+    case.judge("First.")
+    for name in ("the first missing verdict asks for a rerun", "the same document asks again"):
+        for script, run in (("landing-post", case.post), ("pr-ready", case.ready)):
+            done, log = run()
+            check(f"{script}: {name}", refused(done) == "missing-verdict" and "AGENTS.md" in done.stderr
+                  and quiet(case, done, log) and not returns_kept(case.env, "landing"), shown(done, log))  # fmt: skip
+    case.judge("Second.")
+    done, log = case.post()
+    check("landing-post: a verdict missing after the rerun goes on", done.returncode == 0, shown(done, log))
+    case.judge("Unsafe.", UNSAFE_PR)
+    done, log = case.post()
+    case.address(DISPUTED)
+    case.pre()
+    case.judge("First.")
+    done, log = case.post()
+    check("after a return and a dispute at the same head a missing verdict asks for a rerun again",
+          refused(done) == "missing-verdict" and "once more" in done.stderr, shown(done, log))  # fmt: skip
+
+
+def test_landing_odd_names(tmp: Path):
+    """The landing scripts read a protected path git would quote, or that holds U+2028, as it is."""
+    case = LandingCase(tmp)
+    odd = [f".claude/skills/{ODD_NAMES[name]}" for name in ("a quote", "U+2028")]
+    for path in odd:
+        (case.repo / path).write_text("true\n")
+    commit(case.repo, "odd names", *odd)
+    case.pre()
+    for path in odd:
+        case.judge(f"Without {path!r}.", verdict("safe", "AGENTS.md", *(other for other in odd if other != path)))
+        (case.job / "verdict-rerun-landing").unlink(missing_ok=True)
+        done, log = case.post()
+        check(f"landing-post asks for a verdict on {path!r}",
+              refused(done) == "missing-verdict" and f" on: {path}; run the judge" in done.stderr, shown(done, log))  # fmt: skip
+    case.judge("Safe.", verdict("safe", "AGENTS.md", *odd))
+    done, log = case.post()
+    check("landing-post goes on with a safe verdict on each odd name",
+          done.returncode == 0 and "still missing" not in done.stdout, shown(done, log))  # fmt: skip
+
+
+def test_returns_counted_apart(tmp: Path):
+    """Plan and landing returns have their own count, and a changed plan answers no landing return."""
+    case = PlanCase(tmp)
+    landing = case.state / "mintswarm/jobs/mintswarm-1-x/returns/landing-1"
+    landing.mkdir(parents=True)
+    document = judged_document("landing", [UNSAFE_PR])
+    (landing / "landing.md").write_text(document)
+    write(
+        landing,
+        "return.json",
+        {"document": "landing.md", "sha256": digest_of(landing / "landing.md"), "review_round": 1},
+    )
+    (case.job / "inputs" / "return-landing.md").write_text(document)
+    case.save(1)
+    done, log = case.judged(case.assessment("Unsafe.", UNSAFE_PLAN))
+    check("a plan return beside a landing return is plan return 1", returned(done, 1), shown(done, log))
+    case.save(2)
+    check("a changed plan leaves the open landing return open",
+          not (case.job / "inputs" / "return-plan.md").exists()
+          and (case.job / "inputs" / "return-landing.md").read_text() == document
+          and not (landing / "address.md").exists())  # fmt: skip
+
+
+def test_pr_ready_verdicts(tmp: Path):
+    """pr-ready.sh goes on only when the newest landing document is of the current head and passed or
+    took the route to a person."""
+    case = LandingCase(tmp)
+    head = case.change(2)
+    case.pre()
+    case.judge("Safe.", SAFE_PR)
+    done, log = case.ready()
+    check("pr-ready on a first landing pass without landing-post refuses",
+          refused(done) == "unreadable-input" and quiet(case, done, log), shown(done, log))  # fmt: skip
+    case.post()
+    done, log = case.ready(MSW_STUB_LAND="0")
+    states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
+    check("pr-ready passes a safe verdict", done.returncode == 0 and "ready 5" in log and states == ["success"],
+          shown(done, log))  # fmt: skip
+
+    def stops(name: str, refusal, landing_calls=()):
+        done, log = case.ready()
+        ok = refused(done) == refusal and done.returncode == (1 if refusal else 2) and quiet(case, done, log)
+        ok = ok and len(returns_kept(case.env, "landing")) == kept and not (case.job / "verdict-rerun-landing").exists()
+        check(f"pr-ready stops {name}", ok, shown(done, log))
+
+    # The old record is safe and the new document is unsafe.
+    kept = 0
+    case.pre()
+    stops("on a removed landing.md", None)
+    case.judge("Unsafe.", UNSAFE_PR)
+    stops("on a new unsafe document with the old safe record", "digest-mismatch")
+    done, log = case.post()
+    check("landing-post then keeps the return", returned(done, 1), shown(done, log))
+    kept = 1
+    stops("on an open return", "unsafe-verdict")
+    case.address(DISPUTED)
+    stops("on an answered return that was not judged again", None)
+    # The old record is unsafe, its return is answered, and the new document is safe.
+    case.pre()
+    for name, verdicts in (("safe", [SAFE_PR]), ("unsafe", [UNSAFE_PR]), ("verdict-less", [])):
+        case.judge("New.", *verdicts)
+        stops(f"on a new {name} document with the old unsafe record", "digest-mismatch")
+    case.judge("Safe again.", SAFE_PR)
+    done, log = case.post()
+    check("landing-post then passes and keeps no further return",
+          done.returncode == 0 and returns_kept(case.env, "landing") == ["landing-1"], shown(done, log))  # fmt: skip
+    # A safe landing at one commit, then another commit.
+    later = case.change(3)
+    stops("on a commit made after the landing", "digest-mismatch")
+    done, log = case.pre(MSW_STUB_FACTS="")
+    check("landing-pre waits at the new head", done.returncode == 3, shown(done, log))
+    stops("after a landing-pre run that waited at the new head", "digest-mismatch")
+    case.pre()
+    case.judge("Safe at the new head.", SAFE_PR)
+    case.post()
+    done, log = case.ready(MSW_STUB_LAND="0")
+    check("pr-ready passes once the new head has its own safe landing",
+          done.returncode == 0 and head != later and "ready 5" in log, shown(done, log))  # fmt: skip
 
 
 def test_check_failure_goes_on(tmp: Path):
@@ -3506,6 +4348,7 @@ def main() -> int:
         for test in (
             test_landing_retired,
             test_plan,
+            test_landing_verdicts,
             test_experimental_plan,
             test_protected_parity,
             test_decomposition,
@@ -3553,6 +4396,17 @@ def main() -> int:
             test_review_check,
             test_address_check,
             test_landing_check,
+            test_plan_returns,
+            test_plan_return_resumed,
+            test_plan_missing_verdict,
+            test_plan_base_without_globs,
+            test_plan_package_returns,
+            test_landing_returns,
+            test_landing_return_resumed,
+            test_landing_missing_verdict,
+            test_landing_odd_names,
+            test_returns_counted_apart,
+            test_pr_ready_verdicts,
             test_check_failure_goes_on,
             test_check_text_cap,
         ):

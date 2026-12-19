@@ -1327,6 +1327,9 @@ fn landing_record(hits: &[&str], confidence: u32, triggers: &[&str]) -> String {
                 "status": "usable", "problems": [], "stage": "landing", "path": "l.md",
                 "sha256": "e".repeat(64), "confidence": confidence, "band": "likely-safe",
                 "hard_triggers": triggers, "doubts": [], "reasons": ["fine"],
+                "safety_verdicts": triggers.iter().map(|trigger| serde_json::json!({
+                    "subjects": [trigger], "result": "safe", "reason": "no token is logged",
+                })).collect::<Vec<_>>(),
             },
         },
         "would_be": "human", "effective": "human", "reasons": [], "acts": false,

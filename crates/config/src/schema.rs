@@ -237,11 +237,11 @@ pub struct Landing {
     pub min_confidence: u64,
     /// `waived_floor_rules`: the landing floor rules a judged landing waives; empty when absent.
     pub waived_floor_rules: Vec<String>,
-    /// `waived_hard_triggers`: the landing judgement's hard triggers a judged landing waives;
-    /// empty when absent.
+    /// `waived_hard_triggers`: the landing judgement's hard triggers a judged landing waives, each
+    /// on the judge's safe verdict; empty when absent.
     pub waived_hard_triggers: Vec<String>,
     /// `protected_paths`: globs over the files the judged approval paths run or trust, which a
-    /// judged landing never approves a change to; empty when absent.
+    /// judged landing approves a change to only on the judge's safe verdict; empty when absent.
     pub protected_paths: Vec<String>,
 }
 

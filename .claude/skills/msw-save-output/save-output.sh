@@ -5,12 +5,15 @@
 #   transcript, saved with tool save-output --round N.
 #   analysis: publishes the analysis artefact from its result record through the publish helper,
 #   writes the short title, sets the pipeline state to Planning.
-#   plan: sets planning; it runs no screen and no floor.
+#   plan: sets planning; it runs no screen and no floor. A plan that differs from the one an open
+#   return names answers that return, so inputs/return-plan.md goes (msw_lay_returns); with the
+#   same plan the return stays open.
 # save-output.sh plan-floor ISSUE SLUG : runs the dependency screen (tool screen plan) and the plan
 #   floor once on the job's laid-out inputs/artefacts/plan.md, keeps the floor as floor-run1.json and
 #   sets planning. Run once on the plan that leaves the artefact review rounds (Session procedure,
 #   step 23).
-# Refuses document-invalid, no-job-dir.
+# Refuses document-invalid, no-job-dir; plan-floor refuses unsafe-verdict while a return of the plan
+#   is open, before the screen and the floor.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -24,6 +27,7 @@ if [ "${1:-}" = plan-floor ]; then
     worktree="$(msw_worktree "$issue" "$slug")"
     [ -f "$job/inputs/artefacts/plan.md" ] ||
         msw_fail "no laid-out plan $job/inputs/artefacts/plan.md; save the plan with save-output.sh plan first"
+    msw_refuse_open_return "$issue" "$slug" plan
     msw_fetch
     base="$(msw_job_base "$job")"
     components="$(msw_components "$job")"
@@ -73,6 +77,7 @@ analysis)
     msw_state "$issue" planning
     ;;
 plan)
+    msw_lay_returns "$issue" "$slug" plan
     msw_state "$issue" planning
     ;;
 esac

@@ -18,13 +18,20 @@ Run it only after `msw-save-output plan-floor` has run on the plan that left the
 
 A job without `inputs/artefacts/analysis.result.json` fails before the script publishes or posts anything.
 
+**Safety verdicts:** right after the plan decision, before it refreshes the held copy, posts a comment or assigns anyone, and with `--widened` too, it checks the assessment's safety verdicts, so the package never carries a plan whose return or rerun is due (`.mintswarm/dogfood/github/README.md`, "Returned verdicts"):
+
+- `unsafe-verdict`: the judge gives an unsafe safety verdict, or an earlier return is still open. The message gives the return's number. Run the plan stage on `inputs/return-plan.md`, then the plan review rounds from round 1, `msw-save-output plan-floor` and assess again.
+- `missing-verdict`: the judge gives no safety verdict on the subjects the message names. Run assess once more, naming them in its dispatch, then this skill on the new assessment.
+
+After three answered returns, or when the rerun still lacks a verdict, the script says so and posts the package.
+
 **Facts:** last, it records the package as the plan's `decision_requested` (`tool fact request --kind plan_approval --stage plan`, the package's URL and GitHub's `created_at`). Every fact call runs; when one fails, the script prints `fact not recorded: …` and, after its last tracker write, refuses `fact-not-recorded`: the tracker writes stand, and only the fact is missing.
 
 `--widened` publishes the edited plan as the next plan round and refreshes the held copy the landing stage reads.
 
 **Attention list:** once the script has assigned the owner, call `mcp__mintswarm-session__attention_add` with the issue's full URL and `plan approval` (Session procedure, step 21, in `.mintswarm/dogfood/github/README.md`).
 
-**Refusals:** `document-invalid`, `no-job-dir`, `fact-not-recorded`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
+**Refusals:** `document-invalid`, `no-job-dir`, `unsafe-verdict`, `missing-verdict`, `digest-mismatch`, `base-mismatch`, `unreadable-input`, `fact-not-recorded`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 
 Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.
 

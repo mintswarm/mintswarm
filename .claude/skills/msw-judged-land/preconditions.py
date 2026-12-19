@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """The fail-closed checks the judged session skills run before they act.
 
-    preconditions.py plan --record F --plan F --analysis F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME --protected F [--experimental F]
+    preconditions.py plan --record F --plan F --analysis F --assessment F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME --protected F [--experimental F]
+    preconditions.py verdicts --record F --plan F --assessment F --base SHA --protected F [--experimental F]
+    preconditions.py verdicts --record F --landing F --head SHA --paths F --protected F --waived F [--experimental F]
     preconditions.py experimental --plan F --folders F --paths F
     preconditions.py decomposition --decomposition F --assessment F --floor-exit N
     preconditions.py identities
@@ -18,17 +20,20 @@ and a human message on stderr; 2 with `refused: usage`. Any input it cannot read
 message.
 
 The policy is the maintainer's standing judged-80 policy: threshold 80, the `credentials` hard
-trigger waived, and the floor rules on paths, components and size waived: `require-human-paths`,
+trigger waived on a safe verdict, and the floor rules on paths, components and size waived: `require-human-paths`,
 `require-human-components`, `component-scope`, `no-component`, `limit-files`, `limit-lines`,
 `limit-new-files` and `gate-changes`. An `external-steps` hit is never waived.
 For plans, a `blocking-questions` hit counts as answered when a Q&A record holds the exact text
 of every `must_decide` and `recommended` question the hit's reasons name, the full text taken from
-the analysis or the plan (its result record, else its frontmatter), never the floor's cut reason. No waiver covers a protected path
-in a plan's footprint: the globs of `pipeline.landing.protected_paths` in the base config, which
-the caller writes to the `--protected` file one per line and which are matched case-insensitively
+the analysis or the plan (its result record, else its frontmatter), never the floor's cut reason.
+A protected path or a waived trigger the judge lists needs a safe verdict in the judge's `safety_verdicts`: a `safe` entry names it and no
+`unsafe` entry does. A path is protected when a glob of `pipeline.landing.protected_paths` in the base
+config, which the caller writes to the `--protected` file one per line, matches it case-insensitively
 with `matching` of `.mintswarm/dogfood/plan-approval/floor.py`; those are the files the judged
-paths run or trust, and every change to them goes to the maintainer. No waiver covers a `duplicate` or `contradicts` row in a plan's or a decomposition's
-`related` list either, whether or not a question names it: such a row goes to a person in every
+paths run or trust. Any `unsafe` entry refuses `unsafe-verdict`, before an uncovered subject refuses
+`missing-verdict`. An unusable judgement gives no verdict and lists no trigger.
+No waiver covers a `duplicate` or `contradicts` row in a plan's or a decomposition's
+`related` list, whether or not a question names it: such a row goes to a person in every
 mode, and refuses `related-stop`.
 
 The experimental exemption: a plan whose every footprint path (`files`, `new_files` and the
@@ -38,12 +43,18 @@ one per line; without the file, or with none in it, no plan is exempt. For an ex
 judgement is ignored, an unusable one included, and so is every floor rule but `footprint`,
 `external-steps` and `blocking-questions`: the floor layer must be usable and hold a result for each
 of the three, an answered `blocking-questions` hit is the only hit that passes, and every other check
-above still counts. `plan` then prints `experimental exemption`, and nothing for any other plan it
+above still counts. A protected path still needs its safe verdict: for an exempt plan or PR only the
+verdicts that name a protected path count, and no waived trigger needs one. `plan` then prints `experimental exemption`, and nothing for any other plan it
 passes. `experimental` refuses `plan-exemption-lost` when every footprint path of the plan lies in a
-folder of `--folders` and a path of `--paths`, the diff's, one per line, does not.
+folder of `--folders` and a path of `--paths`, the diff's, does not. A `--paths` file holds the paths
+as `git diff -z` writes them, unquoted and each ended by a NUL, as a path may hold any other character.
 
 `plan` checks the plan approval
-decision record against the plan, the job base, the plan's related list and the issue's comments. `decomposition` checks
+decision record against the plan, the job base, the assessment and its verdicts, the plan's related
+list and the issue's comments. `verdicts` makes the verdict check alone and approves nothing: on a plan's
+footprint, with the decision record bound to the plan, the base and the assessment, or on the
+`--paths` a PR changes, with the landing decision record bound to the landing document and
+the landing head, and the waived triggers of the `--waived` file. `decomposition` checks
 the decomposition's related list, the decomposition assessment's envelope, the `envelope` of its frontmatter read through
 `tool frontmatter show` (an absent or null `hard_triggers` read as empty), and the decomposition
 floor's exit. A related list is read from the document's frontmatter through `tool frontmatter
@@ -76,8 +87,10 @@ CODES = (
     "floor-failed",
     "low-confidence",
     "hard-trigger",
+    # safety verdicts
+    "unsafe-verdict",
+    "missing-verdict",
     # changes
-    "protected-path",
     "plan-exemption-lost",
     # plan Q&A
     "unanswered-question",
@@ -88,7 +101,7 @@ CODES = (
     "usage",
 )
 
-# The maintainer's standing judged-80 policy.
+# The maintainer's standing judged-80 policy; a waived trigger needs a safe verdict.
 THRESHOLD = 80
 WAIVED_TRIGGERS = ("credentials",)
 WAIVED_FLOOR_RULES = (
@@ -144,6 +157,15 @@ def lines(path: str) -> list:
     return [line for line in Path(path).read_text(encoding="utf-8").splitlines() if line]
 
 
+def changed_paths(path: str) -> list:
+    """The paths in PATH, each ended by a NUL, the only character a path cannot hold. A list that does
+    not end in one was cut short or is of another form, and raises ValueError, which refuses `unreadable-input`."""
+    text = Path(path).read_bytes().decode("utf-8")
+    if text and not text.endswith("\0"):
+        raise ValueError(f"{path} is not a list of NUL-ended paths")
+    return [name for name in text.split("\0") if name]
+
+
 def only_experimental(folders: list, paths: list) -> bool:
     """Whether there is a path and each lies strictly under one of the folders, compared by segment
     and by case. A path with an empty, `.` or `..` segment lies under none."""
@@ -158,20 +180,115 @@ def only_experimental(folders: list, paths: list) -> bool:
 def protected_globs(path: str) -> list:
     """The protected globs in PATH, one per line; a file that holds none raises ValueError, which
     refuses `unreadable-input`."""
-    globs = [line.strip() for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    globs = lines(path)
     if not globs:
         raise ValueError(f"{path} holds no protected glob")
     return globs
 
 
-def check_protected(paths: list, globs: list, what: str):
+def experimental_folders(args: dict) -> list:
+    """The folders in the `--experimental` file, none without it."""
+    return lines(args["--experimental"]) if "--experimental" in args else []
+
+
+def usable_verdicts(verdicts) -> list:
+    """The `safety_verdicts` of a judge, none when absent or null; any other shape raises ValueError,
+    which refuses `unreadable-input`."""
+    verdicts = [] if verdicts is None else verdicts
+    for entry in verdicts if isinstance(verdicts, list) else [None]:
+        subjects = entry.get("subjects") if isinstance(entry, dict) else None
+        if (
+            not isinstance(subjects, list)
+            or not subjects
+            or not all(isinstance(subject, str) for subject in subjects)
+            or entry.get("result") not in ("safe", "unsafe")
+        ):
+            raise ValueError(f"a safety verdict is not usable: {entry!r}")
+    return verdicts
+
+
+def check_protected(paths: list, globs: list, triggers: list, verdicts: list, what: str, exempt: bool):
+    """No `unsafe` verdict, then a `safe` one on each of `paths` a glob of `globs` matches and on each
+    of `triggers`, the waived triggers the judge lists. When `exempt` by the experimental exemption,
+    only the protected paths and the verdicts that name one count."""
     sys.dont_write_bytecode = True  # leave no __pycache__ next to the plan floor
     matching = load("msw_plan_floor", PLAN_FLOOR).matching
-    hits = [p for p in paths if matching(globs, p, ci=True)]
-    if hits:
+    hits = [p for p in dict.fromkeys(paths) if matching(globs, p, ci=True)]
+    if exempt:
+        triggers = []
+        verdicts = [entry for entry in verdicts if set(entry["subjects"]) & set(hits)]
+    unsafe = [entry for entry in verdicts if entry["result"] == "unsafe"]
+    if unsafe:
+        found = "; ".join(f"{', '.join(entry['subjects'])}: {entry.get('reason')}" for entry in unsafe)
+        refuse("unsafe-verdict", f"the judge finds {what} unsafe: {found}")
+    safe = {subject for entry in verdicts for subject in entry["subjects"]}
+    missing = [subject for subject in hits + triggers if subject not in safe]
+    if missing:
+        refuse("missing-verdict", f"the judge gives no safety verdict for {what} on: {', '.join(missing)}")
+
+
+def sha256(path: str) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def judge_layer(rec: dict) -> dict:
+    layer = rec["layers"]["judgement"]
+    if not isinstance(layer, dict):
+        raise ValueError("the record has no judgement layer")
+    return layer
+
+
+def listed_waived(layer: dict, waived) -> list:
+    """The waived triggers a usable judgement layer lists."""
+    return [t for t in layer.get("hard_triggers") or [] if t in waived]
+
+
+def check_plan_verdicts(args: dict, rec: dict):
+    """The record bound to the plan, the base and the assessment, then `check_protected` on the
+    plan's footprint."""
+    if rec["subject"]["plan"]["sha256"] != sha256(args["--plan"]):
+        refuse("digest-mismatch", "the decision record was made for another plan")
+    if rec["subject"]["base"]["commit"] != args["--base"]:
         refuse(
-            "protected-path", f"{what} touches protected paths, which always go to the maintainer: {', '.join(hits)}"
+            "base-mismatch", f"the decision record read the base {rec['subject']['base']['commit']}, not the job base"
         )
+    layer = judge_layer(rec)
+    usable = layer.get("status") == "usable"
+    if (usable or layer.get("sha256")) and layer.get("sha256") != sha256(args["--assessment"]):
+        refuse("digest-mismatch", "the decision record was made from another assessment")
+    triggers, verdicts = [], []
+    if usable:
+        triggers = listed_waived(layer, WAIVED_TRIGGERS)
+        verdicts = usable_verdicts(shown_frontmatter(args["--assessment"]).get("safety_verdicts"))
+    files = footprint_files(footprint_of(args["--plan"]))
+    exempt = exempt_plan(args["--plan"], experimental_folders(args))
+    check_protected(files, protected_globs(args["--protected"]), triggers, verdicts, "the plan", exempt)
+
+
+def check_landing_verdicts(args: dict, rec: dict):
+    """The record bound to the landing document and the head, then `check_protected` on the changed
+    paths, with the verdicts the record carries."""
+    layer = judge_layer(rec)
+    if layer.get("sha256") != sha256(args["--landing"]) or rec["subject"]["head"]["commit"] != args["--head"]:
+        refuse(
+            "digest-mismatch",
+            "the landing record was made from another landing document or at another head: run msw-landing-post",
+        )
+    triggers, verdicts = [], []
+    if layer.get("status") == "usable":
+        triggers = listed_waived(layer, lines(args["--waived"]))
+        verdicts = usable_verdicts(layer.get("safety_verdicts"))
+    paths = changed_paths(args["--paths"])
+    exempt = only_experimental(experimental_folders(args), paths)
+    check_protected(paths, protected_globs(args["--protected"]), triggers, verdicts, "the change", exempt)
+
+
+def verdicts(args: dict) -> str:
+    if "--landing" in args:
+        check_landing_verdicts(args, strict_json(args["--record"]))
+    else:
+        check_plan_verdicts(args, record(args["--record"], PLAN_TOOL, PLAN_VERSIONS))
+    return ""
 
 
 def check_judgement(layer, need_status: bool = True):
@@ -261,10 +378,9 @@ def document_questions(path: str) -> list:
     return pairs
 
 
-def related_stops(path: str) -> list:
-    """The `duplicate` and `contradicts` rows of the document's related list, each as `<relation> <item>`, read
-    through `tool frontmatter show`; an absent or null list reads as empty. A frontmatter the tool refuses or a
-    list that is not one of objects raises ValueError, which refuses `unreadable-input`."""
+def shown_frontmatter(path: str) -> dict:
+    """The document's frontmatter, read through `tool frontmatter show`; one the tool refuses or that is not
+    a mapping raises ValueError, which refuses `unreadable-input`."""
     try:
         shown = subprocess.run(frontmatter_command(path), capture_output=True)
     except OSError as exc:
@@ -274,7 +390,14 @@ def related_stops(path: str) -> list:
     frontmatter = json.loads(shown.stdout.decode("utf-8"))
     if not isinstance(frontmatter, dict):
         raise ValueError(f"the frontmatter of {path} is not a mapping")
-    rows = frontmatter.get("related") or []
+    return frontmatter
+
+
+def related_stops(path: str) -> list:
+    """The `duplicate` and `contradicts` rows of the document's related list, each as `<relation> <item>`; an
+    absent or null list reads as empty. A list that is not one of objects raises ValueError, which refuses
+    `unreadable-input`."""
+    rows = shown_frontmatter(path).get("related") or []
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ValueError(f"the related list of {path} is not a list of rows")
     return [f"{row.get('relation')} {row.get('item')}" for row in rows if row.get("relation") in STOP_RELATIONS]
@@ -344,14 +467,7 @@ def qa_records(items: list, keeper: str, bee: str, cutover: str) -> list:
 
 def footprint_of(path: str) -> dict:
     """The plan's frontmatter footprint, read through `tool frontmatter show`."""
-    try:
-        shown = subprocess.run(frontmatter_command(path), capture_output=True)
-    except OSError as exc:
-        raise ValueError(f"cannot read the frontmatter of {path}") from exc
-    if shown.returncode != 0:
-        raise ValueError(f"the frontmatter of {path} is not usable")
-    frontmatter = json.loads(shown.stdout.decode("utf-8"))
-    footprint = frontmatter.get("footprint") if isinstance(frontmatter, dict) else None
+    footprint = shown_frontmatter(path).get("footprint")
     if not isinstance(footprint, dict):
         raise ValueError("the plan has no footprint")
     return footprint
@@ -381,15 +497,9 @@ def exempt_plan(path: str, folders: list) -> bool:
 
 def plan(args: dict) -> str:
     rec = record(args["--record"], PLAN_TOOL, PLAN_VERSIONS)
-    data = Path(args["--plan"]).read_bytes()
-    if rec["subject"]["plan"]["sha256"] != hashlib.sha256(data).hexdigest():
-        refuse("digest-mismatch", "the decision record was made for another plan")
-    if rec["subject"]["base"]["commit"] != args["--base"]:
-        refuse(
-            "base-mismatch", f"the decision record read the base {rec['subject']['base']['commit']}, not the job base"
-        )
+    check_plan_verdicts(args, rec)
     check_related(args["--plan"], "plan")
-    exempt = exempt_plan(args["--plan"], lines(args["--experimental"]) if "--experimental" in args else [])
+    exempt = exempt_plan(args["--plan"], experimental_folders(args))
     for hit in floor_hits(rec["layers"]["floor"], exempt):
         if hit in WAIVED_FLOOR_RULES:
             continue
@@ -402,14 +512,12 @@ def plan(args: dict) -> str:
             refuse("unanswered-question", f"no Q&A record answers: {open_ or 'the blocking questions'}")
     if not exempt:
         check_judgement(rec["layers"]["judgement"])
-    files = footprint_files(footprint_of(args["--plan"]))
-    check_protected(files, protected_globs(args["--protected"]), "the plan's footprint")
     return "experimental exemption\n" if exempt else ""
 
 
 def experimental(args: dict) -> str:
     folders = lines(args["--folders"])
-    outside = [path for path in lines(args["--paths"]) if not only_experimental(folders, [path])]
+    outside = [path for path in changed_paths(args["--paths"]) if not only_experimental(folders, [path])]
     if outside and only_experimental(folders, plan_paths(args["--plan"])):
         refuse(
             "plan-exemption-lost",
@@ -420,15 +528,7 @@ def experimental(args: dict) -> str:
 
 
 def decomposition(args: dict) -> str:
-    path = args["--assessment"]
-    try:
-        shown = subprocess.run(frontmatter_command(path), capture_output=True)
-    except OSError as exc:
-        raise ValueError(f"cannot read the frontmatter of {path}") from exc
-    if shown.returncode != 0:
-        raise ValueError(f"the frontmatter of {path} is not usable")
-    frontmatter = json.loads(shown.stdout.decode("utf-8"))
-    envelope = frontmatter.get("envelope") if isinstance(frontmatter, dict) else None
+    envelope = shown_frontmatter(args["--assessment"]).get("envelope")
     if not isinstance(envelope, dict):
         raise ValueError("the assessment has no envelope")
     check_judgement(dict(envelope, hard_triggers=envelope.get("hard_triggers") or []), need_status=False)
@@ -460,16 +560,37 @@ class Usage(Exception):
 FORMS = {
     "plan": [
         (
-            ("--record", "--plan", "--analysis", "--base", "--qa", "--keeper", "--bee", "--cutover", "--protected"),
+            (
+                "--record",
+                "--plan",
+                "--analysis",
+                "--assessment",
+                "--base",
+                "--qa",
+                "--keeper",
+                "--bee",
+                "--cutover",
+                "--protected",
+            ),
             ("--experimental",),
             (),
         ),
+    ],
+    "verdicts": [
+        (("--record", "--plan", "--assessment", "--base", "--protected"), ("--experimental",), ()),
+        (("--record", "--landing", "--head", "--paths", "--protected", "--waived"), ("--experimental",), ()),
     ],
     "experimental": [(("--plan", "--folders", "--paths"), (), ())],
     "decomposition": [(("--decomposition", "--assessment", "--floor-exit"), (), ())],
     "identities": [((), (), ())],
 }
-RUN = {"plan": plan, "experimental": experimental, "decomposition": decomposition, "identities": identities}
+RUN = {
+    "plan": plan,
+    "verdicts": verdicts,
+    "experimental": experimental,
+    "decomposition": decomposition,
+    "identities": identities,
+}
 
 
 def parse(argv: list) -> tuple:

@@ -543,13 +543,32 @@ message AssessmentEnvelope {
   repeated AssessmentDoubt doubts = 5;
 }
 
+// A judge's verdict on whether a change to protected paths, or one that fires
+// waived hard triggers, is safe. It stands beside the envelope, in the
+// `safety_verdicts` of an assessment or a landing document. The schema reads
+// `result` as a string and cannot refuse an empty list; the domain reader
+// alone refuses empty `subjects`, a blank subject, a blank `reason` and any
+// `result` but `safe` and `unsafe`.
+message SafetyVerdict {
+  // What the verdict is about, never empty: each subject an exact path or a
+  // hard trigger identifier.
+  repeated string subjects = 1;
+  // `safe` or `unsafe`; `unsafe` too when the judge cannot tell.
+  string result = 2;
+  // Why, on one line: for `unsafe`, the flaw and its place, or what must be
+  // shown.
+  string reason = 3;
+}
+
 // The data keys of an assessment's frontmatter: the plan, decomposition or
-// landing assessment's envelope.
+// landing assessment's envelope, and its safety verdicts.
 message AssessmentData {
   // The envelope. The schema cannot require it; the domain reader refuses a
   // `complete` reply without it, and a `failed` or `needs_input` reply may
   // leave it out.
   AssessmentEnvelope envelope = 1;
+  // The safety verdicts; an absent or `null` list reads as none.
+  repeated SafetyVerdict safety_verdicts = 2;
 }
 
 // The data keys of a landing document's frontmatter.
@@ -558,6 +577,8 @@ message LandingData {
   // `complete` reply without it, and a `failed` or `needs_input` reply may
   // leave it out.
   AssessmentEnvelope envelope = 1;
+  // The safety verdicts; an absent or `null` list reads as none.
+  repeated SafetyVerdict safety_verdicts = 2;
 }
 
 // A package a plan adds, named with the manifest that declares it.
