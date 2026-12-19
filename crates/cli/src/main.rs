@@ -2,10 +2,11 @@
 //! API.
 //!
 //! Each command makes one `mintswarm.control.v1.ObserveService` or
-//! `mintswarm.control.v1.IntakeService` call over gRPC to the plane's API listener, whose address comes from the CLI's own config (see [`config`]), and prints the
-//! answer on stdout as ProtoJSON with default values written. A failure prints one line on
-//! stderr and exits with its class's code (see [`error`]). The `tickets` commands draft, check,
-//! search for and file tickets (see [`tickets`]).
+//! `mintswarm.control.v1.IntakeService` call over gRPC to the plane's API listener, whose
+//! address comes from the CLI's own config (see [`config`]), and prints the answer on stdout as
+//! ProtoJSON with default values written. A failure prints one line on stderr and exits with
+//! its class's code (see [`error`]). The `tickets` commands draft, check, search for and file
+//! tickets (see [`tickets`]).
 
 mod commands;
 mod config;
