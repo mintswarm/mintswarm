@@ -8,7 +8,7 @@
 //!   a worktree ([`repository`]). A file that does not read or parse is skipped with a warning,
 //!   and so is a whole source that defines one id twice; nothing stops the runner.
 //! - **Running.** [`run`] runs every merged definition at once on the current runtime, each with
-//!   its own timeout and the methods of [`detect`], and stamps each result with its namespaced id
+//!   its own timeout and the four detection methods (`detect`), and stamps each result with its namespaced id
 //!   `<kind>.<id>`, its source (`builtin`, `machine` or `repository`) and `observed_at`. A probe
 //!   that fails or times out is `unknown`, never an error. [`probe`] adds the harnesses' login
 //!   facts and model probes ([`harness`]) and gives the [`Capabilities`] a `Hello` carries.
@@ -19,7 +19,7 @@
 //!   capabilities only when the store reports a change. `mintswarm-runner probe` probes on
 //!   demand.
 //!
-//! A command or script runs as the usage poll's CLIs run ([`usage::run`]): with only the
+//! A command or script runs as the usage poll's CLIs run ([`crate::harness::usage::run`]): with only the
 //! setup's few variables, in `/`, in a process group of its own that is ended at the deadline.
 //! A script prints the domain [`ProbeValue`] JSON form, which is also the form the store keeps.
 
