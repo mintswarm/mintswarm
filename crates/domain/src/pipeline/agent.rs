@@ -1,10 +1,13 @@
 //! Agents and custom artefact kinds, the entries under a document's `agents` and `artefacts`.
 
+use std::collections::BTreeSet;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::refs::FileRef;
 use super::scalar::Name;
+use crate::permissions::{Capability, distinct_capabilities};
 
 /// An agent definition. Every key is optional.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -22,6 +25,14 @@ pub struct Agent {
     /// Its fragments, in order; empty when absent.
     #[serde(default)]
     pub fragments: Vec<FileRef>,
+    /// The capabilities it declares, none twice; none when absent or empty. Phase 9 refuses one
+    /// outside the project's ceiling.
+    #[serde(
+        default,
+        deserialize_with = "distinct_capabilities",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub capabilities: BTreeSet<Capability>,
 }
 
 /// The format of a custom kind's artefacts.

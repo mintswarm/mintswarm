@@ -65,6 +65,7 @@ pub use call::{
     CommandDigest, CommandReading, Harness, ItemRule, ItemRuleTarget, ResolvedPath, SearchUse,
     ShellUse, ToolCall, ToolInput, received_command,
 };
+pub(crate) use ceiling::distinct_capabilities;
 pub use ceiling::{Ceiling, Network};
 pub use decide::{AskReason, Decision, Step, Trace};
 pub use glob::{PathGlob, WorktreePath};

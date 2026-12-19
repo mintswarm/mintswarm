@@ -1,6 +1,7 @@
 //! `pin_item` against the fake host: the bases and location commits it pins, the rows of the
 //! documents it reads and of the files the program references, absent optional documents and files,
-//! the blobs it stores, the compiled program of the pipeline definitions, a tracker mapping read
+//! the blobs it stores, the compiled program of the pipeline definitions, refused beyond the ceiling
+//! at the definitions commit, a tracker mapping read
 //! back over the rows, what the hosted and the pinned reader list, and how its failures are classed,
 //! retried or refused. Only error classes and codes are checked.
 
@@ -724,6 +725,51 @@ async fn definitions_that_fail_to_compile_are_refused_with_their_errors() {
     let body = failure_body(&error);
     assert_eq!(body["errors"][0]["code"], "not_yaml");
     assert_eq!(body["errors"][0]["file"], "pipelines/p.yaml");
+}
+
+#[tokio::test]
+async fn definitions_compile_against_the_ceiling_at_the_definitions_commit() {
+    const CEILING: &str = ".mintswarm/ceiling.yaml";
+    let project = one_repo();
+    let text = "version: 1
+agents:
+  g: { capabilities: [read, shell] }
+actions:
+  w: { impl: { kind: agent, agent: g } }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: w
+      - { call: w, as: again }
+";
+    let host = serve_program(&project, "judged", text);
+    host.put_file("o/a", BASE_A, CEILING, "capabilities: [read]\n");
+    // A wide ceiling at the settings commit allows nothing.
+    host.put_file("o/a", SETTINGS_HEAD, "ceiling.yaml", "{}\n");
+    let error = pin_item(&host, &project, &MemoryBlobs::new())
+        .await
+        .expect_err("an agent beyond the ceiling fails the pin");
+    assert_eq!(error.class(), "pipeline_invalid");
+    assert!(error.is_refused());
+    assert!(!error.is_transient());
+    assert_eq!(failure(&error).class, RetryClass::Never);
+    let body = failure_body(&error);
+    let errors = body["errors"].as_array().expect("an errors list");
+    assert_eq!(errors.len(), 1, "{body}");
+    assert_eq!(errors[0]["code"], "capability_beyond_ceiling");
+    assert_eq!(errors[0]["file"], "pipelines/p.yaml");
+    assert_eq!(errors[0]["entry"], "agent g");
+    assert_eq!(errors[0]["call_path"], "p/w");
+    let message = errors[0]["message"].as_str().expect("a message");
+    assert!(message.contains("`shell`"), "{message}");
+    assert!(message.contains("p/w, p/again"), "{message}");
+
+    // The same definitions pin once the ceiling at their commit allows the agent.
+    host.put_file("o/a", BASE_A, CEILING, "capabilities: [read, shell]\n");
+    let (pins, _) = pinned(&project, &host).await;
+    assert!(pins.program.is_some());
 }
 
 #[tokio::test]

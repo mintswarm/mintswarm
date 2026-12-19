@@ -10,26 +10,33 @@ imports:
 agents:
   analyst:
     model: opus
+    capabilities: [read, search, shell]
     fragments: ["@mintswarm/pipeline/agents/analyse.md"]
   designer:
     model: opus
+    capabilities: [read, search, shell]
     fragments: ["@mintswarm/pipeline/agents/design.md", "@mintswarm/pipeline/fragments/glossary.md"]
   planner:
     model: opus
+    capabilities: [read, search, shell]
     fragments: ["@mintswarm/pipeline/agents/plan.md", "@mintswarm/pipeline/fragments/glossary.md"]
   decomposer:
     model: opus
+    capabilities: [read, search, shell]
     fragments: ["@mintswarm/pipeline/agents/decompose.md"]
   coder:
     model: opus
+    capabilities: [read, search, shell, edit]
     fragments: ["@mintswarm/pipeline/agents/implement.md"]
   reviewer:
     model: opus
+    capabilities: [read, search, shell]
     fragments: ["@mintswarm/pipeline/agents/review.md", "@mintswarm/pipeline/fragments/glossary-review.md"]
   assessor:
     model: sonnet                      # differs from the producers' model
+    capabilities: [read, search, shell]
     fragments: ["@mintswarm/pipeline/agents/assess.md"]
-  merge_triager: { model: haiku, fragments: ["@mintswarm/pipeline/agents/merge-triage.md"] }
+  merge_triager: { model: haiku, capabilities: [read, search, shell], fragments: ["@mintswarm/pipeline/agents/merge-triage.md"] }
 
 # ── Artefact kinds ──────────────────────────────────────────────────────────────────────────
 artefacts:

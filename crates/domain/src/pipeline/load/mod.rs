@@ -32,7 +32,8 @@
 //! triggers, and `pr` triggers whose keys stand together and whose `check` names a check the
 //! program carries; phase 9 checks that no credential-bearing provider of the provider table reaches a
 //! `command` action, directly, through `$in.<name>`, a template placeholder or `check_verdict`'s
-//! assessment; the report phase, phase 10, resolves the lifecycle state of every non-sequence call occurrence, refusing one
+//! assessment, and that every agent's capabilities are within the context's ceiling, an agent
+//! beyond it named once with every call path that uses it, through an assessment too; the report phase, phase 10, resolves the lifecycle state of every non-sequence call occurrence, refusing one
 //! that resolves to none, and records each pipeline's [`LoadReport`]: the safeguards it leaves
 //! out, its `dangerously-auto` call sites and its states by call path.
 //!
@@ -56,6 +57,7 @@
 //! follow it and the frame it expands to.
 
 mod assignment;
+mod capabilities;
 mod driver;
 mod expand;
 mod graph;
@@ -108,6 +110,7 @@ pub use walk::{Slot, WalkedCall, walked_calls};
 use super::document::{PackName, PackWord, SemVer};
 use super::refs::CallPath;
 use super::schema::SchemaReference;
+use crate::permissions::Ceiling;
 
 /// Where a file comes from: the project's definitions location, or a given pipeline pack.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -202,8 +205,26 @@ pub struct LoadInput {
     pub packs: Vec<PackInput>,
 }
 
-/// What the loader reads besides its input: the tracker action names and the settings tree the
-/// checks read, and the resolved settings [`compile`] copies into the program. Later phases add
+/// The project's ceiling as the loader's context holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextCeiling {
+    /// The ceiling; the open one for a project without a `ceiling.yaml`.
+    Read(Ceiling),
+    /// Why the project's `ceiling.yaml` was refused.
+    Refused(String),
+}
+
+impl Default for ContextCeiling {
+    fn default() -> ContextCeiling {
+        ContextCeiling::Read(Ceiling::open())
+    }
+}
+
+/// The path of the ceiling, relative to the definitions location.
+const CEILING_FILE: &str = "ceiling.yaml";
+
+/// What the loader reads besides its input: the tracker action names, the settings tree and the
+/// ceiling the checks read, and the resolved settings [`compile`] copies into the program. Later phases add
 /// fields; `crates/config` builds it from a project's config.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -217,6 +238,8 @@ pub struct LoadContext {
     /// The settings the compiled program reads: `pipeline.agent`, `pipeline.non_production` and
     /// the `pipeline.gates` keys, each from its home document; empty when none is given.
     pub resolved: ResolvedSettings,
+    /// The project's ceiling, or why its file was refused; the open one when none is given.
+    pub ceiling: ContextCeiling,
 }
 
 impl LoadContext {
@@ -239,6 +262,24 @@ impl LoadContext {
     pub fn with_resolved_settings(mut self, resolved: ResolvedSettings) -> LoadContext {
         self.resolved = resolved;
         self
+    }
+
+    /// The context with `ceiling` as the project's ceiling, in place of the one it held.
+    pub fn with_ceiling(mut self, ceiling: ContextCeiling) -> LoadContext {
+        self.ceiling = ceiling;
+        self
+    }
+
+    /// The `bad_ceiling` error of a context whose `ceiling.yaml` was refused.
+    pub fn bad_ceiling(&self) -> Option<LoadError> {
+        match &self.ceiling {
+            ContextCeiling::Read(_) => None,
+            ContextCeiling::Refused(reason) => Some(LoadError::new(
+                LoadErrorCode::BadCeiling,
+                SourceFile::project(CEILING_FILE),
+                format!("the project's ceiling is refused: {reason}"),
+            )),
+        }
     }
 }
 
@@ -377,6 +418,10 @@ pub enum LoadErrorCode {
     NoOpeningRun,
     /// A credential-bearing provider bound, directly or through inputs, to a `command` action.
     CredentialUnderCommand,
+    /// An agent that declares a capability outside the ceiling's `capabilities`.
+    CapabilityBeyondCeiling,
+    /// A `ceiling.yaml` that is no ceiling document, or that is not a plain file.
+    BadCeiling,
     /// A kind's `outcome` field without an enum of strings at `properties.<field>.enum` of its
     /// schema, or a kind with an `outcome` field and no schema frontmatter.
     OutcomeEnum,
@@ -464,6 +509,8 @@ impl LoadErrorCode {
             LoadErrorCode::UnknownCheck => "unknown_check",
             LoadErrorCode::NoOpeningRun => "no_opening_run",
             LoadErrorCode::CredentialUnderCommand => "credential_under_command",
+            LoadErrorCode::CapabilityBeyondCeiling => "capability_beyond_ceiling",
+            LoadErrorCode::BadCeiling => "bad_ceiling",
             LoadErrorCode::OutcomeEnum => "outcome_enum",
             LoadErrorCode::UndeclaredOutcome => "undeclared_outcome",
             LoadErrorCode::OutcomeOutputs => "outcome_outputs",

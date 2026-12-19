@@ -3,10 +3,12 @@
 //! the forms the language spells, and carries the pack's four checks on its six check sites. `read_definitions` and `read_packs` read directories into the
 //! loader's input, `read_load_context` reads a settings directory's `settings.yaml` and repository
 //! settings documents, or else splits its `config.yaml`, App slugs unmapped, preferring the
-//! former and refusing a directory with neither, and the worked example passes every phase the loader builds under the tracker
+//! former and refusing a directory with neither, `read_ceiling` reads a definitions directory's
+//! `ceiling.yaml`, an absent one open and one that is no ceiling or no plain file refused, and the worked example passes every phase the loader builds under the tracker
 //! action names of the conformance config, its `origin_run` refs read in the `implementation`
 //! pipeline, the one candidate origin, and its load report lists the safeguards each pipeline
-//! leaves out and a state for every non-sequence call path. The adversarial fixtures under
+//! leaves out and a state for every non-sequence call path. Under a ceiling without `shell` it
+//! fails phase 9, an assessor's error naming every `check_verdict` call that uses it. The adversarial fixtures under
 //! `fixtures/pipelines/adversarial/` each fail the phase they were written for, and the §6.4
 //! four-call construction passes phases 6, 8 and 9. The counter simulation of
 //! `pipeline::testing` shows that the four-call construction exits after `max` restarts of B,
@@ -53,17 +55,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mintswarm_config::{
-    PipelinesReadError, parse_yaml, read_definitions, read_load_context, read_packs,
+    PipelinesReadError, parse_yaml, read_ceiling, read_definitions, read_load_context, read_packs,
 };
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::digest::{canonical_json, sha256_hex};
+use mintswarm_domain::permissions::{Capability, Ceiling};
 use mintswarm_domain::pipeline::load::{
-    CallPlace, CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef,
-    ExpandedCall, FileOrigin, FrontmatterCheck, Ir, KindCheck, LimitLevel, LoadContext, LoadError,
-    LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, PlaceChain, PlaceStep, PlacedCall,
-    ProgramCall, ProgramFile, ProgramFrameKey, ProgramReadError, Reach, RepositorySettings,
-    ResolvedSettings, RouteSource, Safeguard, Sha256, Slot, SourceFile, Target, compile, load,
-    walked_calls,
+    CallPlace, CompiledProgram, ContextCeiling, Direction, DocumentSet, Driver, EntryCategory,
+    EntryRef, ExpandedCall, FileOrigin, FrontmatterCheck, Ir, KindCheck, LimitLevel, LoadContext,
+    LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, PlaceChain, PlaceStep,
+    PlacedCall, ProgramCall, ProgramFile, ProgramFrameKey, ProgramReadError, Reach,
+    RepositorySettings, ResolvedSettings, RouteSource, Safeguard, Sha256, Slot, SourceFile, Target,
+    compile, load, walked_calls,
 };
 use mintswarm_domain::pipeline::testing::{Ending, EventKind, FrameView, Run, Script, simulate};
 use mintswarm_domain::pipeline::{
@@ -117,8 +120,17 @@ fn document() -> Document {
 
 #[test]
 fn agents_deserialise() {
+    use Capability::{Edit, Read, Search, Shell};
+
     let agents: BTreeMap<Name, Agent> = section("agents");
     assert_eq!(agents.len(), 8);
+    for (agent, definition) in &agents {
+        let mut expected = BTreeSet::from([Read, Search, Shell]);
+        if agent.as_str() == "coder" {
+            expected.insert(Edit);
+        }
+        assert_eq!(definition.capabilities, expected, "{agent}");
+    }
 }
 
 #[test]
@@ -678,6 +690,70 @@ fn read_load_context_refuses_a_directory_without_settings() {
         matches!(error, PipelinesReadError::Split { .. }),
         "{error:?}"
     );
+}
+
+#[test]
+fn read_ceiling_reads_a_plain_file_and_an_absent_one_is_open() {
+    let dir = scratch("ceiling_read");
+    let open = ContextCeiling::Read(Ceiling::open());
+    assert_eq!(read_ceiling(&dir).unwrap(), open);
+
+    write(&dir, "ceiling.yaml", "capabilities: [read]\n");
+    let ContextCeiling::Read(ceiling) = read_ceiling(&dir).unwrap() else {
+        panic!("the ceiling is read");
+    };
+    assert_eq!(ceiling.capabilities, BTreeSet::from([Capability::Read]));
+}
+
+#[test]
+fn read_ceiling_refuses_what_is_no_ceiling() {
+    let refused = |dir: &Path, what: &str| {
+        let ceiling = read_ceiling(dir).unwrap_or_else(|error| panic!("{what}: {error}"));
+        assert!(
+            matches!(ceiling, ContextCeiling::Refused(_)),
+            "{what}: {ceiling:?}"
+        );
+    };
+    let dir = scratch("ceiling_refused");
+    for text in [
+        "",
+        "# capabilities: []\n",
+        "---\n",
+        "bogus: 1\n",
+        "capabilities: [write]\n",
+        "[]\n",
+    ] {
+        write(&dir, "ceiling.yaml", text);
+        refused(&dir, text);
+    }
+    write(&dir, "ceiling.yaml", "capabilities: [unclosed\n");
+    let error = read_ceiling(&dir).expect_err("it is not YAML");
+    assert!(
+        matches!(&error, PipelinesReadError::Yaml { path, .. } if *path == dir.join("ceiling.yaml")),
+        "{error:?}"
+    );
+
+    let directory = scratch("ceiling_directory");
+    fs::create_dir(directory.join("ceiling.yaml")).unwrap();
+    refused(&directory, "a directory");
+}
+
+#[cfg(unix)]
+#[test]
+fn read_ceiling_refuses_a_symbolic_link() {
+    use std::os::unix::fs::symlink;
+
+    let dir = scratch("ceiling_linked");
+    write(&dir, "elsewhere.yaml", "capabilities: [read]\n");
+    for target in ["elsewhere.yaml", "nowhere.yaml"] {
+        let link = dir.join("ceiling.yaml");
+        symlink(dir.join(target), &link).unwrap();
+        assert!(
+            matches!(read_ceiling(&dir).unwrap(), ContextCeiling::Refused(_)),
+            "{target}"
+        );
+        fs::remove_file(link).unwrap();
+    }
 }
 
 /// Every `@mintswarm/pipeline/<path>` reference in the worked example, as a pack path.
@@ -1254,6 +1330,54 @@ fn the_worked_example_compiles() {
         "{sha256}"
     );
     assert_eq!(program.pipelines.len(), 7);
+}
+
+/// Every call path `error` names, its own first.
+fn named_paths(error: &LoadError) -> BTreeSet<String> {
+    std::iter::once(&error.call_path)
+        .chain(error.related.iter().map(|(_, path)| path))
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[test]
+fn the_worked_example_fails_under_a_ceiling_without_shell() {
+    let mut ceiling = Ceiling::open();
+    ceiling.capabilities.remove(&Capability::Shell);
+    let context = worked_example_context().with_ceiling(ContextCeiling::Read(ceiling));
+    let failure = load(worked_example_input(DEFINITIONS), &context).expect_err("the load fails");
+    assert_eq!(failure.phase, Phase::SECURITY, "{failure}");
+    assert_eq!(failure.errors.len(), 8, "{failure}");
+    assert!(
+        failure
+            .errors
+            .iter()
+            .all(|error| error.code == LoadErrorCode::CapabilityBeyondCeiling),
+        "{failure}"
+    );
+
+    let assessor = EntryRef::new(EntryCategory::Agent, "assessor");
+    let error = failure
+        .errors
+        .iter()
+        .find(|error| error.entry.as_ref() == Some(&assessor))
+        .expect("the assessor's error");
+    assert_eq!(
+        error.file,
+        SourceFile::project("pipelines/definitions.yaml")
+    );
+    // Every assessment of the example is an agent action of the assessor.
+    let verdicts: BTreeSet<String> = load_worked_example(DEFINITIONS)
+        .unwrap_or_else(|failure| panic!("{failure}"))
+        .verdicts
+        .iter()
+        .map(|verdict| verdict.path.to_string())
+        .collect();
+    assert!(verdicts.len() > 1, "{verdicts:?}");
+    assert_eq!(named_paths(error), verdicts);
+    for path in &verdicts {
+        assert!(error.message.contains(path), "{path}: {error}");
+    }
 }
 
 #[test]

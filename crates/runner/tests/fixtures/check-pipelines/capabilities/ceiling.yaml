@@ -1,0 +1,3 @@
+# A ceiling that does not allow the `shell` the set's agent declares.
+version: 1
+capabilities: [read, search]
