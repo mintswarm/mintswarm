@@ -84,7 +84,7 @@ if [ -f .mintswarm/job/outputs/decision.json ]; then
 fi
 config="$(git show "$approved_base:.mintswarm/config.yaml")" || msw_fail "no config at $approved_base"
 yq '.pipeline.experimental_folders // [] | .[]' <<<"$config" >"$checks/experimental"
-git -c core.quotePath=false diff --no-renames --name-only "origin/$MSW_WORK_BRANCH...HEAD" >"$checks/paths"
+git diff --no-renames --name-only -z "origin/$MSW_WORK_BRANCH...HEAD" >"$checks/paths"
 MSW_REFUSE_HINT="revise the plan to name the files outside the experimental folders, then take it through its review rounds, floor and approval" \
     msw_check python3 -I "$(msw_helper preconditions.py)" experimental --plan "$plan" --folders "$checks/experimental" --paths "$checks/paths"
 floor=0

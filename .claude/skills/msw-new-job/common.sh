@@ -200,9 +200,10 @@ msw_pr() {
     msw_gh pr list --head "mintswarm/$1-$2" --state all --json number --jq '.[0].number // empty'
 }
 
-# msw_changed_paths BASE HEAD_SHA: the changed paths, renames listed as a deletion and an addition.
+# msw_changed_paths BASE HEAD_SHA: the changed paths, each as it is and ended by a NUL, renames listed
+# as a deletion and an addition.
 msw_changed_paths() {
-    git -C "$MSW_ROOT" -c core.quotePath=false diff --no-renames --name-only "$1" "$2"
+    git -C "$MSW_ROOT" diff --no-renames --name-only -z "$1" "$2"
 }
 
 # msw_mint_as ROLE PERMS_JSON: a token of ROLE (bee or keeper) into msw_token, never echoed.
@@ -893,7 +894,7 @@ msw_landing_verdict() {
 }
 
 # The returns of the work for an unsafe safety verdict (.mintswarm/dogfood/github/README.md, Session
-# procedure, "Unsafe verdicts"). Each is kept as returns/<stage>-<k>/ in the runner state
+# procedure, "Returned verdicts"). Each is kept as returns/<stage>-<k>/ in the runner state
 # (msw_returns_dir), where no stage can reset it, with <stage> being plan or landing: the judge's
 # document and return.json, with the document's name and sha256, for a plan the plan's sha256 and
 # for a landing review_round, the number of the newest kept review round (0 without one). The
@@ -1065,17 +1066,42 @@ msw_route_verdict() {
     esac
 }
 
+# msw_plan_policy ISSUE SLUG BASE DIR: writes the policy a plan's safety verdicts are checked against,
+# one entry per line: DIR/experimental, the experimental folders at the job base BASE, and
+# DIR/protected, the protected globs at BASE. A base from before the key
+# pipeline.landing.protected_paths has no such globs, so those of the work branch's config count
+# then. Only an absent key falls back: a config that does not read, or whose sections or list have
+# another shape, refuses unreadable-input.
+msw_plan_policy() {
+    local config absent globs at="the job base $3"
+    absent='tag == "!!map" and ((has("pipeline") | not) or ((.pipeline | tag) == "!!map" and
+        ((.pipeline | has("landing") | not) or ((.pipeline.landing | tag) == "!!map" and
+        (.pipeline.landing | has("protected_paths") | not)))))'
+    globs='(.pipeline.landing.protected_paths | tag) == "!!seq" and
+        (.pipeline.landing.protected_paths | all_c(tag == "!!str"))'
+    config="$(git -C "$(msw_worktree "$1" "$2")" show "$3:.mintswarm/config.yaml")" || msw_fail "no config at the job base"
+    yq '.pipeline.experimental_folders // [] | .[]' <<<"$config" >"$4/experimental" ||
+        msw_refuse unreadable-input "cannot read the experimental folders of the config at $at"
+    if [ "$(yq "$absent" <<<"$config" || true)" = true ]; then
+        msw_setup
+        at="origin/$MSW_WORK_BRANCH"
+        config="$(git -C "$MSW_ROOT" show "$at:.mintswarm/config.yaml")" || msw_fail "no config at $at"
+    fi
+    [ "$(yq "$globs" <<<"$config" || true)" = true ] ||
+        msw_refuse unreadable-input "the config at $at holds no usable list pipeline.landing.protected_paths"
+    yq '.pipeline.landing.protected_paths[]' <<<"$config" >"$4/protected" ||
+        msw_refuse unreadable-input "cannot read the protected globs of the config at $at"
+}
+
 # msw_plan_verdicts ISSUE SLUG: msw_route_verdict on the plan, with the decision record and the
-# assessment plan_decide saved and the protected globs at the job base.
+# assessment plan_decide saved and the policy msw_plan_policy reads.
 msw_plan_verdicts() {
-    local job base config plan
+    local job base plan
     job="$(msw_job_dir "$1" "$2")"
     base="$(msw_job_base "$job")"
     plan="$job/inputs/artefacts/plan.md"
-    config="$(git -C "$(msw_worktree "$1" "$2")" show "$base:.mintswarm/config.yaml")" || msw_fail "no config at the job base"
     MSW_VERDICT_TMP="$(mktemp -d)"
-    yq '.pipeline.landing.protected_paths // [] | .[]' <<<"$config" >"$MSW_VERDICT_TMP/protected"
-    yq '.pipeline.experimental_folders // [] | .[]' <<<"$config" >"$MSW_VERDICT_TMP/experimental"
+    msw_plan_policy "$1" "$2" "$base" "$MSW_VERDICT_TMP"
     msw_route_verdict "$1" "$2" plan "$job/outputs/assessment.md" "$(msw_sha256 "$plan")" \
         --record "$job/outputs/decision.json" --plan "$plan" --assessment "$job/outputs/assessment.md" \
         --base "$base" --protected "$MSW_VERDICT_TMP/protected" --experimental "$MSW_VERDICT_TMP/experimental"

@@ -27,6 +27,8 @@ It checks, with no network and no credential:
   answered returns and the fourth unsafe verdict on the route to a person, every script refusing
   while a return is open with nothing new written, a run stopped after each write completed by the
   next script, the one rerun for a missing verdict, and the plan and landing counts kept apart;
+- a changed path that git would quote or that holds U+2028, read as it is; and a plan of a job base
+  without `protected_paths`, checked with the work branch's globs, where a malformed config refuses;
 - `package.py band` and `preconditions.py decomposition` on assessments whose envelope is in their
   frontmatter, read through `tool frontmatter show`: an envelope without `hard_triggers`, a
   frontmatter the tool refuses and a document with no frontmatter;
@@ -262,6 +264,19 @@ def write(directory: Path, name: str, data) -> str:
     return str(path)
 
 
+def path_list(directory: Path, paths) -> str:
+    """A file of `paths` as `git diff --name-only -z` writes them."""
+    return write(directory, "paths", "".join(f"{p}\0" for p in paths))
+
+
+# File names that git quotes without `-z`, and one that holds a character str.splitlines breaks at.
+ODD_NAMES = {
+    "a quote": 'a"b.sh',
+    "a backslash": "a\\b.sh",
+    "a tab": "a\tb.sh",
+    "a newline": "a\nb.sh",
+    "U+2028": "a\u2028b.sh",
+}
 HEAD = "a" * 40
 BASE = "b" * 40
 
@@ -676,7 +691,7 @@ def test_landing_verdicts(tmp: Path):
             layer["safety_verdicts"] = list(verdicts)
         rec = {"subject": {"head": {"commit": head}}, "layers": {"judgement": layer}}
         argv = ["verdicts", "--record", write(tmp, "landing.json", rec), "--landing", document, "--head", HEAD]
-        argv += ["--paths", write(tmp, "paths", "".join(f"{p}\n" for p in paths)), "--protected", protected]
+        argv += ["--paths", path_list(tmp, paths), "--protected", protected]
         if folders is not None:
             argv += ["--experimental", write(tmp, "experimental", folders)]
         expect(f"verdicts of a landing, {name}", argv + ["--waived", waived], refusal)
@@ -693,6 +708,11 @@ def test_landing_verdicts(tmp: Path):
          verdicts=[verdict("safe", "credentials")])  # fmt: skip
     case("an unwaived trigger, which the keeper refuses", paths=("README.md",), triggers=("not-revertible",))
     case("an unusable judgement", "missing-verdict", status="unusable", verdicts=[safe])
+    for name, file in ODD_NAMES.items():
+        odd = f".claude/skills/{file}"
+        case(f"a protected path with {name} and no verdict", "missing-verdict", paths=(odd,))
+        case(f"a protected path with {name} and a safe verdict", paths=(odd,), verdicts=[verdict("safe", odd)])
+        case(f"an experimental path with {name}", paths=(f"lab/{file}",), folders="lab\n", triggers=("credentials",))
     lab, inside = "AGENTS.md\nlab/b/**\n", ("lab/a.rs", "lab/b/c.ts")
     write(tmp, "protected", lab)
     trigger = dict(paths=inside, triggers=("credentials",), folders="lab\n")
@@ -716,6 +736,11 @@ def test_landing_verdicts(tmp: Path):
     argv += ["--paths", str(tmp / "paths"), "--protected", protected]
     expect("verdicts of a landing without its record", argv + ["--waived", waived], "unreadable-input")
     expect("verdicts of a landing without --waived", argv, "usage")
+    case("no changed path", paths=())
+    write(tmp, "paths", "README.md\nAGENTS.md\n")
+    expect(
+        "verdicts of a landing on a path list that is not NUL-ended", argv + ["--waived", waived], "unreadable-input"
+    )
 
 
 def test_experimental_plan(tmp: Path):
@@ -821,9 +846,7 @@ def experimental_cases(tmp: Path):
 
     def diff(name, refusal, text, *paths):
         argv = ["experimental", "--plan", write(tmp, "plan.md", text), "--folders", folders]
-        expect(
-            f"experimental {name}", [*argv, "--paths", write(tmp, "paths", "".join(f"{p}\n" for p in paths))], refusal
-        )
+        expect(f"experimental {name}", [*argv, "--paths", path_list(tmp, paths)], refusal)
 
     diff("refuses an outside path of an exempt plan", "plan-exemption-lost", inside, "lab/a.rs", "Cargo.lock")
     diff("passes a diff inside the folders", None, inside, "lab/a.rs", "lab/new.rs")
@@ -2996,7 +3019,9 @@ def test_experimental_exemption(tmp: Path):
     git(repo, "checkout", "-q", "-b", "job")
     (repo / "lab").mkdir()
     (repo / "lab" / "a.sh").write_text("true\n")
-    git(repo, "add", "lab/a.sh")
+    for file in ODD_NAMES.values():
+        (repo / "lab" / file).write_text("true\n")
+    git(repo, "add", "lab")
     git(repo, *commit, "-m", "inside")
     landing("goes on when the diff stays in the folders")
     (repo / "run.sh").write_text("true\n")
@@ -3714,6 +3739,65 @@ def test_plan_missing_verdict(tmp: Path):
           done.returncode == 0 and log.endswith("state 1 plan approved\nstate 1 implementing\n"), shown(done, log))  # fmt: skip
 
 
+def test_plan_base_without_globs(tmp: Path):
+    """A job base whose config has no protected_paths key takes the globs of the work branch's config;
+    one whose config is malformed, or a work branch without the key, refuses."""
+    live = (ROOT / ".mintswarm" / "config.yaml").read_text()
+    old = "pipeline:\n  landing:\n    waived_hard_triggers: [credentials]\n"
+    listed = "pipeline:\n  landing:\n    protected_paths: "
+
+    def case(name: str, base_text: str, work_text: str) -> PlanCase:
+        sub = tmp / re.sub(r"\W+", "-", name)
+        sub.mkdir()
+        job = PlanCase(sub)
+        commits = []
+        for text in (base_text, work_text):
+            (job.repo / ".mintswarm" / "config.yaml").write_text(text)
+            git(job.repo, "add", ".mintswarm/config.yaml")
+            git(job.repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "--allow-empty", "-m", "c")  # fmt: skip
+            commits.append(git(job.repo, "rev-parse", "HEAD").strip())
+        git(job.repo, "update-ref", "refs/remotes/origin/feat/1-x", commits[1])
+        write(job.job / "inputs", "vcs.json", {"base": commits[0]})
+        rec = json.loads((job.stub / "decision.json").read_text())
+        rec["subject"]["base"]["commit"] = commits[0]
+        write(job.stub, "decision.json", rec)
+        job.save(1)
+        return job
+
+    for name, text in (("no landing key", "pipeline:\n  components: {}\n"), ("no protected_paths key", old)):
+        job = case(name, text, live)
+        for script, run in (("judged-plan", job.judged), ("plan-package", job.package)):
+            done, log = run(job.assessment("Missing."))
+            check(f"{script} on a base with {name} asks for the verdict the work branch's globs need",
+                  refused(done) == "missing-verdict" and PLAN_SCRIPT in done.stderr
+                  and not person_writes(log, job.stub), shown(done, log))  # fmt: skip
+        safe = job.assessment("Safe.", SAFE_PLAN)
+        done, log = job.package(safe)
+        check(f"plan-package on a base with {name} posts the package",
+              done.returncode == 0 and log.endswith("state 1 awaiting approval\n"), shown(done, log))  # fmt: skip
+        done, log = job.judged(safe)
+        check(f"judged-plan on a base with {name} approves on a safe verdict",
+              done.returncode == 0 and "state 1 plan approved" in log.splitlines(), shown(done, log))  # fmt: skip
+    for name, base_text, work_text in (
+        ("an empty list", listed + "[]\n", live),
+        ("a null list", listed + "\n", live),
+        ("a mapping for the list", listed + "{a: AGENTS.md}\n", live),
+        ("a number in the list", listed + "[AGENTS.md, 1]\n", live),
+        ("a text for the landing section", "pipeline:\n  landing: x\n", live),
+        ("a list for the pipeline section", "pipeline: [x]\n", live),
+        ("an empty config", "", live),
+        ("a config that is not YAML", "pipeline: [\n", live),
+        ("no key on either side", old, old),
+        ("no key and a malformed work branch", old, listed + "x\n"),
+    ):
+        job = case(name, base_text, work_text)
+        for script, run in (("judged-plan", job.judged), ("plan-package", job.package)):
+            done, log = run(job.assessment("Safe.", SAFE_PLAN))
+            check(f"{script} refuses with {name}",
+                  done.returncode == 1 and refused(done) == "unreadable-input"
+                  and not person_writes(log, job.stub), shown(done, log))  # fmt: skip
+
+
 def test_plan_package_returns(tmp: Path):
     """plan-package.sh alone, with judged-plan.sh never run, returns an unsafe plan, whatever its
     confidence, its floor or --widened, and posts the package after three answered returns."""
@@ -3926,6 +4010,26 @@ def test_landing_missing_verdict(tmp: Path):
     done, log = case.post()
     check("after a return and a dispute at the same head a missing verdict asks for a rerun again",
           refused(done) == "missing-verdict" and "once more" in done.stderr, shown(done, log))  # fmt: skip
+
+
+def test_landing_odd_names(tmp: Path):
+    """The landing scripts read a protected path git would quote, or that holds U+2028, as it is."""
+    case = LandingCase(tmp)
+    odd = [f".claude/skills/{ODD_NAMES[name]}" for name in ("a quote", "U+2028")]
+    for path in odd:
+        (case.repo / path).write_text("true\n")
+    commit(case.repo, "odd names", *odd)
+    case.pre()
+    for path in odd:
+        case.judge(f"Without {path!r}.", verdict("safe", "AGENTS.md", *(other for other in odd if other != path)))
+        (case.job / "verdict-rerun-landing").unlink(missing_ok=True)
+        done, log = case.post()
+        check(f"landing-post asks for a verdict on {path!r}",
+              refused(done) == "missing-verdict" and f" on: {path}; run the judge" in done.stderr, shown(done, log))  # fmt: skip
+    case.judge("Safe.", verdict("safe", "AGENTS.md", *odd))
+    done, log = case.post()
+    check("landing-post goes on with a safe verdict on each odd name",
+          done.returncode == 0 and "still missing" not in done.stdout, shown(done, log))  # fmt: skip
 
 
 def test_returns_counted_apart(tmp: Path):
@@ -4295,10 +4399,12 @@ def main() -> int:
             test_plan_returns,
             test_plan_return_resumed,
             test_plan_missing_verdict,
+            test_plan_base_without_globs,
             test_plan_package_returns,
             test_landing_returns,
             test_landing_return_resumed,
             test_landing_missing_verdict,
+            test_landing_odd_names,
             test_returns_counted_apart,
             test_pr_ready_verdicts,
             test_check_failure_goes_on,

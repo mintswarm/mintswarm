@@ -46,13 +46,14 @@ of the three, an answered `blocking-questions` hit is the only hit that passes, 
 above still counts. A protected path still needs its safe verdict: for an exempt plan or PR only the
 verdicts that name a protected path count, and no waived trigger needs one. `plan` then prints `experimental exemption`, and nothing for any other plan it
 passes. `experimental` refuses `plan-exemption-lost` when every footprint path of the plan lies in a
-folder of `--folders` and a path of `--paths`, the diff's, one per line, does not.
+folder of `--folders` and a path of `--paths`, the diff's, does not. A `--paths` file holds the paths
+as `git diff -z` writes them, unquoted and each ended by a NUL, as a path may hold any other character.
 
 `plan` checks the plan approval
 decision record against the plan, the job base, the assessment and its verdicts, the plan's related
 list and the issue's comments. `verdicts` makes the verdict check alone and approves nothing: on a plan's
 footprint, with the decision record bound to the plan, the base and the assessment, or on the
-`--paths` a PR changes, one per line, with the landing decision record bound to the landing document and
+`--paths` a PR changes, with the landing decision record bound to the landing document and
 the landing head, and the waived triggers of the `--waived` file. `decomposition` checks
 the decomposition's related list, the decomposition assessment's envelope, the `envelope` of its frontmatter read through
 `tool frontmatter show` (an absent or null `hard_triggers` read as empty), and the decomposition
@@ -154,6 +155,15 @@ def strict_json(path: str):
 def lines(path: str) -> list:
     """The lines of PATH that are not empty."""
     return [line for line in Path(path).read_text(encoding="utf-8").splitlines() if line]
+
+
+def changed_paths(path: str) -> list:
+    """The paths in PATH, each ended by a NUL, the only character a path cannot hold. A list that does
+    not end in one was cut short or is of another form, and raises ValueError, which refuses `unreadable-input`."""
+    text = Path(path).read_bytes().decode("utf-8")
+    if text and not text.endswith("\0"):
+        raise ValueError(f"{path} is not a list of NUL-ended paths")
+    return [name for name in text.split("\0") if name]
 
 
 def only_experimental(folders: list, paths: list) -> bool:
@@ -268,7 +278,7 @@ def check_landing_verdicts(args: dict, rec: dict):
     if layer.get("status") == "usable":
         triggers = listed_waived(layer, lines(args["--waived"]))
         verdicts = usable_verdicts(layer.get("safety_verdicts"))
-    paths = lines(args["--paths"])
+    paths = changed_paths(args["--paths"])
     exempt = only_experimental(experimental_folders(args), paths)
     check_protected(paths, protected_globs(args["--protected"]), triggers, verdicts, "the change", exempt)
 
@@ -507,7 +517,7 @@ def plan(args: dict) -> str:
 
 def experimental(args: dict) -> str:
     folders = lines(args["--folders"])
-    outside = [path for path in lines(args["--paths"]) if not only_experimental(folders, [path])]
+    outside = [path for path in changed_paths(args["--paths"]) if not only_experimental(folders, [path])]
     if outside and only_experimental(folders, plan_paths(args["--plan"])):
         refuse(
             "plan-exemption-lost",

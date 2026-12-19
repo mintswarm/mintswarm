@@ -4,8 +4,9 @@
 #   floor whose hits are waived (or blocking questions a keeper Q&A record answers), confidence of
 #   at least 80, no unwaived hard trigger, the plan's and the assessment's digests and the job base
 #   bound, and a safe verdict of the assessment on each protected path in the footprint, one a glob
-#   of pipeline.landing.protected_paths in .mintswarm/config.yaml at the job base matches, and on
-#   each waived hard trigger it lists. The experimental exemption: for a plan whose every footprint
+#   of pipeline.landing.protected_paths in .mintswarm/config.yaml at the job base matches (in the
+#   work branch's config when the one at the base has no such key), and on each waived hard trigger
+#   it lists. The experimental exemption: for a plan whose every footprint
 #   path lies in a folder of pipeline.experimental_folders at the job base, the judgement, but for
 #   its verdicts on protected paths, and every floor rule but footprint, external-steps and
 #   blocking-questions are ignored, and the approval record names the exemption. Then the decision,
@@ -38,9 +39,7 @@ msw_plan_verdicts "$issue" "$slug"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 msw_gh api --paginate --slurp "repos/{owner}/{repo}/issues/$issue/comments?per_page=100" >"$tmp/comments.json"
-config="$(git -C "$(msw_worktree "$issue" "$slug")" show "$base:.mintswarm/config.yaml")" || msw_fail "no config at the job base"
-yq '.pipeline.landing.protected_paths // [] | .[]' <<<"$config" >"$tmp/protected"
-yq '.pipeline.experimental_folders // [] | .[]' <<<"$config" >"$tmp/experimental"
+msw_plan_policy "$issue" "$slug" "$base" "$tmp"
 ids="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
 bee="$(sed -n 1p <<<"$ids")" keeper="$(sed -n 2p <<<"$ids")" cutover="$(sed -n 3p <<<"$ids")"
 exempt="$(MSW_REFUSE_HINT="not approved: send the plan to the maintainer with msw-plan-package" \
