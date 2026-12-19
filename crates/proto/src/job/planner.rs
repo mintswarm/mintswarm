@@ -31,8 +31,10 @@ use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::queue::Retries;
 use serde_json::{Map, Value, json};
 
-/// The payload of an `escalation` interaction job: why it was raised and the kind that `steer`
-/// or `continue` resumes when the job it blocked no longer remains.
+/// What the planner reads of an `escalation` interaction job: why it was raised and the kind that
+/// `steer` or `continue` resumes when the job it blocked no longer remains. A person is shown the
+/// cause, so it is in the subject of the interaction's record; the resume kind is in the job's
+/// payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EscalationPayload {
     /// Why the work item escalated.
@@ -42,17 +44,23 @@ pub struct EscalationPayload {
 }
 
 impl EscalationPayload {
-    /// The payload as the escalation job stores it: `{"cause": …, "resume": …}`.
-    pub fn to_value(self) -> Value {
-        json!({ "cause": self.cause.as_str_name(), "resume": self.resume.as_str_name() })
+    /// The subject of the escalation's record: `{"cause": …}`.
+    pub fn subject(self) -> Value {
+        json!({ "cause": self.cause.as_str_name() })
     }
 
-    /// The payload read back from an escalation job, or `None` when it is not one: a cause or
-    /// a resume kind that is not a generated name, or is `*_UNSPECIFIED`, is not one.
-    pub fn from_value(value: &Value) -> Option<Self> {
-        let cause = EscalationCause::from_str_name(value.get("cause")?.as_str()?)
+    /// The payload of the escalation job: `{"resume": …}`.
+    pub fn payload(self) -> Value {
+        json!({ "resume": self.resume.as_str_name() })
+    }
+
+    /// The escalation read back from its record's `subject` and its job's `payload`, or `None`
+    /// when they hold none: a cause or a resume kind that is missing, is not a generated name, or
+    /// is `*_UNSPECIFIED`.
+    pub fn from_parts(subject: &Value, payload: &Value) -> Option<Self> {
+        let cause = EscalationCause::from_str_name(subject.get("cause")?.as_str()?)
             .filter(|cause| *cause != EscalationCause::Unspecified)?;
-        let resume = Kind::from_str_name(value.get("resume")?.as_str()?)?;
+        let resume = Kind::from_str_name(payload.get("resume")?.as_str()?)?;
         Some(Self { cause, resume })
     }
 }
@@ -92,7 +100,7 @@ pub struct PlanInput<'a> {
     pub job: JobCounters,
     /// The finished job's resolved retry settings.
     pub retries: Retries,
-    /// The payload of the escalation being answered, when the finished job is one.
+    /// The escalation being answered, when the finished job is one.
     pub escalation: Option<EscalationPayload>,
     /// The kind of the job the completed interaction blocked, when that job still remains.
     pub blocked: Option<Kind>,
@@ -113,6 +121,9 @@ pub struct PlannedJob {
     pub executor: Executor,
     /// What the executor needs.
     pub payload: Value,
+    /// What a person is shown, for the interaction's record: an escalation's cause. `None` for
+    /// every other job.
+    pub subject: Option<Value>,
     /// The counters it starts with.
     pub counters: JobCounters,
 }
@@ -324,6 +335,7 @@ fn new_job(kind: Kind, counters: JobCounters) -> PlannedJob {
         kind,
         executor: executor_of(kind),
         payload: Value::Object(Map::new()),
+        subject: None,
         counters,
     }
 }
@@ -461,6 +473,7 @@ fn effect_job(action: Action) -> PlannedJob {
         kind: Kind::Job(JobKind::Effect),
         executor: Executor::Plane,
         payload: json!({ "action": action.as_str(), "args": effect_args(action) }),
+        subject: None,
         counters: JobCounters::default(),
     }
 }
@@ -553,7 +566,7 @@ fn plan_row(row: &Row, input: &PlanInput<'_>) -> Result<Planned, PlanError> {
                 from: row.from,
                 event: row.event,
             })?;
-            let payload = EscalationPayload {
+            let escalation = EscalationPayload {
                 cause,
                 resume: cause.resume_state(row.from, input.item.counters.step),
             };
@@ -562,7 +575,8 @@ fn plan_row(row: &Row, input: &PlanInput<'_>) -> Result<Planned, PlanError> {
                 Kind::Interaction(InteractionKind::Escalation),
                 new_counters(input.job, write),
             );
-            job.payload = payload.to_value();
+            job.payload = escalation.payload();
+            job.subject = Some(escalation.subject());
             planned.jobs.push(job);
             block_with_interaction(&mut planned, index, keeps, finished_is_release);
             target_end = Some(PlanEnd::Job(index));

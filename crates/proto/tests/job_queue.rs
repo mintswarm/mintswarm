@@ -9,8 +9,10 @@ use std::time::{Duration, SystemTime};
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
+use mintswarm_domain::interaction::EndingRule;
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
+use mintswarm_proto::job::interaction::{EndedInteraction, RecordedJob};
 use mintswarm_proto::job::kind::{Kind, Step};
 use mintswarm_proto::job::queue::{
     AssignSettings, Assigned, AttemptFailure, AttemptRecord, Carry, Coalesced, Completed,
@@ -548,11 +550,15 @@ struct Primitives;
 impl JobQueue for Primitives {
     type Error = std::io::Error;
 
-    async fn insert(&self, _: Vec<NewJob>, _: Vec<NewEdge>) -> Result<Vec<JobId>, Self::Error> {
+    async fn insert(
+        &self,
+        _: Vec<impl Into<RecordedJob> + Send>,
+        _: Vec<NewEdge>,
+    ) -> Result<Vec<JobId>, Self::Error> {
         unimplemented!()
     }
 
-    async fn coalesce(&self, _: NewJob) -> Result<Coalesced, Self::Error> {
+    async fn coalesce(&self, _: impl Into<RecordedJob> + Send) -> Result<Coalesced, Self::Error> {
         unimplemented!()
     }
 
@@ -616,7 +622,11 @@ impl JobQueue for Primitives {
         unimplemented!()
     }
 
-    async fn delete(&self, _: Vec<JobId>) -> Result<(), Self::Error> {
+    async fn delete(
+        &self,
+        _: Vec<JobId>,
+        _: EndingRule,
+    ) -> Result<Vec<EndedInteraction>, Self::Error> {
         unimplemented!()
     }
 
@@ -726,7 +736,7 @@ fn successors_default_to_none() {
         coalesce_key: None,
     };
     let successors = Successors {
-        jobs: vec![reconcile],
+        jobs: vec![reconcile.into()],
         edges: vec![NewEdge {
             blocked: EdgeEnd::Job(JobId("1".into())),
             blocker: EdgeEnd::New(0),
@@ -822,6 +832,32 @@ fn only_the_service_jobs_may_lack_a_work_item() {
             Kind::Job(JobKind::PriorityRead),
         ]
     );
+}
+
+#[test]
+fn every_interaction_but_capacity_has_a_record() {
+    for kind in every_kind() {
+        let expected = matches!(kind, Kind::Interaction(_))
+            && kind != Kind::Interaction(InteractionKind::Capacity);
+        assert_eq!(kind.has_record(), expected, "{kind}");
+    }
+    assert!(!Kind::Interaction(InteractionKind::Unspecified).has_record());
+}
+
+#[test]
+fn a_job_alone_carries_no_record() {
+    let job = NewJob {
+        scope: NewJobScope::Plane,
+        kind: Kind::Job(JobKind::PruneAttempts),
+        executor: Executor::Plane,
+        requirements: Value::Null,
+        payload: Value::Null,
+        priority: 0,
+        delay: Duration::ZERO,
+        coalesce_key: None,
+    };
+    let recorded = RecordedJob::from(job.clone());
+    assert_eq!(recorded, RecordedJob { job, record: None });
 }
 
 #[test]

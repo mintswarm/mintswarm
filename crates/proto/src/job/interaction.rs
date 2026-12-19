@@ -1,0 +1,82 @@
+//! The record of an interaction job as its caller gives it, and what a store reports of the
+//! interactions a deletion ended.
+//!
+//! Every interaction job whose kind [has a record](crate::job::kind::Kind::has_record) is inserted
+//! together with a [`NewInteraction`], as a [`RecordedJob`]. The record outlives the job, so what a
+//! person is shown has its one home there and never in the job's payload.
+
+use std::time::Duration;
+
+use mintswarm_domain::ids::{AttemptId, InteractionId, JobId, RunId};
+use mintswarm_domain::interaction::AskKind;
+use serde_json::Value;
+
+use crate::job::queue::NewJob;
+use crate::job::v1::InteractionKind;
+
+/// The record to write with an interaction job. The project and the issue come from the job's
+/// scope, and the ids and times from the store.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewInteraction {
+    /// The run that waits or asked, if any.
+    pub run: Option<RunId>,
+    /// Its call in that run.
+    pub call_path: Option<String>,
+    /// The request of a running attempt it belongs to, if one asked.
+    pub ask: Option<NewAsk>,
+    /// The question's id in that request, for an assumption.
+    pub question: Option<String>,
+    /// What the person is shown, by kind.
+    pub subject: Value,
+    /// The tracker logins the interaction assigns.
+    pub assigned_logins: Vec<String>,
+    /// How long after the store's own clock reads at insert its wait ends; `None` for no
+    /// deadline. A store never takes an absolute time from its caller.
+    pub deadline: Option<Duration>,
+}
+
+/// One request an attempt made of a person. Every interaction of the request names it, and a store
+/// keeps it once per asking job and `request_id`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewAsk {
+    /// What it asks for.
+    pub kind: AskKind,
+    /// The asking job, which may be gone before the record is.
+    pub job: JobId,
+    /// The asking attempt.
+    pub attempt: AttemptId,
+    /// The request's id, a UUID the asking side chose.
+    pub request_id: String,
+    /// The asking agent, as the pinned definitions name it.
+    pub agent: String,
+    /// The questions, or the permission request.
+    pub request: Value,
+}
+
+/// A job to insert with the record of its interaction; a [`NewJob`] alone converts into one with
+/// none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordedJob {
+    /// The job.
+    pub job: NewJob,
+    /// Its record: given exactly when the job's kind
+    /// [has one](crate::job::kind::Kind::has_record).
+    pub record: Option<NewInteraction>,
+}
+
+impl From<NewJob> for RecordedJob {
+    fn from(job: NewJob) -> Self {
+        Self { job, record: None }
+    }
+}
+
+/// An interaction that a deletion ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndedInteraction {
+    /// The interaction, whose record stays.
+    pub interaction: InteractionId,
+    /// Its job, which is gone.
+    pub job: JobId,
+    /// Its kind.
+    pub kind: InteractionKind,
+}

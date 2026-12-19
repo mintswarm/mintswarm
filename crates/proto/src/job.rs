@@ -3,7 +3,8 @@
 //! the queue model in [`queue`], the assigner pass's rules in [`assignment`], the claim order
 //! both dispatch steps follow in [`claim_order`], the offer rule of the session executor's
 //! directives in [`offer`], the kind
-//! projection in [`projection`] and the rules of the kind vocabulary in [`kind`].
+//! projection in [`projection`], the records of interaction jobs in [`interaction`] and the rules
+//! of the kind vocabulary in [`kind`].
 //!
 //! The generated `Executor`, `JobStatus`, `BlockReason`, `WorkItemKind`, `JobKind`,
 //! `InteractionKind`, `EscalationCause`, `JobState`, `Event` and `AssignReason` are the job
@@ -21,6 +22,7 @@ pub use crate::mintswarm::job::v1;
 pub mod assignment;
 pub mod claim_order;
 pub mod counters;
+pub mod interaction;
 pub mod kind;
 pub mod offer;
 pub mod planner;
