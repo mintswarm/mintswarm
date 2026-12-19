@@ -11,7 +11,10 @@
 #   no conclusion or a pending commit status). Keeper check runs outside
 #   tracker.actions.merge.required_checks are not in the facts. A wait, not a refusal; run it again
 #   after the checks complete.
-# Refuses no-plan-approval when no keeper `plan approved` record is on the issue; no-job-dir;
+# It lays out every kept return of the job again from the runner state as inputs/returns/
+#   (msw_lay_returns), so an edit in the worktree does not count.
+# Refuses unsafe-verdict while a return of the landing is open, before the check, the removal of
+#   landing.md and every other step; no-plan-approval when no keeper `plan approved` record is on the issue; no-job-dir;
 #   pr-not-found.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
@@ -21,6 +24,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 issue="$1" slug="$2"
 job="$(msw_job_dir "$issue" "$slug")"
 worktree="$(msw_worktree "$issue" "$slug")"
+msw_refuse_open_return "$issue" "$slug" landing
 components="$(msw_components "$job")"
 [ -n "$components" ] || msw_fail "inputs/issue.md names no components"
 pr="$(msw_pr "$issue" "$slug")"

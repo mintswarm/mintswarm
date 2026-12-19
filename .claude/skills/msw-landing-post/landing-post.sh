@@ -13,7 +13,12 @@
 #   or action_required from the judged landing's dry run, as pr-ready.sh does; on a draft the
 #   check stays in_progress for pr-ready, as the dry run refuses drafts. A failed post is reported
 #   and the script goes on. Run after msw-landing-pre and the landing stage.
-# Refuses no-job-dir; pr-not-found.
+#   After the artefacts and the comment, and before the floor, the verdict check and the band,
+#   msw_landing_verdicts returns an unsafe PR to the implement stage (unsafe-verdict), at most three
+#   times, and asks for one rerun of the landing stage for a missing verdict (missing-verdict),
+#   leaving mintswarm/landing in progress; past either limit the PR goes on to a person.
+# Refuses no-job-dir; unsafe-verdict while a return of the landing is open, before the decision
+#   runs or anything is published; pr-not-found; unsafe-verdict and missing-verdict as above.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -22,6 +27,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 issue="$1" slug="$2"
 job="$(msw_job_dir "$issue" "$slug")"
 worktree="$(msw_worktree "$issue" "$slug")"
+msw_refuse_open_return "$issue" "$slug" landing
 components="$(msw_components "$job")"
 pr="$(msw_pr "$issue" "$slug")"
 [ -n "$pr" ] || msw_refuse pr-not-found "no PR has the head branch mintswarm/$issue-$slug"
@@ -55,6 +61,7 @@ if [ -s "$tmp/comment.md" ]; then
     printf '\nLanding assessment: %s · landing record: %s\n' "$assessment" "$record" >>"$tmp/comment.md"
     msw_gh pr comment "$pr" --body-file "$tmp/comment.md" | tail -1
 fi
+msw_landing_verdicts "$issue" "$slug"
 hits="$(msw_floor_hits "$job")" || hits=unusable
 if [ -n "$hits" ]; then
     if [ "$hits" = unusable ]; then

@@ -15,7 +15,16 @@
 #   first landing pass's verdict, as the PR was a draft when landing-post.sh ran. It posts nothing
 #   after a floor hit (landing-post.sh posted failure) or without outputs/landing-record.binding,
 #   printing why. A failed post is reported and the script goes on.
-# Refuses pr-not-found when the job has no PR; no-job-dir; review-partial as above, which wins over
+#   Before it posts the package, and only when the job has a landing-head, it checks that the newest
+#   landing document is of the current head and passed msw_landing_verdicts or took its route to a
+#   person: the job worktree's HEAD is landing-head, outputs/landing.md is there, and
+#   outputs/landing.json was made from it at that head.
+# Refuses unsafe-verdict while a return of the landing is open, before every other step;
+#   digest-mismatch when the worktree's HEAD is not landing-head (run msw-landing-pre, the landing
+#   stage and msw-landing-post) or landing.json was made from another document or at another head
+#   (run msw-landing-post); unreadable-input without landing.json (run msw-landing-post);
+#   unsafe-verdict and missing-verdict as landing-post.sh does;
+#   pr-not-found when the job has no PR; no-job-dir; review-partial as above, which wins over
 #   fact-not-recorded when both apply.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
@@ -24,6 +33,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 [ "$#" -eq 3 ] || msw_fail "usage: pr-ready.sh ISSUE SLUG PACKAGE_FILE"
 issue="$1" slug="$2" package="$(msw_abs "$3")"
 job="$(msw_job_dir "$issue" "$slug")"
+msw_refuse_open_return "$issue" "$slug" landing
 [ -f "$package" ] || msw_fail "no package file $package"
 pr="$(msw_pr "$issue" "$slug")"
 [ -n "$pr" ] || msw_refuse pr-not-found "no PR has the head branch mintswarm/$issue-$slug"
@@ -31,6 +41,13 @@ base="$(msw_job_base "$job")"
 branch="mintswarm/$issue-$slug"
 requested="review requested"
 msw_fetch
+if [ -f "$job/landing-head" ]; then
+    head="$(git -C "$(msw_worktree "$issue" "$slug")" rev-parse HEAD)" || msw_fail "cannot read the job worktree's HEAD"
+    [ "$head" = "$(cat "$job/landing-head")" ] ||
+        msw_refuse digest-mismatch "the job is at ${head:0:7}, which no landing judged: run msw-landing-pre, the landing stage and msw-landing-post"
+    [ -f "$job/outputs/landing.md" ] || msw_fail "no outputs/landing.md; run the landing stage first"
+    msw_landing_verdicts "$issue" "$slug"
+fi
 cd "$MSW_ROOT"
 read -r package_url package_at < <(msw_comment_at "$pr" "$package")
 echo "package $package_url"
