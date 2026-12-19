@@ -12,6 +12,8 @@ Run:
 bash .claude/skills/msw-pr-ready/pr-ready.sh ISSUE SLUG PACKAGE_FILE
 ```
 
+Run it only after msw-landing-post has completed on the current head without refusing a return or a rerun; when the job had a landing pass, the script checks this before it posts anything.
+
 Posts PACKAGE_FILE on the PR (Session procedure, step 4: the modes and the full URLs), marks the PR ready, runs `mintswarm-server request-review` (as the keeper, through `runner-at-base.sh`) and `assign-approvers.py assign … pr` at the job base, writes the Pipeline state `Awaiting approval, PR #N` and sets `awaiting merge`.
 
 **Keeper check:** after the assignment, `mintswarm/landing` is set on the landing head, with `msw_landing_verdict` of `msw-new-job/common.sh`, from the judged landing's dry run (`mintswarm-server tool land --judged N --dry-run`, N from `outputs/landing-record.binding`, writing nothing): `success` when it passes, the auto-approval band, and `action_required` otherwise, when the PR goes to the maintainer, with the landing artefact of `outputs/landing-artefact.binding` as the details URL and `landing.json` as the text. This is the first landing pass's verdict: the PR was a draft when msw-landing-post ran, and msw-landing-post posts the verdict of a later pass itself. After a floor hit, which msw-landing-post posted, or without the landing record, it prints `no landing verdict check: …`. A post that fails prints `check not posted: …` and the skill goes on.
@@ -22,6 +24,16 @@ Posts PACKAGE_FILE on the PR (Session procedure, step 4: the modes and the full 
 
 **Attention list:** once the script has assigned the code owners, call `mcp__mintswarm-session__attention_add` with the PR's full URL and `PR approval` (Session procedure, step 21, in `.mintswarm/dogfood/github/README.md`).
 
-**Refusals:** `pr-not-found`, `no-job-dir`, `review-partial`, `fact-not-recorded`; `review-partial` is the refusal when both apply, with the `fact not recorded: …` line on stderr too. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
+**Landing checks:** when the job has a `landing-head`, these come first, in this order, with nothing posted on a refusal (`.mintswarm/dogfood/github/README.md`, "Returned verdicts"):
+
+- `unsafe-verdict`: a return is open, or the newest landing document gives an unsafe verdict. Run the implement stage on `inputs/return-landing.md`, then msw-address, a review round, msw-landing-pre, the landing judge and msw-landing-post.
+- `digest-mismatch`, the job has a newer head than its landing: run msw-landing-pre, the landing judge and msw-landing-post.
+- `digest-mismatch`, the landing record is not of the newest landing document: run msw-landing-post.
+- `unreadable-input`, as on a first landing pass without msw-landing-post: run msw-landing-post.
+- `missing-verdict`: run the landing judge once more, naming the subjects of the message in its dispatch, then msw-landing-post.
+
+A removed `outputs/landing.md` exits 2: run the landing judge and msw-landing-post.
+
+**Refusals:** `pr-not-found`, `no-job-dir`, `unsafe-verdict`, `missing-verdict`, `digest-mismatch`, `unreadable-input`, `review-partial`, `fact-not-recorded`; `review-partial` is the refusal when both apply, with the `fact not recorded: …` line on stderr too. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 
 Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.

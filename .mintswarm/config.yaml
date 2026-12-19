@@ -524,9 +524,9 @@ pipeline:
     # under approval.landing; the decision tool's records do not read them, so mode stays shadow.
     # The landing floor rules a judged landing waives: the floor still records their hits.
     waived_floor_rules: [require-human-paths, require-human-components, undeclared-files, undeclared-new-files, protected]
-    waived_hard_triggers: [credentials]  # landing judgement triggers a judged landing waives
-    # The files the judged approval paths run or trust: a change to one always goes to a person,
-    # whatever the floor, the triggers and the confidence say. Matched case-insensitively, on both
+    waived_hard_triggers: [credentials]  # triggers a judged landing waives, each only with the judge's safe verdict
+    # The files the judged approval paths run or trust: a change to one needs a safe verdict of the
+    # judge, and an unsafe one returns the work to its stage. Matched case-insensitively, on both
     # sides of a rename, by tool land --judged and by preconditions.py plan (through judged-plan.sh).
     protected_paths:
       - ".claude/skills/**"
@@ -577,7 +577,7 @@ pipeline:
 # check_verdict call sites read through $setting.approval.<knob>. The keeper's judged landing
 # (mintswarm-server tool land --judged) reads approval.landing from the base ref; its waivers and
 # protected paths are under pipeline.landing. The floors record hits on size, widening and paths, and
-# the judged paths waive them; only a file on protected_paths still goes to a person for its path.
+# the judged paths waive them; a file on protected_paths needs the judge's safe verdict.
 approval:
   landing:
     mode: judged
