@@ -551,14 +551,6 @@ fn invocation_edges(namespace: &Namespace) -> BTreeMap<Name, Vec<(Hop, Name)>> {
     edges
 }
 
-/// The actions each namespace action invokes, by the edges of the invocation graph.
-pub(super) fn invoked(namespace: &Namespace) -> BTreeMap<Name, BTreeSet<Name>> {
-    invocation_edges(namespace)
-        .into_iter()
-        .map(|(name, edges)| (name, edges.into_iter().map(|(_, target)| target).collect()))
-        .collect()
-}
-
 /// Refuses each cycle of the invocation graph, once per cycle, naming every call path on it from
 /// its first action.
 fn invocation_cycles(namespace: &Namespace) -> Vec<LoadError> {

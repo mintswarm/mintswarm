@@ -209,12 +209,6 @@ fn two_agents() -> Value {
 fn one_error_names_every_call_path() {
     // `nested` runs the assessment its `judge` parameter names, so `outer` reaches `g` only
     // through a nested assessment given as `$param.judge`.
-    let mut nested = json!({
-        "impl": { "kind": "sequence", "calls": [verdict("inner", "$param.judge")] },
-    });
-    nested["params"] = json!({
-        "judge": { "type": "action", "outputs": { "verdict": "verdict" } },
-    });
     let actions = json!({
         "w": run_by("g"),
         "other": run_by("h"),
@@ -222,11 +216,8 @@ fn one_error_names_every_call_path() {
         "leaf": judged_by("g"),
         "assess": judged_by("h"),
         "listed": assessment(json!([{ "call": "w" }, { "call": "assess" }])),
-        "nested": nested,
-        "outer": assessment(json!([
-            { "call": "nested", "params": { "judge": "leaf" } },
-            { "call": "assess" },
-        ])),
+        "nested": judged_by_param(),
+        "outer": giving("nested", "leaf"),
     });
     let pipelines = only(json!([
         { "call": "w" },
@@ -262,6 +253,76 @@ fn one_error_names_every_call_path() {
         "{error:#?}"
     );
     load(input(), &allowing(&[Capability::Shell])).unwrap_or_else(|failure| panic!("{failure}"));
+}
+
+/// The sequence whose `check_verdict`, `inner`, runs the assessment its parameter `judge` names.
+fn judged_by_param() -> Value {
+    json!({
+        "impl": { "kind": "sequence", "calls": [verdict("inner", "$param.judge")] },
+        "params": { "judge": { "type": "action", "outputs": { "verdict": "verdict" } } },
+    })
+}
+
+/// A sequence assessment that calls `callee` with `judge`.
+fn giving(callee: &str, judge: &str) -> Value {
+    assessment(json!([
+        { "call": callee, "params": { "judge": judge } },
+        { "call": "assess" },
+    ]))
+}
+
+/// The call paths named for `g` when `pipelines` runs `actions`, beside `leaf`, judged by `g`,
+/// `assess`, judged by `h`, and `nested`, the sequence of [`judged_by_param`].
+fn paths_to_g(mut actions: Value, calls: Value) -> Vec<String> {
+    actions["leaf"] = judged_by("g");
+    actions["assess"] = judged_by("h");
+    actions["nested"] = judged_by_param();
+    let input = project(two_agents(), actions, only(calls));
+    paths(&the_one(refused(input, &allowing(&[]))))
+}
+
+#[test]
+fn two_assessments_giving_one_sequence_different_judges_are_told_apart() {
+    let actions = json!({
+        "uses_g": giving("nested", "leaf"),
+        "uses_h": giving("nested", "assess"),
+    });
+    let calls = json!([verdict("vg", "uses_g"), verdict("vh", "uses_h")]);
+    assert_eq!(paths_to_g(actions, calls), ["p/vg"]);
+}
+
+#[test]
+fn a_direct_calls_value_is_not_taken_for_an_assessments() {
+    let calls = json!([
+        { "call": "nested", "params": { "judge": "leaf" } },
+        verdict("vh", "uses_h"),
+    ]);
+    let actions = json!({ "uses_h": giving("nested", "assess") });
+    assert_eq!(paths_to_g(actions, calls), ["p/nested/inner"]);
+}
+
+#[test]
+fn a_judge_passed_on_through_many_sequences_is_followed() {
+    // `s0` to `s39` each call the next twice, passing the judge on as a string, so the definitions
+    // hold 2^40 ways down to the `check_verdict` of `s40`.
+    let passed_on = json!({ "judge": { "type": "string" } });
+    let mut actions = json!({});
+    for at in 0..40 {
+        let next = format!("s{}", at + 1);
+        let mut passing = judged_by_param();
+        passing["params"] = passed_on.clone();
+        passing["impl"]["calls"] = json!([
+            { "call": next, "params": { "judge": "$param.judge" } },
+            { "call": next, "as": "again", "params": { "judge": "$param.judge" } },
+        ]);
+        actions[format!("s{at}")] = passing;
+    }
+    actions["s40"] = judged_by_param();
+    actions["s40"]["params"] = passed_on;
+    actions["uses_g"] = giving("s0", "leaf");
+    actions["uses_h"] = giving("s0", "assess");
+    let calls = json!([verdict("vh", "uses_h"), verdict("vg", "uses_g")]);
+    assert_eq!(paths_to_g(actions, calls), ["p/vg"]);
 }
 
 #[test]

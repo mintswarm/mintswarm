@@ -8,22 +8,28 @@
 //!
 //! - a call of an action that runs the agent, at its own path;
 //! - a call of a built-in with an assessment (`check_verdict`), at its own path, when an action
-//!   that runs the agent is reachable from the assessment through the invocation graph, the
-//!   assessment itself included. The graph follows nested assessments and `$param.<name>`.
+//!   that runs the agent is reachable from the assessment, the assessment itself included, over
+//!   the actions each action runs ([`runs_of`]). Nested assessments are followed, and one given as
+//!   `$param.<name>` with the value each call gives it, so a path whose own calls never run the
+//!   agent is not named.
 //!
 //! An agent that nothing calls is refused too, with no call path.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::driver::{Ir, Namespace};
+use super::params;
+use super::resolve::visit_sites;
 use super::security::assessment;
+use super::walk;
 use super::{
     ContextCeiling, EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, SourceFile,
 };
-use super::{termination, walk};
 use crate::permissions::Capability;
 use crate::pipeline::action::{Action, ActionImpl};
-use crate::pipeline::refs::CallPath;
+use crate::pipeline::builtins::{self, ParamType};
+use crate::pipeline::call::CallSite;
+use crate::pipeline::refs::{CallPath, ParamArg, ParamValue};
 use crate::pipeline::scalar::Name;
 
 /// The calls that use each agent, each the file of its call site and its path, in the walk's
@@ -93,12 +99,12 @@ fn error(
 /// The calls that use each agent of `ir`.
 fn uses(ir: &Ir) -> Uses<'_> {
     let namespace = &ir.namespace;
-    let invoked = termination::invoked(namespace);
+    let graph = runs_of(namespace);
     let mut uses = Uses::new();
     for o in walk::occurrences(ir) {
         let agents = match (o.called.action(), assessment(o.site)) {
             (Some(action), _) => runs(action).into_iter().collect(),
-            (None, Some(assessment)) => reachable(namespace, &invoked, assessment),
+            (None, Some(assessment)) => reachable(namespace, &graph, assessment),
             (None, None) => BTreeSet::new(),
         };
         for agent in agents {
@@ -123,23 +129,67 @@ fn runs(action: &Action) -> Option<&Name> {
     }
 }
 
-/// The agents run by the action `from` and by every action reachable from it over `invoked`.
+/// The actions each namespace action runs: those its call sites call, and those its call sites
+/// name as a literal for an action-valued parameter of a built-in, given to the built-in itself or
+/// to a namespace action whose parameter reaches one, at any depth ([`params::builtin_reach`]).
+///
+/// A literal is so an edge of the action whose call site gives it, and a `$param.<name>` is no
+/// edge: the literal it stands for is one where it is given. One call's values are therefore never
+/// taken for another's, and the graph has one node per action however the calls nest.
+fn runs_of(namespace: &Namespace) -> BTreeMap<&Name, BTreeSet<Name>> {
+    let reach = params::builtin_reach(namespace);
+    let run_by_callee = |site: &CallSite, param: &Name| {
+        let action_valued = |ty: &ParamType| matches!(ty, ParamType::Action { .. });
+        if namespace.actions.contains_key(&site.call) {
+            let types = reach.get(&site.call).and_then(|params| params.get(param));
+            types.is_some_and(|types| types.iter().any(action_valued))
+        } else {
+            builtins::signature(site.call.as_str()).is_some_and(|signature| {
+                let mut params = signature.params.iter();
+                params.any(|sig| sig.name == param.as_str() && action_valued(&sig.ty))
+            })
+        }
+    };
+    let mut graph = BTreeMap::new();
+    for (name, defined) in &namespace.actions {
+        let mut targets = BTreeSet::new();
+        let holder = [(name, &defined.value, &defined.file)];
+        visit_sites(std::iter::empty(), holder, &mut |_, _, _, site| {
+            if namespace.actions.contains_key(&site.call) {
+                targets.insert(site.call.clone());
+            }
+            for (param, value) in &site.params {
+                if let ParamArg::Text(ParamValue::Value(text)) = value
+                    && run_by_callee(site, param)
+                {
+                    targets.extend(Name::parse(text));
+                }
+            }
+        });
+        graph.insert(name, targets);
+    }
+    graph
+}
+
+/// The agents run by the action `from` and by every action reachable from it over `graph`.
 fn reachable<'a>(
     namespace: &'a Namespace,
-    invoked: &BTreeMap<Name, BTreeSet<Name>>,
+    graph: &BTreeMap<&Name, BTreeSet<Name>>,
     from: &str,
 ) -> BTreeSet<&'a Name> {
     let mut agents = BTreeSet::new();
     let mut visited = BTreeSet::new();
     let mut pending: Vec<Name> = Name::parse(from).into_iter().collect();
     while let Some(name) = pending.pop() {
-        if !visited.insert(name.clone()) {
-            continue;
-        }
         if let Some(defined) = namespace.actions.get(&name) {
             agents.extend(runs(&defined.value));
         }
-        pending.extend(invoked.get(&name).into_iter().flatten().cloned());
+        let targets = graph.get(&name).into_iter().flatten();
+        pending.extend(
+            targets
+                .filter(|target| visited.insert((*target).clone()))
+                .cloned(),
+        );
     }
     agents
 }
