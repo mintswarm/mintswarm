@@ -168,6 +168,14 @@ $defs:
     additionalProperties: false
     description: An agent definition. Every key is optional.
     properties:
+      capabilities:
+        description: |-
+          The capabilities it declares, none twice; none when absent or empty. Phase 9 refuses one
+          outside the project's ceiling.
+        items:
+          $ref: "#/$defs/Capability"
+        type: array
+        uniqueItems: true
       effort:
         default: ~
         description: The reasoning effort.
@@ -285,6 +293,23 @@ $defs:
         type: string
       - const: closed
         description: The PR closed.
+        type: string
+  Capability:
+    description: |-
+      A kind of action a pipeline agent may take. The runner maps each one to the harness's
+      tools.
+    oneOf:
+      - const: read
+        description: Read files in the worktree.
+        type: string
+      - const: search
+        description: Search file names and contents.
+        type: string
+      - const: shell
+        description: Run shell commands.
+        type: string
+      - const: edit
+        description: Edit and create files in the repository.
         type: string
   Chain:
     description: |-
