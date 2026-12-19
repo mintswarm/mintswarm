@@ -808,7 +808,7 @@ fn probe_command(dir: &Path) -> Result<Verdict, Unusable> {
     let capabilities = runtime.block_on(async {
         let merged = probe::local(dir, &mut io::stderr());
         let setup = Setup::new(std::env::vars_os().collect());
-        probe::probe(&merged, config.harnesses(), &setup).await
+        probe::probe(&merged, config.harnesses(), &setup, &mut io::stderr()).await
     });
     for result in &capabilities.results {
         println!("{}", probe_line(result));

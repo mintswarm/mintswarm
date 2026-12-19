@@ -269,28 +269,38 @@ pub fn start_with(
 }
 
 /// Runs the built-in and machine probes of `dir` at once, on a thread with a runtime of its own
-/// so that the caller's runtime need not be driven, and gives what they found; nothing when the
-/// thread cannot run them.
+/// so that the caller's runtime need not be driven, and gives what they found. When the thread
+/// cannot run them, it logs why and gives nothing, so that the daemon still starts.
 fn start_up_probe(
     dir: &Path,
     enabled: &[Harness],
     environment: &BTreeMap<OsString, OsString>,
     log: &SharedLog,
 ) -> Capabilities {
-    std::thread::scope(|scope| {
+    let ran = std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .ok()?;
-                let merged = probe::local(dir, &mut log.clone());
+                    .map_err(|err| format!("its runtime cannot be built: {err}"))?;
+                let mut log = log.clone();
+                let merged = probe::local(dir, &mut log);
                 let setup = Setup::new(environment.clone());
-                Some(runtime.block_on(probe::probe(&merged, enabled, &setup)))
+                Ok(runtime.block_on(probe::probe(&merged, enabled, &setup, &mut log)))
             })
             .join()
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+            .unwrap_or_else(|_| Err("its thread panicked".to_owned()))
+    });
+    ran.unwrap_or_else(|why: String| {
+        let mut log = log.clone();
+        // A log that cannot be written leaves the daemon starting.
+        let _ = writeln!(
+            log,
+            "mintswarm-runner: probes: the start-up probe did not run, {why}; the daemon starts \
+             with no capabilities until the next run"
+        );
+        let _ = log.flush();
+        Capabilities::default()
     })
 }

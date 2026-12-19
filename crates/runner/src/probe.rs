@@ -30,7 +30,7 @@ pub mod harness;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::runner::v1::{self as wire, ProbeResult, probe_result};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{self, JoinError, JoinHandle, JoinSet};
 
 use crate::exec::store::{Store, StoreError};
 use crate::harness::usage::Setup;
@@ -266,40 +266,86 @@ pub fn local(runner_dir: &Path, log: &mut dyn Write) -> Merged {
 }
 
 /// Runs every definition of `merged` at once on the current runtime, with the CLIs and
-/// variables of `setup`, and gives their results sorted by id.
-pub async fn run(merged: &Merged, setup: &Setup) -> Vec<ProbeResult> {
+/// variables of `setup`, and gives their results sorted by id. A probe whose task panics reports
+/// `unknown`, with a warning to `log`.
+pub async fn run(merged: &Merged, setup: &Setup, log: &mut (dyn Write + Send)) -> Vec<ProbeResult> {
     let mut running = JoinSet::new();
+    let mut tasks = HashMap::new();
     for (origin, definition) in merged.values() {
         let (origin, definition, setup) = (*origin, definition.clone(), setup.clone());
-        running.spawn(async move {
-            let deadline = detect::deadline(definition.timeout());
-            let mut value = detect::detect(&definition, deadline, &setup).await;
-            if definition.kind() == ProbeKind::Harness {
-                harness::add_login(definition.id(), &mut value, deadline, &setup).await;
-            }
-            ProbeResult {
-                id: format!("{}.{}", definition.kind(), definition.id()),
-                source: origin.name().to_owned(),
-                observed_at: Some(Timestamp::from(SystemTime::now())),
-                result: Some(result_of(value)),
+        let id = format!("{}.{}", definition.kind(), definition.id());
+        let source = origin.name().to_owned();
+        let task = running.spawn({
+            let (id, source) = (id.clone(), source.clone());
+            async move {
+                let deadline = detect::deadline(definition.timeout());
+                let mut value = detect::detect(&definition, deadline, &setup).await;
+                if definition.kind() == ProbeKind::Harness {
+                    harness::add_login(definition.id(), &mut value, deadline, &setup).await;
+                }
+                stamped(id, source, value)
             }
         });
+        tasks.insert(task.id(), (id, source));
     }
     let mut results = Vec::new();
-    while let Some(done) = running.join_next().await {
-        // A probe task cannot panic short of a bug; its result is then left out.
-        if let Ok(result) = done {
-            results.push(result);
-        }
+    while let Some(done) = running.join_next_with_id().await {
+        results.extend(settled(done, &tasks, log));
     }
     results.sort_by(|a, b| a.id.cmp(&b.id));
     results
 }
 
+/// The result `id` from `source` with `value`, observed now.
+fn stamped(id: String, source: String, value: ProbeValue) -> ProbeResult {
+    ProbeResult {
+        id,
+        source,
+        observed_at: Some(Timestamp::from(SystemTime::now())),
+        result: Some(result_of(value)),
+    }
+}
+
+/// What a finished probe task gives. A task that panicked or was cancelled gives `unknown` for
+/// its probe, which `tasks` names by task id, with a warning; one `tasks` does not name gives
+/// nothing but the warning.
+fn settled(
+    done: Result<(task::Id, ProbeResult), JoinError>,
+    tasks: &HashMap<task::Id, (String, String)>,
+    log: &mut dyn Write,
+) -> Option<ProbeResult> {
+    let error = match done {
+        Ok((_, result)) => return Some(result),
+        Err(error) => error,
+    };
+    let how = if error.is_panic() {
+        "panicked"
+    } else {
+        "was cancelled"
+    };
+    let Some((id, source)) = tasks.get(&error.id()) else {
+        warn(
+            log,
+            format_args!("a probe task {how}, and its probe is not known"),
+        );
+        return None;
+    };
+    warn(
+        log,
+        format_args!("the probe {id} {how}; it reports unknown"),
+    );
+    Some(stamped(id.clone(), source.clone(), ProbeValue::Unknown))
+}
+
 /// Runs `merged` and adds the harnesses' facts and model probes; the harnesses listed are those
 /// of `enabled` that were found.
-pub async fn probe(merged: &Merged, enabled: &[Harness], setup: &Setup) -> Capabilities {
-    let mut results = run(merged, setup).await;
+pub async fn probe(
+    merged: &Merged,
+    enabled: &[Harness],
+    setup: &Setup,
+    log: &mut (dyn Write + Send),
+) -> Capabilities {
+    let mut results = run(merged, setup, log).await;
     let harnesses = harness::enrich(&mut results, enabled);
     Capabilities { results, harnesses }
 }
@@ -390,7 +436,7 @@ pub async fn cycle(
     log: &mut (dyn Write + Send),
 ) -> Result<bool, StoreError> {
     let merged = local(runner_dir, log);
-    let capabilities = probe(&merged, enabled, setup).await;
+    let capabilities = probe(&merged, enabled, setup, log).await;
     let store = Arc::clone(store);
     let results = capabilities.results.clone();
     let changed = tokio::task::spawn_blocking(move || {
@@ -400,7 +446,14 @@ pub async fn cycle(
             .record_probes(&results)
     })
     .await
-    .unwrap_or(Ok(false))?;
+    .unwrap_or_else(|_| {
+        // The results still stand; the next run records them.
+        warn(
+            log,
+            format_args!("the task recording the results panicked; nothing recorded"),
+        );
+        Ok(false)
+    })?;
     if changed {
         publish.send_replace(capabilities);
     }

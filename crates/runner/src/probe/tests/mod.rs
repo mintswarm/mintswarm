@@ -214,7 +214,7 @@ async fn a_command_exiting_non_zero_reports_unknown() {
         ProbeOrigin::Builtin,
         &tool("failing", "echo v1.2; exit 3", 5.0),
     )]);
-    let results = run(&merged, &world.setup()).await;
+    let results = run(&merged, &world.setup(), &mut Vec::new()).await;
     assert_eq!(
         value_of(find(&results, "tool.failing")),
         ProbeValue::Unknown
@@ -228,7 +228,7 @@ async fn a_command_with_no_match_reports_unknown() {
         ProbeOrigin::Builtin,
         &tool("quiet", "echo no version here", 5.0),
     )]);
-    let results = run(&merged, &world.setup()).await;
+    let results = run(&merged, &world.setup(), &mut Vec::new()).await;
     assert_eq!(value_of(find(&results, "tool.quiet")), ProbeValue::Unknown);
 }
 
@@ -236,7 +236,7 @@ async fn a_command_with_no_match_reports_unknown() {
 async fn a_command_reads_its_version_from_stderr_too() {
     let world = World::new();
     let merged = merged(&[(ProbeOrigin::Builtin, &tool("noisy", "echo v4.5.6 >&2", 5.0))]);
-    let results = run(&merged, &world.setup()).await;
+    let results = run(&merged, &world.setup(), &mut Vec::new()).await;
     assert_eq!(
         version(&value_of(find(&results, "tool.noisy"))),
         Some("4.5.6")
@@ -251,7 +251,7 @@ async fn a_command_past_its_timeout_reports_unknown_while_the_others_report() {
         (ProbeOrigin::Machine, &tool("quick", "echo v1.2.3", 5.0)),
     ]);
     let started = Instant::now();
-    let results = run(&merged, &world.setup()).await;
+    let results = run(&merged, &world.setup(), &mut Vec::new()).await;
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "{:?}",
@@ -276,7 +276,7 @@ async fn a_timeout_too_long_for_a_deadline_still_reports() {
         (ProbeOrigin::Builtin, &failing),
         (ProbeOrigin::Builtin, &found),
     ]);
-    let results = run(&merged, &world.setup()).await;
+    let results = run(&merged, &world.setup(), &mut Vec::new()).await;
     assert_eq!(
         value_of(find(&results, "tool.failing")),
         ProbeValue::Unknown
@@ -285,6 +285,38 @@ async fn a_timeout_too_long_for_a_deadline_still_reports() {
         version(&value_of(find(&results, "tool.found"))),
         Some("2.0")
     );
+}
+
+#[tokio::test]
+async fn a_probe_task_that_panics_reports_unknown() {
+    let mut running = JoinSet::new();
+    let task = running.spawn(async {
+        panic!("a probe task that panics");
+        #[allow(unreachable_code)]
+        stamped(String::new(), String::new(), ProbeValue::Unknown)
+    });
+    let tasks = HashMap::from([(task.id(), ("tool.broken".to_owned(), "machine".to_owned()))]);
+    let done = running.join_next_with_id().await.unwrap();
+    let mut log = Vec::new();
+    let result = settled(done, &tasks, &mut log).expect("a result for the panicked probe");
+    assert_eq!(result.id, "tool.broken");
+    assert_eq!(result.source, "machine");
+    assert!(result.observed_at.is_some());
+    assert_eq!(value_of(&result), ProbeValue::Unknown);
+    let log = String::from_utf8(log).unwrap();
+    assert!(log.contains("tool.broken panicked"), "{log}");
+
+    // A task the map does not name gives only the warning.
+    let mut running = JoinSet::new();
+    running.spawn(async {
+        panic!("an unknown task that panics");
+        #[allow(unreachable_code)]
+        stamped(String::new(), String::new(), ProbeValue::Unknown)
+    });
+    let done = running.join_next_with_id().await.unwrap();
+    let mut log = Vec::new();
+    assert!(settled(done, &HashMap::new(), &mut log).is_none());
+    assert!(!log.is_empty());
 }
 
 #[tokio::test]
@@ -299,6 +331,7 @@ detect:
     let results = run(
         &merged(&[(ProbeOrigin::Repository, definition)]),
         &world.setup(),
+        &mut Vec::new(),
     )
     .await;
     let engine = find(&results, "engine.engine");
@@ -328,6 +361,7 @@ detect:
     let results = run(
         &merged(&[(ProbeOrigin::Builtin, definition)]),
         &world.setup(),
+        &mut Vec::new(),
     )
     .await;
     assert_eq!(
@@ -371,7 +405,7 @@ async fn the_path_and_env_methods_report_known_without_a_version() {
             "id: unset\nkind: service\ndetect:\n  - env: NOT_SET\n  - path: ~/nowhere\n",
         ),
     ]);
-    let results = run(&merged, &setup).await;
+    let results = run(&merged, &setup, &mut Vec::new()).await;
     let found = ProbeValue::Known {
         version: None,
         facts: BTreeMap::new(),
@@ -417,7 +451,7 @@ async fn a_machine_probe_replaces_a_builtin() {
     let log = String::from_utf8(log).unwrap();
     assert!(log.contains("broken.yaml"), "{log}");
     assert_eq!(merged.len(), BUILTIN.len());
-    let results = run(&only(merged, "git"), &world.setup()).await;
+    let results = run(&only(merged, "git"), &world.setup(), &mut Vec::new()).await;
     let git = find(&results, "tool.git");
     assert_eq!(git.source, "machine");
     assert_eq!(version(&value_of(git)), Some("9.8.7"));
@@ -485,7 +519,7 @@ async fn a_repository_probe_replaces_the_machine_one() {
     let repository = repository(&store, &commit, &mut log);
     assert_eq!(repository.len(), 1, "{}", String::from_utf8_lossy(&log));
     let merged = merge(&builtin(), &machine(&dir, &mut log), &repository, &mut log);
-    let results = run(&only(merged, "git"), &world.setup()).await;
+    let results = run(&only(merged, "git"), &world.setup(), &mut Vec::new()).await;
     let git = find(&results, "tool.git");
     assert_eq!(git.source, "repository");
     assert_eq!(version(&value_of(git)), Some("3.0.0"));
@@ -523,7 +557,7 @@ async fn a_probe_only_in_the_worktree_has_no_effect() {
     assert_eq!(names, ["git.yaml"]);
     let merged = merge(&builtin(), &[], &repository, &mut log);
     assert_eq!(merged["node"].0, ProbeOrigin::Builtin);
-    let results = run(&only(merged, "git"), &world.setup()).await;
+    let results = run(&only(merged, "git"), &world.setup(), &mut Vec::new()).await;
     let git = find(&results, "tool.git");
     assert_eq!(git.source, "repository");
     assert_eq!(version(&value_of(git)), Some("3.0.0"));
@@ -605,6 +639,7 @@ async fn claude_model_probe_reports_unknown_and_an_empty_model_list() {
         &only(merged.clone(), "claude"),
         &[Harness::Claude],
         &world.setup(),
+        &mut Vec::new(),
     )
     .await;
     let claude = find(&capabilities.results, "harness.claude");
@@ -635,7 +670,13 @@ async fn claude_model_probe_reports_unknown_and_an_empty_model_list() {
         }]
     );
     // A harness that runner.yaml does not enable is probed but not listed.
-    let disabled = probe(&only(merged, "claude"), &[], &world.setup()).await;
+    let disabled = probe(
+        &only(merged, "claude"),
+        &[],
+        &world.setup(),
+        &mut Vec::new(),
+    )
+    .await;
     assert!(disabled.harnesses.is_empty());
     assert!(disabled.result("harness.claude.models").is_some());
 }
@@ -650,7 +691,7 @@ async fn a_hanging_login_ends_with_the_harness_probe_timeout() {
     let definition = "id: claude\nkind: harness\ndetect:\n  - command: claude --version\n    version_regex: '^\\s*(\\d+(?:\\.\\d+)*)'\ntimeout: 0.5\n";
     let merged = merged(&[(ProbeOrigin::Builtin, definition)]);
     let started = Instant::now();
-    let capabilities = probe(&merged, &[Harness::Claude], &world.setup()).await;
+    let capabilities = probe(&merged, &[Harness::Claude], &world.setup(), &mut Vec::new()).await;
     // The login is ended at what is left of the probe's 0.5 s, and its end takes a moment.
     assert!(
         started.elapsed() < Duration::from_secs(3),
@@ -673,7 +714,13 @@ async fn an_unknown_model_list_fits_a_model_requirement() {
     let world = World::new();
     world.claude();
     let merged = merge(&builtin(), &[], &[], &mut Vec::new());
-    let capabilities = probe(&only(merged, "claude"), &[Harness::Claude], &world.setup()).await;
+    let capabilities = probe(
+        &only(merged, "claude"),
+        &[Harness::Claude],
+        &world.setup(),
+        &mut Vec::new(),
+    )
+    .await;
     let project = ProjectId("p".to_owned());
     let runner = RunnerPresence {
         runner: RunnerId("r".to_owned()),
