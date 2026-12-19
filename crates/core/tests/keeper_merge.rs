@@ -354,9 +354,22 @@ impl MergeTokens<FakeTracker> for CountingTokens {
     }
 }
 
+/// A token source that fails, as the GitHub tracker's does during the merge client's pause after
+/// a rate limit.
+struct LimitedTokens;
+
+impl MergeTokens<FakeTracker> for LimitedTokens {
+    async fn merge_token(&self) -> Result<Token, FakeTrackerError> {
+        Err(FakeTrackerError::RateLimited {
+            issue: IssueNumber(PR),
+            wait: Some(Duration::from_secs(60)),
+        })
+    }
+}
+
 async fn run_merge(
     fake: &FakeTracker,
-    tokens: &CountingTokens,
+    tokens: &impl MergeTokens<FakeTracker>,
     world: &World,
 ) -> Result<Report, MergeError<FakeTrackerError>> {
     run_merge_with_bees(fake, tokens, world, &[login(BEE)]).await
@@ -364,7 +377,7 @@ async fn run_merge(
 
 async fn run_merge_with_bees(
     fake: &FakeTracker,
-    tokens: &CountingTokens,
+    tokens: &impl MergeTokens<FakeTracker>,
     world: &World,
     bees: &[Login],
 ) -> Result<Report, MergeError<FakeTrackerError>> {
@@ -1437,6 +1450,33 @@ async fn a_passing_pr_is_merged_after_the_post() {
     assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
     assert_eq!(merges(&fake).len(), 1);
     assert_eq!(tokens.count(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_merge_token_posts_no_check_run_and_asks_for_no_merge() {
+    for conclusion in [None, Some("action_required")] {
+        let world = with_landing(conclusion);
+        let fake = fake_of(&world);
+        let error = run_merge(&fake, &LimitedTokens, &world).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                MergeError::Tracker(FakeTrackerError::RateLimited { .. })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(landing_posts(&fake), Vec::new(), "{conclusion:?}");
+        assert!(merges(&fake).is_empty(), "{:?}", fake.writes());
+
+        // The same world with a token does post success and merge, so the refusal alone stopped
+        // both.
+        let fake = fake_of(&world);
+        run_merge(&fake, &CountingTokens::default(), &world)
+            .await
+            .unwrap();
+        assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+        assert_eq!(merges(&fake).len(), 1);
+    }
 }
 
 #[tokio::test]

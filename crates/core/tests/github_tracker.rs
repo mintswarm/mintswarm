@@ -8,6 +8,7 @@
 #![cfg(test)]
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,6 +18,8 @@ use mintswarm_core::intake::{KeeperFilers, TicketFiler, TicketFilers};
 use mintswarm_core::keeper::land::{MergeTokens, TrackerToken};
 use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
 use mintswarm_core::mint::MintError;
+use mintswarm_core::pins::github::GitHubPinHost;
+use mintswarm_core::pins::{HostedRepo, PinHost};
 use mintswarm_core::tracker::github::{
     GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
 };
@@ -26,7 +29,7 @@ use mintswarm_core::tracker::{
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
-use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError, RepoReads};
+use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, Host, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
@@ -41,9 +44,9 @@ use mintswarm_github::test_fixtures::responder::Responder as SharedResponder;
 use mintswarm_github::{
     CheckRunContent, CheckRunState, CheckRunWrites, Clock, CommentClient, CommentError,
     ContentLimiter, Exhausted, Failure, FieldClient, GitHubReads, GitHubRepoReads, IssueFilter,
-    IssueQuery, IssueState, IssueWrites, Kinds, LabelWrites, MergeClient, NOTE_MARKER, Permissions,
-    PullWrites, ReadError, RetryPolicy, ReviewWrites, SecretBytes, StatusClient, Token,
-    TokenClient, TokenError, WriteError, plane_installation_permissions,
+    IssueQuery, IssueState, IssueWrites, Kinds, LabelWrites, MergeClient, MergeError, NOTE_MARKER,
+    Permissions, PullWrites, ReadError, RetryPolicy, ReviewWrites, SecretBytes, StatusClient,
+    Token, TokenClient, TokenError, WriteError, plane_installation_permissions,
 };
 use mintswarm_rules::render::decision::refusal;
 use serde_json::Value;
@@ -238,20 +241,49 @@ fn tracker_with(
     };
     (
         GitHubTracker::new(
-            responder.base.as_str(),
             "acme",
             "widgets",
             tokens,
-            clients(responder, clock, comments),
+            clients(&responder.base, clock, comments),
         ),
         asked,
         scoped,
     )
 }
 
-/// The clients of a tracker over `responder`, as [`tracker_with`] describes them.
-fn clients(responder: &Responder, clock: Clock, comments: RetryPolicy) -> GitHubClients {
-    let base = responder.base.as_str();
+/// A tracker over the shared `responder`, whose replies can carry headers.
+fn shared_tracker(responder: &SharedResponder) -> GitHubTracker<FixedTokens> {
+    let tokens = FixedTokens {
+        asked: Asked::default(),
+        scoped: Scoped::default(),
+    };
+    let clients = clients(&responder.base, Clock::system(), single_attempt());
+    GitHubTracker::new("acme", "widgets", tokens, clients)
+}
+
+/// Scripts a rate limit on `github` that names `wait` seconds.
+fn script_limit(github: &SharedResponder, wait: &str) {
+    github.reply_with(
+        429,
+        &[("retry-after", wait)],
+        r#"{"message":"API rate limit exceeded"}"#,
+    );
+}
+
+/// Whether `exhausted` is a call a rate limit ended before anything was sent.
+fn unsent(exhausted: &Exhausted) -> bool {
+    exhausted.attempts == 0 && matches!(exhausted.last, Failure::RateLimited { wait: Some(_) })
+}
+
+/// What `call` gives, which must not wait out a pause first.
+async fn at_once<T>(call: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the call waited out the pause")
+}
+
+/// The clients of a tracker on the API at `base`, as [`tracker_with`] describes them.
+fn clients(base: &str, clock: Clock, comments: RetryPolicy) -> GitHubClients {
     let limiter = Arc::new(ContentLimiter::new(clock.clone()));
     GitHubClients {
         reads: GitHubReads::new(
@@ -491,6 +523,83 @@ async fn merge_token_asks_for_merge_only_on_the_one_repository() {
 }
 
 #[tokio::test]
+async fn a_limited_merge_refuses_the_next_merge_token() {
+    let github = SharedResponder::start().await;
+    // The 60 s would fit a merge's total, so only the refusal keeps the next merge from waiting.
+    script_limit(&github, "60");
+    let tracker = shared_tracker(&github);
+    tracker.merge_token().await.unwrap();
+    let limited = tracker
+        .merge(&merge_token(), PR, RevId(HEAD.into()), "a title".into())
+        .await;
+    assert!(
+        matches!(
+            limited,
+            Err(GitHubTrackerError::Merge(MergeError::Exhausted(_)))
+        ),
+        "{limited:?}"
+    );
+
+    let refused = |token: Result<Token, GitHubTrackerError>| {
+        let error = token.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                GitHubTrackerError::Merge(MergeError::Exhausted(exhausted)) if unsent(exhausted)
+            ),
+            "{error:?}"
+        );
+        assert!(error.may_clear(), "the queue retries it");
+        assert!(!GitHubTracker::<FixedTokens>::may_have_landed(&error));
+    };
+    refused(at_once(tracker.merge_token()).await);
+    let tokens = TrackerToken(&tracker);
+    refused(
+        at_once(MergeTokens::<GitHubTracker<FixedTokens>>::merge_token(
+            &tokens,
+        ))
+        .await,
+    );
+    refused(
+        at_once(MergeTokens::<GitHubTracker<FixedTokens>>::merge_token(
+            &tracker,
+        ))
+        .await,
+    );
+    assert_eq!(sent(&github), [format!("PUT {PULL_PATH}/merge")]);
+}
+
+#[tokio::test]
+async fn a_rate_limit_pauses_the_next_pin_read() {
+    let github = SharedResponder::start().await;
+    script_limit(&github, "600");
+    github.reply(200, codeowners_contents("CODEOWNERS"));
+    let tokens = Arc::new(FixedTokens {
+        asked: Asked::default(),
+        scoped: Scoped::default(),
+    });
+    let host = GitHubPinHost::new(&github.base, tokens, Login(BOT.into()));
+    let repo = HostedRepo {
+        host: Host::Github,
+        repository: "acme/widgets".to_owned(),
+    };
+    let head = host
+        .branch_head(&repo, &BranchName("master".into()))
+        .await
+        .unwrap_err();
+    assert!(head.is_rate_limited(), "{head:?}");
+    let path = RepoPath(b"CODEOWNERS".to_vec());
+    let file = at_once(host.read_file(&repo, &RevId("f".repeat(40)), &path))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(file, RepoReadError::RateLimited { .. }),
+        "{file:?}"
+    );
+    assert_eq!(sent(&github), ["GET /repos/acme/widgets/branches/master"]);
+}
+
+#[tokio::test]
 async fn a_branch_tip_is_read_with_a_contents_read_token() {
     let responder = Responder::start().await;
     let tip = "f".repeat(40);
@@ -515,11 +624,10 @@ async fn a_repository_read_classes_its_token_error() {
     let responder = Responder::start().await;
     let failing = |make: fn() -> TokenError| {
         GitHubTracker::new(
-            responder.base.as_str(),
             "acme",
             "widgets",
             FailingTokens(make),
-            clients(&responder, Clock::system(), single_attempt()),
+            clients(&responder.base, Clock::system(), single_attempt()),
         )
     };
     let master = BranchName("master".into());
@@ -685,6 +793,31 @@ async fn a_catalogue_id_is_used_and_kept_when_the_issue_shows_none() {
         requests[2].body.contains(r#""field_id":101"#),
         "{}",
         requests[2].body
+    );
+}
+
+#[tokio::test]
+async fn a_limited_field_lookup_pauses_the_next_field_read() {
+    let github = SharedResponder::start().await;
+    github.reply(200, "[]");
+    script_limit(&github, "600");
+    github.reply(200, VALUES);
+    let tracker = shared_tracker(&github);
+    let error = tracker.read_field(ISSUE, &effort()).await.unwrap_err();
+    assert!(matches!(error, FieldError::Exhausted(_)), "{error:?}");
+    let error = at_once(tracker.read_field(ISSUE, &effort()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, FieldError::Exhausted(exhausted) if unsent(exhausted)),
+        "{error:?}"
+    );
+    assert_eq!(
+        sent(&github),
+        [
+            format!("GET {VALUES_PATH}"),
+            format!("GET {ORG_FIELDS_PATH}")
+        ]
     );
 }
 
@@ -2096,6 +2229,7 @@ const FILED: &str = r#"{
   "type": {"id": 21, "name": "Task"},
   "labels": [{"name": "mintswarm"}, {"name": "component:core"}]
 }"#;
+const LABELS_PATH: &str = "/repos/acme/widgets/issues/7/labels";
 const ISSUES_PATH: &str = "/repos/acme/widgets/issues";
 const ACCESS_TOKENS_PATH: &str = "/app/installations/77/access_tokens";
 
@@ -2592,14 +2726,7 @@ async fn add_labels_posts_only_the_given_labels_and_keeps_the_others() {
     assert_eq!(labels, ["mintswarm", "component:core"]);
     let requests = github.requests();
     let [lookup, mint] = mint_requests();
-    assert_eq!(
-        sent(&github),
-        [
-            lookup,
-            mint,
-            "POST /repos/acme/widgets/issues/7/labels".to_owned()
-        ]
-    );
+    assert_eq!(sent(&github), [lookup, mint, format!("POST {LABELS_PATH}")]);
     let grant: Value = serde_json::from_str(&requests[1].body).unwrap();
     assert_eq!(
         grant["permissions"],
@@ -2608,6 +2735,115 @@ async fn add_labels_posts_only_the_given_labels_and_keeps_the_others() {
     );
     let body: Value = serde_json::from_str(&requests[2].body).unwrap();
     assert_eq!(body, serde_json::json!({"labels": ["component:core"]}));
+}
+
+/// Filers of the project `widgets`, tracked in `acme/widgets`, over `github`.
+fn widgets_filers(github: &SharedResponder) -> KeeperFilers {
+    let repositories = BTreeMap::from([(widgets(), "acme/widgets".to_owned())]);
+    KeeperFilers::new(github.base.clone(), single_attempt(), repositories).with_keeper(
+        keeper_tokens(github),
+        APP_ID,
+        Login(BOT.into()),
+        Vec::new(),
+    )
+}
+
+fn widgets() -> ProjectId {
+    ProjectId("widgets".to_owned())
+}
+
+/// The filer `filers` give for `widgets`, its implementation issues typed `kind`.
+fn widgets_filer(filers: &KeeperFilers, kind: &str) -> Arc<KeeperClient> {
+    let kinds = Kinds::issue_types([(IssueType::Implementation, kind.to_owned())]);
+    filers.filer(&widgets(), kinds).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn a_filer_is_kept_while_the_kinds_stay_the_same() {
+    let github = SharedResponder::start().await;
+    let filers = widgets_filers(&github);
+    let first = widgets_filer(&filers, "Task");
+    assert!(Arc::ptr_eq(&first, &widgets_filer(&filers.clone(), "Task")));
+    let changed = widgets_filer(&filers, "Work");
+    assert!(!Arc::ptr_eq(&first, &changed));
+    assert!(Arc::ptr_eq(&changed, &widgets_filer(&filers, "Work")));
+}
+
+#[tokio::test]
+async fn a_limited_create_pauses_the_next_filer_s_create() {
+    let github = SharedResponder::start().await;
+    script_mint(&github);
+    script_limit(&github, "600");
+    github.reply(201, FILED);
+    let filers = widgets_filers(&github);
+    let limited = widgets_filer(&filers, "Task")
+        .create_item(submitted())
+        .await;
+    assert!(limited.is_err(), "{limited:?}");
+    let error = at_once(widgets_filer(&filers, "Task").create_item(submitted()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            KeeperError::Tracker(GitHubTrackerError::Write(WriteError::Exhausted(exhausted)))
+                if unsent(exhausted)
+        ),
+        "{error:?}"
+    );
+    let [lookup, mint] = mint_requests();
+    assert_eq!(sent(&github), [lookup, mint, format!("POST {ISSUES_PATH}")]);
+}
+
+#[tokio::test]
+async fn a_limited_label_add_pauses_the_next_filer_s_add() {
+    let github = SharedResponder::start().await;
+    script_mint(&github);
+    script_limit(&github, "600");
+    github.reply(200, BOTH_LABELS);
+    let filers = widgets_filers(&github);
+    let labels = ["component:core".to_owned()];
+    let limited = widgets_filer(&filers, "Task")
+        .add_labels(ISSUE, &labels)
+        .await;
+    assert!(limited.is_err(), "{limited:?}");
+    let error = at_once(widgets_filer(&filers, "Task").add_labels(ISSUE, &labels))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            KeeperError::Labels(WriteError::Exhausted(exhausted)) if unsent(exhausted)
+        ),
+        "{error:?}"
+    );
+    let [lookup, mint] = mint_requests();
+    assert_eq!(sent(&github), [lookup, mint, format!("POST {LABELS_PATH}")]);
+}
+
+#[tokio::test]
+async fn a_limited_label_add_pauses_the_next_label_read() {
+    let (github, keeper) = minted_keeper().await;
+    script_limit(&github, "600");
+    github.reply(200, BOTH_LABELS);
+    let limited = keeper
+        .add_labels(ISSUE, &["component:core".to_owned()])
+        .await;
+    assert!(limited.is_err(), "{limited:?}");
+    // The removal reads the labels first, and that read asks no content limiter, so only the
+    // label client's own pause stops it.
+    let error = at_once(keeper.remove_label(ISSUE, "component:core"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            KeeperError::Labels(WriteError::Exhausted(exhausted)) if unsent(exhausted)
+        ),
+        "{error:?}"
+    );
+    let [lookup, mint] = mint_requests();
+    assert_eq!(sent(&github), [lookup, mint, format!("POST {LABELS_PATH}")]);
 }
 
 #[tokio::test]

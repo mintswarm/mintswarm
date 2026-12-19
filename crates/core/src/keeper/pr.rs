@@ -234,7 +234,7 @@ impl KeeperClient {
         let token = self
             .token(&LabelWrites::permissions().and(LabelEventReads::permissions()))
             .await?;
-        let labels = self.label_writes()?;
+        let labels = &self.labels;
         let present = labels
             .labels(&token, IssueNumber(item.0))
             .await
@@ -273,7 +273,7 @@ impl KeeperClient {
         label: &str,
     ) -> Result<LabelChange, KeeperError> {
         let token = self.token(&LabelWrites::permissions()).await?;
-        let labels = self.label_writes()?;
+        let labels = &self.labels;
         let present = labels
             .labels(&token, IssueNumber(item.0))
             .await
@@ -494,17 +494,6 @@ impl KeeperClient {
     /// Pull request state writes on the keeper's repository, sharing its limiter.
     fn pull_state_writes(&self) -> Result<PullStateWrites, KeeperError> {
         Ok(PullStateWrites::new(
-            &self.api_base,
-            &self.owner,
-            &self.repo,
-            std::sync::Arc::clone(&self.limiter),
-        )?
-        .with_retry(self.retry))
-    }
-
-    /// Label writes on the keeper's repository, sharing its limiter.
-    fn label_writes(&self) -> Result<LabelWrites, KeeperError> {
-        Ok(LabelWrites::new(
             &self.api_base,
             &self.owner,
             &self.repo,

@@ -359,7 +359,7 @@ pub fn keeper_tracker<T: InstallationTokens>(
     let own = std::iter::once(keeper.clone())
         .chain(peers.iter().cloned())
         .collect();
-    Ok(GitHubTracker::new(api_base, owner, repo, tokens, clients).with_own_logins(own))
+    Ok(GitHubTracker::new(owner, repo, tokens, clients).with_own_logins(own))
 }
 
 /// The clients of the keeper's tracker over `owner/repo` on the API at `api`, as the App

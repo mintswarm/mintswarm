@@ -236,6 +236,8 @@ pub struct KeeperClient {
     comments: CommentClient,
     /// Assignee changes and comment edits; it shares the [`ContentLimiter`] of `comments`.
     pub(crate) writes: IssueWrites,
+    /// Label reads, adds and removals; it shares the [`ContentLimiter`] of `comments`.
+    pub(crate) labels: LabelWrites,
     /// File, issue, parent, role and assignee reads. Its kinds and trusted logins are
     /// placeholders, so an issue read through it has no type and its comments no marks.
     pub(crate) reads: GitHubReads,
@@ -325,6 +327,8 @@ impl KeeperClient {
         .with_retry(retry);
         let writes =
             IssueWrites::new(api_base, owner, repo, Arc::clone(&limiter))?.with_retry(retry);
+        let labels =
+            LabelWrites::new(api_base, owner, repo, Arc::clone(&limiter))?.with_retry(retry);
         let reads = GitHubReads::new(
             api_base,
             owner,
@@ -341,6 +345,7 @@ impl KeeperClient {
             tokens,
             comments,
             writes,
+            labels,
             reads,
             api_base: api_base.to_owned(),
             retry,
@@ -848,15 +853,8 @@ impl KeeperClient {
         labels: &[String],
     ) -> Result<Vec<String>, KeeperError> {
         let token = self.token(&LabelWrites::permissions()).await?;
-        let writes = LabelWrites::new(
-            &self.api_base,
-            &self.owner,
-            &self.repo,
-            Arc::clone(&self.limiter),
-        )?
-        .with_retry(self.retry);
         let names: Vec<&str> = labels.iter().map(String::as_str).collect();
-        writes
+        self.labels
             .add(&token, issue, &names)
             .await
             .map_err(KeeperError::Labels)

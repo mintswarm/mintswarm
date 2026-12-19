@@ -220,7 +220,9 @@ pub enum LandError<E: std::error::Error + 'static> {
 
 /// Where the merge's token comes from.
 pub trait MergeTokens<T: Merges>: Send + Sync {
-    /// A token to merge with.
+    /// A token to merge with. A source that knows the merge would end unsent, as during a rate
+    /// limit's pause, fails instead: the token is asked for before anything is written for the
+    /// merge, so its failure is the last moment to stop without a trace.
     fn merge_token(&self) -> impl Future<Output = Result<T::MergeToken, T::Error>> + Send;
 }
 
@@ -234,7 +236,8 @@ impl<T: Merges<MergeToken = Token>> MergeTokens<T> for HeldToken {
     }
 }
 
-/// The merge token of `tracker`, minted when the merge is made.
+/// The merge token of `tracker`, minted when the merge is made, and refused while the merge
+/// client's pause after a rate limit runs ([`GitHubTracker::merge_token`]).
 #[derive(Debug)]
 pub struct TrackerToken<'a, I: InstallationTokens>(pub &'a GitHubTracker<I>);
 
@@ -687,7 +690,8 @@ pub(super) enum Squashed {
 /// [`HEAD_BRANCH_RETRIES`] retries `delay` apart.
 ///
 /// With `landing`, the keeper's own `mintswarm/landing` on the head before the call, it runs in
-/// this order: the token's mint; the success post ([`landing_success::post_success`]) unless
+/// this order: the token's mint, whose failure, a rate limit's pause among them, ends the call
+/// with nothing posted and no merge asked for; the success post ([`landing_success::post_success`]) unless
 /// `landing` is [`Before::Success`], whose failure is [`Squashed::LandingNotPosted`] with no
 /// merge asked for; the merge call; the read-back. After a post, a merge that landed nothing,
 /// [`Squashed::HeadMoved`], [`Squashed::NotMergeable`], [`LandError::Merge`] or
@@ -975,5 +979,5 @@ fn github_tracker(
         checks: CheckRunWrites::new(api, owner, repo, config.app_id, limiter)?
             .with_retry(source.retry),
     };
-    Ok(GitHubTracker::new(api, owner, repo, tokens, clients))
+    Ok(GitHubTracker::new(owner, repo, tokens, clients))
 }
