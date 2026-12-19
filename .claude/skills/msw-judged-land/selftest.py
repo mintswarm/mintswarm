@@ -66,6 +66,9 @@ It checks, with no network and no credential:
 - `judged-land.sh`'s landing record number, read from the binding line landing-post keeps and
   passed as `tool land --judged`, and its `no-landing-record` refusal without that file, before
   any fetch or tracker call;
+- `pr-ready.sh`'s settle step, right before the package comment: the stubbed `mintswarm-server tool
+  settle-threads` is given the job's address and review artefact numbers, and its exit 3 (refused
+  `open-threads`) and its exit 1 (exit 2) post, mark, write and record nothing;
 - the facts the skills record, through the real `msw_fact` and a stubbed `msw_tool` that logs
   each `tool fact` call as a JSON line and can be made to fail its Nth call: `package-request.sh`,
   `pr-ready.sh`, `record-approval.sh` (on keeper approval and rejection records, with and without
@@ -1375,7 +1378,8 @@ msw_as_keeper() {
 }
 # msw_server ARGS: `mintswarm-server ARGS`, logged and echoed. `assign` prints the owner's login
 # and `release` nothing; `request-review` prints the requested login `owner` and exits
-# $MSW_STUB_REVIEW (0 when unset); none of them printing merge lines; `approvals commands KIND` prints a stand-in
+# $MSW_STUB_REVIEW (0 when unset); `tool settle-threads` exits $MSW_STUB_THREADS (0 when unset);
+# none of them printing merge lines; `approvals commands KIND` prints a stand-in
 # Commands section. For `tool land`, $MSW_STUB_LAND 0
 # (the default) merges, printing the merge lines with `closes: #1`, and anything else refuses with
 # that exit code. With `--judged`, the keeper's approval lines come first, also before a refusal
@@ -1409,6 +1413,7 @@ print(json.dumps({"argv": argv, "summary": read("--summary-file"), "text": read(
         return
         ;;
     esac
+    [ "${1:-} ${2:-}" != "tool settle-threads" ] || return "${MSW_STUB_THREADS:-0}"
     echo "server $*"
     case " $* " in
     *" --judged "*)
@@ -2663,21 +2668,31 @@ def test_pr_ready(tmp: Path):
     want += ["--time", "2026-12-03T10:00:00Z"]
     request = f"server request-review --repo example/repo 5 --base {BASE}\n"
     assign = f"as-keeper assign-approvers.py assign 5 pr --base {BASE} --branch mintswarm/1-x\n"
+    settle = "server tool settle-threads 5 --repo example/repo --issue 1 --address-artefact 11 --review-artefact 12\n"
     for case, env in (
         ("done", {}),
         ("partial", {"MSW_STUB_REVIEW": "3"}),
         ("partial-fact", {"MSW_STUB_REVIEW": "3", "MSW_STUB_FACT_FAIL": "1"}),
         ("failed", {"MSW_STUB_REVIEW": "1"}),
+        ("open-threads", {"MSW_STUB_THREADS": "3"}),
+        ("threads-failed", {"MSW_STUB_THREADS": "1"}),
     ):
         sub = tmp / f"pr-ready-{case}"
         sub.mkdir()
-        repo, _, stub = stubbed(sub)
+        repo, job, stub = stubbed(sub)
+        for kind, number in (("address", 11), ("review", 12)):
+            (job / f"{kind}-bindings").write_text(f"{kind} {STUB_SHA} {number} https://example.invalid/{kind}\n")
         script = repo / ".claude" / "skills" / "msw-pr-ready" / "pr-ready.sh"
         package = write(sub, "package.md", "## Approval package\n")
         done, log = stub_run(f'bash "{script}" 1 x "{package}"', stub, sub, **env)
         calls = facts(stub)
-        started = log.startswith("comment 5\nready 5\n" + request)
-        if case == "done":
+        started = log.startswith(settle + "comment 5\nready 5\n" + request)
+        if case in ("open-threads", "threads-failed"):
+            code, refusal = (1, "open-threads") if case == "open-threads" else (2, None)
+            ok = done.returncode == code and refused(done) == refusal and log == settle and calls == []
+            ok = ok and (stub / "comments.md").read_text() == "" and not posts(stub)
+            name = f"pr-ready posts, marks, writes and records nothing on {case}"
+        elif case == "done":
             ok = done.returncode == 0 and calls == [want] and started and log.endswith("state 1 awaiting merge\n")
             ok = ok and assign in log
             name = "pr-ready requests review and assigns the code owners as the keeper, then records the request"

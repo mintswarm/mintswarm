@@ -19,11 +19,17 @@
 #   landing document is of the current head and passed msw_landing_verdicts or took its route to a
 #   person: the job worktree's HEAD is landing-head, outputs/landing.md is there, and
 #   outputs/landing.json was made from it at that head.
+#   Directly before it posts the package it resolves the PR's settled review threads as the keeper
+#   with `mintswarm-server tool settle-threads`, given the job's address and review artefact
+#   numbers: a fixed finding's thread, and a dispute a later passing review round accepted. Any
+#   other open thread refuses open-threads, and a failure exits 2, both with nothing posted; the
+#   settled threads stay resolved.
 # Refuses unsafe-verdict while a return of the landing is open, before every other step;
 #   digest-mismatch when the worktree's HEAD is not landing-head (run msw-landing-pre, the landing
 #   stage and msw-landing-post) or landing.json was made from another document or at another head
 #   (run msw-landing-post); unreadable-input without landing.json (run msw-landing-post);
 #   unsafe-verdict and missing-verdict as landing-post.sh does;
+#   open-threads when a review thread that is not settled is open;
 #   pr-not-found when the job has no PR; no-job-dir; review-partial as above, which wins over
 #   fact-not-recorded when both apply.
 set -euo pipefail
@@ -49,6 +55,15 @@ if [ -f "$job/landing-head" ]; then
     msw_landing_verdicts "$issue" "$slug"
 fi
 cd "$MSW_ROOT"
+msw_land_artefacts "$job"
+status=0
+msw_server tool settle-threads "$pr" --repo "$MSW_REPO" --issue "$issue" \
+    ${msw_artefacts[@]+"${msw_artefacts[@]}"} || status=$?
+case "$status" in
+0) ;;
+3) msw_refuse open-threads "PR #$pr has an open review thread that is not settled; see the open: lines above" ;;
+*) msw_fail "mintswarm-server tool settle-threads exited $status" ;;
+esac
 read -r package_url package_at < <(msw_comment_at "$pr" "$package")
 echo "package $package_url"
 msw_gh pr ready "$pr"
