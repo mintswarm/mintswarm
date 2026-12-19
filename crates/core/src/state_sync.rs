@@ -11,9 +11,9 @@
 //!   the blocker notes of active issues. A fresh triggered evaluation repeats once, a settle
 //!   delay later, on the same job.
 //! - [`item_dag::sweep`](crate::item_dag::sweep) reconciles what deliveries missed: a `sweep`
-//!   job per project lists the trusted issues since its checkpoint, the DAG's active set and the
-//!   code repositories' pull requests, and plans their `reconcile`, `evaluate` and
-//!   `reconcile_pull` jobs at the lower [`queue::SWEEP_PRIORITY`], which a later triggered
+//!   job per project lists the trusted issues and the code repositories' pull requests, compares
+//!   them with the DAG, and plans the `reconcile`, `evaluate` and `reconcile_pull` jobs of what
+//!   differs at the lower [`queue::SWEEP_PRIORITY`], which a later triggered
 //!   hand-off raises; a `sweep_commit` job, blocked until every one of them has finished, stores
 //!   the checkpoint per repository in [`store`].
 //!

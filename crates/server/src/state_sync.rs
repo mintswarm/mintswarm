@@ -470,7 +470,7 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub tables: Tables<P::Tracker, P::Blobs, P::Store>,
     /// The relay, marked for a project whose start sweep cannot be planned.
     pub relay: DeliveryRelay,
-    /// Where each evaluation's line goes.
+    /// Where each evaluation's line goes; the sweeps' go to the one [`Tables::register`] takes.
     pub sink: Sink,
     /// The priority reads, when the plane runs `priority_read` jobs: each loaded project's
     /// entry goes in its table, with the project's own tracker, and its `priority_read` is
