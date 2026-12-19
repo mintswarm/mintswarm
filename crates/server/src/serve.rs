@@ -308,8 +308,8 @@ pub enum Report {
     /// The job queue did not open, for this reason, and is tried again every second.
     QueueWaiting(String),
     /// A locked transaction of the job queue or the work-item DAG waited this long for
-    /// `JOB_QUEUE_LOCK_KEY`, and was granted it or not. [`lock_wait_writer`] reports only a wait
-    /// that [`is_reported`] accepts.
+    /// `JOB_QUEUE_LOCK_KEY`, and was granted it or not. `serve` reports only a wait of
+    /// one second or more, or one that was not granted.
     LockWait {
         /// The time from asking for the lock to its answer.
         waited: Duration,
