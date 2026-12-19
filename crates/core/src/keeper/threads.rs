@@ -14,6 +14,11 @@
 //!   and every one whose round cannot be read, replying `Dispute accepted: review round M
 //!   ([review](URL)) passed without raising it again.`, URL the review artefact's.
 //!
+//! A thread in which anyone but the bee and the keeper commented after the first comment
+//! ([`objected`]) is resolved by neither: an objection is the person's to close. The
+//! thread read does not tell who reopened a thread, so one reopened without a comment is treated
+//! as any other open thread.
+//!
 //! An artefact's title is the first line after its frontmatter block. An artefact that cannot
 //! be read, has no such title, or whose frontmatter does not read is skipped with one line on
 //! stderr, and its threads stay open; so is a review round whose frontmatter holds no
@@ -25,7 +30,7 @@ use std::collections::BTreeSet;
 
 use mintswarm_domain::hosting::artefact_url;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
-use mintswarm_domain::review_threads::{finding_of, is_bee, round_of, titled_round};
+use mintswarm_domain::review_threads::{finding_of, is_bee, objected, round_of, titled_round};
 use mintswarm_domain::tracker::{ArtifactReads, Login, ReviewThread, Reviews, ThreadWrites};
 use mintswarm_rules::frontmatter;
 use serde_json::Value;
@@ -65,13 +70,15 @@ pub struct ReviewRound {
 /// The open threads to resolve, each with its reply, in thread order: a bee thread whose
 /// finding an address round of its round answered `fixed` replies naming `sha`, and failing
 /// that, any bee thread of a round before the highest clean review round, or of no readable
-/// round, replies that the dispute was accepted.
+/// round, replies that the dispute was accepted. A thread someone other than `bee` and `keeper`
+/// commented in after its first comment is never among them.
 pub fn answered(
     threads: &[ReviewThread],
     address: &[AddressRound],
     reviews: &[ReviewRound],
     sha: &RevId,
     bee: &Login,
+    keeper: &Login,
 ) -> Vec<Answered> {
     let accepting = reviews
         .iter()
@@ -86,6 +93,7 @@ pub fn answered(
                 .as_ref()
                 .is_some_and(|author| is_bee(author, bee))
         })
+        .filter(|thread| !objected(thread, &[bee, keeper]))
         .filter_map(|thread| {
             let body = thread.first_body.as_deref().unwrap_or_default();
             let finding = finding_of(body);
@@ -129,6 +137,8 @@ pub struct Resolution<'a> {
     pub sha: &'a RevId,
     /// The bee's login.
     pub bee: &'a Login,
+    /// The keeper's login.
+    pub keeper: &'a Login,
     /// The address artefacts' numbers on the issue.
     pub address: &'a [u64],
     /// The review artefacts' numbers on the issue.
@@ -139,8 +149,9 @@ pub struct Resolution<'a> {
 
 /// Reads the address and review artefacts of `resolution` by number, each once in ascending
 /// order, reads the pull request's threads, and resolves each [`answered`] thread with its
-/// reply, unless it is a dry run; returns the threads resolved, or that a dry run would
-/// resolve. Each skipped artefact writes one line on `stderr`.
+/// reply, unless it is a dry run. Each thread is added to `resolved` once it is resolved, or when
+/// a dry run would resolve it, so an error leaves there those resolved before it. Each skipped
+/// artefact writes one line on `stderr`.
 ///
 /// # Errors
 ///
@@ -149,8 +160,9 @@ pub struct Resolution<'a> {
 pub async fn resolve_answered<T>(
     tracker: &T,
     resolution: &Resolution<'_>,
+    resolved: &mut Vec<Answered>,
     stderr: &mut Vec<String>,
-) -> Result<Vec<Answered>, T::Error>
+) -> Result<(), T::Error>
 where
     T: ArtifactReads + Reviews + ThreadWrites,
 {
@@ -207,15 +219,22 @@ where
         });
     }
     let threads = tracker.read_review_threads(resolution.pr.clone()).await?;
-    let found = answered(&threads, &address, &reviews, resolution.sha, resolution.bee);
-    if !resolution.dry_run {
-        for answer in &found {
+    for answer in answered(
+        &threads,
+        &address,
+        &reviews,
+        resolution.sha,
+        resolution.bee,
+        resolution.keeper,
+    ) {
+        if !resolution.dry_run {
             tracker
                 .reply_and_resolve(answer.thread.clone(), answer.reply.clone())
                 .await?;
         }
+        resolved.push(answer);
     }
-    Ok(found)
+    Ok(())
 }
 
 /// The round and frontmatter of artefact `number`, titled `prefix N:`; `None`, with one line

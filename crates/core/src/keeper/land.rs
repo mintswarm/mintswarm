@@ -546,13 +546,19 @@ async fn guard<T: LandTracker>(
             pr: request.pr.clone(),
             sha: request.sha,
             bee: request.bee,
+            keeper: request.keeper,
             address,
             review,
             dry_run: request.dry_run,
         };
-        report.resolved = resolve_answered(tracker, &resolution, &mut report.skipped)
-            .await
-            .map_err(tracker_error)?;
+        resolve_answered(
+            tracker,
+            &resolution,
+            &mut report.resolved,
+            &mut report.skipped,
+        )
+        .await
+        .map_err(tracker_error)?;
         if !request.dry_run && !report.resolved.is_empty() {
             pull = settled(tracker, &request.pr, request.retry_delay)
                 .await

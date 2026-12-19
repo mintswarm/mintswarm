@@ -1,8 +1,9 @@
 //! `mintswarm-server tool settle-threads` against a scripted GitHub: a thread an address round
 //! answered `fixed` and one a later passing review round accepted are resolved with a reply naming
 //! the round, exit 0; another open thread, a person's or a dispute no passing round accepted, is
-//! named and exits 3, the settled ones resolved all the same; a thread write GitHub refuses exits
-//! 1; and a bad argument or config exits 2 with nothing sent. The tokens are those `tool land`
+//! named and exits 3, the settled ones resolved all the same; so is a settled thread a person
+//! commented in. A thread write GitHub refuses exits 1, after the lines of what was done before it.
+//! A pull request that is closed or another issue's exits 1 with nothing read after it; and a bad argument or config exits 2 with nothing sent. The tokens are those `tool land`
 //! mints for the same step, and no token or key reaches the output.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
@@ -297,6 +298,65 @@ async fn a_dispute_no_passing_round_accepted_stays_open_and_exits_3() {
 }
 
 #[tokio::test]
+async fn a_settled_thread_a_person_commented_in_stays_open_and_exits_3() {
+    let home = Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    let comment = |login: &str| json!({"body": "x", "author": {"login": login}});
+    let with = |mut thread: Value, later: &[&str]| {
+        let nodes = thread["comments"]["nodes"].as_array_mut().unwrap();
+        nodes.extend(later.iter().copied().map(comment));
+        thread
+    };
+    // Both are fixed or accepted; our own Apps commented in T1, and then a person in T2.
+    let ours = with(bee_thread("T1", "F1"), &[BEE_SLUG, KEEPER_SLUG]);
+    let objected = with(bee_thread("T2", "F2"), &[BEE_SLUG, "someone", BEE_SLUG]);
+    script_reads(
+        &server,
+        &[address_round(), review_round("[]")],
+        &[ours.clone(), objected.clone()],
+    );
+    script_write(&server, true);
+    server.reply(200, threads(&[resolved(ours), objected]));
+    let outcome = run(&home, &server, &request(&[ADDRESS], &[REVIEW])).await;
+    assert_eq!(outcome.code, OPEN, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.stdout, "resolved: T1 (F1)\n");
+    assert_eq!(
+        outcome.stderr,
+        format!("{PREFIX}open: T2 (F2, by {BEE_SLUG})\n")
+    );
+    assert_eq!(outcome.mutations().len(), 1);
+}
+
+#[tokio::test]
+async fn a_closed_or_another_issues_pull_request_exits_1_before_any_other_read() {
+    let home = Home::new();
+    home.put_keeper();
+    for (what, path, value) in [
+        ("closed", "/state", "closed"),
+        ("another issue's", "/head/ref", "mintswarm/99-another"),
+        ("no job branch", "/head/ref", "feat/5-settle"),
+        ("a fork's", "/head/repo/full_name", "someone/widgets"),
+    ] {
+        let server = Responder::start().await;
+        let mut pull: Value = serde_json::from_str(&pull()).unwrap();
+        *pull.pointer_mut(path).unwrap() = json!(value);
+        script_mint(&server, READ_TOKEN);
+        server.reply(200, pull.to_string());
+        let outcome = run(&home, &server, &request(&[ADDRESS], &[REVIEW])).await;
+        assert_eq!(outcome.code, FAILED, "{what}: {:?}", outcome.stderr);
+        assert_eq!(outcome.stdout, "", "{what}");
+        assert!(
+            outcome.stderr.starts_with(&format!("{PREFIX}refused: ")),
+            "{what}: {:?}",
+            outcome.stderr
+        );
+        // The mint's two requests and the pull request, and nothing after it.
+        assert_eq!(outcome.requests.len(), 3, "{what}");
+    }
+}
+
+#[tokio::test]
 async fn no_open_thread_exits_0_and_an_unreadable_artefact_is_one_line() {
     let home = Home::new();
     home.put_keeper();
@@ -315,12 +375,16 @@ async fn no_open_thread_exits_0_and_an_unreadable_artefact_is_one_line() {
 }
 
 #[tokio::test]
-async fn a_thread_write_github_refuses_exits_1() {
+async fn a_thread_write_github_refuses_exits_1_after_the_lines_of_what_was_done() {
     let home = Home::new();
     home.put_keeper();
     let server = Responder::start().await;
-    script_reads(&server, &[address_round()], &[bee_thread("T1", "F1")]);
-    script_mint(&server, THREAD_TOKEN);
+    script_reads(
+        &server,
+        &[review_round("[]"), address_round(), review_round("[]")],
+        &[bee_thread("T1", "F1"), bee_thread("T2", "F2")],
+    );
+    script_write(&server, true);
     server.reply(
         200,
         r#"{"data": {"node": {"isResolved": false, "comments": {"nodes": [{"body": "x"}]}}}}"#,
@@ -329,11 +393,16 @@ async fn a_thread_write_github_refuses_exits_1() {
         200,
         r#"{"data": null, "errors": [{"type": "FORBIDDEN", "message": "Resource not accessible by integration"}]}"#,
     );
-    let outcome = run(&home, &server, &request(&[ADDRESS], &[])).await;
+    // The first address number gives a review round, which is skipped.
+    let outcome = run(&home, &server, &request(&[2, ADDRESS], &[REVIEW])).await;
     assert_eq!(outcome.code, FAILED, "stderr {:?}", outcome.stderr);
-    assert_eq!(outcome.stdout, "");
-    assert!(outcome.stderr.starts_with(PREFIX), "{:?}", outcome.stderr);
-    assert_eq!(outcome.mutations().len(), 1);
+    // T1 was resolved and the artefact skipped before T2 was refused, and both are still named.
+    assert_eq!(outcome.stdout, "resolved: T1 (F1)\n");
+    let lines: Vec<_> = outcome.stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains("artefact 2 "), "{lines:?}");
+    assert!(lines.iter().all(|line| line.starts_with(PREFIX)));
+    assert_eq!(outcome.mutations().len(), 2);
 }
 
 #[tokio::test]
@@ -392,7 +461,7 @@ fn the_built_binary_names_its_exit_codes_and_refuses_a_missing_config() {
     for code in [
         "Exit 0 when no thread is open",
         "3 when another thread is open",
-        "1 for a failure",
+        "1 for a refused PR",
         "2 for a bad argument",
     ] {
         assert!(text.contains(code), "{code:?} in {text}");

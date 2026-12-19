@@ -6,7 +6,11 @@
 //! The rule and the replies are the landing's ([`mintswarm_core::keeper::threads`]): a thread of
 //! the bee whose finding an address round answered `fixed`, or that a later review round without
 //! findings accepted, gets a reply naming that round and is resolved. The address and review
-//! rounds are the artefacts of issue N given by number. The threads are then read again.
+//! rounds are the artefacts of issue N given by number. A thread anyone but our own Apps commented
+//! in after its first comment is left open. The threads are then read again.
+//!
+//! PR must be open, with a head branch `mintswarm/N-…` in the repository: any other is refused
+//! before an artefact or a thread is read.
 //!
 //! Before any request it checks the arguments, the keeper's App config (`MSW_KEEPER_CONFIG`) and
 //! that a bee config loads, as `tool land` does, and it asks for the same tokens as the same step
@@ -14,23 +18,25 @@
 //!
 //! It prints one `resolved: THREAD (FINDING)` line per thread it resolved on stdout, and on
 //! stderr one line per artefact it skipped, then one `open: THREAD (FINDING, by AUTHOR)` line per
-//! thread still open.
+//! thread still open. When a thread write or the second thread read fails, the lines of the
+//! threads resolved and the artefacts skipped before it are printed all the same.
 //!
 //! Exit 0 when no thread is open. Exit 3 when another thread is open, the settled ones resolved
-//! all the same. Exit 1 for a failure reaching GitHub or answered by it, or a failed write to
-//! stdout. Exit 2 for a bad argument, and for a keeper or bee config refused before any request.
+//! all the same. Exit 1 for a pull request that is not open or not issue N's, one `refused: `
+//! line, for a failure reaching GitHub or answered by it, or for a failed write to stdout. Exit 2 for a bad argument, and for a keeper or bee config refused before any request.
 //! A failure is one stderr line, and no token is ever printed.
 
 use std::ffi::OsString;
 use std::io::Write;
 
+use mintswarm_core::keeper::checks::linked_issue;
 use mintswarm_core::keeper::land::{KeeperTrackerError, keeper_tracker};
 use mintswarm_core::keeper::threads::{Answered, Resolution, resolve_answered};
 use mintswarm_core::mint::MintSource;
 use mintswarm_core::tracker::github::GitHubTrackerError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber};
 use mintswarm_domain::review_threads::finding_of;
-use mintswarm_domain::tracker::{ReviewThread, Reviews};
+use mintswarm_domain::tracker::{PullDetail, ReviewThread, Reviews};
 use mintswarm_github::{KeyStoreEnv, KeyStoreError};
 
 use crate::land::token_before_request;
@@ -38,7 +44,7 @@ use crate::token::{error_line, split_repo};
 
 /// The exit code of a bad argument or a refusal before GitHub is reached.
 pub const REFUSED: u8 = 2;
-/// The exit code of a failure reaching GitHub or answered by it.
+/// The exit code of a refused pull request, or of a failure reaching GitHub or answered by it.
 pub const FAILED: u8 = 1;
 /// The exit code when a thread that is not settled is open.
 pub const OPEN: u8 = 3;
@@ -70,6 +76,10 @@ enum CommandError {
     Pr,
     #[error("--issue must be a positive number")]
     Issue,
+    #[error("refused: #{0} is not open")]
+    NotOpen(u64),
+    #[error("refused: the head branch of #{pr} is not a branch of #{issue} in {repo}")]
+    ForeignIssue { pr: u64, issue: u64, repo: String },
     #[error(transparent)]
     Keeper(#[from] KeeperTrackerError),
     #[error(transparent)]
@@ -84,13 +94,14 @@ impl CommandError {
             Self::Tracker(GitHubTrackerError::Token(error)) if token_before_request(error) => {
                 REFUSED
             }
-            Self::Tracker(_) | Self::Write => FAILED,
+            Self::NotOpen(_) | Self::ForeignIssue { .. } | Self::Tracker(_) | Self::Write => FAILED,
             _ => REFUSED,
         }
     }
 }
 
-/// What a run did.
+/// What a run did, up to its failure when it failed.
+#[derive(Default)]
 struct Done {
     resolved: Vec<Answered>,
     /// One line per artefact that could not be used.
@@ -110,10 +121,8 @@ pub async fn run(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> u8 {
-    let done = match act(request, source, lookup, key_env).await {
-        Ok(done) => done,
-        Err(error) => return fail(stderr, &error),
-    };
+    let mut done = Done::default();
+    let outcome = act(request, source, lookup, key_env, &mut done).await;
     // Nothing more can be done when stderr fails; the exit code still says it.
     for line in &done.skipped {
         let _ = writeln!(stderr, "mintswarm-server {NAME}: {line}");
@@ -139,10 +148,13 @@ pub async fn run(
             answer.finding.as_deref().unwrap_or("no finding")
         ));
     }
-    match stdout
+    let written = stdout
         .write_all(out.as_bytes())
-        .and_then(|()| stdout.flush())
-    {
+        .and_then(|()| stdout.flush());
+    if let Err(error) = outcome {
+        return fail(stderr, &error);
+    }
+    match written {
         Ok(()) if done.open.is_empty() => 0,
         Ok(()) => OPEN,
         Err(_) => fail(stderr, &CommandError::Write),
@@ -155,12 +167,32 @@ fn fail(stderr: &mut impl Write, error: &CommandError) -> u8 {
     error.exit_code()
 }
 
+/// Refuses a pull request that is not open, or whose head branch is not one of `issue` in `repo`.
+fn check_pull(pull: &PullDetail, repo: &str, issue: u64) -> Result<(), CommandError> {
+    if pull.state != "open" {
+        return Err(CommandError::NotOpen(pull.number.0));
+    }
+    let in_repo = pull
+        .head_repo
+        .as_ref()
+        .is_some_and(|head| head.eq_ignore_ascii_case(repo));
+    if in_repo && linked_issue(&pull.branch) == Some(IssueNumber(issue)) {
+        return Ok(());
+    }
+    Err(CommandError::ForeignIssue {
+        pr: pull.number.0,
+        issue,
+        repo: repo.to_owned(),
+    })
+}
+
 async fn act(
     request: &Request,
     source: &MintSource,
     lookup: impl Fn(&str) -> Option<OsString>,
     key_env: Result<KeyStoreEnv, KeyStoreError>,
-) -> Result<Done, CommandError> {
+    done: &mut Done,
+) -> Result<(), CommandError> {
     let (owner, name) =
         split_repo(&request.repo).ok_or_else(|| CommandError::Repo(request.repo.clone()))?;
     if request.pr == 0 {
@@ -172,28 +204,29 @@ async fn act(
     let keeper = keeper_tracker(owner, name, source, lookup, key_env)?;
     let pr = PrNumber(request.pr);
     let pull = keeper.tracker.read_pull(pr.clone()).await?;
+    check_pull(&pull, &request.repo, request.issue)?;
     let resolution = Resolution {
         repo: &request.repo,
         issue: IssueNumber(request.issue),
         pr: pr.clone(),
         sha: &pull.head,
         bee: &keeper.bee,
+        keeper: &keeper.keeper,
         address: &request.address,
         review: &request.review,
         dry_run: false,
     };
-    let mut skipped = Vec::new();
-    let resolved = resolve_answered(&keeper.tracker, &resolution, &mut skipped).await?;
+    let Done {
+        resolved, skipped, ..
+    } = done;
+    resolve_answered(&keeper.tracker, &resolution, resolved, skipped).await?;
     let mut open = keeper.tracker.read_review_threads(pr).await?;
     // A thread this run resolved counts as resolved, also when the read does not show it yet.
     open.retain(|thread| {
         !thread.resolved && !resolved.iter().any(|answer| answer.thread == thread.id)
     });
-    Ok(Done {
-        resolved,
-        skipped,
-        open,
-    })
+    done.open = open;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -208,6 +241,15 @@ mod tests {
             (CommandError::Repo("x".to_owned()), REFUSED),
             (CommandError::Pr, REFUSED),
             (CommandError::Issue, REFUSED),
+            (CommandError::NotOpen(1), FAILED),
+            (
+                CommandError::ForeignIssue {
+                    pr: 1,
+                    issue: 2,
+                    repo: "x/y".to_owned(),
+                },
+                FAILED,
+            ),
             (
                 CommandError::Tracker(GitHubTrackerError::Unsupported { operation: "x" }),
                 FAILED,

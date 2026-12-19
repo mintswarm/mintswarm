@@ -795,6 +795,7 @@ async fn a_refusal_is_appended_through_the_watch_log_the_loader_opened() {
             resolved: false,
             first_author: None,
             first_body: None,
+            later_authors: Vec::new(),
         }],
     );
     let store = Arc::new(MemoryWatchLog::new());
@@ -878,6 +879,7 @@ async fn resolving_the_last_thread_of_an_approved_pr_merges_it_without_a_sweep()
         resolved,
         first_author: Some(login(BEE)),
         first_body: Some("**F1 · major** (round 1): It breaks.".to_owned()),
+        later_authors: Vec::new(),
     };
     world
         .fake

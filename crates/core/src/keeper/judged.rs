@@ -226,14 +226,20 @@ where
         pr: request.pr.clone(),
         sha: request.sha,
         bee: request.bee,
+        keeper: request.keeper,
         address: request.address,
         review: request.review,
         dry_run: false,
     };
     report.skipped = Vec::new();
-    report.resolved = resolve_answered(tracker, &resolution, &mut report.skipped)
-        .await
-        .map_err(LandError::Tracker)?;
+    resolve_answered(
+        tracker,
+        &resolution,
+        &mut report.resolved,
+        &mut report.skipped,
+    )
+    .await
+    .map_err(LandError::Tracker)?;
     let review = tracker
         .approve(
             request.pr.clone(),

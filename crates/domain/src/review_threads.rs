@@ -28,6 +28,17 @@ pub fn is_bee(author: &Login, bee: &Login) -> bool {
     bare(&author.0).eq_ignore_ascii_case(&bare(&bee.0))
 }
 
+/// Whether anyone but `apps`, our own Apps, commented in `thread` after its first comment, each
+/// App matched as [`is_bee`] matches the bee. A later comment whose author the read does not
+/// name counts as someone else's.
+pub fn objected(thread: &ReviewThread, apps: &[&Login]) -> bool {
+    thread.later_authors.iter().any(|author| {
+        !author
+            .as_ref()
+            .is_some_and(|author| apps.iter().any(|app| is_bee(author, app)))
+    })
+}
+
 /// The first finding id in `body`: `**`, an upper-case ASCII letter, digits, then ` ·`.
 pub fn finding_of(body: &str) -> Option<String> {
     body.match_indices("**").find_map(|(at, _)| {
@@ -104,7 +115,7 @@ mod tests {
 
     use crate::tracker::{Login, ReviewThread};
 
-    use super::{finding_of, fixed_threads, is_bee, round_of, titled_round};
+    use super::{finding_of, fixed_threads, is_bee, objected, round_of, titled_round};
 
     #[test]
     fn the_finding_and_round_are_the_first_of_their_form() {
@@ -122,6 +133,25 @@ mod tests {
         assert_eq!(round_of("**F1 · major** (round 3)"), Some(3));
         assert_eq!(round_of("(round x) (round 12)"), Some(12));
         assert_eq!(round_of("(round )"), None);
+    }
+
+    #[test]
+    fn a_later_comment_by_anyone_but_our_apps_is_an_objection() {
+        let (bee, keeper) = (Login("bee[bot]".into()), Login("keeper[bot]".into()));
+        let later = |authors: &[Option<&str>]| {
+            let mut thread = thread("T1", false, "bee", None);
+            thread.later_authors = authors
+                .iter()
+                .map(|author| author.map(|author| Login(author.into())))
+                .collect();
+            objected(&thread, &[&bee, &keeper])
+        };
+        assert!(!later(&[]));
+        assert!(!later(&[Some("bee"), Some("keeper"), Some("Keeper[bot]")]));
+        assert!(later(&[Some("someone")]));
+        assert!(later(&[Some("someone"), Some("bee")]));
+        assert!(later(&[Some("another[bot]")]));
+        assert!(later(&[None]));
     }
 
     #[test]
@@ -158,6 +188,7 @@ mod tests {
             resolved,
             first_author: Some(Login(author.into())),
             first_body: body.map(str::to_owned),
+            later_authors: Vec::new(),
         }
     }
 

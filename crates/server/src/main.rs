@@ -260,9 +260,11 @@ enum ToolAction {
     /// Resolve the settled review threads of pull request PR as the keeper, with the config
     /// MSW_KEEPER_CONFIG names, before its approval is asked: each open thread of the bee whose
     /// finding an address round answered fixed, or that a later review round without findings
-    /// accepted, gets a reply naming that round and is resolved, as `tool land` does it. A
-    /// `resolved:` line is printed per thread resolved, and an `open:` line on stderr per thread
-    /// still open. Exit 0 when no thread is open, 3 when another thread is open, 1 for a failure
+    /// accepted, gets a reply naming that round and is resolved, as `tool land` does it. A thread
+    /// anyone but our own Apps commented in later is left open, and PR must be open, on a head
+    /// branch `mintswarm/N-…` of the repository. A `resolved:` line is printed per thread
+    /// resolved, and an `open:` line on stderr per thread still open. Exit 0 when no thread is
+    /// open, 3 when another thread is open, 1 for a refused PR (one `refused:` line), or a failure
     /// reaching GitHub or answered by it, 2 for a bad argument, keeper or bee config, or a refusal
     /// before GitHub is reached
     SettleThreads(SettleThreadsArgs),

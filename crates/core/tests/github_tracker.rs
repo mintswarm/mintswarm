@@ -1302,18 +1302,21 @@ async fn reads_review_threads_across_graphql_pages() {
                 resolved: true,
                 first_author: None,
                 first_body: None,
+                later_authors: Vec::new(),
             },
             ReviewThread {
                 id: "PRRT_kwDOAbCdEs5AAAAC".into(),
                 resolved: false,
                 first_author: None,
                 first_body: None,
+                later_authors: Vec::new(),
             },
             ReviewThread {
                 id: "PRRT_kwDOAbCdEs5AAAAD".into(),
                 resolved: true,
                 first_author: None,
                 first_body: None,
+                later_authors: Vec::new(),
             },
         ]
     );
