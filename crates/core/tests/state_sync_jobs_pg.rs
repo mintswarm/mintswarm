@@ -61,7 +61,7 @@ use mintswarm_domain::tracker::{
     Reactions, RepoRole, Statuses, SubIssue, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
-use mintswarm_github::{IssueBlockers, IssueFilter, IssueList, IssueQuery, PullSummary};
+use mintswarm_github::{IssueFilter, IssueList, IssueQuery, OpenIssues, PullSummary};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     Coalesced, Holder, Job, JobQueue, JobScope, LoggedOutcome, RetrySettings, ServiceScope,
@@ -200,10 +200,7 @@ impl Listing for Hooked {
 }
 
 impl BlockersListing for Hooked {
-    async fn list_issue_blockers(
-        &self,
-        filter: &IssueFilter,
-    ) -> Result<IssueBlockers, Self::Error> {
+    async fn list_issue_blockers(&self, filter: &IssueFilter) -> Result<OpenIssues, Self::Error> {
         self.inner.list_issue_blockers(filter).await
     }
 }

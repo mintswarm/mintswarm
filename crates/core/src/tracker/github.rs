@@ -69,9 +69,9 @@ use mintswarm_domain::tracker::{
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     CheckRunContent, CheckRunError, CheckRunState, CheckRunWrites, CommentClient, CommentError,
-    FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads, GitHubRepoReads, IssueBlockers,
-    IssueFilter, IssueList, IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError,
-    NOTE_MARKER, Permissions, PullState, PullSummary, PullWriteError, PullWrites, ReadError,
+    FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads, GitHubRepoReads, IssueFilter,
+    IssueList, IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError, NOTE_MARKER,
+    OpenIssues, Permissions, PullState, PullSummary, PullWriteError, PullWrites, ReadError,
     ReviewEvent, ReviewWrites, STEER_MARKER, StatusClient, StatusError, Token, TokenClient,
     TokenError, WriteError, is_commit_id, is_readable_path, releasable,
 };
@@ -496,10 +496,7 @@ impl<T: InstallationTokens> Listing for GitHubTracker<T> {
 
 impl<T: InstallationTokens> BlockersListing for GitHubTracker<T> {
     /// The issue reads' blockers query, under a token of those reads alone.
-    async fn list_issue_blockers(
-        &self,
-        filter: &IssueFilter,
-    ) -> Result<IssueBlockers, Self::Error> {
+    async fn list_issue_blockers(&self, filter: &IssueFilter) -> Result<OpenIssues, Self::Error> {
         let token = self
             .tokens
             .token(&self.owner, &self.repo, &GitHubReads::permissions())

@@ -62,6 +62,10 @@
 //! [`FakeTracker::fail_pull_listings`]. The blockers listing fails with
 //! [`FakeTracker::fail_blockers`], and leaves out what [`FakeTracker::hide_blockers`] names.
 //!
+//! An issue's author set each of its labels, unless [`FakeTracker::put_label_setter`] names
+//! another setter. The blockers listing gives the setter of the label it lists by, unless
+//! [`FakeTracker::hide_label_setters`] puts it outside what that listing shows.
+//!
 //! [`FakePulls`] is the sweep's [`PullListing`] of the code repositories: it answers each
 //! repository's seeded open or closed pull requests, records every call's repository, state and
 //! page bound, and fails a repository's listings on request.
@@ -95,7 +99,7 @@
 //! records [`FakeWrite::SetIssueState`]. [`FakeTracker::fail_next_field_write`] fails the next
 //! [`Fields::set_field`] of an issue once, and no read.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -107,9 +111,10 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckSuite, CodeOwners, Collaborators, CombinedStatus,
     Comment, CommentEdits, Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead,
-    IssueState, IssueType, Issues, Link, LinkKind, Links, Login, MergeOutcome, Merged, Merges,
-    ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, ReviewComment,
-    ReviewThread, Reviews, Statuses, SubIssue, SubItem, TrackerBase, is_bot,
+    IssueState, IssueType, Issues, LabelSetter, LabelSetters, Link, LinkKind, Links, Login,
+    MergeOutcome, Merged, Merges, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers,
+    Review, ReviewComment, ReviewThread, Reviews, SetBy, Statuses, SubIssue, SubItem, TrackerBase,
+    is_bot,
 };
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignee, AssignmentReason, Assignments, CloseReason,
@@ -119,8 +124,8 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    AssignedEvent, CheckRunContent, CheckRunState, IssueBlockers, IssueDetails, IssueFilter,
-    IssueList, IssueQuery, PullState, PullSummary, Token, is_commit_id, releasable,
+    AssignedEvent, CheckRunContent, CheckRunState, IssueDetails, IssueFilter, IssueList,
+    IssueQuery, OpenIssues, PullState, PullSummary, Token, is_commit_id, releasable,
 };
 
 use crate::executor::reconcile::NamedFieldReads;
@@ -567,6 +572,10 @@ struct State {
     fail_blockers: bool,
     /// How many blockers the blockers listing shows of an issue; `None` leaves the issue out.
     shown_blockers: HashMap<IssueNumber, Option<usize>>,
+    /// Who set an issue's label, where it is not the issue's author.
+    label_setters: HashMap<IssueNumber, LabelSetters>,
+    /// The issues whose labels' setters the blockers listings do not show.
+    hidden_setters: HashSet<IssueNumber>,
     /// The login the issues the fake files are authored by; the bot when unset.
     filer: Option<Login>,
     /// The repository a dependency names, in `owner/name` form.
@@ -597,6 +606,21 @@ impl State {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    /// Who set `label` on `issue`: what [`FakeTracker::put_label_setter`] gave, else the
+    /// issue's author.
+    fn label_setter(&self, issue: &Issue, label: &str) -> SetBy {
+        self.label_setters
+            .get(&issue.number)
+            .and_then(|setters| setters.get(label))
+            .cloned()
+            .unwrap_or_else(|| {
+                SetBy::Known(LabelSetter {
+                    login: issue.author.clone(),
+                    bot: issue.author_is_bot,
+                })
+            })
     }
 
     /// The issue, unless it is rate limited, unknown or unreadable.
@@ -970,6 +994,8 @@ impl FakeTracker {
                 blocker_listings: Vec::new(),
                 fail_blockers: false,
                 shown_blockers: HashMap::new(),
+                label_setters: HashMap::new(),
+                hidden_setters: HashSet::new(),
                 filer: None,
                 repository: FAKE_REPOSITORY.to_owned(),
                 filing_writes: 0,
@@ -1490,6 +1516,28 @@ impl FakeTracker {
         self.state().shown_blockers.insert(issue.clone(), shown);
     }
 
+    /// Sets who set `label` on `issue`, in place of the issue's author and of any setter an
+    /// earlier call gave.
+    pub fn put_label_setter(&self, issue: &IssueNumber, label: &str, set_by: SetBy) {
+        let mut state = self.state();
+        let kept = state.label_setters.entry(issue.clone()).or_default();
+        let mut setters = LabelSetters::default();
+        setters.insert(label, set_by);
+        setters.merge(std::mem::take(kept));
+        *kept = setters;
+    }
+
+    /// Makes every following blockers listing leave out who set `issue`'s label, as when its
+    /// label events lie outside what the listing reads, or show it again.
+    pub fn hide_label_setters(&self, issue: &IssueNumber, hide: bool) {
+        let mut state = self.state();
+        if hide {
+            state.hidden_setters.insert(issue.clone());
+        } else {
+            state.hidden_setters.remove(issue);
+        }
+    }
+
     /// The tracker filing issues authored by `login`, as the keeper's bot files them.
     #[must_use]
     pub fn with_filer(self, login: Login) -> Self {
@@ -1677,17 +1725,19 @@ impl Listing for FakeTracker {
 impl BlockersListing for FakeTracker {
     /// The seeded blockers of each open issue carrying the filter's label or opened by its
     /// creator, compared as [`Listing::list_issues`] compares them, as far as
-    /// [`FakeTracker::hide_blockers`] shows them.
+    /// [`FakeTracker::hide_blockers`] shows them, and who set the filter's label on each, unless
+    /// [`FakeTracker::hide_label_setters`] hides it.
     async fn list_issue_blockers(
         &self,
         filter: &IssueFilter,
-    ) -> Result<IssueBlockers, FakeTrackerError> {
+    ) -> Result<OpenIssues, FakeTrackerError> {
         let mut state = self.state();
         state.blocker_listings.push(filter.clone());
         if state.fail_blockers {
             return Err(FakeTrackerError::ListingFailed);
         }
-        Ok(state
+        let state = &*state;
+        let open: Vec<&Issue> = state
             .issues
             .values()
             .map(|(issue, _)| issue)
@@ -1699,6 +1749,9 @@ impl BlockersListing for FakeTracker {
                     .any(|label| label.eq_ignore_ascii_case(wanted)),
                 IssueFilter::Creator(creator) => creator.0.eq_ignore_ascii_case(&issue.author.0),
             })
+            .collect();
+        let blockers = open
+            .iter()
             .filter_map(|issue| {
                 let mut blockers = state
                     .blocked_by
@@ -1710,7 +1763,20 @@ impl BlockersListing for FakeTracker {
                 }
                 Some((issue.number.clone(), blockers))
             })
-            .collect())
+            .collect();
+        let setters = match filter {
+            IssueFilter::Label(label) => open
+                .iter()
+                .filter(|issue| !state.hidden_setters.contains(&issue.number))
+                .map(|issue| {
+                    let mut setters = LabelSetters::default();
+                    setters.insert(label, state.label_setter(issue, label));
+                    (issue.number.clone(), setters)
+                })
+                .collect(),
+            IssueFilter::Creator(_) => BTreeMap::new(),
+        };
+        Ok(OpenIssues { blockers, setters })
     }
 }
 

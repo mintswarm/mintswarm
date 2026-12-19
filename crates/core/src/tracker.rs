@@ -14,7 +14,7 @@ use mintswarm_domain::ids::RevId;
 use mintswarm_domain::retry::{Exhausted, Failure};
 use mintswarm_domain::tracker::TrackerBase;
 use mintswarm_github::{
-    CheckRunContent, CheckRunState, IssueBlockers, IssueFilter, IssueList, IssueQuery, PullSummary,
+    CheckRunContent, CheckRunState, IssueFilter, IssueList, IssueQuery, OpenIssues, PullSummary,
 };
 
 /// What kind of failure a tracker read ended in, as a caller that reads the tracker on the
@@ -102,16 +102,18 @@ pub trait Listing: Send + Sync {
 }
 
 /// Lists the blockers of a repository's open issues, many issues a request: what a [`Listing`]'s
-/// entries only count.
+/// entries only count. The same read gives who set the label the issues are listed by.
 pub trait BlockersListing: Listing {
-    /// The blockers of the open issues `filter` names, each with its repository and state. An
+    /// The blockers of the open issues `filter` names, each with its repository and state, and
+    /// who set the filter's label. An
     /// issue or a blocker the tracker does not show is missing from the reply, so a caller
     /// checks each list against its listing entry's
-    /// [`blocked_by`](mintswarm_domain::tracker::Issue::blocked_by).
+    /// [`blocked_by`](mintswarm_domain::tracker::Issue::blocked_by). An issue whose label's
+    /// setter the reply does not show is missing from [`OpenIssues::setters`]: it was not read.
     fn list_issue_blockers(
         &self,
         filter: &IssueFilter,
-    ) -> impl Future<Output = Result<IssueBlockers, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<OpenIssues, Self::Error>> + Send;
 }
 
 /// Posts a check run on a commit as the tracker's App: the keeper's skipped poster writes

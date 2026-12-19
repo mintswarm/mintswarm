@@ -30,9 +30,9 @@ use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError,
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
-    CommentReads, Comments, Cursor, Dependency, Fields, IssueType, Issues, Links, Login,
-    MergeOutcome, Merged, Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers,
-    ReviewApprovals, ReviewRequests, ReviewThread, Reviews, Statuses, SubItem, ThreadWrites,
+    CommentReads, Comments, Cursor, Dependency, Fields, IssueType, Issues, LabelSetter, Links,
+    Login, MergeOutcome, Merged, Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers,
+    ReviewApprovals, ReviewRequests, ReviewThread, Reviews, SetBy, Statuses, SubItem, ThreadWrites,
 };
 use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
@@ -1005,13 +1005,16 @@ async fn lists_blockers_with_a_token_of_the_reads_client_alone() {
     let reply = r#"{"data":{"repository":{"issues":{
         "pageInfo":{"hasNextPage":false,"endCursor":null},
         "nodes":[{"number":7,"blockedBy":{"nodes":[
-            {"number":9,"state":"OPEN","repository":{"nameWithOwner":"acme/other"}}]}}]}}}}"#;
+            {"number":9,"state":"OPEN","repository":{"nameWithOwner":"acme/other"}}]},
+          "timelineItems":{"pageInfo":{"hasPreviousPage":false,"startCursor":null},"nodes":[
+            {"__typename":"LabeledEvent","label":{"name":"mintswarm"},
+             "actor":{"__typename":"User","login":"zmij"}}]}}]}}}}"#;
     responder.reply(200, reply);
     let (tracker, asked) = recording_tracker(&responder);
     let filter = IssueFilter::Label("mintswarm".into());
-    let blockers = tracker.list_issue_blockers(&filter).await.unwrap();
+    let open = tracker.list_issue_blockers(&filter).await.unwrap();
     assert_eq!(
-        blockers,
+        open.blockers,
         [(
             ISSUE,
             vec![Dependency {
@@ -1022,6 +1025,11 @@ async fn lists_blockers_with_a_token_of_the_reads_client_alone() {
         )]
         .into()
     );
+    let zmij = SetBy::Known(LabelSetter {
+        login: Login("zmij".into()),
+        bot: false,
+    });
+    assert_eq!(open.setters[&ISSUE].get("mintswarm"), Some(&zmij));
     assert_eq!(
         *asked.lock().expect("poisoned"),
         [GitHubReads::permissions()]

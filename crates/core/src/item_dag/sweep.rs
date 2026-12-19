@@ -92,7 +92,7 @@ use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{
-    IssueBlockers, IssueFilter, IssueQuery, IssueState, MAX_PAGES, Meter, PullState, PullSummary,
+    IssueFilter, IssueQuery, IssueState, MAX_PAGES, Meter, OpenIssues, PullState, PullSummary,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -377,7 +377,8 @@ struct Listed {
     complete: bool,
     /// Whether every issue listing answered.
     answered: bool,
-    blockers: IssueBlockers,
+    /// The open issues' blockers, and who set each trusted label on them.
+    open: OpenIssues,
     /// Every open pull request of the tracker repository; none for a project that does not
     /// evaluate.
     pulls: Vec<IssueNumber>,
@@ -407,7 +408,7 @@ async fn list<L: BlockersListing, C: CheckpointStore>(
         issues: BTreeMap::new(),
         complete: true,
         answered: true,
-        blockers: IssueBlockers::new(),
+        open: OpenIssues::default(),
         pulls: Vec::new(),
         date: None,
         clean,
@@ -434,7 +435,7 @@ async fn list<L: BlockersListing, C: CheckpointStore>(
     }
     for filter in filters(&sweep.trust) {
         match sweep.listing.list_issue_blockers(&filter).await {
-            Ok(blockers) => listed.blockers.extend(blockers),
+            Ok(open) => listed.open.merge(open),
             Err(error) => {
                 lines.failed("blockers query", &error);
                 listed.clean = false;
@@ -808,7 +809,7 @@ where
             evaluates: self.sweep.evaluates,
             listed: &listed.issues,
             complete: listed.complete,
-            blockers: &listed.blockers,
+            blockers: &listed.open.blockers,
             rows: &rows,
             updated_since: last_listing(payload).or(listed.since.as_deref()),
         });
