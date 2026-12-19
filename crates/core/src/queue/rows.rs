@@ -10,9 +10,12 @@ use std::time::SystemTime;
 
 use mintswarm_domain::ids::WorkItemId;
 use mintswarm_domain::ids::{
-    AttemptId, ConsoleSessionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
+    AskId, AttemptId, ConsoleSessionId, IdentityId, InteractionId, IssueNumber, JobId, LeaseEpoch,
+    PrNumber, ProjectId, RunId, RunnerId,
 };
+use mintswarm_domain::interaction::InteractionEnding;
 use mintswarm_domain::item_dag::pull::PullPhase;
+use mintswarm_domain::ownership::Client;
 use mintswarm_domain::plane::{HarnessInfo, ProbeSummary, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::priority::{ClassState, Priority, ShareState};
 use mintswarm_domain::scale::Scale;
@@ -28,9 +31,10 @@ use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
+use uuid::Uuid;
 
 use super::postgres::{PgJobQueueError, pg};
-use super::{DirectiveRow, ListedJob, RunRow};
+use super::{DirectiveRow, InteractionOutcome, InteractionRecord, ListedJob, RunRow};
 
 /// The prefix of a plane instance's holder text.
 const PLANE_PREFIX: &str = "plane:";
@@ -186,7 +190,7 @@ pub(super) fn json_text(value: &Value) -> String {
 }
 
 /// A JSON value from its text.
-fn json(text: &str, what: &str) -> Result<Value, PgJobQueueError> {
+pub(super) fn json(text: &str, what: &str) -> Result<Value, PgJobQueueError> {
     serde_json::from_str(text).map_err(|_| out_of_range(format!("{what} is not JSON")))
 }
 
@@ -364,6 +368,75 @@ pub(super) fn listed_job(
         tracker_repository,
         pull_phase: phase.as_deref().map(pull_phase).transpose()?,
     })
+}
+
+/// The interaction record of a row whose columns from `at` on are those of
+/// `sql::interaction_columns!`, with its outcome when it has one; `None` when the row has no
+/// record.
+pub(super) fn interaction(
+    row: &Row,
+    at: usize,
+) -> Result<Option<InteractionRecord>, PgJobQueueError> {
+    let Some(id) = get::<Option<Uuid>>(row, at)? else {
+        return Ok(None);
+    };
+    let kind_name: String = get(row, at + 5)?;
+    let Kind::Interaction(kind) = kind(&kind_name)? else {
+        return Err(out_of_range(format!(
+            "interaction {id} of kind {kind_name:?}"
+        )));
+    };
+    Ok(Some(InteractionRecord {
+        id: InteractionId(id.to_string()),
+        project: ProjectId(get(row, at + 1)?),
+        issue: get::<Option<i64>>(row, at + 2)?
+            .map(|issue| from_bigint(issue, "issue").map(IssueNumber))
+            .transpose()?,
+        repository: get(row, at + 3)?,
+        pull: get::<Option<i64>>(row, at + 4)?
+            .map(|pull| from_bigint(pull, "pull").map(PrNumber))
+            .transpose()?,
+        kind,
+        job: job_id(get(row, at + 6)?),
+        run: get::<Option<Uuid>>(row, at + 7)?.map(|run| RunId(run.to_string())),
+        call_path: get(row, at + 8)?,
+        ask: get::<Option<Uuid>>(row, at + 9)?.map(|ask| AskId(ask.to_string())),
+        question: get(row, at + 10)?,
+        subject: json(&get::<String>(row, at + 11)?, "subject")?,
+        assigned_logins: get(row, at + 12)?,
+        deadline_at: get(row, at + 13)?,
+        opened_at: get(row, at + 14)?,
+        closed_at: get(row, at + 15)?,
+        ended: outcome(row, at + 16)?,
+    }))
+}
+
+/// The outcome columns of `sql::interaction_columns!`, which start at `at`: when the interaction
+/// ended and how, or `None` while it is open.
+fn outcome(
+    row: &Row,
+    at: usize,
+) -> Result<Option<(SystemTime, InteractionOutcome)>, PgJobQueueError> {
+    let Some(ending) = get::<Option<String>>(row, at)? else {
+        return Ok(None);
+    };
+    let client: Option<String> = get(row, at + 6)?;
+    let outcome = InteractionOutcome {
+        ending: InteractionEnding::parse(&ending)
+            .ok_or_else(|| out_of_range(format!("ending {ending:?}")))?,
+        outcome: get(row, at + 1)?,
+        answer: json(&get::<String>(row, at + 2)?, "answer")?,
+        reason: get(row, at + 3)?,
+        identity: get::<Option<String>>(row, at + 4)?.map(IdentityId),
+        login: get(row, at + 5)?,
+        client: client
+            .map(|client| {
+                Client::parse(&client).ok_or_else(|| out_of_range(format!("client {client:?}")))
+            })
+            .transpose()?,
+        source_url: get(row, at + 7)?,
+    };
+    Ok(Some((get(row, at + 8)?, outcome)))
 }
 
 /// The directive row of a row of `sql::DIRECTIVES_OF_PROJECT`, in the project whose tracker

@@ -16,9 +16,11 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::{PgJobQueue, StoredPresence};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
+use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
+use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::plane::{Heartbeat, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{Requirements, RunnerPresence, misfit, seen_within};
@@ -48,6 +50,15 @@ const REVIEW: Retries = Retries {
     max_attempts: 5,
     backoff_seconds: 10,
 };
+
+/// The ending a test's deletions give.
+fn withdrawn() -> EndingRule {
+    EndingRule {
+        ending: DeletionReason::Withdrawn,
+        reason: "the test deletes it".to_owned(),
+        extent: Extent::Run,
+    }
+}
 
 fn pool_on(db: &TestDatabase) -> Pool {
     Pool::builder(Manager::new(db.config().clone(), NoTls))
@@ -779,7 +790,7 @@ async fn assign_candidates_match_the_domain_rules() {
     let mut left: Vec<JobId> = expected.into_keys().collect();
     while let Some(next) = left.pop() {
         assert!(queue.assign_probe(&assign).await.unwrap());
-        queue.delete(vec![next]).await.unwrap();
+        queue.delete(vec![next], withdrawn()).await.unwrap();
     }
     assert!(!queue.assign_probe(&assign).await.unwrap());
 }

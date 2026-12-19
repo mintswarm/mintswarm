@@ -22,6 +22,10 @@
 //! - **One notification.** Every locking transaction sends `NOTIFY msw_jobs` before it commits,
 //!   so listeners wake once the change is visible. An assigner pass that decides nothing, a
 //!   stale `complete` and every call that fails roll back instead, so they wake no one.
+//! - **Records of interactions.** Every interaction job but a `capacity` one has a permanent
+//!   record in `mintswarm.interactions`, written with the job by the one insert, and an outcome in
+//!   `mintswarm.interaction_outcomes`, written by the one deletion (`interactions.rs`), so a record
+//!   has an outcome exactly when its job is gone.
 //! - **Presence without the lock.** The runner presence writes and reads (`presence.rs`) are
 //!   single statements on registered runners' rows that take no lock, since presence is not
 //!   queue state. They stamp
@@ -42,6 +46,7 @@
 //!
 //! [`JobQueue`]: mintswarm_proto::job::queue::JobQueue
 
+mod interactions;
 mod locked;
 mod postgres;
 mod presence;
@@ -61,12 +66,18 @@ mod transaction_test;
 use std::future::Future;
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, ProjectId, RunnerId};
+use mintswarm_domain::ids::{
+    AskId, AttemptId, IdentityId, InteractionId, IssueNumber, JobId, PrNumber, ProjectId, RunId,
+    RunnerId,
+};
+use mintswarm_domain::interaction::InteractionEnding;
 use mintswarm_domain::item_dag::pull::PullPhase;
+use mintswarm_domain::ownership::Client;
 use mintswarm_domain::priority::ShareState;
 use mintswarm_proto::job::queue::{Holder, Job, OfferTake};
-use mintswarm_proto::job::v1::JobKind;
+use mintswarm_proto::job::v1::{InteractionKind, JobKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
+use serde_json::Value;
 
 pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure, pg as tx_error};
 pub use locked::{LockReport, LockWait};
@@ -140,6 +151,103 @@ impl ListedJob {
     /// Whether some job still blocks it.
     pub fn blocked(&self) -> bool {
         !self.blocked_by.is_empty()
+    }
+}
+
+/// The open interaction jobs a [`PgJobQueue::interaction_jobs`] call read, in one snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedInteractions {
+    /// Whether the project exists.
+    pub known: bool,
+    /// The snapshot's Postgres clock, `statement_timestamp()`.
+    pub now: SystemTime,
+    /// The interactions, in no particular order.
+    pub rows: Vec<ListedInteraction>,
+}
+
+/// An open interaction job with its record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedInteraction {
+    /// The job.
+    pub listed: ListedJob,
+    /// Its record; `None` for a `capacity` job, which has none.
+    pub record: Option<InteractionRecord>,
+}
+
+/// The permanent record of an interaction job, which outlives it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InteractionRecord {
+    /// The interaction.
+    pub id: InteractionId,
+    /// Its project.
+    pub project: ProjectId,
+    /// Its work item's number; `None` for one on a pull request alone.
+    pub issue: Option<IssueNumber>,
+    /// The repository of its pull request; set with `pull`.
+    pub repository: Option<String>,
+    /// Its pull request, when it has no work item.
+    pub pull: Option<PrNumber>,
+    /// Its kind.
+    pub kind: InteractionKind,
+    /// Its job, which may be gone.
+    pub job: JobId,
+    /// The run that waits or asked, if any.
+    pub run: Option<RunId>,
+    /// Its call in that run.
+    pub call_path: Option<String>,
+    /// The request it belongs to, which the interactions of one request share.
+    pub ask: Option<AskId>,
+    /// The question's id in that request, for an assumption.
+    pub question: Option<String>,
+    /// What the person is shown, by kind.
+    pub subject: Value,
+    /// The tracker logins it assigns.
+    pub assigned_logins: Vec<String>,
+    /// When its wait ends; `None` for no deadline.
+    pub deadline_at: Option<SystemTime>,
+    /// When it opened.
+    pub opened_at: SystemTime,
+    /// When an assumption could no longer be overruled; `None` while it can, and for every other
+    /// kind.
+    pub closed_at: Option<SystemTime>,
+    /// When and how it ended; `None` while its job is in the queue.
+    pub ended: Option<(SystemTime, InteractionOutcome)>,
+}
+
+/// How an interaction ended.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InteractionOutcome {
+    /// The ending.
+    pub ending: InteractionEnding,
+    /// The kind's or the pipeline's name for what the person chose.
+    pub outcome: Option<String>,
+    /// The answer; JSON null for none.
+    pub answer: Value,
+    /// Why it ended without an answer; always set for `deadline` and `withdrawn`.
+    pub reason: Option<String>,
+    /// Who ended it; `None` when no person did.
+    pub identity: Option<IdentityId>,
+    /// Their tracker login, when linked.
+    pub login: Option<String>,
+    /// Where they did it.
+    pub client: Option<Client>,
+    /// What shows it, such as a comment's URL.
+    pub source_url: Option<String>,
+}
+
+impl InteractionOutcome {
+    /// The outcome with `ending` and nothing else.
+    pub fn of(ending: InteractionEnding) -> Self {
+        Self {
+            ending,
+            outcome: None,
+            answer: Value::Null,
+            reason: None,
+            identity: None,
+            login: None,
+            client: None,
+            source_url: None,
+        }
     }
 }
 

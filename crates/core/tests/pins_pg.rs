@@ -25,7 +25,9 @@ use mintswarm_core::testing::host::FakeHost;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_domain::digest::sha256_hex;
+use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId, WorkItemId};
+use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::projection::QUEUED;
 use mintswarm_domain::queue::{Retries, RetryDecision};
@@ -70,6 +72,15 @@ const PROGRAM_DOWN: &str =
 
 /// The path of the pipeline document the program tests put.
 const PIPELINE: &str = ".mintswarm/pipelines/p.yaml";
+
+/// The ending a test's deletions give.
+fn withdrawn() -> EndingRule {
+    EndingRule {
+        ending: DeletionReason::Withdrawn,
+        reason: "the test deletes it".to_owned(),
+        extent: Extent::Run,
+    }
+}
 
 /// `settings` with the `approval.plan` knob at `mode`.
 fn with_mode(settings: &str, mode: &str) -> String {
@@ -1012,7 +1023,7 @@ async fn pins_go_with_their_work_item() {
     assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS));
     setup
         .queue
-        .delete(jobs[1..].to_vec())
+        .delete(jobs[1..].to_vec(), withdrawn())
         .await
         .expect("the jobs delete");
     assert_eq!(setup.stored(&item).await, (0, 0, 0));

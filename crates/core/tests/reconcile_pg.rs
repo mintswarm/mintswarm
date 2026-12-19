@@ -32,8 +32,10 @@ use mintswarm_core::watch::{
     AdmissionSettings, ITEM_CHANGED_KIND, PULL_CHANGED_KIND, ProjectAdmission, ProjectSenders,
     Senders, TRANSIENT_RETRY_MIN,
 };
+use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, JobId, PrNumber, ProjectId, RevId};
+use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::item_dag::pull::{PullFacts, PullKey, PullRow, PullRowWrite, PullState};
 use mintswarm_domain::item_dag::{
     self, Depth, ItemKey, ItemState, NodeKind, ReplanCause, Surface, TrackerFields,
@@ -60,6 +62,15 @@ const TRUSTED_LABEL: &str = "trusted";
 const MAINTAINER: &str = "zmij";
 const BEE: &str = "mintswarm-dev-bee[bot]";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// The ending a test's deletions give.
+fn withdrawn() -> EndingRule {
+    EndingRule {
+        ending: DeletionReason::Withdrawn,
+        reason: "the test deletes it".to_owned(),
+        extent: Extent::Run,
+    }
+}
 
 fn project() -> ProjectId {
     ProjectId(PROJECT.to_owned())
@@ -311,11 +322,12 @@ impl Fixture {
             Ok(done) => {
                 self.complete(taken.fence, done.clone()).await;
             }
-            Err(_) => self
-                .queue
-                .delete(vec![id])
-                .await
-                .expect("the test store answers"),
+            Err(_) => drop(
+                self.queue
+                    .delete(vec![id], withdrawn())
+                    .await
+                    .expect("the test store answers"),
+            ),
         }
         result
     }
