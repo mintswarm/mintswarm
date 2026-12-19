@@ -2537,3 +2537,41 @@ terms:
     see: ["Control API", "session plugin", "ticket draft"]
     not: ["session MCP"]
     refs: ["docs/architecture/console-mcp.md"]
+
+  - term: "installation token"
+    definition: >-
+      A short-lived GitHub App token minted for one installation of the App, optionally narrowed
+      to some repositories and permissions, with which the App acts as itself.
+    kind: "domain"
+    see: ["user token", "keeper", "bee"]
+    refs: ["crates/github/src/token.rs"]
+    symbols: ["TokenClient", "Permissions"]
+
+  - term: "user token"
+    definition: >-
+      A GitHub App user access token, which acts as a person through the App and can do only
+      what both the person and the App may do; it expires after 8 hours and is refreshed with
+      its refresh token.
+    kind: "domain"
+    see: ["installation token", "envoy", "GitHub link"]
+    refs: ["crates/github/src/user_token.rs", "docs/architecture/authentication.md#github-user-tokens"]
+    symbols: ["UserTokenClient"]
+
+  - term: "decision-write set"
+    definition: >-
+      The permissions the keeper asks for on each write it decides other than a merge: issues
+      and pull requests write, and metadata read; the plane's tracker asks for them together
+      with the reads its write token serves.
+    kind: "project"
+    see: ["keeper", "installation token", "plane permission set"]
+    refs: ["docs/architecture/approvals.md"]
+    symbols: ["Permissions::decision_write"]
+
+  - term: "plane permission set"
+    definition: >-
+      The permissions the keeper's token client in the control plane may mint: the union of the
+      permissions of every client the plane's installation tokens serve, never administration.
+    kind: "project"
+    see: ["keeper", "installation token"]
+    refs: ["docs/architecture/authentication.md"]
+    symbols: ["plane_installation_permissions"]
