@@ -1,0 +1,32 @@
+{
+  "decision": "say whether the migration may run in working hours.",
+  "external_steps": ["Run the migration on the production database."],
+  "change": ["Drafts are kept in a table, one row per author.", "The `store` crate reads and writes them."],
+  "review": "https://github.com/o/r/pull/9#pullrequestreview-70",
+  "links": [{ "label": "Plan", "url": "https://github.com/o/r/issues/7/artifacts/2" }],
+  "landing": {
+    "assessment": {
+      "status": "usable",
+      "band": "Likely safe",
+      "confidence": 88,
+      "reason": "The tests cover each criterion.",
+      "hard_triggers": ["not-revertible"],
+      "doubts": [
+        {
+          "statement": "The migration was not timed on a large table.",
+          "consequence": "It could hold a lock for minutes.",
+          "resolution": "Time it on a copy of the table."
+        },
+        {
+          "statement": "The clean-up job has no metric.",
+          "consequence": "A stopped job would go unnoticed.",
+          "resolution": "Add a counter in a later change."
+        }
+      ]
+    },
+    "floor_usable": true,
+    "floor_hits": [{ "rule": "external-steps", "reasons": ["the plan declares an external step"] }]
+  },
+  "plan_mode": "shadow",
+  "landing_mode": "shadow"
+}
