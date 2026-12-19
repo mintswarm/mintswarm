@@ -16,6 +16,8 @@ Steps 2 and 3 of the landing sequence in the docstring of `.mintswarm/dogfood/la
 
 **Keeper check:** once the plan approval is found, `mintswarm/landing` is set to `in_progress` on the candidate head, titled `Landing: assessing`, also on a run that then waits with exit 3. A post that fails prints `check not posted: …` and the skill goes on.
 
-**Refusals:** `no-plan-approval`, `no-job-dir`, `pr-not-found`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
+**Experimental exemption:** right before the landing floor it holds the diff to the approved plan. When every path of that plan lies in a folder of `pipeline.experimental_folders`, read at the base the plan's approval read (`subject.base.commit` of `outputs/decision.json`, else the diff's base), and a path of the diff does not, it refuses `plan-exemption-lost`: revise the plan to name the outside files, then take it through its review rounds, its floor and the ordinary approval, and run this skill again.
+
+**Refusals:** `no-plan-approval`, `no-job-dir`, `pr-not-found`, `plan-exemption-lost`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 
 Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.

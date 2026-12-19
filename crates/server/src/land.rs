@@ -16,9 +16,10 @@
 //! config loads, and loads
 //! `.mintswarm/config.yaml` at `--base` in the git repository of the working directory, once:
 //! the keeper's slug must be among its `tracker.actions.merge.apps`, and with `--judged` it gives
-//! the policy: `approval.landing` in `judged` mode with its threshold, and the waived floor
-//! rules, waived hard triggers and protected paths of `pipeline.landing`. No config in the
-//! worktree or at the head is read. On both paths the land operation's check guard skips the
+//! the policy: `approval.landing` in `judged` mode with its threshold, the waived floor
+//! rules, waived hard triggers and protected paths of `pipeline.landing`, and the folders of
+//! `pipeline.experimental_folders`, a change wholly inside which takes the experimental
+//! exemption. No config in the worktree or at the head is read. On both paths the land operation's check guard skips the
 //! suites of the merge row's Apps and their runs outside the row's `required_checks`.
 //!
 //! On success it prints, after a judged approval, the lines `approved:` (the review's URL),

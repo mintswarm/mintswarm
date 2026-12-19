@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::vcs::{ChangeKind, DiffOpts, RepoPath, RevRange, TreeMode, Vcs};
+use mintswarm_domain::vcs::{ChangeKind, DiffOpts, RepoPath, RevRange, TreeEntry, TreeMode, Vcs};
 
-use super::super::{DIFF_OPTIONS, GitError, GitStore};
+use super::super::{DIFF_OPTIONS, GitError, GitStore, read_blobs};
 use super::{Fixture, GITLINK, path};
 
 fn ids(commits: &[mintswarm_domain::vcs::CommitInfo]) -> Vec<&RevId> {
@@ -93,6 +93,26 @@ fn parse_range_accepts_only_ids_and_two_dots() {
         store.parse_range(&format!("{a}..{GITLINK}")),
         Err(GitError::NotFound(_))
     ));
+}
+
+#[test]
+fn read_blobs_reads_every_blob_in_order() {
+    let fx = Fixture::new();
+    let store = fx.fetched_store("batch");
+    let entries: Vec<TreeEntry> = store
+        .list_tree(&fx.side)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.mode != 0o160_000)
+        .rev()
+        .collect();
+    let ids: Vec<&RevId> = entries.iter().map(|entry| &entry.blob).collect();
+    let alone: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|entry| store.read_blob(&fx.side, &entry.path).unwrap().unwrap())
+        .collect();
+    assert_eq!(read_blobs(&store, &ids).unwrap(), alone);
+    assert!(read_blobs(&store, &[&RevId(GITLINK.to_owned())]).is_err());
 }
 
 #[test]

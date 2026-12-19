@@ -1,6 +1,6 @@
 //! The keeper's judged approval against the fake tracker: every refusal before the first write,
-//! the order of the writes when every check holds, the dry run, the protected paths, and the
-//! cases of the retired landing check of `.claude/skills/msw-judged-land/preconditions.py`.
+//! the order of the writes when every check holds, the dry run, the protected paths, the
+//! experimental exemption and each way to lose it, and the cases of the retired landing check of `.claude/skills/msw-judged-land/preconditions.py`.
 //!
 //! Each case of that check's selftest (`test_landing` and `test_rename` of
 //! `.claude/skills/msw-judged-land/selftest.py`) is named in [`RETIRED_CASES`] with the test here
@@ -671,7 +671,7 @@ async fn a_passing_pr_is_resolved_approved_steered_and_merged_in_order() {
     );
     assert!(body.contains(&record_url()), "{body}");
     assert!(body.contains("approval.landing (threshold 80)"), "{body}");
-    assert_eq!(body, &steer_body(&sha(), &policy(), &record_url()));
+    assert_eq!(body, &steer_body(&sha(), &policy(), false, &record_url()));
     let FakeWrite::Merge {
         pr, sha: at, token, ..
     } = &writes[3]
@@ -766,7 +766,7 @@ async fn an_earlier_runs_approval_steer_of_the_head_and_bot_comments_do_not_refu
                 504,
                 KEEPER,
                 true,
-                &steer_body(&sha(), &policy(), &record_url()),
+                &steer_body(&sha(), &policy(), false, &record_url()),
                 "2026-11-23T11:00:00Z",
             ),
             comment(505, BEE, true, "Pushed the fix.", "2026-11-23T11:30:00Z"),
@@ -1026,6 +1026,191 @@ async fn a_protected_change_is_refused_with_a_clean_floor_and_no_triggers() {
             .contains(".claude/skills/msw-judged-land/preconditions.py"),
         "{refusals:?}"
     );
+}
+
+/// The policy of the fixture with the experimental folder `lab`.
+fn lab_policy() -> Policy {
+    Policy {
+        experimental_folders: vec!["lab".to_owned()],
+        ..policy()
+    }
+}
+
+/// A pull request wholly in the experimental folder `lab`, one file renamed inside it, with a
+/// record changed by `edit`.
+fn experimental(edit: impl FnOnce(&mut Value)) -> Spec {
+    Spec {
+        files: vec![
+            changed("lab/a.rs", None),
+            changed("lab/b/c.rs", Some("lab/c.rs")),
+        ],
+        policy: lab_policy(),
+        ..with_record(edit)
+    }
+}
+
+/// A record only the exemption passes: confidence 10, an unwaived hard trigger, and hits on the
+/// floor rules the exemption ignores.
+fn low(record: &mut Value) {
+    record["layers"]["judgement"]["confidence"] = json!(10);
+    record["layers"]["judgement"]["hard_triggers"] = json!(["weakens-safeguard"]);
+    record["layers"]["floor"]["rules"] = rules(&["size", "footprint"]);
+}
+
+/// The reasons [`low`] refuses for without the exemption.
+const LOW: [Reason; 3] = [Reason::LowConfidence, Reason::HardTrigger, Reason::FloorHit];
+
+#[tokio::test]
+async fn an_experimental_pr_lands_whatever_the_judgement_and_the_other_floor_rules_say() {
+    type Edit = fn(&mut Value);
+    let edits: [(&str, Edit); 5] = [
+        ("a low score, a trigger and two hits", low),
+        ("confidence 10", |record| {
+            record["layers"]["judgement"]["confidence"] = json!(10);
+        }),
+        ("an unusable judgement", |record| {
+            record["layers"]["judgement"]["status"] = json!("unusable");
+            record["layers"]["judgement"]["confidence"] = Value::Null;
+        }),
+        ("a weakens-safeguard trigger", |record| {
+            record["layers"]["judgement"]["hard_triggers"] = json!(["weakens-safeguard"]);
+        }),
+        ("the diff rules not evaluated", |record| {
+            let floor = &mut record["layers"]["floor"];
+            floor["not_evaluated"] = json!(["undeclared-files", "size"]);
+            let kept = ["footprint", "checks", "review", "steers", "review-requests"];
+            let mut kept_rules = rules(&["footprint"]);
+            kept_rules
+                .as_array_mut()
+                .unwrap()
+                .retain(|rule| kept.contains(&rule["rule"].as_str().unwrap()));
+            floor["rules"] = kept_rules;
+        }),
+    ];
+    for (name, edit) in edits {
+        let (result, fake) = run_spec(&experimental(edit)).await;
+        let report = result.unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(
+            matches!(report.outcome, Outcome::Merged(_)),
+            "{name}: {:?}",
+            report.outcome
+        );
+        let approval = report.approval.expect("the approval is reported");
+        assert_eq!(approval.review.author, login(KEEPER), "{name}");
+        assert_eq!(approval.review.state, "APPROVED", "{name}");
+        let bodies: Vec<String> = fake
+            .writes()
+            .into_iter()
+            .filter_map(|write| match write {
+                FakeWrite::ApproveReview { body, .. } | FakeWrite::PostComment { body, .. } => {
+                    Some(body)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bodies.len(), 2, "{name}: {bodies:?}");
+        for body in bodies {
+            assert!(body.contains("experimental exemption"), "{name}: {body}");
+            assert!(body.contains(&record_url()), "{name}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pr_that_is_not_wholly_experimental_gets_no_exemption() {
+    let inside = changed("lab/a.rs", None);
+    let cases = [
+        (
+            "one file outside",
+            vec![inside.clone(), changed("crates/runner/src/lib.rs", None)],
+        ),
+        (
+            "a rename out of the folder",
+            vec![
+                inside.clone(),
+                changed("crates/runner/src/a.rs", Some("lab/a2.rs")),
+            ],
+        ),
+        (
+            "a rename into the folder",
+            vec![inside, changed("lab/b.rs", Some("crates/runner/src/b.rs"))],
+        ),
+        ("a shared prefix", vec![changed("lab2/a.rs", None)]),
+        ("another case", vec![changed("Lab/a.rs", None)]),
+    ];
+    for (name, files) in cases {
+        let spec = Spec {
+            files,
+            ..experimental(low)
+        };
+        refuses(name, &spec, &LOW).await;
+    }
+    let unlisted = Spec {
+        policy: policy(),
+        ..experimental(low)
+    };
+    refuses("no listed folder", &unlisted, &LOW).await;
+    let empty = Spec {
+        files: Vec::new(),
+        ..experimental(low)
+    };
+    let mut want = LOW.to_vec();
+    want.push(Reason::NoChanges);
+    refuses("no changed file", &empty, &want).await;
+}
+
+#[tokio::test]
+async fn an_experimental_pr_still_answers_to_everything_else() {
+    for rule in ["checks", "review", "steers", "review-requests"] {
+        let hit = experimental(|record| record["layers"]["floor"]["rules"] = rules(&[rule]));
+        refuses(&format!("a {rule} hit"), &hit, &[Reason::FloorHit]).await;
+        let skipped =
+            experimental(|record| record["layers"]["floor"]["not_evaluated"] = json!([rule]));
+        refuses(
+            &format!("{rule} not evaluated"),
+            &skipped,
+            &[Reason::FloorFailed],
+        )
+        .await;
+        let missing = experimental(|record| {
+            record["layers"]["floor"]["rules"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|row| row["rule"] != json!(rule));
+        });
+        refuses(
+            &format!("{rule} without a result"),
+            &missing,
+            &[Reason::FloorFailed],
+        )
+        .await;
+    }
+    let unusable = experimental(|record| record["layers"]["floor"]["status"] = json!("unusable"));
+    refuses("an unusable floor layer", &unusable, &[Reason::FloorFailed]).await;
+    let head = experimental(|record| {
+        record["subject"]["head"]["commit"] = json!("c".repeat(40));
+    });
+    refuses("another head", &head, &[Reason::RecordHead]).await;
+    let mut failed = experimental(low);
+    failed.runs[1].conclusion = Some("failure".to_owned());
+    refuses("a failed CI run", &failed, &[Reason::RunNotSucceeded]).await;
+    let held = Spec {
+        comments: vec![comment(501, "zmij", false, "hold", "2026-11-23T11:00:00Z")],
+        ..experimental(low)
+    };
+    refuses("a person's comment", &held, &[Reason::SteerOnJudgedPr]).await;
+    let mut protected = experimental(low);
+    protected
+        .policy
+        .protected_paths
+        .push("lab/key/**".to_owned());
+    protected.files.push(changed("lab/key/a", None));
+    refuses(
+        "a protected file in a listed folder",
+        &protected,
+        &[Reason::ProtectedPath],
+    )
+    .await;
 }
 
 #[tokio::test]
