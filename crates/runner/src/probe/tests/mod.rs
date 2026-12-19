@@ -29,6 +29,16 @@ use crate::exec::store::{OutboxMode, Store, SystemClock};
 const SIGNED_IN: &str =
     r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "x"}"#;
 
+/// Runs the new stand-in `file` once, outside any probe's timeout: a host may check a new
+/// executable at its first run, which can take seconds on a loaded machine.
+fn warm(file: &std::path::Path) {
+    let _ = std::process::Command::new(file)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 /// A directory of stand-in CLIs, put before `/bin` and `/usr/bin` on the `PATH`, and a home.
 struct World {
     tmp: TempDir,
@@ -51,6 +61,7 @@ impl World {
         let file = self.tmp.path().join("bin").join(name);
         std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        warm(&file);
     }
 
     /// The stand-in `claude` of the recording: its version, and a signed-in subscription.

@@ -31,6 +31,16 @@ const OTHERS: [&str; 9] = [
     "toolchain.xcode",
 ];
 
+/// Runs the new stand-in `file` once, outside any probe's timeout: a host may check a new
+/// executable at its first run, which can take seconds on a loaded machine.
+fn warm(file: &std::path::Path) {
+    let _ = std::process::Command::new(file)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 /// A joined runner directory, a directory of stand-ins and a home.
 struct World {
     tmp: TempDir,
@@ -63,6 +73,7 @@ impl World {
         let file = self.path("bin").join(name);
         std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        warm(&file);
     }
 
     /// The binary in the runner directory, with only `PATH` (the stand-ins, then `/bin`) and
