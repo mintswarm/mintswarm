@@ -2527,3 +2527,13 @@ terms:
     kind: "project"
     see: ["ticket draft", "plane time", "fence"]
     refs: ["docs/architecture/control-api.md#intake"]
+
+  - term: "console MCP"
+    definition: >-
+      The MCP server, @mintswarm/console-mcp, through which a person's own agent session reads
+      and directs the factory and drafts and files tickets. Its tools call the Control API and
+      the watch at the plane's address, and it reads no database or tracker of its own.
+    kind: "project"
+    see: ["Control API", "session plugin", "ticket draft"]
+    not: ["session MCP"]
+    refs: ["docs/architecture/console-mcp.md"]
