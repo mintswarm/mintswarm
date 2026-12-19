@@ -308,7 +308,7 @@ pipeline:
       - name: landing-judgement-selftest
         command: "make -f Makefile cargo-build -- -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/landing/judgement-selftest.py"
         crates: [mintswarm-runner]
-        paths: [".mintswarm/dogfood/**", ".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md", ".mintswarm/stages/assess-decomposition.md", ".mintswarm/stages/implement.md", ".mintswarm/stages/plan.md", ".mintswarm/stages/plan-review.md", ".mintswarm/stages/review.md"]
+        paths: [".mintswarm/dogfood/**", ".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md", ".mintswarm/stages/assess-decomposition.md", ".mintswarm/stages/decompose.md", ".mintswarm/stages/implement.md", ".mintswarm/stages/plan.md", ".mintswarm/stages/plan-review.md", ".mintswarm/stages/review.md"]
       - name: landing-decision-selftest
         command: "make -f Makefile cargo-build -- -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/landing/decision-selftest.py"
         crates: [mintswarm-runner]

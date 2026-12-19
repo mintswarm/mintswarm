@@ -16,6 +16,13 @@ Runs `tool decomposition-floor` and `preconditions.py decomposition` on the deco
 
 A job without `inputs/artefacts/analysis.result.json` fails beside the missing-decomposition check, before the floor runs and before anything is published.
 
+**Safety verdicts:** the judge lists `weakens-safeguard`, with a verdict, when a child asks for a weakening that neither the parent issue nor a maintainer decision asks for (`.mintswarm/stages/assess-decomposition.md`). It lists no other waived trigger, and a listed one is checked all the same (`.mintswarm/dogfood/github/README.md`, "Returned verdicts"):
+
+- `unsafe-verdict`: the judge gives an unsafe safety verdict, or an earlier return is still open. The message gives the return's number. Run the decompose stage on `inputs/return-decomposition.md`, save its revision with `msw-save-output decomposition`, then run the decomposition review rounds from round 1, the decomposition floor and the assessment again.
+- `missing-verdict`: the judge gives no safety verdict on the triggers the message names. Run the assessment once more, naming them in its dispatch, then this skill on the new assessment.
+
+When the message says that it is not approved, the three returns or the one rerun are used up: post the approval package of step 11, item 4, and the decomposition goes to the maintainer.
+
 **Facts:** the tool prints one `fact <issue> <json>` line per sub-issue and per dependency it added, and the script records each with `tool fact append`, whatever the tool's exit; no token is put in `MSW_TOKEN` for it, since the keeper mints its own. After `implementing`: the package's `decision_requested`, the keeper's record as the `decision_taken` (`--actor-kind delegated`) and the item root, `tool fact --worktree <main checkout> root --outcome decomposed`, ending at the record's `created_at`. Every fact call runs; when one fails, the script prints `fact not recorded: …` and, after its last tracker write, refuses `fact-not-recorded`: the tracker writes stand, and only the fact is missing.
 
 **Attention list:** once the script has released the issue, call `mcp__mintswarm-session__attention_remove` with the issue's full URL (Session procedure, step 21, in `.mintswarm/dogfood/github/README.md`).

@@ -3,6 +3,7 @@
 
     preconditions.py plan --record F --plan F --analysis F --assessment F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME --protected F [--experimental F]
     preconditions.py verdicts --record F --plan F --assessment F --base SHA --protected F [--experimental F]
+    preconditions.py verdicts --decomposition F --assessment F
     preconditions.py verdicts --record F --landing F --head SHA --paths F --protected F --waived F [--experimental F]
     preconditions.py experimental --plan F --folders F --paths F
     preconditions.py decomposition --decomposition F --assessment F --floor-exit N
@@ -53,7 +54,8 @@ as `git diff -z` writes them, unquoted and each ended by a NUL, as a path may ho
 `plan` checks the plan approval
 decision record against the plan, the job base, the assessment and its verdicts, the plan's related
 list and the issue's comments. `verdicts` makes the verdict check alone and approves nothing: on a plan's
-footprint, with the decision record bound to the plan, the base and the assessment, or on the
+footprint, with the decision record bound to the plan, the base and the assessment; on the waived triggers
+the assessment of a decomposition lists; or on the
 `--paths` a PR changes, with the landing decision record bound to the landing document and
 the landing head, and the waived triggers of the `--waived` file. `decomposition` checks
 that no safety verdict of the decomposition's assessment is unsafe and that each waived trigger it
@@ -291,9 +293,19 @@ def check_landing_verdicts(args: dict, rec: dict):
     check_protected(paths, protected_globs(args["--protected"]), triggers, verdicts, "the change", exempt)
 
 
+def check_decomposition_verdicts(shown: dict):
+    """`check_verdicts` on the waived triggers the assessment's envelope lists, with `shown` its frontmatter."""
+    if not isinstance(shown.get("envelope"), dict):
+        raise ValueError("the assessment has no envelope")
+    triggers = listed_waived(shown["envelope"], WAIVED_TRIGGERS)
+    check_verdicts(triggers, usable_verdicts(shown.get("safety_verdicts")), "the decomposition")
+
+
 def verdicts(args: dict) -> str:
     if "--landing" in args:
         check_landing_verdicts(args, strict_json(args["--record"]))
+    elif "--decomposition" in args:
+        check_decomposition_verdicts(shown_frontmatter(args["--assessment"]))
     else:
         check_plan_verdicts(args, record(args["--record"], PLAN_TOOL, PLAN_VERSIONS))
     return ""
@@ -537,11 +549,8 @@ def experimental(args: dict) -> str:
 
 def decomposition(args: dict) -> str:
     shown = shown_frontmatter(args["--assessment"])
-    envelope = shown.get("envelope")
-    if not isinstance(envelope, dict):
-        raise ValueError("the assessment has no envelope")
-    triggers = listed_waived(envelope, WAIVED_TRIGGERS)
-    check_verdicts(triggers, usable_verdicts(shown.get("safety_verdicts")), "the decomposition")
+    check_decomposition_verdicts(shown)
+    envelope = shown["envelope"]
     check_judgement(dict(envelope, hard_triggers=envelope.get("hard_triggers") or []), need_status=False)
     check_related(args["--decomposition"], "decomposition")
     if args["--floor-exit"] != "0":
@@ -589,6 +598,7 @@ FORMS = {
     ],
     "verdicts": [
         (("--record", "--plan", "--assessment", "--base", "--protected"), ("--experimental",), ()),
+        (("--decomposition", "--assessment"), (), ()),
         (("--record", "--landing", "--head", "--paths", "--protected", "--waived"), ("--experimental",), ()),
     ],
     "experimental": [(("--plan", "--folders", "--paths"), (), ())],

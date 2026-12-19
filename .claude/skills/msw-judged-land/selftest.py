@@ -32,7 +32,8 @@ It checks, with no network and no credential:
   while a return is open with nothing new written, a run stopped after each write completed by the
   next script, the one rerun for a missing verdict, and the plan and landing counts kept apart;
   the same three returns and the route to a person when the judge finds only `not-revertible` or
-  `weakens-safeguard` unsafe;
+  `weakens-safeguard` unsafe; and the returns of a decomposition through `judged-decomposition.sh` and
+  `save-output.sh`, with the one rerun for a missing verdict;
 - a changed path that git would quote or that holds U+2028, read as it is; and a plan of a job base
   without `protected_paths`, checked with the work branch's globs, where a malformed config refuses;
 - `package.py band` and `preconditions.py decomposition` on assessments whose envelope is in their
@@ -1013,7 +1014,11 @@ def test_decomposition(tmp: Path):
             ("no verdict key refuses", None, "missing-verdict"),
             ("an unsafe verdict refuses", [verdict("unsafe", trigger)], "unsafe-verdict"),
         ):
-            case(f"the {trigger} trigger with {name}", judged(90, "likely-safe", [trigger], verdicts), refusal)
+            text = judged(90, "likely-safe", [trigger], verdicts)
+            case(f"the {trigger} trigger with {name}", text, refusal)
+            argv = ["verdicts", "--decomposition", str(tmp / "d.md"), "--assessment", str(tmp / "a.md")]
+            with show_with(binary):
+                expect(f"verdicts of a decomposition, the {trigger} trigger with {name}", argv, refusal)
     case("an unsafe verdict refuses before a low confidence",
          judged(79, "needs-review", [], [verdict("unsafe", "credentials")]), "unsafe-verdict")  # fmt: skip
     case("a failed floor refuses", judged(90, "likely-safe", []), "floor-failed", exit_="1")
@@ -4054,6 +4059,72 @@ def test_trigger_returns(tmp: Path):
               and len(returns_kept(case.env, "landing")) == 3, shown(done, log) + str(states))  # fmt: skip
 
 
+def test_decomposition_returns(tmp: Path):
+    """An unsafe decomposition goes back to the decompose stage three times and the fourth time to a person;
+    while a return is open the script refuses; a missing verdict asks for one rerun, and a safe one files."""
+    repo, job, stub = stubbed(tmp)
+    (job / "inputs" / "artefacts").mkdir()
+    write(job / "inputs" / "artefacts", "analysis.result.json", {"status": "complete"})
+    (job / "inputs" / "issue.md").write_text("# x\n")
+    env = {**state_env(tmp)[0], "MSW_RUST_BIN": show_binary(tmp)}
+    skills = repo / ".claude" / "skills"
+    answer = job / "inputs" / "return-decomposition.md"
+    review = repo / ".mintswarm/worktrees/mintswarm-1-x-decomposition-review/.mintswarm/job/inputs/review-round.md"
+    trigger = "weakens-safeguard"
+
+    def save(n: int) -> tuple:
+        document = write(tmp, "decomposition.md", decomposition_text(related=[]) + f"\nRevision {n}.\n")
+        command = f'bash "{skills}/msw-save-output/save-output.sh" decomposition 1 x "{document}"'
+        return stub_run(command, stub, tmp, **env)
+
+    def judged(body: str, *verdicts) -> tuple:
+        text = judged_document("assessment", list(verdicts), triggers=(trigger,), body=body)
+        document = write(tmp, "judged.md", text)
+        command = f'bash "{skills}/msw-judged-decomposition/judged-decomposition.sh" 1 x "{document}"'
+        return stub_run(command, stub, tmp, **env)
+
+    def filed(log: str) -> bool:
+        return "file-tickets " in log or "comment 1" in log or bool(person_writes(log, stub))
+
+    safe, unsafe = verdict("safe", trigger), verdict("unsafe", trigger)
+    for n in (1, 2, 3):
+        save(n)
+        check(f"a changed decomposition leaves no return open before judgement {n}", not answer.exists())
+        review.parent.mkdir(parents=True, exist_ok=True)
+        review.write_text("Round: 2\n")
+        done, log = judged(f"Unsafe {n}.", unsafe)
+        check(f"decomposition return {n} goes to the decompose stage and to no person",
+              returned(done, n) and log == f"pipeline-state 1 Decomposition returned, unsafe verdict {n} of 3\n"
+              and returns_kept(env, "decomposition") == [f"decomposition-{k}" for k in range(1, n + 1)]
+              and answer.is_file() and not review.exists(), shown(done, log))  # fmt: skip
+        done, log = judged("Safe.", safe)
+        check(f"the open decomposition return {n} refuses a safe document", returned(done, n) and log == "",
+              shown(done, log))  # fmt: skip
+        save(n)
+        check(f"a decomposition saved unchanged leaves return {n} open", answer.is_file())
+    save(4)
+    done, log = judged("Unsafe 3.", unsafe)
+    check("the assessment of an answered decomposition return is not judged twice",
+          done.returncode == 2 and "run the judge again" in done.stderr and not filed(log), shown(done, log))  # fmt: skip
+    done, log = judged("Unsafe 4.", unsafe)
+    check("the fourth unsafe decomposition verdict is refused, for a person",
+          done.returncode == 1 and refused(done) == "unsafe-verdict" and "goes to a person" in done.stdout
+          and "approval package" in done.stderr and not answer.exists() and not filed(log)
+          and len(returns_kept(env, "decomposition")) == 3, shown(done, log))  # fmt: skip
+    done, log = judged("Missing 1.")
+    check("the first missing decomposition verdict asks for a rerun",
+          refused(done) == "missing-verdict" and "once more" in done.stderr and trigger in done.stderr
+          and not filed(log), shown(done, log))  # fmt: skip
+    done, log = judged("Missing 2.")
+    check("a decomposition verdict missing after the rerun is refused, for a person",
+          refused(done) == "missing-verdict" and "approval package" in done.stderr and not filed(log),
+          shown(done, log))  # fmt: skip
+    done, log = judged("Safe.", safe)
+    check("a decomposition with a safe verdict on the trigger is approved and filed",
+          done.returncode == 0 and "file-tickets " in log and log.endswith("state 1 implementing\n"),
+          shown(done, log))  # fmt: skip
+
+
 def test_landing_return_resumed(tmp: Path):
     """A run that stopped after any write of a landing return is completed by the next script."""
     case = LandingCase(tmp)
@@ -4495,6 +4566,7 @@ def main() -> int:
             test_plan_package_returns,
             test_landing_returns,
             test_trigger_returns,
+            test_decomposition_returns,
             test_landing_return_resumed,
             test_landing_missing_verdict,
             test_landing_odd_names,
