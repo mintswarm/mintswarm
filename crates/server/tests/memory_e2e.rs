@@ -7,13 +7,14 @@
 //! envoy configs and the bee's key in a `file` key store, the checkout root `r/` the session MCP
 //! and `tool job-agent` work in, and the fake's directory `f/`. Postgres comes from the pg
 //! harness. Every child runs in its own process group with a cleared environment, so no
-//! `~/.config/mintswarm` and no GitHub host is ever reached; a watchdog child ends those groups
-//! and removes the base even when the test is killed.
+//! `~/.config/mintswarm` and no GitHub host is ever reached; a watchdog child ends those groups,
+//! and the recorded daemon's own group, and removes the base even when the test is killed.
 //!
 //! The run: `serve` with the development runner, `runner_start` and `project_facts` through the
 //! session MCP, a bind that fails because the store branch is missing, `project setup memories`,
 //! one memory seeded on the store branch, the bind, a later memory on the branch, `save_memory`
-//! and `recall` at the pin through the job MCP, and `--remove`.
+//! and `recall` at the pin through the job MCP, `--remove`, and a second session MCP, which finds
+//! the first one's daemon running and stops it.
 //!
 //! It needs the runner built and the bundled `build/mcp/{session-mcp,job-mcp}/index.mjs`, which
 //! the `rust-test-memory-e2e` gate builds first, and `node`, `git` and `openssl` on `PATH`.
@@ -58,9 +59,8 @@ const JOB: &str = "e2e";
 const MAX_SOCKET_PATH: usize = 103;
 /// The longest any single wait takes, a process start, a call or a run.
 const BOUND: Duration = Duration::from_secs(90);
-/// How long a child gets to exit on its own once its stdin is closed: the session MCP stops its
-/// daemon first, within its own 15-second stop timeout.
-const STDIN_GRACE: Duration = Duration::from_secs(20);
+/// How long a child gets to exit on its own once its stdin is closed.
+const STDIN_GRACE: Duration = Duration::from_secs(5);
 /// How long a child gets after SIGTERM before SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(5);
 /// The query every memory of the test matches.
@@ -95,7 +95,9 @@ Save what you learn and recall what was learnt.
 
 /// The watchdog's script: `$1` is the base directory. It waits for end of file on its stdin, which
 /// comes when the test process ends, normally or killed, then ends every process group listed in
-/// `$1/groups`, with SIGTERM and then SIGKILL, and removes the base.
+/// `$1/groups`, with SIGTERM and then SIGKILL, and removes the base. The session MCP's daemon leads
+/// a group of its own that is not listed: its pid is read from the session MCP's record, which
+/// `runner_stop` removes.
 const WATCHDOG: &str = r#"
 cat >/dev/null
 groups="$1/groups"
@@ -104,6 +106,14 @@ if [ -f "$groups" ]; then
         case $g in ''|*[!0-9]*) continue ;; esac
         kill -TERM "-$g" 2>/dev/null
     done < "$groups"
+    record="$1/r/build/session-mcp/runner.json"
+    if [ -f "$record" ]; then
+        daemon=$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$record")
+        if [ -n "$daemon" ]; then
+            kill -TERM "-$daemon" 2>/dev/null
+            printf '%s\n' "$daemon" >> "$groups"
+        fi
+    fi
     sleep 2
     while IFS= read -r g; do
         case $g in ''|*[!0-9]*) continue ;; esac
@@ -155,6 +165,23 @@ fn signal_group(signal: &str, group: u32) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+/// Whether the process `pid` exists.
+fn exists(pid: u64) -> bool {
+    Command::new(SHELL)
+        .args(["-c", "kill -0 \"$1\" 2>/dev/null", "msw-memory-e2e-exists"])
+        .arg(pid.to_string())
+        .stdin(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The pid the session MCP's record at `path` names.
+fn recorded_pid(path: &Path) -> u64 {
+    let text = std::fs::read_to_string(path).expect("the daemon's record exists");
+    let record: Value = serde_json::from_str(&text).expect("the record is JSON");
+    record["pid"].as_u64().expect("the record names a pid")
 }
 
 /// Waits at most `within` for `child` to exit.
@@ -287,7 +314,7 @@ impl Drop for Proc {
                 let _ = self.child.wait();
             }
         }
-        // Whatever the child left in its group, such as the session MCP's daemon, goes too.
+        // Whatever the child left in its group goes too.
         signal_group("KILL", group);
         if let Some(thread) = self.stderr.thread.take() {
             let _ = thread.join();
@@ -883,11 +910,12 @@ projects:
         .trim()
         .to_owned();
 
-    // The runner config.
+    // The runner config. No harness is enabled, so the daemon runs no real CLI.
     std::fs::write(
         runner_dir.join("runner.yaml"),
         format!(
             "plane_address: \"{plane}\"
+harnesses: {{}}
 github:
   api: \"{api}\"
   git: \"{git}\"
@@ -1079,8 +1107,29 @@ github_retry:
     assert!(!agent_path.exists(), "the rendered agent is gone");
     assert!(!record.exists(), "the job's binding is gone");
 
-    // The children end, in order: the job MCP, the session MCP with its daemon, then serve.
+    // The daemon outlives the session MCP that started it, and the next one stops it.
+    let daemon_record = root.join("build").join("session-mcp").join("runner.json");
+    let daemon = recorded_pid(&daemon_record);
     drop(job);
+    drop(session);
+    let mut session = Mcp::start(
+        "second session MCP",
+        environment_of(
+            Command::new("node").arg(&session_bundle).current_dir(&root),
+            &home,
+            &[],
+        ),
+        &base,
+    );
+    let (status, failed) = session.call("runner_status", &json!({}));
+    assert!(!failed, "runner_status: {status}");
+    assert_eq!(recorded_pid(&daemon_record), daemon, "the same daemon runs");
+    assert!(exists(daemon), "the daemon survived the first session MCP");
+    let (stopped, failed) = session.call("runner_stop", &json!({}));
+    assert!(!failed, "runner_stop: {stopped}");
+    assert!(!exists(daemon), "the daemon has gone");
+    // So the watchdog finds no record, and signals no process for it.
+    assert!(!daemon_record.exists(), "the stop removed the record");
     drop(session);
     drop(serve);
     drop(fake);

@@ -32,7 +32,9 @@
 //! that is not a job id and a release with no `result` are `INVALID_ARGUMENT` with
 //! `REQUEST_INVALID`, the field in its metadata. A store that cannot be reached, or a lock wait
 //! that ran out, is `UNAVAILABLE` with `DATABASE_UNAVAILABLE`, and the client retries with the
-//! same `request_id`; any other store error is `INTERNAL` with `DATABASE_FAILED`.
+//! same `request_id`; any other store error is `INTERNAL` with `DATABASE_FAILED`. The locked
+//! transaction, the replay's decoding, the identity and client fields and the error mapping are
+//! the rules every Control API write shares, in `api_write.rs`.
 
 use std::time::{Duration, SystemTime};
 
@@ -46,21 +48,20 @@ use mintswarm_proto::job::queue::{
 };
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use prost::Message;
-use tonic::metadata::MetadataMap;
 use tonic::{Code, Request, Response, Status};
 
+use crate::api_write::{End, client_of, decode, invalid_request, locked, uuid_field, write_error};
 use crate::executor::Timings;
 use crate::observe::{directive_resource, error, job_key, timestamp};
-use crate::queue::{ActionKey, DirectiveRow, LockedTx, PgJobQueue, PgJobQueueError};
+use crate::queue::{ActionKey, DirectiveRow, PgJobQueue, PgJobQueueError};
+
+pub use crate::api_write::CLIENT_HEADER;
 
 /// The full method name of `AcknowledgeDirective`, as an action record's `rpc`.
 pub const ACKNOWLEDGE_RPC: &str = "/mintswarm.control.v1.ControlService/AcknowledgeDirective";
 
 /// The full method name of `ReleaseDirective`, as an action record's `rpc`.
 pub const RELEASE_RPC: &str = "/mintswarm.control.v1.ControlService/ReleaseDirective";
-
-/// The metadata key a client names itself by, recorded as an action record's `client`.
-pub const CLIENT_HEADER: &str = "x-mintswarm-client";
 
 /// The lease a console session's take grants and a renewal extends: the plane executor's lease,
 /// [`Timings::default`]'s 60 s, the one source `serve` gives the service.
@@ -81,24 +82,6 @@ pub struct ControlService {
     retries: RetrySettings,
     lease: Duration,
     git: GitHost,
-}
-
-/// How a write's transaction ends, with its answer.
-enum End<T> {
-    /// Committed: the write and its action record.
-    Commit(T),
-    /// Rolled back: a replay, a repeat or a refusal, which writes nothing.
-    Rollback(T),
-}
-
-/// `INVALID_ARGUMENT` with `REQUEST_INVALID`, naming `field`.
-fn invalid_request(field: &str) -> Status {
-    error(
-        Code::InvalidArgument,
-        "REQUEST_INVALID",
-        "a request field is not valid",
-        &[("field", field.to_owned())],
-    )
 }
 
 /// The refusal of an acknowledgement of `job`.
@@ -123,64 +106,12 @@ fn refused(refusal: OfferRefusal, job: &str) -> Status {
     error(code, reason, message, &[("job", job.to_owned())])
 }
 
-/// A store error: `UNAVAILABLE` when no connection could be had, the connection closed or the
-/// lock wait ran out, so the call may be retried as it is; `INTERNAL` for any other.
-fn write_error(failure: PgJobQueueError) -> Status {
-    let retryable = failure.is_retryable()
-        || match &failure {
-            PgJobQueueError::Pool(_) => true,
-            PgJobQueueError::Postgres(error) => error.is_closed(),
-            _ => false,
-        };
-    tracing::warn!(error = %failure, "a control write failed");
-    if retryable {
-        error(
-            Code::Unavailable,
-            "DATABASE_UNAVAILABLE",
-            "the database is unreachable",
-            &[],
-        )
-    } else {
-        failed()
-    }
-}
-
-/// `INTERNAL` with `DATABASE_FAILED`.
-fn failed() -> Status {
-    error(Code::Internal, "DATABASE_FAILED", "the write failed", &[])
-}
-
-/// A stored answer decoded as `M`; a row that does not decode is `INTERNAL`.
-fn decode<M: Message + Default>(stored: &[u8]) -> Result<M, Status> {
-    M::decode(stored).map_err(|failure| {
-        tracing::warn!(error = %failure, "a stored answer does not decode");
-        failed()
-    })
-}
-
-/// A UUID field's canonical text, the lower-case hyphenated UUID; any other text is
-/// `REQUEST_INVALID` naming `field`.
-fn uuid_field(text: &str, field: &str) -> Result<String, Status> {
-    uuid::Uuid::parse_str(text)
-        .map(|id| id.hyphenated().to_string())
-        .map_err(|_| invalid_request(field))
-}
-
 /// The job a request names and its key: the canonical decimal of a `bigint`; any other text is
 /// `REQUEST_INVALID` naming `job`.
 fn job_field(text: &str) -> Result<(JobId, i64), Status> {
     job_key(text)
         .map(|key| (JobId(text.to_owned()), key))
         .ok_or_else(|| invalid_request("job"))
-}
-
-/// The client the call names in [`CLIENT_HEADER`]; `None` when it names none.
-fn client_of(metadata: &MetadataMap) -> Option<String> {
-    metadata
-        .get(CLIENT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|client| !client.is_empty())
-        .map(str::to_owned)
 }
 
 /// The `model` the job of `row` requires; `None` when it names none.
@@ -207,34 +138,16 @@ impl ControlService {
         state: pb::DirectiveState,
         now: SystemTime,
     ) -> pb::Directive {
-        directive_resource(row, state, 0, model_of(row), &self.retries, &self.git, now)
-    }
-
-    /// Runs `body` in one locked transaction and ends it as the body says: committed with the
-    /// effect and its action record, or rolled back. A store error rolls back.
-    async fn locked<T>(
-        &self,
-        body: impl AsyncFnOnce(&LockedTx) -> Result<End<Result<T, Status>>, PgJobQueueError>,
-    ) -> Result<T, Status> {
-        let tx = self.queue.begin_locked().await.map_err(write_error)?;
-        match body(&tx).await {
-            Ok(End::Commit(answer)) => {
-                tx.finish(Ok::<(), PgJobQueueError>(()))
-                    .await
-                    .map_err(write_error)?;
-                answer
-            }
-            Ok(End::Rollback(answer)) => {
-                tx.rollback()
-                    .await
-                    .map_err(|failure| write_error(failure.into()))?;
-                answer
-            }
-            Err(failure) => {
-                let ended: Result<(), PgJobQueueError> = tx.finish(Err(failure)).await;
-                Err(ended.map_or_else(write_error, |()| failed()))
-            }
-        }
+        directive_resource(
+            row,
+            state,
+            0,
+            model_of(row),
+            false,
+            &self.retries,
+            &self.git,
+            now,
+        )
     }
 
     /// `AcknowledgeDirective`: takes the offered job for the session and answers the held
@@ -256,40 +169,39 @@ impl ControlService {
             target: &job.0,
             request_id: &request_id,
         };
-        let directive = self
-            .locked(async |tx| {
-                if let Some(stored) = PgJobQueue::replay_in(tx, &key).await? {
-                    return Ok(End::Rollback(decode::<pb::Directive>(&stored)));
-                }
-                let taken = self
-                    .queue
-                    .take_offered_in(tx, &job, &holder, self.lease, &self.retries)
+        let directive = locked(&self.queue, async |tx| {
+            if let Some(stored) = PgJobQueue::replay_in(tx, &key).await? {
+                return Ok(End::Rollback(decode::<pb::Directive>(&stored)));
+            }
+            let taken = self
+                .queue
+                .take_offered_in(tx, &job, &holder, self.lease, &self.retries)
+                .await?;
+            let held = taken
+                .row
+                .as_ref()
+                .map(|row| self.directive(row, pb::DirectiveState::Held, taken.now));
+            match (taken.take, held) {
+                (OfferTake::Granted(_), Some(directive)) => {
+                    PgJobQueue::record_action_in(
+                        tx,
+                        &key,
+                        client.as_deref(),
+                        &directive.encode_to_vec(),
+                    )
                     .await?;
-                let held = taken
-                    .row
-                    .as_ref()
-                    .map(|row| self.directive(row, pb::DirectiveState::Held, taken.now));
-                match (taken.take, held) {
-                    (OfferTake::Granted(_), Some(directive)) => {
-                        PgJobQueue::record_action_in(
-                            tx,
-                            &key,
-                            client.as_deref(),
-                            &directive.encode_to_vec(),
-                        )
-                        .await?;
-                        Ok(End::Commit(Ok(directive)))
-                    }
-                    (OfferTake::Held(_), Some(directive)) => Ok(End::Rollback(Ok(directive))),
-                    (OfferTake::Refused(refusal), _) => {
-                        Ok(End::Rollback(Err(refused(refusal, &job.0))))
-                    }
-                    (OfferTake::Granted(_) | OfferTake::Held(_), None) => Err(
-                        PgJobQueueError::OutOfRange("a taken job has no directive row".to_owned()),
-                    ),
+                    Ok(End::Commit(Ok(directive)))
                 }
-            })
-            .await?;
+                (OfferTake::Held(_), Some(directive)) => Ok(End::Rollback(Ok(directive))),
+                (OfferTake::Refused(refusal), _) => {
+                    Ok(End::Rollback(Err(refused(refusal, &job.0))))
+                }
+                (OfferTake::Granted(_) | OfferTake::Held(_), None) => Err(
+                    PgJobQueueError::OutOfRange("a taken job has no directive row".to_owned()),
+                ),
+            }
+        })
+        .await?;
         Ok(Response::new(directive))
     }
 
@@ -395,53 +307,47 @@ impl ControlService {
             attempt: AttemptId(request.attempt),
             lease_epoch: LeaseEpoch(request.lease_epoch),
         };
-        let response = self
-            .locked(async |tx| {
-                if let Some(stored) = PgJobQueue::replay_in(tx, &key).await? {
-                    return Ok(End::Rollback(decode::<pb::ReleaseDirectiveResponse>(
-                        &stored,
-                    )));
-                }
-                let failed = PgJobQueue::fail_in(
-                    tx,
-                    &fence,
-                    AttemptFailure::from(outcome),
-                    &serde_json::Value::Null,
-                    |kind| self.retries.for_kind(kind),
-                    Some((job_key, &holder)),
-                )
-                .await?;
-                if failed == Fenced::Stale {
-                    let status = if PgJobQueue::job_exists_in(tx, job_key).await? {
-                        error(
-                            Code::Aborted,
-                            "DIRECTIVE_FENCE_STALE",
-                            "the fence or the holder does not match the job's lease",
-                            &[("job", job.0.clone())],
-                        )
-                    } else {
-                        refused(OfferRefusal::NotFound, &job.0)
-                    };
-                    return Ok(End::Rollback(Err(status)));
-                }
-                let now = PgJobQueue::clock_in(tx).await?;
-                let directive = PgJobQueue::directive_in(tx, job_key)
-                    .await?
-                    .map(|row| self.directive(&row, pb::DirectiveState::Unspecified, now));
-                let response = pb::ReleaseDirectiveResponse {
-                    directive,
-                    granted: Vec::new(),
-                };
-                PgJobQueue::record_action_in(
-                    tx,
-                    &key,
-                    client.as_deref(),
-                    &response.encode_to_vec(),
-                )
-                .await?;
-                Ok(End::Commit(Ok(response)))
-            })
+        let response = locked(&self.queue, async |tx| {
+            if let Some(stored) = PgJobQueue::replay_in(tx, &key).await? {
+                return Ok(End::Rollback(decode::<pb::ReleaseDirectiveResponse>(
+                    &stored,
+                )));
+            }
+            let failed = PgJobQueue::fail_in(
+                tx,
+                &fence,
+                AttemptFailure::from(outcome),
+                &serde_json::Value::Null,
+                |kind| self.retries.for_kind(kind),
+                Some((job_key, &holder)),
+            )
             .await?;
+            if failed == Fenced::Stale {
+                let status = if PgJobQueue::job_exists_in(tx, job_key).await? {
+                    error(
+                        Code::Aborted,
+                        "DIRECTIVE_FENCE_STALE",
+                        "the fence or the holder does not match the job's lease",
+                        &[("job", job.0.clone())],
+                    )
+                } else {
+                    refused(OfferRefusal::NotFound, &job.0)
+                };
+                return Ok(End::Rollback(Err(status)));
+            }
+            let now = PgJobQueue::clock_in(tx).await?;
+            let directive = PgJobQueue::directive_in(tx, job_key)
+                .await?
+                .map(|row| self.directive(&row, pb::DirectiveState::Unspecified, now));
+            let response = pb::ReleaseDirectiveResponse {
+                directive,
+                granted: Vec::new(),
+            };
+            PgJobQueue::record_action_in(tx, &key, client.as_deref(), &response.encode_to_vec())
+                .await?;
+            Ok(End::Commit(Ok(response)))
+        })
+        .await?;
         Ok(Response::new(response))
     }
 }
@@ -474,11 +380,9 @@ impl pb::control_service_server::ControlService for ControlService {
 mod tests {
     use std::time::Duration;
 
-    use tonic::Code;
-    use tonic::metadata::MetadataMap;
     use tonic_types::StatusExt;
 
-    use super::{CLIENT_HEADER, client_of, job_field, renew_after, session_lease, uuid_field};
+    use super::{job_field, renew_after, session_lease};
 
     fn reason(status: &tonic::Status) -> String {
         status
@@ -488,37 +392,12 @@ mod tests {
     }
 
     #[test]
-    fn a_session_and_a_request_id_are_read_as_canonical_uuids() {
-        assert_eq!(
-            uuid_field("0193B6F0-7C3E-7A52-9C1D-2F4E8A6B5C3D", "session").ok(),
-            Some("0193b6f0-7c3e-7a52-9c1d-2f4e8a6b5c3d".to_owned())
-        );
-        for text in ["", "not-a-uuid", "0193b6f0"] {
-            let status = uuid_field(text, "request_id").expect_err("not a UUID");
-            assert_eq!(status.code(), Code::InvalidArgument);
-            assert_eq!(reason(&status), "REQUEST_INVALID");
-            let field = status
-                .get_details_error_info()
-                .and_then(|info| info.metadata.get("field").cloned());
-            assert_eq!(field.as_deref(), Some("request_id"));
-        }
-    }
-
-    #[test]
     fn a_job_is_its_canonical_decimal() {
         assert_eq!(job_field("42").ok().map(|(_, key)| key), Some(42));
         for text in ["", "042", "-1", "x", "99999999999999999999"] {
             let status = job_field(text).expect_err("not a job id");
             assert_eq!(reason(&status), "REQUEST_INVALID", "{text}");
         }
-    }
-
-    #[test]
-    fn the_client_is_the_header_or_none() {
-        let mut metadata = MetadataMap::new();
-        assert_eq!(client_of(&metadata), None);
-        metadata.insert(CLIENT_HEADER, "console-mcp".parse().expect("a value"));
-        assert_eq!(client_of(&metadata).as_deref(), Some("console-mcp"));
     }
 
     #[test]

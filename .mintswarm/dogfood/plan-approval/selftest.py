@@ -259,6 +259,13 @@ Checks:
   empty change lists and an unusable glossary at the base each give their
   one line; with no glossary at the
   base every term is an add; the shadow record lists no glossary changes;
+- decision and an address round: a plan that ends in `## Address round 2`
+  (a count line, a four-column table of two findings and a `### F2`
+  subsection) and the same plan without that section, both with a
+  `## TL;DR`, get equal floor verdicts (`verdict`, `rules` and
+  `not_evaluated`, all clean) and equal decision records (`decision`,
+  `judged_decision` and `reasons`) under `judged`, where both are `auto`,
+  and under `real`;
 - decision unusable input: bad arguments (an empty, a repeated and an
   undefined name in --components among them, the old --assessment-artifact,
   an --assessment-artefact that is a URL or not a positive decimal integer,
@@ -515,6 +522,17 @@ TLDR = (
     "- Approach: one step with files: as declared, documenting the layout.\n"
     "- Left out: no code, no gate and no change to `.mintswarm/config.yaml`.\n"
     "- Maintainer: approval only.\n\n"
+)
+# A trailing address round section, as an artefact address round ends a revised plan.
+ADDRESS_ROUND = (
+    "\n## Address round 2\n\n"
+    "1 fixed, 1 disputed, 0 left\n\n"
+    "| Finding | Severity | Response | Detail |\n"
+    "| --- | --- | --- | --- |\n"
+    "| F1 | major | fixed | The step now names its files. |\n"
+    "| F2 | minor | disputed | The layout page stays where it is; see below. |\n\n"
+    "### F2\n\n"
+    "The issue keeps the page under `docs/architecture/`, so moving it would widen the scope.\n"
 )
 HISTORIC = {
     "plan-9.md": (
@@ -2825,6 +2843,13 @@ DECIDER_PLANS = {
         analysis_document(),
         0,
     ),
+    "tldr": (plan_text(tldr=TLDR), issue_document(), analysis_document(), 0),
+    "address round": (
+        plan_text(tldr=TLDR, tail=plan_tail() + ADDRESS_ROUND),
+        issue_document(),
+        analysis_document(),
+        0,
+    ),
 }
 # The --components value Decider gives floor.py, and decision.py by default, for a plan; "docs" when not listed.
 DECIDER_COMPONENTS = {"two components": "docs,web"}
@@ -4173,6 +4198,32 @@ def check_decision(sb: Sandbox, commits: dict) -> None:
     check_decision_unusable(sb, d)
     check_decision_screen(d)
     check_decision_glossary(d)
+    check_decision_address(d)
+
+
+def check_decision_address(d: Decider) -> None:
+    """A plan ending in an address round section gets the floor verdict and decision of the same plan without it."""
+    for config in ("judged", "real"):
+        name = f"address round at {config}"
+        floors = [json.loads(d.prepare(config, plan)["verdict"]) for plan in ("tldr", "address round")]
+        outcome = [{k: f.get(k) for k in ("verdict", "rules", "not_evaluated")} for f in floors]
+        T.check(
+            f"{name}: the floor verdicts are equal and clean",
+            outcome[0] == outcome[1] and outcome[0]["verdict"] == "clean" and outcome[0]["not_evaluated"] == [],
+            repr(outcome),
+        )
+        records = [d.run(f"{name} {plan}", config=config, plan=plan)[1] for plan in ("tldr", "address round")]
+        decided = [
+            {k: r.get(k) for k in ("decision", "judged_decision", "reasons")} if isinstance(r, dict) else r
+            for r in records
+        ]
+        T.check(f"{name}: the decisions are equal", decided[0] == decided[1], repr(decided))
+        if config == "judged":
+            T.check(
+                f"{name}: both decisions are auto",
+                all(isinstance(r, dict) and r["decision"] == "auto" for r in decided),
+                repr(decided),
+            )
 
 
 def glossary_part(out: str) -> list:

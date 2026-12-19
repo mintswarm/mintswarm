@@ -31,6 +31,7 @@ import type {
   Engine,
   Host,
   On,
+  PromptEvent,
   RenderEvent,
   RenderNode,
   StartEvent,
@@ -114,6 +115,21 @@ export function submitAnswer(raw: unknown): SubmitAnswer {
     return { dropped: String(raw.drop) };
   }
   return { delivered: true };
+}
+
+/**
+ * The origin kinds of a prompt the person wrote: at the terminal, through Remote Control, or in an
+ * SDK host, whose person has no other origin. Every other kind, unknown ones included, is not.
+ */
+const PERSON_ORIGINS: ReadonlySet<unknown> = new Set(["composer", "bridge", "sdk"]);
+
+/** Whether a prompt with this `origin` is the person's own input. */
+function isPersonsInput(origin: unknown): boolean {
+  return (
+    typeof origin === "object" &&
+    origin !== null &&
+    PERSON_ORIGINS.has((origin as { kind?: unknown }).kind)
+  );
 }
 
 /**
@@ -201,7 +217,7 @@ function hostOf($: Engine): Host {
     log: (text) => {
       void orNothing(() => $.ui.log(text));
     },
-    submit: async (text) => submitAnswer(await $.prompt.submit({ text })),
+    submit: async (text) => submitAnswer(await $.prompt.submit({ text, wait: false })),
     hold: (work) => {
       void orNothing(() => $.session.waitUntil(work));
     },
@@ -237,11 +253,13 @@ async function registerTool($: Engine, spec: ToolSpec, full: string): Promise<st
   }
 }
 
-/** `session.start`: a new supervisor for the session, which loads its entry and starts. */
-async function start($: Engine, e: StartEvent): Promise<void> {
+/**
+ * `session.start`: a new supervisor for the session, which loads its entry and starts. It submits
+ * nothing before `returned`, when the hook has returned.
+ */
+async function start($: Engine, e: StartEvent, returned: Promise<void>): Promise<void> {
   // Clears a status pin an older version left; the attention row is drawn by the StatusLine hook.
   void orNothing(() => $.ui.status(undefined));
-  supervisor?.end("reload");
   const [session, ...aliases] = await sessionIds($);
   const repo = await orNothing(() => $.session.repo());
   const root = repo?.root ?? (await $.session.root());
@@ -263,13 +281,17 @@ async function start($: Engine, e: StartEvent): Promise<void> {
     plane,
     env: await orNothing(() => $.env.get("MSW_SESSION_EVENTS")),
   });
+  // Nothing above can fail any more, so a failed start leaves the old supervisor working. Its last
+  // write lands before the new one reads the entry.
+  supervisor?.replace();
+  await supervisor?.settled();
   supervisor = current;
   const refused: string[] = [];
   try {
     await $.command.register({
       name: COMMAND,
       description: DESCRIPTION,
-      argumentHint: "[toasts|prompts on|off]",
+      argumentHint: "[toasts|prompts|directives on|off]",
     });
   } catch (error) {
     refused.push(`/${COMMAND} could not be registered: ${messageOf(error)}`);
@@ -296,7 +318,7 @@ async function start($: Engine, e: StartEvent): Promise<void> {
     }
   }
   // Not awaited: the hook returns first, so a resubmission never waits on the turn it holds.
-  const begun = current.begin().then(async () => {
+  const begun = current.begin(returned).then(async () => {
     for (const message of refused) {
       current.note(message);
     }
@@ -320,6 +342,22 @@ async function restart($: Engine): Promise<void> {
     const [session, ...aliases] = await sessionIds($);
     await current.rekey(session, aliases);
   }
+}
+
+/**
+ * `prompt.submit`: passes every prompt on unchanged, and tells the supervisor of one the person
+ * wrote, once it entered. It submits nothing itself and waits for no submission, since it runs
+ * inside the prompt it would wait on; the supervisor only arms its batch timer.
+ */
+async function prompted(
+  e: PromptEvent,
+  next: (e: PromptEvent) => Promise<unknown>,
+): Promise<unknown> {
+  const result = await next(e);
+  if (isPersonsInput(e.origin) && "delivered" in submitAnswer(result)) {
+    void orNothing(() => supervisor?.personWrote());
+  }
+  return result;
 }
 
 /** `/msw-events`: a status, or a setting change from the person's own input. */
@@ -462,10 +500,18 @@ async function drawStatusLine(
 /** Registers the module's hooks. */
 export function register(on: On): void {
   on("session.start", async ($, e, next) => {
-    await start($, e).catch((error: unknown) => {
+    let leave: () => void = () => undefined;
+    const returned = new Promise<void>((resolve) => {
+      leave = resolve;
+    });
+    await start($, e, returned).catch((error: unknown) => {
       void orNothing(() => $.ui.log(`the session module could not start: ${messageOf(error)}`));
     });
-    return next(e);
+    try {
+      return await next(e);
+    } finally {
+      leave();
+    }
   });
   on("classic.SessionStart", async ($, e, next) => {
     await restart($).catch((error: unknown) => {
@@ -483,6 +529,7 @@ export function register(on: On): void {
     supervisor?.end(e.reason);
     return next(e);
   });
+  on("prompt.submit", (_$, e, next) => prompted(e, next));
   on("command.run", { command: COMMAND }, async ($, e) => ({ text: await run($, e) }));
   on("command.run", { command: ATTENTION }, async ($) => ({ text: await openAttention($) }));
   on("command.run", { command: RELOAD }, ($, e) => Promise.resolve({ text: reloadPlugins($, e) }));

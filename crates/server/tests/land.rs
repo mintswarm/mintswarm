@@ -1522,12 +1522,15 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
         [
             &serde_json::json!({"issues": "read", "metadata": "read"}),
             &serde_json::json!({
-                "checks": "read", "contents": "read", "metadata": "read",
+                "checks": "read", "contents": "read", "issues": "read", "metadata": "read",
                 "pull_requests": "read", "statuses": "read",
             }),
             &serde_json::json!({"pull_requests": "write", "metadata": "read"}),
-            // The steer comment, a decision write, with the decision-write set.
-            &serde_json::json!({"issues": "write", "pull_requests": "write", "metadata": "read"}),
+            // The steer comment, a decision write, with the tracker's write set.
+            &serde_json::json!({
+                "checks": "read", "issues": "write", "metadata": "read",
+                "pull_requests": "write", "statuses": "read",
+            }),
             &serde_json::json!({"contents": "write", "pull_requests": "write", "metadata": "read"}),
             &checks_write_set(),
             &repo_read_set(),
@@ -1599,7 +1602,7 @@ async fn judged_reads_the_policy_at_base_only() {
         repository.dir.path(),
         &REPO_CONFIG
             .replace(
-                "waived_floor_rules: [require-human-paths, require-human-components]",
+                "waived_floor_rules: [require-human-paths, require-human-components, undeclared-files, undeclared-new-files, protected]",
                 "waived_floor_rules: []",
             )
             .replace(

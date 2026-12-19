@@ -15,7 +15,7 @@ import "mintswarm/watch/v1/common.proto";
 // `event` and `action`.
 //
 // Beside them, `attributes` holds the keys below, each set only when its
-// value passes the server's check. These seven are validated against a
+// value passes the server's check. These eight are validated against a
 // closed set or a fixed form, and safe to show. A `check_run` click is a
 // `check_run` `requested_action` or `rerequested`:
 //
@@ -37,7 +37,10 @@ import "mintswarm/watch/v1/common.proto";
 //   the run's name, 1 to 255 printable ASCII bytes;
 // - `action_identifier`, for a `check_run` `requested_action`: one of the
 //   identifiers of the keeper's check-run buttons (`rerun`, `continue`,
-//   `accept`), absent otherwise.
+//   `accept`), absent otherwise;
+// - `comment_url`, for an `issue_comment`, a `pull_request_review` and a
+//   `pull_request_review_comment`: the comment's or review's own web address,
+//   `https://` and 1 to 300 characters of `[A-Za-z0-9./#_?=&%~+-]`.
 message GitHubWebhook {
   // The X-GitHub-Delivery GUID; unique in the store.
   string delivery = 1;
@@ -64,6 +67,19 @@ message GitHubWebhook {
   // `blocked_by_removed`, `blocking_added` or `blocking_removed`. One link
   // gives two deliveries, one per side, naming the same pair.
   IssueDependency dependency = 7;
+  // The account that opened the comment, review, issue or pull request whose
+  // text is `body`, classed as the envelope's `actor` is; unset when there is
+  // no `body` or GitHub names no account, on events stored before the field
+  // existed, and for an issue transferred from another repository, which
+  // GitHub announces as `opened` though its text is not new.
+  //
+  // It does not prove who wrote the present wording: GitHub keeps the account
+  // when another one edits the text. The text is the maintainer's own words
+  // only when `action` is `created`, `submitted` or `opened` and both the
+  // envelope's `actor` and `body_author` are `ACTOR_CLASS_MAINTAINER`. In every
+  // other case, `edited`, `closed` and `reopened` included, its present wording
+  // is unattributed.
+  Actor body_author = 8;
 }
 
 // An issue dependency: the blocked issue and the issue that blocks it.
@@ -82,10 +98,14 @@ message IssueDependency {
   ItemRef blocking = 2;
 }
 
-// A string that a GitHub user wrote: a title, a body, a label name, a branch
-// name or review text. Every such string travels in this type, so a client
-// always knows to treat it as untrusted. Logins and repository names are
-// GitHub-constrained identifiers and travel as plain strings.
+// A string that someone outside the plane wrote, marked so that a client knows
+// to treat it as untrusted, such as a title, a body or review text of a GitHub
+// user, a value of `GitHubWebhook.detail`, or the title and section text of a
+// ticket draft, which a person or a session sends through the Control API. The
+// type marks the fields that use it and says nothing of the others: some names
+// that people write, such as an item's labels or a draft's kind, components
+// and labels, travel as plain strings. Logins and repository names are
+// GitHub-constrained identifiers and travel as plain strings too.
 message UntrustedText {
   // The text, possibly cut short.
   string text = 1;

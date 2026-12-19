@@ -13,7 +13,8 @@
 //! and that the worked example's held resets apply on a person's `do_step` and are dropped on
 //! `accept` and `stop`.
 //!
-//! Through `compile`, the worked example compiles; the four-call construction compiles, its view
+//! Through `compile`, the worked example compiles, keeping the approving outcomes of `approve` and
+//! `approve_pr`; the four-call construction compiles, its view
 //! from the compiled program equals the IR's, and its simulation exits after `m` restarts of B;
 //! the worked example split over two documents in either order, and `verdict-settings.yaml` and
 //! its reordered copy against one settings tree in two key orders, give identical bytes and
@@ -29,10 +30,25 @@
 //! sha256; the program holds the context's resolved settings; a file nothing references stays
 //! out of the manifest; and rewriting a referenced file changes its manifest sha256 and the
 //! program's, while rewriting an unreferenced one changes neither.
+//!
+//! The canonical bytes of the worked example, of the four-call construction and of programs with
+//! an empty parameter value or long floats in their settings read back as equal programs, and
+//! those of a program nested too deeply give a typed error. Where one path expands two call lists,
+//! each frame and each occurrence's place in it is found by its key. For every call of a run that
+//! the loader's walk finds in the worked example, the four-call construction and the fixtures of
+//! two sequences, of chains, of a call of an action in a chain of its own call, and of two calls
+//! with one site that meet at one path, each of its call places, written and read back,
+//! resolves to it, and every occurrence of a call of a defined action holds that action; a call
+//! of an action in a chain of its own call is loaded in full, with the calls of its chains.
+//!
+//! The engine's guard, hold and pass rules agree with the counter simulation on every frame of
+//! the worked example, the four-call construction and a call list whose inner `exceeded` chain
+//! restarts an outer loop, under generated and scripted outcomes, with the frame's state used as
+//! it is and written and read back after every rule.
 
 #![cfg(test)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -40,19 +56,21 @@ use mintswarm_config::{
     PipelinesReadError, parse_yaml, read_definitions, read_load_context, read_packs,
 };
 use mintswarm_domain::artefact::ArtefactKind;
-use mintswarm_domain::digest::sha256_hex;
+use mintswarm_domain::digest::{canonical_json, sha256_hex};
 use mintswarm_domain::pipeline::load::{
-    CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef, FileOrigin,
-    FrontmatterCheck, Ir, KindCheck, LimitLevel, LoadContext, LoadError, LoadErrorCode,
-    LoadFailure, LoadInput, PackInput, Phase, ProgramCall, ProgramFile, Reach, RepositorySettings,
-    ResolvedSettings, RouteSource, Safeguard, Sha256, SourceFile, Target, compile, load,
+    CallPlace, CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef,
+    ExpandedCall, FileOrigin, FrontmatterCheck, Ir, KindCheck, LimitLevel, LoadContext, LoadError,
+    LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, PlaceChain, PlaceStep, PlacedCall,
+    ProgramCall, ProgramFile, ProgramFrameKey, ProgramReadError, Reach, RepositorySettings,
+    ResolvedSettings, RouteSource, Safeguard, Sha256, Slot, SourceFile, Target, compile, load,
+    walked_calls,
 };
 use mintswarm_domain::pipeline::testing::{Ending, EventKind, FrameView, Run, Script, simulate};
 use mintswarm_domain::pipeline::{
     Action, ActionImpl, Actions, Agent, ArtefactRef, CallPath, CallSite, Chain, ChainEntry,
     CheckConclusion, CustomKind, Document, EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import,
     Name, Outcome, PackManifest, PackName, PackWord, ParamDecl, ParamValue, Pipeline, SemVer,
-    SettingRef,
+    SettingRef, StatusKey,
 };
 use mintswarm_domain::records::Mode;
 use serde::de::DeserializeOwned;
@@ -1239,6 +1257,21 @@ fn the_worked_example_compiles() {
 }
 
 #[test]
+fn the_worked_example_keeps_its_approving_outcomes() {
+    let program = compile_worked_example(DEFINITIONS);
+    let approves = |action: &str| -> Vec<String> {
+        let ActionImpl::Human { approves, .. } = &program.actions[&name(action)].impl_ else {
+            panic!("`{action}` is a human action");
+        };
+        approves.iter().map(Outcome::to_string).collect()
+    };
+    assert_eq!(approves("approve"), ["approve"]);
+    assert_eq!(approves("approve_pr"), ["approve"]);
+    assert!(approves("review_cap").is_empty());
+    assert!(approves("external_steps").is_empty());
+}
+
+#[test]
 fn the_worked_example_gives_each_output_its_kind_check() {
     let program = compile_worked_example(DEFINITIONS);
     let template = &program.manifest["@mintswarm/pipeline/templates/merge_triage.md"];
@@ -2216,4 +2249,1668 @@ fn changing_a_referenced_file_changes_the_sha256() {
         "Other notes.\n",
     );
     assert_eq!(compile_dirs(&definitions, &packs).sha256(), last.sha256());
+}
+
+/// Reads `program` back from its canonical bytes and compares it, its bytes and its sha256.
+fn read_back(program: &CompiledProgram) -> CompiledProgram {
+    let bytes = program.canonical_bytes();
+    let read = CompiledProgram::from_canonical_bytes(&bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(read, *program);
+    assert_eq!(read.canonical_bytes(), bytes);
+    assert_eq!(read.sha256(), program.sha256());
+    read
+}
+
+#[test]
+fn compiled_programs_read_back_from_their_canonical_bytes() {
+    read_back(&compile_worked_example(DEFINITIONS));
+    read_back(&compile_fixture("four-call.yaml", FOUR_CALL).unwrap_or_else(|e| panic!("{e:#?}")));
+}
+
+/// A human call whose prompt is one placeholder, given an empty value.
+const EMPTY_PARAMETER: &str = r#"
+version: 1
+actions:
+  ask:
+    impl: { kind: human, who: { action: approve_plan }, prompt: "{$param.extra}" }
+    params: { extra: { type: string } }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: awaiting approval
+    calls: [{ call: ask, params: { extra: "" } }]
+"#;
+
+#[test]
+fn a_program_with_an_empty_parameter_value_reads_back() {
+    let context = LoadContext::default().with_tracker_actions(["approve_plan"]);
+    let program = compile(fixture_input("empty.yaml", EMPTY_PARAMETER), &context)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    read_back(&program);
+}
+
+#[test]
+fn a_float_of_17_digits_in_the_settings_reads_back() {
+    let mut resolved = ResolvedSettings::default();
+    resolved.agent = Some(serde_json::json!([
+        0.30000000000000004,
+        1.2345678901234567e-7,
+        2.2250738585072014e-308,
+        1.7976931348623157e308,
+        89255.07522351744,
+    ]));
+    let context = LoadContext::default().with_resolved_settings(resolved);
+    let program = compile(fixture_input("four-call.yaml", FOUR_CALL), &context)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    read_back(&program);
+}
+
+#[test]
+fn a_program_nested_deeper_than_the_json_reader_allows_gives_a_typed_error() {
+    let nested = |depth: usize| {
+        let chain = (0..depth).fold(
+            serde_json::json!([]),
+            |below, _| serde_json::json!([{ "call": "escalate", "on_status": { "failed": below } }]),
+        );
+        let mut input = fixture_input("nested.yaml", FOUR_CALL);
+        input.project.documents[0].1 = serde_json::json!({
+            "version": 1,
+            "agents": { "w": {} },
+            "actions": { "a": { "impl": { "kind": "agent", "agent": "w" } } },
+            "pipelines": { "p": {
+                "trigger": { "issue": { "type": "Task" } },
+                "state": "implementing",
+                "calls": [{ "call": "a", "after": chain }],
+            } },
+        });
+        compile(input, &LoadContext::default()).unwrap_or_else(|errors| panic!("{errors:#?}"))
+    };
+    read_back(&nested(20));
+    assert!(matches!(
+        CompiledProgram::from_canonical_bytes(&nested(60).canonical_bytes()),
+        Err(ProgramReadError::Json(_))
+    ));
+}
+
+/// Every list of the program `program`, as JSON, that the program writes in an order of its own:
+/// what it lists, and its JSON pointer.
+fn sorted_lists(program: &Value) -> Vec<(&'static str, String)> {
+    let keys = |pointer: &str| -> Vec<String> {
+        let map = program.pointer(pointer).and_then(Value::as_object);
+        map.expect("a mapping")
+            .keys()
+            .map(|key| format!("{pointer}/{}", key.replace('~', "~0").replace('/', "~1")))
+            .collect()
+    };
+    let items = |pointer: &str| -> Vec<String> {
+        let list = program.pointer(pointer).and_then(Value::as_array);
+        (0..list.expect("a list").len())
+            .map(|index| format!("{pointer}/{index}"))
+            .collect()
+    };
+    let mut lists = Vec::new();
+    for frames in keys("/frames") {
+        for frame in items(&frames) {
+            lists.push(("counters", format!("{frame}/counters")));
+        }
+        lists.push(("frames", frames));
+    }
+    for entry in keys("/calls") {
+        let occurrences = format!("{entry}/occurrences");
+        for call in items(&occurrences) {
+            lists.push(("places", format!("{call}/places")));
+        }
+        lists.push(("occurrences", occurrences));
+    }
+    for report in keys("/reports") {
+        lists.push(("states", format!("{report}/states")));
+        lists.push(("dangerously_auto", format!("{report}/dangerously_auto")));
+        let left_out = format!("{report}/left_out");
+        for left in items(&left_out) {
+            lists.push(("reached", format!("{left}/reached")));
+        }
+        lists.push(("left_out", left_out));
+    }
+    lists
+}
+
+#[test]
+fn a_program_with_a_sorted_list_in_another_order_or_with_a_repeat_is_refused() {
+    let auto = "approval: { plan: { mode: dangerously-auto, threshold: 80 } }";
+    let auto = compile(
+        fixture_input("v.yaml", VERDICT_SETTINGS),
+        &verdict_context(auto),
+    )
+    .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let fixture = |text: &str| compile_fixture("f.yaml", text).unwrap_or_else(|e| panic!("{e:#?}"));
+    let programs = [
+        compile_worked_example(DEFINITIONS),
+        fixture(COLLIDING_SEQUENCES),
+        fixture(SHARED_GUARDED_SITE),
+        auto,
+    ];
+    let mut reversed = BTreeSet::new();
+    let mut repeated = BTreeSet::new();
+    for program in &programs {
+        read_back(program);
+        let whole: Value = serde_json::from_slice(&program.canonical_bytes()).unwrap();
+        for (what, pointer) in sorted_lists(&whole) {
+            let length = whole.pointer(&pointer).unwrap().as_array().unwrap().len();
+            let refused = |edit: &dyn Fn(&mut Vec<Value>)| {
+                let mut changed = whole.clone();
+                edit(
+                    changed
+                        .pointer_mut(&pointer)
+                        .unwrap()
+                        .as_array_mut()
+                        .unwrap(),
+                );
+                assert!(
+                    matches!(
+                        CompiledProgram::from_canonical_bytes(&canonical_json(&changed)),
+                        Err(ProgramReadError::NotCanonical)
+                    ),
+                    "{what} at {pointer}"
+                );
+            };
+            // One list of each kind is enough: the worked example has hundreds.
+            if length > 1 && reversed.insert(what) {
+                refused(&|items| items.reverse());
+            }
+            if length > 0 && repeated.insert(what) {
+                refused(&|items| items.push(items[items.len() - 1].clone()));
+            }
+        }
+    }
+    let every = BTreeSet::from([
+        "counters",
+        "dangerously_auto",
+        "frames",
+        "left_out",
+        "occurrences",
+        "places",
+        "reached",
+        "states",
+    ]);
+    assert_eq!(reversed, every);
+    assert_eq!(repeated, every);
+}
+
+/// The place of the call that `steps` lead to from the call-list site `site`, in the first pass.
+fn place(site: &str, steps: Vec<(PlaceChain, usize)>) -> CallPlace {
+    CallPlace {
+        pass: 1,
+        site: name(site),
+        steps: steps
+            .into_iter()
+            .map(|(chain, index)| PlaceStep { chain, index })
+            .collect(),
+    }
+}
+
+/// The call at `place` in the frame `key`, the place written as JSON and read back first.
+fn resolve<'p>(
+    program: &'p CompiledProgram,
+    key: &ProgramFrameKey,
+    place: &CallPlace,
+) -> PlacedCall<'p> {
+    let written = serde_json::to_string(place).unwrap();
+    let read: CallPlace = serde_json::from_str(&written).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(read, *place, "{written}");
+    program
+        .resolve_place(key, &read)
+        .unwrap_or_else(|error| panic!("{written}: {error}"))
+}
+
+fn site_outcome(key: &str) -> PlaceChain {
+    PlaceChain::SiteOutcome(name(key))
+}
+
+fn exceeded(guarded: &str, rounds: usize) -> PlaceChain {
+    PlaceChain::Exceeded {
+        guarded: name(guarded),
+        rounds,
+    }
+}
+
+fn site_after() -> PlaceChain {
+    PlaceChain::SiteAfter {
+        outcome: outcome("done"),
+    }
+}
+
+#[test]
+fn two_call_lists_of_one_path_are_found_by_their_keys() {
+    for (text, hooked) in [
+        (COLLIDING_SEQUENCES, "inner2"),
+        (SHARED_GUARDED_SITE, "inner3"),
+    ] {
+        let program = compile_fixture("two.yaml", text).unwrap_or_else(|e| panic!("{e:#?}"));
+        let root = program.root_frame(&name("p")).unwrap();
+        let outer = resolve(&program, &root, &place("outer", vec![]));
+        let row = resolve(&program, &outer.expands.unwrap(), &place("s", vec![]));
+        let hook = resolve(&program, &root, &place("outer", vec![(site_after(), 0)]));
+        for (call, sequence) in [(row, "inner1"), (hook, hooked)] {
+            let key = call.expands.expect("a sequence call expands to a frame");
+            assert_eq!(key.path, path("p/outer/s"));
+            let frame = program.frame(&key).expect("the frame of the key");
+            assert_eq!(frame.call.as_ref().unwrap().call, name(sequence));
+            let ActionImpl::Sequence { calls } = &program.actions[&name(sequence)].impl_ else {
+                panic!("`{sequence}` is a sequence");
+            };
+            assert_eq!(frame.sites, *calls, "{sequence}");
+        }
+    }
+
+    let program = compile_fixture("shared.yaml", SHARED_GUARDED_SITE)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let ActionImpl::Sequence { calls } = &program.actions[&name("inner1")].impl_ else {
+        panic!("`inner1` is a sequence");
+    };
+    let (at, outside) = (path("p/outer/s/y"), LimitLevel::Outside);
+    let shared = program
+        .occurrence(&at, &calls[1], Reach::Ordinary, outside)
+        .expect("the shared site's occurrence");
+    assert!(
+        program
+            .occurrence(&at, &calls[1], Reach::Exceeded, outside)
+            .is_none()
+    );
+    assert!(
+        program
+            .occurrence(&at, &calls[1], Reach::Ordinary, LimitLevel::Chain)
+            .is_none()
+    );
+    assert!(
+        program
+            .occurrence(&at, &calls[0], Reach::Ordinary, outside)
+            .is_none()
+    );
+    assert_eq!(shared.place_in(None), None);
+    let held: BTreeMap<&str, (usize, &str)> = shared
+        .places
+        .iter()
+        .map(|listed| {
+            let key = listed.frame.as_ref().unwrap();
+            let place = shared.place_in(Some(key)).expect("its place in the frame");
+            assert_eq!(place, listed);
+            let state = place.state.unwrap().state().as_str();
+            let called = key.call.as_ref().unwrap().call.as_str();
+            (called, (place.guards[0].counter, state))
+        })
+        .collect();
+    assert_eq!(
+        held,
+        BTreeMap::from([
+            ("inner1", (0, "implementing")),
+            ("inner3", (1, "in review"))
+        ])
+    );
+}
+
+/// A chain of a call as the test reads it from the definition types: the step that names it, the
+/// walk's slot for it, and the chain.
+type OwnChain<'c> = (PlaceChain, Slot, &'c Chain);
+
+/// Every chain of `site` and of its action instance, `rounds` left out. Both types are taken apart
+/// field by field, so a chain field they gain stops this test from compiling.
+fn own_chains<'c>(site: &'c CallSite, action: Option<&'c Action>) -> Vec<OwnChain<'c>> {
+    let CallSite {
+        call: _,
+        as_: _,
+        with: _,
+        params: _,
+        outcome,
+        on_status,
+        rounds: _,
+        timeouts,
+        timeout: _,
+        check: _,
+        before,
+        after,
+    } = site;
+    let done = self::outcome("done");
+    let mut chains: Vec<OwnChain<'c>> = Vec::new();
+    for (key, chain) in outcome {
+        let slot = Slot::SiteOutcome(key.clone());
+        chains.push((PlaceChain::SiteOutcome(key.clone()), slot, chain));
+    }
+    for (status, chain) in on_status {
+        chains.push((
+            PlaceChain::SiteStatus(*status),
+            Slot::SiteStatus(*status),
+            chain,
+        ));
+    }
+    for (at, step) in timeouts.iter().enumerate() {
+        chains.push((PlaceChain::Timeout(at), Slot::Timeout(at), &step.then));
+    }
+    chains.push((PlaceChain::SiteBefore, Slot::SiteBefore, before));
+    let hook = PlaceChain::SiteAfter {
+        outcome: done.clone(),
+    };
+    chains.push((hook, Slot::SiteAfter, after));
+    let Some(Action {
+        impl_: _,
+        inputs: _,
+        outputs: _,
+        outcomes: _,
+        evidence: _,
+        params: _,
+        outcome,
+        on_status,
+        before,
+        after,
+        rewind,
+        state: _,
+    }) = action
+    else {
+        return chains;
+    };
+    for (key, chain) in outcome {
+        let slot = Slot::ActionOutcome(key.clone());
+        chains.push((PlaceChain::ActionOutcome(key.clone()), slot, chain));
+    }
+    for (status, chain) in on_status {
+        chains.push((
+            PlaceChain::ActionStatus(*status),
+            Slot::ActionStatus(*status),
+            chain,
+        ));
+    }
+    chains.push((PlaceChain::ActionBefore, Slot::ActionBefore, before));
+    chains.push((
+        PlaceChain::ActionAfter { outcome: done },
+        Slot::ActionAfter,
+        after,
+    ));
+    chains.push((PlaceChain::Rewind { run: 1 }, Slot::Rewind, rewind));
+    chains
+}
+
+/// Where a call is written in a frame: the call-list site whose chains hold it, and the slot and
+/// index of each chain down to it. An `exceeded` chain is the guarded site's, whoever issues the
+/// transfer.
+type Written = (Name, Vec<(Slot, usize)>);
+
+/// A call of a frame as the test lists it.
+#[derive(Debug)]
+struct ListedCall {
+    path: CallPath,
+    site: CallSite,
+    action: Option<Action>,
+    reach: Reach,
+    following: Vec<ChainEntry>,
+    places: Vec<CallPlace>,
+}
+
+/// The test's own listing of the calls of one frame, from the definition types alone, with every
+/// place each has: one, or for a call of an `exceeded` chain one per call that can issue the
+/// transfer.
+struct Lister<'i> {
+    /// Every expanded call of the IR that is no limit chain's, for the substituted actions.
+    expanded: &'i [&'i ExpandedCall],
+    frame: &'i CallPath,
+    sites: &'i [CallSite],
+    found: HashMap<Written, ListedCall>,
+}
+
+fn name_of(site: &CallSite) -> &Name {
+    site.as_.as_ref().unwrap_or(&site.call)
+}
+
+/// A call that holds chains: its path, its reach, where it is written and its place.
+#[derive(Clone)]
+struct HeldAt {
+    path: CallPath,
+    reach: Reach,
+    written: Written,
+    place: CallPlace,
+}
+
+impl Lister<'_> {
+    fn list(mut self) -> HashMap<Written, ListedCall> {
+        for site in self.sites {
+            let at = HeldAt {
+                path: below(self.frame, name_of(site).as_str()),
+                reach: Reach::Ordinary,
+                written: (name_of(site).clone(), Vec::new()),
+                place: place(name_of(site).as_str(), Vec::new()),
+            };
+            self.call(at, site, &[]);
+        }
+        self.found
+    }
+
+    /// Lists the call of `site` at `at` and everything in its chains.
+    fn call(&mut self, at: HeldAt, site: &CallSite, following: &[ChainEntry]) {
+        let action = self
+            .expanded
+            .iter()
+            .find(|call| call.path == at.path && call.site == *site)
+            .and_then(|call| call.action.clone());
+        let listed = self
+            .found
+            .entry(at.written.clone())
+            .or_insert_with(|| ListedCall {
+                path: at.path.clone(),
+                site: site.clone(),
+                action: action.clone(),
+                reach: at.reach,
+                following: following.to_vec(),
+                places: Vec::new(),
+            });
+        if !listed.places.contains(&at.place) {
+            listed.places.push(at.place.clone());
+        }
+        for (step, slot, chain) in own_chains(site, action.as_ref()) {
+            self.chain(&at, &at.place, step, slot, chain);
+        }
+    }
+
+    /// Lists the calls of `chain`, held at `holder`, below the call at `issuer`: the holder
+    /// itself, or for an `exceeded` chain the call that issued the transfer.
+    fn chain(
+        &mut self,
+        holder: &HeldAt,
+        issuer: &CallPlace,
+        step: PlaceChain,
+        slot: Slot,
+        chain: &Chain,
+    ) {
+        for (index, entry) in chain.0.iter().enumerate() {
+            match entry {
+                ChainEntry::Call(site) => {
+                    let mut at = holder.clone();
+                    at.path = below(&holder.path, name_of(site).as_str());
+                    at.written.1.push((slot.clone(), index));
+                    at.place = issuer.clone();
+                    at.place.steps.push(PlaceStep {
+                        chain: step.clone(),
+                        index,
+                    });
+                    self.call(at, site, &chain.0[index + 1..]);
+                }
+                ChainEntry::Restart(guarded) => self.transfer(guarded, issuer),
+                _ => {}
+            }
+        }
+    }
+
+    /// Lists the `exceeded` chains that run when the `restart` of `guarded`, issued by the call at
+    /// `issuer`, is exhausted. A `restart` written directly in such a chain keeps the issuer, so
+    /// its step replaces that chain's.
+    fn transfer(&mut self, guarded: &Name, issuer: &CallPlace) {
+        let sites = self.sites;
+        let site = sites
+            .iter()
+            .find(|site| name_of(site) == guarded)
+            .expect("a restart names a site of the call list");
+        let holder = HeldAt {
+            path: below(self.frame, guarded.as_str()),
+            reach: Reach::Exceeded,
+            written: (guarded.clone(), Vec::new()),
+            place: issuer.clone(),
+        };
+        for (rounds, entry) in site.rounds.iter().enumerate() {
+            if entry.from == issuer.site {
+                let step = exceeded(guarded.as_str(), rounds);
+                self.chain(&holder, issuer, step, Slot::Rounds(rounds), &entry.exceeded);
+            }
+        }
+    }
+}
+
+/// `call` and every call it holds.
+fn expanded_calls<'i>(call: &'i ExpandedCall, out: &mut Vec<&'i ExpandedCall>) {
+    out.push(call);
+    call.held.iter().for_each(|held| expanded_calls(held, out));
+}
+
+/// A frame as a map key: its path and its sequence call site's JSON.
+fn frame_id(path: &CallPath, call: Option<&CallSite>) -> (CallPath, String) {
+    (path.clone(), serde_json::to_string(&call).unwrap())
+}
+
+/// Checks `program`, read back, against the loader's walk of `ir`. The test lists every call of a
+/// run itself and compares the list with the walk's in both directions; each call has a place, no
+/// two calls of one frame share one, and each place, written and read back, resolves to its call.
+/// Returns the number of calls the walk finds in a run.
+fn every_call_resolves_from_its_places(compiled: &CompiledProgram, ir: &Ir) -> usize {
+    let program = &read_back(compiled);
+    let walked = walked_calls(ir);
+    type Found<'w> = (&'w CallPath, &'w CallSite, &'w Option<Action>, Reach);
+    let mut remaining: HashMap<((CallPath, String), Written), Found<'_>> = HashMap::new();
+    let mut in_a_run = 0;
+    for call in walked
+        .iter()
+        .filter(|call| call.limit == LimitLevel::Outside)
+    {
+        in_a_run += 1;
+        let mut chains = Vec::new();
+        let mut top = call;
+        while top.slot != Slot::CallList {
+            chains.push((top.slot.clone(), top.index));
+            top = &walked[top.holder.expect("a call in a chain has a holder")];
+        }
+        chains.reverse();
+        let parent = CallPath(top.path.0[..top.path.0.len() - 1].to_vec());
+        let frame = frame_id(&parent, top.holder.map(|holder| &walked[holder].site));
+        let found = (&call.path, &call.site, &call.action, call.reach);
+        // A sequence called from two chains of one call is walked twice and is one frame.
+        let before = remaining.insert((frame, (name_of(&top.site).clone(), chains)), found);
+        assert!(before.is_none_or(|before| before == found), "{}", call.path);
+    }
+
+    let mut expanded = Vec::new();
+    ir.table
+        .rows
+        .values()
+        .for_each(|row| expanded_calls(row, &mut expanded));
+    let mut frames: Vec<(ProgramFrameKey, Vec<CallSite>)> = ir
+        .namespace
+        .pipelines
+        .iter()
+        .map(|(name, defined)| {
+            (
+                program.root_frame(name).unwrap(),
+                defined.value.calls.clone(),
+            )
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    while let Some((key, sites)) = frames.pop() {
+        let frame = frame_id(&key.path, key.call.as_ref());
+        if !seen.insert(frame.clone()) {
+            continue;
+        }
+        assert_eq!(program.frame(&key).expect("the frame").sites, sites);
+        let lister = Lister {
+            expanded: &expanded,
+            frame: &key.path,
+            sites: &sites,
+            found: HashMap::new(),
+        };
+        let mut places: BTreeMap<CallPlace, Written> = BTreeMap::new();
+        for (written, call) in lister.list() {
+            let at = &call.path;
+            assert_eq!(
+                remaining.remove(&(frame.clone(), written.clone())),
+                Some((at, &call.site, &call.action, call.reach)),
+                "the walk finds {at} as the test lists it, {written:?}"
+            );
+            assert!(!call.places.is_empty(), "{at} has a place");
+            let occurrence = program
+                .occurrence(at, &call.site, call.reach, LimitLevel::Outside)
+                .unwrap_or_else(|| panic!("no occurrence for {at}"));
+            for place in &call.places {
+                let found = resolve(program, &key, place);
+                assert_eq!((&found.path, found.site), (at, &call.site));
+                assert!(std::ptr::eq(found.occurrence, occurrence), "{at}");
+                assert_eq!(found.occurrence.reach, call.reach, "{at}");
+                assert_eq!(found.occurrence.action, call.action, "{at}");
+                assert_eq!(found.place.frame.as_ref(), Some(&key), "{at}");
+                assert_eq!(found.following, call.following, "{at}");
+                let expands = found.expands.map(|key| (key.path, key.call));
+                match call.action.as_ref().map(|action| &action.impl_) {
+                    Some(ActionImpl::Sequence { calls }) => {
+                        assert_eq!(expands, Some((at.clone(), Some(call.site.clone()))));
+                        let key = program.resolve_place(&key, place).unwrap().expands.unwrap();
+                        frames.push((key, calls.clone()));
+                    }
+                    _ => assert_eq!(expands, None, "{at}"),
+                }
+                let other = places.insert(place.clone(), written.clone());
+                assert_eq!(
+                    other, None,
+                    "two calls of one frame have the place {place:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        remaining.is_empty(),
+        "the walk finds more calls: {remaining:#?}"
+    );
+    in_a_run
+}
+
+#[test]
+fn every_call_of_a_run_resolves_from_its_places() {
+    let ir = load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}"));
+    let program = compile_worked_example(DEFINITIONS);
+    every_defined_call_has_its_action(&program);
+    let calls = every_call_resolves_from_its_places(&program, &ir);
+    assert!(calls > 100, "the worked example has many calls: {calls}");
+
+    let shared = [
+        (SHARED_WITH_A_SEQUENCE_SITE.to_owned(), "p/outer/s/x"),
+        (SHARED_WITH_A_HOOK_CHAIN.to_owned(), "p/outer/s/x"),
+        (shared_below_two_hooks("a", "b"), "p/o/s/x"),
+        (shared_below_two_hooks("b", "a"), "p/o/s/x"),
+    ];
+    let fixtures = [
+        FOUR_CALL,
+        COLLIDING_SEQUENCES,
+        SHARED_GUARDED_SITE,
+        CHAINS,
+        ONE_OCCURRENCE,
+        NESTED_CALL,
+        CHAIN_CALLED_SEQUENCE,
+    ]
+    .into_iter()
+    .map(|text| (text, None))
+    .chain(shared.iter().map(|(text, at)| (text.as_str(), Some(*at))));
+    for (text, shared) in fixtures {
+        let program = compile_fixture("calls.yaml", text).unwrap_or_else(|e| panic!("{e:#?}"));
+        every_defined_call_has_its_action(&program);
+        if let Some(at) = shared {
+            assert_eq!(program.calls[&path(at)].occurrences.len(), 1, "{at}");
+        }
+        let ir = load(fixture_input("calls.yaml", text), &LoadContext::default())
+            .unwrap_or_else(|failure| panic!("{failure}"));
+        assert!(every_call_resolves_from_its_places(&program, &ir) > 0);
+    }
+}
+
+/// A call in both `on_status` chains, in `rewind`, in an `exceeded` chain issued by a chain call,
+/// `judge`, and in both cases of a nested `exceeded` chain: the `restart` written directly in
+/// `second`'s, and the one that its call `inner` issues.
+const CHAINS: &str = r#"
+version: 1
+agents: { w: {} }
+actions:
+  a: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  b: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  fix: { impl: { kind: agent, agent: w } }
+  made:
+    impl: { kind: agent, agent: w }
+    on_status: { cannot_proceed: [{ call: fix, as: handled }, stop] }
+    rewind: [{ call: fix, as: undo }, { call: fix, as: undone }]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+        as: first
+        rounds: [{ from: last, max: 1, exceeded: [{ call: fix, as: outer }, stop] }]
+      - call: a
+        as: second
+        rounds:
+          - from: last
+            max: 2
+            exceeded:
+              - { call: b, as: inner, outcome: { again: [{ restart: first }] } }
+              - { restart: first }
+      - call: made
+        on_status: { failed: [{ call: fix, as: caught }, stop] }
+      - call: a
+        as: last
+        outcome:
+          again:
+            - call: b
+              as: judge
+              outcome: { again: [{ call: fix, as: prepare }, { restart: second }] }
+            - stop
+"#;
+
+#[test]
+fn each_chain_of_the_chains_fixture_resolves_to_its_call_and_what_follows() {
+    use PlaceChain::{ActionStatus, Rewind, SiteStatus};
+    let program = compile_fixture("chains.yaml", CHAINS).unwrap_or_else(|e| panic!("{e:#?}"));
+    let root = program.root_frame(&name("p")).unwrap();
+    let again = || (site_outcome("again"), 0);
+    let restart = |call: &str| ChainEntry::Restart(name(call));
+    let undone = ChainEntry::Call(CallSite {
+        as_: Some(name("undone")),
+        ..CallSite::bare(name("fix"))
+    });
+    let (ordinary, beyond) = (Reach::Ordinary, Reach::Exceeded);
+    let stop = || vec![ChainEntry::Stop];
+    let expected = [
+        ("p/first", place("first", vec![]), ordinary, vec![]),
+        ("p/second", place("second", vec![]), ordinary, vec![]),
+        ("p/made", place("made", vec![]), ordinary, vec![]),
+        ("p/last", place("last", vec![]), ordinary, vec![]),
+        (
+            "p/made/caught",
+            place("made", vec![(SiteStatus(StatusKey::Failed), 0)]),
+            ordinary,
+            stop(),
+        ),
+        (
+            "p/made/handled",
+            place("made", vec![(ActionStatus(StatusKey::CannotProceed), 0)]),
+            ordinary,
+            stop(),
+        ),
+        (
+            "p/made/undo",
+            place("made", vec![(Rewind { run: 1 }, 0)]),
+            ordinary,
+            vec![undone],
+        ),
+        (
+            "p/made/undone",
+            place("made", vec![(Rewind { run: 1 }, 1)]),
+            ordinary,
+            vec![],
+        ),
+        (
+            "p/last/judge",
+            place("last", vec![again()]),
+            ordinary,
+            stop(),
+        ),
+        (
+            "p/last/judge/prepare",
+            place("last", vec![again(), again()]),
+            ordinary,
+            vec![restart("second")],
+        ),
+        (
+            "p/second/inner",
+            place("last", vec![again(), (exceeded("second", 0), 0)]),
+            beyond,
+            vec![restart("first")],
+        ),
+        (
+            "p/first/outer",
+            place("last", vec![again(), (exceeded("first", 0), 0)]),
+            beyond,
+            stop(),
+        ),
+        (
+            "p/first/outer",
+            place(
+                "last",
+                vec![
+                    again(),
+                    (exceeded("second", 0), 0),
+                    (exceeded("first", 0), 0),
+                ],
+            ),
+            beyond,
+            stop(),
+        ),
+    ];
+    for (at, place, reach, following) in &expected {
+        let found = resolve(&program, &root, place);
+        assert_eq!(found.path, path(at));
+        assert_eq!(found.occurrence.reach, *reach, "{at}");
+        assert_eq!(found.following, following, "{at}");
+    }
+
+    // The test's own listing gives these thirteen places and no other.
+    let ir = load(
+        fixture_input("chains.yaml", CHAINS),
+        &LoadContext::default(),
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    let mut expanded = Vec::new();
+    ir.table
+        .rows
+        .values()
+        .for_each(|row| expanded_calls(row, &mut expanded));
+    let listed = Lister {
+        expanded: &expanded,
+        frame: &root.path,
+        sites: &program.frame(&root).unwrap().sites,
+        found: HashMap::new(),
+    }
+    .list();
+    assert_eq!(listed.len(), 12);
+    let places = |calls: Vec<(String, CallPlace)>| calls.into_iter().collect::<BTreeSet<_>>();
+    assert_eq!(
+        places(
+            listed
+                .values()
+                .flat_map(|call| {
+                    let at = call.path.to_string();
+                    call.places
+                        .iter()
+                        .map(move |place| (at.clone(), place.clone()))
+                })
+                .collect()
+        ),
+        places(
+            expected
+                .iter()
+                .map(|(at, place, _, _)| ((*at).to_owned(), place.clone()))
+                .collect()
+        )
+    );
+}
+
+/// `fix` in two outcome chains of one call site, each going on differently, and in two `exceeded`
+/// chains of `rounds` entries with one `from`; and a sequence in both hooks of another call site.
+const ONE_OCCURRENCE: &str = r#"
+version: 1
+agents: { w: {} }
+actions:
+  a: { impl: { kind: agent, agent: w }, outcomes: [done, x, y] }
+  b: { impl: { kind: agent, agent: w } }
+  fix: { impl: { kind: agent, agent: w } }
+  hook: { impl: { kind: sequence, calls: [{ call: fix }] } }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+        rounds:
+          - { from: a, max: 1, exceeded: [fix, stop] }
+          - { from: a, max: 1, exceeded: [fix, skip] }
+        outcome: { x: [fix, { restart: a }], y: [fix, stop] }
+      - { call: b, before: [hook], after: [hook] }
+"#;
+
+#[test]
+fn calls_that_share_an_occurrence_have_places_of_their_own() {
+    let program =
+        compile_fixture("one.yaml", ONE_OCCURRENCE).unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let root = program.root_frame(&name("p")).unwrap();
+    let at =
+        |site: &str, chain: PlaceChain| resolve(&program, &root, &place(site, vec![(chain, 0)]));
+    let pairs = [
+        (
+            "p/a/fix",
+            at("a", site_outcome("x")),
+            at("a", site_outcome("y")),
+            [vec![ChainEntry::Restart(name("a"))], vec![ChainEntry::Stop]],
+        ),
+        (
+            "p/a/fix",
+            at("a", exceeded("a", 0)),
+            at("a", exceeded("a", 1)),
+            [vec![ChainEntry::Stop], vec![ChainEntry::Skip]],
+        ),
+        (
+            "p/b/hook",
+            at("b", PlaceChain::SiteBefore),
+            at("b", site_after()),
+            [vec![], vec![]],
+        ),
+    ];
+    for (shared, first, second, [after_first, after_second]) in &pairs {
+        assert_eq!((&first.path, &second.path), (&path(shared), &path(shared)));
+        assert!(
+            std::ptr::eq(first.occurrence, second.occurrence),
+            "{shared}"
+        );
+        assert_eq!(
+            (first.following, second.following),
+            (&after_first[..], &after_second[..])
+        );
+    }
+    let hook = pairs[2].1.expands.as_ref().expect("the hook is a sequence");
+    assert_eq!(pairs[2].2.expands.as_ref(), Some(hook));
+    assert_eq!(
+        resolve(&program, hook, &place("fix", vec![])).path,
+        path("p/b/hook/fix")
+    );
+}
+
+/// A call of `a` in an outcome chain of another call of `a`, written on the pipeline's call site.
+const NESTED_CALL: &str = r#"
+version: 1
+agents: { w: {} }
+actions:
+  a: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+        outcome: { again: [{ call: a, as: retry, outcome: { again: [escalate] } }] }
+"#;
+
+#[test]
+fn a_call_of_an_action_in_a_chain_of_its_own_call_is_loaded_in_full() {
+    let program =
+        compile_fixture("nested.yaml", NESTED_CALL).unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let retry = path("p/a/retry");
+    let escalate = below(&retry, "escalate");
+    assert_eq!(program.calls[&retry].occurrences.len(), 1);
+    assert_eq!(
+        program.calls[&retry].occurrences[0].action.as_ref(),
+        Some(&program.actions[&name("a")])
+    );
+    assert!(program.calls.contains_key(&escalate));
+    let root = program.root_frame(&name("p")).unwrap();
+    let again = || (site_outcome("again"), 0);
+    assert_eq!(
+        resolve(&program, &root, &place("a", vec![again()])).path,
+        retry
+    );
+    assert_eq!(
+        resolve(&program, &root, &place("a", vec![again(), again()])).path,
+        escalate
+    );
+}
+
+/// The row `p/outer/s` calls the sequence `inner`, whose site `x` calls `c`, and `outer`'s
+/// `after` hook calls `c` as `s` with that same site in its outcome chain, so both calls meet at
+/// `p/outer/s/x` and share one occurrence there, which holds the action whichever call is
+/// expanded first.
+const SHARED_WITH_A_SEQUENCE_SITE: &str = r#"
+version: 1
+agents: { w: {} }
+actions:
+  c: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  inner: { impl: { kind: sequence, calls: [{ call: c, as: x }] } }
+  outer:
+    impl: { kind: sequence, calls: [{ call: inner, as: s }] }
+    after: [{ call: c, as: s, outcome: { again: [{ call: c, as: x }] } }]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls: [{ call: outer }]
+"#;
+
+/// The row `p/outer/s` calls `c` with `{ call: c, as: x }` in its outcome chain, and `outer`'s
+/// `after` hook calls `b` as `s` with the same chain, so both meet at `p/outer/s/x` and share one
+/// occurrence there, which holds the action whichever call is expanded first.
+const SHARED_WITH_A_HOOK_CHAIN: &str = r#"
+version: 1
+agents: { w: {} }
+actions:
+  b: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  c: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  outer:
+    impl:
+      kind: sequence
+      calls: [{ call: c, as: s, outcome: { again: [{ call: c, as: x }] } }]
+    after: [{ call: b, as: s, outcome: { again: [{ call: c, as: x }] } }]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls: [{ call: outer }]
+"#;
+
+/// The action `o`'s `after` hook calls `own` as `s`, and its call site in `p` has an `after`
+/// hook calling `site` as `s`; below both stands `{ call: a, as: x, outcome: { again:
+/// [escalate] } }`, so the two calls meet at `p/o/s/x` and share one occurrence there, which
+/// holds the action whichever call is expanded first.
+fn shared_below_two_hooks(own: &str, site: &str) -> String {
+    format!(
+        r#"
+version: 1
+agents: {{ w: {{}} }}
+actions:
+  a: {{ impl: {{ kind: agent, agent: w }}, outcomes: [done, again] }}
+  b: {{ impl: {{ kind: agent, agent: w }}, outcomes: [done, again] }}
+  o:
+    impl: {{ kind: agent, agent: w }}
+    after:
+      - {{ call: {own}, as: s, outcome: {{ again: [{{ call: a, as: x, outcome: {{ again: [escalate] }} }}] }} }}
+pipelines:
+  p:
+    trigger: {{ issue: {{ type: Task }} }}
+    state: implementing
+    calls:
+      - call: o
+        after:
+          - {{ call: {site}, as: s, outcome: {{ again: [{{ call: a, as: x, outcome: {{ again: [escalate] }} }}] }} }}
+"#
+    )
+}
+
+/// Every occurrence in `program` of a call of one of its actions holds that action.
+fn every_defined_call_has_its_action(program: &CompiledProgram) {
+    for (at, entry) in &program.calls {
+        for occurrence in &entry.occurrences {
+            if program.actions.contains_key(&occurrence.site.call) {
+                assert!(occurrence.action.is_some(), "{at} has no action");
+            }
+        }
+    }
+}
+
+/// The engine's rules of one frame against the counter simulation: a driver walks a frame's
+/// routes as `simulate` does, and asks `FrameState::transfer` and `FrameState::end_exceeded` at
+/// each guarded transfer and each end of an `exceeded` chain.
+mod against_the_simulation {
+    use std::collections::BTreeMap;
+
+    use mintswarm_domain::engine::{CounterKey, ExceededEnd, FrameState, Guarded, Transfer};
+    use mintswarm_domain::pipeline::load::ProgramFrame;
+    use mintswarm_domain::pipeline::load::{CallPlace, CompiledProgram, PlaceChain, PlaceStep};
+    use mintswarm_domain::pipeline::testing::{
+        CallView, Control, Ending, EventKind, FrameView, Route, Script, Step, simulate,
+    };
+    use mintswarm_domain::pipeline::{CallPath, Name, Outcome};
+
+    use super::{DEFINITIONS, FOUR_CALL, compile_fixture, compile_worked_example, outcome, path};
+
+    /// The calls and transfers after which both stop.
+    const LIMIT: usize = 60;
+
+    /// The scripts generated for each frame.
+    const SCRIPTS: u64 = 24;
+
+    /// The outcome of each visit of each call, for both the simulation and the driver.
+    #[derive(Debug, Clone, Default)]
+    struct Visits {
+        defaults: BTreeMap<CallPath, Outcome>,
+        overrides: BTreeMap<(CallPath, u32), Outcome>,
+    }
+
+    impl Visits {
+        fn outcome(&self, path: &CallPath, visit: u32) -> Option<&Outcome> {
+            self.overrides
+                .get(&(path.clone(), visit))
+                .or_else(|| self.defaults.get(path))
+        }
+
+        fn script(&self) -> Script {
+            let script = self
+                .defaults
+                .iter()
+                .fold(Script::new(), |script, (path, outcome)| {
+                    script.with_default(path.clone(), outcome.clone())
+                });
+            self.overrides
+                .iter()
+                .fold(script, |script, ((path, visit), outcome)| {
+                    script.with_override(path.clone(), *visit, outcome.clone())
+                })
+        }
+    }
+
+    /// A fixed generator: a linear congruential one, so every run of the test sees the same
+    /// scripts.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, below: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let below = u64::try_from(below).unwrap();
+            usize::try_from((self.0 >> 33) % below).unwrap()
+        }
+    }
+
+    /// Every call of `route`, at any depth.
+    fn route_calls<'v>(route: &'v Route, out: &mut Vec<&'v CallView>) {
+        for step in &route.0 {
+            if let Step::Call(call) = step {
+                calls_of(call, out);
+            }
+        }
+    }
+
+    fn calls_of<'v>(call: &'v CallView, out: &mut Vec<&'v CallView>) {
+        out.push(call);
+        for route in call.outcomes.values() {
+            route_calls(route, out);
+        }
+    }
+
+    /// Every call of `view`: its sites, the calls of their routes and of their `exceeded` chains.
+    fn every_call(view: &FrameView) -> Vec<&CallView> {
+        let mut out = Vec::new();
+        for site in &view.sites {
+            calls_of(&site.call, &mut out);
+            for guard in &site.guards {
+                route_calls(&guard.exceeded, &mut out);
+            }
+        }
+        out
+    }
+
+    /// A script that gives every visit of every call of `view` an outcome the generator seeded
+    /// with `seed` chooses.
+    fn generated(view: &FrameView, seed: u64) -> Visits {
+        let mut rng = Lcg(seed);
+        let mut visits = Visits::default();
+        for call in every_call(view) {
+            let outcomes: Vec<&Outcome> = call.outcomes.keys().collect();
+            if outcomes.is_empty() || visits.defaults.contains_key(&call.path) {
+                continue;
+            }
+            visits
+                .defaults
+                .insert(call.path.clone(), outcomes[0].clone());
+            for visit in 1..=u32::try_from(LIMIT).unwrap() {
+                let chosen = outcomes[rng.next(outcomes.len())].clone();
+                visits.overrides.insert((call.path.clone(), visit), chosen);
+            }
+        }
+        visits
+    }
+
+    /// What the driver and the simulation are compared on, beside the ending.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Ruled {
+        Ahead(usize),
+        Cancelled(usize),
+        DoStep(Name),
+    }
+
+    /// A driven run.
+    #[derive(Debug, Default)]
+    struct Driven {
+        ending: Option<Ending>,
+        transfers: Vec<u32>,
+        counters: Vec<u32>,
+        events: Vec<(Ruled, Vec<u32>)>,
+        /// A `do_step` applied a hold whose reset named a counter above 0.
+        applied_raised: bool,
+        /// An end dropped a hold whose reset named a counter above 0.
+        dropped_raised: bool,
+        /// A transfer out of an `exceeded` chain went ahead.
+        exceeded_ahead: bool,
+        /// A transfer out of an `exceeded` chain was cancelled.
+        exceeded_cancelled: bool,
+    }
+
+    /// Why a drive stopped short of an ending.
+    enum Halt {
+        Limit,
+        Fail,
+    }
+
+    enum Next {
+        At(usize),
+        End(Ending),
+    }
+
+    type Ended = Option<(Control, Vec<usize>)>;
+
+    struct Drive<'a> {
+        view: &'a FrameView,
+        list: &'a ProgramFrame,
+        visits: &'a Visits,
+        read_back: bool,
+        state: FrameState,
+        seen: BTreeMap<CallPath, u32>,
+        steps: usize,
+        driven: Driven,
+    }
+
+    impl Drive<'_> {
+        fn key(&self, counter: usize) -> CounterKey {
+            let view = &self.view.counters[counter];
+            CounterKey {
+                guarded: view.guarded.clone(),
+                from: view.from.clone(),
+            }
+        }
+
+        fn counters(&self) -> Vec<u32> {
+            (0..self.view.counters.len())
+                .map(|counter| self.state.counters.get(&self.key(counter)))
+                .collect()
+        }
+
+        /// Takes `state`, written and read back first when the drive asks for it.
+        fn take(&mut self, state: FrameState) {
+            self.state = if self.read_back {
+                let text = serde_json::to_string(&state).unwrap();
+                let back: FrameState = serde_json::from_str(&text).unwrap();
+                assert_eq!(back, state);
+                back
+            } else {
+                state
+            };
+        }
+
+        fn event(&mut self, ruled: Ruled) {
+            let counters = self.counters();
+            self.driven.events.push((ruled, counters));
+        }
+
+        /// Whether the hold in place names a counter above 0 among its resets.
+        fn hold_raised(&self) -> bool {
+            self.state.hold.as_ref().is_some_and(|hold| {
+                hold.resets
+                    .iter()
+                    .any(|reset| self.state.counters.get(reset) > 0)
+            })
+        }
+
+        fn tick(&mut self) -> Result<(), Halt> {
+            self.steps += 1;
+            if self.steps > LIMIT {
+                Err(Halt::Limit)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn call(&mut self, call: &CallView) -> Result<Ended, Halt> {
+            self.tick()?;
+            let visit = {
+                let count = self.seen.entry(call.path.clone()).or_default();
+                *count += 1;
+                *count
+            };
+            let outcome = self.visits.outcome(&call.path, visit).ok_or(Halt::Fail)?;
+            let route = call.outcomes.get(outcome).ok_or(Halt::Fail)?;
+            self.route(route)
+        }
+
+        fn route(&mut self, route: &Route) -> Result<Ended, Halt> {
+            let mut resets = Vec::new();
+            for step in &route.0 {
+                match step {
+                    Step::Reset(counter) => resets.push(*counter),
+                    Step::Call(call) => {
+                        if let Some(ended) = self.call(call)? {
+                            return Ok(Some(ended));
+                        }
+                    }
+                    Step::Control(control) => return Ok(Some((control.clone(), resets))),
+                }
+            }
+            Ok(None)
+        }
+
+        fn index(&self, name: &Name) -> usize {
+            self.view
+                .sites
+                .iter()
+                .position(|site| site.name == *name)
+                .unwrap()
+        }
+
+        fn control(
+            &mut self,
+            root: usize,
+            control: Control,
+            resets: Vec<usize>,
+        ) -> Result<Next, Halt> {
+            Ok(match control {
+                Control::Skip => Next::At(root + 1),
+                Control::SkipTo(target) => Next::At(self.index(&target)),
+                Control::Restart(target) => return self.transfer(root, target, resets),
+                Control::Exit(outcome) => Next::End(Ending::Exit(outcome)),
+                Control::Stop => Next::End(Ending::Stop),
+                Control::Rematch => Next::End(Ending::Rematch),
+                Control::DoStep => return Err(Halt::Fail),
+            })
+        }
+
+        /// Ends the `exceeded` chain the frame runs with `end`.
+        fn end(&mut self, end: ExceededEnd) {
+            if end == ExceededEnd::DoStep {
+                self.driven.applied_raised |= self.hold_raised();
+            } else {
+                self.driven.dropped_raised |= self.hold_raised();
+            }
+            let state = self.state.end_exceeded(self.list, end).unwrap();
+            self.take(state);
+        }
+
+        fn transfer(
+            &mut self,
+            root: usize,
+            mut target: Name,
+            mut resets: Vec<usize>,
+        ) -> Result<Next, Halt> {
+            let from = self.view.sites[root].name.clone();
+            let mut exceeded: Option<PlaceStep> = None;
+            loop {
+                self.tick()?;
+                let at = self.index(&target);
+                // The issuer's place is exact only in its site, the chain's root, which is all
+                // that `transfer` reads; its steps are a stand-in, since the view holds no
+                // chain indexes.
+                let issuer = CallPlace {
+                    pass: self.state.pass(),
+                    site: from.clone(),
+                    steps: exceeded.iter().cloned().collect(),
+                };
+                let transfer = Transfer {
+                    guarded: target.clone(),
+                    issuer,
+                    resets: resets.iter().map(|reset| self.key(*reset)).collect(),
+                };
+                let guard = self.view.sites[at]
+                    .guards
+                    .iter()
+                    .find(|guard| guard.from == from)
+                    .unwrap();
+                let counter = guard.counter;
+                // A transfer out of an `exceeded` chain drops its hold.
+                self.driven.dropped_raised |= self.hold_raised();
+                match self.state.transfer(self.list, &transfer).unwrap() {
+                    Guarded::Ahead(state) => {
+                        assert_eq!(state.position, u32::try_from(at).unwrap());
+                        self.take(state);
+                        self.driven.transfers[counter] += 1;
+                        self.driven.exceeded_ahead |= exceeded.is_some();
+                        self.event(Ruled::Ahead(counter));
+                        return Ok(Next::At(at));
+                    }
+                    Guarded::Cancelled {
+                        state,
+                        guarded,
+                        rounds,
+                    } => {
+                        assert_eq!(guarded, target);
+                        self.take(state);
+                        self.driven.exceeded_cancelled |= exceeded.is_some();
+                        self.event(Ruled::Cancelled(counter));
+                        let next = match self.route(&guard.exceeded)? {
+                            None => {
+                                self.end(ExceededEnd::FallThrough);
+                                Next::At(root + 1)
+                            }
+                            Some((Control::Skip, _)) => {
+                                self.end(ExceededEnd::Skip);
+                                Next::At(root + 1)
+                            }
+                            Some((Control::DoStep, _)) => {
+                                self.end(ExceededEnd::DoStep);
+                                assert_eq!(self.state.position, u32::try_from(at).unwrap());
+                                self.event(Ruled::DoStep(target.clone()));
+                                Next::At(at)
+                            }
+                            Some((Control::Restart(next), next_resets)) => {
+                                exceeded = Some(PlaceStep {
+                                    chain: PlaceChain::Exceeded { guarded, rounds },
+                                    index: 0,
+                                });
+                                target = next;
+                                resets = next_resets;
+                                continue;
+                            }
+                            Some((Control::SkipTo(next), _)) => {
+                                self.end(ExceededEnd::SkipTo);
+                                Next::At(self.index(&next))
+                            }
+                            Some((Control::Exit(outcome), _)) => {
+                                self.end(ExceededEnd::Exit);
+                                Next::End(Ending::Exit(outcome))
+                            }
+                            Some((Control::Stop, _)) => {
+                                self.end(ExceededEnd::Stop);
+                                Next::End(Ending::Stop)
+                            }
+                            Some((Control::Rematch, _)) => {
+                                self.end(ExceededEnd::Rematch);
+                                Next::End(Ending::Rematch)
+                            }
+                        };
+                        return Ok(next);
+                    }
+                }
+            }
+        }
+
+        fn run(&mut self) -> Result<Ending, Halt> {
+            let mut at = 0;
+            loop {
+                let Some(site) = self.view.sites.get(at) else {
+                    return Ok(Ending::Done);
+                };
+                at = match self.call(&site.call)? {
+                    None => at + 1,
+                    Some((control, resets)) => match self.control(at, control, resets)? {
+                        Next::At(next) => next,
+                        Next::End(ending) => return Ok(ending),
+                    },
+                };
+            }
+        }
+    }
+
+    /// Drives `view`, whose call list is `list`, under `visits`, the state written and read back
+    /// after every rule when `read_back` holds; `None` when a call is unscripted or cannot
+    /// return its scripted outcome.
+    fn drive(
+        view: &FrameView,
+        list: &ProgramFrame,
+        visits: &Visits,
+        read_back: bool,
+    ) -> Option<Driven> {
+        let mut drive = Drive {
+            view,
+            list,
+            visits,
+            read_back,
+            state: FrameState::entered(),
+            seen: BTreeMap::new(),
+            steps: 0,
+            driven: Driven {
+                transfers: vec![0; view.counters.len()],
+                ..Driven::default()
+            },
+        };
+        let ending = match drive.run() {
+            Ok(ending) => ending,
+            Err(Halt::Limit) => Ending::StepLimit,
+            Err(Halt::Fail) => return None,
+        };
+        let applied = drive
+            .driven
+            .events
+            .iter()
+            .filter(|(ruled, _)| !matches!(ruled, Ruled::Cancelled(_)))
+            .count();
+        assert_eq!(
+            drive.state.pass(),
+            u32::try_from(applied + 1).unwrap(),
+            "each transfer ahead and each do_step starts a pass"
+        );
+        drive.driven.counters = drive.counters();
+        drive.driven.ending = Some(ending);
+        Some(drive.driven)
+    }
+
+    /// Runs `visits` on `view` through the simulation and the driver, plainly and with the state
+    /// read back after every rule, asserts that they agree, and gives the plain drive.
+    fn agree(view: &FrameView, list: &ProgramFrame, visits: &Visits, what: &str) -> Option<Driven> {
+        let run = simulate(view, &visits.script(), LIMIT);
+        let plain = drive(view, list, visits, false);
+        let read_back = drive(view, list, visits, true);
+        let (run, plain, read_back) = match (run, plain, read_back) {
+            (Ok(run), Some(plain), Some(read_back)) => (run, plain, read_back),
+            (Err(_), None, None) => return None,
+            (run, plain, _) => panic!("{what}: only one fails: {run:#?} {plain:#?}"),
+        };
+        let events: Vec<(Ruled, Vec<u32>)> = run
+            .trace
+            .iter()
+            .filter_map(|event| {
+                let ruled = match &event.kind {
+                    EventKind::TransferAhead(counter) => Ruled::Ahead(*counter),
+                    EventKind::TransferCancelled(counter) => Ruled::Cancelled(*counter),
+                    EventKind::DoStep(guarded) => Ruled::DoStep(guarded.clone()),
+                    _ => return None,
+                };
+                Some((ruled, event.counters.clone()))
+            })
+            .collect();
+        for driven in [&plain, &read_back] {
+            assert_eq!(driven.ending.as_ref(), Some(&run.ending), "{what}");
+            assert_eq!(driven.transfers, run.transfers, "{what}");
+            assert_eq!(driven.events, events, "{what}");
+            assert_eq!(driven.counters, run.counters, "{what}");
+        }
+        Some(plain)
+    }
+
+    /// Every frame of `program`, with its view.
+    fn frames(program: &CompiledProgram) -> Vec<(FrameView, ProgramFrame)> {
+        let mut out = Vec::new();
+        for (at, frames) in &program.frames {
+            for frame in frames {
+                let view = match &frame.call {
+                    Some(call) => FrameView::from_program_at(program, at, call),
+                    None => FrameView::from_program(program, at),
+                };
+                out.push((view.unwrap_or_else(|e| panic!("{at}: {e}")), frame.clone()));
+            }
+        }
+        out
+    }
+
+    /// What the runs of a test saw, across its scripts.
+    #[derive(Default)]
+    struct Seen {
+        runs: usize,
+        transfers: u32,
+        applied_raised: bool,
+        dropped_raised: bool,
+        exceeded_ahead: bool,
+        exceeded_cancelled: bool,
+    }
+
+    impl Seen {
+        fn add(&mut self, driven: Option<Driven>) {
+            let Some(driven) = driven else {
+                return;
+            };
+            self.runs += 1;
+            self.transfers += driven.transfers.iter().sum::<u32>();
+            self.applied_raised |= driven.applied_raised;
+            self.dropped_raised |= driven.dropped_raised;
+            self.exceeded_ahead |= driven.exceeded_ahead;
+            self.exceeded_cancelled |= driven.exceeded_cancelled;
+        }
+    }
+
+    /// The scripted `review_cap` runs on `implementation/implement`: `run_gates` fails once
+    /// after `review_code`'s counter has reached its `max`, and before the transfer that is
+    /// cancelled, then `review_cap` answers `choice`.
+    fn review_cap_visits(choice: &str) -> Visits {
+        let under = |name: &str| path(&format!("implementation/implement/{name}"));
+        let mut visits = Visits::default();
+        for (call, done) in [
+            ("write_code", "done"),
+            ("run_gates", "pass"),
+            ("push", "done"),
+            ("check_review", "stale"),
+            ("review_code", "change_request"),
+        ] {
+            visits.defaults.insert(under(call), outcome(done));
+        }
+        visits
+            .overrides
+            .insert((under("run_gates"), 6), outcome("fail"));
+        visits
+            .overrides
+            .insert((under("write_code/review_cap"), 1), outcome(choice));
+        if choice == "continue" {
+            visits
+                .overrides
+                .insert((under("check_review"), 7), outcome("current"));
+        }
+        visits
+    }
+
+    #[test]
+    fn the_engine_rules_agree_with_the_simulation() {
+        let mut seen = Seen::default();
+        let program = compile_worked_example(DEFINITIONS);
+        let frames = frames(&program);
+        assert!(frames.len() > 1);
+        for (view, list) in &frames {
+            for seed in 0..SCRIPTS {
+                let what = format!("{} with script {seed}", view.path);
+                let driven = agree(view, list, &generated(view, seed), &what);
+                assert!(driven.is_some(), "{what}");
+                seen.add(driven);
+            }
+        }
+        let implement = path("implementation/implement");
+        let view = FrameView::from_program(&program, &implement).unwrap();
+        let (_, list) = frames
+            .iter()
+            .find(|(candidate, _)| *candidate == view)
+            .unwrap();
+        for choice in ["continue", "accept", "stop"] {
+            let driven = agree(&view, list, &review_cap_visits(choice), choice);
+            assert!(driven.is_some(), "{choice}");
+            seen.add(driven);
+        }
+
+        for m in 1..=4u32 {
+            let text = FOUR_CALL.replace("max: 2", &format!("max: {m}"));
+            let program = compile_fixture("four-call.yaml", &text).unwrap();
+            let view = FrameView::from_program(&program, &path("p")).unwrap();
+            let list = &program.frames[&path("p")][0];
+            for seed in 0..SCRIPTS {
+                let driven = agree(&view, list, &generated(&view, seed), &format!("m = {m}"));
+                assert!(driven.is_some(), "m = {m}");
+                seen.add(driven);
+            }
+        }
+
+        assert!(seen.runs > 0 && seen.transfers > 0);
+        assert!(
+            seen.applied_raised,
+            "a do_step applies a raised counter's reset"
+        );
+        assert!(seen.dropped_raised, "an end drops a raised counter's reset");
+    }
+
+    /// A call list modelled on `an_inner_exceeded_chain_restarting_an_outer_loop_passes`, with a
+    /// third, lowest counter `(c, r)` that `b`'s `exceeded` chain resets before it restarts `a`.
+    const INNER_RESTARTS_OUTER: &str = r#"
+version: 1
+agents:
+  coder: {}
+actions:
+  w:
+    impl: { kind: agent, agent: coder }
+  q:
+    impl: { kind: agent, agent: coder }
+    outcomes: [done, again]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: w
+        as: a
+        rounds: [{ from: r, max: 2, exceeded: [skip] }]
+      - call: w
+        as: b
+        rounds:
+          - from: r
+            max: 1
+            exceeded: [{ reset: { call: c, rounds: r } }, { restart: a }]
+      - call: w
+        as: c
+        rounds: [{ from: r, max: 1, exceeded: [skip] }]
+      - call: q
+        as: r
+        outcome: { done: [{ restart: b }], again: [{ restart: c }] }
+"#;
+
+    #[test]
+    fn a_restart_out_of_an_exceeded_chain_agrees_with_the_simulation() {
+        let program = compile_fixture("inner-restarts-outer.yaml", INNER_RESTARTS_OUTER)
+            .unwrap_or_else(|errors| panic!("{errors:#?}"));
+        let view = FrameView::from_program(&program, &path("p")).unwrap();
+        let list = &program.frames[&path("p")][0];
+        assert_eq!(view.counters.len(), 3);
+        let mut seen = Seen::default();
+        for seed in 0..SCRIPTS * 4 {
+            let driven = agree(
+                &view,
+                list,
+                &generated(&view, seed),
+                &format!("script {seed}"),
+            );
+            assert!(driven.is_some(), "script {seed}");
+            seen.add(driven);
+        }
+        assert!(seen.exceeded_ahead, "a restart out of the chain goes ahead");
+        assert!(
+            seen.exceeded_cancelled,
+            "a restart out of the chain is cancelled"
+        );
+        assert!(seen.dropped_raised, "an end drops a raised counter's reset");
+    }
 }

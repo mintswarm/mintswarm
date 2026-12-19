@@ -10,6 +10,7 @@ import type {
   ListenerLine,
   On,
   ProcessHandle,
+  PromptEvent,
   RenderEvent,
   RenderNode,
   StartEvent,
@@ -38,6 +39,13 @@ export async function flush(): Promise<void> {
       setImmediate(resolve);
     });
   }
+}
+
+/** Runs a supervisor's start work, whose pending lines are submitted from a timer. */
+export async function begin(supervisor: { begin(): Promise<void> }, host: FakeHost): Promise<void> {
+  const begun = supervisor.begin();
+  await host.advance(0);
+  await begun;
 }
 
 /** A listener child whose chunks the test writes. */
@@ -121,7 +129,9 @@ export class FakeHost implements Host {
   opening: ListenerLine[] = [RUNNER_LINE, FACTS_LINE];
   /** The answers `submit` gives, in turn; once used up, every submission is delivered. */
   readonly answers: SubmitAnswer[] = [];
-  versionText = "2.1.340";
+  /** Why a prompt is refused, by its text, once `answers` is used up; nothing delivers it. */
+  refusal: (text: string) => string | undefined = () => undefined;
+  versionText = "2.1.349";
   bundle = true;
   /** Whether a path exists, path by path; when unset, `bundle` answers for every path. */
   existsAt: ((path: string) => boolean) | undefined;
@@ -245,7 +255,10 @@ export class FakeHost implements Host {
   submit(text: string): Promise<SubmitAnswer> {
     this.use("submit");
     this.submissions.push(text);
-    return Promise.resolve(this.answers.shift() ?? { delivered: true });
+    const refused = this.refusal(text);
+    return Promise.resolve(
+      this.answers.shift() ?? (refused === undefined ? { delivered: true } : { dropped: refused }),
+    );
   }
 
   hold(work: Promise<void>): void {
@@ -274,6 +287,8 @@ export interface Hooks {
   start(e: StartEvent): Promise<void>;
   classicStart(): Promise<void>;
   end(e: EndEvent): Promise<void>;
+  /** Runs the `prompt.submit` hook, whose `next` answers `entered`; the hook's own answer. */
+  prompt(e: PromptEvent, entered: unknown): Promise<unknown>;
   /** Runs a command's hook: `/msw-events` unless `name` says otherwise. */
   command(e: Omit<CommandEvent, "command">, name?: string): Promise<{ text: string }>;
   /** Runs the `tool.run` hook on the tool's full name `name`, with `input` as its arguments. */
@@ -346,10 +361,49 @@ export class FakeEngine {
   statusError: Error | undefined;
   /** What `ui.open` answers; by default the pane is placed. */
   openAnswer: () => Promise<unknown> = () => Promise.resolve({ isPlaced: true });
+  /** Every `$.prompt.submit` request, as it was made, in order. */
+  readonly requests: { readonly text: string; readonly wait?: boolean }[] = [];
+  /** For each request, whether one of the module's hooks had not returned yet when it was made. */
+  readonly madeInHook: boolean[] = [];
+  /** What the `next` of a passing hook waits for, as for another plugin's hook. */
+  passing: Promise<void> = Promise.resolve();
+  /** How many of the module's hooks have not returned yet. */
+  private hooksOpen = 0;
   private readonly handles = new Map<string, Child>();
+  /** The running turn's waiting submissions: those for its next step, and those for its end. */
+  private turn: { readonly step: (() => void)[]; readonly end: (() => void)[] } | undefined;
 
   constructor(host: FakeHost = new FakeHost()) {
     this.host = host;
+  }
+
+  /** Whether a turn is running. */
+  get isInTurn(): boolean {
+    return this.turn !== undefined;
+  }
+
+  /** Starts a turn: until it ends, a submission waits for a step or for the end. */
+  startTurn(): void {
+    this.turn = { step: [], end: [] };
+  }
+
+  /** The running turn's next step: every `wait: false` submission made so far enters. */
+  async step(): Promise<void> {
+    const entering = this.turn?.step.splice(0) ?? [];
+    for (const enter of entering) {
+      enter();
+    }
+    await flush();
+  }
+
+  /** Ends the running turn: every submission still waiting enters. */
+  async endTurn(): Promise<void> {
+    const turn = this.turn;
+    this.turn = undefined;
+    for (const enter of [...(turn?.step ?? []), ...(turn?.end ?? [])]) {
+      enter();
+    }
+    await flush();
   }
 
   /** The `$` the module's hooks are given. */
@@ -428,8 +482,17 @@ export class FakeEngine {
         },
       },
       prompt: {
-        submit: async ({ text }) => {
-          const answer = await host.submit(text);
+        submit: async (request) => {
+          const asked: { readonly text: string; readonly wait?: boolean } = { ...request };
+          this.requests.push(asked);
+          this.madeInHook.push(this.hooksOpen > 0);
+          const turn = this.turn;
+          if (turn !== undefined) {
+            await new Promise<void>((resolve) => {
+              (asked.wait === false ? turn.step : turn.end).push(resolve);
+            });
+          }
+          const answer = await host.submit(asked.text);
           return "dropped" in answer ? { drop: answer.dropped } : { ok: true };
         },
       },
@@ -469,10 +532,22 @@ export class FakeEngine {
     const keyOf = (event: string, matcher?: unknown): string =>
       matcher === undefined ? event : `${event} ${JSON.stringify(matcher)}`;
     const on = ((event: string, second: unknown, third?: unknown) => {
-      found.set(third === undefined ? keyOf(event) : keyOf(event, second), third ?? second);
+      const hook = (third ?? second) as (...args: unknown[]) => Promise<unknown>;
+      const counted = async (...args: unknown[]): Promise<unknown> => {
+        this.hooksOpen += 1;
+        try {
+          return await hook(...args);
+        } finally {
+          this.hooksOpen -= 1;
+        }
+      };
+      found.set(third === undefined ? keyOf(event) : keyOf(event, second), counted);
     }) as On;
     register(on);
-    const pass = (e: unknown): Promise<unknown> => Promise.resolve(e);
+    const pass = async (e: unknown): Promise<unknown> => {
+      await this.passing;
+      return e;
+    };
     type Passing = (
       engine: Engine,
       e: unknown,
@@ -483,12 +558,17 @@ export class FakeEngine {
       await flush();
     };
     return {
-      start: (e) => call("session.start", e),
+      start: async (e) => {
+        await call("session.start", e);
+        await this.host.advance(0);
+      },
       classicStart: () => call("classic.SessionStart", {}),
       end: async (e) => {
         await call("session.end", e);
         await call("classic.SessionEnd", e);
       },
+      prompt: (e, entered) =>
+        (found.get("prompt.submit") as Passing)(this.engine(), e, () => Promise.resolve(entered)),
       command: async (e, name = "msw-events") => {
         const hook = found.get(keyOf("command.run", { command: name })) as (
           engine: Engine,
@@ -620,5 +700,103 @@ export function maintainerComment(overrides: Partial<EventSpec> = {}): WatchEven
     actorClass: "ACTOR_CLASS_MAINTAINER",
     body: "Please look at this.",
     ...overrides,
+  });
+}
+
+/**
+ * The plane's `plane.directive_pending` event for an offered implement job on issue 7, shaped as
+ * `crates/core/src/watch/directive_pending.rs` builds it.
+ */
+export function directivePending(fields: Partial<WatchEventJson> = {}): WatchEventJson {
+  return {
+    id: "0190a5e8-0000-7000-8000-00000000000d",
+    cursor: "epoch.13",
+    kind: "plane.directive_pending",
+    subject: {
+      repository: "example/project",
+      itemKind: "ITEM_KIND_ISSUE",
+      number: "7",
+      url: "https://github.com/example/project/issues/7",
+      jobId: "42",
+    },
+    actor: { type: "ACTOR_TYPE_PLANE", class: "ACTOR_CLASS_PLANE" },
+    attributes: { job_kind: "JOB_KIND_IMPLEMENT", attempt: "2" },
+    summary: "plane.directive_pending example/project#7 JOB_KIND_IMPLEMENT attempt 2",
+    directivePending: {},
+    ...fields,
+  };
+}
+
+/** The plane's `plane.item_changed` event on issue 7, shaped as `crates/core/src/watch/item_events.rs` builds it. */
+export function itemChanged(fields: Partial<WatchEventJson> = {}): WatchEventJson {
+  return {
+    id: "0190a5e8-0000-7000-8000-00000000000e",
+    cursor: "epoch.14",
+    kind: "plane.item_changed",
+    subject: { repository: "example/project", itemKind: "ITEM_KIND_ISSUE", number: "7" },
+    actor: { type: "ACTOR_TYPE_PLANE", class: "ACTOR_CLASS_PLANE" },
+    summary: "plane.item_changed example/project#7",
+    planeItemChanged: {},
+    ...fields,
+  };
+}
+
+/**
+ * The plane's `plane.pull_changed` event on pull request 12, linked to issue 7, shaped as
+ * `crates/core/src/watch/item_events.rs` builds it.
+ */
+export function pullChanged(fields: Partial<WatchEventJson> = {}): WatchEventJson {
+  return {
+    id: "0190a5e8-0000-7000-8000-00000000000f",
+    cursor: "epoch.15",
+    kind: "plane.pull_changed",
+    subject: { repository: "example/project", itemKind: "ITEM_KIND_PULL_REQUEST", number: "12" },
+    actor: { type: "ACTOR_TYPE_PLANE", class: "ACTOR_CLASS_PLANE" },
+    summary: "plane.pull_changed example/project#12",
+    planePullChanged: { item: { repository: "example/project", number: "7" } },
+    ...fields,
+  };
+}
+
+/** The row every `plane.job_changed` test event comes from. */
+const JOB_ROW = {
+  jobId: "42",
+  itemSeq: "0193a1b2-0000-7000-8000-000000000004",
+  logKind: "priority_changed",
+} as const;
+
+/**
+ * The plane's `plane.job_changed` event for implement job 42 on issue 7, shaped as
+ * `crates/core/src/watch/job_changed.rs` builds it.
+ */
+export function jobChanged(fields: Partial<WatchEventJson> = {}): WatchEventJson {
+  return {
+    id: "0190a5e8-0000-7000-8000-000000000010",
+    cursor: "epoch.16",
+    kind: "plane.job_changed",
+    subject: {
+      repository: "example/project",
+      itemKind: "ITEM_KIND_ISSUE",
+      number: "7",
+      url: "https://github.com/example/project/issues/7",
+      jobId: "42",
+    },
+    actor: { type: "ACTOR_TYPE_PLANE", class: "ACTOR_CLASS_PLANE" },
+    attributes: { job_kind: "JOB_KIND_IMPLEMENT", log_kind: "priority_changed" },
+    summary: "plane.job_changed example/project#7 JOB_KIND_IMPLEMENT priority_changed",
+    planeJobChanged: JOB_ROW,
+    ...fields,
+  };
+}
+
+/** A `plane.job_changed` event for a sweep job, whose subject names the job and no work item. */
+export function keylessJobChanged(fields: Partial<WatchEventJson> = {}): WatchEventJson {
+  return jobChanged({
+    id: "0190a5e8-0000-7000-8000-000000000011",
+    cursor: "epoch.17",
+    subject: { itemKind: "ITEM_KIND_NONE", jobId: "42" },
+    attributes: { job_kind: "JOB_KIND_SWEEP", log_kind: "priority_changed" },
+    summary: "plane.job_changed 42 JOB_KIND_SWEEP priority_changed",
+    ...fields,
   });
 }

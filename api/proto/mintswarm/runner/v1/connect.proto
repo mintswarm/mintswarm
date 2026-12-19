@@ -5,6 +5,7 @@ package mintswarm.runner.v1;
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "mintswarm/common/v1/secret.proto";
+import "mintswarm/job/v1/permission.proto";
 import "mintswarm/runner/v1/artefact.proto";
 import "mintswarm/runner/v1/events.proto";
 import "mintswarm/runner/v1/steps.proto";
@@ -42,6 +43,9 @@ message ConnectRequest {
     Telemetry telemetry = 11;
     // Reports a pushed head of a job branch and whether it kept the shape.
     HeadPushed head_pushed = 12;
+    // Asks the plane to answer a shell command the stage's policy neither
+    // allows nor denies (#630 design §10).
+    mintswarm.job.v1.PermissionRequest permission_request = 13;
   }
 }
 
@@ -77,6 +81,12 @@ message ConnectResponse {
     GoAway go_away = 10;
     // Answers a `HeadPushed`.
     HeadRecorded head_recorded = 11;
+    // Answers a permission request: an immediate answer from an item rule, or
+    // the interaction job the plane opened (#630 design §9, §10).
+    mintswarm.job.v1.PermissionAcknowledgement permission_acknowledgement = 12;
+    // A person's later answer to a permission request, for a kept worker that
+    // holds the prompt call open (#630 design §9).
+    mintswarm.job.v1.PermissionAnswered permission_answered = 13;
   }
 }
 
@@ -441,6 +451,13 @@ message StageJob {
   uint32 round = 12;
   // The files written into the job's inputs.
   repeated InputRef inputs = 13;
+  // The lowercase hex sha256 of the job's pinned policy blob, the only pinned
+  // form of the grants, fetched with `GetBlob` under `BLOB_PURPOSE_POLICY`
+  // (#630 design §8).
+  string policy_sha256 = 14;
+  // The asking agent's item rules for the work item, as the plane holds them
+  // at the assignment (#630 design §10).
+  repeated mintswarm.job.v1.ItemRule item_rules = 15;
 }
 
 // One attempt at a step (design §7.2).
@@ -472,6 +489,8 @@ message StepJob {
     KeepRoundParameters keep_round = 13;
     // For `landing_facts`.
     LandingFactsParameters landing_facts = 14;
+    // For `permission_change`.
+    PermissionChangeParameters permission_change = 15;
   }
 }
 
@@ -553,6 +572,49 @@ message LandingFactsParameters {
   optional string approval_id = 7;
 }
 
+// The permission-change PR a `permission_change` step renders and opens from
+// a change authorisation (#630 design §11): the runner, as the bee, renders
+// the files onto the base branch's head as `head_branch` and opens the PR.
+message PermissionChangeParameters {
+  // The change authorisation's id, a UUIDv7.
+  string authorisation_id = 1;
+  // The location's repository remote URL.
+  string remote = 2;
+  // The location's branch, which the PR merges into.
+  string base_branch = 3;
+  // The location's path in the branch; empty for the branch's root.
+  string location_path = 4;
+  // The branch the runner renders the files onto, named by the plane.
+  string head_branch = 5;
+  // The GitHub login of the person who authorised the change, for the PR's
+  // title.
+  string login = 6;
+  // The files the change writes or deletes; never empty.
+  repeated PermissionChangeFile files = 7;
+}
+
+// One path a change authorisation writes or deletes.
+message PermissionChangeFile {
+  // The file's path, relative to the location path.
+  string path = 1;
+
+  // What the change does to the file.
+  oneof change {
+    // The file's new content, inline.
+    bytes content = 2;
+    // The file is deleted.
+    PermissionChangeDelete delete = 3;
+  }
+
+  // The git blob id the change was made from, absent for a new file. The
+  // runner compares it with the blob at the branch's head, and a moved blob
+  // means the authorisation is superseded.
+  optional string base_blob = 4;
+}
+
+// The delete marker of a permission-change file; it has no fields.
+message PermissionChangeDelete {}
+
 // A file written into a job's inputs, bound by its sha256 and fetched with
 // `GetBlob` (design §7.2, contract C6).
 message InputRef {
@@ -610,7 +672,10 @@ message Heartbeat {
   // worktree and agent context, which the assigner prefers (#753 design
   // §10, §14).
   repeated string suspended_kept = 9;
-  // The runner's harness account limits, as `Usage.limits` reports them.
+  // The limits of the runner's harness accounts, as its last good poll of
+  // each harness found them, each with the `observed_at` of that poll. Empty
+  // when no poll has found any; a limit that was not reported is left out,
+  // never sent as zero.
   repeated Usage.Limit budget = 10;
 }
 

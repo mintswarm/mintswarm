@@ -4,10 +4,10 @@ The harness-neutral source of every mintswarm stage agent: capabilities, model t
 
 ## What is here
 
-- `<stage>.md` is the definition of one stage, the source of truth for its agent: `analyse`, `design`, `decompose`, `plan`, `assess`, `assess-decomposition`, `implement`, `gates`, `merge-triage`, `review` and `landing`.
+- `<stage>.md` is the definition of one stage, the source of truth for its agent: `analyse`, `design`, `design-review`, `decompose`, `decomposition-review`, `plan`, `plan-review`, `assess`, `assess-decomposition`, `implement`, `gates`, `merge-triage`, `review` and `landing`.
 - `fragments/<name>.md` is a fragment: a section several stages share, written once and spliced into each stage that includes it.
 - `fragments/outputs.md` states the reply contract; every stage includes it.
-- `fragments/memories.md` says when a stage agent with the job tools saves and recalls memories; the stages that read the code include it: `analyse`, `design`, `decompose`, `plan`, `implement` and `review`.
+- `fragments/memories.md` says when a stage agent with the job tools saves and recalls memories; the stages that read the code include it: `analyse`, `design`, `design-review`, `decompose`, `decomposition-review`, `plan`, `plan-review`, `implement` and `review`.
 - `.mintswarm/stages.md`, next to this directory, is different: it holds the rules every stage follows, and the definitions refer to it.
 - `.claude/agents/msw-<stage>.md` is generated from these files by `mintswarm-runner tool render-agents --worktree .`; its header still names `.mintswarm/dogfood/render-agents.py` as the generator. Never edit it by hand.
 - `.claude/agents/msw-job-<job id>--<step>.md` is a git-ignored per-job agent, which `mintswarm-runner tool job-agent` writes under its `--worktree` directory for one job and step; `render-agents` and its check leave it alone, so a stage name may not start with `job-`.
@@ -46,16 +46,18 @@ A fragment is `fragments/<name>.md`: plain Markdown with no frontmatter, its nam
 - at the marker line `<!-- fragment: <name> -->` in the body, which the fragment replaces, when the body has one;
 - otherwise after the end of the body, in `includes` order, each after a blank line.
 
-The fragment's trailing line ends are dropped and one newline ends it. Write the fragment's headings for the place it lands, usually a `##` section. These are source errors: an `includes` entry with no `fragments/<name>.md`, a fragment included twice, a marker for a fragment that `includes` does not list or a second marker for the same fragment, a fragment with frontmatter or not in UTF-8, and a fragment file that no stage includes. The runner's renderer, `crates/runner/src/harness/render.rs`, applies the same rules and splices the same bytes.
+The fragment's trailing line ends are dropped and one newline ends it. Write the fragment's headings for the place it lands, usually a `##` section. These are source errors: an `includes` entry with no `fragments/<name>.md`, a fragment included twice, a marker for a fragment that `includes` does not list or a second marker for the same fragment, a fragment with frontmatter or not in UTF-8, and a fragment file that no stage includes. The runner applies the same rules and splices the same bytes: `crates/config/src/stage_definition.rs` checks `includes`, and `crates/runner/src/harness/render.rs` splices.
 
 ## Capabilities
 
-| Capability | Meaning | Claude tools |
-| --- | --- | --- |
-| `read` | read files in the worktree | `Read` |
-| `search` | search file names and contents | `Grep`, `Glob` |
-| `shell` | run shell commands | `Bash` |
-| `edit` | edit and create files in the repository | `Edit`, `Write` |
+| Capability | Meaning | Claude Code tools | Codex (planned) |
+| --- | --- | --- | --- |
+| `read` | read files in the worktree | `Read` | known-safe read commands |
+| `search` | search file names and contents | `Grep`, `Glob` | known-safe search commands |
+| `shell` | run shell commands | `Bash` | every command |
+| `edit` | edit and create files in the repository | `Edit`, `Write` | `apply_patch` file changes |
+
+The Codex column is planned with [#1871](https://github.com/mintswarm/mintswarm/issues/1871). On Codex, `read` and `search` are always in effect. [`docs/architecture/permissions.md`](../../docs/architecture/permissions.md#agent-capabilities) describes both harnesses.
 
 Several capabilities can give the same tool; the renderer lists each tool once, in the order `Read, Grep, Glob, Bash, Edit, Write`.
 
@@ -71,7 +73,7 @@ Several capabilities can give the same tool; the renderer lists each tool once, 
 
 - `shell` and `edit` are coarse. On Claude, `Bash` can run anything and `Write` can write anywhere. "Read-only" and "returns its document, writes no report files" are instructions in `.mintswarm/stages.md`, enforced by the runner's checks and the sandbox, not by the tool list.
 - Other harnesses may express capabilities as sandbox modes rather than per-tool lists, so a capability says what a stage needs, not which tool it gets.
-- Only Claude has a mapping. There is no Codex mapping yet.
+- Only Claude has a mapping in the runner. The Codex one is planned.
 
 ## Model
 

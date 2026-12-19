@@ -172,7 +172,9 @@ pipeline:
     - "**/pnpm-lock.yaml"
     - ".claude/agents/msw-*.md"      # rendered from .mintswarm/stages/
 
-  # Stage blocks, keyed by the stage's name; each is optional, and a null block reads as empty.
+  # Stage blocks, keyed by the stage's name; a null block reads as empty. A block is optional unless
+  # it holds a required key: plan.approval, and the review cap, max_rounds, of plan-review,
+  # design-review, decomposition-review and review.
   design:
     store: issue_artifacts           # where design documents live
   plan:
@@ -426,6 +428,9 @@ pipeline:
       formats: [ctrf]                # ctrf is always written; add a converter's format, e.g. junit (built in)
       # converters:                  # repository converters, contract in .mintswarm/dogfood/report-gates.py
       #   sarif: { command: [python3, .mintswarm/reporters/ctrf-to-sarif.py], extension: sarif }
+  plan-review: { max_rounds: 3 }
+  design-review: { max_rounds: 3 }
+  decomposition-review: { max_rounds: 3 }
   # Read from the base ref, never the worktree, by the session, through mintswarm-runner tool new-packages
   # (dependencies); dependencies/new-packages.py is the switch-back.
   review:
@@ -443,7 +448,7 @@ pipeline:
                                      # plan.approval.limits.lines counts, and all its lines up to estimated_lines × lines_factor
     # Read from the base ref by mintswarm-server tool land --judged, the keeper's judged landing
     # under approval.landing; the decision tool's records do not read them, so mode stays shadow.
-    waived_floor_rules: [require-human-paths, require-human-components]  # landing floor rules a judged landing waives
+    waived_floor_rules: [require-human-paths, require-human-components, undeclared-files, undeclared-new-files, protected]  # landing floor rules a judged landing waives
     waived_hard_triggers: [credentials]                                   # landing judgement triggers a judged landing waives
     # The files the judged approval paths run or trust: a change to one always goes to a person,
     # whatever the floor, the triggers and the confidence say. Matched case-insensitively, on both

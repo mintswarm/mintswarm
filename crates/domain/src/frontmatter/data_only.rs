@@ -1,6 +1,7 @@
 //! The reader of a data-only kind's document: its data message alone, with no stage-result
 //! header. [`read_data`] reads it for a kind the caller supplies, since the document names none,
-//! into [`DataFrontmatter`], one variant per data-only kind.
+//! into [`DataFrontmatter`], one variant per data-only kind. [`read_data_beside_header`] reads the
+//! same data from a frontmatter that may hold the header's keys beside it.
 //!
 //! It applies the data message's generated rule table, [`crate::artefact::message_rules`], as
 //! [`read_kind`](super::read_kind) applies it to a kind's data keys, and refuses any key that is
@@ -9,7 +10,7 @@
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use super::{FrontmatterError, check_object, questions_unknown_key, struct_fields};
+use super::{FrontmatterError, Header, check_object, questions_unknown_key, struct_fields};
 use crate::access_request::AccessRequestData;
 use crate::action_result::ResultData;
 use crate::analysis::AnalysisData;
@@ -25,7 +26,7 @@ use crate::landing_kinds::{CandidateData, PrRefData, RefusalData};
 use crate::plan::PlanData;
 use crate::question::{AssumptionsData, QuestionKind, QuestionsData};
 use crate::record_kinds::{FloorRecordData, TicketRefsData};
-use crate::review::finding_ids_problem;
+use crate::review::{AddressData, finding_ids_problem};
 
 /// A data-only kind's document, read as the type its data needs: one variant per data-only kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +72,8 @@ pub enum DataFrontmatter {
     GlossaryChanges(Changes),
     /// A `design_data`: a design's related items and glossary changes.
     DesignData(DesignData),
+    /// An `address_data`: an address round's responses to a review's findings.
+    AddressData(AddressData),
 }
 
 impl DataFrontmatter {
@@ -97,6 +100,7 @@ impl DataFrontmatter {
             Self::DecompositionData(_) => ArtefactKind::DecompositionData,
             Self::GlossaryChanges(_) => ArtefactKind::GlossaryChanges,
             Self::DesignData(_) => ArtefactKind::DesignData,
+            Self::AddressData(_) => ArtefactKind::AddressData,
         }
     }
 }
@@ -114,15 +118,16 @@ impl DataFrontmatter {
 /// a question or its parts, named by its path such as `$.questions[0].extra`, and
 /// [`FrontmatterError::Data`] when the data does not deserialise, when an `assumptions` item's
 /// kind is not `assumption`, when a `review_result` finding's id is blank or given twice, or when
-/// a `plan_data`, an `analysis_data` or a `design_data` breaks what [`PlanData::problem`],
-/// [`AnalysisData::problem`] or [`DesignData::problem`] refuses for a reply that is not `failed`:
-/// a missing footprint, split, size, short title or glossary, a bad size name or reason count, a bad short title or a bad
-/// footprint path among them, or a `glossary_changes` that [`Changes::problem`] refuses, an entry
+/// a `plan_data`, an `analysis_data`, a `design_data` or an `address_data` breaks what
+/// [`PlanData::problem`], [`AnalysisData::problem`], [`DesignData::problem`] or
+/// [`AddressData::problem`] refuses for a reply that is not `failed`: a missing footprint, split,
+/// size, short title, glossary or list of responses, a bad size name or reason count, a bad short
+/// title, a bad footprint path or a finding answered twice among them, or a `glossary_changes` that [`Changes::problem`] refuses, an entry
 /// with an empty definition. The deserialisation refuses, among others, an unknown key nested in
 /// a `verdict`'s envelope or doubts, in an `approval_package`'s bindings, in a `review_result`'s
 /// findings, in a `plan_data`'s footprint, in an `analysis_data`'s split, in a
-/// `decomposition_data`'s children, in a `design_data`'s related items or in a
-/// `glossary_changes` entry, a `glossary_changes` entry
+/// `decomposition_data`'s children, in a `design_data`'s related items, in an `address_data`'s
+/// responses or in a `glossary_changes` entry, a `glossary_changes` entry
 /// without its `term`, `definition` or `kind`, or with a `kind` that is neither `domain` nor
 /// `project`, a `verdict` band that is none of the five band identifiers, an
 /// `approval_record` mode that is none of the four approval modes, a `refusal` kind that is none
@@ -214,6 +219,13 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
                 None => Ok(DataFrontmatter::DesignData(data)),
             }
         },
+        ArtefactKind::AddressData => |object| {
+            let data: AddressData = read_object(object)?;
+            match data.problem(false) {
+                Some(problem) => Err(FrontmatterError::Data(problem)),
+                None => Ok(DataFrontmatter::AddressData(data)),
+            }
+        },
         _ => return Err(FrontmatterError::NoDataReader { kind }),
     };
     let Value::Object(object) = value else {
@@ -225,6 +237,32 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
         "$",
     )?;
     reader(object)
+}
+
+/// Reads `value` as the data of the data-only `kind`, from a frontmatter that may hold the
+/// header's keys beside it, as a document of a custom kind does. Each key of
+/// [`Header::field_names`] is dropped, except one the kind's data message has itself, such as a
+/// `gate_report`'s `commit`; [`read_data`] then reads the rest, so any other unknown key is
+/// refused.
+///
+/// # Errors
+///
+/// As [`read_data`].
+pub fn read_data_beside_header(
+    kind: ArtefactKind,
+    mut value: Value,
+) -> Result<DataFrontmatter, FrontmatterError> {
+    if let Value::Object(object) = &mut value {
+        let fields = kind
+            .data_message()
+            .and_then(crate::artefact::message_rules)
+            .map_or(&[][..], |rules| rules.fields);
+        object.retain(|key, _| {
+            !Header::field_names().contains(&key.as_str())
+                || fields.iter().any(|field| field.name == key)
+        });
+    }
+    read_data(kind, value)
 }
 
 /// The serde name of a question's `kind`, as a document writes it.
@@ -274,7 +312,7 @@ fn deserialise<D: DeserializeOwned>(object: Map<String, Value>) -> Result<D, Fro
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{DataFrontmatter, read_data};
+    use super::{DataFrontmatter, read_data, read_data_beside_header};
     use crate::access_request::AccessRequestData;
     use crate::action_result::{ResultArtefact, ResultData, ResultStatus};
     use crate::artefact::ArtefactKind;
@@ -650,5 +688,105 @@ mod tests {
             report(json!([{ "name": "g", "status": "flaky" }])),
             Err(FrontmatterError::Data(_))
         ));
+    }
+
+    #[test]
+    fn an_address_data_reads_and_refuses_what_an_address_round_refuses() {
+        let read = read_data(
+            ArtefactKind::AddressData,
+            json!({ "responses": [
+                { "finding": "F1", "response": "fixed", "commit": "abc1234", "detail": "Done." },
+            ] }),
+        )
+        .expect("an address data document reads");
+        assert_eq!(read.kind(), ArtefactKind::AddressData);
+        let DataFrontmatter::AddressData(data) = read else {
+            panic!("an address_data reads as its own variant");
+        };
+        let responses = data.responses.expect("the responses are there");
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].commit.as_deref(), Some("abc1234"));
+        let left = json!({ "finding": "F1", "response": "left", "detail": "Below." });
+        for value in [
+            json!({}),
+            json!({ "responses": null }),
+            json!({ "responses": [left, left] }),
+            json!({ "responses": [{ "finding": "F1", "response": "left", "detail": "" }] }),
+        ] {
+            assert!(
+                matches!(
+                    read_data(ArtefactKind::AddressData, value.clone()),
+                    Err(FrontmatterError::Data(_))
+                ),
+                "{value}"
+            );
+        }
+    }
+
+    /// `data` with every header key beside it.
+    fn beside_header(mut data: Value) -> Value {
+        for (key, value) in [
+            ("status", json!("complete")),
+            ("artefact", json!("review")),
+            ("questions", json!([])),
+            ("reason", json!("")),
+            ("commit", json!("feat: a title")),
+            ("pr_title", json!("feat: a title")),
+        ] {
+            data[key] = value;
+        }
+        data
+    }
+
+    #[test]
+    fn the_header_is_dropped_beside_the_data() {
+        let data = json!({ "verdict": "pass", "findings": [] });
+        let alone = read_data(ArtefactKind::ReviewResult, data.clone()).expect("the data reads");
+        for value in [data.clone(), beside_header(data.clone())] {
+            assert_eq!(
+                read_data_beside_header(ArtefactKind::ReviewResult, value),
+                Ok(alone.clone())
+            );
+        }
+        assert!(matches!(
+            read_data(ArtefactKind::ReviewResult, beside_header(data)),
+            Err(FrontmatterError::UnknownKey { .. })
+        ));
+    }
+
+    #[test]
+    fn a_header_key_the_data_has_itself_is_kept() {
+        let mut value = beside_header(json!({
+            "round": 1, "verdict": "passed", "passed": 0, "failed": 0, "skipped": 0,
+        }));
+        value["commit"] = json!("abc123");
+        let read = read_data_beside_header(ArtefactKind::GateReport, value)
+            .expect("a gate report beside a header reads");
+        let DataFrontmatter::GateReport(report) = read else {
+            panic!("a gate_report reads as its own variant");
+        };
+        assert_eq!(report.commit, "abc123");
+    }
+
+    #[test]
+    fn any_other_key_beside_the_data_is_refused() {
+        let mut value = beside_header(json!({ "verdict": "pass", "findings": [] }));
+        value["round"] = json!(1);
+        assert_eq!(
+            read_data_beside_header(ArtefactKind::ReviewResult, value),
+            Err(FrontmatterError::UnknownKey {
+                key: "round".to_owned()
+            })
+        );
+        assert_eq!(
+            read_data_beside_header(ArtefactKind::ReviewResult, json!([])),
+            Err(FrontmatterError::NotMapping)
+        );
+        assert_eq!(
+            read_data_beside_header(ArtefactKind::Review, json!({ "findings": [] })),
+            Err(FrontmatterError::NotDataOnly {
+                kind: ArtefactKind::Review
+            })
+        );
     }
 }

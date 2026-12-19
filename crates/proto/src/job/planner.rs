@@ -22,6 +22,7 @@ use super::table::{
     Action, ActionClass, GuardInput, Lifecycle, PlanError, Row, Target, escalate, matched,
 };
 use crate::job::kind::Kind;
+use crate::job::queue::Job;
 use crate::job::v1;
 use crate::job::v1::{
     BlockReason, EscalationCause, Executor, InteractionKind, JobKind, WorkItemKind,
@@ -253,14 +254,16 @@ impl Planned {
 }
 
 /// Who takes a job of `kind`: a person for an interaction; a runner for a stage, the steps that
-/// work in the job's worktree (`prepare`, `commit`, `gates`, `push`), the delegated landing steps
-/// and `interpret`; an observed fact for the `await_*` jobs; and the plane for every other job,
-/// `pin` among them. `JobKind::Unspecified` has no executor: `Executor::Unspecified`.
+/// work in the job's worktree (`prepare`, `commit`, `gates`, `push`), the delegated landing steps,
+/// `interpret`, and agent and command calls; an observed fact for the `await_*` jobs; and the
+/// plane for every other job, `pin` among them. `JobKind::Unspecified` has no executor, and the
+/// kind of a built-in call does not fix one, so both give `Executor::Unspecified`; [`job_executor`]
+/// reads a built-in call's executor from the job.
 pub const fn executor_of(kind: Kind) -> Executor {
     match kind {
         Kind::Interaction(_) => Executor::Interactive,
         Kind::Job(job) => match job {
-            JobKind::Unspecified => Executor::Unspecified,
+            JobKind::Unspecified | JobKind::BuiltinCall => Executor::Unspecified,
             JobKind::Analyse
             | JobKind::Design
             | JobKind::Decompose
@@ -277,7 +280,9 @@ pub const fn executor_of(kind: Kind) -> Executor {
             | JobKind::Push
             | JobKind::Rebase
             | JobKind::Resolve
-            | JobKind::Interpret => Executor::Runner,
+            | JobKind::Interpret
+            | JobKind::AgentCall
+            | JobKind::CommandCall => Executor::Runner,
             JobKind::AwaitClosed | JobKind::AwaitMerged => Executor::External,
             JobKind::Pin
             | JobKind::Reclassify
@@ -301,6 +306,15 @@ pub const fn executor_of(kind: Kind) -> Executor {
             | JobKind::ReconcilePull
             | JobKind::PriorityRead => Executor::Plane,
         },
+    }
+}
+
+/// Who takes `job`: the executor stored with it for a built-in call, which the built-in fixes and
+/// not the kind, and [`executor_of`] its kind for every other job.
+pub const fn job_executor(job: &Job) -> Executor {
+    match job.kind {
+        Kind::Job(JobKind::BuiltinCall) => job.executor,
+        kind => executor_of(kind),
     }
 }
 
@@ -761,7 +775,7 @@ mod tests {
     use crate::job::v1;
     use crate::job::v1::{BlockReason, InteractionKind, JobKind, WorkItemKind};
     use mintswarm_domain::queue::Retries;
-    use mintswarm_domain::records::Mode;
+    use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
 
     /// Plans `row` under facts that make its guard hold, with the blocked job remaining.
     fn plan_for(index: usize, facts: &Facts) -> Option<Planned> {
@@ -784,9 +798,17 @@ mod tests {
         plan(&input).ok().filter(|p| p.row == Some(index))
     }
 
+    /// The same cap for every review stage.
+    const CAPS: ReviewCaps = ReviewCaps {
+        plan: 3,
+        design: 3,
+        decomposition: 3,
+        code: 3,
+    };
+
     /// Every row the default facts, and the facts with every flag set, reach.
     fn reachable() -> Vec<(usize, Planned)> {
-        let mut base = Facts::new(3, Mode::Shadow, Mode::Shadow);
+        let mut base = Facts::new(CAPS, ReviewClear::Major, Mode::Shadow, Mode::Shadow);
         let mut all = Vec::new();
         for flags in [false, true] {
             base.dispatchable = flags;
@@ -844,7 +866,7 @@ mod tests {
 
     #[test]
     fn exhaustion_of_any_kind_escalates() {
-        let facts = Facts::new(3, Mode::Shadow, Mode::Shadow);
+        let facts = Facts::new(CAPS, ReviewClear::Major, Mode::Shadow, Mode::Shadow);
         let item = WorkItem::new(WorkItemKind::Implementation);
         for kind in [Kind::Job(JobKind::Analyse), Kind::Job(JobKind::Push)] {
             let planned = exhausted(kind, item, JobCounters::default(), true, &facts).unwrap();

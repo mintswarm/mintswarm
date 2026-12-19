@@ -1,19 +1,26 @@
 //! The page tokens of the Control API's list reads (§11): an opaque keyset cursor, bound to the
 //! read it came from.
 //!
+//! The same tokens page `IntakeService`'s `SearchTickets`, whose read is `SearchTickets` and
+//! whose cursor is an item's.
+//!
 //! A token is the URL-safe base64, without padding, of a JSON record
 //! `{ "v": 1, "rpc", "project", "filter", "after" }`:
 //!
 //! - `rpc` names the list read, and `project` the project it read (empty for `ListProjects`);
 //! - `filter` is the hex SHA-256 of the read's canonical filter form ([`item_filter_form`],
-//!   [`pull_filter_form`], [`job_filter_form`], [`run_filter_form`],
-//!   [`directive_filter_form`]), so a token is refused under any other filter;
-//! - `after` is the cursor: `{ "u", "i" }` for items, `{ "u", "r", "n" }` for pulls,
+//!   [`ticket_filter_form`], [`pull_filter_form`], [`job_filter_form`], [`run_filter_form`],
+//!   [`directive_filter_form`], [`warning_filter_form`], [`review_log_filter_form`]), so a token
+//!   is refused under any other filter;
+//! - `after` is the cursor: `{ "u", "i" }` for items and tickets, `{ "u", "r", "n" }` for pulls,
 //!   `{ "p" }` for projects, `{ "j" }` for jobs, the job id, `{ "s", "a" }` for stage runs,
-//!   the start in integer microseconds and the attempt id, and `{ "r", "j" }` for directives,
-//!   a pending directive's rank or 0 for a held one, and the job id, `u` being integer
-//!   microseconds or `null`. A number above a `bigint`, a time a `timestamptz` cannot hold, or an empty attempt
-//!   id is refused, since no stored row has one.
+//!   the start in integer microseconds and the attempt id, `{ "r", "j" }` for directives,
+//!   a pending directive's rank or 0 for a held one, and the job id, `{ "o", "w" }` for
+//!   warnings, the opening in integer microseconds and the warning's id, and `{ "e" }` for the
+//!   review log, the entry's id, `u` being integer microseconds or `null`. A number above a
+//!   `bigint`, a time a `timestamptz` cannot hold, an empty attempt or warning id, or an entry id
+//!   that is not a hyphenated lower-case UUID is refused, since no stored row has one. A
+//!   warning's opening may be any `bigint`: the warnings are paged in memory.
 //!
 //! The page size and the view are not bound: a client may change them between pages. The token
 //! is not signed: it names only where a page starts, and a forged one reads nothing the caller
@@ -25,10 +32,13 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{DirectiveFilter, JobFilter, RunFilter};
+use super::review_log::ReviewLogFilter;
+use super::{DirectiveFilter, JobFilter, RunFilter, WarningFilter};
+use crate::intake::TicketFilter;
 use crate::item_dag::{ItemCursor, ItemFilter, PullCursor, PullFilter, micros};
 use crate::queue::RunCursor;
 use mintswarm_proto::control::v1 as pb;
+use uuid::Uuid;
 
 /// The record version this module writes and reads.
 const VERSION: u64 = 1;
@@ -55,10 +65,13 @@ pub(crate) fn timestamptz_holds(micros: i64) -> bool {
 pub(crate) enum Rpc {
     Projects,
     Items,
+    Tickets,
     Pulls,
     Jobs,
     StageRuns,
     Directives,
+    Warnings,
+    ReviewLog,
 }
 
 impl Rpc {
@@ -66,10 +79,13 @@ impl Rpc {
         match self {
             Self::Projects => "ListProjects",
             Self::Items => "ListItems",
+            Self::Tickets => "SearchTickets",
             Self::Pulls => "ListPulls",
             Self::Jobs => "ListJobs",
             Self::StageRuns => "ListStageRuns",
             Self::Directives => "ListDirectives",
+            Self::Warnings => "ListWarnings",
+            Self::ReviewLog => "ListReviewLog",
         }
     }
 }
@@ -84,6 +100,9 @@ pub(crate) enum After {
     Job(i64),
     Run(RunCursor),
     Directive(DirectiveCursor),
+    Warning(WarningCursor),
+    /// The id of the previous page's last review log entry.
+    Entry(Uuid),
 }
 
 /// Where a page of directives starts: after the directive of this rank and job. A pending
@@ -94,6 +113,15 @@ pub(crate) struct DirectiveCursor {
     pub(crate) rank: u32,
     /// The previous page's last job id.
     pub(crate) job: i64,
+}
+
+/// Where a page of warnings starts: after the warning of this opening and id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WarningCursor {
+    /// When the previous page's last warning opened, in integer microseconds.
+    pub(crate) opened_at: i64,
+    /// Its id, never empty.
+    pub(crate) id: String,
 }
 
 /// A token that is malformed, of an unknown version, or of another read, project or filter.
@@ -141,6 +169,22 @@ pub(crate) fn item_filter_form(filter: &ItemFilter) -> Value {
                     .map(|login| login.to_ascii_lowercase())
             ),
         ),
+    ])
+}
+
+/// The canonical form of a ticket search's filter: every field, the kinds, states and
+/// components sorted and once, and the query and `open` as given, `open` `null` when unset. The
+/// query keeps its case, since the store folds it.
+pub(crate) fn ticket_filter_form(filter: &TicketFilter) -> Value {
+    sorted(vec![
+        (
+            "components",
+            set(filter.components.iter().map(String::as_str)),
+        ),
+        ("kinds", set(filter.kinds.iter().map(|kind| kind.as_str()))),
+        ("open", json!(filter.open)),
+        ("query", Value::from(filter.query.as_str())),
+        ("states", set(filter.states.iter().map(String::as_str))),
     ])
 }
 
@@ -237,6 +281,36 @@ pub(crate) fn directive_filter_form(filter: &DirectiveFilter) -> Value {
     ])
 }
 
+/// The canonical form of a warning filter: the kinds sorted and once, and the unset plane-wide
+/// filter `null`.
+pub(crate) fn warning_filter_form(filter: &WarningFilter) -> Value {
+    sorted(vec![
+        (
+            "kinds",
+            set(filter.kinds.iter().map(|kind| kind.as_str_name())),
+        ),
+        ("plane_wide", json!(filter.plane_wide)),
+    ])
+}
+
+/// The canonical form of a review log filter: every field, the kinds and judged kinds sorted and
+/// once, the time in whole microseconds and unset fields `null`.
+pub(crate) fn review_log_filter_form(filter: &ReviewLogFilter) -> Value {
+    sorted(vec![
+        ("item", json!(filter.item.as_ref().map(|item| item.0))),
+        (
+            "judged_kinds",
+            set(filter.judged_kinds.iter().map(String::as_str)),
+        ),
+        (
+            "kinds",
+            set(filter.kinds.iter().map(|kind| kind.as_str_name())),
+        ),
+        ("passed", json!(filter.passed)),
+        ("recorded_after", json!(filter.recorded_after.map(micros))),
+    ])
+}
+
 /// The hex SHA-256 of `form`'s JSON text.
 fn digest(form: &Value) -> String {
     Sha256::digest(form.to_string().as_bytes())
@@ -258,6 +332,8 @@ pub(crate) fn encode(rpc: Rpc, project: &str, form: &Value, after: &After) -> St
         After::Job(id) => json!({ "j": id }),
         After::Run(cursor) => json!({ "s": cursor.started_at, "a": cursor.attempt }),
         After::Directive(cursor) => json!({ "r": cursor.rank, "j": cursor.job }),
+        After::Warning(cursor) => json!({ "o": cursor.opened_at, "w": cursor.id }),
+        After::Entry(id) => json!({ "e": id.hyphenated().to_string() }),
     };
     let record = sorted(vec![
         ("after", after),
@@ -317,7 +393,7 @@ pub(crate) fn decode(
     };
     Ok(match rpc {
         Rpc::Projects => After::Project(ProjectId(text(after, "p")?)),
-        Rpc::Items => After::Item(ItemCursor {
+        Rpc::Items | Rpc::Tickets => After::Item(ItemCursor {
             updated_at: updated()?,
             issue: IssueNumber(number(after, "i")?),
         }),
@@ -355,6 +431,21 @@ pub(crate) fn decode(
                 .filter(|id| *id >= 0)
                 .ok_or(InvalidToken)?,
         }),
+        Rpc::Warnings => After::Warning(WarningCursor {
+            opened_at: after.get("o").and_then(Value::as_i64).ok_or(InvalidToken)?,
+            id: Some(text(after, "w")?)
+                .filter(|id| !id.is_empty())
+                .ok_or(InvalidToken)?,
+        }),
+        Rpc::ReviewLog => {
+            let text = text(after, "e")?;
+            After::Entry(
+                Uuid::try_parse(&text)
+                    .ok()
+                    .filter(|id| id.hyphenated().to_string() == text)
+                    .ok_or(InvalidToken)?,
+            )
+        }
     })
 }
 
@@ -364,7 +455,7 @@ mod tests {
 
     use mintswarm_domain::item_dag::NodeKind;
     use mintswarm_domain::item_dag::pull::PullPhase;
-    use mintswarm_proto::control::v1::{DirectiveState, JobClass};
+    use mintswarm_proto::control::v1::{DirectiveState, JobClass, WarningKind};
     use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
 
     use super::*;
@@ -441,6 +532,28 @@ mod tests {
                     attempt: "0f".to_owned(),
                 }),
             ),
+            (
+                Rpc::Warnings,
+                "p",
+                After::Warning(WarningCursor {
+                    opened_at: 5,
+                    id: "github_outage:1".to_owned(),
+                }),
+            ),
+            (
+                Rpc::Warnings,
+                "p",
+                After::Warning(WarningCursor {
+                    opened_at: i64::MAX,
+                    id: "field_drift:0f".to_owned(),
+                }),
+            ),
+            (
+                Rpc::ReviewLog,
+                "p",
+                After::Entry(Uuid::from_u128(0x0192_3456_789a_7bcd_8ef0_1234_5678_9abc)),
+            ),
+            (Rpc::ReviewLog, "p", After::Entry(Uuid::nil())),
         ]);
         for (rpc, project, after) in cursors {
             let token = encode(rpc, project, &items(), &after);
@@ -637,6 +750,39 @@ mod tests {
         ] {
             assert_eq!(result, Err(InvalidToken), "{what}");
         }
+        let warnings = |kinds: Vec<WarningKind>, plane_wide| {
+            warning_filter_form(&WarningFilter { kinds, plane_wide })
+        };
+        let unfiltered = warnings(Vec::new(), None);
+        let warning = |after: Value| {
+            decode(
+                &record("ListWarnings", &unfiltered, after),
+                Rpc::Warnings,
+                "p",
+                &unfiltered,
+            )
+        };
+        assert!(warning(json!({ "o": 1, "w": "x" })).is_ok());
+        for (what, result) in [
+            ("no opening", warning(json!({ "w": "x" }))),
+            ("null opening", warning(json!({ "o": null, "w": "x" }))),
+            ("empty id", warning(json!({ "o": 1, "w": "" }))),
+            ("no id", warning(json!({ "o": 1 }))),
+        ] {
+            assert_eq!(result, Err(InvalidToken), "{what}");
+        }
+        use WarningKind::{FieldDrift, GithubOutage};
+        assert_eq!(
+            digest(&warnings(
+                vec![GithubOutage, FieldDrift, GithubOutage],
+                None
+            )),
+            digest(&warnings(vec![FieldDrift, GithubOutage], None))
+        );
+        assert_ne!(
+            digest(&warnings(Vec::new(), Some(false))),
+            digest(&unfiltered)
+        );
         let token = encode(Rpc::Jobs, "p", &jobs, &After::Job(3));
         assert_eq!(
             decode(&token, Rpc::StageRuns, "p", &jobs),
@@ -657,6 +803,69 @@ mod tests {
             Err(InvalidToken),
             "another filter"
         );
+    }
+
+    #[test]
+    fn review_log_cursors_are_hyphenated_lower_case_uuids() {
+        use mintswarm_proto::control::v1::ReviewLogEntryKind::{CapDecision, Gates, Review};
+        let form = review_log_filter_form(&ReviewLogFilter::default());
+        let entry = |after: Value| {
+            let token = URL_SAFE_NO_PAD.encode(
+                json!({
+                    "v": 1, "rpc": "ListReviewLog", "project": "p", "filter": digest(&form),
+                    "after": after,
+                })
+                .to_string(),
+            );
+            decode(&token, Rpc::ReviewLog, "p", &form)
+        };
+        let id = "01923456-789a-7bcd-8ef0-123456789abc";
+        assert_eq!(
+            entry(json!({ "e": id })),
+            Ok(After::Entry(Uuid::parse_str(id).expect("a UUID")))
+        );
+        for (what, result) in [
+            ("upper case", entry(json!({ "e": id.to_uppercase() }))),
+            ("simple", entry(json!({ "e": id.replace('-', "") }))),
+            ("braced", entry(json!({ "e": format!("{{{id}}}") }))),
+            ("urn", entry(json!({ "e": format!("urn:uuid:{id}") }))),
+            ("empty", entry(json!({ "e": "" }))),
+            ("not text", entry(json!({ "e": 7 }))),
+            ("no entry", entry(json!({}))),
+        ] {
+            assert_eq!(result, Err(InvalidToken), "{what}");
+        }
+
+        let filter = |kinds: Vec<_>, judged: &[&str]| {
+            digest(&review_log_filter_form(&ReviewLogFilter {
+                kinds,
+                judged_kinds: judged.iter().map(|kind| (*kind).to_owned()).collect(),
+                recorded_after: Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(1_500)),
+                ..ReviewLogFilter::default()
+            }))
+        };
+        assert_eq!(
+            filter(vec![Gates, Review, Gates], &["plan", "pr_diff", "plan"]),
+            filter(vec![Review, Gates], &["pr_diff", "plan"])
+        );
+        assert_ne!(filter(vec![Review], &[]), filter(vec![CapDecision], &[]));
+        assert_ne!(filter(Vec::new(), &["plan"]), filter(Vec::new(), &["Plan"]));
+        let passed = review_log_filter_form(&ReviewLogFilter {
+            passed: Some(false),
+            ..ReviewLogFilter::default()
+        });
+        assert_ne!(digest(&passed), digest(&form));
+        let item = review_log_filter_form(&ReviewLogFilter {
+            item: Some(IssueNumber(3)),
+            ..ReviewLogFilter::default()
+        });
+        assert_ne!(digest(&item), digest(&form));
+        let token = encode(Rpc::ReviewLog, "p", &form, &After::Entry(Uuid::nil()));
+        assert_eq!(
+            decode(&token, Rpc::ReviewLog, "p", &item),
+            Err(InvalidToken)
+        );
+        assert_eq!(decode(&token, Rpc::Warnings, "p", &form), Err(InvalidToken));
     }
 
     #[test]
@@ -721,5 +930,91 @@ mod tests {
         for (what, result) in refused {
             assert_eq!(result, Err(InvalidToken), "{what}");
         }
+    }
+
+    #[test]
+    fn ticket_tokens_page_items_and_only_their_own_search() {
+        let ticket = |query: &str, kinds: Vec<NodeKind>, states: &[&str], components: &[&str]| {
+            ticket_filter_form(&TicketFilter {
+                query: query.to_owned(),
+                kinds,
+                states: states.iter().map(|state| (*state).to_owned()).collect(),
+                open: None,
+                components: components
+                    .iter()
+                    .map(|component| (*component).to_owned())
+                    .collect(),
+            })
+        };
+        let form = ticket("Ticket", Vec::new(), &[], &[]);
+        for cursor in [
+            ItemCursor {
+                updated_at: Some(1_800_000_000_000_000),
+                issue: IssueNumber(7),
+            },
+            ItemCursor {
+                updated_at: None,
+                issue: IssueNumber(1),
+            },
+        ] {
+            let after = After::Item(cursor);
+            let token = encode(Rpc::Tickets, "p", &form, &after);
+            assert_eq!(decode(&token, Rpc::Tickets, "p", &form), Ok(after));
+        }
+        let after = After::Item(ItemCursor {
+            updated_at: Some(1),
+            issue: IssueNumber(2),
+        });
+        let searched = encode(Rpc::Tickets, "p", &items(), &after);
+        assert_eq!(
+            decode(&searched, Rpc::Items, "p", &items()),
+            Err(InvalidToken),
+            "a SearchTickets token is no ListItems token"
+        );
+        let listed = encode(Rpc::Items, "p", &items(), &after);
+        assert_eq!(
+            decode(&listed, Rpc::Tickets, "p", &items()),
+            Err(InvalidToken),
+            "a ListItems token is no SearchTickets token"
+        );
+
+        assert_ne!(
+            digest(&ticket("ticket", Vec::new(), &[], &[])),
+            digest(&form),
+            "the query keeps its case"
+        );
+        assert_ne!(
+            digest(&ticket("", Vec::new(), &[], &[])),
+            digest(&form),
+            "another query"
+        );
+        assert_eq!(
+            digest(&ticket(
+                "q",
+                vec![NodeKind::Plan, NodeKind::Design, NodeKind::Plan],
+                &["queued", "done", "queued"],
+                &["docs", "core", "docs"],
+            )),
+            digest(&ticket(
+                "q",
+                vec![NodeKind::Design, NodeKind::Plan],
+                &["done", "queued"],
+                &["core", "docs"],
+            )),
+            "reordered or repeated values share a digest"
+        );
+        assert_ne!(
+            digest(&ticket("q", Vec::new(), &[], &["core"])),
+            digest(&ticket("q", Vec::new(), &[], &["Core"])),
+            "components keep their case"
+        );
+        let open = ticket_filter_form(&TicketFilter {
+            open: Some(true),
+            ..TicketFilter::default()
+        });
+        assert_ne!(
+            digest(&open),
+            digest(&ticket_filter_form(&TicketFilter::default()))
+        );
     }
 }

@@ -14,9 +14,11 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_config::load_plane_config;
+use mintswarm_core::keeper_client::KeeperClient;
 use mintswarm_core::plane::Readiness;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::project::record;
+use mintswarm_core::tracker::github::GitHubTracker;
 use mintswarm_core::watch::{
     AppendOutcome, BEE_CONFIG_VAR, Cursor, Filter, KEEPER_CONFIG_VAR, MemoryWatchLog, Page,
     ProjectAdmission, ProjectSenders, Pruned, Retention, Senders, StoreFailure, WEBHOOK_KIND,
@@ -25,6 +27,7 @@ use mintswarm_core::watch::{
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::test_fixtures::responder::Responder;
+use mintswarm_github::{LabelWrites, Permissions, TokenClient, TokenError};
 use mintswarm_proto::watch::v1::ActorClass;
 use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
 use mintswarm_proto::watch::v1::{
@@ -791,6 +794,53 @@ async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_pro
     while loops.join_next().await.is_some() {}
 }
 
+#[tokio::test]
+async fn the_loaded_keeper_mints_only_within_the_plane_permission_set() {
+    let home = support::Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    let keeper = load_with(&server.base, &home, &[])
+        .await
+        .expect("the keeper loads");
+
+    let error = keeper
+        .tokens
+        .token(
+            "acme",
+            "widgets",
+            &Permissions::write(["administration"]).and(Permissions::read(["metadata"])),
+        )
+        .await
+        .expect_err("administration is outside the limit");
+    assert!(
+        matches!(error, TokenError::OutsideLimit { .. }),
+        "{error:?}"
+    );
+    assert!(server.requests().is_empty(), "refused before any request");
+
+    // Every set the plane mints passes the limit and fails only on reaching GitHub, which
+    // answers the installation lookup with a 404.
+    let sets = [
+        GitHubTracker::<TokenClient>::permissions(),
+        GitHubTracker::<TokenClient>::read_permissions(),
+        KeeperClient::write_permissions(),
+        LabelWrites::permissions(),
+    ];
+    for permissions in &sets {
+        server.reply(404, r#"{"message": "Not Found"}"#);
+        let error = keeper
+            .tokens
+            .token("acme", "widgets", permissions)
+            .await
+            .expect_err("the lookup is answered 404");
+        assert!(
+            matches!(error, TokenError::Status { .. }),
+            "{permissions:?}: {error:?}"
+        );
+    }
+    assert_eq!(server.requests().len(), sets.len());
+}
+
 #[test]
 fn the_keeper_is_needed_only_with_a_project_that_has_a_code_repository() {
     assert!(!needs_keeper(&[]));
@@ -1381,6 +1431,231 @@ github:
     }
 
     #[tokio::test]
+    async fn serve_leaves_ready_calls_untaken() {
+        use mintswarm_domain::ids::{IssueNumber, ProjectId};
+        use mintswarm_proto::job::kind::Kind;
+        use mintswarm_proto::job::queue::{
+            JobQueue, NewJob, NewJobScope, NewWorkItem, ServiceScope,
+        };
+        use mintswarm_proto::job::v1::{Executor, InteractionKind, JobKind, WorkItemKind};
+
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        wait_ready(&mut serving, listen).await;
+        let queue =
+            mintswarm_core::plane::open_job_queue(db.config(), Duration::from_millis(50), |_| {})
+                .expect("the pool settings are valid")
+                .await;
+
+        let project = ProjectId("widgets".to_owned());
+        let plane_job = |kind, scope| NewJob {
+            scope,
+            kind,
+            executor: Executor::Plane,
+            requirements: serde_json::json!({}),
+            payload: serde_json::json!({}),
+            priority: 0,
+            delay: Duration::ZERO,
+            coalesce_key: None,
+        };
+        let mut jobs: Vec<NewJob> = [
+            Kind::Job(JobKind::BuiltinCall),
+            Kind::Job(JobKind::AgentCall),
+            Kind::Job(JobKind::CommandCall),
+            Kind::Interaction(InteractionKind::HumanCall),
+        ]
+        .into_iter()
+        .zip(9001..)
+        .map(|(kind, issue)| {
+            let item = NewWorkItem {
+                project: project.clone(),
+                issue: IssueNumber(issue),
+                kind: WorkItemKind::Implementation,
+                parent: None,
+            };
+            plane_job(kind, NewJobScope::Item(item))
+        })
+        .collect();
+        // A take goes by priority, `open_since` and id, so a call with a handler would be taken
+        // no later than this job, which `serve` always has a handler for.
+        jobs.push(plane_job(
+            Kind::Job(JobKind::Replan),
+            NewJobScope::Service(ServiceScope {
+                project: project.clone(),
+                issue: Some(IssueNumber(9001)),
+            }),
+        ));
+        let mut calls: Vec<i64> = queue
+            .insert(jobs, Vec::new())
+            .await
+            .expect("the jobs are stored")
+            .iter()
+            .map(|id| id.0.parse().expect("a decimal id"))
+            .collect();
+        let replan = calls.pop().expect("the replan job");
+
+        let (client, connection) = db.config().connect(NoTls).await.expect("a connection");
+        tokio::spawn(connection);
+        let started = Instant::now();
+        while client
+            .query_opt("SELECT 1 FROM mintswarm.jobs WHERE id = $1", &[&replan])
+            .await
+            .expect("the jobs read")
+            .is_some()
+        {
+            assert!(
+                started.elapsed() < READY_WITHIN,
+                "serve completes the replan job within {READY_WITHIN:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        for call in calls {
+            let row = client
+                .query_one(
+                    "SELECT kind, status, attempts, lease_epoch FROM mintswarm.jobs WHERE id = $1",
+                    &[&call],
+                )
+                .await
+                .expect("the call is still stored");
+            let kind: &str = row.get(0);
+            assert_eq!(
+                (
+                    row.get::<_, &str>(1),
+                    row.get::<_, i32>(2),
+                    row.get::<_, i64>(3)
+                ),
+                ("JOB_STATUS_OPEN", 0, 0),
+                "{kind} is left untaken"
+            );
+        }
+    }
+
+    /// Stores a job-log row of the plane job `job`, which the queue does not hold, and gives its
+    /// `item_seq`.
+    async fn append_job_row(db: &pg::TestDatabase, job: i64) -> String {
+        use mintswarm_core::job_log::{NewEvent, PgJobLog, Source};
+
+        let queue =
+            mintswarm_core::plane::open_job_queue(db.config(), Duration::from_millis(50), |_| {})
+                .expect("the pool settings are valid")
+                .await;
+        PgJobLog::new(queue.pool().clone())
+            .append(NewEvent {
+                job_id: Some(job),
+                project_id: None,
+                issue: None,
+                attempt: None,
+                lease_epoch: None,
+                source: Source::Plane { runner: None },
+                at: None,
+                kind: "priority_changed".to_owned(),
+                body: Vec::new(),
+                runner_job: None,
+            })
+            .await
+            .expect("the job log answers")
+            .item_seq()
+            .to_string()
+    }
+
+    /// The `item_seq`s of the stored `plane.job_changed` events of `job`, in log order.
+    async fn job_changes(client: &tokio_postgres::Client, job: i64) -> Vec<String> {
+        use mintswarm_proto::watch::v1::WatchEvent;
+        use mintswarm_proto::watch::v1::watch_event::Body;
+        use prost_reflect::prost::Message;
+
+        client
+            .query(
+                "SELECT envelope FROM mintswarm.watch_log \
+                 WHERE kind = 'plane.job_changed' ORDER BY id",
+                &[],
+            )
+            .await
+            .expect("the watch log reads")
+            .iter()
+            .map(|row| WatchEvent::decode(row.get::<_, &[u8]>(0)).expect("an event"))
+            .filter_map(|event| match event.body {
+                Some(Body::PlaneJobChanged(body)) if body.job_id == job.to_string() => {
+                    Some(body.item_seq)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Waits until the watch log holds `count` changes of `job`, and gives them.
+    async fn wait_job_changes(
+        client: &tokio_postgres::Client,
+        job: i64,
+        count: usize,
+    ) -> Vec<String> {
+        let started = Instant::now();
+        loop {
+            let changes = job_changes(client, job).await;
+            if changes.len() >= count {
+                return changes;
+            }
+            assert!(
+                started.elapsed() < READY_WITHIN,
+                "{count} changes within {READY_WITHIN:?}, not {changes:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_appends_the_job_rows_stored_while_it_was_down_once() {
+        const JOB: i64 = 987_654;
+
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        wait_ready(&mut serving, listen).await;
+        let (client, connection) = db
+            .config()
+            .connect(NoTls)
+            .await
+            .expect("the test database accepts connections");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let first = append_job_row(&db, JOB).await;
+        assert_eq!(
+            wait_job_changes(&client, JOB, 1).await,
+            std::slice::from_ref(&first)
+        );
+        drop(serving.kill());
+        drop(serving);
+
+        let second = append_job_row(&db, JOB).await;
+        assert_eq!(
+            job_changes(&client, JOB).await,
+            std::slice::from_ref(&first),
+            "nothing follows the job log while serve is down"
+        );
+        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        wait_ready(&mut serving, listen).await;
+        assert_eq!(
+            wait_job_changes(&client, JOB, 2).await,
+            [first.clone(), second.clone()]
+        );
+        // A row stored after the restart comes last, so nothing before it was appended twice.
+        let third = append_job_row(&db, JOB).await;
+        assert_eq!(
+            wait_job_changes(&client, JOB, 3).await,
+            [first, second, third]
+        );
+        drop(serving.kill());
+    }
+
+    #[tokio::test]
     async fn serve_with_development_runner_answers_register_on_its_port() {
         use mintswarm_proto::runner::v1::RegisterRequest;
         use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
@@ -1418,5 +1693,50 @@ github:
             "{stderr}"
         );
         assert_eq!(bound_lines(&stderr).len(), 3, "{stderr}");
+    }
+
+    #[tokio::test]
+    async fn serve_writes_a_lock_wait_line_for_its_locked_transactions() {
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        wait_ready(&mut serving, listen).await;
+        let (client, connection) = db.config().connect(NoTls).await.expect("a connection");
+        tokio::spawn(connection);
+        // The executor plans its `prune_attempts` job in a locked transaction.
+        let started = Instant::now();
+        loop {
+            let planned: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'JOB_KIND_PRUNE_ATTEMPTS'",
+                    &[],
+                )
+                .await
+                .expect("the test database answers")
+                .get(0);
+            if planned > 0 {
+                break;
+            }
+            if started.elapsed() >= READY_WITHIN {
+                let stderr = serving.kill();
+                panic!("no prune_attempts job within {READY_WITHIN:?}; stderr:\n{stderr}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The writer task writes the line after the transaction hands its wait over.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let stderr = serving.kill();
+        let waits: Vec<serde_json::Value> = stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line["job_queue"] == "lock_wait")
+            .collect();
+        assert!(!waits.is_empty(), "{stderr}");
+        assert!(
+            waits.iter().all(|line| line["wait_ms"].is_u64()),
+            "{stderr}"
+        );
     }
 }

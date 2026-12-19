@@ -27,6 +27,7 @@ use mintswarm_server::label;
 use mintswarm_server::land;
 use mintswarm_server::pr;
 use mintswarm_server::reclassify;
+use mintswarm_server::request_review;
 use mintswarm_server::review;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::setup;
@@ -34,7 +35,7 @@ use mintswarm_server::setup_landing;
 use mintswarm_server::setup_memories;
 use mintswarm_server::state_sync;
 use mintswarm_server::token;
-use mintswarm_server::tool::file_tickets;
+use mintswarm_server::tool::{close_issue, file_tickets};
 use mintswarm_server::webhooks::{
     self, DEFAULT_IN_FLIGHT, DEFAULT_QUEUED, DEFAULT_READ_TIMEOUT, DEFAULT_SECRET_ENV, DeliveryLog,
     Limits, PATH, Receiver, SecretSource, Stopped,
@@ -109,6 +110,16 @@ enum Command {
     /// those a person made, whatever REASON, as the keeper: exit 0 when done, 2 for a bad
     /// argument or a refusal before GitHub is reached, 1 for anything else
     Release(AssignArgs),
+    /// Request review of a pull request from a covering set of its code owners as the keeper,
+    /// with the config MSW_KEEPER_CONFIG names, and print each login requested on its own line.
+    /// The code owners come from CODEOWNERS at --base; the pull request's author, bots and
+    /// owners without write access are left out, each with a note on stderr, and everyone
+    /// chosen is requested, whether or not they reviewed before. Exit 0 when done, 3 when the
+    /// rest were requested and printed but an approval group's own code owners could not be
+    /// asked, 2 for a bad argument or a refusal before GitHub is reached, 1 for anything else, a
+    /// --base GitHub does not show, a pull request with no path or nobody to ask, and a login
+    /// GitHub's answer does not name among them
+    RequestReview(RequestReviewArgs),
     /// Work on a project's setup
     Project(ProjectArgs),
     /// Re-classify a split implementation issue as a plan, or check a parent's type, as the
@@ -236,6 +247,41 @@ enum ToolAction {
     /// does not read, whose tracker.actions.merge.apps does not name the keeper or, with
     /// --judged, that gives no judged landing policy, or a refusal before GitHub is reached
     Land(LandArgs),
+    /// Close issue N as the keeper, with the config MSW_KEEPER_CONFIG names and no bee config,
+    /// on the keeper's Q&A record at --record-url, a keeper steer comment of --repo: as completed
+    /// with --delivered-by PR, a pull request merged into the work branch --setup gives for
+    /// --repo, or as not planned with --superseded-by M, another issue of --repo. A keyed keeper
+    /// note citing the record and the pull request or issue is posted first, and `closed: #N as
+    /// completed` or `closed: #N as not_planned` and `comment: URL` are printed; an issue already
+    /// closed is left alone and printed as `already closed: #N (REASON)`. Exit 0 when closed or
+    /// already closed, 1 for a refusal (one `refused:` line) or a failure reaching GitHub, 2 for
+    /// a bad argument, setup or keeper config, or a refusal before GitHub is reached
+    CloseIssue(CloseIssueArgs),
+}
+
+/// The `tool close-issue` options.
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("closing").required(true).args(["delivered_by", "superseded_by"])))]
+struct CloseIssueArgs {
+    /// The issue to close
+    #[arg(value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    issue: u64,
+    /// The repository the issue is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The project setup file the repository's work branch is read from
+    #[arg(long, value_name = "FILE")]
+    setup: PathBuf,
+    /// The keeper's Q&A record that decided the close,
+    /// https://github.com/OWNER/NAME/issues/M#issuecomment-ID or …/pull/M#issuecomment-ID
+    #[arg(long, value_name = "URL")]
+    record_url: String,
+    /// Close as completed: the merged pull request that delivered the issue
+    #[arg(long, value_name = "PR", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    delivered_by: Option<u64>,
+    /// Close as not planned: the issue that replaced it
+    #[arg(long, value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    superseded_by: Option<u64>,
 }
 
 /// The `tool file-tickets` options.
@@ -980,6 +1026,20 @@ struct AssignBaseArgs {
     base: Option<String>,
 }
 
+/// The `request-review` options.
+#[derive(Debug, Args)]
+struct RequestReviewArgs {
+    /// The repository the pull request is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The pull request number
+    #[arg(value_name = "PR", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    pr: u64,
+    /// The commit CODEOWNERS is read at, a full commit id
+    #[arg(long, value_name = "COMMIT")]
+    base: String,
+}
+
 /// The markers `comment` can open a body with.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum MarkerArg {
@@ -1144,6 +1204,7 @@ fn main() -> ExitCode {
         }) => run_review_post(args),
         Command::Assign(args) => run_assign(assign::Action::Assign, args.issue, args.base),
         Command::Release(args) => run_assign(assign::Action::Release, args, None),
+        Command::RequestReview(args) => run_request_review(args),
         Command::Project(ProjectArgs {
             action:
                 ProjectAction::Setup(SetupArgs {
@@ -1170,6 +1231,9 @@ fn main() -> ExitCode {
         Command::Tool(ToolArgs {
             action: ToolAction::Land(args),
         }) => run_land(args),
+        Command::Tool(ToolArgs {
+            action: ToolAction::CloseIssue(args),
+        }) => run_close_issue(args),
     }
 }
 
@@ -1200,6 +1264,37 @@ fn run_file_tickets(args: FileTicketsArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         tokio::time::sleep,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `tool close-issue` against GitHub's API with the process's environment: exit 0, 1 or 2
+/// as the subcommand's help says.
+fn run_close_issue(args: CloseIssueArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server tool close-issue: cannot start the runtime");
+        return ExitCode::from(close_issue::REFUSED);
+    };
+    let request = close_issue::Request {
+        issue: args.issue,
+        repo: args.repo,
+        setup: args.setup,
+        record_url: args.record_url,
+        delivered_by: args.delivered_by,
+        superseded_by: args.superseded_by,
+    };
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(close_issue::run(
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
     ));
@@ -1495,6 +1590,36 @@ fn run_assign(action: assign::Action, args: AssignArgs, base: Option<String>) ->
     };
     let code = runtime.block_on(assign::run(
         action,
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `request-review` against GitHub's API with the process's environment: exit 0 with the
+/// logins requested on stdout, 3 with them and a last line on stderr when an approval group has
+/// nobody to ask, or one line on stderr and exit 2 for a refusal before GitHub is reached, 1 for
+/// anything else.
+fn run_request_review(args: RequestReviewArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server request-review: cannot start the runtime");
+        return ExitCode::from(request_review::REFUSED);
+    };
+    let request = request_review::Request {
+        repo: args.repo,
+        pr: args.pr,
+        base: args.base,
+    };
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(request_review::run(
         &request,
         &source,
         |name| std::env::var_os(name),

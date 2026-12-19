@@ -80,7 +80,7 @@ The table maps every entry under `github/` to the subcommand that replaces it, w
 | `ancestor-decisions.py fetch` | a runner tool by #949, under #839 | no |
 | `ancestor-decisions-selftest.py` | retires with `ancestor-decisions.py`, once #949 lands and the session has switched both modes | no |
 | `artefact-lookups.py` | not a plane stand-in: a repository check that artefacts are located by number, run by `selftest.sh` (github-selftest) | — |
-| `assign-approvers.py assign … pr`, `owners` | #358, which also routes `mintswarm-server assign pr\|merge` through its choice | no |
+| `assign-approvers.py assign … pr`, `owners` | #358, which also routes `mintswarm-server assign pr\|merge` through its choice; the review request's choice is `mintswarm-server request-review` (#1095) | no |
 | `assign-approvers.py release … pr` | `mintswarm-server release` (#1094) | yes |
 | `assign-approvers.py assign … plan`, `release … plan` (plan, design and decomposition waits) | `mintswarm-server assign\|release` (#1094) | yes |
 | `assign-approvers.py assign … needs_input`, `assign … external_steps`, `release … needs_input`, `release … external_steps` | `mintswarm-server assign\|release` (#1094) | yes |
@@ -102,7 +102,7 @@ The table maps every entry under `github/` to the subcommand that replaces it, w
 | `push.sh` | `mintswarm-runner tool push` (#940, landed in #1057) | yes |
 | `README.md` | not a plane stand-in: documentation | — |
 | `reclassify.py` | not a plane stand-in: the frontmatter reader `msw-state.py` loads; `split` and `check-parent` are `mintswarm-server reclassify split\|check-parent` (#1096), and the children are filed by `mintswarm-server tool file-tickets` | — |
-| `request-review.py` | #1095 (review requests) | no |
+| `request-review.py` | `mintswarm-server request-review` (#1095) | yes |
 | `selftest.sh` | not a plane stand-in: the directory's self-test | — |
 | `store-credentials.sh create`, `bot-id` | #675 and #750 | no |
 | `store-credentials.sh rotate` | #1098 (rotation) | no |
@@ -249,7 +249,7 @@ The build writes `build/mcp/session-plugin/listener.mjs`, beside the console MCP
 
 ### The session MCP
 
-The plugin declares the session MCP as its `mintswarm-session` server, run as `node ${CLAUDE_PLUGIN_ROOT}/launch.mjs ${CLAUDE_PROJECT_DIR}/build/mcp/session-mcp/index.mjs`. The launcher runs the bundle under the plugin's own root when it is there, and otherwise falls back to the checkout's, so in a checkout the build above must have written `build/mcp/session-mcp/index.mjs`. The repository's `.claude/settings.json` registers the `mintswarm` marketplace from GitHub (`mintswarm/mintswarm`) and enables `mintswarm-session@mintswarm` at project scope, so every session started in the main checkout has the plugin once the folder is trusted, with nothing to install by hand. A session that is already running picks it up with `/reload-plugins`.
+The plugin declares the session MCP as its `mintswarm-session` server, run as `node ${CLAUDE_PLUGIN_ROOT}/launch.mjs build/mcp/session-mcp/index.mjs ${CLAUDE_PROJECT_DIR}`, and the console MCP as its `mintswarm-console` server, run the same way with `build/mcp/console-mcp/console-mcp.mjs` and `MSW_PLANE_URL` set to the plugin's `plane_watch_url` option. The launcher runs the bundle at that path under the plugin's own root when it is there, and otherwise falls back to the checkout's, so in a checkout the build above must have written both bundles. The repository's `.claude/settings.json` registers the `mintswarm` marketplace from GitHub (`mintswarm/mintswarm`) and enables `mintswarm-session@mintswarm` at project scope, so every session started in the main checkout has the plugin once the folder is trusted, with nothing to install by hand. A session that is already running picks it up with `/reload-plugins`.
 
 An early adopter installs it from the release's plugin archive instead, as section 7 of the early adopter guide (`docs/guides/early-adopter.md` in mintswarm's repository) describes.
 
@@ -262,7 +262,7 @@ An early adopter installs it from the release's plugin archive instead, as secti
 
 Events reach the session only through the `mintswarm-session` plugin.
 
-- A session opts in with `/msw-events toasts|prompts on|off`, or with `MSW_SESSION_EVENTS` in headless and SDK runs.
+- A session opts in with `/msw-events toasts|prompts|directives on|off`, or with `MSW_SESSION_EVENTS` in headless and SDK runs.
 - The plugin's rules decide what each event becomes, a toast for the person, a prompt for the agent or nothing. `docs/architecture/session-plugin.md` describes the rules.
 - A gap notice, a toast for the person and, with prompts on, a prompt line for the agent, means events were lost. The session then sweeps GitHub for the period the notice names.
 

@@ -1,0 +1,442 @@
+syntax = "proto3";
+
+package mintswarm.control.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "mintswarm/control/v1/resources.proto";
+import "mintswarm/watch/v1/github.proto";
+
+// The intake calls of the Control API (design #578, §6): a client drafts a
+// ticket, checks it, searches for tickets that already exist, and files the
+// draft in the project's tracker repository. Reads bind `GET`, and writes
+// bind `POST` with `body: "*"`.
+//
+// Resource names: a project is `projects/{project}`, and a ticket draft is
+// `projects/{project}/ticketDrafts/{draft}`.
+//
+// A session names itself by `session`, its console session's UUID.
+//
+// Replay: a `request_id`, a UUID, that the same `session` sends again for the
+// same call and target within 24 hours of the committed answer gets that
+// answer and changes nothing. The target of a create is the project, and
+// otherwise the draft. A replay is answered before the `etag` and the draft's
+// state are checked, so a write whose answer was lost can be sent again as it
+// was. A call that fails stores no answer, so sending it again evaluates it
+// again.
+//
+// Paging (§11): `page_size` defaults to 50 and is at most 200; `page_token`
+// is the `next_page_token` of the previous page, an opaque cursor. The last
+// page has an empty `next_page_token`.
+//
+// Filtering (§11): the filters of one request are combined with AND, and the
+// values within one repeated filter with OR. An unset filter, an empty string
+// or an empty list matches everything.
+//
+// Errors: a `google.rpc.Status` with an `ErrorInfo` detail whose `reason` is
+// one of these stable upper-case names, each with its code and its case.
+//
+// `PROJECT_NOT_FOUND`, `NOT_FOUND`: there is no project `parent`.
+//
+// `DRAFT_NOT_FOUND`, `NOT_FOUND`: there is no draft `name`, an unknown
+// project in the name included.
+//
+// `DRAFT_SUBMITTING`, `FAILED_PRECONDITION`: another submit holds the draft.
+//
+// `DRAFT_SUBMITTED`, `FAILED_PRECONDITION`: the draft has been filed.
+//
+// `TICKET_INVALID`, `FAILED_PRECONDITION`: the draft has findings. The status
+// carries them as a `ValidateTicketResponse` detail beside the `ErrorInfo`,
+// with `draft` unset: the details travel in a response trailer, whose size
+// clients limit, and the client's `etag` was current, so it has the draft. The
+// detail holds the findings in order up to 8,192 bytes encoded, a prefix of
+// them when they do not all fit; `ValidateTicket` answers them all.
+//
+// `ETAG_STALE`, `ABORTED`: the `etag` is not the draft's current one. The
+// client reads the draft with `ValidateTicket`.
+//
+// `REQUEST_INVALID`, `INVALID_ARGUMENT`: a field that is malformed, that is
+// required and missing, or that holds a value the plane cannot store; the
+// metadata's `field` names it. It includes text longer than the tracker
+// accepts: a title, with `title` as the `field`, or sections that together
+// make a body, with `body`. It includes the plane's caps too: more than 64
+// `components`, `labels` or `blocked_by` entries, or a `kind`, a component or
+// a label longer than 256 code points, with that field as the `field`.
+//
+// `PAGE_SIZE_INVALID`, `INVALID_ARGUMENT`: a negative `page_size`.
+//
+// `PAGE_TOKEN_INVALID`, `INVALID_ARGUMENT`: a `page_token` that is malformed,
+// or that belongs to another call, project or filter.
+//
+// `FILTER_INVALID`, `INVALID_ARGUMENT`: an unspecified or unknown value in
+// `kinds`, or text the plane cannot match; the metadata's `field` names it.
+//
+// `PROJECT_SETTINGS_UNAVAILABLE`, `UNAVAILABLE`: the project's settings have
+// not loaded yet. A search needs them only with a `components` filter.
+//
+// `DATABASE_UNAVAILABLE`, `UNAVAILABLE`: the database could not be reached,
+// or a lock wait ran out.
+//
+// `DATABASE_FAILED`, `INTERNAL`: any other database failure. Sending the call
+// again does not help until the cause is fixed.
+//
+// `TRACKER_UNAVAILABLE`, `UNAVAILABLE`: a tracker request could not be made,
+// or kept failing in a way that may pass, a rate limit included.
+//
+// `TRACKER_FAILED`, `INTERNAL`: a tracker request failed in a way that
+// sending the call again does not help until the cause is fixed, such as a
+// missing permission or content the tracker does not accept; then the same
+// `session`, `request_id` and `etag` are sent. It covers any tracker request
+// of the submit, whether it gets a token, reads or writes, and any answer the
+// plane cannot accept, such as an issue created without its type. It can come
+// before the submit has claimed the draft, and it does not mean that nothing
+// was filed; `ValidateTicket` answers the draft's `state`. When the tracker
+// refused the create itself outright, no issue of the draft was found and no
+// other submit filed one, nothing was filed and the draft is back in
+// `TICKET_DRAFT_STATE_DRAFT`, so the client fixes the draft or the tracker
+// and submits again. Otherwise it stays `TICKET_DRAFT_STATE_SUBMITTING`, as
+// a refusal after the issue exists keeps it, for a resume. See
+// `SubmitTicket`.
+//
+// A server that is stopping answers `UNAVAILABLE` with no reason. A client
+// retries every `UNAVAILABLE` the same way: it sends the same call again, a
+// write with the same `session` and `request_id`.
+service IntakeService {
+  // Stores a ticket draft and answers it: a new draft of the project
+  // `parent`, or, on the `:update` route, the draft `name` with its whole
+  // content replaced, so that a field the request omits is cleared. An
+  // incomplete draft is stored too; only `ValidateTicket` and `SubmitTicket`
+  // judge its content. Text longer than the tracker accepts is refused, as
+  // such a draft could never be filed. A replayed `request_id` gets the
+  // stored answer.
+  //
+  // Errors: `PROJECT_NOT_FOUND` (`NOT_FOUND`) on a create, `DRAFT_NOT_FOUND`
+  // (`NOT_FOUND`), `DRAFT_SUBMITTING` (`FAILED_PRECONDITION`),
+  // `DRAFT_SUBMITTED` (`FAILED_PRECONDITION`) and `ETAG_STALE` (`ABORTED`) on
+  // an update, and `REQUEST_INVALID` (`INVALID_ARGUMENT`),
+  // `DATABASE_UNAVAILABLE` (`UNAVAILABLE`) and `DATABASE_FAILED` (`INTERNAL`)
+  // on both.
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc DraftTicket(DraftTicketRequest) returns (TicketDraft) {
+    option (google.api.http) = {
+      post: "/v1/{parent=projects/*}/ticketDrafts"
+      body: "*"
+      additional_bindings {
+        post: "/v1/{name=projects/*/ticketDrafts/*}:update"
+        body: "*"
+      }
+    };
+  }
+
+  // Checks a draft against its project and answers one finding for each
+  // problem, with the draft the findings are about, in any state and with its
+  // current `etag`. It changes nothing.
+  //
+  // It is also how a client reads a draft back. A client refused with
+  // `ETAG_STALE`, on an update or a submit, reads the draft here, looks at
+  // what changed, and sends its write again with the new `etag` and a new
+  // `request_id`.
+  //
+  // Errors: `DRAFT_NOT_FOUND` (`NOT_FOUND`), `REQUEST_INVALID`
+  // (`INVALID_ARGUMENT`), `PROJECT_SETTINGS_UNAVAILABLE` (`UNAVAILABLE`),
+  // `DATABASE_UNAVAILABLE` (`UNAVAILABLE`) and `DATABASE_FAILED`
+  // (`INTERNAL`).
+  rpc ValidateTicket(ValidateTicketRequest) returns (ValidateTicketResponse) {
+    option (google.api.http) = {get: "/v1/{name=projects/*/ticketDrafts/*}:validate"};
+  }
+
+  // Searches the project's tickets by title, so that a client can find one
+  // that already exists before it drafts another. The tickets come in the order
+  // of `ListItems`: newest update on the tracker first, those whose update time
+  // the plane does not hold last, and then by number, highest first.
+  //
+  // Errors: `PROJECT_NOT_FOUND` (`NOT_FOUND`), `REQUEST_INVALID`
+  // (`INVALID_ARGUMENT`), `PAGE_SIZE_INVALID` (`INVALID_ARGUMENT`),
+  // `PAGE_TOKEN_INVALID` (`INVALID_ARGUMENT`), `FILTER_INVALID`
+  // (`INVALID_ARGUMENT`), `PROJECT_SETTINGS_UNAVAILABLE` (`UNAVAILABLE`),
+  // `DATABASE_UNAVAILABLE` (`UNAVAILABLE`) and `DATABASE_FAILED`
+  // (`INTERNAL`).
+  rpc SearchTickets(SearchTicketsRequest) returns (SearchTicketsResponse) {
+    option (google.api.http) = {get: "/v1/{parent=projects/*}/tickets:search"};
+  }
+
+  // Files a valid draft as an issue in the project's tracker repository, and
+  // answers the submitted draft with its `issue` number. A replayed
+  // `request_id` gets the stored answer.
+  //
+  // Retrying: after `UNAVAILABLE` or a lost answer, the client sends the call
+  // again with the same `session`, `request_id` and `etag`. That resumes the
+  // submit it began and files no second ticket, or answers the stored result
+  // if that submit had committed. Any other submit of the draft is
+  // `DRAFT_SUBMITTING` until the plane counts the unfinished submit as stale,
+  // after which another request may take it over. A submit that was taken over
+  // is itself refused with `DRAFT_SUBMITTING`, and once the other submit has
+  // filed the ticket, sending it again is `DRAFT_SUBMITTED`.
+  //
+  // Failing for good: after `TRACKER_FAILED` or `DATABASE_FAILED`, sending the
+  // call again does not help until the cause is fixed; then the client sends
+  // the same `session`, `request_id` and `etag`. `TRACKER_FAILED` covers any
+  // tracker request of the submit, whether it gets a token, reads or writes,
+  // and any answer the plane cannot accept, such as an issue created without
+  // its type; examples of the cause are a missing permission and content the
+  // tracker does not accept. It can come before the submit has claimed the
+  // draft, which is then still `TICKET_DRAFT_STATE_DRAFT`. A create the
+  // tracker refuses outright, when no issue of the draft was found and no
+  // other submit filed one, returns the draft to `TICKET_DRAFT_STATE_DRAFT`,
+  // with its `etag` kept, so the client fixes the draft or the tracker and
+  // submits again. A refusal after the issue exists, such as a link added
+  // after the issue was created, keeps the draft
+  // `TICKET_DRAFT_STATE_SUBMITTING`, and sending the same call again once the
+  // cause is fixed resumes it. So `TRACKER_FAILED` does not mean that nothing
+  // was filed. `ValidateTicket` answers the draft's `state`: while it is
+  // `TICKET_DRAFT_STATE_SUBMITTING` the draft cannot be changed, and while it
+  // is `TICKET_DRAFT_STATE_DRAFT` it can.
+  //
+  // Errors: `DRAFT_NOT_FOUND` (`NOT_FOUND`), `DRAFT_SUBMITTING`
+  // (`FAILED_PRECONDITION`), `DRAFT_SUBMITTED` (`FAILED_PRECONDITION`),
+  // `TICKET_INVALID` (`FAILED_PRECONDITION`), `ETAG_STALE` (`ABORTED`),
+  // `REQUEST_INVALID` (`INVALID_ARGUMENT`), `PROJECT_SETTINGS_UNAVAILABLE`
+  // (`UNAVAILABLE`), `DATABASE_UNAVAILABLE` (`UNAVAILABLE`),
+  // `DATABASE_FAILED` (`INTERNAL`), `TRACKER_UNAVAILABLE` (`UNAVAILABLE`) and
+  // `TRACKER_FAILED` (`INTERNAL`).
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc SubmitTicket(SubmitTicketRequest) returns (TicketDraft) {
+    option (google.api.http) = {
+      post: "/v1/{name=projects/*/ticketDrafts/*}:submit"
+      body: "*"
+    };
+  }
+}
+
+// How far a ticket draft has come.
+enum TicketDraftState {
+  // Not set; never sent.
+  TICKET_DRAFT_STATE_UNSPECIFIED = 0;
+  // The draft can be changed and submitted.
+  TICKET_DRAFT_STATE_DRAFT = 1;
+  // A submit has claimed the draft and has not finished, so the draft cannot
+  // be changed. Sending that submit again with the same `session`,
+  // `request_id` and `etag` resumes it and files no second ticket. Any other
+  // submit is `DRAFT_SUBMITTING` until the plane counts the unfinished one as
+  // stale, after which another request may take it over. The submit that was
+  // taken over is then itself `DRAFT_SUBMITTING`, and `DRAFT_SUBMITTED` once
+  // the other has filed the ticket. A create the tracker refuses outright,
+  // when no issue of the draft was found and no other submit filed one,
+  // returns the draft to `TICKET_DRAFT_STATE_DRAFT`; any other refusal keeps
+  // it here for a resume.
+  TICKET_DRAFT_STATE_SUBMITTING = 2;
+  // The draft has been filed as `issue`, and no longer changes.
+  TICKET_DRAFT_STATE_SUBMITTED = 3;
+}
+
+// A ticket the plane stores before it is filed. Its text is served whole,
+// never cut short, so a client can send back what it read. `kind`,
+// `components` and `labels` are served as the client sent them, unchecked, so
+// a reader treats them as untrusted too, though they are plain strings.
+message TicketDraft {
+  // The draft's resource name, `projects/{project}/ticketDrafts/{draft}`.
+  string name = 1;
+  // The version of the draft, opaque; an update and a submit send it back.
+  string etag = 2;
+  // The ticket's kind, meant to be a `tracker.kinds` name such as
+  // `implementation`. Untrusted: served as the client sent it.
+  string kind = 3;
+  // The ticket's title.
+  mintswarm.watch.v1.UntrustedText title = 4;
+  // The body's Problem section.
+  mintswarm.watch.v1.UntrustedText problem = 5;
+  // The body's Suggested approach section.
+  mintswarm.watch.v1.UntrustedText suggested_approach = 6;
+  // The body's Non-goals section.
+  mintswarm.watch.v1.UntrustedText non_goals = 7;
+  // The body's acceptance criteria, in order.
+  repeated mintswarm.watch.v1.UntrustedText acceptance_criteria = 8;
+  // The ticket's components, meant to be names of the project config's
+  // `components`. Untrusted: served as the client sent them.
+  repeated string components = 9;
+  // The number of the issue the ticket is filed under; unset for a top-level
+  // ticket.
+  optional uint64 parent = 10;
+  // The numbers of the issues that block the ticket.
+  repeated uint64 blocked_by = 11;
+  // Labels to add beside those of the components. Untrusted: served as the
+  // client sent them.
+  repeated string labels = 12;
+  // Whether the filed issue gets the `mintswarm` label; off by default.
+  bool mintswarm_label = 13;
+  // How far the draft has come.
+  TicketDraftState state = 14;
+  // The filed issue's number; 0 until submitted.
+  uint64 issue = 15;
+  // The identity that created the draft, such as `session:<uuid>`.
+  string requester = 16;
+  // When the draft was created.
+  google.protobuf.Timestamp created_at = 17;
+  // When the draft last changed.
+  google.protobuf.Timestamp updated_at = 18;
+}
+
+// One problem that keeps a draft from being filed.
+message TicketFinding {
+  // The `TicketDraft` field the problem is in, by its name in this file.
+  string field = 1;
+  // What is wrong, a stable upper-case name. It is not an `ErrorInfo` reason.
+  //
+  // `KIND_INVALID`, on `kind`: the kind is empty or not one of the project's
+  // work kinds, such as `idea`.
+  //
+  // `FIELD_MISSING`, on `title`, `problem`, `suggested_approach`, `non_goals`
+  // or `acceptance_criteria`: the title or a section is empty, or there is no
+  // acceptance criterion.
+  //
+  // `COMPONENT_UNKNOWN`, on `components`: a component the project's config
+  // does not name.
+  //
+  // `ISSUE_UNKNOWN`, on `parent` or `blocked_by`: an issue number with no full
+  // row in the project's work-item DAG.
+  //
+  // `TEXT_RESERVED`, on `problem`, `suggested_approach`, `non_goals` or
+  // `acceptance_criteria`: the section holds a line that opens
+  // `<!-- mintswarm:` once trimmed, or an ATX heading whose text starts with
+  // `Decision` in any ASCII case, fenced or not; such lines mark the keeper's
+  // records. A section has at most one finding for each of the two.
+  //
+  // `LABEL_RESERVED`, on `labels`: an extra label equal to one of the project's
+  // trusted labels, `tracker.ingest.trusted.labels`, in any ASCII case.
+  string reason = 2;
+  // The problem in words, for a person.
+  string message = 3;
+}
+
+// An issue of the project's tracker repository, as a search answers it.
+message Ticket {
+  // The issue number.
+  uint64 number = 1;
+  // The DAG's node kind; unset when none applies.
+  ItemKind kind = 2;
+  // Whether the issue is open.
+  ItemState open_state = 3;
+  // The issue's lifecycle state, `msw-state`.
+  LifecycleState state = 4;
+  // The issue's title.
+  mintswarm.watch.v1.UntrustedText title = 5;
+  // `tracker.short_title` as read; empty when unset.
+  string short_title = 6;
+  // The issue's components, from `tracker.components`.
+  repeated string components = 7;
+  // The issue's web URL.
+  string url = 8;
+}
+
+// The request of `DraftTicket`. Exactly one of `parent` and `name` is set;
+// neither or both is `REQUEST_INVALID`. On an update the content fields, from
+// `kind` on, replace the draft's whole content, and an omitted one is cleared.
+//
+// A title longer than the tracker accepts is `REQUEST_INVALID` with `title` as
+// the metadata's `field`, and sections that together make a body longer than
+// the tracker accepts are `REQUEST_INVALID` with `body`. More than 64
+// `components`, `labels` or `blocked_by` entries, or a `kind`, a component or a
+// label longer than 256 code points, is `REQUEST_INVALID` with that field.
+message DraftTicketRequest {
+  // The project to create a draft in, `projects/{project}`; empty on an
+  // update. The ticket's parent issue is `parent_issue`.
+  string parent = 1;
+  // The draft to update, `projects/{project}/ticketDrafts/{draft}`; empty on a
+  // create.
+  string name = 2;
+  // The draft's current `etag`, required with `name`: an empty one is
+  // `REQUEST_INVALID`. Unused on a create.
+  string etag = 3;
+  // The client's id of the call, a UUID, reused on a transport retry.
+  string request_id = 4;
+  // The calling console session's UUID.
+  string session = 5;
+  // The ticket's kind, a `tracker.kinds` name.
+  string kind = 6;
+  // The ticket's title.
+  string title = 7;
+  // The body's Problem section.
+  string problem = 8;
+  // The body's Suggested approach section.
+  string suggested_approach = 9;
+  // The body's Non-goals section.
+  string non_goals = 10;
+  // The body's acceptance criteria, in order.
+  repeated string acceptance_criteria = 11;
+  // The ticket's components, names of the project config's `components`.
+  repeated string components = 12;
+  // The draft's `parent`: the number of the issue to file the ticket under.
+  // Unset for a top-level ticket.
+  optional uint64 parent_issue = 13;
+  // The numbers of the issues that block the ticket.
+  repeated uint64 blocked_by = 14;
+  // Labels to add beside those of the components.
+  repeated string labels = 15;
+  // Whether the filed issue gets the `mintswarm` label.
+  bool mintswarm_label = 16;
+}
+
+// The request of `ValidateTicket`.
+message ValidateTicketRequest {
+  // The draft, `projects/{project}/ticketDrafts/{draft}`.
+  string name = 1;
+}
+
+// The answer of `ValidateTicket`, and the detail that carries the findings of
+// a `TICKET_INVALID` refusal.
+message ValidateTicketResponse {
+  // The draft's problems; empty when the draft is valid.
+  repeated TicketFinding findings = 1;
+  // The draft the findings are about, in any state, with its current `etag`. A
+  // client refused with `ETAG_STALE`, on an update or a submit, reads it here,
+  // looks at what changed, and sends its write again with the new `etag` and a
+  // new `request_id`. Unset in the detail of a `TICKET_INVALID` refusal.
+  TicketDraft draft = 2;
+}
+
+// The request of `SearchTickets`.
+message SearchTicketsRequest {
+  // The project, `projects/{project}`.
+  string parent = 1;
+  // Only tickets whose title or short title contains this text, upper and lower
+  // case counting as the same. Bodies and comments are not searched.
+  string query = 2;
+  // Only tickets of one of these kinds.
+  repeated ItemKind kinds = 3;
+  // Only tickets whose lifecycle state is one of these `tracker.state.options`
+  // names. A name the project does not have matches nothing and is no error.
+  repeated string states = 4;
+  // When set, only open tickets, `ITEM_STATE_OPEN` or `ITEM_STATE_UNKNOWN`, or
+  // only the others.
+  optional bool open = 5;
+  // Only tickets of one of these components. A name the project does not have
+  // matches nothing and is no error.
+  repeated string components = 6;
+  // The page size; 0 for the default.
+  int32 page_size = 7;
+  // The previous page's `next_page_token`; empty for the first page.
+  string page_token = 8;
+}
+
+// One page of tickets.
+message SearchTicketsResponse {
+  // The tickets.
+  repeated Ticket tickets = 1;
+  // The token of the next page; empty on the last page.
+  string next_page_token = 2;
+}
+
+// The request of `SubmitTicket`.
+message SubmitTicketRequest {
+  // The draft, `projects/{project}/ticketDrafts/{draft}`.
+  string name = 1;
+  // The draft's current `etag`, required: an empty one is `REQUEST_INVALID`.
+  // A retry sends the one it sent first.
+  string etag = 2;
+  // The client's id of the call, a UUID, reused on a retry.
+  string request_id = 3;
+  // The calling console session's UUID.
+  string session = 4;
+}

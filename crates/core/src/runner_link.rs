@@ -261,10 +261,16 @@ impl RunnerLink {
         let wake = Arc::new(Notify::new());
         let heard = Arc::new(Notify::new());
         let mut tasks = JoinSet::new();
-        tasks.spawn(listen::listen(listen, Arc::clone(&heard), settings.poll, {
-            let report = Arc::clone(&report);
-            move |error: &tokio_postgres::Error| report(&LinkReport::ListenFailed(error))
-        }));
+        tasks.spawn(listen::listen(
+            listen,
+            listen::QUEUE_CHANNEL,
+            Arc::clone(&heard),
+            settings.poll,
+            {
+                let report = Arc::clone(&report);
+                move |error: &tokio_postgres::Error| report(&LinkReport::ListenFailed(error))
+            },
+        ));
         tasks.spawn({
             let wake = Arc::clone(&wake);
             async move {

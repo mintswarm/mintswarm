@@ -3,8 +3,11 @@
 #   build/job-archive/<issue>/ of the main checkout and runs $MSW_JOB_BACKUP on the worktree when
 #   it is set (either failing keeps the worktree), removes the worktree and the local branch,
 #   fast-forwards the main checkout when it is on the work branch, and writes the Pipeline state
-#   `Done`; the plane sets the `done` state when the issue closes. The msw-land skill owns it;
-#   land and judged-land call it.
+#   `Done`; the plane sets the `done` state when the issue closes. Before the job's own worktree,
+#   it archives each review job of the job (the worktree mintswarm-<issue>-<slug>-<kind>-review,
+#   for KIND plan, design and decomposition, Session procedure step 23) to
+#   build/job-archive/<issue>/<kind>-review/ and removes its worktree and branch; a failed copy keeps
+#   that worktree and fails. The msw-land skill owns it; land and judged-land call it.
 # Refuses no-job-dir, before any network call.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
@@ -21,6 +24,18 @@ pr="$(msw_pr "$issue" "$slug")"
 [ -z "$pr" ] || msw_release "$pr" pr
 archive="$main/build/job-archive/$issue"
 mkdir -p "$archive"
+for kind in plan design decomposition; do
+    review="$(msw_worktree "$issue" "$slug-$kind-review")"
+    [ -d "$review" ] || continue
+    rm -rf "$archive/$kind-review"
+    cp -R "$review/.mintswarm/job" "$archive/$kind-review" ||
+        msw_fail "the $kind review job directory was not archived; its worktree kept"
+    chmod -R u+w "$review" 2>/dev/null || true
+    git -C "$main" worktree remove --force --force "$review" 2>/dev/null || rm -rf "$review"
+    git -C "$main" worktree prune
+    [ ! -e "$review" ] || echo "worktree $review NOT removed"
+    git -C "$main" branch -D "mintswarm/$issue-$slug-$kind-review" 2>/dev/null | tail -1 || true
+done
 cp -R "$job" "$archive/" || msw_fail "the job directory was not archived; worktree kept"
 if [ -n "${MSW_JOB_BACKUP:-}" ]; then
     read -r -a backup <<<"$MSW_JOB_BACKUP"

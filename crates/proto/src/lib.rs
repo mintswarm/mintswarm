@@ -88,7 +88,10 @@ mod mintswarm {
     pub mod job {
         /// Version 1 of the job vocabulary: `WorkItemKind`, `JobState`, `Event`,
         /// `EscalationCause`, `AssignReason`, `JobKind`, `InteractionKind`,
-        /// `Executor`, `JobStatus` and `BlockReason` (`job.proto`).
+        /// `Executor`, `JobStatus` and `BlockReason` (`job.proto`); and the
+        /// permission messages of design #630, §10: `PermissionRequest`, its
+        /// `PermissionAcknowledgement`, `PermissionAnswer` and the later
+        /// `PermissionAnswered`, with `ItemRule` (`permission.proto`).
         ///
         /// `Event` is a generic name; use it qualified, as `job::v1::Event`.
         pub mod v1 {
@@ -131,17 +134,24 @@ mod mintswarm {
     pub mod control {
         /// Version 1 of the Control API contract (design #578, §6): the
         /// resources the reads return, `Project`, `Item`, `Pull`, `Job`,
-        /// `StageRun` and `Directive`, with their references and enums
+        /// `StageRun`, `Budget`, `Directive`, `Warning` and
+        /// `ReviewLogEntry`, with their parts, references, details and enums
         /// (`resources.proto`); `ObserveService`, its requests and
-        /// responses, `ItemView` and `JobClass` (`observe.proto`); and
+        /// responses, `ItemView`, `JobClass`, `ReviewLogView` and
+        /// `ReviewLogEntryKind` (`observe.proto`);
         /// `ControlService`, the directive calls of design #577, §6, with
-        /// their requests and responses (`control.proto`); each with the
-        /// generated tonic client and server. Its titles are
-        /// `watch::v1::UntrustedText`, and its job enums those of `job::v1`.
+        /// their requests and responses (`control.proto`); and
+        /// `IntakeService`, with `TicketDraft`, `Ticket` and their requests
+        /// and responses (`intake.proto`); each with the generated tonic
+        /// client and server. Its titles, the text of a ticket draft and a
+        /// review log's findings are `watch::v1::UntrustedText`, its job
+        /// enums those of `job::v1`, and a review log's verdicts, severities
+        /// and answers the artefact enums of `runner::v1`.
         ///
         /// Like every client in this crate, the client has no `connect(dst)`
-        /// constructor: build one with `ObserveServiceClient::new(channel)`
-        /// or `ControlServiceClient::new(channel)`.
+        /// constructor: build one with `ObserveServiceClient::new(channel)`,
+        /// `ControlServiceClient::new(channel)` or
+        /// `IntakeServiceClient::new(channel)`.
         pub mod v1 {
             tonic::include_proto!("mintswarm.control.v1");
         }

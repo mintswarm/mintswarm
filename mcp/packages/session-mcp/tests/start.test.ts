@@ -6,6 +6,7 @@ import {
   buildBundle,
   buildFake,
   killFakes,
+  launches,
   makeTree,
   spawnBundle,
   starts,
@@ -75,7 +76,7 @@ describe("the session MCP's runner binary", () => {
     }
     mcp.child.stdin?.end();
     expect(await mcp.exited).toBe(0);
-    expect(starts(made)).toEqual([]);
+    expect(launches(made)).toEqual([]);
   });
 
   it.each([

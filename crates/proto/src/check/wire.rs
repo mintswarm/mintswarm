@@ -7,6 +7,11 @@
 //! outside any envelope, and the conformance suite checks each of them.
 
 use super::{At, Receive, ReceiveError, Rule, full_name, stage};
+use crate::job::v1::{
+    ItemRule, ItemRuleEffect, ItemRuleKind, PermissionAcknowledgement, PermissionAnswer,
+    PermissionAnswered, PermissionDecision, PermissionRequest, ShellRedirectionOperator, item_rule,
+    permission_acknowledgement, permission_request,
+};
 use crate::runner::v1::{
     ArtefactKind, Assignment, AttemptStartFailedReason, AuthenticateRequest, AuthenticateResponse,
     BlobPurpose, Checkpoint, ClaimRefusalReason, ClaimResult, ConnectRequest, ConnectResponse,
@@ -18,7 +23,8 @@ use crate::runner::v1::{
     RunnerEvent, RunnerMode, RunnerState, StageJob, StatBlobsRequest, StatBlobsResponse, StepJob,
     StepKind, SuspendReason, assignment, claim_result, connect_request, connect_response,
     credential_request, credential_response, credential_target, directive, get_blob_response,
-    hello_ack, lease_state, probe_result, progress, put_blob_request, runner_event, step_job,
+    hello_ack, lease_state, permission_change_file, probe_result, progress, put_blob_request,
+    runner_event, step_job,
 };
 
 /// Implements [`Receive`] for `$message` through `$check`, which checks a
@@ -168,7 +174,122 @@ fn connect_request(at: &At<'_>, m: &ConnectRequest) -> Checked {
             at.commit("previous_head", &pushed.previous_head)?;
             at.commit("head", &pushed.head)
         }
+        Body::PermissionRequest(request) => {
+            permission_request(&at.child("body.permission_request"), request)
+        }
     }
+}
+
+/// A permission request: its request id and fence, the agent, the command's
+/// digest and trace, and one command case that matches `redacted`. A
+/// redacted request carries no suggestion and no argv.
+fn permission_request(at: &At<'_>, m: &PermissionRequest) -> Checked {
+    use permission_request::Command;
+    at.id("request_id", &m.request_id)?;
+    at.id("job_id", &m.job_id)?;
+    at.id("attempt_id", &m.attempt_id)?;
+    at.non_zero("lease_epoch", m.lease_epoch)?;
+    at.text("agent", &m.agent)?;
+    at.sha256("command_sha256", &m.command_sha256)?;
+    at.text("trace", &m.trace)?;
+    let command = at.present("command", &m.command)?;
+    let case = match command {
+        Command::Commands(_) => "commands",
+        Command::UnclassifiedText(_) => "unclassified_text",
+        Command::RedactedText(_) => "redacted_text",
+    };
+    let redacted_case = matches!(command, Command::RedactedText(_));
+    if m.redacted != redacted_case {
+        return Err(at.child("command").fail(case, Rule::CaseMismatch));
+    }
+    if let Some(suggestion) = &m.suggestion {
+        if redacted_case {
+            return Err(at.fail("suggestion", Rule::Exclusive));
+        }
+        at.text("suggestion", suggestion)?;
+    }
+    let at = at.child("command");
+    match command {
+        Command::Commands(shell) => {
+            let at = at.child("commands");
+            at.non_empty("commands", &shell.commands)?;
+            for (index, command) in shell.commands.iter().enumerate() {
+                let at = at.item("commands", index);
+                at.non_empty("argv", &command.argv)?;
+                for (index, redirection) in command.redirections.iter().enumerate() {
+                    at.item("redirections", index)
+                        .required::<ShellRedirectionOperator>("operator", redirection.operator)?;
+                }
+            }
+            Ok(())
+        }
+        Command::UnclassifiedText(text) => at.text("unclassified_text", text),
+        Command::RedactedText(text) => at.text("redacted_text", text),
+    }
+}
+
+/// An answer to a permission request: a decision, a message only on a
+/// reject, and the item rule it becomes: a `prefix` rule, required, for an
+/// allow similar, and an `exact` or `raw` rule for an allow or a reject, with
+/// the effect the decision gives.
+fn permission_answer(at: &At<'_>, m: &PermissionAnswer) -> Checked {
+    let decision = at.required::<PermissionDecision>("decision", m.decision)?;
+    if let Some(message) = &m.message {
+        if decision != PermissionDecision::Reject {
+            return Err(at.fail("message", Rule::Exclusive));
+        }
+        at.text("message", message)?;
+    }
+    let rule = match (&m.rule, decision) {
+        (None, PermissionDecision::AllowSimilar) => return Err(at.fail("rule", Rule::Missing)),
+        (None, _) => return Ok(()),
+        (Some(rule), _) => rule,
+    };
+    let rule_at = at.child("rule");
+    let (kind, effect) = item_rule(&rule_at, rule)?;
+    let kind_fits = match decision {
+        PermissionDecision::AllowSimilar => kind == ItemRuleKind::Prefix,
+        _ => matches!(kind, ItemRuleKind::Exact | ItemRuleKind::Raw),
+    };
+    if !kind_fits {
+        return Err(rule_at.fail("kind", Rule::Mismatch));
+    }
+    let expected = match decision {
+        PermissionDecision::Reject => ItemRuleEffect::Deny,
+        _ => ItemRuleEffect::Allow,
+    };
+    if effect != expected {
+        return Err(rule_at.fail("effect", Rule::Mismatch));
+    }
+    Ok(())
+}
+
+/// An item rule: a known kind and effect, and the target case its kind
+/// takes: a matcher for `prefix` and `exact`, a sha256 digest for `raw`.
+/// Returns the kind and the effect.
+fn item_rule(at: &At<'_>, m: &ItemRule) -> Result<(ItemRuleKind, ItemRuleEffect), ReceiveError> {
+    use item_rule::Target;
+    let kind = at.required::<ItemRuleKind>("kind", m.kind)?;
+    let effect = at.required::<ItemRuleEffect>("effect", m.effect)?;
+    let target = at.present("target", &m.target)?;
+    let target_at = at.child("target");
+    match (kind, target) {
+        (ItemRuleKind::Prefix | ItemRuleKind::Exact, Target::Matcher(matcher)) => {
+            target_at.text("matcher", matcher)?;
+        }
+        (ItemRuleKind::Raw, Target::Digest(digest)) => target_at.sha256("digest", digest)?,
+        (_, Target::Matcher(_)) => return Err(target_at.fail("matcher", Rule::CaseMismatch)),
+        (_, Target::Digest(_)) => return Err(target_at.fail("digest", Rule::CaseMismatch)),
+    }
+    Ok((kind, effect))
+}
+
+/// Each item rule of a list.
+fn item_rules(at: &At<'_>, name: &str, rules: &[ItemRule]) -> Checked {
+    for (index, rule) in rules.iter().enumerate() {
+        item_rule(&at.item(name, index), rule)?;
+    }
+    Ok(())
 }
 
 fn hello(at: &At<'_>, m: &Hello) -> Checked {
@@ -487,8 +608,37 @@ fn connect_response(at: &At<'_>, m: &ConnectResponse) -> Checked {
         Body::HeadRecorded(recorded) => at
             .child("body.head_recorded")
             .id("request_id", &recorded.request_id),
+        Body::PermissionAcknowledgement(acknowledgement) => permission_acknowledgement(
+            &at.child("body.permission_acknowledgement"),
+            acknowledgement,
+        ),
+        Body::PermissionAnswered(answered) => {
+            permission_answered(&at.child("body.permission_answered"), answered)
+        }
         Body::Ack(_) | Body::Resend(_) => Ok(()),
     }
+}
+
+/// An acknowledgement of a permission request: its request id, and an
+/// immediate answer or the interaction job the plane opened.
+fn permission_acknowledgement(at: &At<'_>, m: &PermissionAcknowledgement) -> Checked {
+    use permission_acknowledgement::Result;
+    at.id("request_id", &m.request_id)?;
+    match at.present("result", &m.result)? {
+        Result::Answer(answer) => permission_answer(&at.child("result.answer"), answer),
+        Result::JobOpened(opened) => at.child("result.job_opened").id("job_id", &opened.job_id),
+    }
+}
+
+/// A later answer to a kept worker: its request id, the asking attempt's
+/// fence, and the answer.
+fn permission_answered(at: &At<'_>, m: &PermissionAnswered) -> Checked {
+    at.id("request_id", &m.request_id)?;
+    at.id("job_id", &m.job_id)?;
+    at.id("attempt_id", &m.attempt_id)?;
+    at.non_zero("lease_epoch", m.lease_epoch)?;
+    let answer = at.present("answer", &m.answer)?;
+    permission_answer(&at.child("answer"), answer)
 }
 
 /// Assignments or a `result` case, never both and never neither.
@@ -581,7 +731,9 @@ fn stage_job(at: &At<'_>, m: &StageJob) -> Checked {
     at.text("instructions", &m.instructions)?;
     at.required::<ArtefactKind>("artefact", m.artefact)?;
     at.non_zero("round", m.round.into())?;
-    input_refs(at, &m.inputs)
+    input_refs(at, &m.inputs)?;
+    at.sha256("policy_sha256", &m.policy_sha256)?;
+    item_rules(at, "item_rules", &m.item_rules)
 }
 
 fn step_job(at: &At<'_>, m: &StepJob) -> Checked {
@@ -608,6 +760,7 @@ fn parameters_case(kind: StepKind) -> Option<&'static str> {
         StepKind::Commit => Some("commit"),
         StepKind::KeepRound => Some("keep_round"),
         StepKind::LandingFacts => Some("landing_facts"),
+        StepKind::PermissionChange => Some("permission_change"),
         StepKind::Unspecified
         | StepKind::Prepare
         | StepKind::Bundle
@@ -635,6 +788,7 @@ fn step_parameters(at: &At<'_>, kind: StepKind, m: &StepJob) -> Checked {
         Parameters::Commit(_) => "commit",
         Parameters::KeepRound(_) => "keep_round",
         Parameters::LandingFacts(_) => "landing_facts",
+        Parameters::PermissionChange(_) => "permission_change",
     };
     let job_at = at;
     let at = at.child("parameters");
@@ -691,6 +845,23 @@ fn step_parameters(at: &At<'_>, kind: StepKind, m: &StepJob) -> Checked {
             }
             if let Some(id) = &facts.approval_id {
                 at.text("approval_id", id)?;
+            }
+            Ok(())
+        }
+        Parameters::PermissionChange(change) => {
+            at.id("authorisation_id", &change.authorisation_id)?;
+            at.text("remote", &change.remote)?;
+            at.branch("base_branch", &change.base_branch)?;
+            at.branch("head_branch", &change.head_branch)?;
+            at.text("login", &change.login)?;
+            at.non_empty("files", &change.files)?;
+            for (index, file) in change.files.iter().enumerate() {
+                let at = at.item("files", index);
+                at.text("path", &file.path)?;
+                let _: &permission_change_file::Change = at.present("change", &file.change)?;
+                if let Some(blob) = &file.base_blob {
+                    at.commit("base_blob", blob)?;
+                }
             }
             Ok(())
         }

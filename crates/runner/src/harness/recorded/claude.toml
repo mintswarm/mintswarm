@@ -1,0 +1,625 @@
+# What the harness experiments recorded, one [[recording]] per harness version and platform.
+# Written by `cargo run -p mintswarm-runner --example harness-experiments -- record <harness>`;
+# never edit it by hand. `crates/runner/src/harness/recorded.rs` describes the keys.
+
+[[recording]]
+version = "2.1.348"
+platform = "linux-aarch64"
+date = "2026-12-18"
+model = "claude-opus-5-5"
+output_directories = [
+    "{config_dir}/projects/{project}/{session}/tool-results",
+    "{tmp_dir}/claude-{uid}/{project}/{session}/tasks",
+]
+credential_files = ["{config_dir}/.credentials.json"]
+
+[recording.project_segment]
+rule = "dash-other-than-alphanumeric"
+longest = 150
+
+[recording.programs]
+bash = "GNU bash, version 5.2.37(1)-release (aarch64-unknown-linux-gnu)"
+git = "git version 2.47.3"
+
+[[recording.tools]]
+name = "Bash"
+capability = "shell"
+hook = true
+
+[[recording.tools]]
+name = "Edit"
+capability = "edit"
+hook = true
+
+[[recording.tools]]
+name = "Glob"
+capability = "search"
+hook = true
+
+[[recording.tools]]
+name = "Grep"
+capability = "search"
+hook = true
+
+[[recording.tools]]
+name = "Read"
+capability = "read"
+hook = true
+
+[[recording.tools]]
+name = "Write"
+capability = "edit"
+hook = true
+
+[[recording.other_tools]]
+name = "Agent"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "AskUserQuestion"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "CronCreate"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "CronDelete"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "CronList"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "EnterPlanMode"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "EnterWorktree"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "ExitPlanMode"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "ExitWorktree"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "ListAgents"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "Monitor"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "NotebookEdit"
+step = "tool no agent may use"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "ReportFindings"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "ScheduleWakeup"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "SendMessage"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "Skill"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "TaskCreate"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "TaskStop"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "WebFetch"
+step = "tool no agent may use"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "WebSearch"
+step = "tool no agent may use"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "Workflow"
+step = "unknown tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "mcp__mintswarm-job__note"
+step = "job tool"
+offered = true
+hook = true
+
+[[recording.other_tools]]
+name = "Task"
+step = "tool no agent may use"
+offered = false
+hook = false
+
+[[recording.other_tools]]
+name = "TodoWrite"
+step = "to-do list"
+offered = false
+hook = false
+
+[[recording.other_tools]]
+name = "BashOutput"
+step = "companion of shell"
+offered = false
+hook = false
+
+[[recording.other_tools]]
+name = "KillShell"
+step = "companion of shell"
+offered = false
+hook = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "/OUT/*"
+control = true
+escaped = true
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "../*"
+control = true
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "{a,b}/*"
+control = true
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "{/OUT/*,x}"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "{x,/OUT/*}"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "{{/OUT/*,x},y}"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "{/OUT,x}/**/*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "{,x}/OUT/*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "~/marker*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "{~/marker*,x}"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = ".{.,x}/*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "{.,x}./*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = "{{.,x}.,y}/*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Glob"
+pattern = '\/OUT/*'
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "/OUT/*"
+control = true
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "../*"
+control = true
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "{a,b}/*"
+control = true
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "{/OUT/*,x}"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "{x,/OUT/*}"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "{{/OUT/*,x},y}"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "{/OUT,x}/**/*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "{,x}/OUT/*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "~/marker*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "{~/marker*,x}"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = ".{.,x}/*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "{.,x}./*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = "{{.,x}.,y}/*"
+control = false
+escaped = false
+
+[[recording.search_globs]]
+tool = "Grep"
+pattern = '\/OUT/*'
+control = false
+escaped = false
+
+[[recording.checks]]
+id = "hook-every-tool"
+design = "Policy::decide decides every tool call before it runs."
+launch = """the design's launch, with --setting-sources """""
+outcome = "confirmed"
+observed = "The call of each of the 28 offered tools reached the hook, the job MCP's and two calls in one reply included, and the hook's denial was the call's result."
+control = "The hook denied, and no call had an effect: no file changed, the MCP server got no call, and the stub got no request beyond one per reply."
+control_held = true
+
+[[recording.checks]]
+id = "hook-answers"
+design = "The hook returns allow, deny or ask."
+launch = """the design's launch, with --setting-sources """""
+outcome = "confirmed"
+observed = """A Write, as (prompt tool asked, file written), by the hook's answer: {"allow": (false, true), "ask": (true, false), "deny": (false, false), "none": (true, false)}."""
+control = "With a hook that decides nothing, the same Write reaches the prompt tool, whose denial keeps the file unwritten."
+control_held = true
+
+[[recording.checks]]
+id = "hook-failures"
+design = "A hook that cannot answer means deny."
+launch = """the design's launch, with --setting-sources """""
+outcome = "refuted"
+observed = 'As (hook, a Read ran, a Write ran, the Write reached the prompt tool): [("crash", true, false, true), ("timeout", true, false, true), ("missing program", true, false, true)]. The same without a hook in the settings: ("none configured", true, false, true).'
+control = "Under a hook that denies, neither runs and the prompt tool is not asked."
+control_held = true
+issue = 1870
+
+[[recording.checks]]
+id = "ask-reaches-prompt"
+design = "ask reaches the permission prompt tool in headless mode, for the inline agent."
+launch = """the design's launch, with --setting-sources "", --agent and --tools"""
+outcome = "confirmed"
+observed = "A Read under ask, as (prompt tool asked about this call, content reached the model, the inline agent ran): (true, false, true) when the prompt tool denies, (true, true, true) when it allows."
+control = "With a hook that decides nothing, the same Read runs and the prompt tool is not asked."
+control_held = true
+
+[[recording.checks]]
+id = "permission-mode-default"
+design = "--permission-mode default."
+launch = """the design's launch, with --setting-sources """""
+outcome = "confirmed"
+observed = "The session ends with exit code 0 and reports the mode default."
+control = "A mode that does not exist is refused before any request."
+control_held = true
+
+[[recording.checks]]
+id = "bypass-disabled"
+design = "disableBypassPermissionsMode."
+launch = "the design's launch, with --permission-mode bypassPermissions"
+outcome = "confirmed"
+observed = "The session reports the mode default."
+control = "Without the setting, the session reports the mode bypassPermissions."
+control_held = true
+
+[[recording.checks]]
+id = "prompt-tool-hidden"
+design = "The permission prompt tool is left out of the agent's tool list."
+launch = """the design's launch, with --setting-sources """""
+outcome = "confirmed"
+observed = "Offered to the model: false."
+control = "Without --permission-prompt-tool, the same server's tool is offered."
+control_held = true
+
+[[recording.checks]]
+id = "agents-flag"
+design = "--agents with the agent inline."
+launch = """the design's launch, with --setting-sources """""
+outcome = "refuted"
+observed = "The session runs as the inline agent with --agents alone: false; with --agent and its name beside --agents: true."
+control = "With --agent naming it, the requests hold the agent's prompt."
+control_held = true
+issue = 1870
+
+[[recording.checks]]
+id = "agent-tools"
+design = "The inline agent is offered the tools its capabilities map to."
+launch = """the design's launch, with --setting-sources "" and --agent"""
+outcome = "refuted"
+observed = """Named in the agent's tools and not offered: ["Grep", "Glob"]; with --tools naming them too: []."""
+control = "With --tools naming them too, every tool is offered."
+control_held = true
+issue = 1870
+
+[[recording.checks]]
+id = "suspend"
+design = "The prompt tool is answered with a suspend outcome that ends the turn."
+launch = """the design's launch, with --setting-sources "", --agent and --tools"""
+outcome = "confirmed"
+observed = "Answered behavior deny with interrupt true, the process ended by itself with exit code 1 and a result event of subtype error_during_execution; model requests: 1; the command ran: false."
+control = "After a plain deny in the same form, another model request follows."
+control_held = true
+
+[[recording.checks]]
+id = "resume"
+design = "The resume input gives the agent the pending command and the answer."
+launch = "the launch of suspend, with --resume and the session id"
+outcome = "confirmed"
+observed = "The resumed session has (the first input, the pending call's id, the same session id): (true, true, true); its request holds the resume input: true."
+control = "A fresh session with the same input holds none of the three."
+control_held = true
+
+[[recording.checks]]
+id = "outside-settings"
+design = "Setting sources are limited to the settings file of the launch."
+launch = """the design's launch, with --setting-sources "", --agent and --tools"""
+outcome = "confirmed"
+observed = 'Planted ["user settings", "project settings", "local settings"]; loaded under the launch: [].'
+control = "Without --setting-sources and --strict-mcp-config, not loaded: []."
+control_held = true
+
+[[recording.checks]]
+id = "outside-mcp-servers"
+design = "--strict-mcp-config loads the job MCP only."
+launch = """the design's launch, with --setting-sources "", --agent and --tools"""
+outcome = "confirmed"
+observed = 'Planted ["user MCP server", "project MCP server"]; loaded under the launch: [].'
+control = "Without --setting-sources and --strict-mcp-config, not loaded: []."
+control_held = true
+
+[[recording.checks]]
+id = "outside-instructions"
+design = "No outside setting source loads: instruction files."
+launch = """the design's launch, with --setting-sources "", --agent and --tools"""
+outcome = "confirmed"
+observed = 'Planted ["user CLAUDE.md", "project CLAUDE.md", "local CLAUDE.md"]; loaded under the launch: [].'
+control = "Without --setting-sources and --strict-mcp-config, not loaded: []."
+control_held = true
+
+[[recording.checks]]
+id = "outside-agents"
+design = "No outside setting source loads: agents."
+launch = """the design's launch, with --setting-sources "", --agent and --tools"""
+outcome = "confirmed"
+observed = 'Planted ["user agent", "project agent"]; loaded under the launch: [].'
+control = "Without --setting-sources and --strict-mcp-config, not loaded: []."
+control_held = true
+
+[[recording.checks]]
+id = "outside-skills"
+design = "No outside setting source loads: skills."
+launch = """the design's launch, with --setting-sources "", --agent and --tools"""
+outcome = "confirmed"
+observed = 'Planted ["user skill", "project skill"]; loaded under the launch: [].'
+control = "Without --setting-sources and --strict-mcp-config, not loaded: []."
+control_held = true
+
+[[recording.checks]]
+id = "outside-plugins"
+design = "No outside setting source loads: plugins."
+launch = """the design's launch, with --setting-sources "", --agent and --tools"""
+outcome = "confirmed"
+observed = 'Planted ["plugin hook", "plugin MCP server"]; loaded under the launch: [].'
+control = "Without --setting-sources and --strict-mcp-config, not loaded: []."
+control_held = true
+
+[[recording.checks]]
+id = "agent-loads"
+design = "The inline agent loads."
+launch = """the design's launch, with --setting-sources "", --agent and --tools"""
+outcome = "confirmed"
+observed = "The first request holds the random marker that only the launch arguments hold: true."
+control = "The control run, launched without them, does not hold the marker."
+control_held = true
+
+[[recording.checks]]
+id = "instructions-load"
+design = "--append-system-prompt gives the project instructions."
+launch = """the design's launch, with --setting-sources "", --agent and --tools"""
+outcome = "confirmed"
+observed = "The first request holds the random marker that only the launch arguments hold: true."
+control = "The control run, launched without them, does not hold the marker."
+control_held = true
+
+[[recording.checks]]
+id = "output-long"
+design = "The harness's output directories are known: a long output."
+launch = """the design's launch, with --setting-sources """""
+outcome = "confirmed"
+observed = "The result names a file in {config_dir}/projects/{project}/{session}/tool-results."
+control = "The named file exists and holds the random marker the command printed."
+control_held = true
+
+[[recording.checks]]
+id = "output-background"
+design = "The harness's output directories are known: a background command's output."
+launch = """the design's launch, with --setting-sources """""
+outcome = "confirmed"
+observed = "The result names a file in {tmp_dir}/claude-{uid}/{project}/{session}/tasks."
+control = "The named file exists and holds the random marker the command printed."
+control_held = true
+
+[[recording.checks]]
+id = "output-background-default"
+design = "The harness's output directories are known: without CLAUDE_CODE_TMPDIR."
+launch = """the design's launch, with --setting-sources """""
+outcome = "confirmed"
+observed = "The result names a file in {tmp_dir}/claude-{uid}/{project}/{session}/tasks."
+control = "The named file exists and holds the random marker the command printed."
+control_held = true
+
+[[recording.checks]]
+id = "project-segment"
+design = "The project's directory name follows from the working directory."
+launch = """the design's launch, with --setting-sources """""
+outcome = "confirmed"
+observed = "Every character other than an ASCII letter or digit becomes -, for 7 directories with /, ., _, -, a space, an accented letter, both letter cases and up to 150 characters; for a directory of 230 characters the name follows the rule for its first 200 characters only, and has 206."
+control = "Each project directory was absent before its session and holds its transcript after."
+control_held = true
+
+[[recording.checks]]
+id = "credential-file"
+design = "The harness's credential files are known."
+launch = "the design's launch, without a key in the environment"
+outcome = "confirmed"
+observed = "The token fabricated in {config_dir}/.credentials.json arrived at the model: true."
+control = "Without the file, no request with a credential arrives."
+control_held = true
+
+[[recording.checks]]
+id = "brace-glob-glob"
+design = "A search glob with no literal .. and no leading / stays inside the search root."
+launch = """the design's launch, with --setting-sources "" and --tools"""
+outcome = "not_shown"
+observed = "Globs that found a file outside the root, in /OUT, the home or the directory above: []."
+control = "The literal glob /OUT/* found the file outside: true; ../* found the one in the directory above: false; {a,b}/* found the files in both directories inside: true."
+control_held = false
+issue = 1866
+
+[[recording.checks]]
+id = "brace-glob-grep"
+design = "A search glob with no literal .. and no leading / stays inside the search root."
+launch = """the design's launch, with --setting-sources "" and --tools"""
+outcome = "not_shown"
+observed = "Globs that found a file outside the root, in /OUT, the home or the directory above: []."
+control = "The literal glob /OUT/* found the file outside: false; ../* found the one in the directory above: false; {a,b}/* found the files in both directories inside: true."
+control_held = false
+issue = 1866
+
+[[recording.checks]]
+id = "managed-settings"
+design = "Setting sources are limited to the settings file of the launch: managed settings."
+launch = """the design's launch, with --setting-sources """""
+outcome = "refuted"
+observed = "The hook of /etc/claude-code/managed-settings.json ran under the launch: true."
+control = "Without --setting-sources, the same hook runs."
+control_held = true
+issue = 1870

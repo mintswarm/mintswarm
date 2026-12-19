@@ -14,7 +14,8 @@
 //! A component the read could not give, and every component after
 //! [`PgGithubStatus::mark_unreachable`], is flagged unreachable: `last_poll_ok` false and
 //! `unreachable_since` set. The flag never moves `status` or `since` and never opens or closes
-//! an outage; the next good reading clears it. Readers treat a flagged component as unknown.
+//! an outage; the next good reading clears it. A flagged component's status is only the last
+//! known one, and `ListWarnings` keeps its open outage listed with `unreachable_since` set.
 
 use std::time::SystemTime;
 

@@ -17,7 +17,7 @@ One `field_maps` row per (`project_id`, `tracker_key`, `role`):
 
 - `config_sha256`: the sha256 of the canonical form of the role's `fields.<role>` entry in the tracker's mapping, its JSON with every object's keys sorted, so a change elsewhere in the mapping does not touch it;
 - `config_source`: what the project record decided about where the entry is read when it was last read: the settings location's repository and path and the mapping name the tracker names;
-- `config_commit` and `config_at`: the settings commit the entry was last read at, and the time of that read point;
+- `config_commit` and `config_at`: the settings commit the row was last moved to, and the time of the read that last moved the row to its current commit and source: the pin time for a `PinnedBase` role, the clock reading for a `WorkHead` one. A later read at the same commit and source does not move it;
 - `options`: each option name with the last option id a read observed;
 - `drift`: the drift entries reported under `config_sha256`, as a JSON array;
 - `state`: `unverified`, `ok` or `drifted`;
@@ -31,21 +31,48 @@ The only foreign key is to `projects`, `ON DELETE CASCADE`. Reconcile replaces a
 
 A role's read point is fixed in code ([`ReadPoint`](../../crates/domain/src/role.rs)). `resolve` reads the role's entry there through `load_tracker_mapping`:
 
-- **`PinnedBase`**, as `size`: at the work item's pinned settings commit, through `PinnedLocations`, a location reader over the item's `job_config` rows and the blob store. A path at the pinned commit maps to its row's sha256 and the sha256 to its bytes, with no host call. A path pinning did not read reads as absent, and so does one it read and found missing; a tracker or mapping the project record gained after the pin is therefore refused, and the reading is unresolved. A row whose blob is missing is a resolve error. The read point's time is the item's `pinned_at`.
-- **`WorkHead`**, as `priority`: at the head of the settings location. The plane's clock is read first, then the head. When the row's `config_commit` is that head and its `config_source` is what the project record decides now, the entry comes from the blob store under the row's `config_sha256`, so a tracker the record points at another mapping, or no longer names, is read again at the same head; otherwise it is read through the hosting integration, and its canonical bytes, exactly the bytes hashed, are put in the blob store. The read point's time is that clock reading.
+- **`PinnedBase`**, as `size`: at the work item's pinned settings commit, through `PinnedLocations`, a location reader over the item's settings rows in `job_config` and the blob store. A path at the pinned commit maps to its row's sha256 and the sha256 to its bytes, with no host call. A path pinning did not read reads as absent, and so do one it read and found missing and one that has only a definitions row; a tracker or mapping the project record gained after the pin is therefore refused, and the reading is unresolved. A row whose blob is missing is a resolve error. The read point's time is the item's `pinned_at`.
+- **`WorkHead`**, as `priority`: at the head of the settings location. The plane's clock is read first, then the head. When the row's `config_commit` is that head and its `config_source` is what the project record decides now, the entry comes from the blob store under the row's `config_sha256`, so a tracker the record points at another mapping, or no longer names, is read again at the same head; a row that tracks the role as off at that head and source gives no reading at once, and no blob or mapping file is read. Otherwise it is read through the hosting integration, and its canonical bytes, exactly the bytes hashed, are put in the blob store. The read point's time is that clock reading.
 
-An absent or `off` entry gives no reading.
+An absent or `off` entry gives no reading, but is tracked as a mapping of its own, as the next section describes.
 
 ## Tracking the config
 
 The row is read without a lock; for a `PinnedBase` item the same statement reads its `pinned_at`. Then, by the sha-then-age rules:
 
-- **Under the row's sha256**, a read is observed whatever its age. `PinnedBase` writes nothing. A `WorkHead` read of another commit or source moves `config_commit`, `config_source` and `config_at` forward only when its time is no older than `config_at`.
+- **Under the row's sha256**, a read is observed whatever its age. A read of another commit or source, at either read point, moves `config_commit`, `config_source` and `config_at` forward when its time is no older than `config_at`, and keeps the drift.
 - **Under another sha256, no older than `config_at`**, the row is reset silently: `unverified`, no drift and no options, with no event and no warning. The read is then observed against the new row.
-- **Under another sha256, older than `config_at`**, the read comes from a stale mapping. It is evaluated for that read alone, records nothing and sends no write, so a stale mapping never resets the row.
+- **Under another sha256, older than `config_at`**, the read comes from a stale mapping. It is evaluated for that read alone and does not write the row, so a stale mapping never resets it. `observe_write` still sends the field write to the tracker; only its result is not recorded.
 - **With no row**, the row is inserted.
 
 `PgFieldMaps::track_config` makes each of these writes in one upsert that checks the age again under the row's lock.
+
+**A role that is off.** Before `resolve` returns no reading for an absent or `off` entry, it tracks the read under one fixed sha256, that of the canonical JSON text `"off"`, with the read's commit, source and time. A mapped entry is a JSON object, so its sha256 is always a different one. The rules above then give:
+
+| Case | Result |
+| --- | --- |
+| An off read no older than `config_at`, row under another sha256 | The row is reset under the off sha256, which closes its drift. |
+| An off read older than `config_at`, row under another sha256 | Nothing is written. |
+| An off read, row under the off sha256 | The commit, source and time move forward when the commit or source differs and the read is no older. Otherwise nothing is written. |
+| An off read with no row | Nothing is written, since there is no drift to close. |
+| A mapped read older than `config_at`, row under the off sha256 | The read is stale and records nothing, so it does not reopen the drift. |
+| A mapped read no older than `config_at`, row under the off sha256 | The row is reset under the new sha256, and drift is reported afresh. |
+
+The write does not depend on active drift: otherwise nothing would record that the role is off, and an older pin could open drift afterwards. A failed write makes `resolve` fail, as one for a mapped entry does.
+
+**Known exceptions.** The rules trust that a later time means a newer mapping. In these cases the row does not follow the newest mapping for a while; they are accepted.
+
+| Case | What happens | What ends it |
+| --- | --- | --- |
+| **No row yet.** The first off read wrote nothing. | An older pin that still maps the role inserts the row, and its drift opens. | The next off read no older than `config_at`. |
+| **A rewound branch, role off.** The role is off at a commit, mapped at a later one, and off again because the settings branch went back. | The second off read is at the row's commit, so `config_at` stays at the first. A read pinned at the mapped commit resets the row and may open drift. | The next off read no older than `config_at`, such as one pinned after the rewind. |
+| **A rewound branch, role mapped.** The role is mapped at a commit, off at a later one, and mapped again because the settings branch went back. | `config_at` stays at the first mapped read in the same way. An off read pinned at the later commit resets the row and closes live drift. | The next mapped read no older than `config_at`, such as one pinned after the rewind. It resets the row again, and drift it finds is reported as new. |
+| **Pin times out of order.** An item's settings head is read before its `pinned_at` is stamped, so of two items pinned at about the same time, the one with the older commit can get the later time. | The older mapping counts as the newer one. If it maps a role that is now off, it can reopen drift; if it has the role off, it can close live drift. Reads from the other item are then ignored as older. | The first read of the newer mapping whose pin time is no older than the late pin's. Reopened drift also closes when a check clears it. |
+
+Two more notes follow from the same rules:
+
+- A rewind between two different mappings of a `PinnedBase` role behaves as the two rewind cases above do, and ends the same way.
+- Two `WorkHead` reads that overlap a settings change can store the older head with the later time. The next read corrects it.
 
 ## Passive checks
 
@@ -57,7 +84,9 @@ The current adapters return a value the map does not name as `Err(OptionUnmapped
 
 A finding is reported once per `config_sha256`: one `field_map_drift` event in the [job log](job-log.md#subjects), with the job that read or wrote as its subject and a body naming the tracker key, role, finding, option, issue and `config_sha256`, and one operator warning through the `OperatorWarnings` sink, `tracing` in the plane, after the commit. No tracker issue or comment is written about drift.
 
-A mapping finding is identified by its finding and option; `labels_conflict` by its issue. Each `drift` entry holds `finding`, `option`, `issue`, `issues`, `since_revision`, `reported_at` and `cleared_at`, its times in whole microseconds since the Unix epoch. A cleared entry stays listed, with `cleared_at`, as the marker that it was reported; when its finding comes back under the same sha256 it is revived silently, with a new `since_revision`. `drift` is so bounded by the (finding, option) pairs and the conflicting issues, and resets with the sha256.
+A mapping finding is identified by its finding and option; `labels_conflict` by its issue. Each `drift` entry holds `finding`, `option`, `issue`, `issues`, `since_revision`, `reported_at`, `opened_at` and `cleared_at`, its times in whole microseconds since the Unix epoch. `reported_at` is when the entry was first reported, and `opened_at` when it was added or last came back; an entry stored without `opened_at` reads as opened at its `reported_at`. A cleared entry stays listed, with `cleared_at`, as the marker that it was reported; when its finding comes back under the same sha256 it is revived silently, with a new `since_revision` and a new `opened_at`. `drift` is so bounded by the (finding, option) pairs and the conflicting issues, and resets with the sha256.
+
+The Control API's `ListWarnings` lists the open entries, those with no `cleared_at`, of the trackers the project still has, as [The open warnings](control-api.md#the-open-warnings) describes.
 
 The scope a finding puts in fallback, where the consumer uses the map's default (§4.3):
 

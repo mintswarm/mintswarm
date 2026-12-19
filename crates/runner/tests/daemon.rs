@@ -106,7 +106,8 @@ fn opening() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A joined runner directory whose `runner.yaml` names the plane at `url`.
+/// A joined runner directory whose `runner.yaml` names the plane at `url` and enables no harness,
+/// so that no daemon of these tests runs a real CLI.
 fn runner_dir(url: &str) -> (TempDir, PathBuf) {
     let _opening = opening();
     let tmp = TempDir::new().unwrap();
@@ -116,7 +117,7 @@ fn runner_dir(url: &str) -> (TempDir, PathBuf) {
     claim(&dir).unwrap();
     std::fs::write(
         dir.join(runner_dir::RUNNER_YAML),
-        format!("plane_address: '{url}'\n"),
+        format!("plane_address: '{url}'\nharnesses: {{}}\n"),
     )
     .unwrap();
     (tmp, dir)

@@ -1,7 +1,8 @@
 //! The reads behind who approves (design B4, Q11): the tracker issue's owner, whether a sender
-//! is its approver, and whether a pull request's approvals cover its CODEOWNERS approval groups;
-//! and the one owner assignment every wait on the owner makes, to the owner or, on an unowned
-//! issue, to the root code owners.
+//! is its approver, a pull request's CODEOWNERS approval groups at a base ([`pr_groups`]),
+//! whether its approvals cover them ([`pr_cover`]), and whom to request its review from
+//! ([`choose_reviewers`]); and the one owner assignment every wait on the owner makes, to the
+//! owner or, on an unowned issue, to the root code owners.
 //!
 //! The owner is the tracker issue's owner, as [`mintswarm_rules::approver`] defines it, not the
 //! owner of a work item: owning a work item gives no right to approve it. This module reads
@@ -9,11 +10,11 @@
 
 use std::collections::BTreeMap;
 
-use mintswarm_domain::approval::{self, ApprovalGroup};
-use mintswarm_domain::codeowners::{self, LineError};
+use mintswarm_domain::approval::{self, ApprovalGroup, Eligibility};
+use mintswarm_domain::codeowners::{self, LineError, Owner};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
-    AssignmentReason, Assignments, CodeOwners, Collaborators, Issue, Login, is_bot,
+    AssignmentReason, Assignments, CodeOwners, Collaborators, Issue, Login, RepoRole, is_bot,
 };
 use mintswarm_rules::approver::{
     self as rule, Approver, Cover, IssueOwner, NotApprover, OwnerError, OwnerStep, OwnerWalk,
@@ -154,18 +155,25 @@ pub struct PrCover {
     pub line_errors: Vec<LineError>,
 }
 
-/// Whether `approvers` cover the approval groups of `pr`'s changed paths under the CODEOWNERS
-/// file at `base`, a commit the caller pins.
+/// A pull request's approval groups at a base.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrGroups {
+    /// The approval groups of the changed paths, in [`approval::groups`]' order.
+    pub groups: Vec<ApprovalGroup>,
+    /// The CODEOWNERS lines left out as invalid, which own nothing.
+    pub line_errors: Vec<LineError>,
+}
+
+/// The approval groups of `pr`'s changed paths under the CODEOWNERS file at `base`, a commit
+/// the caller pins.
 ///
 /// No CODEOWNERS file means no rules, so every path is in the unowned group. Each path a change
-/// touches counts, a rename's previous one too. Each distinct non-bot approver's role is read
-/// once, with the login as given.
-pub async fn pr_cover<T: CodeOwners + Collaborators>(
+/// touches counts, a rename's previous one too.
+pub async fn pr_groups<T: CodeOwners>(
     tracker: &T,
     pr: PrNumber,
     base: RevId,
-    approvers: &[Approver],
-) -> Result<PrCover, T::Error> {
+) -> Result<PrGroups, T::Error> {
     let parsed = tracker
         .read_codeowners(base)
         .await?
@@ -173,6 +181,26 @@ pub async fn pr_cover<T: CodeOwners + Collaborators>(
         .unwrap_or_default();
     let files = tracker.read_changed_files(pr).await?;
     let groups = approval::groups(&parsed.rules, files.iter().flat_map(|file| file.paths()));
+    Ok(PrGroups {
+        groups,
+        line_errors: parsed.errors,
+    })
+}
+
+/// Whether `approvers` cover the approval groups of `pr`'s changed paths under the CODEOWNERS
+/// file at `base`, a commit the caller pins, as [`pr_groups`] reads them.
+///
+/// Each distinct non-bot approver's role is read once, with the login as given.
+pub async fn pr_cover<T: CodeOwners + Collaborators>(
+    tracker: &T,
+    pr: PrNumber,
+    base: RevId,
+    approvers: &[Approver],
+) -> Result<PrCover, T::Error> {
+    let PrGroups {
+        groups,
+        line_errors,
+    } = pr_groups(tracker, pr, base).await?;
     let mut roles = BTreeMap::new();
     for approver in approvers {
         if approver.is_bot || is_bot(&approver.login.0, None) || roles.contains_key(&approver.login)
@@ -186,6 +214,123 @@ pub async fn pr_cover<T: CodeOwners + Collaborators>(
     Ok(PrCover {
         groups,
         cover,
-        line_errors: parsed.errors,
+        line_errors,
     })
+}
+
+/// Why a user code owner was left out before the reviewers were chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftOut {
+    /// The owner opened the pull request.
+    Author,
+    /// The owner is a bot.
+    Bot,
+    /// The owner has this role, which cannot write to the repository.
+    NoWriteAccess(RepoRole),
+}
+
+/// Why an approval group has no chosen reviewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Uncovered {
+    /// A team or e-mail owner owns it too, and no user can be chosen: GitHub requests those
+    /// owners itself.
+    LeftToGitHub,
+    /// Nobody who may approve it can be asked: its user owners were all left out, or, for the
+    /// unowned group, nobody was chosen at all.
+    NoReviewer,
+}
+
+/// The reviewers chosen for a pull request, and what they leave out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reviewers {
+    /// The approval groups of the changed paths, in [`approval::groups`]' order.
+    pub groups: Vec<ApprovalGroup>,
+    /// The chosen logins, as [`rule::covering_set`] chose and sorted them.
+    pub chosen: Vec<Login>,
+    /// The user code owners left out before the choice, each once, in the order the groups
+    /// first name them.
+    pub left_out: Vec<(Login, LeftOut)>,
+    /// The groups no chosen login covers, by index into `groups`, in group order.
+    pub uncovered: Vec<(usize, Uncovered)>,
+    /// The CODEOWNERS lines left out as invalid, which own nothing.
+    pub line_errors: Vec<LineError>,
+}
+
+/// The reviewers to request for `pr` under the CODEOWNERS file at `base`, a commit the caller
+/// pins: the covering set of its approval groups, as [`pr_groups`] reads them and
+/// [`rule::covering_set`] chooses.
+///
+/// Each distinct user code owner, compared without regard to ASCII case, is left out when it
+/// is a bot or is `author`, and otherwise its role is read once, with the login as the file
+/// spells it first; one that cannot write is left out too. A team or e-mail owner is never
+/// chosen.
+pub async fn choose_reviewers<T: CodeOwners + Collaborators>(
+    tracker: &T,
+    pr: PrNumber,
+    base: RevId,
+    author: Option<&Login>,
+) -> Result<Reviewers, T::Error> {
+    let PrGroups {
+        groups,
+        line_errors,
+    } = pr_groups(tracker, pr, base).await?;
+    let mut seen: Vec<Login> = Vec::new();
+    let mut left_out: Vec<(Login, LeftOut)> = Vec::new();
+    for group in &groups {
+        let Eligibility::Owners(owners) = &group.eligible else {
+            continue;
+        };
+        for owner in owners {
+            let Owner::User(login) = owner else {
+                continue;
+            };
+            if seen.iter().any(|known| same(known, login)) {
+                continue;
+            }
+            seen.push(login.clone());
+            let why = if is_bot(&login.0, None) {
+                Some(LeftOut::Bot)
+            } else if author.is_some_and(|author| same(author, login)) {
+                Some(LeftOut::Author)
+            } else {
+                let role = tracker.read_permission(login.clone()).await?;
+                (!role.can_write()).then_some(LeftOut::NoWriteAccess(role))
+            };
+            if let Some(why) = why {
+                left_out.push((login.clone(), why));
+            }
+        }
+    }
+    let eligible = |login: &Login| !left_out.iter().any(|(out, _)| same(out, login));
+    let set = rule::covering_set(&groups, eligible);
+    let uncovered = set
+        .uncovered
+        .iter()
+        .map(|&index| {
+            let others = match &groups[index].eligible {
+                Eligibility::Owners(owners) => owners
+                    .iter()
+                    .any(|owner| matches!(owner, Owner::Team(_) | Owner::Email(_))),
+                Eligibility::AnyoneWithWriteAccess => false,
+            };
+            let why = if others {
+                Uncovered::LeftToGitHub
+            } else {
+                Uncovered::NoReviewer
+            };
+            (index, why)
+        })
+        .collect();
+    Ok(Reviewers {
+        groups,
+        chosen: set.chosen,
+        left_out,
+        uncovered,
+        line_errors,
+    })
+}
+
+/// Whether two logins name one account: GitHub compares logins without regard to ASCII case.
+fn same(a: &Login, b: &Login) -> bool {
+    a.0.eq_ignore_ascii_case(&b.0)
 }

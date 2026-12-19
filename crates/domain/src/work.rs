@@ -181,13 +181,18 @@ pub struct Cost {
     pub basis: String,
 }
 
-/// A rate limit as the harness stream reports it.
+/// A usage limit of a harness account, as a poll or the harness stream reports it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Limit {
     pub name: String,
     pub used_percent: f64,
     /// RFC 3339.
     pub resets_at: Option<String>,
+    /// When the figure was measured by the runner's clock, RFC 3339. A heartbeat's limits set
+    /// it; those of a [`Usage`] may leave it out, since the usage has its own. A stored limit
+    /// without the key reads as `None`.
+    #[serde(default)]
+    pub observed_at: Option<String>,
 }
 
 /// Usage of an attempt, normalised into #3's shape.

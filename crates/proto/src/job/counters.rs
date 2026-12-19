@@ -3,7 +3,8 @@
 
 use crate::job::kind::Step;
 use crate::job::v1::{JobKind, WorkItemKind};
-use mintswarm_domain::records::Mode;
+use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
+use mintswarm_domain::review::Severity;
 use serde::{Deserialize, Serialize};
 
 /// The number of failed gate rounds per implement or address step after which the work item
@@ -32,9 +33,9 @@ pub struct ItemCounters {
 }
 
 impl ItemCounters {
-    /// The review cap: `pipeline.review.max_rounds` plus the `continue` extensions.
-    pub const fn review_cap(&self, max_rounds: u32) -> u32 {
-        max_rounds + self.review_cap_extensions
+    /// The review cap in force: the configured `cap` plus the `continue` extensions.
+    pub const fn review_cap(&self, cap: u32) -> u32 {
+        cap.saturating_add(self.review_cap_extensions)
     }
 }
 
@@ -152,12 +153,16 @@ impl WorkItem {
 /// The facts a guard needs that the domain cannot know by itself; the caller evaluates them, and
 /// they are what a planning decision records as its guard inputs (§12).
 ///
-/// There is no default: [`Facts::new`] takes the review cap and both approval modes, so whoever
-/// builds the facts reads them from the base config.
+/// There is no default: [`Facts::new`] takes the review caps, the clear threshold and both approval
+/// modes, so whoever builds the facts reads them from the base config.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Facts {
-    /// `pipeline.review.max_rounds`, read from the base ref.
-    pub review_max_rounds: u32,
+    /// The review cap of each review stage, `pipeline.<stage>.max_rounds`, read from the base ref
+    /// as `RepoConfig::review_caps()`; the code review's guard reads `code`.
+    pub review_caps: ReviewCaps,
+    /// `pipeline.clear`, read from the base ref as `RepoConfig::review_clear()`: a finding at or
+    /// above it must be cleared before the reviewed item is ready.
+    pub clear: ReviewClear,
     /// `pipeline.plan.approval.mode`, read from the base ref as `RepoConfig::plan_approval().mode`:
     /// which of `plan_floor`, `assessing` and `deciding` the plan goes through.
     pub plan_mode: Mode,
@@ -179,8 +184,8 @@ pub struct Facts {
     pub gates_summary_agent: bool,
     /// The branch has been pushed before, so the PR exists.
     pub pushed_before: bool,
-    /// A `blocker` or `major` finding is open.
-    pub blocking_findings_open: bool,
+    /// The heaviest severity among the open findings, `None` when none is open.
+    pub heaviest_open_finding: Option<Severity>,
     /// The answer comes from a trusted author, after the question.
     pub trusted_answer: bool,
     /// Approved by a required reviewer, no re-requested reviewer pending, mergeable state clean,
@@ -195,10 +200,17 @@ pub struct Facts {
 }
 
 impl Facts {
-    /// Facts with every flag false, the given review cap and the given plan and landing modes.
-    pub fn new(review_max_rounds: u32, plan_mode: Mode, landing_mode: Mode) -> Self {
+    /// Facts with every flag false and no open finding, the given review caps, the given clear
+    /// threshold and the given plan and landing modes.
+    pub fn new(
+        review_caps: ReviewCaps,
+        clear: ReviewClear,
+        plan_mode: Mode,
+        landing_mode: Mode,
+    ) -> Self {
         Self {
-            review_max_rounds,
+            review_caps,
+            clear,
             plan_mode,
             landing_mode,
             dispatchable: false,
@@ -208,13 +220,19 @@ impl Facts {
             decision_auto: false,
             gates_summary_agent: false,
             pushed_before: false,
-            blocking_findings_open: false,
+            heaviest_open_finding: None,
             trusted_answer: false,
             merge_ready: false,
             merged_head_matches: false,
             external_steps: false,
             item_cancelled: false,
         }
+    }
+
+    /// Whether a finding at or above the clear threshold is open.
+    pub fn findings_open_at_clear(&self) -> bool {
+        self.heaviest_open_finding
+            .is_some_and(|severity| self.clear.must_clear(severity))
     }
 }
 

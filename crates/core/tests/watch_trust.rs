@@ -7,7 +7,7 @@
 
 #![cfg(test)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -51,6 +51,10 @@ pipeline:
     approval:
       mode: human
       limits: { files: 10, lines: 500, new_files: 3 }
+  plan-review: { max_rounds: 3 }
+  design-review: { max_rounds: 3 }
+  decomposition-review: { max_rounds: 3 }
+  review: { max_rounds: 5 }
   landing:
     mode: human
     footprint: { lines_factor: 1.5 }
@@ -95,6 +99,10 @@ pipeline:
     approval:
       mode: human
       limits: { files: 10, lines: 500, new_files: 3 }
+  plan-review: { max_rounds: 3 }
+  design-review: { max_rounds: 3 }
+  decomposition-review: { max_rounds: 3 }
+  review: { max_rounds: 5 }
   landing:
     mode: human
     footprint: { lines_factor: 1.5 }
@@ -438,6 +446,31 @@ async fn components_loaded(block: &str) -> Option<ComponentLabels> {
 }
 
 #[tokio::test]
+async fn component_label_follows_the_pattern_and_falls_back_in_field_mode() {
+    let labels =
+        components_loaded("  components:\n    source: labels\n    label: \"component:{name}\"\n")
+            .await;
+    assert_eq!(
+        ComponentLabels::label(labels.as_ref(), "core"),
+        "component:core"
+    );
+    let custom =
+        components_loaded("  components:\n    source: labels\n    label: \"area/{name}-x\"\n")
+            .await;
+    assert_eq!(
+        ComponentLabels::label(custom.as_ref(), "core"),
+        "area/core-x"
+    );
+    let field = components_loaded("  components:\n    source: field\n    field: Component\n").await;
+    assert_eq!(field, None);
+    assert_eq!(
+        ComponentLabels::label(field.as_ref(), "core"),
+        "component:core",
+        "field mode falls back to the field-mode label"
+    );
+}
+
+#[tokio::test]
 async fn components_load_in_labels_mode_only() {
     let labels =
         components_loaded("  components:\n    source: labels\n    label: \"component:{name}\"\n")
@@ -460,6 +493,28 @@ async fn components_load_in_labels_mode_only() {
             "{label:?} holds `{{name}}` other than once"
         );
     }
+}
+
+#[tokio::test]
+async fn the_settings_hold_the_component_names_at_the_work_branchs_head() {
+    let config = CONFIG.replacen(
+        "components:\n",
+        "components:\n  docs:\n    paths: [\"docs/**\"]\n",
+        1,
+    );
+    let github = ScriptedGitHub::start(config_at_head(&config)).await;
+    let tokens = Arc::new(FixedTokens::default());
+    let settings = trunk_source(&github, &tokens)
+        .load()
+        .await
+        .expect("the settings load");
+    assert_eq!(
+        settings.component_names,
+        BTreeSet::from(["core".to_owned(), "docs".to_owned()])
+    );
+    assert_eq!(settings.components, None, "the names need no label pattern");
+    assert_eq!(settings.commit, RevId(HEAD.to_owned()));
+    assert_eq!(github.requests(), [branch_request(), contents_request()]);
 }
 
 #[test]
@@ -601,6 +656,7 @@ fn trusting(name: &str) -> AdmissionSettings {
         state: None,
         actions: ActionTable::default(),
         components: None,
+        component_names: BTreeSet::new(),
         commit: RevId(HEAD.to_owned()),
         short_title: None,
     }

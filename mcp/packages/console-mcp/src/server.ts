@@ -12,6 +12,7 @@ import { SessionRecord, type ProcessIdentity } from "./identity.js";
 import { Leases, type Scheduler } from "./leases.js";
 import type { Limits } from "./limits.js";
 import type { Clients } from "./plane.js";
+import { findTicketTool, TICKET_TOOLS } from "./tickets.js";
 import { ArgumentsError, findTool, TOOLS } from "./tools.js";
 
 /** A successful result of one text block. */
@@ -39,11 +40,15 @@ async function callTool(
       // The arguments came from JSON, so they are JSON.
       return await directive.call(context, args as JsonObject);
     }
+    const ticket = findTicketTool(name);
+    if (ticket !== undefined) {
+      return await ticket.call(context, args as JsonObject);
+    }
     const tool = findTool(name);
     if (tool === undefined) {
       return failedResult(errorLine({ kind: "unknown-tool", name }));
     }
-    const answer = await tool.call(context.clients.observe, args as JsonValue);
+    const answer = await tool.call(context.clients, args as JsonValue);
     return textResult(JSON.stringify(answer, null, 2));
   } catch (error) {
     return thrownResult(error);
@@ -74,9 +79,9 @@ export interface Console {
 
 /**
  * Composes the console MCP: loads or creates the session record, builds the leases, and the
- * server serving the observe tools and the directive tools through its own `tools/list` and
- * `tools/call` handlers, so an argument failure is one line too, as a Control API error is. The
- * caller connects `mcp` and then awaits `leases.start()`.
+ * server serving the observe, directive and ticket tools through its own `tools/list` and
+ * `tools/call` handlers, so an argument failure is one line too, as an error the plane sends is.
+ * The caller connects `mcp` and then awaits `leases.start()`.
  */
 export function startConsole(options: ConsoleOptions): Console {
   const record = SessionRecord.open(options.root, options.identity);
@@ -93,7 +98,11 @@ export function startConsole(options: ConsoleOptions): Console {
   const mcp = new McpServer({ name: manifest.name, version: manifest.version });
   mcp.server.registerCapabilities({ tools: {} });
   mcp.server.setRequestHandler(ListToolsRequestSchema, () => ({
-    tools: [...Object.entries(TOOLS), ...Object.entries(DIRECTIVE_TOOLS)].map(([name, tool]) => ({
+    tools: [
+      ...Object.entries(TOOLS),
+      ...Object.entries(DIRECTIVE_TOOLS),
+      ...Object.entries(TICKET_TOOLS),
+    ].map(([name, tool]) => ({
       name,
       description: tool.description,
       inputSchema: tool.inputSchema,

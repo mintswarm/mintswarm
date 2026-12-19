@@ -64,6 +64,10 @@ const TABLE: &[(Kind, KindProjection)] = &[
     ),
     (Kind::Interaction(InteractionKind::Answer), Value(ESCALATED)),
     (
+        Kind::Interaction(InteractionKind::Permission),
+        Value(ESCALATED),
+    ),
+    (
         Kind::Interaction(InteractionKind::Escalation),
         Value(ESCALATED),
     ),
@@ -90,7 +94,16 @@ const TABLE: &[(Kind, KindProjection)] = &[
     (Kind::Job(JobKind::ReconcilePull), NotProjected),
     (Kind::Job(JobKind::PriorityRead), NotProjected),
     (Kind::Job(JobKind::AwaitClosed), NotProjected),
+    (Kind::Job(JobKind::AgentCall), NotProjected),
+    (Kind::Job(JobKind::CommandCall), NotProjected),
+    (Kind::Job(JobKind::BuiltinCall), NotProjected),
     (Kind::Interaction(InteractionKind::Capacity), NotProjected),
+    (Kind::Interaction(InteractionKind::HumanCall), NotProjected),
+    (Kind::Interaction(InteractionKind::Assumption), NotProjected),
+    (
+        Kind::Interaction(InteractionKind::ReviewRequest),
+        NotProjected,
+    ),
 ];
 
 fn job(id: &str, kind: Kind) -> JobView {
@@ -157,7 +170,7 @@ fn the_kind_table_covers_every_job_and_interaction_kind_exactly() {
         .chain(specified::<InteractionKind>().map(Kind::Interaction))
         .collect();
     assert_eq!(listed, all);
-    assert_eq!(TABLE.len(), 49);
+    assert_eq!(TABLE.len(), 56);
     for (kind, row) in TABLE {
         if let Value(value) = row {
             assert!(VALUES.contains(value), "{}", kind.as_str_name());
@@ -330,6 +343,84 @@ fn an_escalation_beside_a_running_implement_is_escalated() {
         vec![],
     );
     assert_eq!(project(&view), ESCALATED);
+}
+
+/// `view` with one more open job of `kind`, and also, when the view has a job that is not held
+/// by `blocked_by` edges alone, an `interaction` edge from the new job into the view's first job.
+/// Rule 4 reads every edge into a frontier job whatever its blocker's kind, so an `interaction`
+/// edge into a job held by `blocked_by` edges ends `blocked` for every interaction kind alike;
+/// that view gets the new job without the edge.
+fn with_interaction(view: &ItemView, kind: InteractionKind) -> Vec<ItemView> {
+    let Some(item) = &view.item else {
+        return vec![view.clone()];
+    };
+    let mut jobs = item.jobs.clone();
+    jobs.push(job("new", i(kind)));
+    let added = ItemView {
+        item: Some(ItemJobs {
+            jobs,
+            ..item.clone()
+        }),
+        ..view.clone()
+    };
+    let mut views = vec![added.clone()];
+    if project(view) == BLOCKED {
+        return views;
+    }
+    if let (Some(first), Some(added_item)) = (item.jobs.first(), &added.item) {
+        let mut edges = added_item.edges.clone();
+        edges.push(edge(&first.id.0, "new", BlockReason::Interaction));
+        views.push(ItemView {
+            item: Some(ItemJobs {
+                edges,
+                ..added_item.clone()
+            }),
+            ..added
+        });
+    }
+    views
+}
+
+#[test]
+fn the_assumption_and_review_request_kinds_leave_the_projection_unchanged() {
+    let mut closed = open(0, vec![leased("m", j(JobKind::Implement))], vec![]);
+    closed.closed = true;
+    let views = [
+        open(0, vec![leased("m", j(JobKind::Implement))], vec![]),
+        open(
+            0,
+            vec![job("p", j(JobKind::Plan))],
+            vec![edge("p", "x", BlockReason::BlockedBy)],
+        ),
+        open(
+            0,
+            vec![
+                leased("m", j(JobKind::Implement)),
+                job("x", i(InteractionKind::Escalation)),
+            ],
+            vec![],
+        ),
+        open(
+            0,
+            vec![
+                leased("a", j(JobKind::Plan)),
+                leased("b", j(JobKind::Assess)),
+            ],
+            vec![
+                edge("a", "b", BlockReason::Pipeline),
+                edge("b", "a", BlockReason::Pipeline),
+            ],
+        ),
+        closed,
+    ];
+    for view in &views {
+        let expected = project(view);
+        for kind in [InteractionKind::Assumption, InteractionKind::ReviewRequest] {
+            for changed in with_interaction(view, kind) {
+                assert_eq!(project(&changed), expected, "{kind:?} in {view:?}");
+            }
+        }
+    }
 }
 
 #[test]

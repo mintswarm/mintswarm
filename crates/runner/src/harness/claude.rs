@@ -14,9 +14,11 @@
 use std::io;
 use std::path::Path;
 
+use mintswarm_config::StageFrontmatter;
+use mintswarm_domain::permissions::Capability;
 use mintswarm_rules::io_phrase::read_phrase;
 
-use super::render::{Capability, Frontmatter, body_line, fragment_text, splice, tier_model};
+use super::render::{body_line, fragment_text, splice, tier_model};
 
 /// The generator every agent's header names, the dogfood renderer the agents were first written
 /// by. `tool render-agents` keeps it, so its agents are byte-identical to the script's, and
@@ -100,9 +102,9 @@ pub fn spliced(
     root: &Path,
     fragments_dir: &Path,
     bytes: &[u8],
-    frontmatter: Frontmatter,
+    frontmatter: StageFrontmatter,
     body: &str,
-) -> Result<(Frontmatter, String), String> {
+) -> Result<(StageFrontmatter, String), String> {
     let mut texts = Vec::new();
     for name in &frontmatter.includes {
         let path = fragments_dir.join(format!("{name}.md"));
@@ -115,7 +117,7 @@ pub fn spliced(
         })?;
         texts.push(fragment_text(&shown, &bytes).map_err(|error| error.to_string())?);
     }
-    // `parse` accepted the bytes as UTF-8 and `body` is a suffix of them.
+    // `parse_stage_definition` accepted the bytes as UTF-8 and `body` is a suffix of them.
     let source = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
     let body = splice(body, body_line(source, body), &frontmatter.includes, &texts)
         .map_err(|error| error.to_string())?;
@@ -123,7 +125,7 @@ pub fn spliced(
 }
 
 /// The sources an agent's header names: the stage file in `given`, then its fragments.
-pub fn sources(given: &Path, frontmatter: &Frontmatter) -> String {
+pub fn sources(given: &Path, frontmatter: &StageFrontmatter) -> String {
     let dir = given.display().to_string();
     let dir = dir.trim_end_matches('/');
     std::iter::once(format!("{dir}/{}.md", frontmatter.name))
@@ -170,7 +172,7 @@ pub fn quote(value: &str) -> String {
 }
 
 /// The Claude tools a stage's capabilities give, in [`TOOL_ORDER`].
-pub fn stage_tools(frontmatter: &Frontmatter) -> Vec<&'static str> {
+pub fn stage_tools(frontmatter: &StageFrontmatter) -> Vec<&'static str> {
     let wanted: Vec<&str> = frontmatter
         .capabilities
         .iter()
@@ -183,7 +185,7 @@ pub fn stage_tools(frontmatter: &Frontmatter) -> Vec<&'static str> {
 }
 
 /// The tools a per-job agent of a stage grants: the stage's, then the [`JOB_TOOLS`].
-pub fn job_agent_tools(frontmatter: &Frontmatter) -> Vec<&'static str> {
+pub fn job_agent_tools(frontmatter: &StageFrontmatter) -> Vec<&'static str> {
     let mut tools = stage_tools(frontmatter);
     tools.extend(JOB_TOOLS);
     tools
@@ -191,7 +193,7 @@ pub fn job_agent_tools(frontmatter: &Frontmatter) -> Vec<&'static str> {
 
 /// An agent's frontmatter up to and including `model`, with `name` as given.
 fn agent_head(
-    frontmatter: &Frontmatter,
+    frontmatter: &StageFrontmatter,
     sources: &str,
     generator: &str,
     name: &str,
@@ -213,7 +215,7 @@ fn agent_head(
 /// The Claude agent of a parsed stage with the spliced `body`, its header naming `sources` and
 /// `generator`.
 pub fn claude_agent(
-    frontmatter: &Frontmatter,
+    frontmatter: &StageFrontmatter,
     body: &str,
     sources: &str,
     generator: &str,
@@ -238,7 +240,7 @@ pub fn job_agent_name(job: &str, step: &str) -> String {
 /// header naming `sources` and `generator`, `name` [`job_agent_name`], the given `tools`, and an
 /// `mcpServers` list holding `server` as its one inline stdio entry.
 pub fn claude_job_agent(
-    frontmatter: &Frontmatter,
+    frontmatter: &StageFrontmatter,
     body: &str,
     sources: &str,
     generator: &str,
@@ -273,10 +275,11 @@ mod tests {
     use super::{
         JOB_SERVER, McpServer, claude_agent, claude_job_agent, job_agent_name, job_agent_tools,
     };
-    use crate::harness::render::{Capability, Frontmatter, Tier};
+    use mintswarm_config::{StageFrontmatter, Tier};
+    use mintswarm_domain::permissions::Capability;
 
-    fn stage() -> Frontmatter {
-        Frontmatter {
+    fn stage() -> StageFrontmatter {
+        StageFrontmatter {
             name: "plan".to_owned(),
             description: "The \"plan\" stage.".to_owned(),
             capabilities: vec![Capability::Shell, Capability::Read, Capability::Search],

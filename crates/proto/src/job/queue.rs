@@ -634,6 +634,30 @@ pub struct Taken {
     pub fence: Fence,
 }
 
+/// The continued grant a [`JobQueue::complete`] makes to the console session that completes the
+/// job (design #577, §11): what the session is and what its grants run under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContinueFor {
+    /// The console session that holds the fenced job and receives the grants.
+    pub session: ConsoleSessionId,
+    /// The length of each granted lease.
+    pub lease: Duration,
+    /// The retry settings, so a successor is judged ready as [`Job::ready`] judges it.
+    pub retries: RetrySettings,
+    /// The window a runner must have been seen within to be live, as [`AssignSettings::liveness`]
+    /// sets it for the assigner pass.
+    pub liveness: Duration,
+}
+
+/// What a [`JobQueue::complete`] did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Completed {
+    /// The successors' ids, in order.
+    pub successors: Vec<JobId>,
+    /// The continued grants to the [`ContinueFor`] session, in claim order; empty without one.
+    pub continued: Vec<Taken>,
+}
+
 /// A held lease's fence with the job it is on: what a console session renews.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobFence {
@@ -913,17 +937,41 @@ pub trait JobQueue: Send + Sync {
     /// keeps its payload otherwise. A job not re-opened is deleted with its edges, its work
     /// item too when it was the item's last job, and every job it left with no blocker gets a
     /// new `open_since`. The attempt is logged with `outcome` and `usage`. Returns the
-    /// successors' ids, in order.
+    /// successors' ids, in order, in [`Completed::successors`].
     ///
     /// The successors are written before the job is deleted, so a job they block, such as a work
     /// item's `release`, is never left with no blocker in between.
+    ///
+    /// **`continue_for`.** With `None`, nothing more happens and [`Completed::continued`] is
+    /// empty. With a [`ContinueFor`], a fenced job whose lease holder is not
+    /// [`Holder::Session`] of its session is [`Fenced::Stale`], before anything is written.
+    /// Otherwise, in the same transaction, after the successors are written and the job ended,
+    /// the session is granted a lease of `lease` on each candidate that qualifies. The candidates
+    /// are the successors and the jobs the deletion of the completed job left; a re-opened job is
+    /// not one. A candidate qualifies when it:
+    ///
+    /// - belongs to the completed job's work item and is a runner job, stored with the runner
+    ///   executor;
+    /// - has no blocker at all;
+    /// - is accepted by the offer rule ([`crate::job::offer::offered`]) under
+    ///   `retries.for_kind(job.kind)`: ready, with no probe and no harness other than Claude
+    ///   Code;
+    /// - is fitted by no runner of the project live within `liveness`, as the assigner pass's
+    ///   [`crate::job::assignment::fits`] judges over the runners read in the transaction.
+    ///
+    /// The qualifying jobs are taken as [`JobQueue::take_offered`] takes: the project's
+    /// `phase2_ready_at` stamps, the claim order, the charge of an admitted phase-2 entry to its
+    /// level in the stride schedule, and the grant. They are returned in
+    /// [`Completed::continued`]. Every other candidate is left to the assigner pass. With no
+    /// qualifying job, nothing is stamped or charged.
     fn complete(
         &self,
         fence: Fence,
         outcome: LoggedOutcome,
         usage: Value,
         successors: Successors,
-    ) -> impl Future<Output = Result<Fenced<Vec<JobId>>, Self::Error>> + Send;
+        continue_for: Option<ContinueFor>,
+    ) -> impl Future<Output = Result<Fenced<Completed>, Self::Error>> + Send;
 
     /// Fails the fenced attempt under [`Job::fail_after`] with `retries` and the failure, and
     /// logs it with the failure's outcome and `usage` in the same transaction. A bare

@@ -10,6 +10,11 @@
 #![cfg(test)]
 
 use mintswarm_proto::common::v1::Secret;
+use mintswarm_proto::job::v1::{
+    ItemRule, ItemRuleEffect, ItemRuleKind, PermissionAcknowledgement, PermissionAnswer,
+    PermissionAnswered, PermissionDecision, PermissionJobOpened, PermissionRequest, ShellCommand,
+    ShellCommands, item_rule, permission_acknowledgement, permission_request,
+};
 use mintswarm_proto::opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest;
 use mintswarm_proto::runner::v1::{
     Ack, ArtefactKind, Assignment, BlobPurpose, CancelClaim, CapabilitiesUpdate, Checkpoint,
@@ -21,12 +26,12 @@ use mintswarm_proto::runner::v1::{
     HelloAck, HelloRejected, HelloRejectionStatus, HelloRepository, InputRef, KeepRoundKind,
     KeepRoundParameters, LandingFactsParameters, Lease, LeaseState, LoadSummary,
     MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork, OpenPullRequestBinding,
-    PlaneAttemptState, PlaneHeldAttempt, ProbeResult, ProjectRepository, PushBinding,
-    PushParameters, Reauthenticate, Reauthenticated, Resend, RunnerMode, RunnerState,
-    SessionLimits, SessionTimings, StageJob, StepJob, StepKind, SuspendReason, Telemetry,
-    assignment, claim_result, connect_request, connect_response, credential_request,
-    credential_response, credential_target, directive, hello_ack, lease_state, probe_result,
-    step_job, usage,
+    PermissionChangeDelete, PermissionChangeFile, PermissionChangeParameters, PlaneAttemptState,
+    PlaneHeldAttempt, ProbeResult, ProjectRepository, PushBinding, PushParameters, Reauthenticate,
+    Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob,
+    StepJob, StepKind, SuspendReason, Telemetry, assignment, claim_result, connect_request,
+    connect_response, credential_request, credential_response, credential_target, directive,
+    hello_ack, lease_state, permission_change_file, probe_result, step_job, usage,
 };
 use prost::Message;
 use std::collections::BTreeMap;
@@ -135,6 +140,7 @@ fn heartbeat() -> Heartbeat {
             name: "five_hour".to_owned(),
             used_percent: 42.5,
             resets_at: at(1_800_018_000),
+            observed_at: at(1_800_000_000),
         }],
     }
 }
@@ -159,6 +165,12 @@ fn stage_assignment() -> Assignment {
                 path: "issue.md".to_owned(),
                 sha256: "ef".repeat(32),
                 size: 2_048,
+            }],
+            policy_sha256: "12".repeat(32),
+            item_rules: vec![ItemRule {
+                kind: ItemRuleKind::Exact.into(),
+                target: Some(item_rule::Target::Matcher("make check".to_owned())),
+                effect: ItemRuleEffect::Allow.into(),
             }],
         })),
         lease: Some(Lease {
@@ -269,7 +281,69 @@ fn step_jobs() -> Vec<StepJob> {
                 approval_id: Some("7173079793".to_owned()),
             }),
         ),
+        job(
+            StepKind::PermissionChange,
+            step_job::Parameters::PermissionChange(PermissionChangeParameters {
+                authorisation_id: "change-1".to_owned(),
+                remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
+                base_branch: "mintswarm-settings".to_owned(),
+                location_path: String::new(),
+                head_branch: "mintswarm-permission-change/change-1".to_owned(),
+                login: "zmij".to_owned(),
+                files: vec![
+                    PermissionChangeFile {
+                        path: "permissions/implement/shell/allow/cargo-test.yaml".to_owned(),
+                        change: Some(permission_change_file::Change::Content(
+                            b"matcher: cargo test\n".to_vec(),
+                        )),
+                        base_blob: None,
+                    },
+                    PermissionChangeFile {
+                        path: "permissions/implement/shell/allow/cargo.yaml".to_owned(),
+                        change: Some(permission_change_file::Change::Delete(
+                            PermissionChangeDelete {},
+                        )),
+                        base_blob: Some("9a".repeat(20)),
+                    },
+                ],
+            }),
+        ),
     ]
+}
+
+/// A permission request of one simple command.
+fn permission_request() -> PermissionRequest {
+    PermissionRequest {
+        request_id: "permission-1".to_owned(),
+        job_id: "job-7".to_owned(),
+        attempt_id: "attempt-2".to_owned(),
+        lease_epoch: 4,
+        agent: "implement".to_owned(),
+        command_sha256: "ab".repeat(32),
+        redacted: false,
+        suggestion: Some("cargo test".to_owned()),
+        trace: "no grant matches".to_owned(),
+        command: Some(permission_request::Command::Commands(ShellCommands {
+            commands: vec![ShellCommand {
+                argv: vec!["cargo".to_owned(), "test".to_owned()],
+                redirections: Vec::new(),
+                unquoted_glob: false,
+            }],
+        })),
+    }
+}
+
+/// An allow similar answer with its prefix rule.
+fn permission_answer() -> PermissionAnswer {
+    PermissionAnswer {
+        decision: PermissionDecision::AllowSimilar.into(),
+        message: None,
+        rule: Some(ItemRule {
+            kind: ItemRuleKind::Prefix.into(),
+            target: Some(item_rule::Target::Matcher("cargo test".to_owned())),
+            effect: ItemRuleEffect::Allow.into(),
+        }),
+    }
 }
 
 /// A credential request of each intention on a repository with a fence, in
@@ -447,6 +521,7 @@ fn request_bodies() -> Vec<connect_request::Body> {
             head: "b".repeat(40),
             shape_kept: true,
         }),
+        connect_request::Body::PermissionRequest(permission_request()),
     ]
 }
 
@@ -501,6 +576,21 @@ fn response_bodies() -> Vec<connect_response::Body> {
             recorded: true,
             detail: String::new(),
         }),
+        connect_response::Body::PermissionAcknowledgement(PermissionAcknowledgement {
+            request_id: "permission-1".to_owned(),
+            result: Some(permission_acknowledgement::Result::JobOpened(
+                PermissionJobOpened {
+                    job_id: "job-8".to_owned(),
+                },
+            )),
+        }),
+        connect_response::Body::PermissionAnswered(PermissionAnswered {
+            request_id: "permission-1".to_owned(),
+            job_id: "job-7".to_owned(),
+            attempt_id: "attempt-2".to_owned(),
+            lease_epoch: 4,
+            answer: Some(permission_answer()),
+        }),
     ]
 }
 
@@ -518,6 +608,7 @@ fn request_number(body: &connect_request::Body) -> u8 {
         connect_request::Body::Goodbye(_) => 10,
         connect_request::Body::Telemetry(_) => 11,
         connect_request::Body::HeadPushed(_) => 12,
+        connect_request::Body::PermissionRequest(_) => 13,
     }
 }
 
@@ -535,6 +626,8 @@ fn response_number(body: &connect_response::Body) -> u8 {
         connect_response::Body::Resend(_) => 9,
         connect_response::Body::GoAway(_) => 10,
         connect_response::Body::HeadRecorded(_) => 11,
+        connect_response::Body::PermissionAcknowledgement(_) => 12,
+        connect_response::Body::PermissionAnswered(_) => 13,
     }
 }
 
@@ -548,7 +641,7 @@ fn first_tag(encoded: &[u8]) -> u8 {
 fn connect_request_cases_have_the_design_numbers() {
     let bodies = request_bodies();
     let numbers: Vec<u8> = bodies.iter().map(request_number).collect();
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12]);
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13]);
     for body in bodies {
         let n = request_number(&body);
         let request = ConnectRequest { body: Some(body) };
@@ -563,7 +656,7 @@ fn connect_request_cases_have_the_design_numbers() {
 fn connect_response_cases_have_the_design_numbers() {
     let bodies = response_bodies();
     let numbers: Vec<u8> = bodies.iter().map(response_number).collect();
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     for body in bodies {
         let n = response_number(&body);
         let response = ConnectResponse { body: Some(body) };
@@ -1098,6 +1191,7 @@ fn heartbeat_carries_the_design_fields() {
             name,
             used_percent,
             resets_at,
+            observed_at,
         },
     ] = budget.as_slice()
     else {
@@ -1106,6 +1200,7 @@ fn heartbeat_carries_the_design_fields() {
     assert_eq!(name, "five_hour");
     assert!(*used_percent > 0.0);
     assert!(resets_at.is_some());
+    assert!(observed_at.is_some());
 }
 
 /// The oneof name of a lease's state; wildcard-free.
@@ -1356,6 +1451,7 @@ fn step_kinds() {
         StepKind::LandingFacts,
         StepKind::TrackerEffects,
         StepKind::FileChildren,
+        StepKind::PermissionChange,
     ];
     for kind in all {
         // Wildcard-free: a value added to the enum fails compilation here.
@@ -1370,7 +1466,8 @@ fn step_kinds() {
             | StepKind::DependencyInputs
             | StepKind::LandingFacts
             | StepKind::TrackerEffects
-            | StepKind::FileChildren => {}
+            | StepKind::FileChildren
+            | StepKind::PermissionChange => {}
         }
     }
     let names: Vec<&str> = all.iter().map(|kind| kind.as_str_name()).collect();
@@ -1388,6 +1485,7 @@ fn step_kinds() {
             "STEP_KIND_LANDING_FACTS",
             "STEP_KIND_TRACKER_EFFECTS",
             "STEP_KIND_FILE_CHILDREN",
+            "STEP_KIND_PERMISSION_CHANGE",
         ]
     );
 }
@@ -1426,10 +1524,14 @@ fn smaller_enums() {
         BlobPurpose::Unspecified,
         BlobPurpose::Outbox,
         BlobPurpose::Checkpoint,
+        BlobPurpose::Policy,
     ] {
         // Wildcard-free: a value added to the enum fails compilation here.
         match purpose {
-            BlobPurpose::Unspecified | BlobPurpose::Outbox | BlobPurpose::Checkpoint => {}
+            BlobPurpose::Unspecified
+            | BlobPurpose::Outbox
+            | BlobPurpose::Checkpoint
+            | BlobPurpose::Policy => {}
         }
     }
     assert_eq!(
@@ -1439,6 +1541,10 @@ fn smaller_enums() {
     assert_eq!(
         BlobPurpose::from_str_name("BLOB_PURPOSE_CHECKPOINT"),
         Some(BlobPurpose::Checkpoint)
+    );
+    assert_eq!(
+        BlobPurpose::from_str_name("BLOB_PURPOSE_POLICY"),
+        Some(BlobPurpose::Policy)
     );
     assert_eq!(
         PlaneAttemptState::from_str_name("PLANE_ATTEMPT_STATE_ASSIGNED"),
@@ -1458,6 +1564,7 @@ fn parameters_name(parameters: &step_job::Parameters) -> &'static str {
         step_job::Parameters::Commit(_) => "commit",
         step_job::Parameters::KeepRound(_) => "keep_round",
         step_job::Parameters::LandingFacts(_) => "landing_facts",
+        step_job::Parameters::PermissionChange(_) => "permission_change",
     }
 }
 
@@ -1470,7 +1577,14 @@ fn step_jobs_carry_one_parameters_case_each() {
         .collect();
     assert_eq!(
         names,
-        ["push", "gates", "commit", "keep_round", "landing_facts"]
+        [
+            "push",
+            "gates",
+            "commit",
+            "keep_round",
+            "landing_facts",
+            "permission_change"
+        ]
     );
     for job in jobs {
         let decoded = StepJob::decode(job.encode_to_vec().as_slice()).expect("decodes");
@@ -1660,6 +1774,7 @@ fn step_job_parameters_has_one_message_per_kind_that_takes_parameters() {
         (12, "commit", "CommitParameters"),
         (13, "keep_round", "KeepRoundParameters"),
         (14, "landing_facts", "LandingFactsParameters"),
+        (15, "permission_change", "PermissionChangeParameters"),
     ]
     .into_iter()
     .map(|(number, name, kind)| {
@@ -1790,4 +1905,172 @@ fn credential_and_parameter_enums() {
         KeepRoundKind::from_str_name("KEEP_ROUND_KIND_REVIEW"),
         Some(KeepRoundKind::Review)
     );
+}
+
+/// The field names of the message `full_name`, in field order.
+fn fields_of(full_name: &str) -> Vec<String> {
+    pool()
+        .get_message_by_name(full_name)
+        .unwrap_or_else(|| panic!("{full_name} is defined"))
+        .fields()
+        .map(|field| field.name().to_owned())
+        .collect()
+}
+
+/// The cases of the oneof `oneof` of the message `full_name`.
+fn oneof_cases(full_name: &str, oneof: &str) -> Vec<String> {
+    pool()
+        .get_message_by_name(full_name)
+        .unwrap_or_else(|| panic!("{full_name} is defined"))
+        .oneofs()
+        .find(|found| found.name() == oneof)
+        .unwrap_or_else(|| panic!("{full_name} has the oneof {oneof}"))
+        .fields()
+        .map(|field| field.name().to_owned())
+        .collect()
+}
+
+/// The value names of the enum `full_name`, in number order.
+fn enum_values(full_name: &str) -> Vec<String> {
+    pool()
+        .get_enum_by_name(full_name)
+        .unwrap_or_else(|| panic!("{full_name} is defined"))
+        .values()
+        .map(|value| value.name().to_owned())
+        .collect()
+}
+
+#[test]
+fn permission_messages_carry_the_contract_fields() {
+    const JOB: &str = "mintswarm.job.v1";
+    assert_eq!(
+        fields_of(&format!("{JOB}.PermissionRequest")),
+        [
+            "request_id",
+            "job_id",
+            "attempt_id",
+            "lease_epoch",
+            "agent",
+            "command_sha256",
+            "redacted",
+            "suggestion",
+            "trace",
+            "commands",
+            "unclassified_text",
+            "redacted_text",
+        ]
+    );
+    assert_eq!(
+        oneof_cases(&format!("{JOB}.PermissionRequest"), "command"),
+        ["commands", "unclassified_text", "redacted_text"]
+    );
+    assert_eq!(fields_of(&format!("{JOB}.ShellCommands")), ["commands"]);
+    assert_eq!(
+        fields_of(&format!("{JOB}.ShellCommand")),
+        ["argv", "redirections", "unquoted_glob"]
+    );
+    assert_eq!(
+        fields_of(&format!("{JOB}.ShellRedirection")),
+        ["fd", "operator", "target"]
+    );
+    assert_eq!(
+        enum_values(&format!("{JOB}.PermissionDecision")),
+        [
+            "PERMISSION_DECISION_UNSPECIFIED",
+            "PERMISSION_DECISION_ALLOW",
+            "PERMISSION_DECISION_REJECT",
+            "PERMISSION_DECISION_ALLOW_SIMILAR",
+        ]
+    );
+    assert_eq!(
+        fields_of(&format!("{JOB}.PermissionAnswer")),
+        ["decision", "message", "rule"]
+    );
+    assert_eq!(
+        oneof_cases(&format!("{JOB}.PermissionAcknowledgement"), "result"),
+        ["answer", "job_opened"]
+    );
+    assert_eq!(fields_of(&format!("{JOB}.PermissionJobOpened")), ["job_id"]);
+    assert_eq!(
+        fields_of(&format!("{JOB}.PermissionAnswered")),
+        [
+            "request_id",
+            "job_id",
+            "attempt_id",
+            "lease_epoch",
+            "answer"
+        ]
+    );
+
+    // The item rule: its kind, its matcher or digest, and its effect.
+    assert_eq!(
+        fields_of(&format!("{JOB}.ItemRule")),
+        ["kind", "matcher", "digest", "effect"]
+    );
+    assert_eq!(
+        oneof_cases(&format!("{JOB}.ItemRule"), "target"),
+        ["matcher", "digest"]
+    );
+    assert_eq!(
+        enum_values(&format!("{JOB}.ItemRuleKind")),
+        [
+            "ITEM_RULE_KIND_UNSPECIFIED",
+            "ITEM_RULE_KIND_PREFIX",
+            "ITEM_RULE_KIND_EXACT",
+            "ITEM_RULE_KIND_RAW",
+        ]
+    );
+    assert_eq!(
+        enum_values(&format!("{JOB}.ItemRuleEffect")),
+        [
+            "ITEM_RULE_EFFECT_UNSPECIFIED",
+            "ITEM_RULE_EFFECT_ALLOW",
+            "ITEM_RULE_EFFECT_DENY",
+        ]
+    );
+
+    // The stage job's policy and item rules.
+    let stage_job = message("StageJob");
+    let policy = stage_job
+        .get_field_by_name("policy_sha256")
+        .expect("StageJob has policy_sha256");
+    assert_eq!(policy.kind(), prost_reflect::Kind::String);
+    let rules = stage_job
+        .get_field_by_name("item_rules")
+        .expect("StageJob has item_rules");
+    assert!(rules.is_list());
+    assert_eq!(message_type(&rules), format!("{JOB}.ItemRule"));
+
+    // The change order: the authorisation, its location, the login, and each
+    // path's content or delete marker with its base blob.
+    assert_eq!(
+        fields_of("mintswarm.runner.v1.PermissionChangeParameters"),
+        [
+            "authorisation_id",
+            "remote",
+            "base_branch",
+            "location_path",
+            "head_branch",
+            "login",
+            "files",
+        ]
+    );
+    assert_eq!(
+        fields_of("mintswarm.runner.v1.PermissionChangeFile"),
+        ["path", "content", "delete", "base_blob"]
+    );
+    assert_eq!(
+        oneof_cases("mintswarm.runner.v1.PermissionChangeFile", "change"),
+        ["content", "delete"]
+    );
+    assert_eq!(message("PermissionChangeDelete").fields().count(), 0);
+
+    // Each message round-trips.
+    let request = permission_request();
+    let decoded = PermissionRequest::decode(request.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(decoded, request);
+    let answer = permission_answer();
+    let decoded = PermissionAnswer::decode(answer.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(decoded, answer);
+    assert_eq!(decoded.decision(), PermissionDecision::AllowSimilar);
 }

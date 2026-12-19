@@ -16,7 +16,8 @@
 //! ([`CallTable`]), every `$param.<name>` substituted; phase 4 type-checks every call occurrence
 //! of the table against the namespace, the built-in signatures, the context's tracker action
 //! names and its factory settings, resolves each built-in's mode and threshold arguments, and
-//! checks every kind's outcome field and every action's evidence declaration, refusing
+//! checks every kind's outcome field, every action's evidence declaration and every human
+//! action's `approves` list, refusing
 //! `origin_run` in a pipeline with no opening run; phase 5 checks routing and resolves every call occurrence's routing per outcome and status
 //! into the routing table ([`RoutingTable`]); phase 6 checks termination: a guard on every
 //! backward transfer, counter rank, the shape of `exceeded` chains and an acyclic invocation
@@ -46,6 +47,13 @@
 //! sha256 its listing gives. Its canonical bytes and their sha256 are what the pin and the engine
 //! share; the check tool's context leaves out the repository documents' keys, so its program
 //! differs from the pin's when a repository document holds them.
+//!
+//! A program is read back from its canonical bytes ([`CompiledProgram::from_canonical_bytes`]).
+//! In it, [`CompiledProgram::frame`] finds a call list by its key and
+//! [`CompiledProgram::occurrence`] an occurrence by its path, site, reach and limit level. Neither
+//! names one call, since calls of different chains share an occurrence: a [`CallPlace`] does, and
+//! [`CompiledProgram::resolve_place`] follows one to its call, its occurrence, the entries that
+//! follow it and the frame it expands to.
 
 mod assignment;
 mod driver;
@@ -57,6 +65,7 @@ mod origins;
 mod outcomes;
 mod params;
 mod parse;
+mod place;
 mod program;
 mod report;
 mod resolve;
@@ -80,17 +89,21 @@ pub use driver::{
 pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
 pub use kind_schemas::KindSchema;
+pub use place::{CallPlace, PlaceChain, PlaceError, PlaceStep, PlacedCall};
 pub use program::{
     CompiledProgram, DataMessage, FileOrigin, FrontmatterCheck, KindCheck, ProgramCall,
     ProgramEntry, ProgramFile, ProgramFrame, ProgramFrameKey, ProgramGuard, ProgramPipeline,
-    ProgramPlace, ProgramVerdict, RepositorySettings, ResolvedSettings, Sha256,
+    ProgramPlace, ProgramReadError, ProgramVerdict, RepositorySettings, ResolvedSettings, Sha256,
 };
 pub use report::{AutoCall, LeftOut, LoadReport, Safeguard, StatedCall};
+pub(crate) use resolve::site_name;
 pub use routing::{Route, RouteSource, RoutedCall, Routing, RoutingTable};
 pub use security::credentials_under_command;
 pub use settings::{Resolved, VerdictCall};
 pub use termination::{CallListLoops, Counter, LoopTable, Transfer};
 pub use walk::{LimitLevel, Reach};
+#[cfg(feature = "test-fixtures")]
+pub use walk::{Slot, WalkedCall, walked_calls};
 
 use super::document::{PackName, PackWord, SemVer};
 use super::refs::CallPath;
@@ -379,6 +392,10 @@ pub enum LoadErrorCode {
     EvidenceKind,
     /// An `evidence` `pass` outcome the action does not declare.
     EvidenceOutcome,
+    /// A human action's `approves` entry that is not one of its outcomes.
+    ApprovesOutcome,
+    /// A human action whose every outcome is in `approves`, leaving a held approval no way on.
+    ApprovesAll,
     /// An action output of a provided kind, which the plane supplies and no action writes.
     ProvidedOutput,
 }
@@ -453,6 +470,8 @@ impl LoadErrorCode {
             LoadErrorCode::EvidenceSubject => "evidence_subject",
             LoadErrorCode::EvidenceKind => "evidence_kind",
             LoadErrorCode::EvidenceOutcome => "evidence_outcome",
+            LoadErrorCode::ApprovesOutcome => "approves_outcome",
+            LoadErrorCode::ApprovesAll => "approves_all",
             LoadErrorCode::ProvidedOutput => "provided_output",
         }
     }

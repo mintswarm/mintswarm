@@ -14,14 +14,20 @@ use std::process::ExitCode;
 mod tree;
 
 fn main() -> ExitCode {
+    // Read at run time: in a shared target, cargo may run a script compiled in another source
+    // folder, which `env!` would name. Cargo reruns it for this folder only if a watched path
+    // starts with `manifest` as given, so never make them all relative or shorten with `parent()`.
     // gate-inputs: none
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let Some(manifest) = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
+        eprintln!("CARGO_MANIFEST_DIR is not set");
+        return ExitCode::FAILURE;
+    };
     let root = manifest.join("migrations");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/migrations/tree.rs");
     // Cargo scans a watched folder recursively. With the tree absent, the crate's folder is
     // watched so creating the tree is seen, since a missing watched path reruns every build.
-    let watched = if root.exists() { &root } else { manifest };
+    let watched = if root.exists() { &root } else { &manifest };
     println!("cargo:rerun-if-changed={}", watched.display());
 
     match generate(&root) {

@@ -61,6 +61,11 @@ pub(super) const DELETE_BASES: &str =
 pub(super) const DELETE_ROWS: &str =
     "DELETE FROM mintswarm.job_config WHERE work_item_id = $1::bigint";
 
+/// Deletes a work item's pins, and with them its bases and `job_config` rows, through their
+/// foreign keys; returns its id when it had pins.
+pub(super) const CLEAR_PINS: &str =
+    "DELETE FROM mintswarm.work_item_pins WHERE work_item_id = $1::bigint RETURNING work_item_id";
+
 /// Stores a work item's bases: `$2` the repository keys and `$3` their base commits.
 pub(super) const INSERT_BASES: &str = "INSERT INTO mintswarm.work_item_bases \
      (work_item_id, repo_key, base_commit) \
@@ -96,6 +101,7 @@ const ALL: &[&str] = &[
     UPSERT_PINS,
     DELETE_BASES,
     DELETE_ROWS,
+    CLEAR_PINS,
     INSERT_BASES,
     INSERT_ROWS,
     PINS,

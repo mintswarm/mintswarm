@@ -105,6 +105,9 @@ pipeline:
     max_rounds: 5
     agent:
       model: sonnet
+  plan-review: {{ max_rounds: 3 }}
+  design-review: {{ max_rounds: 3 }}
+  decomposition-review: {{ max_rounds: 3 }}
   landing:
     mode: {mode}
     min_confidence: {min_confidence}

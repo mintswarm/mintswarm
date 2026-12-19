@@ -1,16 +1,18 @@
 //! The runner config: how many jobs a runner runs at once, how often it polls, the wall-clock
 //! limit of each stage, how GitHub calls are retried, the machine's gate slots,
 //! `embedding_model_dir`, the directory holding the embedding model files, `plane_address`,
-//! the URL of the plane the runner connects to, and `github`, the GitHub REST base, git host and
-//! trusted root the runner reaches GitHub with.
+//! the URL of the plane the runner connects to, `github`, the GitHub REST base, git host and
+//! trusted root the runner reaches GitHub with, `harnesses`, the harnesses enabled on the
+//! runner, and `usage_poll_interval`, how often their accounts' usage limits are polled.
 //!
 //! The caller finds and reads the file; this module parses its text.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use mintswarm_domain::facts::catalogue::Harness;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::retry::RetryPolicy;
 use serde_json::Value;
@@ -25,10 +27,16 @@ pub enum Stage {
     Analyse,
     /// `design`.
     Design,
+    /// `design-review`.
+    DesignReview,
     /// `decompose`.
     Decompose,
+    /// `decomposition-review`.
+    DecompositionReview,
     /// `plan`.
     Plan,
+    /// `plan-review`.
+    PlanReview,
     /// `assess`.
     Assess,
     /// `implement`.
@@ -47,11 +55,14 @@ pub enum Stage {
 
 impl Stage {
     /// Every stage, in pipeline order.
-    pub const ALL: [Stage; 11] = [
+    pub const ALL: [Stage; 14] = [
         Stage::Analyse,
         Stage::Design,
+        Stage::DesignReview,
         Stage::Decompose,
+        Stage::DecompositionReview,
         Stage::Plan,
+        Stage::PlanReview,
         Stage::Assess,
         Stage::Implement,
         Stage::Address,
@@ -66,8 +77,11 @@ impl Stage {
         match self {
             Stage::Analyse => "analyse",
             Stage::Design => "design",
+            Stage::DesignReview => "design-review",
             Stage::Decompose => "decompose",
+            Stage::DecompositionReview => "decomposition-review",
             Stage::Plan => "plan",
+            Stage::PlanReview => "plan-review",
             Stage::Assess => "assess",
             Stage::Implement => "implement",
             Stage::Address => "address",
@@ -92,6 +106,11 @@ const DEFAULT_POLL_INTERVAL: u64 = 30;
 /// The shortest and longest poll interval, in seconds.
 const POLL_INTERVAL: (u64, u64) = (10, 60);
 
+/// The usage poll interval when the config gives none.
+const DEFAULT_USAGE_POLL_INTERVAL: u64 = 900;
+/// The shortest and longest usage poll interval, in seconds: a minute and a day.
+const USAGE_POLL_INTERVAL: (u64, u64) = (60, 86_400);
+
 /// A validated runner config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunnerConfig {
@@ -106,6 +125,8 @@ pub struct RunnerConfig {
     github_api: String,
     git_host: GitHost,
     ca_file: Option<PathBuf>,
+    harnesses: Vec<Harness>,
+    usage_poll_interval: Duration,
 }
 
 impl RunnerConfig {
@@ -117,6 +138,12 @@ impl RunnerConfig {
 
     /// The key naming the URL of the plane the runner connects to.
     pub const PLANE_ADDRESS: &str = "plane_address";
+
+    /// The key naming the harnesses enabled on the runner.
+    pub const HARNESSES: &str = "harnesses";
+
+    /// The key naming how often the harness accounts' usage limits are polled.
+    pub const USAGE_POLL_INTERVAL: &str = "usage_poll_interval";
 
     /// `workers`: how many jobs run at once, 1 when absent.
     pub fn workers(&self) -> u64 {
@@ -186,6 +213,18 @@ impl RunnerConfig {
     pub fn ca_file(&self) -> Option<&std::path::Path> {
         self.ca_file.as_deref()
     }
+
+    /// `harnesses`: the harnesses enabled on the runner, whose accounts' usage limits it polls,
+    /// in the catalogue's order. Every one when absent, none for an empty mapping.
+    pub fn harnesses(&self) -> &[Harness] {
+        &self.harnesses
+    }
+
+    /// `usage_poll_interval`: how long the runner waits between two polls of a harness
+    /// account's usage limits, 900 s when absent.
+    pub fn usage_poll_interval(&self) -> Duration {
+        self.usage_poll_interval
+    }
 }
 
 /// Parse and validate a runner config.
@@ -208,8 +247,11 @@ impl RunnerConfig {
 /// non-empty host, kept exactly as written. `github` is a mapping of `api` (an absolute `http` or
 /// `https` URL, any trailing `/` trimmed, default [`DEFAULT_GITHUB_API`]), `git`
 /// (`hostname[:port]` as [`GitHost::parse`] reads it, default `github.com`) and `ca_file` (a
-/// non-empty path with no newline and no NUL, kept as written, absent by default). Any other key
-/// is rejected, under `github_retry` and `github` too.
+/// non-empty path with no newline and no NUL, kept as written, absent by default). `harnesses`
+/// is a mapping of the enabled harnesses, `claude` and `codex`, each null or an empty mapping;
+/// absent, both are enabled, and an empty mapping enables none. `usage_poll_interval` is whole
+/// seconds from 60 to 86400, default 900. Any other key is rejected, under `github_retry`,
+/// `github` and `harnesses` too.
 pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
     let value = parse_yaml(text)?;
     let root = Path::root();
@@ -227,6 +269,8 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
             RunnerConfig::EMBEDDING_MODEL_DIR,
             RunnerConfig::PLANE_ADDRESS,
             GITHUB,
+            RunnerConfig::HARNESSES,
+            RunnerConfig::USAGE_POLL_INTERVAL,
         ]
         .contains(&key.as_str())
     }) {
@@ -339,6 +383,27 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
         ),
     };
 
+    let harnesses = match map.get(RunnerConfig::HARNESSES) {
+        None => Harness::ALL.to_vec(),
+        Some(value) => harnesses(value, &root.key(RunnerConfig::HARNESSES))?,
+    };
+
+    let usage_poll_interval = match map.get(RunnerConfig::USAGE_POLL_INTERVAL) {
+        None => DEFAULT_USAGE_POLL_INTERVAL,
+        Some(value) => value
+            .as_u64()
+            .filter(|n| (USAGE_POLL_INTERVAL.0..=USAGE_POLL_INTERVAL.1).contains(n))
+            .ok_or_else(|| {
+                Error::schema(
+                    &root.key(RunnerConfig::USAGE_POLL_INTERVAL),
+                    format!(
+                        "must be whole seconds from {} to {}, not {value}",
+                        USAGE_POLL_INTERVAL.0, USAGE_POLL_INTERVAL.1
+                    ),
+                )
+            })?,
+    };
+
     let mut github_api = DEFAULT_GITHUB_API.to_owned();
     let mut git = GitHost::default();
     let mut ca = None;
@@ -369,7 +434,38 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
         github_api,
         git_host: git,
         ca_file: ca,
+        harnesses,
+        usage_poll_interval: Duration::from_secs(usage_poll_interval),
     })
+}
+
+/// The harnesses the `harnesses` mapping at `path` enables, in the catalogue's order.
+fn harnesses(value: &Value, path: &Path) -> Result<Vec<Harness>, Error> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| Error::schema(path, "must be a mapping"))?;
+    let mut enabled = BTreeSet::new();
+    for (name, settings) in map {
+        let path = path.key(name);
+        let index = Harness::ALL
+            .iter()
+            .position(|&harness| harness.name() == name)
+            .ok_or_else(|| Error::schema(&path, "unknown key"))?;
+        match settings {
+            Value::Null => {}
+            Value::Object(settings) => {
+                if let Some(key) = settings.keys().next() {
+                    return Err(Error::schema(&path.key(key), "unknown key"));
+                }
+            }
+            _ => return Err(Error::schema(&path, "must be null or an empty mapping")),
+        }
+        enabled.insert(index);
+    }
+    Ok(enabled
+        .into_iter()
+        .map(|index| Harness::ALL[index])
+        .collect())
 }
 
 /// Whether `text` is an `http://` or `https://` URL with a non-empty host and no whitespace.

@@ -3,7 +3,7 @@ syntax = "proto3";
 package mintswarm.job.v1;
 
 // The job vocabulary of design §12.2 "Stored job values", shared by the
-// runner's and the plane's stores. It holds ten enums: `WorkItemKind`,
+// runner's and the plane's stores. This file holds ten enums: `WorkItemKind`,
 // `JobState`, `Event`, `EscalationCause`, `AssignReason`, `JobKind`,
 // `InteractionKind`, `Executor`, `JobStatus` and `BlockReason`.
 //
@@ -14,6 +14,8 @@ package mintswarm.job.v1;
 //
 // How one stage attempt ended is `mintswarm.runner.v1.AttemptOutcomeKind`;
 // this package has no copy of it.
+//
+// The permission messages of the same package are in `permission.proto`.
 
 // The kind of a work item, from the issue type per `tracker.kinds` (§6,
 // "States"), or `external` for a blocker outside the factory.
@@ -203,7 +205,7 @@ enum Event {
 enum EscalationCause {
   // Not set; never sent.
   ESCALATION_CAUSE_UNSPECIFIED = 0;
-  // The review cap was reached with a `blocker` or `major` finding open.
+  // The review cap was reached with a finding at or above `pipeline.clear` open.
   ESCALATION_CAUSE_REVIEW_CAP = 1;
   // A stage failed the attempt cap's number of attempts.
   ESCALATION_CAUSE_ATTEMPTS_EXHAUSTED = 2;
@@ -352,6 +354,15 @@ enum JobKind {
   // the project's open work-item jobs and resolves their effective levels, then
   // plans itself again (#323).
   JOB_KIND_PRIORITY_READ = 40;
+  // One call of an agent action at a call site of a pipeline, which a runner
+  // carries out.
+  JOB_KIND_AGENT_CALL = 41;
+  // One call of a command action at a call site of a pipeline, which a runner
+  // carries out.
+  JOB_KIND_COMMAND_CALL = 42;
+  // One call of a built-in at a call site of a pipeline. The built-in, not this
+  // kind, fixes the job's executor: the plane, a runner or an observed fact.
+  JOB_KIND_BUILTIN_CALL = 43;
 }
 
 // The kind of an interaction job: a job that waits for a person, completed by
@@ -383,6 +394,15 @@ enum InteractionKind {
   INTERACTION_KIND_CANCELLED = 8;
   // No runner fits a runner job; cleared when one does, or by a person.
   INTERACTION_KIND_CAPACITY = 9;
+  // A stage's permission request waits for a person's answer.
+  INTERACTION_KIND_PERMISSION = 10;
+  // One call of a human action at a call site of a pipeline: it waits for a
+  // person to answer with one of the action's outcomes.
+  INTERACTION_KIND_HUMAN_CALL = 11;
+  // An assumption a stage went ahead on, which a person confirms or overrules.
+  INTERACTION_KIND_ASSUMPTION = 12;
+  // A review GitHub requested of a person or team on a pull request.
+  INTERACTION_KIND_REVIEW_REQUEST = 13;
 }
 
 // Who takes a job. Each job has exactly one; together with the job's

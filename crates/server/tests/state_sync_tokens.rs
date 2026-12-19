@@ -7,6 +7,7 @@
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use mintswarm_config::{
 use mintswarm_core::state_sync::evaluate::evaluate;
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::{Outcome, Settings};
-use mintswarm_core::tracker::github::InstallationTokens;
+use mintswarm_core::tracker::github::{GitHubTracker, InstallationTokens};
 use mintswarm_core::watch::AdmissionSettings;
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, RevId};
@@ -30,7 +31,7 @@ const REPOSITORY: &str = "acme/widgets";
 const KEEPER: &str = "mintswarm-dev-keeper[bot]";
 const BEE: &str = "mintswarm-dev-bee[bot]";
 const MAINTAINER: &str = "maintainer";
-/// The token the source gives for the decision-write set.
+/// The token the source gives for the tracker's write set, which holds the decision-write set.
 const DECISION: &str = "ghs_decision";
 /// The token the source gives for any other set.
 const OTHER: &str = "ghs_other";
@@ -38,7 +39,7 @@ const OTHER: &str = "ghs_other";
 /// Each ask: the owner, the repository and the permissions.
 type Asks = Arc<Mutex<Vec<(String, String, Permissions)>>>;
 
-/// A token source that records each ask and gives [`DECISION`] for the decision-write set and
+/// A token source that records each ask and gives [`DECISION`] for the tracker's write set and
 /// [`OTHER`] for any other.
 struct RecordingTokens {
     asks: Asks,
@@ -55,7 +56,7 @@ impl InstallationTokens for RecordingTokens {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((owner.to_owned(), repo.to_owned(), permissions.clone()));
-        let token = if *permissions == Permissions::decision_write() {
+        let token = if *permissions == GitHubTracker::<RecordingTokens>::permissions() {
             DECISION
         } else {
             OTHER
@@ -236,6 +237,7 @@ fn admission() -> AdmissionSettings {
         state: Some(state()),
         actions: ActionTable::default(),
         components: None,
+        component_names: BTreeSet::new(),
         commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         short_title: None,
     }
@@ -286,7 +288,7 @@ async fn evaluated(
 }
 
 #[tokio::test]
-async fn state_sync_writes_with_the_decision_write_token_only() {
+async fn state_sync_writes_with_the_tracker_write_token_only() {
     let blocker_added = Cause::Triggered {
         blocker_changes: vec![BlockerChange {
             blocker: IssueNumber(12),
@@ -328,7 +330,8 @@ async fn state_sync_writes_with_the_decision_write_token_only() {
         for (owner, repo, permissions) in &asks {
             assert_eq!(format!("{owner}/{repo}"), REPOSITORY, "{case}");
             assert!(
-                permissions.is_read_only() || *permissions == Permissions::decision_write(),
+                permissions.is_read_only()
+                    || *permissions == GitHubTracker::<RecordingTokens>::permissions(),
                 "{case}: {permissions:?}"
             );
         }

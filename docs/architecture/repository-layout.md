@@ -50,26 +50,27 @@ mintswarm/
 │   │       ├── common/v1/  # shared Secret
 │   │       ├── auth/v1/    # login, sessions, availability
 │   │       ├── control/v1/ # Control API resources, reads
-│   │       ├── job/v1/     # job vocabulary enums
+│   │       ├── job/v1/     # job vocabulary, permission messages
 │   │       ├── watch/v1/   # watch events stream
 │   │       └── runner/
 │   │           ├── v1/     # runner ⇄ plane gRPC stream
 │   │           └── local/
 │   │               └── v1/ # runner's local job tools
 │   ├── openapi/            # OpenAPI generated from proto
-│   └── schemas/            # generated JSON Schemas; tenets/, glossary/, pipeline/ in YAML
+│   └── schemas/            # generated JSON Schemas; tenets/, glossary/, pipeline/, permissions/ in YAML
 │
 ├── crates/                 # Rust workspace members
 │   ├── domain/             # shared types and traits
 │   ├── config/             # repository and runner config
 │   ├── github/             # GitHub App client
 │   ├── rules/              # shared pure rules, PR labels
-│   ├── tenets/             # tenet validation, pipeline schemas, rendering
+│   ├── tenets/             # tenet validation, generated schemas, rendering
 │   ├── glossary/           # glossary checks, `mintswarm-glossary`
 │   ├── proto/              # protos and job rules
 │   ├── transcode/          # gRPC and HTTP JSON transcoder
 │   ├── core/               # control plane library
-│   │   └── migrations/     # append-only SQL migrations
+│   │   ├── migrations/     # append-only SQL migrations
+│   │   └── operations/     # SQL that operators run
 │   ├── server/             # `mintswarm-server` binary
 │   ├── board/              # read-only departures board service
 │   ├── runner/             # `mintswarm-runner` daemon, `tool pr-labels`, `tool gate-select`, `tool gate-launch`, `tool gate-paths`
@@ -144,6 +145,8 @@ mintswarm/
 │   │   ├── job-queue.md          # the job DAG model
 │   │   ├── job-tools.md          # the runner's local job tools service
 │   │   ├── metrics.md            # factory metrics and facts
+│   │   ├── permissions.md        # agent permissions and ceiling
+│   │   ├── pipeline-engine.md    # the engine's run model
 │   │   ├── pipelines.md          # pipeline definition language
 │   │   ├── project-trackers.md   # tracker roles and mappings
 │   │   ├── projects.md           # project record and routing
@@ -205,7 +208,7 @@ Not in this repository: the commercial crates, the Node BFF and the deployment c
 - **Commercial BFF:** implements the same proto services, so the UI never gets more than the console MCP.
 - **Versioning:** a breaking change to any contract gets a new version directory (`v2/`) beside the old one until the old version is retired.
 - **Migrations are append-only.** A merged migration is never edited; fix forward.
-- **Build tree:** all build output goes only under the git-ignored `build/` at the repository root, never next to sources: Cargo's under `build/target` (set in `.cargo/config.toml`), Vite's build and cache under `build/web/ui` and `build/cache/vite` (set in `web/apps/ui/vite.config.ts`), the TypeScript generated from the protos under `build/gen/es/` (written by `mcp/scripts/generate.mjs`) and the Control API client generated from the OpenAPI document under `build/gen/openapi/` (written by `web/scripts/generate.mjs`), `@mintswarm/api`'s Vite cache under `build/cache/vite-web-api` and its subscribe probe's esbuild bundle under `build/web/api/`, the console MCP's esbuild bundle under `build/mcp/console-mcp/`, its Vite cache under `build/cache/vite-console-mcp`, its session identity records under `build/console-mcp/sessions/` and its tests' roots and fake runner under `build/cache/console-mcp-test/`, the session plugin's session listener bundle under `build/mcp/session-plugin/` and its Vite cache under `build/cache/vite-session-plugin`, the job MCP's esbuild bundle under `build/mcp/job-mcp/` and its Vite cache under `build/cache/vite-job-mcp`, and the session MCP's esbuild bundle under `build/mcp/session-mcp/`, its Vite cache under `build/cache/vite-session-mcp` and its tests' fake runner under `build/cache/session-mcp-test/`. The pinned inputs a runner build and its tests read also live there, fetched once per checkout and never by a build: the static onnxruntime under `build/ort` (`cargo xtask ort-fetch`, which `ORT_LIB_LOCATION` in `.cargo/config.toml` points at) and the embedding model files under `build/models` (`cargo xtask model-fetch`). `cargo xtask pack tooling` writes the tooling archive and its checksum under `build/dist/`, and `cargo xtask pack plugin` the plugin archive and its checksum. Dependency installs such as `node_modules/` are not build output.
+- **Build tree:** all build output goes only under the git-ignored `build/` at the repository root, never next to sources: Cargo's under `build/target` (set in `.cargo/config.toml`), Vite's build and cache under `build/web/ui` and `build/cache/vite` (set in `web/apps/ui/vite.config.ts`), the TypeScript generated from the protos under `build/gen/es/` (written by `mcp/scripts/generate.mjs`) and the Control API client generated from the OpenAPI document under `build/gen/openapi/` (written by `web/scripts/generate.mjs`), `@mintswarm/api`'s Vite cache under `build/cache/vite-web-api` and its subscribe probe's esbuild bundle under `build/web/api/`, the console MCP's esbuild bundle under `build/mcp/console-mcp/`, its Vite cache under `build/cache/vite-console-mcp`, its session identity records under `build/console-mcp/sessions/` and its tests' roots and fake runner under `build/cache/console-mcp-test/`, the session plugin's session listener bundle under `build/mcp/session-plugin/` and its Vite cache under `build/cache/vite-session-plugin`, the job MCP's esbuild bundle under `build/mcp/job-mcp/` and its Vite cache under `build/cache/vite-job-mcp`, and the session MCP's esbuild bundle under `build/mcp/session-mcp/`, its Vite cache under `build/cache/vite-session-mcp` and its tests' fake runner under `build/cache/session-mcp-test/`. The session MCP keeps the runner daemon's record, log and lock under `build/session-mcp/`. The pinned inputs a runner build and its tests read also live there, fetched once per checkout and never by a build: the static onnxruntime under `build/ort` (`cargo xtask ort-fetch`, which `ORT_LIB_LOCATION` in `.cargo/config.toml` points at) and the embedding model files under `build/models` (`cargo xtask model-fetch`). `cargo xtask pack tooling` writes the tooling archive and its checksum under `build/dist/`, and `cargo xtask pack plugin` the plugin archive and its checksum. Dependency installs such as `node_modules/` are not build output.
 - **Docker:** every image builds from the repo root as context; `.dockerignore` keeps `build/` and `node_modules/` out. Runner images, when they come, go in `docker/runner/`.
 - **`defaults/` is data.** Prompts carry a template version that ends up in each `StageJob`.
 - **Spikes never land.** Experimental code lives on `exp/*` branches; its findings go to the spike's issue, and what they settle goes into these documents.

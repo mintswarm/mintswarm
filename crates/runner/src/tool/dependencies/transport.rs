@@ -7,7 +7,8 @@
 //! other URL. Requests to the crates.io hosts start at least [`CRATES_PAUSE`] apart, timed by a
 //! [`Clock`]. After sending it refuses a redirect status and a body over the caller's cap. The
 //! live client times each read, not the whole request, so a large body on a slow link arrives
-//! while a stalled response fails.
+//! while a stalled response fails. [`Transport::download`] hands a `GET`'s body to its caller's
+//! sink chunk by chunk, under the same policy, so a large body need not be held in memory.
 //!
 //! The client uses no proxy, follows no redirect, keeps no cookies and sends no credential,
 //! whatever the environment holds: one private function, `request_headers`, builds every header
@@ -146,7 +147,14 @@ pub enum TransportError {
     /// The response body could not be read.
     #[error("the response body could not be read: {0}")]
     Body(String),
+    /// The caller's sink could not store a chunk of the body.
+    #[error("the response body could not be stored: {0}")]
+    Sink(String),
 }
+
+/// Where [`Transport::download`] hands a body: each chunk in order, returning why it cannot store
+/// one.
+pub type Sink<'a> = dyn FnMut(&[u8]) -> Result<(), String> + 'a;
 
 /// Something that sends checked HTTPS requests: [`HttpsTransport`], or a test double.
 pub trait Transport: Send + Sync {
@@ -163,6 +171,24 @@ pub trait Transport: Send + Sync {
         cap: usize,
         body: Option<&[u8]>,
     ) -> Result<Vec<u8>, TransportError>;
+
+    /// Hands the body of `url`'s response to a `GET` to `sink`, at most `cap` bytes long.
+    ///
+    /// This form requests the whole body and hands it over at once; [`HttpsTransport`] hands
+    /// over each chunk as it arrives.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transport::request`], and [`TransportError::Sink`] when `sink` refuses a chunk.
+    fn download(&self, url: &str, cap: u64, sink: &mut Sink<'_>) -> Result<(), TransportError> {
+        let body = self.request(
+            Method::Get,
+            url,
+            usize::try_from(cap).unwrap_or(usize::MAX),
+            None,
+        )?;
+        sink(&body).map_err(TransportError::Sink)
+    }
 }
 
 /// The time source of the crates.io pause.
@@ -315,16 +341,17 @@ impl HttpsTransport {
             self.clock.sleep(next - now);
         }
     }
-}
 
-impl Transport for HttpsTransport {
-    fn request(
+    /// Sends `method` to `url` with `body` under every check, and hands the response body to
+    /// `sink` chunk by chunk, refusing it once it is over `cap` bytes.
+    fn exchange(
         &self,
         method: Method,
         url: &str,
-        cap: usize,
+        cap: u64,
         body: Option<&[u8]>,
-    ) -> Result<Vec<u8>, TransportError> {
+        sink: &mut Sink<'_>,
+    ) -> Result<(), TransportError> {
         let (parsed, host) = self.check(method, url, body)?;
         if host.is_crates() {
             self.pause();
@@ -337,18 +364,41 @@ impl Transport for HttpsTransport {
         if !(200..300).contains(&status) {
             return Err(TransportError::Status(status));
         }
-        let limit = u64::try_from(cap).unwrap_or(u64::MAX);
-        if reply.content_length().is_some_and(|length| length > limit) {
+        if reply.content_length().is_some_and(|length| length > cap) {
             return Err(TransportError::Refused(Refusal::OverCap));
         }
-        let mut out = Vec::new();
+        let mut received = 0u64;
         while let Some(chunk) = reply.chunk()? {
-            if chunk.len() > cap - out.len() {
+            let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+            if length > cap - received {
                 return Err(TransportError::Refused(Refusal::OverCap));
             }
-            out.extend_from_slice(&chunk);
+            received += length;
+            sink(&chunk).map_err(TransportError::Sink)?;
         }
+        Ok(())
+    }
+}
+
+impl Transport for HttpsTransport {
+    fn request(
+        &self,
+        method: Method,
+        url: &str,
+        cap: usize,
+        body: Option<&[u8]>,
+    ) -> Result<Vec<u8>, TransportError> {
+        let mut out = Vec::new();
+        let limit = u64::try_from(cap).unwrap_or(u64::MAX);
+        self.exchange(method, url, limit, body, &mut |chunk: &[u8]| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        })?;
         Ok(out)
+    }
+
+    fn download(&self, url: &str, cap: u64, sink: &mut Sink<'_>) -> Result<(), TransportError> {
+        self.exchange(Method::Get, url, cap, None, sink)
     }
 }
 

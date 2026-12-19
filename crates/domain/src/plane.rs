@@ -226,7 +226,7 @@ pub struct Heartbeat {
     /// The jobs whose kept worker the runner still holds.
     #[serde(default)]
     pub suspended_kept: Vec<JobId>,
-    /// The harness account's limits.
+    /// The harness accounts' limits, each with the time the runner measured it.
     #[serde(default)]
     pub budget: Vec<Limit>,
 }

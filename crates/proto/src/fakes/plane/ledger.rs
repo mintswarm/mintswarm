@@ -17,7 +17,7 @@ use super::credentials::Credentials;
 use super::stream::Command;
 use super::{Plane, RESTART_GRACE, Restart, State};
 use crate::runner::v1::{
-    Ack, Directive, HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected,
+    Ack, Directive, Heartbeat, HeartbeatAck, Hello, HelloAccepted, HelloAck, HelloRejected,
     HelloRejectionStatus, LeaseState, NeedBlobs, PlaneAttemptState, PlaneHeldAttempt, RunnerEvent,
     SessionLimits, SessionTimings, directive, hello_ack, lease_state, runner_event,
 };
@@ -161,6 +161,8 @@ pub(super) struct RunnerLedger {
     pub(super) ack_delay: Duration,
     /// The cursors, by outbox epoch.
     cursors: HashMap<String, Cursor>,
+    /// The last heartbeat and how many there were.
+    pub(super) last_heartbeat: Option<(u64, Heartbeat)>,
 }
 
 /// One outbox epoch's cursors.
@@ -670,15 +672,19 @@ impl Plane {
         Ok(state.clock.now() + Duration::from_secs(self.claim_wait_seconds.into()))
     }
 
-    /// Renews each held attempt whose fence is current (session rule 7).
+    /// Keeps the heartbeat and renews each held attempt whose fence is current (session rule 7).
     pub(super) fn heartbeat(
         &self,
         state: &mut State,
         runner_id: &str,
         key: &SessionKey,
-        held: &[HeldAttempt],
+        heartbeat: Heartbeat,
     ) -> Result<HeartbeatAck, EndReason> {
         state.ledger.check(runner_id, key)?;
+        let held = heartbeat.held.clone();
+        let last = &mut state.ledger.runner(runner_id).last_heartbeat;
+        let count = last.as_ref().map_or(0, |(count, _)| *count) + 1;
+        *last = Some((count, heartbeat));
         let now = state.clock.now();
         let renewed_until = now + Duration::from_secs(self.lease_seconds.into());
         let leases = held
@@ -855,7 +861,9 @@ mod tests {
     /// check each answer for `key`, with the answers' values dropped.
     fn calls(plane: &Plane, state: &mut State, key: &SessionKey) -> Vec<Result<(), EndReason>> {
         vec![
-            plane.heartbeat(state, RUNNER, key, &[]).map(drop),
+            plane
+                .heartbeat(state, RUNNER, key, Heartbeat::default())
+                .map(drop),
             plane
                 .ingest(state, RUNNER, key, "epoch-a", Vec::new(), false)
                 .map(drop),

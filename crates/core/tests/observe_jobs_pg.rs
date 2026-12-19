@@ -164,6 +164,7 @@ async fn complete(queue: &PgJobQueue, taken: &Taken) {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             json!({}),
             Successors::default(),
+            None,
         )
         .await
         .expect("the queue answers");

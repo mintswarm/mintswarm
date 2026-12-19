@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::Write;
 
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -46,9 +47,6 @@ const VERSION_FIELDS: [&str; 5] = [
     "rust_version",
 ];
 
-/// Trimmed metadata and the archive bytes of one package.
-pub(super) type Fetched = (Value, Vec<u8>);
-
 /// The body of `url`, at most `cap` bytes, as a [`PackageError`] naming the URL on failure.
 fn fetch(transport: &dyn Transport, url: &str, cap: usize) -> Result<Vec<u8>, PackageError> {
     transport
@@ -59,6 +57,17 @@ fn fetch(transport: &dyn Transport, url: &str, cap: usize) -> Result<Vec<u8>, Pa
 /// `body`, fetched from `url`, read as JSON.
 fn parse_json(url: &str, body: &[u8]) -> Result<Value, PackageError> {
     serde_json::from_slice(body).map_err(|_| PackageError::failed(format!("{url}: not JSON")))
+}
+
+/// Downloads the archive at `url`, at most [`ARCHIVE_CAP`] bytes, into `packed`.
+fn download(
+    transport: &dyn Transport,
+    url: &str,
+    packed: &mut dyn Write,
+) -> Result<(), TransportError> {
+    transport.download(url, ARCHIVE_CAP, &mut |chunk: &[u8]| {
+        packed.write_all(chunk).map_err(|error| error.to_string())
+    })
 }
 
 /// The JSON document at `url`, at most `cap` bytes.
@@ -153,12 +162,13 @@ pub(crate) fn first_max<T, K: Ord>(
     best.map(|(_, item)| item)
 }
 
-/// The trimmed metadata and the archive of the crate `name` at `version`.
+/// The trimmed metadata of the crate `name` at `version`, its archive downloaded into `packed`.
 pub(super) fn crate_package(
     transport: &dyn Transport,
     name: &str,
     version: &str,
-) -> Result<Fetched, PackageError> {
+    packed: &mut dyn Write,
+) -> Result<Value, PackageError> {
     let quoted = quote(name);
     let api = format!("https://crates.io/api/v1/crates/{quoted}");
     let meta = fetch_json(transport, &api, CRATES_META_CAP)?;
@@ -241,8 +251,9 @@ pub(super) fn crate_package(
         "https://static.crates.io/crates/{quoted}/{quoted}-{}.crate",
         quote(version)
     );
-    let archive = fetch(transport, &archive_url, ARCHIVE_CAP)?;
-    Ok((Value::Object(trimmed), archive))
+    download(transport, &archive_url, packed)
+        .map_err(|error| PackageError::failed(format!("{archive_url}: {error}")))?;
+    Ok(Value::Object(trimmed))
 }
 
 /// An npm packument's top level: its `versions` in document order, and every other key.
@@ -369,15 +380,17 @@ fn scalar_repr(value: &Value) -> String {
     }
 }
 
-/// The trimmed metadata and the tarball of the npm package `name` at `version`, whose lockfile
-/// `integrity` must hold a sha512 hash.
+/// The trimmed metadata of the npm package `name` at `version`, whose lockfile `integrity` must
+/// hold a sha512 hash, its tarball downloaded into `packed`.
 pub(super) fn npm_package(
     transport: &dyn Transport,
     name: &str,
     version: &str,
     integrity: &str,
-) -> Result<Fetched, PackageError> {
-    if let Err(error @ ArchiveError::NoSha512) = check_digest(&[], &Expected::Integrity(integrity))
+    packed: &mut dyn Write,
+) -> Result<Value, PackageError> {
+    if let Err(error @ ArchiveError::NoSha512) =
+        check_digest(&[][..], &Expected::Integrity(integrity))
     {
         return Err(error.into());
     }
@@ -494,15 +507,13 @@ pub(super) fn npm_package(
         scalar(release.get("hasInstallScript")),
     );
     trimmed.insert("downloads".to_owned(), Value::from("unavailable"));
-    let archive = transport
-        .request(Method::Get, &tarball, ARCHIVE_CAP, None)
-        .map_err(|error| match error {
-            TransportError::Refused(
-                Refusal::Scheme | Refusal::Host | Refusal::Port | Refusal::Userinfo,
-            ) => PackageError::refused(format!("dist.tarball: {tarball}: {error}")),
-            error => PackageError::failed(format!("{tarball}: {error}")),
-        })?;
-    Ok((Value::Object(trimmed), archive))
+    download(transport, &tarball, packed).map_err(|error| match error {
+        TransportError::Refused(
+            Refusal::Scheme | Refusal::Host | Refusal::Port | Refusal::Userinfo,
+        ) => PackageError::refused(format!("dist.tarball: {tarball}: {error}")),
+        error => PackageError::failed(format!("{tarball}: {error}")),
+    })?;
+    Ok(Value::Object(trimmed))
 }
 
 /// The `history`, the locked version's publish time and `previous` of an npm packument's

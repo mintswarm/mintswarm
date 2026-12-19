@@ -4,13 +4,16 @@ package mintswarm.control.v1;
 
 import "google/protobuf/timestamp.proto";
 import "mintswarm/job/v1/job.proto";
+import "mintswarm/runner/v1/artefact.proto";
 import "mintswarm/runner/v1/events.proto";
 import "mintswarm/watch/v1/github.proto";
 
 // The resources of the Control API (design #578, §5 and §6): the projects,
-// their items and pull requests, the plane's jobs and stage runs, and the
-// directives of the session executors (design #577, §5), as the
-// `ObserveService` reads and the `ControlService` calls return them.
+// their items and pull requests, the plane's jobs and stage runs, the budget
+// of the harness accounts the runners use (design #1892, §4), the directives
+// of the session executors (design #577, §5), the open warnings (design
+// #1892, §5), and the review log (design #1893, §5), as the `ObserveService`
+// reads and the `ControlService` calls return them.
 //
 // Resource names follow `projects/{project}`,
 // `projects/{project}/items/{number}`,
@@ -353,6 +356,104 @@ message StageRun {
   mintswarm.runner.v1.AttemptOutcomeKind outcome = 10;
 }
 
+// What is left of the harness accounts a project's runners use (design
+// #1892, §4), as the runners last reported it. The plane polls no provider:
+// a figure is as old as the runner's last measurement of it, whose time is
+// `observed_at`.
+message Budget {
+  // The project id.
+  string project = 1;
+  // The plane's clock when it read the budget. `live`, `throttled` and
+  // `reset` are judged on this time.
+  google.protobuf.Timestamp plane_time = 2;
+  // The accounts: the named ones by nickname, then each runner that names no
+  // account, by runner id. Empty when no runner of the project that is
+  // registered and not revoked has connected, so the plane has no figures
+  // for the project. That does not mean "unlimited" or "0 % used".
+  repeated AccountBudget accounts = 3;
+}
+
+// What is known of one harness account's remaining use.
+message AccountBudget {
+  // The account nickname the runners name. Empty for one runner that names
+  // none: two such runners may use different accounts, so each is an entry
+  // of its own.
+  string nickname = 1;
+  // The account's usage limits, by name. Empty when its runners have
+  // reported none: an API-key account has none, and a runner may not have
+  // seen a figure yet. That does not mean "unlimited" or "0 % used".
+  repeated AccountLimit limits = 2;
+  // Whether a throttle reported for the account is in force. It holds only
+  // the runner that reported it: the plane does not pause the account.
+  bool throttled = 3;
+  // When the last of the throttles in force ends; unset while `throttled` is
+  // false, and when one of them has no known end.
+  google.protobuf.Timestamp throttled_until = 4;
+  // What each runner reported of the account, by runner id.
+  repeated AccountReport reports = 5;
+}
+
+// One usage limit of an account.
+message AccountLimit {
+  // The limit's name, as the harness gives it.
+  string name = 1;
+  // At least this share is used, in percent: use only rises until a limit
+  // resets, so an old figure is a lower bound. Unset when it is not known:
+  // every figure for the limit has reset, is unreadable, or has no reset
+  // time and comes from a runner that is no longer live. That does not mean
+  // "unlimited" or "0 % used".
+  optional double used_percent = 2;
+  // When the limit resets, from the same report as `used_percent`; unset when
+  // that report holds no readable time, even if another report does. While
+  // `used_percent` is unset, the latest time any report gives, which may have
+  // passed; unset when none gives a readable one.
+  google.protobuf.Timestamp resets_at = 3;
+  // When the figure was measured, from the same report as `used_percent`. It
+  // is the runner's clock, which can be ahead of `plane_time`. Unset while
+  // `used_percent` is unset, and when that report holds no readable time.
+  google.protobuf.Timestamp observed_at = 4;
+}
+
+// What one runner last reported of an account.
+message AccountReport {
+  // The runner's id.
+  string runner = 1;
+  // The ids of the runner's harnesses, sorted. With more than one, the plane
+  // cannot say which of them a limit belongs to.
+  repeated string harnesses = 2;
+  // Whether the runner is connected and was seen recently enough to be given
+  // work.
+  bool live = 3;
+  // When the plane last heard from the runner. It is not when a figure was
+  // measured, which is the limit's `observed_at`.
+  google.protobuf.Timestamp last_seen = 4;
+  // The limits as the runner reported them, by name. Empty when it reported
+  // none.
+  repeated ReportedLimit limits = 5;
+  // Whether the throttle the runner reported is in force.
+  bool throttled = 6;
+  // When that throttle ends; unset while `throttled` is false, and for a
+  // throttle with no known end.
+  google.protobuf.Timestamp throttled_until = 7;
+}
+
+// One usage limit as a runner reported it.
+message ReportedLimit {
+  // The limit's name, as the harness gives it.
+  string name = 1;
+  // The share used, in percent, when the runner's harness last gave it; unset
+  // when the report holds no number.
+  optional double used_percent = 2;
+  // When the limit resets; unset when the report holds no readable time.
+  google.protobuf.Timestamp resets_at = 3;
+  // Whether `resets_at` has passed, so that the figure is out of date and
+  // does not count for the account.
+  bool reset = 4;
+  // When the runner measured the figure, by the runner's clock; unset when
+  // the report holds no readable time.
+  google.protobuf.Timestamp observed_at = 5;
+}
+
 // Whether a directive is offered or held.
 enum DirectiveState {
   // Neither offered nor held: sent only for the directive a release answers,
@@ -389,8 +490,242 @@ message Directive {
   uint64 lease_epoch = 7;
   // When the held lease was granted; unset while the directive is pending.
   google.protobuf.Timestamp granted_at = 8;
-  // True when a release granted the job to the session rather than an
-  // acknowledgement. Every directive is served false until releases grant
-  // jobs (#1798).
+  // True only in the answer of the release that granted the job to the
+  // session, rather than an acknowledgement; a listing serves every
+  // directive false. Only a published release grants jobs, which #1799
+  // adds; until then every directive is served false.
   bool continued = 9;
+}
+
+// The condition a warning is about.
+enum WarningKind {
+  // Not set; never sent.
+  WARNING_KIND_UNSPECIFIED = 0;
+  // A tracker field drifted from its mapping, so a field role runs on its
+  // default in the finding's scope.
+  WARNING_KIND_FIELD_DRIFT = 1;
+  // A GitHub component the plane depends on reports a status other than
+  // operational.
+  WARNING_KIND_GITHUB_OUTAGE = 2;
+}
+
+// A warning (design #1892, §5): a condition the plane has noticed and a
+// person should know about. It asks for no answer. It is open from the
+// moment the plane records the condition until it records the end, and only
+// open warnings are listed.
+message Warning {
+  // The warning's id, which names one opening: a condition that ends and
+  // comes back gets a new one.
+  string id = 1;
+  // The condition the warning is about.
+  WarningKind kind = 2;
+  // The project id; empty for a plane-wide warning.
+  string project = 3;
+  // One line of text built from the project's own keys and fixed names. It
+  // never holds text read from a tracker.
+  string summary = 4;
+  // When the warning opened.
+  google.protobuf.Timestamp opened_at = 5;
+  // What the warning's kind adds.
+  oneof details {
+    // The details of a `WARNING_KIND_FIELD_DRIFT` warning.
+    FieldDriftWarning field_drift = 6;
+    // The details of a `WARNING_KIND_GITHUB_OUTAGE` warning.
+    GithubOutageWarning github_outage = 7;
+  }
+}
+
+// How a tracker field drifted from its mapping.
+enum FieldDriftFinding {
+  // Not set; never sent.
+  FIELD_DRIFT_FINDING_UNSPECIFIED = 0;
+  // The field the mapping names is not on the tracker.
+  FIELD_DRIFT_FINDING_FIELD_MISSING = 1;
+  // The field was deleted and created again, under another id.
+  FIELD_DRIFT_FINDING_FIELD_RECREATED = 2;
+  // An option the mapping names is not on the field.
+  FIELD_DRIFT_FINDING_OPTION_MISSING = 3;
+  // An option the mapping names has another name on the field.
+  FIELD_DRIFT_FINDING_OPTION_RENAMED = 4;
+  // An issue holds an option the mapping does not name.
+  FIELD_DRIFT_FINDING_OPTION_UNMAPPED = 5;
+  // An issue carries more than one of the role's labels.
+  FIELD_DRIFT_FINDING_LABELS_CONFLICT = 6;
+  // The tracker refused a write of the field.
+  FIELD_DRIFT_FINDING_WRITE_REJECTED = 7;
+}
+
+// The details of a field drift warning: one open finding on one field role
+// of one of the project's trackers.
+message FieldDriftWarning {
+  // The tracker, by its key in the project record.
+  string tracker = 1;
+  // The field role, by its name, such as `priority`.
+  string role = 2;
+  // What drifted.
+  FieldDriftFinding finding = 3;
+  // The option concerned, by name; unset when the finding names none. It can
+  // come from the tracker.
+  mintswarm.watch.v1.UntrustedText option = 4;
+  // The issue numbers the finding is known to concern, ascending: the issue
+  // of a labels conflict, or the issues read with an option the tracker did
+  // not name. Empty for any other finding.
+  repeated uint64 issues = 5;
+  // When a read, write or operator check of the role was last recorded;
+  // unset before any. It covers the whole role, so it does not say when one
+  // issue was last read.
+  google.protobuf.Timestamp last_checked_at = 6;
+}
+
+// The details of a GitHub outage warning, which is plane-wide.
+message GithubOutageWarning {
+  // The component's name on GitHub's status page.
+  string component = 1;
+  // The component's last known status, such as `major_outage`.
+  string status = 2;
+  // When the last known status began.
+  google.protobuf.Timestamp status_since = 3;
+  // When the plane last polled the component, readable or not.
+  google.protobuf.Timestamp last_polled_at = 4;
+  // Since when the polls have not read the component, so `status` is only
+  // the last known one; unset while they read it.
+  google.protobuf.Timestamp unreachable_since = 5;
+}
+
+// An entry of the review log (design #1893, §5): one review round, gate
+// round or cap decision, read from the pipeline engine's run revision that
+// recorded it. Ids are hyphenated lower-case UUIDs.
+message ReviewLogEntry {
+  // The entry's id: its revision's id, a UUIDv7 in commit order.
+  string entry = 1;
+  // The project id.
+  string project = 2;
+  // The issue number of the run's work item.
+  uint64 item = 3;
+  // The pipeline run's id.
+  string run = 4;
+  // The run's pipeline.
+  string pipeline = 5;
+  // The call path of the call site that recorded it.
+  string call_path = 6;
+  // The round: how many revisions of the same run, call path and output were
+  // recorded up to this one, this one included. A cap decision has the round
+  // of the review it answers. It is not the review cap's count, which
+  // restarts after a person's change request and may skip rounds.
+  uint32 round = 7;
+  // What the round judged; unset when the engine recorded nothing.
+  JudgedRevision judged = 8;
+  // The job whose result recorded it, `jobs.id` as text.
+  string job = 9;
+  // The attempt that recorded it; empty for a human call. The attempt log
+  // keeps attempts for 30 days, so `ListStageRuns` may no longer serve it.
+  string attempt = 10;
+  // When it was recorded.
+  google.protobuf.Timestamp recorded_at = 11;
+  // What the entry's kind records.
+  oneof body {
+    // A review round.
+    ReviewRound review = 12;
+    // A gate round.
+    GateRound gates = 13;
+    // A cap decision.
+    CapDecision cap_decision = 14;
+  }
+}
+
+// What a round judged: an artefact's kind and sha256, or a pull request's
+// diff and the commit it was judged at. It is for display, not review
+// evidence.
+message JudgedRevision {
+  // The kind judged, such as `plan`, `pr_diff` or `pr_delta`.
+  string kind = 1;
+  // The revision judged: a sha256 or a full commit id.
+  string revision = 2;
+}
+
+// A review's findings counted by severity.
+message FindingCounts {
+  // The blocker findings.
+  uint32 blocker = 1;
+  // The major findings.
+  uint32 major = 2;
+  // The minor findings.
+  uint32 minor = 3;
+  // The nit findings.
+  uint32 nit = 4;
+}
+
+// A review round.
+message ReviewRound {
+  // The reviewer's verdict.
+  mintswarm.runner.v1.ReviewVerdict verdict = 1;
+  // The findings counted by severity.
+  FindingCounts counts = 2;
+  // The findings, in the review's order; `FULL` view only.
+  repeated ReviewFinding findings = 3;
+}
+
+// A finding of a review round. Its text is cut at 4,096 bytes.
+message ReviewFinding {
+  // The finding's id, unique in the round.
+  mintswarm.watch.v1.UntrustedText id = 1;
+  // How much it weighs.
+  mintswarm.runner.v1.FindingSeverity severity = 2;
+  // Where the problem is.
+  mintswarm.watch.v1.UntrustedText location = 3;
+  // What is wrong.
+  mintswarm.watch.v1.UntrustedText claim = 4;
+  // What shows it.
+  mintswarm.watch.v1.UntrustedText evidence = 5;
+  // What would fix it.
+  mintswarm.watch.v1.UntrustedText suggested_fix = 6;
+  // The latest address round's answer to it; unset when there is none.
+  FindingAnswer answer = 7;
+}
+
+// An address round's answer to a finding.
+message FindingAnswer {
+  // How the finding was answered.
+  mintswarm.runner.v1.ResponseKind response = 1;
+  // The commit that fixes it; empty unless the answer named a full commit id.
+  string commit = 2;
+  // What was done, or why the finding is disputed or left. Cut at 4,096
+  // bytes.
+  mintswarm.watch.v1.UntrustedText detail = 3;
+}
+
+// A gate round.
+message GateRound {
+  // How the round ended.
+  mintswarm.runner.v1.GateReportVerdict verdict = 1;
+  // How many gates passed.
+  uint32 passed = 2;
+  // How many gates failed.
+  uint32 failed = 3;
+  // How many gates were skipped.
+  uint32 skipped = 4;
+  // Each gate's outcome, in the order the gates ran, without its output;
+  // `FULL` view only.
+  repeated GateOutcome gates = 5;
+}
+
+// One gate's outcome in a gate round. Its text is cut at 4,096 bytes.
+message GateOutcome {
+  // The gate's name.
+  mintswarm.watch.v1.UntrustedText name = 1;
+  // How the gate ended.
+  mintswarm.runner.v1.GateReportStatus status = 2;
+  // A note on the outcome; unset when the gate has none.
+  mintswarm.watch.v1.UntrustedText message = 3;
+}
+
+// A person's answer when a review reached its review cap with findings open.
+message CapDecision {
+  // The outcome, the pipeline's own name, such as `continue`, `accept` or
+  // `stop`.
+  string outcome = 1;
+  // Who answered.
+  string person = 2;
+  // The entry of the review the answer was given for.
+  string review_entry = 3;
 }

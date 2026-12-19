@@ -14,13 +14,14 @@
 //!
 //! The stage settings sit under `pipeline`, which holds two kinds of key: the shared keys
 //! `agent`, `clear`, `reviewers`, `non_production`, `retries` and `deadmission_grace_seconds`,
-//! owned by no stage, and one optional block per [`Stage`], keyed by [`Stage::name`]. A block is
+//! owned by no stage, and one block per [`Stage`], keyed by [`Stage::name`]. A block is
 //! a mapping or null, null reading as an empty block that is present. Each block allows `agent`,
 //! which falls back key by key to `pipeline.agent`, and the stage's own keys, which `block_keys`
 //! gives: `pipeline.design.store`, `pipeline.plan.approval`, `pipeline.gates.*`,
-//! `pipeline.review.{max_rounds,dependencies}` and `pipeline.landing.*`. `pipeline.plan.approval`
-//! is required, and `pipeline.review.max_rounds` is required whenever `pipeline.review` is
-//! present.
+//! `pipeline.{design-review,decomposition-review,plan-review}.max_rounds`,
+//! `pipeline.review.{max_rounds,dependencies}` and `pipeline.landing.*`. A block is optional
+//! unless it holds a required key: `pipeline.plan.approval`, and the review cap `max_rounds` of
+//! each of the four review blocks, an integer of 1 or more that fits in a `u32`.
 //!
 //! The loader is stricter than the dogfood tools. They read only the keys they use and coerce
 //! some mismatched types; this module checks every key and rejects each mismatch instead. A
@@ -110,8 +111,8 @@
 //!
 //! Five section checks are public on their own, [`check_ingest`], [`check_plan_approval`],
 //! [`check_landing`], [`check_review`] and [`check_report`]. Each takes the whole config value
-//! and checks only its own section and, for `pipeline.plan`, `pipeline.landing` and
-//! `pipeline.review`, that block's keys; no other section or `pipeline` key is looked at.
+//! and checks only its own section and, for `pipeline.plan`, `pipeline.landing` and the four
+//! review blocks, that block's keys; no other section or `pipeline` key is looked at.
 //! `mintswarm-runner tool readiness` calls them, so a malformed section fails only the readiness
 //! signals that read it.
 //!
@@ -122,7 +123,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-pub use mintswarm_domain::records::Mode;
+pub use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
 
 use mintswarm_domain::field::{
     FieldMap, FieldMapError, FieldMapSpec, FieldSource, LabelPattern, OptionSpec, SourceSpec,
@@ -163,28 +164,13 @@ pub enum DependencyReview {
     Off,
 }
 
-/// `pipeline.clear`: the lowest finding severity that must be cleared before a PR is
-/// ready, as the dogfood readiness check's `review_config` accepts it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ReviewClear {
-    /// Only blockers.
-    Blocker,
-    /// Blockers and majors; the default.
-    Major,
-    /// Everything but nits.
-    Minor,
-    /// Every finding.
-    Nit,
-}
-
-impl ReviewClear {
-    const NAMES: [(&'static str, ReviewClear); 4] = [
-        ("blocker", ReviewClear::Blocker),
-        ("major", ReviewClear::Major),
-        ("minor", ReviewClear::Minor),
-        ("nit", ReviewClear::Nit),
-    ];
-}
+/// `pipeline.clear`'s names, as the dogfood readiness check's `review_config` accepts them.
+const REVIEW_CLEAR_NAMES: [(&str, ReviewClear); 4] = [
+    ("blocker", ReviewClear::Blocker),
+    ("major", ReviewClear::Major),
+    ("minor", ReviewClear::Minor),
+    ("nit", ReviewClear::Nit),
+];
 
 /// The components and paths whose match sends a plan or a change to a human.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -319,7 +305,7 @@ pub struct RepoConfig {
     non_production: Vec<String>,
     landing: Landing,
     dependency_review: DependencyReview,
-    review_max_rounds: Option<u64>,
+    review_caps: ReviewCaps,
     review_clear: ReviewClear,
     retries: Retries,
     deadmission_grace: Duration,
@@ -413,11 +399,22 @@ pub const DEFAULT_DEADMISSION_GRACE: Duration = Duration::from_secs(600);
 /// The keys of an agent choice, `pipeline.agent` and each block's `agent`.
 const AGENT_KEYS: [&str; 3] = ["harness", "model", "effort"];
 
+/// The stages that run review rounds, each with a required review cap in its block.
+const REVIEW_STAGES: [Stage; 4] = [
+    Stage::DesignReview,
+    Stage::DecompositionReview,
+    Stage::PlanReview,
+    Stage::Review,
+];
+
 /// The keys `pipeline.<stage>` allows: `agent` and the stage's own keys.
 pub(crate) fn block_keys(stage: Stage) -> &'static [&'static str] {
     match stage {
         Stage::Analyse => &["agent"],
         Stage::Design => &["agent", "store"],
+        Stage::DesignReview | Stage::DecompositionReview | Stage::PlanReview => {
+            &["agent", "max_rounds"]
+        }
         Stage::Decompose => &["agent"],
         Stage::Plan => &["agent", "approval"],
         Stage::Assess => &["agent"],
@@ -524,8 +521,7 @@ impl RepoConfig {
         )?;
         let dependency_review =
             check_dependencies(block(Stage::Review), &block_path(Stage::Review))?;
-        let (review_max_rounds, review_clear) =
-            check_review_at(pipeline, &pipeline_path, block(Stage::Review))?;
+        let (review_caps, review_clear) = check_review_at(pipeline, &pipeline_path, block)?;
         let retries = check_retries(pipeline.get("retries"), &pipeline_path.key("retries"))?;
         let deadmission_grace = match pipeline.get("deadmission_grace_seconds") {
             None => DEFAULT_DEADMISSION_GRACE,
@@ -555,7 +551,7 @@ impl RepoConfig {
             non_production,
             landing,
             dependency_review,
-            review_max_rounds,
+            review_caps,
             review_clear,
             retries,
             deadmission_grace,
@@ -631,9 +627,9 @@ impl RepoConfig {
         self.dependency_review
     }
 
-    /// `pipeline.review.max_rounds`, absent when `pipeline.review` is.
-    pub fn review_max_rounds(&self) -> Option<u64> {
-        self.review_max_rounds
+    /// The review cap of each review stage, `pipeline.<stage>.max_rounds`.
+    pub fn review_caps(&self) -> ReviewCaps {
+        self.review_caps
     }
 
     /// `pipeline.retries`, resolved: each key it lacks falls back to [`Retries::default`].
@@ -818,15 +814,22 @@ pub fn check_landing(config: &Value) -> Result<Landing, Error> {
     check_landing_at(landing, &landing_path, components)
 }
 
-/// `pipeline.reviewers`, `pipeline.clear` and `pipeline.review` of a whole config value, checked
-/// on their own, with the keys of `pipeline.review`.
-pub fn check_review(config: &Value) -> Result<(Option<u64>, ReviewClear), Error> {
+/// `pipeline.reviewers`, `pipeline.clear` and the review cap of each review stage of a whole
+/// config value, checked on their own, with the keys of the four review blocks.
+pub fn check_review(config: &Value) -> Result<(ReviewCaps, ReviewClear), Error> {
     let empty = Map::new();
     let pipeline_path = Path::root().key("pipeline");
     let pipeline = section(config, "pipeline", &pipeline_path)?;
-    let review_path = pipeline_path.key(Stage::Review.name());
-    let review = stage_block(pipeline, Stage::Review, &review_path, &empty)?;
-    check_review_at(pipeline.unwrap_or(&empty), &pipeline_path, review)
+    let mut blocks = BTreeMap::new();
+    for stage in REVIEW_STAGES {
+        let path = pipeline_path.key(stage.name());
+        if let Some(block) = stage_block(pipeline, stage, &path, &empty)? {
+            blocks.insert(stage, block);
+        }
+    }
+    check_review_at(pipeline.unwrap_or(&empty), &pipeline_path, |stage| {
+        blocks.get(&stage).copied()
+    })
 }
 
 /// `pipeline.gates.report` of a whole config value, checked on its own, with no key check on
@@ -2089,13 +2092,13 @@ fn check_dependencies(
     }
 }
 
-/// `pipeline.reviewers`, `pipeline.clear` and, when the `review` block is present,
-/// `pipeline.review.max_rounds`, which it requires.
-fn check_review_at(
+/// `pipeline.reviewers`, `pipeline.clear` and the review caps, each read from the block that
+/// `block` gives for its stage.
+fn check_review_at<'a>(
     pipeline: &Map<String, Value>,
     pipeline_path: &Path,
-    review: Option<&Map<String, Value>>,
-) -> Result<(Option<u64>, ReviewClear), Error> {
+    block: impl Fn(Stage) -> Option<&'a Map<String, Value>>,
+) -> Result<(ReviewCaps, ReviewClear), Error> {
     if let Some(reviewers) = pipeline.get("reviewers") {
         string_list(reviewers, &pipeline_path.key("reviewers"))?;
     }
@@ -2104,7 +2107,7 @@ fn check_review_at(
         Some(value) => value
             .as_str()
             .and_then(|name| {
-                ReviewClear::NAMES
+                REVIEW_CLEAR_NAMES
                     .iter()
                     .find(|(known, _)| *known == name)
                     .map(|(_, clear)| *clear)
@@ -2116,15 +2119,21 @@ fn check_review_at(
                 )
             })?,
     };
-    let Some(review) = review else {
-        return Ok((None, clear));
+    let cap = |stage: Stage| {
+        let path = pipeline_path.key(stage.name()).key("max_rounds");
+        let Some(value) = block(stage).and_then(|block| block.get("max_rounds")) else {
+            return Err(Error::schema(&path, "is missing"));
+        };
+        let cap = bounded(value, &path, 1, Some(u64::from(u32::MAX)))?;
+        Ok(u32::try_from(cap).unwrap_or(u32::MAX))
     };
-    let path = pipeline_path.key("review");
-    let max_rounds = match review.get("max_rounds") {
-        Some(value) => bounded(value, &path.key("max_rounds"), 1, None)?,
-        None => return Err(Error::schema(&path.key("max_rounds"), "is missing")),
+    let caps = ReviewCaps {
+        plan: cap(Stage::PlanReview)?,
+        design: cap(Stage::DesignReview)?,
+        decomposition: cap(Stage::DecompositionReview)?,
+        code: cap(Stage::Review)?,
     };
-    Ok((Some(max_rounds), clear))
+    Ok((caps, clear))
 }
 
 /// `pipeline.retries` at `path`: a mapping of only `max_attempts`, an integer of 1 or more, and

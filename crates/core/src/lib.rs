@@ -25,8 +25,15 @@
 //! level's encoding in `jobs.priority`. [`observe`] holds the Control API's project, item and
 //! pull reads, served from the work-item DAG's lock-free reads, and [`control`] its
 //! `ControlService`, a console session's directive writes over the job queue's locked writes and
-//! the `actions` table.
+//! the `actions` table. [`intake`] holds its `IntakeService`, the ticket drafts a client writes
+//! and checks, and submits to be filed as the keeper in the project's tracker repository, and the
+//! private `api_write` the rules the two services' writes share. [`runs`] holds the pipeline engine's state tables, its runs, frames,
+//! counters, revisions, resources, limits, ownership and pending events, written under the job
+//! queue's lock with every write of a run fenced by its ownership epoch, and the Control API's
+//! review log read over its revisions. [`warnings`] reads the
+//! open warnings, the field drift and GitHub outages the Control API lists.
 
+mod api_write;
 pub mod approvals;
 pub mod assigner;
 pub mod blob;
@@ -36,6 +43,7 @@ pub mod executor;
 pub mod field_maps;
 pub mod file_tickets;
 pub mod github_status;
+pub mod intake;
 pub mod item_dag;
 pub mod job_log;
 pub mod keeper;
@@ -52,8 +60,10 @@ pub mod reclassify;
 pub mod registry;
 pub mod runner_link;
 pub mod runner_service;
+pub mod runs;
 pub mod state_sync;
 pub mod store;
 pub mod testing;
 pub mod tracker;
+pub mod warnings;
 pub mod watch;

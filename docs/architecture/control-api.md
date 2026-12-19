@@ -4,10 +4,12 @@ The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](co
 
 ## Where it lives
 
-- [`api/proto/mintswarm/control/v1/`](../../api/proto/mintswarm/control/v1/): the contract. `observe.proto` declares `ObserveService` and its requests, `control.proto` declares `ControlService` and its requests, and `resources.proto` the resources they return. Each call's `google.api.http` annotation names its HTTP route.
+- [`api/proto/mintswarm/control/v1/`](../../api/proto/mintswarm/control/v1/): the contract. `observe.proto` declares `ObserveService` and its requests, `control.proto` declares `ControlService` and its requests, `resources.proto` the resources they return, and `intake.proto` declares `IntakeService` with its resources and requests. Each call's `google.api.http` annotation names its HTTP route.
 - [`api/proto/mintswarm/watch/v1/watch.proto`](../../api/proto/mintswarm/watch/v1/watch.proto): the watch, whose `Subscribe` carries the one `google.api.http` annotation of `watch.v1`, the browser's route to the stream.
-- [`crates/core/src/observe.rs`](../../crates/core/src/observe.rs): `ObserveService`, over the work-item DAG's and the job queue's lock-free reads.
+- [`crates/core/src/observe.rs`](../../crates/core/src/observe.rs): `ObserveService`, over the work-item DAG's and the job queue's lock-free reads, over the open warnings, which [`crates/core/src/warnings.rs`](../../crates/core/src/warnings.rs) reads from the field maps and the GitHub status tables, and over the review log, which [`crates/core/src/runs/log.rs`](../../crates/core/src/runs/log.rs) reads from the pipeline engine's run revisions, its documents from the blob store.
 - [`crates/core/src/control.rs`](../../crates/core/src/control.rs): `ControlService`, over the job queue's locked writes and the `actions` table.
+- [`crates/core/src/intake.rs`](../../crates/core/src/intake.rs): `IntakeService`, over the `ticket_drafts` table and the work-item DAG's full rows. In `intake/`, `ticket.rs` holds the rules a ticket is judged by, `drafts.rs` the drafts' store, `search.rs` the ticket search's reads of the DAG, `submit.rs` the submit flow, `filer.rs` the ticket filers a submit files through, and `sql.rs` their SQL texts.
+- [`crates/core/src/api_write.rs`](../../crates/core/src/api_write.rs): the rules the writes of `ControlService` and `IntakeService` share: the locked transaction, the replayed answer, the `session`, `request_id` and client fields, and the store errors.
 - [`crates/transcode/`](../../crates/transcode/): `mintswarm-transcode`, which serves a tonic `Routes` as gRPC and as HTTP JSON on one port, and builds the OpenAPI document.
 - [`crates/server/src/serve.rs`](../../crates/server/src/serve.rs): `ApiListener`, `api_services` and `serve_api`, which build the services and the routes and serve them through the transcoder.
 - [`crates/server/src/control_api.rs`](../../crates/server/src/control_api.rs): the API's title and version, and the OpenAPI document that `mintswarm-server check --openapi` writes and checks.
@@ -18,25 +20,25 @@ The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](co
 
 | Service | Group | Served |
 | --- | --- | --- |
-| `ObserveService` | observe: projects, items, pull requests, jobs, stage runs and directives | Yes, on the API listener, over gRPC and HTTP JSON. `ListReady` and `GetPlan` are added by [#1631](https://github.com/mintswarm/mintswarm/issues/1631) (see [Reserved for the scheduler](#reserved-for-the-scheduler)). |
+| `ObserveService` | observe: the reads of [The routes](#the-routes) | Yes, on the API listener, over gRPC and HTTP JSON. `ListReady` and `GetPlan` are added by [#1631](https://github.com/mintswarm/mintswarm/issues/1631) (see [Reserved for the scheduler](#reserved-for-the-scheduler)). |
 | `ControlService` | control: steering, interrupting, resuming, cancelling, retrying, claiming and handing over items, and acknowledging, renewing and releasing directives | Yes, on the API listener, over gRPC and HTTP JSON, with the directive calls `AcknowledgeDirective`, `RenewDirectives` and `ReleaseDirective` (see [Directives](#directives)); [#1625](https://github.com/mintswarm/mintswarm/issues/1625) adds the rest. |
 | `AttentionService` | answer and approve: the attention list, responses, drafts, approvals, comments and rejections | Not declared yet; [#1625](https://github.com/mintswarm/mintswarm/issues/1625) adds it. |
-| `IntakeService` | intake: drafting, validating, searching and submitting tickets | Not declared yet; [#1653](https://github.com/mintswarm/mintswarm/issues/1653) adds it. |
+| `IntakeService` | intake: drafting, validating, searching and submitting tickets | Yes, on the API listener, over gRPC and HTTP JSON, with `DraftTicket`, `ValidateTicket`, `SearchTickets` and `SubmitTicket` (see [Intake](#intake)). |
 | `OperateService` | operating the plane: runner registration and revocation, project adoption and release, secrets and reports, under `/v1/admin/` | Not declared yet; [#1654](https://github.com/mintswarm/mintswarm/issues/1654) adds it. |
 
 Reads bind `GET`. Writes bind `POST` with `body: "*"`, on a custom verb where the action is not a create, such as `POST /v1/projects/{project}/items/{number}:interrupt`.
 
 ## Transport
 
-- **One listener.** `serve --api-listen <addr>`, `127.0.0.1:8788` by default, binds the API listener at start. Its routes hold `mintswarm.watch.v1.WatchService`, `mintswarm.control.v1.ObserveService` and `mintswarm.control.v1.ControlService`, served through `crates/transcode`: all over gRPC on cleartext HTTP/2, and `ObserveService`, `ControlService` and `WatchService.Subscribe` also over HTTP/1.1 and HTTP/2 as HTTP JSON at their annotated routes; see [The watch stream](#the-watch-stream). The transcoder forwards one HTTP header to the services as metadata, `x-mintswarm-client`, the client an [action record](#the-action-record) names. The webhook receiver and the plane's own `/healthz` and `/readyz` stay on `listen`, 8787.
+- **One listener.** `serve --api-listen <addr>`, `127.0.0.1:8788` by default, binds the API listener at start. Its routes hold `mintswarm.watch.v1.WatchService`, `mintswarm.control.v1.ObserveService`, `mintswarm.control.v1.ControlService` and `mintswarm.control.v1.IntakeService`, served through `crates/transcode`: all over gRPC on cleartext HTTP/2, and `ObserveService`, `ControlService`, `IntakeService` and `WatchService.Subscribe` also over HTTP/1.1 and HTTP/2 as HTTP JSON at their annotated routes; see [The watch stream](#the-watch-stream). The transcoder forwards one HTTP header to the services as metadata, `x-mintswarm-client`, the client an [action record](#the-action-record) names. The webhook receiver and the plane's own `/healthz` and `/readyz` stay on `listen`, 8787.
 - **The transcoder's own routes.** Beside the annotated routes it answers `/openapi.json`, the OpenAPI document of the annotated RPCs, and `/health`, `/health/live`, `/health/ready` and `/health/startup`. `/health/ready` answers `503`, since the routes hold no `grpc.health.v1` service; the probes to use are `listen`'s. Every other HTTP path gets `404`.
-- **When it serves.** The listener serves once the watch log has opened and the API pool has found the job queue's schema, which the leader's migrations make; until then calls wait in the listener's backlog. The API pool is a second pool of up to 8 connections per instance, opened with `plane::open_job_queue` and given the projects' priority settings as the executor's queue is, so API reads and directive writes never take the executor's connections.
+- **When it serves.** The listener serves once the watch log has opened and the API pool has found the job queue's schema, which the leader's migrations make; until then calls wait in the listener's backlog. The API pool is a second pool of up to 8 connections per instance, opened with `plane::open_job_queue` and given the projects' priority settings as the executor's queue is, so API reads and writes never take the executor's connections.
 - **Connections.** A connection idle for 60 seconds is closed, a stream in progress keeping it open. No HTTP/2 keepalive pings are sent, so a `Subscribe` stream whose client vanished stays open until TCP notices.
 - **Stopping.** On a stop the head follower ends, which ends the open `Subscribe` streams with `UNAVAILABLE`, and the listener is given 1 second past the drain deadline to stop; whatever it still serves then is cut.
 
 ## The routes
 
-The POC serves `ObserveService`'s nine reads and `ControlService`'s three directive calls ([Directives](#directives)). Each read is unary and answers from lock-free reads of the plane's own state, never from the tracker: the [work-item DAG](item-dag.md#the-reads) for projects, items and pull requests, and the [job queue](job-queue.md#the-reads) for jobs and stage runs. Each call reads one snapshot.
+The POC serves the `ObserveService` reads below, `ControlService`'s three directive calls ([Directives](#directives)) and `IntakeService`'s `DraftTicket`, `ValidateTicket`, `SearchTickets` and `SubmitTicket` ([Intake](#intake)). Each read below is unary and answers from lock-free reads of the plane's own state, never from the tracker: the [work-item DAG](item-dag.md#the-reads) for projects, items and pull requests, the [job queue](job-queue.md#the-reads)'s store for jobs, stage runs, directives and the budget, the [field maps](field-maps.md) and the GitHub status tables for the open warnings, and the pipeline engine's [run revisions](job-queue.md#the-postgres-store) for the review log. Each call reads one snapshot; only the review log's full view then opens the stored documents of the entries it serves, from the blob store.
 
 | RPC | HTTP route | Answers |
 | --- | --- | --- |
@@ -48,9 +50,58 @@ The POC serves `ObserveService`'s nine reads and `ControlService`'s three direct
 | `ListJobs` | `GET /v1/projects/{project}/jobs` | the project's live jobs, newest first |
 | `GetJob` | `GET /v1/jobs/{job}` | one live job, of any project or plane-wide |
 | `ListStageRuns` | `GET /v1/projects/{project}/runs` | a page of the stage runs, running and ended, newest start first |
+| `GetBudget` | `GET /v1/projects/{project}/budget` | what is left of the harness accounts the project's runners use (see [The budget](#the-budget)) |
 | `ListDirectives` | `GET /v1/projects/{project}/directives` | a page of the project's directives: the pending ones in rank order, then those the request's `session` holds (see [Directives](#directives)) |
+| `ListWarnings` | `GET /v1/projects/{project}/warnings` | a page of the warnings open for the project, plane-wide ones included, newest `opened_at` first (see [The open warnings](#the-open-warnings)) |
+| `ListReviewLog` | `GET /v1/projects/{project}/review-log` | a page of the project's review log, its review rounds, gate rounds and cap decisions, newest first (see [The review log](#the-review-log)) |
 
 A request's other fields are query parameters over HTTP JSON, such as `GET /v1/projects/widgets/pulls?open=true`.
+
+## The budget
+
+`GetBudget` (design [#1892](https://github.com/mintswarm/mintswarm/issues/1892), §4) answers what is left of the harness accounts a project's runners use, as the runners last reported it. It reads the [runner presence](job-queue.md#assignment) of the project's runners that have connected and are not revoked, in one statement, and polls no provider. There is no paging, since the answer is bounded by the project's runners, and an unknown project is `NOT_FOUND` with `PROJECT_NOT_FOUND`.
+
+The `Budget` resource, in `resources.proto`, holds the `project`, the `plane_time` of the read, on which liveness, throttles and resets are judged, and `accounts`, one `AccountBudget` per account nickname:
+
+| Field | Meaning |
+| --- | --- |
+| `nickname` | the account nickname the runners name in their `Hello`; empty for one runner that names none. Two unnamed runners may use different accounts, so each is an entry of its own |
+| `limits` | one `AccountLimit` per usage limit the account's runners reported: its `name`, `used_percent`, `resets_at` and `observed_at`, when the figure was measured |
+| `throttled`, `throttled_until` | whether a reported throttle is in force, and when the last one ends; the end is unset when one of them has no known end |
+| `reports` | one `AccountReport` per runner: its `runner` id, the ids of its `harnesses`, whether it is `live`, when it was `last_seen`, its own `throttled` and `throttled_until`, and its `limits` as it reported them, each with `reset`, whether its reset time has passed, and its own `observed_at` |
+
+Named accounts come first, by nickname, then the unnamed ones by runner id. Reports are ordered by runner id and limits by name, all bytewise.
+
+**From reports to an account:**
+
+- **Limits.** A figure counts when it has a `used_percent` and has not reset. One with no readable reset time counts only while its runner is live, since no reset time ends it. The account's `used_percent` is the highest figure that counts, with the `resets_at` and `observed_at` of the same report. Among equal figures it is the one with the latest `resets_at`, then the one measured last, an unknown time being older than any known one. When none counts, `used_percent` and `observed_at` are unset and `resets_at` is the latest one reported, if any.
+- **Throttle.** The account is throttled while a report's throttle is in force. One with no known end, which is how an unreadable `throttled_until` is stored, counts only while its runner is live. The throttle is only shown: the plane holds back the runner that reported it, not the whole account.
+- **Liveness.** A runner is live by the assigner's own rule and window ([Assignment](job-queue.md#assignment)).
+
+**What an empty part means:**
+
+| Answer | Meaning |
+| --- | --- |
+| `accounts` is empty | No runner of the project that is registered and not revoked has connected. The plane has no figures for this project. |
+| an account with empty `limits` | Its runners have reported no limits. This covers an API-key account, which has none, and a runner that has not seen a figure yet. |
+| a limit with no `used_percent` | The limit is known, but every figure for it has reset, is unreadable, or has no reset time and comes from a runner that is no longer live. |
+
+None of these means "unlimited" or "0 % used".
+
+- **When a figure was measured.** `observed_at` is the time the runner read the figure from its harness, by the runner's clock ([The usage poll](runner-protocol.md#the-usage-poll)). It is served as reported, even when it lies after `plane_time`, and is unset when the report holds no readable one. It decides nothing but the tie above: use only rises until a limit resets, so an old `used_percent` still reads as "at least this share is used". `last_seen` says when the plane last heard from the runner, and is not when a figure was measured.
+- **A runner with several harnesses.** A runner names one nickname for all its harnesses, and its limits name no harness. More than one id in `harnesses` therefore says that the plane cannot tell which harness a limit belongs to, and limits of the same name are merged into one figure, the highest.
+- **The project's scope.** Today `limits` and the throttle come from the asked project's runners only, so the use of an account that another project shares can be missing. `reports` never names another project's runners.
+
+**Reserved fields.** Later issues add these, additively in `v1`. None is declared yet.
+
+| Issue | Adds | Where |
+| --- | --- | --- |
+| [#249](https://github.com/mintswarm/mintswarm/issues/249) | the state (`open`, `soft`, `paused`), until when and why it is paused, and the credential mode | `AccountBudget` |
+| [#249](https://github.com/mintswarm/mintswarm/issues/249) | the soft and hard thresholds that apply to a limit | `AccountLimit` |
+| [#249](https://github.com/mintswarm/mintswarm/issues/249) | the project's fair share on the account | `AccountBudget` |
+| [#317](https://github.com/mintswarm/mintswarm/issues/317) | the packing mode and the reservation | `AccountBudget` |
+
+[#249](https://github.com/mintswarm/mintswarm/issues/249) also decides whether an account's limits and throttle then cover its use across projects.
 
 ## Directives
 
@@ -71,7 +122,7 @@ The `Directive` resource, in `resources.proto`:
 | `attempt` | the held lease's attempt id, which with the job and `lease_epoch` forms the fence; empty while pending. The attempt count is `job.attempts` |
 | `lease_epoch` | the held lease's epoch; 0 while pending |
 | `granted_at` | when the held lease was granted; unset while pending |
-| `continued` | true when a release granted the job rather than an acknowledgement; false for every directive until [#1798](https://github.com/mintswarm/mintswarm/issues/1798) grants jobs on release |
+| `continued` | true only in the answer of the release that granted the job, rather than an acknowledgement; a listing serves every directive false. Only a published release grants jobs, which [#1799](https://github.com/mintswarm/mintswarm/issues/1799) adds; until then every directive is served false |
 
 **`ListDirectives`** reads one snapshot of the queue. It ranks the pending directives with `claim_order::ranked` under the project's stride schedule and phase-2 guard, observed with the offered entries as a take observes them but not charged, and numbers them from 1; the held directives of `session` follow, by ascending job id. `session` is matched in its canonical text, the lower-case hyphenated UUID: one that is not a UUID is `INVALID_ARGUMENT` with `FILTER_INVALID`. With no `session`, no held directive is listed. `states` narrows to pending or held. A page token after a pending directive serves the pending ones ranked after its job in the next page's ranking, or from its rank on once that job is no longer pending, then the held ones; one after a held directive serves the held ones after its job. So one directive taken between two pages makes none skipped. When more changes happen ahead of the cursor in the same gap, such as a second take or a new offer ranked ahead of it, a page may skip or repeat a pending directive. The ranks a page serves are those of its own snapshot.
 
@@ -81,7 +132,7 @@ The `ControlService` calls, each `POST` with `body: "*"`:
 | --- | --- | --- | --- |
 | `AcknowledgeDirective` | `POST /v1/directives/{job}:acknowledge` | `job`, `session`, `request_id` | the held `Directive` |
 | `RenewDirectives` | `POST /v1/directives:renew` | `session`, `fences` (`DirectiveFence`: `job`, `attempt`, `lease_epoch`) | `leases`, one `LeaseState` per fence (`renewed` with `expires_at`, or `revoked`); `held`, the fences of every lease the session holds; `plane_time`; `renew_after_seconds` |
-| `ReleaseDirective` | `POST /v1/directives/{job}:release` | `job`, `session`, the fence (`attempt`, `lease_epoch`), `request_id`, and one `result` | `directive`, the directive after the release, and `granted`, the directives the release granted to the session, empty until [#1798](https://github.com/mintswarm/mintswarm/issues/1798) |
+| `ReleaseDirective` | `POST /v1/directives/{job}:release` | `job`, `session`, the fence (`attempt`, `lease_epoch`), `request_id`, and one `result` | `directive`, the directive after the release, and `granted`, the directives the release granted to the session, empty until published releases grant jobs ([#1799](https://github.com/mintswarm/mintswarm/issues/1799)) |
 
 A release's `result` is one of `published`, a `Published` with exactly one of `artefacts` (a `PublishedArtefacts` holding each published artefact's per-issue `number` and canonical `sha256`), `head` (the full commit id the session pushed) or `outcome` (only for `prepare` and `commit`, which leave nothing on the tracker); `abandoned`; or `timed_out`.
 
@@ -93,17 +144,17 @@ A release's `result` is one of `published`, a `Published` with exactly one of `a
 
 ### The action record
 
-The `actions` table, from the migration `20261214195034_actions`, holds one row per committed write: an acknowledgement that granted a lease, or a release that failed the job. It is written in the same transaction as that effect, under the job queue's lock, so a write that rolls back records none. A row holds:
+The `actions` table, from the migration `20261214195034_actions`, holds one row per committed write: an acknowledgement that granted a lease, a release that failed the job, a `DraftTicket` that stored or changed a ticket draft, or a `SubmitTicket` that filed one. It is written in the same transaction as that effect, under the job queue's lock, so a write that rolls back records none. A row holds:
 
-- `identity`, the caller's holder, `session:<uuid>`, until [#1654](https://github.com/mintswarm/mintswarm/issues/1654) authenticates callers;
+- `identity`, the caller's session, `session:<uuid>`, until [#1654](https://github.com/mintswarm/mintswarm/issues/1654) authenticates callers;
 - `client`, the `x-mintswarm-client` header, `console-mcp` from the console MCP, NULL when the call names none;
-- `request_id`, `rpc`, the full method name such as `/mintswarm.control.v1.ControlService/AcknowledgeDirective`, and `target`, the job's id;
+- `request_id`, `rpc`, the full method name such as `/mintswarm.control.v1.ControlService/AcknowledgeDirective`, and `target`, what the write changes: the job's id for a directive, the project's name `projects/{project}` for a draft's create, and the draft's name `projects/{project}/ticketDrafts/{draft}` for its update and its submit;
 - `recorded_at`, the plane's clock;
 - `answer`, the encoded protobuf answer.
 
-A call with the same identity, RPC, target and `request_id` within 24 hours of `recorded_at` gets that answer back and changes nothing. A refusal, a repeat acknowledgement by the holder, a replay and `RenewDirectives` record no row, and only committed answers are stored, so a refused call or one that failed `UNAVAILABLE` sent again with the same `request_id` is evaluated again. Rows are not pruned.
+A call with the same identity, RPC, target and `request_id` within 24 hours of `recorded_at` gets that answer back and changes nothing. A refusal, a repeat acknowledgement by the holder, a replay, `RenewDirectives`, `ValidateTicket` and `SearchTickets` record no row, and only committed answers are stored, so a refused call or one that failed `UNAVAILABLE` sent again with the same `request_id` is evaluated again. Rows are not pruned.
 
-The calls' error reasons:
+The directive calls' error reasons:
 
 | Reason | Code | When |
 | --- | --- | --- |
@@ -118,11 +169,167 @@ The calls' error reasons:
 
 `UNAVAILABLE` answers a call when GitHub could not be read, the database could not be reached or the queue's lock wait ran out; the console MCP retries with the same `request_id` while it keeps renewing.
 
+## Intake
+
+A client drafts a ticket over several calls, checks it, and then files it in the project's tracker repository. `IntakeService` in `crates/core/src/intake.rs` serves the three steps over the `ticket_drafts` table ([job-queue.md](job-queue.md#the-postgres-store)), the last through the keeper, and a search, so that a client can find a ticket that already exists before it drafts another:
+
+| RPC | Route | Request | Answer |
+| --- | --- | --- | --- |
+| `DraftTicket`, a create | `POST /v1/projects/{project}/ticketDrafts` | `session`, `request_id` and the content | the new `TicketDraft` |
+| `DraftTicket`, an update | `POST /v1/projects/{project}/ticketDrafts/{draft}:update` | `session`, `request_id`, `etag` and the content, which replaces the whole of the stored one | the `TicketDraft`, with its new `etag` |
+| `ValidateTicket` | `GET /v1/projects/{project}/ticketDrafts/{draft}:validate` | the draft's name | `findings`, one per problem, and the `draft` in any state with its current `etag` |
+| `SearchTickets` | `GET /v1/projects/{project}/tickets:search` | a title text and filters | a page of `Ticket`s and the `next_page_token` |
+| `SubmitTicket` | `POST /v1/projects/{project}/ticketDrafts/{draft}:submit` | `session`, `request_id` and `etag` | the `TicketDraft`, `TICKET_DRAFT_STATE_SUBMITTED`, with the filed `issue` |
+
+A draft is stored and answered as the client sent it, its text whole, and only `ValidateTicket` judges its content. Its id is a UUIDv7 the plane mints, its `etag` an opaque version that every update changes, and its `requester` the identity that created it, `session:<uuid>`, which an update keeps. Drafts are not pruned.
+
+**`DraftTicket`** checks the request before it reaches the database, in this order: exactly one of `parent` and `name` is set, and well formed; `session` and `request_id` are UUIDs, read in their canonical text; an update has an `etag`; no text holds a NUL character and no issue number is above a `bigint`; the kind, components, labels and blockers are within the caps; and the title and the body are within the limits. Then, in one locked transaction:
+
+1. A replay gets its stored answer, whatever has happened to the draft since.
+2. A create needs the project to exist. An update needs the draft to exist, then its state to be `TICKET_DRAFT_STATE_DRAFT`, and then its `etag` to be the current one, so a draft that is being submitted or has been submitted is refused by its state even when the `etag` is stale too.
+3. The draft is written with its [action record](#the-action-record).
+
+**The limits** are GitHub's: 256 characters for a title and 65,536 for a body, counted in Unicode code points. A draft's body may have 64,512, since 1,024 are kept for the attribution line a submit adds. What is counted is the body as it is filed, its four headings and the criteria's numbers included, with every acceptance criterion as sent: a blank one counts too, although the filed body leaves it out. **The caps** are the plane's own: a draft has at most 64 components, 64 labels and 64 `blocked_by` entries, and a kind, a component or a label has at most 256 code points. A draft over a cap is `REQUEST_INVALID` naming the field.
+
+**`ValidateTicket`** reads the draft and the issue numbers it names in one snapshot, changes nothing and records nothing. Its findings, in the order of the draft's fields:
+
+| Reason | Field | When |
+| --- | --- | --- |
+| `KIND_INVALID` | `kind` | it is not `design`, `plan` or `implementation`, or `tracker.kinds` does not map it; `goal` and `idea` are not work kinds |
+| `FIELD_MISSING` | `title`, `problem`, `suggested_approach`, `non_goals`, `acceptance_criteria` | it is empty or only whitespace, or no acceptance criterion is more than that |
+| `TEXT_RESERVED` | `problem`, `suggested_approach`, `non_goals`, `acceptance_criteria` | a line opens `<!-- mintswarm:` once trimmed, or an ATX heading's text starts with `Decision` in any ASCII case, anywhere in the section, fenced or not; at most one finding for each of the two in a section, the criteria together |
+| `COMPONENT_UNKNOWN` | `components` | the config's `components` does not name it; one finding for each distinct name |
+| `ISSUE_UNKNOWN` | `parent`, `blocked_by` | the project's tracker repository has no full row of that number in the [work-item DAG](item-dag.md#the-reads); one finding for each distinct number |
+| `LABEL_RESERVED` | `labels` | it equals a `tracker.ingest.trusted.labels` entry, ignoring ASCII case; one finding for each distinct label |
+
+The kinds, the component names and the trusted labels are those of `.mintswarm/config.yaml` at the head of the work branch, as `serve` read it when it started: a component added later is unknown until `serve` restarts. Until the settings load the call is `PROJECT_SETTINGS_UNAVAILABLE`, and a project whose settings never load, such as one with no code repository, always answers that.
+
+**`SearchTickets`** reads, in one snapshot, the project's tracker repository and a page of its full rows there in the [work-item DAG](item-dag.md#the-reads), never a stub, and changes nothing and records nothing:
+
+- **Query.** A row matches when its title or its short title contains `query`. Case is folded by Unicode's full upper-case mapping under the ICU collation `und-x-icu`, whatever the database's locale, so `straße` matches `STRASSE` and `σας` matches `ΣΑΣ`. The text is taken literally, `%` and `_` included, and is not normalised, so a decomposed accent does not match a composed one. An empty query is no query and matches every row. A row not reconciled since the tracker fields were added has no title yet, so only an empty query finds it, and its `Ticket.title` is unset.
+- **Filters.** `kinds`, `states` (`msw-state` values), `open` (`ITEM_STATE_OPEN` or `ITEM_STATE_UNKNOWN`) and `components` combine with AND, and the values of one filter with OR. A component name is matched exactly as the label it makes under the project's `tracker.components` pattern, the label a ticket's `components` are read from. A name the project does not have, an empty name, and any name when the settings have no label pattern match nothing. Only a search with `components` needs the project's settings.
+- **Order and paging.** As `ListItems`: newest `tracker_updated_at` first, rows without one last, then by number, highest first. `page_size` 0 is 50, a larger one is capped at 200, and a negative one is `PAGE_SIZE_INVALID`. `page_token` is the keyset cursor of the paging [rule](#rules), bound to the call, the project and every filter, the query in its case as sent. A row inserted while a client pages is never served twice. A row updated meanwhile, a row without an update time that is then reconciled included, moves to the front of the order and can be missed on that pass.
+- **A `Ticket`** has the issue's number, kind, open state, lifecycle state, title, short title, components (none while the settings have not loaded) and web URL.
+
+The request is checked before the database is read, in this order: `parent`; the page size; the kinds, then a NUL character in `query`, `states` or `components`; and the page token. An unknown project is then `PROJECT_NOT_FOUND`, before a search with `components` in a project whose settings have not loaded is `PROJECT_SETTINGS_UNAVAILABLE`.
+
+### SubmitTicket
+
+**`SubmitTicket`** files a valid draft as an issue in the project's tracker repository, as the keeper, and answers the draft `TICKET_DRAFT_STATE_SUBMITTED` with the issue's number. `serve` gives `IntakeService` the keeper's filers, one per project's tracked repository on the keeper's shared token client; without the keeper, or for a project with no tracked repository, every valid submit is `TRACKER_FAILED` before anything is claimed. Each change to the draft is one fenced statement in a locked transaction of its own, and every tracker call is made between them, never while the job queue's lock is held.
+
+1. **The request.** The draft's name, `session` and `request_id` as UUIDs, and a non-empty `etag`, before the database is read.
+2. **The look**, in a locked transaction that rolls back. A replay gets its stored answer. Then an unknown draft is `DRAFT_NOT_FOUND`, settings not loaded `PROJECT_SETTINGS_UNAVAILABLE`, and a filed draft `DRAFT_SUBMITTED`. A `TICKET_DRAFT_STATE_SUBMITTING` draft goes on as a resume when its claim has the caller's identity and `request_id`, as a takeover when its claim is stale, and is otherwise `DRAFT_SUBMITTING`. Then a stale `etag` is `ETAG_STALE`, and a draft that is still a draft is judged as `ValidateTicket` judges it: a finding is `TICKET_INVALID`, with the findings as a `ValidateTicketResponse` detail.
+3. **The body**, the filed sections, a blank line, the steer marker and the **attribution line**: ``Filed by the keeper for `<requester>` from ticket draft `<name>` through `<client>`.``, the client cut to the 1,024 code points the [limits](#intake) keep. The [marker guard](pipelines.md#built-in-actions) refuses a body holding any other marker line as `TRACKER_FAILED`, before anything is claimed.
+4. **The submit claim.** A fresh claim first reads the keeper's recent issues once, to keep the tracker's clock from the reply as `since`, and then claims the draft only while it is still a draft at the version the look read: the draft becomes `TICKET_DRAFT_STATE_SUBMITTING`, held by the caller's identity and `request_id` at the plane's clock, with `since` and no orphans, its version kept. A takeover replaces the claimer only while the claim is still the one the look read and is at least `CLAIM_STALE`, 15 minutes, old by the plane's clock, compared in SQL as every claim age is; it keeps the version, `since` and the orphans. `CLAIM_STALE` is when another request may take over, not a bound on how long a submit may run: the fences keep a slow claimer safe. A claim or takeover that misses answers what a new look answers, `DRAFT_SUBMITTING` or `DRAFT_SUBMITTED`.
+5. **The lookup**, on a resume or a takeover. It lists the keeper's own issues, open or closed, updated since `since`, so no one else can plant an issue a resume would adopt, up to three reads `LISTING_WAITS` apart, as GitHub's listing lags behind a create. An issue matches when its last two lines that are not blank are the steer marker and a line opening with the attribution line's stable prefix, up to the draft's name. The lowest match that is neither an orphan nor closed as a duplicate is adopted, and the other matches become orphans.
+6. **The fence before the create.** With nothing found, the claimer re-reads its claim, and files nothing when it is no longer its own: `DRAFT_SUBMITTING`.
+7. **The create**, always with no parent, with the kind's issue type from `tracker.kinds`, each component's label under `tracker.components`, the extra labels, and the trusted labels only with `mintswarm_label`. A create the tracker refuses outright, with no issue found, **releases** the draft: back to `TICKET_DRAFT_STATE_DRAFT` with no claim and its version kept, answering `TRACKER_FAILED`, so the client fixes the draft or the tracker and submits again. The release applies only while the claim is the caller's and has no orphans; when orphans were added after the fence, the draft stays `TICKET_DRAFT_STATE_SUBMITTING` and the answer is still `TRACKER_FAILED`, and when the claim is another's it is `DRAFT_SUBMITTING`.
+8. **The links.** A found issue first gets a missing type and missing labels. A draft with a parent then gets the sub-issue link, and every issue each `blocked_by` link the tracker does not list. A refusal here comes after the issue exists, so the draft stays `TICKET_DRAFT_STATE_SUBMITTING` for a resume.
+9. **The fenced commit.** The claimer re-reads its claim, closes each orphan other than its issue as a duplicate, and commits `TICKET_DRAFT_STATE_SUBMITTED` with the number and its [action record](#the-action-record) only while the claim is its own with the orphans it read. An orphan the tracker answers is gone, deleted (410) or not found (404, as for an issue moved to another repository), counts as closed: a 404 cannot tell a gone issue from a repository the keeper lost, but the repository answered the submit's create or lookup just before. When orphans were added meanwhile it closes them and tries again, at most 8 rounds, then answers `TRACKER_UNAVAILABLE`. A fault between the closes and the commit leaves the claim to a resume, which closes them again harmlessly.
+10. **A refused commit**, when the claim is another's, handles the claimer's issue by the draft's state: filed as another issue, the claimer closes its own as a duplicate; filed as its own, nothing; still `TICKET_DRAFT_STATE_SUBMITTING` under another claim, it adds its issue to the claim's orphans, for that claim's commit to close; back in `TICKET_DRAFT_STATE_DRAFT` after a release, it closes its own as a duplicate. Its own issue gone counts as closed, as an orphan's does. Each answers `DRAFT_SUBMITTING` and records nothing.
+
+**The orphans** are the issues that claimers taken over filed in the window between their fence and their create. Whichever commits first, the taker or the taken-over claimer, every such issue ends closed as a duplicate, or gone, and exactly one issue of the draft stays open.
+
+**Retrying.** A tracker failure that sending the call again does not help, a refusal, a token mint refused, or an answer the plane cannot accept, such as a type or labels not set, is `TRACKER_FAILED`; any other, such as a rate limit, retries that ran out or a write whose fate is unknown, is `TRACKER_UNAVAILABLE`. After either, and after a lost answer, the client sends the same `session`, `request_id` and `etag`: a draft still claimed by it resumes, finds the issue it filed and files no second one, and a committed submit replays its answer.
+
+The four calls' error reasons:
+
+| Reason | Code | When |
+| --- | --- | --- |
+| `PROJECT_NOT_FOUND` | `NOT_FOUND` | a create or a search in a project the plane does not know |
+| `DRAFT_NOT_FOUND` | `NOT_FOUND` | there is no such draft, an unknown project in its name included |
+| `DRAFT_SUBMITTING` | `FAILED_PRECONDITION` | an update of a draft that a submit holds, a submit of a draft another submit holds with a claim that is not stale, or a submit whose claim was taken over |
+| `DRAFT_SUBMITTED` | `FAILED_PRECONDITION` | an update or a new submit of a draft that has been filed |
+| `TICKET_INVALID` | `FAILED_PRECONDITION` | a submit of a draft with findings, carried as a `ValidateTicketResponse` detail with `draft` unset, up to 8,192 bytes of them |
+| `ETAG_STALE` | `ABORTED` | an update or a submit whose `etag` is not the current one; `ValidateTicket` answers the draft as it is now |
+| `REQUEST_INVALID` | `INVALID_ARGUMENT` | a malformed or missing field, a value the plane cannot store, a list or a name over the caps, or text over the limits; the `ErrorInfo` metadata's `field` names it, `body` for the sections together |
+| `PAGE_SIZE_INVALID` | `INVALID_ARGUMENT` | a search with a negative `page_size` |
+| `PAGE_TOKEN_INVALID` | `INVALID_ARGUMENT` | a search whose `page_token` is malformed, or of another call, project or filter |
+| `FILTER_INVALID` | `INVALID_ARGUMENT` | a search with an unspecified or unknown kind, or a NUL character in `query`, `states` or `components`; the `ErrorInfo` metadata's `field` names it |
+| `PROJECT_SETTINGS_UNAVAILABLE` | `UNAVAILABLE` | `ValidateTicket`, a submit, or a search with `components`, before the project's settings have loaded |
+| `DATABASE_UNAVAILABLE` | `UNAVAILABLE` | the database could not be reached, or a lock wait ran out |
+| `DATABASE_FAILED` | `INTERNAL` | any other database failure |
+| `TRACKER_UNAVAILABLE` | `UNAVAILABLE` | a submit's tracker request could not be made, or kept failing in a way that may pass; the commit's orphan rounds running out included |
+| `TRACKER_FAILED` | `INTERNAL` | a submit's tracker request failed for good, the project has no filer, or the marker guard refused the body; a create refused outright releases the draft only when no issue of the draft was found and no other submit filed one, and otherwise the draft stays `TICKET_DRAFT_STATE_SUBMITTING` |
+
+## The open warnings
+
+An open warning (design [#1892](https://github.com/mintswarm/mintswarm/issues/1892), §5) is a condition the plane has noticed and a person should know about. It asks for no answer. It is open from the moment the plane records the condition until it records the end, and `ListWarnings` lists open warnings only. Warnings have no store of their own: one snapshot reads the tables that already record the conditions, and no call raises, clears or acknowledges one.
+
+The `Warning` resource, in `resources.proto`:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | names one opening: a condition that ends and comes back gets a new id. `field_drift:` and a sha256 over the drift entry's place, finding and `since_revision`, or `github_outage:` and the outage's id |
+| `kind` | `WARNING_KIND_FIELD_DRIFT` or `WARNING_KIND_GITHUB_OUTAGE` |
+| `project` | the project; empty for a plane-wide warning |
+| `summary` | one line built from the project's own keys and fixed names, never from text read from a tracker |
+| `opened_at` | when the warning opened |
+| `field_drift`, `github_outage` | the details, by kind |
+
+**Field drift** comes from the active drift entries of the project's [field maps](field-maps.md#findings-and-fallback), one warning per entry. The rows of a tracker the project no longer has are left out. Its details:
+
+| Field | Meaning |
+| --- | --- |
+| `tracker`, `role` | the tracker's key in the project record, and the field role |
+| `finding` | one `FieldDriftFinding` per finding the field maps record |
+| `option` | the option concerned, as `UntrustedText`, since its name can come from the tracker; unset when the finding names none |
+| `issues` | the issue of a labels conflict, or the issues a finding with no option name lists, ascending |
+| `last_checked_at` | when a read, write or operator check of the role was last recorded; unset before any. It covers the whole role, so it does not say when one issue was last read |
+
+It opens when a check adds the entry or brings a cleared one back, and closes when a check [clears](field-maps.md#clearing) it, when a changed mapping entry or a role turned off [resets the row](field-maps.md#tracking-the-config), or when the project drops the tracker.
+
+**GitHub outages** are plane-wide, so every project lists them. They come from the `github_outages` rows with no end, each with its component's `github_status_components` row. The details are `component`; `status`, the last known one, such as `major_outage`; `status_since`; `last_polled_at`; and `unreachable_since`, unset while the polls read the component. An outage opens when a poll of GitHub's status page reads a status other than `operational`, and closes when a poll reads `operational` again, so both follow the poll's interval, 60 seconds by default. A status page that cannot be read neither opens nor closes one: an open outage stays listed with `unreachable_since` set, and its `status` is then only the last known one.
+
+- **Filters.** `kinds` narrows to the kinds it names; an unspecified or unknown kind is `INVALID_ARGUMENT` with `FILTER_INVALID`. `plane_wide` set to true lists only plane-wide warnings, and set to false only the project's own.
+- **Order.** Newest `opened_at` first, then by `id` ascending bytewise. The usual [paging](#rules) applies over those two keys.
+- **An empty list** says that no condition of these kinds is open as far as the plane's last checks saw. It does not prove that everything is healthy: a field is checked only when the plane reads or writes it or an operator check runs, and a status page that has not been read opens no outage.
+- **An unreadable drift entry** fails the call with `INTERNAL` and `DATABASE_FAILED`, whatever the filters, rather than leaving a warning out silently; the plane's log names the tracker and the role. It lasts until someone corrects the stored row or the project drops the tracker: no mapping change, turned-off role or operator check repairs it.
+
+## The review log
+
+The review log (design [#1893](https://github.com/mintswarm/mintswarm/issues/1893), §4 to §6) is what a project's review rounds and gate rounds concluded, and the cap decisions taken on them, as the pipeline engine recorded them in its `run_revisions`. `ListReviewLog` reads it in one snapshot; nothing here records an entry. **It is empty until the engine is live** ([#1253](https://github.com/mintswarm/mintswarm/issues/1253)), since nothing writes the engine's tables before then.
+
+**An entry** is one revision recorded by a job:
+
+| Kind | The revision |
+| --- | --- |
+| `REVIEW_LOG_ENTRY_KIND_REVIEW`, a review round | data kind `review_result` |
+| `REVIEW_LOG_ENTRY_KIND_GATES`, a gate round | data kind `gate_report` |
+| `REVIEW_LOG_ENTRY_KIND_CAP_DECISION`, a cap decision | data kind `approval_record`, made because a review's loop ran out, referring to that review |
+
+A copy made by a sequence's declared output has no job and is no entry, nor is an approval outside a review cap. Entries are served whatever their revision's validity, an invalidated round included, since the log is a history.
+
+The `ReviewLogEntry` resource, in `resources.proto`; ids are hyphenated lower-case UUIDs:
+
+| Field | Meaning |
+| --- | --- |
+| `entry` | the revision's id, a UUIDv7 in commit order |
+| `project`, `item` | the run's project and issue number |
+| `run`, `pipeline` | the pipeline run and its pipeline |
+| `call_path` | the call path of the call site that recorded it |
+| `round` | the revisions of the same run, call path and output up to this one, itself included, counting through passes and re-entered frames; a cap decision has its review's round. A recovery run starts again at 1. It is not the review cap's count, which restarts after a person's change request and may skip rounds |
+| `judged` | what the round judged, an artefact's kind and sha256 or `pr_diff` or `pr_delta` and a commit; unset when nothing was recorded. It is for display, not review evidence |
+| `job`, `attempt` | the job that recorded it, and its attempt, empty for a human call. The attempt log keeps attempts 30 days, so `ListStageRuns` may no longer serve it |
+| `recorded_at` | when it was recorded |
+| `review` | the verdict and the findings counted by severity, and in the full view the findings, in the review's order, each with its answer |
+| `gates` | the verdict and the passed, failed and skipped counts, and in the full view each gate's name, status and message, never its output |
+| `cap_decision` | the outcome, the pipeline's own name such as `continue`, `accept` or `stop`, who answered, and the `review_entry` it answers |
+
+- **Answers.** A finding's answer comes from the latest address round recorded by a job that refers to the review, matched by finding id: how it was answered, its detail, and the `commit` that fixes it, served only when it is a full commit id, 40 or 64 lower-case hex characters. A finding that round does not name has no answer, and neither does a review no address round refers to. An answering document that is missing or does not read leaves the findings without answers, with a warning in the plane's log.
+- **Views.** `REVIEW_LOG_VIEW_BASIC`, the default, which an unknown value reads as, serves every field but the findings and the gates, from the snapshot's columns alone. `REVIEW_LOG_VIEW_FULL` also opens each entry's stored document, and its answering one, after the snapshot, one at a time; a stored document never changes, so they agree with it. Ask for it with an `item` or a small `page_size`.
+- **Filters.** `item` keeps the entries of runs for that issue. `kinds` keeps those of the kinds it names. `judged_kinds` keeps those whose `judged.kind` is one of the names, such as `plan`; code is `pr_diff` and `pr_delta`, and an unknown name matches nothing without an error. `passed` set to true keeps the `pass` reviews and the `passed` gate rounds, and set to false the failing ones; either value leaves out cap decisions. `recorded_after` keeps the entries recorded after that time, compared in whole microseconds.
+- **Order and paging.** Newest first, by `entry` descending. The token's cursor is the last entry served, bound to the project and the filters but not the view or the page size. An entry is complete when it is recorded, and ids follow commit order, so nothing recorded while a client pages appears behind its cursor.
+- **The page end.** A full page ends before an entry that would take its encoded entries over 2 MiB, and always holds one entry, so a page can be shorter than `page_size` while more follow: clients go by `next_page_token`. A single entry above 4 MiB, which many gRPC clients refuse, is served whole; the basic view still reads it.
+- **Untrusted text.** Finding text, an answer's detail and a gate's name and message are `UntrustedText`, each cut at 4,096 bytes on a UTF-8 boundary with `truncated` and `original_length` set. It can quote hostile text; the wrapper marks it and does not neutralise it.
+- **Errors.** An unknown project is `NOT_FOUND` with `PROJECT_NOT_FOUND`; a project with no entries gives an empty page. An unspecified or unknown kind, an `item` above a `bigint` or a time out of range is `INVALID_ARGUMENT` with `FILTER_INVALID`. In the full view, an entry's own document that is missing, is not UTF-8 or does not read fails the call with `INTERNAL` and `DATABASE_FAILED`; so does a stored summary that lacks a value or holds an unknown verdict, in either view. A blob store or database that cannot be reached is `UNAVAILABLE` with `DATABASE_UNAVAILABLE`.
+- **Retention.** An entry lives as long as its run. Runs go with their project; pruning ended runs comes with [#1253](https://github.com/mintswarm/mintswarm/issues/1253). The response says nothing of pruned entries.
+
 ## The watch stream
 
 The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the API listener. It is the same `WatchService.Subscribe` the gRPC clients call, transcoded by `crates/transcode`: the same events in the same log order, the same marks and cursors, the same 64-stream limit, shared with the gRPC streams, and the same 10-minute unread rule. The Control API has no stream of its own: on an invalidation event the browser re-reads through `ObserveService`.
 
-- **Kinds.** `GetServerInfo`'s `kinds` lists only the kinds the server produces; today they are `github.webhook`, with the body `GitHubWebhook`, `plane.merge_refused`, with `MergeRefused`, `plane.item_changed` and `plane.pull_changed`, below, and `plane.directive_pending`, with `DirectivePending`. `availability.link_changed`, `availability.role_changed` and `availability.item_changed`, with `LinkChanged`, `RoleChanged` and `ItemChanged`, are declared but not yet produced. The plane kinds tell a client that the plane's own state changed:
+- **Kinds.** `GetServerInfo`'s `kinds` lists only the kinds the server produces; today they are `github.webhook`, with the body `GitHubWebhook`, `plane.merge_refused`, with `MergeRefused`, `plane.item_changed` and `plane.pull_changed`, below, `plane.directive_pending`, with `DirectivePending`, and `plane.job_changed`, with `PlaneJobChanged`. `availability.link_changed`, `availability.role_changed` and `availability.item_changed`, with `LinkChanged`, `RoleChanged` and `ItemChanged`, are declared but not yet produced. The plane kinds tell a client that the plane's own state changed:
   - `plane.item_changed`, with `PlaneItemChanged`: its subject is the item, by repository, item kind and number in `Subject`, and its body is empty.
   - `plane.pull_changed`, with `PlanePullChanged`: its subject is the pull request, by repository and number in `Subject` with item kind `ITEM_KIND_PULL_REQUEST`, and its body holds the linked item, unset when there is none.
   - `plane.directive_pending`, with `DirectivePending`: a runner job was offered as a [directive](#directives). The assigner appends it after an assign pass commits, one for each `capacity` job the pass raised for a job the offer rule accepts, and never for a grant a release continues. Its envelope:
@@ -134,8 +341,19 @@ The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the 
     - delivery key: `plane.directive_pending:<job id>:<capacity job id>`, so each raised `capacity` job gives one event and a repeated append is a duplicate.
 
     The append runs after the pass's transaction and is not retried once its store retries run out: a lost append, or a job taken or changed before the append's read, is covered by the session's pull of `ListDirectives`.
+  - `plane.job_changed`, with `PlaneJobChanged`: the [job log](job-log.md) stored a row that names a plane job. The [job-log follower](job-log.md#the-job-log-follower) appends exactly one event per such row; a runner-level or observed row, which names no plane job, gives none. A change of the queue that writes no job-log row gives none either. Its envelope:
+    - subject: the job in `job_id` and, when the job has a work item, the item's tracker repository in lower case, `ITEM_KIND_ISSUE`, the issue number and its URL `https://<git host>/<owner/name>/issues/<n>`. A job with no work item, such as a `sweep`, gets `ITEM_KIND_NONE` and only `job_id`, and so does one whose project has no tracker repository;
+    - actor: the plane, `ACTOR_TYPE_PLANE` and `ACTOR_CLASS_PLANE`, with no login;
+    - attributes: `job_kind`, the job kind's generated name such as `JOB_KIND_IMPLEMENT`, and `log_kind`, the row's kind such as `priority_changed`, only when it passes the form check. There is never an `event` attribute, which is `github.webhook`'s;
+    - summary: `plane.job_changed <owner/name>#<n> <job_kind> <log_kind>`, or `plane.job_changed <job id> <job_kind> <log_kind>` without a work item, built from those fields only, an absent one left out;
+    - body: `job_id`, `item_seq`, the row's place in the job log as a hyphenated UUID, and `log_kind`, unset when the form check fails;
+    - delivery key: `plane.job_changed:<item_seq>`, so a repeated append is a duplicate.
 
-  A plane event's body is a wake-up: the client re-reads through `ObserveService`, the item or pull request for the item and pull kinds, and `ListDirectives` for `plane.directive_pending`. `reconcile` and `reconcile_pull` append `plane.item_changed` and `plane.pull_changed` in their locked transaction, one per row whose version rose or that was inserted, pull rows an item write linked or unlinked included and deleted rows excluded, with no delivery key ([Work-item DAG](item-dag.md#reconciliation)). A caught-up stream gets them through the head follower, which polls the store every `HEAD_POLL` (1 s), so within that of the commit.
+    The form check: the job log stores a runner's row kind as the wire sent it, so a kind reaches the event only when it matches `^[a-z0-9_.]{1,64}$`. A row whose kind fails still gives its event, with the kind nowhere in it.
+
+    A finished job is deleted from the queue, so the kind and the item of a job that is gone come from its newest row in the attempt log, the item only for a kind that always has a work item. A job found in neither gives an event with `ITEM_KIND_NONE`, the job id and no `job_kind`. A kind name the plane does not know, such as a newer instance's, leaves out `job_kind` too: a live job still names its work item, and a job that is gone names none.
+
+  A plane event's body is a wake-up: the client re-reads through `ObserveService`, the item or pull request for the item and pull kinds, `ListDirectives` for `plane.directive_pending`, and `ListJobs` and `ListStageRuns` for `plane.job_changed`. `reconcile` and `reconcile_pull` append `plane.item_changed` and `plane.pull_changed` in their locked transaction, one per row whose version rose or that was inserted, pull rows an item write linked or unlinked included and deleted rows excluded, with no delivery key ([Work-item DAG](item-dag.md#reconciliation)). A caught-up stream gets them through the head follower, which polls the store every `HEAD_POLL` (1 s), so within that of the commit.
 - **Formats.** Newline-delimited JSON (`application/x-ndjson`) by default, one `SubscribeResponse` in ProtoJSON per line, such as `{"mark":{"kind":"MARK_KIND_CAUGHT_UP","cursor":"…","gapReason":"GAP_REASON_UNSPECIFIED"}}`, default values written as [JSON](#rules) says. With `Accept: text/event-stream`, server-sent events: one `data:` frame per message, and a keep-alive comment every 15 seconds.
 - **The query.** The request travels in the query, by proto or JSON name: `filter.kinds`, `filter.repositories`, `filter.actors`, `filter.actor_classes`, `filter.include_opt_in`, `filter.include_dropped`, `after`, `start_at`, `heartbeat_seconds` and `include_payload`, a repeated key filling a repeated field, such as `?filter.kinds=github.webhook&heartbeat_seconds=5`. `filter.items`, `filter.parties` and `filter.attributes` cannot be set over `GET`. An unknown key is dropped, not refused, and so is a `filter.*` key that names no field or reaches through a repeated or map field. Any other `filter.*` key, one that names a settable field, makes the filter present, so it needs at least one `filter.kinds`; without one it is `400`. `after` and `start_at` together are `400`.
 - **Errors.** An error before the stream starts gets its mapped HTTP status and the error body of [Rules](#rules), such as `400` for a malformed filter or cursor and `429` when the 64 streams are taken. Once the stream has started it answers `200`, and a failure ends it with one terminal frame carrying the error body: over NDJSON a last line whose `@type` is `type.googleapis.com/google.rpc.Status`, and over SSE an event of type `stream-error`, which `EventSource` delivers to `addEventListener("stream-error", …)`, not to `onerror`. A stop is such a frame, with `UNAVAILABLE`.
@@ -145,10 +363,10 @@ The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the 
 
 ## Rules
 
-- **Paging.** `page_size` is 50 when unset or 0, and a larger size is capped at 200; a negative one is `INVALID_ARGUMENT`. `page_token` is the previous page's `next_page_token`, an opaque keyset cursor over the sort key and the resource key, bound to its call, project and filters, so a page never repeats a row inserted while a client pages. The exception is `ListDirectives`'s pending directives, which page by their rank in each page's snapshot: one directive taken between pages skips nothing, but more changes ahead of the cursor in the same gap may make a page skip or repeat one ([Directives](#directives)). The last page has an empty `next_page_token`. A malformed or foreign token is `INVALID_ARGUMENT`.
+- **Paging.** `page_size` is 50 when unset or 0, and a larger size is capped at 200; a negative one is `INVALID_ARGUMENT`. `page_token` is the previous page's `next_page_token`, an opaque keyset cursor over the sort key and the resource key, bound to its call, project and filters, so a page never repeats a row inserted while a client pages. A page can hold fewer than `page_size` rows while more follow, as a full page of the [review log](#the-review-log) can, so clients go by `next_page_token`. The exception is `ListDirectives`'s pending directives, which page by their rank in each page's snapshot: one directive taken between pages skips nothing, but more changes ahead of the cursor in the same gap may make a page skip or repeat one ([Directives](#directives)). The last page has an empty `next_page_token`. A malformed or foreign token is `INVALID_ARGUMENT`.
 - **Filtering.** Filters are typed request fields: the filters of one request are combined with AND, and the values within one repeated field with OR. An unset filter, a zero number, an empty string or an empty list matches everything. There is no expression language.
-- **Idempotency.** Every write carries a client `request_id`, a UUID; the plane keeps the identity, RPC, target and `request_id` with the committed answer for 24 hours, in the [action record](#the-action-record), and answers a replay of all four with the first answer. A write that changes a versioned resource also takes its `etag`, and a stale one is `ABORTED`. `RenewDirectives` is lease upkeep, not a write, and takes no `request_id`. The POC serves the directive writes, `AcknowledgeDirective` and `ReleaseDirective`.
-- **Errors.** An error is a `google.rpc.Status`, answered over HTTP JSON with its standard HTTP status, carrying an `ErrorInfo` detail in the domain `mintswarm.dev` whose `reason` is a stable upper-case name, such as `ITEM_NOT_FOUND`. The codes are `INVALID_ARGUMENT`, `NOT_FOUND`, `ABORTED`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNAUTHENTICATED`, `RESOURCE_EXHAUSTED`, `UNIMPLEMENTED`, for a `published` release until [#1799](https://github.com/mintswarm/mintswarm/issues/1799), and `UNAVAILABLE`, the last when the database cannot be reached or the server is stopping, which a client retries.
+- **Idempotency.** Every write carries a client `request_id`, a UUID; the plane keeps the identity, RPC, target and `request_id` with the committed answer for 24 hours, in the [action record](#the-action-record), and answers a replay of all four with the first answer. A write that changes a versioned resource also takes its `etag`, and a stale one is `ABORTED`. `RenewDirectives` is lease upkeep, not a write, and takes no `request_id`. The POC serves the directive writes, `AcknowledgeDirective` and `ReleaseDirective`, and the intake writes `DraftTicket` and `SubmitTicket`.
+- **Errors.** An error is a `google.rpc.Status`, answered over HTTP JSON with its standard HTTP status, carrying an `ErrorInfo` detail in the domain `mintswarm.dev` whose `reason` is a stable upper-case name, such as `ITEM_NOT_FOUND`. The codes are `INVALID_ARGUMENT`, `NOT_FOUND`, `ABORTED`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNAUTHENTICATED`, `RESOURCE_EXHAUSTED`, `INTERNAL`, `UNIMPLEMENTED` and `UNAVAILABLE`. `INTERNAL` is a failure that retrying does not fix, such as `DATABASE_FAILED`. `UNIMPLEMENTED` answers a `published` release until [#1799](https://github.com/mintswarm/mintswarm/issues/1799). `UNAVAILABLE`, which a client retries, means that the database or the tracker cannot be reached, that a lock wait ran out, that the project's settings have not loaded yet, or that the server is stopping.
 - **JSON.** HTTP JSON is ProtoJSON as the transcoder writes it: camelCase names, enum names, 64-bit integers as strings, and default values written. Untrusted text keeps the `UntrustedText` wrapper of `watch/v1/github.proto`.
 - **Versioning.** Additive changes stay in `v1`; a breaking change gets `control/v2/` beside it.
 

@@ -1,26 +1,45 @@
-//! The bounded in-memory reader for crate and npm tarballs, the security core of prefetch.
+//! The bounded streaming reader for crate and npm tarballs, the security core of prefetch.
 //!
-//! [`Archive::open`] checks the archive's digest against the lockfile's `checksum` (SHA-256) or
-//! `integrity` (sha512) before anything else, gunzips one gzip stream into memory under
-//! [`Limits::total`], and walks the tar members under the member rules of `prefetch.py`. Any of
-//! these fails the archive as a whole:
+//! [`Archive::open`] reads a packed archive from a seekable source in passes. The first hashes it
+//! and checks the digest against the lockfile's `checksum` (SHA-256) or `integrity` (sha512);
+//! nothing is unpacked before it matches. The second unpacks the one gzip stream in chunks under
+//! [`Limits::total`], walks the tar members under the strict rules of `members.rs` and reads the
+//! stream to its end, hashing the packed bytes again as it reads them; the archive is refused
+//! unless that digest is the first pass's. [`Archive::load`] makes a third pass, only when
+//! asked, for the files to be copied, under the same check. The memory a pass holds does not
+//! grow with the size of the archive: the walk keeps every member's path and the top-level
+//! `Cargo.toml` and `package.json`, and skips the data of every other file.
 //!
-//! - data after the gzip stream or after the tar end;
-//! - an absolute member, or a `..`, `.` or empty component;
+//! What is screened must be what is installed, so the reader accepts only an archive that pnpm
+//! (for an npm package) and Cargo (for a crate) read as it does, and refuses one that can be read
+//! in more than one way, even where the installer's own reading is known. The rules were compared
+//! with pnpm 10.12.1 and with Cargo 1.99 and 1.87. Any of these fails the archive as a whole:
+//!
+//! - data after the gzip stream or after the tar end, or no tar end;
+//! - an absolute member, or a `..` or empty component;
+//! - a `.` component at the start of a name, or at the end of a file's name;
 //! - a backslash;
 //! - a link, or anything other than a regular file or a directory;
-//! - two paths equal once case and Unicode normalisation are ignored;
+//! - two paths equal once case and Unicode normalisation are ignored, except a repeated directory
+//!   spelled the same and a repeated file with the same path and the same bytes;
 //! - more than [`Limits::count`] members;
-//! - a member outside the single top directory.
+//! - a member outside the single top directory;
+//! - anything two readers could take differently, each kind an [`Ambiguity`].
+//!
+//! The digest is checked first. A failure of the gzip stream (over the total bound, corrupt,
+//! truncated, or followed by data) comes next, wherever in the stream it lies, then the first
+//! member rule the tar breaks, then an archive without a member, then data after the tar end.
+//! [`Archive::open`] returns an archive only once the whole stream has been read.
 //!
 //! The lookups ([`Archive::has`], [`Archive::rust_under`]) refuse a looked-up path that matches a
 //! member only when case is ignored, and [`Archive::read`] refuses a member over
-//! [`Limits::member`]. Files are served as slices of the one decompressed buffer. Nothing is
-//! written to disk and nothing from the package is executed.
+//! [`Limits::member`] and a file that was not loaded. Any other `.` component is dropped from a
+//! member's path, as both installers drop it, so a member is known by its path without one.
+//! Nothing is written to disk and nothing from the package is executed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{Cursor, Read};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read, Seek};
 
 use base64::Engine as _;
 use base64::alphabet;
@@ -29,14 +48,27 @@ use sha2::{Digest as _, Sha256, Sha512};
 use unicase::UniCase;
 use unicode_normalization::UnicodeNormalization as _;
 
+use self::members::{Paths, walk};
+
+mod members;
+
 /// One mebibyte.
 const MIB: u64 = 1024 * 1024;
-/// The most bytes one read from the gzip stream gives.
+/// The most bytes one read from the gzip stream, or from the packed archive, gives.
 const CHUNK: usize = 64 * 1024;
-/// The size of a tar block.
-const BLOCK: u64 = 512;
-/// The offset of the type byte in a tar header.
-const TYPE_OFFSET: usize = 156;
+/// The default bound on the unpacked stream.
+const TOTAL: u64 = 1024 * MIB;
+// pnpm computes a member's end in 32 bits, so every member must stay below 2 GiB; no member is
+// larger than the stream that holds it.
+const _: () = assert!(
+    TOTAL < 2048 * MIB,
+    "the unpacked bound must stay below 2 GiB"
+);
+/// The files the walk keeps as it reads them, by path relative to the top directory: the
+/// manifests the selection reads before it chooses what to copy.
+const MANIFESTS: [&str; 2] = ["Cargo.toml", "package.json"];
+/// The most characters of a member's name an error shows.
+const NAME_SHOWN: usize = 200;
 
 /// The bounds an archive is read under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,10 +82,11 @@ pub struct Limits {
 }
 
 impl Default for Limits {
-    /// The bounds of `prefetch.py`: `TOTAL_CAP`, `MEMBER_CAP` and `MEMBER_COUNT`.
+    /// The bounds prefetch reads under: 1 GiB unpacked, which keeps every member below 2 GiB;
+    /// `prefetch.py`'s `MEMBER_CAP` for a member that is read, and its `MEMBER_COUNT`.
     fn default() -> Self {
         Limits {
-            total: 128 * MIB,
+            total: TOTAL,
             member: 32 * MIB,
             count: 20_000,
         }
@@ -76,8 +109,11 @@ pub enum Unsafety {
     Absolute,
     /// A backslash anywhere in the name.
     Backslash,
-    /// An empty, `.` or `..` component.
+    /// An empty or `..` component.
     Component,
+    /// A `.` component at the start of the name, or at the end of a file's name, where the
+    /// installers would not install the member at the path the reader screens.
+    Dot,
     /// A symlink or a hard link.
     Link,
     /// A type other than a regular file or a directory.
@@ -89,14 +125,112 @@ impl fmt::Display for Unsafety {
         f.write_str(match self {
             Unsafety::Absolute => "an absolute path",
             Unsafety::Backslash => "a backslash",
-            Unsafety::Component => "a '..', '.' or empty component",
+            Unsafety::Component => "a '..' or empty component",
+            Unsafety::Dot => "a '.' component at the start, or at the end of a file's name",
             Unsafety::Link => "a link",
             Unsafety::Type => "not a regular file or a directory",
         })
     }
 }
 
-/// Why an archive is refused; its `Display` is the one-line reason prefetch records.
+/// Why a member can be read in more than one way, or not as the installers read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ambiguity {
+    /// The archive stops without the zero block that ends it.
+    NoEnd,
+    /// A header that starts with a NUL but is not the end.
+    LeadingNul,
+    /// A size, checksum or needed mode that is not plain octal.
+    Number,
+    /// A prefix field in a header other than ustar.
+    Prefix,
+    /// A NUL type whose name field ends in `/`, a directory to some readers only.
+    NulDirectory,
+    /// A GNU long link name, which pnpm does not read.
+    LongLink,
+    /// An extension header with neither the ustar nor the GNU magic.
+    ExtensionMagic,
+    /// An extension header with more data than its bound.
+    ExtensionTooLong,
+    /// More than one extension header before one member.
+    TwoExtensions,
+    /// An extension header with no member directly after it.
+    Dangling,
+    /// A pax global header in a crate, which Cargo refuses.
+    GlobalInCrate,
+    /// A pax record whose length does not fit it.
+    PaxFrame,
+    /// A pax record without a key and `=`.
+    PaxKey,
+    /// A pax record with a newline that could pass for the end of it.
+    PaxNewline,
+    /// A pax size that is not a plain number.
+    PaxSize,
+    /// More than one pax path for one member.
+    RepeatedPath,
+    /// More than one pax size for one member.
+    RepeatedSize,
+    /// A pax size other than the header's.
+    SizeDiffers,
+    /// A GNU long name that is empty or holds a NUL before its last byte.
+    LongName,
+    /// A name with a NUL in it.
+    NulInName,
+    /// A file whose name ends in `/`.
+    FileSlash,
+    /// A name over its bound.
+    NameTooLong,
+    /// A component over its bound.
+    ComponentTooLong,
+    /// A top-level file named `__proto__`, which pnpm does not install.
+    Proto,
+    /// A component Cargo takes for its own `.cargo-ok` marker, in a crate.
+    CargoOk,
+    /// A directory of a crate that its owner cannot write into.
+    DirectoryMode,
+    /// A file whose path is also a directory of another member.
+    FileAndDirectory,
+    /// A directory that another member spells in other case or normalisation.
+    DirectorySpelling,
+}
+
+impl fmt::Display for Ambiguity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Ambiguity::NoEnd => "no end-of-archive block",
+            Ambiguity::LeadingNul => "a header that starts with a NUL",
+            Ambiguity::Number => "a header number that is not plain octal",
+            Ambiguity::Prefix => "a name prefix without the ustar magic",
+            Ambiguity::NulDirectory => "a directory written as a file",
+            Ambiguity::LongLink => "a GNU long link name",
+            Ambiguity::ExtensionMagic => "an extension header without a known magic",
+            Ambiguity::ExtensionTooLong => "an extension header over its size bound",
+            Ambiguity::TwoExtensions => "more than one extension header",
+            Ambiguity::Dangling => "an extension header without a member",
+            Ambiguity::GlobalInCrate => "a pax global header in a crate",
+            Ambiguity::PaxFrame => "a pax record with a wrong length",
+            Ambiguity::PaxKey => "a pax record without a key",
+            Ambiguity::PaxNewline => "a newline inside a pax record",
+            Ambiguity::PaxSize => "a pax size that is not a plain number",
+            Ambiguity::RepeatedPath => "more than one pax path",
+            Ambiguity::RepeatedSize => "more than one pax size",
+            Ambiguity::SizeDiffers => "a pax size that differs from the header's",
+            Ambiguity::LongName => "a GNU long name that is empty or holds a NUL",
+            Ambiguity::NulInName => "a NUL in the name",
+            Ambiguity::FileSlash => "a file name that ends in '/'",
+            Ambiguity::NameTooLong => "a name over 512 bytes",
+            Ambiguity::ComponentTooLong => "a name component over 255 bytes",
+            Ambiguity::Proto => "a name that pnpm does not install",
+            Ambiguity::CargoOk => "a name that Cargo keeps for itself",
+            Ambiguity::DirectoryMode => "a directory its owner cannot use",
+            Ambiguity::FileAndDirectory => "a path that is both a file and a directory",
+            Ambiguity::DirectorySpelling => "a directory that another member spells differently",
+        })
+    }
+}
+
+/// Why an archive is refused; its `Display` is the one-line reason prefetch records. It shows at
+/// most 200 characters of a name.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ArchiveError {
     /// The SHA-256 differs from the `checksum`.
@@ -117,6 +251,9 @@ pub enum ArchiveError {
     /// The gzip stream ends early.
     #[error("archive gzip stream is truncated")]
     Truncated,
+    /// The packed archive cannot be read from its source.
+    #[error("the packed archive cannot be read: {0}")]
+    Packed(String),
     /// Bytes follow the gzip stream, a second gzip member included.
     #[error("archive has data after its gzip stream")]
     DataAfterGzip,
@@ -127,13 +264,29 @@ pub enum ArchiveError {
     #[error("archive has over {0} members")]
     TooManyMembers(usize),
     /// A member's name is not UTF-8.
-    #[error("archive member name is not UTF-8")]
-    NotUtf8,
+    #[error("archive member {:?} has a name that is not UTF-8", cut(.name))]
+    NotUtf8 {
+        /// The member's name, with the invalid bytes replaced.
+        name: String,
+    },
     /// A pax global header sets a record this reader does not apply.
-    #[error("archive has a pax global header that sets {0:?}")]
-    GlobalHeader(String),
+    #[error("archive has a pax global header {:?} that sets {key:?}", cut(.name))]
+    GlobalHeader {
+        /// The header's own name, with any invalid bytes replaced, or its position without one.
+        name: String,
+        /// The record's key.
+        key: String,
+    },
+    /// A member can be read in more than one way.
+    #[error("ambiguous archive member {:?}: {why}", cut(.name))]
+    Ambiguous {
+        /// The member's name, with any invalid bytes replaced, or its position without one.
+        name: String,
+        /// The rule it breaks.
+        why: Ambiguity,
+    },
     /// A member is unsafe under the member rules.
-    #[error("unsafe archive member {name:?}: {why}")]
+    #[error("unsafe archive member {:?}: {why}", cut(.name))]
     Unsafe {
         /// The member's name.
         name: String,
@@ -141,26 +294,32 @@ pub enum ArchiveError {
         why: Unsafety,
     },
     /// A member lies outside the single top directory.
-    #[error("archive member {name:?} is outside {top:?}")]
+    #[error("archive member {:?} is outside {:?}", cut(.name), cut(.top))]
     OutsideTop {
         /// The member's name.
         name: String,
         /// The top directory, with its trailing `/`.
         top: String,
     },
-    /// Two paths are equal once case and Unicode normalisation are ignored.
-    #[error("archive member {name:?} collides with {other:?}")]
+    /// Two paths are equal once `.` components are dropped and case and Unicode normalisation are
+    /// ignored, and they are not a repeated directory spelled the same or a repeated file with
+    /// the same path and the same bytes.
+    #[error("archive member {:?} collides with {:?}", cut(.name), cut(.other))]
     Collision {
-        /// The later member's name.
+        /// The later member's name, as the archive spells it.
         name: String,
-        /// The earlier path, relative to the top directory.
+        /// The earlier path, relative to the top directory and without its `.` components.
         other: String,
     },
     /// Bytes other than NUL follow the tar end.
     #[error("archive has data after its end")]
     DataAfterEnd,
     /// A looked-up path matches a member only when case is ignored.
-    #[error("archive member {other:?} matches {path:?} only when case is ignored")]
+    #[error(
+        "archive member {:?} matches {:?} only when case is ignored",
+        cut(.other),
+        cut(.path)
+    )]
     CaseOnly {
         /// The member's path, relative to the top directory.
         other: String,
@@ -168,28 +327,109 @@ pub enum ArchiveError {
         path: String,
     },
     /// A read of a path that is not a file of the archive.
-    #[error("archive has no file {0:?}")]
+    #[error("archive has no file {:?}", cut(.0))]
     NoFile(String),
     /// A read of a member over the member bound.
-    #[error("{path} is over {cap} bytes")]
+    #[error("{} is over {cap} bytes", cut(.path))]
     OverMemberCap {
         /// The member's path, relative to the top directory.
         path: String,
         /// The member bound.
         cap: u64,
     },
+    /// A read of a file that was neither kept by the walk nor loaded.
+    #[error("archive file {:?} was not loaded", cut(.0))]
+    NotLoaded(String),
 }
 
-/// Checks `data` against the lockfile digest, before anything else reads it.
+/// `name` as an error shows it: its first [`NAME_SHOWN`] characters, then `…` when it has more.
+fn cut(name: &str) -> String {
+    match name.char_indices().nth(NAME_SHOWN) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name.to_owned(),
+    }
+}
+
+/// Checks the bytes `data` gives against the lockfile digest, before anything else reads them.
 ///
 /// # Errors
 /// [`ArchiveError::ChecksumMismatch`], [`ArchiveError::NoSha512`] or
-/// [`ArchiveError::IntegrityMismatch`].
-pub fn check_digest(data: &[u8], expected: &Expected<'_>) -> Result<(), ArchiveError> {
+/// [`ArchiveError::IntegrityMismatch`], and [`ArchiveError::Packed`] when `data` cannot be read.
+pub fn check_digest(data: impl Read, expected: &Expected<'_>) -> Result<(), ArchiveError> {
+    digest(data, expected).map(|_| ())
+}
+
+/// A running hash of the packed bytes, of the algorithm the lockfile digest names.
+enum Hasher {
+    Sha256(Sha256),
+    Sha512(Sha512),
+}
+
+impl Hasher {
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Hasher::Sha256(hasher) => hasher.update(bytes),
+            Hasher::Sha512(hasher) => hasher.update(bytes),
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        match self {
+            Hasher::Sha256(hasher) => hasher.finalize().to_vec(),
+            Hasher::Sha512(hasher) => hasher.finalize().to_vec(),
+        }
+    }
+}
+
+/// The digest of the packed bytes that matched the lockfile, which every later pass over them
+/// must give again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Fingerprint {
+    /// Whether it is a SHA-512, of an `integrity`, rather than the SHA-256 of a `checksum`.
+    sha512: bool,
+    /// The digest.
+    digest: Vec<u8>,
+}
+
+impl Fingerprint {
+    /// A new hasher of the same algorithm.
+    fn hasher(&self) -> Hasher {
+        if self.sha512 {
+            Hasher::Sha512(Sha512::new())
+        } else {
+            Hasher::Sha256(Sha256::new())
+        }
+    }
+
+    /// The refusal of bytes that hash to another digest.
+    fn mismatch(&self) -> ArchiveError {
+        if self.sha512 {
+            ArchiveError::IntegrityMismatch
+        } else {
+            ArchiveError::ChecksumMismatch
+        }
+    }
+}
+
+/// Checks the bytes `data` gives against `expected`, reading them in chunks, and gives how many
+/// there were and their digest.
+fn digest(
+    mut data: impl Read,
+    expected: &Expected<'_>,
+) -> Result<(u64, Fingerprint), ArchiveError> {
     match expected {
         Expected::Checksum(checksum) => {
-            if hex(&Sha256::digest(data)) == checksum.to_ascii_lowercase() {
-                Ok(())
+            let mut hasher = Sha256::new();
+            let length = hash(&mut data, |chunk| hasher.update(chunk))?;
+            let actual = hasher.finalize().to_vec();
+            if hex(&actual) == checksum.to_ascii_lowercase() {
+                Ok((
+                    length,
+                    Fingerprint {
+                        sha512: false,
+                        digest: actual,
+                    },
+                ))
             } else {
                 Err(ArchiveError::ChecksumMismatch)
             }
@@ -209,17 +449,89 @@ pub fn check_digest(data: &[u8], expected: &Expected<'_>) -> Result<(), ArchiveE
             if digests.is_empty() {
                 return Err(ArchiveError::NoSha512);
             }
-            let actual = Sha512::digest(data);
-            if digests
-                .iter()
-                .any(|digest| digest.as_slice() == &actual[..])
-            {
-                Ok(())
+            let mut hasher = Sha512::new();
+            let length = hash(&mut data, |chunk| hasher.update(chunk))?;
+            let actual = hasher.finalize().to_vec();
+            if digests.contains(&actual) {
+                Ok((
+                    length,
+                    Fingerprint {
+                        sha512: true,
+                        digest: actual,
+                    },
+                ))
             } else {
                 Err(ArchiveError::IntegrityMismatch)
             }
         }
     }
+}
+
+/// Hands every byte `data` gives to `update`, in chunks, and gives how many there were.
+fn hash(data: &mut impl Read, mut update: impl FnMut(&[u8])) -> Result<u64, ArchiveError> {
+    let mut chunk = vec![0u8; CHUNK];
+    let mut length = 0u64;
+    loop {
+        match data.read(&mut chunk) {
+            Ok(0) => return Ok(length),
+            Ok(read) => {
+                update(&chunk[..read]);
+                length += read as u64;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(packed(&error)),
+        }
+    }
+}
+
+/// A pass over the packed archive that hashes every byte it reads, so that the pass can be
+/// checked against the [`Fingerprint`] of the first.
+struct Hashing<'a> {
+    source: &'a mut dyn Read,
+    hasher: Hasher,
+}
+
+impl<'a> Hashing<'a> {
+    /// A pass over `source`, from where it stands, hashed as `fingerprint` was.
+    fn new(source: &'a mut dyn Read, fingerprint: &Fingerprint) -> Self {
+        Hashing {
+            source,
+            hasher: fingerprint.hasher(),
+        }
+    }
+
+    /// Reads the rest of the source and checks that the whole pass gave `fingerprint`'s digest.
+    ///
+    /// # Errors
+    /// [`Fingerprint::mismatch`] when it did not, and [`ArchiveError::Packed`] when the source
+    /// cannot be read.
+    fn verify(mut self, fingerprint: &Fingerprint) -> Result<(), ArchiveError> {
+        let hasher = &mut self.hasher;
+        hash(&mut self.source, |chunk| hasher.update(chunk))?;
+        if self.hasher.finish() == fingerprint.digest {
+            Ok(())
+        } else {
+            Err(fingerprint.mismatch())
+        }
+    }
+}
+
+impl Read for Hashing<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.source.read(out)?;
+        self.hasher.update(&out[..read]);
+        Ok(read)
+    }
+}
+
+/// The SHA-256 digest of `bytes`.
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// The refusal of a packed archive that `error` stopped reading.
+fn packed(error: &std::io::Error) -> ArchiveError {
+    ArchiveError::Packed(error.to_string())
 }
 
 /// `bytes` in lowercase hex.
@@ -237,60 +549,164 @@ fn fold(path: &str) -> String {
         .collect()
 }
 
-/// `data`, one gzip member and nothing after it, decompressed to at most `total` bytes.
-fn gunzip(data: &[u8], total: u64) -> Result<Vec<u8>, ArchiveError> {
-    if data.is_empty() {
-        return Err(ArchiveError::Truncated);
+/// The tar stream of a packed archive: one gzip member and nothing after it, unpacked in chunks
+/// to at most `total` bytes.
+///
+/// The first failure of the gzip stream is kept: from then on the stream gives no more data, and
+/// [`Tar::finish`] returns that failure. The `zlib-rs` backend refuses the damaged streams that
+/// zlib refuses.
+pub(super) struct Tar<'a> {
+    decoder: flate2::bufread::GzDecoder<BufReader<&'a mut dyn Read>>,
+    /// The bound on the unpacked bytes.
+    total: u64,
+    /// The bytes unpacked so far.
+    unpacked: u64,
+    /// The latest chunk unpacked, of which `buffer[start..end]` is not yet taken.
+    buffer: Vec<u8>,
+    start: usize,
+    end: usize,
+    /// Whether the gzip stream has ended or failed.
+    done: bool,
+    /// The first failure of the gzip stream.
+    failure: Option<ArchiveError>,
+}
+
+impl<'a> Tar<'a> {
+    /// The tar stream of the packed archive `packed`, from where it stands, unpacked to at most
+    /// `total` bytes.
+    fn new(packed: &'a mut dyn Read, total: u64) -> Self {
+        Tar {
+            decoder: flate2::bufread::GzDecoder::new(BufReader::with_capacity(CHUNK, packed)),
+            total,
+            unpacked: 0,
+            buffer: vec![0u8; CHUNK],
+            start: 0,
+            end: 0,
+            done: false,
+            failure: None,
+        }
     }
-    let mut decoder = flate2::bufread::GzDecoder::new(data);
-    // The buffer grows by doubling, but never past the bound, so its capacity stays within
-    // `total` however large the stream claims to be.
-    let cap = usize::try_from(total).unwrap_or(usize::MAX);
-    let mut out: Vec<u8> = Vec::new();
-    let mut chunk = vec![0u8; CHUNK];
-    loop {
-        let read = match decoder.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Err(ArchiveError::Truncated);
+
+    /// Unpacks the next chunk into the buffer; `false` when the stream has ended or failed.
+    fn pull(&mut self) -> bool {
+        while !self.done {
+            match self.decoder.read(&mut self.buffer) {
+                Ok(0) => {
+                    self.done = true;
+                    match self.decoder.get_mut().fill_buf() {
+                        Ok([]) => {}
+                        Ok(_) => self.failure = Some(ArchiveError::DataAfterGzip),
+                        Err(error) => self.failure = Some(packed(&error)),
+                    }
+                }
+                Ok(read) => {
+                    self.unpacked += read as u64;
+                    if self.unpacked > self.total {
+                        self.fail(ArchiveError::OverTotal(self.total));
+                    } else {
+                        (self.start, self.end) = (0, read);
+                        return true;
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+                    self.fail(ArchiveError::Truncated);
+                }
+                // An error with an OS code comes from the source, not from the stream's content.
+                Err(error) if error.raw_os_error().is_some() => self.fail(packed(&error)),
+                Err(error) => self.fail(ArchiveError::NotGzip(error.to_string())),
             }
-            Err(error) => return Err(ArchiveError::NotGzip(error.to_string())),
-        };
-        let needed = out.len() + read;
-        if needed > cap {
-            return Err(ArchiveError::OverTotal(total));
         }
-        if needed > out.capacity() {
-            let grown = out.capacity().saturating_mul(2).max(needed).min(cap);
-            out.reserve_exact(grown - out.len());
+        false
+    }
+
+    /// Keeps `failure` and ends the stream.
+    fn fail(&mut self, failure: ArchiveError) {
+        self.done = true;
+        self.failure = Some(failure);
+    }
+
+    /// Takes up to `wanted` of the bytes not yet taken, unpacking more when none are left;
+    /// `None` at the end of the stream.
+    fn take(&mut self, wanted: usize) -> Option<&[u8]> {
+        if self.start == self.end && !self.pull() {
+            return None;
         }
-        out.extend_from_slice(&chunk[..read]);
+        let end = self.end.min(self.start.saturating_add(wanted));
+        let taken = &self.buffer[self.start..end];
+        self.start = end;
+        Some(taken)
     }
-    if !decoder.into_inner().is_empty() {
-        return Err(ArchiveError::DataAfterGzip);
+
+    /// Fills `out` from the stream; gives how many bytes it filled, fewer than `out` holds only
+    /// at the end of the stream.
+    pub(super) fn fill(&mut self, out: &mut [u8]) -> usize {
+        let mut filled = 0;
+        while filled < out.len() {
+            let Some(taken) = self.take(out.len() - filled) else {
+                break;
+            };
+            out[filled..filled + taken.len()].copy_from_slice(taken);
+            filled += taken.len();
+        }
+        filled
     }
-    Ok(out)
+
+    /// Skips `count` bytes of the stream; gives how many it skipped, fewer than `count` only at
+    /// the end of the stream.
+    pub(super) fn skip(&mut self, count: usize) -> usize {
+        let mut skipped = 0;
+        while skipped < count {
+            let Some(taken) = self.take(count - skipped) else {
+                break;
+            };
+            skipped += taken.len();
+        }
+        skipped
+    }
+
+    /// Skips `count` bytes of the stream, hashing them; gives how many it skipped, fewer than
+    /// `count` only at the end of the stream, and the SHA-256 digest of those bytes.
+    pub(super) fn skip_hashing(&mut self, count: usize) -> (usize, [u8; 32]) {
+        let mut hasher = Sha256::new();
+        let mut skipped = 0;
+        while skipped < count {
+            let Some(taken) = self.take(count - skipped) else {
+                break;
+            };
+            hasher.update(taken);
+            skipped += taken.len();
+        }
+        (skipped, hasher.finalize().into())
+    }
+
+    /// Whether every byte left in the stream is a NUL. It reads up to the first byte that is
+    /// not.
+    pub(super) fn only_nuls(&mut self) -> bool {
+        while let Some(taken) = self.take(usize::MAX) {
+            if taken.iter().any(|byte| *byte != 0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Reads the stream to its end, and gives its first failure.
+    ///
+    /// # Errors
+    /// The first failure of the gzip stream.
+    fn finish(mut self) -> Result<(), ArchiveError> {
+        while self.take(usize::MAX).is_some() {}
+        self.failure.map_or(Ok(()), Err)
+    }
 }
 
-/// `bytes` up to its first NUL.
-fn until_nul(bytes: &[u8]) -> &[u8] {
-    bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .map_or(bytes, |end| &bytes[..end])
-}
-
-/// `bytes` with every trailing `/` removed.
-fn strip_slashes(mut bytes: &[u8]) -> &[u8] {
-    while let [rest @ .., b'/'] = bytes {
-        bytes = rest;
-    }
-    bytes
-}
-
-/// Why `name`, of the given raw type byte, is unsafe, in the order `prefetch.py` checks.
+/// Why `name`, as the archive spells it and of the given raw type byte, is unsafe: an absolute
+/// name, a backslash, a `..` or empty component, a misplaced `.` component, a link, then a type.
+///
+/// A `.` component is refused first in the name, where pnpm and Cargo do not read it alike, and
+/// last in a file's name, which would make the name of a directory a file's. Only a directory's
+/// name may end in one, which is then the directory before it.
 fn unsafety(name: &str, kind: u8) -> Option<Unsafety> {
     let bytes = name.as_bytes();
     if bytes.first() == Some(&b'/')
@@ -301,8 +717,12 @@ fn unsafety(name: &str, kind: u8) -> Option<Unsafety> {
     if name.contains('\\') {
         return Some(Unsafety::Backslash);
     }
-    if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+    if name.split('/').any(|part| matches!(part, "" | "..")) {
         return Some(Unsafety::Component);
+    }
+    if name.split('/').next() == Some(".") || (kind != b'5' && name.rsplit('/').next() == Some("."))
+    {
+        return Some(Unsafety::Dot);
     }
     if matches!(kind, b'1' | b'2') {
         return Some(Unsafety::Link);
@@ -313,47 +733,91 @@ fn unsafety(name: &str, kind: u8) -> Option<Unsafety> {
     None
 }
 
-/// Where a regular file's data lies in the decompressed buffer.
+/// Where a regular file's data lies in the tar stream.
 #[derive(Clone, Copy, Debug)]
 struct Span {
     offset: usize,
-    size: u64,
+    size: usize,
 }
 
-/// The files of a `.tar.gz` under its single top directory, read in memory.
+/// What the walk finds in an archive.
 #[derive(Debug)]
-pub struct Archive {
-    /// The decompressed tar stream.
-    raw: Vec<u8>,
+struct Index {
     /// The regular files, by path relative to the top directory.
     files: BTreeMap<String, Span>,
-    /// Every member's path relative to the top directory, by its folded form.
-    folded: HashMap<String, String>,
-    /// The member bound for [`Archive::read`].
-    member: u64,
+    /// Every member's path relative to the top directory.
+    paths: Paths,
+    /// The data of the files kept so far, by path relative to the top directory.
+    kept: BTreeMap<String, Vec<u8>>,
+}
+
+/// A packed archive's source: a reader that can go back to its start.
+trait Packed: Read + Seek {}
+
+impl<T: Read + Seek> Packed for T {}
+
+/// The files of a `.tar.gz` under its single top directory, read from its packed source.
+pub struct Archive {
+    /// The packed archive, read again by [`Archive::load`].
+    source: Box<dyn Packed>,
+    /// The files and paths of the stream, and the data kept.
+    index: Index,
+    /// The bounds the archive is read under.
+    limits: Limits,
+    /// The digest every pass over `source` must give.
+    fingerprint: Fingerprint,
+}
+
+impl fmt::Debug for Archive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Archive")
+            .field("index", &self.index)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Archive {
-    /// Checks `data` against `expected`, gunzips it and walks its members under every rule.
+    /// Checks the packed archive `source` against `expected`, then unpacks it and walks its
+    /// members under every rule, reading the stream to its end. `source` is read from its
+    /// start, and kept for [`Archive::load`].
     ///
-    /// `top` is the required top directory, or `None` for whatever single one the archive has.
+    /// `source` must give the same bytes on every pass. The walk's pass hashes every byte it
+    /// reads, reads the source to its end and is checked against the digest of the first pass,
+    /// so a source that changed in between is refused as a mismatch before any index is
+    /// returned.
+    ///
+    /// `top` is the required top directory, or `None` for whatever single one the archive has. A
+    /// required one means a crate: the archive is then also held to the rules only Cargo needs.
+    /// Never give one for an npm package, which may break those rules and still install.
     ///
     /// # Errors
-    /// An [`ArchiveError`] for the first rule the archive breaks; the digest is checked first.
+    /// An [`ArchiveError`]: the digest's, of either pass, else the gzip stream's first failure,
+    /// else the first rule the tar breaks.
     pub fn open(
-        data: &[u8],
+        source: impl Read + Seek + 'static,
         expected: &Expected<'_>,
         top: Option<&str>,
         limits: &Limits,
     ) -> Result<Self, ArchiveError> {
-        check_digest(data, expected)?;
-        let raw = gunzip(data, limits.total)?;
-        let (files, folded) = walk(&raw, top, limits.count)?;
+        let mut source: Box<dyn Packed> = Box::new(source);
+        source.rewind().map_err(|error| packed(&error))?;
+        let (length, fingerprint) = digest(&mut source, expected)?;
+        if length == 0 {
+            return Err(ArchiveError::Truncated);
+        }
+        source.rewind().map_err(|error| packed(&error))?;
+        let mut hashing = Hashing::new(&mut *source, &fingerprint);
+        let mut tar = Tar::new(&mut hashing, limits.total);
+        let walked = walk(&mut tar, top, limits);
+        let finished = tar.finish();
+        hashing.verify(&fingerprint)?;
+        finished?;
         Ok(Archive {
-            raw,
-            files,
-            folded,
-            member: limits.member,
+            index: walked?,
+            source,
+            limits: *limits,
+            fingerprint,
         })
     }
 
@@ -363,15 +827,15 @@ impl Archive {
     /// [`ArchiveError::CaseOnly`] when `path` matches a member only under case or Unicode
     /// folding.
     pub fn has(&self, path: &str) -> Result<bool, ArchiveError> {
-        if self.files.contains_key(path) {
+        if self.index.files.contains_key(path) {
             return Ok(true);
         }
         if path.is_empty() {
             return Ok(false);
         }
-        match self.folded.get(&fold(path)) {
+        match self.index.paths.find(path) {
             Some(other) if other != path => Err(ArchiveError::CaseOnly {
-                other: other.clone(),
+                other: other.to_owned(),
                 path: path.to_owned(),
             }),
             _ => Ok(false),
@@ -391,7 +855,7 @@ impl Archive {
         };
         let folded_prefix = fold(&prefix);
         let mut found = Vec::new();
-        for path in self.files.keys().filter(|path| path.ends_with(".rs")) {
+        for path in self.index.files.keys().filter(|path| path.ends_with(".rs")) {
             if path.starts_with(&prefix) {
                 found.push(path.as_str());
             } else if fold(path).starts_with(&folded_prefix) {
@@ -406,190 +870,93 @@ impl Archive {
 
     /// The size of the file at `path`, or `None` when the archive has no such file.
     pub fn size(&self, path: &str) -> Option<u64> {
-        self.files.get(path).map(|span| span.size)
+        self.index.files.get(path).map(|span| span.size as u64)
     }
 
-    /// The bytes of the file at `path`.
-    ///
-    /// # Errors
-    /// [`ArchiveError::NoFile`] for a path that is not a file of the archive, and
-    /// [`ArchiveError::OverMemberCap`] for a file over the member bound.
-    pub fn read(&self, path: &str) -> Result<&[u8], ArchiveError> {
-        let span = self
+    /// The span of the file at `path`.
+    fn span(&self, path: &str) -> Result<Span, ArchiveError> {
+        let span = *self
+            .index
             .files
             .get(path)
             .ok_or_else(|| ArchiveError::NoFile(path.to_owned()))?;
-        if span.size > self.member {
+        if span.size as u64 > self.limits.member {
             return Err(ArchiveError::OverMemberCap {
                 path: path.to_owned(),
-                cap: self.member,
+                cap: self.limits.member,
             });
         }
-        // `walk` checked that the span lies inside the buffer.
-        let end = span.offset + span.size as usize;
-        self.raw
-            .get(span.offset..end)
-            .ok_or_else(|| ArchiveError::Unreadable(format!("{path} lies past the end")))
+        Ok(span)
     }
-}
 
-/// The regular files and the folded paths of `raw`'s members.
-type Index = (BTreeMap<String, Span>, HashMap<String, String>);
-
-/// Walks the members of the tar stream `raw` under every member rule.
-fn walk(raw: &[u8], top: Option<&str>, limit: usize) -> Result<Index, ArchiveError> {
-    let unreadable = |error: std::io::Error| ArchiveError::Unreadable(error.to_string());
-    let mut top = top.map(str::to_owned);
-    let mut files = BTreeMap::new();
-    let mut folded: HashMap<String, String> = HashMap::new();
-    let mut count = 0usize;
-    // Where the next header lies when no extension header precedes it.
-    let mut next_header = 0u64;
-    let mut archive = tar::Archive::new(Cursor::new(raw));
-    for entry in archive.entries_with_seek().map_err(unreadable)? {
-        let mut entry = entry.map_err(unreadable)?;
-        let extended = entry.raw_header_position() != next_header;
-        next_header = entry
-            .raw_file_position()
-            .checked_add(entry.size().div_ceil(BLOCK) * BLOCK)
-            .ok_or_else(|| ArchiveError::Unreadable("member size overflows".to_owned()))?;
-        let kind = entry.header().as_bytes()[TYPE_OFFSET];
-        if kind == b'g' {
-            global_header(&mut entry, extended)?;
-            continue;
-        }
-        count += 1;
-        if count > limit {
-            return Err(ArchiveError::TooManyMembers(limit));
-        }
-        let old_name = until_nul(&entry.header().as_old().name);
-        let is_dir = kind == b'5' || (kind == 0 && old_name.ends_with(b"/"));
-        let name = member_name(&mut entry, is_dir)?;
-        if let Some(why) = unsafety(&name, kind) {
-            return Err(ArchiveError::Unsafe { name, why });
-        }
-        let (first, rest) = name.split_once('/').unwrap_or((name.as_str(), ""));
-        let top = top.get_or_insert_with(|| first.to_owned());
-        if first != top.as_str() || (rest.is_empty() && !is_dir) {
-            return Err(ArchiveError::OutsideTop {
-                name: name.clone(),
-                top: format!("{top}/"),
-            });
-        }
-        let size = entry.size();
-        if is_dir && size != 0 {
-            // `tarfile` reads a directory's data as the next header, this crate skips it: refuse
-            // rather than read the archive differently.
-            return Err(ArchiveError::Unreadable(format!(
-                "directory member {name:?} has data"
-            )));
-        }
-        if rest.is_empty() {
-            continue;
-        }
-        let key = fold(rest);
-        if let Some(other) = folded.get(&key)
-            && (other != rest || !is_dir)
-        {
-            return Err(ArchiveError::Collision {
-                name: name.clone(),
-                other: other.clone(),
-            });
-        }
-        folded.insert(key, rest.to_owned());
-        if !is_dir {
-            let offset = entry.raw_file_position();
-            let end = offset.checked_add(size);
-            if end.is_none_or(|end| end > raw.len() as u64) {
-                return Err(ArchiveError::Unreadable(format!(
-                    "member {name:?} lies past the end"
-                )));
-            }
-            let offset = usize::try_from(offset)
-                .map_err(|_| ArchiveError::Unreadable(format!("member {name:?} is too far")))?;
-            files.insert(rest.to_owned(), Span { offset, size });
-        }
-    }
-    // An archive without a counted member, pax global headers aside, has nothing to read.
-    if count == 0 {
-        return Err(ArchiveError::Unreadable("empty file".to_owned()));
-    }
-    let end = usize::try_from(archive.into_inner().position())
-        .map_or(raw.len(), |end| end.min(raw.len()));
-    if raw[end..].iter().any(|byte| *byte != 0) {
-        return Err(ArchiveError::DataAfterEnd);
-    }
-    Ok((files, folded))
-}
-
-/// Checks a pax global header, which is skipped unless it sets a record this reader would have
-/// to apply to later members.
-fn global_header<R: Read>(
-    entry: &mut tar::Entry<'_, R>,
-    extended: bool,
-) -> Result<(), ArchiveError> {
-    if extended {
-        return Err(ArchiveError::Unreadable(
-            "a pax global header has extension headers".to_owned(),
-        ));
-    }
-    let mut records = Vec::new();
-    entry
-        .read_to_end(&mut records)
-        .map_err(|error| ArchiveError::Unreadable(error.to_string()))?;
-    for record in tar::PaxExtensions::new(&records) {
-        let record = record.map_err(|error| ArchiveError::Unreadable(error.to_string()))?;
-        let key = String::from_utf8_lossy(record.key_bytes());
-        if matches!(key.as_ref(), "path" | "linkpath" | "size") {
-            return Err(ArchiveError::GlobalHeader(key.into_owned()));
-        }
-    }
-    Ok(())
-}
-
-/// The member's name normalised as `tarfile` does, by the name's source.
-fn member_name<R: Read>(
-    entry: &mut tar::Entry<'_, R>,
-    is_dir: bool,
-) -> Result<String, ArchiveError> {
-    let pax_path = match entry
-        .pax_extensions()
-        .map_err(|error| ArchiveError::Unreadable(error.to_string()))?
-    {
-        Some(records) => records
-            .filter_map(Result::ok)
-            .find(|record| record.key_bytes() == b"path")
-            .map(|record| record.value_bytes().to_vec()),
-        None => None,
-    };
-    let path = entry.path_bytes();
-    let header = entry.header();
-    let name: Vec<u8> = match pax_path {
-        // A GNU long name wins over a pax `path` in this crate, while `tarfile` applies whichever
-        // comes first: refuse rather than read the name differently.
-        Some(pax) if *path != *pax => {
-            return Err(ArchiveError::Unreadable(
-                "a member has both a GNU long name and a pax path".to_owned(),
-            ));
-        }
-        Some(pax) => strip_slashes(&pax).to_vec(),
-        None if *path != *header.path_bytes() => {
-            let long = until_nul(&path);
-            match long {
-                [rest @ .., b'/'] if is_dir => rest.to_vec(),
-                _ => long.to_vec(),
+    /// Loads the files at `paths`, so that [`Archive::read`] serves them. The files not kept yet
+    /// are read in one more pass over the packed archive, in the order they lie in the stream;
+    /// when every one is kept already, no pass is made.
+    ///
+    /// The pass finds each file at the offset the walk recorded, so the source must give the
+    /// bytes it gave [`Archive::open`]. The pass hashes every byte it reads and then the rest of
+    /// the source, and keeps the files only when the digest is the one `open` checked.
+    ///
+    /// # Errors
+    /// [`ArchiveError::NoFile`] and [`ArchiveError::OverMemberCap`] for a path as
+    /// [`Archive::read`] gives them, before any pass. A pass whose digest differs fails with the
+    /// digest's mismatch. Otherwise a file the pass cannot read whole fails the load with the
+    /// gzip stream's failure, or [`ArchiveError::Unreadable`] without one. On any failure none
+    /// of the files the pass was reading is kept.
+    pub fn load(&mut self, paths: &[String]) -> Result<(), ArchiveError> {
+        let mut wanted: Vec<(Span, &str)> = Vec::new();
+        for path in paths {
+            let span = self.span(path)?;
+            if !self.index.kept.contains_key(path.as_str()) {
+                wanted.push((span, path));
             }
         }
-        None => {
-            let field = until_nul(&header.as_old().name);
-            let field = if is_dir { strip_slashes(field) } else { field };
-            match header.as_ustar().map(|ustar| until_nul(&ustar.prefix)) {
-                Some(prefix) if !prefix.is_empty() => [prefix, b"/", field].concat(),
-                _ => field.to_vec(),
-            }
+        if wanted.is_empty() {
+            return Ok(());
         }
-    };
-    String::from_utf8(name).map_err(|_| ArchiveError::NotUtf8)
+        wanted.sort_by_key(|(span, _)| span.offset);
+        wanted.dedup_by_key(|(span, _)| span.offset);
+        self.source.rewind().map_err(|error| packed(&error))?;
+        let mut hashing = Hashing::new(&mut *self.source, &self.fingerprint);
+        let mut tar = Tar::new(&mut hashing, self.limits.total);
+        let mut loaded = Vec::with_capacity(wanted.len());
+        let mut short = None;
+        let mut at = 0usize;
+        for (span, path) in wanted {
+            let gap = span.offset - at;
+            let mut data = vec![0u8; span.size];
+            if tar.skip(gap) < gap || tar.fill(&mut data) < span.size {
+                short = Some(tar.failure.take().unwrap_or_else(|| {
+                    ArchiveError::Unreadable(format!("{} lies past the end", cut(path)))
+                }));
+                break;
+            }
+            at = span.offset + span.size;
+            loaded.push((path.to_owned(), data));
+        }
+        drop(tar);
+        hashing.verify(&self.fingerprint)?;
+        if let Some(failure) = short {
+            return Err(failure);
+        }
+        self.index.kept.extend(loaded);
+        Ok(())
+    }
+
+    /// The bytes of the file at `path`, which the walk kept or [`Archive::load`] loaded.
+    ///
+    /// # Errors
+    /// [`ArchiveError::NoFile`] for a path that is not a file of the archive,
+    /// [`ArchiveError::OverMemberCap`] for a file over the member bound, and
+    /// [`ArchiveError::NotLoaded`] for a file that was not loaded.
+    pub fn read(&self, path: &str) -> Result<&[u8], ArchiveError> {
+        self.span(path)?;
+        self.index
+            .kept
+            .get(path)
+            .map(Vec::as_slice)
+            .ok_or_else(|| ArchiveError::NotLoaded(path.to_owned()))
+    }
 }
 
 #[cfg(test)]

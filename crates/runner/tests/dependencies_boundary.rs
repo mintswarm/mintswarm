@@ -106,15 +106,13 @@ const NEW_PACKAGES_STD_MODULES: [&str; 4] = ["ffi", "fs", "io", "path"];
 const NEW_PACKAGES_MODULES: [&str; 3] = ["plan_args", "atomic_write", "project_setup"];
 
 /// The further crates `archive.rs` may name: base64 and the digests for integrity, Unicode case
-/// and normalisation for path collisions, and gzip and tar for the archives. None is an HTTP
-/// client.
-const ARCHIVE_CRATES: [&str; 6] = [
+/// and normalisation for path collisions, and gzip for the archives. None is an HTTP client.
+const ARCHIVE_CRATES: [&str; 5] = [
     "base64",
     "sha2",
     "unicase",
     "unicode_normalization",
     "flate2",
-    "tar",
 ];
 
 /// The further names `archive.rs` may use as a path root: the base64 module it imports.
@@ -156,7 +154,7 @@ const PREFETCH_CRATE_PATHS: [&str; 2] = ["tool::atomic_write", "tool::plan_args:
 
 /// The further crates the prefetch tests may name, for their temporary directories and their
 /// sample archives.
-const PREFETCH_TESTS_CRATES: [&str; 5] = ["tempfile", "tar", "flate2", "sha2", "base64"];
+const PREFETCH_TESTS_CRATES: [&str; 4] = ["tempfile", "flate2", "sha2", "base64"];
 
 /// The further crates the screen sources may name: the rules' exit helpers and footprint reader,
 /// the domain's calendar dates, the config's YAML reader for `pnpm-lock.yaml` and TOML for
@@ -241,8 +239,8 @@ enum Kind {
     /// `dependencies/new_packages.rs`, which reads lockfiles from git and writes its report, and
     /// has an allowlist of its own for that.
     NewPackages,
-    /// `dependencies/archive.rs`, the in-memory tarball reader, with an allowlist of its own for
-    /// its decoding, digest and archive crates.
+    /// `dependencies/archive.rs`, the streaming tarball reader, with an allowlist of its own for
+    /// its decoding, digest and decompression crates.
     Archive,
     /// `dependencies/prefetch.rs`, `dependencies/prefetch/registry.rs` and
     /// `dependencies/prefetch/select.rs`, the prefetch tool, with an allowlist of their own for
@@ -929,6 +927,7 @@ fn only_the_transport_builds_a_client() {
         "dependencies/advisories.rs",
         "dependencies/new_packages.rs",
         "dependencies/archive.rs",
+        "dependencies/archive/members.rs",
         "dependencies/archive/tests/mod.rs",
         "dependencies/prefetch.rs",
         "dependencies/prefetch/registry.rs",

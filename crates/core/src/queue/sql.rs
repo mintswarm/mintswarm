@@ -1,7 +1,7 @@
 //! Every SQL text [`PgJobQueue`](super::PgJobQueue), [`LockedTx`](super::LockedTx) and
 //! [`Snapshot`](super::locked::Snapshot) send, the transaction control included, and nowhere
-//! else. The work-item DAG's lock-free reads run in the same `Snapshot`, so its
-//! [`SNAPSHOT_BEGIN`] and [`ROLLBACK`] are here too.
+//! else. The lock-free reads of the work-item DAG and of the ticket drafts run in the same
+//! `Snapshot`, so its [`SNAPSHOT_BEGIN`] and [`ROLLBACK`] are here too.
 //!
 //! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
 //! `assigned_at`, `lease_granted_at`, `refused_at`, `phase2_ready_at` or `last_seen`, it reads
@@ -13,7 +13,7 @@
 //!   stamp, as `now()`, the transaction's start, before the lock wait, would;
 //! - in the lock-free [`RENEW`], [`RENEW_HELD`], [`ANY_EXPIRED`], [`PRUNE_ATTEMPTS`],
 //!   [`ANY_TO_ASSIGN`], the presence writes, [`RUNNER_ROW`] and the Control API's
-//!   [`JOBS_PROJECT`] and [`JOB_ONE`], `statement_timestamp()`, the time that statement began.
+//!   [`JOBS_PROJECT`], [`JOB_ONE`] and [`BUDGET_OF_PROJECT`], `statement_timestamp()`, the time that statement began.
 //!
 //! A window is written `<clock> + make_interval(secs => -$n::double precision) < column`, with
 //! the bound in seconds. A runner-supplied time is read only after `rfc3339!` holds, inside a
@@ -295,16 +295,17 @@ pub(super) const UPSERT_WORK_ITEM: &str = "WITH inserted AS (\
      SELECT w.id FROM mintswarm.work_items w \
      WHERE w.project_id = $1::text AND w.issue = $2::bigint";
 
-/// Inserts a job, created at the plane's clock; `not_before` is that clock plus `$9` seconds.
+/// Inserts a job with `$11` counted failures, created at the plane's clock; `not_before` is that
+/// clock plus `$9` seconds.
 pub(super) const INSERT_JOB: &str = concat!(
     "INSERT INTO mintswarm.jobs \
      (work_item_id, project_id, issue, kind, executor, requirements, payload, priority, \
-      not_before, coalesce_key, created_at) \
+      not_before, coalesce_key, created_at, attempts) \
      VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, $7::text::jsonb, $8, ",
     clock!(),
     " + make_interval(secs => $9), $10, ",
     clock!(),
-    ") RETURNING id"
+    ", $11) RETURNING id"
 );
 
 /// Whether job `$1` is among the transitive blockers of job `$2`, `$2` itself included: an
@@ -621,6 +622,65 @@ pub(super) const FAIL_REFUSE: &str = concat!(
     " WHERE id = $1"
 );
 
+/// How each of the jobs `$1` stands: its id, status, whether it is refused and whether an edge
+/// blocks it. An absent job gives no row.
+pub(super) const JOB_STANDINGS: &str = "SELECT j.id, j.status, j.refused_at IS NOT NULL, \
+     EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
+     FROM mintswarm.jobs j WHERE j.id = ANY($1::bigint[])";
+
+/// Suspends the leased job `$1`: the lease goes and the job joins the open list, with its
+/// attempts, last executor, assignment, payload, `not_before` and `rerun` left alone. Gives
+/// whether an interaction blocks it.
+pub(super) const SUSPEND: &str = concat!(
+    "UPDATE mintswarm.jobs j SET status = 'JOB_STATUS_OPEN', \
+     lease_holder = NULL, lease_attempt = NULL, lease_granted_at = NULL, \
+     lease_expires_at = NULL, open_since = ",
+    clock!(),
+    " WHERE j.id = $1 \
+     RETURNING EXISTS (SELECT 1 FROM mintswarm.job_blocks b \
+     WHERE b.blocked_id = j.id AND b.reason = 'BLOCK_REASON_INTERACTION')"
+);
+
+/// Re-opens job `$1`, which holds no lease, at the plane's clock with no backoff left. With `$2`
+/// its counted failures start again from none and `rerun` is cleared, as [`REPEAT_EXHAUSTED`]
+/// does; without it both stay.
+pub(super) const REOPEN: &str = concat!(
+    "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_OPEN', \
+     attempts = CASE WHEN $2::boolean THEN 0 ELSE attempts END, \
+     rerun = rerun AND NOT $2::boolean, open_since = ",
+    clock!(),
+    ", not_before = ",
+    clock!(),
+    " WHERE id = $1"
+);
+
+/// Replaces the whole payload of job `$1` with `$2`.
+pub(super) const REPLACE_PAYLOAD: &str =
+    "UPDATE mintswarm.jobs SET payload = $2::text::jsonb WHERE id = $1";
+
+/// The `capacity` jobs that block any of the jobs `$1`.
+pub(super) const CAPACITY_BLOCKERS: &str = "SELECT DISTINCT b.blocker_id \
+     FROM mintswarm.job_blocks b \
+     WHERE b.blocked_id = ANY($1::bigint[]) AND b.reason = 'BLOCK_REASON_CAPACITY'";
+
+/// The live jobs of the work item of project `$1` and number `$2`, oldest first.
+pub(super) const ITEM_JOBS: &str = concat!(
+    "SELECT ",
+    job_columns!(),
+    " FROM mintswarm.jobs j JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE w.project_id = $1::text AND w.issue = $2::bigint ORDER BY j.id"
+);
+
+/// Every edge with a job of the work item of project `$1` and number `$2` at either end: the
+/// blocked job, its blocker and the reason.
+pub(super) const ITEM_EDGES: &str = "WITH item AS (\
+     SELECT j.id FROM mintswarm.jobs j \
+     JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE w.project_id = $1::text AND w.issue = $2::bigint) \
+     SELECT b.blocked_id, b.blocker_id, b.reason FROM mintswarm.job_blocks b \
+     WHERE b.blocked_id IN (SELECT id FROM item) OR b.blocker_id IN (SELECT id FROM item) \
+     ORDER BY b.blocked_id, b.blocker_id";
+
 /// The lock-free probe for an expired lease.
 pub(super) const ANY_EXPIRED: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.jobs \
      WHERE status = 'JOB_STATUS_LEASED' AND lease_expires_at <= statement_timestamp())";
@@ -737,15 +797,17 @@ pub(super) const PRUNE_ATTEMPTS: &str = "WITH pruned AS (\
 
 /// The presence of a registered runner on its `Hello`, without the lock, on its existing row
 /// only: `$1` the runner, `$2` the instance holding its stream, `$3` its mode, `$4` its
-/// workers, `$5` its capabilities as JSON text, `$6` the liveness window in seconds. The row
-/// keeps its project, state, throttle and budget, and its free workers, except on its first
-/// `Hello`, which frees every worker. `last_seen` is stamped `statement_timestamp()`. Gives no
-/// row, writes nothing and notifies no one for a runner that is not registered or is revoked;
-/// otherwise whether an input of `fits` changed or the runner was not live before, and then
-/// notifies `msw_jobs`.
+/// workers, `$5` its capabilities as JSON text, `$6` the liveness window in seconds, `$7` its
+/// account nickname, NULL or empty for none, which is stored as NULL. The row keeps its project
+/// and state, and its free workers, except on its first `Hello`, which frees every worker. It
+/// keeps its throttle and budget while the nickname stays the same; a changed one clears both,
+/// since they belong to the previous account. `last_seen` is stamped `statement_timestamp()`.
+/// Gives no row, writes nothing and notifies no one for a runner that is not registered or is
+/// revoked; otherwise whether an input of `fits` changed, the nickname among them, or the runner
+/// was not live before, and then notifies `msw_jobs`.
 pub(super) const PRESENCE_HELLO: &str = concat!(
     "WITH prior AS (\
-     SELECT r.runner_id, r.connected_instance, r.mode, r.capabilities, ",
+     SELECT r.runner_id, r.connected_instance, r.mode, r.capabilities, r.account_nickname, ",
     runner_live!(statement, "$6"),
     " AS live FROM mintswarm.runners r \
      WHERE r.runner_id = $1::text AND r.revoked_at IS NULL FOR UPDATE), \
@@ -754,12 +816,18 @@ pub(super) const PRESENCE_HELLO: &str = concat!(
      last_seen = statement_timestamp(), workers_total = $4::integer, \
      workers_free = CASE WHEN p.connected_instance IS NULL THEN $4::integer \
      ELSE r.workers_free END, \
-     mode = $3::text, capabilities = $5::text::jsonb \
+     mode = $3::text, capabilities = $5::text::jsonb, \
+     account_nickname = nullif($7::text, ''), \
+     budget = CASE WHEN p.account_nickname IS DISTINCT FROM nullif($7::text, '') \
+     THEN '[]'::jsonb ELSE r.budget END, \
+     throttled_until = CASE WHEN p.account_nickname IS DISTINCT FROM nullif($7::text, '') \
+     THEN NULL ELSE r.throttled_until END \
      FROM prior p WHERE r.runner_id = p.runner_id \
      RETURNING 1), \
      changed AS (\
      SELECT NOT EXISTS (SELECT 1 FROM prior p WHERE p.live \
-     AND p.mode = $3::text AND p.capabilities = $5::text::jsonb) AS changed \
+     AND p.mode = $3::text AND p.capabilities = $5::text::jsonb \
+     AND p.account_nickname IS NOT DISTINCT FROM nullif($7::text, '')) AS changed \
      FROM (SELECT count(*) FROM written) AS w) \
      SELECT c.changed, CASE WHEN c.changed THEN pg_notify('msw_jobs', '') END \
      FROM changed c WHERE EXISTS (SELECT 1 FROM written)"
@@ -915,13 +983,20 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261205103737_attempt_outcome_names`, `20261205104047_job_kind_names` and
 /// `20261205134030_assign_reason_names` migrations create it, and as
 /// `20261212105750_reconcile_pull_kind` and `20261213020659_priority_reads` widen it and
-/// `20261214195034_actions` adds the Control API's action records beside it, is in place: the plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
+/// `20261214195034_actions` and `20261216104722_job_log_follower` add the Control API's action
+/// records and the job-log follower's checkpoint beside it and
+/// `20261216115108_runner_account_nickname` the runners' account nickname, and
+/// `20261216201304_ticket_drafts` the ticket drafts, and as `20261216152253_run_revision_facts`
+/// adds the facts of a revision the review log reads, is in place: the
+/// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL` and `JOB_KIND_PRIORITY_READ`
 /// beside them, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
-/// the pins' `job_config` table, the runners' `revoked_at` column, the records table, the
-/// `field_maps` table, the `jobs_status_check` constraint over the generated `job/v1` names, and
-/// the migrations ledger's rows of `20261205103737_attempt_outcome_names` and
+/// the pins' `job_config` table, the runners' `revoked_at` and `account_nickname` columns, the
+/// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
+/// the `revision_id` column of `run_revisions`, the
+/// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
+/// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
 /// migrated.
 ///
@@ -951,9 +1026,17 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.runners') AND attname = 'revoked_at' \
          AND NOT attisdropped) \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.runners') AND attname = 'account_nickname' \
+         AND NOT attisdropped) \
      AND to_regclass('mintswarm.records') IS NOT NULL \
      AND to_regclass('mintswarm.field_maps') IS NOT NULL \
      AND to_regclass('mintswarm.actions') IS NOT NULL \
+     AND to_regclass('mintswarm.job_log_follower') IS NOT NULL \
+     AND to_regclass('mintswarm.ticket_drafts') IS NOT NULL \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.run_revisions') AND attname = 'revision_id' \
+         AND NOT attisdropped) \
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_status_check' AND conrelid = to_regclass('mintswarm.jobs') \
          AND pg_get_constraintdef(oid) LIKE '%JOB_STATUS_OPEN%') \
@@ -996,6 +1079,7 @@ macro_rules! tracker_repository {
          WHERE t.project_id = p.project_id AND t.tracker_key = p.decision_tracker), '')"
     };
 }
+pub(crate) use tracker_repository;
 
 /// The project `$1` of a lock-free job or stage-run read, the read's first statement: always
 /// one row, the statement's own clock, whether the project exists, and its tracker repository.
@@ -1016,6 +1100,18 @@ pub(super) const JOBS_OF_PROJECT: &str = concat!(
      WHERE j.project_id = $1 OR w.project_id = $1"
 );
 
+/// The open interaction jobs of project `$1`, through their work item or their own scope, with
+/// the listed columns: every `interactive` job that is not cancelled, of the kind named `$2`, or
+/// of every kind when `$2` is NULL.
+pub(super) const INTERACTIONS_OF_PROJECT: &str = concat!(
+    listed_job_columns!(),
+    " FROM mintswarm.jobs j \
+     LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE (j.project_id = $1 OR w.project_id = $1) \
+     AND j.executor = 'EXECUTOR_INTERACTIVE' AND j.status <> 'JOB_STATUS_CANCELLED' \
+     AND ($2::text IS NULL OR j.kind = $2)"
+);
+
 /// The job `$1`, of any project or plane-wide, with the listed columns, its project's tracker
 /// repository and the statement's own clock.
 pub(super) const JOB_ONE: &str = concat!(
@@ -1027,6 +1123,49 @@ pub(super) const JOB_ONE: &str = concat!(
      FROM mintswarm.jobs j \
      LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
      WHERE j.id = $1"
+);
+
+/// What is left of the harness accounts project `$1`'s runners use, in one statement and so on
+/// one clock, its own: `$2` the liveness window in seconds. The statement starts from the asked
+/// id, so it always gives a row with the clock and whether the project exists; the runner's
+/// columns are NULL when the project is unknown or has no runner that is connected and not
+/// revoked, and the limit's when the runner reported none. Otherwise there is one row per runner
+/// and limit, in the order of the runners' ids and of each report: the runner's id, account
+/// nickname, capabilities, whether it is live, when it was last seen, whether it is throttled and
+/// until when, NULL for an open-ended throttle or none in force; then the limit's name, its used
+/// percentage, NULL when it is not a number, its reset time, NULL when it is absent or not
+/// readable, whether that time has passed, and the time the runner measured it, NULL when that is
+/// absent or not readable. A budget that is not an array reads as no limits, and an element with
+/// no text name is left out.
+pub(super) const BUDGET_OF_PROJECT: &str = concat!(
+    "SELECT statement_timestamp(), p.project_id IS NOT NULL, r.runner_id, r.account_nickname, \
+     r.capabilities::text, ",
+    runner_live!(statement, "$2"),
+    ", r.last_seen, ",
+    runner_throttled!(statement),
+    ", CASE WHEN ",
+    runner_throttled!(statement),
+    " AND isfinite(r.throttled_until) THEN r.throttled_until END, \
+     l.name, l.used_percent, l.resets_at, \
+     coalesce(l.resets_at <= statement_timestamp(), false), l.observed_at \
+     FROM (SELECT $1::text AS project_id) asked \
+     LEFT JOIN mintswarm.projects p ON p.project_id = asked.project_id \
+     LEFT JOIN mintswarm.runners r ON r.project_id = p.project_id \
+     AND r.connected_instance IS NOT NULL AND r.revoked_at IS NULL \
+     LEFT JOIN LATERAL (\
+     SELECT e.place, e.v ->> 'name' AS name, \
+     CASE WHEN jsonb_typeof(e.v -> 'used_percent') = 'number' \
+     THEN (e.v ->> 'used_percent')::double precision END AS used_percent, \
+     CASE WHEN ",
+    rfc3339!("(e.v ->> 'resets_at')"),
+    " THEN (e.v ->> 'resets_at')::timestamptz END AS resets_at, \
+     CASE WHEN ",
+    rfc3339!("(e.v ->> 'observed_at')"),
+    " THEN (e.v ->> 'observed_at')::timestamptz END AS observed_at \
+     FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.budget) = 'array' \
+     THEN r.budget ELSE '[]'::jsonb END) WITH ORDINALITY AS e(v, place) \
+     WHERE jsonb_typeof(e.v -> 'name') = 'string') l ON true \
+     ORDER BY r.runner_id, l.place"
 );
 
 /// A page of project `$1`'s stage runs: the leased jobs of the stage kinds `$2` and their
@@ -1176,6 +1315,13 @@ pub(super) const ALL: &[&str] = &[
     FAIL_RETRY,
     FAIL_ESCALATE,
     FAIL_REFUSE,
+    JOB_STANDINGS,
+    SUSPEND,
+    REOPEN,
+    REPLACE_PAYLOAD,
+    CAPACITY_BLOCKERS,
+    ITEM_JOBS,
+    ITEM_EDGES,
     ANY_EXPIRED,
     EXPIRE,
     LOG_ENDED_ATTEMPT,
@@ -1196,7 +1342,9 @@ pub(super) const ALL: &[&str] = &[
     SCHEMA_READY,
     JOBS_PROJECT,
     JOBS_OF_PROJECT,
+    INTERACTIONS_OF_PROJECT,
     JOB_ONE,
+    BUDGET_OF_PROJECT,
     STAGE_RUNS,
     DIRECTIVES_OF_PROJECT,
     RENEW_HELD,
@@ -1212,9 +1360,9 @@ mod tests {
     use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
     use super::{
-        ALL, ANY_EXPIRED, ANY_TO_ASSIGN, CLOCK, EXPIRE, JOB_ONE, JOBS_PROJECT, LOG_REASSIGNED,
-        PLANE_TIME, PRESENCE_HEARTBEAT, PRESENCE_HELLO, PRUNE_ATTEMPTS, RENEW, RENEW_HELD,
-        RUNNER_ROW, RUNNER_STATS, SCHEMA_READY, STAGE_RUNS,
+        ALL, ANY_EXPIRED, ANY_TO_ASSIGN, BUDGET_OF_PROJECT, CLOCK, EXPIRE, JOB_ONE, JOBS_PROJECT,
+        LOG_REASSIGNED, PLANE_TIME, PRESENCE_HEARTBEAT, PRESENCE_HELLO, PRUNE_ATTEMPTS, RENEW,
+        RENEW_HELD, RUNNER_ROW, RUNNER_STATS, SCHEMA_READY, STAGE_RUNS,
     };
 
     /// The columns only the plane's clock may stamp or be compared with.
@@ -1514,6 +1662,7 @@ mod tests {
                 ANY_TO_ASSIGN,
                 JOBS_PROJECT,
                 JOB_ONE,
+                BUDGET_OF_PROJECT,
             ]
             .contains(&sql);
             assert_eq!(sql.contains(STATEMENT), lock_free || sql == CLOCK, "{sql}");
@@ -1695,14 +1844,20 @@ mod tests {
             include_str!("postgres.rs"),
             include_str!("locked.rs"),
             include_str!("presence.rs"),
+            include_str!("transaction.rs"),
             include_str!("../item_dag/postgres.rs"),
             include_str!("../runner_link.rs"),
             include_str!("../assigner.rs"),
             include_str!("../pins.rs"),
             include_str!("../pins/github.rs"),
+            include_str!("../runs.rs"),
+            include_str!("../runs/log.rs"),
             include_str!("../executor/pin.rs"),
             include_str!("../field_maps.rs"),
             include_str!("../field_maps/postgres.rs"),
+            include_str!("../intake.rs"),
+            include_str!("../intake/drafts.rs"),
+            include_str!("../intake/search.rs"),
         ]
         .into_iter()
         .flat_map(string_literals)
@@ -1813,9 +1968,14 @@ mod tests {
             "'mintswarm.registration_tokens'",
             "'mintswarm.job_config'",
             "'revoked_at'",
+            "'account_nickname'",
             "'mintswarm.records'",
             "'mintswarm.field_maps'",
             "'mintswarm.actions'",
+            "'mintswarm.job_log_follower'",
+            "'mintswarm.ticket_drafts'",
+            "'mintswarm.run_revisions'",
+            "'revision_id'",
             "'jobs_status_check'",
             "'%JOB_STATUS_OPEN%'",
             "'mintswarm_migrations.ledger'",

@@ -41,12 +41,17 @@ export function codeName(code: Code): string {
   return CODE_NAMES[code];
 }
 
+/** Whether `error` is the plane, or the way to it, being unavailable. */
+export function isUnavailable(error: unknown): boolean {
+  return ConnectError.from(error).code === Code.Unavailable;
+}
+
 /** The reason of the first `ErrorInfo` in the Control API's domain that `error` carries. */
 function reason(error: ConnectError): string | undefined {
   return error.findDetails(ErrorInfoSchema).find((info) => info.domain === ERROR_DOMAIN)?.reason;
 }
 
-/** A refusal's fields: the gRPC code's name, the Control API's reason when it sent one, and the message. */
+/** A refusal's fields: the gRPC code's name, the plane's reason when it sent one, and the message. */
 export interface Refusal {
   readonly code: string;
   readonly reason?: string;
@@ -55,7 +60,7 @@ export interface Refusal {
 
 /**
  * The refusal a thrown value carries: its code's name and message, with the reason of a status the
- * Control API sent; a failure of the call itself, or a status with no reason, has none.
+ * plane sent; a failure of the call itself, or a status with no reason, has none.
  */
 export function refusalOf(error: unknown): Refusal {
   const connectError = ConnectError.from(error);
@@ -67,8 +72,8 @@ export function refusalOf(error: unknown): Refusal {
 }
 
 /**
- * The line for a thrown value: `CODE: REASON: message` for a status the Control API sent, with
- * the reason left out when it carries none, and `CODE: message` for a failure of the call itself.
+ * The line for a thrown value: `CODE: REASON: message` for a status the plane sent, with the
+ * reason left out when it carries none, and `CODE: message` for a failure of the call itself.
  */
 function thrownLine(error: unknown): string {
   const { code, reason: found, message } = refusalOf(error);

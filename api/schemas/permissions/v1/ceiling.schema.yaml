@@ -1,0 +1,86 @@
+# Generated from crates/domain/src/permissions (`cargo xtask schemas --api api`); do not edit.
+$defs:
+  Capability:
+    description: |-
+      A kind of action a pipeline agent may take. The runner maps each one to the harness's
+      tools.
+    oneOf:
+      - const: read
+        description: Read files in the worktree.
+        type: string
+      - const: search
+        description: Search file names and contents.
+        type: string
+      - const: shell
+        description: Run shell commands.
+        type: string
+      - const: edit
+        description: Edit and create files in the repository.
+        type: string
+  Network:
+    additionalProperties: false
+    description: "The network grant: the hosts stages may reach."
+    properties:
+      hosts:
+        default: []
+        description: The host names; none when absent.
+        items:
+          minLength: 1
+          type: string
+        type: array
+    type: object
+  Version:
+    const: 1
+    description: The format version; the only version read is 1.
+$id: "https://github.com/mintswarm/mintswarm/blob/master/api/schemas/permissions/v1/ceiling.schema.yaml"
+$schema: "https://json-schema.org/draft/2020-12/schema"
+additionalProperties: false
+description: |-
+  The project's hard limit on its agents. Every key of the document is optional, and an absent
+  ceiling is open: every capability, no denies, no credential targets and no network.
+properties:
+  capabilities:
+    default:
+      - read
+      - search
+      - shell
+      - edit
+    description: "The capabilities an agent may declare; all four when absent, none when empty."
+    items:
+      $ref: "#/$defs/Capability"
+    type: array
+    uniqueItems: true
+  credentials:
+    default: []
+    description: The credential targets stages may reach; none when absent.
+    items:
+      minLength: 1
+      type: string
+    type: array
+  deny:
+    additionalProperties:
+      items:
+        type: string
+      type: array
+    default: {}
+    description: |-
+      The denies that win over every grant and item rule, per capability: command prefixes for
+      `shell`, path globs relative to the worktree for the others.
+    propertyNames:
+      enum:
+        - read
+        - search
+        - shell
+        - edit
+    type: object
+  network:
+    $ref: "#/$defs/Network"
+    default:
+      hosts: []
+    description: The network grant; no network when absent.
+  version:
+    $ref: "#/$defs/Version"
+    default: 1
+    description: "The format version, `1`."
+title: Ceiling
+type: object

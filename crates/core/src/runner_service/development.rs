@@ -269,9 +269,11 @@ impl Session {
             Body::Goodbye(_) => false,
             Body::CredentialRequest(request) => self.on_credential(&request),
             Body::HeadPushed(pushed) => self.on_head_pushed(pushed),
-            Body::Events(_) | Body::Capabilities(_) | Body::Telemetry(_) | Body::CancelClaim(_) => {
-                true
-            }
+            Body::Events(_)
+            | Body::Capabilities(_)
+            | Body::Telemetry(_)
+            | Body::CancelClaim(_)
+            | Body::PermissionRequest(_) => true,
         }
     }
 

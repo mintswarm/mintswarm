@@ -20,6 +20,10 @@
 //! [`read_load_context`] build the loader's context from a project config or a settings
 //! directory.
 //!
+//! [`parse_stage_definition`] parses a stage definition, `stages/<stage>.md`, into its
+//! [`StageFrontmatter`] and its body, and [`stage_capabilities`] gives the agent capabilities
+//! each stage declares.
+//!
 //! YAML is read natively, with the same result as `yq -p=yaml -o=json .` (yq v4.45.1) gives for
 //! it, and the repository config is then checked as the dogfood floors check it.
 
@@ -38,6 +42,7 @@ mod runner;
 mod schema;
 mod setup;
 mod shlex;
+mod stage_definition;
 mod state;
 mod trust;
 mod yaml;
@@ -47,10 +52,11 @@ use std::fmt;
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
 pub use cla::{Cla, ClaVersion, document_holds_line};
 pub use documents::{
-    AgentBlock, DefinitionsDocument, DesignSettings, GatesSettings, LandingSettings,
-    MappingDocument, PlanSettings, RepositoryComponent, RepositoryDocument, RepositoryGates,
-    RepositoryPipeline, RepositorySettingsDocument, ReviewSettings, SettingsComponent,
-    SettingsContributions, SettingsDocument, SettingsMetrics, SettingsPipeline, TrustDocument,
+    AgentBlock, ArtefactReviewSettings, DefinitionsDocument, DesignSettings, GatesSettings,
+    LandingSettings, MappingDocument, PlanSettings, RepositoryComponent, RepositoryDocument,
+    RepositoryGates, RepositoryPipeline, RepositorySettingsDocument, ReviewSettings,
+    SettingsComponent, SettingsContributions, SettingsDocument, SettingsMetrics, SettingsPipeline,
+    TrustDocument,
 };
 pub use github::{DEFAULT_GIT_HOST, DEFAULT_GITHUB_API, DEFAULT_GITHUB_WEB, GithubSettings};
 pub use homes::{
@@ -84,11 +90,16 @@ pub use runner::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};
 pub use schema::{
     ApprovalKnob, Component, Crates, DEFAULT_DEADMISSION_GRACE, DependencyReview, Formatter,
     GatesSummary, LIB_PACKAGES, Landing, LimitOverrides, Limits, MIN_CONFIDENCE, Mode, PACKAGES,
-    PlanApproval, RepoConfig, RequireHuman, ReviewClear, RunGate, check_ingest, check_landing,
-    check_plan_approval, check_report, check_review, load_repo_config, load_repo_config_with_roles,
+    PlanApproval, RepoConfig, RequireHuman, ReviewCaps, ReviewClear, RunGate, check_ingest,
+    check_landing, check_plan_approval, check_report, check_review, load_repo_config,
+    load_repo_config_with_roles,
 };
 pub use setup::load_project_setup;
 pub use shlex::{SplitError, shlex_split};
+pub use stage_definition::{
+    StageDefinitionError, StageFileError, StageFrontmatter, Tier, parse_stage_definition,
+    stage_capabilities, valid_fragment_name,
+};
 pub use state::{
     AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, DONE, ESCALATED, IMPLEMENTING, IN_REVIEW, NONE,
     PLAN_APPROVED, PLANNING, QUEUED, REQUIRED_OPTIONS, StateEntry, StateOption, StateSection,

@@ -30,8 +30,10 @@
 //!   line, when no bee config loads. They neither judge nor answer a comment created before
 //!   `approvals.since`. [`keeper_tracker`] builds the
 //!   tracker as the keeper: each decision write state-sync makes, the value, its status and the
-//!   blocker note, mints a decision-write token, `issues` and `pull_requests` write and
-//!   `metadata` read, for the project's repository only.
+//!   blocker note, mints the token of [`GitHubTracker::permissions`], the union of the
+//!   permissions of the clients it serves: the decision-write set, `issues` and `pull_requests`
+//!   write and `metadata` read, with `checks` and `statuses` read, for the project's repository
+//!   only.
 //! - [`DeliveryRelay`] is the ingest's hand-off: it only tries to put the delivery on a bounded
 //!   channel, so an append never waits on the queue, still less on an evaluation. Its
 //!   [`RelayDrain`] hands each delivery to the project's [`StateSync::on_delivery`], which plans
@@ -323,7 +325,8 @@ impl GitHubBuilder {
 /// under its loaded `settings`, minting with `tokens` as the keeper `keeper`, and trusting
 /// `keeper` and `peers` as the plane's own logins. Every token is for `repository` only. Its
 /// reads ask for read-only sets, and its decision writes, such as field values, statuses, notes,
-/// records and assignees, for the decision-write set
+/// records and assignees, for [`GitHubTracker::permissions`], the union of the permissions of the
+/// clients that token serves, which holds the decision-write set
 /// ([`mintswarm_github::Permissions::decision_write`]). An approving review asks for
 /// [`mintswarm_github::ReviewWrites::permissions`], a review thread's reply or resolution for
 /// [`GitHubTracker::thread_permissions`], a check run post for

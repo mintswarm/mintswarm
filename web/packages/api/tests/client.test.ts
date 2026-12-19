@@ -45,7 +45,7 @@ describe("createClient", () => {
       .map(({ operationId }) => operationId.replace("ObserveService.", ""))
       .map((name) => `${name.charAt(0).toLowerCase()}${name.slice(1)}`);
 
-    expect(names).toHaveLength(9);
+    expect(names).toHaveLength(12);
     expect(Object.keys(createClient({ baseUrl })).sort()).toEqual(names.sort());
   });
 

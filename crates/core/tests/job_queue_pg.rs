@@ -1,7 +1,8 @@
 //! The job queue in Postgres: the migration's tables, and `PgJobQueue`'s primitives against a
 //! real database: successors written by `complete`, blocking by failed and cancelled jobs,
 //! cycles, fences, work items deleted with their last job, the attempt log, the one clock and
-//! refused jobs.
+//! refused jobs. The revision facts' migration is refused on a database that has its table
+//! already, and the operator's undo file makes it apply there.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -11,20 +12,20 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_core::migrations;
-use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
+use mintswarm_core::migrations::{self, ApplyError};
+use mintswarm_core::queue::{JobReads, JobSelect, PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::queue::{Retries, RetryDecision};
-use mintswarm_domain::records::Mode;
+use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
 use mintswarm_proto::job::counters::{Facts, ItemCounters, JobCounters, WorkItem};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::{EscalationPayload, PlanInput, plan};
 use mintswarm_proto::job::queue::{
-    AssignSettings, AttemptFailure, Carry, Coalesced, Edge, EdgeEnd, Expiry, Fenced, Holder,
-    JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, RetrySettings,
-    ServiceScope, Successors, TakeFilter, Taken,
+    AssignSettings, AttemptFailure, Carry, Coalesced, Completed, Edge, EdgeEnd, Expiry, Fenced,
+    Holder, JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem,
+    RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1;
@@ -294,14 +295,16 @@ async fn complete_swaps_the_job_for_its_successors() {
                 repeat_after: None,
                 carry: None,
             },
+            None,
         )
         .await
         .unwrap();
-    let Fenced::Accepted(successors) = accepted else {
+    let Fenced::Accepted(completed) = accepted else {
         panic!("the fence matched");
     };
-    assert_eq!(successors.len(), 1);
-    let s = successors[0].clone();
+    assert!(completed.continued.is_empty());
+    assert_eq!(completed.successors.len(), 1);
+    let s = completed.successors[0].clone();
     assert_eq!(job_count(&admin, &a).await, 0);
     assert_eq!(
         count(
@@ -335,10 +338,11 @@ async fn complete_swaps_the_job_for_its_successors() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors::default(),
+            None,
         )
         .await
         .unwrap();
-    assert_eq!(accepted, Fenced::Accepted(Vec::new()));
+    assert_eq!(accepted, Fenced::Accepted(Completed::default()));
     assert!(
         open_since(&admin, &r).await > before,
         "R joined the open list again"
@@ -370,6 +374,7 @@ async fn complete_with_a_cycle_in_its_successors_changes_nothing() {
                 repeat_after: None,
                 carry: None,
             },
+            None,
         )
         .await;
     assert!(
@@ -618,6 +623,7 @@ async fn last_job_takes_its_work_item() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors::default(),
+            None,
         )
         .await
         .unwrap();
@@ -699,6 +705,7 @@ async fn complete_rolls_back_as_one_transaction() {
                 repeat_after: None,
                 carry: None,
             },
+            None,
         )
         .await;
     assert!(
@@ -771,6 +778,7 @@ async fn each_ended_attempt_logs_one_row() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             json!({"tokens": 1}),
             Successors::default(),
+            None,
         )
         .await
         .unwrap();
@@ -793,6 +801,7 @@ async fn each_ended_attempt_logs_one_row() {
                 LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                 Value::Null,
                 Successors::default(),
+                None,
             )
             .await
             .unwrap(),
@@ -945,6 +954,264 @@ async fn every_kind_round_trips_through_an_insert_and_a_take() {
         }
         assert_eq!(taken.job.payload, json!({"n": index + 1}));
     }
+}
+
+#[tokio::test]
+async fn call_kinds_keep_the_executor_they_are_given() {
+    let (_db, queue, _admin) = setup().await;
+    let calls = [
+        (Kind::Job(JobKind::AgentCall), Executor::Runner),
+        (Kind::Job(JobKind::CommandCall), Executor::Runner),
+        (Kind::Job(JobKind::BuiltinCall), Executor::Plane),
+        (Kind::Job(JobKind::BuiltinCall), Executor::Runner),
+        (Kind::Job(JobKind::BuiltinCall), Executor::External),
+        (
+            Kind::Interaction(InteractionKind::HumanCall),
+            Executor::Interactive,
+        ),
+    ];
+    let jobs = calls
+        .iter()
+        .zip(1..)
+        .map(|((kind, executor), issue)| NewJob {
+            kind: *kind,
+            executor: *executor,
+            ..plane_job(issue, JobKind::Implement)
+        })
+        .collect();
+    let inserted = queue.insert(jobs, vec![]).await.unwrap();
+    let mut expected: Vec<(i64, Kind, Executor)> = inserted
+        .iter()
+        .zip(calls)
+        .map(|(id, (kind, executor))| (key(id), kind, executor))
+        .collect();
+
+    for &(id, kind, executor) in &expected {
+        let read = queue.jobs(&JobSelect::One(id)).await.unwrap();
+        let [row] = read.rows.as_slice() else {
+            panic!("one {kind} job: {read:?}");
+        };
+        assert_eq!((row.job.kind, row.job.executor), (kind, executor));
+    }
+    let project = JobSelect::Project(ProjectId(PROJECT.into()));
+    let mut listed: Vec<(i64, Kind, Executor)> = queue
+        .jobs(&project)
+        .await
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| (key(&row.job.id), row.job.kind, row.job.executor))
+        .collect();
+    listed.sort_by_key(|(id, ..)| *id);
+    expected.sort_by_key(|(id, ..)| *id);
+    assert_eq!(listed, expected);
+}
+
+/// An interactive job of `kind` on the work item of issue `issue`.
+fn interaction_job(issue: u64, kind: InteractionKind) -> NewJob {
+    NewJob {
+        kind: Kind::Interaction(kind),
+        executor: Executor::Interactive,
+        ..plane_job(issue, JobKind::Implement)
+    }
+}
+
+/// The interaction jobs of project [`PROJECT`] and another project `q`, keyed by name: open
+/// ones of each kind, one blocked by a runner job, one held, a runner job, and one of `q`.
+async fn interaction_jobs(queue: &PgJobQueue, admin: &Client) -> BTreeMap<&'static str, JobId> {
+    let jobs = vec![
+        interaction_job(1, InteractionKind::Assumption),
+        interaction_job(2, InteractionKind::ReviewRequest),
+        interaction_job(3, InteractionKind::Assumption),
+        NewJob {
+            executor: Executor::Runner,
+            ..plane_job(3, JobKind::Implement)
+        },
+        interaction_job(4, InteractionKind::Assumption),
+        interaction_job(5, InteractionKind::Answer),
+        interaction_job(6, InteractionKind::Capacity),
+        NewJob {
+            executor: Executor::Runner,
+            ..plane_job(7, JobKind::Implement)
+        },
+    ];
+    let blocked = NewEdge {
+        blocked: EdgeEnd::New(2),
+        blocker: EdgeEnd::New(3),
+        reason: BlockReason::BlockedBy,
+    };
+    let inserted = queue
+        .insert(jobs, vec![blocked])
+        .await
+        .expect("the test database answers");
+    let names = [
+        "assumption",
+        "review_request",
+        "blocked_assumption",
+        "blocker",
+        "held_assumption",
+        "answer",
+        "capacity",
+        "runner",
+    ];
+    let mut by_name: BTreeMap<&'static str, JobId> = names.into_iter().zip(inserted).collect();
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_CANCELLED' WHERE id = $1",
+            &[&key(&by_name["held_assumption"])],
+        )
+        .await
+        .expect("the test database answers");
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ('q', 'q', 1, 1)",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    let mut other = interaction_job(1, InteractionKind::Assumption);
+    other.scope = NewJobScope::Item(NewWorkItem {
+        project: ProjectId("q".into()),
+        issue: IssueNumber(1),
+        kind: WorkItemKind::Implementation,
+        parent: None,
+    });
+    let [other_id] = queue
+        .insert(vec![other], vec![])
+        .await
+        .expect("the test database answers")
+        .try_into()
+        .expect("one job is inserted");
+    by_name.insert("other_project", other_id);
+    by_name
+}
+
+/// The listed jobs as (id, kind, executor, blocked), in order of id.
+fn listed_interactions(
+    listed: &mintswarm_core::queue::ListedJobs,
+) -> Vec<(i64, Kind, Executor, bool)> {
+    let mut rows: Vec<_> = listed
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                key(&row.job.id),
+                row.job.kind,
+                row.job.executor,
+                row.blocked(),
+            )
+        })
+        .collect();
+    rows.sort_by_key(|(id, ..)| *id);
+    rows
+}
+
+#[tokio::test]
+async fn interaction_listing_by_kind_returns_the_open_interactive_jobs_of_that_kind() {
+    let (_db, queue, admin) = setup().await;
+    let jobs = interaction_jobs(&queue, &admin).await;
+    let project = ProjectId(PROJECT.into());
+    let assumption = Kind::Interaction(InteractionKind::Assumption);
+    let review_request = Kind::Interaction(InteractionKind::ReviewRequest);
+
+    let listed = queue
+        .interaction_jobs(&project, Some(InteractionKind::Assumption))
+        .await
+        .unwrap();
+    assert!(listed.known);
+    let mut expected = vec![
+        (
+            key(&jobs["assumption"]),
+            assumption,
+            Executor::Interactive,
+            false,
+        ),
+        (
+            key(&jobs["blocked_assumption"]),
+            assumption,
+            Executor::Interactive,
+            true,
+        ),
+    ];
+    expected.sort_by_key(|(id, ..)| *id);
+    assert_eq!(listed_interactions(&listed), expected);
+    let blocked = listed
+        .rows
+        .iter()
+        .find(|row| row.job.id == jobs["blocked_assumption"])
+        .unwrap();
+    assert_eq!(blocked.blocked_by, vec![jobs["blocker"].clone()]);
+
+    let listed = queue
+        .interaction_jobs(&project, Some(InteractionKind::ReviewRequest))
+        .await
+        .unwrap();
+    assert_eq!(
+        listed_interactions(&listed),
+        vec![(
+            key(&jobs["review_request"]),
+            review_request,
+            Executor::Interactive,
+            false
+        )]
+    );
+
+    let other = queue
+        .interaction_jobs(&ProjectId("q".into()), Some(InteractionKind::Assumption))
+        .await
+        .unwrap();
+    assert_eq!(
+        listed_interactions(&other),
+        vec![(
+            key(&jobs["other_project"]),
+            assumption,
+            Executor::Interactive,
+            false
+        )]
+    );
+
+    let unknown = queue
+        .interaction_jobs(&ProjectId("unknown".into()), None)
+        .await
+        .unwrap();
+    assert!(!unknown.known);
+    assert!(unknown.rows.is_empty());
+    assert!(matches!(
+        queue
+            .interaction_jobs(&project, Some(InteractionKind::Unspecified))
+            .await,
+        Err(PgJobQueueError::OutOfRange(_))
+    ));
+}
+
+#[tokio::test]
+async fn interaction_listing_without_a_kind_returns_every_kind_capacity_included() {
+    let (_db, queue, admin) = setup().await;
+    let jobs = interaction_jobs(&queue, &admin).await;
+    let listed = queue
+        .interaction_jobs(&ProjectId(PROJECT.into()), None)
+        .await
+        .unwrap();
+    let mut expected: Vec<(i64, Kind, Executor, bool)> = [
+        ("assumption", InteractionKind::Assumption, false),
+        ("review_request", InteractionKind::ReviewRequest, false),
+        ("blocked_assumption", InteractionKind::Assumption, true),
+        ("answer", InteractionKind::Answer, false),
+        ("capacity", InteractionKind::Capacity, false),
+    ]
+    .into_iter()
+    .map(|(name, kind, blocked)| {
+        (
+            key(&jobs[name]),
+            Kind::Interaction(kind),
+            Executor::Interactive,
+            blocked,
+        )
+    })
+    .collect();
+    expected.sort_by_key(|(id, ..)| *id);
+    assert_eq!(listed_interactions(&listed), expected);
 }
 
 #[tokio::test]
@@ -1219,17 +1486,17 @@ async fn coalesce_onto_a_leased_job_sets_rerun_and_completion_reopens_it_once() 
 
     let done = LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded);
     let first = queue
-        .complete(taken.fence, done, Value::Null, Successors::default())
+        .complete(taken.fence, done, Value::Null, Successors::default(), None)
         .await
         .unwrap();
-    assert_eq!(first, Fenced::Accepted(vec![]));
+    assert_eq!(first, Fenced::Accepted(Completed::default()));
     assert_eq!(status(&admin, &id).await, JobStatus::Open.as_str_name());
     assert!(!payload(&admin, &id).await.1);
 
     let again = take(&queue, 1, LEASE).await.remove(0);
     assert_eq!(again.job.id, id);
     queue
-        .complete(again.fence, done, Value::Null, Successors::default())
+        .complete(again.fence, done, Value::Null, Successors::default(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1346,6 +1613,7 @@ async fn repeat_after_reopens_the_job_with_a_delayed_not_before() {
                 repeat_after: Some(repeat),
                 ..Successors::default()
             },
+            None,
         )
         .await
         .unwrap();
@@ -1580,6 +1848,7 @@ async fn a_plane_wide_job_has_no_project_and_logs_its_attempt_without_one() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1817,6 +2086,7 @@ async fn a_carried_rerun_keeps_the_base_and_the_new_keys() {
                 }),
                 ..Successors::default()
             },
+            None,
         )
         .await
         .unwrap();
@@ -1858,6 +2128,7 @@ async fn a_carried_repeat_with_no_change_leaves_exactly_the_base() {
                 }),
                 ..Successors::default()
             },
+            None,
         )
         .await
         .unwrap();
@@ -1885,6 +2156,7 @@ async fn a_carried_repeat_with_no_change_leaves_exactly_the_base() {
                 }),
                 ..Successors::default()
             },
+            None,
         )
         .await
         .unwrap();
@@ -1929,6 +2201,7 @@ async fn a_carried_repeat_keeps_a_key_changed_during_the_attempt() {
                 }),
                 ..Successors::default()
             },
+            None,
         )
         .await
         .unwrap();
@@ -1998,6 +2271,7 @@ async fn a_live_edge_end_on_a_deleted_job_is_skipped() {
             LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors::default(),
+            None,
         )
         .await
         .unwrap();
@@ -2218,6 +2492,36 @@ const PULL_HEAD_SHAPES_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261214210251_pull_head_shapes.up.sql");
 const PULL_HEAD_SHAPES_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261214210251_pull_head_shapes.down.sql");
+/// The migration that adds the pipeline engine's state tables.
+const PIPELINE_RUNS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261215093645_pipeline_runs.up.sql");
+const PIPELINE_RUNS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261215093645_pipeline_runs.down.sql");
+
+/// The migration that adds the facts of a revision to `run_revisions`.
+const REVISION_FACTS: &str = "20261216152253_run_revision_facts";
+const REVISION_FACTS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216152253_run_revision_facts.up.sql");
+const REVISION_FACTS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216152253_run_revision_facts.down.sql");
+
+/// The migration that adds `run_results` and the columns that tell apart the calls of one call
+/// site.
+const RUN_TABLES: &str = "20261218094106_run_tables";
+const RUN_TABLES_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261218094106_run_tables.up.sql");
+const RUN_TABLES_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261218094106_run_tables.down.sql");
+
+/// The file an operator runs to undo [`PIPELINE_RUNS_UP`], as `docs/architecture/job-queue.md`
+/// says.
+const UNDO_PIPELINE_RUNS: &str = include_str!("../operations/undo_pipeline_runs.sql");
+
+/// The migration that adds the job-log follower's checkpoint and the attempt log's job index.
+const JOB_LOG_FOLLOWER_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216104722_job_log_follower.up.sql");
+const JOB_LOG_FOLLOWER_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216104722_job_log_follower.down.sql");
 
 /// The migration that admits the priority read among the service kinds of `jobs_service_kind`
 /// and lets `priority_from` name the issue a raised level came from.
@@ -2225,6 +2529,17 @@ const PRIORITY_READS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261213020659_priority_reads.up.sql");
 const PRIORITY_READS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261213020659_priority_reads.down.sql");
+const ACCOUNT_NICKNAME_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261216115108_runner_account_nickname.up.sql"
+);
+const ACCOUNT_NICKNAME_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261216115108_runner_account_nickname.down.sql"
+);
+/// The migration that adds the ticket drafts.
+const TICKET_DRAFTS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216201304_ticket_drafts.up.sql");
+const TICKET_DRAFTS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261216201304_ticket_drafts.down.sql");
 
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
@@ -2321,6 +2636,37 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, RUN_TABLES_DOWN, "the run tables' down migration").await;
+    run_migration(
+        &admin,
+        TICKET_DRAFTS_DOWN,
+        "the ticket drafts' down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        REVISION_FACTS_DOWN,
+        "the revision facts' down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        ACCOUNT_NICKNAME_DOWN,
+        "the account nickname's down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        JOB_LOG_FOLLOWER_DOWN,
+        "the job-log follower's down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        PIPELINE_RUNS_DOWN,
+        "the pipeline runs' down migration",
+    )
+    .await;
     run_migration(
         &admin,
         PULL_HEAD_SHAPES_DOWN,
@@ -2487,8 +2833,557 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the pull head shapes' up migration",
     )
     .await;
+    run_migration(&admin, PIPELINE_RUNS_UP, "the pipeline runs' up migration").await;
+    run_migration(
+        &admin,
+        JOB_LOG_FOLLOWER_UP,
+        "the job-log follower's up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        ACCOUNT_NICKNAME_UP,
+        "the account nickname's up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        REVISION_FACTS_UP,
+        "the revision facts' up migration",
+    )
+    .await;
+    run_migration(&admin, TICKET_DRAFTS_UP, "the ticket drafts' up migration").await;
+    run_migration(&admin, RUN_TABLES_UP, "the run tables' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
+}
+
+/// The tables the undo file drops.
+const ENGINE_TABLES: [&str; 9] = [
+    "pipeline_runs",
+    "run_frames",
+    "frame_counters",
+    "run_revisions",
+    "run_results",
+    "run_resources",
+    "run_limits",
+    "work_item_owner",
+    "pending_events",
+];
+
+/// Every row of every table of `mintswarm` but the engine's nine, each as its table's name and
+/// its JSON, sorted.
+async fn other_rows(admin: &Client) -> Vec<String> {
+    let tables = admin
+        .query(
+            "SELECT relname::text FROM pg_class \
+             WHERE relnamespace = 'mintswarm'::regnamespace AND relkind = 'r'",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    let mut rows = Vec::new();
+    for table in tables.iter().map(|row| row.get::<_, String>(0)) {
+        if ENGINE_TABLES.contains(&table.as_str()) {
+            continue;
+        }
+        let read = format!("SELECT row_to_json(t)::text FROM mintswarm.{table} t");
+        for row in admin
+            .query(&read, &[])
+            .await
+            .expect("the test database answers")
+        {
+            rows.push(format!("{table} {}", row.get::<_, String>(0)));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// The ledger's rows, each as its version and its JSON, the time it was applied included, by
+/// version.
+async fn ledger(admin: &Client) -> Vec<(String, String)> {
+    admin
+        .query(
+            "SELECT version, row_to_json(l)::text FROM mintswarm_migrations.ledger l \
+             ORDER BY version",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+/// A database as the version before the migration with file stem `stem` left it, with a row in
+/// several tables that are not the engine's.
+async fn migrated_before(stem: &str) -> (TestDatabase, Client) {
+    let (db, _) = pg::migrated_database(&tree_before(stem))
+        .await
+        .unwrap_or_else(|error| panic!("the test database is migrated up to {stem}: {error:?}"));
+    let admin = admin(&db).await;
+    admin
+        .batch_execute(
+            "INSERT INTO mintswarm.projects (project_id, name, weight, row_version) \
+             VALUES ('p', 'p', 1, 1); \
+             INSERT INTO mintswarm.priority_share (project_id, level) VALUES ('p', 'high'); \
+             INSERT INTO mintswarm.runners (runner_id, state, project_id, public_key) \
+             VALUES ('r', 'online', 'p', decode(repeat('ab', 32), 'hex')); \
+             INSERT INTO mintswarm.job_log (item_seq, runner_id, kind) \
+             VALUES (gen_random_uuid(), 'r', 'runner event')",
+        )
+        .await
+        .expect("the rows are stored");
+    insert_priority_row(&admin, 1, None, None, 1, None)
+        .await
+        .expect("a work item and its job are stored");
+    (db, admin)
+}
+
+/// A run in `pipeline_runs`.
+const ENGINE_RUN: &str = "INSERT INTO mintswarm.pipeline_runs \
+     (run_id, project_id, issue, pipeline, definitions_digest, program_sha256, trigger_kind, \
+     trigger_subject, status, admitted_at) \
+     VALUES (gen_random_uuid(), 'p', 1, 'implement', repeat('1', 64), repeat('2', 64), 'issue', \
+     '{}', 'active', now())";
+
+/// Runs the undo file as `psql` does, and gives the message it stops with, if any. `psql` ends its
+/// session then, which rolls back the open transaction.
+async fn undo(admin: &Client) -> Result<(), String> {
+    let Err(error) = admin.batch_execute(UNDO_PIPELINE_RUNS).await else {
+        return Ok(());
+    };
+    admin
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the transaction rolls back");
+    let error = error.as_db_error().expect("the database refuses");
+    assert_eq!(error.code(), &SqlState::RAISE_EXCEPTION, "{error:?}");
+    Err(error.message().to_owned())
+}
+
+/// The down file gives the tree before the migration back, and the up file the tree that ends
+/// with it. Both run on that tree, so the migrations after it take no part.
+#[tokio::test]
+async fn the_revision_facts_migration_reverts_to_the_tree_before_it() {
+    let (_before_db, before) = migrated_before(REVISION_FACTS).await;
+    let (db, _) = pg::migrated_database(&tree_through(REVISION_FACTS))
+        .await
+        .expect("the test database is migrated through the revision facts");
+    let admin = admin(&db).await;
+    let full = catalog_by_name(&admin).await;
+    for _ in 0..2 {
+        run_migration(
+            &admin,
+            REVISION_FACTS_DOWN,
+            "the revision facts' down migration",
+        )
+        .await;
+        assert_eq!(
+            catalog_by_name(&admin).await,
+            catalog_by_name(&before).await
+        );
+        run_migration(
+            &admin,
+            REVISION_FACTS_UP,
+            "the revision facts' up migration",
+        )
+        .await;
+        assert_eq!(catalog_by_name(&admin).await, full);
+    }
+}
+
+#[tokio::test]
+async fn the_narrowing_rule_refuses_the_revision_facts_where_the_table_exists() {
+    let (db, admin) = migrated_before(REVISION_FACTS).await;
+    admin
+        .batch_execute(&format!(
+            "{ENGINE_RUN}; \
+             INSERT INTO mintswarm.run_frames \
+             (frame_id, run_id, call_path, position, pass, status) \
+             SELECT gen_random_uuid(), run_id, 'root', 0, 1, 'active' \
+             FROM mintswarm.pipeline_runs; \
+             INSERT INTO mintswarm.run_revisions \
+             (run_id, frame_id, call_path, output, pass, kind, sha256, validity, recorded_at) \
+             SELECT run_id, frame_id, 'root/1', 'out', 1, 'plan', repeat('3', 64), 'valid', now() \
+             FROM mintswarm.run_frames"
+        ))
+        .await
+        .expect("a revision is stored");
+    let revisions = async || -> Vec<String> {
+        admin
+            .query(
+                "SELECT row_to_json(v)::text FROM mintswarm.run_revisions v",
+                &[],
+            )
+            .await
+            .expect("the test database answers")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    };
+    let before = (
+        catalog(&admin).await,
+        ledger(&admin).await,
+        revisions().await,
+        other_rows(&admin).await,
+    );
+    assert_eq!(before.2.len(), 1);
+
+    // In the tree that ends with the facts every refusal is theirs. The rule may refuse a later
+    // migration of the embedded tree too.
+    let through = tree_through(REVISION_FACTS);
+    for (tree, only) in [(&through[..], true), (migrations::embedded(), false)] {
+        let refused = migrations::apply(db.config(), tree).await;
+        let Err(ApplyError::Narrowing { refusals }) = refused else {
+            panic!("the narrowing rule refuses the migration, not {refused:?}");
+        };
+        let theirs = refusals
+            .iter()
+            .filter(|refusal| refusal.to_string().contains(REVISION_FACTS))
+            .count();
+        assert!(theirs > 0, "{refusals:?}");
+        assert!(!only || theirs == refusals.len(), "{refusals:?}");
+        let after = (
+            catalog(&admin).await,
+            ledger(&admin).await,
+            revisions().await,
+            other_rows(&admin).await,
+        );
+        assert_eq!(after, before);
+    }
+}
+
+/// The down file of the run tables gives the tree before them back, and the up file the tree that
+/// ends with them.
+#[tokio::test]
+async fn the_run_tables_migration_reverts_to_the_tree_before_it() {
+    let (_before_db, before) = migrated_before(RUN_TABLES).await;
+    let (db, _) = pg::migrated_database(&tree_through(RUN_TABLES))
+        .await
+        .expect("the test database is migrated through the run tables");
+    let admin = admin(&db).await;
+    let full = catalog_by_name(&admin).await;
+    for _ in 0..2 {
+        run_migration(&admin, RUN_TABLES_DOWN, "the run tables' down migration").await;
+        assert_eq!(
+            catalog_by_name(&admin).await,
+            catalog_by_name(&before).await
+        );
+        run_migration(&admin, RUN_TABLES_UP, "the run tables' up migration").await;
+        assert_eq!(catalog_by_name(&admin).await, full);
+    }
+}
+
+#[tokio::test]
+async fn the_narrowing_rule_refuses_the_run_tables_where_the_table_exists() {
+    let (db, admin) = migrated_before(RUN_TABLES).await;
+    admin
+        .batch_execute(&format!(
+            "{ENGINE_RUN}; \
+             INSERT INTO mintswarm.run_frames \
+             (frame_id, run_id, call_path, position, pass, status) \
+             SELECT gen_random_uuid(), run_id, 'root', 0, 1, 'active' \
+             FROM mintswarm.pipeline_runs; \
+             INSERT INTO mintswarm.run_revisions \
+             (run_id, frame_id, call_path, output, pass, kind, sha256, validity, recorded_at, \
+             revision_id) \
+             SELECT run_id, frame_id, 'root/1', 'out', 1, 'plan', repeat('3', 64), 'valid', now(), \
+             gen_random_uuid() FROM mintswarm.run_frames"
+        ))
+        .await
+        .expect("a revision is stored");
+    let revisions = async || -> Vec<String> {
+        admin
+            .query(
+                "SELECT row_to_json(v)::text FROM mintswarm.run_revisions v",
+                &[],
+            )
+            .await
+            .expect("the test database answers")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    };
+    let before = (
+        catalog(&admin).await,
+        ledger(&admin).await,
+        revisions().await,
+        other_rows(&admin).await,
+    );
+    assert_eq!(before.2.len(), 1);
+
+    // In the tree that ends with the run tables every refusal is theirs.
+    let through = tree_through(RUN_TABLES);
+    for (tree, only) in [(&through[..], true), (migrations::embedded(), false)] {
+        let refused = migrations::apply(db.config(), tree).await;
+        let Err(ApplyError::Narrowing { refusals }) = refused else {
+            panic!("the narrowing rule refuses the migration, not {refused:?}");
+        };
+        let theirs = refusals
+            .iter()
+            .filter(|refusal| refusal.to_string().contains(RUN_TABLES))
+            .count();
+        assert!(theirs > 0, "{refusals:?}");
+        assert!(!only || theirs == refusals.len(), "{refusals:?}");
+        let after = (
+            catalog(&admin).await,
+            ledger(&admin).await,
+            revisions().await,
+            other_rows(&admin).await,
+        );
+        assert_eq!(after, before);
+    }
+}
+
+/// The migrations the undo file undoes, by version. A later migration over the engine's tables
+/// adds its version here, as the undo file's comment says it does there.
+const UNDONE: [&str; 3] = ["20261215093645", "20261216152253", "20261218094106"];
+
+/// One undo step on a database as `migrated_before` gives it, or as an earlier step left it, and
+/// the run that applies `tree` after it. The undo step removes the engine's tables and the undone
+/// migrations' ledger rows alone, and leaves the queue not ready, since the review log's facts
+/// are gone. The run then applies every migration of `tree` that the ledger does not hold, and
+/// gives the catalogue `full`. Returns the applied versions.
+///
+/// The rows of the other tables are compared after the undo step, and after the run when it
+/// applied the undone migrations alone: a later migration may write to those tables itself.
+async fn undo_and_apply(
+    db: &TestDatabase,
+    admin: &Client,
+    tree: &[(&str, &[u8])],
+    full: &[String],
+) -> Vec<String> {
+    let rows = other_rows(admin).await;
+    let mut others = ledger(admin).await;
+    others.retain(|(version, _)| !UNDONE.contains(&version.as_str()));
+
+    assert_eq!(undo(admin).await, Ok(()));
+    assert_eq!(ledger(admin).await, others);
+    assert_eq!(other_rows(admin).await, rows);
+    assert!(
+        matches!(
+            PgJobQueue::new(pool_on(db)).schema_ready().await,
+            Err(PgJobQueueError::NotMigrated)
+        ),
+        "the queue waits for the facts' migration"
+    );
+
+    // Run again, it says that there is nothing to undo and changes nothing.
+    let after = catalog(admin).await;
+    let refused = undo(admin).await.expect_err("nothing is left to undo");
+    assert!(refused.starts_with("nothing to undo"), "{refused}");
+    assert_eq!(catalog(admin).await, after);
+    assert_eq!(ledger(admin).await, others);
+
+    let mut pending: Vec<&str> = tree
+        .iter()
+        .filter(|(path, _)| path.ends_with(".up.sql"))
+        .map(|(path, _)| version_of_file(path))
+        .filter(|version| !others.iter().any(|(known, _)| known == version))
+        .collect();
+    pending.sort_unstable();
+    let outcome = migrations::apply(db.config(), tree)
+        .await
+        .expect("the tree applies after the undo step");
+    let applied: Vec<String> = outcome.applied.into_iter().map(|a| a.version).collect();
+    assert_eq!(applied, pending);
+    assert_eq!(catalog(admin).await, full);
+    let mut kept = ledger(admin).await;
+    kept.retain(|(version, _)| !applied.contains(version));
+    assert_eq!(kept, others);
+    if applied == UNDONE {
+        assert_eq!(other_rows(admin).await, rows);
+    }
+    applied
+}
+
+/// The catalogue of a new database that `tree` was applied to.
+async fn fresh_catalog(tree: &[(&str, &[u8])]) -> Vec<String> {
+    let (db, _) = pg::migrated_database(tree)
+        .await
+        .expect("the test database is migrated");
+    catalog(&admin(&db).await).await
+}
+
+#[tokio::test]
+async fn after_the_undo_step_the_tree_applies_and_every_other_row_is_still_there() {
+    assert!(
+        UNDO_PIPELINE_RUNS.contains(PIPELINE_RUNS_DOWN),
+        "the undo file drops what the migration's down file drops"
+    );
+
+    // The tree that ends with the run tables, on a database that has the facts: the undone
+    // migrations alone are applied, so every row of the other tables is compared after the run,
+    // whatever the later migrations do.
+    let through = tree_through(RUN_TABLES);
+    let full = fresh_catalog(&through).await;
+    let (db, database) = migrated_before(RUN_TABLES).await;
+    let rows = other_rows(&database).await;
+    for table in ["projects", "runners", "job_log", "work_items", "jobs"] {
+        assert!(
+            rows.iter().any(|row| row.starts_with(&format!("{table} "))),
+            "{table} holds a row"
+        );
+    }
+    let applied = undo_and_apply(&db, &database, &through, &full).await;
+    assert_eq!(applied, UNDONE);
+
+    // The embedded tree. The first time the undo step undoes the one migration, and the run
+    // applies the later migrations too; the second time it undoes the facts' and the run tables'
+    // migrations as well, `run_results` among the tables, and the run applies the undone ones
+    // alone. The database starts without the facts, so the queue is not ready before the first
+    // step, and it is ready after each run.
+    let tree = migrations::embedded();
+    let full = fresh_catalog(tree).await;
+    let (db, database) = migrated_before(REVISION_FACTS).await;
+    let queue = PgJobQueue::new(pool_on(&db));
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    let first = undo_and_apply(&db, &database, tree, &full).await;
+    for version in UNDONE {
+        assert!(first.iter().any(|applied| applied == version), "{first:?}");
+    }
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready after the first run");
+    let second = undo_and_apply(&db, &database, tree, &full).await;
+    assert_eq!(second, UNDONE);
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready after the second run");
+}
+
+#[tokio::test]
+async fn the_undo_step_refuses_while_an_engine_table_holds_a_row() {
+    let (_db, admin) = migrated_before(REVISION_FACTS).await;
+    let before = (catalog(&admin).await, ledger(&admin).await);
+    // The other three tables cannot hold a row without one in `pipeline_runs`.
+    for (table, insert) in [
+        ("pipeline_runs", ENGINE_RUN),
+        (
+            "run_resources",
+            "INSERT INTO mintswarm.run_resources \
+             (resource_id, project_id, issue, run_id, effect, resource, owner_kind, created_at) \
+             VALUES (gen_random_uuid(), 'p', 1, gen_random_uuid(), 'label', '{}', 'work_item', \
+             now())",
+        ),
+        (
+            "run_limits",
+            "INSERT INTO mintswarm.run_limits VALUES ('p', 'pr', 12, 'recovery', 1)",
+        ),
+        (
+            "work_item_owner",
+            "INSERT INTO mintswarm.work_item_owner \
+             VALUES ('p', 'work_item', 1, '', NULL, 1, now())",
+        ),
+        (
+            "pending_events",
+            "INSERT INTO mintswarm.pending_events \
+             VALUES (gen_random_uuid(), 'p', 'work_item', 1, '', 'comment', 'comment', '{}', \
+             now())",
+        ),
+    ] {
+        admin
+            .batch_execute(insert)
+            .await
+            .unwrap_or_else(|error| panic!("{table} takes a row: {error:?}"));
+        let refused = undo(&admin).await.expect_err(table);
+        assert!(refused.contains("holds a row"), "{table}: {refused}");
+        assert_eq!(
+            (catalog(&admin).await, ledger(&admin).await),
+            before,
+            "{table}"
+        );
+        let deleted = admin
+            .execute(&format!("DELETE FROM mintswarm.{table}"), &[])
+            .await
+            .expect("the test database answers");
+        assert_eq!(deleted, 1, "{table} still holds its row");
+    }
+    assert_eq!(
+        undo(&admin).await,
+        Ok(()),
+        "it runs once every one is empty"
+    );
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_job_log_follower_table() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        JOB_LOG_FOLLOWER_DOWN,
+        "the job-log follower's down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        JOB_LOG_FOLLOWER_UP,
+        "the job-log follower's up migration",
+    )
+    .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_ticket_drafts_table() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        TICKET_DRAFTS_DOWN,
+        "the ticket drafts' down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, TICKET_DRAFTS_UP, "the ticket drafts' up migration").await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_revision_facts() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        REVISION_FACTS_DOWN,
+        "the revision facts' down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        REVISION_FACTS_UP,
+        "the revision facts' up migration",
+    )
+    .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
 }
 
 #[tokio::test]
@@ -3433,12 +4328,34 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                           attempt, lease_epoch, executor, started_at, ended_at, outcome) \
                           VALUES ($1, $2, 1, $3, 'a', 1, 'plane:x', now(), now(), \
                           'ATTEMPT_OUTCOME_KIND_SUCCEEDED') RETURNING id";
-    // `reconcile_pull` and `priority_read` postdate the job kind names migration, which has no
-    // old name for them.
+    // The job kinds `reconcile_pull`, `priority_read`, `agent_call`, `command_call` and
+    // `builtin_call` and the interaction kinds `permission`, `human_call`, `assumption` and
+    // `review_request` postdate the job kind names migration, which has no old name for them.
     let kinds: Vec<Kind> = specified::<JobKind>()
-        .filter(|kind| !matches!(kind, JobKind::ReconcilePull | JobKind::PriorityRead))
+        .filter(|kind| {
+            !matches!(
+                kind,
+                JobKind::ReconcilePull
+                    | JobKind::PriorityRead
+                    | JobKind::AgentCall
+                    | JobKind::CommandCall
+                    | JobKind::BuiltinCall
+            )
+        })
         .map(Kind::Job)
-        .chain(specified::<InteractionKind>().map(Kind::Interaction))
+        .chain(
+            specified::<InteractionKind>()
+                .filter(|kind| {
+                    !matches!(
+                        kind,
+                        InteractionKind::Permission
+                            | InteractionKind::HumanCall
+                            | InteractionKind::Assumption
+                            | InteractionKind::ReviewRequest
+                    )
+                })
+                .map(Kind::Interaction),
+        )
         .collect();
     let mut jobs = Vec::new();
     let mut attempts = Vec::new();
@@ -3597,7 +4514,13 @@ fn planned_assign(reason: AssignReason) -> Value {
         ),
     };
     // Every flag is false, so the plan decision is human; the release has external steps.
-    let mut facts = Facts::new(3, Mode::Shadow, Mode::Shadow);
+    let review_caps = ReviewCaps {
+        plan: 3,
+        design: 3,
+        decomposition: 3,
+        code: 3,
+    };
+    let mut facts = Facts::new(review_caps, ReviewClear::Major, Mode::Shadow, Mode::Shadow);
     facts.external_steps = reason == AssignReason::ExternalSteps;
     let planned = plan(&PlanInput {
         kind: Kind::Job(kind),
@@ -4196,4 +5119,52 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
             .get(0);
         assert_eq!(runners, 0, "the up migration empties runners");
     }
+}
+
+/// The account nickname's migration on its own: the queue's schema is not ready without the
+/// column, and the column refuses empty text, so "no nickname" is stored one way only.
+#[tokio::test]
+async fn the_account_nickname_migration_reverts_and_applies_again() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    let project = ProjectId(PROJECT.into());
+    register_runner(queue.pool(), &project, &RunnerId("r".into()))
+        .await
+        .expect("the runner registers");
+    let before = catalog_by_name(&admin).await;
+    run_migration(
+        &admin,
+        ACCOUNT_NICKNAME_DOWN,
+        "the account nickname's down migration",
+    )
+    .await;
+    assert!(
+        columns(&admin, "runners")
+            .await
+            .iter()
+            .all(|column| !column.starts_with("account_nickname ")),
+        "the down migration drops the column"
+    );
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        ACCOUNT_NICKNAME_UP,
+        "the account nickname's up migration",
+    )
+    .await;
+    assert_eq!(catalog_by_name(&admin).await, before);
+    queue.schema_ready().await.expect("the schema is ready");
+    assert_check_violation(
+        admin
+            .execute(
+                "UPDATE mintswarm.runners SET account_nickname = '' WHERE runner_id = 'r'",
+                &[],
+            )
+            .await,
+        "runners_account_nickname_check",
+        "an empty nickname",
+    );
 }

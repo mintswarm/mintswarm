@@ -4,11 +4,11 @@
 //! listen address. It then spawns the host task, which opens the watch log, ingests the
 //! receiver's deliveries into it, prunes it, follows its head and serves the API listener
 //! ([`ApiListener`]): the watch service and, once a pool of its own opens on the job queue, the
-//! Control API's `ObserveService` and `ControlService`, all over gRPC, and the Control API and
-//! the watch's `Subscribe` over HTTP JSON too, through `mintswarm_transcode`. Only after that does
-//! it start the plane under its leader lock. So every instance, standby or leader, receives
-//! from its start, and ingests and serves the API once the stores open; Postgres coordinates
-//! them.
+//! Control API's `ObserveService`, `ControlService` and `IntakeService`, all over gRPC, and the
+//! Control API and the watch's `Subscribe` over HTTP JSON too, through `mintswarm_transcode`.
+//! Only after that does it start the plane under its leader lock. So every instance, standby or
+//! leader, receives from its start, and ingests and serves the API once the stores open;
+//! Postgres coordinates them.
 //!
 //! The projects of the settings give the [`ProjectRoutes`], built on every instance before
 //! anything binds: a repository two projects name stops `serve`. Ingest classes a delivery's
@@ -21,13 +21,15 @@
 //! only. When it serves a project with a code repository ([`needs_keeper`]) and the keeper
 //! cannot be loaded, it does not start ([`ServeError::Keeper`]); with no such project it starts
 //! without the keeper. The one keeper token client serves everything the plane reads and
-//! writes as the keeper. [`spawn_trust`] starts one trust loop per project, which reads the
+//! writes as the keeper, the tickets `IntakeService` files in each project's tracked repository
+//! included. [`spawn_trust`] starts one trust loop per project, which reads the
 //! project's trusted authors from its first code repository's work branch through the keeper
 //! App; until a project's read succeeds, its senders are SELF-only. [`spawn_executor`] waits for
 //! the job queue and then runs the instance's plane executor, on standbys and the leader alike,
 //! which prunes the attempt log, folds the job log's old attempts into summaries, polls GitHub's
 //! status page, runs `reconcile` jobs and completes `replan` jobs, and the instance's assigner
-//! loop, which assigns runner jobs to runners.
+//! loop, which assigns runner jobs to runners, and its job-log follower, which appends a
+//! `plane.job_changed` event for each job-log row that names a plane job.
 //!
 //! State-sync runs from the same process ([`crate::state_sync`]): each project's trust loop
 //! sends the project's id once its settings load, and the executor's task, once the queue
@@ -56,7 +58,7 @@
 //! [`Limits::stop_deadline`], plus [`STOP_MARGIN`], to drain the queue into the store and the
 //! log, report what is left and stop the API listener.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::error::Error;
 use std::ffi::OsString;
@@ -87,6 +89,7 @@ use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
 use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
+use mintswarm_core::intake::{IntakeService, KeeperFilers};
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::job_log::PgJobLog;
 use mintswarm_core::keeper::shape::PgHeadShapes;
@@ -97,15 +100,16 @@ use mintswarm_core::pins::{PgPins, PinHost};
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
 use mintswarm_core::priority::PgPriority;
 use mintswarm_core::projects::{ProjectRoutes, SharedRepository};
-use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::queue::{LockReport, LockWait, PgJobQueue};
 use mintswarm_core::registry::PgRegistry;
 use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::state_sync::Served;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
-    GitHubTrustSource, Ingest, IngestError, KeeperConfigError, PgWatchLog, ProjectAdmission,
-    ProjectSenders, Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService, appender,
-    bee_configs, follow_head, keeper_config, prune_periodically, trust_loop,
+    GitHubTrustSource, Ingest, IngestError, JOB_LOG_TICK, JobLogFollower, JobLogReport,
+    KeeperConfigError, PgWatchLog, ProjectAdmission, ProjectSenders, Retention, Senders,
+    TrustReport, TrustSource, WatchLog, WatchService, appender, bee_configs, follow_head,
+    keeper_config, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::ProjectId;
@@ -115,9 +119,10 @@ use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
     AppConfig, ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
-    TokenClient, TokenError, Tools, app_jwt, read_key,
+    TokenClient, TokenError, Tools, app_jwt, plane_installation_permissions, read_key,
 };
 use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
+use mintswarm_proto::control::v1::intake_service_server::IntakeServiceServer;
 use mintswarm_proto::control::v1::observe_service_server::ObserveServiceServer;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AssignSettings, RetrySettings};
@@ -301,6 +306,14 @@ pub enum Report {
     },
     /// The job queue did not open, for this reason, and is tried again every second.
     QueueWaiting(String),
+    /// A locked transaction of the job queue or the work-item DAG waited this long for
+    /// `JOB_QUEUE_LOCK_KEY`, and was granted it or not.
+    LockWait {
+        /// The time from asking for the lock to its answer.
+        waited: Duration,
+        /// Whether the lock was granted; false when the wait ran out.
+        granted: bool,
+    },
     /// The plane executor reported an event.
     Executor {
         /// What happened: `queue_failed`, `listen_failed`, `timed_out`, `revoked`, `overdue`,
@@ -321,6 +334,13 @@ pub enum Report {
         /// The error, prefixed with the failed event's delivery key when there is one, or what a
         /// pass changed.
         detail: String,
+    },
+    /// The job-log follower reported an event.
+    JobLogFollower {
+        /// What happened: `pass_failed` or `listen_failed`.
+        event: &'static str,
+        /// The error, with its sources.
+        error: String,
     },
     /// The development runner has no bee token client, for this reason, so it refuses every
     /// credential request with `UNAVAILABLE`.
@@ -422,6 +442,15 @@ impl Report {
             },
         }
     }
+
+    /// The serve report of the job-log follower's `report`.
+    pub fn job_log_follower(report: &JobLogReport<'_>) -> Self {
+        let (event, error) = match report {
+            JobLogReport::PassFailed(error) => ("pass_failed", chain(*error)),
+            JobLogReport::ListenFailed(error) => ("listen_failed", chain(*error)),
+        };
+        Self::JobLogFollower { event, error }
+    }
 }
 
 /// The watch log `receiver` is given, once it is; it never resolves when the sender is gone
@@ -488,6 +517,14 @@ struct AssignerLine<'a> {
     detail: &'a str,
 }
 
+/// A job-log follower line.
+#[derive(Serialize)]
+struct JobLogFollowerLine<'a> {
+    at: String,
+    job_log_follower: &'static str,
+    error: &'a str,
+}
+
 /// A development runner line.
 #[derive(Serialize)]
 struct RunnerLine<'a> {
@@ -509,6 +546,14 @@ struct QueueLine<'a> {
     at: String,
     job_queue: &'static str,
     error: &'a str,
+}
+
+/// A lock wait line.
+#[derive(Serialize)]
+struct LockWaitLine {
+    at: String,
+    job_queue: &'static str,
+    wait_ms: u64,
 }
 
 /// A state-sync line.
@@ -605,6 +650,17 @@ impl Report {
                 job_queue: "waiting_to_open",
                 error,
             }),
+            Self::LockWait { waited, granted } => serde_json::to_string(&LockWaitLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                job_queue: if *granted {
+                    "lock_wait"
+                } else {
+                    "lock_not_granted"
+                },
+                // Rounded up, as the stores round their lock bounds, so the line never shows
+                // less than the measured wait.
+                wait_ms: u64::try_from(waited.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX),
+            }),
             Self::Executor {
                 event,
                 step,
@@ -621,6 +677,11 @@ impl Report {
                 at: format_rfc3339_utc(SystemTime::now()),
                 assigner: event,
                 detail,
+            }),
+            Self::JobLogFollower { event, error } => serde_json::to_string(&JobLogFollowerLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                job_log_follower: event,
+                error,
             }),
             Self::RunnerTokensUnavailable(error) => serde_json::to_string(&RunnerLine {
                 at: format_rfc3339_utc(SystemTime::now()),
@@ -649,6 +710,27 @@ impl Report {
 /// Writes `report` to stderr.
 fn write_report(report: &Report) {
     eprintln!("{}", report.line());
+}
+
+/// A lock report that hands each wait to a writer task, and that task, which writes one
+/// [`Report::LockWait`] line per wait. The report only sends on an unbounded channel, which
+/// never blocks, since it runs under the lock; a wait sent after the writer ended is dropped.
+fn lock_wait_writer() -> (LockReport, JoinSet<()>) {
+    let (waits, mut received) = mpsc::unbounded_channel::<LockWait>();
+    let mut writer = JoinSet::new();
+    writer.spawn(async move {
+        while let Some(wait) = received.recv().await {
+            write_report(&Report::LockWait {
+                waited: wait.waited,
+                granted: wait.granted,
+            });
+        }
+    });
+    let report = LockReport::new(move |wait| {
+        // The writer ended: the plane is stopping, and the line is dropped.
+        let _ = waits.send(wait);
+    });
+    (report, writer)
 }
 
 /// `error` and its sources, joined by `: `.
@@ -908,15 +990,17 @@ pub type PgObserve = ObserveService<PgItemDag, PgJobQueue>;
 
 /// The `ObserveService` over `queue`'s pool: the work-item DAG's reads and the queue's, with
 /// job readiness judged under the executor's default retry settings, components from
-/// `admission` and URLs on `git`.
+/// `admission`, URLs on `git` and a runner live within the window the assigner is given, the
+/// default timings' lease.
 pub fn observe_service(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost) -> PgObserve {
     ObserveService::new(
-        PgItemDag::new(queue.pool().clone()),
+        queue.item_dag(),
         queue,
         RetrySettings::default(),
         admission,
         git,
     )
+    .with_liveness(Timings::default().lease)
 }
 
 /// The Control API's services the API listener serves beside the watch.
@@ -926,15 +1010,26 @@ pub struct ApiServices {
     pub observe: PgObserve,
     /// The directive writes.
     pub control: ControlService,
+    /// The ticket drafts, the ticket search and the ticket submits, filed through the keeper's
+    /// filers.
+    pub intake: IntakeService,
 }
 
-/// The Control API's services over `queue`'s pool: [`observe_service`] and the `ControlService`
+/// The Control API's services over `queue`'s pool: [`observe_service`]; the `ControlService`
 /// over the same queue, failing released jobs under the executor's default retry settings,
 /// granting and renewing a console session's leases for [`control::session_lease`], and naming
-/// URLs on `git`.
-pub fn api_services(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost) -> ApiServices {
+/// URLs on `git`; and the `IntakeService` over the same queue, checking ticket drafts against
+/// the settings of `admission`, searching the tickets of the work-item DAG, with URLs on `git`,
+/// and filing submitted tickets through `filers`.
+pub fn api_services(
+    queue: PgJobQueue,
+    admission: ProjectAdmission,
+    git: GitHost,
+    filers: KeeperFilers,
+) -> ApiServices {
     ApiServices {
-        observe: observe_service(queue.clone(), admission, git.clone()),
+        observe: observe_service(queue.clone(), admission.clone(), git.clone()),
+        intake: IntakeService::new(queue.clone(), admission, git.clone(), filers),
         control: ControlService::new(
             queue,
             RetrySettings::default(),
@@ -946,8 +1041,9 @@ pub fn api_services(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost
 
 /// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and its
 /// `Subscribe` over HTTP JSON at its annotated route and, with the Control API's services, its
-/// `ObserveService` and `ControlService` over gRPC and over HTTP JSON at their annotated routes,
-/// through `mintswarm_transcode`, which forwards the `x-mintswarm-client` header as metadata.
+/// `ObserveService`, `ControlService` and `IntakeService` over gRPC and over HTTP JSON at their
+/// annotated routes, through `mintswarm_transcode`, which forwards the `x-mintswarm-client`
+/// header as metadata.
 pub struct ApiListener {
     listener: TcpListener,
     services: Option<Pin<Box<dyn Future<Output = ApiServices> + Send>>>,
@@ -1008,7 +1104,8 @@ async fn serve_api<S: WatchLog + 'static>(
         };
         routes = routes
             .add_service(ObserveServiceServer::new(services.observe))
-            .add_service(ControlServiceServer::new(services.control));
+            .add_service(ControlServiceServer::new(services.control))
+            .add_service(IntakeServiceServer::new(services.intake));
     }
     let pool = mintswarm_proto::descriptor_pool()
         .map_err(|error| api_failed("the API listener's descriptors are unusable", error.into()))?
@@ -1246,8 +1343,9 @@ pub enum KeeperError {
 /// Loads the keeper App for the API at `api_base`: finds its config with [`keeper_config`],
 /// through `lookup` and the home of `key_env`, takes the key store the config names, reads the
 /// private key from it once with `tools`, checks that the key signs an App JWT at the current
-/// time, and builds the token client that mints from that key held in memory, as the App id.
-/// It also reads the bee configs once with [`bee_configs`], for the bee's bot logins. It sends
+/// time, and builds the token client that mints from that key held in memory, as the App id,
+/// limited with [`TokenClient::with_limit`] to [`plane_installation_permissions`]: a mint outside
+/// the plane permission set is refused before any request. It also reads the bee configs once with [`bee_configs`], for the bee's bot logins. It sends
 /// no request. A key rotated in the store, or a bee config changed, is used from the next start.
 pub async fn load_keeper(
     api_base: &str,
@@ -1274,7 +1372,8 @@ pub async fn load_keeper(
     let clock = Clock::system();
     app_jwt(&config, &key, clock.now()).map_err(KeeperError::KeyCheck)?;
     let tokens = TokenClient::with_app_key(api_base, config.app_id, key, clock)
-        .map_err(KeeperError::Client)?;
+        .map_err(KeeperError::Client)?
+        .with_limit(plane_installation_permissions());
     Ok(Keeper {
         tokens: Arc::new(tokens),
         app_id: config.app_id,
@@ -1367,7 +1466,7 @@ pub struct PinSetup<H> {
 }
 
 /// The open of the watch log the plane's own events are appended to: the keeper's merge
-/// refusals and the assigner's directive events.
+/// refusals, the assigner's directive events and the job-log follower's job events.
 pub struct OpenWatchLog(pub Pin<Box<dyn Future<Output = PgWatchLog> + Send>>);
 
 impl std::fmt::Debug for OpenWatchLog {
@@ -1422,8 +1521,9 @@ pub struct HandlerSetup<R, H> {
     /// The setup of state-sync.
     pub state_sync: StateSyncSetup,
     /// The open of the watch log the keeper's posted merge refusals and the assigner's
-    /// `plane.directive_pending` events are appended to as plane events; state-sync's loader
-    /// waits for it before it loads a project. `None` appends none.
+    /// `plane.directive_pending` events are appended to as plane events, and the job-log
+    /// follower's `plane.job_changed` events too; state-sync's loader waits for it before it
+    /// loads a project. `None` appends none and starts no follower.
     pub plane_events: Option<OpenWatchLog>,
 }
 
@@ -1449,8 +1549,10 @@ pub struct HandlerSetup<R, H> {
 /// the instance's [`Assigner`] every [`ASSIGN_TICK`] and on each notification, with
 /// `queue.assignment_timeout`, the default timings' lease as the liveness window and the default
 /// retry settings; the assigner appends `plane.directive_pending` through `handlers.plane_events`
-/// once it opens, with issue addresses on `git`. Dropping the returned set aborts the task and,
-/// with it, the executor and the assigner.
+/// once it opens, with issue addresses on `git`. With `handlers.plane_events` it also runs the
+/// instance's [`JobLogFollower`] every [`JOB_LOG_TICK`] and on each job-log notification, which
+/// appends `plane.job_changed` to the same log. Dropping the returned set aborts the task and,
+/// with it, the executor, the assigner and the follower.
 pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'static>(
     open: impl Future<Output = PgJobQueue> + Send + 'static,
     database: plane::Config,
@@ -1469,7 +1571,7 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
     } = handlers;
     let report = Arc::new(report);
     let mut task = JoinSet::new();
-    let (state_sync_log, directive_events) = match plane_events {
+    let (state_sync_log, directive_events, follower_log) = match plane_events {
         Some(OpenWatchLog(open)) => {
             let (sender, receiver) = tokio::sync::watch::channel(None);
             task.spawn(async move {
@@ -1479,13 +1581,18 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
             });
             let state_sync_log: Pin<Box<dyn Future<Output = PgWatchLog> + Send>> =
                 Box::pin(opened(receiver.clone()));
+            let follower_log = opened(receiver.clone());
             let directive_events = DirectiveEvents {
                 open: Box::pin(async move { appender(Arc::new(opened(receiver).await)) }),
                 git: git.clone(),
             };
-            (Some(state_sync_log), Some(directive_events))
+            (
+                Some(state_sync_log),
+                Some(directive_events),
+                Some(follower_log),
+            )
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     task.spawn(async move {
         let queue = open.await;
@@ -1504,6 +1611,12 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                 move |event: &AssignerReport<'_>| report(&Report::assigner(event))
             },
         );
+        let _follower = follower_log.map(|log| {
+            JobLogFollower::start(log, database.clone(), git.clone(), JOB_LOG_TICK, {
+                let report = Arc::clone(&report);
+                move |event: &JobLogReport<'_>| report(&Report::job_log_follower(event))
+            })
+        });
         let mut handlers = Handlers::new();
         handlers.insert(Kind::Job(JobKind::Replan), Arc::new(Replan));
         let priority = pins
@@ -1531,7 +1644,7 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
             );
             let handler = Reconcile::new(
                 queue.clone(),
-                PgItemDag::new(queue.pool().clone()),
+                queue.item_dag(),
                 reads,
                 reconcile.admission,
                 reconcile.senders,
@@ -1663,7 +1776,7 @@ fn start_state_sync(
         setup.tables.register(
             handlers,
             queue,
-            PgItemDag::new(queue.pool().clone()),
+            queue.item_dag(),
             reads,
             setup.admission.clone(),
         );
@@ -1710,8 +1823,8 @@ fn start_state_sync(
 /// and the API listener's and, when [`development_listen`] gives one, the development runner's,
 /// printing one line on stderr for each address bound, serves the development `RunnerService`
 /// there, serves [`routes`] on the listen address, spawns the host task, which waits for the
-/// watch log and then runs [`host`], its API listener serving `ObserveService` too once a read
-/// pool of its own, opened with [`plane::open_job_queue`], finds the queue's schema, and only
+/// watch log and then runs [`host`], its API listener serving the Control API's services too once
+/// a pool of its own, opened with [`plane::open_job_queue`], finds the queue's schema, and only
 /// then starts the plane as [`plane::start`] does: while it waits for the leader lock it is a
 /// standby, whose `/readyz` answers `503`, but it receives and serves the API all the same.
 ///
@@ -1720,7 +1833,7 @@ fn start_state_sync(
 /// keeper token client that `reconcile`, `pin` and state-sync use too, and the plane
 /// executor with [`spawn_executor`] once the job queue opens, which prunes the attempt log, folds
 /// the job log's old attempts, polls GitHub's status page and runs `reconcile`,
-/// `reconcile_pull`, `replan` and `pin` jobs, beside the assigner loop under `config.queue`, and holds them until it returns.
+/// `reconcile_pull`, `replan` and `pin` jobs, beside the assigner loop under `config.queue` and the job-log follower, and holds them until it returns.
 /// The development `RunnerService` mints on `config.github.api` too, and derives the remotes it
 /// tells runners on `config.github.git`, the host the registry reads runners' remotes on.
 ///
@@ -1797,20 +1910,36 @@ async fn serve_plane(
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
     })?;
-    // The keeper's plane events' own watch log: the host's open reports the wait already.
+    // The plane events' own watch log: the host's open reports the wait already.
     let open_plane_events = plane::open_watch_log(&database, OPEN_INTERVAL, |_| {})?;
+    // Every locked transaction of the plane's queues and DAGs reports its lock wait here, under
+    // the lock, so the report only sends it on; this task writes the lines outside the lock.
+    // Held until `serve_plane` returns.
+    let (lock_report, _lock_writer) = lock_wait_writer();
     let open_queue = plane::open_job_queue(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::QueueWaiting(chain(error)));
     })?;
     // Each project's priority scores, knee and guard order its runner takes and assigner passes.
     let priority = config.priority.clone();
-    let open_queue = async move { open_queue.await.with_priority(priority) };
+    let queue_report = lock_report.clone();
+    let open_queue = async move {
+        open_queue
+            .await
+            .with_priority(priority)
+            .with_lock_report(queue_report)
+    };
     // The API listener's pool, under the same priority settings, so a session's take charges
     // and its directive read ranks as a runner take does: the executor's queue reports the wait
     // already.
     let open_reads = plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?;
     let api_priority = config.priority.clone();
-    let open_reads = async move { open_reads.await.with_priority(api_priority) };
+    let reads_report = lock_report.clone();
+    let open_reads = async move {
+        open_reads
+            .await
+            .with_priority(api_priority)
+            .with_lock_report(reads_report)
+    };
     let listener = webhooks::bind(config.listen)
         .await
         .map_err(ServeError::Listen)?;
@@ -1839,7 +1968,10 @@ async fn serve_plane(
             &config.github.git,
             listener,
             // The head shapes' own queue: the executor's queue reports the wait already.
-            plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?,
+            {
+                let open = plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?;
+                async move { open.await.with_lock_report(lock_report) }
+            },
         )),
         _ => None,
     };
@@ -1911,6 +2043,25 @@ async fn serve_plane(
             tracked_repository(project).map(|repository| (project.id().clone(), repository))
         })
         .collect();
+    // The keeper files submitted tickets in each project's tracked repository; without the
+    // keeper every filer is none, and a submit is `TRACKER_FAILED`.
+    let filers = KeeperFilers::new(
+        &config.github.api,
+        RetryPolicy::default(),
+        repositories
+            .iter()
+            .map(|(project, repository)| (project.clone(), repository.clone()))
+            .collect::<BTreeMap<_, _>>(),
+    );
+    let filers = match &keeper {
+        Some(keeper) => filers.with_keeper(
+            Arc::clone(&keeper.tokens),
+            keeper.app_id,
+            keeper.bot.clone(),
+            keeper.bees.clone(),
+        ),
+        None => filers,
+    };
     let tracked = config
         .projects
         .iter()
@@ -1967,7 +2118,7 @@ async fn serve_plane(
     let services = {
         let admission = admission.clone();
         let git = config.github.git.clone();
-        async move { api_services(open_reads.await, admission, git) }
+        async move { api_services(open_reads.await, admission, git, filers) }
     };
     let mut host = tokio::spawn(host_when_open(
         open,
@@ -2841,6 +2992,7 @@ mod tests {
     fn each_executor_assigner_and_queue_report_is_one_json_line_with_its_keys() {
         use mintswarm_core::assigner::AssignerReport;
         use mintswarm_core::executor::{ExecutorReport, Step};
+        use mintswarm_core::watch::{JobLogReport, PgWatchLogError, WatchError};
         use mintswarm_domain::ids::{JobId, RunnerId};
         use mintswarm_domain::queue::RetryDecision;
         use mintswarm_proto::job::queue::{Assigned, AssignedJob, MoveReason};
@@ -2851,6 +3003,27 @@ mod tests {
             (
                 Report::QueueWaiting("not migrated".to_owned()),
                 serde_json::json!({ "job_queue": "waiting_to_open", "error": "not migrated" }),
+            ),
+            (
+                Report::LockWait {
+                    waited: Duration::from_millis(2),
+                    granted: true,
+                },
+                serde_json::json!({ "job_queue": "lock_wait", "wait_ms": 2 }),
+            ),
+            (
+                Report::LockWait {
+                    waited: Duration::from_micros(300_400),
+                    granted: true,
+                },
+                serde_json::json!({ "job_queue": "lock_wait", "wait_ms": 301 }),
+            ),
+            (
+                Report::LockWait {
+                    waited: Duration::from_millis(10_000),
+                    granted: false,
+                },
+                serde_json::json!({ "job_queue": "lock_not_granted", "wait_ms": 10_000 }),
             ),
             (
                 Report::executor(&ExecutorReport::Aborted {
@@ -2919,6 +3092,25 @@ mod tests {
                 serde_json::json!({
                     "assigner": "directive_event_failed",
                     "detail": "plane.directive_pending:9:10: the append failed",
+                }),
+            ),
+            (
+                Report::job_log_follower(&JobLogReport::PassFailed(&PgWatchLogError::Watch(
+                    WatchError::Id("no id follows".to_owned()),
+                ))),
+                serde_json::json!({
+                    "job_log_follower": "pass_failed",
+                    "error": "cannot make an id: no id follows",
+                }),
+            ),
+            (
+                Report::JobLogFollower {
+                    event: "listen_failed",
+                    error: "the connection closed".to_owned(),
+                },
+                serde_json::json!({
+                    "job_log_follower": "listen_failed",
+                    "error": "the connection closed",
                 }),
             ),
         ];

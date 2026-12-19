@@ -1,34 +1,39 @@
 //! `pin_item` against the fake host: the bases and location commits it pins, the rows of the
-//! documents it reads, absent optional documents and files, the blobs it stores, the compiled
-//! program of the pipeline definitions, and how its failures are classed, retried or refused.
+//! documents it reads and of the files the program references, absent optional documents and
+//! files, the blobs it stores, the compiled program of the pipeline definitions, a tracker
+//! mapping read back over the rows, and how its failures are classed, retried or refused.
 //! Only error classes and codes are checked.
 
 #![cfg(test)]
 
 use std::time::Duration;
 
-use mintswarm_config::{LoadContextFromConfig, LocationKind, STAGE_FILES, parse_yaml};
+use mintswarm_config::{
+    LoadContextFromConfig, LocationKind, ProjectConfigError, STAGE_FILES, load_tracker_mapping,
+    parse_yaml,
+};
 use mintswarm_core::blob::{BlobStore, MemoryBlobs};
 use mintswarm_core::executor::pin::{failure, failure_body};
-use mintswarm_core::pins::{ItemPins, pin_item};
+use mintswarm_core::field_maps::PinnedLocations;
+use mintswarm_core::pins::{ConfigRow, ItemPins, pin_item};
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
 use mintswarm_core::testing::host::FakeHost;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
-use mintswarm_domain::ids::{RepoKey, RevId};
+use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
 use mintswarm_domain::pipeline::load::{DocumentSet, LoadContext, LoadInput, compile};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::vcs::{BranchName, RepoPath};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const BASE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BASE_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SETTINGS_HEAD: &str = "5555555555555555555555555555555555555555";
 const FACTORY_HEAD: &str = "ffffffffffffffffffffffffffffffffffffffff";
 
-const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n      limits: { files: 10, lines: 500, new_files: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
+const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n      limits: { files: 10, lines: 500, new_files: 5 }\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
 const REPOSITORY: &str = "components:\n  api:\n    paths: [\"api/**\"]\n";
 const REPOSITORY_B: &str = "components:\n  web:\n    paths: [\"web/**\"]\n";
 const MAPPING: &str = "kinds:\n  source: labels\n";
@@ -62,6 +67,41 @@ fn verdict_pipeline(imports: &str) -> String {
          \x20         assessment: assess\n          mode: $setting.approval.plan.mode\n\
          \x20         threshold: $setting.approval.plan.threshold\n"
     )
+}
+
+/// [`verdict_pipeline`] without imports, whose agent `writer` takes the file `file` as a fragment.
+fn fragment_pipeline(file: &str) -> String {
+    let text = verdict_pipeline("").replace(
+        "writer: { model: m1 }",
+        &format!("writer: {{ model: m1, fragments: [{file}] }}"),
+    );
+    assert!(text.contains(file));
+    text
+}
+
+/// The rows of `pins` with the path `path`.
+fn rows_at<'a>(pins: &'a ItemPins, path: &str) -> Vec<&'a ConfigRow> {
+    pins.rows
+        .iter()
+        .filter(|row| row.path.0 == path.as_bytes())
+        .collect()
+}
+
+/// Checks that the file `name` of the definitions at `.mintswarm`, with the bytes `text`, has
+/// exactly one row, at the base [`BASE_A`], and that `blobs` holds its bytes.
+async fn check_file(pins: &ItemPins, blobs: &MemoryBlobs, name: &str, text: &str) {
+    let path = format!(".mintswarm/{name}");
+    let sha256 = sha256_hex(text.as_bytes());
+    let expected = ConfigRow {
+        location: LocationKind::Definitions,
+        document: name.to_owned(),
+        path: RepoPath(path.as_bytes().to_vec()),
+        commit: RevId(BASE_A.to_owned()),
+        sha256: Some(sha256.clone()),
+    };
+    assert_eq!(rows_at(pins, &path), [&expected]);
+    let bytes = blobs.get(&sha256).await.expect("the store answers");
+    assert_eq!(bytes.as_deref(), Some(text.as_bytes()), "{name}");
 }
 
 /// A host serving `one_repo` with the approval knob at `mode` and the pipeline document `text`.
@@ -461,6 +501,8 @@ async fn a_kind_schema_is_read_before_the_first_compile_and_pinned_by_its_sha256
         program.pointer("/outputs/write/plan/custom/frontmatter/schema"),
         Some(&Value::String(sha256_hex(schema.as_bytes())))
     );
+    check_file(&pins, &blobs, "kinds/plan.json", schema).await;
+    check_file(&pins, &blobs, "pipelines/p.yaml", &text).await;
 }
 
 #[tokio::test]
@@ -498,12 +540,9 @@ async fn valid_definitions_store_the_program_under_its_sha256() {
     let expected = compile(input, &context).expect("the definitions compile");
     assert_eq!(bytes, expected.canonical_bytes());
     assert_eq!(pins.program, Some(expected.sha256()));
-    // The pipeline document is read, not stored as a row.
-    assert!(
-        pins.rows
-            .iter()
-            .all(|row| row.document != "pipelines/p.yaml")
-    );
+    // The pipeline document has a row and a blob, beside the rows of the configuration.
+    check_file(&pins, &blobs, "pipelines/p.yaml", &text).await;
+    assert_eq!(pins.rows.len(), 4 + 2 + 3 + STAGE_FILES.len() + 1);
 }
 
 #[tokio::test]
@@ -582,10 +621,7 @@ async fn definitions_with_imports_are_refused() {
 #[tokio::test]
 async fn only_the_documents_and_the_referenced_files_are_read() {
     let project = one_repo();
-    let text = verdict_pipeline("").replace(
-        "writer: { model: m1 }",
-        "writer: { model: m1, fragments: [agents/w.md] }",
-    );
+    let text = fragment_pipeline("agents/w.md");
     let host = serve_program(&project, "judged", &text);
     let fragment = "You write plans.\n";
     host.put_file("o/a", BASE_A, ".mintswarm/agents/w.md", fragment);
@@ -611,6 +647,11 @@ async fn only_the_documents_and_the_referenced_files_are_read() {
             .map(|manifest| manifest.len()),
         Some(1)
     );
+    // The document and the fragment have a row and a blob each, the unreferenced file none.
+    check_file(&pins, &blobs, "pipelines/p.yaml", &text).await;
+    check_file(&pins, &blobs, "agents/w.md", fragment).await;
+    assert!(rows_at(&pins, ".mintswarm/notes/big.bin").is_empty());
+    assert_eq!(pins.rows.len(), 4 + 2 + 3 + STAGE_FILES.len() + 2);
 
     // A referenced file that cannot be read fails the pin.
     host.fail_file(
@@ -639,6 +680,9 @@ async fn no_pipeline_definitions_pin_with_no_program() {
     );
     let (pins, blobs) = pinned(&project, &host).await;
     assert_eq!(pins.program, None);
+    assert_eq!(pins.rows.len(), 4 + 2 + 3 + STAGE_FILES.len());
+    let readme = sha256_hex(b"# Pipelines\n");
+    assert!(!blobs.contains(&readme).await.expect("the store answers"));
     let (plain, plain_blobs) = pinned(&project, &serve(&project, BASE_A)).await;
     assert_eq!(pins, plain);
     for row in pins.rows.iter().filter_map(|row| row.sha256.as_deref()) {
@@ -713,4 +757,186 @@ async fn a_rate_limited_listing_is_transient_with_the_hosts_wait() {
         .await
         .expect_err("a rate limit fails the pin");
     assert!(error.is_transient());
+}
+
+#[tokio::test]
+async fn a_referenced_stage_file_keeps_its_one_row() {
+    let project = one_repo();
+    let host = serve_program(&project, "judged", &fragment_pipeline("stages/plan.md"));
+    let (pins, blobs) = pinned(&project, &host).await;
+    check_file(&pins, &blobs, "stages/plan.md", PLAN_STAGE).await;
+    // Only the pipeline document adds a row.
+    assert_eq!(pins.rows.len(), 4 + 2 + 3 + STAGE_FILES.len() + 1);
+}
+
+#[tokio::test]
+async fn a_referenced_file_gets_a_row_beside_a_settings_row_with_its_path() {
+    let mut parts = parts("p", &[("o/a", "main")], "o/a");
+    let settings = parts.settings.as_mut().expect("a settings location");
+    settings.path = ".mintswarm".to_owned();
+    let project = ProjectRecord::new(parts).expect("a valid record");
+    let text = fragment_pipeline("mappings/default.yaml");
+    let host = serve_program(&project, "judged", &text);
+    host.put_file(
+        "o/a",
+        SETTINGS_HEAD,
+        ".mintswarm/settings.yaml",
+        &settings_with_mode("judged"),
+    );
+    let path = ".mintswarm/mappings/default.yaml";
+    host.put_file("o/a", SETTINGS_HEAD, path, MAPPING);
+    let fragment = "The mapping the writer is told about.\n";
+    host.put_file("o/a", BASE_A, path, fragment);
+    let (pins, blobs) = pinned(&project, &host).await;
+    let row = |location, commit: &str, text: &str| ConfigRow {
+        location,
+        document: "mappings/default.yaml".to_owned(),
+        path: RepoPath(path.as_bytes().to_vec()),
+        commit: RevId(commit.to_owned()),
+        sha256: Some(sha256_hex(text.as_bytes())),
+    };
+    assert_eq!(
+        rows_at(&pins, path),
+        [
+            &row(LocationKind::Definitions, BASE_A, fragment),
+            &row(LocationKind::Settings, SETTINGS_HEAD, MAPPING),
+        ]
+    );
+    for text in [fragment, MAPPING] {
+        let bytes = blobs.get(&sha256_hex(text.as_bytes())).await;
+        assert_eq!(
+            bytes.expect("the store answers").as_deref(),
+            Some(text.as_bytes())
+        );
+    }
+}
+
+/// [`serve_program`] with the definitions split from a `config.yaml` that holds [`REPOSITORY`],
+/// with no `definitions.yaml` and no repository file beside it.
+fn serve_split(project: &ProjectRecord, text: &str) -> FakeHost {
+    let host = serve_program(project, "judged", text);
+    for name in ["definitions.yaml", "repositories/o--a.yaml"] {
+        host.remove_file("o/a", BASE_A, &format!(".mintswarm/{name}"));
+    }
+    host.put_file("o/a", BASE_A, ".mintswarm/config.yaml", REPOSITORY);
+    host
+}
+
+#[tokio::test]
+async fn a_referenced_config_yaml_the_definitions_are_split_from_adds_no_row() {
+    let project = one_repo();
+    let (plain, _) = pinned(&project, &serve_split(&project, &verdict_pipeline(""))).await;
+    let text = fragment_pipeline("config.yaml");
+    let (pins, blobs) = pinned(&project, &serve_split(&project, &text)).await;
+    let configuration = |pins: &ItemPins| -> Vec<ConfigRow> {
+        pins.rows
+            .iter()
+            .filter(|row| row.document != "pipelines/p.yaml")
+            .cloned()
+            .collect()
+    };
+    assert_eq!(configuration(&pins), configuration(&plain));
+    assert_eq!(pins.rows.len(), plain.rows.len());
+    // Each document of the split carries the file's path and sha256, and its bytes are stored.
+    let sha256 = sha256_hex(REPOSITORY.as_bytes());
+    let split = rows_at(&pins, ".mintswarm/config.yaml");
+    assert_eq!(split.len(), 2);
+    assert!(
+        split
+            .iter()
+            .all(|row| row.sha256.as_deref() == Some(sha256.as_str()))
+    );
+    assert!(blobs.contains(&sha256).await.expect("the store answers"));
+}
+
+#[tokio::test]
+async fn a_referenced_file_with_the_name_of_a_split_document_fails_the_pin() {
+    let project = one_repo();
+    let name = "repositories/o--a.yaml";
+    let path = ".mintswarm/repositories/o--a.yaml";
+    let collide = || {
+        let host = serve_split(&project, &fragment_pipeline(name));
+        host.put_file("o/a", BASE_A, path, REPOSITORY_B);
+        host
+    };
+    // The store refuses every put, so a pin that stored a blob first would fail as
+    // `blob_refused`.
+    let blobs = MemoryBlobs::with_limit(0);
+    let error = pin_item(&collide(), &project, &blobs)
+        .await
+        .expect_err("the name is taken");
+    assert_eq!(
+        failure_body(&error),
+        json!({
+            "class": "document_name_taken",
+            "location": "definitions",
+            "document": name,
+            "path": path,
+            "errors": null,
+        })
+    );
+    assert!(!error.is_transient());
+    assert!(!error.is_refused());
+    let attempt = failure(&error);
+    assert_eq!(attempt.class, RetryClass::Retryable);
+    assert_eq!(attempt.retry_after, Some(PENDING_RETRY));
+
+    let refused = pin_item(&serve(&project, BASE_A), &project, &blobs)
+        .await
+        .expect_err("the store refuses every put");
+    assert_eq!(refused.class(), "blob_refused");
+
+    // Renaming the file and its reference frees the name.
+    let host = collide();
+    host.remove_file("o/a", BASE_A, path);
+    host.put_file("o/a", BASE_A, ".mintswarm/agents/web.yaml", REPOSITORY_B);
+    let text = fragment_pipeline("agents/web.yaml");
+    host.put_file("o/a", BASE_A, PIPELINE, &text);
+    let (pins, blobs) = pinned(&project, &host).await;
+    check_file(&pins, &blobs, "agents/web.yaml", REPOSITORY_B).await;
+
+    // So does finishing the move to `definitions.yaml`: the file is the repository document.
+    let host = collide();
+    host.put_file("o/a", BASE_A, ".mintswarm/definitions.yaml", "{}\n");
+    let (pins, blobs) = pinned(&project, &host).await;
+    check_file(&pins, &blobs, name, REPOSITORY_B).await;
+}
+
+#[tokio::test]
+async fn a_mapping_only_a_pipeline_references_is_not_read_as_a_settings_document() {
+    // Definitions and settings share the repository, the ref and the path, so the commit too.
+    let shared = |mapping: &str| {
+        let mut parts = parts("p", &[("o/a", "main")], "o/a");
+        parts.settings = Some(parts.definitions.clone());
+        parts.trackers[0].mapping = MappingName::new(mapping).expect("a mapping name");
+        ProjectRecord::new(parts).expect("a valid record")
+    };
+    let project = shared("default");
+    let host = serve_program(&project, "judged", &fragment_pipeline("mappings/x.yaml"));
+    for (name, text) in [
+        ("settings.yaml", settings_with_mode("judged").as_str()),
+        ("mappings/default.yaml", MAPPING),
+        ("mappings/x.yaml", MAPPING),
+    ] {
+        host.put_file("o/a", BASE_A, &format!(".mintswarm/{name}"), text);
+    }
+    let (pins, blobs) = pinned(&project, &host).await;
+    check_file(&pins, &blobs, "mappings/x.yaml", MAPPING).await;
+    let reads = PinnedLocations::new(&pins.rows, &blobs);
+    let tracker = TrackerKey::new("o--a").expect("a tracker key");
+    let mapping = load_tracker_mapping(&reads, &project, &tracker, &pins.pins.settings)
+        .await
+        .expect("the pinned mapping reads");
+    assert_eq!(mapping.source().name, "mappings/default.yaml");
+
+    // A tracker pointed at the mapping after the pin finds no settings row for it.
+    let moved = shared("x");
+    let error = load_tracker_mapping(&reads, &moved, &tracker, &pins.pins.settings)
+        .await
+        .expect_err("the mapping was not pinned");
+    assert!(
+        matches!(error, ProjectConfigError::MissingMapping { .. }),
+        "{error:?}"
+    );
+    assert!(reads.failure().is_none());
 }

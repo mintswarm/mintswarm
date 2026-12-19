@@ -3,15 +3,16 @@
 //! ranks recorded in the loop table.
 //!
 //! These tests load through `Driver::through(Phase::TERMINATION)`, so that later phases never
-//! judge them.
+//! judge them. `a_call_is_cut_only_in_definitions_with_an_invocation_cycle` also loads each of
+//! its definitions through `Phase::EXPAND`, to find the calls phase 3 cut.
 
 #![cfg(test)]
 
 use std::collections::BTreeSet;
 
 use mintswarm_domain::pipeline::load::{
-    DocumentSet, Driver, EntryCategory, EntryRef, Ir, LoadContext, LoadError, LoadFailure,
-    LoadInput, Phase, SourceFile,
+    DocumentSet, Driver, EntryCategory, EntryRef, ExpandedCall, Ir, LoadContext, LoadError,
+    LoadFailure, LoadInput, Phase, SourceFile, Target,
 };
 use mintswarm_domain::pipeline::{CallPath, Name};
 use serde_json::{Value, json};
@@ -500,5 +501,156 @@ fn the_loop_table_ranks_the_counters_of_a_call_list() {
         ir.loops
             .lists
             .contains_key(&EntryRef::new(EntryCategory::Pipeline, "p"))
+    );
+}
+
+/// The kinds of chain a call site holds.
+const SITE_CHAINS: [&str; 6] = [
+    "outcome",
+    "on_status",
+    "rounds",
+    "timeouts",
+    "before",
+    "after",
+];
+
+/// A site calling `call` as `name`, holding `chain` in its chain of `kind`.
+fn site_with(call: &str, name: &str, kind: &str, chain: Value) -> Value {
+    let mut site = json!({ "call": call, "as": name });
+    match kind {
+        "outcome" => site["outcome"] = json!({ "done": chain }),
+        "on_status" => site["on_status"] = json!({ "failed": chain }),
+        "rounds" => site["rounds"] = json!([{ "from": "r", "max": 1, "exceeded": chain }]),
+        "timeouts" => site["timeouts"] = json!([{ "after": "1d", "then": chain }]),
+        "before" => site["before"] = chain,
+        "after" => site["after"] = chain,
+        _ => unreachable!("{kind}"),
+    }
+    site
+}
+
+/// The forms in which an action's own definition runs another action.
+const OWN_FORMS: [&str; 9] = [
+    "outcome",
+    "on_status",
+    "before",
+    "after",
+    "rewind",
+    "builtin",
+    "nested",
+    "assessment",
+    "sequence",
+];
+
+/// An action producing a `verdict` whose own definition runs `target` in `form`, or nothing
+/// when `form` is `None`.
+fn own(form: Option<&str>, target: &str) -> Value {
+    let mut action = assessor();
+    match form {
+        None => {}
+        Some("outcome") => action["outcome"] = json!({ "done": [target] }),
+        Some("on_status") => action["on_status"] = json!({ "failed": [target] }),
+        Some("before") => action["before"] = json!([target]),
+        Some("after") => action["after"] = json!([target]),
+        Some("rewind") => action["rewind"] = json!([target]),
+        Some("builtin") => action["after"] = json!([{ "call": "commit", "after": [target] }]),
+        Some("nested") => {
+            action["after"] = json!([
+                { "call": target, "as": "n", "after": [{ "call": target, "as": "m" }] },
+            ]);
+        }
+        Some("assessment") => {
+            action["after"] =
+                json!([{ "call": "check_verdict", "params": { "assessment": target } }]);
+        }
+        Some("sequence") => {
+            action = sequence(json!([{ "call": target }]));
+            action["outputs"] = json!({ "verdict": "verdict" });
+        }
+        Some(form) => unreachable!("{form}"),
+    }
+    action
+}
+
+/// The pipelines that nest `x`, then `y`, then a built-in, then `x` again: one in each kind of
+/// a call site's chain, and one in the trigger's `limit.exceeded` chain.
+fn nesting_pipelines() -> Vec<Value> {
+    let mut pipelines = Vec::new();
+    for kind in SITE_CHAINS {
+        let builtin = site_with("commit", "b", kind, json!([{ "call": "x", "as": "again" }]));
+        let y = site_with("y", "y", kind, json!([builtin]));
+        let mut calls = vec![site_with("x", "x", kind, json!([y]))];
+        if kind == "rounds" {
+            calls.push(
+                json!({ "call": "x", "as": "r", "outcome": { "done": [{ "restart": "x" }] } }),
+            );
+        }
+        pipelines.push(pipeline(Value::Array(calls)));
+    }
+    let builtin = json!({ "call": "commit", "after": [{ "call": "x", "as": "again" }] });
+    let y = json!({ "call": "y", "after": [builtin] });
+    let mut limited = pipeline(json!([{ "call": "x" }]));
+    limited["trigger"]["limit"] = json!({
+        "per": "pr", "group": "g", "max": 1,
+        "exceeded": [{ "call": "x", "after": [y] }],
+    });
+    pipelines.push(limited);
+    pipelines
+}
+
+/// Whether `call`, or a call held below it, is cut: a call of a namespace action without its
+/// instance.
+fn has_cut(call: &ExpandedCall) -> bool {
+    (matches!(call.target, Target::Defined(_)) && call.action.is_none())
+        || call.held.iter().any(has_cut)
+}
+
+#[test]
+fn a_call_is_cut_only_in_definitions_with_an_invocation_cycle() {
+    let mut owns = vec![(None, "x")];
+    for form in OWN_FORMS {
+        owns.extend([(Some(form), "x"), (Some(form), "y")]);
+    }
+    let (mut loaded, mut refused) = (0, 0);
+    for pipelines in nesting_pipelines() {
+        let pipelines = json!({ "p": pipelines });
+        for (x_form, x_target) in &owns {
+            for (y_form, y_target) in &owns {
+                let actions = json!({ "x": own(*x_form, x_target), "y": own(*y_form, y_target) });
+                let input = LoadInput {
+                    project: definitions(actions.clone(), pipelines.clone()),
+                    packs: Vec::new(),
+                };
+                let context = LoadContext::default().with_tracker_actions(["approve_pr"]);
+                let ir = match Driver::through(Phase::EXPAND).run(input, &context) {
+                    Ok(ir) => ir,
+                    Err(failure) => {
+                        // A sequence calling itself through call lists is refused here.
+                        for error in &failure.errors {
+                            assert_eq!(error.code.as_str(), "sequence_cycle", "{error}");
+                        }
+                        continue;
+                    }
+                };
+                let cut = ir.table.rows.values().any(has_cut)
+                    || ir.table.held.values().flatten().any(has_cut);
+                match run(actions.clone(), pipelines.clone()) {
+                    Ok(_) => {
+                        assert!(!cut, "a call is cut in definitions that load: {actions}");
+                        loaded += 1;
+                    }
+                    Err(failure) => {
+                        for error in &failure.errors {
+                            assert_eq!(error.code.as_str(), "invocation_cycle", "{error}");
+                        }
+                        refused += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        loaded > 0 && refused > 0,
+        "{loaded} loaded, {refused} refused"
     );
 }

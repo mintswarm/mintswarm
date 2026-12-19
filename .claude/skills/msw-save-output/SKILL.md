@@ -10,12 +10,14 @@ Run:
 
 ```
 bash .claude/skills/msw-save-output/save-output.sh analysis|plan|design|decomposition ISSUE SLUG DOCUMENT [--round N]
+bash .claude/skills/msw-save-output/save-output.sh plan-floor ISSUE SLUG
 ```
 
 DOCUMENT is the stage's saved markdown document, whose first bytes are `---` and a line feed, the opening line of its frontmatter, or the harness transcript; `tool save-output --round N` saves either, the saved document with `--text`. The document goes to `outputs/<kind>.md` with its result record `outputs/<kind>.result.json` beside it, and `tool job-inputs` lays both out in `inputs/artefacts/`.
 
 - **analysis:** publishes the analysis artefact from its result record through the publish helper (`.mintswarm/dogfood/github/publish.sh`), writes the short title with `tool field short-title set` when the analysis has one, sets the pipeline state to Planning and the state to `planning` (`.mintswarm/dogfood/plan-approval/README.md`, "Sizes").
-- **plan:** runs the dependency screen (`tool screen plan`) and `tool plan-floor` once, keeps the floor as `outputs/floor-run1.json`, and sets `planning`.
+- **plan:** sets `planning`, and runs no screen and no floor: a plan revision goes through the artefact review rounds first (Session procedure, step 23, in `.mintswarm/dogfood/github/README.md`).
+- **plan-floor:** run once on the plan that leaves the artefact review rounds (Session procedure, step 23), `--widened` revisions included. It runs the dependency screen (`tool screen plan`) and `tool plan-floor` once on the job's laid-out `inputs/artefacts/plan.md`, keeps the floor as `outputs/floor-run1.json`, and sets `planning`. Without a laid-out plan it fails with exit 2, naming the missing file.
 - **design**, **decomposition:** saved and laid out only.
 
 **Refusals:** `document-invalid` (neither a saved document that opens with its frontmatter nor a transcript, or one `tool save-output` refuses), `no-job-dir`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.

@@ -4,7 +4,8 @@
 //! trusted authors its events' senders are classed by, its [`Kinds`] (`tracker.kinds`), its
 //! de-admission grace (`pipeline.deadmission_grace_seconds`), its state and action settings
 //! (`tracker.state`, `tracker.actions`), which state-sync is built from, the label pattern of its
-//! components (`tracker.components`, [`ComponentLabels`]), and the commit they were read at.
+//! components (`tracker.components`, [`ComponentLabels`]), the names of its components (the keys
+//! of the top-level `components`), and the commit they were read at.
 //!
 //! [`load_admission`] reads the config once, at the work branch's head, through any
 //! [`RepoReads`], and fills every [`AdmissionSettings`] field from that one read.
@@ -21,7 +22,7 @@
 //! [`AppConfig::keeper_path`], and refuses the bee's. The work branch is never assumed to be the
 //! repository's default branch, and nothing here is persisted: every instance loads its own.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
@@ -42,6 +43,7 @@ use mintswarm_github::{
     AppConfig, ClientError, ConfigError, GitHubReads, GitHubRepoReads, Kinds, TokenError,
     valid_slug,
 };
+use mintswarm_rules::pr_labels;
 
 use super::{ProjectSenders, chain};
 use crate::tracker::github::InstallationTokens;
@@ -74,9 +76,12 @@ pub struct AdmissionSettings {
     pub short_title: Option<FieldSource>,
     /// `tracker.actions`.
     pub actions: ActionTable,
-    /// `tracker.components` in labels mode; `None` in field mode, when the block is absent, and
-    /// when its label pattern does not hold `{name}` exactly once.
+    /// The label pattern of `tracker.components` in labels mode, not the components' names;
+    /// `None` in field mode, when the block is absent, and when its label pattern does not hold
+    /// `{name}` exactly once.
     pub components: Option<ComponentLabels>,
+    /// The names of the project's components: the keys of the config's top-level `components`.
+    pub component_names: BTreeSet<String>,
     /// The work-branch commit the config was read at.
     pub commit: RevId,
 }
@@ -102,6 +107,23 @@ impl ComponentLabels {
             prefix: prefix.to_owned(),
             suffix: suffix.to_owned(),
         })
+    }
+
+    /// The label that names the component `name`: the pattern `components` with `name` in place
+    /// of its `{name}`.
+    ///
+    /// With no pattern, [`pr_labels::FIELD_COMPONENT_LABEL`] is used. The pull request label
+    /// rule's `view_of` uses it in field mode and when `tracker.components` names no source or
+    /// is absent. `label` also uses it when the label pattern is one [`parse`](Self::parse)
+    /// refuses, where `view_of` would refuse the config. A pattern `parse` accepts but `view_of`
+    /// refuses, such as a bare `{name}`, is used as written.
+    pub fn label(components: Option<&Self>, name: &str) -> String {
+        match components {
+            Some(pattern) => format!("{}{name}{}", pattern.prefix, pattern.suffix),
+            None => {
+                pr_labels::FIELD_COMPONENT_LABEL.replace(pr_labels::COMPONENT_PLACEHOLDER, name)
+            }
+        }
     }
 
     /// The component names `labels` carry under the pattern, in label order and each once; a
@@ -182,6 +204,7 @@ pub async fn load_admission(
         short_title: config.short_title().cloned(),
         actions: config.actions().clone(),
         components: component_labels(config.value()),
+        component_names: config.components().keys().cloned().collect(),
         commit: head,
     })
 }
@@ -264,6 +287,7 @@ pub fn token_error(error: &TokenError) -> TrustError {
         TokenError::Status { .. } => permanent("token_status", error),
         TokenError::NoPermissions => permanent("token_no_permissions", error),
         TokenError::InvalidName { .. } => permanent("token_invalid_name", error),
+        TokenError::OutsideLimit { .. } => permanent("token_outside_limit", error),
         TokenError::Config(_) => permanent("token_config", error),
         TokenError::KeyStore(_) => permanent("token_key_store", error),
         TokenError::Jwt(_) => permanent("token_jwt", error),
@@ -762,6 +786,12 @@ mod tests {
                 TokenError::InvalidName {
                     what: "owner",
                     value: "-o".to_owned(),
+                },
+                false,
+            ),
+            (
+                TokenError::OutsideLimit {
+                    name: "administration".to_owned(),
                 },
                 false,
             ),

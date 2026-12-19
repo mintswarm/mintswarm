@@ -13,20 +13,34 @@ import {
   ListItemsResponseSchema,
   ListPullsResponseSchema,
   ListJobsResponseSchema,
+  ListReviewLogResponseSchema,
   ListStageRunsResponseSchema,
+  ListWarningsResponseSchema,
   ObserveService,
 } from "@gen/mintswarm/control/v1/observe_pb";
-import { ItemSchema, JobSchema, PullSchema } from "@gen/mintswarm/control/v1/resources_pb";
+import {
+  BudgetSchema,
+  FieldDriftFinding,
+  ItemSchema,
+  JobSchema,
+  PullSchema,
+  WarningKind,
+} from "@gen/mintswarm/control/v1/resources_pb";
+import { FindingSeverity, ResponseKind, ReviewVerdict } from "@gen/mintswarm/runner/v1/artefact_pb";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createClients } from "../src/plane.js";
 import { startConsole } from "../src/server.js";
+import { findTool } from "../src/tools.js";
 import { FakeObserve, planeError } from "./fake-observe.js";
 import { LIMITS, ManualScheduler, temporaryRoot } from "./harness.js";
 
 /** The directive tools, served beside the observe tools. */
 const DIRECTIVE_TOOL_NAMES = ["directive_acknowledge", "directive_list", "directive_release"];
+
+/** The ticket tools, served after the directive tools. */
+const TICKET_TOOL_NAMES = ["draft_ticket", "validate_ticket", "search_tickets", "submit_ticket"];
 
 /** The console MCP over the plane at `url`, composed by `startConsole` with no parent identity. */
 function composed(url: URL): ReturnType<typeof startConsole> {
@@ -115,12 +129,156 @@ const CASES: Record<string, ToolCase> = {
     args: { job: "42" },
     answer: { value: create(JobSchema, { job: "42", project: "mintswarm", attempts: 2 }) },
   },
+  get_budget: {
+    method: "getBudget",
+    args: { project: "mintswarm" },
+    answer: {
+      value: create(BudgetSchema, {
+        project: "mintswarm",
+        planeTime: { seconds: 1_797_422_400n },
+        accounts: [
+          {
+            nickname: "work",
+            limits: [
+              { name: "five_hour", usedPercent: 0, observedAt: { seconds: 1_797_422_100n } },
+              { name: "seven_day" },
+            ],
+            reports: [
+              {
+                runner: "r1",
+                harnesses: ["claude"],
+                live: true,
+                limits: [
+                  { name: "five_hour", usedPercent: 0, observedAt: { seconds: 1_797_422_100n } },
+                  { name: "seven_day" },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    },
+  },
   list_runs: {
     method: "listStageRuns",
     args: { project: "mintswarm", item: 1822, kinds: ["JOB_KIND_ANALYSE"], running: false },
     answer: {
       value: create(ListStageRunsResponseSchema, {
         stageRuns: [{ attempt: "a1", job: "42", project: "mintswarm", item: 1822n }],
+      }),
+    },
+  },
+  list_warnings: {
+    method: "listWarnings",
+    args: {
+      project: "mintswarm",
+      kinds: ["WARNING_KIND_FIELD_DRIFT", "WARNING_KIND_GITHUB_OUTAGE"],
+      plane_wide: false,
+    },
+    answer: {
+      value: create(ListWarningsResponseSchema, {
+        warnings: [
+          {
+            id: "field_drift:0f",
+            kind: WarningKind.FIELD_DRIFT,
+            project: "mintswarm",
+            summary: "Field drift on tracker issues, role priority: option_unmapped",
+            openedAt: { seconds: 1_797_000_000n },
+            details: {
+              case: "fieldDrift",
+              value: {
+                tracker: "issues",
+                role: "priority",
+                finding: FieldDriftFinding.OPTION_UNMAPPED,
+                option: { text: "P9", originalLength: 2 },
+                issues: [1822n],
+              },
+            },
+          },
+          {
+            id: "github_outage:3",
+            kind: WarningKind.GITHUB_OUTAGE,
+            summary: "GitHub Actions is not operational",
+            details: {
+              case: "githubOutage",
+              value: { component: "Actions", status: "major_outage" },
+            },
+          },
+        ],
+        nextPageToken: "t2",
+      }),
+    },
+  },
+  list_review_log: {
+    method: "listReviewLog",
+    args: {
+      project: "mintswarm",
+      item: 1896,
+      kinds: ["REVIEW_LOG_ENTRY_KIND_REVIEW", "REVIEW_LOG_ENTRY_KIND_CAP_DECISION"],
+      judged_kinds: ["pr_diff"],
+      passed: false,
+      recorded_after: "2026-12-01T00:00:00Z",
+      view: "REVIEW_LOG_VIEW_FULL",
+      page_size: 5,
+    },
+    answer: {
+      value: create(ListReviewLogResponseSchema, {
+        entries: [
+          {
+            entry: "01930000-0000-7000-8000-000000000002",
+            project: "mintswarm",
+            item: 1896n,
+            run: "01930000-0000-7000-8000-111100000000",
+            pipeline: "implement",
+            callPath: "root/5/cap",
+            round: 2,
+            job: "43",
+            recordedAt: { seconds: 1_797_000_100n },
+            body: {
+              case: "capDecision",
+              value: {
+                outcome: "accept",
+                person: "zmij",
+                reviewEntry: "01930000-0000-7000-8000-000000000001",
+              },
+            },
+          },
+          {
+            entry: "01930000-0000-7000-8000-000000000001",
+            project: "mintswarm",
+            item: 1896n,
+            run: "01930000-0000-7000-8000-111100000000",
+            pipeline: "implement",
+            callPath: "root/2/review",
+            round: 2,
+            judged: { kind: "pr_diff", revision: "0123456789abcdef0123456789abcdef01234567" },
+            job: "41",
+            attempt: "a-1",
+            recordedAt: { seconds: 1_797_000_000n },
+            body: {
+              case: "review",
+              value: {
+                verdict: ReviewVerdict.CHANGES_REQUIRED,
+                counts: { major: 1 },
+                findings: [
+                  {
+                    id: { text: "F1", originalLength: 2 },
+                    severity: FindingSeverity.MAJOR,
+                    location: { text: "a.rs", originalLength: 4 },
+                    claim: { text: "A claim.", originalLength: 8 },
+                    evidence: { text: "Some evidence.", originalLength: 14 },
+                    suggestedFix: { text: "A fix.", originalLength: 6 },
+                    answer: {
+                      response: ResponseKind.DISPUTED,
+                      detail: { text: "It holds.", originalLength: 9 },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        ],
+        nextPageToken: "t2",
       }),
     },
   },
@@ -158,10 +316,16 @@ describe("the console MCP against a scripted ObserveService", () => {
     fake.reset();
   });
 
-  it("lists the eight observe tools and the three directive tools, each with an object input schema", async () => {
+  it("lists the observe, directive and ticket tools, each with an object input schema", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).sort()).toEqual(
-      [...Object.keys(CASES), ...DIRECTIVE_TOOL_NAMES].sort(),
+      [
+        ...Object.keys(CASES),
+        "tail_events",
+        "get_event",
+        ...DIRECTIVE_TOOL_NAMES,
+        ...TICKET_TOOL_NAMES,
+      ].sort(),
     );
     for (const tool of tools) {
       expect(tool.inputSchema.type).toBe("object");
@@ -169,7 +333,9 @@ describe("the console MCP against a scripted ObserveService", () => {
       expect(tool.description).toMatch(
         DIRECTIVE_TOOL_NAMES.includes(tool.name)
           ? /(Observe|Control)Service\./
-          : /ObserveService\./,
+          : TICKET_TOOL_NAMES.includes(tool.name)
+            ? /IntakeService\./
+            : /(Observe|Watch)Service\./,
       );
     }
   });
@@ -198,6 +364,33 @@ describe("the console MCP against a scripted ObserveService", () => {
       );
     },
   );
+
+  it("keeps a reported 0 % apart from a share that is not known", async () => {
+    const budget = CASES["get_budget"];
+    expect(budget).toBeDefined();
+    if (budget !== undefined) {
+      fake.answers.set(budget.method, budget.answer);
+    }
+    const result = await call("get_budget", { project: "mintswarm" });
+    expect(JSON.parse(result.text)).toMatchObject({
+      accounts: [{ limits: [{ name: "five_hour", used_percent: 0 }, { name: "seven_day" }] }],
+    });
+    expect(result.text.match(/"used_percent"/g)).toHaveLength(2);
+  });
+
+  it("serves when a figure was measured, and leaves an unknown time out", async () => {
+    const budget = CASES["get_budget"];
+    expect(budget).toBeDefined();
+    if (budget !== undefined) {
+      fake.answers.set(budget.method, budget.answer);
+    }
+    const result = await call("get_budget", { project: "mintswarm" });
+    expect(JSON.parse(result.text)).toMatchObject({
+      accounts: [{ limits: [{ observed_at: "2026-12-16T11:55:00Z" }, { name: "seven_day" }] }],
+    });
+    expect(result.text.match(/"observed_at"/g)).toHaveLength(2);
+    expect(findTool("get_budget")?.description).toContain("observed_at");
+  });
 
   it("reads a call with no arguments as an empty request", async () => {
     const result = await call("list_projects");

@@ -11,9 +11,9 @@ import "mintswarm/watch/v1/github.proto";
 // The watch: a push protocol over the server's event log.
 //
 // Every RPC is unary or server-streaming; there are no client-streaming or
-// bidirectional RPCs. Adding kinds, fields, enum values, attributes, party
-// roles or mark kinds, or giving an absent message or value a new meaning, is
-// a minor change, counted in `GetServerInfoResponse.protocol_minor`. A
+// bidirectional RPCs. Adding RPCs, kinds, fields, enum values, attributes,
+// party roles or mark kinds, or giving an absent message or value a new
+// meaning, is a minor change, counted in `GetServerInfoResponse.protocol_minor`. A
 // breaking change gets a `v2/` package beside this one.
 //
 // Every RPC returns `UNAUTHENTICATED` for a call with no session, or with an
@@ -66,6 +66,18 @@ service WatchService {
   // A cursor that parses but points before pruned events is not an error: the
   // response carries a `GAP` mark.
   rpc ListWatchEvents(ListWatchEventsRequest) returns (ListWatchEventsResponse);
+
+  // Returns one stored event by its id, with its text and without a raw
+  // `payload`. It reads exactly the events the watch feed carries (see
+  // `WatchFilter`).
+  //
+  // Errors: `INVALID_ARGUMENT` for an `id` that is not a hyphenated UUIDv7;
+  // `NOT_FOUND` for an event the caller cannot read, with one message whether
+  // it was pruned, was never stored, is not in the watch feed or, like the
+  // `availability.link_changed` events of other identities, is hidden from
+  // the caller, so the answer never reveals a hidden event;
+  // `UNAUTHENTICATED`, `PERMISSION_DENIED` and `UNAVAILABLE` as for every RPC.
+  rpc GetWatchEvent(GetWatchEventRequest) returns (GetWatchEventResponse);
 }
 
 // One event of the log: a generic envelope that every kind fills, and a
@@ -99,9 +111,9 @@ message WatchEvent {
   // are plain strings and pass through.
   map<string, string> attributes = 8;
   // One line, built by the server only from structured fields: `kind`,
-  // `attributes`, `subject.repository`, `subject.number` and `actor`. It never
-  // contains user-written text, so it is the one free-text field that is not
-  // untrusted.
+  // `attributes`, `subject.repository`, `subject.number`, `subject.job_id` and
+  // `actor`. It never contains user-written text, so it is the one free-text
+  // field that is not untrusted.
   string summary = 9;
   // The forwarding verdict; unset in phase 1.
   Forwarding forwarding = 10;
@@ -127,6 +139,8 @@ message WatchEvent {
     PlanePullChanged plane_pull_changed = 26;
     // Kind `plane.directive_pending`.
     DirectivePending directive_pending = 27;
+    // Kind `plane.job_changed`.
+    PlaneJobChanged plane_job_changed = 28;
   }
 }
 
@@ -139,8 +153,8 @@ message ActionRef {
 
 // The body of `availability.link_changed`: an identity's links changed, so
 // what it may see or do may have changed. It carries the identity id and
-// nothing else. Both `Subscribe` and `ListWatchEvents` leave out events whose
-// identity is not the caller's session identity.
+// nothing else. `Subscribe`, `ListWatchEvents` and `GetWatchEvent` all leave
+// out events whose identity is not the caller's session identity.
 message LinkChanged {
   // The identity whose links changed.
   string identity_id = 1;
@@ -202,6 +216,21 @@ message PlanePullChanged {
 // `ObserveService.ListDirectives`. The body carries nothing else.
 message DirectivePending {}
 
+// The body of `plane.job_changed`: the job log stored a row that names a plane
+// job. The job is also in `subject.job_id`, and the event is a wake-up: a
+// client re-reads the job through `ObserveService.ListJobs` or
+// `ObserveService.ListStageRuns`. One event is appended per row.
+message PlaneJobChanged {
+  // The plane job's id, the same text as `subject.job_id`.
+  string job_id = 1;
+  // The row's place in the job log, a hyphenated UUIDv7. Its order is the
+  // log's commit order.
+  string item_seq = 2;
+  // The row's kind, for example `priority_changed`. It is only form-checked
+  // (`^[a-z0-9_.]{1,64}$`); unset when it fails the check.
+  optional string log_kind = 3;
+}
+
 // What an event is about.
 message Subject {
   // The repository, `owner/name`; empty when there is none.
@@ -229,46 +258,6 @@ enum ItemKind {
   ITEM_KIND_ISSUE = 2;
   // A pull request.
   ITEM_KIND_PULL_REQUEST = 3;
-}
-
-// Who caused an event.
-message Actor {
-  // The actor's login.
-  string login = 1;
-  // The actor's stable id at its source.
-  string id = 2;
-  // What kind of account the actor is.
-  ActorType type = 3;
-  // How the server classes the actor for forwarding.
-  ActorClass class = 4;
-}
-
-// What kind of account an actor is.
-enum ActorType {
-  // Not set; never sent.
-  ACTOR_TYPE_UNSPECIFIED = 0;
-  // A person's account.
-  ACTOR_TYPE_USER = 1;
-  // A bot or app account.
-  ACTOR_TYPE_BOT = 2;
-  // The control plane itself.
-  ACTOR_TYPE_PLANE = 3;
-}
-
-// How the server classes an actor for forwarding.
-enum ActorClass {
-  // Not set; never sent.
-  ACTOR_CLASS_UNSPECIFIED = 0;
-  // The project's maintainer.
-  ACTOR_CLASS_MAINTAINER = 1;
-  // Any other person.
-  ACTOR_CLASS_PERSON = 2;
-  // An app or bot other than the server's own.
-  ACTOR_CLASS_APP = 3;
-  // The server's own GitHub identity.
-  ACTOR_CLASS_SELF = 4;
-  // The control plane.
-  ACTOR_CLASS_PLANE = 5;
 }
 
 // Someone an event concerns.
@@ -478,6 +467,18 @@ message ListWatchEventsResponse {
   // points before pruned events; the page then starts at the oldest stored
   // event.
   Mark gap = 4;
+}
+
+// The `GetWatchEvent` request.
+message GetWatchEventRequest {
+  // The event's `WatchEvent.id`, a hyphenated UUIDv7 in either case.
+  string id = 1;
+}
+
+// The `GetWatchEvent` response.
+message GetWatchEventResponse {
+  // The event; always set.
+  WatchEvent event = 1;
 }
 
 // The `GetServerInfo` request.

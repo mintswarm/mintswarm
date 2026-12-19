@@ -1,12 +1,13 @@
 # Job log
 
-The job log is the control plane's single append-only history log: every event about a job or a runner, from runners' outboxes and from the plane itself. One UUIDv7 sequence orders it across the whole log, in commit order. A runner's events are deduplicated on their outbox position, every stored event is notified on `msw_job_log`, and each attempt's events are folded into one summary row 90 days after its newest one; a runner's own events are kept. This document describes its tables, the subjects of its rows, the sequencing, the `append_in` contract, dedupe, the acknowledgement watermark, the notification, the retention and the records an observer puts. The design is §5.3 of [#155](https://github.com/mintswarm/mintswarm/issues/155).
+The job log is the control plane's single append-only history log: every event about a job or a runner, from runners' outboxes and from the plane itself. One UUIDv7 sequence orders it across the whole log, in commit order. A runner's events are deduplicated on their outbox position, every stored event is notified on `msw_job_log`, and each attempt's events are folded into one summary row 90 days after its newest one; a runner's own events are kept. This document describes its tables, the subjects of its rows, the sequencing, the `append_in` contract, dedupe, the acknowledgement watermark, the notification, the job-log follower, the retention and the records an observer puts. The design is §5.3 of [#155](https://github.com/mintswarm/mintswarm/issues/155).
 
 ## Where it lives
 
 - [`crates/core/src/job_log.rs`](../../crates/core/src/job_log.rs): `PgJobLog`, the store in Postgres, with every SQL text it sends, `NewEvent`, `Source`, `Appended`, `Pruned`, `Notification`, `LoggedEvent` and `PgJobLogError`. `PgJobLog::events` reads a job's events of one kind back, in `item_seq` order.
 - [`crates/core/src/executor/prune.rs`](../../crates/core/src/executor/prune.rs): the `prune_job_log` handler and `JOB_LOG_RETENTION`.
-- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203193607_plane.up.sql`, whose `jobs_service_kind` and `jobs_scope` CHECKs on `jobs` admit `JOB_KIND_PRUNE_JOB_LOG`, as `20261205104047_job_kind_names` names it, a job with neither a work item nor a project. The migration `20261203221632_runner_registry` makes `job_id` optional and adds the subject CHECK. The migration `20261204014144_runner_service` adds `runner_job` with its index, and the `records` table.
+- [`crates/core/src/watch/job_log_follower.rs`](../../crates/core/src/watch/job_log_follower.rs): the [job-log follower](#the-job-log-follower), with every SQL text it sends.
+- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203193607_plane.up.sql`, whose `jobs_service_kind` and `jobs_scope` CHECKs on `jobs` admit `JOB_KIND_PRUNE_JOB_LOG`, as `20261205104047_job_kind_names` names it, a job with neither a work item nor a project. The migration `20261203221632_runner_registry` makes `job_id` optional and adds the subject CHECK. The migration `20261204014144_runner_service` adds `runner_job` with its index, and the `records` table. The migration `20261216104722_job_log_follower` adds the follower's checkpoint.
 - [`crates/core/src/runner_link/ingest.rs`](../../crates/core/src/runner_link/ingest.rs): observe-mode ingest, which appends an observer's events and writes its records ([runner-protocol.md](runner-protocol.md#events-and-acknowledgement)).
 - [`crates/core/src/registry.rs`](../../crates/core/src/registry.rs): the runner registry, which appends the plane's runner events ([runner-registry.md](runner-registry.md)).
 - [`crates/core/tests/job_log_pg.rs`](../../crates/core/tests/job_log_pg.rs): the Postgres tests, including the `priority_changed` read-back by job and kind.
@@ -24,6 +25,7 @@ The job log is the control plane's single append-only history log: every event a
   - `at`, when the source says the event happened; `recorded_at`, the plane's `statement_timestamp()` at the insert; `kind`; and `body`, the bytes as received.
 - **`job_log_head`**, one seeded row holding the newest `item_seq` ever given, null before the first. It is never pruned.
 - **`job_log_acks`**, per `runner_id` and `outbox_epoch`, `acked_seq`: the acknowledgement watermark.
+- **`job_log_follower`**, one seeded row holding the checkpoint of the [job-log follower](#the-job-log-follower): the `item_seq` of the last row it passed, null before the first.
 - **`records`**, one row per record ([Records](#records)).
 - **`job_log_summaries`**, one row per folded (`job_id`, `attempt`), unique on `job_id` and `coalesce(attempt, '')`: `events`, `kinds` (the count of each kind, as a JSON object), the first and last `item_seq` and `recorded_at` among the folded events, `project_id`, `issue` and `folded_at`.
 
@@ -68,6 +70,24 @@ The insert is `ON CONFLICT (runner_id, outbox_epoch, runner_seq) DO NOTHING`. Un
 ## The notification
 
 A stored event runs `pg_notify('msw_job_log', '<job_id>:<item_seq>')` in the appending transaction: the decimal job id and the hyphenated `item_seq`, read back by `Notification::parse`. A runner-level row has no job id, so its payload is `:<item_seq>` and `Notification.job_id` is `None`; a listener reads the row for its runner. Postgres delivers it only when the transaction commits, in commit order, and drops it on rollback. A duplicate sends nothing.
+
+Its consumer is the job-log follower, which takes a notification only as a wakeup and reads the rows after its checkpoint.
+
+## The job-log follower
+
+Every instance runs a `JobLogFollower`, which appends a [`plane.job_changed`](control-api.md#the-watch-stream) event to the plane's watch log for each row that names a plane job. Once the watch log has opened it runs a pass, then one on each `msw_job_log` notification and every `JOB_LOG_TICK` (10 s), the fallback for a lost notification and what tries a failed pass again. While a pass reads a full batch the next follows at once.
+
+A pass, `PgWatchLog::follow_job_log`, is one READ COMMITTED transaction:
+
+1. It locks the checkpoint row `FOR UPDATE`, in a statement of its own, so the next statement's snapshot is taken once the lock is granted.
+2. It reads the next rows after the checkpoint in `item_seq` order, at most `JOB_LOG_BATCH` (4), runner-level rows included, each with its job's kind and item, from the live job or else the job's newest row in the attempt log.
+3. It appends the events of the rows that name a job, then moves the checkpoint to the last row read, and commits.
+
+- **Exactly once.** The events and the checkpoint commit together, so a crash repeats a whole batch or none of it, and the follower of a second instance waits on the row and then reads on from there. `item_seq` order is commit order, so no row is skipped. The event's delivery key, `plane.job_changed:<item_seq>`, is a second guard while the first copy is stored.
+- **The start.** The migration seeds the checkpoint from `job_log_head`, so only rows stored after it give events.
+- **The time.** An event's `at` is the time of its append, never the row's `at` or `recorded_at`: the watch log prunes by `at` a prefix of its ids, so an old time on a new event would take every event before it along.
+- **The limit.** A row [folded](#retention) after 90 days is gone, so it gives no event when no follower ran in that time. The attempt log keeps 30 days, so a row older than that whose job is gone can give an event with only the job id.
+- **Locks.** It takes the checkpoint row, then the watch log's lock, and never the queue's lock or `job_log_head` ([the lock rule](job-queue.md#the-lock-rule)).
 
 ## Retention
 

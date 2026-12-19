@@ -64,6 +64,10 @@ pipeline:
       require_human:
         paths: ["widgets/secret/**"]
       limits: { files: 3, lines: 100, new_files: 2 }
+  plan-review: { max_rounds: 3 }
+  design-review: { max_rounds: 3 }
+  decomposition-review: { max_rounds: 3 }
+  review: { max_rounds: 5 }
   landing:
     mode: dangerously-auto
     footprint: { lines_factor: 1 }

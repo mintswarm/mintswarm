@@ -1,6 +1,6 @@
 //! The `mintswarm.watch.v1` code: its messages carry the design's fields,
 //! including the invalidation bodies, the merge refusal body, the plane item,
-//! pull and directive-pending bodies and the action reference, the body's
+//! pull, directive-pending and job bodies and the action reference, the body's
 //! field numbers, the tonic
 //! client and server are exported, a `WatchEvent` round-trips through prost
 //! with a known or an unknown body, the protos' comments state the cursor and
@@ -18,12 +18,12 @@ use std::collections::HashMap;
 use mintswarm_proto::prost_types::{DescriptorProto, EnumDescriptorProto};
 use mintswarm_proto::watch::v1::{
     ActionRef, Actor, ActorClass, ActorType, AttributeMatch, DirectivePending, Forwarding,
-    GapReason, GetServerInfoRequest, GetServerInfoResponse, GitHubWebhook, IssueDependency,
-    ItemChanged, ItemKind, ItemRef, LinkChanged, ListWatchEventsRequest, ListWatchEventsResponse,
-    Mark, MarkKind, MergeRefused, Party, PartyMatch, PlaneItemChanged, PlanePullChanged, Retention,
-    RoleChanged, StartAt, Subject, SubscribeRequest, SubscribeResponse, UntrustedText, Verdict,
-    WatchEvent, WatchFilter, subscribe_request, watch_event, watch_service_client,
-    watch_service_server,
+    GapReason, GetServerInfoRequest, GetServerInfoResponse, GetWatchEventRequest,
+    GetWatchEventResponse, GitHubWebhook, IssueDependency, ItemChanged, ItemKind, ItemRef,
+    LinkChanged, ListWatchEventsRequest, ListWatchEventsResponse, Mark, MarkKind, MergeRefused,
+    Party, PartyMatch, PlaneItemChanged, PlaneJobChanged, PlanePullChanged, Retention, RoleChanged,
+    StartAt, Subject, SubscribeRequest, SubscribeResponse, UntrustedText, Verdict, WatchEvent,
+    WatchFilter, subscribe_request, watch_event, watch_service_client, watch_service_server,
 };
 use prost::Message;
 use prost_reflect::{
@@ -111,6 +111,7 @@ fn github_webhook() -> GitHubWebhook {
                 number: 490,
             }),
         }),
+        body_author: envelope().actor,
     }
 }
 
@@ -138,7 +139,7 @@ async fn subscribe_is_server_streaming(
         client.subscribe(SubscribeRequest::default()).await;
 }
 
-/// A server that answers nothing. It implements exactly the three RPCs, so a
+/// A server that answers nothing. It implements exactly the four RPCs, so a
 /// missing or extra RPC fails to compile, and `subscribe` takes a single
 /// request, not a stream.
 struct Unimplemented;
@@ -167,6 +168,13 @@ impl watch_service_server::WatchService for Unimplemented {
     ) -> Result<tonic::Response<ListWatchEventsResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("list_watch_events"))
     }
+
+    async fn get_watch_event(
+        &self,
+        _: tonic::Request<GetWatchEventRequest>,
+    ) -> Result<tonic::Response<GetWatchEventResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("get_watch_event"))
+    }
 }
 
 #[test]
@@ -186,6 +194,8 @@ fn watch_event_with_a_github_body_round_trips() {
     let Some(watch_event::Body::GithubWebhook(webhook)) = back.body else {
         panic!("the body is a GitHub webhook");
     };
+    let author = webhook.body_author.expect("the text's account survives");
+    assert_eq!(author.class(), ActorClass::Maintainer);
     let dependency = webhook.dependency.expect("the dependency survives");
     assert_eq!(dependency.blocked.expect("blocked").number, 520);
     assert_eq!(
@@ -195,7 +205,7 @@ fn watch_event_with_a_github_body_round_trips() {
 }
 
 #[test]
-fn body_has_the_eight_cases() {
+fn body_has_the_nine_cases() {
     let bodies = [
         watch_event::Body::GithubWebhook(github_webhook()),
         watch_event::Body::LinkChanged(LinkChanged {
@@ -207,6 +217,7 @@ fn body_has_the_eight_cases() {
         watch_event::Body::PlaneItemChanged(PlaneItemChanged {}),
         watch_event::Body::PlanePullChanged(plane_pull_changed()),
         watch_event::Body::DirectivePending(DirectivePending {}),
+        watch_event::Body::PlaneJobChanged(plane_job_changed(None)),
     ];
     let names: Vec<&str> = bodies
         .iter()
@@ -219,6 +230,7 @@ fn body_has_the_eight_cases() {
             watch_event::Body::PlaneItemChanged(_) => "plane_item_changed",
             watch_event::Body::PlanePullChanged(_) => "plane_pull_changed",
             watch_event::Body::DirectivePending(_) => "directive_pending",
+            watch_event::Body::PlaneJobChanged(_) => "plane_job_changed",
         })
         .collect();
     assert_eq!(
@@ -231,14 +243,15 @@ fn body_has_the_eight_cases() {
             "merge_refused",
             "plane_item_changed",
             "plane_pull_changed",
-            "directive_pending"
+            "directive_pending",
+            "plane_job_changed"
         ]
     );
 }
 
-/// The bodies the work branch held before `DirectivePending`, each with its
+/// The bodies the work branch held before `PlaneJobChanged`, each with its
 /// field number: none of them is renumbered.
-const EARLIER_BODIES: [(&str, u32); 7] = [
+const EARLIER_BODIES: [(&str, u32); 8] = [
     ("github_webhook", 20),
     ("link_changed", 21),
     ("role_changed", 22),
@@ -246,10 +259,19 @@ const EARLIER_BODIES: [(&str, u32); 7] = [
     ("merge_refused", 24),
     ("plane_item_changed", 25),
     ("plane_pull_changed", 26),
+    ("directive_pending", 27),
 ];
 
+fn plane_job_changed(log_kind: Option<&str>) -> PlaneJobChanged {
+    PlaneJobChanged {
+        job_id: "42".to_owned(),
+        item_seq: "0193a1b2-0000-7000-8000-000000000004".to_owned(),
+        log_kind: log_kind.map(str::to_owned),
+    }
+}
+
 #[test]
-fn directive_pending_takes_a_new_number_and_no_body_is_renumbered() {
+fn plane_job_changed_takes_a_new_number_and_no_body_is_renumbered() {
     let event = message("mintswarm.watch.v1.WatchEvent");
     let body = event
         .oneofs()
@@ -262,14 +284,22 @@ fn directive_pending_takes_a_new_number_and_no_body_is_renumbered() {
     for (name, number) in EARLIER_BODIES {
         assert_eq!(numbers.get(name), Some(&number), "{name}");
     }
-    let pending = *numbers
-        .get("directive_pending")
-        .expect("the body holds directive_pending");
+    let job = *numbers
+        .get("plane_job_changed")
+        .expect("the body holds plane_job_changed");
     assert!(
-        EARLIER_BODIES.iter().all(|(_, number)| pending > *number),
-        "directive_pending = {pending} is above every earlier body"
+        EARLIER_BODIES.iter().all(|(_, number)| job > *number),
+        "plane_job_changed = {job} is above every earlier body"
     );
     assert_eq!(numbers.len(), EARLIER_BODIES.len() + 1);
+    assert_says(
+        &field_comment("mintswarm.watch.v1.WatchEvent.plane_job_changed", job),
+        "`plane.job_changed`",
+    );
+}
+
+#[test]
+fn directive_pending_carries_nothing_and_is_documented() {
     let DirectivePending {} = DirectivePending::default();
     assert_eq!(
         message("mintswarm.watch.v1.DirectivePending")
@@ -279,7 +309,7 @@ fn directive_pending_takes_a_new_number_and_no_body_is_renumbered() {
         "DirectivePending carries nothing"
     );
     assert_says(
-        &field_comment("mintswarm.watch.v1.WatchEvent.directive_pending", pending),
+        &field_comment("mintswarm.watch.v1.WatchEvent.directive_pending", 27),
         "`plane.directive_pending`",
     );
     let comment = comment("mintswarm.watch.v1.DirectivePending");
@@ -301,6 +331,63 @@ fn directive_pending_round_trips() {
     };
     let back = WatchEvent::decode(event.encode_to_vec().as_slice()).expect("decodes");
     assert_eq!(back, event);
+}
+
+#[test]
+fn plane_job_changed_has_its_three_fields_documented() {
+    let PlaneJobChanged {
+        job_id,
+        item_seq,
+        log_kind,
+    } = PlaneJobChanged::default();
+    let _: (String, String, Option<String>) = (job_id, item_seq, log_kind);
+    let fields: Vec<(String, u32)> = message("mintswarm.watch.v1.PlaneJobChanged")
+        .fields()
+        .map(|field| (field.name().to_owned(), field.number()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("job_id".to_owned(), 1),
+            ("item_seq".to_owned(), 2),
+            ("log_kind".to_owned(), 3)
+        ]
+    );
+    let body = comment("mintswarm.watch.v1.PlaneJobChanged");
+    for phrase in [
+        "`subject.job_id`",
+        "`ObserveService.ListJobs`",
+        "`ObserveService.ListStageRuns`",
+    ] {
+        assert_says(&body, phrase);
+    }
+    let log_kind = field_comment("mintswarm.watch.v1.PlaneJobChanged.log_kind", 3);
+    for phrase in ["`^[a-z0-9_.]{1,64}$`", "unset when it fails the check"] {
+        assert_says(&log_kind, phrase);
+    }
+    assert_says(
+        &field_comment("mintswarm.watch.v1.WatchEvent.summary", 9),
+        "`subject.job_id`",
+    );
+}
+
+#[test]
+fn plane_job_changed_round_trips_with_and_without_a_log_kind() {
+    for log_kind in [Some("priority_changed"), None] {
+        let event = WatchEvent {
+            kind: "plane.job_changed".to_owned(),
+            body: Some(watch_event::Body::PlaneJobChanged(plane_job_changed(
+                log_kind,
+            ))),
+            ..envelope()
+        };
+        let back = WatchEvent::decode(event.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(back, event);
+        let Some(watch_event::Body::PlaneJobChanged(body)) = back.body else {
+            panic!("the body is a job change");
+        };
+        assert_eq!(body.log_kind.as_deref(), log_kind);
+    }
 }
 
 #[test]
@@ -346,6 +433,7 @@ fn invalidation_kinds_are_documented() {
     let link = comment("mintswarm.watch.v1.LinkChanged");
     assert_says(&link, "`Subscribe`");
     assert_says(&link, "`ListWatchEvents`");
+    assert_says(&link, "`GetWatchEvent`");
     assert_says(
         &comment("mintswarm.watch.v1.RoleChanged"),
         "`subject.repository`",
@@ -500,7 +588,12 @@ fn auth_codes_are_documented() {
         !service.contains("reserved"),
         "the service comment still reserves codes: {service}"
     );
-    for rpc in ["GetServerInfo", "Subscribe", "ListWatchEvents"] {
+    for rpc in [
+        "GetServerInfo",
+        "Subscribe",
+        "ListWatchEvents",
+        "GetWatchEvent",
+    ] {
         let rpc = comment(&format!("mintswarm.watch.v1.WatchService.{rpc}"));
         assert_says(&rpc, "`UNAUTHENTICATED`");
         assert_says(&rpc, "`PERMISSION_DENIED`");
@@ -533,6 +626,7 @@ fn github_webhook_has_exactly_the_design_fields() {
         detail,
         payload,
         dependency,
+        body_author,
     } = github_webhook();
     let _: String = delivery;
     let _: String = event;
@@ -541,6 +635,38 @@ fn github_webhook_has_exactly_the_design_fields() {
     let _: HashMap<String, UntrustedText> = detail;
     let _: Vec<u8> = payload;
     let _: Option<IssueDependency> = dependency;
+    let _: Option<Actor> = body_author;
+}
+
+#[test]
+fn get_watch_event_is_documented() {
+    let GetWatchEventRequest { id } = GetWatchEventRequest::default();
+    let _: String = id;
+    let GetWatchEventResponse { event } = GetWatchEventResponse::default();
+    let _: Option<WatchEvent> = event;
+    let rpc = comment("mintswarm.watch.v1.WatchService.GetWatchEvent");
+    for phrase in [
+        "`INVALID_ARGUMENT`",
+        "`NOT_FOUND`",
+        "`availability.link_changed`",
+        "never reveals a hidden event",
+    ] {
+        assert_says(&rpc, phrase);
+    }
+}
+
+#[test]
+fn whose_words_a_body_is_is_documented() {
+    let author = field_comment("mintswarm.watch.v1.GitHubWebhook.body_author", 8);
+    for phrase in [
+        "an issue transferred from another repository",
+        "does not prove who wrote the present wording",
+        "`created`, `submitted` or `opened`",
+        "`actor` and `body_author` are `ACTOR_CLASS_MAINTAINER`",
+        "unattributed",
+    ] {
+        assert_says(&author, phrase);
+    }
 }
 
 #[test]
@@ -602,7 +728,8 @@ fn github_webhook_facts_are_documented() {
         "`app`",
         "`check_name`",
         "`action_identifier`",
-        "These seven",
+        "`comment_url`",
+        "These eight",
         "validated",
         "safe to show",
         "at most 64",
@@ -736,7 +863,7 @@ fn every_enum_has_a_prefixed_zero_value() {
     let declared = pool()
         .all_enums()
         .filter(|enumeration| {
-            [WATCH_PROTO, GITHUB_PROTO].contains(&enumeration.parent_file().name())
+            [WATCH_PROTO, GITHUB_PROTO, COMMON_PROTO].contains(&enumeration.parent_file().name())
         })
         .count();
     assert_eq!(declared, expected.len());
@@ -1077,6 +1204,7 @@ fn one_way_import() {
     );
     let defined_in = |name: &str| message(name).parent_file().name().to_owned();
     assert_eq!(defined_in("mintswarm.watch.v1.ItemRef"), COMMON_PROTO);
+    assert_eq!(defined_in("mintswarm.watch.v1.Actor"), COMMON_PROTO);
     assert_eq!(defined_in("mintswarm.watch.v1.UntrustedText"), GITHUB_PROTO);
 }
 
@@ -1120,7 +1248,15 @@ fn subscribe_alone_binds_get_at_its_route() {
         .methods()
         .map(|method| method.name().to_owned())
         .collect();
-    assert_eq!(names, ["GetServerInfo", "Subscribe", "ListWatchEvents"]);
+    assert_eq!(
+        names,
+        [
+            "GetServerInfo",
+            "Subscribe",
+            "ListWatchEvents",
+            "GetWatchEvent"
+        ]
+    );
 }
 
 #[test]

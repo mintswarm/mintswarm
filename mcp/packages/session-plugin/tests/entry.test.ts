@@ -13,13 +13,23 @@ import {
   readEntry,
   setSetting,
   staleEntries,
+  submits,
   unwatchItem,
   watchItem,
   withoutLive,
   type LineState,
 } from "../hooks/entry";
+import { TEXT_ASK } from "../hooks/render";
 import { heldKeys, watchSet, type Routing } from "../hooks/watch";
-import { maintainerComment, webhook } from "./fake-mod";
+import {
+  directivePending,
+  itemChanged,
+  jobChanged,
+  keylessJobChanged,
+  maintainerComment,
+  pullChanged,
+  webhook,
+} from "./fake-mod";
 
 const NOW = 1_800_000_000_000;
 const facts: ProjectFacts = {
@@ -45,9 +55,10 @@ describe("reading the store", () => {
       {
         toasts: true,
         prompts: "yes",
+        directives: true,
         cursor: "epoch.5",
         cursor_at: 5,
-        pending: [{ id: "a", text: "- a", submitting: true, refused: 1 }, { id: 3 }, "junk"],
+        pending: [{ id: "a", text: "- a", submitting: true }, { id: 3 }, "junk"],
         recent: ["x", 4, "y"],
         lastError: "boom",
         touched_at: 7,
@@ -56,14 +67,36 @@ describe("reading the store", () => {
     );
     expect(entry).toEqual({
       toasts: true,
+      directives: true,
       cursor: "epoch.5",
       cursor_at: 5,
-      pending: [{ id: "a", text: "- a", submitting: true, refused: 1 }],
+      pending: [{ id: "a", text: "- a", submitting: true }],
       recent: ["x", "y"],
       lastError: "boom",
       touched_at: 7,
     });
     expect(readEntry("not an entry", NOW)).toBeUndefined();
+  });
+
+  it("cuts the quote of a line stored with one, and points to a maintainer's comment's text", () => {
+    const comment = "- maintainer-comment: zmij commented; id a";
+    const closed = "- issue-state: zmij closed; id b";
+    const quote = "zmij (MAINTAINER) wrote:\n```\nThe whole text.\n```";
+    const plain = "- work-branch-push: someone push; id c";
+    const stored = {
+      pending: [
+        { id: "a", text: `${comment}\n${quote}`, submitting: true },
+        { id: "b", text: `${closed}\n${quote}` },
+        { id: "c", text: plain },
+      ],
+    };
+    const entry = readEntry(stored, NOW);
+    expect(entry?.pending).toEqual([
+      { id: "a", text: `${comment}; ${TEXT_ASK}`, submitting: true },
+      { id: "b", text: closed },
+      { id: "c", text: plain },
+    ]);
+    expect(readEntry(entry, NOW)?.pending).toEqual(entry?.pending);
   });
 
   it("reads the plane's retention age from a server line", () => {
@@ -79,10 +112,20 @@ describe("reading the store", () => {
 });
 
 describe("MSW_SESSION_EVENTS", () => {
-  it("names toasts, prompts, both or none", () => {
-    expect(envSettings("prompts")).toEqual({ toasts: false, prompts: true });
-    expect(envSettings(" Toasts , prompts ")).toEqual({ toasts: true, prompts: true });
-    expect(envSettings("none")).toEqual({ toasts: false, prompts: false });
+  it("names toasts, prompts, directives, any of them or none", () => {
+    expect(envSettings("prompts")).toEqual({ toasts: false, prompts: true, directives: false });
+    expect(envSettings(" Toasts , prompts ")).toEqual({
+      toasts: true,
+      prompts: true,
+      directives: false,
+    });
+    expect(envSettings("directives")).toEqual({ toasts: false, prompts: false, directives: true });
+    expect(envSettings("toasts,Directives")).toEqual({
+      toasts: true,
+      prompts: false,
+      directives: true,
+    });
+    expect(envSettings("none")).toEqual({ toasts: false, prompts: false, directives: false });
     expect(envSettings("")).toEqual({});
     expect(envSettings(undefined)).toEqual({});
   });
@@ -91,6 +134,12 @@ describe("MSW_SESSION_EVENTS", () => {
     const entry = applyEnv(emptyEntry(NOW), "prompts");
     expect(entry.prompts).toBe(true);
     expect(entry.toasts).toBe(false);
+    expect(entry.directives).toBe(false);
+    expect(applyEnv(emptyEntry(NOW), "directives")).toMatchObject({
+      toasts: false,
+      prompts: false,
+      directives: true,
+    });
   });
 
   it("never changes a setting already stored, for any value", () => {
@@ -103,6 +152,12 @@ describe("MSW_SESSION_EVENTS", () => {
       for (const value of ["prompts", "toasts", "toasts,prompts", "none", "", undefined]) {
         const entry = applyEnv({ ...emptyEntry(NOW), ...stored }, value);
         expect({ toasts: entry.toasts, prompts: entry.prompts }).toEqual(stored);
+      }
+    }
+    for (const directives of [true, false]) {
+      for (const value of ["directives", "none", "prompts"]) {
+        const entry = applyEnv({ ...emptyEntry(NOW), directives }, value);
+        expect(entry.directives).toBe(directives);
       }
     }
   });
@@ -142,6 +197,26 @@ describe("settings", () => {
     expect(change.entry.pending).toEqual([]);
   });
 
+  it("starts the listener on directives on from all off, and counts directives as on", () => {
+    const change = setSetting(
+      { ...emptyEntry(NOW), cursor: "old", cursor_at: 1 },
+      "directives",
+      true,
+      NOW,
+    );
+    expect(change).toMatchObject({ start: true, stop: false });
+    expect(change.entry.directives).toBe(true);
+    expect(change.entry.cursor).toBeUndefined();
+    expect(setSetting(change.entry, "directives", false, NOW).stop).toBe(true);
+  });
+
+  it("submits pending lines with prompts or directives on, and not with toasts alone", () => {
+    expect(submits({ ...emptyEntry(NOW), prompts: true })).toBe(true);
+    expect(submits({ ...emptyEntry(NOW), directives: true })).toBe(true);
+    expect(submits({ ...emptyEntry(NOW), toasts: true })).toBe(false);
+    expect(submits(emptyEntry(NOW))).toBe(false);
+  });
+
   it("leaves the listener alone when another setting stays on", () => {
     const both = { ...emptyEntry(NOW), prompts: true, toasts: true, cursor: "c" };
     const change = setSetting(both, "toasts", false, NOW);
@@ -163,6 +238,34 @@ describe("handling a line", () => {
     expect(result.state.entry.pending[0]?.id).toBe("e1");
     expect(result.state.entry).toMatchObject({ cursor: "epoch.9", cursor_at: NOW, recent: ["e1"] });
     expect(result.toasts).toEqual([]);
+  });
+
+  it("puts a pending directive's line into pending with directives on alone", () => {
+    const result = handleEvent(state({ directives: true }), directivePending(), facts, NOW);
+    expect(result.prompted).toBe(true);
+    expect(result.toasts).toEqual([]);
+    expect(result.state.entry.pending).toHaveLength(1);
+    expect(result.state.entry.pending[0]?.text).toContain("- directive-pending: ");
+    const toasted = handleEvent(
+      state({ directives: true, toasts: true }),
+      directivePending(),
+      facts,
+      NOW,
+    );
+    expect(toasted.prompted).toBe(true);
+    expect(toasted.toasts).toHaveLength(1);
+  });
+
+  it("gives no line and no toast for a pending directive with directives off", () => {
+    for (const settings of [
+      { prompts: true, toasts: true },
+      { prompts: true, toasts: true, directives: false },
+    ]) {
+      const result = handleEvent(state(settings), directivePending(), facts, NOW);
+      expect(result.prompted).toBe(false);
+      expect(result.toasts).toEqual([]);
+      expect(result.state.entry.pending).toEqual([]);
+    }
   });
 
   it("turns a prompt outcome into a toast and no prompt with toasts on alone", () => {
@@ -463,5 +566,74 @@ describe("the watch set in the entry", () => {
     const kept = unwatchItem(holding, url, NOW);
     expect(kept.watch).toBeUndefined();
     expect(watchSet(kept, ["s-1"], held).has("example/project#7")).toBe(true);
+  });
+
+  describe("the plane's change events", () => {
+    const changes = [
+      { kind: "plane.item_changed", event: itemChanged() },
+      { kind: "plane.pull_changed", event: pullChanged() },
+      { kind: "plane.job_changed", event: jobChanged() },
+    ];
+    // Issue 7 is this session's by its held job, and pull request 12 by the learnt entry.
+    const watching = {
+      learnt: [{ repository: REPO, branch: "mintswarm/7-x", number: 12 }],
+    };
+
+    it.each(changes)("gives one summary toast for $kind with toasts on", ({ event }) => {
+      const on = handleEvent(state({ ...watching, toasts: true }), event, facts, NOW, home);
+      expect(on.toasts).toEqual([`mintswarm: ${event.summary ?? ""}`]);
+      const off = handleEvent(state({ ...watching, prompts: true }), event, facts, NOW, home);
+      expect(off.toasts).toEqual([]);
+      expect(off.heldBack).toBeUndefined();
+    });
+
+    it.each(changes)("never prompts for $kind, whatever the opt-ins", ({ event }) => {
+      for (const toasts of [false, true]) {
+        for (const prompts of [false, true]) {
+          for (const directives of [false, true]) {
+            const settings = { ...watching, toasts, prompts, directives };
+            const result = handleEvent(state(settings), event, facts, NOW, home);
+            expect(result.prompted).toBe(false);
+            expect(result.state.entry.pending).toEqual([]);
+            expect(result.toasts).toHaveLength(toasts ? 1 : 0);
+          }
+        }
+      }
+    });
+
+    it.each(changes)("passes over $kind on an item only a live peer watches", ({ event }) => {
+      const result = handleEvent(state({ toasts: true }), event, facts, NOW, away);
+      expect(result.toasts).toEqual([]);
+      expect(result.heldBack).toBe(true);
+      expect(result.state.entry.cursor).toBe(event.cursor);
+      expect(result.state.entry.recent).toEqual([event.id]);
+    });
+
+    it.each(changes)("gives one toast for $kind on an item no session watches", ({ event }) => {
+      const unwatched = { ...event, subject: { ...event.subject, number: "99" } };
+      const result = handleEvent(state({ toasts: true }), unwatched, facts, NOW, away);
+      expect(result.toasts).toHaveLength(1);
+      expect(result.prompted).toBe(false);
+    });
+
+    it("gives nothing for a job change without a work item, in any session", () => {
+      for (const routing of [undefined, home, away]) {
+        const settings = { toasts: true, prompts: true, directives: true };
+        const result = handleEvent(state(settings), keylessJobChanged(), facts, NOW, routing);
+        expect(result.toasts).toEqual([]);
+        expect(result.prompted).toBe(false);
+        expect(result.state.entry.pending).toEqual([]);
+      }
+    });
+
+    it("toasts an issue's close and the plane's change of its row both", () => {
+      const closed = webhook({ id: "c-1", cursor: "c.1", event: "issues", action: "closed" });
+      const first = handleEvent(state({ toasts: true }), closed, facts, NOW, home);
+      const second = handleEvent(first.state, itemChanged(), facts, NOW, home);
+      expect([...first.toasts, ...second.toasts]).toEqual([
+        `mintswarm: ${closed.summary ?? ""}`,
+        "mintswarm: plane.item_changed example/project#7",
+      ]);
+    });
   });
 });

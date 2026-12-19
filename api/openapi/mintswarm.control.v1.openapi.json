@@ -5,12 +5,125 @@
         "properties": {},
         "type": "object"
       },
+      "AccountBudget": {
+        "properties": {
+          "limits": {
+            "items": {
+              "$ref": "#/components/schemas/AccountLimit"
+            },
+            "type": "array"
+          },
+          "nickname": {
+            "type": "string"
+          },
+          "reports": {
+            "items": {
+              "$ref": "#/components/schemas/AccountReport"
+            },
+            "type": "array"
+          },
+          "throttled": {
+            "type": "boolean"
+          },
+          "throttledUntil": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AccountLimit": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "observedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "resetsAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "usedPercent": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "AccountReport": {
+        "properties": {
+          "harnesses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "lastSeen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "limits": {
+            "items": {
+              "$ref": "#/components/schemas/ReportedLimit"
+            },
+            "type": "array"
+          },
+          "live": {
+            "type": "boolean"
+          },
+          "runner": {
+            "type": "string"
+          },
+          "throttled": {
+            "type": "boolean"
+          },
+          "throttledUntil": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "AcknowledgeDirectiveRequest": {
         "properties": {
           "requestId": {
             "type": "string"
           },
           "session": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Budget": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/components/schemas/AccountBudget"
+            },
+            "type": "array"
+          },
+          "planeTime": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "CapDecision": {
+        "properties": {
+          "outcome": {
+            "type": "string"
+          },
+          "person": {
+            "type": "string"
+          },
+          "reviewEntry": {
             "type": "string"
           }
         },
@@ -68,6 +181,226 @@
           "leaseEpoch": {
             "description": "64-bit unsigned integer (string-encoded)",
             "format": "uint64",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "DraftTicketRequest": {
+        "properties": {
+          "acceptanceCriteria": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "blockedBy": {
+            "items": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "components": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "etag": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mintswarmLabel": {
+            "type": "boolean"
+          },
+          "nonGoals": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "string"
+          },
+          "parentIssue": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "problem": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          },
+          "suggestedApproach": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "FieldDriftWarning": {
+        "properties": {
+          "finding": {
+            "enum": [
+              "FIELD_DRIFT_FINDING_UNSPECIFIED",
+              "FIELD_DRIFT_FINDING_FIELD_MISSING",
+              "FIELD_DRIFT_FINDING_FIELD_RECREATED",
+              "FIELD_DRIFT_FINDING_OPTION_MISSING",
+              "FIELD_DRIFT_FINDING_OPTION_RENAMED",
+              "FIELD_DRIFT_FINDING_OPTION_UNMAPPED",
+              "FIELD_DRIFT_FINDING_LABELS_CONFLICT",
+              "FIELD_DRIFT_FINDING_WRITE_REJECTED"
+            ],
+            "type": "string"
+          },
+          "issues": {
+            "items": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "lastCheckedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "option": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "role": {
+            "type": "string"
+          },
+          "tracker": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "FindingAnswer": {
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "detail": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "response": {
+            "enum": [
+              "RESPONSE_KIND_UNSPECIFIED",
+              "RESPONSE_KIND_FIXED",
+              "RESPONSE_KIND_DISPUTED",
+              "RESPONSE_KIND_LEFT"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "FindingCounts": {
+        "properties": {
+          "blocker": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "major": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "minor": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "nit": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "GateOutcome": {
+        "properties": {
+          "message": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "name": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "status": {
+            "enum": [
+              "GATE_REPORT_STATUS_UNSPECIFIED",
+              "GATE_REPORT_STATUS_PASSED",
+              "GATE_REPORT_STATUS_FAILED",
+              "GATE_REPORT_STATUS_SKIPPED"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "GateRound": {
+        "properties": {
+          "failed": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "gates": {
+            "items": {
+              "$ref": "#/components/schemas/GateOutcome"
+            },
+            "type": "array"
+          },
+          "passed": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "skipped": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "verdict": {
+            "enum": [
+              "GATE_REPORT_VERDICT_UNSPECIFIED",
+              "GATE_REPORT_VERDICT_PASSED",
+              "GATE_REPORT_VERDICT_FAILED"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "GithubOutageWarning": {
+        "properties": {
+          "component": {
+            "type": "string"
+          },
+          "lastPolledAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "statusSince": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "unreachableSince": {
+            "format": "date-time",
             "type": "string"
           }
         },
@@ -325,7 +658,11 @@
               "INTERACTION_KIND_EXTERNAL_STEPS",
               "INTERACTION_KIND_ESCALATION",
               "INTERACTION_KIND_CANCELLED",
-              "INTERACTION_KIND_CAPACITY"
+              "INTERACTION_KIND_CAPACITY",
+              "INTERACTION_KIND_PERMISSION",
+              "INTERACTION_KIND_HUMAN_CALL",
+              "INTERACTION_KIND_ASSUMPTION",
+              "INTERACTION_KIND_REVIEW_REQUEST"
             ],
             "type": "string"
           },
@@ -371,8 +708,22 @@
               "JOB_KIND_PRUNE_RUNNERS",
               "JOB_KIND_PIN",
               "JOB_KIND_RECONCILE_PULL",
-              "JOB_KIND_PRIORITY_READ"
+              "JOB_KIND_PRIORITY_READ",
+              "JOB_KIND_AGENT_CALL",
+              "JOB_KIND_COMMAND_CALL",
+              "JOB_KIND_BUILTIN_CALL"
             ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "JudgedRevision": {
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "revision": {
             "type": "string"
           }
         },
@@ -482,6 +833,20 @@
         },
         "type": "object"
       },
+      "ListReviewLogResponse": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/ReviewLogEntry"
+            },
+            "type": "array"
+          },
+          "nextPageToken": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "ListStageRunsResponse": {
         "properties": {
           "nextPageToken": {
@@ -490,6 +855,20 @@
           "stageRuns": {
             "items": {
               "$ref": "#/components/schemas/StageRun"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ListWarningsResponse": {
+        "properties": {
+          "nextPageToken": {
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/Warning"
             },
             "type": "array"
           }
@@ -791,8 +1170,151 @@
         },
         "type": "object"
       },
+      "ReportedLimit": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "observedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reset": {
+            "type": "boolean"
+          },
+          "resetsAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "usedPercent": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "ReviewFinding": {
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/FindingAnswer"
+          },
+          "claim": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "id": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "location": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "severity": {
+            "enum": [
+              "FINDING_SEVERITY_UNSPECIFIED",
+              "FINDING_SEVERITY_BLOCKER",
+              "FINDING_SEVERITY_MAJOR",
+              "FINDING_SEVERITY_MINOR",
+              "FINDING_SEVERITY_NIT"
+            ],
+            "type": "string"
+          },
+          "suggestedFix": {
+            "$ref": "#/components/schemas/UntrustedText"
+          }
+        },
+        "type": "object"
+      },
+      "ReviewLogEntry": {
+        "properties": {
+          "attempt": {
+            "type": "string"
+          },
+          "callPath": {
+            "type": "string"
+          },
+          "capDecision": {
+            "$ref": "#/components/schemas/CapDecision"
+          },
+          "entry": {
+            "type": "string"
+          },
+          "gates": {
+            "$ref": "#/components/schemas/GateRound"
+          },
+          "item": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "job": {
+            "type": "string"
+          },
+          "judged": {
+            "$ref": "#/components/schemas/JudgedRevision"
+          },
+          "pipeline": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "recordedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "review": {
+            "$ref": "#/components/schemas/ReviewRound"
+          },
+          "round": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "run": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ReviewRound": {
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/FindingCounts"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/ReviewFinding"
+            },
+            "type": "array"
+          },
+          "verdict": {
+            "enum": [
+              "REVIEW_VERDICT_UNSPECIFIED",
+              "REVIEW_VERDICT_PASS",
+              "REVIEW_VERDICT_CHANGES_REQUIRED"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "Revoked": {
         "properties": {},
+        "type": "object"
+      },
+      "SearchTicketsResponse": {
+        "properties": {
+          "nextPageToken": {
+            "type": "string"
+          },
+          "tickets": {
+            "items": {
+              "$ref": "#/components/schemas/Ticket"
+            },
+            "type": "array"
+          }
+        },
         "type": "object"
       },
       "StageRun": {
@@ -864,7 +1386,10 @@
               "JOB_KIND_PRUNE_RUNNERS",
               "JOB_KIND_PIN",
               "JOB_KIND_RECONCILE_PULL",
-              "JOB_KIND_PRIORITY_READ"
+              "JOB_KIND_PRIORITY_READ",
+              "JOB_KIND_AGENT_CALL",
+              "JOB_KIND_COMMAND_CALL",
+              "JOB_KIND_BUILTIN_CALL"
             ],
             "type": "string"
           },
@@ -896,6 +1421,168 @@
         },
         "type": "object"
       },
+      "SubmitTicketRequest": {
+        "properties": {
+          "etag": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Ticket": {
+        "properties": {
+          "components": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "ITEM_KIND_UNSPECIFIED",
+              "ITEM_KIND_DESIGN",
+              "ITEM_KIND_PLAN",
+              "ITEM_KIND_IMPLEMENTATION",
+              "ITEM_KIND_GOAL",
+              "ITEM_KIND_IDEA"
+            ],
+            "type": "string"
+          },
+          "number": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "openState": {
+            "enum": [
+              "ITEM_STATE_UNSPECIFIED",
+              "ITEM_STATE_OPEN",
+              "ITEM_STATE_CLOSED",
+              "ITEM_STATE_GONE",
+              "ITEM_STATE_UNKNOWN"
+            ],
+            "type": "string"
+          },
+          "shortTitle": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LifecycleState"
+          },
+          "title": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "TicketDraft": {
+        "properties": {
+          "acceptanceCriteria": {
+            "items": {
+              "$ref": "#/components/schemas/UntrustedText"
+            },
+            "type": "array"
+          },
+          "blockedBy": {
+            "items": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "components": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "etag": {
+            "type": "string"
+          },
+          "issue": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mintswarmLabel": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "nonGoals": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "parent": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "problem": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "requester": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "TICKET_DRAFT_STATE_UNSPECIFIED",
+              "TICKET_DRAFT_STATE_DRAFT",
+              "TICKET_DRAFT_STATE_SUBMITTING",
+              "TICKET_DRAFT_STATE_SUBMITTED"
+            ],
+            "type": "string"
+          },
+          "suggestedApproach": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "title": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "TicketFinding": {
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "TimedOut": {
         "properties": {},
         "type": "object"
@@ -911,6 +1598,52 @@
           },
           "truncated": {
             "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "ValidateTicketResponse": {
+        "properties": {
+          "draft": {
+            "$ref": "#/components/schemas/TicketDraft"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/TicketFinding"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "Warning": {
+        "properties": {
+          "fieldDrift": {
+            "$ref": "#/components/schemas/FieldDriftWarning"
+          },
+          "githubOutage": {
+            "$ref": "#/components/schemas/GithubOutageWarning"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "WARNING_KIND_UNSPECIFIED",
+              "WARNING_KIND_FIELD_DRIFT",
+              "WARNING_KIND_GITHUB_OUTAGE"
+            ],
+            "type": "string"
+          },
+          "openedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
           }
         },
         "type": "object"
@@ -1184,6 +1917,52 @@
           }
         },
         "summary": "ListProjects",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/budget": {
+      "get": {
+        "operationId": "ObserveService.GetBudget",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Budget"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "GetBudget",
         "tags": [
           "ObserveService"
         ]
@@ -1862,6 +2641,137 @@
         ]
       }
     },
+    "/v1/projects/{project}/review-log": {
+      "get": {
+        "operationId": "ObserveService.ListReviewLog",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "item",
+            "required": false,
+            "schema": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kinds",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "REVIEW_LOG_ENTRY_KIND_UNSPECIFIED",
+                  "REVIEW_LOG_ENTRY_KIND_REVIEW",
+                  "REVIEW_LOG_ENTRY_KIND_GATES",
+                  "REVIEW_LOG_ENTRY_KIND_CAP_DECISION"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "judged_kinds",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "passed",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "recorded_after",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "enum": [
+                "REVIEW_LOG_VIEW_UNSPECIFIED",
+                "REVIEW_LOG_VIEW_BASIC",
+                "REVIEW_LOG_VIEW_FULL"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListReviewLogResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ListReviewLog",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
     "/v1/projects/{project}/runs": {
       "get": {
         "operationId": "ObserveService.ListStageRuns",
@@ -1931,7 +2841,10 @@
                   "JOB_KIND_PRUNE_RUNNERS",
                   "JOB_KIND_PIN",
                   "JOB_KIND_RECONCILE_PULL",
-                  "JOB_KIND_PRIORITY_READ"
+                  "JOB_KIND_PRIORITY_READ",
+                  "JOB_KIND_AGENT_CALL",
+                  "JOB_KIND_COMMAND_CALL",
+                  "JOB_KIND_BUILTIN_CALL"
                 ],
                 "type": "string"
               },
@@ -2005,11 +2918,435 @@
           "ObserveService"
         ]
       }
+    },
+    "/v1/projects/{project}/warnings": {
+      "get": {
+        "operationId": "ObserveService.ListWarnings",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kinds",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "WARNING_KIND_UNSPECIFIED",
+                  "WARNING_KIND_FIELD_DRIFT",
+                  "WARNING_KIND_GITHUB_OUTAGE"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "plane_wide",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListWarningsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ListWarnings",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
+    "/v1/{name=projects/*/ticketDrafts/*}:submit": {
+      "post": {
+        "operationId": "IntakeService.SubmitTicket",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitTicketRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketDraft"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "SubmitTicket",
+        "tags": [
+          "IntakeService"
+        ]
+      }
+    },
+    "/v1/{name=projects/*/ticketDrafts/*}:update": {
+      "post": {
+        "operationId": "IntakeService.DraftTicket_2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftTicketRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketDraft"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "DraftTicket",
+        "tags": [
+          "IntakeService"
+        ]
+      }
+    },
+    "/v1/{name=projects/*/ticketDrafts/*}:validate": {
+      "get": {
+        "operationId": "IntakeService.ValidateTicket",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidateTicketResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ValidateTicket",
+        "tags": [
+          "IntakeService"
+        ]
+      }
+    },
+    "/v1/{parent=projects/*}/ticketDrafts": {
+      "post": {
+        "operationId": "IntakeService.DraftTicket",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "parent",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftTicketRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketDraft"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "DraftTicket",
+        "tags": [
+          "IntakeService"
+        ]
+      }
+    },
+    "/v1/{parent=projects/*}/tickets:search": {
+      "get": {
+        "operationId": "IntakeService.SearchTickets",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "parent",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kinds",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "ITEM_KIND_UNSPECIFIED",
+                  "ITEM_KIND_DESIGN",
+                  "ITEM_KIND_PLAN",
+                  "ITEM_KIND_IMPLEMENTATION",
+                  "ITEM_KIND_GOAL",
+                  "ITEM_KIND_IDEA"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "states",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "open",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "components",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchTicketsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "SearchTickets",
+        "tags": [
+          "IntakeService"
+        ]
+      }
     }
   },
   "tags": [
     {
       "name": "ControlService"
+    },
+    {
+      "name": "IntakeService"
     },
     {
       "name": "ObserveService"

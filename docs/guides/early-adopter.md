@@ -169,7 +169,7 @@ The stage agents, `.claude/agents/msw-*.md`, are derived from the stage sources,
 mintswarm-runner tool render-agents --worktree .
 ```
 
-It writes eleven agents, from `msw-analyse.md` to `msw-review.md`. `--check` reports drift instead of writing.
+It writes fourteen agents, from `msw-analyse.md` to `msw-review.md`. `--check` reports drift instead of writing.
 
 ### Write the gate setup action
 
@@ -280,7 +280,7 @@ These need the organisation's admin rights, so no script runs them. The "Keeper"
 3. **`mintswarm-glossary-branches`.** A ruleset that targets `refs/heads/mintswarm-glossary/**`, with the rules creation, update and non_fast_forward, and the bee as its only bypass actor, set to "Always". `mintswarm-server tool land --glossary` trusts a glossary PR because only the bee can write its branch. Never add the keeper.
 4. **The `mintswarm/**` ruleset.** A ruleset that targets `refs/heads/mintswarm/**` in the same way, with the bee as its only bypass actor, so that only the bee writes factory branches. Never add the keeper: it lands PRs and never writes branches.
 5. **`mintswarm-branch-deletion`.** A ruleset that targets both `refs/heads/mintswarm/**` and `refs/heads/mintswarm-glossary/**` with the deletion rule only, and the bee and the keeper as its bypass actors, set to "Always". GitHub deletes a merged PR's head branch as the actor that merged it, and a ruleset's bypass list covers every rule in it, so deletion sits apart: the keeper may delete the branches of the PRs it merges, and still cannot create or push one. `mintswarm-server tool land` prints `head_branch: deleted` once GitHub has deleted it.
-6. **Code owners.** `request-review.py` and `assign-approvers.py` choose reviewers from CODEOWNERS and exit 2 when a changed path has no user code owner. Commit a `.github/CODEOWNERS` that covers every path, such as `* @alice`.
+6. **Code owners.** `mintswarm-server request-review` and `assign-approvers.py` choose reviewers from CODEOWNERS. `mintswarm-server request-review` requests the others when a changed path has no user code owner, since anyone it chose can approve a path no rule owns, and exits 1 when nobody is left to ask; `assign-approvers.py` exits 2 when a changed path has no user code owner. Commit a `.github/CODEOWNERS` that covers every path, such as `* @alice`.
 7. **`mintswarm-landing`, later.** From the first pre-release after `v0.1.0-rc.1`; with `v0.1.0-rc.1` itself, skip this step, since its tooling posts no `mintswarm/landing` and its `serve` has no skipped poster, and the ruleset would hold every PR pending. This ruleset makes `mintswarm/landing` from the keeper App, and the CI checks your `required_ci` lists from github-actions, required checks on `main`.
    - **The wait.** Wait until the keeper has completed a `mintswarm/landing` on a PR into `main`, and until github-actions has completed a run of each `required_ci` name. Then create the ruleset within seven days of those runs: GitHub offers a check tied to an App only after a recent run of it.
    - **The form.** In the repository's settings, Rules, Rulesets, New branch ruleset:
@@ -356,20 +356,20 @@ decision_tracker: acme--widgets
 
 - **Keep** the `tracker` and `pipeline` structure: the blocks and keys the reference has. The values are yours to choose; the points below say which to keep and which to replace, and the example below shows one choice.
 - **Keep the organisation issue fields at `source: field`:** `tracker.state` (`msw-state`), `tracker.plan_verdict` (`msw-plan`), `tracker.decomp_verdict` (`msw-decomp`), `tracker.short_title` (`msw-short-title`) and `tracker.fields.size` (`Effort`). Create them in your organisation (below).
-- **Replace `components`** with your own: one entry per part of your repository, each with a `description` and its `paths`. Keep an `agents` component that covers the tooling's paths: the stages treat its paths as protected, and `pipeline.plan.approval.require_human.components` sends plans that touch it to a person.
+- **Replace `components`** with your own: one entry per part of your repository, each with a `description` and its `paths`. Keep an `agents` component that covers the tooling's paths: the stages treat its paths as protected, and with `pipeline.plan.approval.require_human.components` the plan floor records each plan that touches it.
 - **Replace `shared`** with the files any component may touch.
 - **Replace each mintswarm value:**
   - `tracker.ingest.trusted.authors`: your maintainers' logins;
   - `tracker.actions.merge.apps`: your keeper's slug. `mintswarm-server tool land` acts only as a keeper whose slug is listed there;
   - `tracker.actions.merge.required_checks`: the keeper checks, check runs by your keeper, that must succeed for a merge (mintswarm's own config lists `mintswarm/cla`). It is optional, empty when absent, and no other row may hold it;
   - `pipeline.reviewers`: your default reviewers;
-  - `pipeline.non_production`, `pipeline.plan.approval.require_human.paths` and `pipeline.landing.require_human.paths`: globs for your own tests, lockfiles and sensitive paths.
+  - `pipeline.non_production`, `pipeline.plan.approval.require_human.paths` and `pipeline.landing.require_human.paths`: globs for your own tests, lockfiles and sensitive paths. The floors record a match with `require_human`. The judged plan check waives a plan's match; a judged landing waives only the rules your `pipeline.landing.waived_floor_rules` lists, such as `require-human-paths`, and none when the key is absent;
 - **Drop** `contributions` and `tenets`: they are mintswarm's CLA and its own tenet packs.
 - **Choose the modes.** `pipeline.plan.approval.mode` and `pipeline.landing.mode` take `human`, `shadow`, `judged` or `dangerously-auto`; start with `human`, where a person approves every plan and PR.
 - **Choose your own settings** where the reference holds mintswarm's:
   - `pipeline.clear`, the lowest severity of review finding that must be cleared before a PR is ready: `blocker`, `major`, `minor` or `nit` (the reference has `nit`; the example `major`, the default when absent);
   - `pipeline.gates.tests`, the name of your test kind (the reference's `selftests`; the example's `unit`). Only `none` forces plan approval;
-  - `pipeline.plan.approval.limits` for your own sizes. Drop `limits_by_component`, which names mintswarm's components, or key it by your own;
+  - `pipeline.plan.approval.limits` for your own sizes. The plan floor records a plan over a limit, and the judged plan check waives it. Drop `limits_by_component`, which names mintswarm's components, or key it by your own;
   - `tracker.fields.size.options`: keep `XS` to `4XL`. The reference's `Low`, `Medium` and `High` entries (`write: false`) are options a person may choose that mintswarm reads as a range but never writes; keep them only if your `Effort` field has those options.
 
 A config for a TypeScript service:
@@ -498,6 +498,9 @@ pipeline:
       formats: [ctrf]
   merge-triage:
     agent: { model: haiku }
+  plan-review: { max_rounds: 3 }
+  design-review: { max_rounds: 3 }
+  decomposition-review: { max_rounds: 3 }
   review:
     max_rounds: 5
     dependencies: agent
@@ -508,6 +511,8 @@ pipeline:
       paths: [".mintswarm/**", ".github/**", ".claude/agents/**", ".claude/skills/**", ".claude/settings.json"]
     footprint: { lines_factor: 1.5 }
 ```
+
+`plan-review`, `design-review` and `decomposition-review` apply, and are required, from the first pre-release after `v0.1.0-rc.1`; with `v0.1.0-rc.1` itself, leave the three blocks out, since its loader refuses them as unknown keys.
 
 Check the two files with the installed runner. It prints the trust and setup it resolved, and exits 0 when it finds nothing:
 
@@ -630,7 +635,7 @@ docker run -d --name mintswarm-postgres --restart unless-stopped \
   -p 127.0.0.1:5432:5432 -v mintswarm-pgdata:/var/lib/postgresql/data postgres:17
 ```
 
-With Podman, the same command works with `podman` in place of `docker`. `serve` needs Postgres 16 or later.
+With Podman, the same command works with `podman` in place of `docker`. `serve` needs Postgres 16 or later, built with ICU (the default from 16 on).
 
 ### The webhook secret
 
@@ -736,9 +741,11 @@ mintswarm-runner --work-dir build/runner join
 printf 'plane_address: http://127.0.0.1:7443\n' > build/runner/runner.yaml
 ```
 
+The daemon asks the Claude Code and the Codex CLI on its `PATH` how much of their accounts' usage limits is used, at its start and then every 15 minutes, without a model turn. Two optional keys of `runner.yaml` change that: `harnesses` names the CLIs to ask, such as `harnesses: {claude: }`, and `usage_poll_interval` the seconds between two polls, from 60 to 86400. `harnesses: {}` turns the polling off. [The usage poll](../architecture/runner-protocol.md#the-usage-poll) says which logins are polled and how the CLIs run.
+
 ### The session plugin
 
-The session plugin brings the watch's events into the session and runs the session MCP, which starts and stops the runner daemon. Its archive needs a tag after `v0.1.0-rc.1`, which has none, and it must be the same tag as the binaries in `MSW_BIN_DIR`. Download and check it, then unpack it beside the binaries:
+The session plugin brings the watch's events into the session and runs the session MCP, which starts and stops the runner daemon, and beside it the console MCP, which gives the session the plane's observe, directive and ticket tools. Its archive needs a tag after `v0.1.0-rc.1`, which has none, and it must be the same tag as the binaries in `MSW_BIN_DIR`. Download and check it, then unpack it beside the binaries:
 
 ```sh
 cd ~/.cache/mintswarm/$VERSION
@@ -756,14 +763,14 @@ cd ~/src/widgets
 claude plugin install mintswarm-session@mintswarm --scope local
 ```
 
-- **`plane_watch_url`** is the plugin's one option: the watch it reads. Set it in the plugin's options in `/plugin`, which stores it under `pluginConfigs`. Its default, `http://127.0.0.1:8788`, already matches the unit's `--api-listen`, which serves the watch from the first pre-release after `v0.1.0-rc.1` (see the note under the unit).
+- **`plane_watch_url`** is the plugin's one option: the watch it reads, and also the Control API address the bundled `mintswarm-console` server gets as `MSW_PLANE_URL`. Set it in the plugin's options in `/plugin`, which stores it under `pluginConfigs`. Its default, `http://127.0.0.1:8788`, already matches the unit's `--api-listen`, which serves the watch from the first pre-release after `v0.1.0-rc.1` (see the note under the unit).
 - **The job MCP.** The per-job agents (section 8) run the job MCP from `build/mcp/job-mcp/` of your main checkout. Link it to the plugin's bundle:
 
   ```sh
   mkdir -p build/mcp && ln -sfn "$MSW_BIN_DIR/plugin/mintswarm-session/build/mcp/job-mcp" build/mcp/job-mcp
   ```
 
-- **The runner.** The session MCP starts `$MSW_BIN_DIR/mintswarm-runner`, so start `claude` from a shell that sourced the environment file.
+- **The runner.** The session MCP starts `$MSW_BIN_DIR/mintswarm-runner`, so start `claude` from a shell that sourced the environment file. The runner keeps running after the session ends, with the environment it was started in, and `runner_stop` stops it. After a change to the environment file, start `claude` from a shell that sourced it and call `runner_restart`.
 
 ## 8. Running the session
 

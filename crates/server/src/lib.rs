@@ -8,7 +8,9 @@
 //! prints alone on stdout. [`comment`] posts a body from a file as one comment as the keeper,
 //! which the `comment` subcommand does, printing the comment's URL. [`assign`] assigns an
 //! issue to its owner, or releases the plane's assignments, as the keeper, which the `assign`
-//! and `release` subcommands do. [`pr`] reads a pull request's PR snapshot, [`label`] adds a
+//! and `release` subcommands do. [`request_review`] requests a pull request's review from a
+//! covering set of its code owners, as the keeper, which the `request-review` subcommand does.
+//! [`pr`] reads a pull request's PR snapshot, [`label`] adds a
 //! label with the re-add rule or removes one, and [`check_run`] sets a check run on a pull
 //! request's head or a commit of it, each as the keeper, which the `pr snapshot`, `label add|remove` and
 //! `check-run` subcommands do; [`pr`] also closes and reopens a pull request, which `pr
@@ -38,6 +40,7 @@ pub mod label;
 pub mod land;
 pub mod pr;
 pub mod reclassify;
+pub mod request_review;
 pub mod review;
 pub mod serve;
 pub mod setup;

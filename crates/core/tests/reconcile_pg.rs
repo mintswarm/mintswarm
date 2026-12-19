@@ -89,6 +89,7 @@ fn settings(r#match: TrustMatch, kinds: Kinds) -> AdmissionSettings {
         state: None,
         actions: ActionTable::default(),
         components: None,
+        component_names: BTreeSet::new(),
         commit: RevId(COMMIT.to_owned()),
         short_title: None,
     }
@@ -330,6 +331,7 @@ impl Fixture {
                 LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                 done.usage,
                 done.successors,
+                None,
             )
             .await
             .expect("the test store answers");

@@ -108,10 +108,16 @@ impl Assigner {
         let report: Report = Arc::new(report);
         let notify = Arc::new(Notify::new());
         let mut tasks = JoinSet::new();
-        tasks.spawn(listen::listen(listen, Arc::clone(&notify), tick, {
-            let report = Arc::clone(&report);
-            move |error: &tokio_postgres::Error| report(&AssignerReport::ListenFailed(error))
-        }));
+        tasks.spawn(listen::listen(
+            listen,
+            listen::QUEUE_CHANNEL,
+            Arc::clone(&notify),
+            tick,
+            {
+                let report = Arc::clone(&report);
+                move |error: &tokio_postgres::Error| report(&AssignerReport::ListenFailed(error))
+            },
+        ));
         let sink = events.map(|DirectiveEvents { open, git }| {
             let (sender, receiver) = watch::channel(None);
             tasks.spawn(async move {

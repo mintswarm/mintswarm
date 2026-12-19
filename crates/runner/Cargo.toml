@@ -14,7 +14,9 @@ fastembed = { workspace = true }
 # The Unix socket client of the job tools service in `tool job-agent` and `tests/daemon.rs`:
 # tonic's connector over a `tokio::net::UnixStream`.
 hyper-util = { workspace = true }
-flate2 = { workspace = true }
+# `zlib-rs` for the archive reader: it refuses the damaged streams that the package managers'
+# decompressors refuse.
+flate2 = { workspace = true, features = ["zlib-rs"] }
 mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
 mintswarm-github = { path = "../github" }
@@ -31,13 +33,13 @@ sha1 = { workspace = true }
 sha2 = { workspace = true }
 signal-hook = { workspace = true }
 sqlite-vec = { workspace = true }
-tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 # `sync` and `macros` for the daemon's session client in `src/daemon`: its supervisor task's
 # `select!` loop, its `watch` facts and its `oneshot` credential answers. `signal` for
-# `main.rs::run`, which stops the daemon on SIGINT and SIGTERM and removes its socket.
-tokio = { workspace = true, features = ["rt", "time", "net", "sync", "macros", "signal"] }
+# `main.rs::run`, which stops the daemon on SIGINT and SIGTERM and removes its socket. `process`
+# and `io-util` for the usage poll's CLI runs in `src/harness/usage`.
+tokio = { workspace = true, features = ["rt", "time", "net", "sync", "macros", "signal", "process", "io-util"] }
 # The `Connect` stream of the daemon's session client in `src/daemon`: tonic's channel, and
 # `tokio-stream` for the outbound request stream.
 tokio-stream = { workspace = true }
@@ -68,6 +70,19 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 # `tokio-rustls` listener whose certificate a generated root signed.
 axum = { workspace = true }
 tokio-rustls = { workspace = true }
+
+# Records the usage reports that `tests/usage_record.rs` checks; only the maintainer runs it.
+[[example]]
+name = "record_usage"
+path = "tests/harness/usage/record.rs"
+
+# The harness experiments: drives the real harnesses against a scripted model in a container, and
+# writes the facts that `src/harness/recorded.rs` embeds. Run by hand; its unit tests need neither
+# Docker nor a harness.
+[[example]]
+name = "harness-experiments"
+path = "tests/harness/experiments/main.rs"
+test = true
 
 [lints]
 workspace = true

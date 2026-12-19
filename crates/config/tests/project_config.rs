@@ -10,7 +10,8 @@
 //! `LoadContext::from_config`, whose tracker action names are the config's `tracker.actions`,
 //! whose settings tree is `settings.yaml`, its `approval` knobs included, which the config checks,
 //! whose resolved settings take each program key from its home document, which a compiled
-//! program holds, and which equals `LoadContext::from_documents` over the loaded documents.
+//! program holds, and which equals `LoadContext::from_documents` over the loaded documents. Also
+//! `stage_capabilities` over the stage files of a loaded config.
 
 #![cfg(test)]
 
@@ -24,9 +25,9 @@ use mintswarm_config::{
     Action, Document, DocumentKind, HomeError, IntakeTrust, LoadContextFromConfig, LocationKind,
     LocationReader, MappingDocument, People, Pins, ProjectConfig, ProjectConfigError, RECORD_HOMES,
     REQUIRED_OPTIONS, RepoConfig, RoleActionTable, SINGLE_FILES, STAGE_FILES, STAGES_FILE,
-    TENETS_FILE, TrackerMapping, TrustPermission, UnmappedApp, leaf_paths, load_formatters,
-    load_project_config, load_project_setup, load_repo_config, load_tracker_mapping, normalise,
-    parse_yaml, split,
+    StageDefinitionError, TENETS_FILE, TrackerMapping, TrustPermission, UnmappedApp, leaf_paths,
+    load_formatters, load_project_config, load_project_setup, load_repo_config,
+    load_tracker_mapping, normalise, parse_yaml, split, stage_capabilities,
 };
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
@@ -154,7 +155,7 @@ fn one_repo() -> ProjectRecord {
     project(&["a"], ("o/a", ".mintswarm"), ("o/s", ""))
 }
 
-const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n      limits: { files: 10, lines: 500, new_files: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
+const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n      limits: { files: 10, lines: 500, new_files: 5 }\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
 const REPOSITORY: &str = "components:\n  api:\n    paths: [\"api/**\"]\n";
 const MAPPING: &str = "kinds:\n  source: labels\n";
 
@@ -276,6 +277,18 @@ fn repository_file_holding_landing_mode_names_settings() {
     let text = error.to_string();
     assert!(text.contains("settings.yaml"), "{text}");
     assert!(text.contains("the settings location"), "{text}");
+}
+
+#[test]
+fn a_missing_review_cap_names_settings() {
+    let project = one_repo();
+    let settings = SETTINGS.replace("  plan-review: { max_rounds: 3 }\n", "");
+    assert_ne!(settings, SETTINGS);
+    let reader = documents(&project, &[("a", REPOSITORY)], &settings);
+    let error = load(&reader, &project).expect_err("a missing review cap is refused");
+    let text = error.to_string();
+    assert!(text.contains("pipeline.plan-review.max_rounds"), "{text}");
+    assert!(text.contains("settings.yaml"), "{text}");
 }
 
 #[test]
@@ -438,6 +451,36 @@ fn stage_files_are_read_at_the_definitions_commit() {
         .file("stages/review.md")
         .expect("stages/review.md is listed");
     assert!(review.entry.is_none());
+}
+
+#[test]
+fn stage_capabilities_names_the_file_of_an_unknown_capability() {
+    let project = project(&["a"], ("o/a", "factory"), ("o/s", ""));
+    let mut reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    reader.put(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        "stages/plan.md",
+        "---\nname: plan\ndescription: d\ncapabilities: [read, fly]\ntier: strong\n---\n# Plan\n",
+    );
+    let config = load(&reader, &project).expect("the documents load");
+    let error = stage_capabilities(|name| {
+        let file = config.file(name)?;
+        let path = String::from_utf8_lossy(&file.path.0).into_owned();
+        Some((path, file.entry.as_ref()?.bytes.as_slice()))
+    })
+    .expect_err("an unknown capability is refused");
+    assert!(
+        matches!(
+            &error.error,
+            StageDefinitionError::UnknownCapabilities(names) if names == &["fly"]
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "factory/stages/plan.md: unknown capabilities: fly"
+    );
 }
 
 #[test]
@@ -1764,6 +1807,10 @@ pipeline:
     approval:
       mode: human
       limits: { files: 10, lines: 500, new_files: 5 }
+  plan-review: { max_rounds: 3 }
+  design-review: { max_rounds: 3 }
+  decomposition-review: { max_rounds: 3 }
+  review: { max_rounds: 5 }
   landing:
     mode: human
     footprint: { lines_factor: 1.5 }

@@ -19,6 +19,10 @@
 //! assigner pass raised a `capacity` job for, and that the offer rule accepts, into a
 //! `plane.directive_pending` plane event, which the [`Assigner`](crate::assigner::Assigner)
 //! appends through the same kind of [`PlaneEvents`] after the pass commits.
+//! [`job_changed::event`] turns a job-log row that names a plane job into a `plane.job_changed`
+//! plane event, with the row's kind only when it passes a form check. The [`JobLogFollower`] of
+//! each instance appends them: it reads the job log after a stored checkpoint and commits the
+//! events with the checkpoint's move, so a row gives its event exactly once.
 //!
 //! An id is a UUIDv7 that increases in commit order: a store calls [`next_id`] while it holds
 //! its append lock. Byte order is id order, both in Rust (`Uuid`'s `Ord`) and in Postgres (a
@@ -34,7 +38,9 @@
 //! `pruned_through` is an exact boundary. The raw payload is kept apart from the event, read
 //! back only on request and pruned with it.
 //!
-//! [`WatchService`] serves `Subscribe`, `ListWatchEvents` and `GetServerInfo` over a store.
+//! [`WatchService`] serves `Subscribe`, `ListWatchEvents`, `GetWatchEvent` and `GetServerInfo`
+//! over a store. `GetWatchEvent` reads one event by its id, as the event after the cursor just
+//! before it.
 //! `Subscribe` streams wake on a head watch, a `tokio::sync::watch` of the newest stored
 //! event's cursor. The head moves only forward: [`Ingest`] advances it after each committed
 //! append, and [`follow_head`] after each poll of the store, which picks up what other instances
@@ -53,6 +59,8 @@ mod filter;
 mod github;
 mod ingest;
 pub(crate) mod item_events;
+pub mod job_changed;
+mod job_log_follower;
 mod memory;
 pub mod merge_refused;
 pub(crate) mod postgres;
@@ -63,12 +71,15 @@ mod trust;
 
 pub use directive_pending::{DIRECTIVE_PENDING_KIND, pending_events};
 pub use filter::Filter;
+pub(crate) use github::untrusted_within;
 pub use github::{
     BODY_LIMIT, Normalised, ProjectSenders, SenderClasses, Senders, WEBHOOK_KIND, normalise,
     untrusted,
 };
 pub use ingest::{APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, HandOff, Ingest, IngestError};
 pub use item_events::{ITEM_CHANGED_KIND, PULL_CHANGED_KIND};
+pub use job_changed::JOB_CHANGED_KIND;
+pub use job_log_follower::{JOB_LOG_BATCH, JOB_LOG_TICK, JobLogFollower, JobLogReport};
 pub use memory::MemoryWatchLog;
 pub use merge_refused::{MERGE_REFUSED_KIND, PlaneEvent, PlaneEvents, appender};
 pub use postgres::{
@@ -141,7 +152,9 @@ fn is_v7(id: &Uuid) -> bool {
     id.get_version_num() == 7 && id.get_variant() == Variant::RFC4122
 }
 
-/// A position in the log, `<store_epoch>.<id>`: a non-nil epoch and a UUIDv7 id.
+/// A position in the log, `<store_epoch>.<id>`: a non-nil epoch and a UUIDv7 id. Only the start
+/// `Cursor::before` makes need not hold a UUIDv7: a store compares it, and it never leaves the
+/// plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Cursor {
     epoch: Uuid,
@@ -158,6 +171,16 @@ impl Cursor {
             return Err(WatchError::Cursor(format!("the id {id} is not a UUIDv7")));
         }
         Ok(Self { epoch, id })
+    }
+
+    /// The start just before `id` in the store `epoch`: a read after it gives the event `id`
+    /// first, when that is stored and the filter takes it. Its id is the 128-bit value of `id`
+    /// less one, so no id lies between the two.
+    pub(crate) fn before(epoch: Uuid, id: Uuid) -> Self {
+        Self {
+            epoch,
+            id: Uuid::from_u128(id.as_u128().saturating_sub(1)),
+        }
     }
 
     /// Reads `<epoch>.<id>`, each part a hyphenated UUID in either case.

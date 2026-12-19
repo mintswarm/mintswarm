@@ -5,10 +5,16 @@ import { Code, ConnectError, type ConnectRouter } from "@connectrpc/connect";
 import { connectNodeAdapter } from "@connectrpc/connect-node";
 import { ErrorInfoSchema } from "@gen/google/rpc/error_details_pb";
 import { ControlService } from "@gen/mintswarm/control/v1/control_pb";
+import { IntakeService } from "@gen/mintswarm/control/v1/intake_pb";
 import { ObserveService } from "@gen/mintswarm/control/v1/observe_pb";
+import { WatchService } from "@gen/mintswarm/watch/v1/watch_pb";
 
-/** The name of an `ObserveService` or `ControlService` method, such as `listProjects`. */
-export type Method = keyof typeof ObserveService.method | keyof typeof ControlService.method;
+/** The name of a method of one of the fake's four services, such as `listProjects`. */
+export type Method =
+  | keyof typeof ObserveService.method
+  | keyof typeof ControlService.method
+  | keyof typeof IntakeService.method
+  | keyof typeof WatchService.method;
 
 /** A scripted answer to one method: a value, or an error the fake answers with. */
 export type Answer = { readonly value: Message } | { readonly error: ConnectError };
@@ -32,10 +38,10 @@ export function planeError(code: Code, reason: string, message: string): Connect
 }
 
 /**
- * A scripted plane, `ObserveService` and `ControlService` on one loopback port, served with
- * `connectNodeAdapter` (gRPC) over `node:http2`. It answers each method with the next answer
- * queued for it, else its standing answer, else an empty response, and records every call with
- * its request and client header.
+ * A scripted plane, `ObserveService`, `ControlService`, `IntakeService` and `WatchService` on one
+ * loopback port, served with `connectNodeAdapter` (gRPC) over `node:http2`. It answers each method
+ * with the next answer queued for it, else its standing answer, else an empty response, and records
+ * every call with its request and client header.
  */
 export class FakeObserve {
   /** The calls received since the last `reset`. */
@@ -144,12 +150,34 @@ export class FakeObserve {
         this.answer("getJob", request, context.requestHeader, observe.getJob.output),
       listStageRuns: (request, context) =>
         this.answer("listStageRuns", request, context.requestHeader, observe.listStageRuns.output),
+      getBudget: (request, context) =>
+        this.answer("getBudget", request, context.requestHeader, observe.getBudget.output),
       listDirectives: (request, context) =>
         this.answer(
           "listDirectives",
           request,
           context.requestHeader,
           observe.listDirectives.output,
+        ),
+      listWarnings: (request, context) =>
+        this.answer("listWarnings", request, context.requestHeader, observe.listWarnings.output),
+      listReviewLog: (request, context) =>
+        this.answer("listReviewLog", request, context.requestHeader, observe.listReviewLog.output),
+    });
+    router.service(WatchService, {
+      listWatchEvents: (request, context) =>
+        this.answer(
+          "listWatchEvents",
+          request,
+          context.requestHeader,
+          WatchService.method.listWatchEvents.output,
+        ),
+      getWatchEvent: (request, context) =>
+        this.answer(
+          "getWatchEvent",
+          request,
+          context.requestHeader,
+          WatchService.method.getWatchEvent.output,
         ),
     });
     router.service(ControlService, {
@@ -174,6 +202,17 @@ export class FakeObserve {
           context.requestHeader,
           control.releaseDirective.output,
         ),
+    });
+    const intake = IntakeService.method;
+    router.service(IntakeService, {
+      draftTicket: (request, context) =>
+        this.answer("draftTicket", request, context.requestHeader, intake.draftTicket.output),
+      validateTicket: (request, context) =>
+        this.answer("validateTicket", request, context.requestHeader, intake.validateTicket.output),
+      searchTickets: (request, context) =>
+        this.answer("searchTickets", request, context.requestHeader, intake.searchTickets.output),
+      submitTicket: (request, context) =>
+        this.answer("submitTicket", request, context.requestHeader, intake.submitTicket.output),
     });
   }
 

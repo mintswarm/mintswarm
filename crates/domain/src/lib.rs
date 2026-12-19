@@ -18,6 +18,7 @@ pub mod data_kinds;
 pub mod decomposition;
 pub mod design;
 pub mod digest;
+pub mod engine;
 pub mod facts;
 pub mod feedback_kinds;
 pub mod field;
@@ -33,6 +34,7 @@ pub mod landing_kinds;
 pub mod markup;
 pub mod names;
 pub mod ownership;
+pub mod permissions;
 pub mod pipeline;
 pub mod plan;
 pub mod plane;
@@ -70,7 +72,7 @@ pub use design::DesignData;
 pub use feedback_kinds::{ReviewResultData, SteerData, SteerSource};
 pub use frontmatter::{
     DataFrontmatter, Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_data,
-    read_kind,
+    read_data_beside_header, read_kind,
 };
 pub use gate_report::{GateReportData, GateReportEntry, GateReportStatus, GateReportVerdict};
 pub use handoff::{HandoffData, VerificationRow};
@@ -84,8 +86,8 @@ pub use record_kinds::{FloorHit, FloorOutcome, FloorRecordData, TicketRef, Ticke
 pub use related::{RelatedItem, Relation};
 pub use review::{
     AddressData, ExternalTriageData, ExternalTriagePoint, ExternalTriageVerdict, Finding,
-    FindingResponse, MergeTriageData, MergeTriagePoint, MergeTriageVerdict, Response, ReviewData,
-    Severity,
+    FindingResponse, FindingRoute, MergeTriageData, MergeTriagePoint, MergeTriageVerdict, Response,
+    ReviewData, Severity,
 };
 pub use scale::SizeJudgement;
 

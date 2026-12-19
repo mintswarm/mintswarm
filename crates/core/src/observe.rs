@@ -1,11 +1,17 @@
 //! The Control API's `ObserveService` (design #578, §6 and §11): its project, item and pull
-//! reads, served from the work-item DAG's lock-free reads, and its job and stage-run reads,
-//! served from the job queue's ([`JobReads`]).
+//! reads, served from the work-item DAG's lock-free reads, its job, stage-run, budget and
+//! directive reads, served from the job queue's ([`JobReads`]), the open warnings
+//! ([`WarningReads`]), served from the field maps and the GitHub status tables, and the review
+//! log ([`ReviewLogReads`]), served from the pipeline engine's run revisions and the blob store.
 //!
 //! [`ObserveService`] holds a DAG store, a job store, the [`RetrySettings`] the executor runs
-//! under, the projects' loaded [`ProjectAdmission`] settings and the [`GitHost`] its URLs name.
+//! under, the projects' loaded [`ProjectAdmission`] settings, the [`GitHost`] its URLs name and
+//! the window a runner counts as live within.
 //! Each handler is one store read, so each answer is one snapshot of the DAG and its project
-//! tables, or of the queue and its attempt log:
+//! tables, of the queue, its attempt log and its runners, of the tables the open warnings
+//! come from, or of the run revisions. The one exception is the review log's `FULL` view, which
+//! opens each entry's stored documents after its snapshot, one at a time; a stored blob never
+//! changes, so they agree with it:
 //!
 //! - `ListProjects` pages the projects by id;
 //! - `ListItems` pages a project's full rows in its tracker repository, newest
@@ -20,17 +26,25 @@
 //! - `GetJob` reads one live job, of any project or plane-wide;
 //! - `ListStageRuns` pages the leased stage jobs and the attempt log's attempts of stage kinds,
 //!   newest start first;
+//! - `GetBudget` reads what the project's connected runners last reported of their harness
+//!   accounts and groups it by account nickname, under the rules `budget.rs` holds;
 //! - `ListDirectives` reads the project's directives (design #577, §5) from one snapshot of the
 //!   queue: the runner jobs the offer rule (`job::offer::offered`) accepts, ranked in the
 //!   project's claim order with `claim_order::ranked` under its stride schedule, observed with
 //!   the offered entries as a take observes them, and numbered 1 to n; then the runner jobs the
 //!   request's console session leases, by ascending id. A held directive carries its lease's
-//!   attempt id, epoch and grant time, and `continued` is false for every directive until
-//!   releases grant jobs (#1798). The session is matched in its canonical text, the lower-case
+//!   attempt id, epoch and grant time. A listing serves `continued` false for every directive:
+//!   it is true only in the answer of the release that grants the job (#1799), which builds the
+//!   directive with `continued` set. The session is matched in its canonical text, the lower-case
 //!   hyphenated UUID; a session that is not a UUID is `FILTER_INVALID`. A page after a pending
 //!   directive resumes after that directive's job in the new snapshot's ranking, or from its
 //!   rank once the job is no longer pending, so one directive taken between two pages skips
-//!   none; more changes ahead of the cursor in the same gap may make a page skip or repeat one.
+//!   none; more changes ahead of the cursor in the same gap may make a page skip or repeat one;
+//! - `ListWarnings` reads the warnings open for the project and the plane, field drift and GitHub
+//!   outages, and serves them newest opening first (`observe/warnings.rs`);
+//! - `ListReviewLog` pages the project's review rounds, gate rounds and cap decisions from the
+//!   run revisions, newest first, counts by default and findings and gates in the `FULL` view,
+//!   whose pages end before 2 MiB (`observe/review_log.rs`).
 //!
 //! A job's place follows §6: a work item's job names the tracker repository and its issue; a
 //! `reconcile` or `replan` job its payload's repository and its number; an `evaluate` job the
@@ -42,7 +56,8 @@
 //! [`PAGE_SIZE_MAX`], and a negative one is `INVALID_ARGUMENT`. `page_token` is the keyset
 //! cursor `page_token.rs` encodes, bound to its read, project and filters, so a page never
 //! repeats a row inserted while a client pages. A row updated meanwhile moves to the front of
-//! the order and can be missed on that pass.
+//! the order and can be missed on that pass. `IntakeService`'s `SearchTickets` pages with the
+//! same tokens and under the same rules.
 //!
 //! Errors are `google.rpc.Status` with an `ErrorInfo` in [`ERROR_DOMAIN`]: `NOT_FOUND` with
 //! `PROJECT_NOT_FOUND`, `ITEM_NOT_FOUND` (a stub too), `PULL_NOT_FOUND` or `JOB_NOT_FOUND` (a
@@ -59,13 +74,16 @@
 //! project's settings have not loaded. The service implements the generated `ObserveService`
 //! trait by forwarding each RPC to its handler; `serve` hosts it.
 
-mod page_token;
+mod budget;
+pub(crate) mod page_token;
+mod review_log;
+mod warnings;
 
 pub use page_token::{TIMESTAMPTZ_MAX_MICROS, TIMESTAMPTZ_MIN_MICROS};
 
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{ConsoleSessionId, IssueNumber, PrNumber, ProjectId};
@@ -83,6 +101,7 @@ use mintswarm_proto::prost_types::Timestamp;
 use tonic::{Code, Request, Response, Status};
 use tonic_types::{ErrorDetails, StatusExt};
 
+use crate::executor::Timings;
 use crate::item_dag::{
     ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ListedItem, ListedPull, NodeRef,
     ProjectQuery, ProjectView, PullCursor, PullFilter, PullQuery, TrackedItemsError, micros,
@@ -91,8 +110,11 @@ use crate::queue::{
     DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedDirectives, ListedJob,
     PgJobQueueError, RunCursor, RunQuery, RunRow,
 };
+use crate::runs::ReviewLogReads;
+use crate::warnings::WarningReads;
 use crate::watch::{AdmissionLookup, ComponentLabels, ProjectAdmission, untrusted};
 use page_token::{After, DirectiveCursor, Rpc};
+use warnings::WarningFilter;
 
 /// The page size of a request that gives none.
 pub const PAGE_SIZE_DEFAULT: usize = 50;
@@ -111,6 +133,7 @@ pub struct ObserveService<D, Q> {
     retries: RetrySettings,
     admission: ProjectAdmission,
     git: GitHost,
+    liveness: Duration,
 }
 
 /// A `ListJobs` request's filters, checked: AND across fields, OR within one.
@@ -210,7 +233,7 @@ pub(crate) fn error(
     )
 }
 
-fn project_not_found(project: &ProjectId) -> Status {
+pub(crate) fn project_not_found(project: &ProjectId) -> Status {
     error(
         Code::NotFound,
         "PROJECT_NOT_FOUND",
@@ -219,7 +242,7 @@ fn project_not_found(project: &ProjectId) -> Status {
     )
 }
 
-fn invalid_token() -> Status {
+pub(crate) fn invalid_token() -> Status {
     error(
         Code::InvalidArgument,
         "PAGE_TOKEN_INVALID",
@@ -228,7 +251,7 @@ fn invalid_token() -> Status {
     )
 }
 
-fn invalid_filter(field: &str) -> Status {
+pub(crate) fn invalid_filter(field: &str) -> Status {
     error(
         Code::InvalidArgument,
         "FILTER_INVALID",
@@ -249,7 +272,7 @@ fn store_error(failure: TrackedItemsError) -> Status {
 }
 
 /// A job store error, mapped as [`store_error`] maps a DAG store's.
-fn jobs_error(failure: PgJobQueueError) -> Status {
+pub(crate) fn jobs_error(failure: PgJobQueueError) -> Status {
     let unreachable = match &failure {
         PgJobQueueError::Pool(_) => true,
         PgJobQueueError::Postgres(error) => error.is_closed(),
@@ -260,7 +283,7 @@ fn jobs_error(failure: PgJobQueueError) -> Status {
 
 /// `UNAVAILABLE` for a store that is `unreachable`, `INTERNAL` otherwise, logging `failure`.
 fn read_failed(unreachable: bool, failure: &dyn Display) -> Status {
-    tracing::warn!(error = %failure, "an observe read failed");
+    tracing::warn!(error = %failure, "a Control API read failed");
     if unreachable {
         error(
             Code::Unavailable,
@@ -274,7 +297,7 @@ fn read_failed(unreachable: bool, failure: &dyn Display) -> Status {
 }
 
 /// The page size `size` asks for.
-fn page_size(size: i32) -> Result<usize, Status> {
+pub(crate) fn page_size(size: i32) -> Result<usize, Status> {
     match usize::try_from(size) {
         Ok(0) => Ok(PAGE_SIZE_DEFAULT),
         Ok(size) => Ok(size.min(PAGE_SIZE_MAX)),
@@ -288,7 +311,7 @@ fn page_size(size: i32) -> Result<usize, Status> {
 }
 
 /// The cursor `token` holds for `rpc` over `project` under `form`; `None` for an empty token.
-fn after(
+pub(crate) fn after(
     token: &str,
     rpc: Rpc,
     project: &str,
@@ -330,7 +353,7 @@ fn number_filter(number: u64, field: &str) -> Result<Option<IssueNumber>, Status
     }
 }
 
-fn item_state(state: ItemState) -> pb::ItemState {
+pub(crate) fn item_state(state: ItemState) -> pb::ItemState {
     match state {
         ItemState::Open => pb::ItemState::Open,
         ItemState::Closed => pb::ItemState::Closed,
@@ -339,7 +362,7 @@ fn item_state(state: ItemState) -> pb::ItemState {
     }
 }
 
-fn item_kind(kind: NodeKind) -> pb::ItemKind {
+pub(crate) fn item_kind(kind: NodeKind) -> pb::ItemKind {
     match kind {
         NodeKind::Design => pb::ItemKind::Design,
         NodeKind::Plan => pb::ItemKind::Plan,
@@ -350,7 +373,7 @@ fn item_kind(kind: NodeKind) -> pb::ItemKind {
 }
 
 /// The node kind a request's kind value names; `None` for an unset or unknown value.
-fn node_kind(value: i32) -> Option<NodeKind> {
+pub(crate) fn node_kind(value: i32) -> Option<NodeKind> {
     match pb::ItemKind::try_from(value).ok()? {
         pb::ItemKind::Unspecified => None,
         pb::ItemKind::Design => Some(NodeKind::Design),
@@ -428,7 +451,8 @@ fn full_view(view: i32, full: bool) -> bool {
 
 /// The class a job of `kind` belongs to: interaction for an interaction kind, stage for a
 /// stage kind, service for the kinds that may lack a work item and for `effect` and
-/// `interpret`, and step for every other kind, the landing steps, waits and pins included.
+/// `interpret`, and step for every other kind, the landing steps, waits, pins and the engine's
+/// agent, command and built-in calls included.
 fn job_class(kind: Kind) -> pb::JobClass {
     match kind {
         Kind::Interaction(_) => pb::JobClass::Interaction,
@@ -534,11 +558,18 @@ fn job_proto(listed: &ListedJob, retries: &RetrySettings, now: SystemTime) -> pb
 /// The directive of `row` in `state`, of `rank` (0 for a held one), with the `model` its
 /// requirements name: its job as `GetJob` serves it, judged under `retries` at `now`, and its
 /// item's URL on `git`. Only a held directive carries its lease's attempt, epoch and grant time.
+/// `continued` says whether the directive is served in the answer that granted it as a continued
+/// grant; every other answer passes false.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one field or setting the directive is built from"
+)]
 pub(crate) fn directive_resource(
     row: &DirectiveRow,
     state: pb::DirectiveState,
     rank: u32,
     model: Option<String>,
+    continued: bool,
     retries: &RetrySettings,
     git: &GitHost,
     now: SystemTime,
@@ -566,7 +597,7 @@ pub(crate) fn directive_resource(
             0
         },
         granted_at: row.granted_at.filter(|_| held).map(timestamp),
-        continued: false,
+        continued,
     }
 }
 
@@ -709,7 +740,16 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             retries,
             admission,
             git,
+            liveness: Timings::default().lease,
         }
+    }
+
+    /// The service counting a runner as live while it was seen within `liveness`, the window the
+    /// assigner is given; the default timings' lease unless set.
+    #[must_use]
+    pub fn with_liveness(mut self, liveness: Duration) -> Self {
+        self.liveness = liveness;
+        self
     }
 
     /// The project's `tracker.components` pattern, when its settings have loaded and it has
@@ -873,7 +913,16 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         model: Option<String>,
         now: SystemTime,
     ) -> pb::Directive {
-        directive_resource(row, state, rank, model, &self.retries, &self.git, now)
+        directive_resource(
+            row,
+            state,
+            rank,
+            model,
+            false,
+            &self.retries,
+            &self.git,
+            now,
+        )
     }
 
     /// `ListProjects`: a page of the projects, by id.
@@ -1403,7 +1452,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
 impl<D, Q> pb::observe_service_server::ObserveService for ObserveService<D, Q>
 where
     D: ItemDag + 'static,
-    Q: JobReads + 'static,
+    Q: JobReads + WarningReads + ReviewLogReads + 'static,
 {
     async fn list_projects(
         &self,
@@ -1454,6 +1503,13 @@ where
         Self::get_job(self, request).await
     }
 
+    async fn get_budget(
+        &self,
+        request: Request<pb::GetBudgetRequest>,
+    ) -> Result<Response<pb::Budget>, Status> {
+        Self::get_budget(self, request).await
+    }
+
     async fn list_stage_runs(
         &self,
         request: Request<pb::ListStageRunsRequest>,
@@ -1466,5 +1522,101 @@ where
         request: Request<pb::ListDirectivesRequest>,
     ) -> Result<Response<pb::ListDirectivesResponse>, Status> {
         Self::list_directives(self, request).await
+    }
+
+    async fn list_warnings(
+        &self,
+        request: Request<pb::ListWarningsRequest>,
+    ) -> Result<Response<pb::ListWarningsResponse>, Status> {
+        Self::list_warnings(self, request).await
+    }
+
+    async fn list_review_log(
+        &self,
+        request: Request<pb::ListReviewLogRequest>,
+    ) -> Result<Response<pb::ListReviewLogResponse>, Status> {
+        Self::list_review_log(self, request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use mintswarm_domain::hosting::GitHost;
+    use mintswarm_domain::ids::{
+        AttemptId, ConsoleSessionId, IssueNumber, JobId, LeaseEpoch, ProjectId, WorkItemId,
+    };
+    use mintswarm_proto::control::v1 as pb;
+    use mintswarm_proto::job::kind::Kind;
+    use mintswarm_proto::job::queue::{Holder, Job, JobScope, Lease, RetrySettings};
+    use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
+    use serde_json::json;
+
+    use super::directive_resource;
+    use crate::queue::{DirectiveRow, ListedJob};
+
+    /// A plan job of issue 7 that console session `s` holds under `attempt-1`, epoch 2.
+    fn held_row(now: SystemTime) -> DirectiveRow {
+        let at = now - Duration::from_secs(60);
+        DirectiveRow {
+            listed: ListedJob {
+                job: Job {
+                    id: JobId("11".to_owned()),
+                    scope: JobScope::Item(WorkItemId("3".to_owned())),
+                    kind: Kind::Job(JobKind::Plan),
+                    executor: Executor::Runner,
+                    status: JobStatus::Leased,
+                    requirements: json!({}),
+                    payload: json!({}),
+                    priority: 0,
+                    not_before: at,
+                    open_since: at,
+                    created_at: at,
+                    attempts: 0,
+                    gate_rounds: 0,
+                    coalesce_key: None,
+                    rerun: false,
+                    assigned_runner: None,
+                    assigned_at: None,
+                    last_executor: None,
+                    lease: Some(Lease {
+                        holder: Holder::Session(ConsoleSessionId("s".to_owned())),
+                        attempt: AttemptId("attempt-1".to_owned()),
+                        expires_at: now + Duration::from_secs(60),
+                    }),
+                    lease_epoch: LeaseEpoch(2),
+                    refused_at: None,
+                },
+                project: Some(ProjectId("p".to_owned())),
+                issue: Some(IssueNumber(7)),
+                paused: false,
+                blocked_by: Vec::new(),
+                tracker_repository: "o/r".to_owned(),
+                pull_phase: None,
+            },
+            capacity: None,
+            other_edges: 0,
+            phase2_ready_at: None,
+            item_started: false,
+            granted_at: Some(at),
+        }
+    }
+
+    #[test]
+    fn a_continued_grant_is_served_held_with_continued_and_its_lease() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let row = held_row(now);
+        let retries = RetrySettings::default();
+        let git = GitHost::default();
+        let held = pb::DirectiveState::Held;
+        let continued = directive_resource(&row, held, 0, None, true, &retries, &git, now);
+        assert!(continued.continued);
+        assert_eq!(continued.state(), held);
+        assert_eq!(continued.attempt, "attempt-1");
+        assert_eq!(continued.lease_epoch, 2);
+        assert!(continued.granted_at.is_some());
+        let listed = directive_resource(&row, held, 0, None, false, &retries, &git, now);
+        assert!(!listed.continued);
     }
 }

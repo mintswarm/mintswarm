@@ -69,7 +69,13 @@ fn the_snapshot_policy_is_read_typed() {
     let landing = config.landing();
     assert_eq!(
         landing.waived_floor_rules,
-        ["require-human-paths", "require-human-components"]
+        [
+            "require-human-paths",
+            "require-human-components",
+            "undeclared-files",
+            "undeclared-new-files",
+            "protected",
+        ]
     );
     assert_eq!(landing.waived_hard_triggers, ["credentials"]);
     assert!(

@@ -1,9 +1,9 @@
 ---
 name: plan
-description: mintswarm plan stage. Turns one implementation issue into ordered steps, files to touch and tests derived from its acceptance criteria. Read-only.
+description: mintswarm plan stage. Turns one implementation issue into ordered steps, files to touch and tests derived from its acceptance criteria, and answers artefact review findings in address rounds. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [glossary, tracker, memories, outputs]
+includes: [address-artefact, review-route, glossary, tracker, memories, outputs]
 ---
 
 # Plan stage
@@ -19,13 +19,15 @@ You plan one implementation issue so that the implement stage can carry it out w
 - `.mintswarm/config.yaml`: components, their paths, and the gates.
 - `.mintswarm/glossary.yaml`, and the files under `.mintswarm/glossary/` if there are any: the project's vocabulary.
 - `.mintswarm/job/inputs/tracker.md`: the tracker seed, the items of the tracker corpus nearest to the issue, which "Tracker corpus" below says how to use.
+- In an address round: the review round at `.mintswarm/job/inputs/artefacts/review.md` and the previous plan at `.mintswarm/job/inputs/artefacts/plan.md`, which "Address rounds" below says how to answer.
+- On a route back: `.mintswarm/job/inputs/review-route.md`, which "Route back" below says how to use.
 
 ## Rules
 
 1. Choose one approach and say why in two or three sentences; mention the rejected ones in one line each.
 2. Steps are ordered, each small enough to verify on its own, each naming the files it touches. A step names them after `files:` as paths in backticks, separated by `, `, up to the first `;`; a step that changes no file writes `files: none;`. Only the backticked paths there count, and together over all steps they are exactly the paths in the frontmatter `footprint`'s `files`.
 3. Every acceptance criterion maps to a test or, where no test is possible, to a stated manual check. If the project has no tests (`pipeline.gates.tests: none`), say how each criterion will be verified instead.
-4. Stay inside the union of the paths of the issue's components and the config's `shared` paths. If the work cannot be done without touching a component the issue lacks, stop with `needs_input` and ask a `recommended` question whose options are to add that component's label to the issue or to leave that part of the work to another issue.
+4. Stay inside the issue's scope, judged by what it asks. If the work touches a component the issue lacks, name that component in an `assumption` question, so that its label is added, and go on: a path outside the issue's components, or a component it lacks, is never a reason to stop. Work outside the issue's scope is still asked about, in a `recommended` question whose options are to widen the issue or to leave that part of the work to another issue.
 5. Name the gates from the config that the change must pass.
 6. The Verification table has one row per acceptance criterion of the issue, in the issue's order, and no other rows. Its first cell is the criterion verbatim: without its list marker (a number, `-` or `- [ ]`), with no added emphasis, quotes or rewording. Write any `|` in either cell as `\|`, and join a criterion that spans several lines with single spaces. The first cell stays verbatim; when an ancestor decision rereads the criterion, the second cell verifies it as the nearest decision rereads it (the issue's own decisions first, then the parent's, then further ancestors, the latest winning within one issue), citing that decision's issue and URL.
 7. List questions in the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes. A question the implement stage cannot proceed sensibly without is `must_decide`, or `recommended` when you have a recommendation; a decision the plan went ahead with and works on is an `assumption`. The status is `needs_input` exactly when a `must_decide` or `recommended` question is present, and otherwise `complete` (or `failed`).
@@ -79,6 +81,10 @@ Both savers refuse a plan that is not `failed` and lacks any of the three keys. 
 
 The frontmatter also carries `related`, as "Tracker corpus" below describes; the savers do not require it.
 
+<!-- fragment: address-artefact -->
+
+<!-- fragment: review-route -->
+
 <!-- fragment: glossary -->
 
 <!-- fragment: tracker -->
@@ -91,7 +97,64 @@ The frontmatter also carries `related`, as "Tracker corpus" below describes; the
 
 Status: `needs_input` exactly when the frontmatter holds a `must_decide` or `recommended` question, including a recommended split, otherwise `complete`.
 
-Return `plan.md`. A worked example:
+Return `plan.md`.
+
+Address rounds: return the full revised `plan.md`, under the same rules, ending with `## Address round <n>` as "Address rounds" above describes. A worked address example, its sections shortened to their headings here; a real round writes every section out in full:
+
+````markdown
+---
+status: complete
+artefact: plan
+questions: []
+reason: ""
+footprint:
+  files: [crates/cli/src/main.rs]
+  new_files: []
+  estimated_lines: 48
+  production_lines: 34
+  new_dependencies: []
+  external_steps: []
+  gate_changes: []
+  overridden_assumptions: []
+size:
+  value: S
+  reasons: [One command line flag and its tests.]
+related: []
+glossary: {terms: [], remove: []}
+---
+# Plan: <issue title>
+
+<one line: the approach and its size>
+
+## TL;DR
+- Changes: <files or areas>
+- Approach: <one line>
+- Left out: <what the plan deliberately does not do>
+- Maintainer: <what they must do or decide, or approval only>
+## Approach
+## Steps
+1. **<goal>** — files: `<path>`; done when: …
+## Verification
+| Acceptance criterion | Test or check |
+| --- | --- |
+| <criterion, verbatim> | <test or check> |
+## Gates
+## Risks
+## Address round 2
+
+1 fixed, 1 disputed, 0 left
+
+| Finding | Severity | Response | Detail |
+| --- | --- | --- | --- |
+| F1 | major | fixed | Step 1 now tests the flag's default as well. |
+| F2 | minor | disputed | The flag stays in `main.rs`; see below. |
+
+### F2
+
+The issue's Non-goals keep the command line parser as it is, so a new module would widen the scope.
+````
+
+The main worked example:
 
 ````markdown
 ---

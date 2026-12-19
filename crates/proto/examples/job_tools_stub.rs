@@ -11,7 +11,8 @@
 //! `Recall` answers one match that echoes the call's binding: with the metadata
 //! `x-mintswarm-job` and `x-mintswarm-step`, its path is `bound/<job>/<step>.md` and its title
 //! `job <job> step <step>`; with neither, its path is `unbound.md` and its title `unbound`.
-//! `SaveMemory`, `BindStage`, `EndJob`, `ProjectFacts` and `ReportPush` answer `UNIMPLEMENTED`.
+//! `SaveMemory`, `BindStage`, `EndJob`, `ProjectFacts`, `ReportPush`, `DecidePermission` and
+//! `RequestPermission` answer `UNIMPLEMENTED`.
 //!
 //! Run it with `cargo run -p mintswarm-proto --example job_tools_stub -- <socket path>`.
 
@@ -19,10 +20,11 @@
 mod stub {
     use mintswarm_proto::runner::local::v1::job_tools_service_server::JobToolsService;
     use mintswarm_proto::runner::local::v1::{
-        BindStageRequest, BindStageResponse, EndJobRequest, EndJobResponse, MemoryScope,
-        PlaneConnectionState, ProjectFactsRequest, ProjectFactsResponse, ProjectScope, RecallMatch,
-        RecallRequest, RecallResponse, ReportPushRequest, ReportPushResponse, SaveMemoryRequest,
-        SaveMemoryResponse, StatusRequest, StatusResponse, memory_scope,
+        BindStageRequest, BindStageResponse, DecidePermissionRequest, DecidePermissionResponse,
+        EndJobRequest, EndJobResponse, MemoryScope, PlaneConnectionState, ProjectFactsRequest,
+        ProjectFactsResponse, ProjectScope, RecallMatch, RecallRequest, RecallResponse,
+        ReportPushRequest, ReportPushResponse, RequestPermissionRequest, RequestPermissionResponse,
+        SaveMemoryRequest, SaveMemoryResponse, StatusRequest, StatusResponse, memory_scope,
     };
     use tonic::{Request, Response, Status};
 
@@ -132,6 +134,20 @@ mod stub {
             &self,
             _request: Request<ReportPushRequest>,
         ) -> Result<Response<ReportPushResponse>, Status> {
+            Err(Status::unimplemented(UNSERVED))
+        }
+
+        async fn decide_permission(
+            &self,
+            _request: Request<DecidePermissionRequest>,
+        ) -> Result<Response<DecidePermissionResponse>, Status> {
+            Err(Status::unimplemented(UNSERVED))
+        }
+
+        async fn request_permission(
+            &self,
+            _request: Request<RequestPermissionRequest>,
+        ) -> Result<Response<RequestPermissionResponse>, Status> {
             Err(Status::unimplemented(UNSERVED))
         }
     }

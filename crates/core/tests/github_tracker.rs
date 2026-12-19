@@ -2,15 +2,21 @@
 //! `mintswarm-github` fixtures: field ids learned, reused, forgotten and deferred, and the other
 //! capabilities over their clients, the reactions, edits, permission reads and pull request
 //! reads and merges replaying the recorded fixtures themselves, and the keyed comments,
-//! assignments and artefact reads replaying `mintswarm-github`'s hand-written fixtures.
+//! assignments and artefact reads replaying `mintswarm-github`'s hand-written fixtures. The
+//! keeper's filing runs on a shared token client that mints through the shared scripted responder.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use mintswarm_core::intake::{KeeperFilers, TicketFiler, TicketFilers};
 use mintswarm_core::keeper::land::{MergeTokens, TrackerToken};
-use mintswarm_core::keeper_client::KeeperClient;
+use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
+use mintswarm_core::mint::MintError;
 use mintswarm_core::tracker::github::{
     GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
 };
@@ -19,20 +25,22 @@ use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
 use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError, RepoReads};
-use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
     CommentReads, Comments, Cursor, Fields, IssueType, Issues, Links, Login, MergeOutcome, Merged,
-    Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers, ReviewApprovals, ReviewThread,
-    Reviews, Statuses, SubItem, ThreadWrites,
+    Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers, ReviewApprovals, ReviewRequests,
+    ReviewThread, Reviews, Statuses, SubItem, ThreadWrites,
 };
 use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
+use mintswarm_github::test_fixtures::responder::Responder as SharedResponder;
 use mintswarm_github::{
     CheckRunContent, CheckRunState, CheckRunWrites, Clock, CommentClient, CommentError,
     ContentLimiter, Exhausted, Failure, FieldClient, GitHubReads, GitHubRepoReads, IssueQuery,
-    IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites, RetryPolicy,
-    ReviewWrites, StatusClient, Token, TokenError, WriteError,
+    IssueState, IssueWrites, Kinds, LabelWrites, MergeClient, NOTE_MARKER, Permissions, PullWrites,
+    ReadError, RetryPolicy, ReviewWrites, SecretBytes, StatusClient, Token, TokenClient,
+    TokenError, WriteError, plane_installation_permissions,
 };
 use mintswarm_rules::render::decision::refusal;
 use serde_json::Value;
@@ -389,7 +397,7 @@ async fn reuses_the_learned_id_on_a_later_write() {
 }
 
 #[test]
-fn reads_ask_for_read_only_sets_and_decision_writes_for_exactly_the_decision_write_set() {
+fn reads_ask_for_read_only_sets_and_decision_writes_for_a_set_holding_the_decision_write_set() {
     for read in [
         GitHubTracker::<FixedTokens>::read_permissions(),
         GitHubTracker::<FixedTokens>::issue_read_permissions(),
@@ -397,14 +405,61 @@ fn reads_ask_for_read_only_sets_and_decision_writes_for_exactly_the_decision_wri
     ] {
         assert!(read.is_read_only(), "{read:?}");
     }
+    let write = GitHubTracker::<FixedTokens>::permissions();
+    assert_eq!(Permissions::decision_write().outside(&write), None);
     assert_eq!(
-        GitHubTracker::<FixedTokens>::permissions(),
-        Permissions::decision_write()
+        write,
+        Permissions::write(["issues", "pull_requests"])
+            .and(Permissions::read(["checks", "metadata", "statuses"]))
     );
     assert_eq!(
         KeeperClient::write_permissions(),
         Permissions::decision_write()
     );
+}
+
+#[test]
+fn the_tracker_sets_are_the_unions_of_the_clients_each_token_serves() {
+    assert_eq!(
+        GitHubTracker::<FixedTokens>::permissions(),
+        GitHubReads::permissions()
+            .and(IssueWrites::permissions())
+            .and(FieldClient::permissions())
+            .and(StatusClient::permissions())
+            .and(CommentClient::permissions())
+    );
+    assert_eq!(
+        GitHubTracker::<FixedTokens>::read_permissions(),
+        GitHubReads::permissions().and(GitHubRepoReads::permissions())
+    );
+}
+
+#[test]
+fn every_set_the_plane_s_keeper_client_is_asked_for_lies_within_the_plane_set() {
+    let plane = plane_installation_permissions();
+    for (what, permissions) in [
+        ("tracker write", GitHubTracker::<FixedTokens>::permissions()),
+        (
+            "tracker read",
+            GitHubTracker::<FixedTokens>::read_permissions(),
+        ),
+        (
+            "tracker issue read",
+            GitHubTracker::<FixedTokens>::issue_read_permissions(),
+        ),
+        (
+            "tracker thread",
+            GitHubTracker::<FixedTokens>::thread_permissions(),
+        ),
+        ("merge", MergeClient::permissions()),
+        ("review", ReviewWrites::permissions()),
+        ("check run", CheckRunWrites::permissions()),
+        ("repository read", GitHubRepoReads::permissions()),
+        ("keeper write", KeeperClient::write_permissions()),
+        ("labels", LabelWrites::permissions()),
+    ] {
+        assert_eq!(permissions.outside(&plane), None, "{what}");
+    }
 }
 
 #[tokio::test]
@@ -504,7 +559,7 @@ async fn a_repository_read_classes_its_token_error() {
 }
 
 #[tokio::test]
-async fn a_field_write_asks_for_exactly_the_decision_write_set() {
+async fn a_field_write_asks_for_exactly_the_tracker_write_set() {
     let responder = Responder::start().await;
     responder.reply(200, VALUES);
     responder.reply(200, WRITTEN_101);
@@ -519,7 +574,7 @@ async fn a_field_write_asks_for_exactly_the_decision_write_set() {
     assert!(
         asked
             .iter()
-            .all(|permissions| *permissions == Permissions::decision_write()),
+            .all(|permissions| *permissions == GitHubTracker::<FixedTokens>::permissions()),
         "{asked:?}"
     );
 }
@@ -732,7 +787,7 @@ async fn set_issue_type_patches_the_mapped_type_name_and_checks_it() {
 }
 
 #[tokio::test]
-async fn set_issue_state_patches_the_state_under_the_decision_write_token() {
+async fn set_issue_state_patches_the_state_under_the_tracker_write_token() {
     let responder = Responder::start().await;
     responder.reply(200, ISSUE_JSON);
     responder.reply(200, ISSUE_JSON);
@@ -761,10 +816,8 @@ async fn set_issue_state_patches_the_state_under_the_decision_write_token() {
         serde_json::from_str::<Value>(&requests[1].body).unwrap(),
         serde_json::json!({ "state": "open" })
     );
-    assert_eq!(
-        *asked.lock().unwrap(),
-        [Permissions::decision_write(), Permissions::decision_write()]
-    );
+    let write = GitHubTracker::<FixedTokens>::permissions();
+    assert_eq!(*asked.lock().unwrap(), [write.clone(), write]);
 }
 
 #[tokio::test]
@@ -809,7 +862,10 @@ async fn read_sub_issues_lists_the_children_with_their_states() {
         summary(&responder.requests()),
         ["GET /repos/acme/widgets/issues/7/sub_issues?per_page=100&page=1"]
     );
-    assert_eq!(*asked.lock().unwrap(), [Permissions::decision_write()]);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [GitHubTracker::<FixedTokens>::permissions()]
+    );
 }
 
 #[tokio::test]
@@ -1309,9 +1365,9 @@ async fn pr_reads_ask_for_the_read_permissions_only() {
     let read = GitHubTracker::<FixedTokens>::read_permissions();
     let asked = asked.lock().expect("poisoned").clone();
     assert_eq!(asked, [read.clone(), read.clone(), read.clone()]);
-    // No write at all, so no `issues` write.
+    // No write at all.
     assert_ne!(read, GitHubTracker::<FixedTokens>::permissions());
-    assert!(!format!("{read:?}").contains("issues"), "{read:?}");
+    assert!(read.is_read_only(), "{read:?}");
     assert!(!format!("{read:?}").contains("Write"), "{read:?}");
 }
 
@@ -1970,4 +2026,643 @@ async fn an_approval_submits_approve_at_the_sha_with_a_review_token_of_its_own()
     assert_eq!(sent["commit_id"], HEAD);
     assert_eq!(sent["body"], "Approved.");
     assert!(sent.get("comments").is_none());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The keeper's filing over a shared token client, minting through the shared scripted responder.
+
+/// The installation the keeper's token client finds on `acme/widgets`.
+const KEEPER_INSTALLATION: u64 = 77;
+/// A keeper token's expiry, well past [`NOW`].
+const KEEPER_EXPIRES_AT: &str = "2027-01-15T09:00:00Z";
+/// GitHub's answer to a create of issue 13, typed `Task` and carrying both labels sent.
+const FILED: &str = r#"{
+  "id": 5000013, "number": 13, "html_url": "https://github.com/acme/widgets/issues/13",
+  "type": {"id": 21, "name": "Task"},
+  "labels": [{"name": "mintswarm"}, {"name": "component:core"}]
+}"#;
+const ISSUES_PATH: &str = "/repos/acme/widgets/issues";
+const ACCESS_TOKENS_PATH: &str = "/app/installations/77/access_tokens";
+
+/// A throwaway 2048-bit RSA private key in PEM, generated with `openssl` once per test binary.
+fn private_key() -> &'static [u8] {
+    static KEY: OnceLock<Vec<u8>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join("github-tracker")
+            .join(std::process::id().to_string());
+        std::fs::create_dir_all(&dir).expect("the key directory is created");
+        let path = dir.join("private.pem");
+        let status = Command::new("openssl")
+            .args(["genrsa", "-out"])
+            .arg(&path)
+            .arg("2048")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("openssl is needed on PATH to generate the test key, and is missing");
+        assert!(status.success(), "openssl genrsa failed");
+        let key = std::fs::read(&path).expect("the private key reads");
+        let _ = std::fs::remove_dir_all(&dir);
+        key
+    })
+}
+
+/// The keeper's token client on `github`, holding the test key in memory, at the fixed
+/// [`NOW`], one attempt per request: no key store is read.
+fn keeper_tokens(github: &SharedResponder) -> Arc<TokenClient> {
+    Arc::new(
+        TokenClient::with_app_key(
+            github.base.clone(),
+            APP_ID,
+            SecretBytes::new(private_key().to_vec()),
+            Clock::from_fn(|| NOW),
+        )
+        .unwrap()
+        .with_retry(single_attempt()),
+    )
+}
+
+/// The keeper on `acme/widgets` over `github`, minting with `tokens`, mapping `Implementation`
+/// to `Task`, one attempt per request.
+fn keeper_with(github: &SharedResponder, tokens: Arc<TokenClient>) -> KeeperClient {
+    KeeperClient::with_tokens(
+        "acme",
+        "widgets",
+        &github.base,
+        single_attempt(),
+        tokens,
+        APP_ID,
+        Login(BOT.into()),
+        vec![Login(BOT.into())],
+    )
+    .unwrap()
+    .with_kinds(Kinds::issue_types([(
+        IssueType::Implementation,
+        "Task".to_owned(),
+    )]))
+    .unwrap()
+}
+
+/// Scripts one mint on `github`: the installation lookup, then the access token.
+fn script_mint(github: &SharedResponder) {
+    github.reply(200, format!(r#"{{"id": {KEEPER_INSTALLATION}}}"#));
+    github.reply(
+        201,
+        format!(r#"{{"token": "ghs_k33perT0kenV4lue", "expires_at": "{KEEPER_EXPIRES_AT}"}}"#),
+    );
+}
+
+/// A keeper over a fresh shared responder, with one mint scripted.
+async fn minted_keeper() -> (SharedResponder, KeeperClient) {
+    let github = SharedResponder::start().await;
+    script_mint(&github);
+    let keeper = keeper_with(&github, keeper_tokens(&github));
+    (github, keeper)
+}
+
+fn submitted() -> SubItem {
+    SubItem {
+        title: "feat(core): submit a ticket".into(),
+        body: "Submitted from a draft.".into(),
+        labels: vec!["mintswarm".into(), "component:core".into()],
+        issue_type: Some(IssueType::Implementation),
+    }
+}
+
+/// The method and path of each request `github` received.
+fn sent(github: &SharedResponder) -> Vec<String> {
+    github
+        .requests()
+        .iter()
+        .map(|request| format!("{} {}", request.method, request.path))
+        .collect()
+}
+
+fn mint_requests() -> [String; 2] {
+    [
+        "GET /repos/acme/widgets/installation".to_owned(),
+        format!("POST {ACCESS_TOKENS_PATH}"),
+    ]
+}
+
+#[tokio::test]
+async fn with_tokens_files_with_a_shared_token_client() {
+    let github = SharedResponder::start().await;
+    script_mint(&github);
+    github.reply(201, FILED);
+    github.reply(201, FILED);
+    let tokens = keeper_tokens(&github);
+    let first = keeper_with(&github, Arc::clone(&tokens));
+    let second = keeper_with(&github, Arc::clone(&tokens));
+    first.create_item(submitted()).await.unwrap();
+    second.create_item(submitted()).await.unwrap();
+    let [lookup, mint] = mint_requests();
+    assert_eq!(
+        sent(&github),
+        [
+            lookup,
+            mint,
+            format!("POST {ISSUES_PATH}"),
+            format!("POST {ISSUES_PATH}")
+        ],
+        "one mint serves both clients"
+    );
+    let requests = github.requests();
+    for create in &requests[2..] {
+        assert_eq!(
+            create.header("authorization"),
+            Some("Bearer ghs_k33perT0kenV4lue")
+        );
+    }
+}
+
+#[tokio::test]
+async fn create_item_sends_a_parentless_create_with_type_and_labels() {
+    let (github, keeper) = minted_keeper().await;
+    github.reply(201, FILED);
+    let filed = keeper.create_item(submitted()).await.unwrap();
+    assert_eq!(filed.number, IssueNumber(13));
+    assert_eq!(filed.issue_type, Some(IssueType::Implementation));
+    assert_eq!(filed.author, Login(BOT.into()));
+    let requests = github.requests();
+    let [lookup, mint] = mint_requests();
+    assert_eq!(sent(&github), [lookup, mint, format!("POST {ISSUES_PATH}")]);
+    let grant: Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(
+        grant["permissions"],
+        serde_json::json!({"issues": "write", "pull_requests": "write", "metadata": "read"})
+    );
+    let body: Value = serde_json::from_str(&requests[2].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "title": "feat(core): submit a ticket",
+            "body": "Submitted from a draft.",
+            "labels": ["mintswarm", "component:core"],
+            "type": "Task",
+        })
+    );
+}
+
+#[tokio::test]
+async fn create_sub_item_links_through_the_shared_helper() {
+    let (github, keeper) = minted_keeper().await;
+    github.reply(201, FILED);
+    github.reply(201, "{}");
+    let filed = keeper.create_sub_item(ISSUE, submitted()).await.unwrap();
+    assert_eq!(filed.number, IssueNumber(13));
+    let requests = github.requests();
+    let [lookup, mint] = mint_requests();
+    assert_eq!(
+        sent(&github),
+        [
+            lookup,
+            mint,
+            format!("POST {ISSUES_PATH}"),
+            "POST /repos/acme/widgets/issues/7/sub_issues".to_owned()
+        ]
+    );
+    let body: Value = serde_json::from_str(&requests[2].body).unwrap();
+    assert_eq!(body["type"], "Task");
+    let link: Value = serde_json::from_str(&requests[3].body).unwrap();
+    assert_eq!(link, serde_json::json!({"sub_issue_id": 5_000_013}));
+}
+
+/// [`FILED`] with its `type` as `kind` and its labels as `labels`.
+fn filed_with(kind: &str, labels: &str) -> String {
+    let mut reply: Value = serde_json::from_str(FILED).unwrap();
+    reply["type"] = serde_json::from_str(kind).unwrap();
+    reply["labels"] = serde_json::from_str(labels).unwrap();
+    reply.to_string()
+}
+
+const BOTH_LABELS: &str = r#"[{"name": "mintswarm"}, {"name": "component:core"}]"#;
+
+#[tokio::test]
+async fn create_item_without_the_type_is_type_not_set() {
+    let (github, keeper) = minted_keeper().await;
+    github.reply(201, filed_with("null", BOTH_LABELS));
+    let error = keeper.create_item(submitted()).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            KeeperError::Tracker(GitHubTrackerError::TypeNotSet { expected, found: None })
+                if expected == "Task"
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn create_item_missing_a_label_is_labels_not_set() {
+    let (github, keeper) = minted_keeper().await;
+    github.reply(
+        201,
+        filed_with(r#"{"name": "Task"}"#, r#"[{"name": "mintswarm"}]"#),
+    );
+    let error = keeper.create_item(submitted()).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            KeeperError::Tracker(GitHubTrackerError::LabelsNotSet { issue, missing })
+                if *issue == IssueNumber(13) && missing == &["component:core".to_owned()]
+        ),
+        "{error:?}"
+    );
+
+    let (github, keeper) = minted_keeper().await;
+    github.reply(
+        201,
+        filed_with(
+            r#"{"name": "Task"}"#,
+            r#"[{"name": "MintSwarm"}, {"name": "Component:Core"}]"#,
+        ),
+    );
+    let filed = keeper.create_item(submitted()).await.unwrap();
+    assert_eq!(filed.labels, ["MintSwarm", "Component:Core"]);
+}
+
+#[tokio::test]
+async fn create_sub_item_without_the_type_sends_no_link() {
+    let (github, keeper) = minted_keeper().await;
+    github.reply(201, filed_with("null", BOTH_LABELS));
+    let error = keeper
+        .create_sub_item(ISSUE, submitted())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            KeeperError::Tracker(GitHubTrackerError::TypeNotSet { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(
+        !sent(&github).iter().any(|line| line.contains("sub_issues")),
+        "no link is sent"
+    );
+}
+
+#[tokio::test]
+async fn an_untyped_item_is_refused_before_any_request() {
+    let github = SharedResponder::start().await;
+    let keeper = keeper_with(&github, keeper_tokens(&github));
+    let untyped = SubItem {
+        issue_type: None,
+        ..submitted()
+    };
+    let error = keeper.create_item(untyped).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            KeeperError::Tracker(GitHubTrackerError::Unsupported {
+                operation: "create_item without an issue type"
+            })
+        ),
+        "{error:?}"
+    );
+    assert!(github.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_422_create_is_refused_outright() {
+    let (github, keeper) = minted_keeper().await;
+    github.reply(422, r#"{"message":"Validation Failed"}"#);
+    let error = keeper.create_item(submitted()).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            KeeperError::Tracker(GitHubTrackerError::Write(WriteError::Status {
+                status: 422,
+                ..
+            }))
+        ),
+        "{error:?}"
+    );
+    assert!(<KeeperClient as TicketFiler>::refused_outright(&error));
+}
+
+#[tokio::test]
+async fn a_429_and_a_transport_failure_are_not_refused_outright() {
+    let (github, keeper) = minted_keeper().await;
+    github.reply(429, r#"{"message":"API rate limit exceeded"}"#);
+    github.drop_connection();
+    for _ in 0..2 {
+        let error = keeper.create_item(submitted()).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                KeeperError::Tracker(GitHubTrackerError::Write(WriteError::Exhausted(_)))
+            ),
+            "{error:?}"
+        );
+        assert!(!<KeeperClient as TicketFiler>::refused_outright(&error));
+    }
+    let [lookup, mint] = mint_requests();
+    assert_eq!(
+        sent(&github),
+        [
+            lookup,
+            mint,
+            format!("POST {ISSUES_PATH}"),
+            format!("POST {ISSUES_PATH}")
+        ],
+        "no probe is sent under a single attempt"
+    );
+}
+
+#[test]
+fn refused_outright_holds_for_a_403_a_404_and_other_4xx_but_429() {
+    let endpoint = || "POST /repos/acme/widgets/issues".to_owned();
+    let status = |status| WriteError::Status {
+        endpoint: endpoint(),
+        status,
+    };
+    let refused = [
+        WriteError::Refused {
+            endpoint: endpoint(),
+        },
+        WriteError::NotFound {
+            endpoint: endpoint(),
+        },
+        status(400),
+        status(410),
+        status(422),
+    ];
+    for write in refused {
+        let error = KeeperError::Tracker(GitHubTrackerError::Write(write));
+        assert!(
+            <KeeperClient as TicketFiler>::refused_outright(&error),
+            "{error:?}"
+        );
+    }
+    let labels = KeeperError::Labels(status(422));
+    assert!(<KeeperClient as TicketFiler>::refused_outright(&labels));
+    for write in [status(429), status(500), status(502)] {
+        let error = KeeperError::Tracker(GitHubTrackerError::Write(write));
+        assert!(
+            !<KeeperClient as TicketFiler>::refused_outright(&error),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_keepers_filer_login_is_its_bot() {
+    let (_github, keeper) = minted_keeper().await;
+    assert_eq!(TicketFiler::filer_login(&keeper), Login(BOT.into()));
+}
+
+#[test]
+fn fails_for_good_holds_for_refusals_and_answers_the_plane_cannot_accept() {
+    let endpoint = || "POST /repos/acme/widgets/issues".to_owned();
+    let tracker = |error: GitHubTrackerError| KeeperError::Tracker(error);
+    let mint = |status: u16| {
+        KeeperError::Mint(MintError::Token(TokenError::Status {
+            endpoint: endpoint(),
+            status: status.try_into().expect("a status code"),
+        }))
+    };
+    let read = |error: ReadError| tracker(GitHubTrackerError::Read(error));
+    let exhausted = || Exhausted {
+        endpoint: endpoint(),
+        attempts: 3,
+        last: Failure::Timeout,
+    };
+    let for_good = [
+        tracker(GitHubTrackerError::Write(WriteError::Refused {
+            endpoint: endpoint(),
+        })),
+        tracker(GitHubTrackerError::Write(WriteError::Status {
+            endpoint: endpoint(),
+            status: 422,
+        })),
+        mint(403),
+        mint(404),
+        read(ReadError::Status {
+            endpoint: endpoint(),
+            status: 403,
+        }),
+        read(ReadError::TooManyPages {
+            endpoint: endpoint(),
+        }),
+        KeeperError::Unexpected {
+            endpoint: endpoint(),
+        },
+        tracker(GitHubTrackerError::TypeNotSet {
+            expected: "Task".to_owned(),
+            found: None,
+        }),
+        tracker(GitHubTrackerError::LabelsNotSet {
+            issue: IssueNumber(13),
+            missing: vec!["component:core".to_owned()],
+        }),
+    ];
+    for error in for_good {
+        assert!(
+            <KeeperClient as TicketFiler>::fails_for_good(&error),
+            "{error:?}"
+        );
+    }
+    let may_pass = [
+        tracker(GitHubTrackerError::Write(WriteError::Status {
+            endpoint: endpoint(),
+            status: 429,
+        })),
+        tracker(GitHubTrackerError::Write(
+            WriteError::Exhausted(exhausted()),
+        )),
+        mint(429),
+        mint(502),
+        KeeperError::Mint(MintError::Token(TokenError::Exhausted(exhausted()))),
+        read(ReadError::Status {
+            endpoint: endpoint(),
+            status: 429,
+        }),
+        read(ReadError::Exhausted(exhausted())),
+        read(ReadError::Transport("reset".to_owned())),
+    ];
+    for error in may_pass {
+        assert!(
+            !<KeeperClient as TicketFiler>::fails_for_good(&error),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn gone_holds_for_a_write_answered_404_or_410_only() {
+    let endpoint = || "PATCH /repos/acme/widgets/issues/7".to_owned();
+    let write = |error: WriteError| KeeperError::Tracker(GitHubTrackerError::Write(error));
+    let status = |status: u16| {
+        write(WriteError::Status {
+            endpoint: endpoint(),
+            status,
+        })
+    };
+    for error in [
+        write(WriteError::NotFound {
+            endpoint: endpoint(),
+        }),
+        status(410),
+    ] {
+        assert!(<KeeperClient as TicketFiler>::gone(&error), "{error:?}");
+    }
+    for error in [
+        write(WriteError::Refused {
+            endpoint: endpoint(),
+        }),
+        status(422),
+        status(502),
+        KeeperError::Tracker(GitHubTrackerError::Read(ReadError::NotFound {
+            endpoint: endpoint(),
+        })),
+        KeeperError::Labels(WriteError::NotFound {
+            endpoint: endpoint(),
+        }),
+    ] {
+        assert!(!<KeeperClient as TicketFiler>::gone(&error), "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn add_labels_posts_only_the_given_labels_and_keeps_the_others() {
+    let (github, keeper) = minted_keeper().await;
+    github.reply(200, BOTH_LABELS);
+    let labels = keeper
+        .add_labels(ISSUE, &["component:core".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(labels, ["mintswarm", "component:core"]);
+    let requests = github.requests();
+    let [lookup, mint] = mint_requests();
+    assert_eq!(
+        sent(&github),
+        [
+            lookup,
+            mint,
+            "POST /repos/acme/widgets/issues/7/labels".to_owned()
+        ]
+    );
+    let grant: Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(
+        grant["permissions"],
+        serde_json::json!({"issues": "write", "metadata": "read"}),
+        "the labels permissions only"
+    );
+    let body: Value = serde_json::from_str(&requests[2].body).unwrap();
+    assert_eq!(body, serde_json::json!({"labels": ["component:core"]}));
+}
+
+#[tokio::test]
+async fn keeper_filers_file_in_each_projects_tracked_repository() {
+    let github = SharedResponder::start().await;
+    let project = |name: &str| ProjectId(name.to_owned());
+    let kinds = || Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]);
+    let repositories = BTreeMap::from([
+        (project("widgets"), "acme/widgets".to_owned()),
+        (project("broken"), "nowhere".to_owned()),
+    ]);
+    let without = KeeperFilers::new(github.base.clone(), single_attempt(), repositories.clone());
+    assert!(
+        without
+            .filer(&project("widgets"), kinds())
+            .unwrap()
+            .is_none()
+    );
+
+    let filers = without.with_keeper(
+        keeper_tokens(&github),
+        APP_ID,
+        Login(BOT.into()),
+        vec![Login("mintswarm-dev-bee[bot]".into())],
+    );
+    assert!(filers.filer(&project("other"), kinds()).unwrap().is_none());
+    let error = filers.filer(&project("broken"), kinds()).unwrap_err();
+    assert!(matches!(error, KeeperError::Client(_)), "{error:?}");
+
+    script_mint(&github);
+    github.reply(201, FILED);
+    github.reply(201, FILED);
+    for _ in 0..2 {
+        let filer = filers.filer(&project("widgets"), kinds()).unwrap().unwrap();
+        let filed = TicketFiler::create_item(&*filer, submitted())
+            .await
+            .unwrap();
+        assert_eq!(filed.number, IssueNumber(13));
+        assert_eq!(filed.author, Login(BOT.into()));
+    }
+    let [lookup, mint] = mint_requests();
+    assert_eq!(
+        sent(&github),
+        [
+            lookup,
+            mint,
+            format!("POST {ISSUES_PATH}"),
+            format!("POST {ISSUES_PATH}")
+        ],
+        "every filer shares the keeper's one token client"
+    );
+    let body: Value = serde_json::from_str(&github.requests()[2].body).unwrap();
+    assert_eq!(body["type"], "Task", "the filer maps kinds as it was given");
+}
+
+/// GitHub's answer to a review request naming `logins` as requested.
+fn requested_answer(logins: &[&str]) -> String {
+    serde_json::json!({
+        "number": 400,
+        "requested_reviewers": logins
+            .iter()
+            .map(|login| serde_json::json!({ "login": login, "type": "User" }))
+            .collect::<Vec<_>>(),
+        "requested_teams": [],
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn a_review_request_posts_the_logins_with_a_review_token_of_its_own() {
+    let responder = Responder::start().await;
+    responder.reply(201, requested_answer(&["Alice", "bob"]));
+    responder.reply(201, requested_answer(&["Alice", "bob"]));
+    let (tracker, asked) = recording_tracker(&responder);
+    let logins = vec![Login("alice".to_owned()), Login("bob".to_owned())];
+    // A repeated request is sent again, and GitHub's case is not the one sent.
+    for _ in 0..2 {
+        tracker.request_reviewers(PR, logins.clone()).await.unwrap();
+    }
+    let asked = asked.lock().expect("poisoned").clone();
+    assert_eq!(
+        asked,
+        [ReviewWrites::permissions(), ReviewWrites::permissions()]
+    );
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_sent(
+            request,
+            "POST",
+            "/repos/acme/widgets/pulls/400/requested_reviewers",
+        );
+        let sent: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(sent, serde_json::json!({ "reviewers": ["alice", "bob"] }));
+    }
+}
+
+#[tokio::test]
+async fn a_login_the_answer_leaves_out_is_not_requested() {
+    let responder = Responder::start().await;
+    responder.reply(201, requested_answer(&["alice"]));
+    let tracker = tracker(&responder);
+    let logins = vec![Login("alice".to_owned()), Login("bob".to_owned())];
+    let error = tracker.request_reviewers(PR, logins).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            GitHubTrackerError::ReviewersNotRequested { logins }
+                if logins == &[Login("bob".to_owned())]
+        ),
+        "{error:?}"
+    );
 }
