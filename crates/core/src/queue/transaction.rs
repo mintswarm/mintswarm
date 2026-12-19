@@ -1,7 +1,7 @@
 //! The operations on jobs that a caller composes in one [`LockedTx`] with writes of its own,
 //! beside [`PgJobQueue::end_leased_in`] and [`PgJobQueue::continue_in`]: ending, suspending and
-//! re-opening a job, inserting, linking, replacing a payload and deleting, and the read of a
-//! work item's jobs.
+//! re-opening a job, ending an interaction, inserting, linking, replacing a payload and deleting,
+//! and the reads of a work item's jobs and of an escalation.
 //!
 //! Each refuses with an error. A job or fence in the wrong state is a [`JobRefusal`], found
 //! before the operation's own first write; an insert's or a link's own error may come after one.
@@ -10,20 +10,26 @@
 
 use std::collections::HashMap;
 
+use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
+use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::plane::Fence;
+use mintswarm_proto::job::interaction::{EndedInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
-use mintswarm_proto::job::queue::{Edge, Job, LoggedOutcome, NewEdge, NewJob};
+use mintswarm_proto::job::planner::EscalationPayload;
+use mintswarm_proto::job::queue::{Edge, Job, LoggedOutcome, NewEdge};
 use mintswarm_proto::job::v1::{JobKind, JobStatus};
 use serde_json::Value;
+use uuid::Uuid;
 
+use super::interactions::{Named, check_reason, delete_in, write_outcome_in};
 use super::locked::LockedTx;
 use super::postgres::{
-    ChargedJob, JobRefusal, PgJobQueue, PgJobQueueError, delete_in, fenced_in, insert_in, link_in,
+    ChargedJob, JobRefusal, PgJobQueue, PgJobQueueError, fenced_in, insert_in, job_ended, link_in,
     log_ended_in, uncharged,
 };
 use super::rows::{self, get, job_id, job_key, json_text, to_bigint};
-use super::sql;
+use super::{InteractionOutcome, sql};
 
 /// What [`PgJobQueue::suspend_in`] left.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,11 +63,22 @@ pub(crate) struct ItemJobs {
     pub(crate) release: Option<JobId>,
 }
 
+/// What [`PgJobQueue::end_interaction_in`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EndedWait {
+    /// The successors' ids, in order.
+    pub(crate) successors: Vec<JobId>,
+    /// The interactions that blocked the ended one and went with it, as withdrawn.
+    pub(crate) withdrawn: Vec<EndedInteraction>,
+}
+
 /// What decides whether an operation takes a job.
 struct Standing {
     status: JobStatus,
     refused: bool,
     blocked: bool,
+    kind: Kind,
+    interaction: Option<Uuid>,
 }
 
 /// `refusal` as the store's error.
@@ -82,6 +99,8 @@ async fn standings_in(
                 status: rows::status(&get::<String>(row, 1)?)?,
                 refused: get(row, 2)?,
                 blocked: get(row, 3)?,
+                kind: rows::kind(&get::<String>(row, 4)?)?,
+                interaction: get(row, 5)?,
             };
             Ok((get(row, 0)?, standing))
         })
@@ -104,10 +123,11 @@ async fn unleased_in(tx: &LockedTx, job: &JobId) -> Result<(i64, Standing), PgJo
 }
 
 impl PgJobQueue {
-    /// Ends a job that holds no lease, such as an answered interaction, an observed external
-    /// fact or an exhausted job, and gives the ids of its successors, the `jobs` with their
-    /// `edges`, which are written before it goes. No attempt ends, so none is logged. Refuses a
-    /// job that is gone, leased, cancelled or still blocked.
+    /// Ends a job that holds no lease, such as an observed external fact or an exhausted job, and
+    /// gives the ids of its successors, the `jobs` with their `edges`, which are written before it
+    /// goes. No attempt ends, so none is logged. Refuses a job that is gone, leased or cancelled,
+    /// an interaction with a record, which [`PgJobQueue::end_interaction_in`] ends, and a job that
+    /// is still blocked.
     ///
     /// Every request coalesced into the job goes with its payload. `rerun` marks only those merged
     /// during an attempt, and the job goes even when it is set, where
@@ -118,16 +138,59 @@ impl PgJobQueue {
     pub(crate) async fn end_unleased_in(
         tx: &LockedTx,
         job: &JobId,
-        jobs: Vec<NewJob>,
+        jobs: Vec<RecordedJob>,
         edges: Vec<NewEdge>,
     ) -> Result<Vec<JobId>, PgJobQueueError> {
         let (key, standing) = unleased_in(tx, job).await?;
+        if standing.kind.has_record() {
+            return Err(refused(JobRefusal::NoEnding(job.clone())));
+        }
         if standing.blocked {
             return Err(refused(JobRefusal::Blocked(job.clone())));
         }
         let successors = insert_in(tx, uncharged(jobs), edges).await?;
-        delete_in(tx, &[key]).await?;
+        delete_in(tx, &[key], Named::ByExtent, Some(&job_ended())).await?;
         Ok(successors)
+    }
+
+    /// Ends the interaction of `job` with `outcome`, any ending with what belongs to it, and gives
+    /// the ids of its successors, the `jobs` with their `edges`, which are written before it goes.
+    /// The interaction is always deleted, an escalation, a `cancelled`, a held and a blocked one
+    /// included: refusing an answer to one of these is the caller's. The interactions that block
+    /// it are withdrawn, except an escalation and a `cancelled` one, which stay.
+    ///
+    /// Refuses a job that is gone, one without an interaction record, and a `deadline` or a
+    /// `withdrawn` without a reason.
+    pub(crate) async fn end_interaction_in(
+        tx: &LockedTx,
+        job: &JobId,
+        outcome: &InteractionOutcome,
+        jobs: Vec<RecordedJob>,
+        edges: Vec<NewEdge>,
+    ) -> Result<EndedWait, PgJobQueueError> {
+        let gone = || refused(JobRefusal::Gone(job.clone()));
+        let key = job_key(job).map_err(|_| gone())?;
+        let standing = standings_in(tx, &[key])
+            .await?
+            .remove(&key)
+            .ok_or_else(gone)?;
+        let interaction = standing
+            .interaction
+            .ok_or_else(|| refused(JobRefusal::NoRecord(job.clone())))?;
+        check_reason(outcome.ending, outcome.reason.as_deref())?;
+        let successors = insert_in(tx, uncharged(jobs), edges).await?;
+        write_outcome_in(tx, interaction, outcome).await?;
+        // The interaction has its outcome, so the rule ends its blockers alone.
+        let blockers = EndingRule {
+            ending: DeletionReason::Withdrawn,
+            reason: "the interaction it blocked has ended".to_owned(),
+            extent: Extent::Run,
+        };
+        let deleted = delete_in(tx, &[key], Named::Always, Some(&blockers)).await?;
+        Ok(EndedWait {
+            successors,
+            withdrawn: deleted.ended,
+        })
     }
 
     /// Releases the lease of `fence` and keeps its job open, with its attempts, last executor,
@@ -202,9 +265,10 @@ impl PgJobQueue {
         Ok(())
     }
 
-    /// Deletes `jobs`, and with them the `capacity` interactions that block them, as
-    /// [`JobQueue::delete`](mintswarm_proto::job::queue::JobQueue::delete) does. An absent job
-    /// is ignored. When one of them is leased, it refuses before it deletes any.
+    /// Deletes `jobs`, and with them the interactions that block them, which end by `rule`, as
+    /// [`JobQueue::delete`](mintswarm_proto::job::queue::JobQueue::delete) does, and gives the
+    /// interactions it ended. An absent job is ignored. When one of `jobs` is leased, it refuses
+    /// before it deletes any, as it does when `rule` has no reason.
     ///
     /// A work item left with no job goes too, with its pins and pause flag, so the caller first
     /// inserts whatever is to stay in it. A job inserted afterwards gets a new work item, which
@@ -212,8 +276,9 @@ impl PgJobQueue {
     pub(crate) async fn delete_unleased_in(
         tx: &LockedTx,
         jobs: &[JobId],
-    ) -> Result<(), PgJobQueueError> {
-        let mut keys = jobs.iter().map(job_key).collect::<Result<Vec<_>, _>>()?;
+        rule: &EndingRule,
+    ) -> Result<Vec<EndedInteraction>, PgJobQueueError> {
+        let keys = jobs.iter().map(job_key).collect::<Result<Vec<_>, _>>()?;
         let standings = standings_in(tx, &keys).await?;
         let leased = keys.iter().find(|key| {
             standings
@@ -223,11 +288,26 @@ impl PgJobQueue {
         if let Some(&key) = leased {
             return Err(refused(JobRefusal::Leased(job_id(key))));
         }
-        for row in tx.query(sql::CAPACITY_BLOCKERS, &[&keys]).await? {
-            keys.push(get(&row, 0)?);
-        }
-        delete_in(tx, &keys).await?;
-        Ok(())
+        let deleted = delete_in(tx, &keys, Named::ByExtent, Some(rule)).await?;
+        Ok(deleted.ended)
+    }
+
+    /// The escalation of `job` as the planner reads it, with the cause from its record and the
+    /// resume kind from its payload; `None` for a job that is gone or not an escalation, and for
+    /// one whose cause or resume kind is missing or not a known name.
+    pub(crate) async fn escalation_in(
+        tx: &LockedTx,
+        job: &JobId,
+    ) -> Result<Option<EscalationPayload>, PgJobQueueError> {
+        let Ok(key) = job_key(job) else {
+            return Ok(None);
+        };
+        let Some(row) = tx.query_opt(sql::ESCALATION, &[&key]).await? else {
+            return Ok(None);
+        };
+        let subject = rows::json(&get::<String>(&row, 0)?, "subject")?;
+        let payload = rows::json(&get::<String>(&row, 1)?, "payload")?;
+        Ok(EscalationPayload::from_parts(&subject, &payload))
     }
 
     /// The live jobs of the work item of `project` and `issue` with their edges; none when there

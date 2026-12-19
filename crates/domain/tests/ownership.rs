@@ -85,11 +85,11 @@ fn the_client_is_recorded() {
         WorkItemId("item-2".to_owned()),
         Request::Claim,
         by("ann"),
-        Client::Session,
+        Client::ConsoleMcp,
         AT.to_owned(),
     )
     .unwrap();
-    assert_eq!(event.client, Client::Session);
+    assert_eq!(event.client, Client::ConsoleMcp);
     assert_eq!(event.item, WorkItemId("item-2".to_owned()));
 }
 
@@ -234,4 +234,23 @@ fn the_event_serialises_in_snake_case() {
         serde_json::to_value(Refusal::RemovedIsNotOwner).unwrap(),
         serde_json::json!("removed_is_not_owner")
     );
+}
+
+#[test]
+fn every_client_round_trips_by_its_one_name() {
+    let names: Vec<&str> = Client::ALL.iter().map(|client| client.as_str()).collect();
+    assert_eq!(
+        names,
+        ["ui", "console-mcp", "cli", "tracker", "check_action"]
+    );
+    for &client in Client::ALL {
+        assert_eq!(Client::parse(client.as_str()), Some(client));
+        let json = serde_json::to_value(client).unwrap();
+        assert_eq!(json, client.as_str());
+        assert_eq!(serde_json::from_value::<Client>(json).unwrap(), client);
+    }
+    for unknown in ["session", "console_mcp", "check-action", "UI", ""] {
+        assert_eq!(Client::parse(unknown), None, "{unknown:?}");
+        assert!(serde_json::from_value::<Client>(unknown.into()).is_err());
+    }
 }

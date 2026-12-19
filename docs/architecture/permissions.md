@@ -332,7 +332,7 @@ Per-attempt launches come with [#1019](https://github.com/mintswarm/mintswarm/is
 
 **Status** (planned, [#1869](https://github.com/mintswarm/mintswarm/issues/1869)).
 
-**The interaction kind.** A permission request that the plane does not answer at once is an interaction job in the item's DAG, of the kind `INTERACTION_KIND_PERMISSION` on [#926](https://github.com/mintswarm/mintswarm/issues/926)'s interaction job. The kind and the exchange's messages are defined in [The runner protocol](runner-protocol.md#permission-requests); opening the job and answering the request are planned ([#1869](https://github.com/mintswarm/mintswarm/issues/1869)). A person answers it in the UI or the console MCP. The request's contents and its redaction are in [Interception](#interception) (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870)).
+**The interaction kind.** A permission request that the plane does not answer at once is an interaction job in the item's DAG, of the kind `INTERACTION_KIND_PERMISSION` on [#926](https://github.com/mintswarm/mintswarm/issues/926)'s interaction job. Its [record](job-queue.md#interaction-records) outlives the job and keeps the request and how it ended. The kind and the exchange's messages are defined in [The runner protocol](runner-protocol.md#permission-requests); opening the job and answering the request are planned ([#1869](https://github.com/mintswarm/mintswarm/issues/1869)). A person answers it in the UI or the console MCP. The request's contents and its redaction are in [Interception](#interception) (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870)).
 
 **The plane's answer.** The plane first checks the item rules added since the attempt's assignment, and answers at once when one matches. Otherwise it opens the interaction job and acknowledges "job opened".
 
@@ -351,7 +351,7 @@ An answer is `{decision: allow | reject | allow_similar, message?, rule?}`. Each
 
 **Narrowing.** A narrowed prefix must be covered by the suggestion, cover the request, and pass `DenyShadowed` and `DenyOverlap` against the item's policy.
 
-**Storage.** Item rules live in `item_permission_rules`: the work item and the agent; the capability, always `shell`; the kind, `prefix`, `exact` or `raw`; the matcher or digest, and the effect; and the interaction job, the person and the time.
+**Storage.** Item rules live in `item_permission_rules`: the work item and the agent; the capability, always `shell`; the kind, `prefix`, `exact` or `raw`; the matcher or digest, and the effect; and the interaction, by the id of its record, the person and the time.
 
 **Lifecycle.** Item rules travel with each job assignment. They end when the item closes, and a reopened item starts with none. A revocation stops the plane's answers at once, and takes effect in launches from the next attempt. A wider scope than the work item goes through a [promotion](#promotion-of-item-rules); the harness never persists a rule itself.
 
