@@ -244,14 +244,16 @@ impl ReadFailure for GitHubTrackerError {
         }
     }
 
-    /// A call whose retries ran out, a read without a usable answer and a token that could not be
-    /// had may clear; every refusal, GitHub's or the client's own, is lasting, as is anything
-    /// else.
+    /// A call whose retries ran out, a read without a usable answer, a GraphQL error that is no
+    /// known refusal and a token that could not be had may clear; every refusal, GitHub's or the
+    /// client's own, is lasting, as is anything else.
     fn may_clear(&self) -> bool {
         match self {
             Self::Token(error) => token_may_clear(error),
             Self::RepoRead(error) => error.may_clear(),
             Self::Read(ReadError::Transport(_)) => true,
+            Self::Read(ReadError::GraphQl { types, .. })
+            | Self::Status(StatusError::GraphQl { types, .. }) => graphql_may_clear(types),
             Self::Read(ReadError::Exhausted(exhausted))
             | Self::Status(StatusError::Exhausted(exhausted))
             | Self::Comment(CommentError::Exhausted(exhausted))
@@ -277,6 +279,18 @@ impl ReadFailure for GitHubTrackerError {
             | Self::Unsupported { .. } => false,
         }
     }
+}
+
+/// Whether a GraphQL reply with errors of `types` may be answered otherwise later: not when each
+/// is a refusal. GitHub also answers a passing fault of its own with a success status and an
+/// error, which has another type or none, kept as an empty one.
+fn graphql_may_clear(types: &[String]) -> bool {
+    !types.iter().all(|kind| {
+        matches!(
+            kind.as_str(),
+            "NOT_FOUND" | "FORBIDDEN" | "INSUFFICIENT_SCOPES" | "UNPROCESSABLE"
+        )
+    })
 }
 
 /// Whether a token that could not be had may be had later: not when the client refused to ask
@@ -1270,7 +1284,20 @@ mod tests {
             attempts: 3,
             last,
         };
-        let passing: [GitHubTrackerError; 8] = [
+        let types = |types: &[&str]| types.iter().map(|kind| (*kind).to_owned()).collect();
+        let read_errors = |kinds: &[&str]| ReadError::GraphQl {
+            endpoint: "POST /graphql".to_owned(),
+            types: types(kinds),
+        };
+        let status_errors = |kinds: &[&str]| StatusError::GraphQl {
+            endpoint: "POST /graphql".to_owned(),
+            types: types(kinds),
+        };
+        let passing: [GitHubTrackerError; 12] = [
+            read_errors(&[""]).into(),
+            read_errors(&["INTERNAL"]).into(),
+            status_errors(&[""]).into(),
+            status_errors(&["NOT_FOUND", ""]).into(),
             exhausted(Failure::RateLimited { wait: None }),
             ReadError::Transport("down".to_owned()).into(),
             WriteError::Exhausted(gave_up(Failure::Status(502))).into(),
@@ -1284,7 +1311,11 @@ mod tests {
             assert!(error.may_clear(), "{error:?}");
         }
         let name = || "issues".to_owned();
-        let lasting: [GitHubTrackerError; 14] = [
+        let lasting: [GitHubTrackerError; 18] = [
+            read_errors(&["NOT_FOUND"]).into(),
+            read_errors(&["INSUFFICIENT_SCOPES"]).into(),
+            status_errors(&["FORBIDDEN"]).into(),
+            status_errors(&["UNPROCESSABLE", "NOT_FOUND"]).into(),
             ReadError::NotFound {
                 endpoint: endpoint(),
             }

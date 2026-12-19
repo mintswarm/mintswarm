@@ -39,8 +39,9 @@ pub trait ReadFailure {
     fn read_failure(&self) -> ReadFailureKind;
 
     /// Whether the same call may succeed later with nothing else changed: the tracker was not
-    /// reached, kept failing until the retries ran out, or limited the rate. A refusal and an
-    /// item the tracker does not have are lasting, of a write as of a read.
+    /// reached, kept failing until the retries ran out, limited the rate, or answered with an
+    /// error that names no refusal. A refusal and an item the tracker does not have are lasting,
+    /// of a write as of a read.
     fn may_clear(&self) -> bool;
 }
 
