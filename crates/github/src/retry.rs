@@ -21,7 +21,9 @@
 //! probe. Each wait is [`RetryPolicy::jittered`], raised to the wait a rate-limited reply names
 //! in `retry-after` or `x-ratelimit-reset`, or to [`SECONDARY_LIMIT_WAIT`], doubled for each
 //! further such refusal, when it names none. A pausing layer shares a rate limit's wait with
-//! every later call as a deadline, which a retry's own wait never adds to.
+//! every later call as a deadline, which a retry's own wait never adds to. A later call waits that
+//! deadline out, but for an ungated [`put`](Retrying::put): what it acts on may change meanwhile,
+//! so it ends unsent instead.
 //!
 //! The policy's total bounds the call: an attempt still running when it ends is cut off as a
 //! [`Failure::Timeout`], and a wait that would end past it is not started. When the attempts or
@@ -204,6 +206,11 @@ impl<T: Transport> Retrying<T> {
     /// attempt with a refusal, so the PUT is sent again only after a refused connection or a
     /// rate limit; after any failure that may have been carried out the call ends in
     /// [`Exhausted`] with that failure as its last.
+    ///
+    /// It never waits out a pause another call caused. A pausing layer's running pause ends it
+    /// unsent, with no attempts and the wait left, even when that wait would fit the total; after
+    /// its own refusal it waits the time GitHub named to it, and gives up when another call has
+    /// set a later deadline meanwhile.
     pub async fn put(&self, path: &str, token: &Token, body: &Value) -> Result<Reply, Exhausted> {
         let request = Request {
             method: Method::PUT,
@@ -383,6 +390,11 @@ impl<T: Transport> Retrying<T> {
         deadline.filter(|deadline| *deadline > Instant::now())
     }
 
+    /// How long a call may take in all, by the layer's policy.
+    pub fn total(&self) -> Duration {
+        self.policy.total
+    }
+
     /// What is left of a pausing layer's pause; zero when there is none.
     pub fn pause_remaining(&self) -> Duration {
         self.deadline()
@@ -415,7 +427,8 @@ impl<T: Transport> Retrying<T> {
             last,
         };
         if let Some(deadline) = self.deadline() {
-            if past_end(deadline) {
+            // What a once-only call acts on may change while it waits, so it never waits here.
+            if past_end(deadline) || matches!(class, Class::Once) {
                 let wait = deadline - Instant::now();
                 return Err(give_up(0, Failure::RateLimited { wait: Some(wait) }));
             }
@@ -476,6 +489,10 @@ impl<T: Transport> Retrying<T> {
                 return Err(give_up(attempts, failure));
             };
             if let Some(deadline) = self.deadline() {
+                // This call's own refusal set no later deadline than `until`; another call did.
+                if deadline > until && matches!(class, Class::Once) {
+                    return Err(give_up(attempts, failure));
+                }
                 until = until.max(deadline);
             }
             if past_end(until) {
@@ -880,6 +897,65 @@ mod tests {
             ),
             "{error:?}"
         );
+        assert_eq!(offsets(&layer).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_put_during_a_pause_ends_unsent_at_once() {
+        let script = Script {
+            answers: Mutex::new([Ok(limited(Some(5), None))].into_iter().collect()),
+            ..Script::default()
+        };
+        // One attempt, so the first call leaves its pause running.
+        let policy = RetryPolicy {
+            attempts: 1,
+            ..RetryPolicy::default()
+        };
+        let layer = Retrying::wrap(script, policy, true);
+        layer.get("/x", &token(), None).await.unwrap_err();
+        let started = Instant::now();
+        let error = layer
+            .put("/x", &token(), &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        // The 5 s would fit the total, and the call still does not wait them out.
+        assert_eq!(error.attempts, 0);
+        assert_eq!(
+            error.last,
+            Failure::RateLimited {
+                wait: Some(Duration::from_secs(5))
+            }
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(offsets(&layer).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_put_gives_up_on_a_later_deadline_of_another_call() {
+        let script = Script {
+            answers: Mutex::new([Ok(limited(Some(5), None))].into_iter().collect()),
+            took: Duration::from_secs(2),
+            ..Script::default()
+        };
+        let layer = Retrying::wrap(script, RetryPolicy::default(), true);
+        let started = Instant::now();
+        let body = serde_json::json!({});
+        let token = token();
+        let (put, ()) = tokio::join!(layer.put("/x", &token, &body), async {
+            // Another call is refused for 50 s while the PUT is on its way.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            layer.pause_for(Duration::from_secs(50));
+        });
+        let error = put.unwrap_err();
+        assert_eq!(error.attempts, 1);
+        assert_eq!(
+            error.last,
+            Failure::RateLimited {
+                wait: Some(Duration::from_secs(5))
+            }
+        );
+        // Only the attempt itself took time.
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
         assert_eq!(offsets(&layer).len(), 1);
     }
 

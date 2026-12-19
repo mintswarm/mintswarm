@@ -7,7 +7,8 @@
 //!
 //! Both writes are safe to repeat: adding a label the item already carries leaves it carrying
 //! it once, and removing one it no longer carries leaves its labels as they are. So both are
-//! retried as idempotent requests, each attempt behind a grant of the [`ContentLimiter`]. GitHub
+//! retried as idempotent requests, each attempt behind a grant of the [`ContentLimiter`], the
+//! first one waited for no longer than one call may take. GitHub
 //! answers a remove with a 404 both when the label is not on the item and when the item does
 //! not exist; a final 404 is told apart by one read of the item's labels, by status alone, and
 //! GitHub's wording is never read.
@@ -80,7 +81,7 @@ impl LabelWrites {
         labels: &[&str],
     ) -> Result<Vec<String>, WriteError> {
         let path = labels_path(&self.owner, &self.repo, item.0);
-        self.grant().await;
+        self.first_grant("POST", &path).await?;
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let sent = post_labels(&self.rest, &path, token, labels, gate).await;
         label_names(&write_success(&self.limiter, sent)?)
@@ -100,7 +101,7 @@ impl LabelWrites {
     ) -> Result<Vec<String>, WriteError> {
         let labels = labels_path(&self.owner, &self.repo, item.0);
         let path = format!("{labels}/{}", path_segment(label));
-        self.grant().await;
+        self.first_grant("DELETE", &path).await?;
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         // Idempotent: removing a label the item no longer carries leaves its labels as they are.
         let sent = self.rest.delete_gated(&path, token, None, gate).await;
@@ -147,7 +148,18 @@ impl LabelWrites {
         })
     }
 
-    /// Waits until the limiter grants one request.
+    /// Waits until the limiter grants the first attempt of `method` `path`, for at most the total
+    /// of one call; a longer wait ends the write unsent as [`WriteError::Exhausted`].
+    async fn first_grant(&self, method: &str, path: &str) -> Result<(), WriteError> {
+        let endpoint = format!("{method} {path}");
+        self.limiter
+            .first_grant(self.rest.total(), &endpoint)
+            .await?;
+        Ok(())
+    }
+
+    /// Waits until the limiter grants one request, for an attempt after the first: the call's
+    /// total cuts it off.
     async fn grant(&self) {
         while let Err(wait) = self.limiter.try_acquire() {
             tokio::time::sleep(wait).await;

@@ -12,8 +12,9 @@
 //! those writes are retried as idempotent requests. A create repeated after it landed would make
 //! a second artifact, so it is sent as a create with a probe: after an attempt that may have
 //! landed, the issue's artifacts are listed, and the one artifact with the name and the body sent
-//! is taken as the landed attempt instead of sending again. As each attempt of any write changes content, each
-//! attempt takes a grant from a [`ContentLimiter`] first.
+//! is taken as the landed attempt instead of sending again. As each attempt of any write changes
+//! content, each attempt takes a grant from a [`ContentLimiter`] first. A write waits for its first
+//! grant for no longer than one call may take; when the limiter asks for more, it ends unsent.
 //!
 //! An issue is created with a probe as well: its creator's issues are listed newest first, and the
 //! one issue with the title and the body sent is taken as the landed attempt. GitHub's listing
@@ -75,7 +76,8 @@ pub enum WriteError {
         /// The HTTP status.
         status: u16,
     },
-    /// The write kept failing transiently until its retries ran out; it may have landed.
+    /// The write kept failing transiently until its retries ran out; it may have landed, but
+    /// not when it made no attempt, as when a rate limit's pause was too long to wait out.
     #[error(transparent)]
     Exhausted(#[from] Exhausted),
     /// The answer is not JSON of the expected shape, or a list needs more than [`MAX_PAGES`]
@@ -222,7 +224,7 @@ impl IssueWrites {
             "{}/issues/comments/{comment_id}/reactions",
             self.repo_path()
         );
-        self.grant().await;
+        self.first_grant("POST", &path).await?;
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         // Idempotent: GitHub answers a repeated `+1` by the same installation with 200 and the
         // reaction it already holds, so a retried attempt adds no second one.
@@ -286,7 +288,7 @@ impl IssueWrites {
         check_artifact_name(name)?;
         let issue = issue.0;
         let path = self.artifacts_path(issue);
-        self.grant().await;
+        self.first_grant("POST", &path).await?;
         let probe: Probe<'_> =
             Box::new(move || Box::pin(self.probe_created(token, issue, name, body)));
         // Every attempt is a content-creating request, so each takes a grant of its own.
@@ -350,7 +352,7 @@ impl IssueWrites {
     ) -> Result<Vec<Login>, WriteError> {
         let path = self.assignees_path(issue);
         let body = assignees_body(logins);
-        self.grant().await;
+        self.first_grant("POST", &path).await?;
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         // Idempotent: a login already assigned stays assigned once, so a retried attempt adds
         // nothing a landed one did not.
@@ -372,7 +374,7 @@ impl IssueWrites {
     ) -> Result<Vec<Login>, WriteError> {
         let path = self.assignees_path(issue);
         let body = assignees_body(logins);
-        self.grant().await;
+        self.first_grant("DELETE", &path).await?;
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         // Idempotent: removing a login no longer assigned leaves the assignees as they are, so a
         // retried attempt removes nothing a landed one did not.
@@ -453,7 +455,7 @@ impl IssueWrites {
             "type": issue.type_name,
         });
         let (title, text) = (issue.title, issue.body);
-        self.grant().await;
+        self.first_grant("POST", &path).await?;
         let probe: Probe<'_> =
             Box::new(move || Box::pin(self.probe_issue(token, creator, title, text)));
         // Every attempt is a content-creating request, so each takes a grant of its own.
@@ -566,7 +568,7 @@ impl IssueWrites {
         body: &Value,
         probe: impl Fn() -> Probe<'a>,
     ) -> Result<LinkWrite, WriteError> {
-        self.grant().await;
+        self.first_grant("POST", path).await?;
         // Every attempt is a content-creating request, so each takes a grant of its own.
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let reply = match self.rest.create(path, token, body, probe(), gate).await {
@@ -644,7 +646,7 @@ impl IssueWrites {
         path: &str,
         body: &Value,
     ) -> Result<Reply, WriteError> {
-        self.grant().await;
+        self.first_grant("PATCH", path).await?;
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let sent = self.rest.patch(path, token, body, gate).await;
         self.success(sent)
@@ -719,7 +721,18 @@ impl IssueWrites {
         write_success(&self.limiter, sent)
     }
 
-    /// Waits until the limiter grants one request.
+    /// Waits until the limiter grants the first attempt of `method` `path`, for at most the total
+    /// of one call; a longer wait ends the write unsent as [`WriteError::Exhausted`].
+    async fn first_grant(&self, method: &str, path: &str) -> Result<(), WriteError> {
+        let endpoint = format!("{method} {path}");
+        self.limiter
+            .first_grant(self.rest.total(), &endpoint)
+            .await?;
+        Ok(())
+    }
+
+    /// Waits until the limiter grants one request, for an attempt after the first: the call's
+    /// total cuts it off.
     async fn grant(&self) {
         while let Err(wait) = self.limiter.try_acquire() {
             tokio::time::sleep(wait).await;
