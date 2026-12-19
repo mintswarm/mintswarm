@@ -27,7 +27,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// [`Error::Usage`] or [`Error::Config`] before any connect, [`Error::Unreachable`] when the
 /// connect fails or no answer comes within the config's `timeout`, [`Error::Rpc`] when the
-/// plane refuses the call, and [`Error::Internal`] when the answer cannot be written.
+/// plane refuses the call, and [`Error::Internal`] when the answer cannot be written. A ticket
+/// write's failure after the config is read, of `tickets draft` or `tickets submit`, comes
+/// wrapped in [`Error::Sent`] with the session and request id it sent (see
+/// [`tickets::run`]).
 pub async fn run(cli: Cli) -> Result<(), Error> {
     let config = Config::load(cli.config.as_deref())?;
     let project = cli.project.or(config.project.clone());

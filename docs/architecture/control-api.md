@@ -403,6 +403,8 @@ NAME is the draft's full resource name, `projects/{project}/ticketDrafts/{draft}
 - `tickets validate NAME` shows the draft's `state`. A draft back in `TICKET_DRAFT_STATE_DRAFT` is changed and submitted with its new `etag`.
 - After `FAILED_PRECONDITION TICKET_INVALID`, the findings come from `tickets validate NAME`.
 
+Every command, read or write, shares the same output and error form:
+
 - **Output.** The answer goes to stdout as ProtoJSON, as the HTTP route writes it, with default values written, pretty-printed. One call gives one page: the next page is asked for with the answer's `nextPageToken`.
 - **Errors.** A failure writes nothing on stdout and one line on stderr, `mintswarm: CLASS: message`, and exits with its class's code. A failed `tickets draft` or `tickets submit` ends its line with ` [session S request_id R]`, the ids it sent, on every failure after the command line and config are read: `UNREACHABLE`, an RPC refusal and `INTERNAL`. It never does on `USAGE` or `CONFIG`.
 

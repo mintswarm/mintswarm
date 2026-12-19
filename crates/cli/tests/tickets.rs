@@ -176,11 +176,8 @@ async fn validate_prints_findings() {
     let stub = Stub::start().await;
     let home = home_for(&stub);
     let output = home.run(&["tickets", "validate", DRAFT]).await;
-    assert_eq!(
-        stub.single::<ValidateTicketRequest>("ValidateTicket").name,
-        DRAFT
-    );
-    let (_, client) = stub.single_with_client::<ValidateTicketRequest>("ValidateTicket");
+    let (request, client) = stub.single_with_client::<ValidateTicketRequest>("ValidateTicket");
+    assert_eq!(request.name, DRAFT);
     assert_eq!(client.as_deref(), Some("cli"));
     let answer = printed::<ValidateTicketResponse>(&output, "draft");
     assert_eq!(answer, stub::validated(DRAFT));
@@ -357,6 +354,22 @@ async fn refused_read_has_no_ids() {
     assert_eq!(stub::class(&output), "NOT_FOUND DRAFT_NOT_FOUND");
     assert!(output.stdout.is_empty());
     assert!(!error_line(&output).contains("[session"), "{output:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_without_project_is_usage_without_ids() {
+    let stub = Stub::start().await;
+    let home = Home::new();
+    home.write_default(&format!("address = \"{}\"\n", stub.address()));
+    let output = home.run(&["tickets", "draft", "--title", "t"]).await;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(stub::class(&output), "USAGE");
+    assert!(output.stdout.is_empty());
+    assert!(!error_line(&output).contains("[session"), "{output:?}");
+    assert!(
+        stub.requests::<DraftTicketRequest>("DraftTicket")
+            .is_empty()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
