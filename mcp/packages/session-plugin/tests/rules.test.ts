@@ -224,8 +224,22 @@ describe("ci-finished", () => {
     ).toBe("ci-finished");
   });
 
+  it("gives a toast for a cancelled suite and a prompt for every other conclusion", () => {
+    expect(decide(ciFinished("mintswarm/1", { conclusion: "cancelled" }), facts)).toEqual({
+      rule: "ci-finished",
+      outcome: "toast",
+    });
+    for (const conclusion of ["failure", "timed_out", "success"]) {
+      expect(decide(ciFinished("mintswarm/1", { conclusion }), facts)).toEqual({
+        rule: "ci-finished",
+        outcome: "prompt",
+      });
+    }
+  });
+
   it("does not match another branch or a suite that has not completed", () => {
     expect(rule(ciFinished("feat/12-other"))).toBe("unmatched");
+    expect(rule(ciFinished("feat/12-other", { conclusion: "cancelled" }))).toBe("unmatched");
     expect(
       rule({
         ...ciFinished("mintswarm/1"),
@@ -482,7 +496,7 @@ describe("the opt-in table", () => {
   });
   const decision = (name: RuleName, outcome: Outcome): Decision => ({ rule: name, outcome });
 
-  /** Every rule but `directive-pending`, with the outcome `decide` gives it. */
+  /** Every rule but `directive-pending`, with each outcome `decide` gives it. */
   const RULES: readonly Decision[] = [
     decision("merge-refused", "prompt"),
     decision("item-changed", "toast"),
@@ -490,6 +504,7 @@ describe("the opt-in table", () => {
     decision("job-changed", "toast"),
     decision("maintainer-comment", "prompt"),
     decision("ci-finished", "prompt"),
+    decision("ci-finished", "toast"),
     decision("work-branch-push", "prompt"),
     decision("issue-state", "prompt"),
     decision("dependency-change", "prompt"),

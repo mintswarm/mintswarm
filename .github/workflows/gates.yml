@@ -32,7 +32,12 @@
 # runs `make -f Makefile cargo-sweep-stamp` before it and `make -f Makefile cargo-sweep-run` after
 # it, as a local gate round sweeps; the gate's own exit code stands. The gates job succeeds only when
 # the matrix job, the embed-assets job and every gate job succeeded: it is the one check that
-# stands for the whole run.
+# stands for the whole run. It still runs after a failed gate, but not in a cancelled run, which it
+# would otherwise hold open until a runner took it, and then report as failed.
+#
+# A new commit on a PR cancels that PR's unfinished run. Reopening a PR cancels nothing, so that no
+# cancelled suite is left on the current head. Each push and scheduled run has a concurrency group
+# of its own, since a shared group drops its older pending run.
 name: gates
 
 on:
@@ -44,6 +49,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: gates-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
 
 env:
   # Must match the yq the dogfood scripts are developed and probed against.
@@ -450,7 +459,7 @@ jobs:
   gates:
     name: gates
     needs: [embed-assets, matrix, gate]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

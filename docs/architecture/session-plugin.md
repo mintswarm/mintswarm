@@ -163,14 +163,14 @@ The rules read only the event's fields and the project facts from the listener's
 | `pull-changed` | A `plane.pull_changed` event, a change of the plane's row of a pull request, by the `PLANE` actor class | toast |
 | `job-changed` | A `plane.job_changed` event, a job-log row about a plane job, by the `PLANE` actor class, whose subject names a work item | toast |
 | `maintainer-comment` | A new issue comment, review or review comment (`issue_comment` `created`, `pull_request_review` `submitted`, `pull_request_review_comment` `created`) by `MAINTAINER` | prompt |
-| `ci-finished` | `check_suite` `completed` with a `conclusion`, on a job branch `mintswarm/<job id>` | prompt |
+| `ci-finished` | `check_suite` `completed` with a `conclusion`, on a job branch `mintswarm/<job id>` | prompt, or a toast when the `conclusion` is `cancelled` |
 | `work-branch-push` | `push` with a `head_sha` to the work branch the facts give the event's repository | prompt |
 | `issue-state` | `issues` `closed` or `reopened`, whatever the actor, the plane's own logins included, or none | prompt |
 | `dependency-change` | `issue_dependencies` `blocked_by_added` or `blocked_by_removed` by a known actor that is not `SELF` | prompt |
 | `other-comment` | A new comment or review by `PERSON` or `APP` | toast |
 | `unmatched` | Anything else | nothing |
 
-The work branch comes from the facts, never from a constant; `dependency-change` skips every `SELF` actor, whatever its login, while `issue-state`, like `work-branch-push`, reads no actor; and comments by anyone but the maintainer are toasts.
+The work branch comes from the facts, never from a constant; `dependency-change` skips every `SELF` actor, whatever its login, while `issue-state`, like `work-branch-push`, reads no actor; and comments by anyone but the maintainer are toasts. A new commit cancels the `gates` run of the commit it replaces, so a cancelled suite asks nothing of the session.
 
 **The change toasts.** `item-changed`, `pull-changed` and `job-changed` give toasts only, never prompts.
 
