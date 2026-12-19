@@ -149,8 +149,8 @@ fn names(line: &str) -> Vec<(usize, &str)> {
             .any(|option| name.starts_with(option))
         {
             found.push((start + 2, &name[2..]));
-        } else if name.starts_with("-d@") {
-            found.push((start + 3, &name[3..]));
+        } else if let Some(file) = name.strip_prefix("-d@") {
+            found.push((start + 3, file));
         } else if name.starts_with('@') && CURL_FILE.is_match(&line[..start]) {
             found.push((start + 1, &name[1..]));
         } else if line[..start].ends_with('%')
