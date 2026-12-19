@@ -28,7 +28,8 @@ use mintswarm_rules::exit::{Outcome, Unusable};
 
 /// The usage line, appended to the refusal of a missing or unknown check.
 pub const USAGE: &str = "usage: mintswarm-runner tool check config --config FILE --setup FILE; \
-                         mintswarm-runner tool check experimental --worktree DIR --config FILE; \
+                         mintswarm-runner tool check experimental --worktree DIR --config FILE \
+                         [--markdown PATH...]; \
                          mintswarm-runner tool check otlp-boundary --manifests PATH... \
                          --sources PATH... [--except PATH...]; \
                          mintswarm-runner tool check pipelines --definitions DIR --packs DIR... \

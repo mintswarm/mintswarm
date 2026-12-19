@@ -1,20 +1,25 @@
-//! `mintswarm-runner tool check experimental --worktree DIR --config FILE`: checks that
-//! production code does not depend on experimental code, by the rule of
+//! `mintswarm-runner tool check experimental --worktree DIR --config FILE [--markdown PATH...]`:
+//! checks that production code does not depend on experimental code, by the rule of
 //! [`mintswarm_rules::experimental`]: no tracked file outside the folders of
 //! `pipeline.experimental_folders` names a path into them. It holds no project's own values: the
-//! folders come only from `--config`.
+//! folders come only from `--config`, and the Markdown to search only from `--markdown`.
 //!
 //! # Inputs
 //!
 //! - `--worktree DIR`: a directory of the checkout whose commit at `HEAD` is searched.
 //!   Uncommitted edits are not seen.
 //! - `--config FILE`: the repository config, read as it stands on the filesystem. It must load.
+//! - `--markdown PATH`, repeatable: a file or a directory, from the top of the repository, whose
+//!   Markdown holds commands that are run, such as an agent's skills. One that names no Markdown
+//!   file of the commit is refused, since a wrong path would leave that Markdown unsearched.
 //!
 //! # What is searched
 //!
 //! Every file of the commit outside the folders, and the target of every symlink there, except:
 //!
-//! - Markdown files, the `.md` ones, whose prose may name a folder;
+//! - Markdown files, the `.md` ones, whose prose may name a folder, but for those at or under a
+//!   `--markdown` path;
+//! - ignore files, such as `.gitignore`, which the rule reads as naming no dependency;
 //! - the file at `--config`, whose folder list and component paths name a folder by right. Only
 //!   the commands it holds are searched: those of `pipeline.gates.run`, `pipeline.gates.format`
 //!   and `pipeline.gates.toolchain`, and every item of the command of each converter of
@@ -23,9 +28,9 @@
 //! # Output
 //!
 //! The output is stable; gates and tests diff it. On stdout comes one line per path and line,
-//! `<file>:<line>: <path>`, sorted by file, then line: the path as written, without a leading
-//! variable. A symlink is reported at line 1 with its target, and so is a path of a command that
-//! stands on no one line of the config.
+//! `<file>:<line>: <path>`, sorted by file, then line, the path as [`Reference::path`] gives
+//! it. A symlink is reported at line 1 with its target, and so is a path of a command that stands
+//! on no one line of the config.
 //!
 //! It exits 1 with any line and 0 with none, which no listed folder also gives. A missing,
 //! repeated or unknown argument, a config that does not load, a directory in no repository or
@@ -34,7 +39,7 @@
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mintswarm_config::{RepoConfig, load_repo_config};
 use mintswarm_domain::vcs::Vcs;
@@ -42,13 +47,13 @@ use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::experimental::{Reference, inside, points_into, references};
 use serde_json::Value;
 
-use super::{file_flags, read};
+use super::{path_flags, read};
 use crate::exec::git::{GitError, GitStore, read_blobs};
 use crate::tool::changed::failure;
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str =
-    "usage: mintswarm-runner tool check experimental --worktree DIR --config FILE";
+pub const USAGE: &str = "usage: mintswarm-runner tool check experimental --worktree DIR \
+                         --config FILE [--markdown PATH...]";
 
 /// The git mode of a symlink, whose bytes are its target.
 const SYMLINK: u32 = 0o120000;
@@ -86,7 +91,7 @@ pub fn run(
 }
 
 fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<Finding>, Unusable> {
-    let [worktree, config_path] = file_flags(argv, ["--worktree", "--config"], cwd, USAGE)?;
+    let (worktree, config_path, markdown) = arguments(argv, cwd)?;
     let shown = config_path.display();
     let text = String::from_utf8(read(&config_path)?)
         .map_err(|_| Unusable::new(format!("{shown} is not UTF-8")))?;
@@ -115,11 +120,20 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<Finding>, Unusable> {
         config_file.as_deref().unwrap_or(&shown.to_string()),
     );
     let mut searched = store.list_tree(head).map_err(|error| failure(&error))?;
+    for path in &markdown {
+        let one = std::slice::from_ref(path);
+        if !searched.iter().any(|entry| {
+            let file = String::from_utf8_lossy(&entry.path.0);
+            is_markdown(entry.mode, &file) && inside(one, &file)
+        }) {
+            let problem = format!("--markdown {path:?} names no Markdown file of the commit");
+            return Err(Unusable::new(problem));
+        }
+    }
     searched.retain(|entry| {
         let file = String::from_utf8_lossy(&entry.path.0);
-        let markdown = entry.mode != SYMLINK && file.to_ascii_lowercase().ends_with(".md");
         entry.mode != GITLINK
-            && !markdown
+            && (!is_markdown(entry.mode, &file) || inside(&markdown, &file))
             && !inside(folders, &file)
             && Some(file.as_ref()) != config_file.as_deref()
     });
@@ -140,6 +154,36 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<Finding>, Unusable> {
     }
     findings.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
     Ok(findings)
+}
+
+/// The worktree and the config, each given once and joined to `cwd` when relative, and the
+/// `--markdown` paths without a leading `./` or a trailing `/`.
+fn arguments(argv: &[OsString], cwd: &Path) -> Result<(PathBuf, PathBuf, Vec<String>), Unusable> {
+    let names = ["--worktree", "--config"];
+    let mut values = path_flags(argv, &names, &["--markdown"], USAGE)?;
+    let markdown = values.pop().unwrap_or_default();
+    let markdown = markdown
+        .iter()
+        .map(|path| {
+            let path = path.to_string_lossy();
+            let path = path.trim_start_matches("./").trim_end_matches('/');
+            path.to_owned()
+        })
+        .collect();
+    let mut once = values
+        .iter()
+        .zip(names)
+        .map(|(given, name)| match &given[..] {
+            [value] => Ok(cwd.join(value)),
+            _ => Err(Unusable::new(format!("{name} given twice; {USAGE}"))),
+        });
+    let mut next = || once.next().expect("a list for each required flag");
+    Ok((next()?, next()?, markdown))
+}
+
+/// Whether the entry of `mode` at `file` is a Markdown file, which a symlink is not.
+fn is_markdown(mode: u32, file: &str) -> bool {
+    mode != SYMLINK && file.to_ascii_lowercase().ends_with(".md")
 }
 
 /// `path` from the top of the worktree `top`, `/`-separated; `None` when it lies outside it.

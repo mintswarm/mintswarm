@@ -1,5 +1,5 @@
-//! `mintswarm-runner tool check experimental --worktree DIR --config FILE` in temporary git
-//! repositories whose config lists the folder `lab`: exit 0 when production names no path into
+//! `mintswarm-runner tool check experimental --worktree DIR --config FILE [--markdown PATH...]` in
+//! temporary git repositories whose config lists the folder `lab`: exit 0 when production names no path into
 //! it, exit 1 with each dependency's file, line and path, and exit 2 with an empty stdout and
 //! one stderr line starting with the tool's own words for input it cannot use.
 
@@ -200,6 +200,61 @@ fn each_kind_of_file_that_depends_on_the_folder_is_reported() {
 }
 
 #[test]
+fn a_folder_named_without_a_slash_is_reported() {
+    let config = listed().replace("git diff --check", "cd lab && bash a.sh");
+    let repo = Repo::new(&config);
+    repo.write("Dockerfile", "FROM scratch\nCOPY lab /x\n");
+    repo.write("a.py", "import os\nfrom lab.model import run\n");
+    repo.write("a.ts", "join(root, \"lab\", \"a.js\");\n");
+    repo.write("pnpm-workspace.yaml", "packages:\n  - lab\n");
+    repo.commit();
+    let line = config.lines().count();
+    fails(
+        &repo,
+        &[
+            &format!("{CONFIG}:{line}: lab"),
+            "Dockerfile:2: lab",
+            "a.py:2: lab.model",
+            "a.ts:1: lab",
+            "pnpm-workspace.yaml:2: lab",
+        ],
+    );
+}
+
+#[test]
+fn what_keeps_the_folder_out_is_not_reported() {
+    clean(&Repo::with(&[
+        (".gitignore", "lab/out/\n"),
+        (".prettierignore", "lab/\n"),
+        ("Cargo.toml", "[workspace]\nexclude = [\"lab\"]\n"),
+    ]));
+}
+
+#[test]
+fn markdown_is_searched_only_where_the_command_names_it() {
+    let repo = Repo::with(&[
+        ("README.md", "Run `bash lab/a.sh`.\n"),
+        ("AGENTS.md", "Run `bash lab/a.sh`.\n"),
+        ("skills/x/SKILL.md", "# X\n\nRun `cd lab`.\n"),
+        ("skills2/SKILL.md", "Run `bash lab/a.sh`.\n"),
+    ]);
+    let base = ["--worktree", ".", "--config", CONFIG];
+    let output = repo.check(&[&base[..], &["--markdown", "skills/"]].concat());
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "skills/x/SKILL.md:3: lab\n"
+    );
+    let both = ["--markdown", "./AGENTS.md", "--markdown", "skills"];
+    let output = repo.check(&[&base[..], &both].concat());
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "AGENTS.md:1: lab/a.sh\nskills/x/SKILL.md:3: lab\n"
+    );
+}
+
+#[test]
 fn every_command_of_the_config_is_searched() {
     let repo = Repo::new(&format!(
         "{HEAD}  experimental_folders: [lab]
@@ -269,6 +324,8 @@ fn unusable_input_exits_2() {
         &["--worktree", ".", "--config", "missing.yaml"],
         &["--worktree", ".", "--config", "broken.yaml"],
         &["--worktree", outside, "--config", CONFIG],
+        &["--worktree", ".", "--config", CONFIG, "--markdown"],
+        &["--worktree", ".", "--config", CONFIG, "--markdown", "skils"],
     ] {
         let output = repo.check(args);
         let stderr = String::from_utf8_lossy(&output.stderr);

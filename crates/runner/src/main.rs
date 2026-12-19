@@ -595,7 +595,8 @@ enum Tool {
         name = "check",
         disable_help_flag = true,
         override_usage = "mintswarm-runner tool check config --config FILE --setup FILE; \
-                          mintswarm-runner tool check experimental --worktree DIR --config FILE; \
+                          mintswarm-runner tool check experimental --worktree DIR --config FILE \
+                          [--markdown PATH...]; \
                           mintswarm-runner tool check otlp-boundary --manifests PATH... \
                           --sources PATH... [--except PATH...]; \
                           mintswarm-runner tool check pipelines --definitions DIR --packs DIR... \
