@@ -609,7 +609,9 @@ fn seen<S: Scale>(
     };
     match observation {
         Observation::Read { result, .. } => match result {
-            Err(FieldError::Transport(_) | FieldError::Exhausted(_)) => transport,
+            Err(FieldError::Transport(_) | FieldError::Refused(_) | FieldError::Exhausted(_)) => {
+                transport
+            }
             Err(FieldError::Field(finding)) => {
                 let finding = *finding;
                 let (identity, source) = if whole_role(finding) {
@@ -673,7 +675,9 @@ fn seen<S: Scale>(
             },
         },
         Observation::Write { option, result, .. } => match result {
-            Err(FieldError::Transport(_) | FieldError::Exhausted(_)) => transport,
+            Err(FieldError::Transport(_) | FieldError::Refused(_) | FieldError::Exhausted(_)) => {
+                transport
+            }
             Err(FieldError::Field(finding)) => {
                 let finding = *finding;
                 let identity = if whole_role(finding) {

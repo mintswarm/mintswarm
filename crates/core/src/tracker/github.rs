@@ -243,6 +243,52 @@ impl ReadFailure for GitHubTrackerError {
             _ => ReadFailureKind::Other,
         }
     }
+
+    /// A call whose retries ran out, a read without a usable answer and a token that could not be
+    /// had may clear; every refusal, GitHub's or the client's own, is lasting, as is anything
+    /// else.
+    fn may_clear(&self) -> bool {
+        match self {
+            Self::Token(error) => token_may_clear(error),
+            Self::RepoRead(error) => error.may_clear(),
+            Self::Read(ReadError::Transport(_)) => true,
+            Self::Read(ReadError::Exhausted(exhausted))
+            | Self::Status(StatusError::Exhausted(exhausted))
+            | Self::Comment(CommentError::Exhausted(exhausted))
+            | Self::Write(WriteError::Exhausted(exhausted))
+            | Self::PullWrite(PullWriteError::Exhausted(exhausted))
+            | Self::Merge(MergeError::Exhausted(exhausted))
+            | Self::CheckRun(CheckRunError::Write(PullWriteError::Exhausted(exhausted))) => {
+                exhausted.may_clear()
+            }
+            Self::Read(_)
+            | Self::Status(_)
+            | Self::Comment(_)
+            | Self::Write(_)
+            | Self::PullWrite(_)
+            | Self::Merge(_)
+            | Self::CheckRun(_)
+            | Self::AssigneesUnchanged { .. }
+            | Self::ReviewersNotRequested { .. }
+            | Self::TypeNotSet { .. }
+            | Self::LabelsNotSet { .. }
+            | Self::KindNotMapped { .. }
+            | Self::KindLabels
+            | Self::Unsupported { .. } => false,
+        }
+    }
+}
+
+/// Whether a token that could not be had may be had later: not when the client refused to ask
+/// for it.
+fn token_may_clear(error: &TokenError) -> bool {
+    match error {
+        TokenError::NoPermissions
+        | TokenError::InvalidName { .. }
+        | TokenError::OutsideLimit { .. } => false,
+        TokenError::Exhausted(exhausted) => exhausted.may_clear(),
+        _ => true,
+    }
 }
 
 /// The plane's tracker over one GitHub repository.
@@ -345,7 +391,8 @@ impl<T: InstallationTokens> GitHubTracker<T> {
     async fn field_token(&self) -> Result<Token, FieldError> {
         self.token().await.map_err(|error| match error {
             TokenError::Exhausted(exhausted) => FieldError::Exhausted(exhausted),
-            other => FieldError::Transport(other.to_string()),
+            other if token_may_clear(&other) => FieldError::Transport(other.to_string()),
+            other => FieldError::Refused(other.to_string()),
         })
     }
 
@@ -1140,8 +1187,9 @@ pub(crate) fn note_key(body: &str) -> Option<&str> {
 mod tests {
     use std::time::Duration;
 
+    use mintswarm_domain::hosting::RepoReadError;
     use mintswarm_domain::retry::{Exhausted, Failure};
-    use mintswarm_github::ReadError;
+    use mintswarm_github::{CommentError, ReadError, StatusError, TokenError, WriteError};
     use mintswarm_rules::render::decision::refusal;
 
     use mintswarm_domain::tracker::{IssueType, Kinds};
@@ -1212,6 +1260,78 @@ mod tests {
             operation: "read_issue",
         };
         assert_eq!(unsupported.read_failure(), ReadFailureKind::Other);
+    }
+
+    #[test]
+    fn only_a_failure_that_is_no_refusal_may_clear() {
+        let endpoint = || "PATCH /repos/o/r/issues/comments/1".to_owned();
+        let gave_up = |last| Exhausted {
+            endpoint: endpoint(),
+            attempts: 3,
+            last,
+        };
+        let passing: [GitHubTrackerError; 8] = [
+            exhausted(Failure::RateLimited { wait: None }),
+            ReadError::Transport("down".to_owned()).into(),
+            WriteError::Exhausted(gave_up(Failure::Status(502))).into(),
+            CommentError::Exhausted(gave_up(Failure::Reset)).into(),
+            StatusError::Exhausted(gave_up(Failure::Timeout)).into(),
+            TokenError::Exhausted(gave_up(Failure::Connect)).into(),
+            RepoReadError::Transport("down".to_owned()).into(),
+            RepoReadError::RateLimited { retry_after: None }.into(),
+        ];
+        for error in passing {
+            assert!(error.may_clear(), "{error:?}");
+        }
+        let name = || "issues".to_owned();
+        let lasting: [GitHubTrackerError; 14] = [
+            ReadError::NotFound {
+                endpoint: endpoint(),
+            }
+            .into(),
+            ReadError::Status {
+                endpoint: endpoint(),
+                status: 403,
+            }
+            .into(),
+            WriteError::NotFound {
+                endpoint: endpoint(),
+            }
+            .into(),
+            WriteError::Refused {
+                endpoint: endpoint(),
+            }
+            .into(),
+            WriteError::Status {
+                endpoint: endpoint(),
+                status: 422,
+            }
+            .into(),
+            WriteError::DuplicateName {
+                endpoint: endpoint(),
+            }
+            .into(),
+            WriteError::Exhausted(gave_up(Failure::Request)).into(),
+            CommentError::NotFound {
+                endpoint: endpoint(),
+            }
+            .into(),
+            CommentError::Status {
+                endpoint: endpoint(),
+                status: 403,
+            }
+            .into(),
+            StatusError::UnknownStatus { name: name() }.into(),
+            TokenError::OutsideLimit { name: name() }.into(),
+            RepoReadError::Inaccessible.into(),
+            GitHubTrackerError::AssigneesUnchanged { logins: Vec::new() },
+            GitHubTrackerError::Unsupported {
+                operation: "read_issue",
+            },
+        ];
+        for error in lasting {
+            assert!(!error.may_clear(), "{error:?}");
+        }
     }
 
     #[test]

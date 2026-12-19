@@ -1010,7 +1010,7 @@ fn field_outcome(error: &FieldError) -> Result<FieldValues, AttemptFailure> {
             }),
             _ => Err(AttemptFailure::failed()),
         },
-        FieldError::Transport(_) => Err(AttemptFailure::failed()),
+        FieldError::Transport(_) | FieldError::Refused(_) => Err(AttemptFailure::failed()),
     }
 }
 
@@ -1171,6 +1171,10 @@ mod tests {
                 ReadFailureKind::RateLimited {
                     retry_after: Some(Duration::from_secs(120)),
                 }
+            }
+
+            fn may_clear(&self) -> bool {
+                true
             }
         }
         let failed = failure(&Limited);

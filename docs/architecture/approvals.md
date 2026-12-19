@@ -77,18 +77,26 @@ On the label path, a `plan approved` label set by a person is judged by checks 1
 
 - stored: every entry matched and every body is in the blob store; the effects go on;
 - refused, which is lasting: a sha256 that differs, a listed number with no artefact on the issue (a read that fails as not found), or a put the store refuses. The command is answered with a refusal naming the entry, or the label set back, and nothing else is written. The session posts a new package;
-- failed, which may clear: any other read failure, or a store failure. Nothing is written on the tracker. The approvals line of the evaluation carries `retry: true`, the `evaluate` job fails its attempt, and the queue tries it again under `pipeline.retries` ("Retries and re-open" in [job-queue.md](job-queue.md)).
+- failed: any other read failure, or a store failure. Nothing is written on the tracker. When the failure may clear, the approvals line of the evaluation carries `retry: true`, the `evaluate` job fails its attempt, and the queue tries it again under `pipeline.retries` ("Retries and re-open" in [job-queue.md](job-queue.md)).
 
-A failed read of the `msw-state` history for check 5 may clear in the same way: the evaluation fails with nothing more written, its line carries `retry: true`, and the job is tried again, so a check-5 refusal never rests on a history that was not read.
+A failed read of the `msw-state` history for check 5 fails the evaluation in the same way, with nothing more written, so a check-5 refusal never rests on a history that was not read.
 
-Every other read and write of an evaluation follows the same rule. A failed read of the issue, the value, the owner or a role, and a failed write of the value, the status, the release, the reaction, the record, an answer, a set-back, the shadow line or the artefact, carry `retry: true` when they may clear. A call that fails as not found does not, nor does a field error other than a failed transport, an unconfigured value or a labels conflict. The second evaluation finishes what the first left: an answered command is skipped, and a recorded decision's steps run while the value is in its window, its target included.
+Every other read and write of an evaluation follows the same rule. A failed read of the issue, the value, the owner or a role, and a failed write of the value, the status, the release, the reaction, the record, an answer, a set-back, the shadow line or the artefact, carry `retry: true` when they may clear.
 
-Four failures carry `retry: false` whatever failed, because the next evaluation would not take the step up, and a clean second run would hide them:
+A failure may clear when the tracker was not reached, kept failing until the call's retries ran out, or limited the rate, or when no token could be had for the call. The rule is one for reads and writes (`ReadFailure::may_clear`). Everything else is lasting and carries `retry: false`: a call the tracker refuses or whose item it does not have, a call the client refuses to send, an assignee the tracker leaves unchanged, an unconfigured value and a labels conflict. A lasting failure completes the `evaluate` job, and a later delivery or sweep that plans one evaluates the issue afresh.
 
-- the assignment after a wait was opened;
-- the status repair after the value became `awaiting approval`, on opening a wait or on a set-back;
-- the plan steps of a late decision, judged after the value moved on;
-- the steps after a record made from a `plan approved` label.
+The second evaluation finishes what the first left, a write that landed although it failed included:
+
+- an answered command is skipped;
+- a recorded decision's steps run while the value is in its window, its target included. A record made from a `plan approved` label is finished as one that answers a command is, with the person and time it names;
+- a package delivery finds the issue already `awaiting approval` with the package undecided, and repairs the status and assigns the owner, each only when it is not so already.
+
+Two failures carry `retry: false` whatever failed, because the next evaluation would not take the step up, and a clean second run would hide them:
+
+- the status repair after a set-back, unless a package delivery is being evaluated;
+- the plan steps of a late decision, judged after the value moved on.
+
+The write just before either step, the set-back's value and the late decision's record, is tried again when it may clear, so if it landed although it failed, the step after it is left undone.
 
 ## The decision artefact
 

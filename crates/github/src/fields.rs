@@ -10,7 +10,7 @@
 //! A [`FieldClient`] is bound to one repository and keeps an ETag cache across passes. A
 //! [`FieldPass`] is one pass over issues with one token: every role of an issue is read from one
 //! response per resource, and the next pass revalidates it with `If-None-Match`. Field-class
-//! refusals become [`FieldError::Field`] and every other refusal [`FieldError::Transport`], in
+//! refusals become [`FieldError::Field`] and every other refusal [`FieldError::Refused`], in
 //! [`classify`] only; transient failures are the retry layer's, and end in
 //! [`FieldError::Exhausted`] when its retries run out.
 
@@ -261,6 +261,7 @@ impl FieldPass<'_> {
             Ok(FieldRead::Value(got)) if got.name == value => Ok(()),
             Err(
                 error @ (FieldError::Transport(_)
+                | FieldError::Refused(_)
                 | FieldError::Exhausted(_)
                 | FieldError::Field(FieldFinding::FieldRecreated)),
             ) => Err(error),
@@ -529,9 +530,10 @@ pub(crate) enum Op {
 
 /// The error for a reply that is not a success: the only place statuses become errors. Rate
 /// limits and server errors never get here, as the retry layer retries them and ends in
-/// [`FieldError::Exhausted`]; any such reply would be [`FieldError::Transport`].
+/// [`FieldError::Exhausted`]; a server error that did would be [`FieldError::Transport`]. Any
+/// other status is GitHub's final answer, [`FieldError::Refused`].
 pub(crate) fn classify(reply: &Reply, op: Op) -> FieldError {
-    let transport = || FieldError::Transport(format!("{}: {}", reply.endpoint, reply.status));
+    let detail = || format!("{}: {}", reply.endpoint, reply.status);
     let text = error_text(&reply.body);
     match reply.status.as_u16() {
         404 | 422 if text.contains("option") => FieldError::Field(FieldFinding::OptionMissing),
@@ -541,7 +543,8 @@ pub(crate) fn classify(reply: &Reply, op: Op) -> FieldError {
             Op::Write => FieldFinding::WriteRejected,
             Op::Read => FieldFinding::FieldMissing,
         }),
-        _ => transport(),
+        _ if reply.status.is_server_error() => FieldError::Transport(detail()),
+        _ => FieldError::Refused(detail()),
     }
 }
 
@@ -578,6 +581,10 @@ mod tests {
 
     fn is_transport(error: &FieldError) -> bool {
         matches!(error, FieldError::Transport(_))
+    }
+
+    fn is_refused(error: &FieldError) -> bool {
+        matches!(error, FieldError::Refused(_))
     }
 
     #[test]
@@ -621,7 +628,7 @@ mod tests {
             classify(&reply(422, body), Op::Write),
             field(FieldFinding::WriteRejected)
         );
-        assert!(is_transport(&classify(&reply(422, body), Op::Read)));
+        assert!(is_refused(&classify(&reply(422, body), Op::Read)));
         let forbidden = r#"{"message":"Resource not accessible by integration"}"#;
         assert_eq!(
             classify(&reply(403, forbidden), Op::Write),
@@ -632,12 +639,12 @@ mod tests {
             field(FieldFinding::FieldMissing)
         );
         for op in [Op::Read, Op::Write] {
-            assert!(is_transport(&classify(
+            assert!(is_refused(&classify(
                 &reply(404, r#"{"message":"Not Found"}"#),
                 op
             )));
-            assert!(is_transport(&classify(&reply(401, ""), op)));
-            assert!(is_transport(&classify(&reply(409, "not json"), op)));
+            assert!(is_refused(&classify(&reply(401, ""), op)));
+            assert!(is_refused(&classify(&reply(409, "not json"), op)));
         }
     }
 

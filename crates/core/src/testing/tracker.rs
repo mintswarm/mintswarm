@@ -438,6 +438,24 @@ impl ReadFailure for FakeTrackerError {
             _ => ReadFailureKind::Other,
         }
     }
+
+    /// The failures a test scripts as passing faults may clear; a refusal, an unknown item and a
+    /// call the fake does not support are lasting, as GitHub's are.
+    fn may_clear(&self) -> bool {
+        match self {
+            Self::CheckPostFailed { for_good } => !for_good,
+            Self::Unreadable { .. }
+            | Self::MergeLost { .. }
+            | Self::CallFailed(_)
+            | Self::ListingFailed
+            | Self::WriteFailed(_)
+            | Self::ArtifactReadFailed { .. }
+            | Self::PermissionFailed { .. }
+            | Self::RateLimited { .. }
+            | Self::CheckReadFailed { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -454,7 +472,7 @@ struct State {
     rate_limited: HashMap<IssueNumber, Option<Duration>>,
     field_errors: HashMap<IssueNumber, FieldError>,
     /// The calls that fail the next time they are made, once.
-    failing_calls: HashSet<FakeCall>,
+    failing_calls: HashMap<FakeCall, FakeTrackerError>,
     /// The issues whose next field write fails, once, with the error it fails with.
     failing_field_writes: HashMap<IssueNumber, FieldError>,
     /// The labels conflicts a role's field reads as, until it is written.
@@ -575,10 +593,10 @@ struct State {
 impl State {
     /// Fails `call` when the test made it fail; the failure is used up.
     fn call(&mut self, call: FakeCall) -> Result<(), FakeTrackerError> {
-        if self.failing_calls.remove(&call) {
-            return Err(FakeTrackerError::CallFailed(call));
+        match self.failing_calls.remove(&call) {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// The issue, unless it is rate limited, unknown or unreadable.
@@ -898,7 +916,7 @@ impl FakeTracker {
                 unreadable: HashSet::new(),
                 rate_limited: HashMap::new(),
                 field_errors: HashMap::new(),
-                failing_calls: HashSet::new(),
+                failing_calls: HashMap::new(),
                 failing_field_writes: HashMap::new(),
                 conflicts: HashMap::new(),
                 field_changes: HashMap::new(),
@@ -1076,7 +1094,12 @@ impl FakeTracker {
     /// Makes the next `call` on any item fail with [`FakeTrackerError::CallFailed`], once, as a
     /// transient fault would.
     pub fn fail_next_call(&self, call: FakeCall) {
-        self.state().failing_calls.insert(call);
+        self.fail_next_call_with(call, FakeTrackerError::CallFailed(call));
+    }
+
+    /// Makes the next `call` on any item fail with `error`, once; nothing is written.
+    pub fn fail_next_call_with(&self, call: FakeCall, error: FakeTrackerError) {
+        self.state().failing_calls.insert(call, error);
     }
 
     /// Makes the next [`Fields::set_field`] of `issue` fail with `error`, once; reads and later

@@ -7,10 +7,12 @@
 //!    approval` and `plan approved` is `plan approved`. A read error or a value state-sync would
 //!    not evaluate stops the evaluation as failed, with no judgement.
 //! 3. Open the wait: on a trusted issue, under [`ApprovalCause::Opened`], with a current
-//!    package not decided yet, and from the lifecycle window (after `blocked` and before
+//!    package not decided yet, and from the lifecycle window (after `blocked` and up to
 //!    `awaiting approval` in `tracker.state.options` order), set `awaiting approval` and assign
 //!    the issue's owner for the package's kind; an unowned issue is assigned its root code
-//!    owners, read from CODEOWNERS at the head of the work branch.
+//!    owners, read from CODEOWNERS at the head of the work branch. An issue already `awaiting
+//!    approval` is included, so a second run finishes an opening that failed after its value
+//!    was written; a value, status or assignment already in place is not written again.
 //! 4. A hand-set `plan approved`: on a trusted issue whose current package no plan approval
 //!    record decides, the value goes to another record's target when one decides the package;
 //!    a carried label sender that passes [`judge::judge_label`] has the package's listed
@@ -46,9 +48,9 @@
 //!    there: the later commands are judged afresh by the next evaluation. A check that failed in
 //!    a way that may clear fails the evaluation with nothing written, and its job tries again.
 //! 8. With no fresh decision, the completion pass: when a record of the plane's own answers a
-//!    command after the latest, current package, run the shared steps for it, so a crash
-//!    between the record and its effects is finished. The shared steps run only while
-//!    `msw-state` is `awaiting approval` or the decision's target, and the completion pass runs
+//!    command, or was made from a label, after the latest, current package, run the shared steps
+//!    for it, so a crash between the record and its effects is finished. The shared steps run
+//!    only while `msw-state` is `awaiting approval` or the decision's target, and the completion pass runs
 //!    no plan steps outside that window.
 //!
 //! Each evaluation gives one JSON line. The number's `evaluate` job runs it after state-sync, so
@@ -115,13 +117,12 @@ const COMMAND_FIRST: &str =
 /// - `history`: the `msw-state` history check 5 judged with: `not_read` when it was not needed,
 ///   `placed` when it was read and its replay reads as the value judged, and `incomplete` when it
 ///   was read and does not, so check 5 judged the current value;
-/// - `retry`: `true` when a read, a write or the blob store failed in a way that may clear, so
-///   the `evaluate` job is tried again and finishes what is left. A read that ended as not found
-///   and a field error other than a failed transport are lasting, as are an unconfigured value
-///   and a labels conflict. It is also `false`, whatever failed, where the next evaluation would
-///   not take the step up: the assignment on opening the wait, the status repair after `awaiting
-///   approval` was written, a late decision's plan steps, and the steps after a record made from
-///   a label.
+/// - `retry`: `true` when a read, a write or the blob store failed in a way that may clear
+///   ([`ReadFailure::may_clear`]), so the `evaluate` job is tried again and finishes what is
+///   left. A refusal and an item not found are lasting, of a write as of a read, as are an
+///   unconfigured value and a labels conflict. It is also `false`, whatever failed, where the
+///   next evaluation would not take the step up: the status repair after a set-back under
+///   [`ApprovalCause::Triggered`], and a late decision's plan steps.
 ///
 /// `blobs` is where the canonical bytes of an approval's listed artefacts are put.
 /// `work_branch` is the branch whose head CODEOWNERS is read at for the root code owners of an
@@ -296,7 +297,7 @@ fn reason_of(kind: PackageKind) -> AssignmentReason {
 }
 
 /// Whether `value` is in the lifecycle window the wait opens from: strictly after `blocked`
-/// and before `awaiting approval` by position in `tracker.state.options`.
+/// and up to `awaiting approval` by position in `tracker.state.options`.
 fn opens_from(settings: &Settings, value: &str) -> bool {
     let position = |name: &str| {
         settings
@@ -310,15 +311,14 @@ fn opens_from(settings: &Settings, value: &str) -> bool {
         position(value),
         position(AWAITING_APPROVAL),
     ) {
-        (Some(blocked), Some(value), Some(awaiting)) => blocked < value && value < awaiting,
+        (Some(blocked), Some(value), Some(awaiting)) => blocked < value && value <= awaiting,
         _ => false,
     }
 }
 
 /// Assigns `issue`'s owner for a package of `kind`, or, when it is unowned, its root code
 /// owners at the head of `work_branch`; with no owner, or unowned with no work branch or no
-/// root code owners, assigns no one and records the failure. Every failure is lasting: the next
-/// evaluation finds the issue `awaiting approval` and assigns no one.
+/// root code owners, assigns no one and records the failure, which is lasting.
 async fn assign_owner<T>(
     tracker: &T,
     issue: &Issue,
@@ -332,7 +332,7 @@ where
     T::Error: ReadFailure,
 {
     const NO_OWNER: &str = "no owner to assign";
-    let Some(owner) = reads.owner(tracker, issue).await.map_err(Failed::lasting)? else {
+    let Some(owner) = reads.owner(tracker, issue).await? else {
         effects.failures.push(NO_OWNER.to_owned());
         return Ok(());
     };
@@ -341,7 +341,7 @@ where
             tracker
                 .branch_head(branch)
                 .await
-                .map_err(|error| format!("work branch head read: {error}"))?,
+                .map_err(|error| Failed::tracker("work branch head read", &error))?,
         ),
         _ => None,
     };
@@ -351,7 +351,8 @@ where
             effects.failures.push(NO_OWNER.to_owned());
             return Ok(());
         }
-        Err(error) => return Err(format!("assignment: {error}").into()),
+        Err(ApproverError::Tracker(error)) => return Err(Failed::tracker("assignment", &error)),
+        Err(error @ ApproverError::Owner(_)) => return Err(format!("assignment: {error}").into()),
     }
     effects.wrote.push("assign");
     Ok(())
@@ -505,12 +506,7 @@ where
                         .await
                         {
                             Checked::Refused(reason) => Some(reason),
-                            Checked::Failed(detail) => {
-                                return Err(Failed {
-                                    detail,
-                                    retry: true,
-                                });
-                            }
+                            Checked::Failed(failed) => return Err(failed),
                             Checked::Stored => {
                                 let package = comments
                                     .iter()
@@ -535,17 +531,14 @@ where
                                     ruling: Ruling::Approved,
                                     package,
                                     command_id: None,
-                                    approver: Some((&sender.login, &sender.at)),
+                                    approver: Some((sender.login.clone(), sender.at.clone())),
                                     record_url: record.url.clone(),
                                     decision: write::decision_of(&record.body),
                                 };
-                                // The record answers no command, so no later evaluation
-                                // completes it.
                                 write::complete(
                                     tracker, settings, &issue, comments, &state, &decided, effects,
                                 )
-                                .await
-                                .map_err(Failed::lasting)?;
+                                .await?;
                                 if effects.deferred.is_some() {
                                     return Ok(());
                                 }
@@ -561,8 +554,16 @@ where
                 if !write::set_back(
                     tracker, settings, &issue, comments, answered, &reason, effects,
                 )
-                .await?
-                {
+                .await
+                .map_err(|failed| {
+                    // Only an opening goes on from `awaiting approval`, so no other evaluation
+                    // repairs the status after it was written.
+                    if cause != ApprovalCause::Opened && effects.wrote.contains(&"value") {
+                        failed.lasting()
+                    } else {
+                        failed
+                    }
+                })? {
                     return Ok(());
                 }
                 AWAITING_APPROVAL.clone_into(&mut state);
@@ -669,12 +670,7 @@ where
                     write::answer(tracker, &issue, command.id, &refused, effects).await?;
                     return Ok(());
                 }
-                Checked::Failed(detail) => {
-                    return Err(Failed {
-                        detail,
-                        retry: true,
-                    });
-                }
+                Checked::Failed(failed) => return Err(failed),
             }
         }
         write::react(tracker, command.id, effects).await?;
@@ -695,7 +691,7 @@ where
             ruling,
             package,
             command_id: Some(command.id),
-            approver: Some((&command.author, &command.created_at)),
+            approver: Some((command.author.clone(), command.created_at.clone())),
             decision: write::decision_of(&record.body),
             record_url: record.url,
         };

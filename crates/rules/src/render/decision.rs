@@ -284,6 +284,21 @@ pub fn record(record: &Record<'_>) -> String {
     )
 }
 
+/// Who decided the decision record `body` and when, as [`record`] wrote them; nothing when it is
+/// no decision record or its decision line does not read.
+pub fn decided_by(body: &str) -> Option<(Login, String)> {
+    let Marker::Decision { kind, ruling, .. } = read(body)? else {
+        return None;
+    };
+    let opening = format!("**{} {}** by `", kind.label(), ruling.word());
+    let text = body.replace("\r\n", "\n");
+    let line = text
+        .split('\n')
+        .find_map(|line| py_strip(line).strip_prefix(&opening))?;
+    let (login, time) = line.strip_suffix("`.")?.split_once("` at `")?;
+    Some((Login(login.to_owned()), time.to_owned()))
+}
+
 /// What a decision record binds, as [`bound`] reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Bound {

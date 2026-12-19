@@ -1026,6 +1026,7 @@ async fn a_failed_value_read_or_write_is_tried_again_only_when_it_may_clear() {
     for (error, retry) in [
         (down(), true),
         (FieldError::Field(FieldFinding::FieldMissing), false),
+        (FieldError::Refused("404".to_owned()), false),
     ] {
         let fake = issue(32, AWAITING_APPROVAL, PackageKind::Plan);
         command(&fake, 32, COMMAND, MAINTAINER, 5, "approve");
@@ -1033,7 +1034,7 @@ async fn a_failed_value_read_or_write_is_tried_again_only_when_it_may_clear() {
         assert_failed(&run(&fake, 32).await, "field write", retry);
 
         fake.fail_fields(&IssueNumber(32), error);
-        assert_failed(&run(&fake, 32).await, "error", retry);
+        assert_failed(&run(&fake, 32).await, "field read", retry);
     }
 }
 
@@ -1114,18 +1115,28 @@ async fn a_failed_set_back_is_tried_again_but_not_its_status() {
 }
 
 #[tokio::test]
-async fn opening_a_wait_retries_its_value_but_not_its_status_or_assignment() {
+async fn an_opening_that_failed_is_finished_by_the_second_run() {
+    let number = IssueNumber(39);
     let opening = || {
         let fake = issue(39, PLANNING, PackageKind::Plan);
-        fake.put_status(&IssueNumber(39), IN_PROGRESS);
+        fake.put_status(&number, IN_PROGRESS);
         fake
     };
     let fake = opening();
-    fake.fail_next_field_write(&IssueNumber(39), down());
+    fake.fail_next_field_write(&number, down());
     assert_failed(&run_opened(&fake, 39, None).await, "field write", true);
     let line = run_opened(&fake, 39, None).await;
     assert_eq!(line["outcome"], "judged", "{line}");
     assert_eq!(kinds(&fake.writes()), ["SetField", "SetStatus", "Assign"]);
+
+    // The write failed, but it landed.
+    let fake = opening();
+    fake.fail_next_field_write(&number, down());
+    assert_failed(&run_opened(&fake, 39, None).await, "field write", true);
+    fake.put_field(&number, field_source(), AWAITING_APPROVAL);
+    let line = run_opened(&fake, 39, None).await;
+    assert_eq!(line["outcome"], "judged", "{line}");
+    assert_eq!(kinds(&fake.writes()), ["SetStatus", "Assign"]);
 
     for (call, detail) in [
         (FakeCall::ReadStatus, "status read"),
@@ -1134,7 +1145,49 @@ async fn opening_a_wait_retries_its_value_but_not_its_status_or_assignment() {
     ] {
         let fake = opening();
         fake.fail_next_call(call);
-        assert_failed(&run_opened(&fake, 39, None).await, detail, false);
+        assert_failed(&run_opened(&fake, 39, None).await, detail, true);
+        let line = run_opened(&fake, 39, None).await;
+        assert_eq!(line["outcome"], "judged", "{call:?}: {line}");
+        assert_eq!(
+            kinds(&fake.writes()),
+            ["SetField", "SetStatus", "Assign"],
+            "{call:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_or_an_item_not_found_is_not_tried_again() {
+    let missing = || FakeTrackerError::NoSuchComment { comment: SHADOW };
+    for (call, error, detail) in [
+        (
+            FakeCall::ReadPermission,
+            FakeTrackerError::Refused,
+            "role read",
+        ),
+        (FakeCall::React, missing(), "reaction"),
+        (
+            FakeCall::PostComment,
+            FakeTrackerError::Refused,
+            "record post",
+        ),
+        (
+            FakeCall::SetStatus,
+            FakeTrackerError::Refused,
+            "status write",
+        ),
+        (FakeCall::Release, FakeTrackerError::Refused, "release"),
+        (FakeCall::EditComment, missing(), "shadow edit"),
+        (
+            FakeCall::UpdateArtifact,
+            FakeTrackerError::Refused,
+            "artefact write",
+        ),
+    ] {
+        let fake = issue(42, AWAITING_APPROVAL, PackageKind::Plan);
+        command(&fake, 42, COMMAND, MAINTAINER, 5, "approve");
+        fake.fail_next_call_with(call, error);
+        assert_failed(&run(&fake, 42).await, detail, false);
     }
 }
 
@@ -1154,17 +1207,47 @@ async fn a_late_decisions_plan_steps_are_not_tried_again() {
 }
 
 #[tokio::test]
-async fn the_steps_after_a_labels_record_are_not_tried_again() {
+async fn the_steps_after_a_labels_record_are_finished_by_the_second_run() {
+    let number = IssueNumber(41);
     let sender = Sender {
         login: Login(MAINTAINER.to_owned()),
         is_bot: false,
         at: time(5),
     };
-    // The record itself is.
+    let finished = |fake: &FakeTracker, line: &Value| {
+        assert_eq!(line["outcome"], "judged", "{line}");
+        assert_eq!(fake.status(&number).as_deref(), Some(IN_PROGRESS), "{line}");
+        assert!(line["release_called"].as_bool().unwrap(), "{line}");
+        assert_eq!(records(fake, 41), 1, "{line}");
+        let tree = decided_artifact(fake, 41);
+        let decided = key(&tree, "maintainer").unwrap();
+        let text = |name| match key(decided, name) {
+            Some(Json::String(text)) => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(text("approver"), MAINTAINER);
+        assert_eq!(text("time"), time(5));
+    };
+
     let fake = issue(41, PLAN_APPROVED, PackageKind::Plan);
     fake.fail_next_call(FakeCall::PostComment);
     let line = run_opened(&fake, 41, Some(&sender)).await;
     assert_failed(&line, "record post", true);
+    // The post failed, but it landed.
+    let record = decision::record(&Record {
+        kind: PackageKind::Plan,
+        ruling: Ruling::Approved,
+        answer: None,
+        approver: &sender.login,
+        time: &sender.at,
+        package_url: &comment_url(41, PACKAGE),
+        sha256: SHA,
+        entries: &entries(PackageKind::Plan),
+        note: "",
+    });
+    command(&fake, 41, 12, BOT, 6, &record);
+    let line = run_opened(&fake, 41, Some(&sender)).await;
+    finished(&fake, &line);
 
     for (call, detail) in [
         (FakeCall::SetStatus, "status write"),
@@ -1174,7 +1257,9 @@ async fn the_steps_after_a_labels_record_are_not_tried_again() {
         let fake = issue(41, PLAN_APPROVED, PackageKind::Plan);
         fake.fail_next_call(call);
         let line = run_opened(&fake, 41, Some(&sender)).await;
-        assert_failed(&line, detail, false);
-        assert_eq!(records(&fake, 41), 1, "{line}");
+        assert_failed(&line, detail, true);
+        // The second run needs no sender: the record names who decided.
+        let line = run(&fake, 41).await;
+        finished(&fake, &line);
     }
 }
