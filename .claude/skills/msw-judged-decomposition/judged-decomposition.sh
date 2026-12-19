@@ -78,10 +78,12 @@ else
     echo "package $package"
 fi
 ids="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
+keeper="$(sed -n 2p <<<"$ids")" decided_at="$(date -u +%FT%TZ)"
 {
     printf '<!-- mintswarm: decomposition approved -->\n<!-- mintswarm: steer -->\n'
+    msw_decided_line approved "$keeper" "$decided_at" judged-80
     printf "**Decomposition approved** by \`%s\` at \`%s\` under the maintainer's standing judged-80 policy.\n\n" \
-        "$(sed -n 2p <<<"$ids")" "$(date -u +%FT%TZ)"
+        "$keeper" "$decided_at"
     printf -- '- Package: %s\n- Decomposition sha256: %s\n\n> Judged: %s, floor clean ([assessment](%s)).\n' \
         "$package" "$sha" "$confidence" "$assessed"
 } >"$tmp/record.md"
@@ -116,6 +118,6 @@ msw_pipeline_state "$issue" "Decomposed (tracked through its children)" "Decompo
 msw_state "$issue" implementing
 msw_fact request --issue "$issue" --kind decomposition_approval --stage decompose --url "$package" --time "$package_at"
 msw_fact decision --issue "$issue" --kind decomposition_approval --stage decompose --url "$record" \
-    --request-url "$package" --time "$record_at" --actor-kind delegated --actor "$(sed -n 2p <<<"$ids")" --verdict approved
+    --request-url "$package" --time "$record_at" --actor-kind delegated --actor "$keeper" --verdict approved
 msw_fact root --issue "$issue" --outcome decomposed --end "$record_at"
 msw_facts_done

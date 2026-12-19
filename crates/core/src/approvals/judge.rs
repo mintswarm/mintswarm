@@ -264,7 +264,23 @@ impl Refusal {
             Self::Bytes(reason) => reason.clone(),
         }
     }
+
+    /// The answer to `command` that gives this reason. The no-owner refusal carries its name in a
+    /// stable line, since [`judge`] reads it back; no other refusal is read back.
+    pub fn answer(&self, command: u64) -> String {
+        match self {
+            Self::NoOwner => decision::named_refusal(command, NO_OWNER, &self.reason()),
+            _ => decision::refusal(command, &self.reason()),
+        }
+    }
 }
+
+/// The name of [`Refusal::NoOwner`] in the stable line of its answer.
+const NO_OWNER: &str = "NoOwner";
+
+/// The reason of a no-owner refusal posted before refusals carried a stable line: a fixed copy of
+/// comments that exist, which a change to [`Refusal::reason`] leaves alone.
+const OLD_NO_OWNER_REASON: &str = "the issue has no owner who filed it or an ancestor";
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -416,11 +432,17 @@ pub fn latest_package<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Opt
     latest
 }
 
-/// Whether `body`, with CRLF line ends made LF, is the plane's no-owner refusal of command
-/// `id`, as [`decision::refusal`] renders it. Trailing white space is not compared.
+/// Whether `body`, the plane's answer to command `id`, is its no-owner refusal: by its stable line
+/// or, when it has none, by the text that refusal had before it carried one, with CRLF line ends
+/// made LF and trailing white space not compared.
 fn is_no_owner_refusal(body: &str, id: u64) -> bool {
-    body.replace("\r\n", "\n").trim_end()
-        == decision::refusal(id, &Refusal::NoOwner.reason()).trim_end()
+    match decision::refusal_line(body) {
+        Some(line) => line.reasons == [NO_OWNER],
+        None => {
+            body.replace("\r\n", "\n").trim_end()
+                == decision::old_refusal(id, OLD_NO_OWNER_REASON).trim_end()
+        }
+    }
 }
 
 /// A command of `comments` still to answer.

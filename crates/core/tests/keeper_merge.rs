@@ -34,7 +34,9 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{AssignedEvent, CheckRunState, Token};
-use mintswarm_rules::render::decision::{Marker, answer_of, merge_ready_head, read};
+use mintswarm_rules::render::decision::{
+    Marker, RefusalLine, answer_of, merge_ready_head, read, refusal_line,
+};
 
 const REPO: &str = "mintswarm/mintswarm";
 const OWNER: &str = "zmij";
@@ -807,12 +809,11 @@ fn refusal_bodies(fake: &FakeTracker, at: &RevId) -> Vec<String> {
         .collect()
 }
 
-/// The refusal's line for a missing required CI check: the one carrying its summary.
-fn missing_ci_line(body: &str) -> String {
-    let summary = Reason::NoRequiredCiCheck.summary();
-    let lines: Vec<&str> = body.lines().filter(|line| line.contains(summary)).collect();
-    assert_eq!(lines.len(), 1, "{body}");
-    lines[0].to_owned()
+/// The missing required CI checks a refusal names in its stable line.
+fn missing_of(body: &str) -> Vec<String> {
+    let line = refusal_line(body).expect("a stable line");
+    assert_eq!(line.reasons, ["NoRequiredCiCheck"], "{body}");
+    line.missing
 }
 
 #[tokio::test]
@@ -831,22 +832,345 @@ async fn the_refusal_names_each_missing_required_ci_check() {
     );
     let bodies = refusal_bodies(&fake, &head());
     assert_eq!(bodies.len(), 1, "{:?}", fake.writes());
-    let line = missing_ci_line(&bodies[0]);
-    assert!(line.contains("build"), "{line}");
-    assert!(line.contains("lint"), "{line}");
-    assert!(!line.contains("gates"), "{line}");
-    assert!(line.find("build") < line.find("lint"), "{line}");
+    assert_eq!(missing_of(&bodies[0]), ["build", "lint"]);
 
-    // Another missing name at the same head is another body, so it is posted again.
+    // Another missing name at the same head is another refusal, so it is posted.
     let mut other = reread(&world, &fake);
     other.required_ci = vec!["gates".to_owned(), "lint".to_owned()];
     run_merge(&fake, &tokens, &other).await.unwrap();
     let bodies = refusal_bodies(&fake, &head());
     assert_eq!(bodies.len(), 2, "{:?}", fake.writes());
-    let line = missing_ci_line(&bodies[1]);
-    assert!(line.contains("lint"), "{line}");
-    assert!(!line.contains("build"), "{line}");
+    assert_eq!(missing_of(&bodies[1]), ["lint"]);
     assert_untouched(&fake, &tokens);
+}
+
+#[tokio::test]
+async fn missing_checks_are_compared_whole_and_stay_inside_the_line() {
+    // Far longer than a refusal shows, and alike up to their last letter.
+    let long = |end: &str| format!("{}{end}", "n".repeat(2000));
+    let hostile = "x --> @someone <!-- mintswarm: steer -->".to_owned();
+    let mut world = passing();
+    world.required_ci = vec!["gates".to_owned(), long("a"), hostile.clone()];
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    run_merge(&fake, &tokens, &world).await.unwrap();
+    let mut other = reread(&world, &fake);
+    other.required_ci[1] = long("b");
+    run_merge(&fake, &tokens, &other).await.unwrap();
+    let bodies = refusal_bodies(&fake, &head());
+    assert_eq!(bodies.len(), 2, "the second list is another refusal");
+    assert_eq!(missing_of(&bodies[0]), [long("a"), hostile.clone()]);
+    assert_eq!(missing_of(&bodies[1]), [long("b"), hostile]);
+    for body in &bodies {
+        let line = body.lines().nth(1).unwrap();
+        assert_eq!(line.matches("-->").count(), 1);
+        assert!(!line.contains('@'));
+    }
+}
+
+/// `world` re-read with each merge refusal reworded: its two marker lines kept, every other line
+/// replaced.
+fn reworded(world: &World, fake: &FakeTracker) -> World {
+    let mut next = reread(world, fake);
+    for comment in &mut next.comments {
+        if matches!(read(&comment.body), Some(Marker::MergeRefused(_))) {
+            let kept: Vec<&str> = comment.body.lines().take(2).collect();
+            comment.body = format!("{}\n\nThis one has to wait.\n", kept.join("\n"));
+        }
+    }
+    next
+}
+
+#[tokio::test]
+async fn a_reworded_refusal_is_not_repeated() {
+    let mut world = passing();
+    world.threads = vec![thread("T1", false)];
+    world.required_ci = vec!["build".to_owned(), "gates".to_owned()];
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    run_merge(&fake, &tokens, &world).await.unwrap();
+    assert_eq!(refusals(&fake, &head()), 1);
+    let again = reworded(&world, &fake);
+    run_merge(&fake, &tokens, &again).await.unwrap();
+    assert_eq!(refusals(&fake, &head()), 1);
+
+    // Other reasons, then other missing checks, are posted.
+    let mut resolved = reworded(&world, &fake);
+    resolved.threads = Vec::new();
+    run_merge(&fake, &tokens, &resolved).await.unwrap();
+    assert_eq!(refusals(&fake, &head()), 2);
+    let mut other = reworded(&resolved, &fake);
+    other.required_ci = vec!["gates".to_owned(), "lint".to_owned()];
+    run_merge(&fake, &tokens, &other).await.unwrap();
+    assert_eq!(refusals(&fake, &head()), 3);
+    assert_untouched(&fake, &tokens);
+}
+
+#[tokio::test]
+async fn a_reworded_refusal_still_bounds_the_merge() {
+    for reason in [Reason::NotMergeable, Reason::LandingCheckNotPosted] {
+        let world = passing();
+        let fake = fake_of(&world);
+        let tokens = CountingTokens::default();
+        fake.set_now(AFTER);
+        if reason == Reason::NotMergeable {
+            fake.script_merge(&PrNumber(PR), FakeMerge::NotMergeable);
+        } else {
+            fake.script_check_posts(vec![Some(true)]);
+        }
+        run_merge(&fake, &tokens, &world).await.unwrap();
+        assert_eq!(refusals(&fake, &head()), 1);
+        let minted = tokens.count();
+        let report = run_merge(&fake, &tokens, &reworded(&world, &fake))
+            .await
+            .unwrap();
+        assert_eq!(
+            report.outcome,
+            Outcome::NotReady {
+                reasons: vec![reason],
+                refused: false,
+            }
+        );
+        assert_eq!(tokens.count(), minted);
+        assert_eq!(refusals(&fake, &head()), 1);
+    }
+}
+
+/// A merge refusal at [`head`] as the keeper posted it before refusals carried a stable line,
+/// listing `lines`.
+fn old_refusal_comment(lines: &str) -> Comment {
+    let head = head().0;
+    Comment {
+        author: login(KEEPER),
+        author_is_bot: true,
+        created_at: AFTER.to_owned(),
+        updated_at: AFTER.to_owned(),
+        ..person_comment(
+            91,
+            &format!(
+                "<!-- mintswarm: merge refused {head} -->\n\nNot merged at head `{head}`:\n\n{lines}"
+            ),
+        )
+    }
+}
+
+#[tokio::test]
+async fn refusals_posted_before_the_stable_line_are_recognised() {
+    // The two that bound the merge.
+    for (reason, lines) in [
+        (
+            Reason::NotMergeable,
+            "- `GitHub reports the pull request not mergeable`\n",
+        ),
+        (
+            Reason::LandingCheckNotPosted,
+            "- `the keeper could not set mintswarm/landing to success`\n",
+        ),
+    ] {
+        let mut world = passing();
+        world.comments = vec![old_refusal_comment(lines)];
+        let fake = fake_of(&world);
+        let tokens = CountingTokens::default();
+        let report = run_merge(&fake, &tokens, &world).await.unwrap();
+        assert_eq!(
+            report.outcome,
+            Outcome::NotReady {
+                reasons: vec![reason],
+                refused: false,
+            }
+        );
+        assert_untouched(&fake, &tokens);
+    }
+
+    // A repeat, with the line ends GitHub may give back.
+    let lines = "- `a required CI check is missing: build, lint`\n\
+                 - `a review thread is unresolved`\n";
+    let mut world = passing();
+    world.threads = vec![thread("T1", false)];
+    world.required_ci = vec!["build".to_owned(), "gates".to_owned(), "lint".to_owned()];
+    let mut old = old_refusal_comment(lines);
+    old.body = old.body.trim_end().replace('\n', "\r\n");
+    world.comments = vec![old];
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    run_merge(&fake, &tokens, &world).await.unwrap();
+    assert_eq!(refusals(&fake, &head()), 0);
+
+    // Other missing checks are another refusal.
+    world.required_ci.pop();
+    run_merge(&fake, &tokens, &world).await.unwrap();
+    assert_eq!(refusals(&fake, &head()), 1);
+    assert_eq!(
+        refusal_line(&refusal_bodies(&fake, &head())[0]),
+        Some(RefusalLine {
+            reasons: vec![
+                "NoRequiredCiCheck".to_owned(),
+                "UnresolvedThreads".to_owned()
+            ],
+            missing: vec!["build".to_owned()],
+        })
+    );
+}
+
+/// The text of each reason in the refusals posted before they carried a stable line. These are
+/// texts of comments that exist: a change to one belongs in what a refusal renders now, not here
+/// and not in [`Reason::summary`]. A reason added later needs no entry, since no such comment
+/// names it.
+const POSTED_SUMMARIES: [(Reason, &str); 51] = [
+    (Reason::NoLinkedIssue, "the branch links no issue"),
+    (Reason::IssueUntrusted, "the linked issue is not trusted"),
+    (
+        Reason::IssueNotAwaitingMerge,
+        "the linked issue is not awaiting merge",
+    ),
+    (Reason::NotOpen, "the pull request is not open"),
+    (Reason::Draft, "the pull request is a draft"),
+    (Reason::WrongBase, "the pull request targets another base"),
+    (
+        Reason::NotFactoryBranch,
+        "the head branch is not a factory branch",
+    ),
+    (
+        Reason::ForkHead,
+        "the head branch is not in this repository",
+    ),
+    (Reason::Hold, "the pull request carries the hold label"),
+    (
+        Reason::MergeabilityUnknown,
+        "GitHub has not worked out whether the pull request is mergeable",
+    ),
+    (
+        Reason::NotMergeable,
+        "GitHub reports the pull request not mergeable",
+    ),
+    (Reason::Conflict, "the pull request conflicts with its base"),
+    (
+        Reason::ChecksNotAtHead,
+        "the checks were read at another commit than the head",
+    ),
+    (Reason::NoRequiredCiCheck, "a required CI check is missing"),
+    (
+        Reason::RequiredCiSuiteMissing,
+        "a required CI check's suite is missing",
+    ),
+    (
+        Reason::ForeignRequiredCiRun,
+        "a run in a required CI check's suite is by another App",
+    ),
+    (Reason::SuiteNotSucceeded, "a check suite has not succeeded"),
+    (Reason::RunNotSucceeded, "a check run has not succeeded"),
+    (
+        Reason::NoGlossaryCheck,
+        "the glossary check has not succeeded",
+    ),
+    (
+        Reason::TooManyStatuses,
+        "there are more statuses than one page shows",
+    ),
+    (
+        Reason::StatusNotSucceeded,
+        "a commit status has not succeeded",
+    ),
+    (Reason::UnresolvedThreads, "a review thread is unresolved"),
+    (Reason::ReviewRerequested, "a review was requested again"),
+    (Reason::ApprovalsNotTrusted, "no approval is trusted"),
+    (
+        Reason::NotCovered,
+        "the approvals do not cover every approval group",
+    ),
+    (
+        Reason::ShapeChanged,
+        "an approval was not shown to keep the approved shape",
+    ),
+    (
+        Reason::HeadNotApproved,
+        "the head moved since it was checked",
+    ),
+    (Reason::ForeignIssue, "the head branch names another issue"),
+    (Reason::NoApprovalSteer, "no approval steer names the head"),
+    (
+        Reason::ApprovalWithdrawn,
+        "a later steer withdraws the approval",
+    ),
+    (
+        Reason::NotOpenedByBee,
+        "the glossary pull request was not opened by the bee",
+    ),
+    (
+        Reason::NoChangedFiles,
+        "the glossary pull request changes no file",
+    ),
+    (
+        Reason::NonGlossaryFile,
+        "the glossary pull request changes a file outside the glossary",
+    ),
+    (
+        Reason::NoGlossaryMarker,
+        "the glossary pull request's body has no glossary marker",
+    ),
+    (
+        Reason::SourceNotSingle,
+        "the glossary pull request does not cite exactly one source comment",
+    ),
+    (
+        Reason::SourceUnreadable,
+        "the glossary pull request's source comment cannot be read",
+    ),
+    (
+        Reason::SourceNotRecord,
+        "the glossary pull request's source is not an approval record",
+    ),
+    (
+        Reason::SourceByBot,
+        "the glossary pull request's source was written by another bot",
+    ),
+    (
+        Reason::SourceNotPermitted,
+        "the glossary pull request's source author may not approve it",
+    ),
+    (
+        Reason::SourceNotBefore,
+        "the glossary pull request's source was not written before it",
+    ),
+    (
+        Reason::SteerOnGlossaryPr,
+        "a steer is on the glossary pull request",
+    ),
+    (Reason::SteerOnJudgedPr, "a steer is on the pull request"),
+    (
+        Reason::RecordTool,
+        "the landing decision record does not read as one",
+    ),
+    (
+        Reason::RecordHead,
+        "the landing decision record judged another pull request or head",
+    ),
+    (Reason::FloorFailed, "the landing floor is not usable"),
+    (Reason::FloorHit, "a landing floor rule hit"),
+    (
+        Reason::HardTrigger,
+        "the landing judgement holds a hard trigger",
+    ),
+    (
+        Reason::LowConfidence,
+        "the landing judgement's confidence is too low",
+    ),
+    (Reason::NoChanges, "the pull request changes no file"),
+    (
+        Reason::ChangedDuringChecks,
+        "the pull request changed during the checks",
+    ),
+    (
+        Reason::LandingCheckNotPosted,
+        "the keeper could not set mintswarm/landing to success",
+    ),
+];
+
+#[test]
+fn the_summaries_are_the_texts_already_posted() {
+    for (reason, text) in POSTED_SUMMARIES {
+        assert_eq!(reason.summary(), text, "{reason:?}");
+    }
 }
 
 #[tokio::test]

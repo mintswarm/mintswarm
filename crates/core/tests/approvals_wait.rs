@@ -1299,7 +1299,7 @@ fn add_no_owner_refusal(fake: &FakeTracker, number: u64) {
         RECORD + 1,
         KEEPER,
         6,
-        &decision::refusal(COMMAND, &Refusal::NoOwner.reason()),
+        &Refusal::NoOwner.answer(COMMAND),
     );
 }
 

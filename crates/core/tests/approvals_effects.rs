@@ -1281,4 +1281,15 @@ async fn the_steps_after_a_labels_record_are_finished_by_the_second_run() {
         let line = run(&fake, 41).await;
         finished(&fake, &line);
     }
+
+    // It names them in its stable line, whatever its sentence says.
+    let sentence = record
+        .lines()
+        .find(|line| !line.is_empty() && !line.starts_with("<!-- mintswarm: "))
+        .expect("a ruling sentence");
+    let reworded = record.replace(sentence, "Someone settled this.");
+    let fake = issue(41, PLAN_APPROVED, PackageKind::Plan);
+    command(&fake, 41, 12, BOT, 6, &reworded);
+    let line = run(&fake, 41).await;
+    finished(&fake, &line);
 }
