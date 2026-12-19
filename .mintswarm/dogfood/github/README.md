@@ -277,6 +277,7 @@ Every refusal prints a `refused: <code>` line to stderr, then a human message, a
 | `unknown-helper` | a helper name not in `MSW_HELPERS` | `common.sh` |
 | `document-invalid` | a document is neither a saved stage document, which opens with its frontmatter, nor a transcript, or `tool save-output` refuses it | `common.sh`, for save-output, plan-package, judged-plan and judged-decomposition |
 | `job-exists` | the job's worktree is there already | new-job |
+| `issue-not-eligible` | the issue carries no trusted label, or no trusted actor set it; nothing was created (`tool intake-trust`) | new-job |
 | `round-mismatch` | `outputs/review.md` is not the round given | post-review |
 | `no-result-record` | `outputs/review.result.json` is missing beside the saved review | post-review |
 | `pr-not-found` | no PR has the job's head branch | pr-ready, post-review, landing-pre, landing-post, judged-land |

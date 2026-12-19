@@ -1304,6 +1304,8 @@ msw_stub_template() {
 # screen plan ARGS...: logs `screen plan`; plan-floor ARGS...: logs `plan-floor` and writes
 # .mintswarm/job/outputs/floor.json under the shell's directory; ancestor-decisions fetch|assemble
 # ARGS...: logs it;
+# intake-trust ARGS...: logs its arguments, then answers as $MSW_STUB_INTAKE says: 0 (the default)
+# eligible, 1 the refusal, `unnamed` exit 1 without one, anything else that failure;
 # new-packages ARGS...: nothing; ship ARGS...: logs `ship`; landing-facts fetch|assemble ARGS...: logs
 # it, and assemble writes $MSW_STUB_FACTS (else facts holding one running check, so landing-pre.sh
 # waits with exit 3); landing-floor ARGS...: logs `landing-floor`;
@@ -1375,6 +1377,16 @@ msw_tool() {
     if [ "${1:-}" = ancestor-decisions ]; then
         msw_stub_log "ancestor-decisions $2"
         return
+    fi
+    if [ "${1:-}" = intake-trust ]; then
+        msw_stub_log "$*"
+        case "${MSW_STUB_INTAKE:-0}" in
+        0) echo "#$3 is eligible: label \"mintswarm\" set by owner" ;;
+        1) printf 'refused: issue-not-eligible\n#%s: set by ann, who is not trusted\n' "$3" >&2 ;;
+        unnamed) echo "killed" >&2; return 1 ;;
+        *) echo "intake-trust: the bee's config: missing" >&2 ;;
+        esac
+        return "${MSW_STUB_INTAKE:-0}"
     fi
     if [ "${1:-}" = new-packages ]; then return; fi
     if [ "${1:-}" = landing-floor ]; then
@@ -1460,6 +1472,8 @@ msw_gh() {
     *reviewDecision*) echo "APPROVED CLEAN draft=false" ;;
     *"--json isDraft "*) if [ -f "$MSW_STUB/draft" ]; then cat "$MSW_STUB/draft"; else echo true; fi ;;
     *"--json reviews"*) echo 2026-12-03T12:00:00Z ;;
+    "issue view "*) printf '# An issue\n\n- **Issue:** #%s\n' "$3" ;;
+    *"/parent --jq .number") return 1 ;;
     "pr list"*) echo 5 ;;
     "pr ready"*) msw_stub_log "ready $3" ;;
     *"/artifacts?"*) cat "$MSW_STUB/artifacts" 2>/dev/null || true ;;
@@ -1711,6 +1725,51 @@ def test_review_job(tmp: Path):
         check(f"new-job --review {args} fails with exit 2",
               done.returncode == 2 and refused(done) is None and log == "",
               f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+
+
+def test_new_job_trust(tmp: Path):
+    """new-job checks the issue's intake trust before it creates anything; --refresh does not."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-new-job" / "new-job.sh"
+    base = git(repo, "rev-parse", "origin/feat/1-x").strip()
+    worktree = repo / ".mintswarm" / "worktrees" / "mintswarm-1-y"
+    asked = f"intake-trust --issue 1 --base {base} --repo example/repo\n"
+
+    def nothing_created() -> bool:
+        branches = git(repo, "branch", "--list", "mintswarm/*").strip()
+        return not worktree.exists() and not branches and not list(repo.rglob("holder.json"))
+
+    for name, env, code, refusal, log_ in (
+        ("refuses an issue that is not eligible", {"MSW_STUB_INTAKE": "1"}, 1, "issue-not-eligible", asked),
+        ("fails on a check without an answer", {"MSW_STUB_INTAKE": "2"}, 2, None, asked),
+        ("fails on an exit 1 that names no refusal", {"MSW_STUB_INTAKE": "unnamed"}, 2, None, asked),
+        ("fails when the token cannot be minted", {"MSW_STUB_MINT_FAIL": "1"}, 2, None, ""),
+    ):
+        done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s", **env)
+        ok = done.returncode == code and refused(done) == refusal and log == log_ and nothing_created()
+        check(f"new-job {name} and creates nothing", ok,
+              f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+        if refusal:
+            check("new-job relays why the issue is not eligible", "set by ann, who is not trusted" in done.stderr,
+                  done.stderr.strip()[:300])  # fmt: skip
+
+    (job / "inputs" / "issue.md").write_text("# x\n\n- **Kind:** implementation\n")
+    done, log = stub_run(f'bash "{script}" --refresh 1 x', stub, tmp, MSW_STUB_INTAKE="1")
+    check("new-job --refresh does not check the intake trust", done.returncode == 0 and "intake-trust" not in log,
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+
+    done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s")
+    ok = done.returncode == 0 and log.startswith(asked) and "publish-state 1\nstate 1 analysing\n" in log
+    ok = ok and worktree.is_dir() and git(worktree, "rev-parse", "HEAD").strip() == base
+    ok = ok and git(worktree, "symbolic-ref", "--short", "HEAD").strip() == "mintswarm/1-y"
+    ok = ok and json.loads((worktree / ".mintswarm" / "job" / "inputs" / "vcs.json").read_text())["base"] == base
+    ok = ok and (worktree / ".mintswarm" / "job" / "holder.json").is_file()
+    check("new-job starts the job of an eligible issue", ok,
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp)
+    check("new-job refuses job-exists before it checks the intake trust",
+          done.returncode == 1 and refused(done) == "job-exists" and log == "",
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
 def test_finish_review_jobs(tmp: Path):
@@ -3523,6 +3582,7 @@ def main() -> int:
             test_save_output,
             test_save_output_plan,
             test_review_job,
+            test_new_job_trust,
             test_finish_review_jobs,
             test_post_review,
             test_address_records_the_binding,

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# new-job.sh ISSUE SLUG KIND : starts a job: the worktree and branch mintswarm/<issue>-<slug> from
-#   origin/<work branch>, the holder record (msw_hold), inputs/issue.md, the parent's issue and
+# new-job.sh ISSUE SLUG KIND : starts a job once `tool intake-trust` finds the issue eligible at
+#   origin/<work branch>: the worktree and branch mintswarm/<issue>-<slug> from that commit, the holder record (msw_hold), inputs/issue.md, the parent's issue and
 #   the artefacts its keeper approval records bind (msw_parent_artefacts, by number),
 #   inputs/vcs.json, the
 #   Pipeline state artefact, the `analysing` state and the ancestor decisions. Copies the main
@@ -17,7 +17,9 @@
 #   decomposition) or `designing` (design). It publishes no new Pipeline state, sets no
 #   `analysing` and copies no parent artefacts.
 # Refuses job-exists for an existing worktree (but for --review, which runs every round),
-#   no-job-dir for --refresh or --review without the job.
+#   issue-not-eligible for an issue without a trusted label that a trusted actor set (but for
+#   --refresh and --review, which do not check), before it creates anything, and no-job-dir for
+#   --refresh or --review without the job.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -61,6 +63,24 @@ issue_document() {
     if [ -n "$notes" ]; then
         printf '\n\n## Runner notes\n\nNotes relayed by the runner from other jobs (reviews, environment findings). They are not maintainer decisions; treat each as a requirement unless it conflicts with the issue or a decision above.\n\n%s\n' "$notes" >>"$3"
     fi
+}
+
+# require_eligible ISSUE COMMIT: refuses issue-not-eligible, with the tool's reason, unless
+#   `tool intake-trust` finds ISSUE eligible by the config at COMMIT; a check that gives no answer
+#   exits 2.
+require_eligible() {
+    local err status=0 reason
+    msw_mint '{"issues":"read"}' || msw_fail "cannot mint the token that checks #$1's intake trust"
+    err="$(mktemp)"
+    (cd "$MSW_ROOT" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" \
+        intake-trust --worktree . --issue "$1" --base "$2" --repo "$MSW_REPO") 2>"$err" || status=$?
+    reason="$(grep -v '^refused: ' "$err" || true)"
+    if [ "$status" -eq 1 ] && grep -qx 'refused: issue-not-eligible' "$err"; then
+        rm -f "$err"
+        msw_refuse issue-not-eligible "$reason"
+    fi
+    rm -f "$err"
+    [ "$status" -eq 0 ] || msw_fail "cannot check #$1's intake trust: ${reason:-intake-trust exited $status}"
 }
 
 if [ "${1:-}" = "--refresh" ]; then
@@ -113,7 +133,10 @@ branch="mintswarm/$issue-$slug"
 [ ! -e "$worktree" ] || msw_refuse job-exists "the worktree $worktree exists already"
 msw_fetch
 main="$(msw_main_root)"
-git -C "$main" worktree add -q -b "$branch" "$worktree" "origin/$MSW_WORK_BRANCH" || msw_fail "cannot add the worktree"
+base="$(git -C "$main" rev-parse --verify -q "origin/$MSW_WORK_BRANCH^{commit}")" ||
+    msw_fail "cannot read origin/$MSW_WORK_BRANCH"
+require_eligible "$issue" "$base"
+git -C "$main" worktree add -q -b "$branch" "$worktree" "$base" || msw_fail "cannot add the worktree"
 for asset in ort models; do
     if [ -d "$main/build/$asset" ]; then
         mkdir -p "$worktree/build"
@@ -137,7 +160,6 @@ if [ -n "$parent" ]; then
     msw_parent_artefacts "$parent" "$dir"
 fi
 
-base="$(git -C "$worktree" rev-parse HEAD)"
 printf '{"base": "%s"}\n' "$base" >"$job/inputs/vcs.json"
 python3 -I "$(msw_helper pipeline-state.py)" new "$issue" "$branch" "$base" "Unblocked; job created; analyse dispatched" \
     >"$job/outputs/pipeline-state.md"
