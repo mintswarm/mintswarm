@@ -3,17 +3,23 @@
 #   plane recorded on the tracker (Session procedure, step 14, the plane-facts pass). RECORD_URL is
 #   the keeper's record on ISSUE: a comment by the keeper opening with a decision marker
 #   (`<!-- mintswarm: <kind> <ruling> -->`, the steer line and, for a command, its answer marker).
+#   Who decided, how and under which policy come from the record's stable line, right after those
+#   (`<!-- mintswarm: decided {...} -->`; docs/architecture/approvals.md, "Stable lines"). A record
+#   posted before records carried it is read by its sentence.
 #   The plane has already posted the record, set msw-state, released the issue and, for a plan,
 #   written the shadow line and the decision artefact; this script posts nothing.
 #   It records the human decision_taken from the record: the answered command's URL and time, or,
 #   for a record with no answer marker (a label), the record's own URL and time; for an approved
 #   decomposition also the decomposed item root; for an approved plan it then sets the Pipeline
 #   state and msw-state `implementing`. A fact not recorded refuses fact-not-recorded at the end.
-#   A record msw-judged-plan or msw-judged-decomposition posted, whose ruling line ends `under the
-#   maintainer's standing judged-80 policy.`, is skipped: it prints `skipped:` and records nothing,
-#   since that skill recorded its facts.
+#   An approval msw-judged-plan or msw-judged-decomposition posted, whose stable line has the policy
+#   `judged-80` or, without the line, whose sentence ends `under the maintainer's standing judged-80
+#   policy.`, is skipped: it prints `skipped:` and records nothing, since that skill recorded its
+#   facts. Only an explicit `policy: null` is a person's decision.
 # Refuses factory-branch first; no-job-dir; not-a-record unless the comment is the keeper's, on
-#   ISSUE, with a decision marker, an approver line and a package line.
+#   ISSUE, with a decision marker, a stable line that reads and agrees with it (or, without one, an
+#   approver line) and a package line; a rejection under `judged-80`, and any other policy, are no
+#   record either.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -46,16 +52,42 @@ marker = re.fullmatch(r"<!-- mintswarm: (plan|design|decomposition) (approved|re
 if login != keeper or not on_issue or not marker or len(lines) < 2 or lines[1] != "<!-- mintswarm: steer -->":
     sys.exit(0)
 answer = re.fullmatch(r"<!-- mintswarm: answer ([1-9][0-9]*) -->", lines[2] if len(lines) > 2 else "")
-ruled = next((m for m in (re.fullmatch(r"\*\*\w+ (approved|rejected)\*\* by (\x60+)([^\x60]+)\2 at (\x60+)([^\x60]+)\4\.", line)
-                          for line in lines) if m), None)
 package = next((line[len("- Package: "):] for line in lines if line.startswith("- Package: ")), "")
-judged = r"\*\*\w+ approved\*\* by (\x60+)[^\x60]+\1 at (\x60+)[^\x60]+\2 under the maintainer\x27s standing judged-80 policy\."
-if marker.group(2) == "approved" and any(re.fullmatch(judged, line) for line in lines):
-    print("judged")
+opening, closing = "<!-- mintswarm: decided ", " -->"
+place = 3 if answer else 2
+decided = lines[place] if len(lines) > place else ""
+filled = lambda value: isinstance(value, str) and value != ""
+if decided.startswith(opening):
+    # The stable line decides alone: the sentence under it is never read, also when the line is bad.
+    try:
+        data = json.loads(decided[len(opening):-len(closing)]) if decided.endswith(closing) else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not all(filled(data.get(key)) for key in ("ruling", "by", "at")):
+        sys.exit(0)
+    if data["ruling"] != marker.group(2) or "policy" not in data:
+        sys.exit(0)
+    if data["policy"] is None:
+        approver = data["by"]
+    elif data["policy"] == "judged-80" and data["ruling"] == "approved":
+        print("judged")
+        sys.exit(0)
+    else:
+        sys.exit(0)
+else:
+    # A record posted before records carried the line.
+    ruled = next((m for m in (re.fullmatch(r"\*\*\w+ (approved|rejected)\*\* by (\x60+)([^\x60]+)\2 at (\x60+)([^\x60]+)\4\.", line)
+                              for line in lines) if m), None)
+    judged = r"\*\*\w+ approved\*\* by (\x60+)[^\x60]+\1 at (\x60+)[^\x60]+\2 under the maintainer\x27s standing judged-80 policy\."
+    if marker.group(2) == "approved" and any(re.fullmatch(judged, line) for line in lines):
+        print("judged")
+        sys.exit(0)
+    if not ruled or ruled.group(1) != marker.group(2):
+        sys.exit(0)
+    approver = ruled.group(3)
+if not package:
     sys.exit(0)
-if not ruled or ruled.group(1) != marker.group(2) or not package:
-    sys.exit(0)
-print("\x1f".join([marker.group(1), marker.group(2), answer.group(1) if answer else "", ruled.group(3).strip(), package,
+print("\x1f".join([marker.group(1), marker.group(2), answer.group(1) if answer else "", approver.strip(), package,
                  str(comment.get("html_url") or ""), str(comment.get("created_at") or "")]))
 ' "$tmp/record.json" "$keeper" "$issue")"
 [ -n "$fields" ] ||
