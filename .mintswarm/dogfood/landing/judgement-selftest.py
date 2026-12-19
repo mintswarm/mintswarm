@@ -55,12 +55,20 @@ or runner-at-base.sh when it is unset). The cases:
   path gets its safety verdict instead; in landing.md the `outside-footprint` trigger is
   only an undeclared dependency or an entry that cannot be measured, and
   `needs-review` still names `external_steps`;
+- review rounds, for a judged plan with two rounds: under "## Bands" in
+  landing.md one paragraph says that their number is never a reason, whoever
+  approved the plan, and no other line counts them; `likely-safe` and `safe`
+  need a last round that is `pass` and `current` and an answer to every
+  earlier finding, `process-not-passed` still names a last round that did not
+  pass, and `needs-review` a disputed or badly fixed finding; a `clean` merge
+  triage after a full review that passed is enough, and after one that ended
+  `changes_required` it is not;
 - safety verdicts: landing.md and assess.md name the two config keys among
   their inputs, and their "## Safety verdicts" says what needs a verdict,
   both results, that "cannot tell" is `unsafe`, that an unsafe verdict
   returns the work and its flaw is no doubt, the exception for a waived
   trigger and the evidence a repeated verdict needs; landing.md also says
-  which review rounds count after a return; their worked examples show
+  that an answer to a return is not a disputed review finding; their worked examples show
   `safety_verdicts`, and none of the two says that only a person may approve;
 - the makers' answers: "## Returned verdicts" in implement.md and plan.md
   names the return file, answers each `unsafe` entry by its `S` id with
@@ -646,9 +654,90 @@ def check_size_and_path_reasons() -> None:
     review = bands_section[starts[0] : ends[0]] if len(starts) == 1 and len(ends) == 1 else []
     T.check(
         "size and paths: landing needs-review names external_steps",
-        "   - `external_steps` is not empty;" in review,
+        "   - `external_steps` is not empty." in review,
         repr(review),
     )
+
+
+# The one paragraph in landing.md's Bands on how many review rounds a change took.
+REVIEW_ROUNDS_RULE = (
+    "The number of review rounds before a pass, whoever approved the plan, is never a doubt, a hard trigger, a band "
+    "condition or a reason to lower the value. What a round found can still be a doubt when you can name it: a "
+    "disputed finding, or a fix that does not match what its finding asked."
+)
+COUNTS_ROUNDS = re.compile(
+    r"\b(?:(?:more than|exactly|at most|at least|only|just) (?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
+    r"|number of|single|second) review round",
+    re.IGNORECASE,
+)
+
+
+def check_review_rounds() -> None:
+    """A judged plan with two rounds: the count never bears on a band, the last round and earlier findings do."""
+    bands_section = section(STAGE.read_text(encoding="utf-8").split("\n"), "## Bands", "## Output")
+    T.check(
+        "review rounds: the number before a pass is never a reason, whoever approved the plan",
+        bands_section.count(REVIEW_ROUNDS_RULE) == 1,
+        REVIEW_ROUNDS_RULE,
+    )
+    counting = [line for line in bands_section if line != REVIEW_ROUNDS_RULE and COUNTS_ROUNDS.search(line)]
+    T.check("review rounds: nothing else in Bands counts them", not counting, repr(counting))
+    for label, prefix, phrases in (
+        (
+            "the review passed condition",
+            "- review passed:",
+            (
+                "the last review round is `pass` and `current`",
+                "it lists no finding at or above `pipeline.clear`",
+                "no blocker or major finding was disputed",
+                "every finding of an earlier round is answered: fixed or disputed, and judged again by a later review "
+                "that is `pass` where the paragraph on merge triages asks for it, or, below `pipeline.clear`, left "
+                "with a reason.",
+                "a finding they do not show dealt with is unanswered",
+            ),
+        ),
+        (
+            "process-not-passed",
+            "   - `process-not-passed`:",
+            (
+                "there is no review round, or the latest one is `changes_required`, lists a finding at or above "
+                "`pipeline.clear`, or is not `current`",
+            ),
+        ),
+        (
+            "needs-review",
+            "   - an earlier blocker or major finding",
+            ("an earlier blocker or major finding was disputed, or its fix does not match what was asked;",),
+        ),
+        (
+            "needs-review, after a merge",
+            "   - the last review of the whole change",
+            (
+                "the last review of the whole change is not `pass`, or a finding is unanswered because only a merge "
+                "triage or a review of other points followed it;",
+            ),
+        ),
+        (
+            "the paragraph on merge triages",
+            "A merge triage judges only a merge,",
+            (
+                "neither confirms a fix or accepts a dispute of any other finding",
+                "is therefore answered only when a later review that judges it again, of the whole change or of the "
+                "same points, is `pass`, whatever the address answer says.",
+                "The last review of the whole change must itself be `pass`, though it need not be `current`.",
+                "A review of the whole change that passed, then a conflicting merge and a `clean` triage, meets this.",
+                "A review of the whole change that ended `changes_required`, then a `clean` triage, does not.",
+                "when you cannot tell, take it as scoped.",
+            ),
+        ),
+    ):
+        lines = [line for line in bands_section if line.startswith(prefix)]
+        for phrase in phrases:
+            T.check(
+                f"review rounds: {label} says {phrase!r}",
+                len(lines) == 1 and phrase in lines[0],
+                repr(lines),
+            )
 
 
 SAFETY_PHRASES = (
@@ -665,9 +754,7 @@ SAFETY_PHRASES = (
     "Answers are claims to check",
     "Repeat a verdict only with evidence that the answer does not deal with.",
 )
-COUNTED_ROUNDS = (
-    "only the review rounds up to its `review_round` count wherever this text speaks of more than one review round "
-    "or of exactly one",
+RETURN_ANSWERS = (
     "An answer with an `S` id is not a disputed review finding.",
     "An ordinary disputed finding still counts.",
 )
@@ -688,7 +775,7 @@ def check_safety_verdicts() -> None:
             T.check(f"safety verdicts: {name} reads {key} at the base", key in inputs, "")
         T.check(f"safety verdicts: {name} lists the earlier returns", "`.mintswarm/job/inputs/returns/`" in inputs, "")
         text = "\n".join(section(lines, "## Safety verdicts", "## Bands"))
-        for phrase in SAFETY_PHRASES + (COUNTED_ROUNDS if name == "landing" else ()):
+        for phrase in SAFETY_PHRASES + (RETURN_ANSWERS if name == "landing" else ()):
             phrase = phrase.format(work=work, maker=maker)
             T.check(f"safety verdicts: {name} says {phrase!r}", phrase in text, "")
         T.check(
@@ -851,6 +938,7 @@ def main() -> int:
     check_stage()
     check_stage_rules()
     check_size_and_path_reasons()
+    check_review_rounds()
     check_safety_verdicts()
     check_returned_verdicts()
     check_decomposition_stage()
