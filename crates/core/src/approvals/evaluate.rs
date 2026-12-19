@@ -75,7 +75,7 @@ use super::judge::{
     self, Approver, Facts, Judged, Refusal, Verdict, latest_package, needs_approver, placed,
 };
 use super::trigger::{ApprovalCause, Sender};
-use super::write::{self, Checked, Decided, Effects, target_of};
+use super::write::{self, Checked, Decided, Effects, Failed, target_of};
 use crate::blob::BlobStore;
 use crate::state_sync::Settings;
 use crate::state_sync::evaluate::CLOSED;
@@ -115,10 +115,13 @@ const COMMAND_FIRST: &str =
 /// - `history`: the `msw-state` history check 5 judged with: `not_read` when it was not needed,
 ///   `placed` when it was read and its replay reads as the value judged, and `incomplete` when it
 ///   was read and does not, so check 5 judged the current value;
-/// - `retry`: `true` only when the check and store of the listed artefacts failed in a way that
-///   may clear (an artefact read failing other than as not found, or the blob store failing), or
-///   the `msw-state` history read failed, so the `evaluate` job is tried again; `false` on every
-///   other line.
+/// - `retry`: `true` when a read, a write or the blob store failed in a way that may clear, so
+///   the `evaluate` job is tried again and finishes what is left. A read that ended as not found
+///   and a field error other than a failed transport are lasting, as are an unconfigured value
+///   and a labels conflict. It is also `false`, whatever failed, where the next evaluation would
+///   not take the step up: the assignment on opening the wait, the status repair after `awaiting
+///   approval` was written, a late decision's plan steps, and the steps after a record made from
+///   a label.
 ///
 /// `blobs` is where the canonical bytes of an approval's listed artefacts are put.
 /// `work_branch` is the branch whose head CODEOWNERS is read at for the root code owners of an
@@ -181,14 +184,14 @@ where
     .await;
     line["wrote"] = effects.wrote.clone().into();
     line["release_called"] = effects.release_called.into();
-    line["retry"] = effects.retry.into();
     if let Some(event) = effects.event {
         line["event"] = event.as_str_name().into();
         line["approval_matches"] = true.into();
     }
     let mut failures = effects.failures;
-    if let Err(detail) = result {
-        failures.push(detail);
+    if let Err(failed) = result {
+        line["retry"] = failed.retry.into();
+        failures.push(failed.detail);
     }
     if !failures.is_empty() {
         line["outcome"] = "failed".into();
@@ -211,28 +214,34 @@ struct Reads {
 
 impl Reads {
     /// The owner of `issue`, read on the first call.
-    async fn owner<T: Collaborators>(
+    async fn owner<T: Collaborators<Error: ReadFailure>>(
         &mut self,
         tracker: &T,
         issue: &Issue,
-    ) -> Result<Option<IssueOwner>, String> {
+    ) -> Result<Option<IssueOwner>, Failed> {
         if self.owner.is_none() {
             self.owner = Some(match issue_owner(tracker, issue).await {
                 Ok(owner) => Some(owner),
                 Err(ApproverError::Owner(_) | ApproverError::NoAssignee { .. }) => None,
-                Err(ApproverError::Tracker(error)) => return Err(format!("owner read: {error}")),
+                Err(ApproverError::Tracker(error)) => {
+                    return Err(Failed::tracker("owner read", &error));
+                }
             });
         }
         Ok(self.owner.clone().flatten())
     }
 
     /// Reads `login`'s role, unless it was read before.
-    async fn role<T: Collaborators>(&mut self, tracker: &T, login: &Login) -> Result<(), String> {
+    async fn role<T: Collaborators<Error: ReadFailure>>(
+        &mut self,
+        tracker: &T,
+        login: &Login,
+    ) -> Result<(), Failed> {
         if !self.roles.contains_key(login) {
             let role = tracker
                 .read_permission(login.clone())
                 .await
-                .map_err(|error| format!("role read: {error}"))?;
+                .map_err(|error| Failed::tracker("role read", &error))?;
             self.roles.insert(login.clone(), role);
         }
         Ok(())
@@ -241,12 +250,12 @@ impl Reads {
     /// The owner of `issue` and the roles the judge needs, each read on its first need: the
     /// owner's, or, on an unowned issue, each of `people`'s. `None` when the parent chain gives
     /// no owner, and then no role is read.
-    async fn approver<T: Collaborators>(
+    async fn approver<T: Collaborators<Error: ReadFailure>>(
         &mut self,
         tracker: &T,
         issue: &Issue,
         people: &[Login],
-    ) -> Result<Option<IssueOwner>, String> {
+    ) -> Result<Option<IssueOwner>, Failed> {
         let Some(owner) = self.owner(tracker, issue).await? else {
             return Ok(None);
         };
@@ -308,17 +317,22 @@ fn opens_from(settings: &Settings, value: &str) -> bool {
 
 /// Assigns `issue`'s owner for a package of `kind`, or, when it is unowned, its root code
 /// owners at the head of `work_branch`; with no owner, or unowned with no work branch or no
-/// root code owners, assigns no one and records the failure.
-async fn assign_owner<T: Collaborators + Assignments + CodeOwners + RepoReads>(
+/// root code owners, assigns no one and records the failure. Every failure is lasting: the next
+/// evaluation finds the issue `awaiting approval` and assigns no one.
+async fn assign_owner<T>(
     tracker: &T,
     issue: &Issue,
     reads: &mut Reads,
     work_branch: Option<&BranchName>,
     kind: PackageKind,
     effects: &mut Effects,
-) -> Result<(), String> {
+) -> Result<(), Failed>
+where
+    T: Collaborators + Assignments + CodeOwners + RepoReads,
+    T::Error: ReadFailure,
+{
     const NO_OWNER: &str = "no owner to assign";
-    let Some(owner) = reads.owner(tracker, issue).await? else {
+    let Some(owner) = reads.owner(tracker, issue).await.map_err(Failed::lasting)? else {
         effects.failures.push(NO_OWNER.to_owned());
         return Ok(());
     };
@@ -337,13 +351,13 @@ async fn assign_owner<T: Collaborators + Assignments + CodeOwners + RepoReads>(
             effects.failures.push(NO_OWNER.to_owned());
             return Ok(());
         }
-        Err(error) => return Err(format!("assignment: {error}")),
+        Err(error) => return Err(format!("assignment: {error}").into()),
     }
     effects.wrote.push("assign");
     Ok(())
 }
 
-/// The evaluation's steps, filling `line`; an error is the failure's detail.
+/// The evaluation's steps, filling `line`; an error is the failure that stopped it.
 #[expect(
     clippy::too_many_arguments,
     reason = "the evaluation's inputs and the line and effects it fills"
@@ -358,7 +372,7 @@ async fn run<T, B>(
     label: Option<&Sender>,
     line: &mut Value,
     effects: &mut Effects,
-) -> Result<(), String>
+) -> Result<(), Failed>
 where
     T: Issues
         + Fields
@@ -378,19 +392,13 @@ where
     let read = tracker
         .read_issue(issue.clone(), None)
         .await
-        .map_err(|error| format!("issue read: {error}"))?;
+        .map_err(|error| Failed::tracker("issue read", &error))?;
     if !read.issue.state.eq_ignore_ascii_case("open") {
         line["outcome"] = "skipped".into();
         line["detail"] = CLOSED.into();
         return Ok(());
     }
-    let (first, _) = write::approvals_value(
-        tracker
-            .read_field(issue.clone(), &settings.state.field_ref())
-            .await,
-        &settings.state,
-    )
-    .map_err(|stop| stop.detail())?;
+    let (first, _) = write::read_value(tracker, &settings.state, &issue).await?;
     line["state"] = first.as_str().into();
 
     let self_logins = settings.self_logins();
@@ -498,8 +506,10 @@ where
                         {
                             Checked::Refused(reason) => Some(reason),
                             Checked::Failed(detail) => {
-                                effects.retry = true;
-                                return Err(detail);
+                                return Err(Failed {
+                                    detail,
+                                    retry: true,
+                                });
                             }
                             Checked::Stored => {
                                 let package = comments
@@ -529,10 +539,13 @@ where
                                     record_url: record.url.clone(),
                                     decision: write::decision_of(&record.body),
                                 };
+                                // The record answers no command, so no later evaluation
+                                // completes it.
                                 write::complete(
                                     tracker, settings, &issue, comments, &state, &decided, effects,
                                 )
-                                .await?;
+                                .await
+                                .map_err(Failed::lasting)?;
                                 if effects.deferred.is_some() {
                                     return Ok(());
                                 }
@@ -590,10 +603,7 @@ where
         let changes = tracker
             .read_field_history(issue.clone(), &settings.state.field_ref())
             .await
-            .map_err(|error| {
-                effects.retry = true;
-                format!("state history read: {error}")
-            })?;
+            .map_err(|error| Failed::tracker("state history read", &error))?;
         line["history"] = if placed(&changes, judged_state) {
             "placed"
         } else {
@@ -660,8 +670,10 @@ where
                     return Ok(());
                 }
                 Checked::Failed(detail) => {
-                    effects.retry = true;
-                    return Err(detail);
+                    return Err(Failed {
+                        detail,
+                        retry: true,
+                    });
                 }
             }
         }
@@ -696,8 +708,11 @@ where
                 return Ok(());
             }
         } else {
-            // A late decision: its record stands, and no value a later stage set is undone.
-            write::plan_steps(tracker, settings, &issue, comments, &decided, effects).await?;
+            // A late decision: its record stands, and no value a later stage set is undone. The
+            // completion pass keeps the window, so it would not finish these steps.
+            write::plan_steps(tracker, settings, &issue, comments, &decided, effects)
+                .await
+                .map_err(Failed::lasting)?;
         }
     }
     if !fresh && let Some(decided) = write::recorded(comments, &self_logins) {

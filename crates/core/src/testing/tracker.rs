@@ -317,6 +317,33 @@ impl FakeChange {
     }
 }
 
+/// A tracker call a test can make fail once with [`FakeTracker::fail_next_call`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FakeCall {
+    /// [`Issues::read_issue`].
+    ReadIssue,
+    /// [`Collaborators::read_parent`].
+    ReadParent,
+    /// [`Collaborators::read_permission`].
+    ReadPermission,
+    /// [`Statuses::read_status`].
+    ReadStatus,
+    /// [`Statuses::set_status`].
+    SetStatus,
+    /// [`Comments::post_comment`].
+    PostComment,
+    /// [`Assignments::assign`].
+    Assign,
+    /// [`Assignments::release`].
+    Release,
+    /// [`Reactions::react_plus_one`].
+    React,
+    /// [`CommentEdits::edit_comment`].
+    EditComment,
+    /// [`CommentEdits::update_artifact`].
+    UpdateArtifact,
+}
+
 /// Why a fake tracker call failed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FakeTrackerError {
@@ -353,6 +380,9 @@ pub enum FakeTrackerError {
     /// The GitHub tracker does not support the operation yet, so neither does the fake.
     #[error("the fake tracker does not support {operation}")]
     Unsupported { operation: &'static str },
+    /// The test made this call fail with [`FakeTracker::fail_next_call`]; nothing was written.
+    #[error("the call failed: {0:?}")]
+    CallFailed(FakeCall),
     /// The test made listings fail.
     #[error("the listing failed")]
     ListingFailed,
@@ -423,6 +453,8 @@ struct State {
     /// The issues whose reads hit a rate limit, with the host's wait.
     rate_limited: HashMap<IssueNumber, Option<Duration>>,
     field_errors: HashMap<IssueNumber, FieldError>,
+    /// The calls that fail the next time they are made, once.
+    failing_calls: HashSet<FakeCall>,
     /// The issues whose next field write fails, once, with the error it fails with.
     failing_field_writes: HashMap<IssueNumber, FieldError>,
     /// The labels conflicts a role's field reads as, until it is written.
@@ -541,6 +573,14 @@ struct State {
 }
 
 impl State {
+    /// Fails `call` when the test made it fail; the failure is used up.
+    fn call(&mut self, call: FakeCall) -> Result<(), FakeTrackerError> {
+        if self.failing_calls.remove(&call) {
+            return Err(FakeTrackerError::CallFailed(call));
+        }
+        Ok(())
+    }
+
     /// The issue, unless it is rate limited, unknown or unreadable.
     fn issue(&self, issue: &IssueNumber) -> Result<&(Issue, Vec<Comment>), FakeTrackerError> {
         if let Some(wait) = self.rate_limited.get(issue) {
@@ -858,6 +898,7 @@ impl FakeTracker {
                 unreadable: HashSet::new(),
                 rate_limited: HashMap::new(),
                 field_errors: HashMap::new(),
+                failing_calls: HashSet::new(),
                 failing_field_writes: HashMap::new(),
                 conflicts: HashMap::new(),
                 field_changes: HashMap::new(),
@@ -1030,6 +1071,12 @@ impl FakeTracker {
     /// Makes every read of `issue` hit a rate limit, with the host's `wait`.
     pub fn rate_limited(&self, issue: &IssueNumber, wait: Duration) {
         self.state().rate_limited.insert(issue.clone(), Some(wait));
+    }
+
+    /// Makes the next `call` on any item fail with [`FakeTrackerError::CallFailed`], once, as a
+    /// transient fault would.
+    pub fn fail_next_call(&self, call: FakeCall) {
+        self.state().failing_calls.insert(call);
     }
 
     /// Makes the next [`Fields::set_field`] of `issue` fail with `error`, once; reads and later
@@ -1659,6 +1706,7 @@ impl Issues for FakeTracker {
         since: Option<Cursor>,
     ) -> Result<IssueRead, Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::ReadIssue)?;
         state.issue_reads += 1;
         let (read, comments) = state.issue(&issue)?.clone();
         let read = state.with_assignees(read);
@@ -1969,13 +2017,15 @@ impl Links for FakeTracker {
 
 impl Statuses for FakeTracker {
     async fn read_status(&self, issue: IssueNumber) -> Result<Option<String>, Self::Error> {
-        let state = self.state();
+        let mut state = self.state();
+        state.call(FakeCall::ReadStatus)?;
         state.issue(&issue)?;
         Ok(state.statuses.get(&issue).cloned())
     }
 
     async fn set_status(&self, issue: IssueNumber, status: String) -> Result<(), Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::SetStatus)?;
         state.issue(&issue)?;
         if let Some(known) = &state.known_statuses
             && !known.contains(&status)
@@ -1996,6 +2046,7 @@ impl Comments for FakeTracker {
             return Err(FakeTrackerError::Unmarked);
         }
         let mut state = self.state();
+        state.call(FakeCall::PostComment)?;
         state.issue(&issue)?;
         let id = state.next_comment;
         state.next_comment += 1;
@@ -2026,6 +2077,7 @@ impl Assignments for FakeTracker {
         reason: AssignmentReason,
     ) -> Result<(), Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::Assign)?;
         state.issue(&issue)?;
         let mut added: Vec<Login> = Vec::new();
         for login in who {
@@ -2073,6 +2125,7 @@ impl Assignments for FakeTracker {
     /// Removes the assignees [`releasable`] names with the fake's own logins.
     async fn release(&self, issue: IssueNumber) -> Result<(), Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::Release)?;
         state.issue(&issue)?;
         let current = state.assignees.get(&issue).cloned().unwrap_or_default();
         let events = state
@@ -2121,6 +2174,7 @@ impl Reactions for FakeTracker {
     /// Records the reaction on every call; the comment keeps one `+1` however often it is made.
     async fn react_plus_one(&self, comment_id: u64) -> Result<(), Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::React)?;
         state.comment_mut(comment_id)?;
         state.reacted.insert(comment_id);
         state.writes.push(FakeWrite::React {
@@ -2134,6 +2188,7 @@ impl CommentEdits for FakeTracker {
     /// Sets the comment's body and stamps its `updated_at` with the fake's current time.
     async fn edit_comment(&self, comment_id: u64, body: String) -> Result<Comment, Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::EditComment)?;
         let now = state.now.clone();
         let comment = state.comment_mut(comment_id)?;
         comment.body.clone_from(&body);
@@ -2153,6 +2208,7 @@ impl CommentEdits for FakeTracker {
         body: String,
     ) -> Result<Artifact, Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::UpdateArtifact)?;
         let key = (issue.clone(), number);
         let refused = state.refused_artifacts.contains(&key);
         let Some(artifact) = state.artifacts.get_mut(&key) else {
@@ -2175,6 +2231,7 @@ impl CommentEdits for FakeTracker {
 impl Collaborators for FakeTracker {
     async fn read_permission(&self, login: Login) -> Result<RepoRole, Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::ReadPermission)?;
         state.permission_reads += 1;
         if state.failing_permissions.contains(&login) {
             return Err(FakeTrackerError::PermissionFailed { login });
@@ -2191,6 +2248,7 @@ impl Collaborators for FakeTracker {
     /// not seeded is [`FakeTrackerError::NoSuchIssue`].
     async fn read_parent(&self, issue: IssueNumber) -> Result<Option<ParentIssue>, Self::Error> {
         let mut state = self.state();
+        state.call(FakeCall::ReadParent)?;
         state.parent_reads += 1;
         state.issue(&issue)?;
         let Some(number) = state.links.get(&issue).and_then(|links| {

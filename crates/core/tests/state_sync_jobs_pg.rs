@@ -42,7 +42,7 @@ use mintswarm_core::state_sync::queue::{
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeTrackerError};
+use mintswarm_core::testing::tracker::{FakeCall, FakePulls, FakeTracker, FakeTrackerError};
 use mintswarm_core::tracker::{BlockersListing, Listing};
 use mintswarm_core::watch::{
     AdmissionSettings, Normalised, ProjectAdmission, ProjectSenders, Senders, WEBHOOK_KIND,
@@ -1251,6 +1251,45 @@ async fn a_sweep_corrects_drift_and_stores_its_checkpoint_after_its_evaluations(
     assert_eq!(
         world
             .attempts("JOB_KIND_SWEEP_COMMIT", "ATTEMPT_OUTCOME_KIND_SUCCEEDED")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn the_queue_runs_an_evaluation_again_after_its_answer_failed() {
+    let world = world().await;
+    let fake = &world.p.tracker.inner;
+    seed(fake, 7, true, PLANNING, &[]);
+    let at = "2026-11-29T10:30:00Z";
+    fake.add_comment(
+        &IssueNumber(7),
+        Comment {
+            id: 1007,
+            author: Login(MAINTAINER.to_owned()),
+            author_is_bot: false,
+            body: "help".to_owned(),
+            created_at: at.to_owned(),
+            updated_at: at.to_owned(),
+            url: format!("https://github.com/{REPO}/issues/7#issuecomment-1"),
+        },
+    );
+    fake.fail_next_call(FakeCall::PostComment);
+    let _executor = world.executor(&[&world.p], SETTLE);
+    // One job, with the causes a sweep gives.
+    plan_sweep(&world.queue, &world.p.project)
+        .await
+        .expect("the sweep is planned");
+    until("the second evaluation", async || {
+        world.approvals_lines_of(7).len() == 2
+    })
+    .await;
+    let lines = world.approvals_lines_of(7);
+    assert_eq!(lines[0]["retry"], true, "{lines:?}");
+    assert_eq!(lines[1]["wrote"], serde_json::json!(["answer"]));
+    assert_eq!(
+        world
+            .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
             .await,
         1
     );
