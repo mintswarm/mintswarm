@@ -22,7 +22,8 @@ use mintswarm_domain::tracker::{
     Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue, IssueType, Issues,
     LabelHistory, LabelSetter, Link, LinkKind, Links, Login, MergeOutcome, Merged, Merges,
     ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, ReviewComment,
-    ReviewRequests, ReviewThread, Reviews, SetBy, Statuses, SubItem,
+    ReviewRequests, ReviewThread, ReviewTimeline, ReviewTimelineEvent, Reviews, SetBy, Statuses,
+    SubItem,
 };
 use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
@@ -1868,6 +1869,47 @@ async fn a_review_request_adds_the_logins_once_and_records_every_call() {
     );
     let request = FakeWrite::RequestReview { pr: PR, logins };
     assert_eq!(fake.writes(), [request.clone(), request]);
+}
+
+#[tokio::test]
+async fn the_review_timeline_is_served_as_seeded_and_a_request_joins_it() {
+    let fake = with_pull();
+    let dismissed = ReviewTimelineEvent::Dismissed {
+        review: 5,
+        was: "approved".to_owned(),
+        commit: None,
+    };
+    fake.add_review_timeline(&PR, vec![dismissed.clone()]);
+    for call in [FakeCall::ReadReviewTimeline, FakeCall::RequestReviewers] {
+        fake.fail_next_call(call);
+    }
+    assert_eq!(
+        fake.read_review_timeline(PR).await,
+        Err(FakeTrackerError::CallFailed(FakeCall::ReadReviewTimeline))
+    );
+    let alice = vec![Login("alice".into())];
+    assert_eq!(
+        fake.request_reviewers(PR, alice.clone()).await,
+        Err(FakeTrackerError::CallFailed(FakeCall::RequestReviewers))
+    );
+    assert!(fake.writes().is_empty(), "a failed request records nothing");
+    assert_eq!(
+        fake.read_review_timeline(PR).await,
+        Ok(vec![dismissed.clone()])
+    );
+
+    // Each failure was used up, and a login already requested makes no second event.
+    for _ in 0..2 {
+        fake.request_reviewers(PR, alice.clone()).await.unwrap();
+    }
+    let requested = ReviewTimelineEvent::Requested {
+        login: Login("alice".into()),
+    };
+    assert_eq!(
+        fake.read_review_timeline(PR).await,
+        Ok(vec![dismissed, requested])
+    );
+    assert_eq!(fake.review_timeline_reads(), 3);
 }
 
 #[tokio::test]

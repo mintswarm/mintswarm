@@ -348,13 +348,22 @@ pub(super) const DELETE_EDGE: &str =
 pub(super) const DEPENDANTS: &str = "SELECT DISTINCT b.blocked_id FROM mintswarm.job_blocks b \
      WHERE b.blocker_id = ANY($1) AND NOT (b.blocked_id = ANY($1))";
 
-/// Of the jobs `$1`, those left with no blocker join the open list again.
+/// Of the jobs `$1`, those left with no blocker join the open list again. Gives each one's id and
+/// whether it has an interaction record.
 pub(super) const REFRESH_OPEN_SINCE: &str = concat!(
     "UPDATE mintswarm.jobs j SET open_since = ",
     clock!(),
     " WHERE j.id = ANY($1) \
-     AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id)"
+     AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
+     RETURNING j.id, EXISTS (SELECT 1 FROM mintswarm.interactions i WHERE i.job_id = j.id)"
 );
+
+/// Of the jobs `$1`, the live ones with an interaction record and no blocker, whatever their
+/// status, in order.
+pub(super) const UNBLOCKED: &str = "SELECT j.id FROM mintswarm.jobs j WHERE j.id = ANY($1) \
+     AND EXISTS (SELECT 1 FROM mintswarm.interactions i WHERE i.job_id = j.id) \
+     AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
+     ORDER BY j.id";
 
 /// Deletes the jobs `$1`, with their edges and checkpoints by cascade, and gives their work
 /// items.
@@ -1445,6 +1454,7 @@ pub(super) const ALL: &[&str] = &[
     DELETE_EDGE,
     DEPENDANTS,
     REFRESH_OPEN_SINCE,
+    UNBLOCKED,
     DELETE_JOBS,
     DELETE_EMPTY_WORK_ITEMS,
     DELETION,

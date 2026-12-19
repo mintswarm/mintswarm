@@ -134,7 +134,7 @@ fn every_capability() -> BTreeSet<Capability> {
 }
 
 /// Reads a list of capabilities that names none twice.
-pub(super) fn distinct_capabilities<'de, D: Deserializer<'de>>(
+pub(crate) fn distinct_capabilities<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeSet<Capability>, D::Error> {
     let mut distinct = BTreeSet::new();

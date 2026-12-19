@@ -2,17 +2,23 @@
 # judged-plan.sh ISSUE SLUG ASSESSMENT : approves a plan under the maintainer's standing judged-80
 #   policy, only when preconditions.py plan passes on the decision record just written: a usable
 #   floor whose hits are waived (or blocking questions a keeper Q&A record answers), confidence of
-#   at least 80, no unwaived hard trigger, the plan's digest and the job base bound, and no
-#   protected path in the footprint: no path a glob of pipeline.landing.protected_paths in
-#   .mintswarm/config.yaml at the job base matches. The experimental exemption: for a plan whose
-#   every footprint path lies in a folder of pipeline.experimental_folders at the job base, the
-#   judgement and every floor rule but footprint, external-steps and blocking-questions are
-#   ignored, and the approval record names the exemption. Then the decision, shadow record and
-#   TL;DR, the keeper's `plan approved` record with the plan digest, the held copy of an earlier
-#   approved plan replaced, so that landing reads the plan approved last, `plan approved` and
-#   `implementing`. Last, the record as the plan's decision_taken, by a delegated actor, at the
-#   record's created_at.
-# Refuses factory-branch first; on a failed check passes its refusal code through, having
+#   at least 80, no unwaived hard trigger, the plan's and the assessment's digests and the job base
+#   bound, and a safe verdict of the assessment on each protected path in the footprint, one a glob
+#   of pipeline.landing.protected_paths in .mintswarm/config.yaml at the job base matches (in the
+#   work branch's config when the one at the base has no such key), and on each waived hard trigger
+#   it lists. The experimental exemption: for a plan whose every footprint
+#   path lies in a folder of pipeline.experimental_folders at the job base, the judgement, but for
+#   its verdicts on protected paths, and every floor rule but footprint, external-steps and
+#   blocking-questions are ignored, and the approval record names the exemption. Then the decision,
+#   shadow record and TL;DR, the keeper's `plan approved` record with the plan digest, the held
+#   copy of an earlier approved plan replaced, so that landing reads the plan approved last,
+#   `plan approved` and `implementing`. Last, the record as the plan's decision_taken, by a
+#   delegated actor, at the record's created_at.
+# Right after the decision, msw_plan_verdicts returns an unsafe plan to the plan stage
+#   (unsafe-verdict), at most three times, and asks for one rerun of assess for a missing verdict
+#   (missing-verdict); past either limit the check below refuses and the plan goes to a person.
+# Refuses factory-branch first, then unsafe-verdict while a return of the plan is open, before
+#   the decision runs or anything is published; on a failed check passes its refusal code through, having
 #   published only the plan artefact, the plan's assessment artefact and the analysis again, which
 #   the publish helper never publishes twice with identical bytes: run msw-plan-package then;
 #   fact-not-recorded at the end when the decision was not recorded.
@@ -27,18 +33,19 @@ source "$(msw_helper plan-record.sh)"
 issue="$1" slug="$2" assessment="$3"
 job="$(msw_job_dir "$issue" "$slug")"
 base="$(msw_job_base "$job")"
+msw_refuse_open_return "$issue" "$slug" plan
 plan_decide "$issue" "$slug" "$assessment"
+msw_plan_verdicts "$issue" "$slug"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 msw_gh api --paginate --slurp "repos/{owner}/{repo}/issues/$issue/comments?per_page=100" >"$tmp/comments.json"
-config="$(git -C "$(msw_worktree "$issue" "$slug")" show "$base:.mintswarm/config.yaml")" || msw_fail "no config at the job base"
-yq '.pipeline.landing.protected_paths // [] | .[]' <<<"$config" >"$tmp/protected"
-yq '.pipeline.experimental_folders // [] | .[]' <<<"$config" >"$tmp/experimental"
+msw_plan_policy "$issue" "$slug" "$base" "$tmp"
 ids="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
 bee="$(sed -n 1p <<<"$ids")" keeper="$(sed -n 2p <<<"$ids")" cutover="$(sed -n 3p <<<"$ids")"
 exempt="$(MSW_REFUSE_HINT="not approved: send the plan to the maintainer with msw-plan-package" \
     msw_check python3 -I "$(msw_helper preconditions.py)" plan --record "$job/outputs/decision.json" \
-    --plan "$job/inputs/artefacts/plan.md" --analysis "$job/inputs/artefacts/analysis.md" --base "$base" \
+    --plan "$job/inputs/artefacts/plan.md" --analysis "$job/inputs/artefacts/analysis.md" \
+    --assessment "$job/outputs/assessment.md" --base "$base" \
     --qa "$tmp/comments.json" --keeper "$keeper" --bee "$bee" --cutover "$cutover" --protected "$tmp/protected" \
     --experimental "$tmp/experimental")"
 plan_publish "$issue" "$slug"
@@ -53,7 +60,7 @@ sha="$(shasum -a 256 "$job/inputs/artefacts/plan.md" | cut -c1-64)"
         printf -- '- Experimental exemption: every path of the plan lies in an experimental folder, so its confidence, its hard triggers and the other floor rules do not count.\n'
     fi
     printf '\n'
-    printf '> Judged: %s; floor, judgement, digest, base and footprint checked by msw-judged-plan ([assessment](%s), [shadow record](%s)).\n' \
+    printf '> Judged: %s; floor, judgement, digest, base and safety verdicts checked by msw-judged-plan ([assessment](%s), [shadow record](%s)).\n' \
         "$confidence" "$ASSESSMENT_URL" "$SHADOW_URL"
 } >"$tmp/record.md"
 read -r record_url record_at < <(msw_keeper_comment_at "$issue" "$tmp/record.md")

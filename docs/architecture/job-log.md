@@ -1,6 +1,6 @@
 # Job log
 
-The job log is the control plane's single append-only history log: every event about a job or a runner, from runners' outboxes and from the plane itself. One UUIDv7 sequence orders it across the whole log, in commit order. A runner's events are deduplicated on their outbox position, every stored event is notified on `msw_job_log`, and each attempt's events are folded into one summary row 90 days after its newest one; a runner's own events are kept. This document describes its tables, the subjects of its rows, the sequencing, the `append_in` contract, dedupe, the acknowledgement watermark, the notification, the job-log follower, the retention and the records an observer puts. The design is §5.3 of [#155](https://github.com/mintswarm/mintswarm/issues/155).
+The job log is the control plane's single append-only history log: every event about a job or a runner, from runners' outboxes and from the plane itself. One UUIDv7 sequence orders it across the whole log, in commit order. A runner's events are deduplicated on their outbox position, every stored event is notified on `msw_job_log`, and each attempt's events are folded into one summary row 90 days after its newest one; a runner's own events are kept. This document describes its tables, the subjects of its rows, the sequencing, the `append_in` contract and the batch append of the interaction rows, dedupe, the acknowledgement watermark, the notification, the job-log follower, the retention and the records an observer puts. The design is §5.3 of [#155](https://github.com/mintswarm/mintswarm/issues/155).
 
 ## Where it lives
 
@@ -33,7 +33,12 @@ The job log is the control plane's single append-only history log: every event a
 
 Every row is about a job, a runner or both:
 
-- **A job event** names its job: a runner's event about an attempt, or a plane event about a job, such as `field_map_drift`, which the [field maps](field-maps.md#findings-and-fallback) append for a new drift finding, with the job that read or wrote the field as subject. Another is `priority_changed`, with the job, its level before and after and the level's source (`crates/core/src/priority.rs`).
+- **A job event** names its job: a runner's event about an attempt, or a plane event about a job, such as `field_map_drift`, which the [field maps](field-maps.md#findings-and-fallback) append for a new drift finding, with the job that read or wrote the field as subject. Another is `priority_changed`, with the job, its level before and after and the level's source (`crates/core/src/priority.rs`). The job queue writes three more itself, with an interaction's job, its record's project and issue, no body and no `at`:
+  - `interaction_opened`, when an interaction is inserted with its [record](job-queue.md#interaction-records);
+  - `interaction_unblocked`, when a deletion or `unlink` removed the last blocker of an interaction that was open before the transaction and still is when it ends, a held one included. One that another job blocks by then gives none;
+  - `interaction_ended`, when its outcome is written, whatever the ending.
+
+  A `capacity` job has no record, so it gives none of the three.
 - **A runner-level event from an outbox** names its runner and its outbox position and no job, such as a change of the runner's state. It is stored, deduplicated and acknowledged like any runner event.
 - **An observed event** is an observer's outbox event. The plane has no job for it, so it is a runner-level row with the runner's own job id in `runner_job`, never folded. Its attempt and lease epoch are stored as given.
 - **A plane event about a runner** names the runner and no job or position. The [runner registry](runner-registry.md) appends `runner_registered` at registration, `capabilities_changed` when a `Hello`'s capabilities differ from the latest stored ones, `runner_revoked` when it revokes a runner, and `runner_removed` for each runner the cleanup deletes.
@@ -59,6 +64,14 @@ The one row serialises every append in the plane: the price of one commit-ordere
 
 `PgJobLog::mark_handled_in(tx, runner_id, outbox_epoch, runner_seq)` records a runner's event that gets no row (fenced or ignored). It has the same isolation check, conversion and lock rule, takes the head lock, and only moves the watermark.
 
+### The batch append
+
+`append_interactions_in` is crate-internal and has one caller, the `finish` of a [locked transaction of the job queue](job-queue.md#the-postgres-store), which appends the interaction rows with it just before the commit. The contract is that of `append_in`, the head lock last included, with these differences:
+
+- It runs on the connection of a `LockedTx`, which sends its own `BEGIN` at READ COMMITTED, so no isolation check is sent.
+- It locks the head row, makes the ids in Rust, each after the one before, and sends one statement, which stores every row, reads each one's project and issue from `interactions`, moves the head to the last id and notifies each row in `item_seq` order. The head row is therefore locked for two round trips, however many rows there are. Both statements are prepared before the lock.
+- With no rows it sends nothing and leaves the head row alone.
+
 ## Dedupe
 
 The insert is `ON CONFLICT (runner_id, outbox_epoch, runner_seq) DO NOTHING`. Under the head lock no other append is in flight, so the check sees only committed rows. A conflict reads the stored row's `item_seq` and reports `Appended::Duplicate`: nothing is written, the head is left alone and nothing is notified. A plane event has no position and is never deduplicated. A new `outbox_epoch` starts a new set of positions.
@@ -80,13 +93,13 @@ Every instance runs a `JobLogFollower`, which appends a [`plane.job_changed`](co
 A pass, `PgWatchLog::follow_job_log`, is one READ COMMITTED transaction:
 
 1. It locks the checkpoint row `FOR UPDATE`, in a statement of its own, so the next statement's snapshot is taken once the lock is granted.
-2. It reads the next rows after the checkpoint in `item_seq` order, at most `JOB_LOG_BATCH` (4), runner-level rows included, each with its job's kind and item, from the live job or else the job's newest row in the attempt log.
+2. It reads the next rows after the checkpoint in `item_seq` order, at most `JOB_LOG_BATCH` (4), runner-level rows included, each with its job's kind and item: from an interaction's [record](job-queue.md#interaction-records), which names an issue or a pull request and outlives the job, or else from the live job, or else from the job's newest row in the attempt log.
 3. It appends the events of the rows that name a job, then moves the checkpoint to the last row read, and commits.
 
 - **Exactly once.** The events and the checkpoint commit together, so a crash repeats a whole batch or none of it, and the follower of a second instance waits on the row and then reads on from there. `item_seq` order is commit order, so no row is skipped. The event's delivery key, `plane.job_changed:<item_seq>`, is a second guard while the first copy is stored.
 - **The start.** The migration seeds the checkpoint from `job_log_head`, so only rows stored after it give events.
 - **The time.** An event's `at` is the time of its append, never the row's `at` or `recorded_at`: the watch log prunes by `at` a prefix of its ids, so an old time on a new event would take every event before it along.
-- **The limit.** A row [folded](#retention) after 90 days is gone, so it gives no event when no follower ran in that time. The attempt log keeps 30 days, so a row older than that whose job is gone can give an event with only the job id.
+- **The limit.** A row [folded](#retention) after 90 days is gone, so it gives no event when no follower ran in that time. The attempt log keeps 30 days, so a row older than that whose job is gone can give an event with only the job id. Only this second limit does not apply to an interaction, whose record is kept: a folded row gives no event for an interaction either.
 - **Locks.** It takes the checkpoint row, then the watch log's lock, and never the queue's lock or `job_log_head` ([the lock rule](job-queue.md#the-lock-rule)).
 
 ## Retention

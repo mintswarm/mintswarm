@@ -15,7 +15,12 @@
 #   anything is published or posted.
 #   Last, it records the package's decision_requested (plan_approval) with msw_fact, and exits 1
 #   (fact-not-recorded) after every tracker write when it was not recorded.
-# Refuses document-invalid, no-job-dir.
+#   Right after the decision, and before the held copy, any comment or any assignment,
+#   msw_plan_verdicts returns an unsafe plan to the plan stage (unsafe-verdict), at most three
+#   times, and asks for one rerun of assess for a missing verdict (missing-verdict); past either
+#   limit the package goes to the maintainer.
+# Refuses document-invalid, no-job-dir; unsafe-verdict while a return of the plan is open, before
+#   the decision runs or anything is published; unsafe-verdict and missing-verdict as above.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -30,8 +35,10 @@ if [ "$#" -eq 5 ]; then
     widened=1
 fi
 job="$(msw_job_dir "$issue" "$slug")"
+msw_refuse_open_return "$issue" "$slug" plan
 [ -f "$job/inputs/artefacts/analysis.result.json" ] || msw_fail "no inputs/artefacts/analysis.result.json in the job"
 plan_decide "$issue" "$slug" "$assessment"
+msw_plan_verdicts "$issue" "$slug"
 if [ -n "${widened:-}" ] && [ -d "$job/held/artefacts" ]; then
     cp "$job/inputs/artefacts/plan.md" "$job/held/artefacts/plan.md"
 fi

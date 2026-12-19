@@ -161,9 +161,10 @@ terms:
   - term: "hard trigger"
     definition: >-
       A condition an assessment names that sends the artefact to a person whatever its
-      confidence, such as a change that can't be undone by a plain revert. A trigger that
-      pipeline.landing.waived_hard_triggers of the base config lists is the exception: it needs
-      a safety verdict instead.
+      confidence, such as an undeclared step that would itself hit another trigger. A trigger
+      that pipeline.landing.waived_hard_triggers of the base config lists, such as a loss of
+      data for good or a weakened safeguard that the issue did not ask for, is the exception: it
+      needs a safety verdict instead.
     kind: "project"
     see: ["assessment", "safety verdict"]
     refs: [".mintswarm/stages/assess.md"]
@@ -393,12 +394,11 @@ terms:
   - term: "admission"
     aliases: ["admitted"]
     definition: >-
-      The control plane's decision that a work item enters work: the item is trusted under
-      tracker.ingest, judged on its labels and its item provenance, and has a work kind (design,
-      plan or implementation) mapped under tracker.kinds; the planner is then told to plan its
-      jobs.
+      The control plane's decision that a work item enters work: the item passes intake trust
+      and has a work kind (design, plan or implementation) mapped under tracker.kinds; the
+      planner is then told to plan its jobs.
     kind: "project"
-    see: ["work item", "de-admission", "planner", "item provenance", "replan"]
+    see: ["work item", "de-admission", "planner", "intake trust", "replan"]
 
   - term: "de-admission"
     definition: >-
@@ -2628,3 +2628,48 @@ terms:
     kind: "project"
     refs: ["docs/architecture/runner-protocol.md", "api/proto/mintswarm/runner/v1/connect.proto"]
     symbols: ["ProbeResult"]
+
+  - term: "intake trust"
+    definition: >-
+      The rule that says which issues may enter work: an issue is eligible when it carries a
+      trusted label whose label setter is a trusted actor, whoever wrote the issue.
+    kind: "project"
+    see: ["label setter", "trusted actor", "admission"]
+    refs: ["docs/architecture/project-trackers.md#intake-trust"]
+
+  - term: "label setter"
+    definition: >-
+      Who put a label that an issue carries now on it: the actor of the latest event that added
+      the label, when no later event removed it; unknown when the tracker shows no such event or
+      names no actor.
+    kind: "project"
+    see: ["intake trust", "trusted actor"]
+
+  - term: "trusted actor"
+    definition: >-
+      Someone whose setting of a trusted label takes an issue into work: an account the
+      project's intake trust lists, or one of the Apps mintswarm itself works as, which are
+      never listed.
+    kind: "project"
+    see: ["intake trust", "label setter", "bee", "keeper"]
+
+  - term: "interaction ending"
+    aliases: ["ending"]
+    definition: >-
+      How an interaction stopped waiting, which is answered, deadline, observed, closed or
+      withdrawn. It is kept with the interaction's record after its job is deleted, and a
+      deadline or withdrawn ending also has a reason.
+    kind: "project"
+    see: ["interaction job"]
+    not: ["outcome"]
+    refs: ["docs/architecture/job-queue.md#interaction-records"]
+    symbols: ["InteractionEnding", "EndingRule"]
+
+  - term: "settled thread"
+    definition: >-
+      A review thread of the bee on a pull request whose finding needs no more work: an address
+      round answered it fixed, or a later review round passed without raising it again. It can
+      be resolved with a reply that names that round.
+    kind: "project"
+    see: ["finding", "address round", "review round", "merge refusal"]
+    refs: ["crates/core/src/keeper/threads.rs"]

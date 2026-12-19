@@ -1,6 +1,8 @@
 //! The permanent records of interaction jobs, at the two places every path passes: the insert
 //! writes them with the jobs ([`RecordWriter`]), and the one deletion writes how each of them
-//! ended ([`delete_in`], [`write_outcome_in`]). Both run in the caller's locked transaction.
+//! ended ([`delete_in`], [`write_outcome_in`]). Both run in the caller's locked transaction, and
+//! report to it each interaction they open, end or leave with no blocker, for the job-log rows
+//! [`LockedTx::finish`] appends.
 
 use mintswarm_domain::ids::{InteractionId, RunId};
 use mintswarm_domain::interaction::{EndingRule, Extent, InteractionEnding};
@@ -109,6 +111,7 @@ impl RecordWriter {
         )
         .await?;
         self.newest = Some(id);
+        tx.interaction_opened(key);
         Ok(())
     }
 }
@@ -161,10 +164,11 @@ pub(super) fn check_reason(
     Ok(())
 }
 
-/// Writes `outcome` as the ending of the interaction `id`, in the open transaction. Every ending
-/// is written here, in the transaction that deletes the interaction's job.
+/// Writes `outcome` as the ending of the interaction `id` of job `key`, in the open transaction.
+/// Every ending is written here, in the transaction that deletes the interaction's job.
 pub(super) async fn write_outcome_in(
     tx: &LockedTx,
+    key: i64,
     id: Uuid,
     outcome: &InteractionOutcome,
 ) -> Result<(), PgJobQueueError> {
@@ -183,7 +187,23 @@ pub(super) async fn write_outcome_in(
         ],
     )
     .await?;
+    tx.interaction_ended(key);
     Ok(())
+}
+
+/// Gives a new `open_since` to those of the jobs `keys` that are left with no blocker, and returns
+/// those among them that are interactions with a record.
+pub(super) async fn refresh_open_since_in(
+    tx: &LockedTx,
+    keys: &[i64],
+) -> Result<Vec<i64>, PgJobQueueError> {
+    let mut freed = Vec::new();
+    for row in tx.query(sql::REFRESH_OPEN_SINCE, &[&keys]).await? {
+        if get(&row, 1)? {
+            freed.push(get(&row, 0)?);
+        }
+    }
+    Ok(freed)
 }
 
 /// What [`delete_in`] did.
@@ -270,8 +290,8 @@ pub(super) async fn delete_in(
         .filter(|job| job.needs_ending())
         .map(|job| ending_of(job, rule))
         .collect::<Result<Vec<_>, _>>()?;
-    for (_, id, outcome) in &endings {
-        write_outcome_in(tx, *id, outcome).await?;
+    for ending in &endings {
+        write_outcome_in(tx, ending.key, ending.id, &ending.outcome).await?;
     }
     let keys: Vec<i64> = going.iter().map(|job| job.key).collect();
     let left: Vec<i64> = tx
@@ -288,18 +308,23 @@ pub(super) async fn delete_in(
         .filter_map(Result::transpose)
         .collect::<Result<_, _>>()?;
     tx.execute(sql::DELETE_EMPTY_WORK_ITEMS, &[&items]).await?;
-    tx.execute(sql::REFRESH_OPEN_SINCE, &[&left]).await?;
+    tx.interactions_freed(refresh_open_since_in(tx, &left).await?);
     Ok(Deleted {
         left,
-        ended: endings.into_iter().map(|(ended, _, _)| ended).collect(),
+        ended: endings.into_iter().map(|ending| ending.ended).collect(),
     })
 }
 
+/// An interaction's ending that a deletion writes.
+struct Ending {
+    key: i64,
+    id: Uuid,
+    ended: EndedInteraction,
+    outcome: InteractionOutcome,
+}
+
 /// What `rule` writes for the interaction of `job`, which needs an ending.
-fn ending_of(
-    job: &Going,
-    rule: Option<&EndingRule>,
-) -> Result<(EndedInteraction, Uuid, InteractionOutcome), PgJobQueueError> {
+fn ending_of(job: &Going, rule: Option<&EndingRule>) -> Result<Ending, PgJobQueueError> {
     let Some(rule) = rule else {
         return Err(PgJobQueueError::Refused(JobRefusal::NoEnding(job_id(
             job.key,
@@ -325,5 +350,10 @@ fn ending_of(
         reason: Some(rule.reason.clone()),
         ..InteractionOutcome::of(ending)
     };
-    Ok((ended, id, outcome))
+    Ok(Ending {
+        key: job.key,
+        id,
+        ended,
+        outcome,
+    })
 }

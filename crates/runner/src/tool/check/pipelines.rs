@@ -1,13 +1,15 @@
 //! `mintswarm-runner tool check pipelines --definitions DIR --packs DIR... --config FILE
 //! [--settings DIR]`: checks a project's pipeline definitions and the pipeline packs they may
-//! import with the pipeline loader, against the tracker action names and the settings tree of
-//! the project values it is given. It holds no project's own values: the action names and the
-//! settings come only from `--config` and `--settings`.
+//! import with the pipeline loader, against the tracker action names, the settings tree and the
+//! ceiling of the project values it is given. It holds no project's own values: the action names
+//! and the settings come only from `--config` and `--settings`, and the ceiling only from
+//! `--definitions`.
 //!
 //! # Inputs
 //!
 //! - `--definitions DIR`: the definitions directory, whose document set is every `.yaml` file
-//!   under its `pipelines/`.
+//!   under its `pipelines/`. The project's ceiling is the `ceiling.yaml` in it, with or without
+//!   `--settings`; without that file the ceiling is open.
 //! - `--packs DIR`: a directory of pipeline packs laid out as `<owner>/<pack>/`; it may repeat,
 //!   and the packs of every value are given to the loader in order.
 //! - `--config FILE`: the repository config, which must parse as YAML.
@@ -21,6 +23,10 @@
 //! On stdout come the loader's errors, one line each in its `Display` form: the file, the entry
 //! and the call path, then the code and the message. An empty document set is not compiled.
 //!
+//! A `ceiling.yaml` that holds YAML but no ceiling, that has no content, or that is not a plain
+//! file, such as a symbolic link, is the loader's `bad_ceiling` error, found in phase 9; with an
+//! empty document set its line is printed all the same.
+//!
 //! A program that compiles is read back from its canonical bytes and compared with the compiled
 //! one, its bytes and its sha256 included. When it does not read back equal, stdout has one line
 //! instead, `the compiled program does not read back: ` and why, which names no file or entry: a
@@ -28,7 +34,7 @@
 //!
 //! It exits 1 with any of these lines and 0 with none. A missing, repeated or unknown argument, a
 //! `--config` it cannot read or parse, or a definitions, packs or settings directory it cannot
-//! read, a file in one that is not YAML among them, is one `check pipelines: ` line on stderr,
+//! read, a file in one that is not YAML among them, `ceiling.yaml` included, is one `check pipelines: ` line on stderr,
 //! exit 2 and nothing on stdout.
 
 use std::ffi::OsString;
@@ -37,7 +43,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use mintswarm_config::{
-    PipelinesReadError, parse_yaml, read_definitions, read_load_context, read_packs,
+    PipelinesReadError, parse_yaml, read_ceiling, read_definitions, read_load_context, read_packs,
 };
 use mintswarm_domain::pipeline::load::{CompiledProgram, LoadInput, compile};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
@@ -76,7 +82,8 @@ pub fn run(
 }
 
 /// The lines to print for the arguments `argv`: the loader's errors, or why the compiled program
-/// does not read back; none when the set compiles and reads back, or is empty.
+/// does not read back; none when the set compiles and reads back. An empty set gives the line of a
+/// refused ceiling, or none.
 fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<String>, Unusable> {
     let flags = path_flags(
         argv,
@@ -124,10 +131,12 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<String>, Unusable> {
             })
         }
     }
-    .map_err(unusable)?;
+    .map_err(unusable)?
+    .with_ceiling(read_ceiling(&definitions).map_err(unusable)?);
 
     if project.documents.is_empty() {
-        return Ok(Vec::new());
+        let refused = context.bad_ceiling();
+        return Ok(refused.iter().map(ToString::to_string).collect());
     }
     let input = LoadInput {
         project,

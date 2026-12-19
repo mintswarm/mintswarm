@@ -197,6 +197,7 @@ fn not_run_layer() -> LandingJudgementLayer {
         hard_triggers: Vec::new(),
         doubts: Vec::new(),
         reasons: Vec::new(),
+        safety_verdicts: Vec::new(),
     }
 }
 
@@ -222,6 +223,11 @@ fn judgement_layer(document: &LandingDocument<'_>) -> LandingJudgementLayer {
     };
     layer.sha256 = Some(digest(bytes));
     let judged = landing_judgement::judgement(bytes);
+    let safety_verdicts = if judged.status == LayerStatus::Usable {
+        landing_judgement::safety_verdicts(bytes)
+    } else {
+        Vec::new()
+    };
     LandingJudgementLayer {
         status: judged.status,
         problems: judged.problems,
@@ -230,6 +236,7 @@ fn judgement_layer(document: &LandingDocument<'_>) -> LandingJudgementLayer {
         hard_triggers: judged.hard_triggers,
         doubts: judged.doubts,
         reasons: judged.reasons,
+        safety_verdicts,
         ..layer
     }
 }

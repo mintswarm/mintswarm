@@ -32,8 +32,8 @@ use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
     CommentReads, Comments, Cursor, Dependency, Fields, IssueType, Issues, LabelHistory,
     LabelSetter, Links, Login, MergeOutcome, Merged, Merges, ParentIssue, Reactions, RepoRole,
-    RequestedReviewers, ReviewApprovals, ReviewRequests, ReviewThread, Reviews, SetBy, Statuses,
-    SubItem, ThreadWrites,
+    RequestedReviewers, ReviewApprovals, ReviewRequests, ReviewThread, ReviewTimeline,
+    ReviewTimelineEvent, Reviews, SetBy, Statuses, SubItem, ThreadWrites,
 };
 use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
@@ -1442,6 +1442,28 @@ async fn pr_reads_ask_for_the_read_permissions_only() {
     assert_ne!(read, GitHubTracker::<FixedTokens>::permissions());
     assert!(read.is_read_only(), "{read:?}");
     assert!(!format!("{read:?}").contains("Write"), "{read:?}");
+}
+
+#[tokio::test]
+async fn the_review_timeline_is_read_with_the_read_permissions_only() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        r#"[{"event":"review_requested","requested_reviewer":{"login":"alice"}}]"#,
+    );
+    let (tracker, asked) = recording_tracker(&responder);
+    assert_eq!(
+        tracker.read_review_timeline(PR).await.unwrap(),
+        [ReviewTimelineEvent::Requested {
+            login: Login("alice".into())
+        }]
+    );
+    let asked = asked.lock().expect("poisoned").clone();
+    assert_eq!(asked, [GitHubTracker::<FixedTokens>::read_permissions()]);
+    assert_eq!(
+        summary(&responder.requests()),
+        ["GET /repos/acme/widgets/issues/400/timeline?per_page=100&page=1"]
+    );
 }
 
 /// The contents API's answer for a file `name` holding `* @acme/maintainers\n`.

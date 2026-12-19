@@ -1,5 +1,6 @@
 //! The data keys of an assessment's and a landing document's frontmatter: the envelope, which
-//! carries the judgement's confidence, band, hard triggers, decisive reason and doubts. The proto
+//! carries the judgement's confidence, band, hard triggers, decisive reason and doubts, and the
+//! safety verdicts beside it, one or more per protected path or waived hard trigger. The proto
 //! `AssessmentData` and `LandingData` are the source of the generated schemas; these types read
 //! the same keys, and `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
 //!
@@ -8,10 +9,12 @@
 //! `VerdictData` is the source of its generated schema, and `crates/proto/tests/approval_kinds.rs`
 //! keeps the two in agreement.
 //!
-//! The domain refuses two things the schemas cannot: a `complete` reply without an envelope
-//! (`read_kind` checks it against the header's status), and a band that is none of the five
-//! [`Band`] identifiers, which the schema reads as a string. The rules that tie the fields
-//! together, such as the confidence lying within its band's range, are the readers' own.
+//! The domain refuses what the schemas cannot: a `complete` reply without an envelope
+//! (`read_kind` checks it against the header's status), a band that is none of the five
+//! [`Band`] identifiers and a safety verdict's result that is no [`SafetyResult`], which the
+//! schema reads as strings, and a safety verdict that [`SafetyVerdict::problem`] refuses. The
+//! rules that tie the fields together, such as the confidence lying within its band's range or
+//! which subjects need a safe verdict, are the readers' own.
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +38,46 @@ pub struct AssessmentEnvelope {
     pub doubts: Vec<Doubt>,
 }
 
+/// What a safety verdict says of its subjects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyResult {
+    /// The change to the subjects is safe.
+    Safe,
+    /// The change to the subjects is unsafe, or the judge cannot tell.
+    Unsafe,
+}
+
+/// A judge's verdict on a change to protected paths, or one that fires waived hard triggers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SafetyVerdict {
+    /// The exact paths or hard trigger identifiers the verdict is about.
+    pub subjects: Vec<String>,
+    pub result: SafetyResult,
+    /// Why; for an unsafe result, the flaw and its place, or what must be shown.
+    pub reason: String,
+}
+
+impl SafetyVerdict {
+    /// Why the verdict is unusable: no subject, a blank subject or a blank reason.
+    pub fn problem(&self) -> Option<&'static str> {
+        if self.subjects.is_empty() {
+            Some("names no subject")
+        } else if self
+            .subjects
+            .iter()
+            .any(|subject| subject.trim().is_empty())
+        {
+            Some("has a blank subject")
+        } else if self.reason.trim().is_empty() {
+            Some("has a blank reason")
+        } else {
+            None
+        }
+    }
+}
+
 /// An assessment's data keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +85,9 @@ pub struct AssessmentData {
     /// The envelope; required on a `complete` reply, and may be left out otherwise.
     #[serde(default)]
     pub envelope: Option<AssessmentEnvelope>,
+    /// The safety verdicts; absent or `null` reads as none.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub safety_verdicts: Vec<SafetyVerdict>,
 }
 
 /// A landing document's data keys.
@@ -51,6 +97,9 @@ pub struct LandingData {
     /// The envelope; required on a `complete` reply, and may be left out otherwise.
     #[serde(default)]
     pub envelope: Option<AssessmentEnvelope>,
+    /// The safety verdicts; absent or `null` reads as none.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub safety_verdicts: Vec<SafetyVerdict>,
 }
 
 /// The data of a `verdict`: the one envelope, unchanged, bound to the revision it judged.

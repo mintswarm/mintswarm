@@ -7,13 +7,14 @@
 //! problems naming the `landing document`.
 //!
 //! - [`judgement`]: the layer's fields for the document's bytes;
+//! - [`safety_verdicts`]: the document's safety verdicts, which the record carries beside them;
 //! - [`judged_decision`]: `auto` only for a clean landing floor and a usable layer with no hard
 //!   trigger of either kind at or above the threshold.
 //!
 //! The landing decision, its record and its shadow comment are not here.
 
-use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::records::{Band, Decision, Doubt, LayerStatus, Verdict as RuleVerdict};
+use mintswarm_domain::{ArtefactKind, SafetyVerdict};
 
 use crate::plan_decision::envelope::{EnvelopeRules, envelope_problems};
 
@@ -102,6 +103,17 @@ pub fn judgement(bytes: &[u8]) -> LandingJudgement {
             reasons: vec![envelope.reason],
         },
     }
+}
+
+/// The safety verdicts of a landing document's `bytes`, none when it does not read as one. They
+/// count only beside a usable [`judgement`] of the same bytes.
+pub fn safety_verdicts(bytes: &[u8]) -> Vec<SafetyVerdict> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| crate::frontmatter::read(text).ok())
+        .filter(|document| document.frontmatter.header().artefact == ArtefactKind::Landing)
+        .and_then(|document| document.frontmatter.safety_verdicts().map(<[_]>::to_vec))
+        .unwrap_or_default()
 }
 
 /// `Auto` when the landing `floor` verdict is clean and the `layer` is usable with no hard

@@ -1,4 +1,4 @@
-//! Phase 9: security. No provider that the provider table flags `credential_bearing` may reach
+//! Phase 9's credential check. No provider that the provider table flags `credential_bearing` may reach
 //! a `command` action, directly, through a `$in.<name>`, through a template placeholder, or
 //! through `check_verdict`'s flat `with` into a command or sequence assessment
 //! (`credential_under_command`). The table is a parameter of the check
@@ -98,7 +98,7 @@ fn command(action: &Action) -> bool {
 
 /// The action-valued parameter a built-in's inputs are taken from, when `site` gives it as a
 /// literal.
-fn assessment(site: &CallSite) -> Option<&str> {
+pub(super) fn assessment(site: &CallSite) -> Option<&str> {
     let signature = builtins::signature(site.call.as_str())?;
     let Inputs::OfParam(param) = signature.inputs else {
         return None;

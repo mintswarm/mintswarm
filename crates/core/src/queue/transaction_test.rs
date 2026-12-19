@@ -1081,8 +1081,8 @@ async fn a_job_in_the_wrong_state_is_refused() {
     .expect("a job that is never retried can end");
 }
 
-/// A connection listening on `msw_jobs` and on `marker`, with the channel of each notification
-/// on the receiver.
+/// A connection listening on `msw_jobs`, `msw_job_log` and `marker`, with the channel of each
+/// notification, followed by its payload when it has one, on the receiver.
 async fn listener(db: &TestDatabase) -> (Client, UnboundedReceiver<String>) {
     let (client, mut connection) = db
         .config()
@@ -1093,18 +1093,19 @@ async fn listener(db: &TestDatabase) -> (Client, UnboundedReceiver<String>) {
     tokio::spawn(async move {
         while let Some(Ok(message)) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
             if let AsyncMessage::Notification(notification) = message {
-                let _ = heard.send(notification.channel().to_owned());
+                let text = format!("{} {}", notification.channel(), notification.payload());
+                let _ = heard.send(text.trim_end().to_owned());
             }
         }
     });
     client
-        .batch_execute("LISTEN msw_jobs; LISTEN marker")
+        .batch_execute("LISTEN msw_jobs; LISTEN msw_job_log; LISTEN marker")
         .await
         .expect("the test database answers");
     (client, channels)
 }
 
-/// The channels notified up to a marker sent now: notifications arrive in commit order.
+/// The notifications up to a marker sent now: notifications arrive in commit order.
 async fn heard(admin: &Client, channels: &mut UnboundedReceiver<String>) -> Vec<String> {
     admin
         .batch_execute("NOTIFY marker")
@@ -1431,6 +1432,7 @@ async fn a_capacity_job_goes_without_an_outcome() {
     assert_eq!(table(&admin, "jobs").await.len(), 2);
     assert!(table(&admin, "interactions").await.is_empty());
     assert!(outcomes(&admin).await.is_empty());
+    assert!(table(&admin, "job_log").await.is_empty());
 }
 
 #[tokio::test]
@@ -2020,4 +2022,341 @@ async fn an_observed_ending_is_stored_whole() {
         );
         check_records_match(&admin).await;
     }
+}
+
+/// The job and kind of every job-log row in `item_seq` order, which are then deleted, so the next
+/// call gives only newer ones.
+async fn new_rows(admin: &Client) -> Vec<(JobId, String)> {
+    let rows = admin
+        .query(
+            "SELECT job_id, kind FROM mintswarm.job_log ORDER BY item_seq",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| {
+            let job: i64 = row.get(0);
+            (JobId(job.to_string()), row.get(1))
+        })
+        .collect();
+    admin
+        .batch_execute("DELETE FROM mintswarm.job_log")
+        .await
+        .expect("the test database answers");
+    rows
+}
+
+/// The row [`new_rows`] gives for the interaction of `job` that has opened.
+fn opened(job: &JobId) -> (JobId, String) {
+    (job.clone(), "interaction_opened".to_owned())
+}
+
+/// The row [`new_rows`] gives for the interaction of `job` that lost its last blocker.
+fn unblocked(job: &JobId) -> (JobId, String) {
+    (job.clone(), "interaction_unblocked".to_owned())
+}
+
+/// The row [`new_rows`] gives for the interaction of `job` that has ended.
+fn over(job: &JobId) -> (JobId, String) {
+    (job.clone(), "interaction_ended".to_owned())
+}
+
+#[tokio::test]
+async fn each_ending_logs_one_opened_and_one_ended_row() {
+    let (_db, queue, admin) = setup().await;
+    for ending in [
+        InteractionEnding::Answered,
+        InteractionEnding::Deadline,
+        InteractionEnding::Observed,
+        InteractionEnding::Closed,
+        InteractionEnding::Withdrawn,
+    ] {
+        let job = insert(&queue, answer_job()).await;
+        assert_eq!(new_rows(&admin).await, [opened(&job)]);
+        let outcome = InteractionOutcome {
+            reason: ending.needs_reason().then(|| REASON.to_owned()),
+            ..InteractionOutcome::of(ending)
+        };
+        end_interaction(&queue, &job, &outcome)
+            .await
+            .expect("the interaction ends");
+        assert_eq!(new_rows(&admin).await, [over(&job)], "{ending:?}");
+    }
+    for ending in [DeletionReason::Deadline, DeletionReason::Withdrawn] {
+        for composed in [false, true] {
+            let job = insert(&queue, answer_job()).await;
+            let rule = EndingRule {
+                ending,
+                ..withdraw(Extent::Item)
+            };
+            delete(&queue, composed, vec![job.clone()], rule).await;
+            assert_eq!(new_rows(&admin).await, [opened(&job), over(&job)]);
+        }
+    }
+}
+
+/// A job that ends normally logs the end of each interaction it withdraws, whether the job is
+/// deleted or re-opened.
+#[tokio::test]
+async fn a_normal_end_logs_the_withdrawals() {
+    for repeat_after in [None, Some(Duration::ZERO)] {
+        let (_db, queue, admin) = setup().await;
+        let asker = Asker::insert(&queue, None).await;
+        let asked = asker.sets.iter().chain(&asker.assumptions).map(opened);
+        assert_eq!(new_rows(&admin).await, asked.collect::<Vec<_>>());
+        let successors = Successors {
+            repeat_after,
+            ..Successors::default()
+        };
+        let ended = queue
+            .complete(asker.fence, SUCCEEDED, Value::Null, successors, None)
+            .await
+            .expect("the queue answers");
+        assert!(matches!(ended, Fenced::Accepted(_)), "{ended:?}");
+        assert_eq!(new_rows(&admin).await, asker.sets.each_ref().map(over));
+    }
+}
+
+#[tokio::test]
+async fn the_last_blocker_logs_one_unblocked_row() {
+    for path in ["delete", "delete_unleased_in", "complete", "unlink"] {
+        for held in [false, true] {
+            let (_db, queue, admin) = setup().await;
+            let waiting = insert(&queue, answer_job()).await;
+            let blockers = [
+                insert(&queue, plane_job()).await,
+                insert(&queue, plane_job()).await,
+            ];
+            for blocker in &blockers {
+                link(&queue, &waiting, blocker).await;
+            }
+            if held {
+                admin
+                    .execute(
+                        "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_CANCELLED' WHERE id = $1",
+                        &[&key(&waiting)],
+                    )
+                    .await
+                    .expect("the interaction is held");
+            }
+            let mut taken = if path == "complete" {
+                take(&queue).await
+            } else {
+                Vec::new()
+            };
+            assert_eq!(new_rows(&admin).await, [opened(&waiting)]);
+
+            for (blocker, rows) in blockers.iter().zip([vec![], vec![unblocked(&waiting)]]) {
+                match path {
+                    "unlink" => queue
+                        .unlink(waiting.clone(), blocker.clone())
+                        .await
+                        .expect("the edge goes"),
+                    "complete" => {
+                        let at = taken.iter().position(|taken| taken.job.id == *blocker);
+                        let fence = taken.remove(at.expect("it is leased")).fence;
+                        let none = Successors::default();
+                        queue
+                            .complete(fence, SUCCEEDED, Value::Null, none, None)
+                            .await
+                            .expect("the job ends");
+                    }
+                    _ => {
+                        let composed = path == "delete_unleased_in";
+                        let rule = withdraw(Extent::Item);
+                        delete(&queue, composed, vec![blocker.clone()], rule).await;
+                    }
+                }
+                assert_eq!(new_rows(&admin).await, rows, "{path}, held: {held}");
+            }
+            queue
+                .unlink(waiting.clone(), blockers[1].clone())
+                .await
+                .expect("an absent edge is ignored");
+            assert!(new_rows(&admin).await.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_interaction_that_ends_with_its_blocker_is_not_unblocked() {
+    for composed in [false, true] {
+        let (_db, queue, admin) = setup().await;
+        let blocker = insert(&queue, plane_job()).await;
+        let waiting = insert(&queue, answer_job()).await;
+        link(&queue, &waiting, &blocker).await;
+        new_rows(&admin).await;
+        run(&queue, async |tx| {
+            let rule = withdraw(Extent::Item);
+            if composed {
+                PgJobQueue::delete_unleased_in(tx, &[blocker], &rule).await?;
+                let (jobs, edges) = (Vec::new(), Vec::new());
+                PgJobQueue::end_interaction_in(tx, &waiting, &answered(), jobs, edges).await?;
+            } else {
+                let both = [blocker, waiting.clone()];
+                PgJobQueue::delete_unleased_in(tx, &both, &rule).await?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("both go");
+        assert_eq!(new_rows(&admin).await, [over(&waiting)]);
+    }
+}
+
+#[tokio::test]
+async fn only_the_state_at_the_end_counts() {
+    let (_db, queue, admin) = setup().await;
+    let blocker = insert(&queue, plane_job()).await;
+    let waiting = insert(&queue, answer_job()).await;
+    link(&queue, &waiting, &blocker).await;
+    new_rows(&admin).await;
+    let next = run(&queue, async |tx| {
+        PgJobQueue::delete_unleased_in(tx, &[blocker], &withdraw(Extent::Item)).await?;
+        let edges = vec![behind_first(&waiting, BlockReason::Pipeline)];
+        PgJobQueue::insert_in(tx, vec![plane_job().into()], edges).await
+    })
+    .await
+    .expect("the blocker is replaced")
+    .remove(0);
+    assert!(new_rows(&admin).await.is_empty());
+
+    // The job ends with an interaction that was inserted behind it, and frees the waiting one.
+    let taken = take_one(&queue).await;
+    assert_eq!(taken.job.id, next);
+    let successors = Successors {
+        jobs: vec![answer_job()],
+        edges: vec![NewEdge {
+            blocked: EdgeEnd::New(0),
+            blocker: EdgeEnd::Job(next),
+            reason: BlockReason::Pipeline,
+        }],
+        ..Successors::default()
+    };
+    let completed = queue
+        .complete(taken.fence, SUCCEEDED, Value::Null, successors, None)
+        .await
+        .expect("the queue answers");
+    let Fenced::Accepted(completed) = completed else {
+        panic!("the lease is the plane's");
+    };
+    assert_eq!(
+        new_rows(&admin).await,
+        [opened(&completed.successors[0]), unblocked(&waiting)]
+    );
+}
+
+#[tokio::test]
+async fn a_rollback_logs_nothing() {
+    let (_db, queue, admin) = setup().await;
+    let blocker = insert(&queue, plane_job()).await;
+    let waiting = insert(&queue, answer_job()).await;
+    let ending = insert(&queue, answer_job()).await;
+    link(&queue, &waiting, &blocker).await;
+    let before = [
+        table(&admin, "job_log").await,
+        table(&admin, "job_log_head").await,
+    ];
+    let given_up = run(&queue, async |tx| {
+        let (jobs, edges) = (vec![answer_job().into()], Vec::new());
+        PgJobQueue::insert_in(tx, jobs, edges).await?;
+        PgJobQueue::delete_unleased_in(tx, &[blocker], &withdraw(Extent::Item)).await?;
+        let (jobs, edges) = (Vec::new(), Vec::new());
+        PgJobQueue::end_interaction_in(tx, &ending, &answered(), jobs, edges).await?;
+        Err::<(), _>(PgJobQueueError::OutOfRange("the caller's own".to_owned()))
+    })
+    .await;
+    assert!(given_up.is_err());
+    let after = [
+        table(&admin, "job_log").await,
+        table(&admin, "job_log_head").await,
+    ];
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn one_deletion_logs_its_rows_in_one_sequence() {
+    let (db, queue, admin) = setup().await;
+    let behind = Behind::insert(&queue, plane_job().into()).await;
+    new_rows(&admin).await;
+    let (_listening, mut channels) = listener(&db).await;
+    let ended = delete(&queue, false, vec![behind.job], withdraw(Extent::Item)).await;
+    assert_eq!(ended.len(), 5);
+
+    let rows = admin
+        .query(
+            "SELECT l.item_seq, l.job_id, l.kind, l.project_id, l.issue, l.body, l.at IS NULL, \
+             l.runner_id IS NULL FROM mintswarm.job_log l ORDER BY l.item_seq",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    assert_eq!(rows.len(), 5);
+    let mut notified = Vec::new();
+    for (row, job) in rows.iter().zip(&ended) {
+        let item_seq: uuid::Uuid = row.get(0);
+        assert_eq!(item_seq.get_version_num(), 7);
+        assert_eq!(row.get::<_, i64>(1), key(job));
+        assert_eq!(row.get::<_, &str>(2), "interaction_ended");
+        assert_eq!(row.get::<_, Option<&str>>(3), Some(PROJECT));
+        assert_eq!(row.get::<_, Option<i64>>(4), Some(1));
+        assert_eq!(row.get::<_, Option<&[u8]>>(5), Some(&b""[..]));
+        assert!(row.get::<_, bool>(6) && row.get::<_, bool>(7));
+        notified.push(format!("msw_job_log {}:{item_seq}", job.0));
+    }
+    let head: Option<uuid::Uuid> = admin
+        .query_one("SELECT item_seq FROM mintswarm.job_log_head", &[])
+        .await
+        .expect("the test database answers")
+        .get(0);
+    assert_eq!(head, rows[4].get(0));
+    notified.push("msw_jobs".to_owned());
+    assert_eq!(heard(&admin, &mut channels).await, notified);
+}
+
+#[tokio::test]
+async fn only_interaction_changes_wait_for_the_head_row() {
+    let (db, queue, admin) = setup().await;
+    let queue = queue.with_lock_bounds(Duration::from_millis(200), Duration::from_secs(10));
+    let (holder, connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    tokio::spawn(connection);
+    holder
+        .batch_execute("BEGIN; SELECT 1 FROM mintswarm.job_log_head FOR UPDATE")
+        .await
+        .expect("the head row is held");
+
+    let blocked = insert(&queue, plane_job()).await;
+    let blocker = insert(&queue, plane_job()).await;
+    link(&queue, &blocked, &blocker).await;
+    queue
+        .unlink(blocked.clone(), blocker.clone())
+        .await
+        .expect("the edge goes");
+    for taken in take(&queue).await {
+        let none = Successors::default();
+        queue
+            .complete(taken.fence, SUCCEEDED, Value::Null, none, None)
+            .await
+            .expect("the job ends");
+    }
+    assert_eq!(read(&queue, &blocked).await, None);
+
+    let before = world(&admin).await;
+    let refused = queue.insert(vec![answer_job()], Vec::new()).await;
+    let error = refused.expect_err("the head row is held");
+    assert!(error.is_retryable(), "{error:?}");
+    assert_eq!(world(&admin).await, before);
+    assert!(new_rows(&admin).await.is_empty());
+
+    holder
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the head row is free");
+    let job = insert(&queue, answer_job()).await;
+    assert_eq!(new_rows(&admin).await, [opened(&job)]);
 }

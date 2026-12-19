@@ -49,7 +49,7 @@ use serde_json::{Map, Value};
 
 use crate::analysis::AnalysisData;
 use crate::artefact::{ArtefactKind, FieldRules, MessageRules, NullRule, StringBreach};
-use crate::assessment::{AssessmentData, AssessmentEnvelope, LandingData};
+use crate::assessment::{AssessmentData, AssessmentEnvelope, LandingData, SafetyVerdict};
 use crate::decomposition::DecompositionData;
 use crate::design::DesignData;
 use crate::glossary::Changes;
@@ -295,9 +295,9 @@ pub enum KindFrontmatter {
     Plan(Frontmatter<PlanData>),
     /// A decomposition, with its children and its related list.
     Decomposition(Frontmatter<DecompositionData>),
-    /// An assessment, with its envelope.
+    /// An assessment, with its envelope and safety verdicts.
     Assessment(Frontmatter<AssessmentData>),
-    /// A landing document, with its envelope.
+    /// A landing document, with its envelope and safety verdicts.
     Landing(Frontmatter<LandingData>),
     /// A review round, with its findings.
     Review(Frontmatter<ReviewData>),
@@ -335,6 +335,25 @@ impl KindFrontmatter {
         match self {
             Self::Assessment(frontmatter) => frontmatter.data.envelope.as_ref(),
             Self::Landing(frontmatter) => frontmatter.data.envelope.as_ref(),
+            Self::Plain(_)
+            | Self::Analysis(_)
+            | Self::Design(_)
+            | Self::Plan(_)
+            | Self::Decomposition(_)
+            | Self::Review(_)
+            | Self::Address(_)
+            | Self::Handoff(_)
+            | Self::MergeTriage(_)
+            | Self::ExternalTriage(_) => None,
+        }
+    }
+
+    /// The safety verdicts of an assessment or a landing document, empty when the key is absent
+    /// or `null`; `None` for a kind that carries none.
+    pub fn safety_verdicts(&self) -> Option<&[SafetyVerdict]> {
+        match self {
+            Self::Assessment(frontmatter) => Some(&frontmatter.data.safety_verdicts),
+            Self::Landing(frontmatter) => Some(&frontmatter.data.safety_verdicts),
             Self::Plain(_)
             | Self::Analysis(_)
             | Self::Design(_)
@@ -457,9 +476,9 @@ impl KindFrontmatter {
 /// [`FrontmatterError::DataOnly`] for a data-only kind, which [`read_data`] reads,
 /// [`FrontmatterError::NoDataType`] for a kind whose [`ArtefactKind::data_message`] is set but
 /// that no arm here reads, [`FrontmatterError::Data`] for a `complete` assessment or landing
-/// document without an envelope, for analysis data that [`AnalysisData::problem`] refuses, for
-/// design data that [`DesignData::problem`] refuses, for plan data that [`PlanData::problem`]
-/// refuses, for review, address, handoff, merge triage and external triage data that
+/// document without an envelope, for a safety verdict that [`SafetyVerdict::problem`] refuses, for
+/// analysis data that [`AnalysisData::problem`] refuses, for design data that
+/// [`DesignData::problem`] refuses, for plan data that [`PlanData::problem`] refuses, for review, address, handoff, merge triage and external triage data that
 /// [`ReviewData::problem`], [`AddressData::problem`], [`HandoffData::problem`],
 /// [`MergeTriageData::problem`] and [`ExternalTriageData::problem`] refuse, and otherwise what [`Frontmatter::from_value`] refuses, such as
 /// [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter. Before any of these, an
@@ -519,11 +538,13 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
         ArtefactKind::Assessment => {
             let read: Frontmatter<AssessmentData> = Frontmatter::from_value(kind, value)?;
             envelope_present(&read.header, read.data.envelope.as_ref())?;
+            safety_verdicts_usable(&read.data.safety_verdicts)?;
             Ok(KindFrontmatter::Assessment(read))
         }
         ArtefactKind::Landing => {
             let read: Frontmatter<LandingData> = Frontmatter::from_value(kind, value)?;
             envelope_present(&read.header, read.data.envelope.as_ref())?;
+            safety_verdicts_usable(&read.data.safety_verdicts)?;
             Ok(KindFrontmatter::Landing(read))
         }
         _ if kind.is_data_only() => Err(FrontmatterError::DataOnly { kind }),
@@ -583,6 +604,18 @@ fn envelope_present(
         return Err(FrontmatterError::Data(
             "a complete reply needs an envelope".to_owned(),
         ));
+    }
+    Ok(())
+}
+
+/// Refuses the first safety verdict that [`SafetyVerdict::problem`] refuses; the schema cannot.
+fn safety_verdicts_usable(verdicts: &[SafetyVerdict]) -> Result<(), FrontmatterError> {
+    for (index, verdict) in verdicts.iter().enumerate() {
+        if let Some(problem) = verdict.problem() {
+            return Err(FrontmatterError::Data(format!(
+                "safety_verdicts[{index}] {problem}"
+            )));
+        }
     }
     Ok(())
 }
@@ -766,6 +799,7 @@ mod tests {
     };
     use crate::analysis::SplitReason;
     use crate::artefact::ArtefactKind;
+    use crate::assessment::{SafetyResult, SafetyVerdict};
     use crate::decomposition::ChildKind;
     use crate::glossary::{Changes, TermKind};
     use crate::records::{Band, Doubt};
@@ -1391,6 +1425,56 @@ mod tests {
                 assert!(
                     matches!(read, Err(FrontmatterError::Data(_))),
                     "{kind:?} {name}: {read:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn safety_verdicts_read_beside_the_envelope() {
+        for kind in JUDGED {
+            let read = judged(kind, |value| {
+                value["safety_verdicts"] = json!([
+                    { "subjects": ["Makefile"], "result": "unsafe", "reason": "A gate goes." }
+                ]);
+            })
+            .expect("a safety verdict reads");
+            assert_eq!(
+                read.safety_verdicts(),
+                Some(
+                    &[SafetyVerdict {
+                        subjects: vec!["Makefile".to_owned()],
+                        result: SafetyResult::Unsafe,
+                        reason: "A gate goes.".to_owned(),
+                    }][..]
+                ),
+                "{kind:?}"
+            );
+            let absent = judged(kind, |_| {}).expect("no list reads");
+            assert_eq!(absent.safety_verdicts(), Some(&[][..]), "{kind:?}");
+        }
+        let plan = read_kind(ArtefactKind::Plan, minimal_of(ArtefactKind::Plan)).expect("a plan");
+        assert_eq!(plan.safety_verdicts(), None);
+    }
+
+    #[test]
+    fn a_malformed_safety_verdict_is_refused() {
+        let cases = [
+            json!({ "subjects": [], "result": "safe", "reason": "Why." }),
+            json!({ "subjects": ["Makefile", " "], "result": "safe", "reason": "Why." }),
+            json!({ "subjects": ["Makefile"], "result": "safe", "reason": " " }),
+            json!({ "subjects": ["Makefile"], "result": "unknown", "reason": "Why." }),
+            json!({ "subjects": ["Makefile"], "reason": "Why." }),
+            json!({ "subjects": ["Makefile"], "result": "safe", "reason": "Why.", "extra": 1 }),
+        ];
+        for kind in JUDGED {
+            for verdict in &cases {
+                let read = judged(kind, |value| {
+                    value["safety_verdicts"] = json!([verdict]);
+                });
+                assert!(
+                    matches!(read, Err(FrontmatterError::Data(_))),
+                    "{kind:?} {verdict}: {read:?}"
                 );
             }
         }

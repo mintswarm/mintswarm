@@ -10,8 +10,9 @@
 //!    rename, lies in an experimental folder of the policy ([`policy::only_experimental`]), the
 //!    experimental exemption applies: the judgement and every floor rule but those on the checks,
 //!    the review, the steers and the review requests are ignored, and nothing else is.
-//! 2. It checks the changed files ([`policy::check_files`]): at least one, and none protected, on
-//!    either side of a rename.
+//! 2. It checks the changed files ([`policy::check_files`]): at least one, and a safe
+//!    verdict in the record on each protected one, on either side of a rename, in an
+//!    experimental folder too.
 //! 3. It runs [`land::check`], the land operation's pull, head, check, status and thread guards
 //!    with the answered threads counted as resolved, writing nothing, and with the judged steer
 //!    guard in place of the approval steer guard: no steer but the keeper's approval steer of
@@ -36,6 +37,7 @@ pub mod policy;
 use std::time::Duration;
 
 use mintswarm_config::ActionTrust;
+use mintswarm_domain::SafetyVerdict;
 use mintswarm_domain::hosting::artefact_url;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{ChangedFile, Comment, Comments, Login, Review, ReviewApprovals};
@@ -195,13 +197,15 @@ where
         &request.policy.experimental_folders,
         files.iter().flat_map(ChangedFile::paths),
     );
-    let mut refusals: Vec<Refusal> = match policy::parse_record(&artifact.body) {
-        Ok(record) => {
-            policy::check_record(&record, &request.pr, request.sha, request.policy, exempt)
-        }
-        Err(refusal) => vec![refusal],
-    };
-    refusals.extend(policy::check_files(&files, request.policy));
+    let (mut refusals, verdicts): (Vec<Refusal>, Vec<SafetyVerdict>) =
+        match policy::parse_record(&artifact.body) {
+            Ok(record) => (
+                policy::check_record(&record, &request.pr, request.sha, request.policy, exempt),
+                policy::usable_verdicts(&record).to_vec(),
+            ),
+            Err(refusal) => (vec![refusal], Vec::new()),
+        };
+    refusals.extend(policy::check_files(&files, &verdicts, request.policy));
     let land_request = request.land();
     let checked = land::check(tracker, &land_request).await?;
     if let Outcome::Refused(found) = checked.outcome {

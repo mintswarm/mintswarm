@@ -18,7 +18,7 @@
 //! [`read_definitions`] and [`read_packs`] read a definitions directory and a directory of
 //! pipeline packs into the pipeline loader's input. [`LoadContextFromConfig`] and
 //! [`read_load_context`] build the loader's context from a project config or a settings
-//! directory.
+//! directory, and [`read_ceiling`] reads the ceiling of a definitions directory for it.
 //!
 //! [`parse_stage_definition`] parses a stage definition, `stages/<stage>.md`, into its
 //! [`StageFrontmatter`] and its body, and [`stage_capabilities`] gives the agent capabilities
@@ -67,7 +67,8 @@ pub use homes::{
 };
 pub use mapping::TrackerMapping;
 pub use pipelines::{
-    LoadContextFromConfig, PipelinesReadError, read_definitions, read_load_context, read_packs,
+    LoadContextFromConfig, PipelinesReadError, read_ceiling, read_definitions, read_load_context,
+    read_packs,
 };
 pub use plane::{
     ApprovalsSettings, DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
