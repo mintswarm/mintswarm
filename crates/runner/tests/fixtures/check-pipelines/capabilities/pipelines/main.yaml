@@ -1,0 +1,19 @@
+# A set whose agent `builder` declares `shell`, which the ceiling beside it does not allow, and
+# which the pipeline uses in two calls.
+version: 1
+
+agents:
+  builder: { capabilities: [read, shell] }
+
+actions:
+  build:
+    impl: { kind: agent, agent: builder }
+
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: build
+      - call: build
+        as: rebuild
