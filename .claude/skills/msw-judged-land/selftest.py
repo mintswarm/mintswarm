@@ -4081,8 +4081,9 @@ DISPUTED = {"finding": "S1", "response": "disputed", "detail": "The check still 
 
 
 def quiet(case, done, log: str) -> bool:
-    """No package, no ready PR, no assignment and no verdict check of the last run."""
-    return done.returncode != 0 and not person_writes(log, case.stub) and "server tool land " not in log
+    """No package, no ready PR, no assignment, no settled thread and no verdict check of the last run."""
+    ran = "server tool land " in log or "server tool settle-threads " in log
+    return done.returncode != 0 and not person_writes(log, case.stub) and not ran
 
 
 def test_landing_returns(tmp: Path):
