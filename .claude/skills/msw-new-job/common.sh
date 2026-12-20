@@ -694,6 +694,17 @@ msw_check_render() {
     msw_template_render "checks/$template" "$@"
 }
 
+# msw_plan_mode ISSUE SLUG: the approval mode, pipeline.plan.approval.mode, of the config at the job
+# base; refuses unreadable-input when yq cannot read that config. Assign its output to a variable of
+# its own, so that a refusal stops the script.
+msw_plan_mode() {
+    local base config
+    base="$(msw_job_base "$(msw_job_dir "$1" "$2")")" || exit "$?"
+    config="$(git -C "$(msw_worktree "$1" "$2")" show "$base:.mintswarm/config.yaml")" || msw_fail "no config at the job base"
+    yq '.pipeline.plan.approval.mode // ""' <<<"$config" ||
+        msw_refuse unreadable-input "cannot read the plan approval mode of the config at the job base $base"
+}
+
 # msw_render_package KIND DATA BINDING...: the approval package of KIND (plan, design or
 # decomposition) on stdout: the marker, the digest line of the first BINDING, which is the binding
 # line of the artefact to approve, and the binding list of them all, then a blank line and
