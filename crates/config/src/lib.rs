@@ -26,6 +26,9 @@
 //! [`StageFrontmatter`] and its body, and [`stage_capabilities`] gives the agent capabilities
 //! each stage declares.
 //!
+//! [`read_grants`] reads the permission tree of a settings location, and [`project_policy`] builds
+//! the permission policy from it, the stage files and the ceiling.
+//!
 //! YAML is read natively, with the same result as `yq -p=yaml -o=json .` (yq v4.45.1) gives for
 //! it, and the repository config is then checked as the dogfood floors check it.
 
@@ -36,6 +39,7 @@ mod documents;
 mod github;
 mod homes;
 mod mapping;
+mod permission_sources;
 mod pipelines;
 mod plane;
 mod probes;
@@ -70,6 +74,9 @@ pub use homes::{
     has_home_under, home_of, leaf_paths, normalise, split,
 };
 pub use mapping::TrackerMapping;
+pub use permission_sources::{
+    GrantsError, PERMISSION_TREE, project_policy, read_grants, refused_stage_files,
+};
 pub use pipelines::{
     LoadContextFromConfig, PipelinesReadError, read_ceiling, read_definitions, read_load_context,
     read_packs,
