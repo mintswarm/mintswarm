@@ -9,7 +9,7 @@ A runner talks to the control plane through one gRPC service in the package `min
 | RPC | Shape | Authentication | Errors | Purpose |
 | --- | --- | --- | --- | --- |
 | `Register` | unary: `RegisterRequest` → `RegisterResponse` | none; the request carries a registration token, usable up to its use limit until it expires ([runner-registry.md](runner-registry.md#tokens)) | `UNAUTHENTICATED` for an unknown, expired, used-up or revoked token; `FAILED_PRECONDITION` with the `google.rpc.ErrorInfo` reason `repository_mismatch` when a listed remote is not among the project's repositories, or `upgrade_required` when the protocol minor is below the lowest the plane accepts; the reasons are `REPOSITORY_MISMATCH` and `UPGRADE_REQUIRED` in `mintswarm_proto::runner::v1` | registers a new runner with its Ed25519 public key, the stores it already holds (`repositories`, possibly none), its host and protocol minor version (design §9.1) |
-| `Authenticate` | unary: `AuthenticateRequest` → `AuthenticateResponse` | none; the request carries a client assertion signed with the runner key | `UNAUTHENTICATED` when the assertion fails the plane's checks | exchanges the assertion for an access token, with RFC 7523's names (design §9.2) |
+| `Authenticate` | unary: `AuthenticateRequest` → `AuthenticateResponse` | none; the request carries a client assertion signed with the runner key | `UNAUTHENTICATED` when the assertion fails the plane's checks | exchanges the assertion for an access token, with RFC 7523's names; the one `client_assertion_type` is `ASSERTION_TYPE` in `mintswarm_proto::runner::v1` ([Access tokens](#access-tokens), design §9.2) |
 | `Connect` | bidirectional stream: `ConnectRequest` ⇄ `ConnectResponse` | `authorization: Bearer <access token>` | `FAILED_PRECONDITION` when the first message is not `Hello` or `HelloAck` | the session stream that carries all live traffic (design §5) |
 | `StatBlobs` | unary: `StatBlobsRequest` → `StatBlobsResponse` | access token | none stated | returns which of the given blobs the plane lacks (design §8.2) |
 | `PutBlob` | client stream: `PutBlobRequest` → `PutBlobResponse` | access token | `DATA_LOSS` when the bytes do not hash to the header's sha256; `RESOURCE_EXHAUSTED` when the blob is over `max_blob_bytes` | uploads one blob, whose `BlobPurpose` is `outbox` or `checkpoint`; a runner never puts a `policy` blob (design §8.2, #753 design §10.1) |
@@ -49,7 +49,19 @@ Plain HTTP/2 is allowed only to a loopback host, and never with a pinned or give
 
 `join` writes, in this order, `key.ed25519`, the key as PKCS#8 in PEM, with mode 0600; `ca.pem`, the pinned CA certificate in PEM, only when a fingerprint was given; and `runner.yaml`, with `plane_address` (the connection string's `url`), and the `runner_id` and `audience` `Register` answered. The registration token is never written and never printed. `Register` carries the public key, the host, OS and architecture, `workers_total` 1, `runner_version` and `protocol_minor`, with no repositories, tags or account (planned with #914).
 
-A bare `join`, without a connection string, only claims the directory, for the development plane, whose `Register` ignores the token. `run` and the daemon's session do not use this channel yet: `run` connects only over plain http to a loopback host, and the session sends a relaxed `Register` at each start (planned with #198 and #215).
+A bare `join`, without a connection string, only claims the directory, for the development plane, whose `Register` ignores the token. `run` and the daemon's session do not use this channel yet: `run` connects only over plain http to a loopback host, and the session sends a relaxed `Register` at each start (planned with #198). The access-token client below exists, and the session does not use it yet.
+
+### Access tokens
+
+A joined runner calls `Connect` and the blob RPCs with an access token, which it gets with a client assertion and renews before it expires (`crates/runner/src/plane_auth.rs`, design §9.2 and §9.4).
+
+- **The assertion** is a JWT signed with the runner's `key.ed25519` under the algorithm `EdDSA`. Its claims are `iss` and `sub`, both the `runner_id`; `aud`, the `audience` `Register` answered; `iat`, the machine's wall time; `exp`, 300 seconds after `iat`; and `jti`, 16 random bytes in unpadded base64url, new in every assertion.
+- **The token** goes out as `authorization: Bearer <token>` metadata. It is refreshed on demand: a caller that asks for it when less than 20 minutes remain calls `Authenticate` first, for at most 10 seconds.
+- **What remains of a token** is the smaller of two measures: its `expires_at` minus the wall time, and its lifetime at receipt minus the monotonic time since. A wall clock set back never prolongs a token, and one set forward, or a suspension, is noticed. The lifetime at receipt counts from the later of the wall time after the call and the wall time before it plus the monotonic time the call took.
+- **One refresh at a time.** All callers share it, and whoever waited for it takes its outcome. A caller dropped while it refreshes does not block the others: they get the held token while it is valid, and otherwise the next one refreshes.
+- **A failed refresh** leaves callers the held token while it is valid, and logs a warning. Without a valid token, they get the error, and the next caller tries again at once.
+- **The pause.** While the held token is valid, two refreshes start at least 60 seconds apart on the monotonic clock. This bounds the calls after a failure, and for a token issued with less than 20 minutes to live.
+- **Secrets.** The token, the assertion and the key appear in no log line, no `Debug` output and no error. An error about a refusal carries only the status code, never the plane's message.
 
 ### GitHub host settings
 
@@ -293,7 +305,7 @@ The plane drops a fenced event whose fence is stale in serve mode. In observe mo
 
 ## Receive checks
 
-`mintswarm_proto::check` holds one check for every `runner/v1` message that a runner or the plane receives, and for the stage result (design D15). `Receive::receive` returns the message unchanged when it keeps every rule of its type, and a typed error otherwise. No receiver in the plane or the runner calls the checks yet; wiring them in at each receiving edge is a later issue.
+`mintswarm_proto::check` holds one check for every `runner/v1` message that a runner or the plane receives, and for the stage result (design D15). `Receive::receive` returns the message unchanged when it keeps every rule of its type, and a typed error otherwise. The runner checks the answers to `Register` and `Authenticate` and every `ConnectResponse`, and the development plane checks every `ConnectRequest`. Still to be wired in are the plane's `Register` and `Authenticate`, the blob RPCs on both sides, and the runner's `Assignment::receive` on each assignment it takes.
 
 - A refused message gives a `ReceiveError` that names the message, the dotted path of the field and the `Rule` it breaks:
   - `Missing`: a required message, `oneof` case, string, bytes or list is absent or empty;
