@@ -2,10 +2,10 @@
 //! issue fields by id, or one label per option.
 //!
 //! A field is configured by name only; the caller resolves its id (for example with
-//! [`GitHubFieldCatalogue::field_id`](crate::GitHubFieldCatalogue::field_id)) and passes it to
-//! each read and write, and resolves it again when an error calls for it. A caller may also learn
-//! the id from an issue that shows the field, with [`FieldPass::issue_field_id`], which reads the
-//! same response the pass's reads use.
+//! [`FieldPass::organisation_field_id`], which shares the client's pause after a rate limit) and
+//! passes it to each read and write, and resolves it again when an error calls for it. A caller may
+//! also learn the id from an issue that shows the field, with [`FieldPass::issue_field_id`], which
+//! reads the same response the pass's reads use.
 //!
 //! A [`FieldClient`] is bound to one repository and keeps an ETag cache across passes. A
 //! [`FieldPass`] is one pass over issues with one token: every role of an issue is read from one
@@ -27,6 +27,7 @@ use mintswarm_domain::field::{
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::retry::RetryPolicy;
 
+use crate::catalogue::organisation_field_id;
 use crate::etag::{ETAG_CACHE_LIMIT, EtagCache};
 use crate::rest::{ClientError, Reply, Rest, check_names, error_text, path_segment};
 use crate::secret::Token;
@@ -55,11 +56,12 @@ pub struct FieldClient {
 
 impl FieldClient {
     /// A client for `owner/repo` on the API at `api_base` (normally
-    /// [`GITHUB_API`](crate::GITHUB_API)), retrying with the default [`RetryPolicy`].
+    /// [`GITHUB_API`](crate::GITHUB_API)), retrying with the default [`RetryPolicy`] and
+    /// pausing every later call after a rate limit that names a wait.
     pub fn new(api_base: &str, owner: &str, repo: &str) -> Result<Self, ClientError> {
         check_names(owner, repo)?;
         Ok(Self {
-            rest: Rest::new(api_base, RetryPolicy::default())?,
+            rest: Rest::pausing(api_base, RetryPolicy::default())?,
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             etags: Mutex::new(EtagCache::new(ETAG_CACHE_LIMIT)),
@@ -161,6 +163,15 @@ impl FieldPass<'_> {
             .iter()
             .find(|entry| entry.get("issue_field_name").and_then(Value::as_str) == Some(name))
             .and_then(|entry| entry.get("issue_field_id").and_then(Value::as_u64)))
+    }
+
+    /// The id of the field named `name` among the issue fields of the organisation that owns the
+    /// client's repository, or `field_missing` when it has no field of that name.
+    ///
+    /// It is read afresh on each call, through the client the pass's other requests go through, so
+    /// one pause after a rate limit holds for all of them.
+    pub async fn organisation_field_id(&self, name: &str) -> Result<u64, FieldError> {
+        organisation_field_id(&self.client.rest, &self.token, &self.client.owner, name).await
     }
 
     /// The raw value of the field named `name` on `issue`: the first entry of its

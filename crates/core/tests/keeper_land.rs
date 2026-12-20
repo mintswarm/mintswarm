@@ -52,6 +52,7 @@ use mintswarm_core::keeper::land::{
     HEAD_BRANCH_RETRIES, HeadBranch, HeldToken, LandError, Mode, Outcome, Report, Request, closes,
     land,
 };
+use mintswarm_core::keeper::landing_success::OnWait;
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::testing::tracker::{
     FakeChange, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
@@ -503,6 +504,7 @@ async fn land_on(fake: &FakeTracker, spec: &Spec) -> Result<Report, LandError<Fa
         merge: &spec.merge,
         dry_run: spec.dry_run,
         retry_delay: Duration::ZERO,
+        on_wait: OnWait(&|_| {}),
     };
     let tokens = HeldToken(Token::new(MERGE_TOKEN.to_owned(), u64::MAX));
     land(fake, &tokens, &request).await
@@ -2204,6 +2206,7 @@ async fn a_refused_thread_write_fails_the_landing_and_writes_nothing_after_it() 
         merge: &spec.merge,
         dry_run: false,
         retry_delay: Duration::ZERO,
+        on_wait: OnWait(&|_| {}),
     };
     let tokens = HeldToken(Token::new(MERGE_TOKEN.to_owned(), u64::MAX));
     let result = land(&fake, &tokens, &request).await;

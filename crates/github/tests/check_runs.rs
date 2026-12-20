@@ -18,8 +18,9 @@ use mintswarm_domain::ids::RevId;
 use mintswarm_github::{
     Annotation, AnnotationLevel, CHECK_RUN_ACTIONS, CheckRunAction, CheckRunContent, CheckRunError,
     CheckRunOutcome, CheckRunState, CheckRunWrite, CheckRunWrites, Clock, ContentLimiter,
-    MAX_ACTION_DESCRIPTION_CHARS, MAX_ACTION_IDENTIFIER_CHARS, MAX_ACTION_LABEL_CHARS,
-    MAX_CHECK_RUN_ACTIONS, MAX_SUMMARY_CHARS, Permissions, PullWriteError, RetryPolicy, Token,
+    Exhausted, Failure, MAX_ACTION_DESCRIPTION_CHARS, MAX_ACTION_IDENTIFIER_CHARS,
+    MAX_ACTION_LABEL_CHARS, MAX_CHECK_RUN_ACTIONS, MAX_SUMMARY_CHARS, Permissions, PullWriteError,
+    RetryPolicy, Token,
 };
 use serde_json::Value;
 use support::{Request, Responder};
@@ -46,7 +47,10 @@ fn token() -> Token {
 }
 
 fn client(responder: &Responder) -> CheckRunWrites {
-    let limiter = Arc::new(ContentLimiter::new(Clock::system()));
+    client_with(responder, Arc::new(ContentLimiter::new(Clock::system())))
+}
+
+fn client_with(responder: &Responder, limiter: Arc<ContentLimiter>) -> CheckRunWrites {
     CheckRunWrites::new(&responder.base, "acme", "widgets", APP_ID, limiter)
         .unwrap()
         .with_retry(RetryPolicy {
@@ -907,4 +911,55 @@ fn the_action_table_is_within_githubs_limits() {
         );
     }
     assert_eq!(with_actions(CHECK_RUN_ACTIONS.to_vec()).check(), Ok(()));
+}
+
+#[tokio::test]
+async fn a_long_pause_ends_every_write_of_a_run_unsent() {
+    let pending = CheckRunContent::new(PENDING_TITLE.to_owned(), PENDING_SUMMARY);
+    let cases = [
+        // The create of a new run.
+        (NONE.to_owned(), CheckRunState::Success, pending.clone()),
+        // The update of the run the commit has.
+        (
+            listed(&run(0, |_| {})),
+            CheckRunState::Success,
+            pending.clone(),
+        ),
+        // A batch of annotations the run still lacks.
+        (
+            listed(&run(50, |_| {})),
+            CheckRunState::Success,
+            annotated(60),
+        ),
+    ];
+    for (found, state, content) in cases {
+        let responder = Responder::start().await;
+        responder.reply(200, &found);
+        let limiter = Arc::new(ContentLimiter::new(Clock::system()));
+        // The pause another client of the tracker started.
+        limiter.pause(Duration::from_secs(600));
+        let client = client_with(&responder, limiter);
+        let token = token();
+        let head = head();
+        let set = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.set(&token, NAME, &head, state, &content),
+        )
+        .await
+        .expect("the post waited for the limiter's pause");
+        assert!(
+            matches!(
+                set,
+                Err(CheckRunError::Write(PullWriteError::Exhausted(Exhausted {
+                    attempts: 0,
+                    last: Failure::RateLimited { wait: Some(_) },
+                    ..
+                })))
+            ),
+            "{set:?}"
+        );
+        let requests = responder.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].method, "GET");
+    }
 }

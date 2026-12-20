@@ -196,7 +196,9 @@ impl ReviewWrites {
             author,
         };
         let submission = &submission;
-        self.grant().await;
+        self.limiter
+            .first_grant(self.rest.total(), "POST", &path)
+            .await?;
         let probe: Probe<'_> = Box::new(move || Box::pin(self.probe(token, submission)));
         // Every attempt is a content-creating request, so each takes a grant of its own.
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
@@ -222,7 +224,9 @@ impl ReviewWrites {
         let review = format!("{}/{review_id}", self.reviews_path(&pr));
         let path = format!("{review}/dismissals");
         let request = serde_json::json!({ "message": message, "event": "DISMISS" });
-        self.grant().await;
+        self.limiter
+            .first_grant(self.rest.total(), "PUT", &path)
+            .await?;
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         // Idempotent: dismissing a review leaves it dismissed however often it is repeated.
         let sent = self.rest.put_gated(&path, token, &request, gate).await;

@@ -5,12 +5,12 @@
 //! project's filer.
 //!
 //! [`KeeperFilers`] files as the keeper, in each project's tracked repository, through a
-//! [`KeeperClient`] built on the keeper's shared token client; the fake tracker is the other
-//! filer, for tests.
+//! [`KeeperClient`] built on the keeper's shared token client and kept between submits, so a rate
+//! limit's pause holds for the next one; the fake tracker is the other filer, for tests.
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::tracker::{Issue, Issues, Links, Login, SubItem, TrackerBase};
@@ -72,8 +72,10 @@ pub trait TicketFilers: Send + Sync {
     ) -> Result<Option<Arc<Self::Filer>>, <Self::Filer as TrackerBase>::Error>;
 }
 
-/// The keeper's filers: a [`KeeperClient`] per call, on the keeper's shared token client, for
-/// the project's tracked repository.
+/// The keeper's filers: one [`KeeperClient`] per project, on the keeper's shared token client, for
+/// the project's tracked repository. A project's client is kept for as long as its issue kinds
+/// stay the same, and the clones of these filers share it: its pause after a rate limit and its
+/// count of content requests hold across submits.
 #[derive(Debug, Clone)]
 pub struct KeeperFilers {
     keeper: Option<Keeper>,
@@ -81,6 +83,15 @@ pub struct KeeperFilers {
     retry: RetryPolicy,
     /// Each project's tracked repository, `owner/name`.
     repositories: BTreeMap<ProjectId, String>,
+    /// The client built last for each project.
+    kept: Arc<Mutex<BTreeMap<ProjectId, Kept>>>,
+}
+
+/// A project's client, and the kinds it was built with.
+#[derive(Debug)]
+struct Kept {
+    kinds: Kinds,
+    client: Arc<KeeperClient>,
 }
 
 /// The keeper's shared token client and identity.
@@ -108,6 +119,7 @@ impl KeeperFilers {
             api_base: api_base.into(),
             retry,
             repositories,
+            kept: Arc::default(),
         }
     }
 
@@ -128,6 +140,8 @@ impl KeeperFilers {
             bot,
             own_logins,
         });
+        // A client kept so far files as another keeper, if any.
+        self.kept = Arc::default();
         self
     }
 }
@@ -135,8 +149,9 @@ impl KeeperFilers {
 impl TicketFilers for KeeperFilers {
     type Filer = KeeperClient;
 
-    /// A new client for the project's repository, split at its first `/`; a repository with no
-    /// `/` is refused by the name check as [`KeeperError::Client`].
+    /// The project's kept client while `kinds` are the ones it was built with, and otherwise a new
+    /// one, kept in its place. The repository is split at its first `/`; one with no `/` is refused
+    /// by the name check as [`KeeperError::Client`], and nothing is kept.
     fn filer(
         &self,
         project: &ProjectId,
@@ -146,6 +161,13 @@ impl TicketFilers for KeeperFilers {
         else {
             return Ok(None);
         };
+        // A writer only replaces one entry, so a poisoned table is still consistent.
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(kept) = kept.get(project)
+            && kept.kinds == kinds
+        {
+            return Ok(Some(Arc::clone(&kept.client)));
+        }
         let (owner, repo) = repository.split_once('/').unwrap_or((repository, ""));
         let client = KeeperClient::with_tokens(
             owner,
@@ -157,8 +179,16 @@ impl TicketFilers for KeeperFilers {
             keeper.bot.clone(),
             keeper.own_logins.clone(),
         )?
-        .with_kinds(kinds)?;
-        Ok(Some(Arc::new(client)))
+        .with_kinds(kinds.clone())?;
+        let client = Arc::new(client);
+        kept.insert(
+            project.clone(),
+            Kept {
+                kinds,
+                client: Arc::clone(&client),
+            },
+        );
+        Ok(Some(client))
     }
 }
 

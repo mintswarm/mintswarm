@@ -119,7 +119,7 @@ use super::checks::{self, Facts, LinkedIssue, Reason, evaluate};
 use super::land::{
     HeadBranch, LandError, MergeTokens, Squashed, head_branch, settled, snapshot, squash,
 };
-use super::landing_success::{self, LandingCheck};
+use super::landing_success::{self, LandingCheck, OnWait};
 use super::pipeline_pull::is_pipeline_pull;
 use crate::tracker::CheckRunPosts;
 
@@ -144,6 +144,8 @@ pub struct Request<'a> {
     /// author with: only a pipeline pull request gets the success post and the loop bound, so
     /// with none nothing is posted and nothing bounded.
     pub bees: &'a [Login],
+    /// What is told of each wait before `mintswarm/landing` is set back.
+    pub on_wait: OnWait<'a>,
 }
 
 /// The capabilities the keeper's evaluation reads and writes through: [`merge`], and the repeated
@@ -943,6 +945,7 @@ where
         &fresh.pull.title,
         request.retry_delay,
         before,
+        request.on_wait,
     )
     .await?;
     *landing = check.map(LandingCheck::name);

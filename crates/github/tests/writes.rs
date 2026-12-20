@@ -339,6 +339,33 @@ async fn a_write_waits_for_the_limiter() {
     assert_eq!(edited, Ok(edited_comment()));
 }
 
+#[tokio::test]
+async fn a_long_pause_ends_the_next_write_unsent() {
+    let responder = Responder::start().await;
+    responder.reply_with(429, &[("retry-after", "600")], "{}");
+    let client = creating(&responder).with_retry(single_attempt());
+    let first = client.react_plus_one(&token(), COMMENT_ID).await;
+    assert!(
+        matches!(first, Err(WriteError::Exhausted(_))),
+        "the 429 ends the first write: {first:?}"
+    );
+    let second = tokio::time::timeout(Duration::from_secs(5), create(&client))
+        .await
+        .expect("the create waited for the limiter's pause");
+    assert!(
+        matches!(
+            &second,
+            Err(WriteError::Exhausted(Exhausted {
+                endpoint,
+                attempts: 0,
+                last: Failure::RateLimited { wait: Some(_) },
+            })) if endpoint == "POST /repos/mintswarm/mintswarm/issues"
+        ),
+        "{second:?}"
+    );
+    assert_eq!(responder.requests().len(), 1);
+}
+
 fn created_artifact() -> Artifact {
     Artifact {
         name: ARTIFACT_NAME.to_owned(),

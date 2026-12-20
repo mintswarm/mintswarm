@@ -4,9 +4,13 @@
 //! A merge that landed answers a repeated attempt with a refusal, so the PUT is sent again only
 //! after an attempt that was not carried out (see `retry.rs`). An attempt that may have been
 //! ends the call in [`MergeError::Exhausted`], and [`MergeError::may_have_landed`] says so: the
-//! caller reads the pull request back to learn whether it merged. GitHub's refusals come back
-//! as classes, never with GitHub's text: 409 is [`MergeError::HeadMoved`] and 405
-//! [`MergeError::NotMergeable`].
+//! caller reads the pull request back to learn whether it merged. A merge never waits out a
+//! rate limit's pause that another merge of the client caused: it ends unsent, as what it was
+//! judged on may change meanwhile, and [`MergeClient::pause_remaining`] tells a caller in advance.
+//! GitHub's refusals come back as classes, never with GitHub's text: 409 is
+//! [`MergeError::HeadMoved`] and 405 [`MergeError::NotMergeable`].
+
+use std::time::Duration;
 
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -92,11 +96,12 @@ pub struct MergeClient {
 
 impl MergeClient {
     /// A client for `owner/repo` on the API at `api_base` (normally
-    /// [`GITHUB_API`](crate::GITHUB_API)), retrying with the default [`RetryPolicy`].
+    /// [`GITHUB_API`](crate::GITHUB_API)), retrying with the default [`RetryPolicy`] and
+    /// pausing after a rate limit that names a wait.
     pub fn new(api_base: &str, owner: &str, repo: &str) -> Result<Self, ClientError> {
         check_names(owner, repo)?;
         Ok(Self {
-            rest: Rest::new(api_base, RetryPolicy::default())?,
+            rest: Rest::pausing(api_base, RetryPolicy::default())?,
             owner: owner.to_owned(),
             repo: repo.to_owned(),
         })
@@ -107,6 +112,12 @@ impl MergeClient {
     pub fn with_retry(mut self, policy: RetryPolicy) -> Self {
         self.rest = self.rest.with_policy(policy);
         self
+    }
+
+    /// What is left of the pause a rate limit's named wait started; zero when there is none. A
+    /// merge during it ends unsent.
+    pub fn pause_remaining(&self) -> Duration {
+        self.rest.pause_remaining()
     }
 
     /// The permissions a token for a merge asks for: [`Permissions::merge`].

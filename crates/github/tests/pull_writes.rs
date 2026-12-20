@@ -14,7 +14,8 @@ use mintswarm_domain::ids::PrNumber;
 use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
-    Clock, ContentLimiter, OpenedPull, PullWriteError, PullWrites, RetryPolicy, Token,
+    Clock, ContentLimiter, Exhausted, Failure, OpenedPull, PullWriteError, PullWrites, RetryPolicy,
+    Token,
 };
 use support::{Request, Responder};
 
@@ -227,4 +228,46 @@ async fn a_review_answer_of_another_shape_is_unexpected() {
             "{body}: {requested:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_long_pause_ends_the_next_writes_unsent() {
+    let responder = Responder::start().await;
+    let limiter = Arc::new(ContentLimiter::new(Clock::system()));
+    limiter.pause(Duration::from_secs(600));
+    let client = PullWrites::new(&responder.base, "acme", "widgets", limiter)
+        .unwrap()
+        .with_retry(two_attempts());
+    let token = token();
+    let sent = tokio::time::timeout(Duration::from_secs(5), async {
+        [
+            client
+                .open(&token, &head(), &base(), "a title", "a body", false)
+                .await
+                .map(|_| ()),
+            client
+                .add_labels(&token, PrNumber(42), &["mintswarm"])
+                .await,
+            client
+                .request_reviewers(&token, PrNumber(42), &reviewers())
+                .await
+                .map(|_| ()),
+        ]
+    })
+    .await
+    .expect("a write waited for the limiter's pause");
+    for result in sent {
+        assert!(
+            matches!(
+                result,
+                Err(PullWriteError::Exhausted(Exhausted {
+                    attempts: 0,
+                    last: Failure::RateLimited { wait: Some(_) },
+                    ..
+                }))
+            ),
+            "{result:?}"
+        );
+    }
+    assert!(responder.requests().is_empty());
 }

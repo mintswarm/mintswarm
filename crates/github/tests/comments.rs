@@ -621,3 +621,28 @@ async fn an_exact_keyed_probe_that_finds_only_the_key_line_sends_again() {
     assert_eq!(posts(&requests), 2);
     assert_eq!(requests.len(), 3);
 }
+
+#[tokio::test]
+async fn a_long_pause_ends_the_next_post_unsent() {
+    let responder = Responder::start().await;
+    let (client, limiter) = client(&responder, two_attempts());
+    limiter.pause(Duration::from_secs(600));
+    let posted = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.post_note(&token(), IssueNumber(7), KEY, &note()),
+    )
+    .await
+    .expect("the post waited for the limiter's pause");
+    assert!(
+        matches!(
+            posted,
+            Err(CommentError::Exhausted(Exhausted {
+                attempts: 0,
+                last: Failure::RateLimited { wait: Some(_) },
+                ..
+            }))
+        ),
+        "{posted:?}"
+    );
+    assert!(responder.requests().is_empty());
+}

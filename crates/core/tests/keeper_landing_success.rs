@@ -4,8 +4,12 @@
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
+use std::sync::Mutex;
+use std::time::Duration;
+
 use mintswarm_core::keeper::landing_success::{
-    Before, LandingCheck, before, is_keeper_landing, own_slug, post_success, restore,
+    Before, LandingCheck, OnWait, RestoreWait, before, is_keeper_landing, own_slug, post_success,
+    restore,
 };
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
@@ -187,7 +191,7 @@ async fn the_restore_sets_the_earlier_state_or_action_required() {
     ];
     for (earlier, expected) in cases {
         let fake = FakeTracker::new(keeper());
-        let landing = restore(&fake, &PrNumber(1), &head(), earlier).await;
+        let landing = restore(&fake, &PrNumber(1), &head(), earlier, OnWait(&|_| {})).await;
         assert_eq!(landing, LandingCheck::Restored(expected), "{earlier:?}");
         let posts = fake.posted_check_runs();
         assert_eq!(posts.len(), 1);
@@ -199,7 +203,14 @@ async fn the_restore_sets_the_earlier_state_or_action_required() {
 async fn the_restore_is_tried_once_more_and_reports_a_failure() {
     let fake = FakeTracker::new(keeper());
     fake.script_check_posts(vec![Some(false), None]);
-    let landing = restore(&fake, &PrNumber(1), &head(), Before::Absent).await;
+    let landing = restore(
+        &fake,
+        &PrNumber(1),
+        &head(),
+        Before::Absent,
+        OnWait(&|_| {}),
+    )
+    .await;
     assert_eq!(
         landing,
         LandingCheck::Restored(CheckRunState::ActionRequired)
@@ -208,7 +219,14 @@ async fn the_restore_is_tried_once_more_and_reports_a_failure() {
 
     let fake = FakeTracker::new(keeper());
     fake.script_check_posts(vec![Some(false), Some(false)]);
-    let landing = restore(&fake, &PrNumber(1), &head(), Before::Absent).await;
+    let landing = restore(
+        &fake,
+        &PrNumber(1),
+        &head(),
+        Before::Absent,
+        OnWait(&|_| {}),
+    )
+    .await;
     assert_eq!(landing, LandingCheck::RestoreFailed);
     assert_eq!(landing.name(), "restore_failed");
     assert!(fake.posted_check_runs().is_empty());
@@ -216,7 +234,66 @@ async fn the_restore_is_tried_once_more_and_reports_a_failure() {
     // Refused for good: one try only.
     let fake = FakeTracker::new(keeper());
     fake.script_check_posts(vec![Some(true), None]);
-    let landing = restore(&fake, &PrNumber(1), &head(), Before::Absent).await;
+    let landing = restore(
+        &fake,
+        &PrNumber(1),
+        &head(),
+        Before::Absent,
+        OnWait(&|_| {}),
+    )
+    .await;
     assert_eq!(landing, LandingCheck::RestoreFailed);
     assert!(fake.posted_check_runs().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_pause_fails_the_success_post_at_once_and_delays_the_restore() {
+    const PAUSE: Duration = Duration::from_secs(600);
+    let fake = FakeTracker::new(keeper());
+    fake.pause_check_posts(PAUSE);
+    let start = tokio::time::Instant::now();
+    let error = post_success(&fake, &head()).await.unwrap_err();
+    assert!(
+        matches!(error, FakeTrackerError::CheckPostPaused { .. }),
+        "{error:?}"
+    );
+    assert_eq!(start.elapsed(), Duration::ZERO);
+
+    // Nothing later sets the run back, so the restore waits the pause out, also when its first
+    // try failed another way.
+    for script in [vec![], vec![Some(false)]] {
+        let fake = FakeTracker::new(keeper());
+        fake.script_check_posts(script);
+        fake.pause_check_posts(PAUSE);
+        let start = tokio::time::Instant::now();
+        // Each wait told, with the time that had passed and the posts made by then.
+        let told = Mutex::new(Vec::new());
+        let on_wait = |wait: &RestoreWait| {
+            let posts = fake.posted_check_runs().len();
+            told.lock()
+                .unwrap()
+                .push((wait.clone(), start.elapsed(), posts));
+        };
+        let landing = restore(
+            &fake,
+            &PrNumber(1),
+            &head(),
+            Before::Absent,
+            OnWait(&on_wait),
+        )
+        .await;
+        assert_eq!(
+            landing,
+            LandingCheck::Restored(CheckRunState::ActionRequired)
+        );
+        assert!(start.elapsed() >= PAUSE);
+        let wait = RestoreWait {
+            pr: PrNumber(1),
+            head: head(),
+            wait: PAUSE,
+        };
+        assert_eq!(wait.line()["wait_secs"], 600);
+        assert_eq!(*told.lock().unwrap(), [(wait, Duration::ZERO, 0)]);
+        assert_eq!(fake.posted_check_runs().len(), 1);
+    }
 }
