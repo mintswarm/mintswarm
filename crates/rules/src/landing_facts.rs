@@ -19,7 +19,9 @@
 //!   merge triage kept as a review round by its `verdict`, `clean` as `pass` and `investigate` as
 //!   `changes_required`, with no findings counted;
 //! - the steers are the comments and reviews after the approval, or edited after it, by a person
-//!   or by the keeper with the steer marker on a line of its own, sorted by time, kind and URL;
+//!   or by the keeper with the steer marker on a line of its own, sorted by time, kind and URL,
+//!   each with its text, whether a trusted person gave it, and for an inline comment the place
+//!   and for a review the state;
 //! - the review requests are the requested reviewers who already gave an approving or
 //!   changes-requested review;
 //! - the approval binds the decision and kickoff-floor records and the assessment by sha256, the
@@ -42,7 +44,7 @@ use mintswarm_domain::records::{
     FloorRecord, Json, Steer, SteerKind, SteerVia,
 };
 use mintswarm_domain::time::parse_utc_seconds;
-use mintswarm_domain::tracker::skips_keeper_check;
+use mintswarm_domain::tracker::{Login, skips_keeper_check};
 
 use crate::binding::digest;
 use crate::exit::Unusable;
@@ -456,6 +458,9 @@ pub struct Inputs<'a> {
     pub keeper_apps: &'a [String],
     /// The check names the merge requires, from `tracker.actions.merge.required_checks`.
     pub required_checks: &'a [String],
+    /// The logins whose steers are trusted whatever their association with the repository, from
+    /// `tracker.ingest.trusted.authors`.
+    pub trusted_authors: &'a [Login],
 }
 
 /// Why [`assemble`] gave no record.
@@ -499,7 +504,7 @@ pub fn assemble(inputs: &Inputs<'_>) -> Result<FactsRecord, Refusal> {
             rounds::review_round(*number, round, &dir, inputs.head)
         })
         .collect::<Result<Vec<_>, Unusable>>()?;
-    let steers = collect_steers(responses, args, inputs.keeper)?;
+    let steers = collect_steers(responses, args, inputs.keeper, inputs.trusted_authors)?;
     let review_requests = collect_review_requests(responses)?;
     let approval = build_approval(inputs)?;
     Ok(FactsRecord {
@@ -745,11 +750,43 @@ fn kind_name(kind: SteerKind) -> &'static str {
     }
 }
 
+/// The `author_association` values of the people whose steers are trusted.
+const TRUSTED_ASSOCIATIONS: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
+
+/// Whether the steer `item` by `login` is a trusted person's: a login of `authors`, or an owner,
+/// a member or a collaborator of the repository.
+fn is_trusted(item: &Json, login: &str, authors: &[Login]) -> bool {
+    authors
+        .iter()
+        .any(|author| author.0.eq_ignore_ascii_case(login))
+        || as_str(get(item, "author_association"))
+            .is_some_and(|association| TRUSTED_ASSOCIATIONS.contains(&association))
+}
+
+/// The text of a steer, `null` and an absent body as the empty string.
+fn body_text(body: Option<&Json>) -> Result<String, Unusable> {
+    match body {
+        None | Some(Json::Null) => Ok(String::new()),
+        Some(Json::String(text)) => Ok(text.clone()),
+        Some(_) => Err(Unusable::new("an item body is not a string")),
+    }
+}
+
+/// The line an inline comment is on: `line`, or `original_line` when that is `null` or absent.
+fn line_of(item: &Json) -> Option<u64> {
+    let number = |key| match get(item, key) {
+        Some(Json::Int(line)) => u64::try_from(*line).ok(),
+        _ => None,
+    };
+    number("line").or_else(|| number("original_line"))
+}
+
 /// The steers given after the approval, sorted by time, kind and URL.
 fn collect_steers(
     responses: &Responses,
     args: &Args,
     keeper: Option<&str>,
+    authors: &[Login],
 ) -> Result<Vec<Steer>, Refusal> {
     let approved = args.approved_secs;
     let mut steers = Vec::new();
@@ -808,8 +845,21 @@ fn collect_steers(
             } else {
                 continue;
             };
+            let inline = |key| {
+                as_str(get(&item, key))
+                    .filter(|_| kind == SteerKind::ReviewComment)
+                    .map(str::to_owned)
+            };
             steers.push(Steer {
                 kind,
+                body: Some(body_text(get(&item, "body"))?),
+                trusted: via == SteerVia::Marker || is_trusted(&item, &login, authors),
+                path: inline("path"),
+                line: line_of(&item).filter(|_| kind == SteerKind::ReviewComment),
+                diff_hunk: inline("diff_hunk"),
+                state: as_str(get(&item, "state"))
+                    .filter(|_| kind == SteerKind::Review)
+                    .map(str::to_owned),
                 author: login,
                 time: as_str(stamp).unwrap_or_default().to_owned(),
                 edited_at,

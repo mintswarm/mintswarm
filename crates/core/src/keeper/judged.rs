@@ -8,16 +8,18 @@
 //!    the changed files, and checks the record against the pull request, the approved head and
 //!    the [`Policy`] ([`policy::check_record`]). When every changed path, on both sides of a
 //!    rename, lies in an experimental folder of the policy ([`policy::only_experimental`]), the
-//!    experimental exemption applies: the judgement and every floor rule but those on the checks,
-//!    the review, the steers and the review requests are ignored, and nothing else is.
+//!    experimental exemption applies: the judgement but its steer verdicts, and every floor rule
+//!    but those on the checks, the review, the steers and the review requests, are ignored, and
+//!    nothing else is.
 //! 2. It checks the changed files ([`policy::check_files`]): at least one, and a safe
 //!    verdict in the record on each protected one, on either side of a rename, in an
 //!    experimental folder too.
 //! 3. It runs [`land::check`], the land operation's pull, head, check, status and thread guards
 //!    with the answered threads counted as resolved, writing nothing, and with the judged steer
-//!    guard in place of the approval steer guard: no steer but the keeper's approval steer of
-//!    the head may be on the PR, since that steer is what it posts and any other is for the
-//!    maintainer.
+//!    guard in place of the approval steer guard: every steer on the PR but the keeper's approval
+//!    steer of the head, and every one on the issue since the plan's approval, must be in the
+//!    record with the text it has now, and none may withdraw the work. A steer the landing judge
+//!    did not read as it stands is for a person.
 //!
 //! Any refusal ends it with [`Outcome::Refused`], every refusal listed and nothing written; a
 //! dry run that passes ends with [`Outcome::Passed`] and nothing written. Otherwise it writes, in
@@ -25,7 +27,8 @@
 //! approving review at the head, citing the record ([`ReviewApprovals::approve`]), posts the
 //! approval steer naming the head, the policy and the record ([`Comments::post_comment`]), both
 //! naming the experimental exemption as their ground when it applied, and
-//! runs [`land::land`] unchanged, which finds that steer, mints the merge token, sets
+//! runs the land operation, which finds that steer, holds the live steers against the record again
+//! before the merge, mints the merge token, sets
 //! `mintswarm/landing` to `success` unless the keeper's own run is already `success` (as the
 //! session's judged verdict leaves it), and squash-merges, setting the check back if the merge
 //! lands nothing. The report carries the review and the steer whatever the merge's outcome: a
@@ -47,7 +50,7 @@ use mintswarm_github::STEER_MARKER;
 pub use policy::{Policy, PolicyError};
 
 use super::checks::Refusal;
-use super::checks::steers::APPROVAL_MARKER;
+use super::checks::steers::{APPROVAL_MARKER, JudgedSteers};
 use super::land::{self, LandError, LandTracker, MergeTokens, Mode, Outcome};
 use super::landing_success::OnWait;
 use super::threads::{Answered, Resolution, resolve_answered};
@@ -201,17 +204,22 @@ where
         &request.policy.experimental_folders,
         files.iter().flat_map(ChangedFile::paths),
     );
-    let (mut refusals, verdicts): (Vec<Refusal>, Vec<SafetyVerdict>) =
-        match policy::parse_record(&artifact.body) {
-            Ok(record) => (
-                policy::check_record(&record, &request.pr, request.sha, request.policy, exempt),
-                policy::usable_verdicts(&record).to_vec(),
-            ),
-            Err(refusal) => (vec![refusal], Vec::new()),
-        };
+    let record = policy::parse_record(&artifact.body);
+    let (mut refusals, verdicts): (Vec<Refusal>, Vec<SafetyVerdict>) = match &record {
+        Ok(record) => (
+            policy::check_record(record, &request.pr, request.sha, request.policy, exempt),
+            policy::usable_verdicts(record).to_vec(),
+        ),
+        Err(refusal) => (vec![refusal.clone()], Vec::new()),
+    };
+    let inputs = record.as_ref().ok().map(|record| &record.inputs);
+    let judged = JudgedSteers {
+        steers: inputs.map_or(&[], |inputs| inputs.steers.as_slice()),
+        approved_at: inputs.and_then(|inputs| inputs.approval.approved_at.as_deref()),
+    };
     refusals.extend(policy::check_files(&files, &verdicts, request.policy));
     let land_request = request.land();
-    let checked = land::check(tracker, &land_request).await?;
+    let checked = land::check(tracker, &land_request, &judged).await?;
     if let Outcome::Refused(found) = checked.outcome {
         refusals.extend(found);
     }
@@ -260,7 +268,7 @@ where
         .await
         .map_err(LandError::Tracker)?;
     report.approval = Some(Approval { review, steer });
-    let landed = land::land(tracker, tokens, &land_request).await?;
+    let landed = land::land_judged(tracker, tokens, &land_request, &judged).await?;
     report.resolved.extend(landed.resolved);
     report.skipped.extend(landed.skipped);
     report.outcome = landed.outcome;

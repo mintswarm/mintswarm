@@ -239,6 +239,7 @@ fn a_landing_decision_record_keeps_the_docstring_key_order() {
                 doubts: Vec::new(),
                 reasons: Vec::new(),
                 safety_verdicts: Vec::new(),
+                steer_verdicts: Vec::new(),
             },
         },
         would_be: Decision::Human,
@@ -260,6 +261,7 @@ fn a_landing_decision_record_keeps_the_docstring_key_order() {
                     sha256: None,
                 }],
             },
+            steers: Vec::new(),
         },
         agents: LandingAgents {
             implement: agent("opus"),

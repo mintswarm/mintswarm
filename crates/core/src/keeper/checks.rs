@@ -202,8 +202,9 @@ pub enum Reason {
     SourceNotBefore,
     /// A steer is on a glossary PR, which takes it out of the glossary workflow.
     SteerOnGlossaryPr,
-    /// A steer other than the keeper's approval steer of the head is on a PR the keeper would
-    /// approve in the maintainer's place.
+    /// A steer on a pull request the keeper would approve in the maintainer's place, or on its
+    /// issue, is not settled: the landing judge gave it no followed verdict or did not read it as
+    /// it stands, or it withdraws the work.
     SteerOnJudgedPr,
     /// A judged landing's record does not read as a landing decision record, or names another
     /// tool or version.
@@ -297,7 +298,7 @@ impl Reason {
                 "the glossary pull request's source was not written before it"
             }
             Reason::SteerOnGlossaryPr => "a steer is on the glossary pull request",
-            Reason::SteerOnJudgedPr => "a steer is on the pull request",
+            Reason::SteerOnJudgedPr => "a steer on the pull request or its issue is not settled",
             Reason::RecordTool => "the landing decision record does not read as one",
             Reason::RecordHead => "the landing decision record judged another pull request or head",
             Reason::FloorFailed => "the landing floor is not usable",

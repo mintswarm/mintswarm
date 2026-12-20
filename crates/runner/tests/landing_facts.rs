@@ -446,6 +446,68 @@ fn a_full_run_writes_the_facts_and_exits_0() {
 }
 
 #[test]
+fn the_steers_carry_their_text_and_place_and_the_configs_trust() {
+    let fixture = Fixture::new();
+    // dave's inline comment 4001 sits on a place; alice's comment 2001 is an outsider's
+    fixture.save_pages(&fixture.responses(), |text| {
+        let mut page: Value = serde_json::from_str(text).expect("a page");
+        for item in page.as_array_mut().into_iter().flatten() {
+            let url = item["html_url"].as_str().unwrap_or_default().to_owned();
+            if url.ends_with("#discussion_r4001") {
+                item["path"] = json!("a.txt");
+                item["line"] = Value::Null;
+                item["original_line"] = json!(3);
+                item["diff_hunk"] = json!("@@ -1 +1 @@");
+                item["author_association"] = json!("MEMBER");
+            } else if url.contains('#') {
+                item["author_association"] = json!("NONE");
+            }
+        }
+        page.to_string()
+    });
+    let run = || {
+        let facts = fixture.facts(&fixture.args(&[], &[]));
+        assert_eq!(facts.steers.len(), 9);
+        move |anchor: &str| {
+            let end = format!("#{anchor}");
+            let found = facts.steers.iter().find(|steer| steer.url.ends_with(&end));
+            found.expect("the steer").clone()
+        }
+    };
+    let steer = run();
+    let inline = steer("discussion_r4001");
+    assert_eq!(
+        (inline.path.as_deref(), inline.line, inline.trusted),
+        (Some("a.txt"), Some(3), true)
+    );
+    assert_eq!(inline.diff_hunk.as_deref(), Some("@@ -1 +1 @@"));
+    assert!(inline.body.is_some());
+    let review = steer("pullrequestreview-3001");
+    assert!(review.state.is_some() && review.body.is_some());
+    assert!(steer("issuecomment-1101").trusted, "the keeper's marker");
+    assert!(!steer("issuecomment-2001").trusted);
+
+    // a login the base config's intake trust lists is trusted, whatever its case
+    let config = fixture.path().join(".mintswarm/config.yaml");
+    let text = CONFIG.replace(
+        "tracker:\n",
+        "tracker:\n  ingest:\n    trusted: { labels: [mintswarm], authors: [Alice] }\n",
+    );
+    fs::write(&config, text).expect("the config");
+    let git = |args: &[&str]| git_in(fixture.path(), fixture.home.path(), args);
+    git(&["checkout", "-q", "--detach", &fixture.base]);
+    git(&["commit", "-q", "-m", "trust", ".mintswarm/config.yaml"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-q", "--detach", &fixture.head]);
+    let facts = fixture.facts(&fixture.args(&[("--base", some(base))], &[]));
+    let found = facts
+        .steers
+        .iter()
+        .find(|s| s.url.ends_with("#issuecomment-2001"));
+    assert!(found.expect("the steer").trusted);
+}
+
+#[test]
 fn the_approval_variants_exit_0() {
     let fixture = Fixture::new();
     let facts = fixture.facts(&fixture.args(

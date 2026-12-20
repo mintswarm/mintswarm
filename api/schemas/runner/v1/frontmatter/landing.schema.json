@@ -287,6 +287,35 @@
         "failed"
       ],
       "type": "string"
+    },
+    "steer_verdicts": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "evidence": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "result": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "steer": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "evidence",
+          "result",
+          "steer"
+        ],
+        "type": "object"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
     }
   },
   "required": [

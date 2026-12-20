@@ -5,11 +5,11 @@
 //! `judged_decision` takes `min_confidence` as a `u64`, so the non-integer and boolean thresholds
 //! `judgement.py` refuses at run time cannot be written; only out-of-range values are tested.
 
-use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::records::{Band, Decision, Doubt, LayerStatus, Verdict};
+use mintswarm_domain::{ArtefactKind, SteerResult};
 use mintswarm_rules::landing_judgement::{
     AUTHORITY_TRIGGERS, HARD_TRIGGERS, LandingJudgement, NOUN, RULES, STAGE, judged_decision,
-    judgement,
+    judgement, steer_verdicts,
 };
 
 /// A doubt as the envelope writes it.
@@ -93,6 +93,32 @@ fn landing_sets() {
     let layer = judge(&landing(0, "blocked", &["outside-footprint"], false));
     assert_usable(&layer, 0, Band::Blocked);
     assert_eq!(layer.hard_triggers, vec!["outside-footprint".to_owned()]);
+}
+
+#[test]
+fn steer_verdicts_read_whenever_the_frontmatter_does() {
+    let entry = "steer_verdicts: [{steer: \"https://x/1\", result: not_followed, evidence: No.}]\n";
+    let with = |text: &str| text.replacen("---\n# Landing", &format!("{entry}---\n# Landing"), 1);
+    let usable = with(&landing(96, "safe", &[], false));
+    let unusable = with(&landing(96, "blocked", &[], false));
+    assert_eq!(judge(&unusable).status, LayerStatus::Unusable);
+    for text in [usable.as_str(), unusable.as_str()] {
+        let verdicts = steer_verdicts(text.as_bytes());
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].steer, "https://x/1");
+        assert_eq!(verdicts[0].result, SteerResult::NotFollowed);
+    }
+    let unread = usable.replace("not_followed", "unfollowed");
+    let assessment = usable.replace("artefact: landing", "artefact: assessment");
+    for text in [
+        unread.as_str(),
+        assessment.as_str(),
+        landing(96, "safe", &[], false).as_str(),
+        "no frontmatter",
+    ] {
+        assert_eq!(steer_verdicts(text.as_bytes()), []);
+    }
+    assert_eq!(steer_verdicts(&[0xff]), []);
 }
 
 #[test]
