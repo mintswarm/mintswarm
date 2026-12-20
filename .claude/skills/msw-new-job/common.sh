@@ -487,7 +487,7 @@ msw_land() {
 
 # msw_land_artefacts JOB: sets the array msw_artefacts to `--address-artefact N` and
 # `--review-artefact N` for the number of each address and review binding line of JOB's
-# address-bindings and review-bindings, in that order, for tool land.
+# address-bindings and review-bindings, in that order, for tool land and tool settle-threads.
 msw_land_artefacts() {
     local job="$1" kind line number
     msw_artefacts=()
@@ -675,15 +675,44 @@ msw_save_document() {
 # MSW_CHECK_TEXT_MAX: the most characters GitHub takes in a check run's text.
 MSW_CHECK_TEXT_MAX=65535
 
-# msw_check_render TEMPLATE ARGS...: the check template TEMPLATE (a file name under
-# pipelines/templates/checks/) rendered with `tool template render --strict` and ARGS, its
-# `--with` bindings, from this checkout's definitions; the text goes to stdout.
-msw_check_render() {
+# msw_template_render PATH ARGS...: the template PATH (under pipelines/templates/) rendered with `tool
+# template render --strict` and ARGS, its `--with` bindings, from this checkout's definitions; the
+# text goes to stdout.
+msw_template_render() {
     local template="$1"
     shift
     msw_setup
     (cd "$MSW_ROOT" && msw_tool --head "origin/$MSW_WORK_BRANCH" template render --definitions "$MSW_ROOT/.mintswarm" \
-        --template "pipelines/templates/checks/$template" "$@" --strict)
+        --template "pipelines/templates/$template" "$@" --strict)
+}
+
+# msw_check_render TEMPLATE ARGS...: msw_template_render of the check template TEMPLATE, a file name
+# under pipelines/templates/checks/.
+msw_check_render() {
+    local template="$1"
+    shift
+    msw_template_render "checks/$template" "$@"
+}
+
+# msw_render_package KIND DATA BINDING...: the approval package of KIND (plan, design or
+# decomposition) on stdout: the marker, the digest line of the first BINDING, which is the binding
+# line of the artefact to approve, and the binding list of them all, then a blank line and
+# pipelines/templates/packages/KIND.md rendered over the JSON file DATA, bound as `package`. The
+# plane reads the lines above the blank one, so code writes them and no template can change them.
+# Returns non-zero, with nothing printed, when a binding line does not have four fields or the
+# render fails.
+msw_render_package() {
+    local kind="$1" data="$2" sha list text
+    shift 2
+    if [ "$#" -eq 0 ] || ! list="$(msw_binding_list "$@")"; then
+        printf 'a binding line of the %s package does not have four fields\n' "$kind" >&2
+        return 1
+    fi
+    sha="$(printf '%s\n' "$1" | awk '{ print $2 }')"
+    text="$(msw_template_render "packages/$kind.md" --with "package=$data")" || return 1
+    printf '<!-- mintswarm: %s approval package -->\n' "$kind"
+    printf '%s%s sha256: %s\n' "$(printf '%s' "${kind:0:1}" | tr '[:lower:]' '[:upper:]')" "${kind:1}" "$sha"
+    printf '%s\n\n%s\n' "$list" "$text"
 }
 
 # msw_check_run PR NAME STATE SHA ID URL ANNOTATIONS TEXT TITLE SUMMARY [NAME=FILE]...: sets the

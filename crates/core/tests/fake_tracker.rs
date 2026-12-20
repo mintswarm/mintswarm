@@ -686,6 +686,7 @@ async fn seeded_pr_reads_come_back() {
         resolved: false,
         first_author: None,
         first_body: None,
+        later_authors: Vec::new(),
     }];
     let requested = RequestedReviewers {
         users: vec![Login("maintainer".into())],

@@ -6,11 +6,11 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::watchdog::{Cleanup, Watchdog};
-use super::{PgHarnessError, Started};
+use super::{PgHarnessError, Started, command};
 
 /// The label every harness container carries, so that leaked ones can be found.
 const LABEL: &str = "mintswarm.pg-tests=1";
@@ -31,59 +31,57 @@ pub(crate) struct Container {
 
 impl Container {
     /// Returns [`PgHarnessError::ContainerExited`] with the container's logs once it is no
-    /// longer running. Only whether `ps` prints anything is looked at.
-    pub(crate) fn ensure_running(&self) -> Result<(), PgHarnessError> {
+    /// longer running. Only whether `ps` prints anything is looked at. `ps` and `logs` each get
+    /// `limit`.
+    pub(crate) fn ensure_running(&self, limit: Duration) -> Result<(), PgHarnessError> {
         let filter = format!("id={}", self.id);
         let ps = checked(
-            &self.runtime,
-            command(&self.runtime).args(["ps", "-q", "--filter", &filter]),
+            "ps",
+            Command::new(&self.runtime).args(["ps", "-q", "--filter", &filter]),
+            limit,
         )?;
         if !ps.stdout.iter().all(u8::is_ascii_whitespace) {
             return Ok(());
         }
-        let logs = command(&self.runtime)
-            .args(["logs", &self.name])
-            .output()
-            .map(|logs| combined(&logs))
-            .unwrap_or_default();
-        Err(PgHarnessError::ContainerExited { logs })
+        Err(PgHarnessError::ContainerExited {
+            logs: self.logs(limit),
+        })
+    }
+
+    /// What the container wrote, or why its logs could not be read.
+    fn logs(&self, limit: Duration) -> String {
+        match output(
+            "logs",
+            Command::new(&self.runtime).args(["logs", &self.name]),
+            limit,
+        ) {
+            Ok(logs) => combined(&logs),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    /// The loopback port the runtime assigned to the server.
+    fn port(&self, limit: Duration) -> Result<u16, PgHarnessError> {
+        let port = checked(
+            "port",
+            Command::new(&self.runtime).args(["port", &self.name, "5432/tcp"]),
+            limit,
+        )?;
+        parse_port(&String::from_utf8_lossy(&port.stdout))
+            .ok_or_else(|| failed(&self.runtime, &port))
     }
 }
 
-/// Starts a container of `image` with `runtime`.
-pub(crate) fn start(runtime: &Path, image: &str) -> Result<Started, PgHarnessError> {
-    let inspect = command(runtime)
-        .args(["image", "inspect", image])
-        .output()
-        .map_err(|source| spawn_error(runtime, source))?;
-    if !inspect.status.success() {
-        return Err(PgHarnessError::ImageMissing {
-            image: image.to_owned(),
-            output: combined(&inspect),
-        });
-    }
-
-    let name = container_name();
+/// Starts a container of `image` with `runtime`, giving each of the runtime's commands `limit`.
+pub(crate) fn start(
+    runtime: &Path,
+    image: &str,
+    limit: Duration,
+) -> Result<Started, PgHarnessError> {
+    check_image(runtime, image, limit)?;
     let password = password()?;
-    // Started and armed with the name first, so that a container is never left without one.
-    let mut watchdog = Watchdog::spawn(Cleanup::Container {
-        runtime: runtime.to_owned(),
-    })?;
-    watchdog.arm(&name)?;
-    let run = checked(
-        runtime,
-        command(runtime)
-            .args(run_args(image, &name))
-            .env(PASSWORD_VAR, &password),
-    )?;
-    let id = String::from_utf8_lossy(&run.stdout).trim().to_owned();
-    if id.is_empty() || id.contains(char::is_whitespace) {
-        return Err(failed(runtime, &run));
-    }
-
-    let port = checked(runtime, command(runtime).args(["port", &name, "5432/tcp"]))?;
-    let port =
-        parse_port(&String::from_utf8_lossy(&port.stdout)).ok_or_else(|| failed(runtime, &port))?;
+    let (container, watchdog) = launch(runtime, image, &password, limit)?;
+    let port = container.port(limit)?;
 
     let mut config = tokio_postgres::Config::new();
     config
@@ -96,13 +94,57 @@ pub(crate) fn start(runtime: &Path, image: &str) -> Result<Started, PgHarnessErr
         config,
         dir: None,
         server: None,
-        container: Some(Container {
-            runtime: runtime.to_owned(),
-            name,
-            id,
-        }),
+        container: Some(container),
         watchdog,
     })
+}
+
+/// Returns [`PgHarnessError::ImageMissing`] unless `runtime` holds `image`.
+fn check_image(runtime: &Path, image: &str, limit: Duration) -> Result<(), PgHarnessError> {
+    let inspect = output(
+        "image inspect",
+        Command::new(runtime).args(["image", "inspect", image]),
+        limit,
+    )?;
+    if inspect.status.success() {
+        return Ok(());
+    }
+    Err(PgHarnessError::ImageMissing {
+        image: image.to_owned(),
+        output: combined(&inspect),
+    })
+}
+
+/// Runs a container of `image`, with the watchdog that removes it.
+fn launch(
+    runtime: &Path,
+    image: &str,
+    password: &str,
+    limit: Duration,
+) -> Result<(Container, Watchdog), PgHarnessError> {
+    let name = container_name();
+    // Started and armed with the name first, so that a container is never left without one.
+    let mut watchdog = Watchdog::spawn(Cleanup::Container {
+        runtime: runtime.to_owned(),
+    })?;
+    watchdog.arm(&name)?;
+    let run = checked(
+        "run",
+        Command::new(runtime)
+            .args(run_args(image, &name))
+            .env(PASSWORD_VAR, password),
+        limit,
+    )?;
+    let id = String::from_utf8_lossy(&run.stdout).trim().to_owned();
+    if id.is_empty() || id.contains(char::is_whitespace) {
+        return Err(failed(runtime, &run));
+    }
+    let container = Container {
+        runtime: runtime.to_owned(),
+        name,
+        id,
+    };
+    Ok((container, watchdog))
 }
 
 /// The arguments of `<runtime> run`: detached, named, never pulled, data on a tmpfs, the
@@ -163,22 +205,30 @@ fn parse_port(text: &str) -> Option<u16> {
         .find_map(|line| line.trim().strip_prefix("127.0.0.1:")?.parse().ok())
 }
 
-/// The runtime with its standard input closed.
-fn command(runtime: &Path) -> Command {
-    let mut command = Command::new(runtime);
-    command.stdin(Stdio::null());
-    command
+/// Runs `command`, a runtime's `subcommand`, and returns its output. At the limit the error names
+/// `<runtime> <subcommand>`.
+fn output(
+    subcommand: &str,
+    command: &mut Command,
+    limit: Duration,
+) -> Result<Output, PgHarnessError> {
+    let runtime = Path::new(command.get_program());
+    let runtime = runtime.file_name().unwrap_or(runtime.as_os_str());
+    let step = format!("{} {subcommand}", runtime.display());
+    command::output(&step, command, limit)
 }
 
-/// Runs `command` and returns its output when it succeeds.
-fn checked(runtime: &Path, command: &mut Command) -> Result<Output, PgHarnessError> {
-    let output = command
-        .output()
-        .map_err(|source| spawn_error(runtime, source))?;
+/// Runs `command` as [`output`] does and returns its output when it succeeds.
+fn checked(
+    subcommand: &str,
+    command: &mut Command,
+    limit: Duration,
+) -> Result<Output, PgHarnessError> {
+    let output = output(subcommand, command, limit)?;
     if output.status.success() {
         Ok(output)
     } else {
-        Err(failed(runtime, &output))
+        Err(failed(Path::new(command.get_program()), &output))
     }
 }
 
@@ -197,16 +247,64 @@ fn failed(runtime: &Path, output: &Output) -> PgHarnessError {
     }
 }
 
-fn spawn_error(runtime: &Path, source: std::io::Error) -> PgHarnessError {
-    PgHarnessError::Spawn {
-        program: runtime.display().to_string(),
-        source,
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
+
+    /// A runtime that never answers, except to `rm`: it records that call beside itself and
+    /// prints the container's name, as `docker` does.
+    const SILENT_RUNTIME: &str = r#"case $1 in
+rm) echo "$@" >>"$0.calls"; echo "$3" ;;
+*) exec sleep 60 ;;
+esac"#;
+    const SHORT: Duration = Duration::from_millis(200);
+
+    /// The step `result` gave up on.
+    fn gave_up_on<T: std::fmt::Debug>(result: Result<T, PgHarnessError>) -> String {
+        match result {
+            Err(PgHarnessError::TimedOut { step, .. }) => step,
+            other => panic!("not timed out: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_silent_runtime_command_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let container = Container {
+            runtime: command::fake(dir.path(), "docker", SILENT_RUNTIME),
+            name: "msw-pg-1-2".to_owned(),
+            id: "1".to_owned(),
+        };
+        let inspect = check_image(&container.runtime, "postgres:17", SHORT);
+        assert_eq!(gave_up_on(inspect), "docker image inspect");
+        assert_eq!(gave_up_on(container.port(SHORT)), "docker port");
+        assert_eq!(gave_up_on(container.ensure_running(SHORT)), "docker ps");
+        assert_eq!(
+            container.logs(SHORT),
+            "gave up after 200ms waiting for docker logs"
+        );
+    }
+
+    #[test]
+    fn the_container_of_a_killed_run_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = command::fake(dir.path(), "docker", SILENT_RUNTIME);
+        let run = launch(&runtime, "postgres:17", "secret", SHORT);
+        assert_eq!(gave_up_on(run), "docker run");
+
+        let calls = dir.path().join("docker.calls");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+            if calls.starts_with("rm -f msw-pg-") && calls.ends_with('\n') {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no removal in: {calls:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn run_never_pulls() {

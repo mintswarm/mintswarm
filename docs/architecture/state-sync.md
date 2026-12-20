@@ -73,6 +73,7 @@ Every write goes as the keeper App, through a tracker client built per project o
 
 - **Evaluation lines.** Each evaluation is one JSON line on `serve`'s stderr: `evaluator` (`state_sync`), `issue`, `cause`, `causes`, `fan_out`, `fan_out_after` (the fan-out after a close or reopen: `done`, `failed` or null), `value_before`, `value_after`, `wrote` (`value`, `status` and `issue_state`), `status_before`, `status_after`, `issue_state` (`closed`, `reopened` or null), `children` (`{open, completed}`, or null without children facts), `reported`, `repeat` and `outcome` (`written`, `unchanged`, `skipped`, `deferred` or `failed`), with a `detail` on a skip, deferral or failure.
 - **`state_sync` lines.** `serve` reports each project's state-sync as one JSON line: `{"at":"…","project":"…","state_sync":"loaded"}` once it loads, and `off`, `skipped_poster_off` (no bee config loaded, so the keeper's skipped poster posts nothing), `hand_off_failed` or `sweep_failed` with an `error`.
+- **Other warnings** of these jobs, such as a sweep's checkpoint that cannot be stored, are lines of [the plane's log](metrics.md#the-planes-log).
 
 ## Planned
 

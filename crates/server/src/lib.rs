@@ -27,8 +27,11 @@
 //! setup landing` subcommand does. [`cla`] moves the plane's CLA records between its database and the files
 //! `tool cla check` reads and prints, which the `cla rows`, `cla record` and `cla mark-evidence`
 //! subcommands do. [`tool`] runs the plane's jobs and built-ins for one subject, as the keeper
-//! where they write: `tool file-tickets` files an approved decomposition's children, and `tool
-//! land`, through [`land`], lands a pull request through the keeper's land operation.
+//! where they write: `tool file-tickets` files an approved decomposition's children, `tool
+//! land`, through [`land`], lands a pull request through the keeper's land operation, `tool
+//! close-issue` closes an issue a merged pull request delivered or another issue replaced, and
+//! `tool settle-threads` resolves a pull request's settled review threads before approval is asked.
+//! Every subcommand writes the warnings raised while it runs to stderr, through [`process_log`].
 
 pub mod assign;
 pub mod check;
@@ -39,6 +42,7 @@ pub mod control_api;
 pub mod label;
 pub mod land;
 pub mod pr;
+pub mod process_log;
 pub mod reclassify;
 pub mod request_review;
 pub mod review;

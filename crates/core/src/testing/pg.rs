@@ -14,6 +14,9 @@
 //! [`migrated_database`] creates a database and applies a migration tree to it through
 //! [`migrations::apply`](crate::migrations::apply), the path production uses.
 //!
+//! Every wait a test can meet here has a limit: each program the harness runs, each connection
+//! and each statement. At the limit the error names the step that was waited for.
+//!
 //! When the test process ends, normally or killed, a watchdog child stops the server and
 //! deletes its directory, or removes the container.
 //!
@@ -32,11 +35,13 @@
 //! ```
 
 mod binaries;
+mod command;
 mod container;
 mod discovery;
 mod error;
 mod watchdog;
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,6 +59,12 @@ use container::Container;
 use discovery::Environment;
 use watchdog::Watchdog;
 
+/// How long one step may take: a program the harness runs, a connection, the creation of a
+/// database or its migration. A whole test took at most 29.5 s under heavy load, so a step that
+/// takes twice that is not merely slow.
+const STEP_LIMIT: Duration = Duration::from_secs(60);
+/// How long one attempt to reach a started instance may take before the next is made.
+const ATTEMPT_LIMIT: Duration = Duration::from_secs(10);
 /// How long the harness waits for a started instance to accept connections.
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long it waits between connection attempts.
@@ -135,14 +146,20 @@ pub async fn database() -> Result<TestDatabase, PgHarnessError> {
         std::process::id(),
         NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
     );
-    let client = connect(&instance.config).await?;
-    client
-        .batch_execute(&format!("CREATE DATABASE \"{name}\""))
-        .await
-        .map_err(|source| PgHarnessError::Connect { source })?;
+    let connection = connect(&instance.config);
+    let client = within("a connection to the instance", STEP_LIMIT, connection).await??;
+    create(&client, &name, STEP_LIMIT).await?;
     let mut config = instance.config.clone();
     config.dbname(&name);
     Ok(TestDatabase { name, config })
+}
+
+/// Creates the database `name`.
+async fn create(client: &Client, name: &str, limit: Duration) -> Result<(), PgHarnessError> {
+    let statement = format!("CREATE DATABASE \"{name}\"");
+    within("CREATE DATABASE", limit, client.batch_execute(&statement))
+        .await?
+        .map_err(|source| PgHarnessError::Connect { source })
 }
 
 /// Creates a new database as [`database`] does and applies `tree`, given as `(path relative to
@@ -151,10 +168,19 @@ pub async fn migrated_database(
     tree: &[(&str, &[u8])],
 ) -> Result<(TestDatabase, Outcome), PgHarnessError> {
     let db = database().await?;
-    let outcome = migrations::apply(db.config(), tree)
-        .await
-        .map_err(|source| PgHarnessError::Migrate { source })?;
+    let outcome = migrate(db.config(), tree, STEP_LIMIT).await?;
     Ok((db, outcome))
+}
+
+/// Applies `tree` to the database of `config`.
+async fn migrate(
+    config: &Config,
+    tree: &[(&str, &[u8])],
+    limit: Duration,
+) -> Result<Outcome, PgHarnessError> {
+    within("the migrations", limit, migrations::apply(config, tree))
+        .await?
+        .map_err(|source| PgHarnessError::Migrate { source })
 }
 
 /// The process's instance, started on the first call and ready for connections.
@@ -166,8 +192,8 @@ async fn start() -> Result<Instance, PgHarnessError> {
     let (backend, started) = tokio::task::spawn_blocking(|| {
         let backend = discovery::discover(&Environment::from_process())?;
         let started = match &backend {
-            Backend::Binaries { bindir } => binaries::start(bindir)?,
-            Backend::Container { runtime, image } => container::start(runtime, image)?,
+            Backend::Binaries { bindir } => binaries::start(bindir, STEP_LIMIT)?,
+            Backend::Container { runtime, image } => container::start(runtime, image, STEP_LIMIT)?,
         };
         Ok::<_, PgHarnessError>((backend, started))
     })
@@ -180,7 +206,15 @@ async fn start() -> Result<Instance, PgHarnessError> {
         container,
         watchdog,
     } = started;
-    wait_ready(&config, dir.as_deref(), server.as_mut(), container.as_ref()).await?;
+    wait_ready(
+        &config,
+        dir.as_deref(),
+        server.as_mut(),
+        container.as_ref(),
+        ATTEMPT_LIMIT,
+        READY_TIMEOUT,
+    )
+    .await?;
     Ok(Instance {
         backend,
         config,
@@ -191,21 +225,28 @@ async fn start() -> Result<Instance, PgHarnessError> {
     })
 }
 
-/// Connects and runs `SELECT 1` until it succeeds, the server or container exits, or the time
-/// is up.
+/// Connects and runs `SELECT 1` until it succeeds, the server or container exits, or `total` is
+/// up. One attempt may take `attempt`; `total` is looked at between attempts.
 async fn wait_ready(
     config: &Config,
     dir: Option<&Path>,
     mut server: Option<&mut Child>,
     container: Option<&Container>,
+    attempt: Duration,
+    total: Duration,
 ) -> Result<(), PgHarnessError> {
     let begun = Instant::now();
     loop {
-        if let Ok(client) = connect(config).await
-            && client.simple_query("SELECT 1").await.is_ok()
-        {
+        let ready = within("a connection and SELECT 1", attempt, async {
+            let client = connect(config).await?;
+            client
+                .simple_query("SELECT 1")
+                .await
+                .map_err(|source| PgHarnessError::Connect { source })
+        });
+        let Err(last) = ready.await.flatten() else {
             return Ok(());
-        }
+        };
         if let Some(server) = server.as_deref_mut()
             && let Some(status) = server.try_wait()?
         {
@@ -217,17 +258,32 @@ async fn wait_ready(
             });
         }
         if let Some(container) = container.cloned() {
-            tokio::task::spawn_blocking(move || container.ensure_running())
+            tokio::task::spawn_blocking(move || container.ensure_running(STEP_LIMIT))
                 .await
                 .map_err(|_| unfinished("the container check did not complete"))??;
         }
-        if begun.elapsed() >= READY_TIMEOUT {
+        if begun.elapsed() >= total {
             return Err(PgHarnessError::NotReady {
                 waited: begun.elapsed(),
+                source: Box::new(last),
             });
         }
         tokio::time::sleep(READY_INTERVAL).await;
     }
+}
+
+/// Waits for `wait` for at most `limit`; at the limit the error names `step`.
+async fn within<T>(
+    step: &str,
+    limit: Duration,
+    wait: impl Future<Output = T>,
+) -> Result<T, PgHarnessError> {
+    tokio::time::timeout(limit, wait)
+        .await
+        .map_err(|_| PgHarnessError::TimedOut {
+            step: step.to_owned(),
+            waited: limit,
+        })
 }
 
 /// The error for a blocking task that did not run to its end.
@@ -248,4 +304,68 @@ async fn connect(config: &Config) -> Result<Client, PgHarnessError> {
         let _ = connection.await;
     });
     Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// `AuthenticationOk` and `ReadyForQuery`: all a client needs to count as connected.
+    const GREETING: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
+    const SHORT: Duration = Duration::from_millis(200);
+
+    /// The settings for a server that accepts every connection, sends `greeting` and then never
+    /// answers.
+    async fn silent_server(greeting: &'static [u8]) -> Config {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.write_all(greeting).await.unwrap();
+                held.push(socket);
+            }
+        });
+        let mut config = Config::new();
+        config.host("127.0.0.1").port(port).user("postgres");
+        config
+    }
+
+    #[track_caller]
+    fn assert_gave_up_on(err: &PgHarnessError, expected: &str) {
+        assert!(
+            matches!(err, PgHarnessError::TimedOut { step, .. } if step == expected),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_is_never_ready() {
+        for greeting in [b"", GREETING] {
+            let config = silent_server(greeting).await;
+            let err = wait_ready(&config, None, None, None, SHORT, SHORT * 2)
+                .await
+                .unwrap_err();
+            let PgHarnessError::NotReady { source, .. } = err else {
+                panic!("not a readiness error: {err:?}");
+            };
+            assert_gave_up_on(&source, "a connection and SELECT 1");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_step_a_silent_server_holds_up_is_named() {
+        let config = silent_server(GREETING).await;
+        let client = connect(&config).await.unwrap();
+        let err = create(&client, "never", SHORT).await.unwrap_err();
+        assert_gave_up_on(&err, "CREATE DATABASE");
+        let err = migrate(&config, migrations::embedded(), SHORT)
+            .await
+            .unwrap_err();
+        assert_gave_up_on(&err, "the migrations");
+    }
 }

@@ -1,14 +1,16 @@
 //! The plan-approval bodies: the confinement of model text by `span` (`check_span`), the TL;DR
 //! check, and the TL;DR comment, shadow record and approval package of session jobs, against the
 //! bodies the session posted (`tests/fixtures/plan_session.jsonl`), and the readers of a package's
-//! links and `judged_decision`. The session plans are held in the frontmatter form, so a
+//! links and `judged_decision`, also on a package of the session's template. The session plans are held in the frontmatter form, so a
 //! package's `Plan sha256:` line names their digest, not the one the session posted.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::records::{Decision, DecisionRecord, FloorRecord, LayerStatus, Mode};
+use mintswarm_rules::command::bindings;
 use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::plan_floor::footprint;
 use mintswarm_rules::render::approval::{
@@ -594,4 +596,37 @@ fn a_not_run_judgement_renders_no_assessment_link() {
     let record = dangerously_auto_record();
     let body = comment(&record, REPO, &[], &[]);
     assert!(!body.contains("/artifacts/"), "{body}");
+}
+
+/// The plan package in `tests/fixtures/packages/plan.md`, which the session's scripts render from the
+/// template `.mintswarm/pipelines/templates/packages/plan.md`: the plane's readers find their lines
+/// in it. The skills self-test holds a fresh render to the same lines.
+#[test]
+fn the_readers_take_the_templated_package() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packages/plan.md");
+    let package = fs::read_to_string(path).expect("the fixture");
+    let digest = package
+        .lines()
+        .nth(1)
+        .and_then(|line| line.strip_prefix("Plan sha256: "))
+        .expect("a digest line");
+    let entries = bindings(&package).expect("a binding list");
+    let read: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.kind, entry.number))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (ArtefactKind::Plan, 2),
+            (ArtefactKind::Analysis, 1),
+            (ArtefactKind::Decision, 3)
+        ]
+    );
+    assert_eq!(entries[0].sha256, digest);
+    assert_eq!(judged_decision(&package), Some(Decision::Human));
+    assert_eq!(
+        shadow_record_link(&package),
+        Some("https://github.com/o/r/issues/7#issuecomment-69")
+    );
 }

@@ -364,10 +364,17 @@ fn serve_with_a_project_refuses_to_start_without_a_usable_keeper() {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut stderr, &mut text).expect("stderr reads");
         assert_eq!(code(status), Some(FAILURE), "{case}: {text}");
-        assert_eq!(text.lines().count(), 1, "{case}: {text}");
+        let (warnings, rest) = support::split_warnings(&text);
         assert!(
-            text.starts_with("mintswarm-server serve: ")
-                && text.contains("so serve needs the keeper App"),
+            warnings
+                .iter()
+                .all(|warning| warning["target"] == "mintswarm_github::key_store"),
+            "{case}: {text}"
+        );
+        assert_eq!(rest.len(), 1, "{case}: {text}");
+        assert!(
+            rest[0].starts_with("mintswarm-server serve: ")
+                && rest[0].contains("so serve needs the keeper App"),
             "{case}: {text}"
         );
         assert!(!text.contains("listening on"), "{case}: {text}");

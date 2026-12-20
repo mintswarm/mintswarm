@@ -355,7 +355,7 @@ The build comes first, so that the plane is not down while it runs and a failed 
   - While the new version has not been started, `docker compose start serve` brings back the old container, with its old image. `docker compose up` does not: it replaces that container with one of the new image.
   - Once the new version has been started, the old container is gone, and `docker compose start serve` would start the new one, which is refused again. Check out the version that ran before in the same directory, and run the fourth command there.
 - **Between the step and the new version's first successful start, the old version must not start.** It would apply `pipeline_runs` again, and the step would have to be repeated.
-- **Going back after that start** needs no change to the database: check out the version that ran before in the same directory, and run the fourth command there. The undone migrations are applied again by then, so the old version does not apply `pipeline_runs` again. It warns of each migration the ledger records that it has no file for, and goes on.
+- **Going back after that start** needs no change to the database: check out the version that ran before in the same directory, and run the fourth command there. The undone migrations are applied again by then, so the old version does not apply `pipeline_runs` again. It goes on past each migration the ledger records that it has no file for.
 - **When the new version was started first** and was refused, it changed nothing, and the old container is already replaced. Start at the second command.
 
 ## The reads

@@ -38,8 +38,8 @@ Every `complete` plan the plan stage returns, `--widened` revisions included, fi
 1. **Post the TL;DR.** Once the plan artifact is published, post one comment on the implementation issue through `bot-gh.sh` (`-F body=@<file>`). This is done in every mode and for every plan that leaves the review rounds, revisions included; a revision published during the rounds gets no TL;DR comment. The comment holds a heading line naming the plan's TL;DR, the section's bullets unchanged, and the full `html_url` GitHub returned for the plan artifact. The section is the lines after the plan's first `## TL;DR` line up to the next line starting with `## `. It is usable only when all of these hold (rule 11 of `.mintswarm/stages/plan.md`):
    - the `## TL;DR` line comes right after the title and summary line, before any other `## ` heading;
    - ignoring blank lines, it has three to six lines, and each starts with `- `; anything else, such as prose, an indented continuation line, a nested bullet, a heading or a fence line, makes it unusable, and nothing is dropped or repaired;
-   - every line has an even number of backticks, which pair up into inline code spans;
-   - outside those code spans, no line holds `@`, `<`, `>`, `](`, a bare GitHub reference (`#` followed by a digit, `owner/repo#N`, `GH-` followed by a digit) or a run of 40 hexadecimal characters; text inside a code span is exempt from these checks;
+   - every line has an even number of backticks, none doubled or after a backslash, which pair up into inline code spans;
+   - outside those code spans, no line holds `@`, `<`, `>`, `$`, `](`, `][`, `]:`, a backslash before a punctuation character, an HTML entity, a bare GitHub reference (`#` followed by a digit, `owner/repo#N`, `GH-` followed by a digit) or a run of 40 hexadecimal characters; text inside a code span is exempt from these checks;
    - no line holds a URL (`://` or `www.`), inside a code span or not.
 
    Otherwise the comment says instead that the plan has no usable TL;DR and links only the plan artifact; the plan's text is then not posted.
@@ -117,19 +117,33 @@ The record goes to the floor (step 3) and the decision (step 7) as `--screen`. T
 
 ## The approval package
 
-For every plan that goes to the maintainer, the session posts the approval package as one comment on the implementation issue through `bot-gh.sh` (`-F body=@<file>`). It gives the full URLs GitHub returned (`html_url`) of the plan artifact, the TL;DR comment for that plan (step 1), the plan's `assessment` artifact, the `decision` artifact and, in `shadow` mode, the shadow-record comment, and holds:
+For every plan that goes to the maintainer, the session posts the approval package as one comment on the implementation issue. Where a decision ran, the `msw-plan-package` skill writes and posts it: `package.py` gathers its data, and the template `.mintswarm/pipelines/templates/packages/plan.md` of the session's checkout, rendered with `tool template render --strict`, holds its wording and its order. An edit of the template alone changes the next package; `plan.example.json` beside it shows every key of the data.
 
-- the plan artifact, with its approach and footprint in brief;
+Under its heading the package shows, in this order and without opening anything:
+
+1. the decision asked for: the text of the `Maintainer:` bullet of the plan's TL;DR after a fixed lead-in, or the lead-in alone, which asks to approve, change or reject the plan;
+2. each open question with its recommendation, then each assumption as one line with the option taken;
+3. the band and confidence with the reason, the hard triggers listed, if any, and each doubt's statement, or a line saying that no assessment ran or that it is not usable (a waived trigger with a safe verdict is listed too, since the package does not read the waivers);
+4. the other TL;DR bullets, or a line saying that the plan has no usable TL;DR;
+5. the link to the plan artifact.
+
+Everything else is folded, one `<details>` block for each:
+
+- the questions and assumptions in full, when there are any;
+- the consequence and resolution of each doubt;
+- the footprint: the files, the new ones marked, the line counts, the external steps, the gate changes and the overridden assumptions;
+- the size the lines of `tool size plan` give, saying when the planned lines raised it, with the plan's reasons; when the tool exits 2, a line saying the size could not be read;
 - the glossary changes the approval commits (see "Glossary changes in a package");
-- the size: the lines `tool size plan` printed, unchanged, or, when it exits 2, a line saying the size could not be read;
-- the floor verdict: hit rules with their reasons, or clean;
-- the dependency screen of every declared package: the `Package` rows that `decision.py` prints (in `shadow` mode, copied from the shadow-record comment), or in other modes the same fields read from `screen.json`: the name and manifest, the version, the status and its reason, the disqualifiers with the advisory ids and the name a typosquat imitates, the direct and transitive dependencies, the publisher and whether it changed, and the age and number of releases;
-- the band and confidence, then "requires the maintainer" and the authority triggers listed (for example `Needs review · 62` · requires the maintainer: `undeclared-high`; the line names every authority trigger listed, a waived one with a safe verdict too, since it does not read the waivers), with the threshold, the unusable hard triggers, the reason and the doubts, and the plan's `assessment` artifact;
-- the mode and the decision, with `judged_decision` and the decision artifact;
-- the open questions of the plan, if any, rendered from the plan's frontmatter with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render <plan path> --key questions`, as step 7 of `.mintswarm/dogfood/github/README.md` does;
-- the related list, after the list items: each overlaps, depends_on, blocks, supersedes, duplicate and contradicts row with its evidence, or `None.`, rendered from the plan's frontmatter with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render <plan path> --key related`, as `plan-package.sh` does.
+- the floor hits: each hit rule with its reasons, or clean;
+- the dependency screen of every declared package, read from `screen.json`: the name and manifest, the version, the status and its reason, the disqualifiers with the advisory ids and the name a typosquat imitates, the direct and transitive dependencies, the publisher and whether it changed, and the age and number of releases; or a line saying that the plan declares no new package;
+- the related items: each overlaps, depends_on, blocks, supersedes, duplicate and contradicts row with its evidence, or `None.`;
+- the session's remark, when it gave one;
+- the Mode line, which holds the mode and the decision with the links to the `decision` artifact and the shadow-record comment, and the links to the plan's `assessment` artifact and the TL;DR comment;
+- the Commands section, last.
 
-Under `human` no floor, assessment or decision ran, so the package holds only the plan artifact with its approach and footprint in brief, the glossary changes, the size, the `Package` rows read from `screen.json`, the open questions and the related list, rendered as above, and the Mode line `- **Mode `human`:** a person decides; no floor, assessment or decision ran.`: no Floor or Confidence row, and no assessment, decision or shadow-record link. Under `dangerously-auto` its Confidence row says `- **Confidence: not run** (mode `dangerously-auto`)`, with no assessment link.
+Code still writes every line the plane reads: the marker, the digest line and the binding list above the rendered text, the Mode line, which the template prints as it gets it on a line of its own, and the Commands section. Before the package is posted, `package.py check` reads it as the plane does: one Mode line, the script's own, and one binding list opener, on the third line. Text a model wrote is shown as plain text: the engine escapes HTML, and `package.py` puts a zero-width space into each mention, link, issue reference, commit id and Markdown escape. A path stands in a code fence and is shown as it is. The TL;DR bullets are printed as Markdown, so a TL;DR whose code spans are in doubt is not usable. A remark that could end a block early or hide the text after it is refused, as the skill describes. After a refused remark, a failed render or a failed check, no package is posted, nobody is assigned and the issue does not become `awaiting approval`.
+
+Under `human` no floor, assessment or decision ran, so `plan-package.sh` cannot run and the session posts the package by hand through `bot-gh.sh` (`-F body=@<file>`). It holds only the full URL (`html_url`) of the plan artifact with its approach and footprint in brief, the glossary changes, the size, the `Package` rows read from `screen.json`, the open questions and the related list, and the Mode line `- **Mode `human`:** a person decides; no floor, assessment or decision ran.`: no Floor or Confidence row, and no assessment, decision or shadow-record link. The open questions and the related list are rendered from the plan's frontmatter, from the work-branch checkout, with `bash .mintswarm/dogfood/runner-at-base.sh frontmatter render <plan path> --key questions` and the same command with `--key related`.
 
 The comment's first two lines are exactly these, the second naming the sha256 of the `plan.md` published as the plan artifact, as the plan's binding line gives it, so that an approval from the tracker can be bound to this package (see "Approval from the tracker"). The binding list follows from the third line, directly after the digest line with no blank line before it, and a blank line follows the list:
 
@@ -157,7 +171,7 @@ The maintainer approves, asks for changes or rejects; nothing starts implement u
 
 ### Glossary changes in a package
 
-The plan approval package shows what its approval commits to the glossary: the changes under the `glossary` key of the plan's frontmatter ("Glossary changes" in `.mintswarm/stages/fragments/glossary.md`), read through `mintswarm-runner tool frontmatter show`, which the session proposes as a glossary PR once the plan is approved (Session procedure, step 18, in `.mintswarm/dogfood/github/README.md`), read against the glossary at the job's base commit. The design approval package shows a design's the same way. They come under a `Glossary changes` line, in three groups, each left out when it is empty:
+The plan approval package shows what its approval commits to the glossary: the changes under the `glossary` key of the plan's frontmatter ("Glossary changes" in `.mintswarm/stages/fragments/glossary.md`), read through `mintswarm-runner tool frontmatter show`, which the session proposes as a glossary PR once the plan is approved (Session procedure, step 18, in `.mintswarm/dogfood/github/README.md`), read against the glossary at the job's base commit. The design approval package shows a design's the same way. In the package `plan-package.sh` posts, `package.py` gathers them and the template words the three groups, and that package says so when nothing changes, when the plan's entries do not read or when the glossary at the base commit is not usable. The packages the session writes by hand, the design package and the plan package under `human`, show them under a `Glossary changes` line, in three groups, each left out when it is empty:
 
 - **Adds:** each entry of `terms` whose term, ignoring case, no entry of the glossary has: the term in a code span, its kind and its definition;
 - **Changes:** each other entry of `terms`: the term, its kind and its new definition, then the definition it replaces, and the aliases, `see`, `not` or `replaces` it gains or loses;

@@ -2,10 +2,17 @@
 # plan-package.sh ISSUE SLUG ASSESSMENT NOTE_FILE [--widened] : a plan that goes to the maintainer
 #   (plan-approval/README.md, "Outcomes" and "The approval package"): the assessment, the plan
 #   artefact and the plan's assessment artefact, published through the publish helper, the decision,
-#   the shadow record, the TL;DR, the approval package with NOTE_FILE's lines and the plan's related
-#   list rendered by `tool frontmatter render --key related`, ending with the Commands section
-#   `mintswarm-server approvals commands plan` prints, the owner's assignment, the pipeline
-#   state and `awaiting approval`.
+#   the shadow record, the TL;DR, the approval package, the owner's assignment, the pipeline state
+#   and `awaiting approval`.
+#   The package is the template packages/plan.md under .mintswarm/pipelines/templates/ of this
+#   checkout, rendered over the data `package.py plan` gathers (msw_render_package). NOTE_FILE is an
+#   optional remark in Markdown, shown folded: an empty argument or file means none, a named file
+#   that does not exist fails before anything is published. Code writes what the plane reads back:
+#   the lines down to the end of the binding list, the Mode line and the Commands section, which
+#   `mintswarm-server approvals commands plan` prints; `package.py check` reads the finished package
+#   before it is posted. A remark that could break a fold, a failed render and a failed check exit 2,
+#   naming the remark's file or the template, with no package posted, nobody assigned and no
+#   `awaiting approval`; the shadow record and the TL;DR comment are posted before that.
 #   --widened publishes the edited plan as the next plan round and refreshes the held copy landing
 #   reads.
 #   The package's second line takes the plan's sha256 from the plan's binding line, and its
@@ -28,8 +35,11 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 source "$(msw_helper plan-record.sh)"
 
 [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || msw_fail "usage: plan-package.sh ISSUE SLUG ASSESSMENT NOTE_FILE [--widened]"
-issue="$1" slug="$2" assessment="$3" note="$(msw_abs "$4")"
-[ -f "$note" ] || msw_fail "no note file $note"
+issue="$1" slug="$2" assessment="$3" note=""
+if [ -n "$4" ]; then
+    note="$(msw_abs "$4")"
+    [ -f "$note" ] || msw_fail "no note file $note"
+fi
 if [ "$#" -eq 5 ]; then
     [ "$5" = "--widened" ] || msw_fail "unknown option $5"
     widened=1
@@ -44,25 +54,28 @@ if [ -n "${widened:-}" ] && [ -d "$job/held/artefacts" ]; then
 fi
 plan_publish "$issue" "$slug"
 package="$(msw_helper package.py)"
-IFS='|' read -r confidence _ why < <(python3 -I "$package" band "$job/outputs/assessment.md")
-hits="$(python3 -I "$package" hits "$job/outputs/floor-run1.json")"
+IFS='|' read -r confidence _ < <(python3 -I "$package" band "$job/outputs/assessment.md")
 read -r mode decision < <(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["mode"], d["decision"])' \
     "$job/outputs/decision.json")
-sha="$(printf '%s\n' "$PLAN_BINDING" | awk '{ print $2 }')"
-related="$(cd "$MSW_ROOT" && msw_tool frontmatter render "$job/inputs/artefacts/plan.md" --key related)"
+template="pipelines/templates/packages/plan.md"
+mode_line="$(printf -- '- **Mode `%s`:** decision **%s** ([decision](%s), [shadow record](%s)).' \
+    "$mode" "$decision" "$DECISION_URL" "$SHADOW_URL")"
+commands="$(msw_server approvals commands plan)" || msw_fail "mintswarm-server approvals commands plan failed"
+size="$(cd "$MSW_ROOT" && msw_tool size plan "$job/inputs/artefacts/plan.md")" || size=""
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-{
-    printf '<!-- mintswarm: plan approval package -->\nPlan sha256: %s\n' "$sha"
-    msw_binding_list "$PLAN_BINDING" "$ANALYSIS_BINDING" "$DECISION_BINDING" || msw_fail "a binding line has no four fields"
-    printf '\n'
-    printf '## Approval package: plan\n\n- **[TL;DR](%s)** · **[Plan](%s)**\n' "$TLDR_URL" "$PLAN_URL"
-    cat "$note"
-    printf -- '- **Floor:** %s.\n- **Confidence: %s** ([Plan assessment](%s)): %s\n' "$hits" "$confidence" "$ASSESSMENT_URL" "$why"
-    printf -- '- **Mode `%s`:** decision **%s** ([decision](%s), [shadow record](%s)).\n' "$mode" "$decision" "$DECISION_URL" "$SHADOW_URL"
-    printf '\n%s\n\n' "$related"
-    msw_server approvals commands plan
-} >"$tmp/package.md"
+jq -n --rawfile remark "${note:-/dev/null}" --arg file "$note" --arg mode_line "$mode_line" --arg commands "$commands" \
+    --arg size "$size" --arg plan "$PLAN_URL" --arg tldr "$TLDR_URL" --arg assessment "$ASSESSMENT_URL" \
+    --arg decision "$DECISION_URL" --arg shadow "$SHADOW_URL" \
+    '{urls: {$plan, $tldr, $assessment, $decision, $shadow}, $mode_line, $commands,
+        size: (if $size == "" then null else $size end), remark: {text: $remark, $file}}' >"$tmp/values.json" ||
+    msw_fail "cannot write the package's values"
+python3 -I "$package" plan "$job" "$(msw_job_base "$job")" "$tmp/values.json" >"$tmp/data.json" ||
+    msw_fail "the plan package is not posted: its data could not be gathered"
+msw_render_package plan "$tmp/data.json" "$PLAN_BINDING" "$ANALYSIS_BINDING" "$DECISION_BINDING" >"$tmp/package.md" ||
+    msw_fail "the plan package is not posted: $template did not render"
+python3 -I "$package" check "$tmp/package.md" "$mode_line" ||
+    msw_fail "the plan package is not posted: $template and the remark gave a package the plane cannot read"
 read -r package_url package_at < <(msw_comment_at "$issue" "$tmp/package.md")
 echo "package $package_url"
 msw_assign "$issue" plan

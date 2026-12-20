@@ -843,6 +843,11 @@ pub struct ReviewThread {
     /// The body of the thread's first comment; `None` when it has no comment.
     #[serde(default)]
     pub first_body: Option<String>,
+    /// The logins of the authors of the comments after the first, in host order, named as
+    /// [`ReviewThread::first_author`] is. `None` is an author the read does not name: a deleted
+    /// account, or the comments of a long thread past those it read.
+    #[serde(default)]
+    pub later_authors: Vec<Option<Login>>,
 }
 
 /// The people and teams a pull request's review is requested from and not yet given by.
@@ -1176,8 +1181,9 @@ pub trait CommentReads: TrackerBase {
 /// Answering and resolving a pull request's review threads.
 ///
 /// It is not part of [`Tracker`], so a [`Tracker`] bound alone does not give it, and the runner
-/// does not implement it: the keeper's `tool land` and judged landing resolve threads through
-/// it, while `tool address` resolves its round's fixed threads with the GitHub client directly.
+/// does not implement it: the keeper's `tool land` and judged landing, and its `tool
+/// settle-threads` before approval is asked, resolve threads through it, while `tool address`
+/// resolves its round's fixed threads with the GitHub client directly.
 ///
 /// ```compile_fail
 /// use mintswarm_domain::tracker::{ThreadWrites, Tracker};

@@ -149,6 +149,7 @@ fn thread(id: &str, resolved: bool) -> ReviewThread {
         resolved,
         first_author: None,
         first_body: None,
+        later_authors: Vec::new(),
     }
 }
 

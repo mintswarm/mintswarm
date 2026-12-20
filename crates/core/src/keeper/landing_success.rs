@@ -23,9 +23,10 @@
 //! [`is_keeper_landing`] is the skipped poster's wider matcher: the keeper's own run or one by
 //! any App `tracker.actions.merge.apps` lists.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::ids::{PrNumber, RevId};
+use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_domain::tracker::{CheckRun, Login, is_keeper_app};
 use mintswarm_github::{CheckRunContent, CheckRunState};
 
@@ -43,8 +44,7 @@ pub const APPROVED_SUMMARY: &str =
 pub const RESTORED_SUMMARY: &str =
     "The keeper's merge did not happen, so the check is set back to what it was before.";
 
-/// The event of a wait before the keeper sets the check back, in the log and in
-/// [`RestoreWait::line`].
+/// The event of a wait before the keeper sets the check back, in [`RestoreWait::line`].
 pub const RESTORE_WAITS: &str = "landing_check_restore_waits";
 
 /// The shortest wait between two rounds of a [`restore`].
@@ -194,10 +194,14 @@ impl RestoreWait {
         self.wait.as_secs() + u64::from(self.wait.subsec_nanos() > 0)
     }
 
-    /// The wait's JSON line among the keeper's evaluation lines: `evaluator` (`keeper-merge`),
-    /// `event` ([`RESTORE_WAITS`]), `pr`, `head` and `wait_secs`.
+    /// The wait's JSON line among the keeper's evaluation lines: `at`, the time of the call,
+    /// `evaluator` (`keeper-merge`), `event` ([`RESTORE_WAITS`]), `pr`, `head` and `wait_secs`.
     pub fn line(&self) -> Value {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
         json!({
+            "at": format_utc_seconds(now),
             "evaluator": "keeper-merge",
             "event": RESTORE_WAITS,
             "pr": self.pr.0,
@@ -225,7 +229,7 @@ impl std::fmt::Debug for OnWait<'_> {
 ///
 /// When the last try ended on a rate limit that names its wait
 /// ([`CheckRunPosts::rate_limit_wait`]), it waits that long and starts again, as often as the
-/// host asks. Each wait is first logged as the [`RESTORE_WAITS`] warning and given to `on_wait`.
+/// host asks. Each wait is first given to `on_wait`, which reports it; nothing else does.
 /// A process stopped during a wait leaves the check at `success`, and no later evaluation sets
 /// it back.
 pub async fn restore<T: CheckRunPosts>(
@@ -247,14 +251,6 @@ pub async fn restore<T: CheckRunPosts>(
             // A host that names no real wait is not asked again without one.
             wait: wait.max(MIN_WAIT),
         };
-        tracing::warn!(
-            target: "keeper",
-            event = RESTORE_WAITS,
-            pr = pr.0,
-            head = %sha.0,
-            wait_secs = waits.secs(),
-            "mintswarm/landing stays at success until a rate limit's wait is over"
-        );
         (on_wait.0)(&waits);
         tokio::time::sleep(waits.wait).await;
     };
