@@ -116,6 +116,7 @@ use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::setup::ProjectSetup;
+use mintswarm_domain::time::format_rfc3339_utc;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
@@ -144,7 +145,6 @@ use crate::state_sync::{
 };
 use crate::webhooks::{
     self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
-    format_rfc3339_utc,
 };
 
 /// How often the host reads the store's head, to see what other instances ingested.

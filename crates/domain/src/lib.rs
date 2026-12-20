@@ -41,6 +41,7 @@ pub mod plan;
 pub mod plane;
 pub mod priority;
 pub mod probe;
+pub mod process_log;
 pub mod project;
 pub mod projection;
 pub mod question;

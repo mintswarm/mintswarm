@@ -12,6 +12,7 @@ use mintswarm_config::{PlaneConfig, load_plane_config};
 use mintswarm_core::mint::{MintSource, Role};
 use mintswarm_core::watch::{Retention, WatchError};
 use mintswarm_core::{migrations, plane};
+use mintswarm_domain::process_log;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{
     CheckRunState, Clock, GITHUB_API, GITHUB_WEB, KeyStore, KeyStoreEnv, RetryPolicy, Tools,
@@ -26,7 +27,6 @@ use mintswarm_server::comment;
 use mintswarm_server::label;
 use mintswarm_server::land;
 use mintswarm_server::pr;
-use mintswarm_server::process_log;
 use mintswarm_server::reclassify;
 use mintswarm_server::request_review;
 use mintswarm_server::review;
