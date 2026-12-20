@@ -27,9 +27,12 @@ impl Request {
     }
 }
 
+/// A scripted body, made when it is sent from the requests received by then, its own the last.
+type Body = Box<dyn FnOnce(&[Request]) -> String + Send>;
+
 /// A scripted reply: its status, extra response headers and body. Status [`DROP`] closes the
 /// connection without an answer.
-type Reply = (u16, Vec<(String, String)>, String);
+type Reply = (u16, Vec<(String, String)>, Body);
 
 /// The scripted status that drops the connection after reading the request.
 const DROP: u16 = 0;
@@ -66,12 +69,15 @@ impl Responder {
                         (
                             500,
                             Vec::new(),
-                            String::from("{\"message\":\"no reply scripted\"}"),
+                            Box::new(|_: &[Request]| {
+                                String::from("{\"message\":\"no reply scripted\"}")
+                            }) as Body,
                         )
                     } else {
                         replies.remove(0)
                     }
                 };
+                let body = body(&recorded.lock().expect("poisoned"));
                 if status == DROP {
                     drop(stream);
                     continue;
@@ -106,16 +112,30 @@ impl Responder {
         self.reply_with(status, &[], body);
     }
 
+    /// Queues a reply whose body `body` makes when it is sent, from the requests received by then,
+    /// the one it answers last: for a reply that repeats what a client sent.
+    pub fn reply_from(
+        &self,
+        status: u16,
+        body: impl FnOnce(&[Request]) -> String + Send + 'static,
+    ) {
+        self.script
+            .lock()
+            .expect("poisoned")
+            .push((status, Vec::new(), Box::new(body)));
+    }
+
     /// Queues a reply with extra response headers, such as `ETag` or `retry-after`.
     pub fn reply_with(&self, status: u16, headers: &[(&str, &str)], body: impl Into<String>) {
         let headers = headers
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
+        let body = body.into();
         self.script
             .lock()
             .expect("poisoned")
-            .push((status, headers, body.into()));
+            .push((status, headers, Box::new(move |_| body)));
     }
 
     /// Queues a dropped connection: the request is read and the connection closed unanswered.

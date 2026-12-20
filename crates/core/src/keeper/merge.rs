@@ -88,9 +88,10 @@
 //! Each run also gives one JSON line ([`Report::line`]), whose `head_branch` is the head branch's
 //! fact for a merged outcome (`deleted`, `kept` or `unknown`) and `null` for any other, and whose
 //! `landing_check` says what became of `mintswarm/landing` on the head: `kept`, `posted`,
-//! `restored`, `restore_failed`, `not_posted`, or `null` when the success post did not run. A
-//! restore that fails on an exit with an error shows only in the `landing_check_restore_failed`
-//! log event.
+//! `restored`, `restore_failed`, `left` (someone else changed the check meanwhile, and it was not
+//! set back), `not_posted`, or `null` when the success post did not run. On an exit with
+//! an error, a restore that fails shows only in the `landing_check_restore_failed` log event, and
+//! a check left as it is only in `landing_check_left`.
 
 use std::time::Duration;
 
@@ -323,8 +324,8 @@ pub struct Report {
     /// `reasons` (the outcome's), `outcome`, `recorded`, `posted` (each comment's kind), `hints`
     /// (the Approve comments answered), `head_branch` (the head branch's fact for a merged
     /// outcome, else `null`) and `landing_check` (what became of `mintswarm/landing` on the
-    /// head: `kept`, `posted`, `restored`, `restore_failed` or `not_posted`, and `null` when the
-    /// success post did not run).
+    /// head: `kept`, `posted`, `restored`, `restore_failed`, `left` or `not_posted`, and `null`
+    /// when the success post did not run).
     pub line: Value,
 }
 
