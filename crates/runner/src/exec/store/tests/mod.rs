@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
@@ -48,29 +47,8 @@ pub(super) fn fresh_runner_dir() -> (TempDir, PathBuf) {
     (tmp, runner_dir)
 }
 
-/// How long [`open`] retries a store that reads as locked.
-const LOCKED_RETRY: Duration = Duration::from_secs(5);
-
-/// Open the store at `runner_dir` with the system clock and `mode`, retrying while it reads as
-/// locked.
-///
-/// Other tests in this binary spawn processes. A child forked while a test holds a store's lock
-/// shares the lock until it execs, so a reopen right after a drop can briefly read as locked.
-/// The tests of the lock itself use [`open_once`].
+/// Open the store at `runner_dir` with the system clock and `mode`.
 pub(super) fn open(runner_dir: &Path, mode: OutboxMode) -> Result<Store, StoreError> {
-    let deadline = Instant::now() + LOCKED_RETRY;
-    loop {
-        match open_once(runner_dir, mode) {
-            Err(StoreError::Locked { .. }) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            result => return result,
-        }
-    }
-}
-
-/// Open the store at `runner_dir` with the system clock and `mode`, once.
-pub(super) fn open_once(runner_dir: &Path, mode: OutboxMode) -> Result<Store, StoreError> {
     Store::open(runner_dir, SystemClock, mode)
 }
 
@@ -147,14 +125,14 @@ fn open_creates_the_layout_inside_the_runner_directory_only() {
         .unwrap();
     let missing = parent.path().join("missing");
     for runner_dir in [&existing, &missing] {
-        let store = open_once(runner_dir, OutboxMode::Suppressed).unwrap();
+        let store = open(runner_dir, OutboxMode::Suppressed).unwrap();
         assert_eq!(mode_of(runner_dir), 0o700, "{}", runner_dir.display());
         for dir in ["blobs", "repos", "memory", "snapshots", "worktrees", "tmp"] {
             let path = runner_dir.join(dir);
             assert!(path.is_dir(), "{}", path.display());
             assert_eq!(mode_of(&path), 0o700, "{}", path.display());
         }
-        let err = open_once(runner_dir, OutboxMode::Suppressed).unwrap_err();
+        let err = open(runner_dir, OutboxMode::Suppressed).unwrap_err();
         assert!(matches!(err, StoreError::Locked { .. }), "{err:?}");
         drop(store);
     }
@@ -190,10 +168,22 @@ fn open_clears_stale_files_in_tmp() {
 fn a_second_open_in_the_same_process_is_locked_out() {
     let (_tmp, runner_dir) = fresh_runner_dir();
     let first = open(&runner_dir, OutboxMode::Live).unwrap();
-    let err = open_once(&runner_dir, OutboxMode::Live).unwrap_err();
+    let err = open(&runner_dir, OutboxMode::Live).unwrap_err();
     assert!(matches!(err, StoreError::Locked { .. }), "{err:?}");
     drop(first);
     open(&runner_dir, OutboxMode::Live).unwrap();
+}
+
+#[test]
+fn a_dropped_store_frees_the_lock_while_a_copy_is_open() {
+    let (_tmp, runner_dir) = fresh_runner_dir();
+    let store = open(&runner_dir, OutboxMode::Live).unwrap();
+    // the copy a child being spawned holds until it execs
+    let copy = store._lock.file().try_clone().unwrap();
+
+    drop(store);
+    open(&runner_dir, OutboxMode::Live).unwrap();
+    drop(copy);
 }
 
 /// The environment variable that turns [`lock_holder_child`] on, naming the runner directory.
@@ -247,7 +237,7 @@ fn another_process_holding_the_lock_locks_out_open() {
     }
     assert!(held, "the child process never held the store");
 
-    let err = open_once(&runner_dir, OutboxMode::Live).unwrap_err();
+    let err = open(&runner_dir, OutboxMode::Live).unwrap_err();
     assert!(matches!(err, StoreError::Locked { .. }), "{err:?}");
 
     drop(child.stdin.take());

@@ -101,11 +101,11 @@ fn fast() -> Backoff {
 /// Held while a test opens a runner directory's store, in `claim` or in a daemon's start, and
 /// while it spawns the binary.
 ///
-/// The daemon's start runs git, which the runner starts with fork and exec, and the tests spawn
-/// the binary. A child between fork and exec holds a copy of every descriptor of this process,
-/// the store locks of the other tests included. A test that closed its directory's lock in
-/// `claim` and takes it again in `start` would find it held by such a child; one claim, start or
-/// spawn at a time keeps the tests apart.
+/// `the_daemon_reconnects_after_the_plane_restarts_on_the_same_address` stops its fake plane and
+/// binds the same port again, and can find it still in use. The likely holder is a child between
+/// fork and exec, started by another test: it has a copy of every descriptor of this process, the
+/// listening socket included. One claim, start or spawn at a time makes this rare but does not
+/// rule it out.
 static OPENING: Mutex<()> = Mutex::new(());
 
 /// Holds [`OPENING`].
