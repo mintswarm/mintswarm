@@ -2410,6 +2410,8 @@ def test_marked_text():
         shown_ = fmt.finding_data(finding("F1", "nit", place))["location"]
         check(f"the location {place} is {'one code span' if span else 'no whole code span'} with nothing live",
               (shown_ == f"`{place}`") == span and not live_text(f"at {shown_}: x"), shown_)  # fmt: skip
+    shown_ = fmt.finding_data(finding("F1", "nit", "a`<b>`c:3"))["location"]
+    check("a location keeps the code span it holds", shown_ == "a`<b>`c:3", shown_)
 
 
 def test_pull_request_data(tmp: Path):
@@ -2781,7 +2783,7 @@ def test_pull_request_texts_real(tmp: Path):
     write(tmp, "handoff.md", handoff_document({"criterion": HOSTILE, "evidence": HOSTILE}))
 
     edits = {
-        "review.md": ("**Findings**", "**What was found**"),
+        "review.md": ("Review round", "Round"),
         "finding.md": ("*Evidence:*", "*Seen:*"),
         "annotation.md": (" · ", " is "),
         "description.md": ("## Changes", "## What changes"),
