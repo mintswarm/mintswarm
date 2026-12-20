@@ -2742,3 +2742,12 @@ terms:
     kind: "project"
     see: ["keeper check", "pipeline pull request", "skipped poster"]
     refs: ["docs/architecture/approvals.md#the-keeper-module"]
+
+  - term: "allowed origin"
+    definition: >-
+      A web origin (scheme, host and port) other than the API listener's own whose pages may
+      call the API listener; mintswarm-server serve is given each one with --api-origin, and
+      none by default.
+    kind: "project"
+    see: ["API listener"]
+    refs: ["docs/architecture/control-api.md#authentication"]
