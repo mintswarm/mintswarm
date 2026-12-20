@@ -18,7 +18,7 @@ const HEAD: &str = "3f1c9a0e";
 /// A protected path the revision touches.
 const PATH: &str = "AGENTS.md";
 /// A hard trigger the policy waives.
-const WAIVED: &str = "weakens_safeguard";
+const WAIVED: &str = "weakens-safeguard";
 
 fn owned(texts: &[&str]) -> Vec<String> {
     texts.iter().map(|text| (*text).to_owned()).collect()
