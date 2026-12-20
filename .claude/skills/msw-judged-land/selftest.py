@@ -52,6 +52,9 @@ It checks, with no network and no credential:
 - the own-helpers runs: a copy of the skills in a temporary repository A, run by absolute path
   from a decoy directory B whose helpers print a marker, refuses with A's code and never runs B's;
 - the coverage of the session procedures and the scripts the skills replace;
+- whose steers and notes `new-job.sh` takes into a job's inputs: one of each by every kind of author, the
+  message for each note left out, one permission read per person, the parent's steers, and a failed read
+  of the comments or of a permission, which exits 2 and leaves `issue.md` as it was;
 - `post-review.sh`'s round check and its `no-result-record` refusal; the review binding line it
   appends to the job's `review-bindings`, once per run; a full run that exits 0 and
   runs, in order, `fmt-review.py`'s `tool frontmatter show`, the renders, `tool job-inputs`, the publish,
@@ -1999,7 +2002,30 @@ msw_tool() {
         case "$1" in request | decision) "$MSW_STUB_REAL" tool fact "$@" ;; esac
     fi
 }
+# msw_stub_filter ARGS...: the --jq filter among gh's ARGS.
+msw_stub_filter() {
+    while [ "$#" -gt 1 ] && [ "$1" != --jq ]; do shift; done
+    printf '%s\n' "${2:-}"
+}
+# msw_stub_answer NAME ARGS...: as `gh api ARGS`, the script's own --jq filter over the JSON values of
+# $MSW_STUB/NAME, one page at a time. With $MSW_STUB/NAME.status, or a 404 without either file, the body
+# on stdout, the status line on stderr and exit 1; the status `none` is a failure with no output.
+msw_stub_answer() {
+    local file="$MSW_STUB/$1" status=404
+    shift
+    if [ -f "$file.status" ]; then
+        status="$(cat "$file.status")"
+    elif [ -f "$file" ]; then
+        jq -rc "$(msw_stub_filter "$@")" "$file"
+        return
+    fi
+    [ "$status" != none ] || return 1
+    printf '{"message":"Stub","status":"%s"}\n' "$status"
+    echo "gh: Stub (HTTP $status)" >&2
+    return 1
+}
 msw_gh() {
+    local name
     case "$*" in
     *pulls/*/reviews*)
         # as gh: --slurp with --jq is a usage error; --slurp alone prints the pages as one array
@@ -2011,12 +2037,7 @@ msw_gh() {
         *" --slurp "*) cat "$MSW_STUB/reviews.json" ;;
         *" --jq "*)
             # the script's own filter over the stored reviews
-            local arg expr=""
-            for arg in "$@"; do
-                [ "$expr" != --jq ] || { expr="$arg"; break; }
-                [ "$arg" != --jq ] || expr=--jq
-            done
-            [ ! -f "$MSW_STUB/posted-reviews.json" ] || jq -r "$expr" "$MSW_STUB/posted-reviews.json"
+            [ ! -f "$MSW_STUB/posted-reviews.json" ] || jq -r "$(msw_stub_filter "$@")" "$MSW_STUB/posted-reviews.json"
             ;;
         *) msw_fail "unstubbed msw_gh $*" ;;
         esac
@@ -2033,7 +2054,7 @@ msw_gh() {
     *"--json isDraft "*) if [ -f "$MSW_STUB/draft" ]; then cat "$MSW_STUB/draft"; else echo true; fi ;;
     *"--json reviews"*) echo 2026-12-03T12:00:00Z ;;
     "issue view "*) printf '# An issue\n\n- **Issue:** #%s\n' "$3" ;;
-    *"/parent --jq .number") return 1 ;;
+    *"/parent --jq .number") cat "$MSW_STUB/parent" 2>/dev/null ;;
     "pr list"*) echo 5 ;;
     "pr ready"*) msw_stub_log "ready $3" ;;
     *"/artifacts?"*) cat "$MSW_STUB/artifacts" 2>/dev/null || true ;;
@@ -2045,8 +2066,24 @@ msw_gh() {
         ;;
     *artifacts* | *graphql*) ;;
     *--slurp*) cat "$MSW_STUB/comments.json" ;;
-    *collaborators*) echo admin ;;
-    *"/comments?per_page=100 --jq "*) cat "$MSW_STUB/shadow-id" 2>/dev/null || true ;;
+    *"/collaborators/"*"/permission --jq "*)
+        name="$*"
+        name="${name#*/collaborators/}"
+        name="${name%%/permission *}"
+        msw_stub_log "permission $name"
+        msw_stub_answer "permission-$name" "$@"
+        ;;
+    *"/comments?per_page=100 --jq "*)
+        # the pages a case stored for the issue, else the approval line landing-pre.sh reads
+        name="$*"
+        name="${name#*/issues/}"
+        name="comments-${name%%/*}"
+        if [ -f "$MSW_STUB/$name" ] || [ -f "$MSW_STUB/$name.status" ]; then
+            msw_stub_answer "$name" "$@"
+        else
+            cat "$MSW_STUB/shadow-id" 2>/dev/null || true
+        fi
+        ;;
     *"-X PATCH "*issues/comments/*)
         local arg
         for arg in "$@"; do
@@ -2381,6 +2418,155 @@ def test_new_job_trust(tmp: Path):
     check("new-job refuses job-exists before it checks the intake trust",
           done.returncode == 1 and refused(done) == "job-exists" and log == "",
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+
+
+BEFORE_CUTOVER, AFTER_CUTOVER = "2025-12-01T00:00:00Z", "2026-06-01T00:00:00Z"
+WRITE = {"permission": "write", "role_name": "write"}
+READ = {"permission": "read", "role_name": "read"}
+MAINTAIN = {"permission": "write", "role_name": "maintain"}
+# Each kind of comment author: what it is, login, account type, when it writes, the stored permission
+# (none: the read is a 404), and whether its steer and its note count. The stub's bee is `bee`, its
+# keeper `keeper`, and the cut-over lies between the two times.
+AUTHORS = (
+    ("the keeper", "keeper", "Bot", AFTER_CUTOVER, None, True, True),
+    ("the keeper in another letter case", "Keeper", "Bot", AFTER_CUTOVER, None, True, True),
+    ("the bee before the cut-over", "bee", "Bot", BEFORE_CUTOVER, None, True, True),
+    ("the bee after the cut-over", "bee", "Bot", AFTER_CUTOVER, None, False, True),
+    ("an admin", "ada", "User", AFTER_CUTOVER, {"permission": "admin", "role_name": "admin"}, True, True),
+    ("a writer", "wendy-writer", "User", AFTER_CUTOVER, WRITE, True, True),
+    ("a maintainer", "mia", "User", AFTER_CUTOVER, MAINTAIN, True, True),
+    ("a triager", "tom", "User", AFTER_CUTOVER, {"permission": "read", "role_name": "triage"}, False, False),
+    ("a reader whose login is part of a writer's", "wendy", "User", AFTER_CUTOVER, READ, False, False),
+    ("a person whose permission is a 404", "stranger", "User", AFTER_CUTOVER, None, False, False),
+    ("a person with the keeper's login", "keeper", "User", AFTER_CUTOVER, READ, False, False),
+    ("a person with a login like the keeper's", "keeper-fan", "User", AFTER_CUTOVER, READ, False, False),
+    ("a person with the bee's login", "bee", "User", BEFORE_CUTOVER, READ, False, False),
+    ("a person with a login like the bee's", "bee-fan", "User", BEFORE_CUTOVER, READ, False, False),
+    ("another App with a login like the keeper's", "keeper-x-keeper", "Bot", AFTER_CUTOVER, WRITE, False, False),
+    ("another App with a login like the bee's", "bee-x-bee", "Bot", BEFORE_CUTOVER, WRITE, False, False),
+    ("an organisation with a maintainer's login", "mia", "Organization", BEFORE_CUTOVER, MAINTAIN, False, False),
+)
+
+
+def issue_comment(number: int, user, at: str, body) -> dict:
+    """Comment NUMBER of an issue as GitHub's REST answers it; USER is its login and account type, or None."""
+    user = user and {"login": user[0], "type": user[1]}
+    url = f"https://example.invalid/issues/1#issuecomment-{number}"
+    return {"id": number, "user": user, "created_at": at, "html_url": url, "body": body}
+
+
+def left_out(comment: dict) -> str:
+    """The line new-job.sh prints for a note it leaves out."""
+    login = (comment["user"] or {"login": "ghost"})["login"]
+    return (
+        f"new-job.sh: left out a note by {login}, who is neither the keeper, the bee nor a person with "
+        f"write access: {comment['html_url']}"
+    )
+
+
+def document_section(path: Path, heading: str) -> str:
+    """The text under `## HEADING` of a document new-job.sh wrote, up to the next heading; empty without it."""
+    text = path.read_text() if path.exists() else ""
+    return text.partition(f"\n\n## {heading}\n\n")[2].partition("\n\n## ")[0].rstrip("\n")
+
+
+def test_new_job_authors(tmp: Path):
+    """new-job takes the steers and notes of the keeper, the bee and persons with write access alone, names
+    each note it leaves out, and stops on a failed read."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-new-job" / "new-job.sh"
+    document = job / "inputs" / "issue.md"
+    old = "# x\n\n- **Kind:** implementation\n"
+    refresh = f'bash "{script}" --refresh 1 x'
+
+    def stored(issue: int, *pages: list):
+        write(stub, f"comments-{issue}", "".join(json.dumps(page) + "\n" for page in pages))
+
+    def result(done, log: str) -> str:
+        return f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[-600:]}"
+
+    comments, cases = [], []
+    for what, login, kind, at, permission, *counts in AUTHORS:
+        if permission:
+            write(stub, f"permission-{login}", permission)
+        case = []
+        for marker in ("steer", "note"):
+            number = 100 + len(comments)
+            body = f"<!-- mintswarm: {marker} -->\nWords {number} of {what}."
+            comments.append(issue_comment(number, (login, kind), at, body))
+            case.append(comments[-1])
+        cases.append((what, case, counts))
+    steers = [steer["body"] for _, (steer, _), (counts, _) in cases if counts]
+    notes = [note["body"] for _, (_, note), (_, counts) in cases if counts]
+    out = [left_out(note) for _, (_, note), (_, counts) in cases if not counts]
+    persons = sorted({login for _, login, kind, *_ in AUTHORS if kind == "User"})
+    # a marker that is not the very start of the body, by a person whose comments count
+    writer = ("wendy-writer", "User")
+    inside = [
+        issue_comment(200, writer, AFTER_CUTOVER, "\n<!-- mintswarm: note -->\nWords 200."),
+        issue_comment(201, writer, AFTER_CUTOVER, "Words 201.\n<!-- mintswarm: steer -->\n<!-- mintswarm: note -->\n"),
+    ]
+    pages = (comments[:15], comments[15:] + inside)
+    stored(1, *pages)
+    document.write_text(old)
+    done, log = stub_run(refresh, stub, tmp)
+    decisions = document_section(document, "Maintainer decisions")
+    relayed = document_section(document, "Runner notes").partition("\n\n")[2]
+    for what, case, counts in cases:
+        for comment, text, wanted, kind in zip(case, (decisions, relayed), counts, ("steer", "note")):
+            check(f"new-job {'takes' if wanted else 'leaves out'} a {kind} by {what}",
+                  done.returncode == 0 and (comment["body"] in text) == wanted, result(done, log))  # fmt: skip
+    check(
+        "new-job writes the steers that count, and nothing else, in order", decisions == "\n\n".join(steers), decisions
+    )
+    check("new-job writes the notes that count, and nothing else, in order", relayed == "\n\n".join(notes), relayed)
+    check("new-job names each note it leaves out once, by its author's login and its link",
+          done.stderr.splitlines() == out, done.stderr)  # fmt: skip
+    check("new-job prints no text of a comment", "Words" not in done.stdout + done.stderr, done.stdout + done.stderr)
+    check("new-job reads each person's permission once, and no App's",
+          log == "".join(f"permission {login}\n" for login in persons), log)  # fmt: skip
+
+    for name, file, answer in (
+        ("a 500 on a permission", "permission-mia.status", "500"),
+        ("a 403 on a permission", "permission-mia.status", "403"),
+        ("a permission without an answer", "permission-mia", ""),
+        ("a 502 on the comments", "comments-1.status", "502"),
+        ("a read of the comments that fails without output", "comments-1.status", "none"),
+    ):
+        kept = (stub / file).read_text() if (stub / file).exists() else None
+        write(stub, file, answer)
+        document.write_text(old)
+        done, log = stub_run(refresh, stub, tmp)
+        check(f"new-job --refresh fails on {name} and leaves issue.md as it was",
+              done.returncode == 2 and document.read_text() == old, result(done, log))  # fmt: skip
+        (stub / file).unlink() if kept is None else write(stub, file, kept)
+
+    # the comments are the parent's: its steers are handed down, its notes are neither copied nor named
+    stored(1, [])
+    stored(2, *pages)
+    write(stub, "parent", "2\n")
+    write(stub, "comments.json", [[]])
+    done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s")
+    inputs = repo / ".mintswarm" / "worktrees" / "mintswarm-1-y" / ".mintswarm" / "job" / "inputs"
+    parent = inputs / "artefacts" / "parent" / "issue-2.md"
+    ok = done.returncode == 0 and document_section(parent, "Maintainer decisions on #2") == "\n\n".join(steers)
+    ok = ok and "mintswarm: note" not in parent.read_text() and "left out" not in done.stderr
+    ok = ok and "mintswarm: " not in (inputs / "issue.md").read_text()
+    check("new-job hands down the parent's steers that count, and neither copies nor names its notes", ok,
+          result(done, log))  # fmt: skip
+
+    odd = [
+        issue_comment(300, writer, AFTER_CUTOVER, None),
+        issue_comment(301, None, AFTER_CUTOVER, "<!-- mintswarm: note -->\nWords 301."),
+        issue_comment(302, writer, AFTER_CUTOVER, "<!-- mintswarm: note -->\nWords 302."),
+    ]
+    stored(1, odd)
+    document.write_text(old)
+    done, log = stub_run(refresh, stub, tmp)
+    relayed = document_section(document, "Runner notes").partition("\n\n")[2]
+    ok = done.returncode == 0 and relayed == odd[2]["body"] and done.stderr.splitlines() == [left_out(odd[1])]
+    check("new-job leaves out a note by a deleted account, and reads past a comment without a body", ok,
+          result(done, log))  # fmt: skip
 
 
 def test_finish_review_jobs(tmp: Path):
@@ -6957,6 +7143,7 @@ def main() -> int:
             test_save_output_plan,
             test_review_job,
             test_new_job_trust,
+            test_new_job_authors,
             test_finish_review_jobs,
             test_post_review,
             test_pull_request_data,
