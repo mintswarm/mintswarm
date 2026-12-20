@@ -27,6 +27,7 @@ export PYTHONDONTWRITEBYTECODE=1
 MSW_HELPERS="common.sh msw-new-job
 pipeline-state.py msw-new-job
 deps.sh msw-ship
+fmt-review.py msw-post-review
 keep.sh msw-post-review
 plan-record.sh msw-plan-package
 package-record.sh msw-package-request
