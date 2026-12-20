@@ -1190,7 +1190,7 @@ fn main() -> ExitCode {
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Ship { .. }) => {
