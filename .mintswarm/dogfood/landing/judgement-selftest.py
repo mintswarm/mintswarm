@@ -99,8 +99,9 @@ or runner-at-base.sh when it is unset). The cases:
   data; implement.md numbers the round by review.md, and plan.md and
   decompose.md place their section; review.md raises no finding on an answer with an `S` id;
 - gate changes: assess.md reads the gate commands, and its "## Safety verdicts"
-  asks a verdict on each `gate_changes` entry and each declared path that is
-  the config or that a gate's command names, gives the rule on an entry's
+  asks a verdict on each `gate_changes` entry, each declared path that is
+  the config or that a gate's command names, and each such file that the Steps
+  change and the footprint does not declare, gives the rule on an entry's
   subject, and has the judge look in the Steps and not take an entry's claim as
   evidence; its mechanical-only condition, "## Output" and rule 9 of plan.md
   agree;
@@ -1083,6 +1084,8 @@ GATE_PHRASES = (
     "paths are compared without regard to case.",
     "The subject is the declared path, as the footprint spells it. One verdict serves a file that is also a "
     "protected path.",
+    "A file that the Steps change, and that is `.mintswarm/config.yaml` or that a `pipeline.gates.run` command names, "
+    "needs a verdict even when the footprint does not declare it; its subject is the path as the Steps write it.",
     "- **The subject of an entry:** strip spaces, backticks and quotes from both ends of the entry. The subject is "
     "the longest declared path that the entry starts with, when no letter, digit, `.`, `_`, `-` or `/` follows it. "
     "When there is none, it is the entry's own text: what stands before its first colon, stripped the same way, or "
