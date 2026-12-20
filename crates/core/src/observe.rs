@@ -450,14 +450,14 @@ fn full_view(view: i32, full: bool) -> bool {
 }
 
 /// The class a job of `kind` belongs to: interaction for an interaction kind, stage for a
-/// stage kind, service for the kinds that may lack a work item and for `effect` and
-/// `interpret`, and step for every other kind, the landing steps, waits, pins and the engine's
-/// agent, command and built-in calls included.
+/// stage kind, service for the kinds that may lack a work item and for `interpret`, and step for
+/// every other kind, the landing steps, waits, pins and the engine's agent, command and built-in
+/// calls included.
 fn job_class(kind: Kind) -> pb::JobClass {
     match kind {
         Kind::Interaction(_) => pb::JobClass::Interaction,
         Kind::Job(job) if job.is_stage() => pb::JobClass::Stage,
-        Kind::Job(JobKind::Effect | JobKind::Interpret) => pb::JobClass::Service,
+        Kind::Job(JobKind::Interpret) => pb::JobClass::Service,
         kind if kind.may_lack_work_item() => pb::JobClass::Service,
         Kind::Job(_) => pb::JobClass::Step,
     }
@@ -485,7 +485,8 @@ fn job_place(listed: &ListedJob) -> (String, u64, Option<pb::PullRef>) {
     let job = &listed.job;
     let issue = listed.issue.as_ref();
     let (repository, number) = match (&job.scope, job.kind) {
-        (JobScope::Item(_), _) | (JobScope::Service(_), Kind::Job(JobKind::Evaluate)) => {
+        (JobScope::Item(_), _)
+        | (JobScope::Service(_), Kind::Job(JobKind::Evaluate | JobKind::Effect)) => {
             place(&listed.tracker_repository, issue)
         }
         (JobScope::Service(scope), Kind::Job(JobKind::Reconcile | JobKind::Replan)) => issue
