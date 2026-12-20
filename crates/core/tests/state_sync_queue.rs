@@ -2401,6 +2401,7 @@ fn seed_refused_pull(fake: &FakeTracker, pr: u64, issue: u64) -> RevId {
             resolved: false,
             first_author: None,
             first_body: None,
+            later_authors: Vec::new(),
         }],
     );
     head

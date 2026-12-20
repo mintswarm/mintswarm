@@ -1081,6 +1081,15 @@ fn app_level_events_are_expected_from_every_role() {
         unexpected_line("t", App::Keeper, Some("d"), Some("issues")),
         None
     );
+    assert_eq!(
+        unexpected_line(
+            "t",
+            App::Keeper,
+            Some("d"),
+            Some("pull_request_review_thread")
+        ),
+        None
+    );
 }
 
 #[tokio::test]

@@ -1,12 +1,18 @@
 //! The three document rules: `blocking-questions`, `acceptance-criteria` and `first-of-kind`,
 //! `evaluate_documents` and the functions it calls in `.mintswarm/dogfood/plan-approval/floor.py`.
 //! `blocking-questions` also holds the plan's `duplicate` and `contradicts` rows that no
-//! `must_decide` question names, by the relation stop rule of [`crate::related`].
+//! [`QuestionKind::MustDecide`] question names, by the relation stop rule of [`crate::related`].
+//!
+//! Every question kind is a [`QuestionKind`] of the frontmatter header, and its name is its serde
+//! form: the floor holds no kind name of its own, and every decision on a kind is an exhaustive
+//! match, so a kind the header adds fails to compile here until the floor handles it.
 
 use std::collections::BTreeSet;
 
 use mintswarm_domain::question::QuestionKind;
 use mintswarm_domain::records::{Json, RuleResult};
+use serde::Deserialize;
+use serde::de::IntoDeserializer;
 
 use super::rule;
 use crate::frontmatter::{self, ReadError};
@@ -18,22 +24,65 @@ use crate::related;
 const KIND: &str = "- **Kind:**";
 const COMPONENTS: &str = "- **Components:**";
 
-/// A question kind of a result record or a frontmatter header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    MustDecide,
-    Recommended,
-    Assumption,
+/// Whether a question of `kind` is a `blocking-questions` reason: true for
+/// [`QuestionKind::MustDecide`] and [`QuestionKind::Recommended`], false for
+/// [`QuestionKind::Assumption`].
+fn blocks(kind: QuestionKind) -> bool {
+    match kind {
+        QuestionKind::MustDecide | QuestionKind::Recommended => true,
+        QuestionKind::Assumption => false,
+    }
 }
 
-impl Kind {
-    fn name(self) -> &'static str {
-        match self {
-            Kind::MustDecide => "must_decide",
-            Kind::Recommended => "recommended",
-            Kind::Assumption => "assumption",
-        }
+/// Whether a question of `kind` names the plan's `duplicate` and `contradicts` rows: true only for
+/// [`QuestionKind::MustDecide`].
+fn names_related(kind: QuestionKind) -> bool {
+    match kind {
+        QuestionKind::MustDecide => true,
+        QuestionKind::Recommended | QuestionKind::Assumption => false,
     }
+}
+
+/// The kind after `kind` in declaration order, starting from `None` and ending in `None`.
+fn next_kind(kind: Option<QuestionKind>) -> Option<QuestionKind> {
+    match kind {
+        None => Some(QuestionKind::MustDecide),
+        Some(QuestionKind::MustDecide) => Some(QuestionKind::Recommended),
+        Some(QuestionKind::Recommended) => Some(QuestionKind::Assumption),
+        Some(QuestionKind::Assumption) => None,
+    }
+}
+
+/// The name of `kind`: its serde form.
+fn kind_name(kind: QuestionKind) -> String {
+    match serde_json::to_value(kind) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => format!("{kind:?}"),
+    }
+}
+
+/// The cause of a record question whose kind is not one of the header's:
+/// `a question's kind is not <a>, <b> or <c>`, every kind by its name.
+fn kind_cause() -> String {
+    let names: Vec<String> = std::iter::successors(next_kind(None), |kind| next_kind(Some(*kind)))
+        .map(kind_name)
+        .collect();
+    let listed = match names.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        None => String::new(),
+    };
+    format!("a question's kind is not {listed}")
+}
+
+/// The kind a record question names, read through [`QuestionKind`]'s serde form.
+fn record_kind(kind: Option<&Json>) -> Option<QuestionKind> {
+    let Some(Json::String(kind)) = kind else {
+        return None;
+    };
+    let deserializer: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+        kind.as_str().into_deserializer();
+    QuestionKind::deserialize(deserializer).ok()
 }
 
 fn get<'j>(entries: &'j [(String, Json)], key: &str) -> Option<&'j Json> {
@@ -42,27 +91,24 @@ fn get<'j>(entries: &'j [(String, Json)], key: &str) -> Option<&'j Json> {
 
 /// The `(kind, question)` pairs of a result record, as `record_questions` reads them, or its
 /// fixed cause when it is not usable.
-fn record_questions(text: &str) -> Result<Vec<(Kind, String)>, &'static str> {
-    let record = json::read(text).map_err(|_| "it is not strict JSON")?;
+fn record_questions(text: &str) -> Result<Vec<(QuestionKind, String)>, String> {
+    let record = json::read(text).map_err(|_| "it is not strict JSON".to_owned())?;
     let Json::Object(entries) = &record else {
-        return Err("it is not a JSON object");
+        return Err("it is not a JSON object".into());
     };
     let Some(Json::Array(questions)) = get(entries, "questions") else {
-        return Err("its questions is not a list");
+        return Err("its questions is not a list".into());
     };
     let mut pairs = Vec::with_capacity(questions.len());
     for question in questions {
         let Json::Object(fields) = question else {
-            return Err("a question is not a JSON object");
+            return Err("a question is not a JSON object".into());
         };
-        let kind = match get(fields, "kind") {
-            Some(Json::String(kind)) if kind == "must_decide" => Kind::MustDecide,
-            Some(Json::String(kind)) if kind == "recommended" => Kind::Recommended,
-            Some(Json::String(kind)) if kind == "assumption" => Kind::Assumption,
-            _ => return Err("a question's kind is not must_decide, recommended or assumption"),
+        let Some(kind) = record_kind(get(fields, "kind")) else {
+            return Err(kind_cause());
         };
         let Some(Json::String(text)) = get(fields, "question") else {
-            return Err("a question's question is not a string");
+            return Err("a question's question is not a string".into());
         };
         pairs.push((kind, text.clone()));
     }
@@ -70,27 +116,20 @@ fn record_questions(text: &str) -> Result<Vec<(Kind, String)>, &'static str> {
 }
 
 /// The `(kind, question)` pairs of a document's frontmatter header.
-fn header_questions(document: &frontmatter::Document) -> Vec<(Kind, String)> {
+fn header_questions(document: &frontmatter::Document) -> Vec<(QuestionKind, String)> {
     document
         .frontmatter
         .header()
         .questions
         .iter()
-        .map(|question| {
-            let kind = match question.kind {
-                QuestionKind::MustDecide => Kind::MustDecide,
-                QuestionKind::Recommended => Kind::Recommended,
-                QuestionKind::Assumption => Kind::Assumption,
-            };
-            (kind, question.question.clone())
-        })
+        .map(|question| (question.kind, question.question.clone()))
         .collect()
 }
 
 /// The plan's related reasons under `blocking-questions`, as `plan_related_reasons` gives them:
-/// one `plan: <relation> <item>: no must_decide question names it` per `duplicate` or
-/// `contradicts` row of the plan's own frontmatter that no `must_decide` question names, by
-/// [`crate::related::unquestioned`].
+/// one per `duplicate` or `contradicts` row of the plan's own frontmatter that no
+/// [`QuestionKind::MustDecide`] question names, `plan: ` followed by the finding exactly as
+/// [`crate::related::unquestioned`] words it, whose text is fixed.
 ///
 /// A plan whose first line is not exactly `---`, or whose frontmatter does not read, has no
 /// related list: the footprint rule already says so. The questions come from the record when
@@ -109,12 +148,12 @@ fn plan_related_reasons(text: &str, record: Option<&str>) -> Vec<String> {
         Some(record) => record_questions(record).unwrap_or_default(),
         None => header_questions(&document),
     };
-    let must_decide: Vec<&str> = questions
+    let naming: Vec<&str> = questions
         .iter()
-        .filter(|(kind, _)| *kind == Kind::MustDecide)
+        .filter(|(kind, _)| names_related(*kind))
         .map(|(_, question)| question.as_str())
         .collect();
-    related::unquestioned(rows, &must_decide)
+    related::unquestioned(rows, &naming)
         .into_iter()
         .map(|reason| format!("plan: {reason}"))
         .collect()
@@ -124,8 +163,9 @@ fn plan_related_reasons(text: &str, record: Option<&str>) -> Vec<String> {
 /// is the text of its result record, or `None` when it has none.
 ///
 /// The questions come from the record when there is one, and otherwise from the document's
-/// frontmatter header; prose is never read. Each `must_decide` or `recommended` question is one
-/// reason, `<what>: blocking question (<kind>): <question>`.
+/// frontmatter header; prose is never read. Each [`QuestionKind::MustDecide`] or
+/// [`QuestionKind::Recommended`] question is one reason,
+/// `<what>: blocking question (<kind>): <question>`.
 fn question_reasons(text: &str, what: &str, record: Option<&str>) -> Vec<String> {
     let pairs = match record {
         Some(record) => match record_questions(record) {
@@ -142,11 +182,11 @@ fn question_reasons(text: &str, what: &str, record: Option<&str>) -> Vec<String>
     };
     pairs
         .iter()
-        .filter(|(kind, _)| *kind != Kind::Assumption)
+        .filter(|(kind, _)| blocks(*kind))
         .map(|(kind, question)| {
             format!(
                 "{what}: blocking question ({}): {}",
-                kind.name(),
+                kind_name(*kind),
                 flat(question)
             )
         })

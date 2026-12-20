@@ -181,6 +181,7 @@ fn thread(id: &str, resolved: bool, body: Option<&str>) -> ReviewThread {
         // GraphQL names the App without its `[bot]` suffix.
         first_author: body.map(|_| login("mintswarm-dev-bee")),
         first_body: body.map(str::to_owned),
+        later_authors: Vec::new(),
     }
 }
 
@@ -2172,6 +2173,31 @@ async fn only_the_bees_threads_are_resolved() {
     spec.threads[0].first_author = Some(login(BEE));
     let (_, fake) = run_spec(&spec).await;
     assert_eq!(resolutions(&fake).len(), 1);
+}
+
+#[tokio::test]
+async fn a_persons_comment_in_a_bee_thread_keeps_it_open_and_refuses_the_landing() {
+    let objecting = |author: Option<&str>| {
+        let mut spec = with_threads(
+            vec![11],
+            vec![22],
+            vec![(11, ADDRESS_1.to_owned()), (22, review_round(2, false))],
+        );
+        spec.threads[0].later_authors = vec![Some(login("mintswarm-dev-bee")), author.map(login)];
+        spec
+    };
+    // T1 is fixed and the passing round accepts the others; T1 alone has the objection. An author
+    // GitHub does not name counts as a person.
+    for author in [Some("zmij"), None] {
+        let (result, fake) = run_spec(&objecting(author)).await;
+        assert!(matches!(result.unwrap().outcome, Outcome::Refused(_)));
+        let resolved: Vec<_> = resolutions(&fake).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(resolved, ["T2", "T3"], "{author:?}");
+    }
+    // Our own Apps' later comments are no objection.
+    let (result, fake) = run_spec(&objecting(Some("mintswarm-dev-keeper"))).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert_eq!(resolutions(&fake).len(), 3);
 }
 
 #[tokio::test]

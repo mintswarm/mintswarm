@@ -28,12 +28,17 @@ use crate::reads::{
 use crate::rest::{GRAPHQL_PATH, Reply, path_segment};
 use crate::secret::Token;
 
-/// A pull request's review threads, a page of 100 at a time after a cursor.
+/// The most comments of a thread one read asks for, GraphQL's limit for a page.
+const THREAD_COMMENTS: usize = 100;
+
+/// A pull request's review threads, a page of 100 at a time after a cursor, each with its first
+/// [`THREAD_COMMENTS`] comments. Asking for 100 comments of a thread costs the same one rate-limit
+/// point a page as asking for one.
 const THREADS_QUERY: &str = concat!(
     "query($owner: String!, $name: String!, $number: Int!, $after: String) {",
     " repository(owner: $owner, name: $name) { pullRequest(number: $number) {",
     " reviewThreads(first: 100, after: $after) {",
-    " nodes { id isResolved comments(first: 1) { nodes { body author { login } } } }",
+    " nodes { id isResolved comments(first: 100) { nodes { body author { login } } } }",
     " pageInfo { hasNextPage endCursor } } } } }",
 );
 
@@ -254,8 +259,7 @@ impl GitHubReads {
     }
 
     /// Every review thread of pull request `pr`, whether it is resolved, and its first comment's
-    /// author and body, through GraphQL,
-    /// following `endCursor` page by page. A thread list that goes on after page [`MAX_PAGES`]
+    /// author and body, with the authors of the later ones, through GraphQL, following `endCursor` page by page. A thread list that goes on after page [`MAX_PAGES`]
     /// is [`ReadError::TooManyPages`], a reply with `errors` is [`ReadError::GraphQl`], and one
     /// without the repository or the pull request is [`ReadError::NotFound`].
     pub async fn read_review_threads(
@@ -565,24 +569,31 @@ fn map_pull_summary(body: &Value, endpoint: &str) -> Result<PullSummary, ReadErr
 }
 
 /// One review thread node: its id, whether it is resolved, and its first comment's body and
-/// author. GraphQL gives an App's login without the `[bot]` suffix, and `null` for a deleted
-/// author.
+/// author, with the later comments' authors. GraphQL gives an App's login without the `[bot]`
+/// suffix, and `null` for a deleted author. A thread with [`THREAD_COMMENTS`] comments or more may
+/// go on past the read, so its later authors end with one that is not named.
 fn map_thread(node: &Value, endpoint: &str) -> Result<ReviewThread, ReadError> {
-    let first = match node.pointer("/comments/nodes") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(nodes)) => nodes.first(),
+    let comments: &[Value] = match node.pointer("/comments/nodes") {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(nodes)) => nodes,
         Some(_) => return Err(unexpected(endpoint)),
     };
-    let (first_author, first_body) = match first {
-        None => (None, None),
-        Some(comment) => {
-            let author = match comment.get("author") {
-                None | Some(Value::Null) => None,
-                Some(author) => Some(Login(str_at(author, "login", endpoint)?)),
-            };
-            (author, Some(text_at(comment, "body", endpoint)?))
-        }
+    let author = |comment: &Value| match comment.get("author") {
+        None | Some(Value::Null) => Ok(None),
+        Some(author) => Ok(Some(Login(str_at(author, "login", endpoint)?))),
     };
+    let (first_author, first_body) = match comments.first() {
+        None => (None, None),
+        Some(comment) => (author(comment)?, Some(text_at(comment, "body", endpoint)?)),
+    };
+    let mut later_authors = comments
+        .iter()
+        .skip(1)
+        .map(author)
+        .collect::<Result<Vec<_>, ReadError>>()?;
+    if comments.len() >= THREAD_COMMENTS {
+        later_authors.push(None);
+    }
     Ok(ReviewThread {
         id: str_at(node, "id", endpoint)?,
         resolved: node
@@ -591,6 +602,7 @@ fn map_thread(node: &Value, endpoint: &str) -> Result<ReviewThread, ReadError> {
             .ok_or_else(|| unexpected(endpoint))?,
         first_author,
         first_body,
+        later_authors,
     })
 }
 

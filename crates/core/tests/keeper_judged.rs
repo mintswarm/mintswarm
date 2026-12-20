@@ -578,6 +578,7 @@ fn seed(spec: &Spec) -> FakeTracker {
             resolved: false,
             first_author: Some(login("mintswarm-dev-bee")),
             first_body: Some("🟠 **F1 · major** (round 1): It breaks.".to_owned()),
+            later_authors: Vec::new(),
         }],
     );
     fake.set_changed_files(&pr, spec.files.clone());
