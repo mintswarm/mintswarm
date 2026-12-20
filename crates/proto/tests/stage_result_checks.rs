@@ -302,16 +302,11 @@ fn assumption_open() {
 }
 
 #[test]
-fn assumption_no_alternative() {
+fn an_assumption_may_carry_only_the_option_it_chooses() {
     let mut q = assumption("q1");
-    q.shape = QuestionShape::Several.into();
-    q.recommendation = recommend(&["a", "b"]);
-    breaks(
-        complete(q),
-        "questions[0].options",
-        QuestionViolation::AssumptionNoAlternative { id: id() },
-        "q1: an assumption needs an option besides those it chooses",
-    );
+    q.options = vec![option("a")];
+    let valid = complete(q);
+    assert_eq!(valid.clone().receive(), Ok(valid));
 }
 
 #[test]
@@ -340,14 +335,18 @@ fn empty_why() {
 
 #[test]
 fn too_few_options() {
-    let mut q = must_decide("q1");
-    q.options = vec![option("a")];
-    breaks(
-        result(StageStatus::NeedsInput, vec![q]),
-        "questions[0].options",
-        QuestionViolation::TooFewOptions { id: id() },
-        "q1: shapes one and several need at least two options",
-    );
+    let mut recommended = must_decide("q1");
+    recommended.kind = QuestionKind::Recommended.into();
+    recommended.recommendation = recommend(&["a"]);
+    for mut q in [must_decide("q1"), recommended] {
+        q.options = vec![option("a")];
+        breaks(
+            result(StageStatus::NeedsInput, vec![q]),
+            "questions[0].options",
+            QuestionViolation::TooFewOptions { id: id() },
+            "q1: must_decide and recommended questions of shape one or several need at least two options; ask an open question when they cannot be named",
+        );
+    }
 }
 
 #[test]

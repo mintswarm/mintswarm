@@ -818,13 +818,14 @@ terms:
 
   - term: "runner directory"
     definition: >-
-      The directory a runner is joined and run in. It holds the runner's runner.yaml, its store,
-      its service file, its project's tracker corpus, its machine's probe definitions under
-      probes/ and its run/ directory, with the job tools service's socket and the job records,
-      and nothing else. A runner serves one project, so runners for several projects are
-      separate runner directories.
+      The directory a runner is joined and run in. It holds the runner's runner.yaml, its
+      Ed25519 key key.ed25519 and the plane's CA ca.pem once it has joined a plane (ca.pem only
+      when one was pinned), its store, its probe definitions, its service file, its project's
+      tracker corpus and its run/ directory, with the job tools service's socket and the job
+      records, and nothing else. A runner serves one project, so runners for several projects
+      are separate runner directories.
     kind: "project"
-    see: ["runner", "project", "tracker corpus", "job tools service", "job record", "probe definition"]
+    see: ["runner", "project", "tracker corpus", "job tools service", "job record"]
     refs: ["crates/runner/src/runner_dir.rs"]
 
   - term: "assessment envelope"
@@ -2836,3 +2837,21 @@ terms:
     kind: "project"
     see: ["gate", "footprint", "safety verdict"]
     refs: [".mintswarm/stages/assess.md", ".mintswarm/dogfood/plan-approval/README.md"]
+
+  - term: "connection string"
+    definition: >-
+      The string an operator gives mintswarm-runner join to join a plane: msw1_ followed by the
+      unpadded base64url of a JSON object holding the plane's url, a registration token and,
+      optionally, ca_fingerprint, the SHA-256 of the plane's CA certificate.
+    kind: "project"
+    see: ["registration token", "runner directory", "control plane"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "registration token"
+    definition: >-
+      A high-entropy secret that lets a new runner register with one project's plane. It can be
+      used up to its use limit until it expires. The plane stores only its sha256, and the
+      runner never stores it.
+    kind: "project"
+    see: ["connection string", "runner"]
+    refs: ["docs/architecture/runner-registry.md#tokens"]

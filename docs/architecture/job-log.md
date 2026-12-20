@@ -72,6 +72,8 @@ The one row serialises every append in the plane: the price of one commit-ordere
 - It locks the head row, makes the ids in Rust, each after the one before, and sends one statement, which stores every row, reads each one's project and issue from `interactions`, moves the head to the last id and notifies each row in `item_seq` order. The head row is therefore locked for two round trips, however many rows there are. Both statements are prepared before the lock.
 - With no rows it sends nothing and leaves the head row alone.
 
+`PgJobLog::append_plane_in(client, events)`, crate-internal too, appends any number of plane events, each with a kind and a body, about one job. Its caller is `PgPins::insert_with`, which appends the [`grant_dropped` events](projects.md#pins) of a pin in the transaction that writes the pins. It appends as `append_interactions_in` does, in one statement after the head lock, and keeps the contract of `append_in`, the isolation check included.
+
 ## Dedupe
 
 The insert is `ON CONFLICT (runner_id, outbox_epoch, runner_seq) DO NOTHING`. Under the head lock no other append is in flight, so the check sees only committed rows. A conflict reads the stored row's `item_seq` and reports `Appended::Duplicate`: nothing is written, the head is left alone and nothing is notified. A plane event has no position and is never deduplicated. A new `outbox_epoch` starts a new set of positions.

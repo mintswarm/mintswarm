@@ -14,7 +14,7 @@ use mintswarm_config::LocationReader;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::project::{CodeRepository, Location};
-use mintswarm_domain::vcs::{RepoPath, Vcs};
+use mintswarm_domain::vcs::{Entry, EntryKind, Listing, RepoPath, Vcs};
 
 use super::GitStore;
 
@@ -57,8 +57,8 @@ impl<'a> GitLocationReader<'a> {
         &self,
         location: &Location,
         commit: &RevId,
-        dir: &RepoPath,
-    ) -> Result<Vec<RepoPath>, RepoReadError> {
+        path: &RepoPath,
+    ) -> Result<Listing, RepoReadError> {
         if !self.serves(location) {
             return Err(RepoReadError::OutOfRepository);
         }
@@ -66,19 +66,12 @@ impl<'a> GitLocationReader<'a> {
             .store
             .list_tree(commit)
             .map_err(|error| RepoReadError::Transport(error.to_string()))?;
-        let mut paths: Vec<RepoPath> = entries
-            .into_iter()
-            .filter(|entry| is_regular(entry.mode) && entry.path.is_inside(dir))
-            .map(|entry| entry.path)
-            .collect();
-        paths.sort();
-        Ok(paths)
+        let entries = entries.into_iter().map(|entry| Entry {
+            path: entry.path,
+            kind: EntryKind::from_git_mode(entry.mode),
+        });
+        Ok(Listing::of_entries(path, entries))
     }
-}
-
-/// Whether the git file mode `mode` is a regular file's, so no symbolic link's or submodule's.
-fn is_regular(mode: u32) -> bool {
-    mode & 0o170_000 == 0o100_000
 }
 
 impl LocationReader for GitLocationReader<'_> {
@@ -95,8 +88,8 @@ impl LocationReader for GitLocationReader<'_> {
         &self,
         location: &Location,
         commit: &RevId,
-        dir: &RepoPath,
-    ) -> impl Future<Output = Result<Vec<RepoPath>, RepoReadError>> + Send {
-        ready(self.list_now(location, commit, dir))
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Listing, RepoReadError>> + Send {
+        ready(self.list_now(location, commit, path))
     }
 }

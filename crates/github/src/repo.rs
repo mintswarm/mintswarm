@@ -1,5 +1,5 @@
 //! Repository reads without a clone, design §9.4: a branch's head, the repository's default
-//! branch, whether a commit exists, a file's bytes at a commit and the files under a directory
+//! branch, whether a commit exists, a file's bytes at a commit and what a directory holds
 //! at a commit, through the contents, repository, branch, commit and git trees endpoints, and on
 //! top of them a file's text and the CODEOWNERS file in force at a commit.
 //!
@@ -26,7 +26,7 @@ use serde_json::Value;
 use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::retry::{Exhausted, Failure};
-use mintswarm_domain::vcs::{BranchName, RepoPath};
+use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
 
 use crate::key_store::decode_base64;
 use crate::reads::{GitHubReads, ReadError};
@@ -111,22 +111,23 @@ impl GitHubRepoReads<'_> {
         Ok(None)
     }
 
-    /// The paths of every regular file under directory `dir` in commit `rev`, relative to
-    /// `dir` and sorted: every file of the commit for an empty `dir`. Symbolic links and
-    /// submodules are left out, and a `dir` that is missing or is not a directory lists nothing;
-    /// so does a `dir` that is a symbolic link, or is reached through one.
+    /// What is at `dir` in commit `rev`, and every file and other entry below it, as
+    /// [`Listing`] describes it, with paths from the repository's root: the whole commit for an
+    /// empty `dir`. A symbolic link or a submodule at `dir`, or on the way to it, is found, and
+    /// one below it is among the others, by its git mode; nothing behind it is read. A `dir` that
+    /// is not there finds nothing.
     ///
     /// `rev` must be a full commit id, or the read fails with [`RepoReadError::InvalidRev`], and
     /// a `dir` that is neither empty nor a readable path ([`is_readable_path`]) fails with
     /// [`RepoReadError::InvalidPath`], both before a request. The walk to `dir`'s tree reads one
     /// tree per segment without recursion; a truncated answer that lacks the next segment is
     /// [`RepoReadError::TooLarge`]. When the recursive answer for `dir`'s own tree is truncated,
-    /// the files are read by walking that tree without recursion, depth first, three levels deep:
-    /// files at any of the three levels are listed, and a directory at the third level, or a
-    /// truncated answer in the walk, is [`RepoReadError::TooLarge`] at once. A 404 is
+    /// the entries are read by walking that tree without recursion, depth first, three levels
+    /// deep: entries at any of the three levels are listed, and a directory at the third level, or
+    /// a truncated answer in the walk, is [`RepoReadError::TooLarge`] at once. A 404 is
     /// [`RepoReadError::Inaccessible`] and an answer of another shape
     /// [`RepoReadError::Unexpected`].
-    pub async fn list_files(&self, rev: &RevId, dir: &str) -> Result<Vec<String>, RepoReadError> {
+    pub async fn list_files(&self, rev: &RevId, dir: &str) -> Result<Listing, RepoReadError> {
         if !is_commit_id(&rev.0) {
             return Err(RepoReadError::InvalidRev);
         }
@@ -134,6 +135,7 @@ impl GitHubRepoReads<'_> {
             checked_path(&RepoPath(dir.as_bytes().to_vec()))?;
         }
         let mut tree_sha = rev.0.clone();
+        let mut at = String::new();
         for segment in dir.split('/').filter(|_| !dir.is_empty()) {
             let (entries, truncated) = self.tree(&tree_sha, false).await?;
             let entry = entries
@@ -143,54 +145,68 @@ impl GitHubRepoReads<'_> {
                 return if truncated {
                     Err(RepoReadError::TooLarge)
                 } else {
-                    Ok(Vec::new())
+                    Ok(Listing::default())
                 };
             };
-            if entry.get("type").and_then(Value::as_str) != Some("tree") {
-                return Ok(Vec::new());
+            at.push_str(segment);
+            let kind = entry_kind(entry)?;
+            if kind != EntryKind::Directory {
+                return Ok(Listing {
+                    found: Some(listed(&at, kind)),
+                    ..Listing::default()
+                });
             }
             tree_sha = entry_sha(entry)?.to_owned();
+            at.push('/');
         }
         let (entries, truncated) = self.tree(&tree_sha, true).await?;
-        let mut paths = if truncated {
-            self.walk_files(tree_sha).await?
-        } else {
-            let mut paths = Vec::new();
-            for entry in &entries {
-                paths.extend(regular_file(entry)?.map(str::to_owned));
-            }
-            paths
+        let mut listing = Listing {
+            found: Some(listed(dir, EntryKind::Directory)),
+            ..Listing::default()
         };
-        paths.sort();
-        Ok(paths)
+        if truncated {
+            self.walk_files(tree_sha, at, &mut listing).await?;
+        } else {
+            for entry in &entries {
+                let path = format!("{at}{}", entry_path(entry)?);
+                listing.add(listed(&path, entry_kind(entry)?));
+            }
+        }
+        listing.sort();
+        Ok(listing)
     }
 
-    /// The regular files under tree `sha`, relative to it and in no order, read without recursion
-    /// and depth first, [`WALK_LEVELS`] levels deep. A directory at the last level, or a truncated
-    /// answer, is [`RepoReadError::TooLarge`] with no further request.
-    async fn walk_files(&self, sha: String) -> Result<Vec<String>, RepoReadError> {
-        let mut paths = Vec::new();
+    /// Adds to `listing` the entries under tree `sha`, whose path with its `/` is `prefix`, in no
+    /// order, read without recursion and depth first, [`WALK_LEVELS`] levels deep. A directory at
+    /// the last level, or a truncated answer, is [`RepoReadError::TooLarge`] with no further
+    /// request.
+    async fn walk_files(
+        &self,
+        sha: String,
+        prefix: String,
+        listing: &mut Listing,
+    ) -> Result<(), RepoReadError> {
         // The trees left to read, the next one last: each tree, the prefix of its entries' paths
         // and the level they are at.
-        let mut pending = vec![(sha, String::new(), 1)];
+        let mut pending = vec![(sha, prefix, 1)];
         while let Some((sha, prefix, level)) = pending.pop() {
             let (entries, truncated) = self.tree(&sha, false).await?;
             if truncated {
                 return Err(RepoReadError::TooLarge);
             }
             for entry in entries.iter().rev() {
-                if let Some(path) = regular_file(entry)? {
-                    paths.push(format!("{prefix}{path}"));
-                } else if entry.get("type").and_then(Value::as_str) == Some("tree") {
-                    if level == WALK_LEVELS {
-                        return Err(RepoReadError::TooLarge);
-                    }
-                    let inner = format!("{prefix}{}/", entry_path(entry)?);
-                    pending.push((entry_sha(entry)?.to_owned(), inner, level + 1));
+                let path = format!("{prefix}{}", entry_path(entry)?);
+                let kind = entry_kind(entry)?;
+                if kind != EntryKind::Directory {
+                    listing.add(listed(&path, kind));
+                } else if level == WALK_LEVELS {
+                    return Err(RepoReadError::TooLarge);
+                } else {
+                    pending.push((entry_sha(entry)?.to_owned(), format!("{path}/"), level + 1));
                 }
             }
         }
-        Ok(paths)
+        Ok(())
     }
 
     /// The entries of tree `sha`, recursive or not, and whether GitHub truncated them.
@@ -292,9 +308,6 @@ impl RepoReads for GitHubRepoReads<'_> {
     }
 }
 
-/// The git mode of a symbolic link, which a tree lists as a blob.
-const SYMLINK_MODE: &str = "120000";
-
 /// How many levels of a directory are walked when its recursive listing is truncated.
 const WALK_LEVELS: usize = 3;
 
@@ -315,18 +328,29 @@ fn entry_sha(entry: &Value) -> Result<&str, RepoReadError> {
         .ok_or(RepoReadError::Unexpected)
 }
 
-/// The path of a tree's entry when it is a regular file, and `None` for a directory, a symbolic
-/// link or a submodule.
-fn regular_file(entry: &Value) -> Result<Option<&str>, RepoReadError> {
-    let kind = entry
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or(RepoReadError::Unexpected)?;
-    let mode = entry.get("mode").and_then(Value::as_str);
-    if kind != "blob" || mode == Some(SYMLINK_MODE) {
-        return Ok(None);
+/// What a tree's entry is. Its `type` settles a directory and a submodule, and its git mode tells a
+/// regular file from a symbolic link, which is a blob too, so a blob must have a mode.
+fn entry_kind(entry: &Value) -> Result<EntryKind, RepoReadError> {
+    let text = |key: &str| {
+        let value = entry.get(key).and_then(Value::as_str);
+        value.ok_or(RepoReadError::Unexpected)
+    };
+    match text("type")? {
+        "tree" => Ok(EntryKind::Directory),
+        "commit" => Ok(EntryKind::Submodule),
+        "blob" => u32::from_str_radix(text("mode")?, 8)
+            .map(EntryKind::from_git_mode)
+            .map_err(|_| RepoReadError::Unexpected),
+        _ => Ok(EntryKind::Other),
     }
-    entry_path(entry).map(Some)
+}
+
+/// The entry of `kind` at `path`.
+fn listed(path: &str, kind: EntryKind) -> Entry {
+    Entry {
+        path: RepoPath(path.as_bytes().to_vec()),
+        kind,
+    }
 }
 
 /// `path` as percent-encoded segments joined by `/`, or [`RepoReadError::InvalidPath`] when it

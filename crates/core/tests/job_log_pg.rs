@@ -18,7 +18,9 @@ use mintswarm_core::executor::prune::{JOB_LOG_RETENTION, PruneJobLog};
 use mintswarm_core::executor::{
     ExecutorReport, Handlers, PRUNE_JOB_LOG_KEY, PlaneExecutor, RepeatingJob, Timings,
 };
-use mintswarm_core::job_log::{Appended, NewEvent, Notification, PgJobLog, PgJobLogError, Source};
+use mintswarm_core::job_log::{
+    Appended, JobEvents, NewEvent, Notification, PgJobLog, PgJobLogError, Source,
+};
 use mintswarm_core::migrations;
 use mintswarm_core::priority::{PRIORITY_CHANGED, PriorityChanged};
 use mintswarm_core::queue::PgJobQueue;
@@ -1030,4 +1032,101 @@ async fn priority_changed_is_appended_and_read_back() {
         PriorityChanged::parse(&event.body).expect("the body reads back"),
         changed
     );
+}
+
+/// `count` events of one job, of the kinds `k0`, `k1`, … with their numbers as bodies.
+fn job_events(count: usize) -> JobEvents {
+    JobEvents {
+        job_id: 9,
+        project_id: Some(ProjectId("p".into())),
+        issue: Some(IssueNumber(7)),
+        attempt: Some(AttemptId("a".into())),
+        lease_epoch: Some(LeaseEpoch(3)),
+        events: (0..count)
+            .map(|n| (format!("k{n}"), n.to_string().into_bytes()))
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn several_plane_events_of_a_job_keep_their_order_in_one_append() {
+    let (db, admin) = setup().await;
+    let log = log_on(&db);
+    let before = stored(
+        log_on(&db)
+            .append(plane_event(1, None, "k"))
+            .await
+            .expect("appended"),
+    );
+    let (_listen, mut notes) = listener(&db).await;
+    let events = job_events(12);
+    log.append_plane_between(&events, "BEGIN", "COMMIT")
+        .await
+        .expect("appended");
+    let found = admin
+        .query(
+            "SELECT item_seq, kind, body, project_id, issue, attempt, lease_epoch, runner_id \
+             FROM mintswarm.job_log WHERE job_id = 9 ORDER BY item_seq",
+            &[],
+        )
+        .await
+        .expect("the log reads");
+    let written: Vec<(String, Vec<u8>)> = found.iter().map(|r| (r.get(1), r.get(2))).collect();
+    assert_eq!(written, events.events);
+    for row in &found {
+        assert_eq!(row.get::<_, &str>(3), "p");
+        assert_eq!(row.get::<_, i64>(4), 7);
+        assert_eq!(row.get::<_, &str>(5), "a");
+        assert_eq!(row.get::<_, i64>(6), 3);
+        assert_eq!(row.get::<_, Option<&str>>(7), None);
+        let note = next(&mut notes).await;
+        assert_eq!((note.job_id, note.item_seq), (Some(9), row.get(0)));
+    }
+    quiet(&mut notes).await;
+    assert!(found[0].get::<_, Uuid>(0) > before);
+    assert_eq!(head(&admin).await, Some(found[11].get(0)));
+}
+
+#[tokio::test]
+async fn plane_events_are_rolled_back_with_their_transaction_and_refused_outside_read_committed() {
+    let (db, admin) = setup().await;
+    let log = log_on(&db);
+    let (_listen, mut notes) = listener(&db).await;
+    log.append_plane_between(&job_events(2), "BEGIN", "ROLLBACK")
+        .await
+        .expect("appended");
+    let repeatable = "BEGIN ISOLATION LEVEL REPEATABLE READ";
+    let refused = log
+        .append_plane_between(&job_events(2), repeatable, "COMMIT")
+        .await;
+    assert!(
+        matches!(refused, Err(PgJobLogError::Isolation { .. })),
+        "{refused:?}"
+    );
+    let mut wide = job_events(1);
+    wide.issue = Some(IssueNumber(u64::MAX));
+    let mut empty = job_events(1);
+    empty.attempt = Some(AttemptId(String::new()));
+    for events in [wide, empty] {
+        let refused = log.append_plane_between(&events, "BEGIN", "COMMIT").await;
+        assert!(
+            matches!(refused, Err(PgJobLogError::OutOfRange(_))),
+            "{refused:?}"
+        );
+    }
+    assert_eq!((rows(&admin).await, head(&admin).await), (0, None));
+    quiet(&mut notes).await;
+
+    // With no events the head is not locked: another transaction holds it meanwhile.
+    let holder = connect(&db).await;
+    holder
+        .batch_execute("BEGIN; SELECT item_seq FROM mintswarm.job_log_head FOR UPDATE")
+        .await
+        .expect("the head is locked");
+    let no_events = job_events(0);
+    let none = log.append_plane_between(&no_events, "BEGIN", "COMMIT");
+    tokio::time::timeout(DEADLINE, none)
+        .await
+        .expect("no wait for the head")
+        .expect("nothing to append");
 }

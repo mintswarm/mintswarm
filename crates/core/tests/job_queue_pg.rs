@@ -2556,6 +2556,12 @@ const INTERACTION_RECORDS_UP: &str =
 const INTERACTION_RECORDS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261219165617_interaction_records.down.sql");
 
+/// The migration that adds a pinned work item's policy sha256.
+const PIN_POLICY_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261220101921_pin_policy.up.sql");
+const PIN_POLICY_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261220101921_pin_policy.down.sql");
+
 /// The file an operator runs to undo [`PIPELINE_RUNS_UP`], as `docs/architecture/job-queue.md`
 /// says.
 const UNDO_PIPELINE_RUNS: &str = include_str!("../operations/undo_pipeline_runs.sql");
@@ -2679,6 +2685,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, PIN_POLICY_DOWN, "the pin policy's down migration").await;
     run_migration(
         &admin,
         INTERACTION_RECORDS_DOWN,
@@ -2909,6 +2916,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the interaction records' up migration",
     )
     .await;
+    run_migration(&admin, PIN_POLICY_UP, "the pin policy's up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -3418,6 +3426,24 @@ async fn schema_ready_needs_the_interaction_records() {
         .schema_ready()
         .await
         .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_pins_policy_column() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    for _ in 0..2 {
+        run_migration(&admin, PIN_POLICY_DOWN, "the pin policy's down migration").await;
+        assert!(matches!(
+            queue.schema_ready().await,
+            Err(PgJobQueueError::NotMigrated)
+        ));
+        run_migration(&admin, PIN_POLICY_UP, "the pin policy's up migration").await;
+        queue
+            .schema_ready()
+            .await
+            .expect("the schema is ready again");
+    }
 }
 
 #[tokio::test]
