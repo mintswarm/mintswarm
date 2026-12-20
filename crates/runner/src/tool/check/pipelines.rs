@@ -72,13 +72,11 @@ use std::path::{Path, PathBuf};
 use mintswarm_config::{
     DiskError, DiskGrantsError, PipelinesReadError, STAGE_FILES, StageFileError, list_disk,
     parse_yaml, project_policy, read_ceiling, read_definitions, read_disk_grants,
-    read_load_context, read_packs, refused_stage_files,
+    read_load_context, read_packs,
 };
-use mintswarm_domain::permissions::{Ceiling, CeilingFile};
-use mintswarm_domain::pipeline::load::{
-    CompiledProgram, ContextCeiling, DocumentSet, LoadInput, compile,
-};
-use mintswarm_domain::vcs::{EntryKind, RepoPath};
+use mintswarm_domain::permissions::CeilingFile;
+use mintswarm_domain::pipeline::load::{CompiledProgram, ContextCeiling, LoadInput, compile};
+use mintswarm_domain::vcs::{Entry, EntryKind, RepoPath};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 
 use super::{path_flags, read};
@@ -197,7 +195,8 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Findings, Unusable> {
     let bad_ceiling = context.bad_ceiling().map(|error| error.to_string());
 
     let mut findings = Findings::default();
-    let stages = settings.as_ref().map(|_| Stages::of(&project));
+    // Cited by the policy's denies, and printed nowhere.
+    let ceiling_sha256 = project.listing.get(CEILING).cloned().unwrap_or_default();
     if project.documents.is_empty() {
         findings.errors.extend(bad_ceiling.clone());
     } else {
@@ -210,7 +209,7 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Findings, Unusable> {
             Err(errors) => errors.iter().map(ToString::to_string).collect(),
         };
     }
-    let (Some(settings), Some(stages)) = (settings, stages) else {
+    let Some(settings) = settings else {
         return Ok(findings);
     };
     let mut refused = refused_bases;
@@ -219,7 +218,12 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Findings, Unusable> {
     if refused.is_empty()
         && let ContextCeiling::Read(ceiling) = ceiling
     {
-        check_policy(&definitions, &settings, &stages, ceiling, &mut findings)?;
+        let ceiling = CeilingFile {
+            path: CEILING.to_owned(),
+            blob: ceiling_sha256,
+            ceiling,
+        };
+        check_policy(&definitions, &settings, ceiling, &mut findings)?;
     }
     findings.errors.extend(refused);
     Ok(findings)
@@ -236,39 +240,39 @@ fn is_link(dir: &Path) -> Result<bool, Unusable> {
     }
 }
 
-/// What the policy takes from the files of the definitions directory.
-struct Stages {
-    /// The bytes of each stage file, by its path in the directory.
-    files: BTreeMap<String, Vec<u8>>,
-    /// The sha256 of `ceiling.yaml`, `None` when there is none.
-    ceiling: Option<String>,
-}
-
-impl Stages {
-    fn of(project: &DocumentSet) -> Stages {
-        let bytes = |name: &&str| {
-            let bytes = project.contents.get(*name)?;
-            Some(((*name).to_owned(), bytes.clone()))
-        };
-        Stages {
-            files: STAGE_FILES.iter().filter_map(bytes).collect(),
-            ceiling: project.listing.get(CEILING).cloned(),
+/// The stage files of the definitions directory `definitions`, by name, and what is no regular file
+/// in the place of one, or on the way to it, each once. Each is looked up by its own path, so on a
+/// disk that ignores letter case a file under another case is found, as `ceiling.yaml` is.
+fn stage_files(definitions: &Path) -> Result<(BTreeMap<String, Vec<u8>>, Vec<Entry>), Unusable> {
+    let mut files = BTreeMap::new();
+    let mut refused = Vec::new();
+    for name in STAGE_FILES {
+        let path = RepoPath(name.as_bytes().to_vec());
+        match list_disk(definitions, &path)
+            .map_err(disk)?
+            .has_plain_file(&path)
+        {
+            Ok(true) => {
+                files.insert(name.to_owned(), read(&definitions.join(name))?);
+            }
+            Ok(false) => {}
+            Err(entry) if refused.contains(&entry) => {}
+            Err(entry) => refused.push(entry),
         }
     }
+    Ok((files, refused))
 }
 
-/// Builds the permission policy from `stages` and the ceiling `ceiling` of the directory
-/// `definitions` and the permission tree of `settings`, and adds its errors and warnings to
+/// Builds the permission policy from the stage files of the directory `definitions`, its ceiling
+/// `ceiling` and the permission tree of `settings`, and adds its errors and warnings to
 /// `findings`, or the sources it refuses.
 fn check_policy(
     definitions: &Path,
     settings: &Path,
-    stages: &Stages,
-    ceiling: Ceiling,
+    ceiling: CeilingFile,
     findings: &mut Findings,
 ) -> Result<(), Unusable> {
-    let listing = list_disk(definitions, &RepoPath(b"stages".to_vec())).map_err(disk)?;
-    let mut refused = refused_stage_files(&listing, "");
+    let (stages, mut refused) = stage_files(definitions)?;
     let grants = match read_disk_grants(settings) {
         Ok(grants) => grants,
         Err(DiskGrantsError::Refused(entries)) => {
@@ -284,16 +288,11 @@ fn check_policy(
         }));
         return Ok(());
     }
-    let ceiling = stages.ceiling.as_ref().map(|blob| CeilingFile {
-        path: CEILING.to_owned(),
-        blob: blob.clone(),
-        ceiling,
-    });
     let stage_file = |name: &str| {
-        let bytes = stages.files.get(name)?;
+        let bytes = stages.get(name)?;
         Some((name.to_owned(), bytes.as_slice()))
     };
-    match project_policy(stage_file, ceiling.as_ref(), &grants) {
+    match project_policy(stage_file, Some(&ceiling), &grants) {
         Ok(build) => {
             for error in &build.errors {
                 let lines = if error.is_tolerated() {

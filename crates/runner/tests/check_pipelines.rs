@@ -538,6 +538,32 @@ fn no_entry_of_the_permission_tree_is_skipped() {
     drop(socket);
 }
 
+/// On a disk that ignores letter case the ceiling and the stage files are found under another case.
+/// They must not be looked up by the listed names alone, which would lose them. On any other disk
+/// they are absent, and there is nothing to check.
+#[test]
+fn sources_under_another_letter_case_are_not_lost_where_the_disk_finds_them() {
+    let project = Project::new("read, shell");
+    project.grant("plan", "deny", "git push");
+    let move_to = |from: &str, to: &str| {
+        fs::rename(project.path(from), project.path(to)).expect("moved");
+    };
+    move_to("definitions/stages", "definitions/moved");
+    move_to("definitions/moved", "definitions/Stages");
+    if !project.path("definitions/stages").exists() {
+        return;
+    }
+    // Without its agent the deny would be a warning.
+    assert_clean(&project.check());
+    move_to("definitions/Stages/plan.md", "definitions/Stages/moved");
+    move_to("definitions/Stages/moved", "definitions/Stages/Plan.md");
+    assert_clean(&project.check());
+
+    project.write("definitions/Ceiling.yaml", "capabilities: [read]\n");
+    let line = "stages/plan.md: CapabilityBeyondCeiling: agent `plan`: `shell`";
+    assert_one_error(&project.check(), line);
+}
+
 #[test]
 fn a_stage_file_that_is_linked_or_does_not_parse_exits_1() {
     const STAGE: &str = "definitions/stages/plan.md";
