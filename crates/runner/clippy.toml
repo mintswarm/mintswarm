@@ -1,0 +1,7 @@
+# This file replaces the root clippy.toml for this crate, the two are not merged, so it repeats
+# every key of it.
+allow-unwrap-in-tests = true
+
+disallowed-methods = [
+    { path = "std::io::Stderr::lock", reason = "a held stderr lock blocks a warning on another thread (see process_log); pass `stderr()`" },
+]
