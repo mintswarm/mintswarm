@@ -515,7 +515,7 @@ An unsafe verdict therefore goes back to the maker even beside a low confidence 
 - there are at most ten doubts, each with its statement, consequence and resolution;
 - `likely-safe` has at least one doubt, and `safe` has none.
 
-**The subjects that need a safe verdict** are the protected paths (`pipeline.landing.protected_paths`) that the judged revision touches, and the waived hard triggers that its judge lists. A decomposition touches no path, so only its listed waived triggers need one. How the call gets the protected paths and the waived triggers is planned ([#1249](https://github.com/mintswarm/mintswarm/issues/1249)). Until it knows them, a `judged` call never approves.
+**The subjects that need a safe verdict** are the protected paths (`pipeline.landing.protected_paths`) that the judged revision touches, a plan's gate changes (each `gate_changes` entry of its footprint, and each file it declares that is the config or that a gate command names), and the waived hard triggers that its judge lists. A decomposition touches no path, so only its listed waived triggers need one. How the call gets the protected paths, the gate changes and the waived triggers is planned ([#1249](https://github.com/mintswarm/mintswarm/issues/1249)). Until it knows them, a `judged` call never approves.
 
 ## Interpolation
 
