@@ -28,7 +28,8 @@
 //! `tool cla check` reads and prints, which the `cla rows`, `cla record` and `cla mark-evidence`
 //! subcommands do. [`tool`] runs the plane's jobs and built-ins for one subject, as the keeper
 //! where they write: `tool file-tickets` files an approved decomposition's children, and `tool
-//! land`, through [`land`], lands a pull request through the keeper's land operation.
+//! land`, through [`land`], lands a pull request through the keeper's land operation. Every
+//! subcommand writes the warnings raised while it runs to stderr, through [`process_log`].
 
 pub mod assign;
 pub mod check;
@@ -39,6 +40,7 @@ pub mod control_api;
 pub mod label;
 pub mod land;
 pub mod pr;
+pub mod process_log;
 pub mod reclassify;
 pub mod request_review;
 pub mod review;

@@ -1432,6 +1432,56 @@ github:
     }
 
     #[tokio::test]
+    async fn serve_writes_a_core_warning_to_stderr_without_a_secret() {
+        use super::support::{assert_no_leak, pem_body, private_key, split_warnings, windows};
+        use mintswarm_proto::control::v1::ListProjectsRequest;
+        use mintswarm_proto::control::v1::observe_service_client::ObserveServiceClient;
+        use tonic::transport::Endpoint;
+
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        wait_ready(&mut serving, listen).await;
+
+        let (client, connection) = db.config().connect(NoTls).await.expect("a connection");
+        tokio::spawn(connection);
+        client
+            .batch_execute("ALTER TABLE mintswarm.projects RENAME TO projects_gone")
+            .await
+            .expect("the table is renamed");
+        let channel = Endpoint::from_shared(format!("http://{api}"))
+            .expect("a URL")
+            .connect()
+            .await
+            .expect("the API listener accepts connections");
+        let refused = ObserveServiceClient::new(channel)
+            .list_projects(ListProjectsRequest::default())
+            .await
+            .expect_err("a read of a missing table fails");
+        assert_eq!(refused.code(), tonic::Code::Internal, "{refused}");
+        let stderr = serving.kill();
+
+        let (warnings, _) = split_warnings(&stderr);
+        let warning = warnings
+            .iter()
+            .find(|warning| warning["target"] == "mintswarm_core::observe")
+            .unwrap_or_else(|| panic!("no warning of the failed read; stderr:\n{stderr}"));
+        assert_eq!(warning["message"], "a Control API read failed");
+        assert!(
+            warning["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{stderr}"
+        );
+        let mut needles = windows(&pem_body(private_key()));
+        needles.push("it's a secret to everybody".to_owned());
+        if let Some(password) = db.config().get_password() {
+            needles.push(String::from_utf8(password.to_vec()).expect("a UTF-8 password"));
+        }
+        assert_no_leak("stderr", &stderr, &needles);
+    }
+
+    #[tokio::test]
     async fn serve_leaves_ready_calls_untaken() {
         use mintswarm_domain::ids::{IssueNumber, ProjectId};
         use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};

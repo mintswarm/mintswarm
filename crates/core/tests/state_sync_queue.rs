@@ -38,6 +38,7 @@ use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
+use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
     CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
@@ -2515,6 +2516,8 @@ async fn a_wait_before_the_landing_check_is_set_back_is_a_line_of_its_own() {
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0]["evaluator"], "keeper-merge");
     assert_eq!(lines[0]["event"], "landing_check_restore_waits");
+    let at = lines[0]["at"].as_str().and_then(parse_utc_seconds);
+    assert!(at.is_some(), "{lines:?}");
     assert_eq!(lines[0]["pr"], 40);
     assert_eq!(lines[0]["head"], head.0.as_str());
     assert_eq!(lines[0]["wait_secs"], 600);

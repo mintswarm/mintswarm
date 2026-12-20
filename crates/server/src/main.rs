@@ -26,6 +26,7 @@ use mintswarm_server::comment;
 use mintswarm_server::label;
 use mintswarm_server::land;
 use mintswarm_server::pr;
+use mintswarm_server::process_log;
 use mintswarm_server::reclassify;
 use mintswarm_server::request_review;
 use mintswarm_server::review;
@@ -1180,6 +1181,7 @@ enum MainError {
 }
 
 fn main() -> ExitCode {
+    process_log::install();
     match Cli::parse().command {
         Command::StateSync(args) => run_state_sync(args),
         Command::Approvals(args) => run_approvals(args),
@@ -1265,7 +1267,7 @@ fn run_file_tickets(args: FileTicketsArgs) -> ExitCode {
         KeyStoreEnv::from_process(),
         tokio::time::sleep,
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1296,7 +1298,7 @@ fn run_close_issue(args: CloseIssueArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1349,7 +1351,7 @@ fn run_cla(action: ClaAction) -> ExitCode {
         &request,
         &database,
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1373,7 +1375,7 @@ fn run_state_sync(args: StateSyncArgs) -> ExitCode {
         &args.repo,
         &args.issues,
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1418,7 +1420,7 @@ fn run_approvals(args: ApprovalsArgs) -> ExitCode {
         &args.issues,
         &args.pr,
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1456,7 +1458,7 @@ fn run_land(args: LandArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1488,7 +1490,7 @@ fn run_reclassify(action: ReclassifyAction) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1505,7 +1507,7 @@ fn run_project_setup_settings(args: SetupSettingsArgs) -> ExitCode {
     let code = setup::run(
         &request,
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     );
     ExitCode::from(code)
 }
@@ -1533,7 +1535,7 @@ fn run_project_setup_memories(args: SetupMemoriesArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1563,7 +1565,7 @@ fn run_project_setup_landing(args: SetupLandingArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1595,7 +1597,7 @@ fn run_assign(action: assign::Action, args: AssignArgs, base: Option<String>) ->
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1625,7 +1627,7 @@ fn run_request_review(args: RequestReviewArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1657,7 +1659,7 @@ fn run_comment(args: CommentArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1689,7 +1691,7 @@ fn run_pr_snapshot(args: PrSnapshotArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1715,7 +1717,7 @@ fn run_pr_state(action: pr::Action, args: PrSnapshotArgs) -> ExitCode {
         &keeper_source(),
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1739,7 +1741,7 @@ fn run_workflow_runs_approve(args: WorkflowRunsApproveArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1768,7 +1770,7 @@ fn run_review_post(args: ReviewPostArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1799,7 +1801,7 @@ fn run_label(action: LabelAction) -> ExitCode {
         &keeper_source(),
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1829,7 +1831,7 @@ fn run_check_run(args: CheckRunArgs) -> ExitCode {
         &keeper_source(),
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1858,7 +1860,7 @@ fn run_token(args: TokenArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1976,9 +1978,6 @@ fn apply_migrations(config: &std::path::Path) -> Result<(), MainError> {
     let config = load_config(config)?;
     let database = plane::database_config(&config.database)?;
     let outcome = runtime()?.block_on(plane::migrate(&database))?;
-    for warning in &outcome.warnings {
-        eprintln!("mintswarm-server migrate: warning: {warning}");
-    }
     println!("applied {} migration(s)", outcome.applied.len());
     Ok(())
 }
