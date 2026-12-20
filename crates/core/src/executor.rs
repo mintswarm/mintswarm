@@ -38,7 +38,7 @@
 //!   no answer. A task of its own makes the re-opening, trying again every [`Timings::poll`] until
 //!   the queue answers.
 //! - **Re-opened kinds.** A handler whose [`PlaneJobHandler::reopen_exhausted`] gives `Some(after)`
-//!   runs project service jobs, such as `evaluate`, or the item kind `pin` ([`pin`]), for which no
+//!   runs project service jobs, such as `evaluate` or `effect` ([`effect`]), or the item kind `pin` ([`pin`]), for which no
 //!   escalation is raised either. The same task re-opens every exhausted job of each such kind
 //!   `after` from the plane's clock, with [`PgJobQueue::repeat_exhausted_kind`], at the same
 //!   moments: when the executor fails such a job for the last time or cannot tell, when an expiry
@@ -47,6 +47,9 @@
 //! Dropping the [`PlaneExecutor`] aborts every task, handlers included; an aborted job's lease
 //! lapses and the expiry pass of any instance takes it back as `ATTEMPT_OUTCOME_KIND_LOST`.
 
+pub mod effect;
+#[cfg(all(test, feature = "pg-tests"))]
+mod effect_test;
 pub mod github_status;
 pub mod listen;
 pub mod pin;

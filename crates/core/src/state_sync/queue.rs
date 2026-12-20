@@ -33,8 +33,10 @@
 //!
 //! [`EvaluateHandler`] runs each job: it decodes the payload ([`Entry::from_payload`]) and runs
 //! the project's [`Evaluator`], which fans out, then runs state-sync, then approvals when
-//! [`Evaluator::with_approvals`] switches them on. It plans the
-//! issues a fan-out names, fails the attempt when state-sync ended `failed` or `deferred`, or when
+//! [`Evaluator::with_approvals`] switches them on. After an entry with an approvals cause it plans
+//! the issue's assignment job when the issue has an open interaction that assigns someone, since
+//! the approvals' release at a decision also removes that person ([`crate::executor::effect`]).
+//! It plans the issues a fan-out names, fails the attempt when state-sync ended `failed` or `deferred`, or when
 //! the approvals line asks for a `retry` (one of its reads or writes failed in a way that may
 //! clear, and the next evaluation can finish the step), so the queue retries it, and otherwise completes. After a fresh triggered evaluation the job
 //! re-opens [`SETTLE`] later for its settle repeat: its payload becomes the settle marker
@@ -97,7 +99,7 @@ use crate::watch::{AppendOutcome, Normalised, PlaneEvents, merge_refused};
 /// How long after a fresh triggered evaluation the issue is evaluated once more.
 pub const SETTLE: Duration = Duration::from_secs(60);
 
-/// How long after an `evaluate`, `reconcile`, `reconcile_pull`, `sweep` or `sweep_commit` job
+/// How long after an `evaluate`, `effect`, `reconcile`, `reconcile_pull`, `sweep` or `sweep_commit` job
 /// runs out of retries it is re-opened.
 pub const PENDING_RETRY: Duration = Duration::from_secs(300);
 
@@ -1366,7 +1368,8 @@ where
     B: BlobStore + 'static,
 {
     /// Decodes the job's payload and runs its project's evaluators on its number, then plans the
-    /// fan-out. The attempt fails for a job of a project the handler does not serve, on a queue
+    /// issue's assignment job after an approvals cause, whether or not the evaluation asks for a
+    /// retry, and the fan-out. The attempt fails for a job of a project the handler does not serve, on a queue
     /// error, when state-sync ended `failed` or `deferred`, and when the approvals line asks for
     /// a `retry`. Otherwise the job completes with
     /// the carry rule over the base its settle state calls for: after a fresh triggered
@@ -1394,7 +1397,15 @@ where
                 .await
                 .map_err(|_| AttemptFailure::failed())?;
             let decoded = Entry::from_payload(&job.payload, now);
-            let evaluated = evaluator.run(issue, &decoded.entry).await;
+            let evaluated = evaluator.run(issue.clone(), &decoded.entry).await;
+            if decoded.entry.approvals.is_some() {
+                // After the release, so an interaction stored before this read is seen, and one
+                // stored later plans the job itself.
+                queue
+                    .plan_assignments(&project, &issue)
+                    .await
+                    .map_err(|_| AttemptFailure::failed())?;
+            }
             plan_all(&queue, &project, evaluated.fan_out)
                 .await
                 .map_err(|_| AttemptFailure::failed())?;

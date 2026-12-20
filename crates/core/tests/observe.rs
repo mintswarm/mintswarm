@@ -1859,6 +1859,12 @@ async fn each_job_class_carries_its_repository_number_and_pull() {
         item_job(15, stage(JobKind::AgentCall), 18),
         item_job(16, stage(JobKind::CommandCall), 19),
         built_in,
+        service_job(
+            18,
+            JobKind::Effect,
+            Some(21),
+            json!({ "action": "sync_assignment" }),
+        ),
     ];
     let service = jobs_service(FakeJobs::with(&[PROJECT], rows));
     let pull_ref = |number: u64, phase: pb::PullPhase| {
@@ -1900,6 +1906,7 @@ async fn each_job_class_carries_its_repository_number_and_pull() {
         (15, pb::JobClass::Step, PROJECT, "o/r", 18, None),
         (16, pb::JobClass::Step, PROJECT, "o/r", 19, None),
         (17, pb::JobClass::Step, PROJECT, "o/r", 20, None),
+        (18, pb::JobClass::Service, PROJECT, "o/r", 21, None),
     ];
     for (id, class, project, repository, number, pull) in expected {
         let job = service
