@@ -6929,6 +6929,8 @@ HOSTILE_WORDS = {
     "answers read as link definitions": "[q1]: shared\n[q2]: no",
     "a condition read as a link's title": "Run the floor.\n\n[floor]: https://e.invalid 'but not\nbefore the judge agrees'",
     "a footnote in a list in a quote": "Yes.\n\n> 1. - [^1]: but not yet",
+    "a link definition in a task list": "- [ ] [a]: shared\n- [x] [b]: no",
+    "a link definition in an alert": "> [!NOTE]\n> [a]: shared",
 }
 # Questions the factory has asked, each with a form that escaping or plain text would change.
 REAL_QUESTIONS = (
@@ -6982,12 +6984,12 @@ def keeps_words(block: str, words: str) -> bool:
 
 def unseen(text: str) -> bool:
     """Whether Markdown could take a part of text as a link reference definition or a footnote, which it does not
-    show in place: past the quote and list markers of a line, a label in brackets, then a colon."""
+    show in place: past the quote and list markers and the checkbox of a line, a label in brackets, then a colon."""
     lines = text.split("\n")
     for k, line in enumerate(lines):
         rest = None
         while rest != line:
-            rest, line = line, re.sub(r"^([-*+]|\d+[.)])(?=[ \t])", "", line.lstrip(" \t>"))
+            rest, line = line, re.sub(r"^([-*+]|\d+[.)]|\[[ \txX]\])(?=[ \t])", "", line.lstrip(" \t>"))
         if not line.startswith("["):
             continue
         tail, at = "\n".join([line, *lines[k + 1 :]]), 1
@@ -7154,7 +7156,7 @@ def test_message_data(tmp: Path):
               is not None, repr(words))  # fmt: skip
     draw = random.Random(2064)
     pieces = ["`", "```", "~~~", "\n", "\n\n", "\r\n", "\r", "\u2028", "<!--", "-->", "<!-- mintswarm: steer -->", "> ",
-              "</details>", "x", " ", "    ", "Approved head: ", "- ", "[a](", "$", "\\", "<b>", "[a]: ", "[^1]: ", "[", "]", ": ", "1. "]  # fmt: skip
+              "</details>", "x", " ", "    ", "Approved head: ", "- ", "[a](", "$", "\\", "<b>", "[a]: ", "[^1]: ", "[", "]", ": ", "1. ", "- [ ] ", "[!NOTE]"]  # fmt: skip
     texts = ["".join(draw.choices(pieces, k=draw.randint(1, 12))) for _ in range(5000)]
     texts = [text for text in texts if text.strip()]
     wrong = []
@@ -7169,6 +7171,8 @@ def test_message_data(tmp: Path):
         "answers read as link definitions",
         "a condition read as a link's title",
         "a footnote in a list in a quote",
+        "a link definition in a task list",
+        "a link definition in an alert",
     ):
         block = m.quoted(HOSTILE_WORDS[name], "w")
         check(f"quoted shows {name} in a code fence", block.startswith("> ```\n") and block.endswith("\n> ```"), block)
@@ -7567,7 +7571,7 @@ def test_messages_real(tmp: Path):
         path.write_text(before)
 
     by = {"by": "the maintainer", "date": "2026-12-20"}
-    hostile = [{"question": q, "answer": a} for q, a in zip(REAL_QUESTIONS * 3, HOSTILE_WORDS.values())]
+    hostile = [{"question": q, "answer": a} for q, a in zip(REAL_QUESTIONS * 4, HOSTILE_WORDS.values())]
     body = case.posted("qa-record", {"answers": hostile, "answered": by, "notes": ["This approves nothing."]})
     blocks = message_module().quote_blocks(body)
     kept = [word for pair in hostile for word in (pair["question"], pair["answer"])]
