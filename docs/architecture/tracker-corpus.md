@@ -178,7 +178,7 @@ A full pass compares only against live rows, so no tombstone is issued twice: a 
 `mintswarm-runner [--work-dir DIR] tool corpus sync --project-setup FILE [--rebuild] [--full]` runs one incremental or full pass into the corpus of the work directory DIR, the runner directory, which is the current directory without `--work-dir`. DIR and FILE resolve against the current directory. Sync works on no job's checkout, so it refuses `--worktree`. Before anything is written it checks, in this order:
 
 1. the arguments;
-2. that DIR is a directory whose every entry `runner_dir::is_owned` accepts: `runner.yaml`, which the dogfood session's runner directory holds, the store's and the corpus's entries, the machine's probe definitions `probes/`, and the daemon's run directory `run/`, which holds the job tools socket `run/tools.sock` and the job records `run/jobs/`, are accepted, and anything else is refused;
+2. that DIR is a directory whose every entry `runner_dir::is_owned` accepts: `runner.yaml`, which the dogfood session's runner directory holds, the runner's key `key.ed25519` and the plane's CA `ca.pem`, the store's and the corpus's entries, the machine's probe definitions `probes/`, and the daemon's run directory `run/`, which holds the job tools socket `run/tools.sock` and the job records `run/jobs/`, are accepted, and anything else is refused;
 3. that the corpus there was not filled from the plane: a corpus whose `meta.source` is `plane` is refused, with `--rebuild` too, so a GitHub sync never replaces a daemon's corpus;
 4. that the embedder that `runner.yaml`'s `embedding_model_dir` names opens;
 5. `MSW_TOKEN`;
@@ -193,7 +193,7 @@ It then runs the pass against the corpus as it stands, or against `EmptyCorpus` 
 
 A first pass and a rebuild see no `meta.trackers` and no `meta.full_pass_at`, so they are full passes. Only then does it open the writer, with `open_rebuilt` for `--rebuild`, and check that `meta.seq` is still the number the pass counted from, since another writer may have moved it. It applies each change in its own transaction, ends the pass with `finish_pass`, and prints one line naming each synced tracker with its locator, whether the pass was full or incremental, the number of changes and the new `meta.seq`: exit 0.
 
-Every refusal and failure is one `corpus sync: ` line on stderr and exit 2: the arguments, the directory, a plane-fed corpus, the model, the token, the setup, an App config, any GitHub read, the lock, a moved `meta.seq` and a failed change. A failed GitHub read leaves the corpus as it was, and creates no corpus entry in a fresh directory. A failed change leaves the changes before it applied, and a rerun resumes from `meta.seq` without applying them again. A model whose id differs from `meta.model` is re-embedded by the first change's transaction, as for any write.
+Every refusal and failure is one `corpus sync: ` line on stderr, after any warnings of [the runner's log](metrics.md#the-runners-log), and exit 2: the arguments, the directory, a plane-fed corpus, the model, the token, the setup, an App config, any GitHub read, the lock, a moved `meta.seq` and a failed change. A failed GitHub read leaves the corpus as it was, and creates no corpus entry in a fresh directory. A failed change leaves the changes before it applied, and a rerun resumes from `meta.seq` without applying them again. A model whose id differs from `meta.model` is re-embedded by the first change's transaction, as for any write.
 
 ## `tool corpus seed`
 
@@ -218,7 +218,7 @@ Every refusal and failure is one `corpus sync: ` line on stderr and exit 2: the 
 
 Every read, the search and the rendering finish before anything is written. Both files are then staged and persisted in turn, and when the second persist fails the first is removed, so a failure writes nothing. On success the tool prints one line with the row count, the left-out count and the seq.
 
-**Exits.** Every failure is one `corpus seed: ` line on stderr.
+**Exits.** Every failure is one `corpus seed: ` line on stderr, after any warnings of [the runner's log](metrics.md#the-runners-log).
 
 | Exit | Cases |
 | --- | --- |
@@ -241,7 +241,7 @@ Every read, the search and the rendering finish before anything is written. Both
 
 **View output.** The header lines `Tracker: <key> (<role>)`, `Number`, `Type` (the type cell), `State`, `Author: trusted` or `not trusted`, `Milestone`, `Parent` and `Blocked by` (as `key#N`), `Labels` and `URL`, each `none` when empty; then `# <title>` and the indexed body rebuilt from the chunks as the seed rebuilds it; then each indexed comment as `## Comment <id> by <login> at <time>` (`unknown` for a null author or time) and its text; then each artefact document the corpus holds as `## Artefact <kind>` and its text. Output over 40 KB (40960 bytes) is cut at the last line boundary that leaves room for a final note line, which names the bytes kept, the total and the section the cut falls in (the header, the title and body, a comment or an artefact); stdout with the note is at most 40960 bytes.
 
-**Exits.** Every failure is one `msw-tracker: ` line on stderr and nothing on stdout, under either name.
+**Exits.** Every failure is one `msw-tracker: ` line on stderr, after any warnings of [the runner's log](metrics.md#the-runners-log), and nothing on stdout, under either name.
 
 | Exit | Cases |
 | --- | --- |
