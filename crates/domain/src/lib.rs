@@ -8,6 +8,7 @@ pub mod approval;
 pub mod approval_data;
 pub mod artefact;
 pub mod assessment;
+pub mod assignees;
 pub mod auth;
 pub mod cla;
 pub mod codeowners;

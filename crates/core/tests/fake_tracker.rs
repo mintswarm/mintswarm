@@ -1209,6 +1209,46 @@ async fn release_without_own_logins_removes_none() {
 }
 
 #[tokio::test]
+async fn release_named_removes_only_the_own_assignments_it_is_given() {
+    let fake = assigned_fake(&OWN);
+    assert_eq!(
+        fake.own_assignees(ISSUE).await.unwrap(),
+        logins(&["alice", "erin"])
+    );
+    // A person assigned bob, carol has no event, and erin is not named.
+    fake.release_named(ISSUE, logins(&["ALICE", "bob", "carol", "heidi"]))
+        .await
+        .unwrap();
+    assert_eq!(fake.assignees(&ISSUE), logins(&["bob", "erin", "carol"]));
+    let released = [FakeWrite::Release {
+        issue: ISSUE,
+        logins: logins(&["alice"]),
+    }];
+    assert_eq!(fake.writes(), released);
+
+    fake.release_named(ISSUE, logins(&["alice", "bob"]))
+        .await
+        .unwrap();
+    assert_eq!(fake.writes(), released, "nobody is left to remove");
+}
+
+#[tokio::test]
+async fn the_named_release_and_its_read_can_fail() {
+    let fake = assigned_fake(&OWN);
+    fake.fail_next_call(FakeCall::OwnAssignees);
+    fake.fail_next_call(FakeCall::ReleaseNamed);
+    assert_eq!(
+        fake.own_assignees(ISSUE).await,
+        Err(FakeTrackerError::CallFailed(FakeCall::OwnAssignees))
+    );
+    assert_eq!(
+        fake.release_named(ISSUE, logins(&["alice"])).await,
+        Err(FakeTrackerError::CallFailed(FakeCall::ReleaseNamed))
+    );
+    assert!(fake.writes().is_empty());
+}
+
+#[tokio::test]
 async fn assign_adds_new_logins_as_the_bot() {
     let fake = assigned_fake(&[BOT]);
     fake.assign(ISSUE, logins(&["Bob", "heidi"]), AssignmentReason::Plan)

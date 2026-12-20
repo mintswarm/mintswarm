@@ -606,6 +606,20 @@ pub trait Assignments: TrackerBase {
     /// Release the assignments of an item that one of the tracker's own logins, or its App,
     /// made, keeping those a person made.
     fn release(&self, issue: IssueNumber) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// The people [`Assignments::release`] would remove from an item now; it only reads.
+    fn own_assignees(
+        &self,
+        issue: IssueNumber,
+    ) -> impl Future<Output = Result<Vec<Login>, Self::Error>> + Send;
+
+    /// Release those assignments of an item that [`Assignments::release`] would and whose person
+    /// is in `who`, compared without case, keeping everybody else's.
+    fn release_named(
+        &self,
+        issue: IssueNumber,
+        who: Vec<Login>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
 /// Reading the body of a document published on an issue, so the plane can append to it.

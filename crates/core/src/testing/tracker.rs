@@ -171,7 +171,8 @@ pub enum FakeWrite {
         logins: Vec<Login>,
         reason: AssignmentReason,
     },
-    /// [`Assignments::release`], with the logins it removed; not recorded when it removed none.
+    /// [`Assignments::release`] or [`Assignments::release_named`], with the logins it removed; not
+    /// recorded when it removed none.
     Release {
         issue: IssueNumber,
         logins: Vec<Login>,
@@ -356,6 +357,10 @@ pub enum FakeCall {
     Assign,
     /// [`Assignments::release`].
     Release,
+    /// [`Assignments::own_assignees`].
+    OwnAssignees,
+    /// [`Assignments::release_named`].
+    ReleaseNamed,
     /// [`Reactions::react_plus_one`].
     React,
     /// [`CommentEdits::edit_comment`].
@@ -714,6 +719,30 @@ impl State {
             .ok_or_else(|| FakeTrackerError::NoSuchIssue {
                 issue: issue.clone(),
             })
+    }
+
+    /// The assignees of `issue` that [`releasable`] names with the plane's logins `own`.
+    fn releasable(&self, issue: &IssueNumber, own: &[Login]) -> Vec<Login> {
+        let current = self.assignees.get(issue).map_or(&[][..], Vec::as_slice);
+        let events = self
+            .assigned_events
+            .get(issue)
+            .map_or(&[][..], Vec::as_slice);
+        releasable(current, events, own)
+    }
+
+    /// Removes `released` from `issue`'s assignees and records it, unless there is nobody.
+    fn release(&mut self, issue: IssueNumber, released: Vec<Login>) {
+        if released.is_empty() {
+            return;
+        }
+        if let Some(assignees) = self.assignees.get_mut(&issue) {
+            assignees.retain(|login| !released.contains(login));
+        }
+        self.writes.push(FakeWrite::Release {
+            issue,
+            logins: released,
+        });
     }
 
     /// `issue` with its assignees from the fake's assignee state, sorted by login and each
@@ -2326,23 +2355,31 @@ impl Assignments for FakeTracker {
         let mut state = self.state();
         state.call(FakeCall::Release)?;
         state.issue(&issue)?;
-        let current = state.assignees.get(&issue).cloned().unwrap_or_default();
-        let events = state
-            .assigned_events
-            .get(&issue)
-            .cloned()
-            .unwrap_or_default();
-        let released = releasable(&current, &events, &self.own_logins);
-        if released.is_empty() {
-            return Ok(());
-        }
-        if let Some(assignees) = state.assignees.get_mut(&issue) {
-            assignees.retain(|login| !released.contains(login));
-        }
-        state.writes.push(FakeWrite::Release {
-            issue,
-            logins: released,
+        let released = state.releasable(&issue, &self.own_logins);
+        state.release(issue, released);
+        Ok(())
+    }
+
+    /// The assignees [`releasable`] names with the fake's own logins.
+    async fn own_assignees(&self, issue: IssueNumber) -> Result<Vec<Login>, Self::Error> {
+        let mut state = self.state();
+        state.call(FakeCall::OwnAssignees)?;
+        state.issue(&issue)?;
+        Ok(state.releasable(&issue, &self.own_logins))
+    }
+
+    /// Removes those of the assignees [`releasable`] names with the fake's own logins that are in
+    /// `who`, compared ASCII case-insensitively.
+    async fn release_named(&self, issue: IssueNumber, who: Vec<Login>) -> Result<(), Self::Error> {
+        let mut state = self.state();
+        state.call(FakeCall::ReleaseNamed)?;
+        state.issue(&issue)?;
+        let mut released = state.releasable(&issue, &self.own_logins);
+        released.retain(|login| {
+            who.iter()
+                .any(|named| named.0.eq_ignore_ascii_case(&login.0))
         });
+        state.release(issue, released);
         Ok(())
     }
 }

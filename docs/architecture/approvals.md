@@ -70,6 +70,8 @@ On the command path, a fresh approval runs:
 
 A rejection skips step 1.
 
+The release of step 5 also takes off a person whom an open question set, permission request, escalation or `cancelled` interaction of the issue assigns. So after every evaluation with an approvals cause, one that is to be retried included, the `evaluate` handler plans the issue's [assignment job](job-queue.md#the-assignment-job), which assigns that person again. It plans none for an issue without such an interaction.
+
 On the label path, a `plan approved` label set by a person is judged by checks 1 to 4, 6, 7 and 11, then runs the same check and store. When it passes, the record has no answer marker and an empty note. When it fails, the label is set back with the reason.
 
 ## Answered and retried outcomes
