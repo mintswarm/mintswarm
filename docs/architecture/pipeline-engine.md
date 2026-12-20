@@ -1,6 +1,6 @@
 # Pipeline engine
 
-**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The engine that runs a [compiled program](pipelines.md#the-check-tool) is planned. Its pure model is in `domain::engine`: the run state, the plan and the rules of one frame. Nothing calls it yet. The step that walks a call list, how frames and runs end, and the writer that loads a run and writes a plan are planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). The language it interprets is [pipelines.md](pipelines.md), and the queue a plan is written to is [job-queue.md](job-queue.md).
+**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The engine that runs a [compiled program](pipelines.md#the-check-tool) is planned. Its pure model is in `domain::engine`: the run state, the plan, the rules of one frame, and the rules that bind a call, record its revisions and read the recorded results. Nothing calls it yet. The step that walks a call list, how frames and runs end, and the writer that loads a run and writes a plan are planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). The language it interprets is [pipelines.md](pipelines.md), and the queue a plan is written to is [job-queue.md](job-queue.md).
 
 The engine is a pure function. A step takes a run's state, the compiled program and the job that has just finished, and gives a plan: everything the queue and the run's tables have to change. It makes no id, reads no clock and draws no random value, so the same state always gives the same plan. The plane loads the state and writes the plan in one transaction.
 
@@ -10,6 +10,10 @@ The engine is a pure function. A step takes a run's state, the compiled program 
 - [`crates/domain/src/engine/revision.rs`](../../crates/domain/src/engine/revision.rs): `RevisionKey`, `Revision` and `PlannedRevision`, with what the review log reads of a revision.
 - [`crates/domain/src/engine/plan.rs`](../../crates/domain/src/engine/plan.rs): `Plan`, what one step changes.
 - [`crates/domain/src/engine/guard.rs`](../../crates/domain/src/engine/guard.rs): the rules of one frame, `FrameState::transfer`, `FrameState::end_exceeded` and `FrameState::next_pass`.
+- [`crates/domain/src/engine/view.rs`](../../crates/domain/src/engine/view.rs): `RunView`, the state and the plan so far as one run.
+- [`crates/domain/src/engine/bind.rs`](../../crates/domain/src/engine/bind.rs): `bind`, what each input of a call reads.
+- [`crates/domain/src/engine/record.rs`](../../crates/domain/src/engine/record.rs): `record_outputs` and `record_copies`, which build every planned revision.
+- [`crates/domain/src/engine/results.rs`](../../crates/domain/src/engine/results.rs): `last_push`, `committed_merges` and `charged_attempts`.
 - Ids are text in the engine: `RunId`, `FrameId`, `ResourceId` and `JobId` of [`crates/domain/src/ids.rs`](../../crates/domain/src/ids.rs). The plane mints them, and the writer converts them to its own.
 
 ## The run state
@@ -52,6 +56,49 @@ Whatever a plan adds, jobs, frames and resources, it names by their index in its
 A rule refuses what the loader refuses anyway, before it changes anything: an unknown site or counter, a transfer without a guard, a `do_step` without a hold, and a reset of a counter that does not rank strictly below the counter the transfer consumes. A reset keeps its counter with the value 0, so the writer stores the zero.
 
 A place is resolved through `CompiledProgram::resolve_place` to its call, with the call's occurrence and the entries that follow it in its chain. It refuses a place that names no frame, site, chain step or occurrence of the program. In a compiled program every call of a defined action holds that action, since the loader cuts only a call that closes a cycle of the invocation graph, and phase 6 refuses those definitions ([Load-time parameters](pipelines.md#load-time-parameters)).
+
+## The view and the bindings
+
+A step reads a run through a **view** (`RunView`): the compiled program, the stored state and the plan built so far. What the plan adds or changes, frames, revisions, validities and results, is seen as if it were stored. A rule that records something appends it to the plan, and the next rule finds it there, so a copy of a copy works within one plan.
+
+`bind` gives what a call runs with: each input that is present, as a revision with its kind and sha256, a provider's name, or the placeholders of a template with what each is bound to; and the outputs the call must then produce, `required_when` included. An absent optional input is left out. An absent cross-run reference fails the call with the cause `provided_absent`, which names the provider, the run and the reference. An absent required input is an error, since the loader refuses such a definition.
+
+**The place of the reader decides what it may read.** `CompiledProgram::read_scope` gives the call list and the inputs that a call at a place reads, and from which position, as the loader's definite-assignment check decides it. [pipelines.md §6.6](pipelines.md#66-passes-revisions-and-evidence) says which revision a forward reference, a backward one, one in a `rewind` chain and a cross-run one then reads. The chains of a sequence action read the frame that the sequence call entered, whatever that frame's status. When the call has entered none, as in the action's `before` chain or after a failed `before` hook, the reference is absent, and that is no error. An `on_status` chain of a sequence reads valid revisions only, so it is bound before the frame is abandoned.
+
+**`$in.<name>`** gives what the holder ran with: the call whose action's chain, or whose sequence's call list, the reader stands in. The holder's own `with` is read for it, and its references name sites of the frame that the holder itself reads, which for a hook in a sequence action's own chain is the frame that sequence entered. There are three cases, and a `$in` in the holder's `with` goes one holder further up and chooses again:
+
+1. **The holder has a result.** The result's `read` names the revisions it ran with, whatever has happened to them since. When none of them fits the reference, the call ran without the input.
+2. **It has none, and no `rewind` chain leads to it.** Its `with` is bound as that of a call bound now. The holder has not run yet, or it is a sequence that still runs, so nothing it reads has moved.
+3. **It has none, and a `rewind` chain leads to it.** Its `with` is bound as of the moment the holder was reached: only what stood before it in its pass counts, a forward reference reads what was current in that pass, and the output of a late job never counts. A holder that itself stands in a `rewind` chain reads by that chain's rule.
+
+Case 3 has two limits, and neither makes a required input absent:
+
+- An output that a `skip` or a status had invalidated before the holder was reached looks like one that an abandonment invalidated, so an optional input can appear although the call ran without it.
+- While a sequence that a `rewind` chain calls still runs, a late job of the undone frame can end, and a later binding of the sequence's `$in` then reads that job's output.
+
+**The duty of `read`.** Every step that records an outcome or a status of a call puts into the result's `read` all that the call was bound to (`Bound::read`), so this holds for a call whose hook or assessment failed, for a human call that a timeout ends, for a sequence call, and for the call that a failover fails at `ATTEMPT_CAP`. Where no job's bindings are at hand, the step binds the call again before its plan records an output of the call or moves the frame. The result stands in the plan before the chains of the call are bound, and a call that has a result and is then given a status keeps the `read` of the first. A lost attempt and a `provided_absent` failure are no result for this. When a call has an output and no result that counts, `bind` gives an error.
+
+## Recording and the review facts
+
+One rule builds every planned revision. `record_outputs` records the outputs of a job that has ended, with the kinds their action declares, and `record_copies` the declared outputs of a sequence whose frame leaves.
+
+- **Superseding.** A new revision supersedes every valid one of its frame, call path and output, at whatever place. A late output is recorded as `invalidated` and supersedes nothing.
+- **The facts for the review log** come from the action's declarations and from the bindings that the job carried, never from a new binding, so a late review still names the plan it read. A review result is a revision of the built-in kind `review_result`, or of a custom kind whose frontmatter is that built-in. No name of an action, an outcome or a custom kind decides a fact.
+  - **The review it refers to** is the one bound to the input that `evidence.subject` names, else the one bound to the only input that holds a review, else none. A late output refers to none.
+  - **At the review cap** is a call that stands in an `exceeded` chain and refers to a review that its place's own call site made in the same frame. In nested `exceeded` chains every step has that site as its `from`.
+  - **What it judged** follows from the evidence subject: an artefact by its kind and sha256, `pr_diff` or `pr_delta` by name, whether bound or declared, or, for a review, what that review judged. It is nothing for a late output whose subject is a review, for any other provider and without an `evidence` declaration.
+- **Copies.** A copy refers to the revision it repeats and has no other fact. An inner frame leaves before the frame around it, so an original always stands before its copies.
+- **The order at an exit.** When a `skip` or a status ends a call site that has already produced, the step marks that site's revisions of the pass `invalidated`. When the same chain also leaves the frame, the marking comes first, then the copies, and only then does control go on in the parent. An accepting `skip` of an `exceeded` chain marks nothing.
+
+## Facts from the results
+
+Three facts are read from the recorded results alone, those of the plan included:
+
+- **The last push** (`last_push`): its position among the results, its head, and whether it came late; or none when the run has not pushed.
+- **The committed merges** (`committed_merges`): each result that reports one. A refused merge reports none.
+- **The attempts charged to a call** (`charged_attempts`): the lost attempts of the same frame, site and steps, in whatever pass, since that call last ended with an outcome or a status. Late results neither charge nor clear.
+
+A push and a merge of a late job count, since they changed the branch. The position of a late push orders its report only: the branch may have moved earlier, so a call recorded before it is not known to be on the pushed head.
 
 ## How a plan meets the queue
 
