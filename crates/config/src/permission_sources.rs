@@ -1,5 +1,5 @@
 //! The sources of the permission policy, for the pin and the `check` tool alike: the permission
-//! tree at the settings location ([`read_grants`]), the stage files at the definitions location
+//! tree at the settings location ([`read_grants`], [`read_disk_grants`]), the stage files at the definitions location
 //! ([`refused_stage_files`]), and the policy built from them and the ceiling ([`project_policy`]).
 //!
 //! Neither source loses a limit in silence. An entry in the permission tree that is neither a
@@ -7,6 +7,7 @@
 //! regular file in a stage file's place, since an agent left out makes its grants tolerated errors.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
@@ -18,7 +19,7 @@ use mintswarm_domain::project::Location;
 use mintswarm_domain::vcs::{Entry, Listing, RepoPath};
 
 use crate::homes::STAGE_FILES;
-use crate::{LocationReader, StageFileError, parse_yaml, stage_capabilities};
+use crate::{DiskError, LocationReader, StageFileError, list_disk, parse_yaml, stage_capabilities};
 
 /// The directory of the permission tree, under the settings location.
 pub const PERMISSION_TREE: &str = "permissions";
@@ -97,6 +98,44 @@ pub async fn read_grants<R: LocationReader>(
         let read = reads.read(location, commit, file).await.map_err(failed)?;
         let bytes = read.ok_or_else(|| failed(RepoReadError::Unexpected))?;
         grants.insert(under_location(location, path).to_owned(), bytes);
+    }
+    Ok(grants)
+}
+
+/// Why the permission tree on disk could not be read. None of these is a project without grants.
+#[derive(Debug, thiserror::Error)]
+pub enum DiskGrantsError {
+    /// The tree could not be listed, or a grant read.
+    #[error(transparent)]
+    Disk(#[from] DiskError),
+    /// A file's path is not UTF-8.
+    #[error("{0} is not UTF-8")]
+    NotUtf8(String),
+    /// Something that is neither a regular file nor a directory is in the tree, or at it.
+    #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Refused(Vec<Entry>),
+}
+
+/// [`read_grants`] for a settings directory on disk, `dir`, as [`list_disk`] lists it: the files
+/// are as they are in the working tree, a nested repository, an empty directory and a special file
+/// are refused too, and `dir` itself is not judged.
+///
+/// # Errors
+///
+/// As for [`read_grants`], and a `dir` that is not there.
+pub fn read_disk_grants(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, DiskGrantsError> {
+    let listing = list_disk(dir, &RepoPath(PERMISSION_TREE.as_bytes().to_vec()))?;
+    let refused = listing.refused();
+    if !refused.is_empty() {
+        return Err(DiskGrantsError::Refused(refused));
+    }
+    let mut grants = BTreeMap::new();
+    for file in &listing.files {
+        let name = std::str::from_utf8(&file.0)
+            .map_err(|_| DiskGrantsError::NotUtf8(String::from_utf8_lossy(&file.0).into_owned()))?;
+        let path = dir.join(name);
+        let bytes = std::fs::read(&path).map_err(|source| DiskError::Io { path, source })?;
+        grants.insert(name.to_owned(), bytes);
     }
     Ok(grants)
 }

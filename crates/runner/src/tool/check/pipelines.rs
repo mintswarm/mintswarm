@@ -1,7 +1,8 @@
 //! `mintswarm-runner tool check pipelines --definitions DIR --packs DIR... --config FILE
 //! [--settings DIR]`: checks a project's pipeline definitions and the pipeline packs they may
 //! import with the pipeline loader, against the tracker action names, the settings tree and the
-//! ceiling of the project values it is given. It holds no project's own values: the action names
+//! ceiling of the project values it is given, and, with `--settings`, builds the project's
+//! permission policy. It holds no project's own values: the action names
 //! and the settings come only from `--config` and `--settings`, and the ceiling only from
 //! `--definitions`.
 //!
@@ -16,7 +17,23 @@
 //! - `--settings DIR`: the settings location's directory, read by `read_load_context`:
 //!   `settings.yaml` with its repository settings documents, or else its `config.yaml`. Without
 //!   it, the context comes from the directory holding `--config`, with `--config` itself
-//!   standing in for `config.yaml` there when that directory holds no `settings.yaml`.
+//!   standing in for `config.yaml` there when that directory holds no `settings.yaml`. With it, the
+//!   permission policy is built too: from the stage files and the ceiling of `--definitions` and
+//!   the permission tree `permissions/` of `--settings`.
+//!
+//! # The permission policy
+//!
+//! With `--settings` the policy is built as the pin builds it ([`project_policy`]), also when the
+//! document set is empty or does not compile, so that what would fail the pin fails here. It is not
+//! built when one of its sources is refused, which is an error of its own:
+//!
+//! - a `--definitions` or `--settings` directory that is itself a symbolic link, whether or not its
+//!   argument ends in `/` or `/.`; one that holds a `.git` entry, or that is reached through a link
+//!   above it, is accepted;
+//! - a `ceiling.yaml` that is refused;
+//! - what is no regular file in a stage file's place, or on the way to one;
+//! - a symbolic link, a nested repository, an empty directory or a special file in the permission
+//!   tree, or at it.
 //!
 //! # Output
 //!
@@ -32,20 +49,36 @@
 //! instead, `the compiled program does not read back: ` and why, which names no file or entry: a
 //! set whose chains nest deeper than the JSON reader allows gives it.
 //!
-//! It exits 1 with any of these lines and 0 with none. A missing, repeated or unknown argument, a
+//! With `--settings` there follows one line for each refused source, `<path>: not_plain_file: ` and
+//! what it is, one for the first stage file that does not parse, `<path>: stage_invalid: ` and why,
+//! or one for each error of the policy: its file, its code and what is wrong. The path of a stage
+//! file starts in `--definitions`, that of a grant in `--settings`. An error that the pin tolerates,
+//! leaving the grant out, is a warning: its line starts with `warning: `.
+//!
+//! It exits 1 with any of these lines but the warnings, which leave the exit code as it is, and 0
+//! with none. A missing, repeated or unknown argument, a
 //! `--config` it cannot read or parse, or a definitions, packs or settings directory it cannot
-//! read, a file in one that is not YAML among them, `ceiling.yaml` included, is one `check pipelines: ` line on stderr,
+//! read, a file in one that is not YAML among them, `ceiling.yaml` included, or a
+//! permission tree it cannot read, is one `check pipelines: ` line on stderr,
 //! exit 2 and nothing on stdout.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Display;
-use std::io::Write;
+use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use mintswarm_config::{
-    PipelinesReadError, parse_yaml, read_ceiling, read_definitions, read_load_context, read_packs,
+    DiskError, DiskGrantsError, PipelinesReadError, STAGE_FILES, StageFileError, list_disk,
+    parse_yaml, project_policy, read_ceiling, read_definitions, read_disk_grants,
+    read_load_context, read_packs, refused_stage_files,
 };
-use mintswarm_domain::pipeline::load::{CompiledProgram, LoadInput, compile};
+use mintswarm_domain::permissions::{Ceiling, CeilingFile};
+use mintswarm_domain::pipeline::load::{
+    CompiledProgram, ContextCeiling, DocumentSet, LoadInput, compile,
+};
+use mintswarm_domain::vcs::{EntryKind, RepoPath};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 
 use super::{path_flags, read};
@@ -53,6 +86,9 @@ use super::{path_flags, read};
 /// The usage line, appended to the argument refusals.
 pub const USAGE: &str = "usage: mintswarm-runner tool check pipelines --definitions DIR \
                          --packs DIR... --config FILE [--settings DIR]";
+
+/// The ceiling's file name in the definitions directory.
+const CEILING: &str = "ceiling.yaml";
 
 /// Runs the check on `argv`, the arguments after `tool check pipelines` exactly as given, in the
 /// working directory `cwd`. Failures to write either stream are ignored.
@@ -64,11 +100,14 @@ pub fn run(
 ) -> Outcome {
     match check(argv, cwd) {
         Ok(findings) => {
-            for finding in &findings {
-                let _ = writeln!(stdout, "{finding}");
+            for error in &findings.errors {
+                let _ = writeln!(stdout, "{error}");
+            }
+            for warning in &findings.warnings {
+                let _ = writeln!(stdout, "warning: {warning}");
             }
             let _ = stdout.flush();
-            Ok(if findings.is_empty() {
+            Ok(if findings.errors.is_empty() {
                 Verdict::Clean
             } else {
                 Verdict::Hit
@@ -81,10 +120,19 @@ pub fn run(
     }
 }
 
+/// The lines to print.
+#[derive(Default)]
+struct Findings {
+    /// The errors, which make the check fail.
+    errors: Vec<String>,
+    /// The warnings, without their prefix, which do not.
+    warnings: Vec<String>,
+}
+
 /// The lines to print for the arguments `argv`: the loader's errors, or why the compiled program
 /// does not read back; none when the set compiles and reads back. An empty set gives the line of a
-/// refused ceiling, or none.
-fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<String>, Unusable> {
+/// refused ceiling, or none. With `--settings`, the lines of the permission policy follow.
+fn check(argv: &[OsString], cwd: &Path) -> Result<Findings, Unusable> {
     let flags = path_flags(
         argv,
         &["--definitions", "--packs", "--config"],
@@ -100,6 +148,18 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<String>, Unusable> {
     ] {
         if values.len() > 1 {
             return Err(Unusable::new(format!("{name} given twice; {USAGE}")));
+        }
+    }
+    let mut refused_bases = Vec::new();
+    if let Some(settings) = settings.first() {
+        for (name, dir) in [("--definitions", &definitions[0]), ("--settings", settings)] {
+            if is_link(&cwd.join(dir))? {
+                refused_bases.push(format!(
+                    "{name} {}: not_plain_file: it is {}",
+                    dir.display(),
+                    EntryKind::Link
+                ));
+            }
         }
     }
     let definitions = cwd.join(&definitions[0]);
@@ -131,21 +191,130 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<String>, Unusable> {
             })
         }
     }
-    .map_err(unusable)?
-    .with_ceiling(read_ceiling(&definitions).map_err(unusable)?);
+    .map_err(unusable)?;
+    let ceiling = read_ceiling(&definitions).map_err(unusable)?;
+    let context = context.with_ceiling(ceiling.clone());
+    let bad_ceiling = context.bad_ceiling().map(|error| error.to_string());
 
+    let mut findings = Findings::default();
+    let stages = settings.as_ref().map(|_| Stages::of(&project));
     if project.documents.is_empty() {
-        let refused = context.bad_ceiling();
-        return Ok(refused.iter().map(ToString::to_string).collect());
+        findings.errors.extend(bad_ceiling.clone());
+    } else {
+        let input = LoadInput {
+            project,
+            packs: given,
+        };
+        findings.errors = match compile(input, &context) {
+            Ok(program) => read_back(&program).err().into_iter().collect(),
+            Err(errors) => errors.iter().map(ToString::to_string).collect(),
+        };
     }
-    let input = LoadInput {
-        project,
-        packs: given,
+    let (Some(settings), Some(stages)) = (settings, stages) else {
+        return Ok(findings);
     };
-    Ok(match compile(input, &context) {
-        Ok(program) => read_back(&program).err().into_iter().collect(),
-        Err(errors) => errors.iter().map(ToString::to_string).collect(),
-    })
+    let mut refused = refused_bases;
+    // A set that stops before the phase that reads the ceiling does not name it.
+    refused.extend(bad_ceiling.filter(|line| !findings.errors.contains(line)));
+    if refused.is_empty()
+        && let ContextCeiling::Read(ceiling) = ceiling
+    {
+        check_policy(&definitions, &settings, &stages, ceiling, &mut findings)?;
+    }
+    findings.errors.extend(refused);
+    Ok(findings)
+}
+
+/// Whether the directory `dir` is itself a symbolic link. A trailing `/` or `/.`, with which the
+/// system would follow the link, is dropped first; a path that is not there is none.
+fn is_link(dir: &Path) -> Result<bool, Unusable> {
+    let dir: PathBuf = dir.components().collect();
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) => Ok(metadata.is_symlink()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(disk(DiskError::Io { path: dir, source })),
+    }
+}
+
+/// What the policy takes from the files of the definitions directory.
+struct Stages {
+    /// The bytes of each stage file, by its path in the directory.
+    files: BTreeMap<String, Vec<u8>>,
+    /// The sha256 of `ceiling.yaml`, `None` when there is none.
+    ceiling: Option<String>,
+}
+
+impl Stages {
+    fn of(project: &DocumentSet) -> Stages {
+        let bytes = |name: &&str| {
+            let bytes = project.contents.get(*name)?;
+            Some(((*name).to_owned(), bytes.clone()))
+        };
+        Stages {
+            files: STAGE_FILES.iter().filter_map(bytes).collect(),
+            ceiling: project.listing.get(CEILING).cloned(),
+        }
+    }
+}
+
+/// Builds the permission policy from `stages` and the ceiling `ceiling` of the directory
+/// `definitions` and the permission tree of `settings`, and adds its errors and warnings to
+/// `findings`, or the sources it refuses.
+fn check_policy(
+    definitions: &Path,
+    settings: &Path,
+    stages: &Stages,
+    ceiling: Ceiling,
+    findings: &mut Findings,
+) -> Result<(), Unusable> {
+    let listing = list_disk(definitions, &RepoPath(b"stages".to_vec())).map_err(disk)?;
+    let mut refused = refused_stage_files(&listing, "");
+    let grants = match read_disk_grants(settings) {
+        Ok(grants) => grants,
+        Err(DiskGrantsError::Refused(entries)) => {
+            refused.extend(entries);
+            BTreeMap::new()
+        }
+        Err(error) => return Err(Unusable::new(error.to_string())),
+    };
+    if !refused.is_empty() {
+        findings.errors.extend(refused.iter().map(|entry| {
+            let path = String::from_utf8_lossy(&entry.path.0);
+            format!("{path}: not_plain_file: it is {}", entry.kind)
+        }));
+        return Ok(());
+    }
+    let ceiling = stages.ceiling.as_ref().map(|blob| CeilingFile {
+        path: CEILING.to_owned(),
+        blob: blob.clone(),
+        ceiling,
+    });
+    let stage_file = |name: &str| {
+        let bytes = stages.files.get(name)?;
+        Some((name.to_owned(), bytes.as_slice()))
+    };
+    match project_policy(stage_file, ceiling.as_ref(), &grants) {
+        Ok(build) => {
+            for error in &build.errors {
+                let lines = if error.is_tolerated() {
+                    &mut findings.warnings
+                } else {
+                    &mut findings.errors
+                };
+                lines.push(error.to_string());
+            }
+        }
+        Err(StageFileError { path, error }) => {
+            findings
+                .errors
+                .push(format!("{path}: stage_invalid: {error}"));
+        }
+    }
+    Ok(())
+}
+
+fn disk(error: DiskError) -> Unusable {
+    Unusable::new(error.to_string())
 }
 
 /// Reads `program` back from its canonical bytes, and gives the line that says why it does not

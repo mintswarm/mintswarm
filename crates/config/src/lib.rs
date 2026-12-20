@@ -75,7 +75,8 @@ pub use homes::{
 };
 pub use mapping::TrackerMapping;
 pub use permission_sources::{
-    GrantsError, PERMISSION_TREE, project_policy, read_grants, refused_stage_files,
+    DiskGrantsError, GrantsError, PERMISSION_TREE, project_policy, read_disk_grants, read_grants,
+    refused_stage_files,
 };
 pub use pipelines::{
     LoadContextFromConfig, PipelinesReadError, read_ceiling, read_definitions, read_load_context,
