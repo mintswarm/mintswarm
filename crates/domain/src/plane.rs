@@ -1,12 +1,10 @@
-//! The runner's side of the control-plane boundary: the `PlaneLink` trait and the values it carries.
+//! The runner's side of the control-plane boundary: the values it carries.
 //!
 //! Every type here is a plain serde value with no shared pointer or database handle, so a wire
 //! protocol can map it to its own encoding. Unknown fields are ignored on read, so that older
 //! readers tolerate fields added later.
 
 use std::fmt;
-use std::future::Future;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -447,59 +445,4 @@ impl fmt::Debug for Credential {
             .field("permissions", &self.permissions)
             .finish()
     }
-}
-
-/// The runner's link to whoever owns the job loop: `LocalPlane` standalone, a remote plane later.
-pub trait PlaneLink: Send + Sync {
-    type Error: std::error::Error + Send + Sync + 'static;
-
-    /// Introduce the runner.
-    fn hello(&self, info: RunnerInfo)
-    -> impl Future<Output = Result<HelloAck, Self::Error>> + Send;
-
-    /// Ask for up to `slots` of the runner's assigned jobs; an empty list is no work.
-    fn claim(
-        &self,
-        slots: u32,
-    ) -> impl Future<Output = Result<Vec<Assignment>, Self::Error>> + Send;
-
-    /// Report the runner's state and renew its leases; returns what to do next.
-    fn heartbeat(
-        &self,
-        hb: Heartbeat,
-    ) -> impl Future<Output = Result<Vec<Directive>, Self::Error>> + Send;
-
-    /// Report a job event.
-    fn report(&self, ev: JobEvent) -> impl Future<Output = Result<(), Self::Error>> + Send;
-
-    /// Report that an attempt suspended, with its job checkpoint.
-    fn suspend(&self, ev: AttemptSuspended)
-    -> impl Future<Output = Result<(), Self::Error>> + Send;
-
-    /// Hand over a record.
-    fn put_record(&self, rec: Record) -> impl Future<Output = Result<(), Self::Error>> + Send;
-
-    /// Acknowledge a directive.
-    fn receipt(
-        &self,
-        receipt: DirectiveReceipt,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        let _ = receipt;
-        async { Ok(()) }
-    }
-
-    /// The handle that wakes the runner when a directive is waiting, so it need not wait for the
-    /// next heartbeat. A remote link fires it when a directive arrives; `LocalPlane` never does.
-    fn directive_notify(&self) -> Arc<tokio::sync::Notify> {
-        Arc::new(tokio::sync::Notify::new())
-    }
-
-    /// Get a credential for a target and an intention.
-    fn credential(
-        &self,
-        req: CredentialRequest,
-    ) -> impl Future<Output = Result<Credential, Self::Error>> + Send;
-
-    /// The last event and record accepted.
-    fn acked(&self) -> impl Future<Output = Result<Seq, Self::Error>> + Send;
 }
