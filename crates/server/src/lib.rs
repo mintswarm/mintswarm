@@ -31,7 +31,8 @@
 //! land`, through [`land`], lands a pull request through the keeper's land operation, `tool
 //! close-issue` closes an issue a merged pull request delivered or another issue replaced, and
 //! `tool settle-threads` resolves a pull request's settled review threads before approval is asked.
-//! Every subcommand writes the warnings raised while it runs to stderr, through [`process_log`].
+//! Every subcommand writes the warnings raised while it runs to stderr, through
+//! [`mintswarm_domain::process_log`].
 
 pub mod assign;
 pub mod check;
@@ -42,7 +43,6 @@ pub mod control_api;
 pub mod label;
 pub mod land;
 pub mod pr;
-pub mod process_log;
 pub mod reclassify;
 pub mod request_review;
 pub mod review;

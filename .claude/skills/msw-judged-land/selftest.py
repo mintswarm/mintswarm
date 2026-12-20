@@ -5405,11 +5405,10 @@ def test_settings():
     )
     rules = {f"Skill({s})" for s in MERGING + NON_MERGING} | {f"Skill({s} *)" for s in MERGING + NON_MERGING}
     check("settings.json allows every skill", rules <= set(allow), str(sorted(rules - set(allow))))
-    bash_ok = {f"Bash(bash .claude/skills/{s}/{e} *)" for s in NON_MERGING for e in entry_scripts(s)}
-    other = [r for r in allow if r not in rules and r not in bash_ok]
+    other = [r for r in allow if r not in rules]
     check("settings.json allows nothing else", not other, str(other))
-    merging = [r for r in allow if r.startswith("Bash(") and any(m in r for m in MERGING)]
-    check("settings.json has no Bash rule for a merge or approval script", not merging, str(merging))
+    standing = [r for r in allow if r.split("(", 1)[0] == "Bash"]
+    check("settings.json has no Bash rule", not standing, str(standing))
 
 
 def patterns() -> list:

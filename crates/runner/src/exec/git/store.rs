@@ -178,9 +178,6 @@ impl GitStore {
     /// Open the store at `path`, refusing it unless it is fit to be trusted.
     pub fn open(path: &Path, git: &ProbeResult) -> Result<GitStore, GitError> {
         let warnings = check_version(git)?;
-        for warning in &warnings {
-            tracing::warn!(store = %path.display(), "{warning}");
-        }
         let path = absolute(path)?;
         let meta = std::fs::symlink_metadata(&path).map_err(|source| GitError::Io {
             context: format!("cannot read {}", path.display()),
