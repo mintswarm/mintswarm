@@ -25,7 +25,7 @@
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::plane::Credential;
-use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, Remote, RemoteHead};
+use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, Remote, RemoteHead, Token};
 use sha2::{Digest as _, Sha256};
 
 use super::env::{failure, stderr_start, success};
@@ -73,7 +73,7 @@ fn push_core(
     rev: &RevId,
     lease: Option<&RemoteHead>,
     to: &Remote,
-    cred: &Credential,
+    cred: Token<'_>,
 ) -> Result<Pushed, GitError> {
     check_url(&to.url, store.allow_file)?;
     check_remote_name(&to.name)?;
@@ -121,7 +121,7 @@ pub(super) fn push(
     rev: &RevId,
     expect: RemoteHead,
     to: &Remote,
-    cred: &Credential,
+    cred: Token<'_>,
 ) -> Result<PushOutcome, GitError> {
     match push_core(store, branch, rev, Some(&expect), to, cred)? {
         Pushed::Done(id) => Ok(PushOutcome::Pushed(id)),
@@ -205,6 +205,7 @@ impl GitStore {
         to: &Remote,
         cred: &Credential,
     ) -> Result<BranchPush, GitError> {
+        let cred = Token::new(&cred.token);
         let lease = lease.map(|id| RemoteHead::At(id.clone()));
         match push_core(self, branch, rev, lease.as_ref(), to, cred)? {
             Pushed::Done(id) => Ok(BranchPush::Pushed(id)),
@@ -234,7 +235,7 @@ impl GitStore {
         if !BranchName::is_valid(&branch.0) {
             return Err(GitError::RefName(branch.0.clone()));
         }
-        remote_head(self, to, &target(branch), cred)
+        remote_head(self, to, &target(branch), Token::new(&cred.token))
     }
 
     /// The commit `refname` is at, or `None` when it names none. Only a `refs/heads/` or
@@ -370,7 +371,7 @@ fn remote_head(
     store: &GitStore,
     to: &Remote,
     target: &str,
-    cred: &Credential,
+    cred: Token<'_>,
 ) -> Result<RemoteHead, GitError> {
     let args = ["ls-remote", "--quiet", to.url.as_str(), target];
     let output = store.output(credential_command(store, Some(cred), &args), "ls-remote")?;

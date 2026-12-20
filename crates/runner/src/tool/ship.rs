@@ -94,9 +94,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::plane::Credential;
 use mintswarm_domain::time::format_utc_seconds;
-use mintswarm_domain::vcs::{BranchName, RefOrId, Remote, Vcs};
+use mintswarm_domain::vcs::{BranchName, RefOrId, Remote, Token, Vcs};
 use mintswarm_rules::exit::Outcome;
 
 use super::artefact;
@@ -370,11 +369,6 @@ impl Ship<'_> {
         let token = (core.env)(TOKEN_VAR)
             .and_then(|token| token.into_string().ok())
             .unwrap_or_default();
-        let cred = Credential {
-            token,
-            expires_at: String::new(),
-            permissions: Vec::new(),
-        };
         let remote = Remote {
             name: "github".to_owned(),
             url,
@@ -385,7 +379,7 @@ impl Ship<'_> {
             .fetch(
                 &remote,
                 &[RefOrId::Ref(format!("refs/heads/{work}"))],
-                Some(&cred),
+                Some(Token::new(&token)),
             )
             .map_err(git)?;
         let Some(fetched) = report.refs.first() else {

@@ -24,7 +24,7 @@ use mintswarm_domain::ids::RevId;
 use mintswarm_domain::plane::{
     CredentialBinding, CredentialRequest, CredentialTarget, MemoryStoreLocation,
 };
-use mintswarm_domain::vcs::{RefOrId, Remote, Vcs};
+use mintswarm_domain::vcs::{RefOrId, Remote, Token, Vcs};
 use mintswarm_proto::runner::v1::ProbeResult;
 
 #[cfg(test)]
@@ -230,7 +230,7 @@ impl StoreClone {
         let wants = [RefOrId::Ref(format!("refs/heads/{}", location.branch))];
         let branch = location.branch.0;
         let fetched = tokio::task::spawn_blocking(move || {
-            let report = git.fetch(&remote, &wants, Some(&credential));
+            let report = git.fetch(&remote, &wants, Some(Token::new(&credential.token)));
             // Released only once git has returned, whether or not the caller still waits.
             drop(guard);
             report

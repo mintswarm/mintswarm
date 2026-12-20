@@ -61,7 +61,10 @@ pub enum Validity {
     Valid,
     /// A newer revision of its call path and output in its frame replaced it.
     Superseded,
-    /// Its frame was abandoned with no successor.
+    /// It counts as absent, for one of three reasons: its frame was abandoned with no successor,
+    /// its job came late, or an ordinary `skip` or a status ended its call site after the call had
+    /// finished. The accepting `skip` of an `exceeded` chain invalidates nothing. Only a `rewind`
+    /// chain and, but for a late one, `previous_run` still read it.
     Invalidated,
 }
 

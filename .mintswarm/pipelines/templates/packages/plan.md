@@ -1,8 +1,11 @@
 {#- The plan approval package, over the data `package.py plan` builds (package; plan.example.json shows
-    every key). The script writes the marker, the digest line and the binding list above it. Keep
-    `mode_line` on a line of its own, with a blank line on both sides: the plane reads it. Print
-    through `raw` only `decision`, `tldr`, `remark`, `mode_line` and `commands`, which code checks,
-    each in a paragraph or list item of its own. A block needs a blank line after its summary. -#}
+    every key). Under the approval mode `human`, `assessment`, `floor_hits` and `mode_line` are null,
+    and so are the links to the records that did not run. The shared blocks are in parts.md. The
+    script writes the marker, the digest line and the binding list above the text. Keep `mode_line`
+    on a line of its own, with a blank line on both sides: the plane reads it. Print through `raw`
+    only `decision`, `tldr`, `remark`, `mode_line` and `commands`, which code checks, each in a
+    paragraph or list item of its own. A block needs a blank line after its summary. -#}
+{%- import 'pipelines/templates/packages/parts.md' as parts -%}
 {%- set judged = package.assessment -%}
 ## Approval package: plan
 
@@ -19,22 +22,13 @@
 - **Assumption {{ q.id }}:** {{ q.question }} Taken: {{ q.taken }}
 {% endfor %}
 
-{% if judged.status == "usable" %}
-**Confidence: {{ judged.band }}, {{ judged.confidence }} of 100.** {{ judged.reason if judged.reason else "The assessment gives no reason." }}
-{% if judged.hard_triggers %}
-
-**Hard triggers:** {{ judged.hard_triggers | join(", ") }}
-{% endif %}
-{% elif judged.status == "not-run" %}
-**Confidence:** no assessment ran.
-{% else %}
-**Confidence:** none, as the assessment is not usable.
-{% endif %}
-
+{% if judged %}
+{{ parts.confidence(judged) }}
 {% for doubt in judged.doubts %}
 - **Doubt {{ loop.index }}:** {{ doubt.statement }}
 {% endfor %}
 
+{% endif %}
 {% if package.tldr is none %}
 The plan has no usable TL;DR.
 {% else %}
@@ -50,45 +44,18 @@ The plan has no usable TL;DR.
 {% if package.questions or package.assumptions %}
 <details><summary>Questions and assumptions in full</summary>
 
-{% macro full(q, word) %}
-**{{ q.id }}: {{ q.question }}**
-
-- Why it matters: {{ q.why }}
-{% for option in q.options %}
-- **{{ option.label }}**{{ " (" ~ word ~ ")" if option.taken else "" }}: {{ option.consequence }}{{ " Trade-off: " ~ option.trade_off if option.trade_off else "" }}
-{% endfor %}
-{% if q.taken and not q.options %}
-- Answer {{ word }}: {{ q.taken }}
-{% endif %}
-{% if q.reason %}
-- Reason: {{ q.reason }}
-{% endif %}
-{% if q.references %}
-- See: {{ q.references | join("; ") }}
-{% endif %}
-
-{% endmacro %}
 {% for q in package.questions %}
-{{ full(q, "recommended") }}
-{%- endfor %}
+{{ parts.question(q, "recommended") }}
+{% endfor %}
 {% for q in package.assumptions %}
-{{ full(q, "taken") }}
-{%- endfor %}
+{{ parts.question(q, "taken") }}
+{% endfor %}
 </details>
 
 {% endif %}
-<details><summary>Doubts in full: consequence and resolution</summary>
-
-{% for doubt in judged.doubts %}
-- **Doubt {{ loop.index }}:** {{ doubt.statement }}
-  - If it holds: {{ doubt.consequence }}
-  - What would settle it: {{ doubt.resolution }}
-{% else %}
-There is no doubt to list.
-{% endfor %}
-
-</details>
-
+{% if judged %}
+{{ parts.doubts(judged.doubts) }}
+{% endif %}
 <details><summary>Footprint: {{ package.footprint.files | length }} files, {{ package.footprint.new_files }} of them new</summary>
 
 {% set paths %}
@@ -133,40 +100,8 @@ The plan's own size is {{ package.size.value }}.
 
 </details>
 
-<details><summary>Glossary changes</summary>
-
-{% if package.glossary.status == "none" %}
-The plan changes no glossary term.
-{% elif package.glossary.status == "unusable-plan" %}
-The plan's glossary changes do not read, so none is listed here.
-{% elif package.glossary.status == "unusable-glossary" %}
-The glossary at the base commit is not usable, so the plan's changes are not listed here.
-{% else %}
-An approval commits these changes to the glossary at the base commit:
-
-{% for entry in package.glossary.adds %}
-- **Adds** {{ entry.term }} ({{ entry.kind }}): {{ entry.definition }}
-{% endfor %}
-{% for entry in package.glossary.changes %}
-- **Changes** {{ entry.term }} ({{ entry.kind }}): {{ entry.definition }}
-  - Was: {{ entry.old_definition }}
-{% if entry.old_kind %}
-  - Kind was: {{ entry.old_kind }}
-{% endif %}
-{% for part in entry.gains %}
-  - Gains {{ part.list }}: {{ part["items"] | join(", ") }}
-{% endfor %}
-{% for part in entry.loses %}
-  - Loses {{ part.list }}: {{ part["items"] | join(", ") }}
-{% endfor %}
-{% endfor %}
-{% for entry in package.glossary.removes %}
-- **Removes** {{ entry.term }}: {{ entry.definition if entry.definition else "not in the glossary at the base commit" }}
-{% endfor %}
-{% endif %}
-
-</details>
-
+{{ parts.glossary(package.glossary, "plan") }}
+{% if package.floor_hits is not none %}
 <details><summary>Floor hits: {{ package.floor_hits | length if package.floor_hits else "none" }}</summary>
 
 {% for hit in package.floor_hits %}
@@ -180,6 +115,7 @@ The floor is clean.
 
 </details>
 
+{% endif %}
 <details><summary>Dependency screen</summary>
 
 {% macro known(value) %}{{ "unknown" if value is none else value }}{% endmacro %}
@@ -204,16 +140,7 @@ The plan declares no new package.
 
 </details>
 
-<details><summary>Related items</summary>
-
-{% for row in package.related %}
-- {{ row.item }} ({{ row.relation }}): {{ row.evidence }}
-{% else %}
-None.
-{% endfor %}
-
-</details>
-
+{{ parts.related(package.related) }}
 {% if package.remark %}
 <details><summary>Remark from the session</summary>
 
@@ -222,11 +149,13 @@ None.
 </details>
 
 {% endif %}
-<details><summary>Mode and records</summary>
+<details><summary>{{ "Mode and records" if package.mode_line else "Records" }}</summary>
 
+{% if package.mode_line %}
 {{ package.mode_line | raw }}
 
 - [Plan assessment]({{ package.urls.assessment }})
+{% endif %}
 - [TL;DR comment]({{ package.urls.tldr }})
 
 </details>

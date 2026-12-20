@@ -1,0 +1,102 @@
+{
+  "decision": "choose how long drafts are kept.",
+  "questions": [
+    {
+      "id": "q1",
+      "question": "How long are drafts kept?",
+      "why": "The clean-up job needs a limit.",
+      "taken": "Thirty days",
+      "reason": "Most drafts are sent within a week.",
+      "options": [
+        {
+          "label": "Thirty days",
+          "consequence": "An old draft is deleted.",
+          "trade_off": null,
+          "taken": true
+        },
+        {
+          "label": "For ever",
+          "consequence": "No draft is lost.",
+          "trade_off": "The table only grows.",
+          "taken": false
+        }
+      ],
+      "references": [
+        "crates/store/src/drafts.rs, lines 40-72"
+      ]
+    },
+    {
+      "id": "q2",
+      "question": "Does a draft belong to one author?",
+      "why": "A shared draft needs a lock.",
+      "taken": "yes",
+      "reason": "The issue names one author.",
+      "options": [],
+      "references": []
+    }
+  ],
+  "decisions": [
+    "Each draft has one row, keyed by its author and its thread.",
+    "The `store` crate is the only writer."
+  ],
+  "summary": [
+    "Drafts survive a restart.",
+    "Goals: no draft is lost, and a late sender finds theirs."
+  ],
+  "revision": [
+    "Drafts are kept per author, as the change request of 3 March asked."
+  ],
+  "urls": {
+    "design": "https://github.com/o/r/issues/7/artifacts/2",
+    "analysis": "https://github.com/o/r/issues/7/artifacts/1"
+  },
+  "glossary": {
+    "status": "changes",
+    "adds": [
+      {
+        "term": "draft",
+        "kind": "domain",
+        "definition": "A message that is not sent yet."
+      }
+    ],
+    "changes": [
+      {
+        "term": "author",
+        "kind": "domain",
+        "definition": "The person who writes a draft.",
+        "old_definition": "The person who sends a message.",
+        "old_kind": "project",
+        "gains": [
+          {
+            "list": "aliases",
+            "items": [
+              "writer"
+            ]
+          }
+        ],
+        "loses": [
+          {
+            "list": "see",
+            "items": [
+              "sender"
+            ]
+          }
+        ]
+      }
+    ],
+    "removes": [
+      {
+        "term": "scrap",
+        "definition": "An old word for a draft."
+      }
+    ]
+  },
+  "related": [
+    {
+      "item": "#8",
+      "relation": "overlaps",
+      "evidence": "Its body names the draft table."
+    }
+  ],
+  "commands": "<details><summary>Commands</summary>\n\n- `approve`: approve the design in the latest approval package; the comment's other lines are a note.\n\n</details>"
+}

@@ -19,9 +19,8 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use mintswarm_config::load_runner_config;
-use mintswarm_domain::plane::Credential;
 use mintswarm_domain::retry::RetryPolicy;
-use mintswarm_domain::vcs::{BranchName, PushOutcome, RefOrId, Remote, RemoteHead, Vcs};
+use mintswarm_domain::vcs::{BranchName, PushOutcome, RefOrId, Remote, RemoteHead, Token, Vcs};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -369,13 +368,9 @@ fn settings_from_runner_yaml(runner_dir: &Path, github: &str) -> GitHostSettings
     GitHostSettings::from_config(&config, runner_dir)
 }
 
-/// A push credential the server never asks for.
-fn credential() -> Credential {
-    Credential {
-        token: "unused-by-the-test-server".to_owned(),
-        expires_at: "2099-01-01T00:00:00Z".to_owned(),
-        permissions: vec!["contents:write".to_owned()],
-    }
+/// A push token the server never asks for.
+fn token() -> Token<'static> {
+    Token::new("unused-by-the-test-server")
 }
 
 /// Whether `branch` is in the repository at `git_dir`.
@@ -437,7 +432,7 @@ fn fetch_and_push_trust_only_the_configured_root() {
             &fixture.main,
             RemoteHead::Absent,
             &remote,
-            &credential(),
+            token(),
         )
         .unwrap();
     assert_eq!(pushed, PushOutcome::Pushed(fixture.main.clone()));
@@ -452,7 +447,7 @@ fn fetch_and_push_trust_only_the_configured_root() {
             &fixture.main,
             RemoteHead::Absent,
             &remote,
-            &credential(),
+            token(),
         )
         .unwrap_err();
     assert!(is_git_failure(&refused), "{refused:?}");
