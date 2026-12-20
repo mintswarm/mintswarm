@@ -13,6 +13,7 @@ publish = false
 fakes = [
     "dep:jsonwebtoken",
     "dep:sha2",
+    "dep:tonic-types",
     "tokio/rt",
     "tokio/net",
     "tokio/time",
@@ -52,6 +53,9 @@ tokio = { workspace = true, features = ["sync"] }
 # `src/fakes/conformance.rs` sends.
 jsonwebtoken = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+# Behind `fakes`: the fake plane's `Register` refusals carry their reason as a
+# `google.rpc.ErrorInfo` detail.
+tonic-types = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Builds this crate with `fakes` for its own tests and lints, and with `test-fixtures` for
@@ -74,6 +78,9 @@ yaml-rust2 = { workspace = true }
 # listener, of `examples/job_tools_stub.rs`, which binds its Unix socket, and of
 # `tests/watch_example.rs`, whose stream reads run under a timeout.
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+# Reads the `google.rpc.ErrorInfo` reason of the fake plane's `Register` refusals in
+# `tests/fake_plane.rs`.
+tonic-types = { workspace = true }
 
 [build-dependencies]
 protox = { workspace = true }

@@ -1123,7 +1123,7 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261216115108_runner_account_nickname` the runners' account nickname, and
 /// `20261216201304_ticket_drafts` the ticket drafts, and as `20261216152253_run_revision_facts`
 /// adds the facts of a revision the review log reads and `20261219165617_interaction_records` the
-/// interactions' records, is in place: the
+/// interactions' records and `20261220101921_pin_policy` the pins' policy, is in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL` and `JOB_KIND_PRIORITY_READ`
@@ -1131,7 +1131,7 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// the pins' `job_config` table, the runners' `revoked_at` and `account_nickname` columns, the
 /// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
 /// the `revision_id` column of `run_revisions`, the `asks`, `interactions` and
-/// `interaction_outcomes` tables, the
+/// `interaction_outcomes` tables, the `policy_sha256` column of `work_item_pins`, the
 /// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
 /// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
@@ -1176,6 +1176,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND to_regclass('mintswarm.interaction_outcomes') IS NOT NULL \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.run_revisions') AND attname = 'revision_id' \
+         AND NOT attisdropped) \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.work_item_pins') AND attname = 'policy_sha256' \
          AND NOT attisdropped) \
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_status_check' AND conrelid = to_regclass('mintswarm.jobs') \
@@ -2164,6 +2167,8 @@ mod tests {
             "'mintswarm.interaction_outcomes'",
             "'mintswarm.run_revisions'",
             "'revision_id'",
+            "'mintswarm.work_item_pins'",
+            "'policy_sha256'",
             "'jobs_status_check'",
             "'%JOB_STATUS_OPEN%'",
             "'mintswarm_migrations.ledger'",

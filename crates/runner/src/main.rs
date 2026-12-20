@@ -24,6 +24,7 @@ use mintswarm_runner::daemon;
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
 use mintswarm_runner::exec::store::{OutboxMode, Store, StoreError, SystemClock};
 use mintswarm_runner::harness::usage::Setup;
+use mintswarm_runner::join;
 use mintswarm_runner::journal::{self, JOURNAL_ENV};
 use mintswarm_runner::popular_names;
 use mintswarm_runner::probe;
@@ -59,8 +60,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Make the work directory a runner directory: its store and a runner.yaml
-    Join,
+    /// Make the work directory a runner directory: its store and a runner.yaml; with a connection
+    /// string, register with the plane it names and keep the runner's key
+    Join {
+        /// The connection string `msw1_…` the plane gave for this runner; without it, the
+        /// directory is claimed for a development plane
+        #[arg(value_name = "CONNECTION_STRING")]
+        connection_string: Option<String>,
+    },
     /// Run in the work directory, which `join` made a runner directory
     Run,
     /// Write a systemd unit or launchd plist that runs the work directory
@@ -752,10 +759,24 @@ fn work_dir(given: Option<&Path>) -> Result<PathBuf, Unusable> {
     })
 }
 
-/// `mintswarm-runner join`.
-fn join(dir: &Path) -> Result<Verdict, Unusable> {
-    runner_dir::claim(dir).map_err(|err| Unusable::new(chain(&err)))?;
-    println!("joined {}", dir.display());
+/// `mintswarm-runner join`: without a connection string, claim the directory; with one, join the
+/// plane it names on a current-thread tokio runtime ([`join::join`]). It never prints the token.
+fn join(dir: &Path, connection_string: Option<&str>) -> Result<Verdict, Unusable> {
+    let Some(text) = connection_string else {
+        runner_dir::claim(dir).map_err(|err| Unusable::new(chain(&err)))?;
+        println!("joined {}", dir.display());
+        return Ok(Verdict::Clean);
+    };
+    let connection =
+        join::ConnectionString::decode(text).map_err(|err| Unusable::new(chain(&err)))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| Unusable::new(format!("cannot start the tokio runtime: {err}")))?;
+    let runner_id = runtime
+        .block_on(join::join(dir, &connection))
+        .map_err(|err| Unusable::new(chain(&err)))?;
+    println!("joined {} as {runner_id}", dir.display());
     Ok(Verdict::Clean)
 }
 
@@ -884,7 +905,9 @@ fn main() -> ExitCode {
         Err(err) => return ExitCode::from(exit::code(&report(Err(err)))),
     };
     let outcome = match cli.command {
-        Command::Join => report(join(&work_dir)),
+        Command::Join { connection_string } => {
+            report(join(&work_dir, connection_string.as_deref()))
+        }
         Command::Run => report(run(&work_dir)),
         Command::AddService => report(add_service(&work_dir)),
         Command::Probe => report(probe_command(&work_dir)),

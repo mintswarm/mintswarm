@@ -111,11 +111,13 @@ questions:
 - `options` (each with `id`, `label`, `consequence` and an optional `trade_off`), `recommendation` (`choice`, `answer`, and a required `reason`) and `references` (`kind`, `target` and an optional `lines`) are optional. A reference of kind `answer` names an earlier `<set>/<id>`.
 - Every value is one line. Write the question's background in the document's prose when it needs more, never its options or recommendation; surfaces render the questions from the frontmatter.
 
+Choose the kind by what you know. A single answer you are confident in is an `assumption`, which may carry only the option it chooses. A real choice, `must_decide` or `recommended`, has two or more real options. When you cannot name the options, ask an `open` question; never invent options to pass the checks.
+
 The checks:
 
 1. `recommended` and `assumption` need a `recommendation`. A question without one is `must_decide`, which may carry a weak recommendation.
-2. An `assumption` has shape `one`, `several` or `yes_no`, and at least one valid choice besides those it chooses.
-3. `question` and `why` are not empty. `one` and `several` have at least two options; `yes_no` has none, or exactly the ids `yes` and `no`; `open` has none. Question ids are unique in the frontmatter, and option ids in their question. `choice` holds exactly one id for `one` and `yes_no`, at least one for `several` and none for `open`; each is an option id, or `yes` or `no` for `yes_no` without options, and none is repeated. `answer` is set only for `open`.
+2. An `assumption` has shape `one`, `several` or `yes_no`, and needs no alternative: it may list only the options it chooses.
+3. `question` and `why` are not empty. `must_decide` and `recommended` questions of shape `one` or `several` have at least two options; `yes_no` has none, or exactly the ids `yes` and `no`; `open` has none. Question ids are unique in the frontmatter, and option ids in their question. `choice` holds exactly one id for `one` and `yes_no`, at least one for `several` and none for `open`; each is an option id, or `yes` or `no` for `yes_no` without options, and none is repeated. `answer` is set only for `open`.
 
 The status rule: `needs_input` holds at least one `must_decide` or `recommended` question; `complete` and `failed` hold assumptions only, or none.
 
