@@ -16,9 +16,10 @@
 //! 4. read the file's length, under the lock;
 //! 5. write the line and its `\n` in one `write` call; on an error or a short write, truncate the
 //!    file back to that length and return the error;
-//! 6. `fsync` the day file, release the lock by closing its descriptor and return the day file's
-//!    path. A failed `fsync` comes after the whole line is written, so the line may remain; a
-//!    retry may then write it twice, which deduplication on read absorbs.
+//! 6. `fsync` the day file, close the lock file's descriptor and return the day file's path. The
+//!    lock is released once every copy of the descriptor is closed; a child being spawned can hold
+//!    one until it execs. A failed `fsync` comes after the whole line is written, so the line may
+//!    remain; a retry may then write it twice, which deduplication on read absorbs.
 //!
 //! [`read`] is the journal reader: a lazy iterator over the day files, newest first, each read
 //! whole only when the iterator reaches it, without the lock. It decodes each line with
@@ -199,8 +200,9 @@ fn append_with(
     if let Err(source) = sync(&file) {
         return Err(JournalError::Unsynced { path, source });
     }
-    // Closing the lock file's descriptor releases the lock; the line is already synced, so an
-    // unlock error would change nothing.
+    // The lock is released once every copy of the lock file's descriptor is closed; a child being
+    // spawned can hold one until it execs. The line is already synced, so an unlock error would
+    // change nothing.
     drop(lock);
     Ok(path)
 }

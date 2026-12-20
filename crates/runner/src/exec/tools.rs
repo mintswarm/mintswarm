@@ -35,11 +35,11 @@ use std::time::Duration;
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::vcs::Vcs;
-use rustix::fs::{FlockOperation, Mode, OFlags};
-use rustix::io::Errno;
+use rustix::fs::{Mode, OFlags};
 
 use crate::corpus::embed::Embedder;
 use crate::exec::git::GitError;
+use crate::file_lock::FileLock;
 use crate::tool::msw_tracker::{self, Facts, LazyEmbedder};
 use crate::tool::msw_vcs::args::{self, Fail};
 use crate::tool::msw_vcs::{JobScope, Setup, execute};
@@ -159,10 +159,11 @@ struct Shared {
 /// dropping it stops the thread and removes the directory.
 pub struct ToolDir {
     path: PathBuf,
-    /// The directory, open with its exclusive `flock` held, so that [`sweep`] skips it. The
-    /// lock is released when this closes, after the directory is removed, or when the process
-    /// dies; the descriptor is close-on-exec, so no stage inherits it.
-    _lock: File,
+    /// The directory, open with its exclusive `flock` held, so that [`sweep`] skips it. Dropping
+    /// the guard releases the lock, after the directory is removed. If the process dies, the lock
+    /// goes once no child still being spawned holds a copy of the descriptor, which is
+    /// close-on-exec, so no stage inherits it.
+    _lock: FileLock,
     socket: PathBuf,
     shared: Arc<Shared>,
     rescope: Box<Rescope>,
@@ -321,19 +322,15 @@ impl Drop for Made {
 
 /// Open `path`, a directory and never a symlink, and take an exclusive, non-blocking `flock`
 /// on it. `Ok(None)` when another process holds it.
-fn try_lock(path: &Path) -> io::Result<Option<File>> {
+fn try_lock(path: &Path) -> io::Result<Option<FileLock>> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let dir = File::from(rustix::fs::open(path, flags, Mode::empty())?);
-    match rustix::fs::flock(&dir, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(dir)),
-        Err(errno) if errno == Errno::WOULDBLOCK => Ok(None),
-        Err(errno) => Err(errno.into()),
-    }
+    FileLock::try_exclusive(dir)
 }
 
 /// Lock the directory just made at `path`, and check that it is still the one at `path`: a
 /// sweep may have locked and removed it between the `mkdir` and the lock.
-fn lock_new(path: &Path) -> Result<File, ToolError> {
+fn lock_new(path: &Path) -> Result<FileLock, ToolError> {
     let context = || format!("cannot lock {}", path.display());
     let held = || ToolError::Held(path.to_owned());
     let lock = match try_lock(path) {
@@ -346,7 +343,7 @@ fn lock_new(path: &Path) -> Result<File, ToolError> {
             return Err(io_error(context())(error));
         }
     };
-    let locked = lock.metadata().map_err(io_error(context()))?;
+    let locked = lock.file().metadata().map_err(io_error(context()))?;
     match std::fs::symlink_metadata(path) {
         Ok(now) if now.dev() == locked.dev() && now.ino() == locked.ino() => Ok(lock),
         Ok(_) => Err(held()),

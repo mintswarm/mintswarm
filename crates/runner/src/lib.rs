@@ -39,6 +39,8 @@ pub mod corpus;
 
 pub mod daemon;
 
+mod file_lock;
+
 pub mod gate_cache;
 
 pub mod harness;

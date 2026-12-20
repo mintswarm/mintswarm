@@ -199,7 +199,8 @@ impl GateSlot {
 
 impl Drop for GateSlot {
     fn drop(&mut self) {
-        // Empty the pid before the close releases the lock.
+        // Empty the pid while the lock is still held. The lock is released once every copy of the
+        // descriptor is closed; a child being spawned can hold one until it execs.
         let _ = self.file.set_len(0);
     }
 }
@@ -605,7 +606,8 @@ struct QueueEntry<'a> {
 impl Drop for QueueEntry<'_> {
     fn drop(&mut self) {
         // Unlink while the lock is still held, so no other waiter sweeps a name it reuses.
-        // The file is closed after this, which releases the lock.
+        // The file is closed after this; the lock is released once every copy of the descriptor is
+        // closed, and a child being spawned can hold one until it execs.
         let _ = rustix::fs::unlinkat(&self.slots.dir, self.name.as_str(), AtFlags::empty());
     }
 }
