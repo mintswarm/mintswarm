@@ -2912,3 +2912,21 @@ terms:
     kind: "project"
     see: ["steer", "safety verdict", "address round"]
     refs: [".mintswarm/stages/landing.md"]
+
+  - term: "client assertion"
+    definition: >-
+      A JWT a runner signs with its own Ed25519 key to prove its identity to the plane's
+      Authenticate call. It names the runner id as issuer and subject and the plane's audience,
+      lives at most 5 minutes and is accepted once.
+    kind: "domain"
+    see: ["access token", "runner directory"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "access token"
+    definition: >-
+      The opaque, short-lived bearer token the plane's Authenticate call gives a runner for a
+      client assertion, and which the runner sends with Connect and every blob call.
+    kind: "project"
+    see: ["client assertion", "registration token"]
+    not: ["installation token", "user token"]
+    refs: ["docs/architecture/runner-protocol.md"]
