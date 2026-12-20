@@ -20,8 +20,7 @@ const CRATES: &str = "registry+https://github.com/rust-lang/crates.io-index";
 fn config(review: &str) -> Vec<u8> {
     format!(
         "components:\n  docs: {{ description: The documentation. }}\n\
-         pipeline:\n  plan:\n    approval:\n      mode: human\n      \
-         limits: {{ files: 10, lines: 500, new_files: 3 }}\n  \
+         pipeline:\n  plan:\n    approval:\n      mode: human\n  \
          review:\n    max_rounds: 3\n    dependencies: {review}\n  \
          plan-review: {{ max_rounds: 3 }}\n  \
          design-review: {{ max_rounds: 3 }}\n  \

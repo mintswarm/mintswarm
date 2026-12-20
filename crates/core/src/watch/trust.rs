@@ -10,7 +10,8 @@
 //! [`load_admission`] reads the config once, at the work branch's head, through any
 //! [`RepoReads`], and fills every [`AdmissionSettings`] field from that one read.
 //! [`GitHubTrustSource`] does so on GitHub with an installation token that reads contents and
-//! metadata only, and builds a project's tracker reads with the loaded [`Kinds`]
+//! metadata only, adds the logins of the keeper and the bees to the loaded trust
+//! ([`Trust::with_own`]), and builds a project's tracker reads with the loaded [`Kinds`]
 //! ([`GitHubTrustSource::project_reads`]). [`trust_loop`] retries a [`TrustSource`] until it
 //! loads, waiting [`TRANSIENT_RETRY_MIN`] or the host's longer `retry_after` after a transient
 //! error and [`PERMANENT_RETRY`] after any other, and then sets the project's entries in a
@@ -64,7 +65,8 @@ pub const BEE_CONFIG_VAR: &str = "MSW_APP_CONFIG";
 /// commit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdmissionSettings {
-    /// `tracker.ingest`.
+    /// `tracker.ingest`, with the logins of the Apps mintswarm works as when a
+    /// [`GitHubTrustSource`] loaded it.
     pub trust: Trust,
     /// `tracker.kinds`.
     pub kinds: Kinds,
@@ -344,18 +346,22 @@ pub struct GitHubTrustSource<T> {
     repo: String,
     work_branch: BranchName,
     bot: Login,
+    /// The bot logins of the Apps mintswarm works as, the keeper's first: no config lists them.
+    own: Vec<Login>,
     reads: GitHubReads,
 }
 
 impl<T: InstallationTokens> GitHubTrustSource<T> {
     /// The admission settings of `repository` (`owner/name`) at the head of `work_branch`, read
     /// on the API at `api_base` with tokens from `tokens`, as the App whose bot login is `bot`.
+    /// The loaded trust holds `bot` and `bees`, the bee's bot logins, as mintswarm's own.
     pub fn new(
         api_base: &str,
         tokens: Arc<T>,
         repository: &str,
         work_branch: BranchName,
         bot: Login,
+        bees: &[Login],
     ) -> Result<Self, ClientError> {
         let (owner, repo) = repository.split_once('/').unwrap_or((repository, ""));
         let reads = GitHubReads::new(
@@ -372,6 +378,7 @@ impl<T: InstallationTokens> GitHubTrustSource<T> {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             work_branch,
+            own: std::iter::once(&bot).chain(bees).cloned().collect(),
             bot,
             reads,
         })
@@ -398,9 +405,11 @@ impl<T: InstallationTokens> TrustSource for GitHubTrustSource<T> {
             .token(&self.owner, &self.repo, &GitHubRepoReads::permissions())
             .await
             .map_err(|error| token_error(&error))?;
-        load_admission(&self.reads.repo_reads(&token), &self.work_branch)
+        let mut settings = load_admission(&self.reads.repo_reads(&token), &self.work_branch)
             .await
-            .map_err(|error| load_error(&error))
+            .map_err(|error| load_error(&error))?;
+        settings.trust = settings.trust.with_own(self.own.clone());
+        Ok(settings)
     }
 }
 

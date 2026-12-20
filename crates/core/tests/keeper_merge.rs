@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use mintswarm_config::{
     AWAITING_MERGE, Action, ActionTable, ActionTrust, People, StateOption, StateSettings,
-    StatusMode, Trust, TrustMatch,
+    StatusMode, Trust,
 };
 use mintswarm_core::keeper::checks::{Facts, LinkedIssue, Reason};
 use mintswarm_core::keeper::evaluate as keeper_evaluate;
@@ -22,7 +22,9 @@ use mintswarm_core::keeper::merge::{MergeError, Outcome, Posted, Refusal, Report
 use mintswarm_core::keeper::shape::{HeadShape, HeadShapes, MemoryHeadShapes};
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::state_sync::Settings;
-use mintswarm_core::testing::tracker::{FakeMerge, FakeTracker, FakeTrackerError, FakeWrite};
+use mintswarm_core::testing::tracker::{
+    FakeCall, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
+};
 use mintswarm_domain::approval::{ApprovalGroup, Eligibility, GroupKey};
 use mintswarm_domain::codeowners::Owner;
 use mintswarm_domain::field::{FieldRef, FieldSource};
@@ -30,8 +32,8 @@ use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::{
-    ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, Login, Merged,
-    PullDetail, RepoRole, RequestedReviewers, Review, ReviewThread,
+    ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, LabelSetter,
+    Login, Merged, PullDetail, RepoRole, RequestedReviewers, Review, ReviewThread, SetBy,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{AssignedEvent, CheckRunContent, CheckRunState, Token};
@@ -203,8 +205,8 @@ fn passing() -> World {
         state: AWAITING_MERGE.to_owned(),
         ingest: Trust {
             labels: vec!["mintswarm".to_owned()],
-            authors: Vec::new(),
-            r#match: TrustMatch::Any,
+            authors: vec![login(OWNER)],
+            ..Trust::default()
         },
         approve_pr: ActionTrust {
             people: People::Codeowners,
@@ -261,8 +263,8 @@ impl World {
             linked: Some(LinkedIssue {
                 issue: &self.issue,
                 state: Some(&self.state),
+                trusted: true,
             }),
-            ingest: &self.ingest,
             approve_pr: &self.approve_pr,
             merge: &self.merge,
             reviews: &self.reviews,
@@ -392,6 +394,7 @@ async fn run_merge_with_bees(
         facts: world.facts(),
         keeper: &keeper,
         state: &state,
+        trust: &world.ingest,
         base_rev: &base,
         retry_delay: Duration::ZERO,
         bees,
@@ -664,6 +667,11 @@ async fn facts_failing_after_reads_refuse_before_record() {
                 issue.labels = Vec::new();
                 fake.add_issue(issue);
             }),
+        ),
+        (
+            "an outsider set the trust label again",
+            Reason::IssueUntrusted,
+            Box::new(|fake| label_set_by(fake, ISSUE, Some("stranger"))),
         ),
         (
             "the approver lost write access",
@@ -1498,6 +1506,72 @@ async fn the_evaluation_refuses_a_pr_a_person_approved_that_is_not_ready() {
     assert!(merges(&fake).is_empty());
 }
 
+/// Has `login` set the trusted label of issue `number`; `None` when who set it is unknown.
+fn label_set_by(fake: &FakeTracker, number: u64, login: Option<&str>) {
+    fake.put_label_setter(
+        &IssueNumber(number),
+        "mintswarm",
+        login.map_or(SetBy::Unknown, |login| {
+            SetBy::Known(LabelSetter {
+                login: Login(login.to_owned()),
+                bot: login.ends_with("[bot]"),
+            })
+        }),
+    );
+}
+
+#[tokio::test]
+async fn who_set_the_label_decides_a_merge_and_the_issues_author_does_not() {
+    for (author, setter, merged) in [
+        ("stranger", Some(OWNER), true),
+        (OWNER, Some("stranger"), false),
+        (OWNER, None, false),
+    ] {
+        let mut world = passing();
+        world.issue.author = login(author);
+        let fake = fake_of(&world);
+        // The approval is the owner's by its role, whoever wrote the issue.
+        label_set_by(&fake, ISSUE, setter);
+        let evaluation = run_evaluate(&fake, &settings(&world, None)).await;
+        assert_eq!(
+            merges(&fake).len(),
+            usize::from(merged),
+            "by {author}, labelled by {setter:?}: {evaluation:?}"
+        );
+        assert_eq!(
+            evaluation.line["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.contains(&"IssueUntrusted".into())),
+            !merged,
+            "{evaluation:?}"
+        );
+        // The refusal says the way out, and a second evaluation recognises it.
+        let bodies = posted(&fake);
+        assert_eq!(
+            bodies.iter().any(|body| body.contains(
+                "the linked issue is not trusted: a trusted actor must set its trusted label"
+            )),
+            !merged,
+            "{bodies:?}"
+        );
+        if !merged {
+            run_evaluate(&fake, &settings(&world, None)).await;
+            assert_eq!(posted(&fake), bodies);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_read_of_who_set_the_label_asks_for_a_retry() {
+    let world = passing();
+    let fake = fake_of(&world);
+    fake.fail_next_call(FakeCall::ReadLabelSetters);
+    let evaluation = run_evaluate(&fake, &settings(&world, None)).await;
+    assert!(evaluation.retry, "{evaluation:?}");
+    assert_eq!(evaluation.line["outcome"], "failed");
+    assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+}
+
 #[tokio::test]
 async fn a_failed_read_asks_for_a_retry() {
     let world = passing();
@@ -1787,6 +1861,7 @@ async fn a_success_posted_while_the_set_back_waits_stays_in_place() {
         facts: world.facts(),
         keeper: &keeper,
         state: &state,
+        trust: &world.ingest,
         base_rev: &base,
         retry_delay: Duration::ZERO,
         bees: &[login(BEE)],

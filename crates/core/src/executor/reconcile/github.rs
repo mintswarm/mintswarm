@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use mintswarm_domain::field::FieldError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
-    Dependency, Direction, Issue, Login, ParentIssue, PullDetail, RequestedReviewers, Review,
+    Dependency, Direction, Issue, LabelSetters, Login, ParentIssue, PullDetail, RequestedReviewers,
+    Review,
 };
 use mintswarm_github::{
     FieldClient, GitHubReads, PullState, PullSummary, ReadError, Token, TokenError,
@@ -151,6 +152,17 @@ impl<T: InstallationTokens> ReconcileReads for GitHubReconcileReads<T> {
         Ok(client
             .read_dependencies(&token, issue, Direction::BlockedBy)
             .await?)
+    }
+
+    async fn read_label_setters(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<LabelSetters, GitHubTrackerError> {
+        let (client, token) = self.client(repository, settings).await?;
+        Ok(client.read_label_setters(&token, issue, labels).await?)
     }
 
     async fn read_parent(

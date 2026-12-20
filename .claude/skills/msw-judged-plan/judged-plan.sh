@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # judged-plan.sh ISSUE SLUG ASSESSMENT : approves a plan under the maintainer's standing judged-80
 #   policy, only when preconditions.py plan passes on the decision record just written: a usable
-#   floor whose hits are waived (or blocking questions a keeper Q&A record answers), confidence of
+#   floor with no hit (or only blocking questions a keeper Q&A record answers), confidence of
 #   at least 80, no unwaived hard trigger, the plan's and the assessment's digests and the job base
 #   bound, and a safe verdict of the assessment on each protected path in the footprint, one a glob
 #   of pipeline.landing.protected_paths in .mintswarm/config.yaml at the job base matches (in the

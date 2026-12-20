@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use mintswarm_config::{
     AWAITING_APPROVAL, AWAITING_MERGE, Action, ActionTable, ActionTrust, BLOCKED, DONE,
     IMPLEMENTING, PLANNING, People, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings,
-    StatusMode, Trust, TrustMatch,
+    StatusMode, Trust,
 };
 use mintswarm_core::approvals::trigger::{ApprovalCause, Sender, reduce as approvals_reduce};
 use mintswarm_core::blob::{BlobStore, MemoryBlobs};
@@ -42,9 +42,10 @@ use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
     CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
-    Direction, FieldHistory, Fields, Issue, IssueRead, IssueState, IssueType, Issues, Link,
-    LinkKind, Links, Login, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers,
-    Review, ReviewThread, Statuses, SubIssue, SubItem, TrackerBase,
+    Direction, FieldHistory, Fields, Issue, IssueRead, IssueState, IssueType, Issues, LabelHistory,
+    LabelSetter, LabelSetters, Link, LinkKind, Links, Login, ParentIssue, PullDetail, Reactions,
+    RepoRole, RequestedReviewers, Review, ReviewThread, SetBy, Statuses, SubIssue, SubItem,
+    TrackerBase,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::CheckRunState;
@@ -78,7 +79,7 @@ fn settings() -> Settings {
         trust: Trust {
             labels: vec!["mintswarm".to_owned()],
             authors: vec![Login(MAINTAINER.to_owned())],
-            r#match: TrustMatch::Any,
+            ..Trust::default()
         },
         state: StateSettings {
             source: field_source(),
@@ -129,7 +130,7 @@ fn seed(fake: &FakeTracker, number: u64, open: bool, value: &str, blockers: &[(u
         title: format!("Issue {number}"),
         body: String::new(),
         state: if open { "open" } else { "closed" }.to_owned(),
-        labels: Vec::new(),
+        labels: vec!["mintswarm".to_owned()],
         issue_type: Some(IssueType::Implementation),
         type_name: None,
         author: Login(MAINTAINER.to_owned()),
@@ -739,6 +740,7 @@ where
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + LabelHistory
         + CodeOwners
         + RepoReads,
     T::Error: ReadFailure,
@@ -980,6 +982,16 @@ impl Issues for FailFirstBlocking {
         state: IssueState,
     ) -> Result<(), Self::Error> {
         self.inner.set_issue_state(issue, state).await
+    }
+}
+
+impl LabelHistory for FailFirstBlocking {
+    async fn read_label_setters(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<LabelSetters, Self::Error> {
+        self.inner.read_label_setters(issue, labels).await
     }
 }
 
@@ -1667,6 +1679,14 @@ async fn the_owner_and_role_are_read_only_for_an_approve() {
         updated_at: None,
         closed_at: None,
     });
+    fake.put_label_setter(
+        &IssueNumber(9),
+        "mintswarm",
+        SetBy::Known(LabelSetter {
+            login: Login(MAINTAINER.to_owned()),
+            bot: false,
+        }),
+    );
     fake.set_links(
         &IssueNumber(9),
         vec![Link {

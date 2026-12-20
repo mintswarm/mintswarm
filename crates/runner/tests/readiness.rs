@@ -19,8 +19,8 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 
-/// The 17 signals that read the config.
-const CONFIG_SIGNALS: [&str; 17] = [
+/// The 15 signals that read the config.
+const CONFIG_SIGNALS: [&str; 15] = [
     "tracker-kinds",
     "trusted-ingest",
     "components-cover",
@@ -34,10 +34,8 @@ const CONFIG_SIGNALS: [&str; 17] = [
     "plan-approval-config",
     "docs-component",
     "tests-declared",
-    "require-human-plan",
     "assess-model",
     "landing-config",
-    "require-human-landing",
 ];
 
 /// The 7 signals that do not.
@@ -77,16 +75,6 @@ const REVIEW_STAGE: &str = "---\n\
 const PLAN_AGENT: &str = ".claude/agents/msw-plan.md";
 const REVIEW_AGENT: &str = ".claude/agents/msw-review.md";
 
-/// The paths every require_human rule of the fixture covers.
-const PROTECTED: [&str; 6] = [
-    ".mintswarm/**",
-    ".claude/**",
-    "AGENTS.md",
-    "CLAUDE.md",
-    "tests/**",
-    "ci/**",
-];
-
 /// The all-pass config.
 fn config() -> Value {
     json!({
@@ -120,9 +108,7 @@ fn config() -> Value {
             "assess": {"agent": {"model": "sonnet"}},
             "plan": {
                 "approval": {
-                    "mode": "judged",
-                    "limits": {"files": 10, "lines": 500, "new_files": 5},
-                    "require_human": {"paths": PROTECTED}
+                    "mode": "judged"
                 }
             },
             "gates": {
@@ -135,7 +121,6 @@ fn config() -> Value {
             "review": {"max_rounds": 5},
             "landing": {
                 "mode": "judged",
-                "require_human": {"paths": PROTECTED},
                 "footprint": {"lines_factor": 1.5}
             }
         }
@@ -520,14 +505,14 @@ fn all_pass_exits_0_ready() {
     let ran = repo.run(&["--ref", "HEAD"]);
     assert_eq!(ran.code, Some(0), "{}{}", ran.stdout, ran.stderr);
     let lines: Vec<&str> = ran.stdout.lines().collect();
-    assert_eq!(lines.len(), 25, "{}", ran.stdout);
+    assert_eq!(lines.len(), 23, "{}", ran.stdout);
     assert_eq!(lines[0], "pass    tracker tracker-kinds");
     assert_eq!(
         lines[10], "pass    agent-instructions agents-drift",
         "{}",
         ran.stdout
     );
-    assert_eq!(lines[24], "readiness: ready");
+    assert_eq!(lines[22], "readiness: ready");
     assert!(ran.stderr.is_empty());
 }
 
@@ -633,7 +618,7 @@ fn signal_trusted_ingest() {
         "trusted-ingest",
         Fixture::new().config(setting(
             "tracker/ingest/trusted",
-            json!({"labels": [], "authors": []}),
+            json!({"labels": [], "authors": ["owner"]}),
         )),
     );
 }
@@ -785,17 +770,11 @@ fn make_with_a_tracked_makefile_needs_its_tools_on_path() {
     let repo = Fixture::new()
         .text("Makefile", "x:\n\ttrue\n")
         .config(|config| {
-            for pointer in [
-                "/components/code/paths",
-                "/pipeline/plan/approval/require_human/paths",
-                "/pipeline/landing/require_human/paths",
-            ] {
-                config
-                    .pointer_mut(pointer)
-                    .and_then(Value::as_array_mut)
-                    .expect("the fixture is as built")
-                    .push(json!("Makefile"));
-            }
+            config
+                .pointer_mut("/components/code/paths")
+                .and_then(Value::as_array_mut)
+                .expect("the fixture is as built")
+                .push(json!("Makefile"));
             *config
                 .pointer_mut("/pipeline/gates/run")
                 .expect("the fixture is as built") = json!([{
@@ -897,23 +876,6 @@ fn signal_tests_declared() {
 }
 
 #[test]
-fn signal_require_human_plan() {
-    let paths: Vec<&str> = PROTECTED
-        .iter()
-        .copied()
-        .filter(|p| *p != "AGENTS.md")
-        .collect();
-    passes_then_fails(
-        "plan-approval",
-        "require-human-plan",
-        Fixture::new().config(setting(
-            "pipeline/plan/approval/require_human/paths",
-            json!(paths),
-        )),
-    );
-}
-
-#[test]
 fn signal_assess_model() {
     passes_then_fails(
         "plan-approval",
@@ -928,23 +890,6 @@ fn signal_landing_config() {
         "landing",
         "landing-config",
         Fixture::new().config(without("pipeline/landing/footprint")),
-    );
-}
-
-#[test]
-fn signal_require_human_landing() {
-    let paths: Vec<&str> = PROTECTED
-        .iter()
-        .copied()
-        .filter(|p| *p != "CLAUDE.md")
-        .collect();
-    passes_then_fails(
-        "landing",
-        "require-human-landing",
-        Fixture::new().config(setting(
-            "pipeline/landing/require_human/paths",
-            json!(paths),
-        )),
     );
 }
 
@@ -1008,7 +953,7 @@ fn no_config_fails_every_config_signal() {
     for name in PLAIN_SIGNALS {
         assert_eq!(signal(&verdict, name)["result"], "pass", "{name}");
     }
-    assert_eq!(verdict["signals"].as_array().unwrap().len(), 24);
+    assert_eq!(verdict["signals"].as_array().unwrap().len(), 22);
 }
 
 #[test]
@@ -1020,7 +965,7 @@ fn delegated_signals_report_the_section_check_error() {
     let rows: [(&str, &str, Value, Check); 5] = [
         (
             "trusted-ingest",
-            "tracker/ingest/match",
+            "tracker/ingest/trusted/labels",
             json!("some"),
             |c| error(mintswarm_config::check_ingest(c)),
         ),
@@ -1067,14 +1012,10 @@ fn delegated_signals_report_the_section_check_error() {
 fn one_malformed_section_fails_only_its_signals() {
     let rows: [(&str, Value, &[&str]); 7] = [
         ("tracker/ingest", json!(5), &["trusted-ingest"]),
-        (
-            "pipeline/landing",
-            json!("x"),
-            &["landing-config", "require-human-landing"],
-        ),
+        ("pipeline/landing", json!("x"), &["landing-config"]),
         ("pipeline/gates/report", json!(5), &["report-formats"]),
         (
-            "pipeline/plan/approval/limits",
+            "pipeline/plan/approval/min_confidence",
             json!("x"),
             &["plan-approval-config"],
         ),
@@ -1099,8 +1040,24 @@ fn outcome(name: &str, edit: impl FnOnce(&mut Value), result: &str) {
 }
 
 #[test]
-fn deliberate_change_missing_ingest_match_passes() {
+fn an_ingest_match_is_not_read() {
     outcome("trusted-ingest", without("tracker/ingest/match"), "pass");
+    for value in [json!("any"), json!("all"), json!("some")] {
+        outcome(
+            "trusted-ingest",
+            setting("tracker/ingest/match", value),
+            "pass",
+        );
+    }
+}
+
+#[test]
+fn a_trusted_label_is_enough_for_the_signal() {
+    outcome(
+        "trusted-ingest",
+        setting("tracker/ingest/trusted/authors", json!([])),
+        "pass",
+    );
 }
 
 #[test]
@@ -1276,7 +1233,7 @@ fn trusted_ingest_drops_empty_strings() {
         "trusted-ingest",
         setting(
             "tracker/ingest/trusted",
-            json!({"labels": [""], "authors": []}),
+            json!({"labels": [""], "authors": ["owner"]}),
         ),
         "fail",
     );
@@ -1445,7 +1402,7 @@ fn gated(gates: &[(&str, &str, Option<u64>)]) -> Repo {
 fn gate_signals(verdict: &Value) -> Vec<(String, String, Vec<String>)> {
     verdict["signals"]
         .as_array()
-        .expect("the fixture is as built")[24..]
+        .expect("the fixture is as built")[22..]
         .iter()
         .map(|signal| {
             (

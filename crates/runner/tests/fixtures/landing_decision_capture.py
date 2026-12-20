@@ -88,7 +88,6 @@ pipeline:
   plan:
     approval:
       mode: shadow
-      limits: {{ files: 10, lines: 500, new_files: 3 }}
   non_production: ["**/tests/**"]
   gates:
     run:
@@ -102,8 +101,6 @@ pipeline:
     agent: {{ model: sonnet }}
     mode: {mode}
     min_confidence: 90
-    require_human:
-      paths: ["secrets/**"]
     footprint: {{ lines_factor: 1.15 }}
 """
 
@@ -169,10 +166,19 @@ def plan_text(files: list, new_files: list) -> str:
 
 
 CLEAN_PLAN = plan_text([LIB, NEW], [NEW])
-HIT_PLAN = plan_text([LIB], [])
+STEERS = [
+    {
+        "kind": "pr-comment",
+        "author": "zmij",
+        "time": "2026-12-01T00:00:00Z",
+        "edited_at": None,
+        "url": "https://example.com/pull/1#issuecomment-1",
+        "via": "account",
+    }
+]
 
 
-def facts_text(base: str, head: str, plan: str) -> str:
+def facts_text(base: str, head: str, plan: str, steers: list) -> str:
     plan_sha = hashlib.sha256(plan.encode("utf-8")).hexdigest()
     facts = {
         "tool": "mintswarm-landing-facts",
@@ -185,7 +191,7 @@ def facts_text(base: str, head: str, plan: str) -> str:
         "checks": [{"name": "rust-test", "conclusion": "success", "source": "check-run", "app": "github-actions"}],
         "gate_rounds": [],
         "review_rounds": [{"round": 1, "commit": head, "current": True, "verdict": "pass"}],
-        "steers": [],
+        "steers": steers,
         "review_requests": [],
         "approval": {
             "approver": "zmij",
@@ -226,7 +232,7 @@ def landing_text(confidence: int, band: str, triggers: list) -> str:
 SAFE = landing_text(97, "safe", [])
 
 # Each case: name, mode, its options as a dict of
-#   plan (text), landing (text or None), model (or None), floor (bool), facts_head (the mode whose head
+#   steers (the facts' unanswered steers, none by default), landing (text or None), model (or None), floor (bool), facts_head (the mode whose head
 #   the facts the decision reads name, after the floor ran on the case's own), landing_flag (whether
 #   --landing is given even when the text is None).
 CASES = [
@@ -234,7 +240,7 @@ CASES = [
     ("judged below the threshold", "judged", {"landing": landing_text(85, "likely-safe", [])}),
     ("judged hard trigger", "judged", {"landing": landing_text(0, "blocked", ["criterion-not-met"])}),
     ("judged authority trigger", "judged", {"landing": landing_text(96, "safe", ["credentials"])}),
-    ("judged floor hit", "judged", {"landing": SAFE, "plan": HIT_PLAN}),
+    ("judged floor hit", "judged", {"landing": SAFE, "steers": STEERS}),
     ("judged missing verdict", "judged", {"landing": SAFE, "floor": False}),
     ("judged facts for another head", "judged", {"landing": SAFE, "facts_head": "shadow"}),
     ("judged unusable landing document", "judged", {"landing": "# Landing\n\nno frontmatter\n"}),
@@ -242,7 +248,7 @@ CASES = [
     ("judged differing model", "judged", {"landing": SAFE, "model": "opus"}),
     ("shadow", "shadow", {"landing": SAFE, "model": "sonnet"}),
     ("dangerously-auto clean", "dangerously-auto", {"landing": None}),
-    ("dangerously-auto floor hit", "dangerously-auto", {"landing": None, "plan": HIT_PLAN}),
+    ("dangerously-auto floor hit", "dangerously-auto", {"landing": None, "steers": STEERS}),
     ("human refused", "human", {"landing": SAFE, "floor": False}),
     ("shadow without --landing", "shadow", {"landing": None}),
     ("dangerously-auto with --landing", "dangerously-auto", {"landing": SAFE}),
@@ -295,13 +301,13 @@ def build(tmp: Path, work: Path) -> list:
 
 def run_case(tmp: Path, work: Path, ids: list, case: tuple) -> dict:
     name, mode, options = case
-    plan = options.get("plan", CLEAN_PLAN)
+    steers = options.get("steers", [])
     landing = options.get("landing")
     model = options.get("model")
     base, head = ids[base_of(mode)], ids[head_of(mode)]
     for directory in ("cases", ".mintswarm"):
         shutil.rmtree(work / directory, ignore_errors=True)
-    files = {PLAN: plan, FACTS: facts_text(base, head, plan)}
+    files = {PLAN: CLEAN_PLAN, FACTS: facts_text(base, head, CLEAN_PLAN, steers)}
     if landing is not None:
         files[DOCUMENT] = landing
     for path, text in files.items():
@@ -316,7 +322,9 @@ def run_case(tmp: Path, work: Path, ids: list, case: tuple) -> dict:
             raise RuntimeError(f"{name}: floor.py exited {proc.returncode}: {proc.stderr.decode()}")
     if "facts_head" in options:
         # the floor ran on the case's own facts; the decision gets facts for another head
-        (work / FACTS).write_bytes(facts_text(base, ids[head_of(options["facts_head"])], plan).encode("utf-8"))
+        (work / FACTS).write_bytes(
+            facts_text(base, ids[head_of(options["facts_head"])], CLEAN_PLAN, steers).encode("utf-8")
+        )
     argv = ["--pr", "1", *common]
     if landing is not None or options.get("landing_flag"):
         argv += ["--landing", DOCUMENT]

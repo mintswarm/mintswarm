@@ -160,7 +160,7 @@ pipeline:
   clear: nit                         # blocker | major | minor | nit; findings at or above it must be cleared before the PR is ready; absent: major
   reviewers: [zmij]                  # default reviewers of a PR; see components above
   non_production:                    # paths whose lines are not production lines; production lines are the lines of paths matching no glob, leaving out comment-only lines
-                                     # (crates/rules/src/landing_floor/comments.rs); plan.approval.limits.lines counts production_lines
+                                     # (crates/rules/src/landing_floor/comments.rs)
     - "**/tests/**"
     - "**/*selftest*"
     - "**/test_*.py"
@@ -182,11 +182,6 @@ pipeline:
     approval:
       mode: shadow                   # human | shadow | judged | dangerously-auto
                                      # shadow: floor, assess and the decision run and are recorded on every plan, while a human decides
-      require_human:                 # any declared match sends the plan to a human
-        components: [agents]
-        paths: [".mintswarm/config.yaml", ".mintswarm/dogfood/github/**", "AGENTS.md", "CLAUDE.md", ".github/workflows/**"]
-      limits: { files: 10, lines: 500, new_files: 3 }
-      limits_by_component: { domain: { lines: 2000, files: 15, new_files: 12 }, runner: { lines: 2000, files: 15, new_files: 12 } }  # <component>: { <limit>: N }; per-component values override the flat limits key by key
   assess:
     agent: { model: sonnet }         # must differ from the plan stage's model (opus, through pipeline.agent)
   gates:
@@ -441,14 +436,11 @@ pipeline:
     agent: { model: sonnet }         # must differ from the implement and review stages' model (opus, through pipeline.agent)
     mode: shadow                     # human | shadow | judged | dangerously-auto
                                      # shadow: floor, landing stage and landing/decision.py run and are recorded on every PR, while a human decides
-    require_human:                   # a matching changed path that the human-approved plan does not cover sends the change to a human
-      paths: [".mintswarm/**", ".github/**", "AGENTS.md", "CLAUDE.md", ".claude/agents/**", ".claude/skills/**", ".claude/settings.json"]
     footprint: { lines_factor: 1.5 } # rounded down: the diff's production lines (paths matching no pipeline.non_production glob,
-                                     # leaving out comment-only lines) up to production_lines × lines_factor, which
-                                     # plan.approval.limits.lines counts, and all its lines up to estimated_lines × lines_factor
+                                     # leaving out comment-only lines) up to production_lines × lines_factor, and all its
+                                     # lines up to estimated_lines × lines_factor
     # Read from the base ref by mintswarm-server tool land --judged, the keeper's judged landing
     # under approval.landing; the decision tool's records do not read them, so mode stays shadow.
-    waived_floor_rules: [require-human-paths, require-human-components, undeclared-files, undeclared-new-files, protected]  # landing floor rules a judged landing waives
     waived_hard_triggers: [credentials]                                   # landing judgement triggers a judged landing waives
     # The files the judged approval paths run or trust: a change to one always goes to a person,
     # whatever the floor, the triggers and the confidence say. Matched case-insensitively, on both
@@ -501,8 +493,8 @@ pipeline:
 
 # The approval knobs (#1576): each holds an approval mode and a confidence threshold, which
 # check_verdict call sites read through $setting.approval.<knob>. The keeper's judged landing
-# (mintswarm-server tool land --judged) reads approval.landing from the base ref; its waivers and
-# protected paths are under pipeline.landing.
+# (mintswarm-server tool land --judged) reads approval.landing from the base ref; its waived
+# triggers and protected paths are under pipeline.landing.
 approval:
   landing:
     mode: judged

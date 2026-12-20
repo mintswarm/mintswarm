@@ -111,7 +111,7 @@ or runner-at-base.sh when it is unset). The cases:
   fence; "## Inputs" lists exactly the seven inputs of every run, and the
   earlier returns when there are any, and says the decomposer's
   reasoning is never received; the template has the five dimension headings; and "## Bands"
-  says require_human and floor hits do not lower the confidence.
+  says a child's size and paths do not lower the confidence.
 
 A stage's template is its worked example, the last `markdown` fence of the
 definition.
@@ -840,7 +840,7 @@ def check_ordinary_delivery() -> None:
         (
             "assess-decomposition",
             DECOMPOSITION,
-            "`require_human` components or paths",
+            "A child's size and the paths",
             ("A child that only rebuilds, restarts or redeploys the project's own programs is no doubt for that.",),
         ),
     ):
@@ -1139,10 +1139,10 @@ def check_decomposition_stage() -> None:
     )
     for heading in ("## Coverage", "## Fidelity", "## Scope", "## Atomicity", "## Dependencies and order"):
         T.check(f"decomposition: the template has {heading}", heading in output, "")
-    rule = [p for p in text.split("\n\n") if "require_human" in p]
+    rule = [p for p in text.split("\n\n") if "A child's size and the paths it would change" in p]
     T.check(
-        "decomposition: require_human and floor hits do not lower the confidence",
-        len(rule) == 1 and "floor" in rule[0] and "do not lower" in rule[0],
+        "decomposition: a child's size and paths do not lower the confidence",
+        len(rule) == 1 and "do not lower the decomposition's confidence and are no doubt" in rule[0],
         repr(rule),
     )
     T.check(

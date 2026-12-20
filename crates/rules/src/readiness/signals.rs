@@ -1,4 +1,4 @@
-//! The 24 static signals of the readiness check, each over a [`Context`].
+//! The 22 static signals of the readiness check, each over a [`Context`].
 //!
 //! Each signal gives its reasons, and fails exactly when it has one, except agents-drift, which
 //! passes with a note when it is not applicable. Five signals delegate their validity to
@@ -6,13 +6,13 @@
 //! `landing-config` to [`check_landing`], `report-formats` to [`check_report`], `review-config`
 //! to [`check_review`] and `trusted-ingest` to [`check_ingest`]. A failing check's error becomes
 //! one reason, `<path>: <message>` and the consequence. trusted-ingest and plan-approval-config
-//! then add readiness's own conditions: no trusted label and no trusted author, empty strings
-//! dropped, or one empty list under `match: all`; and `components` not a non-empty mapping.
+//! then add readiness's own conditions: no trusted label, empty strings dropped; and
+//! `components` not a non-empty mapping.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_config::{
-    TrustMatch, check_ingest, check_landing, check_plan_approval, check_report, check_review,
+    check_ingest, check_landing, check_plan_approval, check_report, check_review,
 };
 use serde_json::{Map, Value};
 
@@ -52,10 +52,8 @@ pub fn check(name: &str, context: &Context<'_>) -> Result<Found, Unusable> {
         "docs-component" => docs_component(context),
         "tests-exist" => tests_exist(context),
         "tests-declared" => tests_declared(context),
-        "require-human-plan" => require_human_plan(context),
         "assess-model" => assess_model(context),
         "landing-config" => landing_config(context),
-        "require-human-landing" => require_human_landing(context),
         other => return Err(Unusable::new(format!("unknown signal {other}"))),
     };
     Ok((reasons.is_empty(), reasons))
@@ -144,20 +142,11 @@ fn trusted_ingest(context: &Context<'_>) -> Vec<String> {
         Ok(trust) => trust,
         Err(error) => return vec![format!("{error}, so no issue is trusted to start a job")],
     };
-    let labels = trust.labels.iter().any(|label| !label.is_empty());
-    let authors = trust.authors.iter().any(|author| !author.0.is_empty());
-    if !labels && !authors {
+    if trust.labels.iter().all(String::is_empty) {
         return vec![
-            "tracker.ingest.trusted lists no labels and no authors, so no issue is trusted to \
-             start a job"
+            "tracker.ingest.trusted lists no labels, so no issue is trusted to start a job"
                 .to_owned(),
         ];
-    }
-    if trust.r#match == TrustMatch::All && !(labels && authors) {
-        let empty = if labels { "authors" } else { "labels" };
-        return vec![format!(
-            "tracker.ingest.match is all but trusted.{empty} is empty, so no issue is trusted"
-        )];
     }
     Vec::new()
 }
@@ -205,10 +194,6 @@ fn compile<S: AsRef<str>>(globs: &[S]) -> Vec<Glob> {
 
 fn matches(globs: &[Glob], path: &str) -> bool {
     globs.iter().any(|glob| glob.matches(path))
-}
-
-fn matches_ci(globs: &[Glob], path: &str) -> bool {
-    globs.iter().any(|glob| glob.matches_ci(path))
 }
 
 fn components_cover(context: &Context<'_>) -> Vec<String> {
@@ -730,95 +715,6 @@ fn tests_declared(context: &Context<'_>) -> Vec<String> {
     }
 }
 
-/// The case-insensitive globs of `pipeline.<section>.require_human`, with the reasons it cannot
-/// be read; `section` is the keys under `pipeline`.
-fn require_human(
-    config: &Value,
-    section: &[&str],
-    globs: &BTreeMap<String, Vec<String>>,
-) -> (Vec<Glob>, Vec<String>) {
-    let block_path = std::iter::once("pipeline")
-        .chain(section.iter().copied())
-        .collect::<Vec<_>>()
-        .join(".");
-    let place = format!("{block_path}.require_human");
-    let keys: Vec<&str> = std::iter::once("pipeline")
-        .chain(section.iter().copied())
-        .collect();
-    let block = dig(config, &keys);
-    let Some(block) = block.filter(|b| b.is_object()) else {
-        return (
-            Vec::new(),
-            vec![format!("{block_path} is {}, not a mapping", brief(block))],
-        );
-    };
-    let rh = get(block, "require_human");
-    if let Some(rh) = rh.filter(|rh| !rh.is_object()) {
-        return (
-            Vec::new(),
-            vec![format!("{place} is {}, not a mapping", brief(Some(rh)))],
-        );
-    }
-    let mut reasons = Vec::new();
-    let mut compiled = Vec::new();
-    match rh.and_then(|rh| get(rh, "paths")) {
-        None => {}
-        Some(paths) => match string_list(paths) {
-            Some(paths) => compiled.extend(compile(&paths)),
-            None => reasons.push(format!("{place}.paths is not a list of globs")),
-        },
-    }
-    match rh.and_then(|rh| get(rh, "components")) {
-        None => {}
-        Some(components) => match string_list(components) {
-            Some(names) => {
-                for name in names {
-                    match globs.get(name) {
-                        Some(paths) => compiled.extend(compile(paths)),
-                        None => reasons.push(format!(
-                            "{place}.components names {name}, which is not a well-formed component"
-                        )),
-                    }
-                }
-            }
-            None => reasons.push(format!(
-                "{place}.components is not a list of component names"
-            )),
-        },
-    }
-    (compiled, reasons)
-}
-
-/// The paths, each once in first-seen order, that no glob matches case-insensitively.
-fn uncovered(paths: &[String], globs: &[Glob]) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    paths
-        .iter()
-        .filter(|path| seen.insert(path.as_str()) && !matches_ci(globs, path))
-        .cloned()
-        .collect()
-}
-
-fn require_human_plan(context: &Context<'_>) -> Vec<String> {
-    let config = context.config;
-    let (globs, _) = component_globs(config);
-    let (compiled, mut reasons) = require_human(config, &["plan", "approval"], &globs);
-    let mut protected = vec![context.config_path.to_owned()];
-    protected.extend(
-        gate_words(config)
-            .into_iter()
-            .filter(|word| context.tree.blobs.contains(word)),
-    );
-    protected.extend(context.tree.instructions());
-    reasons.extend(uncovered(&protected, &compiled).into_iter().map(|path| {
-        format!(
-            "{path} is not covered by pipeline.plan.approval.require_human, so a plan that \
-             changes it can be approved without a human"
-        )
-    }));
-    reasons
-}
-
 fn assess_model(context: &Context<'_>) -> Vec<String> {
     let config = context.config;
     let assess = expected_judge(config).model;
@@ -857,20 +753,4 @@ fn landing_config(context: &Context<'_>) -> Vec<String> {
         Ok(_) => Vec::new(),
         Err(error) => vec![format!("{error}, so the landing floor cannot run")],
     }
-}
-
-fn require_human_landing(context: &Context<'_>) -> Vec<String> {
-    let (globs, _) = component_globs(context.config);
-    let (compiled, mut reasons) = require_human(context.config, &["landing"], &globs);
-    reasons.extend(
-        uncovered(&context.tree.instructions(), &compiled)
-            .into_iter()
-            .map(|path| {
-                format!(
-                    "{path} is not covered by pipeline.landing.require_human, so a change to it \
-                     can land without a human"
-                )
-            }),
-    );
-    reasons
 }

@@ -106,7 +106,7 @@ or Infinity) holding an object with `tool` `mintswarm-landing-facts`,
 
 The floor layer is usable only if the facts are, and the verdict is strict
 JSON and all of these hold: its keys are landing/floor.py's, in order;
-`tool` is `mintswarm-landing-floor` and `version` 3; `plan.sha256` is the
+`tool` is `mintswarm-landing-floor` and `version` 4; `plan.sha256` is the
 sha256 of the plan and `facts.sha256` that of the facts; `base.commit` and
 `head.commit` are the resolved commits and `merge_base` the merge base;
 `components` is NAMES as a list, in the same order, `mode` the base
@@ -141,9 +141,7 @@ with no hard trigger and a confidence of at least min_confidence; otherwise
 layer is `not-run`, with an empty `path`, null `sha256`, `confidence` and
 `band` and empty lists.
 The approval in the facts is an input only: no branch reads it, so a plan
-approved by a human with no kickoff record leaves `would_be` as it is. The
-landing floor, not a branch here, uses the approval to decide which
-require_human paths the plan covered.
+approved by a human with no kickoff record leaves `would_be` as it is.
 
 `effective` follows the mode:
 
@@ -213,8 +211,8 @@ judgement rows of plan-approval/decision.py (Confidence as the band's name
 and score with min_confidence and the decisive reason, Hard triggers and
 Doubts), or under `dangerously-auto` one Judgement row saying no landing
 stage ran; the would-be and the effective decision; the plan approver and
-the plan approval time, which decision.py records but does not decide on,
-and which the landing floor uses for coverage; and the harness, model and
+the plan approval time, which decision.py records but does not decide on;
+and the harness, model and
 effort of implement, review and landing, with the configured model after
 the one that ran when they differ. Model, facts and session text is flattened
 to one line, its backticks replaced, cut to 600 characters and marked
@@ -256,7 +254,7 @@ VERSION = 5
 STAGE = "landing"
 CONFIG = ".mintswarm/config.yaml"
 FLOOR_TOOL = "mintswarm-landing-floor"
-FLOOR_VERSION = 3
+FLOOR_VERSION = 4
 FLOOR_KEYS = [
     "tool",
     "version",
@@ -456,7 +454,7 @@ def read_facts(path: str, pr: int, base: str, head: str) -> tuple:
 def approval_inputs(facts) -> dict:
     """The approval the facts record, as an input.
 
-    No branch here decides on it; the landing floor uses it for coverage.
+    No branch here decides on it, and the landing floor does not read it.
     """
     approval = facts.get("approval") if isinstance(facts, dict) else None
     if not isinstance(approval, dict):
@@ -749,7 +747,7 @@ def comment(record: dict) -> str:
         *judgement_rows(record, suffix),
         f"- **Would-be decision:** `{record['would_be']}`",
         f"- **Effective decision:** `{record['effective']}`",
-        f"- **Plan approval (input; the landing floor uses it for coverage):** approver {maybe(approval['approver'])}, "
+        f"- **Plan approval (input):** approver {maybe(approval['approver'])}, "
         f"approved at {maybe(approval['approved_at'])}",
         f"- **Agents (harness, model, effort):** {agents}",
     ]
@@ -795,7 +793,7 @@ def read_base(args: dict) -> tuple:
             base, head = commits["base"], commits["head"]
             config = P.load_config(base, git_dir=store)
             cfg = P.validate_config(config, args["components"])
-            landing = floor.validate_landing(config, cfg["paths"])
+            landing = floor.validate_landing(config)
             try:
                 merge = floor.merge_base(base, head, store)
             except floor.InputError:

@@ -359,36 +359,7 @@
     },
     "plan": {
       "approval": {
-        "mode": "shadow",
-        "require_human": {
-          "components": [
-            "agents"
-          ],
-          "paths": [
-            ".mintswarm/config.yaml",
-            ".mintswarm/dogfood/github/**",
-            "AGENTS.md",
-            "CLAUDE.md",
-            ".github/workflows/**"
-          ]
-        },
-        "limits": {
-          "files": 10,
-          "lines": 500,
-          "new_files": 3
-        },
-        "limits_by_component": {
-          "domain": {
-            "lines": 2000,
-            "files": 15,
-            "new_files": 12
-          },
-          "runner": {
-            "lines": 2000,
-            "files": 15,
-            "new_files": 12
-          }
-        }
+        "mode": "shadow"
       }
     },
     "assess": {
@@ -993,24 +964,9 @@
         "model": "sonnet"
       },
       "mode": "shadow",
-      "require_human": {
-        "paths": [
-          ".mintswarm/**",
-          ".github/**",
-          "AGENTS.md",
-          "CLAUDE.md",
-          ".claude/agents/**",
-          ".claude/skills/**",
-          ".claude/settings.json"
-        ]
-      },
       "footprint": {
         "lines_factor": 1.5
       },
-      "waived_floor_rules": [
-        "require-human-paths",
-        "require-human-components"
-      ],
       "waived_hard_triggers": [
         "credentials"
       ],

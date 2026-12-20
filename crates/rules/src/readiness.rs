@@ -1,7 +1,7 @@
 //! The readiness check: which pipeline features a repository is missing at one commit, the pure
 //! part of `.mintswarm/dogfood/readiness/check.py`.
 //!
-//! [`evaluate`] gives the 24 static signals of [`SIGNALS`], in order, over a [`Tree`] built from
+//! [`evaluate`] gives the 22 static signals of [`SIGNALS`], in order, over a [`Tree`] built from
 //! the commit's file list, the config as the [`Value`] `mintswarm_config::parse_yaml` gives, and a
 //! [`Reads`] the caller implements for blob bytes, the tools on `PATH` and the agents-drift render.
 //! A signal marked as reading the config fails with `no <config path> at <commit>` ([`no_config`])
@@ -47,9 +47,6 @@ pub const STAGE_FRAGMENTS: &str = ".mintswarm/pipelines/fragments/";
 /// The rendered agents.
 pub const RENDERED_AGENTS: &str = ".claude/agents/";
 
-/// The stage contract file.
-pub const STAGES_FILE: &str = ".mintswarm/stages.md";
-
 /// The architecture documents.
 pub const ARCHITECTURE: &str = "docs/architecture/";
 
@@ -82,7 +79,7 @@ pub const GATES: &str = "gates";
 
 /// The signals, in the order they are evaluated and reported: feature, signal and whether it
 /// reads the config.
-pub const SIGNALS: [(&str, &str, bool); 24] = [
+pub const SIGNALS: [(&str, &str, bool); 22] = [
     ("tracker", "tracker-kinds", true),
     ("ingest", "trusted-ingest", true),
     ("components", "components-cover", true),
@@ -103,10 +100,8 @@ pub const SIGNALS: [(&str, &str, bool); 24] = [
     ("plan-approval", "docs-component", true),
     ("plan-approval", "tests-exist", false),
     ("plan-approval", "tests-declared", true),
-    ("plan-approval", "require-human-plan", true),
     ("plan-approval", "assess-model", true),
     ("landing", "landing-config", true),
-    ("landing", "require-human-landing", true),
 ];
 
 /// One entry of the commit's tree.
@@ -167,25 +162,6 @@ impl Tree {
     /// Whether `path` is a regular file.
     pub fn regular(&self, path: &str) -> bool {
         self.regular_files.contains(path)
-    }
-
-    /// The agent instructions: `AGENTS.md`, `CLAUDE.md` and the tracked paths that are
-    /// `.mintswarm/stages.md` or under `.claude/agents/`, `.mintswarm/pipelines/agents/` or
-    /// `.mintswarm/pipelines/fragments/`.
-    pub fn instructions(&self) -> Vec<String> {
-        let mut found = vec!["AGENTS.md".to_owned(), "CLAUDE.md".to_owned()];
-        found.extend(
-            self.paths
-                .iter()
-                .filter(|path| {
-                    *path == STAGES_FILE
-                        || path.starts_with(RENDERED_AGENTS)
-                        || path.starts_with(STAGE_SOURCES)
-                        || path.starts_with(STAGE_FRAGMENTS)
-                })
-                .cloned(),
-        );
-        found
     }
 }
 
@@ -343,12 +319,18 @@ pub fn string_list(value: &Value) -> Option<Vec<&str>> {
     value.as_array()?.iter().map(Value::as_str).collect()
 }
 
-/// `json.dumps(value, ensure_ascii=False)` cut to 57 characters and `...` when over 60, as the
-/// landing floor's `brief` writes it; `null` for an absent value. Mapping keys are in sorted
-/// order.
+/// `json.dumps(value, ensure_ascii=False)` cut to 57 characters and `...` when over 60, as Python's
+/// `brief` writes it; `null` for an absent value. Mapping keys are in sorted order.
 pub fn brief(value: Option<&Value>) -> String {
     let json = value.map(|value| json::to_json(value).unwrap_or(Json::Null));
-    crate::landing_floor::policy::brief(json.as_ref())
+    let text = json::dumps(&json.unwrap_or(Json::Null), Style::LINE);
+    if text.chars().count() <= 60 {
+        text
+    } else {
+        let mut cut: String = text.chars().take(57).collect();
+        cut.push_str("...");
+        cut
+    }
 }
 
 /// `pipeline.gates.run` as a list (empty when it or `pipeline.gates` is absent), or why it is
@@ -426,9 +408,9 @@ pub fn runnable_gates(config: &Value) -> Vec<RunnableGate> {
     gates
 }
 
-/// The plan floor's gate words: the shlex words of every gate command, a leading `./` dropped,
-/// each also joined to the directory of every earlier `cd ARG` in the same command. A command
-/// shlex cannot split gives none.
+/// The gate words `tests-gated` reads: the shlex words of every gate command, a leading `./`
+/// dropped, each also joined to the directory of every earlier `cd ARG` in the same command. A
+/// command shlex cannot split gives none.
 pub fn gate_words(config: &Value) -> Vec<String> {
     gate_commands(config)
         .unwrap_or_default()
