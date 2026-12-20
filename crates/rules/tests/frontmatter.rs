@@ -7,7 +7,7 @@
 //! and artefacts, the forms of a `questions` and an `assumptions` as the header's question
 //! bullets, with a bullet refusal by class, the form of an `access_request` with its strings
 //! inert, the forms of a `gate_report` with gates and fenced output, keeping a tab and stripping
-//! control characters, and without gates, and the exact forms of a `verdict`, an
+//! control characters, and without gates, and the exact forms of a `verdict` with and without safety verdicts, an
 //! `approval_record` with and without a threshold, an `approval_package` with and without
 //! bindings, a `candidate` with a multi-line diff whose backtick run lengthens the fence and whose
 //! `\r` is cleaned, a `pr_ref`, a `refusal` of each kind, a `steer` with and without an edit time,
@@ -1244,6 +1244,34 @@ fn a_verdict_renders_its_envelope_lines_and_revision() {
     assert!(
         form.starts_with(&lines),
         "the verdict's envelope lines are the package's"
+    );
+}
+
+#[test]
+fn a_verdict_renders_one_line_per_safety_verdict_before_its_revision() {
+    let form = data_form(
+        ArtefactKind::Verdict,
+        json!({
+            "envelope": { "confidence": 85, "band": "likely-safe", "reason": "Two guards move." },
+            "revision": "3f1c9a0e",
+            "safety_verdicts": [
+                { "subjects": ["AGENTS.md"], "result": "safe", "reason": "A wording fix." },
+                {
+                    "subjects": ["credentials", "a`b.yml"],
+                    "result": "unsafe",
+                    "reason": "The token reaches @project `code`.",
+                },
+            ],
+        }),
+    );
+    assert_eq!(
+        form,
+        "- **Confidence:** `Likely safe · 85`, `Two guards move.`\n\
+         - **Hard triggers:** none\n\
+         - **Safety verdict:** safe on `AGENTS.md`: `A wording fix.`\n\
+         - **Safety verdict:** unsafe on `credentials`, `a'b.yml`: \
+         `The token reaches @project 'code'.`\n\
+         - **Revision:** `3f1c9a0e`\n"
     );
 }
 

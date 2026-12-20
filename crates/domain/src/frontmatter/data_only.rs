@@ -10,7 +10,10 @@
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use super::{FrontmatterError, Header, check_object, questions_unknown_key, struct_fields};
+use super::{
+    FrontmatterError, Header, check_object, questions_unknown_key, safety_verdicts_usable,
+    struct_fields,
+};
 use crate::access_request::AccessRequestData;
 use crate::action_result::ResultData;
 use crate::analysis::AnalysisData;
@@ -41,7 +44,8 @@ pub enum DataFrontmatter {
     AccessRequest(AccessRequestData),
     /// A `gate_report`: one gate round's verdict, counts and per-gate outcomes.
     GateReport(GateReportData),
-    /// A `verdict`: an assessment envelope bound to the revision it judged.
+    /// A `verdict`: an assessment envelope and its safety verdicts, bound to the revision it
+    /// judged.
     Verdict(VerdictData),
     /// An `approval_record`: the keeper's record of the answer to a human action.
     ApprovalRecord(ApprovalRecordData),
@@ -117,19 +121,21 @@ impl DataFrontmatter {
 /// then, for `questions` and `assumptions`, for the first key inside the list that is no field of
 /// a question or its parts, named by its path such as `$.questions[0].extra`, and
 /// [`FrontmatterError::Data`] when the data does not deserialise, when an `assumptions` item's
-/// kind is not `assumption`, when a `review_result` finding's id is blank or given twice, or when
+/// kind is not `assumption`, when a `verdict`'s safety verdict has no subject, a blank subject or
+/// a blank reason, when a `review_result` finding's id is blank or given twice, or when
 /// a `plan_data`, an `analysis_data`, a `design_data` or an `address_data` breaks what
 /// [`PlanData::problem`], [`AnalysisData::problem`], [`DesignData::problem`] or
 /// [`AddressData::problem`] refuses for a reply that is not `failed`: a missing footprint, split,
 /// size, short title, glossary or list of responses, a bad size name or reason count, a bad short
 /// title, a bad footprint path or a finding answered twice among them, or a `glossary_changes` that [`Changes::problem`] refuses, an entry
 /// with an empty definition. The deserialisation refuses, among others, an unknown key nested in
-/// a `verdict`'s envelope or doubts, in an `approval_package`'s bindings, in a `review_result`'s
+/// a `verdict`'s envelope, doubts or safety verdicts, in an `approval_package`'s bindings, in a `review_result`'s
 /// findings, in a `plan_data`'s footprint, in an `analysis_data`'s split, in a
 /// `decomposition_data`'s children, in a `design_data`'s related items, in an `address_data`'s
 /// responses or in a `glossary_changes` entry, a `glossary_changes` entry
 /// without its `term`, `definition` or `kind`, or with a `kind` that is neither `domain` nor
-/// `project`, a `verdict` band that is none of the five band identifiers, an
+/// `project`, a `verdict` band that is none of the five band identifiers, a `verdict` safety
+/// verdict's result that is neither `safe` nor `unsafe`, an
 /// `approval_record` mode that is none of the four approval modes, a `refusal` kind that is none
 /// of the three refusal kinds, a `0` in a `candidate`'s `pr`, a `pr_ref`'s `number`, a
 /// `ticket_refs` ticket's `number` or a `decomposition_data` child's `existing`, a
@@ -168,7 +174,11 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
             |object| read_object(object).map(DataFrontmatter::AccessRequest)
         }
         ArtefactKind::GateReport => |object| read_object(object).map(DataFrontmatter::GateReport),
-        ArtefactKind::Verdict => |object| read_object(object).map(DataFrontmatter::Verdict),
+        ArtefactKind::Verdict => |object| {
+            let data: VerdictData = read_object(object)?;
+            safety_verdicts_usable(&data.safety_verdicts)?;
+            Ok(DataFrontmatter::Verdict(data))
+        },
         ArtefactKind::ApprovalRecord => {
             |object| read_object(object).map(DataFrontmatter::ApprovalRecord)
         }

@@ -471,6 +471,52 @@ approval:
     threshold: $setting.approval.plan.threshold
 ```
 
+### The outcomes of `check_verdict`
+
+`check_verdict` ends with one of three outcomes. The pure rule in [`crates/rules/src/check_verdict.rs`](../../crates/rules/src/check_verdict.rs) decides which; the job that calls it is planned ([#1249](https://github.com/mintswarm/mintswarm/issues/1249)).
+
+- **`above_threshold`:** the verdict approves, and the work goes on without a person.
+- **`below_threshold`:** the verdict does not approve, and a person decides.
+- **`unsafe`:** the judge's safety verdict found the work unsafe, so it goes back to the stage that made it ([6.4](#64-loops-and-termination)).
+
+The approval mode comes first:
+
+| Mode | Judge | Outcome |
+| --- | --- | --- |
+| `human` | not run | `below_threshold` |
+| `shadow` | run and recorded | `below_threshold` |
+| `judged` | run | by the order below |
+| `dangerously-auto` | not run, so no verdict can be missing | `above_threshold` |
+| no mode given | not run | `below_threshold` |
+
+In `judged` mode the first line that holds decides:
+
+| Order | Condition | Outcome |
+| --- | --- | --- |
+| 1 | The verdict is missing or unusable, or is on another revision, or the revision being decided is not known | `below_threshold` |
+| 2 | Any safety verdict is `unsafe` | `unsafe` |
+| 3 | The band is `blocked`, whatever the threshold | `below_threshold` |
+| 4 | A hard trigger is listed that the policy does not waive | `below_threshold` |
+| 5 | The confidence is below the threshold, or there is no threshold | `below_threshold` |
+| 6 | The subjects that need a safe verdict are not known, or one of them, or a listed waived trigger, has no safe verdict | `below_threshold` |
+| 7 | None of the above | `above_threshold` |
+
+An unsafe verdict therefore goes back to the maker even beside a low confidence or an unwaived hard trigger. The revised work is judged again, and they count then.
+
+**A missing verdict never approves.** There are two cases:
+
+- **The assessment fails.** It has spent its retries, or is refused, and gives no verdict. The call ends with the status `failed`, not with an outcome, and its own job does not run ([How a plan meets the queue](pipeline-engine.md#how-a-plan-meets-the-queue)). The pipeline pack catches `failed` nowhere on this path, so it goes to the engine's escalation (planned, [#1247](https://github.com/mintswarm/mintswarm/issues/1247)).
+- **The call's own job runs without a usable verdict.** The rule gives `below_threshold`. This covers a verdict that is absent, does not read, is on another revision or is unusable. Any other absent input, such as the mode or the threshold, gives the same.
+
+**A verdict is unusable** when a safety verdict has no subject or no reason, or when the envelope breaks one of these rules, which the approval paths check too:
+
+- the confidence is at most 100 and within its band's range;
+- the reason is not blank, and no hard trigger is repeated;
+- there are at most ten doubts, each with its statement, consequence and resolution;
+- `likely-safe` has at least one doubt, and `safe` has none.
+
+**The subjects that need a safe verdict** are the protected paths (`pipeline.landing.protected_paths`) that the judged revision touches, a plan's gate changes (each `gate_changes` entry of its footprint, and each file it declares that is the config or that a gate command names), and the waived hard triggers that its judge lists. A decomposition touches no path, so only its listed waived triggers need one. How the call gets the protected paths, the gate changes and the waived triggers is planned ([#1249](https://github.com/mintswarm/mintswarm/issues/1249)). Until it knows them, a `judged` call never approves.
+
 ## Interpolation
 
 - **Placeholder.** A placeholder is `{<reference>}`, where the reference is an artefact reference, `$in.<name>` or `$param.<name>`. A `$param.<name>` placeholder is substituted at load time. `{{` and `}}` write literal braces.
@@ -827,7 +873,7 @@ The rules below are normative for the types, the loader and the engine.
 - Both counters guard `write_code`, and `from: review_code` (position 5) ranks above `from: run_gates` (position 2).
 - `review_code`'s `change_request` resets `(write_code, run_gates)` and restarts `write_code`, consuming `(write_code, review_code)`. This is legal.
 - At the cap, that reset is held with `review_cap`'s wait. It applies only if the person chooses `continue`, which `review_cap` routes to `[do_step]`, and gives the extra pass a fresh gate budget. Otherwise it is dropped.
-- In `plan_stage`, `from: approve_plan` (position 6) ranks above `from: review_plan` (position 2). `approve_plan`'s `change` resets `(write_plan, review_plan)` and consumes `(write_plan, approve_plan)`. This is legal.
+- In `plan_stage`, three counters guard `write_plan`. From the highest rank they are `from: approve_plan` (position 6), `from: check_verdict` (position 4) and `from: review_plan` (position 2). `approve_plan`'s `change` and `check_verdict`'s `unsafe` each reset `(write_plan, review_plan)` and consume their own counter. This is legal.
 
 **The pipeline pack's `exceeded` chains pass definite assignment.**
 
@@ -836,6 +882,28 @@ The rules below are normative for the types, the loader and the engine.
   - `accept: [skip]` resumes after `review_code`, which ends the sequence with `done`. `write_code:handoff` and the draft PR are current from this pass.
   - `continue: [do_step]` applies the held gate reset and runs `write_code` once more, in a new pass.
   - `stop: [stop]` stops.
+
+**An unsafe safety verdict returns the work at most three times.** `check_verdict`'s outcome `unsafe` ([The outcomes of `check_verdict`](#the-outcomes-of-check_verdict)) goes back to the maker with the verdict, under a guard with `max: 3`. A fourth unsafe verdict goes to a person.
+
+- **A plan.** `unsafe` restarts `write_plan`. At the cap, `exceeded: [skip]` resumes at `plan_package` in the same pass, so `approve_plan` waits for the person, with the verdict in the package.
+- **A decomposition.** `unsafe` restarts `decompose`, in the pipelines `plan` and `design` alike. At the cap, `exceeded: [skip]` resumes at `decomposition_package` in the same pass, so `approve_decomposition` waits for the person, with the verdict in the package. The pack's call gives no mode, so its judge does not run and the outcome is `below_threshold` until the call gets one.
+- **A landing.** `unsafe` leaves `land_stage` as its exit `unsafe`, and the pipeline restarts its implement call. At the cap the implement call's guard escalates, with a reason that names the unsafe verdict and the third return, and stops.
+  - The escalation receives the run's resources ([6.7](#67-effects-scopes-and-rewind)), so the PR stays open. It may still be a draft, because only `approve_pr` marks it ready.
+  - The person answers with the escalation's existing choices. The run asks for no PR approval.
+  - The last verdict is the last `verdict` output of `land_stage` that the run recorded.
+- **How the verdict travels.** `write_plan` and `decompose` read `check_verdict:verdict`. The implement call reads `land_stage`'s declared output `verdict` and passes it on to `write_code`. That output is assigned on only some paths to the exit `unsafe`, which [6.5](#65-binding-and-definite-assignment) allows for an optional input. As all feedback, the verdict stays bound in the maker's later passes until a newer one replaces it ([6.6](#66-passes-revisions-and-evidence)).
+- **What each restart keeps:**
+
+  | Transfer | Kept | Starts again at zero |
+  | --- | --- | --- |
+  | An unsafe plan restarts `write_plan` | the count of the person's changes | the review rounds, by the reset |
+  | A person's `change` restarts `write_plan` | the count of unsafe returns | the review rounds, by the reset |
+  | An unsafe decomposition restarts `decompose` | the count of the person's changes | none |
+  | A person's `change` restarts `decompose` | the count of unsafe returns | none |
+  | An unsafe landing restarts the implement call | the replan count on `plan` | the gate and review rounds, in a new `implement_stage` frame |
+  | `implement`'s `cannot_proceed` restarts `plan` | the count of landing returns | every count in `plan_stage`, in a new frame |
+
+  The limit therefore holds per entry into `plan_stage` or `decompose_stage`, and per run for a landing. A recovery run (`fix_checks`, `resolve_conflict`, `address_changes`) starts its own count at zero.
 
 **A reset the loader refuses.** A `run_gates` outcome `fail: [{ reset: { call: write_code, rounds: review_code } }, { restart: write_code }]` consumes the lower-ranked `(write_code, run_gates)` while resetting the higher-ranked `(write_code, review_code)`. A gate failure would then undo the review bound for ever, so the loader refuses it.
 
@@ -920,8 +988,8 @@ If every job's executor returns, every automatic execution reaches completion, f
 - **A sequence is self-contained.**
   - It reads only its inputs and its own call sites, and maps its declared outputs from them with `from`.
   - It leaves through `exit`, or by falling off its end (`done`).
-  - Its declared outputs are required on `done`. Another exit produces only the outputs it declares: each declared output whose `from` is definitely assigned on every path to that exit. Phase 7 keeps that assigned set per exit, `done` included, in the intermediate representation, and the parent call site reads the sequence's outputs on each outcome it routes from it.
-  - At run time, the parent gets a copy of each declared output whose `from` has a valid, current revision when the frame leaves, whatever the exit (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). On some path that can be one more than the set phase 7 counts on, which only an optional input can then read.
+  - Its declared outputs are required on `done`, unless the declaration makes one optional. On every exit, a declared output whose `from` is assigned on every path to that exit is always produced. One whose `from` is assigned on only some paths is produced when its source is current at the exit in that run, and is absent otherwise, so the parent call site binds it only to an optional input. Phase 7 keeps the always produced outputs per exit, `done` included, in the intermediate representation, and the parent call site reads the sequence's outputs on each outcome it routes from it.
+  - At run time, the parent gets a copy of each declared output whose `from` has a valid, current revision when the frame leaves, whatever the exit (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). On some path that can be one more than the outputs phase 7 counts as always produced, which only an optional input can then read.
 - **Load-time parameters** (`$param.<name>`) are substituted before every check, like template arguments. The include graph is acyclic.
 - **Only built-ins take action-valued parameters.** `check_verdict`'s `assessment` must output a `verdict`, and its `with` bindings are checked against that action's inputs ([Load-time parameters](#load-time-parameters)).
 
