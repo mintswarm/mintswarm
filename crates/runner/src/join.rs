@@ -17,6 +17,7 @@
 //! The registration token is never written, and no error prints it.
 
 use std::path::Path;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -40,6 +41,9 @@ pub const PREFIX: &str = "msw1_";
 
 /// The protocol minor version `join` registers with (design §10).
 pub const PROTOCOL_MINOR: u32 = 0;
+
+/// The longest `join` waits for the plane's answer to `Register`.
+pub const REGISTER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A decoded connection string. Its `Debug` never shows the token.
 #[derive(Clone)]
@@ -189,17 +193,34 @@ pub enum JoinError {
     /// `Register`'s answer fails its receive check.
     #[error("the plane's answer to Register is malformed: {0}")]
     Malformed(String),
+    /// The plane did not answer `Register` within the deadline.
+    #[error("the plane did not answer Register within {} s", .0.as_secs_f64())]
+    Timeout(Duration),
 }
 
-/// Call `Register` on `channel` with `request`, mapping a refusal to its [`JoinError`]: by its
-/// code, and for `FAILED_PRECONDITION` by its `google.rpc.ErrorInfo` reason, never its domain.
-/// The answer is receive-checked.
+/// Call `Register` on `channel` with `request`, within [`REGISTER_TIMEOUT`]; see
+/// [`register_within`].
 pub async fn register(
     channel: Channel,
     request: RegisterRequest,
 ) -> Result<RegisterResponse, JoinError> {
+    register_within(channel, request, REGISTER_TIMEOUT).await
+}
+
+/// Call `Register` on `channel` with `request`, mapping a refusal to its [`JoinError`]: by its
+/// code, and for `FAILED_PRECONDITION` by its `google.rpc.ErrorInfo` reason, never its domain.
+/// A plane that has not answered within `deadline` fails with [`JoinError::Timeout`]. The answer
+/// is receive-checked.
+pub async fn register_within(
+    channel: Channel,
+    request: RegisterRequest,
+    deadline: Duration,
+) -> Result<RegisterResponse, JoinError> {
     let mut client = RunnerServiceClient::new(channel);
-    let status = match client.register(request).await {
+    let answer = tokio::time::timeout(deadline, client.register(request))
+        .await
+        .map_err(|_| JoinError::Timeout(deadline))?;
+    let status = match answer {
         Ok(response) => {
             return response
                 .into_inner()

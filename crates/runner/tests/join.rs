@@ -663,3 +663,39 @@ async fn a_ca_is_refused_over_plain_http() {
         "{error:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn register_times_out_when_the_plane_never_answers() {
+    // A loopback listener that accepts connections and never answers on them.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((tcp, _)) = listener.accept().await {
+            held.push(tcp);
+        }
+    });
+    let connected = plane_channel::connect(&url, Trust::WebRoots).await.unwrap();
+    let deadline = Duration::from_millis(200);
+    let request = RegisterRequest {
+        registration_token: Some(Secret {
+            value: TOKEN.to_owned(),
+        }),
+        public_key: vec![7; 32],
+        ..RegisterRequest::default()
+    };
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        join::register_within(connected.channel, request, deadline),
+    )
+    .await
+    .expect("register_within returns at its deadline")
+    .unwrap_err();
+
+    assert!(
+        matches!(error, JoinError::Timeout(d) if d == deadline),
+        "{error:?}"
+    );
+    silent.abort();
+}
