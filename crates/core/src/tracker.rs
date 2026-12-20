@@ -114,8 +114,8 @@ pub trait BlockersListing: Listing {
     ) -> impl Future<Output = Result<IssueBlockers, Self::Error>> + Send;
 }
 
-/// Posts a check run on a commit as the tracker's App: the keeper's skipped poster writes
-/// `mintswarm/landing` through it.
+/// Posts a check run on a commit as the tracker's App: the keeper's skipped poster and its merge
+/// write `mintswarm/landing` through it.
 ///
 /// It is a core-side capability, beside the domain traits: only the plane's keeper tracker
 /// writes check runs, and no [`mintswarm_domain::tracker::Tracker`] bound gives it.
@@ -130,6 +130,20 @@ pub trait CheckRunPosts: TrackerBase {
         state: CheckRunState,
         content: &CheckRunContent,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Sets the App's check run `name` on commit `sha` to `state` with `content`, as
+    /// [`post_check_run`](CheckRunPosts::post_check_run) does, unless the run holds anything else
+    /// than the `expected` state and content, looked up again after every wait of the call.
+    /// `true`: the run now holds `state` and `content`, or already did. `false`: it held
+    /// something else, and was left as it is.
+    fn replace_check_run(
+        &self,
+        sha: RevId,
+        name: &str,
+        expected: (CheckRunState, &CheckRunContent),
+        state: CheckRunState,
+        content: &CheckRunContent,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 
     /// Whether a post that failed with `error` was refused for good, so no later attempt of the
     /// same post can land, as [`Merges::may_have_landed`](mintswarm_domain::tracker::Merges::may_have_landed)

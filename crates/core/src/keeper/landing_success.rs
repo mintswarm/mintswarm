@@ -10,15 +10,18 @@
 //! - [`post_success`] posts `success` with the state's fixed title and [`APPROVED_SUMMARY`].
 //! - [`restore`] posts the earlier state back, or `action_required` when the head had no keeper
 //!   run, since GitHub cannot delete a check run, with the state's fixed title and
-//!   [`RESTORED_SUMMARY`]. A restore that still fails logs the `landing_check_restore_failed`
-//!   event.
+//!   [`RESTORED_SUMMARY`]. It writes only over the content [`post_success`] posts, told by its
+//!   state, title and summary since every writer shares the App's one run, and leaves a run that
+//!   holds anything else by then ([`LandingCheck::Left`]). A restore that still fails logs the
+//!   `landing_check_restore_failed` event.
 //!
 //! Each write is tried once more when its failure may clear, and never when the host refused it
 //! for good ([`CheckRunPosts::refused_for_good`]). Through a rate limit's long pause
 //! [`post_success`] fails at once, so no merge follows on facts read before the pause, while
 //! [`restore`] waits the pause out: a later evaluation takes the `success` it finds for the
-//! state to keep, so nothing else would set the run back. It tells its caller of each wait
-//! before it starts ([`OnWait`]).
+//! state to keep, so nothing else would set the run back. The run is looked up again after each
+//! wait ([`CheckRunPosts::replace_check_run`]). It tells its caller of each wait before it starts
+//! ([`OnWait`]).
 //!
 //! [`is_keeper_landing`] is the skipped poster's wider matcher: the keeper's own run or one by
 //! any App `tracker.actions.merge.apps` lists.
@@ -130,39 +133,55 @@ pub enum LandingCheck {
     /// `success` was posted, the merge landed nothing, and setting the run back failed: the head
     /// keeps `success`.
     RestoreFailed,
+    /// `success` was posted, the merge landed nothing, and the run no longer held that post when
+    /// it was to be set back: someone else changed it meanwhile, and it was left as it is.
+    Left,
 }
 
 impl LandingCheck {
-    /// The fact's name in a JSON line: `kept`, `posted`, `restored` or `restore_failed`.
+    /// The fact's name in a JSON line: `kept`, `posted`, `restored`, `restore_failed` or
+    /// `left`.
     pub fn name(self) -> &'static str {
         match self {
             LandingCheck::Kept => "kept",
             LandingCheck::Posted => "posted",
             LandingCheck::Restored(_) => "restored",
             LandingCheck::RestoreFailed => "restore_failed",
+            LandingCheck::Left => "left",
         }
     }
 }
 
-/// Posts `state` on `sha`, tried once more when the failure may clear.
+/// The content of the keeper's `success` post: what [`post_success`] sends and [`restore`]
+/// writes over.
+fn success_content() -> CheckRunContent {
+    CheckRunContent::new(state_title(CheckRunState::Success), APPROVED_SUMMARY)
+}
+
+/// Posts `state` with `content` on `sha`, tried once more when the failure may clear. With an
+/// `expected` state and content, each try writes over nothing else. `false` when the run held
+/// something else and was left.
 async fn post_with_retry<T: CheckRunPosts>(
     tracker: &T,
     sha: &RevId,
+    expected: Option<(CheckRunState, &CheckRunContent)>,
     state: CheckRunState,
-    summary: &str,
-) -> Result<(), T::Error> {
-    let content = CheckRunContent::new(state_title(state).to_owned(), summary);
-    match tracker
-        .post_check_run(sha.clone(), LANDING_CHECK, state, &content)
-        .await
-    {
-        Ok(()) => Ok(()),
-        Err(error) if T::refused_for_good(&error) => Err(error),
-        Err(_) => {
+    content: &CheckRunContent,
+) -> Result<bool, T::Error> {
+    let post = async || match expected {
+        Some(expected) => {
             tracker
-                .post_check_run(sha.clone(), LANDING_CHECK, state, &content)
+                .replace_check_run(sha.clone(), LANDING_CHECK, expected, state, content)
                 .await
         }
+        None => tracker
+            .post_check_run(sha.clone(), LANDING_CHECK, state, content)
+            .await
+            .map(|()| true),
+    };
+    match post().await {
+        Err(error) if !T::refused_for_good(&error) => post().await,
+        posted => posted,
     }
 }
 
@@ -173,7 +192,10 @@ async fn post_with_retry<T: CheckRunPosts>(
 ///
 /// The last post's error; [`CheckRunPosts::refused_for_good`] says whether it can ever land.
 pub async fn post_success<T: CheckRunPosts>(tracker: &T, sha: &RevId) -> Result<(), T::Error> {
-    post_with_retry(tracker, sha, CheckRunState::Success, APPROVED_SUMMARY).await
+    let content = success_content();
+    post_with_retry(tracker, sha, None, CheckRunState::Success, &content)
+        .await
+        .map(|_| ())
 }
 
 /// A wait [`restore`] is about to make: a rate limit that names how long it lasts holds back the
@@ -225,7 +247,9 @@ impl std::fmt::Debug for OnWait<'_> {
 ///
 /// When the last try ended on a rate limit that names its wait
 /// ([`CheckRunPosts::rate_limit_wait`]), it waits that long and starts again, as often as the
-/// host asks. Each wait is first logged as the [`RESTORE_WAITS`] warning and given to `on_wait`.
+/// host asks. Only the content [`post_success`] posts is written over, and the run is looked up
+/// again after every wait: a run that holds anything else by then, such as a `success` someone
+/// else posted during the wait, is left as it is ([`LandingCheck::Left`]). Each wait is first logged as the [`RESTORE_WAITS`] warning and given to `on_wait`.
 /// A process stopped during a wait leaves the check at `success`, and no later evaluation sets
 /// it back.
 pub async fn restore<T: CheckRunPosts>(
@@ -236,8 +260,11 @@ pub async fn restore<T: CheckRunPosts>(
     on_wait: OnWait<'_>,
 ) -> LandingCheck {
     let state = before.restored();
+    let content = CheckRunContent::new(state_title(state), RESTORED_SUMMARY);
+    let own = success_content();
+    let expected = Some((CheckRunState::Success, &own));
     let posted = loop {
-        let posted = post_with_retry(tracker, sha, state, RESTORED_SUMMARY).await;
+        let posted = post_with_retry(tracker, sha, expected, state, &content).await;
         let Some(wait) = posted.as_ref().err().and_then(T::rate_limit_wait) else {
             break posted;
         };
@@ -259,7 +286,8 @@ pub async fn restore<T: CheckRunPosts>(
         tokio::time::sleep(waits.wait).await;
     };
     match posted {
-        Ok(()) => LandingCheck::Restored(state),
+        Ok(true) => LandingCheck::Restored(state),
+        Ok(false) => LandingCheck::Left,
         Err(error) => {
             tracing::warn!(
                 target: "keeper",

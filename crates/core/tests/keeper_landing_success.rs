@@ -1,5 +1,6 @@
 //! The keeper's success post against the fake tracker: which earlier state [`before`] reads from
-//! a head's check runs, and how [`post_success`] and [`restore`] retry. Cases check states, posts
+//! a head's check runs, how [`post_success`] and [`restore`] retry, and what someone else posted
+//! during a restore's wait staying in place. Cases check states, posts
 //! and outcome classes, never wording.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
@@ -15,7 +16,7 @@ use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
 use mintswarm_domain::ids::{PrNumber, RevId};
 use mintswarm_domain::tracker::{CheckRun, Login};
-use mintswarm_github::CheckRunState;
+use mintswarm_github::{CheckRunContent, CheckRunState};
 
 const KEEPER: &str = "mintswarm-dev-keeper[bot]";
 const KEEPER_APP: &str = "mintswarm-dev-keeper";
@@ -296,4 +297,55 @@ async fn a_long_pause_fails_the_success_post_at_once_and_delays_the_restore() {
         assert_eq!(*told.lock().unwrap(), [(wait, Duration::ZERO, 0)]);
         assert_eq!(fake.posted_check_runs().len(), 1);
     }
+}
+
+/// A restore to `failure` after a success post that landed, its writes paused, with `during` run
+/// when it tells of its wait: its result, and the fake.
+async fn restore_through_a_pause(
+    during: impl Fn(&FakeTracker) + Sync,
+) -> (LandingCheck, FakeTracker) {
+    let fake = FakeTracker::new(keeper());
+    post_success(&fake, &head()).await.unwrap();
+    fake.pause_check_posts(Duration::from_secs(600));
+    let waits = Mutex::new(0);
+    let on_wait = |_: &RestoreWait| {
+        *waits.lock().unwrap() += 1;
+        during(&fake);
+    };
+    let landing = restore(
+        &fake,
+        &PrNumber(1),
+        &head(),
+        Before::State(CheckRunState::Failure),
+        OnWait(&on_wait),
+    )
+    .await;
+    assert_eq!(*waits.lock().unwrap(), 1);
+    (landing, fake)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_check_someone_else_posts_during_the_wait_stays_in_place() {
+    for state in [CheckRunState::Success, CheckRunState::Failure] {
+        let theirs = CheckRunContent::new("Landing: yes", "Judged by someone else.");
+        let (landing, fake) = restore_through_a_pause(|fake| {
+            fake.put_check_run(&head(), LANDING_CHECK, state, theirs.clone());
+        })
+        .await;
+        // The keeper's success and theirs, the newest, unchanged.
+        let posts = fake.posted_check_runs();
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert_eq!(posts[1].state, state);
+        assert_eq!(posts[1].content, theirs);
+        assert_eq!(landing, LandingCheck::Left);
+        assert_eq!(landing.name(), "left");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_keepers_own_success_is_set_back_after_the_wait() {
+    let (landing, fake) = restore_through_a_pause(|_| {}).await;
+    assert_eq!(landing, LandingCheck::Restored(CheckRunState::Failure));
+    let states: Vec<_> = fake.posted_check_runs().iter().map(|p| p.state).collect();
+    assert_eq!(states, [CheckRunState::Success, CheckRunState::Failure]);
 }
