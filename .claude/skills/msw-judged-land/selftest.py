@@ -2424,21 +2424,25 @@ def test_new_job_trust(tmp: Path):
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
-BEFORE_CUTOVER, AFTER_CUTOVER = "2025-12-01T00:00:00Z", "2026-06-01T00:00:00Z"
+# Around the cut-over of the stubbed ancestor-decisions.py, and that very moment.
+BEFORE_CUTOVER, AT_CUTOVER, AFTER_CUTOVER = "2025-12-01T00:00:00Z", "2026-01-01T00:00:00Z", "2026-06-01T00:00:00Z"
 WRITE = {"permission": "write", "role_name": "write"}
 READ = {"permission": "read", "role_name": "read"}
 MAINTAIN = {"permission": "write", "role_name": "maintain"}
+CUSTOM = {"permission": "write", "role_name": "deployer"}
 # Each kind of comment author: what it is, login, account type, when it writes, the stored permission
 # (none: the read is a 404), and whether its steer and its note count. The stub's bee is `bee`, its
-# keeper `keeper`, and the cut-over lies between the two times.
+# keeper `keeper`.
 AUTHORS = (
     ("the keeper", "keeper", "Bot", AFTER_CUTOVER, None, True, True),
     ("the keeper in another letter case", "Keeper", "Bot", AFTER_CUTOVER, None, True, True),
     ("the bee before the cut-over", "bee", "Bot", BEFORE_CUTOVER, None, True, True),
+    ("the bee at the moment of the cut-over", "bee", "Bot", AT_CUTOVER, None, False, True),
     ("the bee after the cut-over", "bee", "Bot", AFTER_CUTOVER, None, False, True),
     ("an admin", "ada", "User", AFTER_CUTOVER, {"permission": "admin", "role_name": "admin"}, True, True),
     ("a writer", "wendy-writer", "User", AFTER_CUTOVER, WRITE, True, True),
     ("a maintainer", "mia", "User", AFTER_CUTOVER, MAINTAIN, True, True),
+    ("a writer by a custom role", "cleo", "User", AFTER_CUTOVER, CUSTOM, True, True),
     ("a triager", "tom", "User", AFTER_CUTOVER, {"permission": "read", "role_name": "triage"}, False, False),
     ("a reader whose login is part of a writer's", "wendy", "User", AFTER_CUTOVER, READ, False, False),
     ("a person whose permission is a 404", "stranger", "User", AFTER_CUTOVER, None, False, False),
@@ -2536,6 +2540,7 @@ def test_new_job_authors(tmp: Path):
         ("a permission without an answer", "permission-mia", ""),
         ("a 502 on the comments", "comments-1.status", "502"),
         ("a read of the comments that fails without output", "comments-1.status", "none"),
+        ("identities it cannot read", str(repo / ".mintswarm/dogfood/github/ancestor-decisions.py"), ""),
     ):
         kept = (stub / file).read_text() if (stub / file).exists() else None
         write(stub, file, answer)
