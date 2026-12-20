@@ -16,7 +16,8 @@ use mintswarm_domain::tracker::Login;
 use mintswarm_rules::binding::digest;
 use mintswarm_rules::json;
 use mintswarm_rules::landing_facts::{
-    Args, Entry, Inputs, KeptRounds, Refusal, Responses, RoundEntry, assemble, facts_text, summary,
+    Args, Entry, Inputs, KeptRounds, PERMISSIONS, Refusal, Responses, RoundEntry, assemble,
+    facts_text, summary,
 };
 use mintswarm_rules::landing_floor::{self, Bundle, Item};
 use serde_json::{Value, json};
@@ -1188,33 +1189,48 @@ fn each_kind_of_steer_carries_its_text_and_its_place() {
 }
 
 #[test]
-fn a_steer_is_trusted_by_its_marker_its_author_or_its_association() {
+fn a_steer_is_trusted_by_its_marker_its_author_or_write_access() {
     let name = "pr-comments.1.json";
-    let trusted = |association: Value, authors: &[&str]| {
+    let trusted = |roles: Option<Value>, authors: &[&str]| {
+        // the association GitHub gives decides nothing
         let mut page = page(name);
-        item(&mut page, "issuecomment-2001")["author_association"] = association;
+        item(&mut page, "issuecomment-2001")["author_association"] = json!("MEMBER");
         let mut case = Case::new();
         case.responses = with_page(name, &page);
+        if let Some(roles) = roles {
+            let bytes = roles.to_string().into_bytes();
+            let entries = &mut case.responses.entries;
+            entries.insert(PERMISSIONS.to_owned(), Entry::Bytes(bytes));
+        }
         case.trusted_authors = authors.iter().map(|a| Login((*a).to_owned())).collect();
         let facts = case.facts();
         let marked = steer_at(&facts, "issuecomment-1101");
         assert!(marked.trusted, "the keeper's marked comment");
         steer_at(&facts, "issuecomment-2001").trusted
     };
-    for association in ["OWNER", "MEMBER", "COLLABORATOR"] {
-        assert!(trusted(json!(association), &[]), "{association}");
+    for role in ["admin", "maintain", "write"] {
+        assert!(trusted(Some(json!({"alice": role})), &[]), "{role}");
     }
-    for association in [
-        json!("CONTRIBUTOR"),
-        json!("NONE"),
-        json!("owner"),
-        json!(null),
+    for roles in [
+        Some(json!({"alice": "triage"})),
+        Some(json!({"alice": "read"})),
+        Some(json!({"alice": "no_access"})),
+        // not read, and nobody's read
+        Some(json!({"bob": "admin"})),
+        None,
     ] {
-        assert!(!trusted(association.clone(), &["bob"]), "{association}");
-        assert!(
-            trusted(association.clone(), &["bob", "ALICE"]),
-            "{association}"
-        );
+        assert!(!trusted(roles.clone(), &["bob"]), "{roles:?}");
+        assert!(trusted(roles.clone(), &["bob", "ALICE"]), "{roles:?}");
+    }
+}
+
+#[test]
+fn saved_roles_that_do_not_read_are_refused() {
+    for bytes in [&b"{"[..], b"[]", br#"{"alice": "owner"}"#] {
+        let mut case = Case::new();
+        let entries = &mut case.responses.entries;
+        entries.insert(PERMISSIONS.to_owned(), Entry::Bytes(bytes.to_vec()));
+        case.refused(PERMISSIONS);
     }
 }
 

@@ -458,13 +458,12 @@ fn the_steers_carry_their_text_and_place_and_the_configs_trust() {
                 item["line"] = Value::Null;
                 item["original_line"] = json!(3);
                 item["diff_hunk"] = json!("@@ -1 +1 @@");
-                item["author_association"] = json!("MEMBER");
-            } else if url.contains('#') {
-                item["author_association"] = json!("NONE");
             }
         }
         page.to_string()
     });
+    let roles = fixture.path().join(RESPONSES).join("permissions.json");
+    fs::write(&roles, r#"{"alice": "read", "dave": "write"}"#).expect("the roles");
     let run = || {
         let facts = fixture.facts(&fixture.args(&[], &[]));
         assert_eq!(facts.steers.len(), 9);
@@ -636,6 +635,18 @@ fn assembled(fixture: &Fixture, responses: &str) -> FactsRecord {
     fixture.facts(&fixture.args(&[("--responses", some(responses))], &[]))
 }
 
+/// The people who wrote an item of the saved landing pages, in the order fetch asks for their
+/// permission, with the role GitHub answers.
+const PEOPLE: [(&str, &str); 7] = [
+    ("alice", "maintain"),
+    ("bob", "read"),
+    ("carol", "triage"),
+    ("dave", "read"),
+    ("erin", "none"),
+    ("frank", "read"),
+    ("zmij", "read"),
+];
+
 #[tokio::test(flavor = "multi_thread")]
 async fn fetched_pages_assemble_like_the_fixture_pages() {
     let fixture = Fixture::new();
@@ -648,6 +659,12 @@ async fn fetched_pages_assemble_like_the_fixture_pages() {
         }
     }
     assert_eq!(served.len(), LANDING_PAGES.len() - 1);
+    for (_, role) in PEOPLE {
+        responder.reply(
+            200,
+            json!({"role_name": role, "permission": "none"}).to_string(),
+        );
+    }
     let fetched = ".mintswarm/job/landing/fetched";
     let argv: Vec<OsString> = [
         "fetch",
@@ -678,6 +695,11 @@ async fn fetched_pages_assemble_like_the_fixture_pages() {
     .await
     .expect("the fetch runs");
     assert_eq!(code.0, 0, "{}", code.1);
+    for (login, _) in PEOPLE {
+        served.push(format!(
+            "/repos/acme/widgets/collaborators/{login}/permission"
+        ));
+    }
     let requested: Vec<String> = responder
         .requests()
         .iter()
@@ -697,6 +719,12 @@ async fn fetched_pages_assemble_like_the_fixture_pages() {
         });
     assert!(shape, "{time}");
     from_fetch.fetched_at.clone_from(&from_fixture.fetched_at);
+    for steer in &mut from_fetch.steers {
+        if steer.via == SteerVia::Account {
+            assert_eq!(steer.trusted, steer.author == "alice", "{}", steer.url);
+            steer.trusted = false;
+        }
+    }
     assert_eq!(from_fetch, from_fixture);
 }
 

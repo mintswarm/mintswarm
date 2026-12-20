@@ -596,7 +596,7 @@ pub struct Steer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     /// Whether the steer is a trusted person's: the keeper's with the marker, a trusted author's
-    /// of the config, or an owner's, a member's or a collaborator's.
+    /// of the config, or that of someone who can write to the repository.
     #[serde(default, skip_serializing_if = "is_false")]
     pub trusted: bool,
     /// The file an inline comment is on.

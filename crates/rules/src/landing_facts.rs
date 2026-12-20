@@ -21,7 +21,9 @@
 //! - the steers are the comments and reviews after the approval, or edited after it, by a person
 //!   or by the keeper with the steer marker on a line of its own, sorted by time, kind and URL,
 //!   each with its text, whether a trusted person gave it, and for an inline comment the place
-//!   and for a review the state;
+//!   and for a review the state. A person is trusted by the rule of the tracking tracker
+//!   ([`mintswarm_domain::corpus::is_trusted`]): listed in the config's trusted authors, or with a
+//!   saved role that can write; a role that was not saved is none;
 //! - the review requests are the requested reviewers who already gave an approving or
 //!   changes-requested review;
 //! - the approval binds the decision and kickoff-floor records and the assessment by sha256, the
@@ -38,13 +40,14 @@ pub mod rounds;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mintswarm_domain::corpus::{Evidence, is_trusted};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::records::{
     Approval, AssessmentRef, BoundRecord, Check, CheckSource, DecisionRecord, FactsRecord,
     FloorRecord, Json, Steer, SteerKind, SteerVia,
 };
 use mintswarm_domain::time::parse_utc_seconds;
-use mintswarm_domain::tracker::{Login, skips_keeper_check};
+use mintswarm_domain::tracker::{Login, RepoRole, skips_keeper_check};
 
 use crate::binding::digest;
 use crate::exit::Unusable;
@@ -64,6 +67,10 @@ pub const USAGE: &str = "usage: mintswarm-runner tool landing-facts --worktree D
 
 /// The facts file, relative to the working directory.
 pub const FACTS: &str = ".mintswarm/job/inputs/landing/facts.json";
+
+/// The saved file of the authors' roles on the repository, by lower-case login, in the responses
+/// directory.
+pub const PERMISSIONS: &str = "permissions.json";
 
 /// The steer marker the session puts on a line of its own.
 pub const MARKER: &str = "<!-- mintswarm: steer -->";
@@ -458,7 +465,7 @@ pub struct Inputs<'a> {
     pub keeper_apps: &'a [String],
     /// The check names the merge requires, from `tracker.actions.merge.required_checks`.
     pub required_checks: &'a [String],
-    /// The logins whose steers are trusted whatever their association with the repository, from
+    /// The logins whose steers are trusted whatever their role on the repository, from
     /// `tracker.ingest.trusted.authors`.
     pub trusted_authors: &'a [Login],
 }
@@ -750,17 +757,16 @@ fn kind_name(kind: SteerKind) -> &'static str {
     }
 }
 
-/// The `author_association` values of the people whose steers are trusted.
-const TRUSTED_ASSOCIATIONS: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
-
-/// Whether the steer `item` by `login` is a trusted person's: a login of `authors`, or an owner,
-/// a member or a collaborator of the repository.
-fn is_trusted(item: &Json, login: &str, authors: &[Login]) -> bool {
-    authors
-        .iter()
-        .any(|author| author.0.eq_ignore_ascii_case(login))
-        || as_str(get(item, "author_association"))
-            .is_some_and(|association| TRUSTED_ASSOCIATIONS.contains(&association))
+/// The saved roles of the steers' authors, by lower-case login; none when the file is absent, as
+/// in responses saved before they were read.
+fn saved_roles(responses: &Responses) -> Result<BTreeMap<String, RepoRole>, Unusable> {
+    if !responses.entries.contains_key(PERMISSIONS) {
+        return Ok(BTreeMap::new());
+    }
+    let path = join(&responses.dir, PERMISSIONS);
+    let bytes = entry_bytes(responses.entries.get(PERMISSIONS), &path)?;
+    serde_json::from_slice(bytes)
+        .map_err(|error| Unusable::new(format!("{path} holds no roles by login: {error}")))
 }
 
 /// The text of a steer, `null` and an absent body as the empty string.
@@ -789,6 +795,14 @@ fn collect_steers(
     authors: &[Login],
 ) -> Result<Vec<Steer>, Refusal> {
     let approved = args.approved_secs;
+    let roles = saved_roles(responses)?;
+    let trusted = |login: &str| {
+        is_trusted(&Evidence::Tracking {
+            login: &Login(login.to_owned()),
+            trusted_authors: authors,
+            permission: roles.get(&login.to_ascii_lowercase()).copied(),
+        })
+    };
     let mut steers = Vec::new();
     for (name, kind) in STEER_SOURCES {
         for item in responses.listing(name, None)? {
@@ -853,7 +867,7 @@ fn collect_steers(
             steers.push(Steer {
                 kind,
                 body: Some(body_text(get(&item, "body"))?),
-                trusted: via == SteerVia::Marker || is_trusted(&item, &login, authors),
+                trusted: via == SteerVia::Marker || trusted(&login),
                 path: inline("path"),
                 line: line_of(&item).filter(|_| kind == SteerKind::ReviewComment),
                 diff_hunk: inline("diff_hunk"),

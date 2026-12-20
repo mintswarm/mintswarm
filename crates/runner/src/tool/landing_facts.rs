@@ -33,7 +33,8 @@
 //! worktree, and the config file is loaded by [`load_repo_config`], as the merge guard loads it.
 //! Its `apps` and `required_checks` go to [`assemble`], which leaves out the check runs of those
 //! Apps whose names the list does not hold. The same config's `tracker.ingest.trusted.authors` are
-//! the logins whose steers [`assemble`] marks as trusted beside the repository's own people. A
+//! the logins whose steers [`assemble`] marks as trusted beside those of the people whose saved
+//! role can write to the repository. A
 //! setup file that is missing or unusable at the base,
 //! no config file at the base, or one that does not load, is refused.
 //!
