@@ -173,6 +173,7 @@ pub fn judged_steers(facts: Option<&Json>) -> Vec<JudgedSteer> {
                 time: text(get(steer, "time"))?,
                 edited_at: text(get(steer, "edited_at")),
                 trusted: matches!(get(steer, "trusted"), Some(Json::Bool(true))),
+                state: text(get(steer, "state")),
                 sha256: digest(body.as_bytes()),
             })
         })

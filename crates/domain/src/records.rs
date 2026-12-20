@@ -829,6 +829,9 @@ pub struct JudgedSteer {
     pub edited_at: Option<String>,
     /// Whether the steer is a trusted person's, as the facts say.
     pub trusted: bool,
+    /// A review's state, as the judge read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     /// The sha256 of the steer's text.
     pub sha256: String,
 }

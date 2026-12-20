@@ -702,9 +702,10 @@ With `--judged N` the keeper approves the pull request itself, under the judged 
 
 - on the pull request, a steer of any age that the record does not list with the same text, its own approval steer of the head aside;
 - on the issue, such a steer made or edited at or after the plan's approval, the approval record itself aside;
+- a steer the record lists that is there no more, the keeper's approval steer of the head aside, and a review in another state than the record gives, as when it is dismissed;
 - whatever its verdict, a reject command or a line that starts with `reject`, a rejection record, and a review of a person that still requests changes.
 
-Then it posts its approving review and the approval steer and lands. The comparison runs again in the guards after that approval and right before the merge, so a steer given in between stops the landing. A person's inline comment opens a thread that only a person resolves, and an open thread stops the landing even when its steer is followed.
+Then it posts its approving review and the approval steer and lands. The comparison runs again in the guards after that approval and right before the merge, so a steer given or taken back in between stops the landing. A person's inline comment opens a thread that only a person resolves, and an open thread stops the landing even when its steer is followed.
 
 The experimental exemption applies when every changed path, on both sides of a rename, lies in a folder of `pipeline.experimental_folders` at `--base`. The judgement is then ignored, an unusable one included, but for its steer verdicts, and so is every floor rule but `checks`, `review`, `steers` and `review-requests`, each of which must have been evaluated. Everything else still counts: the record's binding, the safe verdict a protected path needs, a `followed` verdict from a usable judgement on each steer of the record, the steer comparison and the land operation's guards. The review and the steer name the exemption as their ground.
 

@@ -16,9 +16,9 @@
 //! An approval steer naming the sha never withdraws the approval.
 //!
 //! A landing the keeper approves in the maintainer's place also holds the steers against those the
-//! landing judge read ([`JudgedSteers`]): one that is new, edited or withdraws the work refuses
-//! it. Times are compared as the
-//! host's `YYYY-MM-DDTHH:MM:SSZ` strings, which order as the times do.
+//! landing judge read ([`JudgedSteers`]): one that is new, edited, gone or withdraws the work
+//! refuses it. Times are compared as the host's `YYYY-MM-DDTHH:MM:SSZ` strings, which order as the
+//! times do.
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{JudgedSteer, Ruling};
@@ -220,6 +220,8 @@ struct Live<'a> {
     author: &'a Login,
     body: &'a str,
     url: &'a str,
+    /// A review's state.
+    state: Option<&'a str>,
 }
 
 /// Checks the live steers of a PR the keeper approves in the maintainer's place against those the
@@ -228,6 +230,9 @@ struct Live<'a> {
 /// - a steer on the PR, of any age, or on the issue, made or edited at or after the plan's
 ///   approval, that the record does not list or lists with another text: the judge did not read
 ///   it as it stands;
+/// - a steer of the record that is there no more, or a review in another state than the judge
+///   read, as once it is dismissed: its author or the maintainer took back what the judge relied
+///   on;
 /// - one of those that withdraws the work, whatever its verdict says: a `reject` command, a line
 ///   that starts with `reject` but is no full command, or the keeper's record of a rejection;
 /// - a person whose deciding review still requests changes;
@@ -235,7 +240,8 @@ struct Live<'a> {
 ///
 /// A pending review is not counted. Two steers are the keeper's own and are left out: its approval
 /// steers of `sha`, left by this or an earlier judged run, and on the issue its record of the
-/// plan's approval at exactly that time.
+/// plan's approval at exactly that time. The record may list an approval steer that an earlier
+/// judged run left, so one that is still on the PR is not gone.
 pub(crate) fn check_judged(
     facts: &SteerFacts<'_>,
     issue_comments: &[Comment],
@@ -251,6 +257,7 @@ pub(crate) fn check_judged(
     {
         Some(approved_at) => {
             live.extend(steers_on_issue(issue_comments, approved_at, keeper));
+            check_gone(facts, &live, judged.steers, sha, keeper, reasons);
         }
         None => reasons.refuse(
             Reason::SteerOnJudgedPr,
@@ -269,6 +276,11 @@ pub(crate) fn check_judged(
             Some(read) if read.sha256 != digest(steer.body.as_bytes()) => {
                 refuse("was edited since the landing judge read it");
             }
+            Some(read) if read.state.as_deref() != steer.state => refuse(&format!(
+                "is now {}: the landing judge read it as {}",
+                steer.state.unwrap_or("no review"),
+                read.state.as_deref().unwrap_or("no review")
+            )),
             Some(_) => {}
         }
         if rejects(steer.author, steer.body, keeper) {
@@ -286,6 +298,36 @@ pub(crate) fn check_judged(
                     "the review by {} ({}) still requests changes",
                     who(&review.author),
                     review.url
+                ),
+            );
+        }
+    }
+}
+
+/// Refuses each of the `judged` steers that is none of `live`, the keeper's approval steers of
+/// `sha` left out.
+fn check_gone(
+    facts: &SteerFacts<'_>,
+    live: &[Live<'_>],
+    judged: &[JudgedSteer],
+    sha: &RevId,
+    keeper: &Login,
+    reasons: &mut Reasons,
+) {
+    let approval = |url: &str| {
+        facts
+            .comments
+            .iter()
+            .any(|item| item.url == url && is_approval(item, sha, keeper))
+    };
+    for read in judged {
+        if !live.iter().any(|steer| steer.url == read.url) && !approval(&read.url) {
+            reasons.refuse(
+                Reason::SteerOnJudgedPr,
+                format!(
+                    "the steer by {} ({}) is no longer there: the landing judge relied on it",
+                    who(&Login(read.author.clone())),
+                    read.url
                 ),
             );
         }
@@ -345,6 +387,7 @@ fn steers_on_issue<'a>(
             author: &item.author,
             body: &item.body,
             url: &item.url,
+            state: None,
         })
         .collect()
 }
@@ -366,6 +409,7 @@ fn steers_on_pr<'a>(
             author: &item.author,
             body: &item.body,
             url: &item.url,
+            state: None,
         });
     let inline = facts
         .inline
@@ -376,6 +420,7 @@ fn steers_on_pr<'a>(
             author: &item.author,
             body: &item.body,
             url: &item.url,
+            state: None,
         });
     let reviews = facts
         .reviews
@@ -387,6 +432,7 @@ fn steers_on_pr<'a>(
             author: &item.author,
             body: &item.body,
             url: &item.url,
+            state: Some(&item.state),
         });
     comments.chain(inline).chain(reviews).collect()
 }

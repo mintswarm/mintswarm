@@ -1367,25 +1367,35 @@ async fn an_experimental_pr_still_answers_to_everything_else() {
 
 // --- the steers given after the plan's approval ---------------------------------------------
 
-/// The steer at `url` with `body`, as the record lists it.
-fn judged_steer(url: &str, body: &str) -> Value {
-    json!({
+/// The steer at `url` with `body`, and `state` for a review, as the record lists it.
+fn judged_steer(url: &str, body: &str, state: Option<&str>) -> Value {
+    let mut steer = json!({
         "url": url, "author": "zmij", "time": "2026-11-23T11:00:00Z", "edited_at": null,
         "trusted": true, "sha256": digest(body.as_bytes()),
-    })
+    });
+    if let Some(state) = state {
+        steer["state"] = json!(state);
+    }
+    steer
 }
 
-/// The URL and the text of every steer of `spec` a landing judge would be given.
-fn live(spec: &Spec) -> Vec<(String, String)> {
+/// The URL, the text and the review state of every steer of `spec` a landing judge would be given.
+fn live(spec: &Spec) -> Vec<(String, String, Option<String>)> {
     let comments = spec.comments.iter().chain(&spec.on_issue);
-    let mut found: Vec<(String, String)> = comments
+    let mut found: Vec<_> = comments
         .filter(|item| item.id != 300)
-        .map(|item| (item.url.clone(), item.body.clone()))
+        .map(|item| (item.url.clone(), item.body.clone(), None))
         .collect();
     let inline = spec.inline.iter();
-    found.extend(inline.map(|item| (item.url.clone(), item.body.clone())));
+    found.extend(inline.map(|item| (item.url.clone(), item.body.clone(), None)));
     let reviews = spec.reviews.iter();
-    found.extend(reviews.map(|item| (item.url.clone(), item.body.clone())));
+    found.extend(reviews.map(|item| {
+        (
+            item.url.clone(),
+            item.body.clone(),
+            Some(item.state.clone()),
+        )
+    }));
     found
 }
 
@@ -1396,17 +1406,17 @@ fn answered(mut spec: Spec, hit: bool, result: &str) -> Spec {
     let mut record: Value = serde_json::from_str(&spec.record).unwrap();
     record["inputs"]["steers"] = found
         .iter()
-        .map(|(url, body)| judged_steer(url, body))
+        .map(|(url, body, state)| judged_steer(url, body, state.as_deref()))
         .collect();
     record["layers"]["judgement"]["steer_verdicts"] = found
         .iter()
-        .map(|(url, _)| json!({"steer": url, "result": result, "evidence": "a.rs:3"}))
+        .map(|(url, ..)| json!({"steer": url, "result": result, "evidence": "a.rs:3"}))
         .collect();
     if hit {
         for rule in record["layers"]["floor"]["rules"].as_array_mut().unwrap() {
             if rule["rule"] == json!("steers") {
                 rule["result"] = json!("hit");
-                rule["reasons"] = found.iter().map(|(url, _)| json!(url)).collect();
+                rule["reasons"] = found.iter().map(|(url, ..)| json!(url)).collect();
             }
         }
     }
@@ -1679,10 +1689,11 @@ async fn a_withdrawal_never_lands_whatever_its_verdict() {
     assert!(matches!(outcome, Outcome::Merged(_)), "{outcome:?}");
 }
 
-#[tokio::test]
-async fn a_steer_between_the_approval_and_the_merge_stops_the_merge() {
-    // Each read pass reads every listing once. The change is made after the first pass, so the
-    // guards after the approval see it, or after the second, so the last check does.
+/// Runs the judged landing of `first`, which turns into `late` after the read pass `pass`: after 1
+/// the guards after the approval see it, after 2 the last check right before the merge does. It
+/// must refuse with [`Reason::SteerOnJudgedPr`] once the approval is posted, and merge nothing.
+async fn stops_after_pass(name: &str, first: &Spec, late: &Spec, pass: u8) {
+    // each read pass reads every listing once
     let listings = |spec: &Spec| {
         vec![
             FakeChange::Comments(spec.comments.clone()),
@@ -1690,48 +1701,113 @@ async fn a_steer_between_the_approval_and_the_merge_stops_the_merge() {
             FakeChange::Reviews(spec.reviews.clone()),
         ]
     };
+    let on_issue = |spec: &Spec| vec![FakeChange::Comments(spec.on_issue.clone())];
+    let fake = seed(first);
+    let (pr, issue) = (PrNumber(PR), PrNumber(ISSUE));
+    // the approval steer is posted between the passes and stays on the PR
+    let mut with_approval = late.clone();
+    with_approval.comments.push(own_approval());
+    if pass == 1 {
+        fake.script_reads(&pr, listings(late));
+    } else {
+        fake.script_reads(&pr, listings(first));
+        fake.script_reads(&issue, on_issue(first));
+        fake.script_reads(&pr, listings(&with_approval));
+    }
+    fake.script_reads(&issue, on_issue(late));
+    let (result, fake) = run_on(fake, first).await;
+    let report = result.expect("the judged landing runs");
+    let Outcome::Refused(refusals) = &report.outcome else {
+        panic!("{name}, pass {pass}: {:?}", report.outcome);
+    };
+    assert!(
+        refusals.iter().any(|r| r.reason == Reason::SteerOnJudgedPr),
+        "{name}, pass {pass}: {refusals:?}"
+    );
+    assert!(report.approval.is_some(), "{name}, pass {pass}");
+    assert!(
+        !fake
+            .writes()
+            .iter()
+            .any(|w| matches!(w, FakeWrite::Merge { .. })),
+        "{name}, pass {pass}"
+    );
+}
+
+/// The approval steer of the head that a judged run posts.
+fn own_approval() -> Comment {
+    let body = steer_body(&sha(), &policy(), false, &record_url());
+    comment(900, KEEPER, true, &body, "2026-11-23T12:00:00Z")
+}
+
+#[tokio::test]
+async fn a_steer_between_the_approval_and_the_merge_stops_the_merge() {
     for (name, late) in steer_kinds(&passing()) {
         for pass in [1, 2] {
-            let fake = seed(&passing());
-            let (pr, issue) = (PrNumber(PR), PrNumber(ISSUE));
-            // the approval steer is posted between the passes and stays on the PR
-            let approval = comment(
-                900,
-                KEEPER,
-                true,
-                &steer_body(&sha(), &policy(), false, &record_url()),
-                "2026-11-23T12:00:00Z",
-            );
-            let mut with_approval = late.clone();
-            with_approval.comments.push(approval);
-            let on_issue = |spec: &Spec| vec![FakeChange::Comments(spec.on_issue.clone())];
-            if pass == 1 {
-                fake.script_reads(&pr, listings(&late));
-            } else {
-                fake.script_reads(&pr, listings(&passing()));
-                fake.script_reads(&issue, on_issue(&passing()));
-                fake.script_reads(&pr, listings(&with_approval));
-            }
-            fake.script_reads(&issue, on_issue(&late));
-            let (result, fake) = run_on(fake, &passing()).await;
-            let report = result.expect("the judged landing runs");
-            let Outcome::Refused(refusals) = &report.outcome else {
-                panic!("{name}, pass {pass}: {:?}", report.outcome);
-            };
-            assert!(
-                refusals.iter().any(|r| r.reason == Reason::SteerOnJudgedPr),
-                "{name}, pass {pass}: {refusals:?}"
-            );
-            assert!(report.approval.is_some(), "{name}, pass {pass}");
-            assert!(
-                !fake
-                    .writes()
-                    .iter()
-                    .any(|w| matches!(w, FakeWrite::Merge { .. })),
-                "{name}, pass {pass}"
-            );
+            stops_after_pass(name, &passing(), &late, pass).await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_steer_taken_back_after_the_judge_read_it_never_lands() {
+    let mut taken_back: Vec<(String, Spec, Spec)> = steer_kinds(&passing())
+        .into_iter()
+        .map(|(name, spec)| {
+            let first = answered(spec, true, "followed");
+            let late = Spec {
+                record: first.record.clone(),
+                ..passing()
+            };
+            (format!("{name}, deleted"), first, late)
+        })
+        .collect();
+    for (state, body) in [
+        ("APPROVED", ""),
+        ("APPROVED", ASK),
+        ("CHANGES_REQUESTED", ASK),
+    ] {
+        let mut spec = passing();
+        spec.reviews.push(review(701, "zmij", state, body, LATER));
+        let first = answered(spec, true, "followed");
+        let mut late = first.clone();
+        "DISMISSED".clone_into(&mut late.reviews[0].state);
+        taken_back.push((format!("a review {state} {body:?}, dismissed"), first, late));
+    }
+    // deleted on the pull request and written again on the issue
+    let mut spec = passing();
+    spec.comments.push(comment(501, "zmij", false, ASK, LATER));
+    let first = answered(spec, true, "followed");
+    let mut late = first.clone();
+    late.comments.clear();
+    late.on_issue.push(on_issue(501, "zmij", false, ASK, LATER));
+    taken_back.push(("a comment moved to the issue".to_owned(), first, late));
+    for (name, first, late) in taken_back {
+        refuses(&name, &late, &[Reason::SteerOnJudgedPr]).await;
+        // a request for changes refuses the landing before the first write
+        if !name.contains("CHANGES_REQUESTED") {
+            for pass in [1, 2] {
+                stops_after_pass(&name, &first, &late, pass).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_keepers_own_steers_in_the_record_are_not_gone() {
+    // facts read after an earlier judged run list its approval steer
+    let mut again = passing();
+    again.comments.push(own_approval());
+    let again = answered(again, true, "followed");
+    let (result, _) = run_spec(&again).await;
+    let outcome = result.expect("the judged landing runs").outcome;
+    assert!(matches!(outcome, Outcome::Merged(_)), "{outcome:?}");
+    // once it is deleted the record lists a steer that is there no more
+    let deleted = Spec {
+        comments: Vec::new(),
+        ..again
+    };
+    refuses("a deleted approval", &deleted, &[Reason::SteerOnJudgedPr]).await;
 }
 
 /// An exempt change of the protected file `lab/key/a`, whose record, changed by [`low`], lists the

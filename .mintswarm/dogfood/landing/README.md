@@ -40,7 +40,7 @@ A change lands without a person only when none of these holds, in an experimenta
 3. A steer of the record has no `followed` verdict from a usable judgement.
 4. The `steers` rule hit, and the record does not list as many steers as the rule names.
 
-`landing-decision` and the keeper apply the same rule (`steer_check` in `crates/rules/src/landing_judgement.rs`). The keeper then compares the recorded steers with the live ones, up to right before the merge, and refuses a new or edited steer, a reject and an open request for changes whatever the verdict says ("The land operation" in `docs/architecture/approvals.md`). A person's inline comment opens a thread that only a person resolves, and an open thread still stops the landing even when its steer is followed.
+`landing-decision` and the keeper apply the same rule (`steer_check` in `crates/rules/src/landing_judgement.rs`). The keeper then compares the recorded steers with the live ones, up to right before the merge, and refuses a new or edited steer, a recorded one that was deleted, a review whose state changed, as when it is dismissed, a reject and an open request for changes whatever the verdict says ("The land operation" in `docs/architecture/approvals.md`). A person's inline comment opens a thread that only a person resolves, and an open thread still stops the landing even when its steer is followed.
 
 **Decide.** The session runs `runner-at-base.sh --head origin/<work branch> landing-decision --worktree .` in the worktree, which needs no base-ref copy of `.mintswarm/dogfood/`. It combines the floor's verdict with the stage's judgement under `pipeline.landing.mode` at the base, writes `.mintswarm/job/outputs/landing.json` and prints the landing record that the session posts on the PR.
 
