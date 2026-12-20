@@ -2,9 +2,10 @@
 //! session involved: an `Approve` issue comment the host ingests is recorded by the plane, an
 //! approving review on a ready factory pull request gets `mintswarm/landing` set to `success`
 //! and is squash-merged, a refusal on one that is not ready is appended to the watch log the
-//! loader opened as a `plane.merge_refused` plane event, a command posted
-//! while `serve` was down is judged by the start sweep, and the built binary's `approvals`
-//! subcommand plans an issue's pair and a pull request's evaluation.
+//! loader opened as a `plane.merge_refused` plane event, a refused pull request is merged once the
+//! bee resolves its last open review thread, a command posted while `serve` was down is judged by
+//! the start sweep, and the built binary's `approvals` subcommand plans an issue's pair and a pull
+//! request's evaluation.
 //!
 //! Every wait polls with a bounded deadline. Runs only with `--features pg-tests` and a local
 //! Postgres or container image.
@@ -22,7 +23,7 @@ use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_config::{
     AWAITING_APPROVAL, AWAITING_MERGE, Action, ActionTable, ActionTrust, PLAN_APPROVED, People,
-    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
 };
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
@@ -121,9 +122,9 @@ fn admission_settings() -> AdmissionSettings {
     };
     AdmissionSettings {
         trust: Trust {
-            labels: Vec::new(),
+            labels: vec!["mintswarm".to_owned()],
             authors: vec![login(MAINTAINER)],
-            r#match: TrustMatch::Any,
+            ..Trust::default()
         },
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
@@ -171,7 +172,7 @@ fn seed_issue(fake: &FakeTracker, number: u64, value: &str) {
         title: format!("Issue {number}"),
         body: String::new(),
         state: "open".to_owned(),
-        labels: Vec::new(),
+        labels: vec!["mintswarm".to_owned()],
         issue_type: Some(IssueType::Implementation),
         type_name: None,
         author: login(MAINTAINER),
@@ -794,6 +795,7 @@ async fn a_refusal_is_appended_through_the_watch_log_the_loader_opened() {
             resolved: false,
             first_author: None,
             first_body: None,
+            later_authors: Vec::new(),
         }],
     );
     let store = Arc::new(MemoryWatchLog::new());
@@ -866,6 +868,92 @@ async fn a_refusal_is_appended_through_the_watch_log_the_loader_opened() {
         read(body),
         Some(Marker::MergeRefused(at)) if at == head
     )));
+}
+
+#[tokio::test]
+async fn resolving_the_last_thread_of_an_approved_pr_merges_it_without_a_sweep() {
+    let mut world = world().await;
+    let head = seed_ready_pull(&world.fake, 40, 7);
+    let thread = |resolved: bool| ReviewThread {
+        id: "T1".to_owned(),
+        resolved,
+        first_author: Some(login(BEE)),
+        first_body: Some("**F1 · major** (round 1): It breaks.".to_owned()),
+        later_authors: Vec::new(),
+    };
+    world
+        .fake
+        .set_review_threads(&PrNumber(40), vec![thread(false)]);
+    world.load().await;
+    // No sweep runs: only the two deliveries plan an evaluation.
+    let _executor = world.executor(false).await;
+    let host = hosted(&world).await;
+    let pull_request = json!({
+        "number": 40,
+        "user": user(BEE),
+        "head": { "ref": "mintswarm/7-a-change", "sha": head.0 },
+    });
+    let review = json!({
+        "action": "submitted",
+        "review": { "id": 1, "state": "approved", "body": "", "user": user(MAINTAINER) },
+        "pull_request": pull_request,
+        "repository": { "full_name": REPO },
+        "sender": user(MAINTAINER),
+    });
+    assert_eq!(
+        post(&host.receiver, "pull_request_review", "d-review", &review).await,
+        StatusCode::ACCEPTED
+    );
+    until("the refusal at the head", async || {
+        world
+            .posted_on(40)
+            .iter()
+            .any(|body| matches!(read(body), Some(Marker::MergeRefused(at)) if at == head))
+    })
+    .await;
+    let merges = async || {
+        world
+            .fake
+            .writes()
+            .into_iter()
+            .filter_map(|write| match write {
+                FakeWrite::Merge { sha, .. } => Some(sha),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(merges().await.is_empty());
+    // The bee resolves the thread, as an address round does, so it sends the delivery.
+    world
+        .fake
+        .set_review_threads(&PrNumber(40), vec![thread(true)]);
+    let resolved = json!({
+        "action": "resolved",
+        "thread": { "node_id": "T1", "comments": [] },
+        "pull_request": pull_request,
+        "repository": { "full_name": REPO },
+        "sender": user(BEE),
+    });
+    assert_eq!(
+        post(
+            &host.receiver,
+            "pull_request_review_thread",
+            "d-resolved",
+            &resolved
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    until("the squash merge", async || !merges().await.is_empty()).await;
+    assert_eq!(merges().await, [head]);
+    // Neither evaluation wrote to a thread, so neither sent a delivery that plans another.
+    assert!(
+        !world
+            .fake
+            .writes()
+            .iter()
+            .any(|write| matches!(write, FakeWrite::ResolveThread { .. }))
+    );
 }
 
 #[tokio::test]

@@ -8,8 +8,8 @@
 //! missing. The cases are translated, not copied: the old `gh pr checks` buckets are check runs
 //! and suites, which the land guards read; a record whose confidence is `true` no longer reads
 //! as a landing decision record, so it refuses `RecordTool`; the old `--record-only` pass is the
-//! dry run; and the old usage refusal is the policy the base config must give before anything
-//! is read.
+//! dry run; the old usage refusal is the policy the base config must give before anything is
+//! read; and no floor hit is waived, so the old pass of a `require-human-components` hit refuses.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -23,6 +23,7 @@ use mintswarm_core::keeper::judged::{
     Policy, PolicyError, Report, Request, approve_judged, steer_body,
 };
 use mintswarm_core::keeper::land::{HeldToken, LandError, Outcome};
+use mintswarm_core::keeper::landing_success::OnWait;
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::testing::tracker::{FakeChange, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
@@ -60,11 +61,11 @@ const RETIRED_CASES: [(&str, &str); 63] = [
     ),
     (
         "landing waived require-human-components passes",
-        "waived_floor_rules_and_hard_triggers_pass",
+        "each_refusal_writes_nothing",
     ),
     (
         "landing waived credentials trigger passes",
-        "waived_floor_rules_and_hard_triggers_pass",
+        "waived_hard_triggers_pass",
     ),
     ("landing checks hit refuses", "each_refusal_writes_nothing"),
     ("landing review hit refuses", "each_refusal_writes_nothing"),
@@ -308,8 +309,8 @@ fn record_url() -> String {
     format!("https://github.com/{REPO}/issues/{PR}/artifacts/{RECORD}")
 }
 
-/// The judged landing policy of the config crate's conformance fixture, which mirrors the live
-/// `.mintswarm/config.yaml`.
+/// The judged landing policy of the config crate's conformance fixture, a snapshot of
+/// `.mintswarm/config.yaml` that may lag it.
 fn policy() -> Policy {
     Policy::from_config(&load_repo_config(REPO_CONFIG).unwrap()).unwrap()
 }
@@ -345,12 +346,7 @@ fn statuses(state: &str) -> CombinedStatus {
 fn rules(hits: &[&str]) -> Value {
     let names = [
         "footprint",
-        "undeclared-files",
-        "undeclared-new-files",
         "size",
-        "require-human-paths",
-        "require-human-components",
-        "protected",
         "checks",
         "review",
         "steers",
@@ -577,6 +573,7 @@ fn seed(spec: &Spec) -> FakeTracker {
             resolved: false,
             first_author: Some(login("mintswarm-dev-bee")),
             first_body: Some("🟠 **F1 · major** (round 1): It breaks.".to_owned()),
+            later_authors: Vec::new(),
         }],
     );
     fake.set_changed_files(&pr, spec.files.clone());
@@ -623,6 +620,7 @@ async fn run_spec(spec: &Spec) -> (Result<Report, LandError<FakeTrackerError>>, 
         merge: &merge,
         dry_run: spec.dry_run,
         retry_delay: Duration::ZERO,
+        on_wait: OnWait(&|_| {}),
     };
     let tokens = HeldToken(Token::new(MERGE_TOKEN.to_owned(), u64::MAX));
     let result = approve_judged(&fake, &tokens, &request).await;
@@ -700,50 +698,8 @@ async fn a_passing_pr_is_resolved_approved_steered_and_merged_in_order() {
 }
 
 #[tokio::test]
-async fn waived_floor_rules_and_hard_triggers_pass() {
+async fn waived_hard_triggers_pass() {
     let cases = [
-        (
-            "a require-human-components hit",
-            with_record(|record| {
-                record["layers"]["floor"]["rules"] = rules(&["require-human-components"]);
-            }),
-        ),
-        (
-            "a require-human-paths hit",
-            with_record(|record| {
-                record["layers"]["floor"]["rules"] = rules(&["require-human-paths"]);
-            }),
-        ),
-        (
-            "an undeclared-files hit",
-            with_record(|record| {
-                record["layers"]["floor"]["rules"] = rules(&["undeclared-files"]);
-            }),
-        ),
-        (
-            "an undeclared-new-files hit",
-            with_record(|record| {
-                record["layers"]["floor"]["rules"] = rules(&["undeclared-new-files"]);
-            }),
-        ),
-        (
-            "a protected hit",
-            with_record(|record| {
-                record["layers"]["floor"]["rules"] = rules(&["protected"]);
-            }),
-        ),
-        (
-            "every waived hit together",
-            with_record(|record| {
-                record["layers"]["floor"]["rules"] = rules(&[
-                    "require-human-paths",
-                    "require-human-components",
-                    "undeclared-files",
-                    "undeclared-new-files",
-                    "protected",
-                ]);
-            }),
-        ),
         (
             "a credentials trigger",
             with_record(|record| {
@@ -851,9 +807,30 @@ async fn each_refusal_writes_nothing() {
         &[Reason::FloorFailed],
     );
     // floor-hit
-    for hit in ["footprint", "size", "checks", "review", "steers"] {
+    for hit in [
+        "footprint",
+        "size",
+        "checks",
+        "review",
+        "steers",
+        "review-requests",
+    ] {
         add(
             &format!("a {hit} hit"),
+            with_record(|record| record["layers"]["floor"]["rules"] = rules(&[hit])),
+            &[Reason::FloorHit],
+        );
+    }
+    // a record of an older floor, whose hits on rules the floor no longer has still count
+    for hit in [
+        "require-human-paths",
+        "require-human-components",
+        "undeclared-files",
+        "undeclared-new-files",
+        "protected",
+    ] {
+        add(
+            &format!("an old record's {hit} hit"),
             with_record(|record| record["layers"]["floor"]["rules"] = rules(&[hit])),
             &[Reason::FloorHit],
         );
@@ -1062,18 +1039,33 @@ async fn a_waived_trigger_lands_only_with_a_safe_verdict() {
             record["layers"]["judgement"]["safety_verdicts"] = verdicts;
         })
     };
-    let credentials = || json!(["credentials"]);
-    for (name, verdicts) in [
-        ("no verdict", json!([])),
-        ("an unsafe verdict", json!([unsafe_on(&["credentials"])])),
-        ("a safe verdict on a path", json!([safe(&["AGENTS.md"])])),
-    ] {
-        refuses(
-            name,
-            &judged(credentials(), verdicts),
-            &[Reason::SafetyVerdict],
-        )
-        .await;
+    let waived = ["credentials", "not-revertible", "weakens-safeguard"];
+    for trigger in waived {
+        let spec = |verdicts: Value| Spec {
+            policy: Policy {
+                waived_hard_triggers: waived.map(str::to_owned).to_vec(),
+                ..policy()
+            },
+            ..judged(json!([trigger]), verdicts)
+        };
+        for (name, verdicts) in [
+            ("no verdict", json!([])),
+            ("an unsafe verdict", json!([unsafe_on(&[trigger])])),
+            ("a safe verdict on a path", json!([safe(&["AGENTS.md"])])),
+        ] {
+            refuses(
+                &format!("{trigger}: {name}"),
+                &spec(verdicts),
+                &[Reason::SafetyVerdict],
+            )
+            .await;
+        }
+        let (result, _) = run_spec(&spec(json!([safe(&[trigger])]))).await;
+        let outcome = result.unwrap().outcome;
+        assert!(
+            matches!(outcome, Outcome::Merged(_)),
+            "{trigger}: {outcome:?}"
+        );
     }
     refuses(
         "an unsafe verdict on a subject that needs none",
@@ -1159,9 +1151,9 @@ async fn an_experimental_pr_lands_whatever_the_judgement_and_the_other_floor_rul
         ("a weakens-safeguard trigger", |record| {
             record["layers"]["judgement"]["hard_triggers"] = json!(["weakens-safeguard"]);
         }),
-        ("the diff rules not evaluated", |record| {
+        ("the diff rule not evaluated", |record| {
             let floor = &mut record["layers"]["floor"];
-            floor["not_evaluated"] = json!(["undeclared-files", "size"]);
+            floor["not_evaluated"] = json!(["size"]);
             let kept = ["footprint", "checks", "review", "steers", "review-requests"];
             let mut kept_rules = rules(&["footprint"]);
             kept_rules
@@ -1442,6 +1434,7 @@ async fn a_head_that_moves_after_the_writes_leaves_the_approval_reported() {
         merge: &merge,
         dry_run: false,
         retry_delay: Duration::ZERO,
+        on_wait: OnWait(&|_| {}),
     };
     let tokens = HeldToken(Token::new(MERGE_TOKEN.to_owned(), u64::MAX));
     let report = approve_judged(&fake, &tokens, &request).await.unwrap();

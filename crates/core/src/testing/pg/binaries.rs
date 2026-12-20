@@ -5,12 +5,13 @@ use std::fs::{self, File};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use super::watchdog::{Cleanup, Watchdog};
-use super::{PgHarnessError, Started};
+use super::{PgHarnessError, Started, command};
 
-/// Starts a server from `initdb` and `postgres` in `bindir`.
-pub(crate) fn start(bindir: &Path) -> Result<Started, PgHarnessError> {
+/// Starts a server from `initdb` and `postgres` in `bindir`, giving `initdb` at most `limit`.
+pub(crate) fn start(bindir: &Path, limit: Duration) -> Result<Started, PgHarnessError> {
     let dir = instance_dir()?;
     // From here on the watchdog owns the directory: if the start fails, dropping it cleans up.
     let mut watchdog = match Watchdog::spawn(Cleanup::Binaries { dir: dir.clone() }) {
@@ -23,47 +24,45 @@ pub(crate) fn start(bindir: &Path) -> Result<Started, PgHarnessError> {
     };
     let data = dir.join("data");
 
-    let initdb = bindir.join("initdb");
     let log_path = dir.join("initdb.log");
     let log = File::create(&log_path)?;
-    let status = Command::new(&initdb)
-        .arg("-D")
-        .arg(&data)
-        .args(["-A", "trust", "-U", "postgres", "-E", "UTF8", "--locale=C"])
-        .args(["--no-sync", "--no-instructions"])
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .status()
-        .map_err(|source| spawn_error(&initdb, source))?;
+    let status = command::status(
+        "initdb",
+        Command::new(bindir.join("initdb"))
+            .arg("-D")
+            .arg(&data)
+            .args(["-A", "trust", "-U", "postgres", "-E", "UTF8", "--locale=C"])
+            .args(["--no-sync", "--no-instructions"])
+            .stdout(log.try_clone()?)
+            .stderr(log),
+        limit,
+    )?;
     if !status.success() {
         return Err(PgHarnessError::InitFailed {
             log: fs::read_to_string(&log_path).unwrap_or_default(),
         });
     }
 
-    let postgres = bindir.join("postgres");
     let log = File::create(dir.join("postgres.log"))?;
-    let mut server = Command::new(&postgres)
-        .arg("-D")
-        .arg(&data)
-        .arg("-k")
-        .arg(&dir)
-        .args(["-c", "listen_addresses="])
-        .args(["-c", "fsync=off"])
-        .args(["-c", "synchronous_commit=off"])
-        .args(["-c", "full_page_writes=off"])
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .process_group(0)
-        .spawn()
-        .map_err(|source| spawn_error(&postgres, source))?;
+    let mut server = command::spawn(
+        Command::new(bindir.join("postgres"))
+            .arg("-D")
+            .arg(&data)
+            .arg("-k")
+            .arg(&dir)
+            .args(["-c", "listen_addresses="])
+            .args(["-c", "fsync=off"])
+            .args(["-c", "synchronous_commit=off"])
+            .args(["-c", "full_page_writes=off"])
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .process_group(0),
+    )?;
     if let Err(err) = watchdog.arm(&server.id().to_string()) {
         // The watchdog cannot stop a server it was never told about. Best effort: the arm
         // error is the one worth reporting.
-        let _ = server.kill();
-        let _ = server.wait();
+        command::kill(&mut server);
         let _ = fs::remove_dir_all(&dir);
         return Err(err);
     }
@@ -93,9 +92,18 @@ fn instance_dir() -> Result<PathBuf, PgHarnessError> {
     Ok(dir.keep())
 }
 
-fn spawn_error(program: &Path, source: std::io::Error) -> PgHarnessError {
-    PgHarnessError::Spawn {
-        program: program.display().to_string(),
-        source,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_initdb_is_named() {
+        let bindir = tempfile::tempdir().unwrap();
+        command::fake(bindir.path(), "initdb", "exec sleep 60");
+        let err = start(bindir.path(), Duration::from_millis(200)).unwrap_err();
+        assert!(
+            matches!(&err, PgHarnessError::TimedOut { step, .. } if step == "initdb"),
+            "{err:?}"
+        );
     }
 }

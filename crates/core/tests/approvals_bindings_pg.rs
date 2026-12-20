@@ -12,7 +12,7 @@ use std::time::Duration;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
     AWAITING_APPROVAL, Action, ActionTable, ActionTrust, PLAN_APPROVED, People, REQUIRED_OPTIONS,
-    StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    StateOption, StateSettings, StatusMode, Trust,
 };
 use mintswarm_core::approvals::evaluate::evaluate;
 use mintswarm_core::approvals::trigger::ApprovalCause;
@@ -27,7 +27,7 @@ use mintswarm_domain::tracker::{Artifact, Comment, Issue, IssueType, Login, Repo
 use mintswarm_rules::binding::digest;
 use mintswarm_rules::command::bindings;
 use mintswarm_rules::output::canonical;
-use mintswarm_rules::render::decision::{self, Marker, PENDING_DECISION};
+use mintswarm_rules::render::decision::{self, Decided, Marker, PENDING_DECISION};
 use mintswarm_rules::test_fixtures::approval_record as fixture;
 use serde_json::Value;
 use tokio_postgres::{Client, NoTls};
@@ -96,8 +96,8 @@ fn settings() -> Settings {
         peer_logins: Vec::new(),
         trust: Trust {
             labels: vec!["mintswarm".to_owned()],
-            authors: Vec::new(),
-            r#match: TrustMatch::Any,
+            authors: vec![Login(fixture::APPROVER.to_owned())],
+            ..Trust::default()
         },
         state: StateSettings {
             source: field_source(),
@@ -235,6 +235,22 @@ fn posts(fake: &FakeTracker) -> Vec<String> {
         .collect()
 }
 
+/// That `body` is the fixture's record in everything code reads: its markers, its decision line
+/// and what it binds. Its wording is not compared.
+fn assert_fixture_record(body: &str) {
+    assert_eq!(decision::read(body), decision::read(fixture::RECORD));
+    assert!(
+        matches!(decision::decision_line(body), Decided::Read(_)),
+        "{body}"
+    );
+    assert_eq!(
+        decision::decision_line(body),
+        decision::decision_line(fixture::RECORD)
+    );
+    assert!(decision::bound(body).is_some(), "{body}");
+    assert_eq!(decision::bound(body), decision::bound(fixture::RECORD));
+}
+
 #[tokio::test]
 async fn an_approval_stores_its_rows_in_pg_blobs() {
     let db = database().await;
@@ -243,7 +259,9 @@ async fn an_approval_stores_its_rows_in_pg_blobs() {
     let fake = world(fixture::ANALYSIS);
     let line = run(&fake, &blobs).await;
     assert_eq!(line["outcome"], "judged", "{line}");
-    assert_eq!(posts(&fake), [fixture::RECORD.to_owned()], "{line}");
+    let posts = posts(&fake);
+    assert_eq!(posts.len(), 1, "{line}");
+    assert_fixture_record(&posts[0]);
 
     let entries = bindings(fixture::PACKAGE).expect("the fixture's list reads");
     let mut expected: Vec<(String, Vec<u8>)> =

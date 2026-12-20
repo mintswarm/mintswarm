@@ -9,7 +9,9 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mintswarm_github::{Clock, ContentLimiter, PullWriteError, PullWrites, RetryPolicy, Token};
+use mintswarm_github::{
+    Clock, ContentLimiter, Exhausted, Failure, PullWriteError, PullWrites, RetryPolicy, Token,
+};
 use serde_json::Value;
 use support::{Request, Responder};
 
@@ -217,4 +219,32 @@ async fn a_rerun_after_both_landed_sends_nothing() {
     let requests = responder.requests();
     assert_eq!(requests.len(), 1);
     assert!(!is_mutation(&requests[0]));
+}
+
+#[tokio::test]
+async fn a_long_pause_ends_the_reply_unsent() {
+    let responder = Responder::start().await;
+    // The thread is open and its last comment is another one, so both mutations are due.
+    responder.reply(200, OPEN);
+    let limiter = Arc::new(ContentLimiter::new(Clock::system()));
+    limiter.pause(Duration::from_secs(600));
+    let client = PullWrites::new(&responder.base, "acme", "widgets", limiter).unwrap();
+    let replied = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.reply_and_resolve(&token(), THREAD, BODY),
+    )
+    .await
+    .expect("the reply waited for the limiter's pause");
+    assert!(
+        matches!(
+            replied,
+            Err(PullWriteError::Exhausted(Exhausted {
+                attempts: 0,
+                last: Failure::RateLimited { wait: Some(_) },
+                ..
+            }))
+        ),
+        "{replied:?}"
+    );
+    assert!(!responder.requests().iter().any(is_mutation));
 }

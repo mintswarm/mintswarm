@@ -2,13 +2,13 @@
 //! repeats the package's binding list and gives it back, each listed artefact's canonical bytes
 //! are checked and stored before anything is written, the faults that last are answered and the
 //! others retried, the decision artefact is located by the record's entry, and the plane posts the
-//! fixture record byte for byte.
+//! fixture record in everything code reads back.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
 use mintswarm_config::{
     AWAITING_APPROVAL, Action, ActionTable, ActionTrust, PLAN_APPROVED, PLANNING, People,
-    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
 };
 use mintswarm_core::approvals::evaluate::evaluate;
 use mintswarm_core::approvals::trigger::{ApprovalCause, Sender};
@@ -24,7 +24,9 @@ use mintswarm_rules::binding::digest;
 use mintswarm_rules::command::{BindingEntry, PackageKind, binding_list};
 use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::output::canonical;
-use mintswarm_rules::render::decision::{self, Bound, Marker, PENDING_DECISION, Record, Ruling};
+use mintswarm_rules::render::decision::{
+    self, Bound, Decided, Marker, PENDING_DECISION, Record, Ruling,
+};
 use mintswarm_rules::test_fixtures::approval_record as fixture;
 use serde_json::Value;
 
@@ -74,7 +76,7 @@ fn settings() -> Settings {
         trust: Trust {
             labels: vec!["mintswarm".to_owned()],
             authors: vec![Login(MAINTAINER.to_owned())],
-            r#match: TrustMatch::Any,
+            ..Trust::default()
         },
         state: StateSettings {
             source: field_source(),
@@ -773,6 +775,22 @@ async fn the_decision_number_comes_from_the_record() {
     assert_eq!(fake.artifact_reads(&issue(), 8), 0);
 }
 
+/// That `body` is the fixture's record in everything code reads: its markers, its decision line
+/// and what it binds. Its wording is not compared.
+fn assert_fixture_record(body: &str) {
+    assert_eq!(decision::read(body), decision::read(fixture::RECORD));
+    assert!(
+        matches!(decision::decision_line(body), Decided::Read(_)),
+        "{body}"
+    );
+    assert_eq!(
+        decision::decision_line(body),
+        decision::decision_line(fixture::RECORD)
+    );
+    assert!(decision::bound(body).is_some(), "{body}");
+    assert_eq!(decision::bound(body), decision::bound(fixture::RECORD));
+}
+
 #[tokio::test]
 async fn the_plane_posts_the_fixture_record() {
     let fake = world(AWAITING_APPROVAL);
@@ -814,6 +832,6 @@ async fn the_plane_posts_the_fixture_record() {
     assert_eq!(line["outcome"], "judged", "{line}");
     let records = records(&fake);
     assert_eq!(records.len(), 1, "{line}");
-    assert_eq!(records[0], fixture::RECORD);
+    assert_fixture_record(&records[0]);
     assert_eq!(updated(&fake), [fixture::DECISION_NUMBER], "{line}");
 }

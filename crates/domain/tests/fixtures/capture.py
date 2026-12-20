@@ -39,11 +39,11 @@ SELFTESTS = (
 )
 TOOLS = ("floor.py", "decision.py", "keep-round.py", "collect-facts.py")
 RECORDS = {
-    ("mintswarm-plan-floor", 4),
+    ("mintswarm-plan-floor", 5),
     ("mintswarm-approval-decision", 5),
     ("mintswarm-keep-round", 2),
     ("mintswarm-landing-facts", 3),
-    ("mintswarm-landing-floor", 3),
+    ("mintswarm-landing-floor", 4),
     ("mintswarm-landing-decision", 5),
 }
 SCRATCH = ROOT / "build" / "fixture-capture" / "tmp"

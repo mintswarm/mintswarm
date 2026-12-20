@@ -61,7 +61,7 @@ const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HEAD_1: &str = "1111111111111111111111111111111111111111";
 const HEAD_2: &str = "2222222222222222222222222222222222222222";
 
-const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n      limits: { files: 10, lines: 500, new_files: 5 }\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
+const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
 const REPOSITORY: &str = "components:\n  api:\n    paths: [\"api/**\"]\n";
 
 /// The `priority` entry on the field `Priority`, default `medium`, with `options` as
@@ -1081,7 +1081,7 @@ fn github(responder: &Responder) -> GitHubTracker<FixedTokens> {
             .expect("the test setup holds")
             .with_retry(once),
     };
-    GitHubTracker::new(base, "acme", "widgets", FixedTokens, clients)
+    GitHubTracker::new("acme", "widgets", FixedTokens, clients)
 }
 
 /// Issue 7's field values: Priority `P1` under field id 202.

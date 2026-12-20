@@ -4,8 +4,8 @@
 //! [`FakeTracker`] implements the capability traits the GitHub tracker does ([`Issues`], [`Links`],
 //! [`Fields`], [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
-//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`ReviewTimeline`], [`FieldHistory`]
-//! and [`Merges`]),
+//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`ReviewTimeline`], [`FieldHistory`],
+//! [`LabelHistory`] and [`Merges`]),
 //! and refuses what it does: an option the role's map does not list, a status the repository does not have, a
 //! comment without a key line (whatever its mark; the note marker is not needed), a CODEOWNERS read
 //! at a revision that is not a full commit id, and `fetch_ready`, which it does not support.
@@ -49,7 +49,11 @@
 //! ([`PostedCheckRun::writes_before`]), so a test can order it against a merge, and not seen by
 //! later check run reads. A test may queue the answers of the next posts with
 //! [`FakeTracker::script_check_posts`], answered first to last, and make every post after them
-//! fail, transiently or for good, with [`FakeTracker::fail_check_posts`].
+//! fail, transiently or for good, with [`FakeTracker::fail_check_posts`], or unsent for a
+//! while with [`FakeTracker::pause_check_posts`]. [`CheckRunPosts::replace_check_run`] answers
+//! the same way, and compares its expected state, title, summary and external id, where the content
+//! sets one, with the newest recorded post of the name on the commit, never with the seeded check runs; [`FakeTracker::put_check_run`]
+//! records a post by someone else.
 //!
 //! It implements [`RepoReads`] over the seeded files and the branch tips
 //! [`FakeTracker::set_branch_head`] sets, so a test can move the base branch. A test may script a
@@ -66,6 +70,10 @@
 //! listings fail with [`FakeTracker::fail_listings`], and the pull request listing alone with
 //! [`FakeTracker::fail_pull_listings`]. The blockers listing fails with
 //! [`FakeTracker::fail_blockers`], and leaves out what [`FakeTracker::hide_blockers`] names.
+//!
+//! An issue's author set each of its labels, unless [`FakeTracker::put_label_setter`] names
+//! another setter. The blockers listing gives the setter of the label it lists by, unless
+//! [`FakeTracker::hide_label_setters`] puts it outside what that listing shows.
 //!
 //! [`FakePulls`] is the sweep's [`PullListing`] of the code repositories: it answers each
 //! repository's seeded open or closed pull requests, records every call's repository, state and
@@ -112,21 +120,22 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckSuite, CodeOwners, Collaborators, CombinedStatus,
     Comment, CommentEdits, Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead,
-    IssueState, IssueType, Issues, Link, LinkKind, Links, Login, MergeOutcome, Merged, Merges,
-    ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, ReviewComment,
-    ReviewThread, Reviews, Statuses, SubIssue, SubItem, TrackerBase, is_bot,
+    IssueState, IssueType, Issues, LabelSetter, LabelSetters, Link, LinkKind, Links, Login,
+    MergeOutcome, Merged, Merges, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers,
+    Review, ReviewComment, ReviewThread, Reviews, SetBy, Statuses, SubIssue, SubItem, TrackerBase,
+    is_bot,
 };
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignee, AssignmentReason, Assignments, CloseReason,
 };
 use mintswarm_domain::tracker::{
-    CommentReads, FieldHistory, ReviewApprovals, ReviewRequests, ReviewTimeline,
+    CommentReads, FieldHistory, LabelHistory, ReviewApprovals, ReviewRequests, ReviewTimeline,
     ReviewTimelineEvent, ThreadWrites,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    AssignedEvent, CheckRunContent, CheckRunState, IssueBlockers, IssueDetails, IssueFilter,
-    IssueList, IssueQuery, PullState, PullSummary, Token, is_commit_id, releasable,
+    AssignedEvent, CheckRunContent, CheckRunState, IssueDetails, IssueFilter, IssueList,
+    IssueQuery, OpenIssues, PullState, PullSummary, Token, is_commit_id, releasable,
 };
 
 use crate::executor::reconcile::NamedFieldReads;
@@ -237,7 +246,9 @@ pub enum FakeWrite {
     },
 }
 
-/// A check run post the fake accepted, as [`CheckRunPosts::post_check_run`] was given it.
+/// A check run post the fake accepted, as [`CheckRunPosts::post_check_run`] or
+/// [`CheckRunPosts::replace_check_run`] was given it, or the test's own with
+/// [`FakeTracker::put_check_run`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostedCheckRun {
     /// The commit.
@@ -329,6 +340,8 @@ impl FakeChange {
 pub enum FakeCall {
     /// [`Issues::read_issue`].
     ReadIssue,
+    /// [`LabelHistory::read_label_setters`].
+    ReadLabelSetters,
     /// [`Collaborators::read_parent`].
     ReadParent,
     /// [`Collaborators::read_permission`].
@@ -434,6 +447,10 @@ pub enum FakeTrackerError {
     /// is what [`CheckRunPosts::refused_for_good`] says of it. Nothing was posted.
     #[error("the check run post failed")]
     CheckPostFailed { for_good: bool },
+    /// The test paused check run posts with [`FakeTracker::pause_check_posts`]; `wait` is what
+    /// is left of the pause. Nothing was posted.
+    #[error("check run posts are paused")]
+    CheckPostPaused { wait: Duration },
 }
 
 impl ReadFailure for FakeTrackerError {
@@ -463,7 +480,8 @@ impl ReadFailure for FakeTrackerError {
             | Self::ArtifactReadFailed { .. }
             | Self::PermissionFailed { .. }
             | Self::RateLimited { .. }
-            | Self::CheckReadFailed { .. } => true,
+            | Self::CheckReadFailed { .. }
+            | Self::CheckPostPaused { .. } => true,
             _ => false,
         }
     }
@@ -535,6 +553,8 @@ struct State {
     /// The scripted answers of the next check run posts, first to last: `None` accepts a post,
     /// `Some(for_good)` fails it.
     check_post_script: VecDeque<Option<bool>>,
+    /// When the pause of the check run posts ends.
+    check_posts_paused_until: Option<tokio::time::Instant>,
     /// How many times [`Reviews::read_pull`] was called, failed reads included.
     pull_reads: usize,
     check_suites: HashMap<RevId, Vec<CheckSuite>>,
@@ -582,6 +602,12 @@ struct State {
     fail_blockers: bool,
     /// How many blockers the blockers listing shows of an issue; `None` leaves the issue out.
     shown_blockers: HashMap<IssueNumber, Option<usize>>,
+    /// Who set an issue's label, where it is not the issue's author.
+    label_setters: HashMap<IssueNumber, LabelSetters>,
+    /// The issues whose labels' setters the blockers listings do not show.
+    hidden_setters: HashSet<IssueNumber>,
+    /// The issues [`LabelHistory::read_label_setters`] was called for, in order.
+    setter_reads: Vec<IssueNumber>,
     /// The login the issues the fake files are authored by; the bot when unset.
     filer: Option<Login>,
     /// The repository a dependency names, in `owner/name` form.
@@ -606,12 +632,68 @@ struct State {
 }
 
 impl State {
+    /// Answers the next check run post on `sha`: the next scripted answer, or, with none queued,
+    /// the pause or the failure the test set. A `sha` that is not a full commit id is
+    /// [`FakeTrackerError::InvalidRev`].
+    fn answer_check_post(&mut self, sha: &RevId) -> Result<(), FakeTrackerError> {
+        let failing = match self.check_post_script.pop_front() {
+            Some(answer) => answer,
+            None => {
+                let now = tokio::time::Instant::now();
+                if let Some(until) = self.check_posts_paused_until.filter(|until| *until > now) {
+                    return Err(FakeTrackerError::CheckPostPaused { wait: until - now });
+                }
+                self.failing_check_posts
+            }
+        };
+        if let Some(for_good) = failing {
+            return Err(FakeTrackerError::CheckPostFailed { for_good });
+        }
+        if !is_commit_id(&sha.0) {
+            return Err(FakeTrackerError::InvalidRev { rev: sha.clone() });
+        }
+        Ok(())
+    }
+
+    /// Records a check run post.
+    fn record_check_run(
+        &mut self,
+        sha: &RevId,
+        name: &str,
+        state: CheckRunState,
+        content: CheckRunContent,
+    ) {
+        let writes_before = self.writes.len();
+        self.posted_check_runs.push(PostedCheckRun {
+            sha: sha.clone(),
+            name: name.to_owned(),
+            state,
+            content,
+            writes_before,
+        });
+    }
+
     /// Fails `call` when the test made it fail; the failure is used up.
     fn call(&mut self, call: FakeCall) -> Result<(), FakeTrackerError> {
         match self.failing_calls.remove(&call) {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    /// Who set `label` on `issue`: what [`FakeTracker::put_label_setter`] gave, else the
+    /// issue's author.
+    fn label_setter(&self, issue: &Issue, label: &str) -> SetBy {
+        self.label_setters
+            .get(&issue.number)
+            .and_then(|setters| setters.get(label))
+            .cloned()
+            .unwrap_or_else(|| {
+                SetBy::Known(LabelSetter {
+                    login: issue.author.clone(),
+                    bot: issue.author_is_bot,
+                })
+            })
     }
 
     /// The issue, unless it is rate limited, unknown or unreadable.
@@ -961,6 +1043,7 @@ impl FakeTracker {
                 posted_check_runs: Vec::new(),
                 failing_check_posts: None,
                 check_post_script: VecDeque::new(),
+                check_posts_paused_until: None,
                 pull_reads: 0,
                 check_suites: HashMap::new(),
                 commit_statuses: HashMap::new(),
@@ -987,6 +1070,9 @@ impl FakeTracker {
                 blocker_listings: Vec::new(),
                 fail_blockers: false,
                 shown_blockers: HashMap::new(),
+                label_setters: HashMap::new(),
+                hidden_setters: HashSet::new(),
+                setter_reads: Vec::new(),
                 filer: None,
                 repository: FAKE_REPOSITORY.to_owned(),
                 filing_writes: 0,
@@ -1432,6 +1518,23 @@ impl FakeTracker {
         self.state().check_post_script.extend(answers);
     }
 
+    /// Makes every check run post in the next `wait`, after the scripted answers, fail unsent
+    /// with [`FakeTrackerError::CheckPostPaused`], as a rate limit's long pause does.
+    pub fn pause_check_posts(&self, wait: Duration) {
+        self.state().check_posts_paused_until = Some(tokio::time::Instant::now() + wait);
+    }
+
+    /// Records a check run post by someone else, past any scripted answer, failure or pause.
+    pub fn put_check_run(
+        &self,
+        sha: &RevId,
+        name: &str,
+        state: CheckRunState,
+        content: CheckRunContent,
+    ) {
+        self.state().record_check_run(sha, name, state, content);
+    }
+
     /// Every accepted check run post, in order.
     pub fn posted_check_runs(&self) -> Vec<PostedCheckRun> {
         self.state().posted_check_runs.clone()
@@ -1519,6 +1622,33 @@ impl FakeTracker {
     /// or leave the issue out with `None`, as a refused read would.
     pub fn hide_blockers(&self, issue: &IssueNumber, shown: Option<usize>) {
         self.state().shown_blockers.insert(issue.clone(), shown);
+    }
+
+    /// Sets who set `label` on `issue`, in place of the issue's author and of any setter an
+    /// earlier call gave.
+    pub fn put_label_setter(&self, issue: &IssueNumber, label: &str, set_by: SetBy) {
+        let mut state = self.state();
+        let kept = state.label_setters.entry(issue.clone()).or_default();
+        let mut setters = LabelSetters::default();
+        setters.insert(label, set_by);
+        setters.merge(std::mem::take(kept));
+        *kept = setters;
+    }
+
+    /// The issues whose labels' setters were read alone, in order, failed reads included.
+    pub fn setter_reads(&self) -> Vec<IssueNumber> {
+        self.state().setter_reads.clone()
+    }
+
+    /// Makes every following blockers listing leave out who set `issue`'s label, as when its
+    /// label events lie outside what the listing reads, or show it again.
+    pub fn hide_label_setters(&self, issue: &IssueNumber, hide: bool) {
+        let mut state = self.state();
+        if hide {
+            state.hidden_setters.insert(issue.clone());
+        } else {
+            state.hidden_setters.remove(issue);
+        }
     }
 
     /// The tracker filing issues authored by `login`, as the keeper's bot files them.
@@ -1706,30 +1836,35 @@ impl Listing for FakeTracker {
 }
 
 impl BlockersListing for FakeTracker {
-    /// The seeded blockers of each open issue carrying the filter's label or opened by its
-    /// creator, compared as [`Listing::list_issues`] compares them, as far as
-    /// [`FakeTracker::hide_blockers`] shows them.
+    /// The seeded blockers of each open issue carrying the filter's label, compared as
+    /// [`Listing::list_issues`] compares labels, as far as
+    /// [`FakeTracker::hide_blockers`] shows them, and who set the filter's label on each, unless
+    /// [`FakeTracker::hide_label_setters`] hides it.
     async fn list_issue_blockers(
         &self,
         filter: &IssueFilter,
-    ) -> Result<IssueBlockers, FakeTrackerError> {
+    ) -> Result<OpenIssues, FakeTrackerError> {
         let mut state = self.state();
         state.blocker_listings.push(filter.clone());
+        let IssueFilter::Label(label) = filter;
         if state.fail_blockers {
             return Err(FakeTrackerError::ListingFailed);
         }
-        Ok(state
+        let state = &*state;
+        let open: Vec<&Issue> = state
             .issues
             .values()
             .map(|(issue, _)| issue)
             .filter(|issue| issue.state.eq_ignore_ascii_case("open"))
-            .filter(|issue| match filter {
-                IssueFilter::Label(wanted) => issue
+            .filter(|issue| {
+                issue
                     .labels
                     .iter()
-                    .any(|label| label.eq_ignore_ascii_case(wanted)),
-                IssueFilter::Creator(creator) => creator.0.eq_ignore_ascii_case(&issue.author.0),
+                    .any(|carried| carried.eq_ignore_ascii_case(label))
             })
+            .collect();
+        let blockers = open
+            .iter()
             .filter_map(|issue| {
                 let mut blockers = state
                     .blocked_by
@@ -1741,7 +1876,17 @@ impl BlockersListing for FakeTracker {
                 }
                 Some((issue.number.clone(), blockers))
             })
-            .collect())
+            .collect();
+        let setters = open
+            .iter()
+            .filter(|issue| !state.hidden_setters.contains(&issue.number))
+            .map(|issue| {
+                let mut setters = LabelSetters::default();
+                setters.insert(label, state.label_setter(issue, label));
+                (issue.number.clone(), setters)
+            })
+            .collect();
+        Ok(OpenIssues { blockers, setters })
     }
 }
 
@@ -2580,6 +2725,25 @@ impl CommentReads for FakeTracker {
     }
 }
 
+impl LabelHistory for FakeTracker {
+    /// The setter of each of `labels` on the seeded issue, whether or not it carries the label.
+    async fn read_label_setters(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<LabelSetters, Self::Error> {
+        let mut state = self.state();
+        state.setter_reads.push(issue.clone());
+        state.call(FakeCall::ReadLabelSetters)?;
+        let (read, _) = state.issue(&issue)?;
+        let mut setters = LabelSetters::default();
+        for label in labels {
+            setters.insert(label, state.label_setter(read, label));
+        }
+        Ok(setters)
+    }
+}
+
 impl FieldHistory for FakeTracker {
     /// The seeded history of the role's field on `issue`, none when unseeded, or the injected
     /// error.
@@ -2757,29 +2921,57 @@ impl CheckRunPosts for FakeTracker {
         content: &CheckRunContent,
     ) -> Result<(), Self::Error> {
         let mut fake = self.state();
-        let failing = match fake.check_post_script.pop_front() {
-            Some(answer) => answer,
-            None => fake.failing_check_posts,
-        };
-        if let Some(for_good) = failing {
-            return Err(FakeTrackerError::CheckPostFailed { for_good });
-        }
-        if !is_commit_id(&sha.0) {
-            return Err(FakeTrackerError::InvalidRev { rev: sha });
-        }
-        let writes_before = fake.writes.len();
-        fake.posted_check_runs.push(PostedCheckRun {
-            sha,
-            name: name.to_owned(),
-            state,
-            content: content.clone(),
-            writes_before,
-        });
+        fake.answer_check_post(&sha)?;
+        fake.record_check_run(&sha, name, state, content.clone());
         Ok(())
+    }
+
+    /// Answered as [`post_check_run`](CheckRunPosts::post_check_run) is. The newest recorded
+    /// post of `name` on `sha` is the run's present content: nothing is recorded when it has the
+    /// wanted state, title, summary and external id, where one is set, nor when it has neither those nor the expected ones,
+    /// which is `false`.
+    async fn replace_check_run(
+        &self,
+        sha: RevId,
+        name: &str,
+        expected: (CheckRunState, &CheckRunContent),
+        state: CheckRunState,
+        content: &CheckRunContent,
+    ) -> Result<bool, Self::Error> {
+        let mut fake = self.state();
+        fake.answer_check_post(&sha)?;
+        let current = fake
+            .posted_check_runs
+            .iter()
+            .rfind(|post| post.sha == sha && post.name == name);
+        if let Some(current) = current {
+            let holds = |state: CheckRunState, content: &CheckRunContent| {
+                current.state == state
+                    && current.content.title == content.title
+                    && current.content.summary == content.summary
+                    && (content.external_id.is_none()
+                        || current.content.external_id == content.external_id)
+            };
+            if holds(state, content) {
+                return Ok(true);
+            }
+            if !holds(expected.0, expected.1) {
+                return Ok(false);
+            }
+        }
+        fake.record_check_run(&sha, name, state, content.clone());
+        Ok(true)
     }
 
     fn refused_for_good(error: &FakeTrackerError) -> bool {
         matches!(error, FakeTrackerError::CheckPostFailed { for_good: true })
+    }
+
+    fn rate_limit_wait(error: &FakeTrackerError) -> Option<Duration> {
+        match error {
+            FakeTrackerError::CheckPostPaused { wait } => Some(*wait),
+            _ => None,
+        }
     }
 }
 

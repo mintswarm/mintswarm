@@ -26,6 +26,7 @@ use mintswarm_server::comment;
 use mintswarm_server::label;
 use mintswarm_server::land;
 use mintswarm_server::pr;
+use mintswarm_server::process_log;
 use mintswarm_server::reclassify;
 use mintswarm_server::request_review;
 use mintswarm_server::review;
@@ -35,12 +36,13 @@ use mintswarm_server::setup_landing;
 use mintswarm_server::setup_memories;
 use mintswarm_server::state_sync;
 use mintswarm_server::token;
-use mintswarm_server::tool::{close_issue, file_tickets};
+use mintswarm_server::tool::{close_issue, file_tickets, settle_threads};
 use mintswarm_server::webhooks::{
     self, DEFAULT_IN_FLIGHT, DEFAULT_QUEUED, DEFAULT_READ_TIMEOUT, DEFAULT_SECRET_ENV, DeliveryLog,
     Limits, PATH, Receiver, SecretSource, Stopped,
 };
 use mintswarm_server::workflow_runs;
+use mintswarm_transcode::AllowedOrigin;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 
@@ -257,6 +259,17 @@ enum ToolAction {
     /// already closed, 1 for a refusal (one `refused:` line) or a failure reaching GitHub, 2 for
     /// a bad argument, setup or keeper config, or a refusal before GitHub is reached
     CloseIssue(CloseIssueArgs),
+    /// Resolve the settled review threads of pull request PR as the keeper, with the config
+    /// MSW_KEEPER_CONFIG names, before its approval is asked: each open thread of the bee whose
+    /// finding an address round answered fixed, or that a later review round without findings
+    /// accepted, gets a reply naming that round and is resolved, as `tool land` does it. A thread
+    /// anyone but our own Apps commented in later is left open, and PR must be open, on a head
+    /// branch `mintswarm/N-…` of the repository. A `resolved:` line is printed per thread
+    /// resolved, and an `open:` line on stderr per thread still open. Exit 0 when no thread is
+    /// open, 3 when another thread is open, 1 for a refused PR (one `refused:` line), or a failure
+    /// reaching GitHub or answered by it, 2 for a bad argument, keeper or bee config, or a refusal
+    /// before GitHub is reached
+    SettleThreads(SettleThreadsArgs),
 }
 
 /// The `tool close-issue` options.
@@ -282,6 +295,26 @@ struct CloseIssueArgs {
     /// Close as not planned: the issue that replaced it
     #[arg(long, value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
     superseded_by: Option<u64>,
+}
+
+/// The `tool settle-threads` options.
+#[derive(Debug, Args)]
+struct SettleThreadsArgs {
+    /// The pull request number
+    #[arg(value_name = "PR", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    pr: u64,
+    /// The repository the pull request is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The issue the pull request is for
+    #[arg(long, value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    issue: u64,
+    /// An address artefact of the issue, by number, whose fixed findings' threads are resolved
+    #[arg(long = "address-artefact", value_name = "N")]
+    address_artefact: Vec<u64>,
+    /// A review artefact of the issue, by number; the latest passing one accepts open disputes
+    #[arg(long = "review-artefact", value_name = "N")]
+    review_artefact: Vec<u64>,
 }
 
 /// The `tool file-tickets` options.
@@ -624,6 +657,11 @@ struct ServeArgs {
     /// the Control API and the watch's Subscribe over HTTP JSON at their annotated routes
     #[arg(long, default_value = "127.0.0.1:8788")]
     api_listen: SocketAddr,
+    /// An origin whose web pages may call the API listener, such as http://localhost:5173; may
+    /// be repeated. Pages of the listener's own origin always may, and those of any other origin
+    /// are refused
+    #[arg(long = "api-origin", value_name = "ORIGIN")]
+    api_origins: Vec<AllowedOrigin>,
     /// A login of the plane's own, whose events are classed SELF; may be repeated
     #[arg(long = "self-login", value_name = "LOGIN")]
     self_logins: Vec<String>,
@@ -1180,6 +1218,7 @@ enum MainError {
 }
 
 fn main() -> ExitCode {
+    process_log::install();
     match Cli::parse().command {
         Command::StateSync(args) => run_state_sync(args),
         Command::Approvals(args) => run_approvals(args),
@@ -1234,6 +1273,9 @@ fn main() -> ExitCode {
         Command::Tool(ToolArgs {
             action: ToolAction::CloseIssue(args),
         }) => run_close_issue(args),
+        Command::Tool(ToolArgs {
+            action: ToolAction::SettleThreads(args),
+        }) => run_settle_threads(args),
     }
 }
 
@@ -1265,7 +1307,7 @@ fn run_file_tickets(args: FileTicketsArgs) -> ExitCode {
         KeyStoreEnv::from_process(),
         tokio::time::sleep,
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1296,7 +1338,37 @@ fn run_close_issue(args: CloseIssueArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `tool settle-threads` against GitHub's API with the process's environment: exit 0, 1, 2 or
+/// 3 as the subcommand's help says.
+fn run_settle_threads(args: SettleThreadsArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server tool settle-threads: cannot start the runtime");
+        return ExitCode::from(settle_threads::REFUSED);
+    };
+    let request = settle_threads::Request {
+        pr: args.pr,
+        repo: args.repo,
+        issue: args.issue,
+        address: args.address_artefact,
+        review: args.review_artefact,
+    };
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(settle_threads::run(
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1349,7 +1421,7 @@ fn run_cla(action: ClaAction) -> ExitCode {
         &request,
         &database,
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1373,7 +1445,7 @@ fn run_state_sync(args: StateSyncArgs) -> ExitCode {
         &args.repo,
         &args.issues,
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1418,7 +1490,7 @@ fn run_approvals(args: ApprovalsArgs) -> ExitCode {
         &args.issues,
         &args.pr,
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1456,7 +1528,7 @@ fn run_land(args: LandArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1488,7 +1560,7 @@ fn run_reclassify(action: ReclassifyAction) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1505,7 +1577,7 @@ fn run_project_setup_settings(args: SetupSettingsArgs) -> ExitCode {
     let code = setup::run(
         &request,
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     );
     ExitCode::from(code)
 }
@@ -1533,7 +1605,7 @@ fn run_project_setup_memories(args: SetupMemoriesArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1563,7 +1635,7 @@ fn run_project_setup_landing(args: SetupLandingArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1595,7 +1667,7 @@ fn run_assign(action: assign::Action, args: AssignArgs, base: Option<String>) ->
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1625,7 +1697,7 @@ fn run_request_review(args: RequestReviewArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1657,7 +1729,7 @@ fn run_comment(args: CommentArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1689,7 +1761,7 @@ fn run_pr_snapshot(args: PrSnapshotArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1715,7 +1787,7 @@ fn run_pr_state(action: pr::Action, args: PrSnapshotArgs) -> ExitCode {
         &keeper_source(),
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1739,7 +1811,7 @@ fn run_workflow_runs_approve(args: WorkflowRunsApproveArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1768,7 +1840,7 @@ fn run_review_post(args: ReviewPostArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1799,7 +1871,7 @@ fn run_label(action: LabelAction) -> ExitCode {
         &keeper_source(),
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1829,7 +1901,7 @@ fn run_check_run(args: CheckRunArgs) -> ExitCode {
         &keeper_source(),
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1858,7 +1930,7 @@ fn run_token(args: TokenArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut std::io::stderr(),
     ));
     ExitCode::from(code)
 }
@@ -1922,6 +1994,7 @@ fn run_serve(args: &ServeArgs) -> Result<(), MainError> {
     let retention = Retention::new(args.retention_age, args.retention_events)?;
     let settings = ServeSettings {
         api_listen: args.api_listen,
+        api_origins: args.api_origins.clone(),
         retention,
         secret: args.receiver.secret_source(),
         limits: args.receiver.limits(),
@@ -1976,9 +2049,6 @@ fn apply_migrations(config: &std::path::Path) -> Result<(), MainError> {
     let config = load_config(config)?;
     let database = plane::database_config(&config.database)?;
     let outcome = runtime()?.block_on(plane::migrate(&database))?;
-    for warning in &outcome.warnings {
-        eprintln!("mintswarm-server migrate: warning: {warning}");
-    }
     println!("applied {} migration(s)", outcome.applied.len());
     Ok(())
 }

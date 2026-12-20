@@ -387,7 +387,7 @@ pub(crate) async fn answer<T: Comments<Error: ReadFailure>>(
     effects: &mut Effects,
 ) -> Result<(), Failed> {
     let body = match verdict {
-        Verdict::Refused(refusal) => decision::refusal(comment, &refusal.reason()),
+        Verdict::Refused(refusal) => refusal.answer(comment),
         Verdict::Help { context } => decision::help(comment, *context),
         Verdict::Hint { hint, context } => decision::hint(comment, hint, *context),
         Verdict::Approve { .. } | Verdict::Reject { .. } => return Ok(()),

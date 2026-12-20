@@ -11,7 +11,7 @@ It checks, with no network and no credential:
   `duplicate` or `contradicts` row, with or without its question;
 - the experimental exemption: the plans `preconditions.py plan --experimental` passes on their
   paths alone and those it still refuses; `preconditions.py experimental`'s `plan-exemption-lost`;
-  the exemption's line in `judged-plan.sh`'s approval record, beside an unchanged ruling line; and
+  the exemption's line in `judged-plan.sh`'s approval record, beside its stable line; and
   `landing-pre.sh`, which refuses when the diff of a wholly experimental plan leaves the folders,
   also once the work branch no longer lists them, and goes on once `judged-plan.sh` has approved
   a revised plan, whose copy replaces the held one;
@@ -19,6 +19,10 @@ It checks, with no network and no credential:
   under a prefix and as the old side of a rename, refused `missing-verdict` by `preconditions.py
   plan` without a safety verdict and passed with a safe one, with the globs of `pipeline.landing.protected_paths` in the live `.mintswarm/config.yaml`,
   read through `yq`;
+- the waived triggers, `credentials`, `not-revertible` and `weakens-safeguard`: the list of
+  `preconditions.py` is `pipeline.landing.waived_hard_triggers` of the live config, and `plan`,
+  `verdicts` and `decomposition` pass each with a safe verdict, refuse `missing-verdict` without one
+  and `unsafe-verdict` on an unsafe one;
 - both forms of `preconditions.py verdicts`: a safe, a missing and an unsafe verdict on a protected
   path and on a waived trigger, an unusable judgement, and a record of another document or head,
   refused `digest-mismatch`;
@@ -27,6 +31,9 @@ It checks, with no network and no credential:
   answered returns and the fourth unsafe verdict on the route to a person, every script refusing
   while a return is open with nothing new written, a run stopped after each write completed by the
   next script, the one rerun for a missing verdict, and the plan and landing counts kept apart;
+  the same three returns and the route to a person when the judge finds only `not-revertible` or
+  `weakens-safeguard` unsafe; and the returns of a decomposition through `judged-decomposition.sh` and
+  `save-output.sh`, with the one rerun for a missing verdict;
 - a changed path that git would quote or that holds U+2028, read as it is; and a plan of a job base
   without `protected_paths`, checked with the work branch's globs, where a malformed config refuses;
 - `package.py band` and `preconditions.py decomposition` on assessments whose envelope is in their
@@ -57,14 +64,23 @@ It checks, with no network and no credential:
 - `msw_parent_artefacts`, which hands a child job the artefacts its parent's keeper approval
   records bind, read by number, on the rules crate's approval-record fixture, and ignores a record
   by anyone else;
+- the stable line of an approval record (`<!-- mintswarm: decided {...} -->`): `msw_decided_line`
+  writes the line the rules crate's fixture record holds, escapes its values and fails without a
+  policy; `judged-plan.sh` and `judged-decomposition.sh` post it right after the steer line; and
+  `record-approval.sh` and `landing-pre.sh`'s own filter read it under any sentence, take a record
+  posted before records carried it by its sentence (two stored ones), and take no bad line, which
+  the rules crate's test runs through the Rust reader too;
 - `judged-land.sh`'s landing record number, read from the binding line landing-post keeps and
   passed as `tool land --judged`, and its `no-landing-record` refusal without that file, before
   any fetch or tracker call;
+- `pr-ready.sh`'s settle step, right before the package comment: the stubbed `mintswarm-server tool
+  settle-threads` is given the job's address and review artefact numbers, and its exit 3 (refused
+  `open-threads`) and its exit 1 (exit 2) post, mark, write and record nothing;
 - the facts the skills record, through the real `msw_fact` and a stubbed `msw_tool` that logs
   each `tool fact` call as a JSON line and can be made to fail its Nth call: `package-request.sh`,
   `pr-ready.sh`, `record-approval.sh` (on keeper approval and rejection records, with and without
-  an answer marker, the rules crate's approval-record fixture among them, and its `not-a-record`
-  refusal of any other comment), `land.sh` (on a PR the keeper merged, with its merge-ready
+  an answer marker, the rules crate's approval-record fixture among them, its skip of a judged-80
+  approval, and its `not-a-record` refusal of any other comment), `land.sh` (on a PR the keeper merged, with its merge-ready
   record at the head, through the real `msw_merged_facts` and `finish.sh`; its `pr-not-merged`
   refusals; its head-branch check, deleted, kept, unknown, gone on a 422 and a failed deletion; its
   `--glossary` mode acting on `tool land`'s `head_branch:` line, and failing with exit 2 and
@@ -76,15 +92,22 @@ It checks, with no network and no credential:
   `judged-decomposition.sh`, whose stubbed `mintswarm-server tool file-tickets` call is checked
   for its arguments, each `fact` line it prints recorded with `tool fact append`, a `partial`
   exit 3 run again for three rounds in all, and any other exit or a third partial leaving the
-  issue escalated; the package bodies of `plan-package.sh` and
-  `judged-decomposition.sh` hold the related list `tool frontmatter render --key related` prints,
+  issue escalated; the package body of
+  `judged-decomposition.sh` holds the related list `tool frontmatter render --key related` prints,
   which the stubbed `msw_tool` answers with the real binary when it has one, else with a fixed
-  table; those package bodies also open with the digest line and, from the third line, the
+  table; its package and that of `plan-package.sh` open with the digest line and, from the third line, the
   binding list built from the stubbed publish helper's binding lines (plan, analysis and
   decision; decomposition and analysis); `judged-decomposition.sh` on a decomposition with a
   duplicate row refuses `related-stop`, posting nothing and recording no fact; and both scripts
   fail on a job without `inputs/artefacts/analysis.result.json`, publishing, posting and
   recording nothing;
+- the plan and PR approval packages, over a stubbed render that prints the remark, the Mode line and
+  the Commands: the posted lines of `plan-package.sh` with and without a remark; a failed render, a
+  missing or a second Mode line, a second binding list opener, a remark that could break a fold and
+  each bad PR data file stopping the script with the template or the file named and no package,
+  assignment or `awaiting` state; the data `package.py plan` gathers (the decision and the other
+  TL;DR bullets, the option taken, the glossary groups, the screen rows, absent lists); and the
+  forms `plain` breaks and `raw_problem` refuses;
 - the keeper stage checks, through a stubbed `mintswarm-server check-run` that logs each post:
   `mintswarm/gates` from `ship.sh` and `address.sh` on the head of a gates round kept there,
   `success` or `failure` by its report, and none without one; `mintswarm/review` `in_progress`
@@ -94,7 +117,7 @@ It checks, with no network and no credential:
   `mintswarm/address` from `msw-check` and `address.sh` only for a round that answers the newest
   kept review round (not without `address-due`, for another round, after `review-10` beside
   `review-9`, or after a merge triage); `mintswarm/landing` `in_progress` from `landing-pre.sh`
-  (none on its `no-plan-approval` refusal), `failure` from `landing-post.sh` on an unwaived or
+  (none on its `no-plan-approval` refusal), `failure` from `landing-post.sh` on a hit or
   unusable floor with `landing.json` unchanged, `success` or `action_required` from
   `pr-ready.sh` by the judged dry run, and from `landing-post.sh` by the same dry run on a
   repeat pass over a ready PR (none on a draft); a failed post reported with exit 0; the text cap's fallback
@@ -109,7 +132,12 @@ With MSW_IMPL=rust and MSW_RUST_BIN a mintswarm-runner binary, it runs only the 
 band and decomposition-precondition cases, which then read the frontmatter through that binary, and
 the check template cases: each template under `.mintswarm/pipelines/templates/checks/` rendered over
 its samples with the real `tool template render --strict`, and `msw_check_run` through `check.sh` and
-`address.sh` with that render and only `mintswarm-server` stubbed. It passes `fact request` and `fact decision` to that binary on a
+`address.sh` with that render and only `mintswarm-server` stubbed; and the package template cases:
+both templates under `.mintswarm/pipelines/templates/packages/` over their example data and over
+variants, for what is visible, its order and what each block holds; `plan-package.sh` and
+`pr-ready.sh` with that render, on hostile doubts and reasons and after an edit of the template
+alone; and a package of `msw_render_package` with the parsed lines of the rules crate's fixture
+`packages/plan.md`. It passes `fact request` and `fact decision` to that binary on a
 temporary MINTSWARM_JOURNAL seeded with real `stage_run_started` and `confidence_scored` lines,
 then reads each line's eventName and attribute keys; `root` and `append --issue`, which read the
 tracker, stay logged only. Without MSW_IMPL=rust, a fake `frontmatter show` answers the band, plan-precondition and decomposition-precondition cases
@@ -125,6 +153,7 @@ import importlib.util
 import io
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -340,6 +369,10 @@ OLD_PROTECTED = (
 )
 
 
+# The hard triggers the judged paths waive, each only with a safe verdict.
+WAIVED = ("credentials", "not-revertible", "weakens-safeguard")
+
+
 def live_protected(tmp: Path) -> str:
     """A file of the globs of `pipeline.landing.protected_paths` in the live `.mintswarm/config.yaml`,
     one per line, read through `yq` as judged-plan.sh reads it at the job base."""
@@ -347,6 +380,16 @@ def live_protected(tmp: Path) -> str:
     done = subprocess.run(["yq", ".pipeline.landing.protected_paths // [] | .[]", str(config)],
                           capture_output=True, text=True, check=True)  # fmt: skip
     return write(tmp, "protected", done.stdout)
+
+
+def test_waived_parity():
+    """The plan and decomposition paths waive the triggers the live config gives the judged landing."""
+    done = subprocess.run(
+        ["yq", ".pipeline.landing.waived_hard_triggers // [] | .[]", str(ROOT / ".mintswarm" / "config.yaml")],
+        capture_output=True, text=True, check=True)  # fmt: skip
+    check("the waived triggers are the live config's", P.WAIVED_TRIGGERS == tuple(done.stdout.split()),
+          f"{P.WAIVED_TRIGGERS} against {done.stdout.split()}")  # fmt: skip
+    check("the waived triggers are exactly the three", P.WAIVED_TRIGGERS == WAIVED, repr(P.WAIVED_TRIGGERS))
 
 
 def test_landing_retired(tmp: Path):
@@ -435,7 +478,7 @@ def plan_cases(tmp: Path):
     def case(
         name,
         refusal=None,
-        hits=("require-human-paths",),
+        hits=(),
         confidence=92,
         text=None,
         comments=(),
@@ -485,7 +528,8 @@ def plan_cases(tmp: Path):
         return {"user": {"login": author}, "body": body, "created_at": created}
 
     record = f"<!-- mintswarm: steer -->\n**Q&A record**\n\n| {question} | a | **a** |\n"
-    case("waived require-human hit passes")
+    case("a clean floor passes")
+    case("an old record's require-human-paths hit refuses", "floor-hit", hits=("require-human-paths",))
     case("a version 4 plan decision record refuses", "record-tool", version=4)
     asked = {"blocking-questions": [f"plan: blocking question (must_decide): {question}"]}
     case("keeper Q&A record answers", hits=("blocking-questions",), reasons=asked, comments=[qa(keeper, record)])
@@ -498,23 +542,11 @@ def plan_cases(tmp: Path):
     blocking = ("blocking-questions",)
     for hit in ("external-steps",):
         case(f"{hit} hit refuses", "floor-hit", hits=(hit,))
-    sized = ("limit-files", "limit-lines", "limit-new-files", "gate-changes", "component-scope", "no-component")
-    waived = ("require-human-paths", "require-human-components", *sized)
-    check(
-        "plan waives exactly the eight floor rules",
-        sorted(P.WAIVED_FLOOR_RULES) == sorted(waived),
-        repr(P.WAIVED_FLOOR_RULES),
-    )
-    for hit in sized:
-        case(f"waived {hit} hit passes", hits=(hit,))
-    case("every waived hit together passes", hits=waived)
-    case("external-steps beside every waived hit refuses", "floor-hit", hits=(*waived, "external-steps"))
     script = ".claude/skills/msw-land/land.sh"
     guarded = plan_text([script, "crates/runner/src/lib.rs"])
     case(
-        "a protected footprint file without a verdict beside every waived hit refuses",
+        "a protected footprint file without a verdict refuses",
         "missing-verdict",
-        hits=waived,
         text=guarded,
     )
     safe, unsafe = verdict("safe", script), verdict("unsafe", script)
@@ -538,7 +570,7 @@ def plan_cases(tmp: Path):
         "an unsafe verdict refuses before a related row, the floor and another trigger",
         "unsafe-verdict",
         hits=("external-steps",),
-        triggers=("weakens-safeguard",),
+        triggers=("undeclared-high",),
         text=plan_text([script], related=related_rows(("#12", "duplicate"))),
         verdicts=[unsafe],
     )
@@ -549,16 +581,20 @@ def plan_cases(tmp: Path):
     for status in ("usable", "unusable"):
         case(f"another assessment's digest, {status}", "digest-mismatch", text=guarded, verdicts=[safe],
              status=status, judged="0" * 64)  # fmt: skip
-    case(
-        "a credentials trigger with a safe verdict",
-        triggers=("credentials",),
-        verdicts=[verdict("safe", "credentials")],
-    )
-    case("a credentials trigger without a verdict", "missing-verdict", triggers=("credentials",), verdicts=[])
-    case("a credentials trigger with an unsafe verdict", "unsafe-verdict", triggers=("credentials",),
-         verdicts=[verdict("unsafe", "credentials")])  # fmt: skip
-    case("an unwaived trigger with a safe verdict", "hard-trigger", triggers=("weakens-safeguard",),
-         verdicts=[verdict("safe", "weakens-safeguard")])  # fmt: skip
+    for trigger in WAIVED:
+        case(f"a {trigger} trigger with a safe verdict", triggers=(trigger,), verdicts=[verdict("safe", trigger)])
+        case(f"a {trigger} trigger without a verdict", "missing-verdict", triggers=(trigger,), verdicts=[])
+        case(f"a {trigger} trigger with an unsafe verdict", "unsafe-verdict", triggers=(trigger,),
+             verdicts=[verdict("unsafe", trigger)])  # fmt: skip
+        case(f"a {trigger} trigger with a safe verdict at 79", "low-confidence", confidence=79, triggers=(trigger,),
+             verdicts=[verdict("safe", trigger)])  # fmt: skip
+        case(f"a {trigger} trigger with a safe verdict beside an external step", "floor-hit", hits=("external-steps",),
+             triggers=(trigger,), verdicts=[verdict("safe", trigger)])  # fmt: skip
+    case("an unwaived trigger with a safe verdict", "hard-trigger", triggers=("undeclared-high",),
+         verdicts=[verdict("safe", "undeclared-high")])  # fmt: skip
+    case("every waived trigger with a safe verdict", triggers=WAIVED, verdicts=[verdict("safe", *WAIVED)])
+    case("an undeclared-high beside a waived trigger with a safe verdict", "hard-trigger",
+         triggers=("undeclared-high", "not-revertible"), verdicts=[verdict("safe", "not-revertible")])  # fmt: skip
     case(
         "bee record after the cut-over refuses",
         "unanswered-question",
@@ -681,7 +717,7 @@ def test_landing_verdicts(tmp: Path):
     """The landing form of `preconditions.py verdicts`: each outcome, and a record of another document
     or of another head refused `digest-mismatch` before any verdict is read."""
     protected = write(tmp, "protected", "AGENTS.md\n.claude/skills/**\n")
-    waived = write(tmp, "waived", "credentials\n")
+    waived = write(tmp, "waived", "".join(f"{trigger}\n" for trigger in WAIVED))
 
     def case(name, refusal=None, paths=("AGENTS.md", "README.md"), verdicts=(), triggers=(), status="usable",
              judged=None, head=HEAD, folders=None):  # fmt: skip
@@ -703,10 +739,17 @@ def test_landing_verdicts(tmp: Path):
     case("an unsafe verdict", "unsafe-verdict", verdicts=[unsafe])
     case("a safe and an unsafe verdict", "unsafe-verdict", verdicts=[safe, unsafe])
     case("one of two paths covered", "missing-verdict", paths=("AGENTS.md", ".claude/skills/x"), verdicts=[safe])
-    case("a waived trigger without a verdict", "missing-verdict", paths=("README.md",), triggers=("credentials",))
-    case("a waived trigger with a safe verdict", paths=("README.md",), triggers=("credentials",),
-         verdicts=[verdict("safe", "credentials")])  # fmt: skip
-    case("an unwaived trigger, which the keeper refuses", paths=("README.md",), triggers=("not-revertible",))
+    for waiver in WAIVED:
+        listed = dict(paths=("README.md",), triggers=(waiver,))
+        case(f"a {waiver} trigger without a verdict", "missing-verdict", **listed)
+        case(f"a {waiver} trigger with a safe verdict", verdicts=[verdict("safe", waiver)], **listed)
+        case(
+            f"a {waiver} trigger with an unsafe verdict",
+            "unsafe-verdict",
+            verdicts=[verdict("unsafe", waiver)],
+            **listed,
+        )
+    case("an unwaived trigger, which the keeper refuses", paths=("README.md",), triggers=("outside-footprint",))
     case("an unusable judgement", "missing-verdict", status="unusable", verdicts=[safe])
     for name, file in ODD_NAMES.items():
         odd = f".claude/skills/{file}"
@@ -767,7 +810,7 @@ def experimental_cases(tmp: Path):
     question = "Which store keeps the keys?"
     folders = write(tmp, "experimental", "lab\n")
     inside = plan_text(["lab/a.rs", "lab/b/c.ts"], manifests=["lab/Cargo.toml"])
-    low = dict(plan_judgement(10), hard_triggers=["weakens-safeguard"])
+    low = dict(plan_judgement(10), hard_triggers=["undeclared-high"])
 
     def case(name, refusal=None, text=inside, layer=None, judged=low, protected="AGENTS.md\n", given=folders, qa=(),
              verdicts=()):  # fmt: skip
@@ -796,10 +839,10 @@ def experimental_cases(tmp: Path):
     case("with confidence 10 and an unwaived trigger passes")
     case("with confidence 10 alone passes", judged=plan_judgement(10))
     case("with an unusable judgement passes", judged=unusable)
-    case("with an unwaived hard trigger passes", judged=dict(plan_judgement(92), hard_triggers=["weakens-safeguard"]))
+    case("with an unwaived hard trigger passes", judged=dict(plan_judgement(92), hard_triggers=["undeclared-high"]))
     case("with a first-of-kind hit passes", layer=exempt_floor("first-of-kind"))
     others = ("dependency-screen", "tests-none", "overridden-assumptions", "acceptance-criteria")
-    case("with every other unwaived hit passes", layer=exempt_floor(*others))
+    case("with every other hit passes", layer=exempt_floor(*others))
     case("with another rule not evaluated passes", layer=dict(exempt_floor(), not_evaluated=["first-of-kind"]))
     asked = {"blocking-questions": [f"plan: blocking question (must_decide): {question}"]}
     asking = exempt_floor("blocking-questions", reasons=asked)
@@ -931,11 +974,14 @@ def show_binary(tmp: Path) -> str:
     return str(fake)
 
 
-def assessment_document(envelope) -> str:
-    """An assessment with envelope in its frontmatter, written as one JSON object, which is YAML."""
+def assessment_document(envelope, verdicts=None) -> str:
+    """An assessment with envelope, and the safety verdicts unless None, in its frontmatter, written as one
+    JSON object, which is YAML."""
     frontmatter = {"status": "complete", "artefact": "assessment", "questions": [], "reason": ""}
     if envelope is not None:
         frontmatter["envelope"] = envelope
+    if verdicts is not None:
+        frontmatter["safety_verdicts"] = verdicts
     return f"---\n{json.dumps(frontmatter)}\n---\n# Assessment\n\nThe judgement.\n"
 
 
@@ -966,13 +1012,26 @@ def test_decomposition(tmp: Path):
         with show_with(binary):
             expect(f"decomposition {name}", argv, refusal)
 
-    def judged(confidence, band, triggers=None):
-        return assessment_document(decomposition_envelope(confidence, band, triggers))
+    def judged(confidence, band, triggers=None, verdicts=None):
+        return assessment_document(decomposition_envelope(confidence, band, triggers), verdicts)
 
     case("confidence 85 passes", judged(85, "likely-safe", []))
     case("confidence 79 refuses", judged(79, "needs-review", []), "low-confidence")
     case("a trigger refuses", judged(90, "likely-safe", ["outside-scope"]), "hard-trigger")
-    case("the credentials trigger passes", judged(90, "likely-safe", ["credentials"]))
+    for trigger in WAIVED:
+        for name, verdicts, refusal in (
+            ("a safe verdict passes", [verdict("safe", trigger)], None),
+            ("no verdict refuses", [], "missing-verdict"),
+            ("no verdict key refuses", None, "missing-verdict"),
+            ("an unsafe verdict refuses", [verdict("unsafe", trigger)], "unsafe-verdict"),
+        ):
+            text = judged(90, "likely-safe", [trigger], verdicts)
+            case(f"the {trigger} trigger with {name}", text, refusal)
+            argv = ["verdicts", "--decomposition", str(tmp / "d.md"), "--assessment", str(tmp / "a.md")]
+            with show_with(binary):
+                expect(f"verdicts of a decomposition, the {trigger} trigger with {name}", argv, refusal)
+    case("an unsafe verdict refuses before a low confidence",
+         judged(79, "needs-review", [], [verdict("unsafe", "credentials")]), "unsafe-verdict")  # fmt: skip
     case("a failed floor refuses", judged(90, "likely-safe", []), "floor-failed", exit_="1")
     case("an envelope without hard_triggers passes at 85", judged(85, "likely-safe"))
     case("a frontmatter the tool refuses", judged(85, "risky", []), "unreadable-input")
@@ -1369,7 +1428,8 @@ msw_as_keeper() {
 }
 # msw_server ARGS: `mintswarm-server ARGS`, logged and echoed. `assign` prints the owner's login
 # and `release` nothing; `request-review` prints the requested login `owner` and exits
-# $MSW_STUB_REVIEW (0 when unset); none of them printing merge lines; `approvals commands KIND` prints a stand-in
+# $MSW_STUB_REVIEW (0 when unset); `tool settle-threads` exits $MSW_STUB_THREADS (0 when unset);
+# none of them printing merge lines; `approvals commands KIND` prints a stand-in
 # Commands section. For `tool land`, $MSW_STUB_LAND 0
 # (the default) merges, printing the merge lines with `closes: #1`, and anything else refuses with
 # that exit code. With `--judged`, the keeper's approval lines come first, also before a refusal
@@ -1403,6 +1463,7 @@ print(json.dumps({"argv": argv, "summary": read("--summary-file"), "text": read(
         return
         ;;
     esac
+    [ "${1:-} ${2:-}" != "tool settle-threads" ] || return "${MSW_STUB_THREADS:-0}"
     echo "server $*"
     case " $* " in
     *" --judged "*)
@@ -1460,8 +1521,12 @@ msw_stub_tickets() {
     return "$code"
 }
 # msw_stub_template template render ARGS...: tool template render. With $MSW_STUB_REAL, that
-# binary's render; else it prints the one line `title of <the template's file name>`. Either way
-# the session data bound as `session=FILE` goes to $MSW_STUB/sessions.jsonl as one compact line.
+# binary's render; else it prints the one line `title of <the template's file name>`, and for a
+# template under packages/ that line as a `## ` heading, then the remark, mode_line and commands of
+# the data bound as `package=FILE`, those it holds, a blank line between them. For such a template,
+# $MSW_STUB_RENDER_FAIL makes it fail with nothing printed, and $MSW_STUB_NO_MODE leaves out mode_line.
+# Either way the session data bound as `session=FILE` goes to $MSW_STUB/sessions.jsonl and the
+# package data to $MSW_STUB/packages.jsonl, as one compact line.
 msw_stub_template() {
     local arg prev="" template=""
     for arg in "$@"; do
@@ -1469,15 +1534,26 @@ msw_stub_template() {
         --template) template="$arg" ;;
         --with)
             case "$arg" in session=*) python3 -I -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))))' \
-                "${arg#session=}" >>"$MSW_STUB/sessions.jsonl" ;; esac
+                "${arg#session=}" >>"$MSW_STUB/sessions.jsonl" ;;
+            package=*) jq -c . "${arg#package=}" >>"$MSW_STUB/packages.jsonl" ;; esac
             ;;
         esac
         prev="$arg"
     done
+    case "$template" in
+    */packages/*) [ -z "${MSW_STUB_RENDER_FAIL:-}" ] || { echo "template: a stub fault" >&2; return 1; } ;;
+    esac
     if [ -n "${MSW_STUB_REAL:-}" ]; then
         "$MSW_STUB_REAL" tool "$@"
         return
     fi
+    case "$template" in
+    */packages/*)
+        tail -1 "$MSW_STUB/packages.jsonl" | jq -r --arg title "## title of $(basename "$template")" --arg no "${MSW_STUB_NO_MODE:-}" \
+            '[$title, .remark, (if $no == "" then .mode_line else null end), .commands] | map(select(. != null)) | join("\n\n")'
+        return
+        ;;
+    esac
     printf 'title of %s' "$(basename "$template")"
 }
 # msw_stub_record DOCUMENT HEAD: the landing record of DOCUMENT at HEAD: STUB_LANDING, a clean floor and
@@ -1505,6 +1581,7 @@ print(json.dumps(record))' "$STUB_LANDING" "$1" "$2"
 # PATH: $MSW_STUB/frontmatter/<the path's name without .md>.json, else the document's own
 # frontmatter when it is one JSON object, or exit 2, as for a frontmatter that does not read;
 # frontmatter render ARGS...: that binary's output with $MSW_STUB_REAL, else a fixed related table;
+# size plan PATH: that binary's output with $MSW_STUB_REAL, else a size raised by the planned lines;
 # artefact-name --kind K --issue N --round R: the name in the renderer's form, `<Kind> N rR`;
 # address N ARGS...: logs `address N`, copies the --address document to outputs/address.md and prints the step lines, the address-artefact step's binding
 # line naming artefact 1N, failing the step after it with exit 2 when $MSW_STUB_ADDRESS_FAIL is set,
@@ -1512,6 +1589,8 @@ print(json.dumps(record))' "$STUB_LANDING" "$1" "$2"
 # screen plan ARGS...: logs `screen plan`; plan-floor ARGS...: logs `plan-floor` and writes
 # .mintswarm/job/outputs/floor.json under the shell's directory; ancestor-decisions fetch|assemble
 # ARGS...: logs it;
+# intake-trust ARGS...: logs its arguments, then answers as $MSW_STUB_INTAKE says: 0 (the default)
+# eligible, 1 the refusal, `unnamed` exit 1 without one, anything else that failure;
 # new-packages ARGS...: nothing; ship ARGS...: logs `ship`; landing-facts fetch|assemble ARGS...: logs
 # it, and assemble writes $MSW_STUB_FACTS (else facts holding one running check, so landing-pre.sh
 # waits with exit 3); landing-floor ARGS...: logs `landing-floor`;
@@ -1591,6 +1670,16 @@ msw_tool() {
         msw_stub_log "ancestor-decisions $2"
         return
     fi
+    if [ "${1:-}" = intake-trust ]; then
+        msw_stub_log "$*"
+        case "${MSW_STUB_INTAKE:-0}" in
+        0) echo "#$3 is eligible: label \"mintswarm\" set by owner" ;;
+        1) printf 'refused: issue-not-eligible\n#%s: set by ann, who is not trusted\n' "$3" >&2 ;;
+        unnamed) echo "killed" >&2; return 1 ;;
+        *) echo "intake-trust: the bee's config: missing" >&2 ;;
+        esac
+        return "${MSW_STUB_INTAKE:-0}"
+    fi
     if [ "${1:-}" = new-packages ]; then return; fi
     if [ "${1:-}" = landing-floor ]; then
         msw_stub_log "landing-floor"
@@ -1614,6 +1703,14 @@ msw_tool() {
             return
         fi
         printf '%s\n' "$STUB_RELATED"
+        return
+    fi
+    if [ "${1:-}" = size ]; then
+        if [ -n "${MSW_STUB_REAL:-}" ]; then
+            "$MSW_STUB_REAL" tool "$@"
+            return
+        fi
+        printf 'size: M\nsize raised from XS to M by planned lines\n'
         return
     fi
     if [ "${1:-}" = save-output ]; then
@@ -1681,6 +1778,8 @@ msw_gh() {
     *reviewDecision*) echo "APPROVED CLEAN draft=false" ;;
     *"--json isDraft "*) if [ -f "$MSW_STUB/draft" ]; then cat "$MSW_STUB/draft"; else echo true; fi ;;
     *"--json reviews"*) echo 2026-12-03T12:00:00Z ;;
+    "issue view "*) printf '# An issue\n\n- **Issue:** #%s\n' "$3" ;;
+    *"/parent --jq .number") return 1 ;;
     "pr list"*) echo 5 ;;
     "pr ready"*) msw_stub_log "ready $3" ;;
     *"/artifacts?"*) cat "$MSW_STUB/artifacts" 2>/dev/null || true ;;
@@ -1723,7 +1822,7 @@ STUB_LANDING = json.dumps(
     {
         "layers": {
             "floor": {"status": "usable", "rules": [{"rule": "footprint", "result": "clean", "reasons": []}]},
-            "judgement": {"band": "likely-safe", "confidence": 88},
+            "judgement": {"band": "likely-safe", "confidence": 88, "reasons": ["One reason."], "doubts": []},
         }
     }
 )
@@ -1731,7 +1830,7 @@ STUBS += f"STUB_LANDING='{STUB_LANDING}'\n"
 # The landing facts the stubbed assembly writes by default: one check that still runs.
 STUB_FACTS = '{"checks": [{"name": "ci", "conclusion": null, "source": "check-run", "app": "ci"}]}'
 STUBS += f"STUB_FACTS='{STUB_FACTS}'\n"
-# The record tool approval-record prints, as the plane's and the tool's tests pin it.
+# An approval record as the plane posts it and tool approval-record prints it.
 RECORD = ROOT / "crates" / "rules" / "tests" / "fixtures" / "approval-record" / "record.md"
 STUBS += f"STUB_RECORD='{RECORD}'\n"
 FAKE_GITHUB = {
@@ -1751,6 +1850,9 @@ FAKE_GITHUB = {
 
 
 CHECK_TEMPLATES = ROOT / ".mintswarm" / "pipelines" / "templates" / "checks"
+PACKAGE_TEMPLATES = CHECK_TEMPLATES.parent / "packages"
+# A plan package rendered once over plan.example.json, which the rules crate's readers are tested on.
+PACKAGE = ROOT / "crates" / "rules" / "tests" / "fixtures" / "packages" / "plan.md"
 
 
 def stubbed(tmp: Path) -> tuple:
@@ -1767,7 +1869,8 @@ def stubbed(tmp: Path) -> tuple:
     plan_floor.parent.mkdir(parents=True)
     shutil.copy(ROOT / ".mintswarm/dogfood/plan-approval/floor.py", plan_floor)
     shutil.copy(ROOT / ".mintswarm/dogfood/errors.py", repo / ".mintswarm/dogfood/errors.py")
-    shutil.copytree(CHECK_TEMPLATES, repo / ".mintswarm" / "pipelines" / "templates" / "checks")
+    for templates in (CHECK_TEMPLATES, PACKAGE_TEMPLATES):
+        shutil.copytree(templates, repo / ".mintswarm" / "pipelines" / "templates" / templates.name)
     job = repo / ".mintswarm" / "worktrees" / "mintswarm-1-x" / ".mintswarm" / "job"
     (job / "inputs").mkdir(parents=True)
     (job / "outputs").mkdir()
@@ -1788,6 +1891,7 @@ def stub_run(script: str, stub: Path, tmp: Path, **env: str) -> tuple:
     (stub / "comments.md").write_text("")
     (stub / "checks.jsonl").write_text("")
     (stub / "sessions.jsonl").write_text("")
+    (stub / "packages.jsonl").write_text("")
     done = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True,
                           env={**HERMETIC, "MSW_STUB": str(stub), **REAL, **env})  # fmt: skip
     return done, log.read_text()
@@ -1798,6 +1902,34 @@ def finished(log: str) -> bool:
     plane sets `done` when the issue closes."""
     lines = log.splitlines()
     return bool(lines) and lines[-1].startswith("pipeline-state 1 Done") and "state 1 done" not in lines
+
+
+def bound_package(stub: Path) -> dict:
+    """The data the last stub_run bound to a package template."""
+    return json.loads((stub / "packages.jsonl").read_text().splitlines()[-1])
+
+
+# The doubts of the stubbed decision and landing records.
+DOUBTS = tuple(
+    {"statement": f"Doubt {n} stands.", "consequence": f"Harm {n}.", "resolution": f"Cure {n}."} for n in (1, 2)
+)
+
+
+def pr_package(directory: Path, repo: Path, job: Path, **data) -> tuple:
+    """A valid PR data file, `data` beside or over its keys, and the job base and work branch of a
+    stubbed copy moved to a commit whose config, the one the case has, names both modes: the file's
+    path and the commit."""
+    valid = {"change": ["It changes a thing."], "links": {"review": "https://example.invalid/review"}}
+    path = write(directory, "package.json", valid | data)
+    config = repo / ".mintswarm" / "config.yaml"
+    if not config.exists():
+        config.write_text("{}\n")
+    modes = '.pipeline.plan.approval.mode = "judged" | .pipeline.landing.mode = "shadow"'
+    subprocess.run(["yq", "-i", modes, str(config)], check=True)
+    base = commit(repo, "modes", ".mintswarm/config.yaml")
+    git(repo, "update-ref", "refs/remotes/origin/feat/1-x", base)
+    write(job / "inputs", "vcs.json", {"base": base})
+    return path, base
 
 
 def facts(stub: Path) -> list:
@@ -1938,6 +2070,51 @@ def test_review_job(tmp: Path):
         check(f"new-job --review {args} fails with exit 2",
               done.returncode == 2 and refused(done) is None and log == "",
               f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+
+
+def test_new_job_trust(tmp: Path):
+    """new-job checks the issue's intake trust before it creates anything; --refresh does not."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-new-job" / "new-job.sh"
+    base = git(repo, "rev-parse", "origin/feat/1-x").strip()
+    worktree = repo / ".mintswarm" / "worktrees" / "mintswarm-1-y"
+    asked = f"intake-trust --issue 1 --base {base} --repo example/repo\n"
+
+    def nothing_created() -> bool:
+        branches = git(repo, "branch", "--list", "mintswarm/*").strip()
+        return not worktree.exists() and not branches and not list(repo.rglob("holder.json"))
+
+    for name, env, code, refusal, log_ in (
+        ("refuses an issue that is not eligible", {"MSW_STUB_INTAKE": "1"}, 1, "issue-not-eligible", asked),
+        ("fails on a check without an answer", {"MSW_STUB_INTAKE": "2"}, 2, None, asked),
+        ("fails on an exit 1 that names no refusal", {"MSW_STUB_INTAKE": "unnamed"}, 2, None, asked),
+        ("fails when the token cannot be minted", {"MSW_STUB_MINT_FAIL": "1"}, 2, None, ""),
+    ):
+        done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s", **env)
+        ok = done.returncode == code and refused(done) == refusal and log == log_ and nothing_created()
+        check(f"new-job {name} and creates nothing", ok,
+              f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+        if refusal:
+            check("new-job relays why the issue is not eligible", "set by ann, who is not trusted" in done.stderr,
+                  done.stderr.strip()[:300])  # fmt: skip
+
+    (job / "inputs" / "issue.md").write_text("# x\n\n- **Kind:** implementation\n")
+    done, log = stub_run(f'bash "{script}" --refresh 1 x', stub, tmp, MSW_STUB_INTAKE="1")
+    check("new-job --refresh does not check the intake trust", done.returncode == 0 and "intake-trust" not in log,
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+
+    done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s")
+    ok = done.returncode == 0 and log.startswith(asked) and "publish-state 1\nstate 1 analysing\n" in log
+    ok = ok and worktree.is_dir() and git(worktree, "rev-parse", "HEAD").strip() == base
+    ok = ok and git(worktree, "symbolic-ref", "--short", "HEAD").strip() == "mintswarm/1-y"
+    ok = ok and json.loads((worktree / ".mintswarm" / "job" / "inputs" / "vcs.json").read_text())["base"] == base
+    ok = ok and (worktree / ".mintswarm" / "job" / "holder.json").is_file()
+    check("new-job starts the job of an eligible issue", ok,
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp)
+    check("new-job refuses job-exists before it checks the intake trust",
+          done.returncode == 1 and refused(done) == "job-exists" and log == "",
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
 def test_finish_review_jobs(tmp: Path):
@@ -2135,12 +2312,94 @@ def keeper_record(stub: Path, body: str, login: str = "keeper", issue: int = 1) 
     return url
 
 
+DECIDED_OPEN = "<!-- mintswarm: decided "
+
+
+def decided_line(ruling: str, approver: str, policy=None) -> str:
+    """The stable line of a record, with POLICY null for a person's decision."""
+    data = {"ruling": ruling, "by": approver, "at": "2026-12-08T10:00:00Z", "policy": policy}
+    return f"{DECIDED_OPEN}{json.dumps(data, separators=(',', ':'))} -->"
+
+
 def decision_body(kind: str, ruling: str, answer, approver: str = "owner") -> str:
     """A keeper decision record as the plane renders it, with an answer marker when ANSWER is set."""
     marker = f"<!-- mintswarm: {kind} {ruling} -->\n<!-- mintswarm: steer -->\n"
     marker += f"<!-- mintswarm: answer {answer} -->\n" if answer else ""
+    marker += decided_line(ruling, approver) + "\n"
     body = f"{marker}\n**{kind.capitalize()} {ruling}** by `{approver}` at `2026-12-08T10:00:00Z`.\n\n"
     return body + f"- Package: https://example.invalid/p\n- {kind.capitalize()} sha256: {'c' * 64}\n\nNote: none.\n"
+
+
+def with_line(body: str, line: str = None) -> str:
+    """BODY with LINE in place of its stable line; without LINE, as posted before records carried one."""
+    lines = body.split("\n")
+    at = next(i for i, text in enumerate(lines) if text.startswith(DECIDED_OPEN))
+    lines[at : at + 1] = [] if line is None else [line]
+    return "\n".join(lines)
+
+
+def reworded(body: str) -> str:
+    """BODY with its ruling sentence replaced by one no reader knows."""
+    lines = body.split("\n")
+    at = next(i for i, text in enumerate(lines) if text.startswith("**"))
+    lines[at] = "Someone settled this; see below."
+    return "\n".join(lines)
+
+
+# Lines that open as the stable line of an approval and do not read. The rules crate's
+# tests/decision.rs runs the same lines through the Rust reader (BAD_LINES).
+BAD_DECIDED_LINES = (
+    # Broken JSON, an array, and no closing.
+    '<!-- mintswarm: decided {"ruling":"approved","by":"zmij" -->',
+    '<!-- mintswarm: decided ["approved","zmij","2026-11-26T10:00:00Z",null] -->',
+    '<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null}',
+    # `by` missing and empty, `at` a number, and `ruling` missing.
+    '<!-- mintswarm: decided {"ruling":"approved","at":"2026-11-26T10:00:00Z","policy":null} -->',
+    '<!-- mintswarm: decided {"ruling":"approved","by":"","at":"2026-11-26T10:00:00Z","policy":null} -->',
+    '<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":20261126,"policy":null} -->',
+    '<!-- mintswarm: decided {"by":"zmij","at":"2026-11-26T10:00:00Z","policy":null} -->',
+    # `policy` missing, empty, a number and false.
+    '<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z"} -->',
+    '<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":""} -->',
+    '<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":80} -->',
+    '<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":false} -->',
+    # Another ruling than the marker's.
+    '<!-- mintswarm: decided {"ruling":"rejected","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null} -->',
+    # Another key: a plain one, and values the JSON parsers do not agree on.
+    r'<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null,"note":"x"} -->',
+    r'<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null,"note":NaN} -->',
+    r'<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null,"note":1e999} -->',
+    r'<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-11-26T10:00:00Z","policy":null,"note":"\ud800"} -->',
+)
+
+# Two records posted before records carried the stable line, as the tracker holds them: the plan
+# approval https://github.com/mintswarm/mintswarm/issues/2039#issuecomment-7869599127 and the
+# judged decomposition https://github.com/mintswarm/mintswarm/issues/646#issuecomment-7601715620.
+STORED_PLAN = """<!-- mintswarm: plan approved -->
+<!-- mintswarm: steer -->
+<!-- mintswarm: answer 7869597200 -->
+
+**Plan approved** by `zmij` at `2026-12-19T15:23:36Z`.
+
+- Package: https://github.com/mintswarm/mintswarm/issues/2039#issuecomment-7868224160
+- Plan sha256: 30ebd5413aa53735e6e2fd7d5f3a53b080d815b81bb1f6fcb73f60aa9f42594e
+<!-- mintswarm: bindings
+plan 30ebd5413aa53735e6e2fd7d5f3a53b080d815b81bb1f6fcb73f60aa9f42594e 7
+analysis 5c7dd461d0dffc09898c6f5c845dd8fbfce4b2f7c908c9ae2a99aaefdfac19eb 2
+decision 9616226d39766c266df0469bb2fea242ba6dc10e8637e2dd21221e646c1dfe4a 10
+-->
+
+Note: none.
+"""
+STORED_JUDGED = """<!-- mintswarm: decomposition approved -->
+<!-- mintswarm: steer -->
+**Decomposition approved** by `mintswarm-dev-keeper[bot]` at `2026-12-10T21:52:52Z` under the maintainer's standing judged-80 policy.
+
+- Package: https://github.com/mintswarm/mintswarm/issues/646#issuecomment-7601714587
+- Decomposition sha256: f11bb1e6a06ced86b0b9973a1d6f3c24a8a3690b8eb4246c4b4d844453db7008
+
+> Judged: Likely safe · 85, floor clean ([assessment](https://github.com/mintswarm/mintswarm/issues/646/artifacts/5)).
+"""
 
 
 def decision_fact(kind: str, stage: str, url: str, package: str, at: str, actor: str, verdict: str) -> list:
@@ -2175,6 +2434,22 @@ def test_record_approval(tmp: Path):
          decision_fact("design", "design", "https://example.invalid/issues/1#issuecomment-73",
                        "https://example.invalid/p", "2026-12-08T09:59:00Z", "owner", "approved"),
          []),
+        ("a reworded plan approval records the person its stable line names",
+         reworded(decision_body("plan", "approved", 71)),
+         decision_fact("plan", "plan", command, "https://example.invalid/p", "2026-12-08T09:59:00Z", "owner",
+                       "approved"),
+         ["pipeline-state 1 Implementing", "state 1 implementing"]),
+        ("a reworded plan rejection, with CRLF line ends, records the rejected decision",
+         reworded(decision_body("plan", "rejected", 72)).replace("\n", "\r\n"),
+         decision_fact("plan", "plan", "https://example.invalid/issues/1#issuecomment-72", "https://example.invalid/p",
+                       "2026-12-08T09:59:00Z", "owner", "rejected"),
+         []),
+        ("a stored plan approval without the stable line records its decision",
+         STORED_PLAN,
+         decision_fact("plan", "plan", "https://example.invalid/issues/1#issuecomment-7869597200",
+                       "https://github.com/mintswarm/mintswarm/issues/2039#issuecomment-7868224160",
+                       "2026-12-08T09:59:00Z", "zmij", "approved"),
+         ["pipeline-state 1 Implementing", "state 1 implementing"]),
     ):  # fmt: skip
         url = keeper_record(stub, body)
         done, log = stub_run(f'bash "{script}" 1 x "{url}"', stub, tmp)
@@ -2188,22 +2463,37 @@ def test_record_approval(tmp: Path):
         ("a keeper comment with no decision marker", "<!-- mintswarm: merge ready -->\n\nHead: `x`\n", "keeper", 1),
         ("a decision marker without the steer line",
          decision_body("plan", "approved", 71).replace("<!-- mintswarm: steer -->\n", ""), "keeper", 1),
-        ("a marker whose ruling line disagrees",
-         decision_body("plan", "approved", 71).replace("**Plan approved**", "**Plan rejected**"), "keeper", 1),
+        ("a marker whose ruling line disagrees, without a stable line",
+         with_line(decision_body("plan", "approved", 71)).replace("**Plan approved**", "**Plan rejected**"),
+         "keeper", 1),
+        ("a record without its package line",
+         decision_body("plan", "approved", 71).replace("- Package: ", "- Packed: "), "keeper", 1),
+        *((f"the bad stable line {line[len(DECIDED_OPEN):]!r} above a valid sentence",
+           with_line(decision_body("plan", "approved", answer), line), "keeper", 1)
+          for line in BAD_DECIDED_LINES for answer in (None, 71)),
+        ("a lone surrogate in the stable line's approver",
+         with_line(decision_body("plan", "approved", 71), decided_line("approved", "\ud800")), "keeper", 1),
+        *((f"the policy {policy} with a {ruling} ruling above a valid sentence",
+           with_line(decision_body("plan", ruling, 71), decided_line(ruling, "keeper", policy)), "keeper", 1)
+          for policy, ruling in (("judged-80", "rejected"), ("another", "approved"), ("another", "rejected"))),
     ):  # fmt: skip
         url = keeper_record(stub, body, login, issue)
         done, log = stub_run(f'bash "{script}" 1 x "{url}"', stub, tmp)
         ok = done.returncode == 1 and refused(done) == "not-a-record" and facts(stub) == [] and log == ""
         check(f"record-approval refuses not-a-record for {name}", ok,
               f"exit {done.returncode}, refused {refused(done)}, log {log[-200:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
-    for kind in ("plan", "decomposition"):
-        body = decision_body(kind, "approved", None, "keeper").replace(
-            "at `2026-12-08T10:00:00Z`.", "at `2026-12-08T10:00:00Z` under the maintainer's standing judged-80 policy."
+    judged = {
+        f"reworded judged-80 {kind}": reworded(
+            with_line(decision_body(kind, "approved", None, "keeper"), decided_line("approved", "keeper", "judged-80"))
         )
+        for kind in ("plan", "decomposition")
+    }
+    judged["stored judged-80 decomposition"] = STORED_JUDGED
+    for name, body in judged.items():
         url = keeper_record(stub, body)
         done, log = stub_run(f'bash "{script}" 1 x "{url}"', stub, tmp)
         ok = done.returncode == 0 and done.stdout.startswith("skipped: ") and facts(stub) == [] and log == ""
-        check(f"record-approval skips the judged-80 {kind} record a judged skill posted, recording nothing", ok,
+        check(f"record-approval skips the {name} record a judged skill posted, recording nothing", ok,
               f"exit {done.returncode}, {done.stdout.strip()[:200]!r}, log {log[-200:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
     done, log = stub_run(f'bash "{script}" 1 x likely-safe', stub, tmp)
     check("record-approval fails with exit 2 on an argument that is no comment URL",
@@ -2211,29 +2501,96 @@ def test_record_approval(tmp: Path):
           f"exit {done.returncode}, {done.stderr.strip()[:200]}")  # fmt: skip
 
 
+def test_decided_line(tmp: Path):
+    """msw_decided_line writes the line the fixture record holds, and needs all four arguments."""
+    common = repository(tmp / "decided") / ".claude" / "skills" / "msw-new-job" / "common.sh"
+
+    def line(*args: str) -> subprocess.CompletedProcess:
+        script = f'set -euo pipefail; source "{common}"; msw_decided_line "$@"'
+        return subprocess.run(["bash", "-c", script, "line", *args], cwd=tmp, capture_output=True, text=True,
+                              env=HERMETIC)  # fmt: skip
+
+    done = line("approved", "maintainer", "2026-12-08T10:00:00Z", "null")
+    want = next(text for text in RECORD.read_text().splitlines() if text.startswith(DECIDED_OPEN))
+    check("msw_decided_line writes the line of the record tool approval-record prints",
+          done.returncode == 0 and done.stdout == f"{want}\n", f"{done.stdout!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+    done = line("approved", "keeper", "2026-12-08T10:00:00Z", "judged-80")
+    check("msw_decided_line writes a policy as a string",
+          done.stdout == decided_line("approved", "keeper", "judged-80") + "\n", repr(done.stdout))  # fmt: skip
+    for name, args in (
+        ("without a policy", ("approved", "keeper", "2026-12-08T10:00:00Z")),
+        ("with an empty policy", ("approved", "keeper", "2026-12-08T10:00:00Z", "")),
+        ("with an empty approver", ("approved", "", "2026-12-08T10:00:00Z", "null")),
+    ):
+        done = line(*args)
+        check(f"msw_decided_line fails {name}", done.returncode == 2 and done.stdout == "", f"exit {done.returncode}")
+    hostile = '@x --> <!-- "q" \\ `y`'
+    done = line("approved", hostile, "2026-12-08T10:00:00Z", "null")
+    text = done.stdout.strip()
+    inner = text[len(DECIDED_OPEN) : -len(" -->")]
+    ok = done.returncode == 0 and text.startswith(DECIDED_OPEN) and not set("<>@") & set(inner)
+    check("msw_decided_line escapes <, > and @, and the value reads back",
+          ok and json.loads(inner)["by"] == hostile, repr(done.stdout))  # fmt: skip
+
+
+def posted_judged(log: str) -> bool:
+    """Whether the approval record in a stub log holds, right after its steer line, the stable line
+    of the keeper's judged-80 approval. The sentence under it is not read."""
+    lines = log.splitlines()
+    at = next((i for i, line in enumerate(lines) if line.endswith(" approved -->")), None)
+    if at is None or lines[at + 1] != "<!-- mintswarm: steer -->" or not lines[at + 2].startswith(DECIDED_OPEN):
+        return False
+    data = json.loads(lines[at + 2][len(DECIDED_OPEN) : -len(" -->")])
+    timed = re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", data.pop("at"))
+    return bool(timed) and data == {"ruling": "approved", "by": "keeper", "policy": "judged-80"}
+
+
 def test_landing_pre_reads_the_record(tmp: Path):
-    """landing-pre.sh's own filter, run on the fixture record as the keeper posts it, captures its
-    approver and time; the same record by another login, or a comment that is no record, is not read."""
+    """landing-pre.sh's own filter, run on keeper records, captures the approver and the record's
+    time, and no approver from a bad stable line; a record by another login, or a comment that is no
+    record, is not read."""
     script = (SKILLS / "msw-landing-pre" / "landing-pre.sh").read_text().splitlines()
-    start = next(i for i, line in enumerate(script) if line.startswith('approval="$(msw_gh api'))
-    statement = "\n".join(script[start : start + 2])
-    record = RECORD.read_text()
-    comments = [
-        {"user": {"login": "keeper"}, "created_at": "2026-12-08T10:00:01Z", "body": record},
-        {"user": {"login": "bee"}, "created_at": "2026-12-08T10:00:02Z", "body": record},
-        {"user": {"login": "keeper"}, "created_at": "2026-12-08T10:00:03Z", "body": "Approved, said someone."},
-    ]
-    write(tmp, "landing-comments.json", comments)
+    start = next(i for i, line in enumerate(script) if line.startswith("approver_jq='"))
+    call = next(i for i, line in enumerate(script) if line.startswith('approval="$(msw_gh api'))
+    statement = "\n".join(script[start : call + 2])
     run = (
         'msw_gh() { local expr=""; while [ "$#" -gt 0 ]; do [ "$1" != --jq ] || expr="$2"; shift; done;'
         ' jq -r "$expr" "$COMMENTS"; }\n'
         f"keeper=keeper issue=1\n{statement}\nprintf '%s\\n' \"$approval\""
     )
-    done = subprocess.run(["bash", "-c", run], capture_output=True, text=True,
-                          env={**HERMETIC, "COMMENTS": str(tmp / "landing-comments.json")})  # fmt: skip
-    check("landing-pre.sh reads the approver and time of the record tool approval-record prints",
-          done.returncode == 0 and done.stdout == "2026-12-08T10:00:01Z\tmaintainer\n",
-          f"exit {done.returncode}, {done.stdout!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+    record = RECORD.read_text()
+    placed = with_line(decision_body("plan", "approved", 71), decided_line("approved", "someone"))
+    huge = placed.replace("answer 71 ", f"answer {'9' * 23} ")
+    judged = with_line(
+        decision_body("plan", "approved", None, "keeper"), decided_line("approved", "keeper", "judged-80")
+    )
+    noted = with_line(decision_body("plan", "approved", 71)) + decided_line("approved", "someone") + "\n"
+    for name, body, approver in (
+        ("the approver and time of the record tool approval-record prints", record, "maintainer"),
+        ("the approver of a reworded record", reworded(record), "maintainer"),
+        ("the approver of a reworded record with CRLF line ends", reworded(record).replace("\n", "\r\n"), "maintainer"),
+        ("the keeper from a reworded judged record", reworded(judged), "keeper"),
+        ("the approver of a stored record without the stable line", STORED_PLAN, "zmij"),
+        ("the sentence's approver when the line stands only in a note", noted, "owner"),
+        ("the sentence's approver under an answer marker of 0", placed.replace("answer 71 ", "answer 0 "), "owner"),
+        ("the line under an answer marker longer than 64 bits", huge, "someone"),
+        *((f"the line after {space!r}", placed.replace(DECIDED_OPEN, space + DECIDED_OPEN), "someone")
+          for space in ("\u00a0", "\u0085", "\x1c")),
+        *((f"no approver from the bad stable line {line[len(DECIDED_OPEN):]!r}",
+           with_line(decision_body("plan", "approved", answer), line), "")
+          for line in BAD_DECIDED_LINES for answer in (None, 71)),
+    ):  # fmt: skip
+        comments = [
+            {"user": {"login": "keeper"}, "created_at": "2026-12-08T10:00:01Z", "body": body},
+            {"user": {"login": "bee"}, "created_at": "2026-12-08T10:00:02Z", "body": body},
+            {"user": {"login": "keeper"}, "created_at": "2026-12-08T10:00:03Z", "body": "Approved, said someone."},
+        ]
+        write(tmp, "landing-comments.json", comments)
+        done = subprocess.run(["bash", "-c", run], capture_output=True, text=True,
+                              env={**HERMETIC, "COMMENTS": str(tmp / "landing-comments.json")})  # fmt: skip
+        check(f"landing-pre.sh reads {name}",
+              done.returncode == 0 and done.stdout == f"2026-12-08T10:00:01Z\t{approver}\n",
+              f"exit {done.returncode}, {done.stdout!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
 def test_landing_pre_waits(tmp: Path):
@@ -2311,7 +2668,7 @@ def commit(repo: Path, message: str, *paths: str) -> str:
 
 def landing_config(repo: Path) -> str:
     """Commits a landing policy to the work branch of a stubbed copy: its commit."""
-    policy = "waived_floor_rules: [require-human-paths]\n    waived_hard_triggers: [credentials]\n"
+    policy = "waived_hard_triggers: [credentials, not-revertible, weakens-safeguard]\n"
     policy += '    protected_paths: ["AGENTS.md", ".claude/skills/**"]\n'
     (repo / ".mintswarm" / "config.yaml").write_text(f"pipeline:\n  landing:\n    {policy}")
     head = commit(repo, "config", ".mintswarm/config.yaml")
@@ -2475,25 +2832,37 @@ def test_pr_ready(tmp: Path):
     want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval", "--stage", "landing"]
     want += ["--stage", "review", "--stage", "address", "--url", "https://example.invalid/comment"]
     want += ["--time", "2026-12-03T10:00:00Z"]
-    request = f"server request-review --repo example/repo 5 --base {BASE}\n"
-    assign = f"as-keeper assign-approvers.py assign 5 pr --base {BASE} --branch mintswarm/1-x\n"
+    settle = "server tool settle-threads 5 --repo example/repo --issue 1 --address-artefact 11 --review-artefact 12\n"
     for case, env in (
         ("done", {}),
         ("partial", {"MSW_STUB_REVIEW": "3"}),
         ("partial-fact", {"MSW_STUB_REVIEW": "3", "MSW_STUB_FACT_FAIL": "1"}),
         ("failed", {"MSW_STUB_REVIEW": "1"}),
+        ("open-threads", {"MSW_STUB_THREADS": "3"}),
+        ("threads-failed", {"MSW_STUB_THREADS": "1"}),
     ):
         sub = tmp / f"pr-ready-{case}"
         sub.mkdir()
-        repo, _, stub = stubbed(sub)
+        repo, job, stub = stubbed(sub)
+        for kind, number in (("address", 11), ("review", 12)):
+            (job / f"{kind}-bindings").write_text(f"{kind} {STUB_SHA} {number} https://example.invalid/{kind}\n")
         script = repo / ".claude" / "skills" / "msw-pr-ready" / "pr-ready.sh"
-        package = write(sub, "package.md", "## Approval package\n")
+        package, base = pr_package(sub, repo, job)
+        request = f"server request-review --repo example/repo 5 --base {base}\n"
+        assign = f"as-keeper assign-approvers.py assign 5 pr --base {base} --branch mintswarm/1-x\n"
         done, log = stub_run(f'bash "{script}" 1 x "{package}"', stub, sub, **env)
         calls = facts(stub)
-        started = log.startswith("comment 5\nready 5\n" + request)
-        if case == "done":
+        started = log.startswith(settle + "comment 5\nready 5\n" + request)
+        if case in ("open-threads", "threads-failed"):
+            code, refusal = (1, "open-threads") if case == "open-threads" else (2, None)
+            ok = done.returncode == code and refused(done) == refusal and log == settle and calls == []
+            ok = ok and (stub / "comments.md").read_text() == "" and not posts(stub)
+            name = f"pr-ready posts, marks, writes and records nothing on {case}"
+        elif case == "done":
             ok = done.returncode == 0 and calls == [want] and started and log.endswith("state 1 awaiting merge\n")
-            ok = ok and assign in log
+            ok = ok and assign in log and (stub / "comments.md").read_text() == "## title of pr.md\n"
+            bound = bound_package(stub)
+            ok = ok and bound["landing"] is None and (bound["plan_mode"], bound["landing_mode"]) == ("judged", "shadow")
             name = "pr-ready requests review and assigns the code owners as the keeper, then records the request"
         elif case == "failed":
             ok = done.returncode == 2 and refused(done) is None and started and assign not in log and calls == []
@@ -2773,9 +3142,9 @@ def test_real_facts(tmp: Path):
     """The real binary writes the request of pr-ready.sh and the decision of land.sh, then a placeholder."""
     journal = tmp / "journal"
     seed(journal, "landing", "landing")
-    repo, _, stub = stubbed(tmp / "landing")
+    repo, job, stub = stubbed(tmp / "landing")
     merge_ready(stub)
-    package = write(tmp, "package.md", "## Approval package\n")
+    package, _ = pr_package(tmp, repo, job)
     ready, _ = stub_run(f'bash "{repo}/.claude/skills/msw-pr-ready/pr-ready.sh" 1 x "{package}"', stub, tmp,
                         MINTSWARM_JOURNAL=str(journal))  # fmt: skip
     landed, _ = stub_run(f'bash "{repo}/.claude/skills/msw-land/land.sh" 5', stub, tmp, MINTSWARM_JOURNAL=str(journal))
@@ -2850,6 +3219,10 @@ def plan_job(tmp: Path) -> tuple:
     """A stubbed copy with the plan-record stand-in, a plan, an analysis and an assessment for #1 x."""
     repo, job, stub = stubbed(tmp)
     (repo / ".claude" / "skills" / "msw-plan-package" / "plan-record.sh").write_text(PLAN_RECORD)
+    # package.py reads the glossary and the screen record with the plan decision's own readers.
+    shutil.copy(
+        ROOT / ".mintswarm/dogfood/plan-approval/decision.py", repo / ".mintswarm/dogfood/plan-approval/decision.py"
+    )
     # The job base holds the live config, whose protected globs the plan scripts read.
     shutil.copy(ROOT / ".mintswarm" / "config.yaml", repo / ".mintswarm" / "config.yaml")
     base = commit(repo, "config", ".mintswarm/config.yaml")
@@ -2866,8 +3239,9 @@ def plan_job(tmp: Path) -> tuple:
         "mode": "judged",
         "decision": "human",
         "subject": {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": base}},
-        "layers": {"floor": floor("require-human-paths"), "judgement": plan_judgement(92)},
+        "layers": {"floor": floor(), "judgement": plan_judgement(92)},
     }
+    rec["layers"]["judgement"] |= {"band": "likely-safe", "reasons": ["One reason."], "doubts": list(DOUBTS)}
     write(stub, "decision.json", rec)
     write(job / "outputs", "floor-run1.json", floor())
     write(stub, "comments.json", [[]])
@@ -2876,32 +3250,664 @@ def plan_job(tmp: Path) -> tuple:
 
 
 def test_plan_package_facts(tmp: Path):
-    repo, _, stub, assessment = plan_job(tmp)
-    note = write(tmp, "note.md", "- **Size:** S.\n")
+    repo, job, stub, assessment = plan_job(tmp)
+    rows = related_rows(("#3", "overlaps"))
+    (job / "inputs" / "artefacts" / "plan.md").write_text(plan_text(related=rows))
     script = repo / ".claude" / "skills" / "msw-plan-package" / "plan-package.sh"
-    done, log = stub_run(f'bash "{script}" 1 x "{assessment}" "{note}"', stub, tmp, MSW_RUST_BIN=show_binary(tmp))
-    want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", "plan_approval", "--stage", "plan"]
-    want += ["--url", "https://example.invalid/comment", "--time", "2026-12-03T10:00:00Z"]
-    ok = done.returncode == 0 and facts(stub) == [want] and log.endswith("state 1 awaiting approval\n")
-    tip = git(repo, "rev-parse", "refs/remotes/origin/feat/1-x").strip()
-    ok = ok and f"server assign --repo example/repo --base {tip} 1 plan\n" in log
-    check("plan-package assigns the owner as the keeper, then records the plan request at the package's created_at", ok,
-          f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
-    package = (stub / "comments.md").read_text()
-    check("plan-package's package lists the related rows after its list items", f").\n\n{STUB_RELATED}\n" in package,
-          package[-400:])  # fmt: skip
-    commands = "<details><summary>Commands</summary>\n\nplan commands\n\n</details>\n"
-    check("plan-package's package ends with the Commands section of mintswarm-server approvals commands plan",
-          package.endswith(f"{STUB_RELATED}\n\n{commands}") and "server approvals commands plan\n" in log,
-          package[-400:])  # fmt: skip
-    head = package_head("plan", ("plan", "analysis", "decision"))
-    check("plan-package's package binds the plan, the analysis and the decision from its third line",
-          package.startswith(head), package[:400])  # fmt: skip
+    note, empty = write(tmp, "note.md", "\n- **Size:** S.\n"), write(tmp, "empty.md", "")
+    for name, argument, remark in (("a remark", note, "- **Size:** S.\n\n"), ("an empty remark file", empty, ""), ("no remark file", "", "")):  # fmt: skip
+        done, log = stub_run(
+            f'bash "{script}" 1 x "{assessment}" "{argument}"', stub, tmp, MSW_RUST_BIN=show_binary(tmp)
+        )
+        want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", "plan_approval", "--stage", "plan"]
+        want += ["--url", "https://example.invalid/comment", "--time", "2026-12-03T10:00:00Z"]
+        ok = done.returncode == 0 and facts(stub) == [want] and log.endswith("state 1 awaiting approval\n")
+        tip = git(repo, "rev-parse", "refs/remotes/origin/feat/1-x").strip()
+        ok = ok and f"server assign --repo example/repo --base {tip} 1 plan\n" in log
+        check(f"plan-package with {name} assigns the owner as the keeper, then records the plan request at the package's created_at",
+              ok, f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+        mode = "- **Mode `judged`:** decision **human** ([decision](https://example.invalid/decision), [shadow record](https://example.invalid/shadow)).\n"
+        commands = "<details><summary>Commands</summary>\n\nplan commands\n\n</details>\n"
+        package = (stub / "comments.md").read_text()
+        head = package_head("plan", ("plan", "analysis", "decision"))
+        check(f"plan-package with {name} posts the binding list from the third line, the remark, the exact Mode line and the Commands last",
+              package == f"{head}title of plan.md\n\n{remark}{mode}\n{commands}" and "server approvals commands plan\n" in log,
+              package)  # fmt: skip
+        bound = bound_package(stub)
+        check(f"plan-package with {name} binds the related rows, the size and the records' URLs",
+              bound["related"] == [{"item": "#3", "relation": "overlaps", "evidence": "A case."}]
+              and bound["size"] == {"value": "M", "raised_from": "XS", "reasons": ["A generated case."]}
+              and bound["urls"]["assessment"] == "https://example.invalid/assessment"
+              and bound["remark"] == (remark.strip() or None), str(bound))  # fmt: skip
     record = (ROOT / ".claude" / "skills" / "msw-plan-package" / "plan-record.sh").read_text()
     decide = record[record.index("plan_decide() {") : record.index("plan_publish() {")]
     publish = 'ANALYSIS_BINDING="$(msw_publish "$issue" "$job/inputs/artefacts/analysis.result.json")"'
     check("plan_decide republishes the analysis before plan_publish posts any comment", publish in decide,
           decide[-400:])  # fmt: skip
+
+
+def unposted(stub: Path, log: str, state: str) -> bool:
+    """Whether the last stub_run settled no review thread, posted no comment, marked no PR ready, assigned nobody and set no
+    `awaiting` state."""
+    told = [line for line in log.splitlines() if line.startswith(("comment ", "ready ", "server assign", "server request-review", "server tool settle-threads"))]  # fmt: skip
+    told += [line for line in log.splitlines() if " assign " in line or line == f"state 1 {state}"]
+    return not told and (stub / "comments.md").read_text() == "" and facts(stub) == []
+
+
+def test_plan_package_refusals(tmp: Path):
+    """A package that does not render, or that the plane could not read, and a remark that would break
+    a fold stop plan-package.sh before it posts, assigns or sets a state."""
+    repo, _, stub, assessment = plan_job(tmp)
+    script = repo / ".claude" / "skills" / "msw-plan-package" / "plan-package.sh"
+    template = "pipelines/templates/packages/plan.md"
+
+    def stops(name: str, remark: str, cause: str, named: str, **env: str):
+        note = write(tmp, "note.md", remark)
+        done, log = stub_run(f'bash "{script}" 1 x "{assessment}" "{note}"', stub, tmp, MSW_RUST_BIN=show_binary(tmp), **env)  # fmt: skip
+        ok = done.returncode == 2 and (named or note) in done.stderr and cause in done.stderr
+        ok = ok and "plan-publish 1" in log.splitlines() and unposted(stub, log, "awaiting approval")
+        check(f"plan-package on {name} names {named or 'the remark'} and posts no package", ok, shown(done, log))
+        return done
+
+    done = stops("a failed render", "", "a stub fault", template, MSW_STUB_RENDER_FAIL="1")
+    check("plan-package on a failed render checks no package", "package.py:" not in done.stderr, done.stderr)
+    stops("a package without the Mode line", "", "no Mode line", template, MSW_STUB_NO_MODE="1")
+    stops("a remark with a second Mode line", "- **Mode `judged`:** x\n", "2 Mode lines", template)
+    stops("a remark with a binding list opener in a fence", "```\n  <!-- mintswarm: bindings -->\n```\n",
+          "a binding list opener on line", template)  # fmt: skip
+    stops("a remark with a closing details tag", "a\n</details>\n", "holds a <details> tag", None)
+    stops("a remark with an open code fence", "```\na\n", "a code fence that is not closed", None)
+    stops("a remark with an open pre block", "<pre>\nx\n", "holds HTML, at <pre", None)
+    stops("a remark with a comment closed on a later line", "<!-- a\n-->\n", "a comment <!--", None)
+    done, log = stub_run(f'bash "{script}" 1 x "{assessment}" "{tmp}/absent.md"', stub, tmp)
+    check("plan-package on a remark file that does not exist fails before it publishes anything",
+          done.returncode == 2 and "absent.md" in done.stderr and log == "", shown(done, log))  # fmt: skip
+
+
+def test_pr_package_refusals(tmp: Path):
+    """pr-ready.sh stops on a failed render and on a bad data file, before it settles a thread or
+    posts, marks or assigns anything; the modes it binds are the config's at the job base."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-pr-ready" / "pr-ready.sh"
+    package, _ = pr_package(tmp, repo, job)
+    valid = json.loads(Path(package).read_text())
+    links = valid["links"]
+    for name, data, cause in (
+        ("a failed render", {}, "pipelines/templates/packages/pr.md"),
+        ("an unknown key", {"title": "x"}, "unknown key title"),
+        ("links that are null", {"links": None}, "links is not an object"),
+        ("a wrong type", {"change": "x"}, "change is not a list"),
+        ("an empty change", {"change": []}, "change is empty"),
+        ("a link that is no https URL", {"links": {"review": "http://example.invalid"}}, "links.review is not an https:// URL"),
+        ("an unknown key of a link", {"links": links | {"others": [{"label": "a", "url": "https://b", "c": 1}]}}, "unknown key c"),
+        ("a text with a line break", {"decision": "a\nb"}, "decision holds a line break"),
+        ("a text with a closing details tag", {"change": ["a", "</details>"]}, "change[1] holds a <details> tag"),
+        ("a text with an open code fence", {"external_steps": ["```"]}, "external_steps[0] holds a code fence that is not closed"),
+        ("a text with an open comment", {"decision": "<!--"}, "decision holds a comment <!--"),
+    ):  # fmt: skip
+        write(tmp, "package.json", valid | data)
+        env = {"MSW_STUB_RENDER_FAIL": "1"} if not data else {}
+        done, log = stub_run(f'bash "{script}" 1 x "{package}"', stub, tmp, **env)
+        ok = done.returncode == 2 and cause in done.stderr and (not data or package in done.stderr)
+        check(f"pr-ready on {name} names it and posts nothing", ok and unposted(stub, log, "awaiting merge"),
+              shown(done, log))  # fmt: skip
+    write(tmp, "package.json", {"change": ["x"]})
+    done, log = stub_run(f'bash "{script}" 1 x "{package}"', stub, tmp)
+    check("pr-ready on a data file without links names the key",
+          done.returncode == 2 and "has no links" in done.stderr and unposted(stub, log, "awaiting merge"),
+          shown(done, log))  # fmt: skip
+
+
+SPACED = "\u200b"
+# Each form GitHub links in escaped text, and what `package.py` makes of it.
+LINKED_FORMS = {
+    "a mention": ("ask @owner now", f"ask @{SPACED}owner now"),
+    "a Markdown link": ("a [b](c) d", f"a [b]{SPACED}(c) d"),
+    "a reference link": ("a [b][c] d", f"a [b]{SPACED}[c] d"),
+    "a link definition": ("[b]: c", f"[b]{SPACED}: c"),
+    "a bare URL": ("see https://example.invalid/x", f"see https:{SPACED}//example.invalid/x"),
+    "a www address": ("see www.example.invalid", f"see www{SPACED}.example.invalid"),
+    "an issue reference": ("like #12 and o/r#3", f"like #{SPACED}12 and o/r#{SPACED}3"),
+    "a GH reference": ("like GH-12", f"like GH-{SPACED}12"),
+    "a GH reference with an escaped hyphen": ("like GH\\-12", f"like GH\\{SPACED}-12"),
+    "a URL with an escaped slash": ("see https:\\//a.invalid", f"see https:\\{SPACED}//a.invalid"),
+    "a link with an escaped bracket": ("a [b\\](c)", f"a [b\\{SPACED}]{SPACED}(c)"),
+    "a doubled backslash": ("a \\\\# b", f"a \\{SPACED}\\{SPACED}# b"),
+    "a backslash at the end": ("a \\", f"a \\{SPACED}"),
+    "a short commit": ("in abcdef1.", f"in a{SPACED}bcdef1."),
+    "a full commit": ("in " + "ab" * 20, f"in a{SPACED}b" + "ab" * 19),
+}
+
+
+class DataCase:
+    """A stubbed plan job whose package data `package.py plan` prints over a given plan."""
+
+    def __init__(self, tmp: Path):
+        self.tmp = tmp
+        self.repo, self.job, self.stub, _ = plan_job(tmp)
+        self.base = json.loads((self.job / "inputs" / "vcs.json").read_text())["base"]
+        shutil.copy(self.stub / "decision.json", self.job / "outputs" / "decision.json")
+        self.package = self.repo / ".claude" / "skills" / "msw-plan-package" / "package.py"
+
+    def run(self, body: str = "", **frontmatter) -> subprocess.CompletedProcess:
+        head = json.loads(plan_text().split("\n")[1]) | frontmatter
+        plan = self.job / "inputs" / "artefacts" / "plan.md"
+        plan.write_text(f"---\n{json.dumps(head)}\n---\n# Plan: x\n\nOne line.\n\n{body}")
+        values = {"urls": {}, "mode_line": "m", "commands": "c", "size": None, "remark": {"text": "", "file": ""}}
+        argv = [sys.executable, "-I", str(self.package), "plan", str(self.job), self.base, write(self.tmp, "v.json", values)]  # fmt: skip
+        return subprocess.run(argv, capture_output=True, text=True, env=dict(HERMETIC, MSW_RUST_BIN=show_binary(self.tmp)))  # fmt: skip
+
+    def data(self, body: str = "", **frontmatter) -> dict:
+        done = self.run(body, **frontmatter)
+        check("package.py plan gathers a case", done.returncode == 0, done.stderr[-300:])
+        return json.loads(done.stdout or "{}")
+
+
+def tldr_section(*bullets: str) -> str:
+    return "## TL;DR\n" + "".join(f"- {b}\n" for b in ("Changes: a.", "Approach: b.", *bullets)) + "\n## Approach\n"
+
+
+def test_package_data(tmp: Path):
+    """The facts `package.py plan` gathers, each key present whatever the records leave out."""
+    case = DataCase(tmp)
+    for name, bullet, want in (
+        ("a plain Maintainer bullet", "Maintainer: approval only.", "approval only."),
+        ("a bold Maintainer bullet", "**Maintainer:** choose a store.", "choose a store."),
+        ("no Maintainer bullet", "Left out: c.", None),
+    ):
+        data = case.data(tldr_section(bullet))
+        rest = ["Changes: a.", "Approach: b."] + (["Left out: c."] if want is None else [])
+        check(f"package data with {name}", (data["decision"], data["tldr"]) == (want, rest), str(data))
+    data = case.data(tldr_section("Maintainer: see https://example.invalid."))
+    for name, bullet in (
+        ("a tag between escaped backticks", "Maintainer: pick \\`<details>\\` now."),
+        ("a tag among unequal backtick runs", "Maintainer: pick `a`` <details> ``` now."),
+        ("a mention between escaped backticks", "Maintainer: ask \\`@owner\\` now."),
+        ("a tag after maths that holds a backtick", "Maintainer: pick $`$ <details>` now."),
+        ("a mention as an HTML entity", "Maintainer: ask &#64;owner now."),
+        ("an issue reference with an escaped hyphen", "Maintainer: see GH\\-1."),
+    ):
+        found = case.data(tldr_section(bullet))
+        check(
+            f"package data refuses a TL;DR with {name}", found["decision"] is None and found["tldr"] is None, str(found)
+        )
+    found = case.data(tldr_section("Maintainer: pick `<details>` or (`@owner`, `#1`)."))
+    check("package data keeps a TL;DR that names such forms in code spans",
+          found["decision"] == "pick `<details>` or (`@owner`, `#1`).", str(found))  # fmt: skip
+    check("package data with an unusable TL;DR holds neither its bullets nor its decision",
+          data["decision"] is None and data["tldr"] is None, str(data))  # fmt: skip
+
+    def question(kind: str, shape: str, recommendation, options=()) -> dict:
+        options = [{"id": i, "label": label, "consequence": f"{label} it is."} for i, label in options]
+        return {"id": "q1", "kind": kind, "question": "What?", "why": "So.", "shape": shape, "options": options,
+                "recommendation": recommendation}  # fmt: skip
+
+    stores = (("a", "One"), ("b", "Two"), ("c", "Three"))
+    for name, asked, want in (
+        ("one option", question("assumption", "one", {"choice": ["b"], "reason": "r"}, stores), "Two"),
+        ("several options", question("assumption", "several", {"choice": ["a", "c"], "reason": "r"}, stores), "One; Three"),
+        ("a bare yes or no", question("assumption", "yes_no", {"choice": ["no"], "reason": "r"}), "no"),
+        ("an open answer", question("recommended", "open", {"answer": "Ten.", "reason": "r"}), "Ten."),
+        ("no recommendation", question("must_decide", "one", None, stores), None),
+    ):  # fmt: skip
+        data = case.data(questions=[asked])
+        found, other = ("assumptions", "questions") if asked["kind"] == "assumption" else ("questions", "assumptions")
+        check(f"package data takes {name}", data[found][0]["taken"] == want and data[other] == [], str(data[found]))
+
+    entry = {"term": "Draft", "definition": "Unsent.", "kind": "domain", "aliases": ["note"]}
+    held = {"term": "author", "definition": "Old.", "kind": "project", "see": ["sender"]}
+    scrap = {"term": "scrap", "definition": "Gone.", "kind": "domain"}
+    (case.repo / ".mintswarm" / "glossary.yaml").write_text(json.dumps({"terms": [held, scrap]}))
+    case.base = commit(case.repo, "glossary", ".mintswarm/glossary.yaml")
+    new = {"term": "Author", "definition": "New, see #1.", "kind": "domain", "aliases": ["writer"]}
+    data = case.data(glossary={"terms": [entry, new], "remove": ["scrap", "lost"]})["glossary"]
+    check("package data groups the glossary changes against the glossary at the base", data == {
+        "status": "changes",
+        "adds": [{"term": "Draft", "kind": "domain", "definition": "Unsent."}],
+        "changes": [{"term": "Author", "kind": "domain", "definition": f"New, see #{SPACED}1.", "old_definition": "Old.",
+                     "old_kind": "project", "gains": [{"list": "aliases", "items": ["writer"]}],
+                     "loses": [{"list": "see", "items": ["sender"]}]}],
+        "removes": [{"term": "scrap", "definition": "Gone."}, {"term": "lost", "definition": None}],
+    }, str(data))  # fmt: skip
+    check("package data without glossary changes says none", case.data()["glossary"]["status"] == "none")
+    data = case.data(glossary={"terms": [{"term": "x"}], "remove": []})["glossary"]
+    check("package data with an entry that does not read", data["status"] == "unusable-plan", str(data))
+    (case.repo / ".mintswarm" / "glossary.yaml").write_text("terms: 1\n")
+    case.base = commit(case.repo, "bad glossary", ".mintswarm/glossary.yaml")
+    data = case.data(glossary={"terms": [entry], "remove": []})["glossary"]
+    check("package data with an unusable glossary", data["status"] == "unusable-glossary", str(data))
+
+    footprint = json.loads(plan_text().split("\n")[1])["footprint"]
+    declared = footprint | {"new_dependencies": [{"name": "left-pad", "manifest": "Cargo.toml"}]}
+    screen = case.job / "outputs" / "screen.json"
+    check("package data without a declared package has no package row", case.data()["packages"] == [])
+    data = case.data(footprint=declared)["packages"]
+    check("package data for a declared package without a screen record", [p["status"] for p in data] == ["no-record"], str(data))  # fmt: skip
+    record = {"tool": "dependency-screen", "version": 1, "mode": "plan"}
+    row = {"name": "left-pad", "manifest": "Cargo.toml", "status": "screened", "reason": "", "version": "1.2.3",
+           "disqualifiers": ["advisory"], "problems": {"advisories": [{"id": "A-1"}]}, "author": {"publisher_changed": True}}  # fmt: skip
+    for name, text, status in (
+        ("a screened package", json.dumps(record | {"packages": [row]}), "screened"),
+        ("a package the screen does not list", json.dumps(record | {"packages": []}), "not-listed"),
+        ("an unusable screen record", "{}", "unusable-record"),
+    ):
+        screen.write_text(text)
+        data = case.data(footprint=declared)["packages"]
+        ok = len(data) == 1 and data[0]["status"] == status and data[0]["name"] == "left-pad"
+        if status == "screened":
+            ok = ok and (data[0]["version"], data[0]["advisories"], data[0]["publisher_changed"], data[0]["age_days"]) == ("1.2.3", ["A-1"], "yes", None)  # fmt: skip
+        check(f"package data for {name}", ok, str(data))
+
+    short = {"files": ["a.rs"], "estimated_lines": 1, "production_lines": 1, "gate_changes": None}
+    data = case.data(footprint=short, questions=None, related=None)
+    check("package data fills in the lists a footprint leaves out",
+          data["footprint"]["external_steps"] == data["footprint"]["gate_changes"] == data["packages"] == data["related"] == []
+          and data["footprint"]["files"] == [{"path": "a.rs", "new": False}], str(data))  # fmt: skip
+    record = json.loads((case.job / "outputs" / "decision.json").read_text())
+    record["layers"]["judgement"]["confidence"] = None
+    write(case.job / "outputs", "decision.json", record)
+    data = case.data()["assessment"]
+    check("package data with a null confidence has no usable assessment",
+          data["status"] == "unusable" and data["confidence"] is None and data["doubts"] == [], str(data))  # fmt: skip
+
+    hostile, broken = "@owner https://example.invalid", f"@{SPACED}owner https:{SPACED}//example.invalid"
+    footprint = {
+        "files": [hostile], "new_files": [hostile], "estimated_lines": 1, "production_lines": 1,
+        "new_dependencies": [{"name": hostile, "manifest": hostile}], "external_steps": [hostile],
+        "gate_changes": [hostile], "overridden_assumptions": [{"assumption": hostile, "reason": hostile}],
+    }  # fmt: skip
+    data = case.data(footprint=footprint)
+    shown_ = data["footprint"]
+    for name, found in (
+        ("a declared package", [data["packages"][0]["name"], data["packages"][0]["manifest"]]),
+        ("an external step", shown_["external_steps"]),
+        ("a gate change", shown_["gate_changes"]),
+        ("an overridden assumption", list(shown_["overridden_assumptions"][0].values())),
+    ):
+        check(f"package data breaks a mention and a URL in {name}", set(found) == {broken}, str(found))
+    migration = "crates/a@2/20261219120000_x.sql"
+    files = {
+        "files": [migration, hostile, "a\n\u202eb.rs"],
+        "new_files": [],
+        "estimated_lines": 1,
+        "production_lines": 1,
+    }
+    paths = [file["path"] for file in case.data(footprint=files)["footprint"]["files"]]
+    check("package data keeps a path as it is, without line breaks and format characters",
+          paths == [migration, hostile, "ab.rs"], str(paths))  # fmt: skip
+    items = ["#1", "owner/repo#1", "@owner #1", "https://example.invalid/1"]
+    data = [row["item"] for row in case.data(related=related_rows(*[(i, "overlaps") for i in items]))["related"]]
+    check("package data links only a related item that is an issue reference whole",
+          data == ["#1", "owner/repo#1", f"@{SPACED}owner #{SPACED}1", f"https:{SPACED}//example.invalid/1"], str(data))  # fmt: skip
+    done = subprocess.run(
+        [sys.executable, "-I", str(case.package), "pr", str(case.job)], capture_output=True, text=True
+    )
+    check(
+        "package.py with missing arguments prints its usage", done.returncode == 2 and "package.py check" in done.stderr
+    )
+
+
+def test_package_text():
+    """`plain` breaks every form GitHub links, and `raw_problem` refuses what could break a fold."""
+    package = load("msw_package", SKILLS / "msw-plan-package" / "package.py")
+    for name, (text, want) in LINKED_FORMS.items():
+        check(f"plain breaks {name}", package.plain(text) == want, repr(package.plain(text)))
+    check("plain puts a text on one line without control characters", package.plain("a\n b\u202e\tc\x07") == "a b c")
+    for name, text in (
+        ("a tag in a code span", "Put it in a `</details>` block."),
+        ("a comment in a code span", "`<!--` opens a comment."),
+        ("a closed fence", "a\n\n```sh\nb\n```\nc"),
+        ("a closed comment in a closed fence", "```\n<!-- a -->\n```"),
+        ("CRLF line ends", "```\r\na\r\n```\r\n"),
+        ("other tags in a code span", "Not `<pre>` nor `<?x`."),
+        ("other tags in a closed fence", "```rust\nVec<T> <pre>\n```"),
+        ("a link in angle brackets", "See <https://example.invalid/a?b=c>."),
+        ("a less-than sign", "a < b, a <- b and a <3"),
+        ("a tag in a span after a bracket", "(`<pre>`)"),
+        ("a tag after a span in brackets", "Changes (`foo`) and `Vec<T>`."),
+        ("a tag after a span in bold", "Adds **`raw_problem`**, which refuses `<pre>`."),
+        ("a tag in a span beside a link", "See [a](x 'y'), `f` and `<pre>`."),
+        ("a tag in a span beside maths in spans", "Reads `$HOME`, `$(x)` and `<pre>`."),
+        ("a tag in a span beside a pattern in a span", "Takes `[a-z][a-z0-9]*` and `<pre>`."),
+        ("a tag in a quoted span", '"`<id>`" quoted'),
+    ):
+        check(f"raw_problem accepts {name}", package.raw_problem(text) is None, str(package.raw_problem(text)))
+    tag, fence, comment, html = "<details> tag", "a code fence", "a comment <!--", "HTML, at <"
+    for name, text, want in (
+        ("a tag between lone backticks in two paragraphs", "a ` b\n\n</details>\n\nc ` d", tag),
+        ("a tag in a span after a line with a lone backtick", "a ` b\nc `</details>` d", tag),
+        ("a tag after a backslash and a backtick", "a \\`</details>` b", tag),
+        ("a tag in a double-backtick span", "a ``</details>`` b", tag),
+        ("a tag in a span across two table cells", "| `a | </details>` |", tag),
+        ("a tag in a span below a div", "<div>\n`</details>`", tag),
+        ("a tag in a span joined to a URL", "https://example.invalid/`</details>`", tag),
+        ("a tag in a closed fence", "```\n</details>\n```", tag),
+        ("an opening tag in capitals", "<DETAILS open>", tag),
+        ("a closed fence indented in a list item", "- a\n  ```\n  b\n  ```", fence),
+        ("a fence after a list marker", "- ```\n  b\n  ```", fence),
+        ("an open fence of tildes", "~~~\na\n```", fence),
+        ("a fence closed by a shorter run", "````\na\n```", fence),
+        ("a comment in a list item closed below", "- <!-- a\n\n-->", comment),
+        ("a comment closed inside a fence", "<!-- a\n```\n-->\n```", comment),
+        ("a second opener after a closed comment", "<!-- a --> <!-- b", comment),
+        ("an opener that shares its closer", "<!-->", comment),
+        ("an open comment in a closed fence", "```\n<!-- a\n```", comment),
+        ("an open pre block", "<pre>\nx", html),
+        ("an open script in capitals", "<SCRIPT>", html),
+        ("an open textarea in a list item", "- a <textarea>", html),
+        ("an open instruction", "<?x", html),
+        ("an open CDATA section", "<![CDATA[", html),
+        ("an open declaration", "<!DOCTYPE x", html),
+        ("an open quoted attribute", '<div title="', html),
+        ("a comment on one line", "a <!-- b --> c", html),
+        ("a tag after an opener in a code span", "Not `<!-- a` but <table> -->", html),
+        ("a tag after an escaped opener", "\\<!-- <table> -->", html),
+        ("a tag after a closed fence", "```\na\n```\n<pre>", html),
+        ("a tag in a span after a bracket that follows a URL", "https://a.invalid/(`<pre>`", html),
+        ("a tag after a link whose title opens with a backtick", "See [a](x '`z') <details>`.", tag),
+        ("a tag after a link whose title holds a backtick", "See [a](x 'y `z') <details>`.", tag),
+        ("a tag after a reference whose label holds a backtick", "[a][x `y] <pre>`\n\n[x `y]: `", "beside a link"),
+        ("a tag after maths that holds a backtick", "$x `y$ <pre>`", "beside a link"),
+        ("a tag in a span beside a link and a span with a bracket", "[a](x) `f()` `<pre>`", "beside a link"),
+        ("a tag beside a stray backtick, with what to do", "a ` b `<pre>`", "check the backticks"),
+    ):
+        found = package.raw_problem(text) or "nothing"
+        check(f"raw_problem refuses {name}", want in found, found)
+    draw = random.Random(2062)
+    pieces = [
+        " `<b>`",
+        " (`<b>`)",
+        " **`<i>`**",
+        "(",
+        "*",
+        '"',
+        "`",
+        "``",
+        "\\",
+        "<!--",
+        "-->",
+        "<table>",
+        "</b",
+        "<?",
+        " ",
+        " ",
+        "x",
+        "\n",
+        "\n\nx ",
+        "[a](x 'y ",
+        "`z') <b>`",
+        "[a][x ",
+        "`y] <b>`",
+        "$",
+        "`$ <b>`",
+    ]
+    texts = ["x " + "".join(draw.choices(pieces, k=draw.randint(1, 9))) for _ in range(20000)]
+    accepted = [text for text in texts if package.raw_problem(text) is None]
+    live = [text for text in accepted if live_html(text) or live_html(text, EARLY)]
+    check("raw_problem accepts no random text with live HTML", not live, repr(live[:5]))
+    spans = sum("<" in text for text in accepted)
+    check("raw_problem accepts some random texts that name HTML in a code span", spans > 100, str(spans))
+    for span in ("(`<b>`)", "**`<i>`**"):
+        found = sum(span in text for text in accepted)
+        check(f"raw_problem accepts some random texts with {span}", found > 100, str(found))
+
+
+# What Markdown reads before the code spans in it: a link's address and title, a reference's label, maths.
+EARLY = re.compile(r"""\]\(\s*[^\s<()]*(\s+('[^']*'|"[^"]*"|\([^()]*\)))?\s*\)|\]\[[^\[\]]*\]|\$[^$]+\$""")
+
+
+def live_html(text: str, early=None) -> bool:
+    """Whether a text without fences holds HTML that Markdown leaves live, read as Markdown does:
+    paragraph by paragraph, an escape first, then a code span between two equal runs of backticks;
+    `early`, when given, is passed over before a code span opens in it."""
+    for paragraph in text.split("\n\n"):
+        at = 0
+        while at < len(paragraph):
+            taken = early and early.match(paragraph, at)
+            if taken:
+                at = taken.end()
+                continue
+            run = re.compile("`*").match(paragraph, at).group(0)
+            if run:
+                at += len(run)
+                close = re.compile(f"(?<!`){run}(?!`)").search(paragraph, at)
+                at = close.end() if close else at
+            elif re.compile(r"<[a-z/!?]", re.I).match(paragraph, at):
+                return True
+            else:
+                at += 2 if paragraph[at] == "\\" else 1
+    return False
+
+
+FOLD = re.compile(r"<details><summary>([^\n]*)</summary>\n\n(.*?)\n</details>", re.S)
+
+
+def folds(text: str) -> tuple:
+    """The text of a package outside its <details> blocks, and each block's body by its summary."""
+    return FOLD.sub("", text), {m.group(1): m.group(2) for m in FOLD.finditer(text)}
+
+
+def in_order(text: str, *parts: str) -> bool:
+    """Whether each of the parts is in the text once, in this order."""
+    places = [text.find(part) for part in parts]
+    return -1 not in places and places == sorted(places) and all(text.count(part) == 1 for part in parts)
+
+
+def render_package(tmp: Path, kind: str, data: dict) -> subprocess.CompletedProcess:
+    """The real strict render of a package template over data."""
+    argv = [
+        REAL["MSW_STUB_REAL"],
+        "tool",
+        "template",
+        "render",
+        "--definitions",
+        str(definitions(tmp)),
+        "--strict",
+    ]
+    argv += [
+        "--template",
+        f"pipelines/templates/packages/{kind}.md",
+        "--with",
+        f"package={write(tmp, 'data.json', data)}",
+    ]
+    return subprocess.run(argv, capture_output=True, text=True, env=HERMETIC)
+
+
+def example(kind: str) -> dict:
+    return json.loads((PACKAGE_TEMPLATES / f"{kind}.example.json").read_text())
+
+
+def first_line(text: str) -> str:
+    """The first line with text under the package's heading."""
+    return [line for line in text.split("\n") if line.strip()][1]
+
+
+def test_plan_template(tmp: Path):
+    """The plan package template over its example and over variants of it: what is visible, in which
+    order, and what each block holds."""
+    data = example("plan")
+    done = render_package(tmp, "plan", data)
+    seen, blocks = folds(done.stdout)
+    check("the plan package renders over its example in strict mode", done.returncode == 0 and done.stdout.startswith("## "),
+          done.stderr[-300:])  # fmt: skip
+    doubts = [d["statement"] for d in data["assessment"]["doubts"]]
+    visible = [data["decision"], data["questions"][0]["question"], data["assumptions"][0]["question"], "84 of 100",
+               data["assessment"]["reason"], *doubts, *data["tldr"], data["urls"]["plan"]]  # fmt: skip
+    check("the plan package shows the decision, questions, confidence, doubts, TL;DR and plan link in order",
+          data["decision"] in first_line(seen) and in_order(seen, *visible), seen)  # fmt: skip
+    check("the plan package gives each open question's and assumption's option on its line",
+          "How long are drafts kept? Recommended: Thirty days\n" in seen
+          and "Does a draft belong to one author? Taken: yes\n" in seen, seen)  # fmt: skip
+    held = {
+        "Footprint": ["crates/store/src/drafts.rs (new)", "210", *data["footprint"]["external_steps"], *data["footprint"]["gate_changes"],
+                      *data["footprint"]["overridden_assumptions"][0].values()],
+        "Size": ["from M to L", *data["size"]["reasons"]],
+        "Glossary changes": ["draft", "The person who writes a draft.", "The person who sends a message.", "project", "writer",
+                             "sender", "An old word for a draft."],
+        "Floor hits": ["external-steps", "declared external step: run the migration"],
+        "Dependency screen": ["left-pad", "1.2.3", "advisory", "RUSTSEC-2026-0001", "unknown"],
+        "Doubts in full": [d[key] for d in data["assessment"]["doubts"] for key in ("consequence", "resolution")],
+        "Questions and assumptions": [data["questions"][0]["why"], "The table only grows.", data["assumptions"][0]["reason"]],
+        "Related": ["#8 (overlaps): Its body names the draft table."],
+        "Remark": [data["remark"]],
+        "Mode": [f"\n{data['mode_line']}\n", data["urls"]["assessment"], data["urls"]["tldr"]],
+        "Commands": ["`approve`"],
+    }  # fmt: skip
+    for title, parts in held.items():
+        found = [body for summary, body in blocks.items() if summary.startswith(title)]
+        ok = len(found) == 1 and all(part in "\n" + found[0] + "\n" for part in parts)
+        check(f"the plan package folds its {title} block", ok and not any(p.strip() in seen for p in parts if len(p) > 12),
+              str(found))  # fmt: skip
+    check("the plan package ends with the Commands", done.stdout.endswith(data["commands"] + "\n"), done.stdout[-200:])
+    done = render_package(tmp, "plan", data | {"decision": None})
+    line = first_line(done.stdout)
+    check("the plan package without a Maintainer bullet asks to approve, change or reject",
+          all(word in line for word in ("approve", "change", "reject")), line)  # fmt: skip
+    seen, _ = folds(render_package(tmp, "plan", data | {"decision": None, "tldr": None}).stdout)
+    check("the plan package without a usable TL;DR says so between the doubts and the link",
+          in_order(seen, "approve, change or reject", doubts[1], "no usable TL;DR", data["urls"]["plan"]), seen)  # fmt: skip
+    for status in ("unusable", "not-run"):
+        layer = {"status": status, "band": None, "confidence": None, "reason": None, "hard_triggers": [], "doubts": []}
+        done = render_package(tmp, "plan", data | {"assessment": layer})
+        check(f"the plan package renders over an assessment that is {status}",
+              done.returncode == 0 and "**Confidence:**" in folds(done.stdout)[0], done.stderr[-300:])  # fmt: skip
+    for status in ("unusable-plan", "unusable-glossary"):
+        done = render_package(
+            tmp, "plan", data | {"glossary": {"status": status, "adds": [], "changes": [], "removes": []}}
+        )
+        check(f"the plan package says that the glossary is {status}",
+              "listed here" in folds(done.stdout)[1].get("Glossary changes", ""), done.stdout)  # fmt: skip
+    for status in ("no-record", "unusable-record", "not-listed", "unscreened"):
+        row = dict(data["packages"][0], status=status, reason="no data" if status == "unscreened" else None)
+        block = folds(render_package(tmp, "plan", data | {"packages": [row]}).stdout)[1].get("Dependency screen", "")
+        check(f"the plan package words a package that is {status}",
+              ("no data" if status == "unscreened" else "Not screened") in block, block)  # fmt: skip
+    bare = data | {"questions": [], "assumptions": [], "floor_hits": [], "related": [], "remark": None, "packages": []}
+    bare["glossary"] = {"status": "none", "adds": [], "changes": [], "removes": []}
+    bare["size"] = {"value": None, "raised_from": None, "reasons": []}
+    bare["footprint"] = data["footprint"] | {"external_steps": [], "gate_changes": [], "overridden_assumptions": []}
+    done = render_package(tmp, "plan", bare)
+    seen, blocks = folds(done.stdout)
+    check("a plan without packages or glossary changes says both, each in its block",
+          done.returncode == 0 and "declares no new package" in blocks.get("Dependency screen", "")
+          and "changes no glossary term" in blocks.get("Glossary changes", "") and "glossary term" not in seen
+          and "new package" not in seen, done.stdout)  # fmt: skip
+    check("a plan package without a remark or questions has no block for them",
+          not any(title.startswith(("Remark", "Questions")) for title in blocks), str(list(blocks)))  # fmt: skip
+
+
+def test_pr_template(tmp: Path):
+    """The PR package template over its example and over variants of it."""
+    data = example("pr")
+    done = render_package(tmp, "pr", data)
+    seen, blocks = folds(done.stdout)
+    judged = data["landing"]["assessment"]
+    doubts = [d["statement"] for d in judged["doubts"]]
+    parts = [data["decision"], *data["external_steps"], "88 of 100", *doubts, *data["change"], data["review"]]
+    check("the PR package renders over its example in strict mode", done.returncode == 0, done.stderr[-300:])
+    check("the PR package shows the decision, external steps, confidence, doubts, change and review link in order",
+          data["decision"] in first_line(seen) and in_order(seen, *parts), seen)  # fmt: skip
+    folded = "\n".join(blocks.values())
+    hidden = [d[key] for d in judged["doubts"] for key in ("consequence", "resolution")]
+    hidden += [
+        "the plan declares an external step",
+        "Plan mode: shadow",
+        "Landing mode: shadow",
+        data["links"][0]["url"],
+    ]
+    check("the PR package folds the doubts in full, the floor hits, the modes and the other links",
+          all(part in folded and part not in seen for part in hidden), done.stdout)  # fmt: skip
+    line = first_line(render_package(tmp, "pr", data | {"decision": None}).stdout)
+    check("the PR package without a decision asks to approve or request changes",
+          "approve" in line and "request changes" in line, line)  # fmt: skip
+    for name, variant, after in (
+        ("external steps", {"external_steps": []}, "88 of 100"),
+        ("a landing assessment", {"landing": None}, "no landing assessment ran"),
+        ("other links", {"links": []}, "88 of 100"),
+    ):
+        done = render_package(tmp, "pr", data | variant)
+        seen, _ = folds(done.stdout)
+        check(f"the PR package without {name} keeps the order",
+              done.returncode == 0 and in_order(seen, data["decision"], after, *data["change"], data["review"]),
+              done.stdout + done.stderr[-300:])  # fmt: skip
+
+
+def parsed_lines(package: str) -> tuple:
+    """The lines down to the end of the binding list, the Mode lines, and the lines that open a binding list."""
+    lines = package.split("\n")
+    modes = [line for line in lines if line.startswith("- **Mode `")]
+    return lines[: lines.index("-->") + 1], modes, [k for k, line in enumerate(lines) if line.strip().startswith("<!-- mintswarm: bindings")]  # fmt: skip
+
+
+def same_as_fixture(repo: Path, stub: Path, tmp: Path) -> tuple:
+    """Whether a package of the example data, rendered by msw_render_package of a stubbed copy, has the
+    parsed lines of the fixture the rules crate reads."""
+    wanted = parsed_lines(PACKAGE.read_text())
+    entries = [f"'{line} https://example.invalid/a'" for line in wanted[0][3:-1]]
+    script = f'set -euo pipefail; source "{repo}/.claude/skills/msw-new-job/common.sh"; '
+    script += f'msw_render_package plan "{PACKAGE_TEMPLATES}/plan.example.json" {" ".join(entries)}'
+    done, _ = stub_run(script, stub, tmp)
+    found = parsed_lines(done.stdout) if done.returncode == 0 else None
+    return found == wanted and len(wanted[1]) == 1 and wanted[2] == [2], f"{found} {wanted} {done.stderr[-300:]}"
+
+
+def test_packages_real(tmp: Path):
+    """plan-package.sh and pr-ready.sh with the real render: hostile model text comes out plain, a
+    wording edit in the checkout's template reaches the next package, and the parsed lines stay
+    those of the fixture."""
+    repo, job, stub, assessment = plan_job(tmp)
+    hostile = "ask @owner, see [b](c), GH\\-1 or https://example.invalid, <b>bold</b>"
+    plain = f"ask &#64;{SPACED}owner, see [b]{SPACED}(c), GH\\{SPACED}-1 or https:{SPACED}//example.invalid, &#60;b&#62;bold&#60;/b&#62;"
+    layer = {
+        "reasons": [f"Why: {hostile}"],
+        "doubts": [dict.fromkeys(("statement", "consequence", "resolution"), hostile)],
+    }
+    record = json.loads((stub / "decision.json").read_text())
+    record["layers"]["judgement"] |= layer
+    package, base = pr_package(tmp, repo, job, decision="look at the `</details>` text.")
+    record["subject"]["base"]["commit"] = base
+    write(stub, "decision.json", record)
+    journals = {}
+    for name, stage, judge in (("plan", "plan", "plan"), ("pr", "landing", "landing")):
+        journals[name] = {"MINTSWARM_JOURNAL": str(tmp / f"journal-{name}"), "MSW_RUST_BIN": show_binary(tmp)}
+        seed(tmp / f"journal-{name}", stage, judge)
+    record = json.loads(STUB_LANDING)
+    record["layers"]["judgement"] |= layer | {"status": "usable"}
+    note = write(tmp, "note.md", "A remark that names `<details>`.\n")
+    skills, templates = repo / ".claude" / "skills", repo / ".mintswarm" / "pipelines" / "templates" / "packages"
+    scripts = {
+        "plan": f'bash "{skills}/msw-plan-package/plan-package.sh" 1 x "{assessment}" "{note}"',
+        "pr": f'bash "{skills}/msw-pr-ready/pr-ready.sh" 1 x "{package}"',
+    }
+    for kind, script in scripts.items():
+        if kind == "pr":
+            write(job / "outputs", "landing.json", record)
+        done, log = stub_run(script, stub, tmp, **journals[kind])
+        text = (stub / "comments.md").read_text()
+        seen, blocks = folds(text)
+        check(f"rust: the {kind} package is posted with a hostile doubt and reason as plain text",
+              done.returncode == 0 and f"Why: {plain}" in seen and f"{plain}\n" in seen and "@owner" not in text
+              and "](c)" not in text and "://example.invalid," not in text and "<b>" not in text
+              and any(body.count(plain) == 3 for body in blocks.values()), shown(done, log) + text)  # fmt: skip
+        if kind == "plan":
+            problem = load("msw_package", skills / "msw-plan-package" / "package.py").package_problem
+            modes = parsed_lines(text)[1]
+            check("rust: the plan package opens with the binding list and has its remark folded",
+                  text.startswith(package_head("plan", ("plan", "analysis", "decision"))) and len(modes) == 1
+                  and problem(text, modes[0]) is None and "`<details>`" in text and "`<details>`" not in seen, text)  # fmt: skip
+        template = templates / f"{kind}.md"
+        before = template.read_text()
+        template.write_text(before.replace("**Please approve", "**Kindly approve"))
+        done, log = stub_run(script, stub, tmp, **journals[kind])
+        edited = (stub / "comments.md").read_text()
+        check(f"rust: an edit of the {kind} template alone changes the next package's wording",
+              done.returncode == 0 and edited == text.replace("**Please approve", "**Kindly approve") != text,
+              shown(done, log))  # fmt: skip
+    ok, detail = same_as_fixture(repo, stub, tmp)
+    check("rust: the package of the edited template has the fixture's parsed lines", ok, detail)
+    (templates / "plan.md").write_text((PACKAGE_TEMPLATES / "plan.md").read_text())
+    ok, detail = same_as_fixture(repo, stub, tmp)
+    check("rust: the package of the template has the fixture's parsed lines", ok, detail)
 
 
 def package_head(kind: str, kinds: tuple) -> str:
@@ -2935,17 +3941,13 @@ def test_judged_plan_facts(tmp: Path):
         want += ["--url", "https://example.invalid/record", "--time", "2026-12-03T11:00:00Z"]
         want += ["--actor-kind", "delegated", "--actor", "keeper", "--verdict", "approved"]
         ok = facts(stub) == [want] and log.endswith("state 1 plan approved\nstate 1 implementing\n")
+        ok = ok and posted_judged(log)
         if fail == "0":
             ok = ok and done.returncode == 0
         else:
             ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
         check(f"judged-plan {name}", ok,
               f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
-
-
-RULING = re.compile(
-    r"^\*\*Plan approved\*\* by `keeper` at `[^`]+` under the maintainer's standing judged-80 policy\.$", re.M
-)
 
 
 def test_experimental_exemption(tmp: Path):
@@ -2968,12 +3970,12 @@ def test_experimental_exemption(tmp: Path):
 
     assessment = str(tmp / "judged.md")
 
-    def judged(text: str, judgement_: dict, verdicts=()) -> tuple:
+    def judged(text: str, judgement_: dict, verdicts=(), hits=("first-of-kind",)) -> tuple:
         write(job / "inputs", "vcs.json", {"base": base})
         (artefacts / "plan.md").write_text(text)
         rec = json.loads((stub / "decision.json").read_text())
         rec["subject"] = {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": base}}
-        rec["layers"] = {"floor": exempt_floor("require-human-paths"), "judgement": judgement_}
+        rec["layers"] = {"floor": exempt_floor(*hits), "judgement": judgement_}
         write(stub, "decision.json", rec)
         triggers = judgement_["hard_triggers"]
         write(tmp, "judged.md", judged_document("assessment", list(verdicts), judgement_["confidence"], triggers))
@@ -2986,12 +3988,12 @@ def test_experimental_exemption(tmp: Path):
         check(f"landing-pre.sh {name}", (done.returncode, refused(done), floored) == want,
               f"exit {done.returncode}, refused {refused(done)}, floor {floored}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
-    low = dict(plan_judgement(10), hard_triggers=["weakens-safeguard"])
+    low = dict(plan_judgement(10), hard_triggers=["undeclared-high"])
     inside, wider = plan_text(["lab/a.sh"]), plan_text(["lab/a.sh", "run.sh"])
     done, log = judged(inside, low)
     ok = done.returncode == 0 and log.endswith("state 1 plan approved\nstate 1 implementing\n")
     line = [x for x in log.splitlines() if "xperimental exemption" in x and not x.startswith("pipeline-state")]
-    ok = ok and len(RULING.findall(log)) == 1 and len(line) == 1 and line[0].startswith("- Experimental exemption: ")
+    ok = ok and posted_judged(log) and len(line) == 1 and line[0].startswith("- Experimental exemption: ")
     check("judged-plan approves an exempt plan and names the exemption on a line of its own", ok,
           f"exit {done.returncode}, {log[-600:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
     check("judged-plan keeps no held copy where the job has none", not held.exists())
@@ -3006,7 +4008,7 @@ def test_experimental_exemption(tmp: Path):
         check(f"judged-plan on a protected file in an experimental folder {name}",
               refused(done) == refusal and approved == (refusal is None),
               f"exit {done.returncode}, refused {refused(done)}, {done.stderr.strip()[-300:]}")  # fmt: skip
-    done, log = judged(wider, low)
+    done, log = judged(wider, low, hits=())
     check("judged-plan refuses the same judgement with a file outside",
           refused(done) == "low-confidence" and "record" not in log.splitlines(), f"exit {done.returncode}")  # fmt: skip
 
@@ -3039,7 +4041,7 @@ def test_experimental_exemption(tmp: Path):
     (job / "outputs" / "decision.json").unlink()
     landing("reads the folders at the diff's base without a decision record")
     git(repo, "checkout", "-q", "-B", "feat/1-x", "job")
-    done, _ = judged(wider, plan_judgement(92))
+    done, _ = judged(wider, plan_judgement(92), hits=())
     check("judged-plan approves the revised plan by the ordinary rules",
           done.returncode == 0 and (held / "plan.md").read_text() == wider,
           f"exit {done.returncode}, {done.stderr.strip()[-300:]}")  # fmt: skip
@@ -3109,6 +4111,7 @@ def test_judged_decomposition_facts(tmp: Path):
             ok = ok and posted.startswith(package_head("decomposition", ("decomposition", "analysis")))
             ok = ok and f"- Decomposition sha256: {STUB_SHA}\n" in log
             ok = ok and "MSW_TOKEN" not in log
+            ok = ok and posted_judged(log)
             ok = ok and f"as-keeper msw-state.py verdict set 1 decomp likely-safe --base {base}\n" in log
             ok = ok and "server release --repo example/repo 1 decomposition\n" in log
         else:
@@ -3437,12 +4440,13 @@ def test_address_check(tmp: Path):
 
 def test_landing_check(tmp: Path):
     """landing-pre.sh posts mintswarm/landing in_progress on the candidate head; landing-post.sh
-    posts failure on an unwaived or unusable floor, leaving landing.json as it is, and on a clean
-    or waived floor nothing on a draft PR and success or action_required from the judged dry run on
+    posts failure on a hit or unusable floor, leaving landing.json as it is, and on a clean
+    floor nothing on a draft PR and success or action_required from the judged dry run on
     a ready one (a repeat landing pass); pr-ready.sh posts success or action_required from the
     judged dry run."""
     repo, job, stub = stubbed(tmp)
-    head = landing_config(repo)
+    landing_config(repo)
+    package, head = pr_package(tmp, repo, job)
     (job / "inputs" / "issue.md").write_text("# x\n\n- **Components:** agents\n")
     skills = repo / ".claude" / "skills"
     pre = f'bash "{skills}/msw-landing-pre/landing-pre.sh" 1 x'
@@ -3465,13 +4469,13 @@ def test_landing_check(tmp: Path):
     def landing(status: str, *rules) -> str:
         floor = {"status": status, "rules": [{"rule": r, "result": res, "reasons": []} for r, res in rules]}
         layers = {"floor": floor, "judgement": {"band": "likely-safe", "confidence": 88, "sha256": digest}}
+        layers["judgement"] |= {"reasons": ["One reason."], "doubts": list(DOUBTS)}
         return json.dumps({"subject": {"head": {"commit": head}}, "layers": layers})
 
     for name, record, want in (
-        ("an unwaived hit", landing("usable", ("footprint", "hit"), ("require-human-paths", "hit")), "failure"),
+        ("a hit", landing("usable", ("footprint", "hit"), ("checks", "clean")), "failure"),
         ("an unusable floor", landing("unusable"), "failure"),
         ("a clean floor", landing("usable", ("footprint", "clean")), None),
-        ("a waived hit", landing("usable", ("require-human-paths", "hit")), None),
     ):  # fmt: skip
         done, log = stub_run(post, stub, tmp, MSW_STUB_LANDING=record)
         found = posts(stub, "mintswarm/landing")
@@ -3511,7 +4515,6 @@ def test_landing_check(tmp: Path):
           binding == f"landing {STUB_SHA} 9 https://example.invalid/artefact/1\n", binding)  # fmt: skip
     (job / "outputs" / "landing-record.binding").write_text(f"decision {STUB_SHA} 7 https://example.invalid/d\n")
     (job / "outputs" / "landing-artefact.binding").write_text(f"landing {STUB_SHA} 6 https://example.invalid/l\n")
-    package = write(tmp, "package.md", "## Approval package\n")
     ready = f'bash "{skills}/msw-pr-ready/pr-ready.sh" 1 x "{package}"'
     (job / "outputs" / "landing.json").write_text(landing("usable", ("footprint", "clean")) + "\n")
     for code, want in (("0", "success"), ("1", "action_required")):
@@ -3551,10 +4554,10 @@ PLAN_SCRIPT = ".claude/skills/msw-land/land.sh"
 
 
 class PlanCase:
-    """A stubbed plan job on a protected path, its scripts and its documents."""
+    """A stubbed plan job on a protected path, its scripts and its documents, whose judge lists `triggers`."""
 
-    def __init__(self, tmp: Path, hits=("require-human-paths",), confidence: int = 92):
-        self.tmp, self.confidence = tmp, confidence
+    def __init__(self, tmp: Path, hits=(), confidence: int = 92, triggers=()):
+        self.tmp, self.confidence, self.triggers = tmp, confidence, triggers
         self.repo, self.job, self.stub, _ = plan_job(tmp)
         rec = json.loads((self.stub / "decision.json").read_text())
         rec["layers"]["floor"] = floor(*hits)
@@ -3574,7 +4577,8 @@ class PlanCase:
         return self.run(f'msw-save-output/save-output.sh plan 1 x "{document}"')
 
     def assessment(self, body: str, *verdicts) -> str:
-        return write(self.tmp, "judged.md", judged_document("assessment", list(verdicts), self.confidence, body=body))
+        text = judged_document("assessment", list(verdicts), self.confidence, self.triggers, body)
+        return write(self.tmp, "judged.md", text)
 
     def judged(self, document: str) -> tuple:
         return self.run(f'msw-judged-plan/judged-plan.sh 1 x "{document}"')
@@ -3803,7 +4807,7 @@ def test_plan_package_returns(tmp: Path):
     confidence, its floor or --widened, and posts the package after three answered returns."""
     for name, hits, confidence, option in (
         ("at confidence 60 and with an external step", ("external-steps",), 60, ""),
-        ("with --widened", ("require-human-paths",), 92, "--widened"),
+        ("with --widened", (), 92, "--widened"),
     ):
         sub = tmp / f"case-{confidence}"
         sub.mkdir()
@@ -3824,13 +4828,14 @@ def test_plan_package_returns(tmp: Path):
 
 
 class LandingCase:
-    """A stubbed job with a PR that changes AGENTS.md, a protected path, its scripts and documents."""
+    """A stubbed job with a PR that changes AGENTS.md, a protected path, its scripts and documents, whose
+    judge lists `triggers`."""
 
-    def __init__(self, tmp: Path, draft: bool = True):
-        self.tmp = tmp
+    def __init__(self, tmp: Path, draft: bool = True, triggers=()):
+        self.tmp, self.triggers = tmp, triggers
         self.repo, self.job, self.stub = stubbed(tmp)
-        base = landing_config(self.repo)
-        write(self.job / "inputs", "vcs.json", {"base": base})
+        landing_config(self.repo)
+        self.package, _ = pr_package(tmp, self.repo, self.job)
         (self.job / "inputs" / "issue.md").write_text("# x\n\n- **Components:** agents\n")
         (self.job / "inputs" / "artefacts").mkdir()
         (self.job / "inputs" / "artefacts" / "plan.md").write_text(plan_text(["AGENTS.md"]))
@@ -3841,7 +4846,6 @@ class LandingCase:
         self.env = {**env, "MSW_RUST_BIN": show_binary(tmp), "MSW_STUB_FACTS": '{"checks": []}', "MSW_STUB_LAND": "1"}
         self.returns = rounds.parent / "returns"
         self.skills = self.repo / ".claude" / "skills"
-        self.package = write(tmp, "package.md", "## Approval package\n")
         self.landing = self.job / "outputs" / "landing.md"
         self.answer = self.job / "inputs" / "return-landing.md"
         self.change(1)
@@ -3859,7 +4863,7 @@ class LandingCase:
         return self.run("msw-landing-pre/landing-pre.sh 1 x", **env)
 
     def judge(self, body: str, *verdicts):
-        self.landing.write_text(judged_document("landing", list(verdicts), body=body))
+        self.landing.write_text(judged_document("landing", list(verdicts), triggers=self.triggers, body=body))
 
     def post(self, **env: str) -> tuple:
         return self.run("msw-landing-post/landing-post.sh 1 x", **env)
@@ -3883,8 +4887,9 @@ DISPUTED = {"finding": "S1", "response": "disputed", "detail": "The check still 
 
 
 def quiet(case, done, log: str) -> bool:
-    """No package, no ready PR, no assignment and no verdict check of the last run."""
-    return done.returncode != 0 and not person_writes(log, case.stub) and "server tool land " not in log
+    """No package, no ready PR, no assignment, no settled thread and no verdict check of the last run."""
+    ran = "server tool land " in log or "server tool settle-threads " in log
+    return done.returncode != 0 and not person_writes(log, case.stub) and not ran
 
 
 def test_landing_returns(tmp: Path):
@@ -3960,6 +4965,119 @@ def test_landing_returns(tmp: Path):
         states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
         check(f"pr-ready passes the fourth unsafe verdict on {what} to a person",
               done.returncode == 0 and "comment 5" in log and states == ["action_required"], shown(done, log))  # fmt: skip
+
+
+def test_trigger_returns(tmp: Path):
+    """A plan and a PR whose protected path is judged safe go back to their stage three times for an unsafe
+    verdict on the trigger alone, and the fourth time to a person; a plan with a safe one is approved."""
+    for trigger in ("not-revertible", "weakens-safeguard"):
+        unsafe = verdict("unsafe", trigger)
+        sub = tmp / f"plan-{trigger}"
+        sub.mkdir()
+        case = PlanCase(sub, triggers=(trigger,))
+        for n in (1, 2, 3):
+            case.save(n)
+            done, log = case.judged(case.assessment(f"Unsafe {n}.", SAFE_PLAN, unsafe))
+            check(f"an unsafe {trigger} on a plan makes return {n} and goes to no person",
+                  returned(done, n) and not person_writes(log, case.stub), shown(done, log))  # fmt: skip
+        case.save(4)
+        document = case.assessment("Unsafe 4.", SAFE_PLAN, unsafe)
+        done, log = case.judged(document)
+        check(f"the fourth unsafe {trigger} on a plan is not approved",
+              done.returncode == 1 and refused(done) == "unsafe-verdict" and "msw-plan-package" in done.stderr
+              and not person_writes(log, case.stub), shown(done, log))  # fmt: skip
+        done, log = case.package(document)
+        check(f"the fourth unsafe {trigger} on a plan goes to a person",
+              done.returncode == 0 and log.endswith("state 1 awaiting approval\n")
+              and len(returns_kept(case.env, "plan")) == 3, shown(done, log))  # fmt: skip
+        done, log = case.judged(case.assessment("Safe.", SAFE_PLAN, verdict("safe", trigger)))
+        check(f"a plan with a safe verdict on {trigger} is approved",
+              done.returncode == 0 and log.endswith("state 1 plan approved\nstate 1 implementing\n"),
+              shown(done, log))  # fmt: skip
+        sub = tmp / f"landing-{trigger}"
+        sub.mkdir()
+        case = LandingCase(sub, draft=False, triggers=(trigger,))
+        for n in (1, 2, 3):
+            case.pre()
+            case.judge(f"Unsafe {n}.", SAFE_PR, unsafe)
+            done, log = case.post()
+            check(f"an unsafe {trigger} on a PR makes return {n} and goes to no person",
+                  returned(done, n) and quiet(case, done, log) and case.answer.is_file(), shown(done, log))  # fmt: skip
+            case.change(n + 1)
+            case.address(FIXED)
+        case.pre()
+        case.judge("Unsafe 4.", SAFE_PR, unsafe)
+        done, log = case.post()
+        states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
+        check(f"the fourth unsafe {trigger} on a PR goes to a person",
+              done.returncode == 0 and "goes to a person" in done.stdout and states == ["action_required"]
+              and len(returns_kept(case.env, "landing")) == 3, shown(done, log) + str(states))  # fmt: skip
+
+
+def test_decomposition_returns(tmp: Path):
+    """An unsafe decomposition goes back to the decompose stage three times and the fourth time to a person;
+    while a return is open the script refuses; a missing verdict asks for one rerun, and a safe one files."""
+    repo, job, stub = stubbed(tmp)
+    (job / "inputs" / "artefacts").mkdir()
+    write(job / "inputs" / "artefacts", "analysis.result.json", {"status": "complete"})
+    (job / "inputs" / "issue.md").write_text("# x\n")
+    env = {**state_env(tmp)[0], "MSW_RUST_BIN": show_binary(tmp)}
+    skills = repo / ".claude" / "skills"
+    answer = job / "inputs" / "return-decomposition.md"
+    review = repo / ".mintswarm/worktrees/mintswarm-1-x-decomposition-review/.mintswarm/job/inputs/review-round.md"
+    trigger = "weakens-safeguard"
+
+    def save(n: int) -> tuple:
+        document = write(tmp, "decomposition.md", decomposition_text(related=[]) + f"\nRevision {n}.\n")
+        command = f'bash "{skills}/msw-save-output/save-output.sh" decomposition 1 x "{document}"'
+        return stub_run(command, stub, tmp, **env)
+
+    def judged(body: str, *verdicts) -> tuple:
+        text = judged_document("assessment", list(verdicts), triggers=(trigger,), body=body)
+        document = write(tmp, "judged.md", text)
+        command = f'bash "{skills}/msw-judged-decomposition/judged-decomposition.sh" 1 x "{document}"'
+        return stub_run(command, stub, tmp, **env)
+
+    def filed(log: str) -> bool:
+        return "file-tickets " in log or "comment 1" in log or bool(person_writes(log, stub))
+
+    safe, unsafe = verdict("safe", trigger), verdict("unsafe", trigger)
+    for n in (1, 2, 3):
+        save(n)
+        check(f"a changed decomposition leaves no return open before judgement {n}", not answer.exists())
+        review.parent.mkdir(parents=True, exist_ok=True)
+        review.write_text("Round: 2\n")
+        done, log = judged(f"Unsafe {n}.", unsafe)
+        check(f"decomposition return {n} goes to the decompose stage and to no person",
+              returned(done, n) and log == f"pipeline-state 1 Decomposition returned, unsafe verdict {n} of 3\n"
+              and returns_kept(env, "decomposition") == [f"decomposition-{k}" for k in range(1, n + 1)]
+              and answer.is_file() and not review.exists(), shown(done, log))  # fmt: skip
+        done, log = judged("Safe.", safe)
+        check(f"the open decomposition return {n} refuses a safe document", returned(done, n) and log == "",
+              shown(done, log))  # fmt: skip
+        save(n)
+        check(f"a decomposition saved unchanged leaves return {n} open", answer.is_file())
+    save(4)
+    done, log = judged("Unsafe 3.", unsafe)
+    check("the assessment of an answered decomposition return is not judged twice",
+          done.returncode == 2 and "run the judge again" in done.stderr and not filed(log), shown(done, log))  # fmt: skip
+    done, log = judged("Unsafe 4.", unsafe)
+    check("the fourth unsafe decomposition verdict is refused, for a person",
+          done.returncode == 1 and refused(done) == "unsafe-verdict" and "goes to a person" in done.stdout
+          and "approval package" in done.stderr and not answer.exists() and not filed(log)
+          and len(returns_kept(env, "decomposition")) == 3, shown(done, log))  # fmt: skip
+    done, log = judged("Missing 1.")
+    check("the first missing decomposition verdict asks for a rerun",
+          refused(done) == "missing-verdict" and "once more" in done.stderr and trigger in done.stderr
+          and not filed(log), shown(done, log))  # fmt: skip
+    done, log = judged("Missing 2.")
+    check("a decomposition verdict missing after the rerun is refused, for a person",
+          refused(done) == "missing-verdict" and "approval package" in done.stderr and not filed(log),
+          shown(done, log))  # fmt: skip
+    done, log = judged("Safe.", safe)
+    check("a decomposition with a safe verdict on the trigger is approved and filed",
+          done.returncode == 0 and "file-tickets " in log and log.endswith("state 1 implementing\n"),
+          shown(done, log))  # fmt: skip
 
 
 def test_landing_return_resumed(tmp: Path):
@@ -4178,10 +5296,12 @@ def test_readme_checks():
 
 
 def definitions(tmp: Path) -> Path:
-    """A definitions directory holding only the check templates, so the render reads nothing else."""
+    """A definitions directory holding only the check and package templates, which the gates cover: a
+    render parses every template of its directory."""
     root = tmp / "definitions"
     if not root.exists():
-        shutil.copytree(CHECK_TEMPLATES, root / "pipelines" / "templates" / "checks")
+        for templates in (CHECK_TEMPLATES, PACKAGE_TEMPLATES):
+            shutil.copytree(templates, root / "pipelines" / "templates" / templates.name)
     return root
 
 
@@ -4209,7 +5329,7 @@ def test_check_templates(tmp: Path):
         ("address-title.md", {"session": sample["session"]}, f"Round 2: fixed in {session['commit'][:7]}"),
         ("address-title.md", {"session": answered}, "Round 1: answered, no new commit"),
         ("address-title.md", {"session": progress}, "Round 2: addressing the review"),
-        ("landing-floor-title.md", {"session": sample["session"]}, "Landing floor: require-human-paths hit"),
+        ("landing-floor-title.md", {"session": sample["session"]}, "Landing floor: size hit"),
         ("landing-floor-title.md", {"session": progress}, "Landing: assessing"),
         ("landing-title.md", {"session": sample["session"], "landing": sample["landing"]}, None),
         ("landing-approved-title.md", {"session": approved}, "Landing: approved"),
@@ -4339,7 +5459,16 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         if REAL:
-            for test in (test_real_facts, test_band, test_decomposition, test_check_templates, test_check_run_real):
+            for test in (
+                test_real_facts,
+                test_band,
+                test_decomposition,
+                test_check_templates,
+                test_check_run_real,
+                test_plan_template,
+                test_pr_template,
+                test_packages_real,
+            ):
                 sub = tmp / test.__name__
                 sub.mkdir()
                 test(sub)
@@ -4366,6 +5495,7 @@ def main() -> int:
             test_save_output,
             test_save_output_plan,
             test_review_job,
+            test_new_job_trust,
             test_finish_review_jobs,
             test_post_review,
             test_address_records_the_binding,
@@ -4374,6 +5504,7 @@ def main() -> int:
             test_record_approval_facts,
             test_landing_post_verdict,
             test_keeper_helpers,
+            test_decided_line,
             test_landing_pre_reads_the_record,
             test_landing_pre_waits,
             test_package_request,
@@ -4384,6 +5515,9 @@ def main() -> int:
             test_land_glossary,
             test_land_review_pages,
             test_plan_package_facts,
+            test_plan_package_refusals,
+            test_pr_package_refusals,
+            test_package_data,
             test_plan_package_needs_the_analysis_record,
             test_judged_plan_facts,
             test_experimental_exemption,
@@ -4402,6 +5536,8 @@ def main() -> int:
             test_plan_base_without_globs,
             test_plan_package_returns,
             test_landing_returns,
+            test_trigger_returns,
+            test_decomposition_returns,
             test_landing_return_resumed,
             test_landing_missing_verdict,
             test_landing_odd_names,
@@ -4413,6 +5549,8 @@ def main() -> int:
             sub = tmp / test.__name__
             sub.mkdir()
             test(sub)
+    test_package_text()
+    test_waived_parity()
     test_structure()
     test_coverage()
     test_keeper_routes()

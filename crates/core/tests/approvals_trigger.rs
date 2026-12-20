@@ -228,6 +228,24 @@ fn every_row_of_the_table_queues_its_issue_or_pull_request() {
             pull(8),
         ),
         (
+            delivery(
+                "pull_request_review_thread",
+                "resolved",
+                ItemKind::PullRequest,
+                8,
+            ),
+            pull(8),
+        ),
+        (
+            delivery(
+                "pull_request_review_thread",
+                "unresolved",
+                ItemKind::PullRequest,
+                8,
+            ),
+            pull(8),
+        ),
+        (
             delivery("pull_request", "synchronize", ItemKind::PullRequest, 8),
             pull(8),
         ),
@@ -391,6 +409,32 @@ fn self_label_and_suite_deliveries_still_queue() {
 }
 
 #[test]
+fn a_thread_delivery_queues_its_pull_request_whoever_sent_it() {
+    // The bee resolves most threads, so no `SELF` filter. No reopened thread was ever recorded,
+    // so its action's name is not relied on: any action of the event counts.
+    for action in ["resolved", "unresolved", "another"] {
+        for class in [ActorClass::Self_, ActorClass::Person] {
+            let thread = delivery(
+                "pull_request_review_thread",
+                action,
+                ItemKind::PullRequest,
+                8,
+            )
+            .by(class);
+            assert_eq!(thread.reduce(), pull(8), "{action} {class:?}");
+        }
+    }
+    let elsewhere = delivery(
+        "pull_request_review_thread",
+        "resolved",
+        ItemKind::PullRequest,
+        8,
+    )
+    .in_repository(OTHER);
+    assert!(elsewhere.reduce().is_empty());
+}
+
+#[test]
 fn only_the_hold_and_plan_approved_labels_count() {
     let other = delivery("issues", "labeled", ItemKind::Issue, 7).detail("label", "bug");
     assert!(other.reduce().is_empty());
@@ -416,7 +460,6 @@ pipeline:
   plan:
     approval:
       mode: human
-      limits: { files: 10, lines: 500, new_files: 3 }
   plan-review: { max_rounds: 3 }
   design-review: { max_rounds: 3 }
   decomposition-review: { max_rounds: 3 }

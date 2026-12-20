@@ -28,13 +28,14 @@ use mintswarm_config::{
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{
-    Comment, Comments, Dependency, Direction, Fields, IssueState, IssueType, Issues, Links, Login,
-    Statuses,
+    Comment, Comments, Dependency, Direction, Fields, IssueState, IssueType, Issues, LabelHistory,
+    Links, Login, Statuses,
 };
 use serde_json::{Value, json};
 
 use super::report::{self, Report};
 use super::rule::{BlockerChangeKind, Cause, Children, Facts, children, decide, open_blockers};
+use crate::tracker::{UNTRUSTED_ISSUE, is_eligible};
 
 /// The detail of a skip of a closed issue outside its own close or reopen, and of a closed
 /// decomposed parent under the children mark that is neither reopened nor made `done`.
@@ -348,7 +349,7 @@ pub async fn evaluate<T>(
     children: bool,
 ) -> Evaluation
 where
-    T: Issues + Links + Fields + Statuses + Comments,
+    T: Issues + LabelHistory + Links + Fields + Statuses + Comments,
 {
     let mut line = Line::default();
     let marks = Marks {
@@ -404,7 +405,7 @@ async fn run<T>(
     line: &mut Line,
 ) -> Result<Option<String>, Stop>
 where
-    T: Issues + Links + Fields + Statuses + Comments,
+    T: Issues + LabelHistory + Links + Fields + Statuses + Comments,
 {
     let field: FieldRef = settings.state.field_ref();
     let mut restarted = false;
@@ -414,8 +415,11 @@ where
             .read_issue(issue.clone(), None)
             .await
             .map_err(|error| Stop::Failed(format!("issue read: {error}")))?;
-        if !settings.trust.trusts(&read.issue) {
-            return Err(Stop::Skipped("the issue is not trusted".to_owned()));
+        let trusted = is_eligible(tracker, &settings.trust, &read.issue)
+            .await
+            .map_err(|error| Stop::Failed(format!("label setter read: {error}")))?;
+        if !trusted {
+            return Err(Stop::Skipped(UNTRUSTED_ISSUE.to_owned()));
         }
         let closed = !read.issue.state.eq_ignore_ascii_case("open");
         // Under the children mark alone, only a closed plan with sub-issues goes on.

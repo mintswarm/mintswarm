@@ -26,13 +26,14 @@ Checks:
 - config: the checkout's pipeline.landing has the expected values, its
   protected_paths a non-empty list of distinct strings, and
   plan-approval/floor.py accepts the real config (exit 0 or 1, a verdict);
-- judged keys: validate_landing accepts waived_floor_rules,
-  waived_hard_triggers and protected_paths as a list of strings, absent or
-  null, and refuses any other value naming the key;
+- judged keys: validate_landing accepts waived_hard_triggers and
+  protected_paths as a list of strings, absent or null, and refuses any
+  other value naming the key; it refuses the removed keys require_human and
+  waived_floor_rules as unknown;
 - verdict shape, on every case that exits 0 or 1: the verdict's keys in
-  order, the 12 rule identifiers in order across `rules` and
+  order, the 6 rule identifiers in order across `rules` and
   `not_evaluated`, results and reasons, `verdict` against the rules and the
-  exit code, version 3, `components` against --components, `evidence` a list of strings, empty when
+  exit code, version 4, `components` against --components, `evidence` a list of strings, empty when
   `not_evaluated` is not, and its printed `evidence:` lines, the plan's
   sha256, `facts` (path, the sha256 of the facts file and the checks it
   lists), the full `base`, `head` and `merge_base`
@@ -42,47 +43,19 @@ Checks:
   `mode: shadow`;
 - modes: `mode: dangerously-auto` runs the floor, with one stderr warning
   naming `pipeline.landing.mode`; `mode: human` is unusable input, and so
-  are the old `always` and `never`, each naming its replacement; with plan
-  approval under `human`, the facts' human approval has no decision record,
-  so under landing `shadow` and `judged` a declared CLAUDE.md, a path of a
-  require_human component and CODEOWNERS each hit `require-human-paths`,
-  `require-human-components` and `protected` with the not-approved reason;
-- the default facts' approver is `mintswarm[bot]`, so no path is covered
-  and every require_human and protected hit ends with the not-approved
-  reason;
-- single-rule hits: each diff rule, a binary file a `size` hit, and
-  the require_human rules with case variants, the issue's own component
-  among one or two components; every case also asserts its
-  exact `evidence`, empty unless stated;
+  are the old `always` and `never`, each naming its replacement;
+- single rules: a binary file is a `size` hit; an undeclared path, an
+  undeclared deletion and an undeclared new file are clean; every case also
+  asserts its exact `evidence`, empty unless stated;
 - line limits as evidence: a diff at its limit is clean with no evidence,
   one over floor(estimated_lines × lines_factor), a footprint
   whose production lines are one over floor(production_lines ×
   lines_factor) (its fixture lines near the total limit give none) and a
   fully declared diff far over the factor are clean, exit 0, with the
   overrun under `evidence`;
-- coverage, with a plan approved by a human login and a matching `human`
-  decision record: declared CLAUDE.md and .claude/agents/x.md, the config
-  and a gate word each with its `<path>:` gate_changes entry, CODEOWNERS
-  and .github/workflows/ci.yml, web/index.html in the issue's own
-  require-human component, and docs/guide.md with web/index.html under
-  the components `docs,web`, web in require_human, are clean; with
-  web/index.html undeclared under `docs,web`, web's own-component reason
-  and the path's reason hit; an undeclared CLAUDE.md, a declared
-  config or gate word with no entry, an entry naming another file or
-  holding the path but not as its prefix, and `claude.md` declared while
-  CLAUDE.md changed still hit; a bot approver, an approver that is no
-  login (empty, `[Bot]` in another case, a trailing space), a human login
-  with no decision record, a `human` decision record of another tool or
-  whose approval is not `plan`, a decision `auto`, `Human` or `always`, a
-  `human` decision for another plan, a decision record that is not an
-  object, a decision that is not an object, no approval and an approval
-  that is a string each exit 1 with the not-approved reason; an unusable
-  footprint gives only the path's own reason; a declared symlink at
-  .github/workflows still hits `protected`;
-- protected: each fixed path, also under a config without require_human;
 - footprint: a plan without frontmatter, whose footprint is unusable,
-  skips the three diff rules and still evaluates the other seven, with
-  the fixed reason;
+  skips `size` and still evaluates the four facts rules, with the fixed
+  reason;
 - gate rounds are never required: no gate round, a failed last round with
   failed tests and a stale failed last round are all clean;
 - facts rules, each clean and hit: `checks` (zero checks and
@@ -98,8 +71,7 @@ Checks:
   re-requested, one reason per login), and all three of checks, review and
   steers at once, with no gate round, also with an unusable footprint;
 - submodules: a gitlink hidden by a worktree `.gitmodules` `ignore = all` is
-  still a changed and added path, and every gitlink is unmeasurable for
-  `size`; with hostile system, global, environment and repository config,
+  still a changed path, and every gitlink is unmeasurable for `size`; with hostile system, global, environment and repository config,
   the verdict does not change;
 - history tampering: a replace ref on the head or the base, info/grafts,
   GIT_GRAFT_FILE, `git replace --graft`, GIT_REPLACE_REF_BASE and a
@@ -110,9 +82,6 @@ Checks:
 - binary content: a blob with a NUL that an untracked .gitattributes,
   info/attributes, the XDG attributes file or core.attributesFile forces to
   text is still unmeasurable, on either side;
-- protected single entries: a symlink or gitlink at .github/workflows or at
-  a directory above a protected path is a `protected` hit without
-  require_human;
 - base ref: with a head commit and a worktree config that raise
   lines_factor, the base's limit still gives the overrun under `evidence`;
 - unusable input: bad arguments (a missing or repeated --facts, and an
@@ -143,10 +112,7 @@ Checks:
   with the errors.py the plan floor loads, elsewhere gives the same verdict;
 - historic replays: the squash commits bb7f812 and 4e7ba0a, rebuilt from the
   checkout's objects, against plan-approval/fixtures/plan-{20,19}.md give
-  their recorded verdicts with no evidence, and are clean under a human
-  approval;
-- glob semantics: require-human-paths reasons, the not-approved reason
-  aside, agree with plan-approval/floor.py's matching;
+  clean verdicts with no evidence;
 - object store, with every run's TMPDIR an empty sandbox directory: GIT_DIR
   and GIT_OBJECT_DIRECTORY at a decoy repository, where a plain git cannot
   see the base, leave the hits in place; a loose blob only the head adds,
@@ -171,7 +137,6 @@ import importlib.util
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -198,25 +163,18 @@ GITLINK = "160000"
 SYMLINK = "120000"
 SUBMODULE = (GITLINK, "1234567890abcdef1234567890abcdef12345678")
 GITMODULES_HIDDEN = b'[submodule "x"]\n\tpath = docs/sub\n\turl = ./nowhere\n\tignore = all\n'
-BOT = "mintswarm[bot]"  # the default facts' approver: no human, so no path is covered
-HUMAN = "maintainer"
-BOT_CAUSE = f"the approver {BOT} is a bot"
-NOT_APPROVED = "the plan was not approved by a human ({}), so the footprint covers none of these paths"
+BOT = "mintswarm[bot]"  # the default facts' approver
+BINARY = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00binary\x00"
 
 RULES = [
     "footprint",
-    "undeclared-files",
-    "undeclared-new-files",
     "size",
-    "require-human-paths",
-    "require-human-components",
-    "protected",
     "checks",
     "review",
     "steers",
     "review-requests",
 ]
-DIFF_RULES = ["undeclared-files", "undeclared-new-files", "size"]
+DIFF_RULES = ["size"]
 FACTS_RULES = ["checks", "review", "steers", "review-requests"]
 VERDICT_KEYS = [
     "tool",
@@ -237,83 +195,10 @@ VERDICT_KEYS = [
 EXPECTED_LANDING = {
     "agent": {"model": "sonnet"},
     "mode": "shadow",
-    "require_human": {
-        "paths": [
-            ".mintswarm/**",
-            ".github/**",
-            "AGENTS.md",
-            "CLAUDE.md",
-            ".claude/agents/**",
-            ".claude/skills/**",
-            ".claude/settings.json",
-        ]
-    },
     "footprint": {"lines_factor": 1.5},
-    "waived_floor_rules": [
-        "require-human-paths",
-        "require-human-components",
-        "undeclared-files",
-        "undeclared-new-files",
-        "protected",
-    ],
-    "waived_hard_triggers": ["credentials"],
+    "waived_hard_triggers": ["credentials", "not-revertible", "weakens-safeguard"],
 }
-HISTORIC = {
-    "bb7f812": ("plan-20.md", "docs", {}),
-    "4e7ba0a": (
-        "plan-19.md",
-        "tooling",
-        {
-            "require-human-paths": [
-                ".github/CODEOWNERS matches require_human.paths .github/**",
-                NOT_APPROVED.format(BOT_CAUSE),
-            ],
-            "protected": [".github/CODEOWNERS is a CODEOWNERS location", NOT_APPROVED.format(BOT_CAUSE)],
-        },
-    ),
-}
-GLOB_PATTERNS = [
-    "**",
-    "docs/**",
-    "**/x.md",
-    "a/**/b",
-    "a/**",
-    "*.md",
-    "docs/*.md",
-    "?.md",
-    "a?c",
-    "a.b",
-    "[ab].md",
-    "a+b(c)",
-    "README.md",
-    ".mintswarm/dogfood/github/**",
-    "crates/*/src/**",
-]
-GLOB_PATHS = [
-    "docs",
-    "docs/a.md",
-    "docs/x/y.md",
-    "x.md",
-    "a/x.md",
-    "a/b/x.md",
-    "a/b",
-    "a/c/d/b",
-    "a/",
-    "a.md",
-    "ab.md",
-    "abc",
-    "a/c",
-    "aXb",
-    "a.b",
-    "[ab].md",
-    "a+b(c)",
-    "README.md",
-    "readme.md",
-    ".mintswarm/dogfood/github/push.sh",
-    ".mintswarm/dogfood/githubx",
-    "crates/core/src/lib.rs",
-    "crates/core/x/src/lib.rs",
-]
+HISTORIC = {"bb7f812": ("plan-20.md", "docs"), "4e7ba0a": ("plan-19.md", "tooling")}
 
 
 class SelfTest:
@@ -618,34 +503,6 @@ def clean_facts(base: str, head: str) -> dict:
     )
 
 
-def human_approval(plan_bytes: bytes = None, decision: str = None, plan_sha: str = None) -> dict:
-    """The facts' approval by a human login; with `decision`, a decision record for `plan_bytes` (or for
-    `plan_sha`, when given)."""
-    approval = {"approver": HUMAN, "approved_at": "2026-01-01T00:00:00Z", "approval_ref": None}
-    if decision is not None:
-        sha = plan_sha or hashlib.sha256(plan_bytes).hexdigest()
-        record = {
-            "tool": "mintswarm-approval-decision",
-            "version": 3,
-            "approval": "plan",
-            "subject": {"issue": 1, "components": ["docs"], "plan": {"path": "plan.md", "sha256": sha}},
-            "decision": decision,
-        }
-        approval["decision"] = {"path": "decision.json", "sha256": "0" * 64, "record": record}
-    return approval
-
-
-def with_record(given: dict, **changes) -> dict:
-    """A copy of the approval `given` whose decision record has `changes` applied."""
-    decision = given["decision"]
-    return {**given, "decision": {**decision, "record": {**decision["record"], **changes}}}
-
-
-def not_approved(cause: str) -> str:
-    """The reason a require-human or protected hit ends with when the plan was not approved by a human."""
-    return NOT_APPROVED.format(cause)
-
-
 def facts_bytes(facts) -> bytes:
     return (json.dumps(facts, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
@@ -703,7 +560,7 @@ def check_shape(name: str, proc, verdict, sb: Sandbox, args: dict, mode: str) ->
         problems.append(f"verdict {verdict.get('verdict')!r} against the rules")
     if proc.returncode != (1 if hit else 0):
         problems.append(f"exit {proc.returncode} with verdict {verdict.get('verdict')!r}")
-    if verdict.get("tool") != "mintswarm-landing-floor" or verdict.get("version") != 3:
+    if verdict.get("tool") != "mintswarm-landing-floor" or verdict.get("version") != 4:
         problems.append("tool or version")
     evidence = verdict.get("evidence")
     if not isinstance(evidence, list) or not all(isinstance(x, str) for x in evidence):
@@ -898,36 +755,9 @@ def check_clean(r: Runner) -> None:
 
 def check_single_rules(r: Runner) -> None:
     fp = footprint(["docs/guide.md"], estimated_lines=10)
-    r.expect(
-        "undeclared path",
-        fp,
-        {**appended("docs/guide.md", 1), **appended("CONTRIBUTING.md", 1)},
-        {"undeclared-files": "CONTRIBUTING.md is changed but is neither in files nor a new dependency's manifest"},
-    )
-    r.expect(
-        "case-only variant of a declared path",
-        fp,
-        appended("docs/Guide.md", 1),
-        {"undeclared-files": "docs/Guide.md is changed but is neither in files nor a new dependency's manifest"},
-    )
-    r.expect(
-        "undeclared deletion",
-        fp,
-        {"README.md": None},
-        {"undeclared-files": "README.md is changed but is neither in files nor a new dependency's manifest"},
-    )
-    r.expect(
-        "rename without its old path",
-        footprint(["docs/moved.md"], ["docs/moved.md"], estimated_lines=8),
-        {"docs/guide.md": None, "docs/moved.md": BASE_TREE["docs/guide.md"]},
-        {"undeclared-files": "docs/guide.md is changed but is neither in files nor a new dependency's manifest"},
-    )
-    r.expect(
-        "undeclared added file",
-        footprint(["docs/guide.md", "docs/new.md"], estimated_lines=10),
-        {"docs/new.md": text(1)},
-        {"undeclared-new-files": "docs/new.md is added but is not in new_files"},
-    )
+    r.expect("undeclared path", fp, {**appended("docs/guide.md", 1), **appended("CONTRIBUTING.md", 1)}, {})
+    r.expect("undeclared deletion", fp, {"README.md": None}, {})
+    r.expect("undeclared added file", fp, {"docs/new.md": text(1)}, {})
 
     # factor 1.5, estimated_lines 7: floor(10.5) = 10
     r.expect(
@@ -982,107 +812,27 @@ def check_single_rules(r: Runner) -> None:
     r.expect(
         "binary file",
         footprint(["docs/logo.png"], ["docs/logo.png"], estimated_lines=100),
-        {"docs/logo.png": b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00binary\x00"},
+        {"docs/logo.png": BINARY},
         {"size": "docs/logo.png is binary or otherwise unmeasurable"},
     )
 
-    r.expect(
-        "CLAUDE.md",
-        footprint(["CLAUDE.md"], ["CLAUDE.md"], estimated_lines=2),
-        {"CLAUDE.md": text(1)},
-        {"require-human-paths": "CLAUDE.md matches require_human.paths CLAUDE.md"},
-    )
-    r.expect(
-        "agents.md case variant",
-        footprint(["agents.md"], ["agents.md"], estimated_lines=2),
-        {"agents.md": text(1)},
-        {"require-human-paths": "agents.md matches require_human.paths AGENTS.md"},
-    )
-    r.expect(
-        ".GitHub/dependabot.yml case variant",
-        footprint([".GitHub/dependabot.yml"], [".GitHub/dependabot.yml"], estimated_lines=2),
-        {".GitHub/dependabot.yml": text(1)},
-        {"require-human-paths": ".GitHub/dependabot.yml matches require_human.paths .github/**"},
-    )
-
-    r.expect(
-        "path in a listed component",
-        footprint(["web/index.html"], ["web/index.html"], estimated_lines=2),
-        {"web/index.html": text(1)},
-        {"require-human-components": "web/index.html is in component web (web/**), which requires a human"},
-        config="rh-web",
-    )
-    r.expect(
-        "case variant in a listed component",
-        footprint(["Web/Index.html"], ["Web/Index.html"], estimated_lines=2),
-        {"Web/Index.html": text(1)},
-        {"require-human-components": "Web/Index.html is in component web (web/**), which requires a human"},
-        config="rh-web",
-    )
-    r.expect(
-        "the issue's own component",
-        footprint(["docs/guide.md"], estimated_lines=4),
-        appended("docs/guide.md", 1),
-        {"require-human-components": "the issue's component web is in require_human.components"},
-        components="web",
-        config="rh-web",
-    )
-    r.expect(
-        "one of two components in require_human",
-        footprint(["docs/guide.md"], estimated_lines=4),
-        appended("docs/guide.md", 1),
-        {"require-human-components": "the issue's component web is in require_human.components"},
-        components="docs,web",
-        config="rh-web",
-    )
-
-
-def check_protected(r: Runner, commits: dict) -> None:
-    cases = [
-        (CONFIG_PATH, "holds the gates and the landing policy", False),
-        (".mintswarm/dogfood/render-agents.py", "is named by gate agents-drift", True),
-        ("CODEOWNERS", "is a CODEOWNERS location", True),
-        (".github/CODEOWNERS", "is a CODEOWNERS location", True),
-        ("docs/CODEOWNERS", "is a CODEOWNERS location", True),
-        (".github/workflows/ci.yml", "is under .github/workflows/ (.github/workflows/**)", True),
-        (".GitHub/Workflows/CI.yml", "is under .github/workflows/ (.github/workflows/**)", True),
-        ("docs/CodeOwners", "is a CODEOWNERS location", True),
-        (".MintSwarm/Config.yaml", "holds the gates and the landing policy", True),
-    ]
-    for config in ("real", "no-rh"):
-        for path, reason, new in cases:
-            if new:
-                fp = footprint([path], [path], estimated_lines=5)
-                changes = {path: text(1)}
-            else:
-                fp = footprint([path], estimated_lines=5)
-                changes = {path: r.sb.trees[commits[config]][path] + b"\n"}
-            hits = {"protected": f"{path} {reason}"}
-            if config == "real" and path.lower().startswith((".mintswarm/", ".github/")):
-                hits["require-human-paths"] = None
-            r.expect(f"protected {path} under {config}", fp, changes, hits, config=config)
-
 
 def check_footprint_hit(r: Runner) -> None:
-    proc, verdict = r.run("no footprint", plan_text(None), {**appended("CONTRIBUTING.md", 1), "CLAUDE.md": text(1)})
+    proc, verdict = r.run("no footprint", plan_text(None), {**appended("CONTRIBUTING.md", 1), "docs/x.bin": BINARY})
     ok = (
         proc.returncode == 1
         and isinstance(verdict, dict)
-        and [x["rule"] for x in verdict["rules"]]
-        == ["footprint", "require-human-paths", "require-human-components", "protected", *FACTS_RULES]
+        and [x["rule"] for x in verdict["rules"]] == ["footprint", *FACTS_RULES]
         and verdict["not_evaluated"] == DIFF_RULES
         and results_of(verdict)
         == {
             "footprint": "hit",
-            "require-human-paths": "hit",
-            "require-human-components": "clean",
-            "protected": "clean",
             **{rule: "clean" for rule in FACTS_RULES},
         }
         and "the plan's frontmatter is not usable" in reasons_of(verdict, "footprint")
     )
     T.check(
-        "no footprint: diff rules not evaluated, the other seven are",
+        "no footprint: size not evaluated on a binary file, the facts rules are",
         ok,
         f"exit {proc.returncode}: {proc.stdout.strip()} {proc.stderr.strip()}",
     )
@@ -1104,7 +854,7 @@ def check_base_ref(r: Runner, sb: Sandbox, configs: dict) -> None:
         "base ref: head and worktree raise lines_factor",
         fp,
         None,
-        {"protected": None, "require-human-paths": None},
+        {},
         evidence=[reason],
         base="landing-base",
         head=first,
@@ -1114,7 +864,7 @@ def check_base_ref(r: Runner, sb: Sandbox, configs: dict) -> None:
         "base ref: a later head still under the base's limit",
         fp,
         None,
-        {"protected": None, "require-human-paths": None},
+        {},
         evidence=["the diff counts 26 lines, over the limit of 10 (estimated_lines 10 × lines_factor 1)"],
         base="landing-base",
         head=second,
@@ -1147,11 +897,7 @@ def check_submodules(r: Runner, sb: Sandbox) -> None:
         "undeclared submodule hidden by .gitmodules",
         footprint(["docs/guide.md", ".gitmodules"], [".gitmodules"], estimated_lines=10),
         None,
-        {
-            "undeclared-files": "docs/sub is changed but is neither in files nor a new dependency's manifest",
-            "undeclared-new-files": "docs/sub is added but is not in new_files",
-            "size": gitlink_reason,
-        },
+        {"size": gitlink_reason},
         head=hidden,
     )
     declared = footprint(["docs/guide.md", ".gitmodules", "docs/sub"], [".gitmodules", "docs/sub"], estimated_lines=10)
@@ -1208,14 +954,9 @@ def check_history_tampering(r: Runner, sb: Sandbox) -> None:
     """Replace objects and grafts in the repository or the environment must not change the verdict."""
     base = r.commits["real"]
     decoy = sb.child(base, appended("docs/guide.md", 1), "decoy")
-    head = sb.child(base, {**appended("docs/guide.md", 1), ".github/workflows/x.yml": text(1)}, "tampered head")
+    head = sb.child(base, {**appended("docs/guide.md", 1), "docs/x.bin": BINARY}, "tampered head")
     fp = footprint(["docs/guide.md"], estimated_lines=10)
-    hits = {
-        "undeclared-files": ".github/workflows/x.yml is changed but is neither in files nor a new dependency's manifest",
-        "undeclared-new-files": ".github/workflows/x.yml is added but is not in new_files",
-        "require-human-paths": ".github/workflows/x.yml matches require_human.paths .github/**",
-        "protected": ".github/workflows/x.yml is under .github/workflows/ (.github/workflows/**)",
-    }
+    hits = {"size": "docs/x.bin is binary or otherwise unmeasurable"}
     grafts = sb.repo / ".git" / "info" / "grafts"
     graft_file = sb.tmp / "grafts"
     graft_file.write_text(f"{base} {head}\n", encoding="ascii")
@@ -1264,7 +1005,7 @@ def check_history_tampering(r: Runner, sb: Sandbox) -> None:
     # git parses the commits it is given from their objects, and their ancestors from the commit-graph, so the
     # graph cuts the link between the head's parent and the base
     middle = sb.child(base, appended("docs/guide.md", 1), "middle")
-    far_head = sb.child(middle, {".github/workflows/x.yml": text(1)}, "far head")
+    far_head = sb.child(middle, {"docs/x.bin": BINARY}, "far head")
     sb.git("update-ref", "refs/selftest/graph", far_head)
     sb.raw("commit-graph", "write", "--reachable", "--no-progress", env=sb.env)
     cut_parents_in_graph(sb.repo / ".git", middle)
@@ -1282,14 +1023,17 @@ def check_history_tampering(r: Runner, sb: Sandbox) -> None:
 
     # a replaced base would read a looser config at the base
     loose_base = sb.commit({**BASE_TREE, CONFIG_PATH: CONFIG.read_bytes()}, (), "base to be replaced")
-    loose_head = sb.child(loose_base, {"CLAUDE.md": text(1)})
-    sb.git("update-ref", f"refs/replace/{loose_base}", r.commits["no-rh"])
+    loose_head = sb.child(loose_base, appended("docs/guide.md", 4))
+    sb.git("update-ref", f"refs/replace/{loose_base}", r.commits["factor-100"])
     try:
+        seen = plain("show", f"{loose_base}:{CONFIG_PATH}")
+        T.check("git replace on the base: a plain git show sees the looser config", '"lines_factor": 100' in seen)
         r.expect(
             "git replace on the base: the real config still applies",
-            footprint(["CLAUDE.md"], ["CLAUDE.md"], estimated_lines=5),
+            footprint(["docs/guide.md"], estimated_lines=2),
             None,
-            {"require-human-paths": "CLAUDE.md matches require_human.paths CLAUDE.md"},
+            {},
+            evidence=["the diff counts 4 lines, over the limit of 3 (estimated_lines 2 × lines_factor 1.5)"],
             base=loose_base,
             head=loose_head,
         )
@@ -1348,13 +1092,8 @@ def check_object_store(r: Runner, sb: Sandbox) -> None:
     r.expect(
         "object store, GIT_DIR and GIT_OBJECT_DIRECTORY at a decoy",
         footprint(["docs/guide.md"], estimated_lines=10),
-        {**appended("docs/guide.md", 1), ".github/workflows/x.yml": text(1)},
-        {
-            "undeclared-files": None,
-            "undeclared-new-files": None,
-            "require-human-paths": None,
-            "protected": None,
-        },
+        {**appended("docs/guide.md", 1), "docs/x.bin": BINARY},
+        {"size": "docs/x.bin is binary or otherwise unmeasurable"},
         env=decoy_env,
     )
     T.check("object store: no store is left after a hit run", not stores_left(sb), str(stores_left(sb)))
@@ -1476,314 +1215,6 @@ def check_binary_content(r: Runner, sb: Sandbox) -> None:
             undo()
 
 
-def first_gate_word_under(directory: str) -> str:
-    """The first word of the live config's gate commands under DIRECTORY/, in pipeline.gates.run order and with
-    `./` stripped, as the floor lists its gate words: the protected target a single entry for DIRECTORY stands
-    for."""
-    for gate in yq_json(CONFIG)["pipeline"]["gates"]["run"]:
-        for word in shlex.split(gate["command"]):
-            while word.startswith("./"):
-                word = word[2:]
-            if word.startswith(directory + "/"):
-                return word
-    raise AssertionError(f"no gate command names a path under {directory}/")
-
-
-def check_protected_entries(r: Runner) -> None:
-    """A single entry (symlink or gitlink) standing in for a protected directory, under no require_human."""
-    base = r.commits["no-rh"]
-    docs = [p for p in r.sb.trees[base] if p.startswith("docs/")]
-    cases = [
-        (
-            ".github/workflows",
-            (SYMLINK, b"../elsewhere"),
-            {},
-            ".github/workflows is the protected directory itself, changed as a single entry",
-        ),
-        (
-            ".GitHub/Workflows",
-            (SYMLINK, b"../elsewhere"),
-            {},
-            ".GitHub/Workflows is the protected directory itself, changed as a single entry",
-        ),
-        (
-            ".github",
-            SUBMODULE,
-            {"size": ".github is a submodule (gitlink), whose change is not measured in lines"},
-            ".github is a single entry standing in for a directory above the protected .github/codeowners",
-        ),
-        (
-            ".mintswarm/dogfood",
-            (SYMLINK, b"../elsewhere"),
-            {},
-            ".mintswarm/dogfood is a single entry standing in for a directory above the protected "
-            + first_gate_word_under(".mintswarm/dogfood"),
-        ),
-        (
-            "docs",
-            (SYMLINK, b"elsewhere"),
-            {},
-            "docs is a single entry standing in for a directory above the protected docs/codeowners",
-        ),
-    ]
-    for path, content, extra, reason in cases:
-        changes = {path: content}
-        files = [path]
-        if path == "docs":
-            changes.update({p: None for p in docs})
-            files += docs
-        r.expect(
-            f"protected single entry {path} under no-rh",
-            footprint(files, [path], estimated_lines=50),
-            changes,
-            {"protected": reason, **extra},
-            config="no-rh",
-        )
-
-
-def check_coverage(r: Runner, commits: dict) -> None:
-    """With a human-approved plan, declared require-human and protected paths are covered; nothing else is."""
-    config = r.sb.trees[commits["real"]][CONFIG_PATH]
-    covered = [
-        (
-            "CLAUDE.md and .claude/agents/x.md",
-            footprint(["CLAUDE.md", ".claude/agents/x.md"], ["CLAUDE.md", ".claude/agents/x.md"], estimated_lines=4),
-            {"CLAUDE.md": text(1), ".claude/agents/x.md": text(1)},
-            {},
-        ),
-        (
-            "the config with its gate_changes entry",
-            footprint([CONFIG_PATH], estimated_lines=5, gate_changes=[f"{CONFIG_PATH}: a blank line at the end"]),
-            {CONFIG_PATH: config + b"\n"},
-            {},
-        ),
-        (
-            "a gate word with its gate_changes entry",
-            footprint(
-                [".mintswarm/dogfood/render-agents.py"],
-                [".mintswarm/dogfood/render-agents.py"],
-                estimated_lines=5,
-                gate_changes=["  .MintSwarm/dogfood/render-agents.py: the script the agents-drift gate runs"],
-            ),
-            {".mintswarm/dogfood/render-agents.py": text(1)},
-            {},
-        ),
-        (
-            "CODEOWNERS and .github/workflows/ci.yml",
-            footprint(
-                ["CODEOWNERS", ".github/workflows/ci.yml"],
-                ["CODEOWNERS", ".github/workflows/ci.yml"],
-                estimated_lines=4,
-            ),
-            {"CODEOWNERS": text(1), ".github/workflows/ci.yml": text(1)},
-            {},
-        ),
-        (
-            "web/index.html in the issue's own require-human component",
-            footprint(["web/index.html"], ["web/index.html"], estimated_lines=2),
-            {"web/index.html": text(1)},
-            {"components": "web", "config": "rh-web"},
-        ),
-        (
-            "docs/guide.md and web/index.html, two components with web in require_human",
-            footprint(["docs/guide.md", "web/index.html"], ["web/index.html"], estimated_lines=6),
-            {**appended("docs/guide.md", 1), "web/index.html": text(1)},
-            {"components": "docs,web", "config": "rh-web"},
-        ),
-    ]
-    for label, fp, changes, kwargs in covered:
-        plan = plan_text(fp).encode("utf-8")
-        r.expect(
-            f"coverage: {label}, human-approved with a human decision record",
-            fp,
-            changes,
-            {},
-            facts={"approval": human_approval(plan, "human")},
-            **kwargs,
-        )
-
-    claude = footprint(["CLAUDE.md"], ["CLAUDE.md"], estimated_lines=2)
-    claude_plan = plan_text(claude).encode("utf-8")
-    guide_only = footprint(["docs/guide.md"], estimated_lines=4)
-    _, verdict = r.expect(
-        "coverage: two components, an undeclared path in the one in require_human",
-        guide_only,
-        {**appended("docs/guide.md", 1), "web/index.html": text(1)},
-        {
-            "undeclared-files": "web/index.html is changed but is neither in files nor a new dependency's manifest",
-            "undeclared-new-files": "web/index.html is added but is not in new_files",
-            "require-human-components": "the issue's component web is in require_human.components",
-        },
-        components="docs,web",
-        config="rh-web",
-        facts={"approval": human_approval(plan_text(guide_only).encode("utf-8"), "human")},
-    )
-    T.check(
-        "coverage: two components, the own-component reason once, then the path's",
-        reasons_of(verdict, "require-human-components")[:2]
-        == [
-            "the issue's component web is in require_human.components",
-            "web/index.html is in component web (web/**), which requires a human",
-        ],
-        str(reasons_of(verdict, "require-human-components")),
-    )
-    guide = footprint(["docs/guide.md"], estimated_lines=4)
-    _, verdict = r.expect(
-        "coverage: an undeclared CLAUDE.md next to a declared file",
-        guide,
-        {**appended("docs/guide.md", 1), "CLAUDE.md": text(1)},
-        {
-            "undeclared-files": "CLAUDE.md is changed but is neither in files nor a new dependency's manifest",
-            "undeclared-new-files": "CLAUDE.md is added but is not in new_files",
-            "require-human-paths": "CLAUDE.md matches require_human.paths CLAUDE.md",
-        },
-        facts={"approval": human_approval(plan_text(guide).encode("utf-8"), "human")},
-    )
-    T.check(
-        "coverage: an undeclared CLAUDE.md under a matching decision record gives only its own reason",
-        reasons_of(verdict, "require-human-paths") == ["CLAUDE.md matches require_human.paths CLAUDE.md"],
-        str(reasons_of(verdict, "require-human-paths")),
-    )
-    missing = f"{CONFIG_PATH} is declared, but no gate_changes entry starts with '{CONFIG_PATH}:'"
-    for label, entries in (
-        ("no gate_changes entry", []),
-        ("an entry naming another file", ["docs/guide.md: a gate reads it"]),
-        ("an entry holding the path but not as its prefix", [f"the gate config {CONFIG_PATH}: a blank line"]),
-    ):
-        fp = footprint([CONFIG_PATH], estimated_lines=5, gate_changes=entries)
-        r.expect(
-            f"coverage: a declared config change with {label}",
-            fp,
-            {CONFIG_PATH: config + b"\n"},
-            {"protected": missing, "require-human-paths": missing},
-            facts={"approval": human_approval(plan_text(fp).encode("utf-8"), "human")},
-        )
-    agents = ".mintswarm/dogfood/render-agents.py"
-    word = footprint([agents], [agents], estimated_lines=5)
-    r.expect(
-        "coverage: a declared gate word with no gate_changes entry",
-        word,
-        {agents: text(1)},
-        {
-            "protected": f"{agents} is declared, but no gate_changes entry starts with '{agents}:'",
-            "require-human-paths": f"{agents} is declared, but no gate_changes entry starts with '{agents}:'",
-        },
-        facts={"approval": human_approval(plan_text(word).encode("utf-8"), "human")},
-    )
-    lower_fp = footprint(["claude.md"], ["claude.md"], estimated_lines=2)
-    r.expect(
-        "coverage: claude.md declared while CLAUDE.md changed",
-        lower_fp,
-        {"CLAUDE.md": text(1)},
-        {
-            "undeclared-files": "CLAUDE.md is changed but is neither in files nor a new dependency's manifest",
-            "undeclared-new-files": "CLAUDE.md is added but is not in new_files",
-            "require-human-paths": "CLAUDE.md matches require_human.paths CLAUDE.md",
-        },
-        facts={"approval": human_approval(plan_text(lower_fp).encode("utf-8"), "human")},
-    )
-
-    def without_approval(content: dict) -> dict:
-        content.pop("approval")
-        return content
-
-    other = "f" * 64
-    recorded = human_approval(claude_plan, "human")
-    for label, facts, cause in (
-        ("a bot approver", None, BOT_CAUSE),
-        (
-            "an App's bot login with a human decision record",
-            {"approval": {**recorded, "approver": "renovate[bot]"}},
-            "the approver renovate[bot] is a bot",
-        ),
-        ("an empty approver", {"approval": {**recorded, "approver": ""}}, "the approver is not a login"),
-        (
-            "an App's bot login in another case",
-            {"approval": {**recorded, "approver": "Renovate[Bot]"}},
-            "the approver is not a login",
-        ),
-        (
-            "a bot login with a trailing space",
-            {"approval": {**recorded, "approver": "x[bot] "}},
-            "the approver is not a login",
-        ),
-        (
-            "a human login with no decision record",
-            {"approval": human_approval()},
-            "no decision record ties the approval to this plan",
-        ),
-        (
-            "a human decision record of another tool",
-            {"approval": with_record(recorded, tool="mintswarm-landing-decision")},
-            "the decision record's tool is \"mintswarm-landing-decision\", not 'mintswarm-approval-decision'",
-        ),
-        (
-            "a human decision record whose approval is not plan",
-            {"approval": with_record(recorded, approval="landing")},
-            "the decision record's approval is \"landing\", not 'plan'",
-        ),
-        ("a decision auto", {"approval": human_approval(claude_plan, "auto")}, "the plan's decision was auto"),
-        (
-            "a decision Human",
-            {"approval": human_approval(claude_plan, "Human")},
-            "the plan's decision is \"Human\", not 'human'",
-        ),
-        (
-            "a decision always",
-            {"approval": human_approval(claude_plan, "always")},
-            "the plan's decision is \"always\", not 'human'",
-        ),
-        (
-            "a human decision for another plan",
-            {"approval": human_approval(decision="human", plan_sha=other)},
-            f"the decision record is for plan sha256 {other}, not this plan's "
-            f"{hashlib.sha256(claude_plan).hexdigest()}",
-        ),
-        (
-            "a decision record that is not an object",
-            {"approval": {**human_approval(), "decision": {"record": "human"}}},
-            "the decision record is malformed",
-        ),
-        (
-            "a decision that is not an object",
-            {"approval": {**human_approval(), "decision": "human"}},
-            "the decision record is malformed",
-        ),
-        ("no approval", without_approval, "no approval is recorded"),
-        ("an approval that is a string", {"approval": HUMAN}, "the approval is not an object"),
-    ):
-        proc, verdict = r.expect(
-            f"coverage: declared CLAUDE.md with {label}",
-            claude,
-            {"CLAUDE.md": text(1)},
-            {"require-human-paths": not_approved(cause)},
-            facts=facts,
-        )
-        T.check(f"coverage: {label} exits 1, never 2", proc.returncode == 1, proc.stderr.strip())
-
-    _, verdict = r.expect(
-        "coverage: an unusable footprint with a human approval",
-        plan_text(None),
-        {"CLAUDE.md": text(1)},
-        {"footprint": None, "require-human-paths": "CLAUDE.md matches require_human.paths CLAUDE.md"},
-        facts={"approval": human_approval(plan_text(None).encode("utf-8"), "human")},
-    )
-    T.check(
-        "coverage: an unusable footprint gives only the path's own reason",
-        reasons_of(verdict, "require-human-paths") == ["CLAUDE.md matches require_human.paths CLAUDE.md"],
-        str(reasons_of(verdict, "require-human-paths")),
-    )
-    workflows = footprint([".github/workflows"], [".github/workflows"], estimated_lines=2)
-    r.expect(
-        "coverage: a declared symlink at .github/workflows, human-approved",
-        workflows,
-        {".github/workflows": (SYMLINK, b"../elsewhere")},
-        {"protected": ".github/workflows is the protected directory itself, changed as a single entry"},
-        config="no-rh",
-        facts={"approval": human_approval(plan_text(workflows).encode("utf-8"), "human")},
-    )
-
-
 # What the floor's message holds for the old mode names and for mode human.
 RENAMED_FRAGMENTS = {
     "mode-always": ("; always is now human",),
@@ -1793,8 +1224,7 @@ RENAMED_FRAGMENTS = {
 
 
 def check_modes(r: Runner) -> None:
-    """dangerously-auto runs the floor and warns; with plan approval under human, the facts' human approval has no
-    decision record, so a declared require-human or protected path is not covered under landing shadow or judged."""
+    """dangerously-auto runs the floor and warns."""
     proc, _ = r.expect(
         "dangerously-auto mode",
         footprint(["docs/guide.md"], estimated_lines=4),
@@ -1810,31 +1240,6 @@ def check_modes(r: Runner) -> None:
         proc.stderr.splitlines() == [f"warning: {warning}"],
         repr(proc.stderr),
     )
-    cause = "no decision record ties the approval to this plan"
-    cases = [
-        ("CLAUDE.md", "docs", "require-human-paths", "CLAUDE.md matches require_human.paths CLAUDE.md"),
-        (
-            "web/index.html",
-            "web",
-            "require-human-components",
-            "the issue's component web is in require_human.components",
-        ),
-        ("CODEOWNERS", "docs", "protected", "CODEOWNERS is a CODEOWNERS location"),
-    ]
-    for landing_mode in ("shadow", "judged"):
-        config = f"plan-human-{landing_mode}"
-        for path, components, rule, reason in cases:
-            name = f"plan human, landing {landing_mode}: declared {path}"
-            _, verdict = r.expect(
-                name,
-                footprint([path], [path], estimated_lines=2),
-                {path: text(1)},
-                {rule: not_approved(cause)},
-                components=components,
-                config=config,
-                facts={"approval": human_approval()},
-            )
-            T.check(f"{name}: the path's reason", reason in reasons_of(verdict, rule), str(reasons_of(verdict, rule)))
 
 
 def check_unusable(sb: Sandbox, commits: dict) -> None:
@@ -2010,7 +1415,6 @@ def check_unusable(sb: Sandbox, commits: dict) -> None:
         "old-shape",
         "landing-null",
         "landing-unknown-key",
-        "require-human-unknown-key",
         "footprint-unknown-key",
         "mode-sometimes",
         "mode-always",
@@ -2024,7 +1428,6 @@ def check_unusable(sb: Sandbox, commits: dict) -> None:
         "factor-inf",
         "factor-missing",
         "footprint-missing",
-        "undefined-component",
         "plan-approval-invalid",
         "min-confidence-89",
         "min-confidence-101",
@@ -2470,8 +1873,7 @@ def check_min_confidence() -> None:
     floor = load_module("msw_landing_floor_for_selftest", FLOOR)
     floor.P = floor.load_plan_floor()
     config = yq_json(CONFIG)
-    components = config["components"]
-    got = floor.validate_landing(copy.deepcopy(config), components)["min_confidence"]
+    got = floor.validate_landing(copy.deepcopy(config))["min_confidence"]
     T.check(
         "min_confidence: absent gives the default 95",
         "min_confidence" not in config["pipeline"]["landing"] and got == floor.DEFAULT_MIN_CONFIDENCE == 95,
@@ -2481,13 +1883,13 @@ def check_min_confidence() -> None:
     for value in (90, 97, 100):
         given = copy.deepcopy(config)
         given["pipeline"]["landing"]["min_confidence"] = value
-        got = floor.validate_landing(given, components)["min_confidence"]
+        got = floor.validate_landing(given)["min_confidence"]
         T.check(f"min_confidence: {value} is returned as given", got == value and type(got) is int, repr(got))
     for value in (89, 101, True, "95", 95.0, None):
         given = copy.deepcopy(config)
         given["pipeline"]["landing"]["min_confidence"] = value
         try:
-            floor.validate_landing(given, components)
+            floor.validate_landing(given)
             message = None
         except floor.InputError as exc:
             message = str(exc)
@@ -2504,7 +1906,19 @@ def check_judged_keys() -> None:
     floor = load_module("msw_landing_floor_for_selftest", FLOOR)
     floor.P = floor.load_plan_floor()
     config = yq_json(CONFIG)
-    components = config["components"]
+    for key, value in (("require_human", {"paths": ["AGENTS.md"]}), ("waived_floor_rules", ["size"])):
+        given = copy.deepcopy(config)
+        given["pipeline"]["landing"][key] = value
+        try:
+            floor.validate_landing(given)
+            message = None
+        except floor.InputError as exc:
+            message = str(exc)
+        T.check(
+            f"{key}: refused as unknown",
+            message == f"config: unknown keys in pipeline.landing: {key}",
+            repr(message),
+        )
     for key in floor.JUDGED_KEYS:
         for name, value in (("a list", ["a", "b/**"]), ("an empty list", []), ("null", None), ("absent", ...)):
             given = copy.deepcopy(config)
@@ -2513,7 +1927,7 @@ def check_judged_keys() -> None:
             else:
                 given["pipeline"]["landing"][key] = value
             try:
-                floor.validate_landing(given, components)
+                floor.validate_landing(given)
                 message = None
             except (floor.InputError, floor.P.InputError) as exc:
                 message = str(exc)
@@ -2522,7 +1936,7 @@ def check_judged_keys() -> None:
             given = copy.deepcopy(config)
             given["pipeline"]["landing"][key] = value
             try:
-                floor.validate_landing(given, components)
+                floor.validate_landing(given)
                 message = None
             except (floor.InputError, floor.P.InputError) as exc:
                 message = str(exc)
@@ -2541,7 +1955,7 @@ def check_isolation(r: Runner, sb: Sandbox) -> None:
     fp = footprint(["docs/guide.md"], estimated_lines=4)
     r.expect("isolation clean", fp, appended("docs/guide.md", 1), {})
     T.check("plan verdict untouched after a clean run", target.read_bytes() == sentinel)
-    r.expect("isolation hit", fp, appended("CONTRIBUTING.md", 1), {"undeclared-files": None})
+    r.expect("isolation hit", fp, {"docs/x.bin": BINARY}, {"size": None})
     T.check("plan verdict untouched after a hit", target.read_bytes() == sentinel)
     same = sb.write_facts("isolation exit 2", clean_facts(r.commits["real"], r.commits["real"]))
     proc, verdict = sb.floor(
@@ -2570,7 +1984,7 @@ def check_isolation(r: Runner, sb: Sandbox) -> None:
         shutil.copy2(source, copy_root / name / "floor.py")
     shutil.copy2(PLAN_FLOOR.parent.parent / "errors.py", copy_root / "errors.py")  # the plan floor loads it
     plan = sb.write_plan("copied scripts", plan_text(fp))
-    head = sb.child(r.commits["real"], {**appended("docs/guide.md", 1), "CLAUDE.md": text(1)})
+    head = sb.child(r.commits["real"], {**appended("docs/guide.md", 1), "docs/x.bin": BINARY})
     facts = sb.write_facts("copied scripts", clean_facts(r.commits["real"], head))
     argv = ["--plan", plan, "--components", "docs", "--base", r.commits["real"], "--head", head, "--facts", facts]
     proc, verdict = sb.floor(argv)
@@ -2593,7 +2007,7 @@ def check_isolation(r: Runner, sb: Sandbox) -> None:
 
 def check_historic(r: Runner, sb: Sandbox) -> None:
     real = CONFIG.read_bytes()
-    for commit, (fixture, component, hits) in HISTORIC.items():
+    for commit, (fixture, component) in HISTORIC.items():
         name = f"historic {commit} with {fixture}"
 
         def root(*args: str) -> bytes:
@@ -2643,83 +2057,16 @@ def check_historic(r: Runner, sb: Sandbox) -> None:
             f"{replayed} against {expected_numstat}",
         )
         proc, verdict = r.run(name, (FIXTURES / fixture).read_bytes(), components=component, base=base, head=head)
-        expected = [
-            {"rule": rule, "result": "hit" if rule in hits else "clean", "reasons": hits.get(rule, [])}
-            for rule in RULES
-        ]
+        expected = [{"rule": rule, "result": "clean", "reasons": []} for rule in RULES]
         got = verdict.get("rules") if isinstance(verdict, dict) else None
         T.check(
             f"{name}: the recorded verdict",
             got == expected
             and verdict.get("not_evaluated") == []
             and verdict.get("evidence") == []
-            and proc.returncode == (1 if hits else 0),
+            and proc.returncode == 0,
             f"exit {proc.returncode}, rules {json.dumps(got)}",
         )
-        plan = (FIXTURES / fixture).read_bytes()
-        proc, verdict = r.run(
-            f"{name} under a human approval",
-            plan,
-            components=component,
-            base=base,
-            head=head,
-            facts={"approval": human_approval(plan, "human")},
-        )
-        T.check(
-            f"{name} under a human approval: clean",
-            proc.returncode == 0 and hits_of(verdict) == [],
-            f"exit {proc.returncode}, hits {hits_of(verdict)}",
-        )
-
-
-def partition(paths: list) -> list:
-    """Split paths into groups a single tree can hold: no path is a directory of another."""
-    groups = []
-    for path in paths:
-        for group in groups:
-            if not any(p.startswith(path + "/") or path.startswith(p + "/") for p in group):
-                group.append(path)
-                break
-        else:
-            groups.append([path])
-    return groups
-
-
-def check_globs(r: Runner, sb: Sandbox) -> None:
-    plan_floor = load_module("msw_plan_floor_for_selftest", PLAN_FLOOR)
-    paths = [p for p in GLOB_PATHS if not p.endswith("/")]  # git cannot hold "a/" as a file
-    plan = plan_text(footprint(["docs/guide.md"], estimated_lines=10))
-    expected, got = [], []
-    for index, group in enumerate(partition(paths)):
-        _, verdict = r.run(f"glob group {index}", plan, {p: text(1) for p in group}, config="globs")
-        expected += [
-            f"{p} matches require_human.paths {g}"
-            for p in group
-            for g in GLOB_PATTERNS
-            if plan_floor.matching([g], p, ci=True)
-        ]
-        got += [x for x in reasons_of(verdict, "require-human-paths") if x != not_approved(BOT_CAUSE)]
-    pairs = len(GLOB_PATTERNS) * len(paths)
-    T.check(
-        f"glob semantics: require-human-paths agrees with plan-approval/floor.py on {pairs} pairs",
-        sorted(got) == sorted(expected),
-        f"only landing: {sorted(set(got) - set(expected))[:5]}, "
-        f"only plan floor: {sorted(set(expected) - set(got))[:5]}",
-    )
-    pinned = [
-        ("**/x.md", "x.md", True),
-        ("**/x.md", "a/b/x.md", True),
-        ("*.md", "docs/a.md", False),
-        ("?.md", "a.md", True),
-        ("a?c", "a/c", False),
-        ("a.b", "aXb", False),
-        ("[ab].md", "a.md", False),
-        ("[ab].md", "[ab].md", True),
-        ("docs/**", "docs", False),
-        ("README.md", "readme.md", True),
-    ]
-    wrong = [(g, p) for g, p, want in pinned if (f"{p} matches require_human.paths {g}" in got) != want]
-    T.check("glob semantics: pinned cases", not wrong, str(wrong))
 
 
 def check_stdlib() -> None:
@@ -2779,14 +2126,11 @@ def build_commits(sb: Sandbox) -> tuple:
     variant("shadow", lambda c: landing(c).update(mode="shadow"))
     variant("factor-1.15", factor(1.15))
     variant("factor-1", factor(1))
-    variant("rh-web", lambda c: landing(c).update(require_human={"components": ["web"]}))
-    variant("no-rh", lambda c: landing(c).update(require_human={}))
-    variant("globs", lambda c: landing(c).update(require_human={"paths": GLOB_PATTERNS}), tree={})
+    variant("factor-100", factor(100))
     variant("no-landing", lambda c: c["pipeline"].pop("landing"))
     variant("old-shape", old_shape)
     variant("landing-null", lambda c: c["pipeline"].update(landing=None))
     variant("landing-unknown-key", lambda c: landing(c).update(post_merge_watch=True))
-    variant("require-human-unknown-key", lambda c: landing(c)["require_human"].update(limits=[]))
     variant("footprint-unknown-key", lambda c: landing(c)["footprint"].update(files_factor=2))
     variant("mode-sometimes", lambda c: landing(c).update(mode="sometimes"))
     variant("mode-always", lambda c: landing(c).update(mode="always"))
@@ -2794,19 +2138,6 @@ def build_commits(sb: Sandbox) -> tuple:
     variant("mode-missing", lambda c: landing(c).pop("mode"))
     variant("human", lambda c: landing(c).update(mode="human"))
     variant("dangerously-auto", lambda c: landing(c).update(mode="dangerously-auto"))
-    # Plan approval under human: the facts carry a human approval with no decision record.
-    for name, mode in (
-        ("shadow", "shadow"),
-        ("judged", "judged"),
-    ):
-        variant(
-            f"plan-human-{name}",
-            lambda c, mode=mode: (
-                c["pipeline"]["plan"]["approval"].update(mode="human"),
-                landing(c).update(mode=mode),
-                landing(c)["require_human"].update(components=["web"]),
-            ),
-        )
     variant("factor-0.9", factor(0.9))
     variant("factor-true", factor(True))
     variant("factor-string", factor("1.5"))
@@ -2814,7 +2145,6 @@ def build_commits(sb: Sandbox) -> tuple:
     variant("factor-inf", factor("__RAW__"), raw=b".inf")
     variant("factor-missing", lambda c: landing(c)["footprint"].pop("lines_factor"))
     variant("footprint-missing", lambda c: landing(c).pop("footprint"))
-    variant("undefined-component", lambda c: landing(c).update(require_human={"components": ["nowhere"]}))
     variant("plan-approval-invalid", lambda c: c["pipeline"]["plan"]["approval"].update(mode="sometimes"))
     for name, value in (
         ("90", 90),
@@ -2842,12 +2172,9 @@ def main() -> int:
         check_config(sb, commits)
         check_clean(runner)
         check_single_rules(runner)
-        check_protected(runner, commits)
         check_modes(runner)
         check_footprint_hit(runner)
         check_submodules(runner, sb)
-        check_protected_entries(runner)
-        check_coverage(runner, commits)
         check_history_tampering(runner, sb)
         check_binary_content(runner, sb)
         check_base_ref(runner, sb, configs)
@@ -2856,7 +2183,6 @@ def main() -> int:
         check_unusable(sb, commits)
         check_isolation(runner, sb)
         check_historic(runner, sb)
-        check_globs(runner, sb)
         check_object_store(runner, sb)
     check_facts_contract()
     check_min_confidence()

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use mintswarm_config::{AWAITING_MERGE, ActionTrust, People, Trust, TrustMatch};
+use mintswarm_config::{AWAITING_MERGE, ActionTrust, People};
 use mintswarm_core::keeper::checks::{
     ApproveHint, Facts, LinkedIssue, Outcome, Reason, evaluate, linked_issue,
 };
@@ -58,7 +58,7 @@ struct World {
     pull: PullDetail,
     issue: Option<Issue>,
     state: Option<String>,
-    ingest: Trust,
+    trusted: bool,
     approve_pr: ActionTrust,
     merge: ActionTrust,
     reviews: Vec<Review>,
@@ -191,11 +191,7 @@ fn passing() -> World {
             closed_at: None,
         }),
         state: Some(AWAITING_MERGE.to_owned()),
-        ingest: Trust {
-            labels: vec!["mintswarm".to_owned()],
-            authors: Vec::new(),
-            r#match: TrustMatch::Any,
-        },
+        trusted: true,
         approve_pr: ActionTrust {
             people: People::Codeowners,
             apps: Vec::new(),
@@ -213,6 +209,7 @@ fn passing() -> World {
             resolved: true,
             first_author: None,
             first_body: None,
+            later_authors: Vec::new(),
         }],
         requested: RequestedReviewers::default(),
         checks_at: head(),
@@ -242,8 +239,8 @@ fn facts(world: &World) -> Facts<'_> {
         linked: world.issue.as_ref().map(|issue| LinkedIssue {
             issue,
             state: world.state.as_deref(),
+            trusted: world.trusted,
         }),
-        ingest: &world.ingest,
         approve_pr: &world.approve_pr,
         merge: &world.merge,
         reviews: &world.reviews,
@@ -427,6 +424,7 @@ fn land_py_refusals() {
                     resolved: false,
                     first_author: None,
                     first_body: None,
+                    later_authors: Vec::new(),
                 })
             },
             &[Reason::UnresolvedThreads],
@@ -523,7 +521,7 @@ fn land_py_refusals() {
         ),
         (
             "an untrusted linked issue",
-            |w| w.ingest.labels.clear(),
+            |w| w.trusted = false,
             &[Reason::IssueUntrusted],
         ),
         (

@@ -347,6 +347,15 @@ impl GitHubReads {
         self
     }
 
+    /// The reads keeping the ETag and body of at most `replies` replies, the oldest dropped first,
+    /// in place of the default 4096. For reads that live long over bodies that are large or seldom
+    /// read again.
+    #[must_use]
+    pub fn with_cached_replies(mut self, replies: usize) -> Self {
+        self.etags = Mutex::new(EtagCache::new(replies));
+        self
+    }
+
     /// The permissions a token for these reads asks for, from its
     /// [`TokenClient`](crate::TokenClient).
     pub fn permissions() -> Permissions {

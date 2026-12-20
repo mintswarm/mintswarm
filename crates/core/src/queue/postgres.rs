@@ -28,15 +28,15 @@ use mintswarm_proto::job::assignment::{self, Candidate, RunnerPresence, StatsTab
 use mintswarm_proto::job::claim_order::{
     self, ClaimCandidate, PHASE_TWO_KINDS, classify, level_of,
 };
-use mintswarm_proto::job::interaction::{EndedInteraction, RecordedJob};
+use mintswarm_proto::job::interaction::{Answer, Answered, EndedInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::offer::offered;
 use mintswarm_proto::job::planner::job_executor;
 use mintswarm_proto::job::queue::{
-    AssignSettings, Assigned, AttemptFailure, AttemptRecord, Coalesced, Completed, ContinueFor,
-    Edge, EdgeEnd, Expired, Expiry, Fenced, HeldRenewal, Holder, Job, JobFence, JobQueue, JobScope,
-    LoggedOutcome, NewEdge, NewJob, NewJobScope, OfferRefusal, OfferTake, RetrySettings,
-    Successors, TakeFilter, Taken,
+    AssignSettings, Assigned, AttemptFailure, AttemptRecord, CheckpointRef, Coalesced, Completed,
+    ContinueFor, Edge, EdgeEnd, Expired, Expiry, Fenced, HeldRenewal, Holder, Job, JobFence,
+    JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope, OfferRefusal, OfferTake,
+    RetrySettings, Successors, SuspendedJob, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1::{BlockReason, Executor, InteractionKind, JobKind, JobStatus};
@@ -2023,6 +2023,16 @@ impl PgJobQueue {
     }
 }
 
+/// `result`, of a fenced write that has been rolled back if it failed, with the refusal of a stale
+/// fence as a value.
+fn stale_as_value<T>(result: Result<T, PgJobQueueError>) -> Result<Fenced<T>, PgJobQueueError> {
+    match result {
+        Ok(done) => Ok(Fenced::Accepted(done)),
+        Err(PgJobQueueError::Refused(JobRefusal::Stale)) => Ok(Fenced::Stale),
+        Err(error) => Err(error),
+    }
+}
+
 impl JobQueue for PgJobQueue {
     type Error = PgJobQueueError;
 
@@ -2101,11 +2111,7 @@ impl JobQueue for PgJobQueue {
                 self.continue_in(tx, ended, &[]).await
             })
             .await;
-        match completed {
-            Ok(completed) => Ok(Fenced::Accepted(completed)),
-            Err(PgJobQueueError::Refused(JobRefusal::Stale)) => Ok(Fenced::Stale),
-            Err(error) => Err(error),
-        }
+        stale_as_value(completed)
     }
 
     async fn fail(
@@ -2118,6 +2124,42 @@ impl JobQueue for PgJobQueue {
         let failure: AttemptFailure = outcome.into();
         self.locked(async |tx| Self::fail_in(tx, &fence, failure, &usage, |_| retries, None).await)
             .await
+    }
+
+    async fn suspend(
+        &self,
+        fence: Fence,
+        usage: Value,
+        checkpoint: Option<CheckpointRef>,
+    ) -> Result<Fenced<SuspendedJob>, PgJobQueueError> {
+        let suspended = self
+            .locked(async |tx| {
+                let suspended = Self::suspend_in(tx, &fence, &usage).await?;
+                if let Some(checkpoint) = &checkpoint {
+                    Self::save_checkpoint_in(tx, &suspended.job, &fence.attempt, checkpoint)
+                        .await?;
+                }
+                Ok(suspended)
+            })
+            .await;
+        stale_as_value(suspended)
+    }
+
+    async fn answer(
+        &self,
+        interaction: InteractionId,
+        answer: Answer,
+    ) -> Result<Answered<EndedInteraction>, PgJobQueueError> {
+        let tx = LockedTx::begin(&self.pool, &self.bounds).await?;
+        match Self::answer_in(&tx, &interaction, answer, Vec::new(), Vec::new()).await {
+            Ok(Answered::Accepted(wait)) => tx.finish(Ok(Answered::Accepted(wait.ended))).await,
+            // Nothing written: rolled back, so a refused answer wakes no one.
+            Ok(Answered::Refused(refusal)) => {
+                tx.rollback().await?;
+                Ok(Answered::Refused(refusal))
+            }
+            Err(error) => tx.finish(Err(error)).await,
+        }
     }
 
     async fn renew(

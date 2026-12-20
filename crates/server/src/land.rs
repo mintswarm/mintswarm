@@ -16,8 +16,8 @@
 //! config loads, and loads
 //! `.mintswarm/config.yaml` at `--base` in the git repository of the working directory, once:
 //! the keeper's slug must be among its `tracker.actions.merge.apps`, and with `--judged` it gives
-//! the policy: `approval.landing` in `judged` mode with its threshold, the waived floor
-//! rules, waived hard triggers and protected paths of `pipeline.landing`, and the folders of
+//! the policy: `approval.landing` in `judged` mode with its threshold, the waived hard
+//! triggers and protected paths of `pipeline.landing`, and the folders of
 //! `pipeline.experimental_folders`, a change wholly inside which takes the experimental
 //! exemption. No config in the worktree or at the head is read. On both paths the land operation's check guard skips the
 //! suites of the merge row's Apps and their runs outside the row's `required_checks`.
@@ -34,6 +34,8 @@
 //! saying nothing was merged.
 //! Each thread it resolves, or a dry run would, is one `resolved:` or `would resolve:` line.
 //! Each refusal is one `refused:` line on stderr, followed by one saying the PR was not merged.
+//! When a rate limit holds back setting `mintswarm/landing` back after a merge that did not happen,
+//! one `waiting` line on stderr names the seconds before each wait starts.
 //!
 //! Exit 0 when merged, or when a dry run passed. Exit 1 when a guard refused, the merge call was
 //! refused (the kill switch), or reaching GitHub failed or GitHub refused. Exit 2 for a bad
@@ -56,12 +58,14 @@ use mintswarm_core::keeper::land::{
     self, HeadBranch, KeeperTrackerError, LandError, Mode, Outcome, Request as LandRequest,
     TrackerToken, closes, keeper_tracker,
 };
+use mintswarm_core::keeper::landing_success::{OnWait, RestoreWait};
 use mintswarm_core::keeper::threads::Answered;
 use mintswarm_core::mint::MintSource;
 use mintswarm_core::tracker::github::GitHubTrackerError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, TokenError};
+use tokio::sync::mpsc;
 
 use crate::token::{error_line, split_repo};
 
@@ -213,7 +217,23 @@ pub async fn run(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> u8 {
-    let done = match act(request, source, lookup, key_env).await {
+    // The operation's waits are written while they last, not once it has ended.
+    let (waits, mut waiting) = mpsc::unbounded_channel();
+    let on_wait = |wait: &RestoreWait| {
+        let _ = waits.send(wait.clone());
+    };
+    let done = {
+        let act = act(request, source, lookup, key_env, OnWait(&on_wait));
+        tokio::pin!(act);
+        loop {
+            tokio::select! {
+                biased;
+                Some(wait) = waiting.recv() => wait_line(stderr, &wait),
+                done = &mut act => break done,
+            }
+        }
+    };
+    let done = match done {
         Ok(done) => done,
         Err(error) => return fail(stderr, &error),
     };
@@ -316,6 +336,18 @@ pub async fn run(
     }
 }
 
+/// One line saying that the operation waits before it sets `mintswarm/landing` back.
+fn wait_line(stderr: &mut impl Write, wait: &RestoreWait) {
+    let _ = writeln!(
+        stderr,
+        "mintswarm-server {NAME}: waiting {} s for GitHub's rate limit before setting \
+         mintswarm/landing back on #{} at {}; stopping now leaves the check at success",
+        wait.secs(),
+        wait.pr.0,
+        wait.head.0
+    );
+}
+
 fn fail(stderr: &mut impl Write, error: &CommandError) -> u8 {
     // Nothing more can be done when stderr fails too; the exit code still says it.
     let _ = writeln!(stderr, "{}", error_line(NAME, error));
@@ -344,6 +376,7 @@ async fn act(
     source: &MintSource,
     lookup: impl Fn(&str) -> Option<OsString>,
     key_env: Result<KeyStoreEnv, KeyStoreError>,
+    on_wait: OnWait<'_>,
 ) -> Result<Done, CommandError> {
     let (owner, name) =
         split_repo(&request.repo).ok_or_else(|| CommandError::Repo(request.repo.clone()))?;
@@ -409,6 +442,7 @@ async fn act(
             merge: merge_row,
             dry_run: request.dry_run,
             retry_delay: Duration::from_secs_f64(request.retry_delay),
+            on_wait,
         };
         let report = judged::approve_judged(
             &keeper.tracker,
@@ -444,6 +478,7 @@ async fn act(
         merge: merge_row,
         dry_run: request.dry_run,
         retry_delay: Duration::from_secs_f64(request.retry_delay),
+        on_wait,
     };
     let report = land::land(
         &keeper.tracker,

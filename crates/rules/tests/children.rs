@@ -266,6 +266,108 @@ fn a_judged_record_gives_its_ruling_sentence() {
     assert_eq!(approval_sentence("Just a comment.", "https://x"), None);
 }
 
+const RECORD_URL: &str = "https://github.com/o/r/issues/7#issuecomment-80";
+
+/// A decomposition record with the ruling `ruling`, the stable line's JSON `decided`, an answer
+/// marker when `answer` holds, and a sentence no reader knows.
+fn reworded(ruling: &str, answer: bool, decided: &str) -> String {
+    let answer = if answer {
+        "<!-- mintswarm: answer 71 -->\n"
+    } else {
+        ""
+    };
+    format!(
+        "<!-- mintswarm: decomposition {ruling} -->\n<!-- mintswarm: steer -->\n{answer}\
+         <!-- mintswarm: decided {decided} -->\n\nThis split was settled.\n\n\
+         - Package: https://x/p\n- Decomposition sha256: aaaa\n\nNote: none.\n"
+    )
+}
+
+/// The stable line's JSON for `ruling` by `keeper`, with `policy` as JSON.
+fn decided(ruling: &str, policy: &str) -> String {
+    format!(
+        r#"{{"ruling":"{ruling}","by":"keeper","at":"2026-12-03T11:00:00Z","policy":{policy}}}"#
+    )
+}
+
+#[test]
+fn a_reworded_record_gives_the_same_sentence_from_its_line() {
+    let judged = "**Decomposition approved** by `keeper` at `2026-12-03T11:00:00Z` under the \
+                  maintainer's standing judged-80 policy \
+                  (https://github.com/o/r/issues/7#issuecomment-80).";
+    for answer in [false, true] {
+        let record = reworded("approved", answer, &decided("approved", "\"judged-80\""));
+        assert_eq!(
+            approval_sentence(&record, RECORD_URL).as_deref(),
+            Some(judged),
+            "answer: {answer}"
+        );
+    }
+    let by_label = reworded("approved", false, &decided("approved", "null"));
+    let sentence = "**Decomposition approved** by `keeper` at `2026-12-03T11:00:00Z` \
+                    (https://github.com/o/r/issues/7#issuecomment-80).";
+    for record in [by_label.clone(), by_label.replace('\n', "\r\n")] {
+        assert_eq!(
+            approval_sentence(&record, RECORD_URL).as_deref(),
+            Some(sentence)
+        );
+    }
+    let by_command = reworded("approved", true, &decided("approved", "null"));
+    assert_eq!(
+        approval_sentence(&by_command, RECORD_URL).as_deref(),
+        Some(
+            "The maintainer approved the decomposition (https://github.com/o/r/issues/7#issuecomment-71)."
+        )
+    );
+}
+
+#[test]
+fn a_policy_that_approves_no_decomposition_gives_no_sentence() {
+    for answer in [false, true] {
+        for (ruling, policy) in [
+            ("rejected", "\"judged-80\""),
+            ("approved", "\"another\""),
+            ("rejected", "\"another\""),
+        ] {
+            let record = reworded(ruling, answer, &decided(ruling, policy));
+            assert_eq!(
+                approval_sentence(&record, RECORD_URL),
+                None,
+                "{ruling} {policy}"
+            );
+        }
+        let no_policy = r#"{"ruling":"approved","by":"keeper","at":"2026-12-03T11:00:00Z"}"#;
+        assert_eq!(
+            approval_sentence(&reworded("approved", answer, no_policy), RECORD_URL),
+            None
+        );
+    }
+}
+
+/// The judged record <https://github.com/mintswarm/mintswarm/issues/646#issuecomment-7601715620>,
+/// posted before records carried the stable line.
+const JUDGED_646: &str = "<!-- mintswarm: decomposition approved -->
+<!-- mintswarm: steer -->
+**Decomposition approved** by `mintswarm-dev-keeper[bot]` at `2026-12-10T21:52:52Z` under the maintainer's standing judged-80 policy.
+
+- Package: https://github.com/mintswarm/mintswarm/issues/646#issuecomment-7601714587
+- Decomposition sha256: f11bb1e6a06ced86b0b9973a1d6f3c24a8a3690b8eb4246c4b4d844453db7008
+
+> Judged: Likely safe · 85, floor clean ([assessment](https://github.com/mintswarm/mintswarm/issues/646/artifacts/5)).
+";
+
+#[test]
+fn a_stored_judged_record_gives_its_ruling_sentence() {
+    let url = "https://github.com/mintswarm/mintswarm/issues/646#issuecomment-7601715620";
+    assert_eq!(
+        approval_sentence(JUDGED_646, url),
+        Some(format!(
+            "**Decomposition approved** by `mintswarm-dev-keeper[bot]` at `2026-12-10T21:52:52Z` \
+             under the maintainer's standing judged-80 policy ({url})."
+        ))
+    );
+}
+
 #[test]
 fn a_filed_body_names_its_key() {
     let body = format!(

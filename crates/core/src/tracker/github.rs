@@ -1,8 +1,8 @@
 //! The GitHub tracker: the capability traits the plane uses ([`Issues`], [`Links`], [`Fields`],
 //! [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
-//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`ReviewTimeline`], [`FieldHistory`]
-//! and [`Merges`])
+//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`ReviewTimeline`], [`FieldHistory`],
+//! [`LabelHistory`] and [`Merges`])
 //! over the `mintswarm-github` clients, design §9, the sweep's [`Listing`] of issues and [`BlockersListing`], and the
 //! keeper's [`CheckRunPosts`].
 //!
@@ -15,7 +15,7 @@
 //! Every issue call asks its [`InstallationTokens`] for one installation token,
 //! [`GitHubTracker::permissions`], the union of the permissions of the clients it serves: the
 //! decision-write set with the reads its calls make. It opens a fresh pass of the client it uses, so each
-//! call reads GitHub again. An issue read, a comment read, an artefact read and a field history
+//! call reads GitHub again. An issue read, a comment read, an artefact read, a label setters read and a field history
 //! read ask instead for an issues-read token, [`GitHubTracker::issue_read_permissions`], and the pull request,
 //! review timeline, check, CODEOWNERS and collaborator permission reads for a read-only token,
 //! [`GitHubTracker::read_permissions`]. A thread's reply and resolution asks for the merge's
@@ -26,7 +26,8 @@
 //! [`request_and_check`] against GitHub's answer. A check run post asks for [`CheckRunWrites::permissions`], minted inside that
 //! call only, and is written as the App the `checks` client is built with. A merge asks for no
 //! token: it uses the one its caller passes in, and the tracker mints none;
-//! [`GitHubTracker::merge_token`] mints one for a caller that has none.
+//! [`GitHubTracker::merge_token`] mints one for a caller that has none, and refuses it while the
+//! merge client's pause after a rate limit runs.
 //!
 //! A field-mode role is configured by its name only (design §7, "Field ids"). The tracker keeps
 //! the ids it learned for the process, keyed by the field's name, and resolves an id it does not
@@ -50,6 +51,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use mintswarm_domain::field::FieldChange;
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef, FieldSource};
@@ -65,17 +67,17 @@ use mintswarm_domain::tracker::{
     TrackerBase,
 };
 use mintswarm_domain::tracker::{
-    CommentReads, FieldHistory, ReviewApprovals, ReviewRequests, ReviewTimeline,
-    ReviewTimelineEvent, ThreadWrites,
+    CommentReads, FieldHistory, LabelHistory, LabelSetters, ReviewApprovals, ReviewRequests,
+    ReviewTimeline, ReviewTimelineEvent, ThreadWrites,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    CheckRunContent, CheckRunError, CheckRunState, CheckRunWrites, CommentClient, CommentError,
-    FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads, GitHubRepoReads, IssueBlockers,
-    IssueFilter, IssueList, IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError,
-    NOTE_MARKER, Permissions, PullState, PullSummary, PullWriteError, PullWrites, ReadError,
-    ReviewEvent, ReviewWrites, STEER_MARKER, StatusClient, StatusError, Token, TokenClient,
-    TokenError, WriteError, is_commit_id, is_readable_path, releasable,
+    CheckRunContent, CheckRunError, CheckRunOutcome, CheckRunState, CheckRunWrites, CommentClient,
+    CommentError, FieldClient, FieldPass, GitHubReads, GitHubRepoReads, IssueFilter, IssueList,
+    IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError, NOTE_MARKER, OpenIssues,
+    Permissions, PullState, PullSummary, PullWriteError, PullWrites, ReadError, ReviewEvent,
+    ReviewWrites, STEER_MARKER, StatusClient, StatusError, Token, TokenClient, TokenError,
+    WriteError, is_commit_id, is_readable_path, releasable,
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
@@ -310,7 +312,6 @@ fn token_may_clear(error: &TokenError) -> bool {
 /// The plane's tracker over one GitHub repository.
 #[derive(Debug)]
 pub struct GitHubTracker<T: InstallationTokens> {
-    api_base: String,
     owner: String,
     repo: String,
     tokens: T,
@@ -322,12 +323,10 @@ pub struct GitHubTracker<T: InstallationTokens> {
 }
 
 impl<T: InstallationTokens> GitHubTracker<T> {
-    /// A tracker for `owner/repo` on the API at `api_base` (normally
-    /// [`GITHUB_API`](mintswarm_github::GITHUB_API)), with tokens from `tokens` and the
-    /// `clients`, which must be bound to the same repository and API.
-    pub fn new(api_base: &str, owner: &str, repo: &str, tokens: T, clients: GitHubClients) -> Self {
+    /// A tracker for `owner/repo`, with tokens from `tokens` and the `clients`, which must be
+    /// bound to the same repository, all on one API.
+    pub fn new(owner: &str, repo: &str, tokens: T, clients: GitHubClients) -> Self {
         Self {
-            api_base: api_base.to_owned(),
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             tokens,
@@ -384,11 +383,26 @@ impl<T: InstallationTokens> GitHubTracker<T> {
     }
 
     /// A token for a merge, with [`Permissions::merge`] only, for a caller that holds none.
+    ///
+    /// While the pause a rate limit started on the merge client runs, no token is given: the
+    /// merge would end unsent, so the caller learns it before it writes anything for that merge.
+    /// The error is the one the merge would end in, [`MergeError::Exhausted`] with no attempts
+    /// and the wait left. The pause is read after the mint, so it is as fresh as it can be.
     pub async fn merge_token(&self) -> Result<Token, GitHubTrackerError> {
-        Ok(self
+        let token = self
             .tokens
             .token(&self.owner, &self.repo, &Permissions::merge())
-            .await?)
+            .await?;
+        let left = self.clients.merges.pause_remaining();
+        if !left.is_zero() {
+            return Err(MergeError::Exhausted(Exhausted {
+                endpoint: format!("PUT /repos/{}/{}/pulls/{{n}}/merge", self.owner, self.repo),
+                attempts: 0,
+                last: Failure::RateLimited { wait: Some(left) },
+            })
+            .into());
+        }
+        Ok(token)
     }
 
     async fn token(&self) -> Result<Token, TokenError> {
@@ -437,11 +451,11 @@ impl<T: InstallationTokens> GitHubTracker<T> {
     }
 
     /// The id of the field named `name`: the stored one, else the one `issue`'s values show,
-    /// else the organisation's. A refused or fruitless organisation read defers the call.
+    /// else the organisation's, read through the pass's client, so every field request shares one
+    /// pause after a rate limit. A refused or fruitless organisation read defers the call.
     async fn field_id(
         &self,
         pass: &FieldPass<'_>,
-        token: &Token,
         issue: &IssueNumber,
         name: &str,
     ) -> Result<u64, FieldError> {
@@ -452,10 +466,7 @@ impl<T: InstallationTokens> GitHubTracker<T> {
             self.learn(name, id);
             return Ok(id);
         }
-        let catalogue =
-            GitHubFieldCatalogue::new(&self.api_base, &self.owner, &self.repo, token.clone())
-                .map_err(|error| FieldError::Transport(error.to_string()))?;
-        match catalogue.field_id(name).await {
+        match pass.organisation_field_id(name).await {
             Ok(id) => {
                 self.learn(name, id);
                 Ok(id)
@@ -498,10 +509,7 @@ impl<T: InstallationTokens> Listing for GitHubTracker<T> {
 
 impl<T: InstallationTokens> BlockersListing for GitHubTracker<T> {
     /// The issue reads' blockers query, under a token of those reads alone.
-    async fn list_issue_blockers(
-        &self,
-        filter: &IssueFilter,
-    ) -> Result<IssueBlockers, Self::Error> {
+    async fn list_issue_blockers(&self, filter: &IssueFilter) -> Result<OpenIssues, Self::Error> {
         let token = self
             .tokens
             .token(&self.owner, &self.repo, &GitHubReads::permissions())
@@ -510,6 +518,25 @@ impl<T: InstallationTokens> BlockersListing for GitHubTracker<T> {
             .clients
             .reads
             .list_issue_blockers(&token, filter)
+            .await?)
+    }
+}
+
+impl<T: InstallationTokens> LabelHistory for GitHubTracker<T> {
+    /// The issue's label events, under a token that reads issues.
+    async fn read_label_setters(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<LabelSetters, Self::Error> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &Self::issue_read_permissions())
+            .await?;
+        Ok(self
+            .clients
+            .reads
+            .read_label_setters(&token, issue, labels)
             .await?)
     }
 }
@@ -1124,6 +1151,28 @@ impl<T: InstallationTokens> CheckRunPosts for GitHubTracker<T> {
         Ok(())
     }
 
+    /// With a token as [`post_check_run`](CheckRunPosts::post_check_run)'s, minted for this call
+    /// only.
+    async fn replace_check_run(
+        &self,
+        sha: RevId,
+        name: &str,
+        expected: (CheckRunState, &CheckRunContent),
+        state: CheckRunState,
+        content: &CheckRunContent,
+    ) -> Result<bool, Self::Error> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &CheckRunWrites::permissions())
+            .await?;
+        let write = self
+            .clients
+            .checks
+            .replace(&token, name, &sha, expected, state, content)
+            .await?;
+        Ok(write.outcome != CheckRunOutcome::Left)
+    }
+
     /// A write GitHub refused (403), did not find (404) or could not process (422); every other
     /// failure, a token that could not be minted among them, may clear.
     fn refused_for_good(error: &GitHubTrackerError) -> bool {
@@ -1135,6 +1184,19 @@ impl<T: InstallationTokens> CheckRunPosts for GitHubTracker<T> {
                     | PullWriteError::Unprocessable { .. }
             ))
         )
+    }
+
+    /// The wait of a call whose last failure is a rate limit, its lookup's or its write's.
+    fn rate_limit_wait(error: &GitHubTrackerError) -> Option<Duration> {
+        match error {
+            GitHubTrackerError::CheckRun(CheckRunError::Write(PullWriteError::Exhausted(
+                Exhausted {
+                    last: Failure::RateLimited { wait },
+                    ..
+                },
+            ))) => *wait,
+            _ => None,
+        }
     }
 }
 
@@ -1149,7 +1211,7 @@ impl<T: InstallationTokens> Fields for GitHubTracker<T> {
         let FieldSource::Field { name } = &field.source else {
             return pass.read_field(issue, field, None).await;
         };
-        let id = self.field_id(&pass, &token, &issue, name).await?;
+        let id = self.field_id(&pass, &issue, name).await?;
         pass.read_field(issue, field, Some(id))
             .await
             .inspect_err(|error| self.forget_on(name, id, error))
@@ -1166,7 +1228,7 @@ impl<T: InstallationTokens> Fields for GitHubTracker<T> {
         let FieldSource::Field { name } = &field.source else {
             return pass.set_field(issue, field, None, option).await;
         };
-        let id = self.field_id(&pass, &token, &issue, name).await?;
+        let id = self.field_id(&pass, &issue, name).await?;
         pass.set_field(issue, field, Some(id), option)
             .await
             .inspect_err(|error| self.forget_on(name, id, error))

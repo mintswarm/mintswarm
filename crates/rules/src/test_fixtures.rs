@@ -52,10 +52,11 @@ pub const LANDING_PAGES: &[(&str, &str)] = &[
     ),
 ];
 
-/// One plan approval under `tests/fixtures/approval-record/`, the one source of an approval
-/// record's bytes: the plane's test, `tool approval-record`'s test and the session's selftests
+/// One plan approval under `tests/fixtures/approval-record/`, the one example of an approval
+/// record: the plane's test, `tool approval-record`'s test and the session's selftests
 /// all approve [`PACKAGE`](approval_record::PACKAGE) with [`COMMAND`](approval_record::COMMAND)
-/// and compare what they render with [`RECORD`](approval_record::RECORD).
+/// and compare what code reads back from their record, its markers, its decision line and what it
+/// binds, with [`RECORD`](approval_record::RECORD)'s, never its wording.
 pub mod approval_record {
     /// The repository, `owner/name`.
     pub const REPO: &str = "o/r";

@@ -25,7 +25,7 @@ use mintswarm_server::setup_memories::{
 };
 use support::{
     BEE_APP_ID, ENVOY_APP_ID, Home, KEEPER_APP_ID, assert_no_leak, binary, pem_body, private_key,
-    windows,
+    split_warnings, windows,
 };
 
 const REPO: &str = "acme/widgets";
@@ -616,6 +616,17 @@ async fn reports_the_bee_installation_id() {
     );
 }
 
+/// What no output may hold: the key, the minted tokens and the device code.
+fn needles() -> Vec<String> {
+    let mut needles = windows(&pem_body(private_key()));
+    needles.extend([
+        BEE_TOKEN.to_owned(),
+        DEVICE_CODE.to_owned(),
+        USER_TOKEN.to_owned(),
+    ]);
+    needles
+}
+
 #[tokio::test]
 async fn no_secret_reaches_the_output() {
     let world = World::new().await;
@@ -629,12 +640,7 @@ async fn no_secret_reaches_the_output() {
         "{}",
         outcome.stdout
     );
-    let mut needles = windows(&pem_body(private_key()));
-    needles.extend([
-        BEE_TOKEN.to_owned(),
-        DEVICE_CODE.to_owned(),
-        USER_TOKEN.to_owned(),
-    ]);
+    let needles = needles();
     assert_no_leak("stdout", &outcome.stdout, &needles);
     assert_no_leak("stderr", &outcome.stderr, &needles);
 
@@ -695,4 +701,13 @@ async fn the_binary_runs_against_the_flags() {
         stdout.contains(&format!("bee installation {BEE_INSTALLATION}\n")),
         "{stdout}"
     );
+    // The run read a key from the file store, which warns, and signed and minted with it.
+    let (warnings, rest) = split_warnings(&stderr);
+    assert!(!warnings.is_empty() && rest.is_empty(), "{stderr}");
+    for warning in &warnings {
+        assert_eq!(warning["target"], "mintswarm_github::key_store", "{stderr}");
+    }
+    let needles = needles();
+    assert_no_leak("stdout", &stdout, &needles);
+    assert_no_leak("stderr", &stderr, &needles);
 }

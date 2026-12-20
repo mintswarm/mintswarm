@@ -1,9 +1,9 @@
 //! `tool landing-floor` run as the built binary in a sandbox repository whose `.mintswarm/dogfood/`
 //! holds only the project setup file, which every base commit holds too. The tag `base` holds a
-//! config with `require_human.paths`, no `.github/workflows` and landing mode `shadow`; `clean`
-//! edits the library with a comment line and adds a file; `loose` adds a secret and loosens the
-//! config at the head; `sub` adds a gitlink with a `.gitmodules` `ignore = all`; `humanbase` is a base under
-//! landing mode `human` with `humanhead` on it; `noconfig` is a root commit without a config with
+//! config with a `lines_factor` of 1.15, no `.github/workflows` and landing mode `shadow`; `clean`
+//! edits the library with a comment line and adds a file; `binary` adds a binary file to that;
+//! `loose` adds a file over the base's line limits and loosens the config at the head; `sub` adds a
+//! gitlink with a `.gitmodules` `ignore = all`; `humanbase` is a base under landing mode `human` with `humanhead` on it; `noconfig` is a root commit without a config with
 //! `noconfighead` on it.
 //!
 //! - the clean and the hit run: exit codes, stdout lines and a record that deserialises;
@@ -28,7 +28,8 @@ const CONFIG: &str = ".mintswarm/config.yaml";
 const VERDICT: &str = ".mintswarm/job/outputs/landing-floor.json";
 const LIB: &str = "crates/core/src/lib.rs";
 const NEW: &str = "crates/core/src/new.rs";
-const SECRET: &str = "secrets/key.txt";
+const LONG: &str = "crates/core/src/long.rs";
+const BINARY: &str = "crates/core/logo.png";
 const FACTS: &str = "cases/facts.json";
 
 fn real_git() -> PathBuf {
@@ -38,12 +39,7 @@ fn real_git() -> PathBuf {
         .expect("git is on PATH")
 }
 
-fn config(mode: &str, require_human: bool) -> String {
-    let require = if require_human {
-        "    require_human:\n      paths: [\"secrets/**\"]\n"
-    } else {
-        ""
-    };
+fn config(mode: &str, lines_factor: &str) -> String {
     format!(
         "components:
   core:
@@ -52,7 +48,6 @@ pipeline:
   plan:
     approval:
       mode: shadow
-      limits: {{ files: 10, lines: 500, new_files: 3 }}
   non_production: [\"**/tests/**\"]
   gates:
     run:
@@ -64,7 +59,7 @@ pipeline:
   review: {{ max_rounds: 5 }}
   landing:
     mode: {mode}
-{require}    footprint: {{ lines_factor: 1.15 }}
+    footprint: {{ lines_factor: {lines_factor} }}
 "
     )
 }
@@ -166,7 +161,7 @@ impl Sandbox {
         fs::create_dir(&tmp).expect("a TMPDIR");
         let sandbox = Sandbox { dir, repo, tmp };
         sandbox.git(&["init", "-q", "-b", "master"]);
-        sandbox.put(CONFIG, &config("shadow", true));
+        sandbox.put(CONFIG, &config("shadow", "1.15"));
         sandbox.put(LIB, "fn a() {}\n");
         sandbox.put("scripts/lint.sh", "true\n");
         sandbox.put(mintswarm_config::SETUP_FILE, &setup());
@@ -181,6 +176,11 @@ impl Sandbox {
         sandbox.put(NEW, "fn c() {}\n");
         sandbox.commit("clean", &[LIB, NEW]);
 
+        sandbox.git(&["checkout", "-q", "-b", "binary"]);
+        sandbox.put(BINARY, "\u{0}logo\n");
+        sandbox.commit("binary", &[BINARY]);
+
+        sandbox.git(&["checkout", "-q", "clean"]);
         sandbox.git(&["checkout", "-q", "-b", "sub"]);
         sandbox.put(".gitmodules", "[submodule \"vendor/sub\"]\n\tpath = vendor/sub\n\turl = https://example.invalid/sub\n\tignore = all\n");
         sandbox.git(&[
@@ -193,13 +193,13 @@ impl Sandbox {
 
         sandbox.git(&["checkout", "-q", "base"]);
         sandbox.git(&["checkout", "-q", "-b", "loose"]);
-        sandbox.put(CONFIG, &config("judged", false));
-        sandbox.put(SECRET, "hush\n");
-        sandbox.commit("loose", &[CONFIG, SECRET]);
+        sandbox.put(CONFIG, &config("judged", "100"));
+        sandbox.put(LONG, &"fn d() {}\n".repeat(200));
+        sandbox.commit("loose", &[CONFIG, LONG]);
 
         sandbox.git(&["checkout", "-q", "base"]);
         sandbox.git(&["checkout", "-q", "-b", "humanbase"]);
-        sandbox.put(CONFIG, &config("human", true));
+        sandbox.put(CONFIG, &config("human", "1.15"));
         sandbox.commit("human base", &[CONFIG]);
         sandbox.git(&["checkout", "-q", "-b", "humanhead"]);
         sandbox.put(LIB, "fn a() {}\nfn b() {}\n");
@@ -214,9 +214,7 @@ impl Sandbox {
         sandbox.git(&["checkout", "-q", "-f", "master"]);
         sandbox.git(&["clean", "-q", "-f", "-d", "-e", "cases"]);
         sandbox.write("cases/plan.md", &plan(&[LIB, NEW], &[NEW]));
-        sandbox.write("cases/small.md", &plan(&[LIB], &[]));
-        // the secret is left undeclared, so the base's require_human covers it
-        sandbox.write("cases/loose.md", &plan(&[CONFIG], &[]));
+        sandbox.write("cases/loose.md", &plan(&[CONFIG, LONG], &[LONG]));
         sandbox.write(
             "cases/sub.md",
             &plan(
@@ -382,13 +380,13 @@ fn a_clean_run_exits_0_with_a_record_that_deserialises() {
     assert!(output.stderr.is_empty(), "{}", stderr(&output));
     let out = stdout(&output);
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 12, "{out}");
+    assert_eq!(lines.len(), 7, "{out}");
     assert!(
-        lines[..11].iter().all(|line| line.starts_with("clean   ")),
+        lines[..6].iter().all(|line| line.starts_with("clean   ")),
         "{out}"
     );
     assert_eq!(lines[0], "clean   footprint");
-    assert_eq!(lines[11], "floor: clean");
+    assert_eq!(lines[6], "floor: clean");
     let record: LandingFloorRecord =
         serde_json::from_str(&sandbox.text()).expect("a LandingFloorRecord");
     assert_eq!(record.tool, LandingFloorRecord::TOOL);
@@ -406,17 +404,14 @@ fn a_clean_run_exits_0_with_a_record_that_deserialises() {
 #[test]
 fn a_hit_exits_1_with_the_record() {
     let sandbox = Sandbox::new();
-    let output = sandbox.case("cases/small.md", "base", "clean");
+    let output = sandbox.case("cases/plan.md", "base", "binary");
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let out = stdout(&output);
     assert!(out.ends_with("floor: hit\n"), "{out}");
-    assert!(
-        out.contains(&format!("hit     undeclared-files: {NEW}")),
-        "{out}"
-    );
+    assert!(out.contains(&format!("hit     size: {BINARY}")), "{out}");
     let record = sandbox.record();
     assert_eq!(record["verdict"], "hit");
-    assert_eq!(result_of(&record, "undeclared-new-files"), "hit");
+    assert_eq!(result_of(&record, "size"), "hit");
 }
 
 #[test]
@@ -525,17 +520,29 @@ fn a_stale_verdict_that_cannot_be_deleted_is_exit_2() {
 fn a_loosened_config_in_the_worktree_or_at_the_head_changes_nothing() {
     let sandbox = Sandbox::new();
     let output = sandbox.case("cases/loose.md", "base", "loose");
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let record = sandbox.record();
-    // the head's config says judged and drops require_human; the base's is read
+    // the head's config says judged and a factor no change passes; the base's is read
     assert_eq!(record["mode"], "shadow");
-    assert_eq!(result_of(&record, "require-human-paths"), "hit");
+    let evidence: Vec<&str> = record["evidence"]
+        .as_array()
+        .expect("evidence")
+        .iter()
+        .map(|line| line.as_str().expect("a line"))
+        .collect();
+    assert_eq!(evidence.len(), 2, "{evidence:?}");
+    assert!(
+        evidence
+            .iter()
+            .all(|line| line.ends_with(" × lines_factor 1.15)")),
+        "{evidence:?}"
+    );
     let plain = sandbox.text();
 
     // the worktree's config loosened too, uncommitted
-    sandbox.put(CONFIG, &config("judged", false));
+    sandbox.put(CONFIG, &config("judged", "100"));
     let output = sandbox.run(&args("cases/loose.md", "base", "loose", FACTS));
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(sandbox.text(), plain);
 }
 

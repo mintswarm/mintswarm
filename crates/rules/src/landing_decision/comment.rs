@@ -148,7 +148,7 @@ pub fn comment(record: &LandingDecisionRecord) -> String {
         decision_name(record.effective)
     ));
     lines.push(format!(
-        "- **Plan approval (input; the landing floor uses it for coverage):** approver {}, \
+        "- **Plan approval (input):** approver {}, \
          approved at {}",
         maybe(approval.approver.as_deref()),
         maybe(approval.approved_at.as_deref())

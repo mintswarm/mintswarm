@@ -17,7 +17,7 @@ mod schema;
 mod tests;
 mod unrecognised;
 
-use std::fs::{DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,8 +25,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_proto::runner::v1::ProbeResult;
 use rusqlite::{Connection, TransactionBehavior};
-use rustix::fs::FlockOperation;
-use rustix::io::Errno;
+
+use crate::file_lock::FileLock;
 
 pub use blobs::BlobId;
 pub use leases::{Lease, LeaseResource};
@@ -239,8 +239,10 @@ pub struct Store {
     conn: Connection,
     /// The runner directory, the outbox mode and the clock.
     ctx: Context,
-    /// The open lock file; its `flock` is released when it is closed.
-    _lock: File,
+    /// The lock on the runner directory. Dropping it unlocks explicitly, even while a child being
+    /// spawned holds a copy of the descriptor. It stays the last field, so that the database is
+    /// closed before the runner directory is free.
+    _lock: FileLock,
 }
 
 impl std::fmt::Debug for Store {
@@ -524,7 +526,7 @@ fn ensure_dir(dir: &Path) -> Result<(), StoreError> {
 }
 
 /// Open the lock file under `root` and take an exclusive, non-blocking `flock` on it.
-fn take_lock(root: &Path) -> Result<File, StoreError> {
+fn take_lock(root: &Path) -> Result<FileLock, StoreError> {
     let path = root.join(LOCK_FILE);
     let file = OpenOptions::new()
         .read(true)
@@ -534,13 +536,11 @@ fn take_lock(root: &Path) -> Result<File, StoreError> {
         .mode(LOCK_MODE)
         .open(&path)
         .map_err(io(&path, "cannot open the lock file"))?;
-    match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(file),
-        Err(errno) if errno == Errno::WOULDBLOCK => Err(StoreError::Locked {
+    FileLock::try_exclusive(file)
+        .map_err(io(&path, "cannot lock"))?
+        .ok_or_else(|| StoreError::Locked {
             path: root.to_path_buf(),
-        }),
-        Err(errno) => Err(io(&path, "cannot lock")(errno.into())),
-    }
+        })
 }
 
 /// Remove whatever an earlier run left in `tmp`; nothing else uses it while the lock is held.

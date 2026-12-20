@@ -752,6 +752,13 @@ pub(super) const SUSPEND: &str = concat!(
      WHERE b.blocked_id = j.id AND b.reason = 'BLOCK_REASON_INTERACTION')"
 );
 
+/// Keeps the checkpoint of job `$1`: the attempt `$2` that left it, its WIP ref `$3` and commit
+/// `$4`, with an empty manifest. It replaces the one an earlier attempt left.
+pub(super) const SAVE_CHECKPOINT: &str = "INSERT INTO mintswarm.job_checkpoints \
+     (job_id, attempt, wip_ref, wip_commit) VALUES ($1, $2, $3, $4) \
+     ON CONFLICT (job_id) DO UPDATE SET attempt = excluded.attempt, wip_ref = excluded.wip_ref, \
+     wip_commit = excluded.wip_commit, manifest = DEFAULT";
+
 /// Re-opens job `$1`, which holds no lease, at the plane's clock with no backoff left. With `$2`
 /// its counted failures start again from none and `rerun` is cleared, as [`REPEAT_EXHAUSTED`]
 /// does; without it both stay.
@@ -1487,6 +1494,7 @@ pub(super) const ALL: &[&str] = &[
     FAIL_REFUSE,
     JOB_STANDINGS,
     SUSPEND,
+    SAVE_CHECKPOINT,
     REOPEN,
     REPLACE_PAYLOAD,
     ESCALATION,

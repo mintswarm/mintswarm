@@ -8,14 +8,37 @@ pub mod github;
 use std::future::Future;
 use std::time::Duration;
 
+use mintswarm_config::{Eligibility, Trust};
 use mintswarm_domain::field::FieldError;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::retry::{Exhausted, Failure};
-use mintswarm_domain::tracker::TrackerBase;
+use mintswarm_domain::tracker::{Issue, LabelHistory, TrackerBase};
 use mintswarm_github::{
-    CheckRunContent, CheckRunState, IssueBlockers, IssueFilter, IssueList, IssueQuery, PullSummary,
+    CheckRunContent, CheckRunState, IssueFilter, IssueList, IssueQuery, OpenIssues, PullSummary,
 };
+
+/// Whether `issue` passes the intake trust `trust`, with the setters of its trusted labels read
+/// now: the one way a single issue is judged. An issue that carries no trusted label fails it
+/// with no request. A failed read is an error, never an answer.
+pub async fn is_eligible<T: LabelHistory>(
+    tracker: &T,
+    trust: &Trust,
+    issue: &Issue,
+) -> Result<bool, T::Error> {
+    let carried = trust.carried(&issue.labels);
+    if carried.is_empty() {
+        return Ok(false);
+    }
+    let setters = tracker
+        .read_label_setters(issue.number.clone(), &carried)
+        .await?;
+    Ok(trust.eligible(&issue.labels, &setters) == Eligibility::Trusted)
+}
+
+/// Why an issue that fails intake trust is refused, with what makes it pass.
+pub const UNTRUSTED_ISSUE: &str = "the issue is not trusted: a trusted actor must set its \
+     trusted label, and a label that is already there must be removed and set again";
 
 /// What kind of failure a tracker read ended in, as a caller that reads the tracker on the
 /// plane's behalf must tell apart.
@@ -102,20 +125,22 @@ pub trait Listing: Send + Sync {
 }
 
 /// Lists the blockers of a repository's open issues, many issues a request: what a [`Listing`]'s
-/// entries only count.
+/// entries only count. The same read gives who set the label the issues are listed by.
 pub trait BlockersListing: Listing {
-    /// The blockers of the open issues `filter` names, each with its repository and state. An
+    /// The blockers of the open issues `filter` names, each with its repository and state, and
+    /// who set the filter's label. An
     /// issue or a blocker the tracker does not show is missing from the reply, so a caller
     /// checks each list against its listing entry's
-    /// [`blocked_by`](mintswarm_domain::tracker::Issue::blocked_by).
+    /// [`blocked_by`](mintswarm_domain::tracker::Issue::blocked_by). An issue whose label's
+    /// setter the reply does not show is missing from [`OpenIssues::setters`]: it was not read.
     fn list_issue_blockers(
         &self,
         filter: &IssueFilter,
-    ) -> impl Future<Output = Result<IssueBlockers, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<OpenIssues, Self::Error>> + Send;
 }
 
-/// Posts a check run on a commit as the tracker's App: the keeper's skipped poster writes
-/// `mintswarm/landing` through it.
+/// Posts a check run on a commit as the tracker's App: the keeper's skipped poster and its merge
+/// write `mintswarm/landing` through it.
 ///
 /// It is a core-side capability, beside the domain traits: only the plane's keeper tracker
 /// writes check runs, and no [`mintswarm_domain::tracker::Tracker`] bound gives it.
@@ -131,8 +156,27 @@ pub trait CheckRunPosts: TrackerBase {
         content: &CheckRunContent,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
+    /// Sets the App's check run `name` on commit `sha` to `state` with `content`, as
+    /// [`post_check_run`](CheckRunPosts::post_check_run) does, unless the run holds anything else
+    /// than the `expected` state and content, looked up again after every wait of the call.
+    /// `true`: the run now holds `state` and `content`, or already did. `false`: it held
+    /// something else, and was left as it is.
+    fn replace_check_run(
+        &self,
+        sha: RevId,
+        name: &str,
+        expected: (CheckRunState, &CheckRunContent),
+        state: CheckRunState,
+        content: &CheckRunContent,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
+
     /// Whether a post that failed with `error` was refused for good, so no later attempt of the
     /// same post can land, as [`Merges::may_have_landed`](mintswarm_domain::tracker::Merges::may_have_landed)
     /// tells a merge's fate from its error.
     fn refused_for_good(error: &Self::Error) -> bool;
+
+    /// The wait the host named, when a post that failed with `error` ended on a rate limit, sent
+    /// or not; `None` for any other failure. A caller whose post no later run makes waits it out
+    /// and posts again, which is safe since a post reads the run first.
+    fn rate_limit_wait(error: &Self::Error) -> Option<Duration>;
 }

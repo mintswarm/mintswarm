@@ -361,6 +361,23 @@ msw_binding_list() {
     printf -- '-->\n'
 }
 
+# msw_decided_line RULING BY AT POLICY: the stable line of an approval record, which its readers take
+# in place of the sentence under it (docs/architecture/approvals.md, "Stable lines"). POLICY `null`
+# writes JSON null, a person's own decision; any other value names the delegated policy. All four are
+# required, so no caller leaves the policy out. `<`, `>` and `@` are escaped, so no value closes the
+# comment or mentions anyone.
+msw_decided_line() {
+    local json
+    if [ "$#" -ne 4 ] || [ -z "$1" ] || [ -z "$2" ] || [ -z "$3" ] || [ -z "$4" ]; then
+        msw_fail "usage: msw_decided_line RULING BY AT POLICY"
+    fi
+    json="$(jq -cn --arg ruling "$1" --arg by "$2" --arg at "$3" --arg policy "$4" \
+        '{$ruling, $by, $at, policy: (if $policy == "null" then null else $policy end)}' |
+        sed -e 's/</\\u003c/g' -e 's/>/\\u003e/g' -e 's/@/\\u0040/g')" ||
+        msw_fail "cannot write the decided line"
+    printf '<!-- mintswarm: decided %s -->\n' "$json"
+}
+
 # msw_artefact_name KIND ISSUE ROUND: the name a KIND artefact of ISSUE carries at ROUND, from tool
 # artefact-name built at the work branch.
 msw_artefact_name() {
@@ -470,7 +487,7 @@ msw_land() {
 
 # msw_land_artefacts JOB: sets the array msw_artefacts to `--address-artefact N` and
 # `--review-artefact N` for the number of each address and review binding line of JOB's
-# address-bindings and review-bindings, in that order, for tool land.
+# address-bindings and review-bindings, in that order, for tool land and tool settle-threads.
 msw_land_artefacts() {
     local job="$1" kind line number
     msw_artefacts=()
@@ -658,15 +675,44 @@ msw_save_document() {
 # MSW_CHECK_TEXT_MAX: the most characters GitHub takes in a check run's text.
 MSW_CHECK_TEXT_MAX=65535
 
-# msw_check_render TEMPLATE ARGS...: the check template TEMPLATE (a file name under
-# pipelines/templates/checks/) rendered with `tool template render --strict` and ARGS, its
-# `--with` bindings, from this checkout's definitions; the text goes to stdout.
-msw_check_render() {
+# msw_template_render PATH ARGS...: the template PATH (under pipelines/templates/) rendered with `tool
+# template render --strict` and ARGS, its `--with` bindings, from this checkout's definitions; the
+# text goes to stdout.
+msw_template_render() {
     local template="$1"
     shift
     msw_setup
     (cd "$MSW_ROOT" && msw_tool --head "origin/$MSW_WORK_BRANCH" template render --definitions "$MSW_ROOT/.mintswarm" \
-        --template "pipelines/templates/checks/$template" "$@" --strict)
+        --template "pipelines/templates/$template" "$@" --strict)
+}
+
+# msw_check_render TEMPLATE ARGS...: msw_template_render of the check template TEMPLATE, a file name
+# under pipelines/templates/checks/.
+msw_check_render() {
+    local template="$1"
+    shift
+    msw_template_render "checks/$template" "$@"
+}
+
+# msw_render_package KIND DATA BINDING...: the approval package of KIND (plan, design or
+# decomposition) on stdout: the marker, the digest line of the first BINDING, which is the binding
+# line of the artefact to approve, and the binding list of them all, then a blank line and
+# pipelines/templates/packages/KIND.md rendered over the JSON file DATA, bound as `package`. The
+# plane reads the lines above the blank one, so code writes them and no template can change them.
+# Returns non-zero, with nothing printed, when a binding line does not have four fields or the
+# render fails.
+msw_render_package() {
+    local kind="$1" data="$2" sha list text
+    shift 2
+    if [ "$#" -eq 0 ] || ! list="$(msw_binding_list "$@")"; then
+        printf 'a binding line of the %s package does not have four fields\n' "$kind" >&2
+        return 1
+    fi
+    sha="$(printf '%s\n' "$1" | awk '{ print $2 }')"
+    text="$(msw_template_render "packages/$kind.md" --with "package=$data")" || return 1
+    printf '<!-- mintswarm: %s approval package -->\n' "$kind"
+    printf '%s%s sha256: %s\n' "$(printf '%s' "${kind:0:1}" | tr '[:lower:]' '[:upper:]')" "${kind:1}" "$sha"
+    printf '%s\n\n%s\n' "$list" "$text"
 }
 
 # msw_check_run PR NAME STATE SHA ID URL ANNOTATIONS TEXT TITLE SUMMARY [NAME=FILE]...: sets the
@@ -838,23 +884,17 @@ print(best or "")' "$rounds" "$head")" || k=""
     rm -rf "$tmp"
 }
 
-# msw_floor_hits JOB: the landing floor of JOB's outputs/landing.json against the work branch's
-# pipeline.landing.waived_floor_rules: `unusable` when the floor layer is not usable, else the
-# name of each hit rule that is not waived, one a line; nothing for a clean or waived floor.
+# msw_floor_hits JOB: the landing floor of JOB's outputs/landing.json: `unusable` when the floor
+# layer is not usable, else the name of each hit rule, one a line; nothing for a clean floor.
 msw_floor_hits() {
-    local waived=""
-    msw_setup
-    waived="$(git -C "$MSW_ROOT" show "origin/$MSW_WORK_BRANCH:.mintswarm/config.yaml" 2>/dev/null |
-        yq '.pipeline.landing.waived_floor_rules // [] | .[]' 2>/dev/null)" || waived=""
     python3 -I -c 'import json, sys
 layer = json.load(open(sys.argv[1]))["layers"]["floor"]
-waived = set(sys.argv[2].split())
 if layer.get("status") != "usable":
     print("unusable")
 else:
     for rule in layer.get("rules") or []:
-        if rule.get("result") == "hit" and rule.get("rule") not in waived:
-            print(rule.get("rule"))' "$1/outputs/landing.json" "$waived"
+        if rule.get("result") == "hit":
+            print(rule.get("rule"))' "$1/outputs/landing.json"
 }
 
 # msw_pr_draft PR: `true` when PR is a draft and `false` when it is not, from `gh pr view`.
@@ -867,7 +907,7 @@ msw_pr_draft() {
 # outputs/landing-record.binding) passes, the auto-approval band, and to action_required otherwise,
 # when the PR goes to the maintainer; with the landing artefact of outputs/landing-artefact.binding
 # as the details URL and landing.json as the text. It posts nothing, printing why, without the
-# record binding or landing-head, or after an unwaived or unusable floor (msw_floor_hits), which
+# record binding or landing-head, or after a hit or unusable floor (msw_floor_hits), which
 # landing-post.sh posts as failure. The dry run refuses a draft, so callers run it on a ready PR.
 # Returns 0 whether or not the post went through.
 msw_landing_verdict() {
@@ -879,7 +919,7 @@ msw_landing_verdict() {
         return 0
     fi
     if [ -n "$(msw_floor_hits "$job" || echo unusable)" ]; then
-        echo "no landing verdict check: the landing floor has an unwaived hit, which landing-post posted"
+        echo "no landing verdict check: the landing floor has a hit, which landing-post posted"
         return 0
     fi
     head="$(cat "$job/landing-head")"
@@ -895,11 +935,11 @@ msw_landing_verdict() {
 
 # The returns of the work for an unsafe safety verdict (.mintswarm/dogfood/github/README.md, Session
 # procedure, "Returned verdicts"). Each is kept as returns/<stage>-<k>/ in the runner state
-# (msw_returns_dir), where no stage can reset it, with <stage> being plan or landing: the judge's
-# document and return.json, with the document's name and sha256, for a plan the plan's sha256 and
-# for a landing review_round, the number of the newest kept review round (0 without one). The
-# number of directories is the count. A return is open until it is answered: a plan return while
-# the job's plan is still the one it names, a landing return until it holds address.md.
+# (msw_returns_dir), where no stage can reset it, with <stage> being plan, decomposition or landing: the
+# judge's document and return.json, with the document's name and sha256, for a plan or a decomposition
+# its own sha256 as <stage>_sha256 and for a landing review_round, the number of the newest kept review round (0 without one). The
+# number of directories is the count. A return is open until it is answered: a plan or
+# decomposition return while the job's artefact is still the one it names, a landing return until it holds address.md.
 
 # MSW_RETURN_LIMIT: the returns each stage may have; the next unsafe verdict goes to a person.
 MSW_RETURN_LIMIT=3
@@ -945,10 +985,10 @@ msw_lay_returns() {
     kept="$returns/$3-$n"
     if [ "$n" = 0 ]; then
         open=0
-    elif [ "$3" = plan ]; then
-        judged="$(msw_return_field "$kept" plan_sha256)" || exit 2
-        if [ -f "$job/inputs/artefacts/plan.md" ] &&
-            [ "$(msw_sha256 "$job/inputs/artefacts/plan.md")" != "$judged" ]; then
+    elif [ "$3" != landing ]; then
+        judged="$(msw_return_field "$kept" "$3_sha256")" || exit 2
+        if [ -f "$job/inputs/artefacts/$3.md" ] &&
+            [ "$(msw_sha256 "$job/inputs/artefacts/$3.md")" != "$judged" ]; then
             open=0
         fi
     elif [ -f "$kept/address.md" ]; then
@@ -966,7 +1006,7 @@ msw_lay_returns() {
 # msw_refuse_open_return ISSUE SLUG STAGE: refuses unsafe-verdict, naming its number, while a return
 # of STAGE is open, whatever another judge run says. It first makes the writes of that return
 # which a stopped run left out, all from the kept copy: the laid-out inputs, the removal of the
-# note of a missing verdict, for a plan the removal of the review job's inputs/review-round.md,
+# note of a missing verdict, for a plan or a decomposition the removal of the review job's inputs/review-round.md,
 # so that the next revision is reviewed from round 1, and, once, the Pipeline state, whose mark is
 # .mintswarm/job/return-state-STAGE. Every script that leads to a judge or away from one calls it
 # before any other effect.
@@ -977,11 +1017,16 @@ msw_refuse_open_return() {
     n="$MSW_OPEN_RETURN"
     job="$(msw_job_dir "$issue" "$slug")"
     rm -f "$job/verdict-rerun-$stage"
-    if [ "$stage" = plan ]; then
-        rm -f "$(msw_worktree "$issue" "$slug-plan-review")/.mintswarm/job/inputs/review-round.md"
-        name="Plan" next="run the plan stage and save its revised plan with msw-save-output plan"
-    else
-        name="Landing" next="run the implement stage and send its address document with msw-address"
+    case "$stage" in
+    plan) name="Plan" next="run the plan stage and save its revised plan with msw-save-output plan" ;;
+    decomposition)
+        name="Decomposition"
+        next="run the decompose stage and save its revised decomposition with msw-save-output decomposition"
+        ;;
+    *) name="Landing" next="run the implement stage and send its address document with msw-address" ;;
+    esac
+    if [ "$stage" != landing ]; then
+        rm -f "$(msw_worktree "$issue" "$slug-$stage-review")/.mintswarm/job/inputs/review-round.md"
     fi
     if [ "$(cat "$job/return-state-$stage" 2>/dev/null || true)" != "$n" ]; then
         msw_pipeline_state "$issue" "$name returned, unsafe verdict $n of $MSW_RETURN_LIMIT" \
@@ -1001,9 +1046,9 @@ msw_keep_return() {
     rm -rf "$new"
     mkdir -p "$new"
     cp "$4" "$new/$name"
-    if [ "$3" = plan ]; then
-        jq -n --arg document "$name" --arg sha256 "$(msw_sha256 "$4")" --arg plan "$5" \
-            '{document: $document, sha256: $sha256, plan_sha256: $plan}' >"$new/return.json"
+    if [ "$3" != landing ]; then
+        jq -n --arg document "$name" --arg sha256 "$(msw_sha256 "$4")" --arg key "$3_sha256" --arg judged "$5" \
+            '{document: $document, sha256: $sha256, ($key): $judged}' >"$new/return.json"
     else
         round="$(msw_newest_round "$1" "$2" | cut -d' ' -f1)" || round=0
         jq -n --arg document "$name" --arg sha256 "$(msw_sha256 "$4")" --argjson round "${round:-0}" \
@@ -1013,8 +1058,8 @@ msw_keep_return() {
 }
 
 # msw_route_verdict ISSUE SLUG STAGE DOCUMENT KEY ARGS...: routes the judge's DOCUMENT by its safety
-# verdicts, `preconditions.py verdicts ARGS`, when no return of STAGE is open. KEY is the plan's
-# sha256 or the landing head. It returns when the caller may go on: the check passes, or the work
+# verdicts, `preconditions.py verdicts ARGS`, when no return of STAGE is open. KEY is the sha256
+# of the plan or the decomposition, or the landing head. It returns when the caller may go on: the check passes, or the work
 # takes the route to a person, since the returns or the judge's one rerun are used up. Else:
 #   - unsafe-verdict on the document of the newest return, which was answered: exit 2, as the judge
 #     must run again;
@@ -1105,6 +1150,17 @@ msw_plan_verdicts() {
     msw_route_verdict "$1" "$2" plan "$job/outputs/assessment.md" "$(msw_sha256 "$plan")" \
         --record "$job/outputs/decision.json" --plan "$plan" --assessment "$job/outputs/assessment.md" \
         --base "$base" --protected "$MSW_VERDICT_TMP/protected" --experimental "$MSW_VERDICT_TMP/experimental"
+}
+
+# msw_decomposition_verdicts ISSUE SLUG: msw_route_verdict on the decomposition, with the assessment
+# judged-decomposition.sh saved.
+msw_decomposition_verdicts() {
+    local job decomposition
+    job="$(msw_job_dir "$1" "$2")"
+    decomposition="$job/inputs/artefacts/decomposition.md"
+    MSW_VERDICT_TMP="$(mktemp -d)"
+    msw_route_verdict "$1" "$2" decomposition "$job/outputs/assessment.md" "$(msw_sha256 "$decomposition")" \
+        --decomposition "$decomposition" --assessment "$job/outputs/assessment.md"
 }
 
 # msw_landing_verdicts ISSUE SLUG: msw_route_verdict on the landing, with outputs/landing.json bound

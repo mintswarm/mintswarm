@@ -65,7 +65,7 @@ use mintswarm_domain::item_dag::pull::PullKey;
 use mintswarm_domain::item_graph::ItemRef;
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, Direction,
-    FieldHistory, Fields, Issues, Links, Login, Reactions, Statuses,
+    FieldHistory, Fields, Issues, LabelHistory, Links, Login, Reactions, Statuses,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::kind::Kind;
@@ -87,6 +87,7 @@ use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
 use crate::item_dag::trigger::{self, PickUp, Target, reconcile_job};
 use crate::keeper::evaluate as keeper_evaluate;
 use crate::keeper::land::MergeTokens;
+use crate::keeper::landing_success::{OnWait, RestoreWait};
 use crate::keeper::merge::MergeTracker;
 use crate::keeper::shape::HeadShapes;
 use crate::queue::{PgJobQueue, PgJobQueueError};
@@ -110,7 +111,8 @@ pub const TRIGGERED_PRIORITY: i32 = 0;
 pub const SWEEP_PRIORITY: i32 = -1;
 
 /// Where each evaluation's JSON line goes, state-sync's and approvals' alike, told apart by the
-/// line's `evaluator`; by default a `tracing` event of target `state_sync`.
+/// line's `evaluator`; by default a `tracing` event of target `state_sync` at info, which the
+/// server's log does not keep, so `serve` always sets its own with [`Evaluator::with_sink`].
 pub type Sink = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The payload key of the sweep cause.
@@ -934,11 +936,13 @@ pub struct SettleNeed {
 
 /// The keeper's evaluation of one pull request, set by [`Evaluator::with_keeper`]: a closure
 /// over the evaluator's tracker, so that only that builder needs the merge capabilities. It
-/// takes the evaluator's head shapes store, when it has one.
+/// takes the evaluator's head shapes store, when it has one, and the sink, which gets a line for
+/// each wait the evaluation starts.
 type KeeperHook = Arc<
     dyn Fn(
             PrNumber,
             Option<Arc<dyn HeadShapes>>,
+            Sink,
         ) -> Pin<Box<dyn Future<Output = keeper_evaluate::Evaluation> + Send>>
         + Send
         + Sync,
@@ -982,13 +986,15 @@ where
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + LabelHistory
         + CodeOwners
         + RepoReads,
     T::Error: ReadFailure,
     B: BlobStore,
 {
     /// The evaluators of `settings.repository` with `tracker` and `blobs`, writing each line as
-    /// a `tracing` event, with approvals off.
+    /// a `tracing` event at info, with approvals off. The server's log does not keep that level,
+    /// so `serve` always sets its own sink with [`with_sink`](Self::with_sink).
     ///
     /// `settings.peer_logins` must not repeat `settings.bot`.
     pub fn new(tracker: Arc<T>, blobs: Arc<B>, settings: Settings) -> Self {
@@ -1094,7 +1100,12 @@ where
         if entry.pull
             && let Some(keeper) = &self.keeper
         {
-            let mut evaluation = keeper(PrNumber(issue.0), self.head_shapes.clone()).await;
+            let mut evaluation = keeper(
+                PrNumber(issue.0),
+                self.head_shapes.clone(),
+                Arc::clone(&self.sink),
+            )
+            .await;
             let (state, error) = self.append_refusal(&evaluation).await;
             evaluation.line["plane_event"] = state;
             if let Some(error) = error {
@@ -1255,13 +1266,14 @@ where
         let required_ci: Arc<[String]> = required_ci.into();
         let bees: Arc<[Login]> = bees.into();
         self.keeper = Some(Arc::new(
-            move |pr, head_shapes: Option<Arc<dyn HeadShapes>>| {
+            move |pr, head_shapes: Option<Arc<dyn HeadShapes>>, sink: Sink| {
                 let tracker = Arc::clone(&tracker);
                 let settings = Arc::clone(&settings);
                 let work_branch = Arc::clone(&work_branch);
                 let required_ci = Arc::clone(&required_ci);
                 let bees = Arc::clone(&bees);
                 Box::pin(async move {
+                    let on_wait = |wait: &RestoreWait| sink(&wait.line().to_string());
                     keeper_evaluate::evaluate(
                         &*tracker,
                         &settings,
@@ -1271,6 +1283,7 @@ where
                         &bees,
                         head_shapes.as_deref(),
                         keeper_evaluate::RETRY_DELAY,
+                        OnWait(&on_wait),
                     )
                     .await
                 })
@@ -1343,6 +1356,7 @@ where
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + LabelHistory
         + CodeOwners
         + RepoReads
         + Send

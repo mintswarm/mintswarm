@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use mintswarm_config::{
-    AWAITING_APPROVAL, Action, ActionTable, NONE, PLAN_APPROVED, People, Stage, Trust,
+    AWAITING_APPROVAL, Action, ActionTable, NONE, PLAN_APPROVED, People, Stage,
 };
 use mintswarm_domain::field::{FieldChange, options_after};
 use mintswarm_domain::tracker::{Comment, Issue, Login, RepoRole, is_bot};
@@ -58,6 +58,7 @@ use mintswarm_rules::command::{
 use mintswarm_rules::render::decision::{self, Marker, Ruling};
 
 use super::trigger::Sender;
+use crate::tracker::UNTRUSTED_ISSUE;
 
 /// Who approves the issue, as the caller read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,8 +102,8 @@ pub struct Facts<'a> {
     pub issue: &'a Issue,
     /// All its comments, in any order.
     pub comments: &'a [Comment],
-    /// `tracker.ingest`, for check 2.
-    pub trust: &'a Trust,
+    /// Whether the issue passes intake trust, for check 2.
+    pub trusted: bool,
     /// The owner and role, for checks 3 and 4.
     pub approver: Approver<'a>,
     /// The `msw-state` value, `none` when unset.
@@ -230,7 +231,7 @@ impl Refusal {
     pub fn reason(&self) -> String {
         match self {
             Self::Bot => "the sender is a bot".to_owned(),
-            Self::Untrusted => "the issue is not trusted".to_owned(),
+            Self::Untrusted => UNTRUSTED_ISSUE.to_owned(),
             Self::NotTrustedWith(action) => format!(
                 "`tracker.actions.{}` does not trust the issue's owner",
                 action.as_str()
@@ -264,7 +265,23 @@ impl Refusal {
             Self::Bytes(reason) => reason.clone(),
         }
     }
+
+    /// The answer to `command` that gives this reason. The no-owner refusal carries its name in a
+    /// stable line, since [`judge`] reads it back; no other refusal is read back.
+    pub fn answer(&self, command: u64) -> String {
+        match self {
+            Self::NoOwner => decision::named_refusal(command, NO_OWNER, &self.reason()),
+            _ => decision::refusal(command, &self.reason()),
+        }
+    }
 }
+
+/// The name of [`Refusal::NoOwner`] in the stable line of its answer.
+const NO_OWNER: &str = "NoOwner";
+
+/// The reason of a no-owner refusal posted before refusals carried a stable line: a fixed copy of
+/// comments that exist, which a change to [`Refusal::reason`] leaves alone.
+const OLD_NO_OWNER_REASON: &str = "the issue has no owner who filed it or an ancestor";
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -416,11 +433,17 @@ pub fn latest_package<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Opt
     latest
 }
 
-/// Whether `body`, with CRLF line ends made LF, is the plane's no-owner refusal of command
-/// `id`, as [`decision::refusal`] renders it. Trailing white space is not compared.
+/// Whether `body`, the plane's answer to command `id`, is its no-owner refusal: by its stable line
+/// or, when it has none, by the text that refusal had before it carried one, with CRLF line ends
+/// made LF and trailing white space not compared.
 fn is_no_owner_refusal(body: &str, id: u64) -> bool {
-    body.replace("\r\n", "\n").trim_end()
-        == decision::refusal(id, &Refusal::NoOwner.reason()).trim_end()
+    match decision::refusal_line(body) {
+        Some(line) => line.reasons == [NO_OWNER],
+        None => {
+            body.replace("\r\n", "\n").trim_end()
+                == decision::old_refusal(id, OLD_NO_OWNER_REASON).trim_end()
+        }
+    }
 }
 
 /// A command of `comments` still to answer.
@@ -669,7 +692,7 @@ fn person_checks(
         return Ok(Err(Refusal::Bot));
     }
     // Check 2.
-    if !facts.trust.trusts(facts.issue) {
+    if !facts.trusted {
         return Ok(Err(Refusal::Untrusted));
     }
     // Checks 3 and 4: the action's row, then the owner rule.

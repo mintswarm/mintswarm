@@ -421,7 +421,8 @@ async fn bad_gateway_and_rate_limits_are_exhausted() {
         assert!(!error.should_resolve_again());
         assert!(!error.to_string().contains(TOKEN));
     }
-    let error = client
+    // A fresh client, which the last rate limit's pause does not hold back.
+    let error = self::client(&responder)
         .pass(&token())
         .read_field(ISSUE, &size(), EFFORT_ID)
         .await
@@ -437,6 +438,83 @@ async fn bad_gateway_and_rate_limits_are_exhausted() {
         ),
         "{error}"
     );
+}
+
+/// Whether `error` is a rate limit that ended its call before anything was sent.
+fn unsent(error: &FieldError) -> bool {
+    matches!(
+        error,
+        FieldError::Exhausted(Exhausted {
+            attempts: 0,
+            last: Failure::RateLimited { wait: Some(_) },
+            ..
+        })
+    )
+}
+
+#[tokio::test]
+async fn a_rate_limit_pauses_the_next_field_read() {
+    let responder = Responder::start().await;
+    responder.reply_with(429, &[("retry-after", "600")], "{}");
+    responder.reply(200, VALUES);
+    let client = client(&responder);
+    for attempts in [1, 0] {
+        let error = client
+            .pass(&token())
+            .read_field(ISSUE, &size(), EFFORT_ID)
+            .await
+            .unwrap_err();
+        assert_eq!(unsent(&error), attempts == 0, "{error}");
+    }
+    assert_eq!(responder.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_limited_field_read_pauses_the_organisation_s_id_lookup() {
+    let responder = Responder::start().await;
+    responder.reply_with(429, &[("retry-after", "600")], "{}");
+    responder.reply(200, ORG_FIELDS);
+    let client = client(&responder);
+    let token = token();
+    let pass = client.pass(&token);
+    let limited = pass.read_field(ISSUE, &size(), EFFORT_ID).await;
+    assert!(limited.is_err(), "{limited:?}");
+    let error = pass.organisation_field_id("Effort").await.unwrap_err();
+    assert!(unsent(&error), "{error}");
+    assert_eq!(responder.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_pass_finds_the_organisation_s_field_id_by_name() {
+    let responder = Responder::start().await;
+    responder.reply(200, ORG_FIELDS);
+    responder.reply(200, ORG_FIELDS);
+    let client = client(&responder);
+    let token = token();
+    let pass = client.pass(&token);
+    assert_eq!(pass.organisation_field_id("Effort").await, Ok(101));
+    assert_eq!(
+        pass.organisation_field_id("Missing").await,
+        Err(FieldError::Field(FieldFinding::FieldMissing))
+    );
+    let requests = responder.requests();
+    assert_eq!(
+        requests[0].path,
+        "/orgs/acme/issue-fields?per_page=100&page=1"
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limit_pauses_the_catalogue_s_next_lookup() {
+    let responder = Responder::start().await;
+    responder.reply_with(429, &[("retry-after", "600")], "{}");
+    responder.reply(200, ORG_FIELDS);
+    let catalogue = catalogue(&responder);
+    let limited = catalogue.field_id("Effort").await;
+    assert!(limited.is_err(), "{limited:?}");
+    let error = catalogue.field_id("Effort").await.unwrap_err();
+    assert!(unsent(&error), "{error}");
+    assert_eq!(responder.requests().len(), 1);
 }
 
 #[tokio::test]

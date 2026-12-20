@@ -130,8 +130,9 @@ pub struct Exhausted {
     /// The method and path of the call; never a credential.
     pub endpoint: String,
     /// How many attempts were made; one that ended in [`Failure::Request`] is counted though
-    /// nothing was sent, and 0 when a rate-limit pause already running did not fit the call's
-    /// time.
+    /// nothing was sent. It is 0 when the call ended on a rate-limit pause or a budget of requests
+    /// already used up, before anything was sent: the wait did not fit the call's time, or the call
+    /// never waits one out, as a merge does not.
     pub attempts: u32,
     /// How the last attempt failed.
     pub last: Failure,

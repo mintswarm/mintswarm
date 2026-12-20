@@ -352,8 +352,7 @@ pub async fn follow_head<S: WatchLog>(
 
 /// Prunes `store` to `retention` at once and then every [`PRUNE_INTERVAL`]; never returns.
 ///
-/// The caller spawns it. A failed prune is passed to `report`, logged, and retried at the next
-/// tick.
+/// The caller spawns it. A failed prune is passed to `report` and retried at the next tick.
 pub async fn prune_periodically<S: WatchLog>(
     store: Arc<S>,
     retention: Retention,
@@ -365,10 +364,7 @@ pub async fn prune_periodically<S: WatchLog>(
         interval.tick().await;
         match store.prune(&retention, SystemTime::now()).await {
             Ok(pruned) => tracing::debug!(removed = pruned.removed, "pruned the watch log"),
-            Err(error) => {
-                tracing::warn!(%error, "pruning the watch log failed");
-                report(&error);
-            }
+            Err(error) => report(&error),
         }
     }
 }

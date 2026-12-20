@@ -16,9 +16,11 @@
 //! 4. read the file's length, under the lock;
 //! 5. write the line and its `\n` in one `write` call; on an error or a short write, truncate the
 //!    file back to that length and return the error;
-//! 6. `fsync` the day file, release the lock by closing its descriptor and return the day file's
-//!    path. A failed `fsync` comes after the whole line is written, so the line may remain; a
-//!    retry may then write it twice, which deduplication on read absorbs.
+//! 6. `fsync` the day file, unlock the lock file explicitly and return the day file's path. The
+//!    unlock frees the lock at once, even while a child being spawned holds a copy of the
+//!    descriptor; the lock is released the same way when a step fails. A failed `fsync` comes
+//!    after the whole line is written, so the line may remain; a retry may then write it twice,
+//!    which deduplication on read absorbs.
 //!
 //! [`read`] is the journal reader: a lazy iterator over the day files, newest first, each read
 //! whole only when the iterator reaches it, without the lock. It decodes each line with
@@ -36,7 +38,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mintswarm_domain::facts::Fact;
 use mintswarm_domain::time::civil_from_days;
 use mintswarm_proto::otlp;
-use rustix::fs::{FlockOperation, flock};
+
+use crate::file_lock::FileLock;
 
 /// The variable that overrides the journal directory.
 pub const JOURNAL_ENV: &str = "MINTSWARM_JOURNAL";
@@ -146,7 +149,7 @@ fn append_with(
     }
     fs::create_dir_all(dir).map_err(io_error("create", dir))?;
     let lock_path = dir.join(LOCK_FILE);
-    let lock = OpenOptions::new()
+    let lock_file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -154,8 +157,21 @@ fn append_with(
         .mode(0o644)
         .open(&lock_path)
         .map_err(io_error("open", &lock_path))?;
-    flock(&lock, FlockOperation::LockExclusive)
-        .map_err(|e| io_error("lock", &lock_path)(e.into()))?;
+    append_locking(lock_file, dir, line, clock, write, sync)
+}
+
+/// The rest of [`append_with`] once `lock_file`, the [`LOCK_FILE`] of `dir`, is open: takes the
+/// lock on it, and holds the lock until the line is written and synced or a step fails.
+fn append_locking(
+    lock_file: File,
+    dir: &Path,
+    line: &str,
+    clock: impl FnOnce() -> SystemTime,
+    write: impl FnOnce(&File, &[u8]) -> io::Result<usize>,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<PathBuf, JournalError> {
+    let lock_path = dir.join(LOCK_FILE);
+    let lock = FileLock::exclusive(lock_file).map_err(io_error("lock", &lock_path))?;
 
     let secs = clock()
         .duration_since(UNIX_EPOCH)
@@ -199,8 +215,8 @@ fn append_with(
     if let Err(source) = sync(&file) {
         return Err(JournalError::Unsynced { path, source });
     }
-    // Closing the lock file's descriptor releases the lock; the line is already synced, so an
-    // unlock error would change nothing.
+    // Dropping the guard unlocks explicitly, whatever copies of the descriptor are open. An unlock
+    // error is only logged, since the line is already synced.
     drop(lock);
     Ok(path)
 }
@@ -337,6 +353,8 @@ fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Jour
 mod tests {
     use std::time::Duration;
 
+    use rustix::fs::{FlockOperation, flock};
+
     use super::*;
 
     const LINE: &str = "{\"first\":1}";
@@ -407,5 +425,55 @@ mod tests {
         assert_eq!(fs::read_to_string(path).unwrap(), format!("{LINE}\n"));
         let lock = File::open(dir.path().join(LOCK_FILE)).unwrap();
         flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+    }
+
+    /// Whether the journal's lock in `dir` can be taken now. It opens the lock file afresh, since
+    /// an attempt through a copy of the holder's descriptor always succeeds.
+    fn lock_is_free(dir: &Path) -> bool {
+        let file = File::open(dir.join(LOCK_FILE)).unwrap();
+        FileLock::try_exclusive(file).unwrap().is_some()
+    }
+
+    /// Appends [`LINE`], synced by `sync`, while a copy of the lock file's descriptor is open. The
+    /// lock must be held during the write and the sync, and free once the append has returned.
+    fn append_beside_a_copy(
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<PathBuf, JournalError> {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let lock_file = File::create(dir.join(LOCK_FILE)).unwrap();
+        // the copy a child being spawned holds until it execs
+        let copy = lock_file.try_clone().unwrap();
+        let result = append_locking(
+            lock_file,
+            dir,
+            LINE,
+            noon,
+            |mut file, buf| {
+                assert!(!lock_is_free(dir), "the lock is free during the write");
+                file.write(buf)
+            },
+            |file| {
+                assert!(!lock_is_free(dir), "the lock is free during the sync");
+                sync(file)
+            },
+        );
+        assert!(lock_is_free(dir), "the lock is held after the append");
+        drop(copy);
+        result
+    }
+
+    #[test]
+    fn a_successful_append_frees_the_lock_while_a_copy_is_open() {
+        append_beside_a_copy(File::sync_all).unwrap();
+    }
+
+    #[test]
+    fn a_failed_sync_frees_the_lock_while_a_copy_is_open() {
+        let error = append_beside_a_copy(|_| Err(io::Error::other("injected"))).unwrap_err();
+        assert!(
+            matches!(error, JournalError::Unsynced { .. }),
+            "not a failed sync: {error:?}"
+        );
     }
 }

@@ -8,9 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use mintswarm_config::{
-    AWAITING_APPROVAL, Action, ActionTable, ActionTrust, People, Stage, Trust, TrustMatch,
-};
+use mintswarm_config::{AWAITING_APPROVAL, Action, ActionTable, ActionTrust, People, Stage};
 use mintswarm_core::approvals::judge::{
     Approver, ApproverNotRead, Binding, Facts, Judged, Refusal, Verdict, deciders, decision_before,
     judge, latest_package, needs_approver, placed,
@@ -149,7 +147,7 @@ fn owner_rows() -> ActionTable {
 struct Case {
     comments: Vec<Comment>,
     issue: Issue,
-    trust: Trust,
+    trusted: bool,
     owner: Login,
     approver: Option<Approver<'static>>,
     role: RepoRole,
@@ -164,11 +162,7 @@ fn case(comments: Vec<Comment>) -> Case {
     Case {
         comments,
         issue: issue(OWNER),
-        trust: Trust {
-            labels: Vec::new(),
-            authors: vec![Login(OWNER.to_owned())],
-            r#match: TrustMatch::Any,
-        },
+        trusted: true,
         owner: Login(OWNER.to_owned()),
         approver: None,
         role: RepoRole::Write,
@@ -188,7 +182,7 @@ impl Case {
         judge(&Facts {
             issue: &self.issue,
             comments: &self.comments,
-            trust: &self.trust,
+            trusted: self.trusted,
             approver,
             state: &self.state,
             history: self.history.as_deref(),
@@ -492,7 +486,7 @@ fn each_check_has_its_own_refusal() {
     assert_eq!(refusal_of(&flagged, 11), Refusal::Bot);
 
     let mut untrusted = case(vec![package(10, 0), approve()]);
-    untrusted.trust.authors.clear();
+    untrusted.trusted = false;
     assert_eq!(refusal_of(&untrusted, 11), Refusal::Untrusted);
 
     let mut no_row = case(vec![package(10, 0), approve()]);
@@ -756,7 +750,7 @@ fn an_approve_without_the_approver_read_is_an_error() {
     assert!(help.run().is_ok());
     let mut untrusted = case(vec![package(10, 0), comment(11, OWNER, 5, "approve")]);
     untrusted.approver = Some(Approver::NotRead);
-    untrusted.trust.authors.clear();
+    untrusted.trusted = false;
     assert_eq!(untrusted.classes(), [(11, Class::Check(2))]);
 }
 
@@ -1121,12 +1115,7 @@ fn unowned(entries: &[(&str, RepoRole)]) -> Approver<'static> {
 
 /// The plane's no-owner refusal of `command`, as it posts it.
 fn no_owner_refusal(id: u64, minute: u32, command: u64) -> Comment {
-    bot_comment(
-        id,
-        BOT,
-        minute,
-        &decision::refusal(command, &Refusal::NoOwner.reason()),
-    )
+    bot_comment(id, BOT, minute, &Refusal::NoOwner.answer(command))
 }
 
 #[test]
@@ -1191,6 +1180,37 @@ fn a_no_owner_refusal_with_crlf_line_ends_is_judged_again() {
 }
 
 #[test]
+fn a_no_owner_refusal_is_known_by_its_stable_line_or_its_old_text() {
+    let posted = Refusal::NoOwner.answer(11);
+    let marker_lines: Vec<&str> = posted.lines().take(2).collect();
+    let reworded = format!("{}\n\nNobody owns this yet.\n", marker_lines.join("\n"));
+    // As the plane posted it before the refusal carried a line.
+    let old = "<!-- mintswarm: answer 11 -->\n\n\
+               Not done: `the issue has no owner who filed it or an ancestor`\n";
+    for body in [posted.as_str(), &reworded, old, &old.replace('\n', "\r\n")] {
+        let mut case = case(vec![
+            package(10, 0),
+            comment(11, OWNER, 5, "approve"),
+            bot_comment(12, BOT, 6, body),
+        ]);
+        case.approver = Some(unowned(&[(OWNER, RepoRole::Write)]));
+        assert_eq!(case.classes(), [(11, Class::Approve)], "{body}");
+    }
+}
+
+#[test]
+fn a_refusal_whose_line_names_another_reason_is_an_answer() {
+    let body = decision::named_refusal(11, "NotOwner", &Refusal::NoOwner.reason());
+    let mut case = case(vec![
+        package(10, 0),
+        comment(11, OWNER, 5, "approve"),
+        bot_comment(12, BOT, 6, &body),
+    ]);
+    case.approver = Some(unowned(&[(OWNER, RepoRole::Write)]));
+    assert_eq!(case.classes(), []);
+}
+
+#[test]
 fn a_command_judged_again_and_refused_again_gives_no_outcome() {
     // A newer package came after the approve: it stays answered, since check 7 refuses it.
     let mut newer = case(vec![
@@ -1239,12 +1259,7 @@ fn a_no_owner_refused_command_before_the_latest_package_stays_answered() {
 
 #[test]
 fn a_command_answered_by_any_other_refusal_stays_answered() {
-    let other = bot_comment(
-        12,
-        BOT,
-        6,
-        &decision::refusal(11, &Refusal::NotOwner.reason()),
-    );
+    let other = bot_comment(12, BOT, 6, &Refusal::NotOwner.answer(11));
     let mut case = case(vec![
         package(10, 0),
         comment(11, "colleague", 5, "approve"),

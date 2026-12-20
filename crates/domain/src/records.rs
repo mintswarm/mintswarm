@@ -267,7 +267,7 @@ pub struct FloorRecord {
 
 impl FloorRecord {
     pub const TOOL: &'static str = "mintswarm-plan-floor";
-    pub const VERSION: u32 = 4;
+    pub const VERSION: u32 = 5;
 }
 
 /// Whether an approval goes ahead on its own or waits for a human.
@@ -663,7 +663,7 @@ pub struct LandingFloorRecord {
 
 impl LandingFloorRecord {
     pub const TOOL: &'static str = "mintswarm-landing-floor";
-    pub const VERSION: u32 = 3;
+    pub const VERSION: u32 = 4;
 }
 
 /// The config a landing decision read: its path and the base commit it was read at.

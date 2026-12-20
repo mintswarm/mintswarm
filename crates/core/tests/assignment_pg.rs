@@ -18,7 +18,11 @@ use mintswarm_core::runner_link::{
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
-use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
+use mintswarm_domain::ids::{
+    AttemptId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
+};
+use mintswarm_domain::interaction::Answerer;
+use mintswarm_domain::ownership::Client as PersonClient;
 use mintswarm_domain::plane::{
     AttemptPhase, Fence, HarnessInfo, Heartbeat, HeldAttempt, ProbeSummary, RunnerInfo, RunnerMode,
     RunnerState, Work,
@@ -27,11 +31,15 @@ use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_domain::work::{Limit, StepKind};
 use mintswarm_proto::job::assignment::capacity_key;
+use mintswarm_proto::job::interaction::{Answer, Answered, NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AssignSettings, JobQueue, MoveReason, NewJob, NewJobScope, NewWorkItem, RetrySettings,
+    AssignSettings, EdgeEnd, Fenced, JobQueue, MoveReason, NewEdge, NewJob, NewJobScope,
+    NewWorkItem, RetrySettings,
 };
-use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus, WorkItemKind};
+use mintswarm_proto::job::v1::{
+    BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
+};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::{AsyncMessage, Client, NoTls};
@@ -918,6 +926,131 @@ async fn resume_after_suspension(kept: bool) -> String {
 async fn kept_last_executor_is_preferred() {
     assert_eq!(resume_after_suspension(true).await, "b");
     assert_eq!(resume_after_suspension(false).await, "a");
+}
+
+/// The question that blocks `job`, opened for it.
+async fn ask(queue: &PgJobQueue, admin: &Client, job: &JobId) -> InteractionId {
+    let question = RecordedJob {
+        job: NewJob {
+            kind: Kind::Interaction(InteractionKind::Answer),
+            executor: Executor::Interactive,
+            requirements: json!({}),
+            payload: json!({}),
+            ..runner_job(1)
+        },
+        record: Some(NewInteraction::default()),
+    };
+    let edge = NewEdge {
+        blocked: EdgeEnd::Job(job.clone()),
+        blocker: EdgeEnd::New(0),
+        reason: BlockReason::Interaction,
+    };
+    let question = queue
+        .insert(vec![question], vec![edge])
+        .await
+        .expect("the queue answers")
+        .remove(0);
+    let id: uuid::Uuid = admin
+        .query_one(
+            "SELECT interaction_id FROM mintswarm.interactions WHERE job_id = $1",
+            &[&key(&question)],
+        )
+        .await
+        .expect("it has a record")
+        .get(0);
+    InteractionId(id.to_string())
+}
+
+/// Lets `runner` claim its one job, and gives the fence of its lease.
+async fn claimed(link: &RunnerLink, runner: &str) -> Fence {
+    let ClaimAnswer::Assignments(assignments) = claim(link, runner, 1).await else {
+        panic!("{runner} has an assignment");
+    };
+    Fence {
+        attempt: step_attempt(&assignments[0].work),
+        lease_epoch: assignments[0].lease.epoch.clone(),
+    }
+}
+
+async fn suspend(queue: &PgJobQueue, fence: Fence) {
+    let suspended = queue
+        .suspend(fence, Value::Null, None)
+        .await
+        .expect("the queue answers");
+    assert!(matches!(suspended, Fenced::Accepted(_)), "{suspended:?}");
+}
+
+/// The assignment is older than the timeout when the answer comes, so it would be stale but for
+/// the new `open_since` the answer gives the job.
+#[tokio::test]
+async fn a_suspended_job_returns_to_its_runner() {
+    let (db, queue, admin) = setup().await;
+    join(&queue, "a", 1).await;
+    let job = insert(&queue, 1).await;
+    assign(&queue).await;
+    let wait = Duration::from_millis(50);
+    let link = link_on(&db, &queue, wait, wait);
+    let fence = claimed(&link, "a").await;
+    let question = ask(&queue, &admin, &job).await;
+    suspend(&queue, fence).await;
+    join(&queue, "b", 4).await;
+    age_assignment(&admin, &job, 121.0).await;
+    assert!(assign(&queue).await.is_empty(), "the question blocks it");
+
+    let answer = Answer {
+        outcome: None,
+        answer: json!({ "choice": ["yes"] }),
+        answerer: Answerer::Login {
+            login: "ann".to_owned(),
+            client: PersonClient::Tracker,
+        },
+        source_url: None,
+    };
+    let answered = queue.answer(question, answer).await;
+    let answered = answered.expect("the queue answers");
+    assert!(matches!(answered, Answered::Accepted(_)), "{answered:?}");
+
+    assert!(assign(&queue).await.is_empty());
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("a"));
+    let ClaimAnswer::Assignments(assignments) = claim(&link, "a", 1).await else {
+        panic!("a gets its job back");
+    };
+    assert_eq!(step_job(&assignments[0].work), job);
+}
+
+#[tokio::test]
+async fn an_unassigned_suspended_job_goes_to_the_runner_that_kept_it() {
+    for (kept, chosen) in [(true, "a"), (false, "b")] {
+        let (db, queue, admin) = setup().await;
+        join(&queue, "a", 1).await;
+        let job = insert(&queue, 1).await;
+        assign(&queue).await;
+        let wait = Duration::from_millis(50);
+        let link = link_on(&db, &queue, wait, wait);
+        let fence = claimed(&link, "a").await;
+        suspend(&queue, fence).await;
+        admin
+            .execute(
+                "UPDATE mintswarm.jobs SET assigned_runner = NULL, assigned_at = NULL \
+                 WHERE id = $1",
+                &[&key(&job)],
+            )
+            .await
+            .expect("the assignment is cleared");
+        join(&queue, "b", 4).await;
+        let hb = Heartbeat {
+            suspended_kept: if kept { vec![job.clone()] } else { vec![] },
+            ..heartbeat("a", 1)
+        };
+        queue
+            .heartbeat_presence(&hb, "i-1", LEASE)
+            .await
+            .expect("the queue answers");
+
+        assign(&queue).await;
+
+        assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some(chosen));
+    }
 }
 
 async fn lease_expiry(admin: &Client, job: &JobId) -> SystemTime {

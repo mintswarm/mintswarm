@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use mintswarm_config::{
     AWAITING_APPROVAL, AWAITING_MERGE, Action, ActionTable, ActionTrust, BLOCKED, DONE,
     IMPLEMENTING, PLANNING, People, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings,
-    StatusMode, Trust, TrustMatch,
+    StatusMode, Trust,
 };
 use mintswarm_core::approvals::trigger::{ApprovalCause, Sender, reduce as approvals_reduce};
 use mintswarm_core::blob::{BlobStore, MemoryBlobs};
@@ -26,7 +26,9 @@ use mintswarm_core::state_sync::queue::{
     Entry, Evaluated, Evaluator, SETTLE, SettleNeed, completion, evaluate_key, settle_marker,
 };
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
-use mintswarm_core::testing::tracker::{FakeCall, FakeTracker, FakeTrackerError, FakeWrite};
+use mintswarm_core::testing::tracker::{
+    FakeCall, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
+};
 use mintswarm_core::tracker::ReadFailure;
 use mintswarm_core::watch::{
     AppendOutcome, Filter, MERGE_REFUSED_KIND, MemoryWatchLog, Normalised, PlaneEvents, Senders,
@@ -36,12 +38,14 @@ use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
+use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
     CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
-    Direction, FieldHistory, Fields, Issue, IssueRead, IssueState, IssueType, Issues, Link,
-    LinkKind, Links, Login, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers,
-    Review, ReviewThread, Statuses, SubIssue, SubItem, TrackerBase,
+    Direction, FieldHistory, Fields, Issue, IssueRead, IssueState, IssueType, Issues, LabelHistory,
+    LabelSetter, LabelSetters, Link, LinkKind, Links, Login, ParentIssue, PullDetail, Reactions,
+    RepoRole, RequestedReviewers, Review, ReviewThread, SetBy, Statuses, SubIssue, SubItem,
+    TrackerBase,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::CheckRunState;
@@ -75,7 +79,7 @@ fn settings() -> Settings {
         trust: Trust {
             labels: vec!["mintswarm".to_owned()],
             authors: vec![Login(MAINTAINER.to_owned())],
-            r#match: TrustMatch::Any,
+            ..Trust::default()
         },
         state: StateSettings {
             source: field_source(),
@@ -126,7 +130,7 @@ fn seed(fake: &FakeTracker, number: u64, open: bool, value: &str, blockers: &[(u
         title: format!("Issue {number}"),
         body: String::new(),
         state: if open { "open" } else { "closed" }.to_owned(),
-        labels: Vec::new(),
+        labels: vec!["mintswarm".to_owned()],
         issue_type: Some(IssueType::Implementation),
         type_name: None,
         author: Login(MAINTAINER.to_owned()),
@@ -736,6 +740,7 @@ where
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + LabelHistory
         + CodeOwners
         + RepoReads,
     T::Error: ReadFailure,
@@ -977,6 +982,16 @@ impl Issues for FailFirstBlocking {
         state: IssueState,
     ) -> Result<(), Self::Error> {
         self.inner.set_issue_state(issue, state).await
+    }
+}
+
+impl LabelHistory for FailFirstBlocking {
+    async fn read_label_setters(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<LabelSetters, Self::Error> {
+        self.inner.read_label_setters(issue, labels).await
     }
 }
 
@@ -1664,6 +1679,14 @@ async fn the_owner_and_role_are_read_only_for_an_approve() {
         updated_at: None,
         closed_at: None,
     });
+    fake.put_label_setter(
+        &IssueNumber(9),
+        "mintswarm",
+        SetBy::Known(LabelSetter {
+            login: Login(MAINTAINER.to_owned()),
+            bot: false,
+        }),
+    );
     fake.set_links(
         &IssueNumber(9),
         vec![Link {
@@ -2398,6 +2421,7 @@ fn seed_refused_pull(fake: &FakeTracker, pr: u64, issue: u64) -> RevId {
             resolved: false,
             first_author: None,
             first_body: None,
+            later_authors: Vec::new(),
         }],
     );
     head
@@ -2492,4 +2516,31 @@ async fn a_refusal_without_an_appender_is_reported_off() {
     let evaluator = keeper_rig(&fake, None, &lines);
     evaluator.run(IssueNumber(42), &Entry::pull()).await;
     assert_eq!(lines.lock().unwrap()[0]["plane_event"], "off");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_before_the_landing_check_is_set_back_is_a_line_of_its_own() {
+    let fake = Arc::new(tracker());
+    let head = seed_ready_pull(&fake, 40, 4);
+    let mut pull = fake.pull(&PrNumber(40)).unwrap();
+    pull.author = Some(Login(PIPELINE_BEE.to_owned()));
+    fake.add_pull(pull);
+    fake.script_merge(&PrNumber(40), FakeMerge::NotMergeable);
+    // The success post lands, and the pause holds back the post that sets the check back.
+    fake.script_check_posts(vec![None]);
+    fake.pause_check_posts(Duration::from_secs(600));
+    let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let evaluator = keeper_rig(&fake, None, &lines);
+    evaluator.run(IssueNumber(40), &Entry::pull()).await;
+
+    let lines = lines.lock().unwrap().clone();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["evaluator"], "keeper-merge");
+    assert_eq!(lines[0]["event"], "landing_check_restore_waits");
+    let at = lines[0]["at"].as_str().and_then(parse_utc_seconds);
+    assert!(at.is_some(), "{lines:?}");
+    assert_eq!(lines[0]["pr"], 40);
+    assert_eq!(lines[0]["head"], head.0.as_str());
+    assert_eq!(lines[0]["wait_secs"], 600);
+    assert_eq!(lines[1]["landing_check"], "restored", "{lines:?}");
 }

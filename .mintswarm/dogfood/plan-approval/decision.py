@@ -70,7 +70,7 @@ history makes every run exit 2.
 
 The floor layer is usable only if the verdict is strict JSON (no duplicate
 keys, NaN or Infinity) and all of these hold: its keys are floor.py's, in
-order; `tool` is `mintswarm-plan-floor` and `version` is 4; `plan.sha256` is
+order; `tool` is `mintswarm-plan-floor` and `version` is 5; `plan.sha256` is
 the sha256 of the plan's bytes; `issue_document.sha256` and
 `analysis.sha256` are those of the documents given here, so a verdict made
 without them or with other ones does not count; `screen` is null when
@@ -109,7 +109,8 @@ landing document in the problems):
 - `hard_triggers` holds unique HARD_TRIGGERS identifiers, and the band is
   `blocked` exactly when it holds one outside AUTHORITY_TRIGGERS (an
   unusable trigger); an authority trigger, which routes the plan to a
-  person without changing the confidence, may be listed in any band;
+  person unless the judged approval paths waive it on a safe verdict, and
+  does not change the confidence, may be listed in any band;
 - `reason` is not empty once whitespace, control and format characters are
   removed;
 - `doubts` holds at most 10, each with a `statement`, `consequence` and
@@ -251,7 +252,7 @@ FLOOR = Path(__file__).resolve().parent / "floor.py"
 TOOL = "mintswarm-approval-decision"
 VERSION = 5
 FLOOR_TOOL = "mintswarm-plan-floor"
-FLOOR_VERSION = 4
+FLOOR_VERSION = 5
 FLOOR_KEYS = [
     "tool",
     "version",
@@ -284,7 +285,8 @@ HARD_TRIGGERS = (
     "weakens-safeguard",
     "undeclared-high",
 )
-# The hard triggers that only route the plan to a person: listed in any band, never forcing `blocked`.
+# The hard triggers that route the plan to a person, unless the judged approval paths waive them on a
+# safe verdict: listed in any band, never forcing `blocked`.
 AUTHORITY_TRIGGERS = ("not-revertible", "credentials", "weakens-safeguard", "undeclared-high")
 MAX_DOUBTS = 10
 SPAN_LIMIT = 600

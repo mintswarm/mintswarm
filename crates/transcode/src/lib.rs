@@ -7,6 +7,23 @@
 //! the annotated routes the service answers only [`OPENAPI_PATH`] and
 //! [`HEALTH_PATHS`]; every other HTTP path gets 404.
 //!
+//! Only web pages of the service's own origin and of the
+//! [allowed origins](Transcoder::allowed_origins) may call it, over either
+//! protocol. Every request is judged before a service or a route runs:
+//!
+//! 1. Its `Host`, when it has one, is an IP address, `localhost` or the host
+//!    of an allowed origin, on any port; otherwise it could be a DNS name
+//!    rebound to the listener's address.
+//! 2. Its `Origin`, when it has one, is an allowed origin or `http://`
+//!    followed by its `Host`.
+//!
+//! Any other request is answered 403 with a `google.rpc.Status` whose
+//! `ErrorInfo` reason is `HOST_NOT_ALLOWED` or `ORIGIN_NOT_ALLOWED`, and over
+//! gRPC and gRPC-Web `PERMISSION_DENIED`. Only allowed origins get CORS
+//! headers. Browsers send no `Origin` on some `GET`s, so a foreign page can
+//! make a `GET` run without reading its answer: an RPC bound to `GET` must
+//! never change anything.
+//!
 //! This crate is the only code that names the transcoding library,
 //! structured-proxy in embedded mode: no public item here names one of its
 //! types.
@@ -30,12 +47,22 @@ use std::sync::Arc;
 use http::header::CONTENT_TYPE;
 use http::{HeaderValue, Method, StatusCode};
 use prost_reflect::DescriptorPool;
-use structured_proxy::config::{OpenApiConfig, ProxyConfig};
+use structured_proxy::config::{OpenApiConfig, ProxyConfig, ScopeConfig, Traffic};
 use structured_proxy::hooks::{ExtraRoute, ExtraRouteHandler, RouteRequest, RouteResponse};
 use structured_proxy::transcode::RpcSelection;
 use structured_proxy::{ProxyServer, ProxyService, ServeOptions};
 use tokio::net::TcpListener;
 use tonic::service::Routes;
+
+use crate::origins::OriginRule;
+pub use crate::origins::{AllowedOrigin, InvalidOrigin};
+
+mod origins;
+
+/// Where the library mounts its forward-auth endpoint, which comes with the
+/// decision hook and cannot be left out. `#` ends the path of a request
+/// target, so no request reaches this one.
+const UNREACHABLE_PATH: &str = "/#";
 
 /// The path the OpenAPI document is served at.
 pub const OPENAPI_PATH: &str = "/openapi.json";
@@ -88,16 +115,19 @@ pub struct Transcoder {
     info: ApiInfo,
     /// The request headers passed to the services as metadata.
     forwarded_headers: Vec<String>,
+    /// The origins whose pages may call, beside the service's own.
+    allowed_origins: Vec<AllowedOrigin>,
 }
 
 impl Transcoder {
     /// A transcoder of the annotated RPCs in `pool`, for the API `info`
-    /// names, forwarding no request header.
+    /// names, forwarding no request header and allowing no origin but its own.
     pub fn new(pool: DescriptorPool, info: ApiInfo) -> Self {
         Self {
             pool,
             info,
             forwarded_headers: Vec::new(),
+            allowed_origins: Vec::new(),
         }
     }
 
@@ -106,6 +136,14 @@ impl Transcoder {
     #[must_use]
     pub fn forwarded_headers(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.forwarded_headers = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Lets the web pages of `origins` call the service and read its answers,
+    /// beside those of its own origin. Replaces any earlier list.
+    #[must_use]
+    pub fn allowed_origins(mut self, origins: impl IntoIterator<Item = AllowedOrigin>) -> Self {
+        self.allowed_origins = origins.into_iter().collect();
         self
     }
 
@@ -124,10 +162,17 @@ impl Transcoder {
         let mut config = ProxyConfig::default();
         config.service.name = self.info.title;
         config.metrics.enabled = false;
+        let rule = Arc::new(OriginRule::new(self.allowed_origins));
         let service = ProxyServer::from_config(config)
             .with_descriptors(self.pool)
             .with_forwarded_headers(self.forwarded_headers)
             .with_extra_routes([route])
+            .with_auth_decider(rule.clone())
+            .with_auth_decider_scope(ScopeConfig::traffic([Traffic::All]))
+            .with_verify_path(UNREACHABLE_PATH)
+            // Always set: without it and with no listed origin the library
+            // gives every origin CORS headers.
+            .with_cors_origins(rule)
             .service(routes)
             .map_err(build_error)?;
         Ok(TranscodeService { service })

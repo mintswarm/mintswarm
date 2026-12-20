@@ -284,7 +284,7 @@ It opens when a check adds the entry or brings a cleared one back, and closes wh
 - **Filters.** `kinds` narrows to the kinds it names; an unspecified or unknown kind is `INVALID_ARGUMENT` with `FILTER_INVALID`. `plane_wide` set to true lists only plane-wide warnings, and set to false only the project's own.
 - **Order.** Newest `opened_at` first, then by `id` ascending bytewise. The usual [paging](#rules) applies over those two keys.
 - **An empty list** says that no condition of these kinds is open as far as the plane's last checks saw. It does not prove that everything is healthy: a field is checked only when the plane reads or writes it or an operator check runs, and a status page that has not been read opens no outage.
-- **An unreadable drift entry** fails the call with `INTERNAL` and `DATABASE_FAILED`, whatever the filters, rather than leaving a warning out silently; the plane's log names the tracker and the role. It lasts until someone corrects the stored row or the project drops the tracker: no mapping change, turned-off role or operator check repairs it.
+- **An unreadable drift entry** fails the call with `INTERNAL` and `DATABASE_FAILED`, whatever the filters, rather than leaving a warning out silently; [the plane's log](metrics.md#the-planes-log) names the tracker and the role. It lasts until someone corrects the stored row or the project drops the tracker: no mapping change, turned-off role or operator check repairs it.
 
 ## The review log
 
@@ -316,7 +316,7 @@ The `ReviewLogEntry` resource, in `resources.proto`; ids are hyphenated lower-ca
 | `gates` | the verdict and the passed, failed and skipped counts, and in the full view each gate's name, status and message, never its output |
 | `cap_decision` | the outcome, the pipeline's own name such as `continue`, `accept` or `stop`, who answered, and the `review_entry` it answers |
 
-- **Answers.** A finding's answer comes from the latest address round recorded by a job that refers to the review, matched by finding id: how it was answered, its detail, and the `commit` that fixes it, served only when it is a full commit id, 40 or 64 lower-case hex characters. A finding that round does not name has no answer, and neither does a review no address round refers to. An answering document that is missing or does not read leaves the findings without answers, with a warning in the plane's log.
+- **Answers.** A finding's answer comes from the latest address round recorded by a job that refers to the review, matched by finding id: how it was answered, its detail, and the `commit` that fixes it, served only when it is a full commit id, 40 or 64 lower-case hex characters. A finding that round does not name has no answer, and neither does a review no address round refers to. An answering document that is missing or does not read leaves the findings without answers, with a warning in [the plane's log](metrics.md#the-planes-log).
 - **Views.** `REVIEW_LOG_VIEW_BASIC`, the default, which an unknown value reads as, serves every field but the findings and the gates, from the snapshot's columns alone. `REVIEW_LOG_VIEW_FULL` also opens each entry's stored document, and its answering one, after the snapshot, one at a time; a stored document never changes, so they agree with it. Ask for it with an `item` or a small `page_size`.
 - **Filters.** `item` keeps the entries of runs for that issue. `kinds` keeps those of the kinds it names. `judged_kinds` keeps those whose `judged.kind` is one of the names, such as `plan`; code is `pr_diff` and `pr_delta`, and an unknown name matches nothing without an error. `passed` set to true keeps the `pass` reviews and the `passed` gate rounds, and set to false the failing ones; either value leaves out cap decisions. `recorded_after` keeps the entries recorded after that time, compared in whole microseconds.
 - **Order and paging.** Newest first, by `entry` descending. The token's cursor is the last entry served, bound to the project and the filters but not the view or the page size. An entry is complete when it is recorded, and ids follow commit order, so nothing recorded while a client pages appears behind its cursor.
@@ -419,6 +419,18 @@ Every command, read or write, shares the same output and error form:
 ## Authentication
 
 None. The API listener is for loopback only: nothing checks who calls it, so publish it on `127.0.0.1` only, as `compose.yaml` does. Authentication and authority are added by [#1654](https://github.com/mintswarm/mintswarm/issues/1654).
+
+Loopback keeps other machines out, but not a web page open in a browser on the same machine, so the listener judges which pages may call it. These are the pages of its own origin and of each allowed origin, which `serve` is given with the repeatable `--api-origin <origin>`, such as `--api-origin http://localhost:5173`. None is given by default. The rule covers gRPC, gRPC-Web, the annotated routes and the transcoder's own routes, and runs before any service does:
+
+1. **Host.** The request's `Host` is an IP address, `localhost` or the host of an allowed origin, on any port. Any other name could be a DNS name that an attacker's page rebound to the listener's address, so it is refused.
+2. **Origin.** The request's `Origin` is an allowed origin, or the listener's own: `http://` followed by its `Host`. Any other is refused, `null` included.
+3. **CORS.** Only allowed origins get CORS headers, so only their pages can read an answer across origins. The preflight of any other page gets none, and its browser stops there.
+
+- **The refusal** is `403` with `PERMISSION_DENIED` and the reason `HOST_NOT_ALLOWED` or `ORIGIN_NOT_ALLOWED` over HTTP JSON, and `PERMISSION_DENIED` without an `ErrorInfo` over gRPC and gRPC-Web.
+- **A request without `Host`** skips the first step and is judged by its `Origin` alone, which then has to be an allowed one. gRPC clients send none over HTTP/2, whose `:authority` is not judged. Browsers always send one over HTTP/1.1 and speak no cleartext HTTP/2. A reverse proxy that passes browser traffic on as cleartext HTTP/2 has to send `Host`, or the first step does not cover it.
+- **A request without `Origin`** passes the second step. Programs such as the CLI and the console MCP send none, but neither do browsers on some `GET`s, such as those of an image or a script. A foreign page can thus make a `GET` run, though it cannot read the answer. On the watch, such a `GET` holds one of the 64 shared streams until it closes. A `GET` route must therefore never change anything.
+
+The rule stops web pages, not programs, which can send any header.
 
 ## Reserved for the scheduler
 

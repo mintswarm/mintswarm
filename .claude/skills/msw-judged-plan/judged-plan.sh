@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # judged-plan.sh ISSUE SLUG ASSESSMENT : approves a plan under the maintainer's standing judged-80
 #   policy, only when preconditions.py plan passes on the decision record just written: a usable
-#   floor whose hits are waived (or blocking questions a keeper Q&A record answers), confidence of
+#   floor with no hit (or only blocking questions a keeper Q&A record answers), confidence of
 #   at least 80, no unwaived hard trigger, the plan's and the assessment's digests and the job base
 #   bound, and a safe verdict of the assessment on each protected path in the footprint, one a glob
 #   of pipeline.landing.protected_paths in .mintswarm/config.yaml at the job base matches (in the
@@ -51,10 +51,12 @@ exempt="$(MSW_REFUSE_HINT="not approved: send the plan to the maintainer with ms
 plan_publish "$issue" "$slug"
 confidence="$(python3 -I "$(msw_helper package.py)" band "$job/outputs/assessment.md" | cut -d'|' -f1)"
 sha="$(shasum -a 256 "$job/inputs/artefacts/plan.md" | cut -c1-64)"
+decided_at="$(date -u +%FT%TZ)"
 {
     printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n'
+    msw_decided_line approved "$keeper" "$decided_at" judged-80
     printf "**Plan approved** by \`%s\` at \`%s\` under the maintainer's standing judged-80 policy.\n\n" \
-        "$keeper" "$(date -u +%FT%TZ)"
+        "$keeper" "$decided_at"
     printf -- '- Package: %s\n- Plan sha256: %s\n' "$DECISION_URL" "$sha"
     if [ -n "$exempt" ]; then
         printf -- '- Experimental exemption: every path of the plan lies in an experimental folder, so its confidence, its hard triggers and the other floor rules do not count.\n'

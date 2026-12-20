@@ -86,7 +86,7 @@ use super::checks::steers::{self, SteerFacts};
 use super::checks::{
     BRANCH_PREFIX, Reason, Reasons, Refusal, check_pull, check_runs, check_statuses, check_threads,
 };
-use super::landing_success::{self, Before, LandingCheck};
+use super::landing_success::{self, Before, LandingCheck, OnWait, SuccessPost};
 use super::pipeline_pull::is_pipeline_pull;
 use super::threads::{Answered, Resolution, resolve_answered};
 use crate::mint::{MintError, MintSource, keeper_token_client};
@@ -177,6 +177,8 @@ pub struct Request<'a> {
     pub dry_run: bool,
     /// The wait between reads of a pull request whose mergeability is not known yet.
     pub retry_delay: Duration,
+    /// What is told of each wait before `mintswarm/landing` is set back.
+    pub on_wait: OnWait<'a>,
 }
 
 /// How a landing ended.
@@ -220,7 +222,9 @@ pub enum LandError<E: std::error::Error + 'static> {
 
 /// Where the merge's token comes from.
 pub trait MergeTokens<T: Merges>: Send + Sync {
-    /// A token to merge with.
+    /// A token to merge with. A source that knows the merge would end unsent, as during a rate
+    /// limit's pause, fails instead: the token is asked for before anything is written for the
+    /// merge, so its failure is the last moment to stop without a trace.
     fn merge_token(&self) -> impl Future<Output = Result<T::MergeToken, T::Error>> + Send;
 }
 
@@ -234,7 +238,8 @@ impl<T: Merges<MergeToken = Token>> MergeTokens<T> for HeldToken {
     }
 }
 
-/// The merge token of `tracker`, minted when the merge is made.
+/// The merge token of `tracker`, minted when the merge is made, and refused while the merge
+/// client's pause after a rate limit runs ([`GitHubTracker::merge_token`]).
 #[derive(Debug)]
 pub struct TrackerToken<'a, I: InstallationTokens>(pub &'a GitHubTracker<I>);
 
@@ -546,13 +551,19 @@ async fn guard<T: LandTracker>(
             pr: request.pr.clone(),
             sha: request.sha,
             bee: request.bee,
+            keeper: request.keeper,
             address,
             review,
             dry_run: request.dry_run,
         };
-        report.resolved = resolve_answered(tracker, &resolution, &mut report.skipped)
-            .await
-            .map_err(tracker_error)?;
+        resolve_answered(
+            tracker,
+            &resolution,
+            &mut report.resolved,
+            &mut report.skipped,
+        )
+        .await
+        .map_err(tracker_error)?;
         if !request.dry_run && !report.resolved.is_empty() {
             pull = settled(tracker, &request.pr, request.retry_delay)
                 .await
@@ -619,17 +630,22 @@ where
         title,
         request.retry_delay,
         landing,
+        request.on_wait,
     )
     .await?;
-    let stays = if check == Some(LandingCheck::RestoreFailed) {
-        "; setting mintswarm/landing back failed, so it stays at success"
-    } else {
-        ""
+    let landing_check = match check {
+        Some(LandingCheck::RestoreFailed) => {
+            "; setting mintswarm/landing back failed, so it stays at success"
+        }
+        Some(LandingCheck::Left) => {
+            "; someone else changed mintswarm/landing meanwhile, so it was not set back"
+        }
+        _ => "",
     };
     let refused = |reason, detail: String| {
         Outcome::Refused(vec![Refusal {
             reason,
-            detail: detail + stays,
+            detail: detail + landing_check,
         }])
     };
     Ok(match squashed {
@@ -687,20 +703,27 @@ pub(super) enum Squashed {
 /// [`HEAD_BRANCH_RETRIES`] retries `delay` apart.
 ///
 /// With `landing`, the keeper's own `mintswarm/landing` on the head before the call, it runs in
-/// this order: the token's mint; the success post ([`landing_success::post_success`]) unless
+/// this order: the token's mint, whose failure, a rate limit's pause among them, ends the call
+/// with nothing posted and no merge asked for; the success post ([`landing_success::post_success`]) unless
 /// `landing` is [`Before::Success`], whose failure is [`Squashed::LandingNotPosted`] with no
 /// merge asked for; the merge call; the read-back. After a post, a merge that landed nothing,
 /// [`Squashed::HeadMoved`], [`Squashed::NotMergeable`], [`LandError::Merge`] or
-/// [`LandError::NotMerged`], sets the check back ([`landing_success::restore`]). A read-back
+/// [`LandError::NotMerged`], sets the check back ([`landing_success::restore`]), telling `on_wait`
+/// of each rate limit's wait it makes first. A read-back
 /// that fails sets nothing back, since the merge may have landed. Beside an `Ok` outcome comes
 /// what became of the check, `None` when `landing` is `None` or the post failed; on the two
-/// error exits a failed restore shows only in the `landing_check_restore_failed` log event.
+/// error exits a failed restore shows only in the `landing_check_restore_failed` log event, and
+/// a check left as someone else changed it only in `landing_check_left`.
 ///
 /// # Errors
 ///
 /// [`LandError::Tracker`] when the token or the read-back fails, [`LandError::Merge`] when the
 /// merge fails and cannot have landed, and [`LandError::NotMerged`] when the pull request does
 /// not read merged.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one input of the merge call or its check"
+)]
 pub(super) async fn squash<T, M>(
     tracker: &T,
     tokens: &M,
@@ -709,6 +732,7 @@ pub(super) async fn squash<T, M>(
     title: &str,
     delay: Duration,
     landing: Option<Before>,
+    on_wait: OnWait<'_>,
 ) -> Result<(Squashed, Option<LandingCheck>), LandError<T::Error>>
 where
     T: Merges + Reviews + RepoReads + CheckRunPosts,
@@ -716,11 +740,12 @@ where
 {
     let token = tokens.merge_token().await.map_err(LandError::Tracker)?;
     let mut check = None;
+    let post = SuccessPost::unique();
     if let Some(before) = landing {
         if before == Before::Success {
             check = Some(LandingCheck::Kept);
         } else {
-            if let Err(error) = landing_success::post_success(tracker, sha).await {
+            if let Err(error) = landing_success::post_success(tracker, sha, &post).await {
                 return Ok((
                     Squashed::LandingNotPosted {
                         for_good: T::refused_for_good(&error),
@@ -734,7 +759,9 @@ where
     }
     let posted = check == Some(LandingCheck::Posted);
     let set_back = async |check: Option<LandingCheck>| match (posted, landing) {
-        (true, Some(before)) => Some(landing_success::restore(tracker, pr, sha, before).await),
+        (true, Some(before)) => {
+            Some(landing_success::restore(tracker, pr, sha, before, &post, on_wait).await)
+        }
         _ => check,
     };
     let title = format!("{title} (#{})", pr.0);
@@ -975,5 +1002,5 @@ fn github_tracker(
         checks: CheckRunWrites::new(api, owner, repo, config.app_id, limiter)?
             .with_retry(source.retry),
     };
-    Ok(GitHubTracker::new(api, owner, repo, tokens, clients))
+    Ok(GitHubTracker::new(owner, repo, tokens, clients))
 }

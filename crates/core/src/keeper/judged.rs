@@ -49,6 +49,7 @@ pub use policy::{Policy, PolicyError};
 use super::checks::Refusal;
 use super::checks::steers::APPROVAL_MARKER;
 use super::land::{self, LandError, LandTracker, MergeTokens, Mode, Outcome};
+use super::landing_success::OnWait;
 use super::threads::{Answered, Resolution, resolve_answered};
 use crate::tracker::CheckRunPosts;
 
@@ -87,6 +88,8 @@ pub struct Request<'a> {
     pub dry_run: bool,
     /// The wait between reads of a pull request whose mergeability is not known yet.
     pub retry_delay: Duration,
+    /// What is told of each wait before `mintswarm/landing` is set back.
+    pub on_wait: OnWait<'a>,
 }
 
 impl<'a> Request<'a> {
@@ -108,6 +111,7 @@ impl<'a> Request<'a> {
             merge: self.merge,
             dry_run: self.dry_run,
             retry_delay: self.retry_delay,
+            on_wait: self.on_wait,
         }
     }
 }
@@ -226,14 +230,20 @@ where
         pr: request.pr.clone(),
         sha: request.sha,
         bee: request.bee,
+        keeper: request.keeper,
         address: request.address,
         review: request.review,
         dry_run: false,
     };
     report.skipped = Vec::new();
-    report.resolved = resolve_answered(tracker, &resolution, &mut report.skipped)
-        .await
-        .map_err(LandError::Tracker)?;
+    resolve_answered(
+        tracker,
+        &resolution,
+        &mut report.resolved,
+        &mut report.skipped,
+    )
+    .await
+    .map_err(LandError::Tracker)?;
     let review = tracker
         .approve(
             request.pr.clone(),

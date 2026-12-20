@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use mintswarm_config::{
     AWAITING_MERGE, Action, ActionTable, ActionTrust, People, StateOption, StateSettings,
-    StatusMode, Trust, TrustMatch,
+    StatusMode, Trust,
 };
 use mintswarm_core::keeper::checks::Reason;
 use mintswarm_core::keeper::evaluate::{Evaluation, evaluate};
+use mintswarm_core::keeper::landing_success::OnWait;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::testing::tracker::{FakeCall, FakeTracker, FakeWrite};
 use mintswarm_domain::field::FieldSource;
@@ -178,8 +179,9 @@ fn settings() -> Settings {
         peer_logins: Vec::new(),
         trust: Trust {
             labels: vec!["mintswarm".to_owned()],
-            authors: Vec::new(),
-            r#match: TrustMatch::Any,
+            // The fake takes the linked issue's author, ada, as the one who set its label.
+            authors: vec![login(ADA)],
+            ..Trust::default()
         },
         state: StateSettings {
             source: state_source(),
@@ -211,6 +213,7 @@ async fn run(fake: &FakeTracker) -> Evaluation {
         &[login(BEE)],
         None,
         Duration::ZERO,
+        OnWait(&|_| {}),
     )
     .await
 }

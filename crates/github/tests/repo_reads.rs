@@ -125,6 +125,30 @@ async fn check(host: &impl RepoReads, case: Case) {
 }
 
 #[tokio::test]
+async fn reads_keep_no_more_replies_than_their_limit() {
+    for (reads_kept, revalidated) in [(1, None), (2, Some("\"v1\""))] {
+        let responder = Responder::start().await;
+        responder.reply_with(200, &[("etag", "\"v1\"")], CONFIG_CONTENTS);
+        responder.reply_with(200, &[("etag", "\"v2\"")], CONFIG_CONTENTS);
+        responder.reply(200, CONFIG_CONTENTS);
+        let reads = client(&responder).with_cached_replies(reads_kept);
+        let token = token();
+        let host = reads.repo_reads(&token);
+        for file in [CONFIG_PATH, MISSING_PATH, CONFIG_PATH] {
+            host.read_file(&commit(), &path(file)).await.unwrap();
+        }
+        let requests = responder.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].path, requests[2].path);
+        assert_eq!(
+            requests[2].header("if-none-match"),
+            revalidated,
+            "{reads_kept} kept"
+        );
+    }
+}
+
+#[tokio::test]
 async fn github_passes_the_shared_cases() {
     for case in CASES {
         let responder = Responder::start().await;

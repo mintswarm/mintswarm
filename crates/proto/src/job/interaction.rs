@@ -1,5 +1,5 @@
-//! The record of an interaction job as its caller gives it, and what a store reports of the
-//! interactions a deletion ended.
+//! The record of an interaction job as its caller gives it, what a store reports of the
+//! interactions it ended, and a person's answer with what it got.
 //!
 //! Every interaction job whose kind [has a record](crate::job::kind::Kind::has_record) is inserted
 //! together with a [`NewInteraction`], as a [`RecordedJob`]. The record outlives the job, so what a
@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use mintswarm_domain::ids::{AttemptId, InteractionId, JobId, RunId};
-use mintswarm_domain::interaction::AskKind;
+use mintswarm_domain::interaction::{AnswerRefusal, Answerer, AskKind};
 use serde_json::Value;
 
 use crate::job::queue::NewJob;
@@ -70,7 +70,7 @@ impl From<NewJob> for RecordedJob {
     }
 }
 
-/// An interaction that a deletion ended.
+/// An interaction that a deletion or an answer ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndedInteraction {
     /// The interaction, whose record stays.
@@ -79,4 +79,26 @@ pub struct EndedInteraction {
     pub job: JobId,
     /// Its kind.
     pub kind: InteractionKind,
+}
+
+/// A person's answer to an interaction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answer {
+    /// The kind's or the pipeline's name for what the person chose, if it has one.
+    pub outcome: Option<String>,
+    /// The answer itself; JSON null for none.
+    pub answer: Value,
+    /// Who answers, and where.
+    pub answerer: Answerer,
+    /// What shows it, such as a comment's URL.
+    pub source_url: Option<String>,
+}
+
+/// What became of an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answered<T> {
+    /// It was the first, and it ended the interaction.
+    Accepted(T),
+    /// The interaction does not take it; nothing changed.
+    Refused(AnswerRefusal),
 }

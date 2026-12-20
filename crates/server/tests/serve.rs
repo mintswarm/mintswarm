@@ -1,7 +1,8 @@
 //! Drives the health routes of `serve` in-process, its refusal of projects sharing a
 //! repository, and its watch: `serve::routes` served by axum and `serve::host` over a
 //! `MemoryWatchLog` or a scripted store, each on its own loopback socket, with a gRPC client. With `--features pg-tests`, the built binary's `serve` reconciles
-//! a `mintswarm.yaml` in the project record's shape into a test database.
+//! a `mintswarm.yaml` in the project record's shape into a test database, and its `migrate` writes a
+//! migration's warning to stderr.
 
 mod support;
 
@@ -787,6 +788,7 @@ async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_pro
         &tokio::sync::mpsc::unbounded_channel().0,
         &keeper.tokens,
         &keeper.bot,
+        &keeper.bees,
         |_: &Report| {},
     );
     assert_eq!(loops.len(), 2);
@@ -1019,6 +1021,7 @@ async fn run_refuses_projects_that_share_a_repository_before_binding() {
     let config = load_plane_config(&text, |_| None).expect("each entry is valid on its own");
     let settings = ServeSettings {
         api_listen: "127.0.0.1:0".parse().expect("an address"),
+        api_origins: Vec::new(),
         retention: retention(),
         secret: SecretSource::Env {
             var: "MSW_TEST_UNSET_SECRET".to_owned(),
@@ -1051,6 +1054,16 @@ mod pg_tests {
     use tokio_postgres::{Config, NoTls};
 
     const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-server");
+
+    /// Every variable that overrides a key of `mintswarm.yaml`, in both forms.
+    const OVERRIDES: [&str; 6] = [
+        "MINTSWARM_LISTEN",
+        "MINTSWARM_LISTEN_FILE",
+        "MINTSWARM_DATABASE_URL",
+        "MINTSWARM_DATABASE_URL_FILE",
+        "MINTSWARM_DATABASE_PASSWORD",
+        "MINTSWARM_DATABASE_PASSWORD_FILE",
+    ];
 
     /// How long `serve` may take to report ready.
     const READY_WITHIN: Duration = Duration::from_secs(30);
@@ -1221,14 +1234,7 @@ projects:
             .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
             .stdin(Stdio::null())
             .stdout(Stdio::null());
-        for name in [
-            "MINTSWARM_LISTEN",
-            "MINTSWARM_LISTEN_FILE",
-            "MINTSWARM_DATABASE_URL",
-            "MINTSWARM_DATABASE_URL_FILE",
-            "MINTSWARM_DATABASE_PASSWORD",
-            "MINTSWARM_DATABASE_PASSWORD_FILE",
-        ] {
+        for name in OVERRIDES {
             command.env_remove(name);
         }
         let mut serving = Serving::spawn(&mut command);
@@ -1275,9 +1281,12 @@ projects:
         );
     }
 
+    /// The origin [`spawn_serve`] allows.
+    const UI_ORIGIN: &str = "http://localhost:5173";
+
     /// Writes a `mintswarm.yaml` for the test database `db` listening on `listen`, with the
     /// project `widgets` and `extra` appended, and spawns `serve` on it in `dir`, its API
-    /// listener on `api`.
+    /// listener on `api`, allowing [`UI_ORIGIN`].
     fn spawn_serve(
         db: &pg::TestDatabase,
         dir: &tempfile::TempDir,
@@ -1307,6 +1316,8 @@ github:
             .arg("serve")
             .arg("--api-listen")
             .arg(api.to_string())
+            .arg("--api-origin")
+            .arg(UI_ORIGIN)
             .arg("--config")
             .arg(&config)
             .env("HOME", home.path())
@@ -1314,14 +1325,7 @@ github:
             .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
             .stdin(Stdio::null())
             .stdout(Stdio::null());
-        for name in [
-            "MINTSWARM_LISTEN",
-            "MINTSWARM_LISTEN_FILE",
-            "MINTSWARM_DATABASE_URL",
-            "MINTSWARM_DATABASE_URL_FILE",
-            "MINTSWARM_DATABASE_PASSWORD",
-            "MINTSWARM_DATABASE_PASSWORD_FILE",
-        ] {
+        for name in OVERRIDES {
             command.env_remove(name);
         }
         let mut serving = Serving::spawn(&mut command);
@@ -1376,6 +1380,7 @@ github:
 
     #[tokio::test]
     async fn serve_answers_observe_and_watch_on_api_listen() {
+        use super::support::split_warnings;
         use mintswarm_proto::control::v1::observe_service_client::ObserveServiceClient;
         use mintswarm_proto::control::v1::{ListProjectsRequest, ListProjectsResponse};
         use mintswarm_proto::watch::v1::GetServerInfoRequest;
@@ -1411,6 +1416,21 @@ github:
         let status = response.status().as_u16();
         let body = response.text().await.expect("a body");
         assert_eq!(status, 200, "{body}");
+        for (origin, answered, readable_by) in [
+            (UI_ORIGIN, 200, Some(UI_ORIGIN)),
+            ("http://evil.example", 403, None),
+        ] {
+            let response = reqwest::Client::new()
+                .get(format!("http://{api}/v1/projects"))
+                .header("origin", origin)
+                .send()
+                .await
+                .expect("the API listener answers HTTP");
+            assert_eq!(response.status().as_u16(), answered, "{origin}");
+            let allowed = response.headers().get("access-control-allow-origin");
+            let allowed = allowed.map(|value| value.to_str().expect("an ASCII origin"));
+            assert_eq!(allowed, readable_by, "{origin}");
+        }
         let descriptor = mintswarm_proto::descriptor_pool()
             .expect("the descriptors decode")
             .get_message_by_name("mintswarm.control.v1.ListProjectsResponse")
@@ -1420,7 +1440,14 @@ github:
             .expect("ProtoJSON")
             .transcode_to()
             .expect("a ListProjectsResponse");
-        drop(serving.kill());
+        let stderr = serving.kill();
+
+        let (warnings, _) = split_warnings(&stderr);
+        let of_the_transcoder = |warning: &serde_json::Value| {
+            let target = warning["target"].as_str();
+            target.is_some_and(|target| target.starts_with("structured_proxy"))
+        };
+        assert!(!warnings.iter().any(of_the_transcoder), "{stderr}");
 
         assert_eq!(over_http, over_grpc);
         let projects: Vec<&str> = over_grpc
@@ -1429,6 +1456,111 @@ github:
             .map(|project| project.project.as_str())
             .collect();
         assert_eq!(projects, ["widgets"]);
+    }
+
+    #[tokio::test]
+    async fn serve_writes_a_core_warning_to_stderr_without_a_secret() {
+        use super::support::{assert_no_leak, pem_body, private_key, split_warnings, windows};
+        use mintswarm_proto::control::v1::ListProjectsRequest;
+        use mintswarm_proto::control::v1::observe_service_client::ObserveServiceClient;
+        use tonic::transport::Endpoint;
+
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        wait_ready(&mut serving, listen).await;
+
+        let (client, connection) = db.config().connect(NoTls).await.expect("a connection");
+        tokio::spawn(connection);
+        client
+            .batch_execute("ALTER TABLE mintswarm.projects RENAME TO projects_gone")
+            .await
+            .expect("the table is renamed");
+        let channel = Endpoint::from_shared(format!("http://{api}"))
+            .expect("a URL")
+            .connect()
+            .await
+            .expect("the API listener accepts connections");
+        let refused = ObserveServiceClient::new(channel)
+            .list_projects(ListProjectsRequest::default())
+            .await
+            .expect_err("a read of a missing table fails");
+        assert_eq!(refused.code(), tonic::Code::Internal, "{refused}");
+        let stderr = serving.kill();
+
+        let (warnings, _) = split_warnings(&stderr);
+        let warning = warnings
+            .iter()
+            .find(|warning| warning["target"] == "mintswarm_core::observe")
+            .unwrap_or_else(|| panic!("no warning of the failed read; stderr:\n{stderr}"));
+        assert_eq!(warning["message"], "a Control API read failed");
+        assert!(
+            warning["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{stderr}"
+        );
+        let mut needles = windows(&pem_body(private_key()));
+        needles.push("it's a secret to everybody".to_owned());
+        if let Some(password) = db.config().get_password() {
+            needles.push(String::from_utf8(password.to_vec()).expect("a UTF-8 password"));
+        }
+        assert_no_leak("stderr", &stderr, &needles);
+    }
+
+    #[tokio::test]
+    async fn migrate_writes_a_migration_warning_to_stderr() {
+        use super::support::split_warnings;
+
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let url = connection_string(db.config()).replace('"', "\\\"");
+        let config = dir.path().join("mintswarm.yaml");
+        std::fs::write(
+            &config,
+            format!("listen: 127.0.0.1:0\ndatabase:\n  url: \"{url}\"\n"),
+        )
+        .expect("the settings are written");
+        let migrate = || {
+            let mut command = Command::new(BIN);
+            command
+                .current_dir(dir.path())
+                .args(["migrate", "--config"])
+                .arg(&config)
+                .stdin(Stdio::null());
+            for name in OVERRIDES {
+                command.env_remove(name);
+            }
+            let output = command.output().expect("migrate runs");
+            let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+            assert_eq!(output.status.code(), Some(0), "{stderr}");
+            stderr
+        };
+        migrate();
+
+        let (client, connection) = db.config().connect(NoTls).await.expect("a connection");
+        tokio::spawn(connection);
+        client
+            .execute(
+                "INSERT INTO mintswarm_migrations.ledger (schema, version, name, kind, sha256) \
+                 SELECT schema, '20990101000000', 'ghost', kind, sha256 \
+                 FROM mintswarm_migrations.ledger LIMIT 1",
+                &[],
+            )
+            .await
+            .expect("the ledger takes a row whose version has no file");
+
+        let stderr = migrate();
+        let (warnings, rest) = split_warnings(&stderr);
+        assert!(rest.is_empty(), "{stderr}");
+        assert_eq!(warnings.len(), 1, "{stderr}");
+        assert_eq!(warnings[0]["target"], "mintswarm_core::migrations::apply");
+        assert!(
+            warnings[0]["warning"]
+                .as_str()
+                .is_some_and(|warning| warning.contains("20990101000000_ghost")),
+            "{stderr}"
+        );
     }
 
     #[tokio::test]

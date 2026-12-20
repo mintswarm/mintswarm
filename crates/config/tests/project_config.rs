@@ -174,7 +174,7 @@ fn one_repo() -> ProjectRecord {
     project(&["a"], ("o/a", ".mintswarm"), ("o/s", ""))
 }
 
-const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n      limits: { files: 10, lines: 500, new_files: 5 }\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
+const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
 const REPOSITORY: &str = "components:\n  api:\n    paths: [\"api/**\"]\n";
 const MAPPING: &str = "kinds:\n  source: labels\n";
 
@@ -588,10 +588,7 @@ fn empty_component_is_declared() {
         documents_split.repository.pointer("/components/api"),
         Some(&Value::Object(Map::new()))
     );
-    let settings = SETTINGS.replace(
-        "      mode: human\n",
-        "      mode: human\n      require_human: { components: [api] }\n",
-    );
+    let settings = format!("{SETTINGS}components:\n  api:\n    reviewers: [someone]\n");
     let reader = documents(&project, &[("a", repository)], &settings);
     let config = load(&reader, &project).expect("an empty component is declared");
     let typed = config
@@ -1825,7 +1822,6 @@ pipeline:
     agent: { harness: claude }
     approval:
       mode: human
-      limits: { files: 10, lines: 500, new_files: 5 }
   plan-review: { max_rounds: 3 }
   design-review: { max_rounds: 3 }
   decomposition-review: { max_rounds: 3 }

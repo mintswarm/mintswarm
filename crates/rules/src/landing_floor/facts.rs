@@ -53,8 +53,6 @@ pub struct Facts {
     pub steers: Vec<Steer>,
     /// The logins of the pending re-requested reviewers.
     pub review_requests: Vec<String>,
-    /// `approval` as given, `None` when the key is absent.
-    pub approval: Option<Json>,
 }
 
 /// A field's type, as `FACTS_LISTS` checks it.
@@ -343,6 +341,5 @@ pub fn read(bytes: &[u8], base: &RevId, head: &RevId) -> Result<Facts, Unusable>
         review_rounds,
         steers,
         review_requests: requests.iter().map(text).collect(),
-        approval: get(&facts, "approval").cloned(),
     })
 }

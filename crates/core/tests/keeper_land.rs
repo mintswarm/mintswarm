@@ -52,6 +52,7 @@ use mintswarm_core::keeper::land::{
     HEAD_BRANCH_RETRIES, HeadBranch, HeldToken, LandError, Mode, Outcome, Report, Request, closes,
     land,
 };
+use mintswarm_core::keeper::landing_success::OnWait;
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::testing::tracker::{
     FakeChange, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
@@ -64,7 +65,7 @@ use mintswarm_domain::tracker::{
     Merged, PullDetail, RepoRole, Review, ReviewComment, ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::{CheckRunState, Token};
+use mintswarm_github::{CheckRunContent, CheckRunState, Token};
 
 const REPO: &str = "mintswarm/mintswarm";
 const KEEPER: &str = "mintswarm-dev-keeper[bot]";
@@ -180,6 +181,7 @@ fn thread(id: &str, resolved: bool, body: Option<&str>) -> ReviewThread {
         // GraphQL names the App without its `[bot]` suffix.
         first_author: body.map(|_| login("mintswarm-dev-bee")),
         first_body: body.map(str::to_owned),
+        later_authors: Vec::new(),
     }
 }
 
@@ -503,6 +505,7 @@ async fn land_on(fake: &FakeTracker, spec: &Spec) -> Result<Report, LandError<Fa
         merge: &spec.merge,
         dry_run: spec.dry_run,
         retry_delay: Duration::ZERO,
+        on_wait: OnWait(&|_| {}),
     };
     let tokens = HeldToken(Token::new(MERGE_TOKEN.to_owned(), u64::MAX));
     land(fake, &tokens, &request).await
@@ -2173,6 +2176,31 @@ async fn only_the_bees_threads_are_resolved() {
 }
 
 #[tokio::test]
+async fn a_persons_comment_in_a_bee_thread_keeps_it_open_and_refuses_the_landing() {
+    let objecting = |author: Option<&str>| {
+        let mut spec = with_threads(
+            vec![11],
+            vec![22],
+            vec![(11, ADDRESS_1.to_owned()), (22, review_round(2, false))],
+        );
+        spec.threads[0].later_authors = vec![Some(login("mintswarm-dev-bee")), author.map(login)];
+        spec
+    };
+    // T1 is fixed and the passing round accepts the others; T1 alone has the objection. An author
+    // GitHub does not name counts as a person.
+    for author in [Some("zmij"), None] {
+        let (result, fake) = run_spec(&objecting(author)).await;
+        assert!(matches!(result.unwrap().outcome, Outcome::Refused(_)));
+        let resolved: Vec<_> = resolutions(&fake).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(resolved, ["T2", "T3"], "{author:?}");
+    }
+    // Our own Apps' later comments are no objection.
+    let (result, fake) = run_spec(&objecting(Some("mintswarm-dev-keeper"))).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert_eq!(resolutions(&fake).len(), 3);
+}
+
+#[tokio::test]
 async fn a_refused_thread_write_fails_the_landing_and_writes_nothing_after_it() {
     // GitHub refuses the keeper's resolve of the first answered thread: the landing stops with
     // the tracker's error, before the next thread, any check or the merge.
@@ -2204,6 +2232,7 @@ async fn a_refused_thread_write_fails_the_landing_and_writes_nothing_after_it() 
         merge: &spec.merge,
         dry_run: false,
         retry_delay: Duration::ZERO,
+        on_wait: OnWait(&|_| {}),
     };
     let tokens = HeldToken(Token::new(MERGE_TOKEN.to_owned(), u64::MAX));
     let result = land(&fake, &tokens, &request).await;
@@ -2672,6 +2701,31 @@ async fn a_squash_refused_after_the_post_sets_the_check_back() {
             vec![CheckRunState::Success, CheckRunState::ActionRequired]
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_says_when_someone_else_changed_the_check_meanwhile() {
+    const PAUSE: Duration = Duration::from_secs(600);
+    let mut spec = passing();
+    spec.merges = vec![FakeMerge::NotMergeable];
+    let fake = seed(&spec);
+    // The success post lands, and the set-back meets the pause.
+    fake.script_check_posts(vec![None]);
+    fake.pause_check_posts(PAUSE);
+    let theirs = CheckRunContent::new("Landing: yes", "Judged by someone else.");
+    let (report, ()) = tokio::join!(land_on(&fake, &spec), async {
+        tokio::time::sleep(PAUSE / 2).await;
+        fake.put_check_run(&sha(), LANDING_CHECK, CheckRunState::Success, theirs);
+    });
+    let Outcome::Refused(refusals) = report.unwrap().outcome else {
+        panic!("not refused");
+    };
+    assert_eq!(refusals[0].reason, Reason::NotMergeable);
+    assert!(refusals[0].detail.contains("was not set back"));
+    assert_eq!(
+        landing_posts(&fake),
+        vec![CheckRunState::Success, CheckRunState::Success]
+    );
 }
 
 #[tokio::test]

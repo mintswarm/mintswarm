@@ -29,7 +29,7 @@
 //! 5. A `merge_ready` pull request is read again, waiting as the land operation does while GitHub
 //!    has not worked out whether it is mergeable. A head other than the evaluated one is
 //!    [`Outcome::HeadMoved`], refused with [`Reason::HeadNotApproved`]. Otherwise every fact
-//!    [`evaluate`] judges is read again: the linked issue and its `msw-state`, the reviews, the
+//!    [`evaluate`] judges is read again: the linked issue, its `msw-state` and its intake trust, the reviews, the
 //!    review threads, the requested reviewers, the approval groups (the CODEOWNERS file at the
 //!    base branch's current tip over the changed files), each approver's role, and the check runs,
 //!    the check suites and the statuses at the head, through the reader [`read`] shares. Only the
@@ -63,11 +63,17 @@
 //!    failed. The merge stands whatever is found.
 //!
 //! A merge refusal is posted once per head and reason set: it is skipped only when the keeper's
-//! latest merge refusal at that head, the last of [`Facts::comments`] in host order, already has
-//! that body, compared with CRLF read as LF and trailing whitespace trimmed. The one exception is
-//! the repeat after a lifted loop bound (step 4), posted again with the same body. Each reason is
+//! latest merge refusal at that head, the last of [`Facts::comments`] in host order, was for the
+//! same reasons and the same missing required CI checks. Both are compared by the refusal's
+//! stable line ([`RefusalLine`]), which holds the reasons' names and the whole check names, so the
+//! wording is never read. A refusal posted before refusals carried the line is compared with the
+//! text it would have had then ([`old_merge_refusal`]), with CRLF read as LF and trailing
+//! whitespace trimmed. The one exception is the repeat after a lifted loop bound (step 4), posted
+//! again with the same line. For people, each reason is
 //! listed as its [`Reason::summary`]; a missing required CI check's summary is followed by the
-//! missing names, `a required CI check is missing: <name>, <name>`. Each posted refusal is
+//! missing names, `a required CI check is missing: <name>, <name>`, and the summary of
+//! [`Reason::IssueUntrusted`] by what makes the issue pass: a trusted actor sets its trusted
+//! label, and a label that is already there is removed and set again. Each posted refusal is
 //! reported as the [`Report::refusal`] ([`Refusal`]), with the posted comment's id, and a skipped
 //! one is not, so a caller that streams refusals streams each post once.
 //!
@@ -84,9 +90,10 @@
 //! Each run also gives one JSON line ([`Report::line`]), whose `head_branch` is the head branch's
 //! fact for a merged outcome (`deleted`, `kept` or `unknown`) and `null` for any other, and whose
 //! `landing_check` says what became of `mintswarm/landing` on the head: `kept`, `posted`,
-//! `restored`, `restore_failed`, `not_posted`, or `null` when the success post did not run. A
-//! restore that fails on an exit with an error shows only in the `landing_check_restore_failed`
-//! log event.
+//! `restored`, `restore_failed`, `left` (someone else changed the check meanwhile, and it was not
+//! set back), `not_posted`, or `null` when the success post did not run. On an exit with
+//! an error, a restore that fails shows only in the `landing_check_restore_failed` log event, and
+//! a check left as it is only in `landing_check_left`.
 
 use std::time::Duration;
 
@@ -100,13 +107,14 @@ use mintswarm_domain::hosting::{RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Assignments, CheckRun, CheckState, CheckSuite, CodeOwners, Collaborators, CombinedStatus,
-    Comment, Comments, Fields, Issue, Issues, Login, Merges, PullDetail, RepoRole,
+    Comment, Comments, Fields, Issue, Issues, LabelHistory, Login, Merges, PullDetail, RepoRole,
     RequestedReviewers, Review, ReviewRequests, ReviewThread, ReviewTimeline, Reviews, is_bot,
     skips_keeper_check,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_rules::render::decision::{
-    Marker, answer_of, merge_ready, merge_ready_head, merge_refused, pr_hint, read as read_marker,
+    Marker, RefusalLine, answer_of, merge_ready, merge_ready_head, merge_refused,
+    old_merge_refusal, pr_hint, read as read_marker, refusal_line,
 };
 use serde_json::{Value, json};
 
@@ -114,9 +122,9 @@ use super::checks::{self, Facts, LinkedIssue, Reason, evaluate};
 use super::land::{
     HeadBranch, LandError, MergeTokens, Squashed, head_branch, settled, snapshot, squash,
 };
-use super::landing_success::{self, LandingCheck};
+use super::landing_success::{self, LandingCheck, OnWait};
 use super::pipeline_pull::is_pipeline_pull;
-use crate::tracker::CheckRunPosts;
+use crate::tracker::{CheckRunPosts, is_eligible};
 
 /// What [`merge`] is asked to do.
 #[derive(Clone, Copy, Debug)]
@@ -130,6 +138,8 @@ pub struct Request<'a> {
     pub keeper: &'a Login,
     /// The `msw-state` role's field, read again on the linked issue before the merge.
     pub state: &'a FieldRef,
+    /// Intake trust, which the linked issue must pass again before the merge.
+    pub trust: &'a Trust,
     /// The base branch's tip the caller read [`Facts::groups`]' CODEOWNERS file at; a tip that
     /// moved since refuses [`Reason::ChangedDuringChecks`].
     pub base_rev: &'a RevId,
@@ -139,6 +149,8 @@ pub struct Request<'a> {
     /// author with: only a pipeline pull request gets the success post and the loop bound, so
     /// with none nothing is posted and nothing bounded.
     pub bees: &'a [Login],
+    /// What is told of each wait before `mintswarm/landing` is set back.
+    pub on_wait: OnWait<'a>,
 }
 
 /// The capabilities the keeper's evaluation reads and writes through: [`merge`], and the repeated
@@ -146,6 +158,7 @@ pub struct Request<'a> {
 pub trait MergeTracker:
     Reviews
     + Issues
+    + LabelHistory
     + Fields
     + Collaborators
     + CodeOwners
@@ -161,6 +174,7 @@ pub trait MergeTracker:
 impl<T> MergeTracker for T where
     T: Reviews
         + Issues
+        + LabelHistory
         + Fields
         + Collaborators
         + CodeOwners
@@ -316,8 +330,8 @@ pub struct Report {
     /// `reasons` (the outcome's), `outcome`, `recorded`, `posted` (each comment's kind), `hints`
     /// (the Approve comments answered), `head_branch` (the head branch's fact for a merged
     /// outcome, else `null`) and `landing_check` (what became of `mintswarm/landing` on the
-    /// head: `kept`, `posted`, `restored`, `restore_failed` or `not_posted`, and `null` when the
-    /// success post did not run).
+    /// head: `kept`, `posted`, `restored`, `restore_failed`, `left` or `not_posted`, and `null`
+    /// when the success post did not run).
     pub line: Value,
 }
 
@@ -370,6 +384,66 @@ fn normalised(body: &str) -> String {
     body.replace("\r\n", "\n").trim_end().to_owned()
 }
 
+/// The keeper's latest merge refusal at `head` among `own`.
+fn latest_refusal<'c>(own: &[&'c Comment], head: &RevId) -> Option<&'c Comment> {
+    own.iter()
+        .rev()
+        .copied()
+        .find(|comment| read_marker(&comment.body) == Some(Marker::MergeRefused(head.clone())))
+}
+
+/// The stable line of a refusal for `reasons`, with the missing required CI checks `missing_ci`.
+/// The names are the ones the `plane.merge_refused` event gives.
+fn line_of(reasons: &[Reason], missing_ci: &[String]) -> RefusalLine {
+    RefusalLine {
+        reasons: reasons.iter().map(|reason| format!("{reason:?}")).collect(),
+        missing: missing_ci.to_vec(),
+    }
+}
+
+/// The fixed texts of `reasons`, which [`posted_texts`] adds to and a refusal without a stable line
+/// is compared with: each one's [`Reason::summary`], with the names `missing_ci` after that of
+/// [`Reason::NoRequiredCiCheck`].
+fn texts_of(reasons: &[Reason], missing_ci: &[String]) -> Vec<String> {
+    reasons
+        .iter()
+        .map(|reason| match reason {
+            Reason::NoRequiredCiCheck if !missing_ci.is_empty() => {
+                format!("{}: {}", reason.summary(), missing_ci.join(", "))
+            }
+            _ => reason.summary().to_owned(),
+        })
+        .collect()
+}
+
+/// `reasons` as a refusal posted now lists them: [`texts_of`], with the way out after that of
+/// [`Reason::IssueUntrusted`].
+fn posted_texts(reasons: &[Reason], missing_ci: &[String]) -> Vec<String> {
+    let texts = texts_of(reasons, missing_ci);
+    reasons
+        .iter()
+        .zip(texts)
+        .map(|(reason, text)| match reason {
+            Reason::IssueUntrusted => format!(
+                "{text}: a trusted actor must set its trusted label, and a label that is already \
+                 there must be removed and set again"
+            ),
+            _ => text,
+        })
+        .collect()
+}
+
+/// Whether the merge refusal `body` at `head` was posted for `reasons` and `missing_ci`: by its
+/// stable line or, when it has none, by the text such a refusal had before refusals carried one.
+fn refused_for(body: &str, head: &RevId, reasons: &[Reason], missing_ci: &[String]) -> bool {
+    if let Some(line) = refusal_line(body) {
+        return line == line_of(reasons, missing_ci);
+    }
+    let texts = texts_of(reasons, missing_ci);
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    old_merge_refusal(head, &texts).is_some_and(|old| normalised(&old) == normalised(body))
+}
+
 /// The writes of one run: the tracker, the pull request, its issue number and linked issue,
 /// what was posted and the refusal posted, if any.
 struct Writer<'t, T> {
@@ -394,8 +468,8 @@ impl<T: MergeTracker> Writer<'_, T> {
     }
 
     /// Posts the merge refusal at `head` for `reasons`, the missing required CI check names
-    /// `missing_ci` after the summary of [`Reason::NoRequiredCiCheck`], unless `own`'s latest
-    /// refusal at that head already has its body and `force` does not hold; whether it was posted.
+    /// `missing_ci` among them, unless `own`'s latest refusal at that head was already for the same
+    /// reasons and names ([`refused_for`]) and `force` does not hold; whether it was posted.
     /// A posted refusal is kept as the run's [`Refusal`].
     async fn refuse(
         &mut self,
@@ -405,24 +479,14 @@ impl<T: MergeTracker> Writer<'_, T> {
         missing_ci: &[String],
         force: bool,
     ) -> Result<bool, MergeError<T::Error>> {
-        let texts: Vec<String> = reasons
-            .iter()
-            .map(|reason| match reason {
-                Reason::NoRequiredCiCheck if !missing_ci.is_empty() => {
-                    format!("{}: {}", reason.summary(), missing_ci.join(", "))
-                }
-                _ => reason.summary().to_owned(),
-            })
-            .collect();
+        let texts = posted_texts(reasons, missing_ci);
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let Some(body) = merge_refused(head, &texts) else {
+        let Some(body) = merge_refused(head, &line_of(reasons, missing_ci), &texts) else {
             return Ok(false);
         };
-        let latest = own
-            .iter()
-            .rev()
-            .find(|comment| read_marker(&comment.body) == Some(Marker::MergeRefused(head.clone())));
-        if !force && latest.is_some_and(|comment| normalised(&comment.body) == normalised(&body)) {
+        let repeat = latest_refusal(own, head)
+            .is_some_and(|latest| refused_for(&latest.body, head, reasons, missing_ci));
+        if repeat && !force {
             return Ok(false);
         }
         let comment = self.post(body, Posted::Refusal).await?;
@@ -440,7 +504,7 @@ impl<T: MergeTracker> Writer<'_, T> {
 }
 
 /// The base config a [`Read`] is judged against: the repository, the base branch, the
-/// repository's required CI checks, `tracker.ingest` and the `approve_pr` and `merge` rows of
+/// repository's required CI checks, and the `approve_pr` and `merge` rows of
 /// `tracker.actions`.
 #[derive(Clone, Copy, Debug)]
 pub struct Config<'a> {
@@ -450,8 +514,6 @@ pub struct Config<'a> {
     pub base: &'a BranchName,
     /// The repository's required CI check names, which guard 5 requires from `github-actions`.
     pub required_ci: &'a [String],
-    /// `tracker.ingest`, which the linked issue must pass.
-    pub ingest: &'a Trust,
     /// The `approve_pr` row of `tracker.actions`.
     pub approve_pr: &'a ActionTrust,
     /// The `merge` row of `tracker.actions`.
@@ -465,11 +527,21 @@ impl<'a> Config<'a> {
             repo: facts.repo,
             base: facts.base,
             required_ci: facts.required_ci,
-            ingest: facts.ingest,
             approve_pr: facts.approve_pr,
             merge: facts.merge,
         }
     }
+}
+
+/// The linked issue as [`read`] found it.
+#[derive(Clone, Debug)]
+pub struct Linked {
+    /// The issue.
+    pub issue: Issue,
+    /// Its `msw-state` value; `None` when it is unset or in conflict.
+    pub state: Option<String>,
+    /// Whether it passes intake trust.
+    pub trusted: bool,
 }
 
 /// Every fact [`evaluate`] judges, read from the tracker by [`read`] and owned.
@@ -491,9 +563,8 @@ pub struct Read {
     pub suites: Vec<CheckSuite>,
     /// The commit statuses at the head.
     pub statuses: CombinedStatus,
-    /// The linked issue and its `msw-state`, `None` for a state that is unset or in conflict;
-    /// `None` when no issue was asked for.
-    pub linked: Option<(Issue, Option<String>)>,
+    /// The linked issue; `None` when no issue was asked for.
+    pub linked: Option<Linked>,
     /// The base branch's tip the CODEOWNERS file was read at.
     pub base_rev: RevId,
     /// The approval groups of the changed paths at `base_rev`.
@@ -511,11 +582,11 @@ impl Read {
             base: config.base,
             required_ci: config.required_ci,
             pull: &self.pull,
-            linked: self.linked.as_ref().map(|(issue, state)| LinkedIssue {
-                issue,
-                state: state.as_deref(),
+            linked: self.linked.as_ref().map(|linked| LinkedIssue {
+                issue: &linked.issue,
+                state: linked.state.as_deref(),
+                trusted: linked.trusted,
             }),
-            ingest: config.ingest,
             approve_pr: config.approve_pr,
             merge: config.merge,
             reviews: &self.reviews,
@@ -535,7 +606,7 @@ impl Read {
 
 /// Reads every fact [`evaluate`] judges for `pull`, which the caller has read: its
 /// conversation comments, then what [`merge`]'s re-read reads, `linked`'s issue and its
-/// `msw-state` in `state` among them, and the CODEOWNERS file at `base`'s current tip.
+/// `msw-state` in `state` among them, with whether the issue passes `trust`, and the CODEOWNERS file at `base`'s current tip.
 ///
 /// # Errors
 ///
@@ -546,6 +617,7 @@ pub async fn read<T: MergeTracker>(
     pull: PullDetail,
     linked: Option<IssueNumber>,
     state: &FieldRef,
+    trust: &Trust,
     base: &BranchName,
 ) -> Result<Read, MergeError<T::Error>> {
     let comments = tracker
@@ -553,7 +625,7 @@ pub async fn read<T: MergeTracker>(
         .await
         .map_err(MergeError::Tracker)?
         .comments;
-    let mut read = reread(tracker, pull, linked, state, base).await?;
+    let mut read = reread(tracker, pull, linked, state, trust, base).await?;
     read.comments = comments;
     Ok(read)
 }
@@ -564,6 +636,7 @@ async fn reread<T: MergeTracker>(
     pull: PullDetail,
     linked: Option<IssueNumber>,
     state: &FieldRef,
+    trust: &Trust,
     base: &BranchName,
 ) -> Result<Read, MergeError<T::Error>> {
     let tracker_error = MergeError::Tracker;
@@ -600,6 +673,9 @@ async fn reread<T: MergeTracker>(
                 .await
                 .map_err(tracker_error)?
                 .issue;
+            let trusted = is_eligible(tracker, trust, &issue)
+                .await
+                .map_err(tracker_error)?;
             let state = match tracker
                 .read_field(number, state)
                 .await
@@ -608,7 +684,11 @@ async fn reread<T: MergeTracker>(
                 FieldRead::Value(value) => Some(value.name),
                 FieldRead::Unset | FieldRead::Conflict(_) => None,
             };
-            Some((issue, state))
+            Some(Linked {
+                issue,
+                state,
+                trusted,
+            })
         }
         None => None,
     };
@@ -737,20 +817,13 @@ where
 }
 
 /// The reason of the keeper's latest merge refusal at `head` among `own`, and when it was
-/// posted, when its body is the one-reason refusal for [`Reason::NotMergeable`] or for
+/// posted, when it is the one-reason refusal for [`Reason::NotMergeable`] or for
 /// [`Reason::LandingCheckNotPosted`]: the refusals that bound a pipeline pull request's merge.
 fn bounding_refusal<'c>(own: &[&'c Comment], head: &RevId) -> Option<(Reason, &'c str)> {
-    let latest = own
-        .iter()
-        .rev()
-        .find(|comment| read_marker(&comment.body) == Some(Marker::MergeRefused(head.clone())))?;
-    let body = normalised(&latest.body);
+    let latest = latest_refusal(own, head)?;
     [Reason::NotMergeable, Reason::LandingCheckNotPosted]
         .into_iter()
-        .find(|reason| {
-            merge_refused(head, &[reason.summary()])
-                .is_some_and(|refusal| normalised(&refusal) == body)
-        })
+        .find(|reason| refused_for(&latest.body, head, &[*reason], &[]))
         .map(|reason| (reason, latest.created_at.as_str()))
 }
 
@@ -851,7 +924,15 @@ where
     }
     let pr = &pull.number;
     let linked = facts.linked.map(|linked| linked.issue.number.clone());
-    let fresh = reread(tracker, fresh, linked, request.state, facts.base).await?;
+    let fresh = reread(
+        tracker,
+        fresh,
+        linked,
+        request.state,
+        request.trust,
+        facts.base,
+    )
+    .await?;
     let again = evaluate(&Facts {
         comments: facts.comments,
         same_shape: facts.same_shape,
@@ -913,6 +994,7 @@ where
         &fresh.pull.title,
         request.retry_delay,
         before,
+        request.on_wait,
     )
     .await?;
     *landing = check.map(LandingCheck::name);

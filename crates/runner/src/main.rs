@@ -40,9 +40,9 @@ use mintswarm_runner::tool::worktree;
 use mintswarm_runner::tool::{
     address, approval_record, artefact, artefact_name, check, cla, commit, corpus,
     decomposition_floor, fact, frontmatter, gate_launch, gate_paths, gate_select, glossary,
-    guideline_pack, job_agent, job_inputs, metrics, msw_tracker, msw_vcs, plan_decision,
-    plan_floor, pr, pr_labels, push, readiness, related, render_agents, run_gates, save_output,
-    ship, size, template, wall_clock,
+    guideline_pack, intake_trust, job_agent, job_inputs, metrics, msw_tracker, msw_vcs,
+    plan_decision, plan_floor, pr, pr_labels, push, readiness, related, render_agents, run_gates,
+    save_output, ship, size, template, wall_clock,
 };
 
 /// The mintswarm runner
@@ -427,6 +427,18 @@ enum Tool {
         override_usage = "mintswarm-runner tool field --worktree DIR <name> set <value> --issue N --base COMMIT --repo OWNER/NAME"
     )]
     Field {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Say whether an issue is eligible for work: it carries a trusted label that a trusted actor
+    /// set, by the config at the base; exits 1 with refused: issue-not-eligible when it is not
+    #[command(
+        name = "intake-trust",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool intake-trust --worktree DIR --issue N --base COMMIT --repo OWNER/NAME"
+    )]
+    IntakeTrust {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -1187,6 +1199,17 @@ fn main() -> ExitCode {
         Command::Tool(Tool::Field { .. }) => {
             let (argv, worktree) = or_exit!(worker("field"));
             field::run(
+                &argv,
+                &worktree,
+                &|name| std::env::var_os(name),
+                GITHUB_API,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::IntakeTrust { .. }) => {
+            let (argv, worktree) = or_exit!(worker("intake-trust"));
+            intake_trust::run(
                 &argv,
                 &worktree,
                 &|name| std::env::var_os(name),

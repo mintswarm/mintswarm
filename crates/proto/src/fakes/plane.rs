@@ -171,7 +171,10 @@
 //!
 //! [`RunningFakePlane::dev_calls`] counts the `Register` and `Authenticate`
 //! calls. [`FakePlane::start_at`] binds a given address, so a plane stopped
-//! with [`RunningFakePlane::stop`] can start again under the same URL.
+//! with [`RunningFakePlane::stop`] can start again under the same URL. In a
+//! process that spawns children, start both planes with
+//! [`FakePlane::start_at`]: a child being spawned may still hold a copy of the
+//! stopped plane's listening socket.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -449,22 +452,22 @@ impl FakePlane {
         self.serve(listener)
     }
 
-    /// Binds `addr`, with `SO_REUSEADDR` so a plane stopped on it a moment
-    /// ago leaves it free, and serves `RunnerService` there as
-    /// [`start`](Self::start) does.
+    /// Binds `addr`, with `SO_REUSEADDR` and `SO_REUSEPORT` so that a plane
+    /// stopped on it a moment ago does not block it, and serves
+    /// `RunnerService` there as [`start`](Self::start) does.
+    ///
+    /// A child process being spawned may hold a copy of the stopped plane's
+    /// listening socket until it starts its program. `SO_REUSEPORT` lets the
+    /// address be bound all the same, but only if the stopped plane was
+    /// started with `start_at` too; port 0 picks a free port for such a first
+    /// plane. An address that another running plane from `start_at` serves is
+    /// therefore not refused, so stop that plane first.
     ///
     /// # Errors
     ///
     /// Returns the error of binding the listener or reading its address.
     pub async fn start_at(self, addr: SocketAddr) -> std::io::Result<RunningFakePlane> {
-        let socket = if addr.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        socket.set_reuseaddr(true)?;
-        socket.bind(addr)?;
-        self.serve(socket.listen(1024)?)
+        self.serve(listen_at(addr)?)
     }
 
     /// Serves `RunnerService` on `listener` on the current tokio runtime.
@@ -523,6 +526,20 @@ impl FakePlane {
             }),
         }
     }
+}
+
+/// A listener on `addr` with `SO_REUSEADDR` and `SO_REUSEPORT`; see
+/// [`FakePlane::start_at`].
+fn listen_at(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket.set_reuseport(true)?;
+    socket.bind(addr)?;
+    socket.listen(1024)
 }
 
 /// How a fault hook restarts the plane.
@@ -817,7 +834,9 @@ impl RunningFakePlane {
     }
 
     /// Stops the plane as dropping it does, and returns once the server has
-    /// ended, so its port is free.
+    /// ended and its own listening socket is closed. The port is then free,
+    /// unless a child process being spawned still holds a copy of the socket;
+    /// see [`FakePlane::start_at`].
     pub async fn stop(mut self) {
         self.shut_down();
         if let Some(server) = self.server.take() {
@@ -1307,4 +1326,51 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use tonic::transport::Endpoint;
+
+    use super::*;
+    use crate::runner::v1::runner_service_client::RunnerServiceClient;
+
+    fn development_plane() -> FakePlane {
+        FakePlane::new("acme", []).development()
+    }
+
+    #[tokio::test]
+    async fn a_plane_starts_again_while_a_copy_of_its_old_socket_is_open() {
+        let listener = listen_at((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listener = listener.into_std().unwrap();
+        // Stands for the copy a child holds between fork and exec: a further
+        // reference to the same open socket.
+        let copy = listener.try_clone().unwrap();
+        let plane = development_plane()
+            .serve(TcpListener::from_std(listener).unwrap())
+            .unwrap();
+        let url = plane.url().to_owned();
+        plane.stop().await;
+
+        let refused = std::net::TcpListener::bind(addr).unwrap_err();
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::AddrInUse,
+            "the copy holds the port"
+        );
+
+        let restarted = development_plane().start_at(addr).await.unwrap();
+        assert_eq!(restarted.url(), url);
+
+        // Dropped before the call, which Linux could otherwise queue on it.
+        drop(copy);
+        let channel = Endpoint::from_shared(url).unwrap().connect().await.unwrap();
+        let mut client = RunnerServiceClient::new(channel);
+        client
+            .authenticate(AuthenticateRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(restarted.dev_calls().authenticate, 1);
+    }
 }

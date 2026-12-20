@@ -49,7 +49,7 @@ const OTHER: &str = "q";
 const TRACKER: &str = "issues";
 const HEAD_1: &str = "1111111111111111111111111111111111111111";
 const HEAD_2: &str = "2222222222222222222222222222222222222222";
-const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n      limits: { files: 10, lines: 500, new_files: 5 }\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
+const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
 /// A `priority` role on the field `Priority`, and one that is off.
 const MAPPED: &str = "fields:\n  priority:\n    source: field\n    field: Priority\n    default: medium\n    options:\n      P0: { range: urgent, write: false }\n      P1: { range: high, write: false }\n      P2: { range: medium, write: false }\n      P3: { range: low, write: false }\n";
 const OFF: &str = "fields:\n  priority:\n    source: off\n";

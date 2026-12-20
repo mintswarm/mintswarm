@@ -2,6 +2,7 @@
 //!
 //! The types hold the fields the pipeline reads; implementations may extend them.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use schemars::JsonSchema;
@@ -292,6 +293,89 @@ pub struct SubItem {
     pub body: String,
     pub labels: Vec<String>,
     pub issue_type: Option<IssueType>,
+}
+
+/// Who set a label on an item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelSetter {
+    /// The account, as the tracker's other reads name it: on GitHub a bot's login ends in
+    /// `[bot]`.
+    pub login: Login,
+    /// Whether the account is a bot.
+    pub bot: bool,
+}
+
+/// One event that added a label to an item or removed one from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LabelChange {
+    /// The label's name; `None` when the tracker does not name it, so the event may be about any
+    /// label.
+    pub label: Option<String>,
+    /// Whether the event added the label; meaningless while it is not named.
+    pub added: bool,
+    /// Who made the change; `None` when the tracker names no one, such as a deleted account.
+    pub actor: Option<LabelSetter>,
+}
+
+/// The change that decides who set `label`, from an item's `newest_first` label changes: the
+/// newest one about it, or the newest one that names no label when that is newer still, since it
+/// may be about it. `None` when the changes hold neither. Names are compared ASCII
+/// case-insensitively.
+pub fn deciding_change<'a>(
+    label: &str,
+    newest_first: impl IntoIterator<Item = &'a LabelChange>,
+) -> Option<&'a LabelChange> {
+    newest_first.into_iter().find(|change| {
+        change
+            .label
+            .as_deref()
+            .is_none_or(|name| name.eq_ignore_ascii_case(label))
+    })
+}
+
+/// What a read says of who set a label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetBy {
+    /// This account set it.
+    Known(LabelSetter),
+    /// The tracker does not say.
+    Unknown,
+}
+
+impl SetBy {
+    /// Who set a label whose [`deciding_change`] is `change`: the actor of a change that added
+    /// the label, and unknown for a removal, an unnamed label, no actor and no change at all.
+    pub fn of(change: Option<&LabelChange>) -> Self {
+        change
+            .filter(|change| change.label.is_some() && change.added)
+            .and_then(|change| change.actor.clone())
+            .map_or(Self::Unknown, Self::Known)
+    }
+}
+
+/// Who set each of an item's labels, as far as it was read. A label that is absent was not read,
+/// which is not the same as one whose setter is [`SetBy::Unknown`]. Labels are compared ASCII
+/// case-insensitively.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LabelSetters(BTreeMap<String, SetBy>);
+
+impl LabelSetters {
+    /// What was read of `label`; `None` when it was not read.
+    pub fn get(&self, label: &str) -> Option<&SetBy> {
+        self.0.get(&label.to_ascii_lowercase())
+    }
+
+    /// Records what was read of `label`, unless it is recorded already.
+    pub fn insert(&mut self, label: &str, set_by: SetBy) {
+        self.0.entry(label.to_ascii_lowercase()).or_insert(set_by);
+    }
+
+    /// Adds the labels of `other` that are not read here; a label read in both keeps its answer.
+    pub fn merge(&mut self, other: Self) {
+        for (label, set_by) in other.0 {
+            self.0.entry(label).or_insert(set_by);
+        }
+    }
 }
 
 /// How an issue relates to another item.
@@ -665,6 +749,29 @@ pub trait FieldHistory: TrackerBase {
     ) -> impl Future<Output = Result<Vec<FieldChange>, Self::Error>> + Send;
 }
 
+/// Who set the labels an issue carries, read from the tracker's history.
+///
+/// It is not part of [`Tracker`]: a tracker may keep no history of its labels, and one that
+/// cannot name a label's setter makes no issue eligible for work.
+///
+/// ```compile_fail
+/// use mintswarm_domain::ids::IssueNumber;
+/// use mintswarm_domain::tracker::{LabelHistory, Tracker};
+///
+/// fn setters<T: Tracker>(tracker: &T) {
+///     let _ = tracker.read_label_setters(IssueNumber(1), &[]);
+/// }
+/// ```
+pub trait LabelHistory: TrackerBase {
+    /// Who set each of `labels`, which `issue` carries now. Every label asked for is in the
+    /// answer.
+    fn read_label_setters(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> impl Future<Output = Result<LabelSetters, Self::Error>> + Send;
+}
+
 /// The issue tracker: every capability at once. Any type implementing them all is one.
 pub trait Tracker:
     Issues + Links + PullLinks + Statuses + Comments + Artifacts + Assignments + Fields
@@ -736,6 +843,11 @@ pub struct ReviewThread {
     /// The body of the thread's first comment; `None` when it has no comment.
     #[serde(default)]
     pub first_body: Option<String>,
+    /// The logins of the authors of the comments after the first, in host order, named as
+    /// [`ReviewThread::first_author`] is. `None` is an author the read does not name: a deleted
+    /// account, or the comments of a long thread past those it read.
+    #[serde(default)]
+    pub later_authors: Vec<Option<Login>>,
 }
 
 /// The people and teams a pull request's review is requested from and not yet given by.
@@ -1069,8 +1181,9 @@ pub trait CommentReads: TrackerBase {
 /// Answering and resolving a pull request's review threads.
 ///
 /// It is not part of [`Tracker`], so a [`Tracker`] bound alone does not give it, and the runner
-/// does not implement it: the keeper's `tool land` and judged landing resolve threads through
-/// it, while `tool address` resolves its round's fixed threads with the GitHub client directly.
+/// does not implement it: the keeper's `tool land` and judged landing, and its `tool
+/// settle-threads` before approval is asked, resolve threads through it, while `tool address`
+/// resolves its round's fixed threads with the GitHub client directly.
 ///
 /// ```compile_fail
 /// use mintswarm_domain::tracker::{ThreadWrites, Tracker};

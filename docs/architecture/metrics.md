@@ -1,6 +1,6 @@
 # Factory metrics and facts
 
-mintswarm measures itself from facts: small records of what happened to an item, written from the first dogfooding journal line onwards to the journal as OTLP/JSON lines, OpenTelemetry's spans and log records. mintswarm sends no fact anywhere: delivering the journal to any other store is the job of an external process, which may copy a line more than once, so readers fold copies by id. This document describes the fact model, the journal, provenance, the ids, activity rules, the run harvest and the reports. Every figure a report shows is derived from the facts by one Rust definition in `rules::metrics`, whose rustdoc is the only place figures are defined. The keys, value sets and kinds are defined once, as Rust types in `domain::facts` ([`crates/domain/src/facts.rs`](../../crates/domain/src/facts.rs) and its submodules; `cargo doc -p mintswarm-domain` renders them), and the JSON Schema [`api/schemas/fact.schema.json`](../../api/schemas/fact.schema.json) is generated from those types. The schema is the place for attribute keys and values; the envelope keys, which carry a fact's envelope in its OTLP record, are declared in `domain::facts::envelope`. Read them there; this document does not restate them. The design is in [#412](https://github.com/mintswarm/mintswarm/issues/412).
+mintswarm measures itself from facts: small records of what happened to an item, written from the first dogfooding journal line onwards to the journal as OTLP/JSON lines, OpenTelemetry's spans and log records. mintswarm sends no fact anywhere: delivering the journal to any other store is the job of an external process, which may copy a line more than once, so readers fold copies by id. This document describes the fact model, the journal, provenance, the ids, activity rules, the run harvest, the reports and the plane's log, which holds no facts. Every figure a report shows is derived from the facts by one Rust definition in `rules::metrics`, whose rustdoc is the only place figures are defined. The keys, value sets and kinds are defined once, as Rust types in `domain::facts` ([`crates/domain/src/facts.rs`](../../crates/domain/src/facts.rs) and its submodules; `cargo doc -p mintswarm-domain` renders them), and the JSON Schema [`api/schemas/fact.schema.json`](../../api/schemas/fact.schema.json) is generated from those types. The schema is the place for attribute keys and values; the envelope keys, which carry a fact's envelope in its OTLP record, are declared in `domain::facts::envelope`. Read them there; this document does not restate them. The design is in [#412](https://github.com/mintswarm/mintswarm/issues/412).
 
 ## The fact model
 
@@ -125,3 +125,17 @@ with single spaces, and `<kind>` and `<value>` each ASCII lower-case letters, di
 `mintswarm-runner tool metrics report --window FROM..TO --by item|stage|week --format md|jsonl|csv [--journal DIR]` prints the figures of a window of the journal: Markdown for the tracker and the session, JSON Lines and CSV for export. It reads the local journal only, `--journal DIR` or the journal directory above, through `journal::read`, folds the copies of each fact into one, and writes nothing. Each rendered figure shows its age against the report's time, and an unknown value is shown as unknown, never as 0.
 
 The ledger, every figure's definition, numerator, denominator, attribution, window and source facts, and the three report formats are the rustdoc of [`crates/rules/src/metrics.rs`](../../crates/rules/src/metrics.rs) and its submodules, which `cargo doc -p mintswarm-rules` renders; read the definitions there, as this document does not restate them. The command's arguments, output and exit codes are the rustdoc of [`crates/runner/src/tool/metrics.rs`](../../crates/runner/src/tool/metrics.rs).
+
+## The plane's log
+
+The `tracing` events of `mintswarm-server` at warn and error are diagnostics, not facts, so they never go to the journal. Every subcommand writes each one to its stderr as one compact JSON line, beside `serve`'s own reports, and whatever runs the process keeps that output. Lower levels and spans are not written. A line holds:
+
+- `at`, RFC 3339 in UTC with milliseconds; `level`, `WARN` or `ERROR`; and `target`, the module that raised the event or the name it gave;
+- `message`, when the event has one;
+- the event's own fields: numbers and booleans as such, anything else as text. A field named `at`, `level` or `target` is written as `field_at`, `field_level` or `field_target`.
+
+```json
+{"at":"2026-12-14T10:00:00.123Z","level":"WARN","target":"mintswarm_core::observe","message":"a Control API read failed","error":"…"}
+```
+
+A failed prune of the watch log, a failed sweep step and a wait before `mintswarm/landing` is set back each have a report line of their own and raise no event beside it.
