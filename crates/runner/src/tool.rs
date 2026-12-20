@@ -163,11 +163,13 @@
 //! `inputs/artefacts/` with the record beside it, all or none. It is checked by `rust-test` rather
 //! than a self-test.
 //!
-//! [`intake_trust`] has no Python counterpart: it says whether an issue is eligible for work, by
-//! the same [`Trust::eligible`](mintswarm_config::Trust::eligible) the plane applies, from the
-//! config at a base commit and the issue's label history, read with `MSW_TOKEN`, exiting 1 with
-//! `refused: issue-not-eligible` when it is not. It is checked by `rust-test` rather than a
-//! self-test.
+//! [`intake_trust`] has no Python counterpart: it says whether an issue is eligible for work and
+//! whether its title and body, and its parent's, may be handed to a job, by
+//! [`Trust::accepts`](mintswarm_config::Trust::accepts), which extends the
+//! [`Trust::eligible`](mintswarm_config::Trust::eligible) the plane applies, from the config at a
+//! base commit and the issue's history, read with `MSW_TOKEN`. It writes the text it judged, and
+//! exits 1 with `refused: issue-not-eligible` or `refused: issue-text-not-accepted`, writing
+//! nothing. It is checked by `rust-test` rather than a self-test.
 //!
 //! [`job_agent`] has no Python counterpart: run by the dogfood session, it binds a stage of a job
 //! on the runner daemon over the job tools socket and writes the git-ignored per-job agent
