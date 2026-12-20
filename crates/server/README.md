@@ -718,7 +718,7 @@ It resolves the settled review threads of pull request `PR`, as the keeper of th
 
 It reads no setup file and no project config. Before anything is minted it checks the arguments, refuses the keeper's config as the other keeper subcommands do, and needs a bee config, for the bee's login.
 
-On stdout it prints one `resolved: THREAD (FINDING)` line for each thread it resolved. On stderr it prints one line for each artefact it could not use, then one `mintswarm-server tool settle-threads: open: THREAD (FINDING, by AUTHOR)` line for each thread still open. `FINDING` is `no finding` when the thread names none, and `AUTHOR` is `unknown` when the host names none. When a later write or read fails, the lines of what was done before it are still printed.
+On stdout it prints one `resolved: THREAD (FINDING)` line for each thread it resolved. On stderr it prints one line for each artefact it could not use, then one `mintswarm-server tool settle-threads: open: THREAD (FINDING, by AUTHOR)` line for each thread still open. `FINDING` is `no finding` when the thread names none, and `AUTHOR` is `unknown` when the host names none. A thread of the bee that a later comment by anyone else, or its 100 comments or more, keeps from being settled ends `, held by a later comment)`: only a person's resolution closes it. When a later write or read fails, the lines of what was done before it are still printed.
 
 It mints what `tool land` mints for the same step: the read-only set for the pull request and its threads, the issues-read set for the artefacts, and `pull_requests` and `contents` write with `metadata` read for the replies and resolutions. No token is ever printed. Exit codes:
 

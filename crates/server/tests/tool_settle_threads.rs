@@ -311,19 +311,24 @@ async fn a_settled_thread_a_person_commented_in_stays_open_and_exits_3() {
     // Both are fixed or accepted; our own Apps commented in T1, and then a person in T2.
     let ours = with(bee_thread("T1", "F1"), &[BEE_SLUG, KEEPER_SLUG]);
     let objected = with(bee_thread("T2", "F2"), &[BEE_SLUG, "someone", BEE_SLUG]);
+    // A person's own thread is not marked, whoever answered in it.
+    let person = with(thread("T3", "someone", "Why?"), &[BEE_SLUG, "someone"]);
     script_reads(
         &server,
         &[address_round(), review_round("[]")],
-        &[ours.clone(), objected.clone()],
+        &[ours.clone(), objected.clone(), person.clone()],
     );
     script_write(&server, true);
-    server.reply(200, threads(&[resolved(ours), objected]));
+    server.reply(200, threads(&[resolved(ours), objected, person]));
     let outcome = run(&home, &server, &request(&[ADDRESS], &[REVIEW])).await;
     assert_eq!(outcome.code, OPEN, "stderr {:?}", outcome.stderr);
     assert_eq!(outcome.stdout, "resolved: T1 (F1)\n");
     assert_eq!(
         outcome.stderr,
-        format!("{PREFIX}open: T2 (F2, by {BEE_SLUG})\n")
+        format!(
+            "{PREFIX}open: T2 (F2, by {BEE_SLUG}, held by a later comment)\n\
+             {PREFIX}open: T3 (no finding, by someone)\n"
+        )
     );
     assert_eq!(outcome.mutations().len(), 1);
 }
@@ -403,6 +408,25 @@ async fn a_thread_write_github_refuses_exits_1_after_the_lines_of_what_was_done(
     assert!(lines[0].contains("artefact 2 "), "{lines:?}");
     assert!(lines.iter().all(|line| line.starts_with(PREFIX)));
     assert_eq!(outcome.mutations().len(), 2);
+}
+
+#[tokio::test]
+async fn a_failing_second_thread_read_exits_1_after_the_resolved_lines() {
+    let home = Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    script_reads(&server, &[address_round()], &[bee_thread("T1", "F1")]);
+    script_write(&server, true);
+    server.reply(
+        200,
+        r#"{"data": null, "errors": [{"type": "FORBIDDEN", "message": "Resource not accessible by integration"}]}"#,
+    );
+    let outcome = run(&home, &server, &request(&[ADDRESS], &[])).await;
+    assert_eq!(outcome.code, FAILED, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.stdout, "resolved: T1 (F1)\n");
+    assert_eq!(outcome.stderr.lines().count(), 1, "{:?}", outcome.stderr);
+    assert!(outcome.stderr.starts_with(PREFIX), "{:?}", outcome.stderr);
+    assert_eq!(outcome.mutations().len(), 1);
 }
 
 #[tokio::test]

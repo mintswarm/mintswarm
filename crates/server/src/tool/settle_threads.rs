@@ -18,7 +18,9 @@
 //!
 //! It prints one `resolved: THREAD (FINDING)` line per thread it resolved on stdout, and on
 //! stderr one line per artefact it skipped, then one `open: THREAD (FINDING, by AUTHOR)` line per
-//! thread still open. When a thread write or the second thread read fails, the lines of the
+//! thread still open, with `, held by a later comment` before the closing bracket for a thread of
+//! the bee that no round settles: someone else commented in it, or it is too long to be read
+//! whole. Only a person's resolution closes that one. When a thread write or the second thread read fails, the lines of the
 //! threads resolved and the artefacts skipped before it are printed all the same.
 //!
 //! Exit 0 when no thread is open. Exit 3 when another thread is open, the settled ones resolved
@@ -35,7 +37,7 @@ use mintswarm_core::keeper::threads::{Answered, Resolution, resolve_answered};
 use mintswarm_core::mint::MintSource;
 use mintswarm_core::tracker::github::GitHubTrackerError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber};
-use mintswarm_domain::review_threads::finding_of;
+use mintswarm_domain::review_threads::{finding_of, is_bee, objected};
 use mintswarm_domain::tracker::{PullDetail, ReviewThread, Reviews};
 use mintswarm_github::{KeyStoreEnv, KeyStoreError};
 
@@ -107,7 +109,14 @@ struct Done {
     /// One line per artefact that could not be used.
     skipped: Vec<String>,
     /// The threads still open.
-    open: Vec<ReviewThread>,
+    open: Vec<Open>,
+}
+
+/// A thread still open.
+struct Open {
+    thread: ReviewThread,
+    /// Whether it is a thread of the bee that a later comment keeps every round from settling.
+    held: bool,
 }
 
 /// Runs `request` on GitHub at `source` as the keeper, with `lookup` reading the environment and
@@ -127,17 +136,22 @@ pub async fn run(
     for line in &done.skipped {
         let _ = writeln!(stderr, "mintswarm-server {NAME}: {line}");
     }
-    for thread in &done.open {
+    for Open { thread, held } in &done.open {
         let finding = thread.first_body.as_deref().and_then(finding_of);
         let _ = writeln!(
             stderr,
-            "mintswarm-server {NAME}: open: {} ({}, by {})",
+            "mintswarm-server {NAME}: open: {} ({}, by {}{})",
             thread.id,
             finding.as_deref().unwrap_or("no finding"),
             thread
                 .first_author
                 .as_ref()
-                .map_or("unknown", |author| author.0.as_str())
+                .map_or("unknown", |author| author.0.as_str()),
+            if *held {
+                ", held by a later comment"
+            } else {
+                ""
+            }
         );
     }
     let mut out = String::new();
@@ -225,7 +239,17 @@ async fn act(
     open.retain(|thread| {
         !thread.resolved && !resolved.iter().any(|answer| answer.thread == thread.id)
     });
-    done.open = open;
+    done.open = open
+        .into_iter()
+        .map(|thread| Open {
+            held: thread
+                .first_author
+                .as_ref()
+                .is_some_and(|author| is_bee(author, &keeper.bee))
+                && objected(&thread, &[&keeper.bee, &keeper.keeper]),
+            thread,
+        })
+        .collect();
     Ok(())
 }
 
