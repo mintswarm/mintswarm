@@ -3451,6 +3451,10 @@ def test_package_text():
         ("other tags in a closed fence", "```rust\nVec<T> <pre>\n```"),
         ("a link in angle brackets", "See <https://example.invalid/a?b=c>."),
         ("a less-than sign", "a < b, a <- b and a <3"),
+        ("a tag in a span after a bracket", "(`<pre>`)"),
+        ("a tag after a span in brackets", "Changes (`foo`) and `Vec<T>`."),
+        ("a tag after a span in bold", "Adds **`raw_problem`**, which refuses `<pre>`."),
+        ("a tag in a quoted span", '"`<id>`" quoted'),
     ):
         check(f"raw_problem accepts {name}", package.raw_problem(text) is None, str(package.raw_problem(text)))
     tag, fence, comment, html = "<details> tag", "a code fence", "a comment <!--", "HTML, at <"
@@ -3484,18 +3488,42 @@ def test_package_text():
         ("a tag after an opener in a code span", "Not `<!-- a` but <table> -->", html),
         ("a tag after an escaped opener", "\\<!-- <table> -->", html),
         ("a tag after a closed fence", "```\na\n```\n<pre>", html),
-        ("a tag in a span after a bracket", "(`<pre>`)", html),
+        ("a tag in a span after a bracket that follows a URL", "https://a.invalid/(`<pre>`", html),
+        ("a tag beside a stray backtick, with what to do", "a ` b `<pre>`", "check the backticks"),
     ):
         found = package.raw_problem(text) or "nothing"
         check(f"raw_problem refuses {name}", want in found, found)
     draw = random.Random(2062)
-    pieces = [" `<b>`", "`", "``", "\\", "<!--", "-->", "<table>", "</b", "<?", " ", " ", "x", "\n", "\n\nx "]
+    pieces = [
+        " `<b>`",
+        " (`<b>`)",
+        " **`<i>`**",
+        "(",
+        "*",
+        '"',
+        "`",
+        "``",
+        "\\",
+        "<!--",
+        "-->",
+        "<table>",
+        "</b",
+        "<?",
+        " ",
+        " ",
+        "x",
+        "\n",
+        "\n\nx ",
+    ]
     texts = ["x " + "".join(draw.choices(pieces, k=draw.randint(1, 9))) for _ in range(20000)]
     accepted = [text for text in texts if package.raw_problem(text) is None]
     live = [text for text in accepted if live_html(text)]
     check("raw_problem accepts no random text with live HTML", not live, repr(live[:5]))
     spans = sum("<" in text for text in accepted)
     check("raw_problem accepts some random texts that name HTML in a code span", spans > 100, str(spans))
+    for span in ("(`<b>`)", "**`<i>`**"):
+        found = sum(span in text for text in accepted)
+        check(f"raw_problem accepts some random texts with {span}", found > 100, str(found))
 
 
 def live_html(text: str) -> bool:

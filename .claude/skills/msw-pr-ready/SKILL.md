@@ -35,7 +35,7 @@ Posts the approval package on the PR (Session procedure, step 4), marks the PR r
 - `decision` (optional): the decision asked for, shown after a fixed lead-in that asks to approve the PR or request changes; leave it out when there is nothing more to ask.
 - `external_steps` (optional): the steps outside the repository, a list of texts.
 
-Each text is one line of Markdown. It may not hold a `<details>` or `</details>` tag, a code fence that is not closed or not at the start of its line, or any other HTML, such as `<pre>` or a comment `<!-- … -->`; a link as `<https://…>` is fine. It may name HTML in a code span of one backtick on each side, at the start of the text or after a space, as long as the text has no other backtick and no other `<`.
+Each text is one line of Markdown. It may not hold a `<details>` or `</details>` tag, a code fence that is not closed or not at the start of its line, or any other HTML, such as `<pre>` or a comment `<!-- … -->`; a link as `<https://…>` is fine. It may name HTML in a code span of one backtick on each side, at the start of the text or after a space, with any opening brackets, quotes or asterisks between, as long as every backtick of the text belongs to such a span and it has no other `<`.
 
 The script adds the confidence, the doubts and the floor hits from `outputs/landing.json` when the job has one, and the plan and landing modes from the config at the job base. The wording and the order are the template `.mintswarm/pipelines/templates/packages/pr.md` of this checkout. An unknown key, a missing one, a wrong type, a refused text and a template that does not render exit 2, naming the data file or the template, with nothing posted, marked ready or assigned; fix it and run the skill again.
 
