@@ -24,6 +24,7 @@ sha2 = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+toml = { workspace = true }
 yaml-rust2 = { workspace = true }
 
 [build-dependencies]
