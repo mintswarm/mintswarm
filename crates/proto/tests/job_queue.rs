@@ -837,6 +837,7 @@ fn only_the_service_jobs_may_lack_a_work_item() {
         lacking,
         [
             Kind::Job(JobKind::Evaluate),
+            Kind::Job(JobKind::Effect),
             Kind::Job(JobKind::Sweep),
             Kind::Job(JobKind::SweepCommit),
             Kind::Job(JobKind::Reconcile),
