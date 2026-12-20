@@ -1,6 +1,8 @@
-//! The sources of the permission policy, for the pin and the `check` tool alike: the permission
-//! tree at the settings location ([`read_grants`], [`read_disk_grants`]), the stage files at the definitions location
-//! ([`refused_stage_files`]), and the policy built from them and the ceiling ([`project_policy`]).
+//! The sources of the permission policy, for the pin and the `check` tool: the permission tree at
+//! the settings location, which the pin reads with [`read_grants`] and the tool with
+//! [`read_disk_grants`], and the policy both build from it, the stage files and the ceiling
+//! ([`project_policy`]). The pin finds what stands in a stage file's place with
+//! [`refused_stage_files`]; the tool looks each stage file up on disk itself.
 //!
 //! Neither source loses a limit in silence. An entry in the permission tree that is neither a
 //! regular file nor a directory is refused, since it may stand for a deny, and so is anything but a
@@ -141,8 +143,8 @@ pub fn read_disk_grants(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, DiskGra
 }
 
 /// What is in the place of a stage file, or on the way to one, and is no regular file, each once,
-/// in `listing`: a listing of the definitions directory `dir`, or of its `stages` directory, with
-/// paths that start where `dir` does. An absent stage file is none of them.
+/// in `listing`, the pin's listing of the definitions directory `dir`, with paths that start where
+/// `dir` does. An absent stage file is none of them.
 pub fn refused_stage_files(listing: &Listing, dir: &str) -> Vec<Entry> {
     let mut refused: Vec<Entry> = Vec::new();
     for name in STAGE_FILES {
