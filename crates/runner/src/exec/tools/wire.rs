@@ -7,6 +7,9 @@
 //! then stdout and stderr, each as its length and its bytes. Counts and lengths are big-endian:
 //! `u32` in a request, `u64` in a reply.
 //!
+//! The lengths end a request, not the end of the client's input: the client keeps its side of
+//! the connection open until it has the reply, and the server may answer and close first.
+//!
 //! [`client_main`] is the whole of each client binary: it finds the socket next to its own
 //! executable, sends its arguments as given, writes the reply's stdout and stderr and exits with
 //! its code. It reads no environment variable.
@@ -173,9 +176,14 @@ pub fn read_reply(from: &mut impl Read) -> io::Result<Reply> {
 /// Call the server at `socket` with `tool` and `argv` and return its reply.
 pub fn call(socket: &Path, tool: Tool, argv: &[Vec<u8>]) -> io::Result<Reply> {
     let mut stream = UnixStream::connect(socket)?;
-    write_request(&mut stream, tool, argv)?;
-    stream.shutdown(std::net::Shutdown::Write)?;
-    read_reply(&mut stream)
+    exchange(&mut stream, tool, argv)
+}
+
+/// Write the request frame of `tool` and `argv` to `stream` and read the reply, which is whole
+/// also when the server has closed its side by then.
+fn exchange(stream: &mut (impl Read + Write), tool: Tool, argv: &[Vec<u8>]) -> io::Result<Reply> {
+    write_request(stream, tool, argv)?;
+    read_reply(stream)
 }
 
 /// The client of `tool`: call the server at the socket next to the running executable with the
@@ -269,5 +277,70 @@ mod tests {
         frame.extend(b"git");
         let error = read_request(&mut frame.as_slice()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// The client's end of a connection whose server answers and closes inside the client's
+    /// `flush`, so always before the client reads.
+    struct ClosedFirst {
+        client: UnixStream,
+        server: Option<UnixStream>,
+        reply: Vec<u8>,
+    }
+
+    impl Read for ClosedFirst {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.client.read(buf)
+        }
+    }
+
+    impl Write for ClosedFirst {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.client.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let mut server = self.server.take().expect("a request is flushed once");
+            let request = read_request(&mut server)?;
+            assert_eq!(request, (Tool::Vcs, vec![b"log".to_vec()]));
+            server.write_all(&self.reply)
+        }
+    }
+
+    /// The outcome of an exchange with a server that sends the bytes `reply` and closes before
+    /// the client reads.
+    fn exchange_closed_first(reply: &[u8]) -> io::Result<Reply> {
+        let (client, server) = UnixStream::pair()?;
+        let mut stream = ClosedFirst {
+            client,
+            server: Some(server),
+            reply: reply.to_vec(),
+        };
+        exchange(&mut stream, Tool::Vcs, &[b"log".to_vec()])
+    }
+
+    fn a_reply() -> (Reply, Vec<u8>) {
+        let reply = Reply {
+            exit: 3,
+            stdout: b"out\n".to_vec(),
+            stderr: b"err\n".to_vec(),
+        };
+        let mut frame = Vec::new();
+        write_reply(&mut frame, &reply).unwrap();
+        (reply, frame)
+    }
+
+    #[test]
+    fn a_reply_is_returned_when_the_server_closed_first() {
+        let (reply, frame) = a_reply();
+        assert_eq!(exchange_closed_first(&frame).unwrap(), reply);
+    }
+
+    #[test]
+    fn a_cut_or_absent_reply_is_an_error() {
+        let (_, frame) = a_reply();
+        for end in 0..frame.len() {
+            let error = exchange_closed_first(&frame[..end]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "cut at {end}");
+        }
     }
 }
