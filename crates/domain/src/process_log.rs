@@ -4,8 +4,9 @@
 //! Only `main` calls [`install`], never library code: the subscriber is the whole process's, and
 //! tests install subscribers of their own.
 //!
-//! No code of this crate may hold the stderr lock (`stderr().lock()`): an event raised on another
-//! thread would block until the lock is dropped. `clippy.toml` refuses it.
+//! No code of a crate whose `main` installs the log, `mintswarm-server` and `mintswarm-runner`, may
+//! hold the stderr lock (`stderr().lock()`): an event raised on another thread would block until
+//! the lock is dropped. Each crate's `clippy.toml` refuses it.
 
 use std::fmt;
 use std::io::Write;
@@ -18,7 +19,7 @@ use tracing::level_filters::LevelFilter;
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
 
-use crate::webhooks::format_rfc3339_utc;
+use crate::time::format_rfc3339_utc;
 
 /// Installs the subscriber that writes each event's line to stderr.
 ///

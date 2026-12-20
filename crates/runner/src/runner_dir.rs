@@ -1,5 +1,7 @@
 //! The runner directory, design §12: the binary's work directory, `--work-dir` or else the
-//! directory it is started in, which holds its `runner.yaml`, its store, the service file that
+//! directory it is started in, which holds its `runner.yaml`, once it has joined a plane its
+//! Ed25519 key [`KEY_FILE`] and, when the plane's CA was pinned, that CA [`CA_FILE`], its
+//! store, the service file that
 //! starts it, its project's tracker corpus
 //! ([`crate::corpus::OWNED_ENTRIES`]: `corpus.sqlite` with its `-wal` and `-shm` files,
 //! `corpus.lock` and `models`), the machine's probe definitions `probes/`
@@ -13,7 +15,9 @@
 //! holds one corpus and names no project in its files. To serve several projects from one
 //! machine, set up a separate runner directory for each, each with its own `join`.
 //!
-//! [`claim`] makes a directory a runner directory (`mintswarm-runner join`), [`open`] opens one
+//! [`claim`] makes a directory a runner directory (`mintswarm-runner join`), [`claim_joined`]
+//! does so for a runner a plane has registered (`mintswarm-runner join <connection string>`,
+//! [`crate::join`]), [`open`] opens one
 //! to run in it (`mintswarm-runner run`), and [`add_service`] writes the systemd unit or launchd
 //! plist that runs it (`mintswarm-runner add-service`). None of them reads the environment: the
 //! caller passes the directory, which the binary takes from its work directory.
@@ -23,7 +27,7 @@ use std::fs::{OpenOptions, Permissions};
 use std::io::Write;
 use std::net::IpAddr;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use mintswarm_config::{RunnerConfig, load_runner_config};
@@ -42,6 +46,12 @@ const RUNNER_YAML_TEXT: &str = "\
 # `add-service` need plane_address, the URL of the plane the runner connects to.
 {}
 ";
+
+/// The runner's Ed25519 key, PKCS#8 in PEM, mode 0600, at the top of the runner directory.
+pub const KEY_FILE: &str = "key.ed25519";
+
+/// The plane's pinned CA certificate, in PEM, at the top of the runner directory.
+pub const CA_FILE: &str = "ca.pem";
 
 /// The machine's capability probe definitions, at the top of the runner directory: `*.yaml`
 /// files that replace the built-in definitions by id ([`crate::probe::machine`]).
@@ -179,7 +189,7 @@ impl ServiceKind {
 }
 
 /// Whether a runner owns the top-level entry `name`: one of the store's entries, one of the
-/// corpus's, `runner.yaml`, the machine's probe definitions `probes/`, the run directory `run/`
+/// corpus's, `runner.yaml`, the runner's key `key.ed25519`, the plane's CA `ca.pem`, the machine's probe definitions `probes/`, the run directory `run/`
 /// (with the job tools socket `run/tools.sock` and the job records `run/jobs/`), or a service
 /// file `mintswarm-runner-<12 hex digits>.service` or `.plist`.
 pub fn is_owned(name: &OsStr) -> bool {
@@ -187,6 +197,8 @@ pub fn is_owned(name: &OsStr) -> bool {
         return false;
     };
     name == RUNNER_YAML
+        || name == KEY_FILE
+        || name == CA_FILE
         || name == RUN_DIR
         || name == PROBES_DIR
         || store::owned_entries().any(|owned| owned == name)
@@ -211,11 +223,87 @@ fn is_service(name: &str) -> bool {
 
 /// Make `dir` a runner directory: `mintswarm-runner join`.
 ///
-/// It fails with [`RunnerDirError::AlreadyJoined`] when `dir` holds `runner.yaml`, and with
-/// [`RunnerDirError::ForeignFiles`] when it holds an entry a runner does not own, in both cases
-/// without changing anything. Otherwise it sets `dir` to mode 0700, opens and closes the store
-/// there, and writes a `runner.yaml` with every key at its default.
+/// It fails as [`check_claim`] does, without changing anything. Otherwise it sets `dir` to mode
+/// 0700, opens and closes the store there, and writes a `runner.yaml` with every key at its
+/// default.
 pub fn claim(dir: &Path) -> Result<(), RunnerDirError> {
+    check_claim(dir)?;
+    prepare(dir)?;
+    create_runner_yaml(dir, RUNNER_YAML_TEXT)
+}
+
+/// What a plane's `Register` gave a runner, which [`claim_joined`] writes.
+pub struct Joined<'a> {
+    /// The runner's Ed25519 key, PKCS#8 in PEM.
+    pub key_pem: &'a str,
+    /// The plane's pinned CA certificate in PEM, when one was pinned.
+    pub ca_pem: Option<&'a str>,
+    /// The URL of the plane.
+    pub plane_address: &'a str,
+    /// The runner id the plane answered.
+    pub runner_id: &'a str,
+    /// The audience the plane answered.
+    pub audience: &'a str,
+}
+
+/// Make `dir` the runner directory of a runner a plane has registered: `mintswarm-runner join`
+/// with a connection string, after `Register` succeeded.
+///
+/// It fails as [`check_claim`] does, without changing anything. Otherwise it sets `dir` to mode
+/// 0700, opens and closes the store there, and writes [`KEY_FILE`] with mode 0600, then
+/// [`CA_FILE`] when a CA was pinned (removing a leftover one when none was), then a
+/// `runner.yaml` with `plane_address`, `runner_id` and `audience`. A leftover key from a join
+/// that failed later is overwritten. `runner.yaml` is written last, so its presence still marks
+/// a joined directory.
+pub fn claim_joined(dir: &Path, joined: &Joined<'_>) -> Result<(), RunnerDirError> {
+    check_claim(dir)?;
+    prepare(dir)?;
+    let key = dir.join(KEY_FILE);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&key)
+        .map_err(io(&key, "cannot create"))?;
+    std::fs::set_permissions(&key, Permissions::from_mode(0o600))
+        .map_err(io(&key, "cannot set the mode of"))?;
+    file.write_all(joined.key_pem.as_bytes())
+        .map_err(io(&key, "cannot write"))?;
+    let ca = dir.join(CA_FILE);
+    match joined.ca_pem {
+        Some(pem) => std::fs::write(&ca, pem).map_err(io(&ca, "cannot write"))?,
+        None => match std::fs::remove_file(&ca) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io(&ca, "cannot remove")(err)),
+        },
+    }
+    let text = format!(
+        "# The mintswarm runner config of this runner directory, written by\n\
+         # `mintswarm-runner join`. plane_address, runner_id and audience name the plane\n\
+         # and what its Register answered; every other key is optional and takes its default.\n\
+         {}: {}\n{}: {}\n{}: {}\n",
+        RunnerConfig::PLANE_ADDRESS,
+        yaml_scalar(joined.plane_address),
+        RunnerConfig::RUNNER_ID,
+        yaml_scalar(joined.runner_id),
+        RunnerConfig::AUDIENCE,
+        yaml_scalar(joined.audience),
+    );
+    create_runner_yaml(dir, &text)
+}
+
+/// `text` as a double-quoted YAML scalar: its JSON string form, which YAML reads alike.
+fn yaml_scalar(text: &str) -> String {
+    serde_json::Value::from(text).to_string()
+}
+
+/// Check that `dir` can be made a runner directory, changing nothing.
+///
+/// It fails with [`RunnerDirError::AlreadyJoined`] when `dir` holds `runner.yaml`, and with
+/// [`RunnerDirError::ForeignFiles`] when it holds an entry a runner does not own.
+pub fn check_claim(dir: &Path) -> Result<(), RunnerDirError> {
     let entries = std::fs::read_dir(dir).map_err(io(dir, "cannot list"))?;
     let mut foreign = Vec::new();
     for entry in entries {
@@ -231,16 +319,26 @@ pub fn claim(dir: &Path) -> Result<(), RunnerDirError> {
         foreign.sort();
         return Err(RunnerDirError::ForeignFiles(foreign));
     }
+    Ok(())
+}
+
+/// Set `dir` to mode 0700 and open and close the store there.
+fn prepare(dir: &Path) -> Result<(), RunnerDirError> {
     std::fs::set_permissions(dir, Permissions::from_mode(0o700))
         .map_err(io(dir, "cannot set the mode of"))?;
     drop(Store::open(dir, SystemClock, OutboxMode::Suppressed)?);
+    Ok(())
+}
+
+/// Create `dir`'s `runner.yaml` with `text`; one that exists is left as it is.
+fn create_runner_yaml(dir: &Path, text: &str) -> Result<(), RunnerDirError> {
     let path = dir.join(RUNNER_YAML);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
         .map_err(io(&path, "cannot create"))?;
-    file.write_all(RUNNER_YAML_TEXT.as_bytes())
+    file.write_all(text.as_bytes())
         .map_err(io(&path, "cannot write"))
 }
 
@@ -263,7 +361,8 @@ pub fn read_config(dir: &Path) -> Result<RunnerConfig, RunnerDirError> {
 /// Check that the runner in `dir` can start with `config`, without touching anything:
 ///
 /// 1. `plane_address` is set, or [`RunnerDirError::NoPlaneAddress`];
-/// 2. it is not an `https` address, as this build has no TLS, or [`RunnerDirError::PlaneAddress`];
+/// 2. it is not an `https` address, as `run` does not connect over TLS yet, or
+///    [`RunnerDirError::PlaneAddress`];
 /// 3. a plain `http` address names a loopback host, so that no token crosses the network
 ///    unencrypted, or [`RunnerDirError::PlaneAddress`];
 /// 4. the job tools socket's absolute path, [`TOOLS_SOCKET`] under `dir`, is at most
@@ -278,7 +377,7 @@ pub fn check_start(dir: &Path, config: &RunnerConfig) -> Result<(), RunnerDirErr
     };
     if address.starts_with("https://") {
         return Err(refused(
-            "this build has no TLS, so it connects only over plain http",
+            "`run` does not connect over TLS yet, only over plain http to a loopback host",
         ));
     }
     let uri: tonic::codegen::http::Uri =
@@ -299,7 +398,7 @@ pub fn check_start(dir: &Path, config: &RunnerConfig) -> Result<(), RunnerDirErr
 
 /// Whether the URL host `host` is a loopback host: `localhost`, or a loopback IP address, an
 /// IPv6 one in brackets.
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
