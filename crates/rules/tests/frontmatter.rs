@@ -427,6 +427,30 @@ fn assumption_renders_in_every_shape_it_takes() {
          \x20 - Reason: Not now.\n\
          \x20 - Shape: yes_no\n"
     );
+    assert_eq!(
+        bullets(&json!([question(
+            "assumption",
+            "one",
+            json!({
+                "options": [{ "id": "a", "label": "Domain", "consequence": "one place" }],
+                "recommendation": { "choice": ["a"], "reason": "Only one." }
+            })
+        )])),
+        "- **Assumption:** Which way? → (a) Domain: one place\n\
+         \x20 - Why: It decides the layout.\n\
+         \x20 - Reason: Only one.\n"
+    );
+    assert_eq!(
+        bullets(&json!([question(
+            "assumption",
+            "several",
+            json!({ "options": two(), "recommendation": { "choice": ["a", "b"], "reason": "Both." } })
+        )])),
+        "- **Assumption:** Which way? → (a) Domain: one place; domain grows · (b) Rules: no domain change\n\
+         \x20 - Why: It decides the layout.\n\
+         \x20 - Reason: Both.\n\
+         \x20 - Shape: several\n"
+    );
 }
 
 #[test]

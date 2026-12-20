@@ -9,20 +9,24 @@
 //! 2. **Project.** The item's project, and its record among those the handler was built with.
 //!    With none, the run fails as `unknown_project`.
 //! 3. **Pin, outside any lock.** [`pin_item`] reads every head and document through the host,
-//!    compiles the pipeline definitions and puts the blobs, the program's among them.
-//! 4. **Write, under the lock.** [`PgPins::insert`] writes the pins, bases and rows only when
-//!    the item has none, in one locked transaction of the job queue. The job then completes
+//!    compiles the pipeline definitions, builds the permission policy and puts the blobs, the
+//!    program's and the policy's among them.
+//! 4. **Write, under the lock.** [`PgPins::insert_with`] writes the pins, bases and rows only when
+//!    the item has none, in one locked transaction of the job queue. The same transaction appends
+//!    one `grant_dropped` event for each grant the policy leaves out ([`dropped_body`]), so a
+//!    crash neither loses nor repeats one. The job then completes
 //!    with no successors, and its `pipeline` edge releases `prepare`.
 //!
 //! A failure appends a plane job-log event `pin_failed`, whose body is JSON with the class, the
-//! location, the document, the path and the pipeline errors ([`failure_body`]).
+//! location, the document, the path and the errors of the pipeline definitions or of the policy's
+//! sources ([`failure_body`]).
 //!
 //! - **Refused.** Pipeline definitions that do not compile or do not parse
 //!   (`pipeline_invalid`) and definitions with imports (`pipeline_imports`) refuse the job
 //!   ([`PinError::is_refused`]). A refused `pin` raises no escalation and is never retried or
 //!   re-opened: it stays, blocking `prepare`, and the item stays `queued`, until a person cancels
 //!   or deletes it. Nothing re-pins the item after a definitions fix.
-//! - **Retried.** Every other failure fails the attempt as retryable: a transient one waits the
+//! - **Retried.** Every other failure, a policy that does not build included, fails the attempt as retryable: a transient one waits the
 //!   host's `retry_after`, a permanent one [`PENDING_RETRY`]. An exhausted `pin` job is
 //!   re-opened [`PENDING_RETRY`] later, so the item never escalates and stays `queued` until it
 //!   can be pinned.
@@ -40,12 +44,15 @@ use serde_json::{Value, json};
 
 use super::{Done, HandlerFuture, PlaneJobHandler};
 use crate::blob::BlobStore;
-use crate::job_log::{NewEvent, PgJobLog, Source};
-use crate::pins::{PgPins, PinError, PinHost, pin_item};
+use crate::job_log::{JobEvents, NewEvent, PgJobLog, Source};
+use crate::pins::{DroppedGrant, PgPins, PinError, PinHost, Pinned, pin_item};
 use crate::state_sync::queue::PENDING_RETRY;
 
 /// The kind of the job-log event a failed run appends.
 pub const PIN_FAILED: &str = "pin_failed";
+
+/// The kind of the job-log event a run appends for each grant its policy leaves out.
+pub const GRANT_DROPPED: &str = "grant_dropped";
 
 /// The handler of `pin`.
 pub struct PinHandler<H, B> {
@@ -132,10 +139,11 @@ impl<H: PinHost + 'static, B: BlobStore + 'static> PinHandler<H, B> {
             Some(record) => pin_item(&*self.host, record, &*self.blobs).await,
         };
         match pinned {
-            Ok(pins) => {
+            Ok(Pinned { pins, dropped }) => {
+                let events = grant_events(job, project, issue, &dropped);
                 let written = self
                     .pins
-                    .insert(item, &pins)
+                    .insert_with(item, &pins, events.as_ref())
                     .await
                     .map_err(|_| AttemptFailure::failed())?;
                 Ok(Done {
@@ -182,11 +190,56 @@ impl<H: PinHost + 'static, B: BlobStore + 'static> PinHandler<H, B> {
     }
 }
 
+/// The `grant_dropped` events of a run of `job` whose pin left out `dropped`, in their order;
+/// `None` when it left out none.
+fn grant_events(
+    job: &Job,
+    project: ProjectId,
+    issue: IssueNumber,
+    dropped: &[DroppedGrant],
+) -> Option<JobEvents> {
+    if dropped.is_empty() {
+        return None;
+    }
+    let events = dropped.iter().map(|grant| {
+        let body = dropped_body(grant).to_string().into_bytes();
+        (GRANT_DROPPED.to_owned(), body)
+    });
+    Some(JobEvents {
+        job_id: job.id.0.parse().ok()?,
+        project_id: Some(project),
+        issue: Some(issue),
+        attempt: job.lease.as_ref().map(|lease| lease.attempt.clone()),
+        lease_epoch: Some(job.lease_epoch.clone()),
+        events: events.collect(),
+    })
+}
+
+/// The body of a `grant_dropped` event: the grant's path under the settings location, its agent
+/// and its effect, each null when it is not known, and `errors`, why the policy does not hold it,
+/// each `{code, message}`.
+pub fn dropped_body(grant: &DroppedGrant) -> Value {
+    let errors: Vec<Value> = grant
+        .errors
+        .iter()
+        .map(|error| json!({ "code": error.code(), "message": error.to_string() }))
+        .collect();
+    json!({
+        "path": grant.path,
+        "agent": grant.agent,
+        "effect": grant.effect,
+        "errors": errors,
+    })
+}
+
 /// The body of a `pin_failed` event: the class, the location, the document and the path, each
-/// null when the failure names none, and `errors`, the pipeline errors of a refused failure,
-/// null for every other cause. Each error is `{code, file, entry, call_path, message}`, with
-/// `entry` and `call_path` null when it names none: one per loader error, one `not_yaml` per
-/// document that does not parse, and one `imports` per document with imports.
+/// null when the failure names none, and `errors`: the pipeline errors of a refused failure, the
+/// errors of the permission policy and its sources, and null for every other cause. Each error is
+/// `{code, file, agent, entry, call_path, message}`, with `agent`, `entry` and `call_path` null
+/// when it names none: one per loader error, one `not_yaml` per document that does not parse, one
+/// `imports` per document with imports, one per policy error that is not tolerated, under its own
+/// code, one `stage_invalid` for a stage file that does not parse, and one `not_plain_file` per
+/// entry that is none.
 pub fn failure_body(error: &PinError) -> Value {
     json!({
         "class": error.class(),
@@ -196,7 +249,7 @@ pub fn failure_body(error: &PinError) -> Value {
         }),
         "document": error.document(),
         "path": error.path(),
-        "errors": pipeline_errors(error),
+        "errors": source_errors(error),
     })
 }
 
@@ -204,6 +257,7 @@ pub fn failure_body(error: &PinError) -> Value {
 fn error_entry(
     code: &str,
     file: String,
+    agent: Option<String>,
     entry: Option<String>,
     call_path: Option<String>,
     message: String,
@@ -211,14 +265,16 @@ fn error_entry(
     json!({
         "code": code,
         "file": file,
+        "agent": agent,
         "entry": entry,
         "call_path": call_path,
         "message": message,
     })
 }
 
-/// The `errors` of a body, null for a failure that is not refused.
-fn pipeline_errors(error: &PinError) -> Value {
+/// The `errors` of a body, null for a failure that is not one of the pipeline definitions or of the
+/// sources of the policy.
+fn source_errors(error: &PinError) -> Value {
     let entries: Vec<Value> = match error {
         PinError::Pipeline(errors) => errors
             .iter()
@@ -226,6 +282,7 @@ fn pipeline_errors(error: &PinError) -> Value {
                 error_entry(
                     error.code.as_str(),
                     error.file.to_string(),
+                    None,
                     error.entry.as_ref().map(ToString::to_string),
                     (!error.call_path.0.is_empty()).then(|| error.call_path.to_string()),
                     error.message.clone(),
@@ -235,6 +292,7 @@ fn pipeline_errors(error: &PinError) -> Value {
         PinError::PipelineYaml { document, detail } => vec![error_entry(
             "not_yaml",
             document.clone(),
+            None,
             None,
             None,
             detail.clone(),
@@ -247,8 +305,31 @@ fn pipeline_errors(error: &PinError) -> Value {
                     document.clone(),
                     None,
                     None,
+                    None,
                     "imports are not fetched at pin yet".to_owned(),
                 )
+            })
+            .collect(),
+        PinError::Policy(errors) => errors
+            .iter()
+            .map(|error| {
+                let (file, agent) = (error.file.clone(), error.agent.clone());
+                error_entry(error.code(), file, agent, None, None, error.to_string())
+            })
+            .collect(),
+        PinError::StageFile { path, detail } => vec![error_entry(
+            error.class(),
+            path.clone(),
+            None,
+            None,
+            None,
+            detail.clone(),
+        )],
+        PinError::NotPlainFile { entries, .. } => entries
+            .iter()
+            .map(|entry| {
+                let file = String::from_utf8_lossy(&entry.path.0).into_owned();
+                error_entry(error.class(), file, None, None, None, entry.to_string())
             })
             .collect(),
         _ => return Value::Null,
