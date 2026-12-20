@@ -20,9 +20,12 @@ use mintswarm_core::queue::{
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::engine::DeletionReason;
-use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId};
-use mintswarm_domain::interaction::{EndingRule, Extent};
+use mintswarm_domain::ids::{AttemptId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId};
+use mintswarm_domain::interaction::{Answerer, EndingRule, Extent};
+use mintswarm_domain::ownership::Client as PersonClient;
+use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
+use mintswarm_proto::job::interaction::Answer;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AssignSettings, AttemptRecord, Edge, Holder, JobQueue, LoggedOutcome, NewJob, NewJobScope,
@@ -207,6 +210,20 @@ async fn calls(queue: &PgJobQueue) -> Vec<(&'static str, Call)> {
     };
     let q = || queue.clone();
     let (a, b, c, d, e, f, g, h, i, j) = (q(), q(), q(), q(), q(), q(), q(), q(), q(), q());
+    let (k, l) = (q(), q());
+    let stale = Fence {
+        attempt: AttemptId("none".into()),
+        lease_epoch: LeaseEpoch(1),
+    };
+    let answer = Answer {
+        outcome: None,
+        answer: Value::Null,
+        answerer: Answerer::Login {
+            login: "ann".into(),
+            client: PersonClient::Ui,
+        },
+        source_url: None,
+    };
     let (blocked, blocker) = (edge.blocked.clone(), edge.blocker.clone());
     let deleted: Vec<JobId> = vec![jobs[3].clone()];
     vec![
@@ -252,6 +269,17 @@ async fn calls(queue: &PgJobQueue) -> Vec<(&'static str, Call)> {
                 )
                 .await
                 .map(drop)
+            }),
+        ),
+        (
+            "suspend",
+            Box::pin(async move { k.suspend(stale, Value::Null, None).await.map(drop) }),
+        ),
+        (
+            "answer",
+            Box::pin(async move {
+                let unknown = InteractionId(uuid::Uuid::nil().to_string());
+                l.answer(unknown, answer).await.map(drop)
             }),
         ),
         (

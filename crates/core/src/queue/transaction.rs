@@ -1,23 +1,29 @@
 //! The operations on jobs that a caller composes in one [`LockedTx`] with writes of its own,
 //! beside [`PgJobQueue::end_leased_in`] and [`PgJobQueue::continue_in`]: ending, suspending and
-//! re-opening a job, ending an interaction, inserting, linking, replacing a payload and deleting,
-//! and the reads of a work item's jobs and of an escalation.
+//! re-opening a job, saving its checkpoint, ending and answering an interaction, inserting,
+//! linking, replacing a payload and deleting, and the reads of a work item's jobs and of an
+//! escalation.
 //!
-//! Each refuses with an error. A job or fence in the wrong state is a [`JobRefusal`], found
-//! before the operation's own first write; an insert's or a link's own error may come after one.
-//! The operation cannot undo what was written, so the caller passes every error to
-//! [`LockedTx::finish`], which rolls the whole transaction back.
+//! Each refuses with an error, except [`PgJobQueue::answer_in`]. A job or fence in the wrong
+//! state is a [`JobRefusal`], found before the operation's own first write; an insert's or a
+//! link's own error may come after one. The operation cannot undo what was written, so the caller
+//! passes every error to [`LockedTx::finish`], which rolls the whole transaction back.
+//! `answer_in` gives its refusal as a value, [`Answered::Refused`], found before its first write
+//! too, and the caller rolls back on that itself.
 
 use std::collections::HashMap;
 
 use mintswarm_domain::engine::DeletionReason;
-use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
-use mintswarm_domain::interaction::{EndingRule, Extent};
+use mintswarm_domain::ids::{AttemptId, InteractionId, IssueNumber, JobId, ProjectId};
+use mintswarm_domain::interaction::{
+    AnswerRefusal, EndingRule, Extent, FoundInteraction, InteractionEnding, RecordedEnding,
+    answerable,
+};
 use mintswarm_domain::plane::Fence;
-use mintswarm_proto::job::interaction::{EndedInteraction, RecordedJob};
+use mintswarm_proto::job::interaction::{Answer, Answered, EndedInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::EscalationPayload;
-use mintswarm_proto::job::queue::{Edge, Job, LoggedOutcome, NewEdge};
+use mintswarm_proto::job::queue::{CheckpointRef, Edge, Job, LoggedOutcome, NewEdge, SuspendedJob};
 use mintswarm_proto::job::v1::{JobKind, JobStatus};
 use serde_json::Value;
 use uuid::Uuid;
@@ -29,17 +35,7 @@ use super::postgres::{
     log_ended_in, uncharged,
 };
 use super::rows::{self, get, job_id, job_key, json_text, to_bigint};
-use super::{InteractionOutcome, sql};
-
-/// What [`PgJobQueue::suspend_in`] left.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SuspendedJob {
-    /// The job.
-    pub(crate) job: JobId,
-    /// Whether an interaction blocks it. When false, its answer came first, or the caller has
-    /// yet to write the interaction's edge: the job is not held back by one.
-    pub(crate) waiting: bool,
-}
+use super::{InteractionOutcome, InteractionRecord, sql};
 
 /// What [`PgJobQueue::reopen_in`] does with the failures counted against the job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +66,15 @@ pub(crate) struct EndedWait {
     pub(crate) successors: Vec<JobId>,
     /// The interactions that blocked the ended one and went with it, as withdrawn.
     pub(crate) withdrawn: Vec<EndedInteraction>,
+}
+
+/// What an accepted [`PgJobQueue::answer_in`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AnsweredWait {
+    /// The interaction it ended.
+    pub(crate) ended: EndedInteraction,
+    /// The successors' ids, in order.
+    pub(crate) successors: Vec<JobId>,
 }
 
 /// What decides whether an operation takes a job.
@@ -120,6 +125,37 @@ async fn unleased_in(tx: &LockedTx, job: &JobId) -> Result<(i64, Standing), PgJo
         JobStatus::Cancelled => Err(refused(JobRefusal::Cancelled(job.clone()))),
         _ => Ok((key, standing)),
     }
+}
+
+/// What an answer finds of the interaction of `record`.
+async fn found_in(
+    tx: &LockedTx,
+    record: &InteractionRecord,
+) -> Result<FoundInteraction, PgJobQueueError> {
+    if let Some((at, outcome)) = &record.ended {
+        return Ok(FoundInteraction::Ended(RecordedEnding {
+            ending: outcome.ending,
+            at: *at,
+            reason: outcome.reason.clone(),
+            identity: outcome.identity.clone(),
+            login: outcome.login.clone(),
+            client: outcome.client,
+        }));
+    }
+    let key = job_key(&record.job)?;
+    let standing = standings_in(tx, &[key])
+        .await?
+        .remove(&key)
+        .ok_or_else(|| {
+            PgJobQueueError::OutOfRange(format!(
+                "interaction {} has neither a job nor an outcome",
+                record.id.0
+            ))
+        })?;
+    Ok(FoundInteraction::Open {
+        held: standing.status == JobStatus::Cancelled,
+        blocked: standing.blocked,
+    })
 }
 
 impl PgJobQueue {
@@ -193,6 +229,59 @@ impl PgJobQueue {
         })
     }
 
+    /// Ends `interaction` as a person's `answer`, with the successors `jobs` and their `edges`,
+    /// when [`answerable`] lets it. The first answer wins. A text that is not a UUID names no
+    /// interaction.
+    ///
+    /// A refusal is a value, found before the first write, and the caller rolls back on it, as on
+    /// a stale [`PgJobQueue::fail_in`].
+    ///
+    /// It re-opens nothing. The job that an `answer` or a `permission` interaction suspended is
+    /// ready once nothing blocks it. The job behind an escalation and the item behind a
+    /// `cancelled` interaction stay stopped until the caller re-opens the job, or resumes or drops
+    /// the item, in the same transaction.
+    pub(crate) async fn answer_in(
+        tx: &LockedTx,
+        interaction: &InteractionId,
+        answer: Answer,
+        jobs: Vec<RecordedJob>,
+        edges: Vec<NewEdge>,
+    ) -> Result<Answered<AnsweredWait>, PgJobQueueError> {
+        let row = match Uuid::parse_str(&interaction.0) {
+            Ok(id) => tx.query_opt(sql::INTERACTION_ONE, &[&id]).await?,
+            Err(_) => None,
+        };
+        let record = row.map_or(Ok(None), |row| rows::interaction(&row, 0))?;
+        let found = match &record {
+            Some(record) => Some(found_in(tx, record).await?),
+            None => None,
+        };
+        let record = match (record, answerable(found)) {
+            (Some(record), Ok(())) => record,
+            (_, Err(refusal)) => return Ok(Answered::Refused(refusal)),
+            (None, Ok(())) => return Ok(Answered::Refused(AnswerRefusal::NotFound)),
+        };
+        let (identity, login, client) = answer.answerer.into_parts();
+        let outcome = InteractionOutcome {
+            outcome: answer.outcome,
+            answer: answer.answer,
+            identity,
+            login,
+            client: Some(client),
+            source_url: answer.source_url,
+            ..InteractionOutcome::of(InteractionEnding::Answered)
+        };
+        let ended = Self::end_interaction_in(tx, &record.job, &outcome, jobs, edges).await?;
+        Ok(Answered::Accepted(AnsweredWait {
+            ended: EndedInteraction {
+                interaction: record.id,
+                job: record.job,
+                kind: record.kind,
+            },
+            successors: ended.successors,
+        }))
+    }
+
     /// Releases the lease of `fence` and keeps its job open, with its attempts, last executor,
     /// assigned runner, payload and `rerun`, and logs the attempt as suspended with `usage`. It
     /// writes no edge: whoever opens the interaction the job waits for writes it, and a job that
@@ -211,6 +300,26 @@ impl PgJobQueue {
             job: job_id(job.key),
             waiting: get(&row, 0)?,
         })
+    }
+
+    /// Keeps `checkpoint` as the one of `job`, left by `attempt`, in place of any earlier one.
+    pub(crate) async fn save_checkpoint_in(
+        tx: &LockedTx,
+        job: &JobId,
+        attempt: &AttemptId,
+        checkpoint: &CheckpointRef,
+    ) -> Result<(), PgJobQueueError> {
+        tx.execute(
+            sql::SAVE_CHECKPOINT,
+            &[
+                &job_key(job)?,
+                &attempt.0,
+                &checkpoint.wip_ref,
+                &checkpoint.wip_commit,
+            ],
+        )
+        .await?;
+        Ok(())
     }
 
     /// Re-opens a job kept without a lease, with no backoff left; its edges stay. Refuses a job
