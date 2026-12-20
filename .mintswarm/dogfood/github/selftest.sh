@@ -1036,7 +1036,7 @@ check "the keeper's permissions are exactly contents, pull_requests, issues, iss
      '{"actions":"write","checks":"write","contents":"write","issue_fields":"write","issue_types":"write","issues":"write","members":"read","metadata":"read","pull_requests":"write","statuses":"read"}'
 check "the keeper's events are the webhook receiver's" \
   eq "$(jq -c .default_events "$here/manifests/mintswarm-dev-keeper.json")" \
-     '["check_run","check_suite","issue_comment","issue_dependencies","issues","pull_request","pull_request_review","pull_request_review_comment","push","status","sub_issues"]'
+     '["check_run","check_suite","issue_comment","issue_dependencies","issues","pull_request","pull_request_review","pull_request_review_comment","pull_request_review_thread","push","status","sub_issues"]'
 for f in mintswarm-dev-bee mintswarm-dev-keeper mintswarm-dev-envoy; do
   check "$f: named after its file, private, redirect to 127.0.0.1:8765" \
     jq -e --arg n "$f" '.name == $n and .public == false and .redirect_url == "http://127.0.0.1:8765/"' "$here/manifests/$f.json"

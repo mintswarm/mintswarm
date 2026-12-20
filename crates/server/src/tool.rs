@@ -8,6 +8,9 @@
 //! - [`close_issue`]: `tool close-issue`, the keeper's issue close for one issue: closed as
 //!   completed when a merged pull request delivered it, or as not planned when another issue
 //!   replaced it, on the keeper's Q&A record of that decision.
+//! - [`settle_threads`]: `tool settle-threads` resolves a pull request's settled review threads
+//!   before approval is asked, and says which others are open.
 
 pub mod close_issue;
 pub mod file_tickets;
+pub mod settle_threads;

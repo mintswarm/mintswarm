@@ -295,18 +295,21 @@ async fn review_threads_are_read_across_graphql_pages() {
                 resolved: true,
                 first_author: None,
                 first_body: None,
+                later_authors: Vec::new(),
             },
             ReviewThread {
                 id: "PRRT_kwDOAbCdEs5AAAAC".into(),
                 resolved: false,
                 first_author: None,
                 first_body: None,
+                later_authors: Vec::new(),
             },
             ReviewThread {
                 id: "PRRT_kwDOAbCdEs5AAAAD".into(),
                 resolved: true,
                 first_author: None,
                 first_body: None,
+                later_authors: Vec::new(),
             },
         ]
     );
@@ -364,18 +367,21 @@ async fn a_thread_carries_its_first_comments_author_and_body() {
                 // GraphQL gives an App's login without the `[bot]` suffix.
                 first_author: Some(Login("mintswarm-dev-bee".into())),
                 first_body: Some("**F1 · major** (round 2)".into()),
+                later_authors: Vec::new(),
             },
             ReviewThread {
                 id: "PRRT_ghost".into(),
                 resolved: true,
                 first_author: None,
                 first_body: Some("Gone.".into()),
+                later_authors: Vec::new(),
             },
             ReviewThread {
                 id: "PRRT_empty".into(),
                 resolved: false,
                 first_author: None,
                 first_body: None,
+                later_authors: Vec::new(),
             },
         ]
     );
@@ -384,8 +390,49 @@ async fn a_thread_carries_its_first_comments_author_and_body() {
         body["query"]
             .as_str()
             .unwrap()
-            .contains("comments(first: 1) { nodes { body author { login } } }")
+            .contains("comments(first: 100) { nodes { body author { login } } }")
     );
+}
+
+#[tokio::test]
+async fn a_thread_carries_the_authors_of_its_later_comments() {
+    let responder = Responder::start().await;
+    let by = |login: &str| serde_json::json!({ "body": "x", "author": { "login": login } });
+    let page = |threads: &[(&str, Vec<Value>)]| {
+        let nodes: Vec<Value> = threads
+            .iter()
+            .map(|(id, comments)| {
+                serde_json::json!({ "id": id, "isResolved": false, "comments": { "nodes": comments } })
+            })
+            .collect();
+        serde_json::json!({ "data": { "repository": { "pullRequest": { "reviewThreads": {
+            "nodes": nodes, "pageInfo": { "hasNextPage": false, "endCursor": null },
+        } } } } })
+        .to_string()
+    };
+    let ghost = serde_json::json!({ "body": "x", "author": null });
+    responder.reply(
+        200,
+        page(&[
+            ("T1", vec![by("bee"), by("someone"), ghost]),
+            ("T2", vec![by("bee"); 99]),
+            ("T3", vec![by("bee"); 100]),
+        ]),
+    );
+    let threads = client(&responder)
+        .read_review_threads(&token(), PR)
+        .await
+        .unwrap();
+    assert_eq!(
+        threads[0].later_authors,
+        [Some(Login("someone".into())), None]
+    );
+    assert_eq!(threads[1].later_authors.len(), 98);
+    assert!(threads[1].later_authors.iter().all(Option::is_some));
+    // A full page may hide later comments, so one author is not named.
+    assert_eq!(threads[2].later_authors.len(), 100);
+    assert_eq!(threads[2].later_authors.last(), Some(&None));
+    assert_eq!(responder.requests().len(), 1);
 }
 
 #[tokio::test]

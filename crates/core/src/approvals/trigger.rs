@@ -10,7 +10,9 @@
 //! a newly posted approval package plans its issue with [`ApprovalCause::Opened`], so the wait
 //! opens on that delivery, and a dismissed review plans its pull request whoever sent it, since
 //! the sender of a dismissal caused by a push is the pusher, often the bee. Other `SELF`
-//! deliveries (labels, pushes, check suites) plan as any sender's do.
+//! deliveries (labels, pushes, check suites, review threads) plan as any sender's do. The bee
+//! resolves most review threads, and the keeper's evaluation writes to none, so a thread
+//! delivery never follows from the evaluation it plans.
 //!
 //! A `labeled` delivery of the `plan approved` label also carries its [`Sender`] on the entry,
 //! so the evaluation can judge who set the value by hand: the delivery's actor, and the time the
@@ -91,6 +93,8 @@ fn sender(event: &v1::WatchEvent) -> Option<Sender> {
 ///   [`Sender`] ([`Entry::labeled`]) when the event has an actor with a login and a time.
 /// - `pull_request_review` `submitted` or `dismissed`, and every `pull_request_review_comment`,
 ///   give the pull request.
+/// - every `pull_request_review_thread`, a thread resolved or reopened, gives the pull request,
+///   whoever sent it and whatever its action is called.
 /// - `pull_request` `opened`, `reopened`, `synchronize` and `ready_for_review`, `edited` only
 ///   with the `base_changed` detail (a retarget), and `labeled` or `unlabeled` with
 ///   [`HOLD_LABEL`], give the pull request, so the keeper evaluates it and its skipped poster
@@ -171,6 +175,7 @@ pub fn reduce(
         }
         ("pull_request_review", "dismissed") => pull(),
         ("pull_request_review", "submitted") | ("pull_request_review_comment", _) if !own => pull(),
+        ("pull_request_review_thread", _) => pull(),
         ("pull_request", "opened" | "reopened" | "synchronize" | "ready_for_review") => pull(),
         ("pull_request", "edited") => {
             if detail("base_changed").is_some_and(|changed| changed == "true") {
