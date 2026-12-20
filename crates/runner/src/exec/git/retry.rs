@@ -264,7 +264,7 @@ pub(super) fn unrecognised(output: &Output, token: Option<&str>) -> Unrecognised
 }
 
 /// `text` with every `scheme://…` run, up to whitespace or a quote, replaced by `[url]`.
-pub(crate) fn replace_urls(text: &str) -> String {
+fn replace_urls(text: &str) -> String {
     let is_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
     let ends_url = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '<' | '>');
     let mut out = String::with_capacity(text.len());

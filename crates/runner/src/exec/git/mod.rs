@@ -49,7 +49,6 @@ pub(crate) use env::{remove_dropped_env, stderr_start};
 pub use fresh_store::{FreshStore, FreshStoreError, STORE_PREFIX};
 pub use location::GitLocationReader;
 pub use push::{BranchPush, CommitIdentities};
-pub(crate) use retry::replace_urls;
 pub use retry::{FetchFailure, UnrecognisedFailure};
 pub use snapshot::{Pinned, Snapshots, read_blobs, snapshots_path};
 pub use store::{Checkout, GIT_REQUIREMENT, job_head_ref, store_path};

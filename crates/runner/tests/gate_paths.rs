@@ -301,19 +301,90 @@ fn a_warning_holds_no_token_that_cargo_quotes() {
     assert!(cause.contains(".cargo/config.toml"), "{cause}");
 }
 
-#[test]
-fn a_warning_holds_no_token_of_a_url_in_cargos_message() {
+/// A manifest whose one dependency `a` is `dependency`.
+fn depending_on(dependency: &str) -> String {
+    format!(
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\na = {dependency}\n"
+    )
+}
+
+/// Cargo refuses `manifest`, with `cargo_config` as the checkout's Cargo config, and the warning
+/// holds neither the made-up token nor the host the two files name, and names the manifest.
+#[track_caller]
+fn assert_values_left_out(manifest: &str, cargo_config: Option<&str>) {
     let fixture = Fixture::new(&config(", \"lib/**\""));
-    // The port is no number, so that Cargo's message names the URL outside a quoted line.
-    fixture.write(
-        "Cargo.toml",
-        "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n\
-         a = { git = \"https://user:made-up-token@example.invalid:port/a\" }\n",
-    );
+    fixture.write("Cargo.toml", manifest);
     fixture.write("src/lib.rs", "\n");
+    if let Some(cargo_config) = cargo_config {
+        fixture.write(".cargo/config.toml", cargo_config);
+    }
     fixture.commit_all();
-    let cause = assert_no_secret(fixture.run_config(), "made-up-token");
-    assert!(cause.contains("Cargo.toml"), "{cause}");
+    let output = fixture.run_config();
+    let all = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!all.contains("example.invalid"), "{all}");
+    assert_no_secret(output, "made-up-token");
+    let warning: Value = serde_json::from_str(all.lines().next().expect("a line")).expect("JSON");
+    let named = warning["manifest"].as_str().expect("the manifest");
+    assert!(named.ends_with("Cargo.toml"), "{all}");
+}
+
+#[test]
+fn a_warning_holds_no_token_of_a_url() {
+    // The port is no number, so that Cargo refuses the URL and repeats it.
+    assert_values_left_out(
+        &depending_on("{ git = \"https://user:made-up-token@example.invalid:port/a\" }"),
+        None,
+    );
+}
+
+#[test]
+fn a_warning_holds_no_token_of_a_url_without_a_scheme() {
+    assert_values_left_out(
+        &depending_on("{ git = \"x-access-token:made-up-token@example.invalid/acme/a\" }"),
+        None,
+    );
+}
+
+#[test]
+fn a_warning_holds_no_token_of_an_scp_like_url() {
+    assert_values_left_out(
+        &depending_on("{ git = \"user:made-up-token@example.invalid:acme/a\" }"),
+        None,
+    );
+}
+
+#[test]
+fn a_warning_holds_no_token_of_a_registry_index() {
+    assert_values_left_out(
+        &depending_on("{ version = \"1\", registry = \"foo\" }"),
+        Some("[registries.foo]\nindex = \"user:made-up-token@example.invalid/x\"\n"),
+    );
+}
+
+#[test]
+fn a_warning_holds_no_token_after_a_space_or_a_quote_in_a_url() {
+    for mark in [" ", "'", "`", "\\\"", "\\n"] {
+        assert_values_left_out(
+            &depending_on(&format!(
+                "{{ git = \"https://user:x{mark}made-up-token@example.invalid:port/a\" }}"
+            )),
+            None,
+        );
+    }
+}
+
+#[test]
+fn a_warning_holds_no_edition_that_cargo_repeats() {
+    assert_values_left_out(
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"made-up-token\"\n",
+        None,
+    );
+}
+
+#[test]
+fn a_warning_holds_no_path_of_a_missing_member_that_cargo_repeats() {
+    assert_values_left_out("[workspace]\nmembers = [\"made-up-token\"]\n", None);
 }
 
 #[test]

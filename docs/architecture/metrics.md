@@ -145,3 +145,5 @@ A failed prune of the watch log, a failed sweep step and a wait before `mintswar
 The `tracing` events of `mintswarm-runner` at warn and error are diagnostics too, and never go to the journal. Every subcommand writes each one to its stderr as one JSON line in the form [the plane's log](#the-planes-log) gives. The stderr of the daemon, `mintswarm-runner run`, is its log, where these lines stand beside its own `mintswarm-runner: …` text lines; the stderr of any other command carries them beside what the command prints there. Whatever runs the process keeps that output.
 
 stdout never carries one. Where a command promises a line on stderr, the line meant is the command's own, and warnings may come before it. A script that reads that line skips the lines that start with `{"at":`.
+
+A failed `cargo metadata` is logged without the values Cargo repeats from a manifest or a Cargo config, since one may be a token. The event's `manifest` names the workspace's manifest, and its `stderr` is rebuilt from Cargo's known wording, line and column numbers and the paths of existing manifests and Cargo configs alone; `…` stands for everything else.
