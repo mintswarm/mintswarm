@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::RevId;
-use crate::plane::Credential;
 
 /// A secret that authenticates a fetch or a push, borrowed for the call.
 ///
@@ -272,7 +271,7 @@ pub trait Vcs: Send + Sync {
         &self,
         from: &Remote,
         wants: &[RefOrId],
-        cred: Option<&Credential>,
+        cred: Option<Token<'_>>,
     ) -> Result<FetchReport, Self::Error>;
 
     /// The full id of a revision; never revision syntax from a stage.
@@ -344,6 +343,6 @@ pub trait Vcs: Send + Sync {
         rev: &RevId,
         expect: RemoteHead,
         to: &Remote,
-        cred: &Credential,
+        cred: Token<'_>,
     ) -> Result<PushOutcome, Self::Error>;
 }
