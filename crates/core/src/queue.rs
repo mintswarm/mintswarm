@@ -8,6 +8,11 @@
 //!   [`JOB_QUEUE_LOCK_KEY`], and commit or rollback releases it. `log_attempt` takes it too.
 //!   `renew` is the one exception: a single statement without the lock, fenced by attempt,
 //!   epoch and an unexpired lease, which a grant under the lock makes match nothing.
+//! - **One answer limit.** The store waits for each answer to what a locked transaction or a
+//!   lock-free read sends no longer than the lock wait and [`ANSWER_MARGIN`], whatever the server
+//!   does. A missing answer is [`PgJobQueueError::Unanswered`], and the connection is closed. A
+//!   commit with no answer may have happened ([`Unanswered::may_have_committed`]): the caller
+//!   neither takes it for rolled back nor for done.
 //! - **One clock.** The Postgres clock is the only clock for leases, retry backoff and the open
 //!   list. Every stamp of `lease_granted_at`, `lease_expires_at`, `not_before`, `open_since`,
 //!   `assigned_at` and `last_seen`, and every comparison with them, is computed in SQL; the store
@@ -54,6 +59,9 @@
 //! [`JobQueue`]: mintswarm_proto::job::queue::JobQueue
 
 mod interactions;
+mod limited;
+#[cfg(all(test, feature = "pg-tests"))]
+mod limited_test;
 mod locked;
 mod postgres;
 mod presence;
@@ -86,6 +94,8 @@ use mintswarm_proto::job::v1::{InteractionKind, JobKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 
+pub use limited::Unanswered;
+pub(crate) use limited::{LimitedClient, StatementError};
 pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure, pg as tx_error};
 pub use locked::{LockReport, LockWait};
 pub use postgres::{JobRefusal, PgJobQueue, PgJobQueueError};
@@ -103,6 +113,12 @@ pub const LOCK_WAIT_DEFAULT: Duration = Duration::from_secs(10);
 
 /// How long a transaction may sit idle between statements before the server ends its session.
 pub const LOCK_IDLE_DEFAULT: Duration = Duration::from_secs(5);
+
+/// How much longer than its lock wait a locked transaction waits for each answer of the database,
+/// the statement's own work included. The server's lock error therefore always comes first, and at
+/// the defaults a call fails 30 s after the server went silent, before the executor gives up a job
+/// it cannot renew.
+pub const ANSWER_MARGIN: Duration = Duration::from_secs(20);
 
 /// The longest delay the store writes: a longer retry backoff or start delay is written as this,
 /// about 31,700 years, within the range of a Postgres timestamp.

@@ -30,11 +30,12 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
-use deadpool_postgres::{Object, Pool, PoolError};
+use deadpool_postgres::{Pool, PoolError};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, LeaseEpoch, ProjectId, RunnerId};
 use tokio_postgres::{IsolationLevel, Transaction};
 use uuid::Uuid;
 
+use crate::queue::{LimitedClient, TxError};
 use crate::watch::{WatchError, next_id};
 
 /// The channel every stored event is notified on.
@@ -396,7 +397,7 @@ async fn watermark(tx: &Transaction<'_>, position: &Position<'_>) -> Result<(), 
 }
 
 /// Appends one plane event with no body per entry of `rows`, a job and a row kind, in order, in the
-/// transaction open on `object`. Each names its interaction's project and issue, from the record
+/// transaction open on `client`. Each names its interaction's project and issue, from the record
 /// written with the job. No rows send no statement and lock nothing.
 ///
 /// The contract is [`PgJobLog::append_in`]'s, with two differences:
@@ -410,36 +411,26 @@ async fn watermark(tx: &Transaction<'_>, position: &Position<'_>) -> Result<(), 
 /// The head lock is the last lock of the transaction: the caller takes no other one before it
 /// commits. Commit or rollback is the caller's.
 pub(crate) async fn append_interactions_in(
-    object: &Object,
+    client: &LimitedClient,
     rows: &[(i64, &'static str)],
-) -> Result<(), PgJobLogError> {
+) -> Result<(), TxError> {
     if rows.is_empty() {
         return Ok(());
     }
-    let prepare = async |text| {
-        object
-            .prepare_cached(text)
-            .await
-            .map_err(PgJobLogError::Query)
-    };
-    let lock = prepare(LOCK_HEAD).await?;
-    let append = prepare(APPEND_INTERACTIONS).await?;
-    let mut last: Option<Uuid> = object
-        .query_one(&lock, &[])
-        .await
-        .map_err(PgJobLogError::Query)?
-        .get(0);
+    let lock = client.prepare_cached(LOCK_HEAD).await?;
+    let append = client.prepare_cached(APPEND_INTERACTIONS).await?;
+    let mut last: Option<Uuid> = client.query_one(&lock, &[]).await?.get(0);
     let mut seqs = Vec::with_capacity(rows.len());
     for _ in rows {
-        let item_seq = next_id(last).map_err(PgJobLogError::Id)?;
+        let item_seq =
+            next_id(last).map_err(|error| TxError::LogId(PgJobLogError::Id(error).to_string()))?;
         seqs.push(item_seq);
         last = Some(item_seq);
     }
     let (jobs, kinds): (Vec<i64>, Vec<&str>) = rows.iter().copied().unzip();
-    object
+    client
         .execute(&append, &[&seqs, &jobs, &kinds, &last])
-        .await
-        .map_err(PgJobLogError::Query)?;
+        .await?;
     Ok(())
 }
 

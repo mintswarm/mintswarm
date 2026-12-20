@@ -61,7 +61,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{IsolationLevel, Row};
 
 use crate::blob::{BlobStore, PutError};
-use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure};
+use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure, Unanswered};
 
 /// A hosted repository: its host and its locator there, such as `owner/name`. It names no
 /// installation: the host's token client resolves it from the repository.
@@ -930,6 +930,10 @@ pub enum PgPinsError {
     /// The job queue's lock wait ran out; the call can be retried.
     #[error("the job queue's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
+    /// The database did not answer the locked transaction in time, or did not answer its commit,
+    /// which may have happened.
+    #[error(transparent)]
+    Unanswered(Unanswered),
     /// The locked transaction could not begin.
     #[error("the job queue failed")]
     Queue(#[source] PgJobQueueError),
@@ -944,6 +948,7 @@ impl From<TxError> for PgPinsError {
             TxError::Pool(error) => Self::Pool(error),
             TxError::Postgres(error) => Self::Postgres(error),
             TxError::Lock(error) => Self::Lock(error),
+            TxError::Unanswered(error) => Self::Unanswered(error),
             error @ TxError::LogId(_) => Self::OutOfRange(error.to_string()),
         }
     }
@@ -953,7 +958,7 @@ impl TxFailure for PgPinsError {
     fn keeps_session(&self) -> bool {
         match self {
             Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
-            Self::Pool(_) | Self::Queue(_) => false,
+            Self::Pool(_) | Self::Queue(_) | Self::Unanswered(_) => false,
             Self::OutOfRange(_) => true,
         }
     }
