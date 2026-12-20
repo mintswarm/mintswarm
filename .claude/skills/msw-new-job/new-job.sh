@@ -24,45 +24,82 @@ set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 
-# can_write LOGIN: whether LOGIN has write access, judged as ancestor-decisions.py judges it.
+# can_write LOGIN: whether LOGIN has write access, judged as ancestor-decisions.py judges it. A 404
+#   means no access; any other failed or unusable answer exits 2.
 can_write() {
-    [ "$(msw_gh api "repos/{owner}/{repo}/collaborators/$1/permission" \
-        --jq '(.permission | IN("admin", "write")) or (.role_name | IN("admin", "maintain", "write"))' 2>/dev/null)" = true ]
+    local err answer reason status=0
+    err="$(mktemp)"
+    answer="$(msw_gh api "repos/{owner}/{repo}/collaborators/$1/permission" \
+        --jq '(.permission | IN("admin", "write")) or (.role_name | IN("admin", "maintain", "write"))' 2>"$err")" || status=$?
+    reason="$(cat "$err")"
+    rm -f "$err"
+    if [ "$status" -ne 0 ]; then
+        if grep -q '^gh: .*(HTTP 404)$' <<<"$reason"; then return 1; fi
+        msw_fail "cannot read the permission of $1: ${reason:-exit $status}"
+    fi
+    case "$answer" in
+    true) return 0 ;;
+    false) return 1 ;;
+    *) msw_fail "the permission of $1 has no usable answer" ;;
+    esac
 }
 
-# steer_comments ISSUE: the bodies of the issue's steer comments that count: the keeper's, the bee's
-#   before the cut-over, and those of persons with write access.
-steer_comments() {
-    local identities bee keeper cutover comments login writers=()
+# marked_comments ISSUE KIND...: the issue's comments that open with the marker of a KIND (steer or
+#   note), one JSON object a line: kind, login, url, body and counts. This is the one place that says
+#   whose comments count: the keeper's, the bee's and those of persons with write access. An App
+#   counts by account type Bot and its whole login, a person by type User and write access. A steer by
+#   the bee counts only before the cut-over, which says who relays decisions; a note is no decision, so
+#   the bee's counts at any time. A failed read exits 2: `set -e` does not hold inside `$(...)`, so
+#   each step checks itself.
+marked_comments() {
+    local issue="$1" identities bee keeper cutover kinds comments logins login writers=""
+    shift
     identities="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
     bee="$(sed -n 1p <<<"$identities")" keeper="$(sed -n 2p <<<"$identities")" cutover="$(sed -n 3p <<<"$identities")"
     [ -n "$bee" ] && [ -n "$keeper" ] && [ -n "$cutover" ] || msw_fail "preconditions.py identities printed no logins"
-    comments="$(msw_gh api --paginate "repos/{owner}/{repo}/issues/$1/comments?per_page=100" \
-        --jq '.[] | select(.body | startswith("<!-- mintswarm: steer -->")) | {login: .user.login, type: .user.type, created_at, body}')"
-    [ -n "$comments" ] || return 0
-    for login in $(jq -r 'select(.type == "User") | .login' <<<"$comments" | sort -u); do
-        if can_write "$login"; then writers+=("$login"); fi
+    kinds="$(printf '"%s", ' "$@")"
+    comments="$(msw_gh api --paginate "repos/{owner}/{repo}/issues/$issue/comments?per_page=100" \
+        --jq '.[] | (.body // "") as $body | ('"${kinds%, }"') as $kind
+            | select($body | startswith("<!-- mintswarm: \($kind) -->"))
+            | {kind: $kind, login: (.user.login // "ghost"), type: .user.type, created_at, url: .html_url, body: $body}')" ||
+        msw_fail "cannot read the comments of #$issue"
+    logins="$(jq -rs 'map(select(.type == "User") | .login) | unique | .[]' <<<"$comments")" ||
+        msw_fail "cannot read the authors of the comments of #$issue"
+    for login in $logins; do
+        if can_write "$login"; then writers+="$login"$'\n'; fi
     done
-    jq -r --arg bee "$bee" --arg keeper "$keeper" --arg cutover "$cutover" \
-        --argjson writers "$(printf '%s\n' "${writers[@]+"${writers[@]}"}" | jq -R . | jq -sc 'map(select(. != ""))')" '
-        select((.login | ascii_downcase) == ($keeper | ascii_downcase)
-            or ((.login | ascii_downcase) == ($bee | ascii_downcase) and .created_at < $cutover)
-            or (.type == "User" and (.login as $l | $writers | index($l))))
-        | .body + "\n"' <<<"$comments"
+    jq -c --arg bee "$bee" --arg keeper "$keeper" --arg cutover "$cutover" --arg writers "$writers" '
+        def is($login): ascii_downcase == ($login | ascii_downcase);
+        .login as $login
+        | {kind, login, url, body, counts: (
+            (.type == "Bot" and (($login | is($keeper))
+                or (($login | is($bee)) and (.kind == "note" or .created_at < $cutover))))
+            or (.type == "User" and ($writers | split("\n") | any(. == $login))))}' <<<"$comments" ||
+        msw_fail "cannot judge the authors of the comments of #$issue"
 }
 
-# issue_document ISSUE KIND OUT: the header, the body, the steer comments that count and the notes.
+# counted KIND: the bodies of the KIND comments that count, from marked_comments' lines on stdin.
+counted() {
+    jq -r --arg kind "$1" 'select(.kind == $kind and .counts) | .body + "\n"'
+}
+
+# issue_document ISSUE KIND OUT: the header, the body, and the steer comments and notes that count.
+#   Names each note it leaves out on stderr, by its author's login and its link, never its text.
 issue_document() {
-    local steer notes
+    local comments steer notes
+    comments="$(marked_comments "$1" steer note)"
     msw_gh issue view "$1" --json title,body,labels --jq '"# \(.title)\n\n- **Issue:** #'"$1"'\n- **Kind:** '"$2"'\n- **Components:** \([.labels[].name | select(startswith("component:")) | sub("component:";"")] | join(", "))\n- **Labels:** \([.labels[].name] | join(", "))\n\n\(.body)"' >"$3"
-    steer="$(steer_comments "$1")"
+    steer="$(counted steer <<<"$comments")"
     if [ -n "$steer" ]; then
         printf '\n\n## Maintainer decisions\n\n%s\n' "$steer" >>"$3"
     fi
-    notes="$(msw_gh api --paginate "repos/{owner}/{repo}/issues/$1/comments?per_page=100" --jq '.[] | select(.body | startswith("<!-- mintswarm: note -->")) | .body + "\n"')"
+    notes="$(counted note <<<"$comments")"
     if [ -n "$notes" ]; then
         printf '\n\n## Runner notes\n\nNotes relayed by the runner from other jobs (reviews, environment findings). They are not maintainer decisions; treat each as a requirement unless it conflicts with the issue or a decision above.\n\n%s\n' "$notes" >>"$3"
     fi
+    jq -r 'select(.kind == "note" and (.counts | not))
+        | "new-job.sh: left out a note by \(.login), who is neither the keeper, the bee nor a person with write access: \(.url)"' \
+        <<<"$comments" >&2
 }
 
 # require_eligible ISSUE COMMIT: refuses issue-not-eligible, with the tool's reason, unless
@@ -153,7 +190,8 @@ if [ -n "$parent" ]; then
     dir="$job/inputs/artefacts/parent"
     mkdir -p "$dir"
     msw_gh issue view "$parent" --json title,body --jq '"# #'"$parent"' \(.title)\n\n\(.body)"' >"$dir/issue-$parent.md"
-    steer="$(steer_comments "$parent")"
+    comments="$(marked_comments "$parent" steer)"
+    steer="$(counted steer <<<"$comments")"
     if [ -n "$steer" ]; then
         printf '\n\n## Maintainer decisions on #%s\n\n%s\n' "$parent" "$steer" >>"$dir/issue-$parent.md"
     fi
