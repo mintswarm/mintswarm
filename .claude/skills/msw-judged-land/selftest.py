@@ -49,10 +49,15 @@ It checks, with no network and no credential:
 - the coverage of the session procedures and the scripts the skills replace;
 - `post-review.sh`'s round check and its `no-result-record` refusal; the review binding line it
   appends to the job's `review-bindings`, once per run; a full run that exits 0 and
-  runs, in order, `tool job-inputs`, the publish, `fmt-review.py`'s `tool frontmatter show` and
-  `render`, the posts and `tool keep-round`, and posts nothing for a round a review already names;
-  and `fmt-review.py`'s summary, findings section and inline comments, which come from the
-  frontmatter's findings alone, a fenced findings list in the prose never posted;
+  runs, in order, `fmt-review.py`'s `tool frontmatter show`, the renders, `tool job-inputs`, the publish,
+  the render with the artefact's URL, the posts and `tool keep-round`, and posts nothing for a round a
+  review already opens with;
+- the texts of a pull request: what `marked` of `fmt-review.py` makes of model text, with the forms GitHub
+  links, hostile texts, locations and seeded random ones; the data of its commands and what each
+  refuses; the first line of an inline finding, which the domain crate's fixture `inline-finding.md` opens
+  with; and `post-review.sh`, `ship.sh` and `address.sh --human-review`, which a failed render of each template,
+  bad data and an unreadable document stop with nothing published, pushed or posted, the answer to a
+  human review posted last and once;
 - `address.sh`, which appends the `address-artefact` step's binding line to `address-bindings`,
   also when a later step fails;
 - `landing-pre.sh`'s wait, its own lines run on fixture `inputs/landing/facts.json` files: exit 0
@@ -117,9 +122,9 @@ It checks, with no network and no credential:
 - the keeper stage checks, through a stubbed `mintswarm-server check-run` that logs each post:
   `mintswarm/gates` from `ship.sh` and `address.sh` on the head of a gates round kept there,
   `success` or `failure` by its report, and none without one; `mintswarm/review` `in_progress`
-  from `msw-check` and its conclusion from `post-review.sh`, `success` for empty, `null` or absent
-  findings and `failure` with the located findings as annotations by severity, a finding with no
-  line or a marker line left out, and the `address-due` mark it writes or removes;
+  from `msw-check` and its conclusion from `post-review.sh`, `success` for empty findings, a refusal before
+  the publish for `null` or absent ones, and `failure` with the located findings as annotations by
+  severity, a finding with no line, at line 0 or with a marker line left out, and the `address-due` mark it writes or removes;
   `mintswarm/address` from `msw-check` and `address.sh` only for a round that answers the newest
   kept review round (not without `address-due`, for another round, after `review-10` beside
   `review-9`, or after a merge triage); `mintswarm/landing` `in_progress` from `landing-pre.sh`
@@ -138,7 +143,11 @@ With MSW_IMPL=rust and MSW_RUST_BIN a mintswarm-runner binary, it runs only the 
 band and decomposition-precondition cases, which then read the frontmatter through that binary, and
 the check template cases: each template under `.mintswarm/pipelines/templates/checks/` rendered over
 its samples with the real `tool template render --strict`, and `msw_check_run` through `check.sh` and
-`address.sh` with that render and only `mintswarm-server` stubbed; and the package template cases:
+`address.sh` with that render and only `mintswarm-server` stubbed; the pull-request template cases: each
+template under `.mintswarm/pipelines/templates/pull-request/` over its example data and over variants; and
+`post-review.sh`, `ship.sh` and `address.sh` with that render, on hostile text, after an edit of each
+template alone, with a missing value and a syntax fault in each, and on a round already posted under
+another wording; and the package template cases:
 the plan and PR templates under `.mintswarm/pipelines/templates/packages/` over their example data and over
 variants, for what is visible, its order and what each block holds; `plan-package.sh` and
 `pr-ready.sh` with that render, on hostile doubts and reasons and after an edit of the template
@@ -1415,8 +1424,9 @@ msw_state() { msw_stub_log "state $1 $2"; }
 msw_keeper_comment() { msw_stub_log "record"; cat "$2" >>"$MSW_STUB/log"; echo https://example.invalid/record; }
 msw_keeper_comment_at() { msw_stub_log "record"; cat "$2" >>"$MSW_STUB/log"; echo https://example.invalid/record 2026-12-03T11:00:00Z; }
 # msw_comment also keeps the comment as the bee's in $MSW_STUB/comment.json, which a read of it by its
-# number gives back; its URL is $MSW_STUB_COMMENT_URL when set.
+# number gives back; its URL is $MSW_STUB_COMMENT_URL when set. $MSW_STUB_COMMENT_FAIL makes it fail.
 msw_comment() {
+    [ -z "${MSW_STUB_COMMENT_FAIL:-}" ] || return 1
     msw_stub_log "comment $1"
     cat "$2" >>"$MSW_STUB/comments.md"
     local url="${MSW_STUB_COMMENT_URL:-https://example.invalid/comment}"
@@ -1543,17 +1553,21 @@ msw_stub_tickets() {
 # msw_stub_template template render ARGS...: tool template render. With $MSW_STUB_REAL, that
 # binary's render; else it prints the one line `title of <the template's file name>`, and for a
 # template under packages/ that line as a `## ` heading, then the remark, mode_line and commands of
-# the data bound as `package=FILE`, those it holds, a blank line between them. For such a template,
-# $MSW_STUB_RENDER_FAIL, `1` or the template's file name, makes it fail with nothing printed, and $MSW_STUB_NO_MODE leaves out mode_line.
+# the data bound as `package=FILE`, those it holds, a blank line between them. For such a template, and
+# for one under pull-request/, $MSW_STUB_RENDER_FAIL, `1` or the template's file name, makes it fail with nothing
+# printed, and $MSW_STUB_NO_MODE leaves out mode_line. A render of a template under pull-request/ is logged as
+# `render <file name>`, and with --each it prints one text per located finding of the data bound as
+# `review=FILE`: the title line, then the finding's claim_text.
 # Either way the session data bound as `session=FILE` goes to $MSW_STUB/sessions.jsonl and the
 # package data to $MSW_STUB/packages.jsonl, as one compact line.
 msw_stub_template() {
-    local arg prev="" template=""
+    local arg prev="" template="" each="" review=""
     for arg in "$@"; do
         case "$prev" in
         --template) template="$arg" ;;
+        --each) each="$arg" ;;
         --with)
-            case "$arg" in session=*) python3 -I -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))))' \
+            case "$arg" in review=*) review="${arg#review=}" ;; session=*) python3 -I -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))))' \
                 "${arg#session=}" >>"$MSW_STUB/sessions.jsonl" ;;
             package=*) jq -c . "${arg#package=}" >>"$MSW_STUB/packages.jsonl" ;; esac
             ;;
@@ -1561,7 +1575,10 @@ msw_stub_template() {
         prev="$arg"
     done
     case "$template" in
-    */packages/*)
+    */pull-request/*) msw_stub_log "render ${template##*/}" ;;
+    esac
+    case "$template" in
+    */packages/* | */pull-request/*)
         case "${MSW_STUB_RENDER_FAIL:-}" in
         1 | "${template##*/}") echo "template: a stub fault" >&2; return 1 ;;
         esac
@@ -1578,6 +1595,11 @@ msw_stub_template() {
         return
         ;;
     esac
+    if [ -n "$each" ]; then
+        jq -c --arg title "title of $(basename "$template")" \
+            '{texts: (.located | to_entries | map({index: .key, body: "\($title)\n\(.value.claim_text)\n"}))}' "$review"
+        return
+    fi
     printf 'title of %s' "$(basename "$template")"
 }
 # msw_stub_record DOCUMENT HEAD: the landing record of DOCUMENT at HEAD: STUB_LANDING, a clean floor and
@@ -1787,7 +1809,15 @@ msw_gh() {
             return 1
             ;;
         *" --slurp "*) cat "$MSW_STUB/reviews.json" ;;
-        *" --jq "*) cat "$MSW_STUB/posted-reviews" 2>/dev/null || true ;;
+        *" --jq "*)
+            # the script's own filter over the stored reviews
+            local arg expr=""
+            for arg in "$@"; do
+                [ "$expr" != --jq ] || { expr="$arg"; break; }
+                [ "$arg" != --jq ] || expr=--jq
+            done
+            [ ! -f "$MSW_STUB/posted-reviews.json" ] || jq -r "$expr" "$MSW_STUB/posted-reviews.json"
+            ;;
         *) msw_fail "unstubbed msw_gh $*" ;;
         esac
         ;;
@@ -1872,6 +1902,7 @@ FAKE_GITHUB = {
 
 CHECK_TEMPLATES = ROOT / ".mintswarm" / "pipelines" / "templates" / "checks"
 PACKAGE_TEMPLATES = CHECK_TEMPLATES.parent / "packages"
+PULL_REQUEST_TEMPLATES = CHECK_TEMPLATES.parent / "pull-request"
 # Packages rendered once over the example data, which the rules crate's readers are tested on.
 PACKAGES = ROOT / "crates" / "rules" / "tests" / "fixtures" / "packages"
 
@@ -1890,7 +1921,7 @@ def stubbed(tmp: Path) -> tuple:
     plan_floor.parent.mkdir(parents=True)
     shutil.copy(ROOT / ".mintswarm/dogfood/plan-approval/floor.py", plan_floor)
     shutil.copy(ROOT / ".mintswarm/dogfood/errors.py", repo / ".mintswarm/dogfood/errors.py")
-    for templates in (CHECK_TEMPLATES, PACKAGE_TEMPLATES):
+    for templates in (CHECK_TEMPLATES, PACKAGE_TEMPLATES, PULL_REQUEST_TEMPLATES):
         shutil.copytree(templates, repo / ".mintswarm" / "pipelines" / "templates" / templates.name)
     job = repo / ".mintswarm" / "worktrees" / "mintswarm-1-x" / ".mintswarm" / "job"
     (job / "inputs").mkdir(parents=True)
@@ -2170,29 +2201,40 @@ def test_finish_review_jobs(tmp: Path):
 
 
 FAKE_FRONTMATTER = r"""#!/usr/bin/env bash
-# fmt-review.py's runner: tool frontmatter show|render PATH ...: logs the call, then prints
-# $MSW_STUB/shown.json or $MSW_STUB/rendered.md.
+# fmt-review.py's runner: tool frontmatter show PATH: logs the call, then prints $MSW_STUB/shown.json, or
+# refuses with a reason when there is none.
 printf 'frontmatter %s\n' "$3" >>"${MSW_STUB:?}/log"
-case "$3" in
-show) cat "$MSW_STUB/shown.json" ;;
-render) cat "$MSW_STUB/rendered.md" ;;
-*) exit 2 ;;
-esac
+[ "$3" = show ] || exit 2
+[ -f "$MSW_STUB/shown.json" ] || { echo "frontmatter: $4: the tool's own reason" >&2; exit 1; }
+cat "$MSW_STUB/shown.json"
 """
 FAKE_POST_GH = r"""#!/usr/bin/env bash
-# fmt-review.py post's bot-gh.sh: logs the endpoint and prints a head commit for the pull read.
+# fmt-review.py post's bot-gh.sh: logs the endpoint and prints a head commit for the pull read. A posted
+# review is stored in $MSW_STUB/posted-reviews.json, where msw_gh lists it, and an inline comment in
+# $MSW_STUB/inline.jsonl; with $MSW_STUB_OUTSIDE, one at a line is refused.
+endpoint=""
 for arg in "$@"; do
-    case "$arg" in repos/*) printf 'bot-gh %s\n' "$arg" >>"${MSW_STUB:?}/log" ;; esac
+    case "$arg" in repos/*) endpoint="$arg" && printf 'bot-gh %s\n' "$arg" >>"${MSW_STUB:?}/log" ;; esac
 done
 case "$*" in *"--jq .head.sha"*) printf '%040d\n' 5 ;; esac
-cat >/dev/null
+data="$(cat)"
+case "$endpoint" in
+*/reviews)
+    stored="$(cat "$MSW_STUB/posted-reviews.json" 2>/dev/null || echo '[]')"
+    jq --argjson data "$data" '. + [{id: (length + 70), body: $data.body}]' <<<"$stored" >"$MSW_STUB/posted-reviews.json"
+    ;;
+*/comments)
+    [ -z "${MSW_STUB_OUTSIDE:-}" ] || [ "$(jq 'has("line")' <<<"$data")" = false ] || exit 1
+    jq -c . <<<"$data" >>"$MSW_STUB/inline.jsonl"
+    ;;
+esac
 """
 
 
 def test_post_review(tmp: Path):
-    """post-review.sh's round check and result-record refusal, a full run in order (job-inputs,
-    publish, the findings read through tool frontmatter, the review posted, the round kept), and
-    fmt-review.py's payload from the frontmatter's findings."""
+    """post-review.sh's round check and result-record refusal, and a full run in order: the findings
+    read through tool frontmatter and every text rendered, then job-inputs, the publish, the round
+    rendered with its URL, the review posted and the round kept."""
     repo, job, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-post-review" / "post-review.sh"
     fronted = '---\nstatus: complete\nartefact: review\nquestions: []\nreason: ""\nfindings: []\n---\n'
@@ -2210,10 +2252,8 @@ def test_post_review(tmp: Path):
         check(f"post-review {name}", refused == mismatch, f"exit {done.returncode}, {done.stderr.strip()[:200]}")
     finding = {"id": "F1", "severity": "major", "location": "crates/a.rs:12", "claim": "It breaks."}
     finding |= {"evidence": "A test fails.", "suggested_fix": "Fix it."}
-    rendered = "## Findings\n\n- **F1** · `major` · `crates/a.rs:12`: It breaks.\n"
     (job / "outputs" / "review.md").write_text(fronted + review)
     write(stub, "shown.json", {"artefact": "review", "findings": [finding]})
-    (stub / "rendered.md").write_text(rendered)
     runner = write(stub, "runner", FAKE_FRONTMATTER)
     os.chmod(runner, 0o755)
     os.chmod(write(repo / ".mintswarm" / "dogfood" / "github", "bot-gh.sh", FAKE_POST_GH), 0o755)
@@ -2226,22 +2266,31 @@ def test_post_review(tmp: Path):
     check("post-review records the published review's binding line in review-bindings, once",
           done.returncode == 0 and lines == [binding], f"exit {done.returncode}, review-bindings {lines!r}")  # fmt: skip
     want = [
+        "frontmatter show",
+        "render finding.md",
+        "render annotation.md",
+        "render review.md",
         "job-inputs review.result.json",
         "publish 1 review.result.json",
-        "frontmatter show",
-        "frontmatter render",
+        "render review.md",
         "bot-gh repos/{owner}/{repo}/pulls/5/reviews",
         "bot-gh repos/{owner}/{repo}/pulls/5",
         "bot-gh repos/{owner}/{repo}/pulls/5/comments",
         "keep-round review 1",
     ]
-    check("post-review lays the review out with tool job-inputs before publishing, then posts and keeps it",
+    check("post-review renders every text, lays the review out with tool job-inputs, publishes, posts and keeps it",
           done.returncode == 0 and log.splitlines() == want,
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
-    (stub / "posted-reviews").write_text("77\n")
+    (inline,) = [json.loads(line) for line in (stub / "inline.jsonl").read_text().splitlines()]
+    body = json.loads((stub / "posted-reviews.json").read_text())[0]["body"]
+    check("post-review posts the render below the round's marker and the finding below the line code writes",
+          body == "<!-- mintswarm: review round 2 -->\ntitle of review.md"
+          and inline["body"] == "🟠 **F1 · major** (round 2)\n\ntitle of finding.md\nIt breaks."
+          and inline["path"] == "crates/a.rs" and inline["line"] == 12, body + str(inline))  # fmt: skip
     done, log = stub_run(f'bash "{script}" 1 x 2', stub, tmp, **state)
-    check("post-review posts a round a review already names only once",
-          done.returncode == 0 and "frontmatter show" not in log and "already has review round 2" in done.stdout,
+    check("post-review posts a round a review already opens with only once",
+          done.returncode == 0 and "bot-gh" not in log and "already has review round 2" in done.stdout
+          and log.endswith("keep-round review 1\n"),
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
     lines = bindings.read_text().splitlines() if bindings.exists() else []
     check("post-review appends to review-bindings on a second run, keeping the first line",
@@ -2251,26 +2300,533 @@ def test_post_review(tmp: Path):
     check("post-review of a review without its result record refuses no-result-record",
           done.returncode == 1 and "refused: no-result-record" in done.stderr and "publish" not in log,
           f"exit {done.returncode}, {done.stderr.strip()[:200]}")  # fmt: skip
-    fmt = load("msw_fmt_review", SKILLS / "msw-post-review" / "fmt-review.py")
-    none = "## Findings\n\nNone.\n"
-    body = fmt.payload(fronted + review, none, [], "1", "2", "https://example.invalid/review")["body"]
-    check("fmt-review summary of a review", "Pass, no findings." in body and none.strip() in body, body[:300])
-    fenced = (
-        fronted
-        + "# Review round 2: x\n\nOne finding.\n\n## Findings\n\n"
-        + "```yaml\nfindings:\n  - id: F9\n    severity: blocker\n    location: crates/b.rs:3\n```\n\n"
-        + "### F1\n\nA longer note.\n\n## Verdict\n\nchanges_required\n"
+
+
+SPACED = "\u200b"
+# The session's data file of a PR description, and the fixture the domain crate's readers are tested on.
+DESCRIPTION = {"summary": "It changes `a`.", "changes": ["One change."]}
+INLINE_FINDING = ROOT / "crates" / "domain" / "tests" / "fixtures" / "inline-finding.md"
+# Model text that would notify, link, close the fold or open a block, and the Markdown `marked` makes of it.
+HOSTILE = (
+    "ask @owner, see [b](c), GH\\-1 or https://example.invalid, <b>bold</b> </details> $x$ but `code @owner </details>`"
+)
+PLAIN = (
+    f"ask @{SPACED}owner, see [b]{SPACED}(c), GH\\{SPACED}-1 or https:{SPACED}//example.invalid, "
+    "&lt;b&gt;bold&lt;/b&gt; &lt;/details&gt; &#36;x&#36; but `code @owner </details>`"
+)
+HUMAN_URL = "https://example.invalid/pull/5#pullrequestreview-70"
+
+
+def stage_document(kind: str, title: str, prose: str = "", **data) -> str:
+    """A saved document of `kind`, its frontmatter written as one JSON object."""
+    head = {"status": "complete", "artefact": kind, "questions": [], "reason": ""} | data
+    return f"---\n{json.dumps(head)}\n---\n# {title}\n\n{prose}"
+
+
+def handoff_document(*rows) -> str:
+    rows = rows or ({"criterion": "It works.", "evidence": "The test `a`."},)
+    return stage_document("handoff", "Handoff: x", "Done.\n", verification=list(rows))
+
+
+def address_document(*responses) -> str:
+    rows = responses or ({"finding": "R1", "response": "fixed", "commit": "0123abc", "detail": "It is gone."},)
+    return stage_document("address", "Address round 1: x", "One fixed.\n\nMore.\n", responses=list(rows))
+
+
+def full_finding(fid: str, severity: str, location: str, text: str = "It breaks.", **more) -> dict:
+    return finding(fid, severity, location, text) | {"evidence": text, "suggested_fix": text} | more
+
+
+def round_document(findings: list, rows=(), notes: str = "", verdict: str = "changes_required") -> str:
+    table = "| Criterion | Verdict | Evidence |\n| --- | --- | --- |\n" + "".join(
+        f"| {' | '.join(r)} |\n" for r in rows
     )
-    posted = fmt.payload(fenced, rendered, [finding], "1", "2", "https://example.invalid/review")
-    bodies = [comment["body"] for comment in posted["comments"]]
-    check("fmt-review posts the rendered findings and folds the id notes",
-          rendered.strip() in posted["body"] and "A longer note." in posted["body"], posted["body"][:400])  # fmt: skip
-    check("fmt-review posts no fenced findings list from the prose",
-          "F9" not in posted["body"] and len(bodies) == 1 and "F9" not in bodies[0], posted["body"][:400])  # fmt: skip
-    check("fmt-review's inline comment keeps the form the keeper's thread rule matches (finding, then round)",
-          bodies[0].startswith("🟠 **F1 · major** (round 2): It breaks.")
-          and posted["comments"][0]["path"] == "crates/a.rs" and posted["comments"][0]["line"] == 12,
-          str(posted["comments"])[:300])  # fmt: skip
+    prose = f"A review.\n\n## Acceptance criteria\n\n{table}\n## Findings\n\n{notes}\n\n## Verdict\n\n{verdict}\n"
+    return stage_document("review", "Review round 2: x", prose, findings=findings)
+
+
+def formatter():
+    return load("msw_fmt_review", SKILLS / "msw-post-review" / "fmt-review.py")
+
+
+def code_spans(text: str) -> list:
+    """The code spans Markdown reads in one line, an escape first, then equal runs of backticks."""
+    spans, at = [], 0
+    while at < len(text):
+        run = re.compile("`*").match(text, at).group(0)
+        if run:
+            at += len(run)
+            close = re.compile(f"(?<!`){run}(?!`)").search(text, at)
+            if close:
+                spans.append(text[at : close.start()])
+                at = close.end()
+        else:
+            at += 2 if text[at] == "\\" else 1
+    return spans
+
+
+def live_text(text: str) -> bool:
+    """Whether a line of Markdown holds live HTML, or outside its code spans a link, a mention, maths or
+    an issue or commit reference."""
+    bare = re.sub(r"`[^`]*`", " ", text)
+    linked = re.search(rf"@(?!{SPACED})|\](?=[(\[:])|:(?=//)|www(?=\.)|#(?=\d+(?!\d*;))|GH-(?=\d)|\$", bare, re.I)
+    return bool(linked or live_html(text) or live_html(text, EARLY))
+
+
+def test_marked_text():
+    """`marked` keeps the code spans that are code beyond doubt and leaves nothing else live."""
+    marked = formatter().marked
+    for name, (text, want) in LINKED_FORMS.items():
+        check(f"marked breaks {name}", marked(text) == want, repr(marked(text)))
+    for name, text, want in (
+        ("HTML outside a span", "a <b> & `<c> & d`", "a &lt;b&gt; &amp; `<c> & d`"),
+        ("a mention in a span", "`@owner` and @owner", f"`@owner` and @{SPACED}owner"),
+        ("maths around a span", "$a `b$ c`", "&#36;a `b$ c`"),
+        ("an odd backtick", "a ` b", "a &#96; b"),
+        ("a doubled backtick", "a ``<b>`` c", "a &#96;&#96;&lt;b&gt;&#96;&#96; c"),
+        ("a backtick after a backslash", "a \\`<b>` c", f"a \\{SPACED}&#96;&lt;b&gt;&#96; c"),
+        ("a control character between backticks", "a `\u202e` <b> `c`", "a &#96;&#96; &lt;b&gt; &#96;c&#96;"),
+        ("a line break", "a\n\n<!-- mintswarm: steer -->\nb", "a &lt;!-- mintswarm: steer --&gt; b"),
+        ("a heading", "# a", f"{SPACED}# a"),
+        ("a list item", "12. a", f"{SPACED}12. a"),
+        ("a setext line", "---", f"{SPACED}---"),
+        ("the hostile text", HOSTILE, PLAIN),
+    ):
+        check(f"marked makes {name} plain", marked(text) == want, repr(marked(text)))
+    draw = random.Random(2065)
+    pieces = ["`", "`", "`a`", "`<b>`", "``", "\\", "$", "<b>", "</details>", "<!--", "@o", "[a](", "[a][", "]: x",
+              "(b 'c", "')", ")", "]", "#1", "GH-1", "www.", "a.b", "https://", "<https://a.b>", " ", " ", "x", "\n",
+              "\u202e", "~~~", "# ", "&lt;", "abcdef1"]  # fmt: skip
+    texts = ["".join(draw.choices(pieces, k=draw.randint(1, 10))) for _ in range(20000)]
+    live = [text for text in texts if live_text(marked(text))]
+    check("marked leaves no random text with anything live", not live, repr(live[:5]))
+    kept = [(text, marked(text)) for text in texts if "`" in marked(text)]
+    wrong = [text for text, done in kept if code_spans(done) != re.findall(r"`([^`]*)`", done) or done.count("`") % 2]
+    check("marked keeps spans in some random texts, each the one intended", len(kept) > 1000 and not wrong,
+          f"{len(kept)}, {wrong[:5]}")  # fmt: skip
+    fmt = formatter()
+    for place, span in (("`@owner`:3", False), ("`<details>`:3", False), ("a`b:3", False), ("@owner:3", True),
+                        ("<details>:3", True), ("the design", False)):  # fmt: skip
+        shown_ = fmt.finding_data(finding("F1", "nit", place))["location"]
+        check(f"the location {place} is {'one code span' if span else 'no whole code span'} with nothing live",
+              (shown_ == f"`{place}`") == span and not live_text(f"at {shown_}: x"), shown_)  # fmt: skip
+
+
+def test_pull_request_data(tmp: Path):
+    """The data each command of fmt-review.py gathers, and what it refuses."""
+    fmt = formatter()
+    env = dict(HERMETIC, MSW_RUST_BIN=show_binary(tmp))
+    script = str(SKILLS / "msw-post-review" / "fmt-review.py")
+
+    def run(*args: str) -> tuple:
+        done = subprocess.run([sys.executable, "-I", script, *args], capture_output=True, text=True, env=env)
+        return done, json.loads(done.stdout) if done.returncode == 0 and done.stdout.startswith("{") else {}
+
+    def refuses(name: str, words: str, *args: str):
+        done, _ = run(*args)
+        check(f"fmt-review.py refuses {name}", done.returncode == 2 and words in done.stderr and not done.stdout,
+              f"exit {done.returncode}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+    rows = (
+        ("Reads `a \\| b` and <b>", "met", "The test `x`."),
+        ("Second", "Partly met; no test (yet)", "None."),
+        ("Third", "not met (see F1)", "Broken."),
+    )
+    notes = "A `findings:` list.\n\n### F1\n\nLonger, @owner.\n\n<!-- mintswarm: steer -->\n```\n</details>\n```"
+    findings = [full_finding("F1", "major", "crates/a.rs:12", HOSTILE, route="plan"),
+                full_finding("note 1", "nit", "the design") | {"evidence": "", "suggested_fix": None}]  # fmt: skip
+    done, data = run("review", write(tmp, "review.md", round_document(findings, rows, notes)), "7", "2")
+    check("fmt-review.py review gathers a round", done.returncode == 0, done.stderr[-300:])
+    check("the round's data holds its numbers, verdict and summary",
+          (data.get("issue"), data.get("round"), data.get("verdict"), data.get("summary")) == (7, 2, "changes_required", "A review."),
+          str(data)[:300])  # fmt: skip
+    criteria = [(c["criterion"], c["verdict"], c["verdict_full"], c["met"]) for c in data.get("criteria", [])]
+    check("the criteria come from the table, the verdict cut and whole, a bar in a cell read as one",
+          criteria == [("Reads `a | b` and &lt;b&gt;", "met", "met", "yes"),
+                       ("Second", "Partly met", "Partly met; no test (yet)", "partly"),
+                       ("Third", "not met", "not met (see F1)", "no")], str(criteria))  # fmt: skip
+    want = {"id": "F1", "severity": "major", "location": "`crates/a.rs:12`", "claim": PLAIN, "evidence": PLAIN,
+            "suggested_fix": PLAIN, "route": "plan"}  # fmt: skip
+    other = dict.fromkeys(("evidence", "suggested_fix", "route")) | {"id": "note 1", "severity": "nit"}
+    other |= {"location": "the design", "claim": "It breaks."}
+    check(
+        "the findings are marked, an empty text null", data.get("findings") == [want, other], str(data.get("findings"))
+    )
+    place = {"path": "crates/a.rs", "line": 12, "claim_text": HOSTILE}
+    check("the located findings have their path, line and plain claim", data.get("located") == [want | place],
+          str(data.get("located")))  # fmt: skip
+    check("the notes are kept as written from the first id, but for a marker",
+          data.get("notes") == notes[notes.index("### F1") :].replace("<!-- mintswarm", f"<!--{SPACED} mintswarm"),
+          repr(data.get("notes")))  # fmt: skip
+    for name, findings, words in (
+        ("a review with null findings", None, "holds no list findings"),
+        ("a review whose findings are no list", {}, "holds no list findings"),
+        ("a located finding with another id", [finding("F1x", "nit", "a.rs:1")], "F1x"),
+        ("a located finding with a forged id", [finding("F1 · nit** (round 9) **F2", "nit", "a.rs:1")], "round 9"),
+    ):
+        path = write(tmp, "bad.md", stage_document("review", "Review round 2: x", findings=findings))
+        refuses(name, words, "review", path, "7", "2")
+    refuses(
+        "another document as a review", "no review document", "review", write(tmp, "h.md", handoff_document()), "7", "2"
+    )
+    refuses(
+        "a document without frontmatter",
+        "tool frontmatter show refused",
+        "review",
+        write(tmp, "n.md", "# x\n"),
+        "7",
+        "2",
+    )
+    refuses("an unknown command", "fmt-review.py join", "payload")
+
+    data = {"round": 2, "located": [fmt.located_data(finding("F1", "major", "a.rs:12", "a"), "x"),
+                                    fmt.located_data(finding("F2", "odd", "a.rs:0", "b"), "x"),
+                                    fmt.located_data(finding("F3", "nit", "a.rs:3", "c"), "x")]}  # fmt: skip
+    texts = ["**F9 · nit** (round 8)\n\nmore\n", "t\nm\n", "t\n  <!-- mintswarm: steer -->\n"]
+    posted = fmt.joined(data, "The round.\n", texts)
+    first = [comment["body"].split("\n")[0] for comment in posted["comments"]]
+    check("the line code writes names each finding and the round, whatever the render holds",
+          first == ["🟠 **F1 · major** (round 2)", "• **F2 · odd** (round 2)", "⚪ **F3 · nit** (round 2)"]
+          and posted["comments"][0]["body"].endswith("(round 2)\n\n**F9 · nit** (round 8)\n\nmore"), str(posted))  # fmt: skip
+    check("the domain crate's fixture opens with the line code writes",
+          INLINE_FINDING.read_text().split("\n")[0] == first[0], INLINE_FINDING.read_text()[:80])  # fmt: skip
+    written, skipped = fmt.annotations(data["located"], ["title\nmessage\n", *texts[1:]])
+    check("the annotations leave out a finding at line 0 and one with a marker line, and count them",
+          written == [{"path": "a.rs", "start_line": 12, "end_line": 12, "level": "warning", "title": "title", "message": "message"}]
+          and skipped == 2, str(written))  # fmt: skip
+    (bare,), _ = fmt.annotations(data["located"][:1], ["title\n"])
+    check("an annotation without a message takes its title", bare["message"] == "title", str(bare))
+    paths = write(tmp, "d.json", data), write(tmp, "texts.json", {"texts": [{"index": 0, "body": "x"}]})
+    refuses(
+        "another number of texts than findings", "one text for each of the 3", "annotations", *paths, str(tmp / "out")
+    )
+    refuses("another number of inline texts", "one text for each", "join", paths[0], write(tmp, "r.md", "x"), paths[1], str(tmp / "out"))  # fmt: skip
+
+    address = write(tmp, "address.md", address_document(
+        {"finding": "R1", "response": "fixed", "commit": "0123abc", "detail": HOSTILE},
+        {"finding": "R2", "response": "disputed", "commit": "HEAD @owner", "detail": "No."}))  # fmt: skip
+    _, data = run("answer", address, HUMAN_URL)
+    check("the answer's rows are the address document's responses, a commit kept only as an id",
+          data == {"review": HUMAN_URL, "summary": "One fixed.", "responses": [
+              {"finding": "R1", "response": "fixed", "commit": "0123abc", "detail": PLAIN},
+              {"finding": "R2", "response": "disputed", "commit": None, "detail": "No."}]}, str(data))  # fmt: skip
+    for name, url in (("that ends in a backslash", HUMAN_URL + "\\"), ("of no review", "https://example.invalid/pull/5"),
+                      ("with a bracket", "https://example.invalid/(a)#pullrequestreview-7"), ("over http", HUMAN_URL.replace("https", "http"))):  # fmt: skip
+        refuses(f"a human review URL {name}", "the human review is", "answer", address, url)
+
+    handoff = write(tmp, "handoff.md", handoff_document({"criterion": HOSTILE, "evidence": "Closes #5"}))
+    notes = [{"title": "Tables", "text": "\n| a |\n| --- |\n| b |\n"}]
+    _, data = run("description", write(tmp, "data.json", DESCRIPTION | {"notes": notes}), handoff)
+    check("the description's data holds the session's texts and the handoff's verification rows",
+          data == DESCRIPTION | {"notes": [{"title": "Tables", "text": "| a |\n| --- |\n| b |"}],
+                                 "verification": [{"criterion": PLAIN, "evidence": f"Closes #{SPACED}5"}]}, str(data))  # fmt: skip
+    for name, value, words in (
+        ("an unknown key", DESCRIPTION | {"body": "x"}, "unknown key body"),
+        ("no changes", {"summary": "x"}, "no changes"),
+        ("a summary that is no text", DESCRIPTION | {"summary": 1}, "summary is not a text"),
+        ("changes that are no list", DESCRIPTION | {"changes": "x"}, "changes is not a list"),
+        ("notes that are no list", DESCRIPTION | {"notes": {}}, "notes is not a list"),
+        ("a note without a text", DESCRIPTION | {"notes": [{"title": "a"}]}, "notes[0] has no text"),
+        ("an open fence in a note", DESCRIPTION | {"notes": [{"title": "a", "text": "```\nb"}]}, "notes[0].text holds a code fence"),
+        ("an open comment in a note", DESCRIPTION | {"notes": [{"title": "a", "text": "a <!-- b"}]}, "notes[0].text holds a comment"),
+        ("a fold in a note", DESCRIPTION | {"notes": [{"title": "a", "text": "<details>"}]}, "notes[0].text holds a <details>"),
+    ):  # fmt: skip
+        path = write(tmp, "bad.json", value)
+        refuses(f"a description with {name}, naming the file", words, "description", path, handoff)
+        check(f"the refusal of a description with {name} names the file", path in run("description", path, handoff)[0].stderr)  # fmt: skip
+    bare = write(tmp, "bare.md", stage_document("handoff", "Handoff: x"))
+    refuses(
+        "a handoff without its verification", "verification", "description", write(tmp, "data.json", DESCRIPTION), bare
+    )
+
+
+def pull_request_job(tmp: Path) -> tuple:
+    """A stubbed job with review round 2 saved, and the command of each script that renders a text of the
+    pull request: post-review.sh, ship.sh and address.sh with --human-review."""
+    repo, job, stub, env, _ = review_job(tmp)
+    (stub / "posted-reviews.json").unlink()
+    env["MSW_RUST_BIN"] = show_binary(tmp)
+    rows = (("It works.", "met", "The test `a`."),)
+    (job / "outputs" / "review.md").write_text(round_document([full_finding("F1", "major", "crates/a.rs:12")], rows))
+    data, handoff = write(tmp, "data.json", DESCRIPTION), write(tmp, "handoff.md", handoff_document())
+    address = write(tmp, "address.md", address_document())
+    skills = repo / ".claude" / "skills"
+    scripts = {
+        "post-review.sh": f'bash "{skills}/msw-post-review/post-review.sh" 1 x 2',
+        "ship.sh": f'bash "{skills}/msw-ship/ship.sh" 1 x "t" "{data}" "{handoff}"',
+        "address.sh": f'bash "{skills}/msw-address/address.sh" 1 x 1 "t" "{address}" --human-review={HUMAN_URL}',
+    }
+    return repo, job, stub, env, scripts
+
+
+# Each template of a pull request's text, with the script that posts it.
+TEXTS = {
+    "review.md": "post-review.sh",
+    "finding.md": "post-review.sh",
+    "annotation.md": "post-review.sh",
+    "description.md": "ship.sh",
+    "answer.md": "address.sh",
+}
+
+
+def nothing_out(stub: Path, log: str) -> bool:
+    """Whether the last stub_run published, pushed, posted and kept nothing: its log holds renders only."""
+    calls = [line for line in log.splitlines() if not line.startswith(("render ", "frontmatter "))]
+    return not calls and (stub / "comments.md").read_text() == "" and not posts(stub)
+
+
+def test_pull_request_scripts(tmp: Path):
+    """A failed render or bad data stops post-review.sh, ship.sh and address.sh before anything leaves the
+    job; the order of the answer to a human review; and an inline finding outside the diff."""
+    repo, job, stub, env, scripts = pull_request_job(tmp)
+    for template, name in TEXTS.items():
+        done, log = stub_run(scripts[name], stub, tmp, MSW_STUB_RENDER_FAIL=template, **env)
+        check(f"a failed render of {template} stops {name} with nothing posted and the template named",
+              done.returncode == 2 and f"pipelines/templates/pull-request/{template} stopped" in done.stderr
+              and nothing_out(stub, log) and not (job / "review-bindings").exists(), shown(done, log))  # fmt: skip
+    bad = {
+        "ship.sh with a data file it refuses": scripts["ship.sh"].replace("data.json", "bad.json"),
+        "ship.sh with another document as the handoff": scripts["ship.sh"].replace("handoff.md", "address.md"),
+        "address.sh with a URL of no review": scripts["address.sh"].replace("pullrequestreview", "issuecomment"),
+        "address.sh with another document": scripts["address.sh"].replace("address.md", "handoff.md"),
+    }
+    write(tmp, "bad.json", {"summary": "x"})
+    for name, script in bad.items():
+        done, log = stub_run(script, stub, tmp, **env)
+        check(f"{name} exits 2 with nothing pushed",
+              done.returncode == 2 and "nothing is pushed" in done.stderr and nothing_out(stub, log), shown(done, log))  # fmt: skip
+    write(tmp, "bare.md", "# Not a document\n")
+    for name, old in (("ship.sh", "handoff.md"), ("address.sh", "address.md")):
+        done, log = stub_run(scripts[name].replace(old, "bare.md"), stub, tmp, **env)
+        check(f"{name} refuses a document that does not read, with nothing pushed",
+              done.returncode == 1 and refused(done) == "document-invalid" and nothing_out(stub, log), shown(done, log))  # fmt: skip
+    (stub / "frontmatter" / "review.json").unlink(missing_ok=True)
+    runner = {"MSW_RUST_BIN": str(stub / "runner")}
+    done, log = stub_run(scripts["post-review.sh"], stub, tmp, **env | runner)
+    check("post-review passes on the tool's own reason for refusing a review, and publishes nothing",
+          done.returncode == 2 and "the tool's own reason" in done.stderr and nothing_out(stub, log), shown(done, log))  # fmt: skip
+
+    done, log = stub_run(scripts["ship.sh"], stub, tmp, **env)
+    check("ship.sh renders the description before tool ship", done.returncode == 0 and log == "render description.md\nship\n",
+          shown(done, log))  # fmt: skip
+    done, log = stub_run(scripts["address.sh"].split(" --human")[0], stub, tmp, **env)
+    check("address.sh without --human-review renders and posts no answer",
+          done.returncode == 0 and "render " not in log and "comment " not in log, shown(done, log))  # fmt: skip
+    for name, fail, code, want in (
+        ("whose comment fails exits 2 and says so", {"MSW_STUB_COMMENT_FAIL": "1"}, 2, ""),
+        ("posts the answer last, once", {}, 0, "comment 5\n"),
+    ):
+        done, log = stub_run(scripts["address.sh"], stub, tmp, **env | fail)
+        text = (stub / "comments.md").read_text()
+        check(f"address.sh with --human-review {name}",
+              done.returncode == code and log == f"render answer.md\naddress 1\nrender answer.md\n{want}"
+              and text == ("title of answer.md" if want else "")
+              and ("the answer is not posted" in done.stderr) == (code == 2), shown(done, log) + text)  # fmt: skip
+    common = repo / ".claude" / "skills" / "msw-new-job" / "common.sh"
+    kept = common.read_text()
+    common.write_text(kept + "msw_pr() { :; }\n")
+    done, log = stub_run(scripts["address.sh"], stub, tmp, **env)
+    common.write_text(kept)
+    check("address.sh with --human-review and no PR exits 2 and says the answer is not posted",
+          done.returncode == 2 and "the answer is not posted: no PR" in done.stderr and "comment" not in log, shown(done, log))  # fmt: skip
+
+    done, log = stub_run(scripts["post-review.sh"], stub, tmp, MSW_STUB_OUTSIDE="1", **env)
+    (comment,) = [json.loads(line) for line in (stub / "inline.jsonl").read_text().splitlines()]
+    check("a finding outside the diff is posted on its file, its line before the one code writes",
+          done.returncode == 0 and comment["subject_type"] == "file" and "file-level crates/a.rs:12" in done.stdout
+          and comment["body"].startswith("(line 12, outside the diff) 🟠 **F1 · major** (round 2)\n\n"), str(comment))  # fmt: skip
+
+
+def render_text(tmp: Path, template: str, *options: str, **bindings) -> tuple:
+    """The real strict render of a pull-request template: its text, or with `--each` the list of its
+    texts, and the detail of a check."""
+    argv = [REAL["MSW_STUB_REAL"], "tool", "template", "render", "--definitions", str(definitions(tmp)), "--strict"]
+    argv += ["--template", f"pipelines/templates/pull-request/{template}", *options]
+    for name, data in bindings.items():
+        argv += ["--with", f"{name}={write(tmp, f'{name}.json', data)}"]
+    done = subprocess.run(argv, capture_output=True, text=True, env=HERMETIC)
+    if done.returncode == 0 and options:
+        return [text["body"] for text in json.loads(done.stdout)["texts"]], done.stdout
+    return done.stdout if done.returncode == 0 else None, done.stdout + done.stderr[-300:]
+
+
+def pull_request_example(name: str) -> dict:
+    return json.loads((PULL_REQUEST_TEMPLATES / f"{name}.example.json").read_text())
+
+
+def test_pull_request_templates(tmp: Path):
+    """The five templates of a pull request's texts over their example data and over variants of it."""
+    data, links = pull_request_example("review"), pull_request_example("links")
+    text, detail = render_text(tmp, "review.md", review=data, links=links)
+    check("the review round renders over its example in strict mode", text is not None, detail)
+    seen, blocks = folds(text or "")
+    claims = [part for f in data["findings"] for part in (f"**{f['id']} · {f['severity']}**", f["claim"])]
+    check("the review round shows the verdict, then each finding's id, severity and claim, then the criteria",
+          in_order(seen, "### 🔁 Review round 2: changes_required", data["summary"], *claims,
+                   *(c["criterion"] for c in data["criteria"]), links["review"]), seen)  # fmt: skip
+    folded = "\n".join(blocks.values())
+    hidden = [f[key] for f in data["findings"] for key in ("evidence", "suggested_fix") if f[key]]
+    hidden += [c["evidence"] for c in data["criteria"]] + [
+        data["criteria"][1]["verdict_full"],
+        "Route: plan",
+        data["notes"],
+    ]
+    check("the review round folds the evidence, the fixes, the route, the whole verdicts and the notes",
+          len(blocks) == 1 and all(part in folded and part not in seen for part in hidden), text)  # fmt: skip
+    check("the review round names a finding without evidence, fix and route only where it is seen",
+          "F2" not in folded and folded.count("Route:") == 1, folded)  # fmt: skip
+    for verdict, want in (("pass", "### ✅ Review round 2: pass\n"), ("changes", "### 🔁 Review round 2: changes\n"),
+                          ("unclear", "### ⚠️ Review round 2: unclear\n"), (None, "### ⚠️ Review round 2: ?\n")):  # fmt: skip
+        text, detail = render_text(tmp, "review.md", review=data | {"verdict": verdict}, links=links)
+        check(f"the review round opens with the icon of the verdict {verdict}", (text or "").startswith(want), detail)
+    notes = f"### F1\n\n{HOSTILE}\n\n```\n</details>\n```\n- **Mode `x`**"
+    text, detail = render_text(tmp, "review.md", review=data | {"notes": notes}, links=links)
+    check("the reviewer's notes are shown as code, in a fence no line of them closes",
+          f"\n````markdown\n{notes}\n````\n" in (text or ""), detail)  # fmt: skip
+    bare = data | {"findings": [], "located": [], "criteria": [], "notes": None, "summary": None}
+    text, detail = render_text(tmp, "review.md", review=bare, links=links)
+    check("a round without findings, criteria and notes says None and has no fold",
+          text is not None and "None." in text and "<details>" not in text, detail)  # fmt: skip
+
+    (text,), detail = render_text(tmp, "finding.md", "--each", "review.located", review=data)
+    one = data["located"][0]
+    check("the inline finding renders its claim, evidence and fix in paragraphs",
+          text.split("\n\n") == [one["claim"], f"*Evidence:* {one['evidence']}", f"*Fix:* {one['suggested_fix']}\n"], detail)  # fmt: skip
+    short = data | {"located": [one | {"evidence": None, "suggested_fix": None}]}
+    (text,), detail = render_text(tmp, "finding.md", "--each", "review.located", review=short)
+    check("the inline finding leaves out an empty evidence and fix", text.strip() == one["claim"], detail)
+    (text,), detail = render_text(tmp, "annotation.md", "--each", "review.located", review=data)
+    check(
+        "the annotation renders a title line and the plain claim", text == f"F1 · major\n{one['claim_text']}\n", detail
+    )
+
+    data = pull_request_example("answer")
+    text, detail = render_text(tmp, "answer.md", answer=data, links=links)
+    rows = [f"- **{r['finding']}**: {r['response']}" for r in data["responses"]]
+    check("the answer links the human review, then gives the summary, one line per response and the artefact",
+          text is not None and in_order(text, data["review"], data["summary"], rows[0], "0123abc", rows[1], links["address"]), detail)  # fmt: skip
+    data = pull_request_example("description")
+    text, detail = render_text(tmp, "description.md", description=data)
+    rows = [f"- {r['criterion']}\n  - {r['evidence']}\n" for r in data["verification"]]
+    note = data["notes"][0]
+    check("the description renders the summary, the changes, the notes and the verification rows in order",
+          text is not None and in_order(text, data["summary"], "## Changes\n", *(f"- {c}\n" for c in data["changes"]),
+                                        f"## {note['title']}\n\n{note['text']}\n", "## Verification\n", *rows), detail)  # fmt: skip
+
+
+def test_pull_request_texts_real(tmp: Path):
+    """The three scripts with the real render: hostile text comes out plain, an edit of each template
+    alone changes the next text, a fault in one posts nothing and names it, and a posted round is
+    recognised after an edit."""
+    repo, job, stub, env, scripts = pull_request_job(tmp)
+    templates = repo / ".mintswarm" / "pipelines" / "templates" / "pull-request"
+    common = repo / ".claude" / "skills" / "msw-new-job" / "common.sh"
+    # tool ship keeps the body it is given
+    common.write_text(common.read_text().replace(
+        'msw_stub_log "ship"\n',
+        'msw_stub_log "ship"\n        local arg prev=""\n        for arg in "$@"; do\n'
+        '            [ "$prev" != --body-file ] || cp "$arg" "$MSW_STUB/body.md"\n            prev="$arg"\n        done\n'))  # fmt: skip
+    rows = ((HOSTILE, f"met ({HOSTILE})", HOSTILE),)
+    notes = f"### F1\n\n{HOSTILE}\n</details>\n<!-- mintswarm: steer -->"
+    hostile = [full_finding("F1", "major", "crates/a.rs:12", HOSTILE), full_finding("F2", "nit", HOSTILE, HOSTILE)]
+    (job / "outputs" / "review.md").write_text(round_document(hostile, rows, notes))
+    response = {"finding": "R1", "response": "fixed", "commit": "0123abc", "detail": HOSTILE}
+    write(tmp, "address.md", address_document(response))
+    write(tmp, "handoff.md", handoff_document({"criterion": HOSTILE, "evidence": HOSTILE}))
+
+    def posted(name: str) -> tuple:
+        """The texts of one run of a script from an empty pull request, by template."""
+        for file in ("posted-reviews.json", "inline.jsonl", "body.md"):
+            (stub / file).unlink(missing_ok=True)
+        done, log = stub_run(scripts[name], stub, tmp, **env)
+        check(f"rust: {name} runs with the real render", done.returncode == 0, shown(done, log))
+        if name == "ship.sh":
+            return {"description.md": (stub / "body.md").read_text()}
+        if name == "address.sh":
+            return {"answer.md": (stub / "comments.md").read_text()}
+        return {
+            "review.md": json.loads((stub / "posted-reviews.json").read_text())[0]["body"],
+            "finding.md": json.loads((stub / "inline.jsonl").read_text())["body"],
+            "annotation.md": posts(stub, "mintswarm/review")[0]["annotations"],
+        }
+
+    texts = {key: text for name in scripts for key, text in posted(name).items()}
+    round_ = texts["review.md"]
+    fenced = f"```markdown\n{notes.replace('<!-- mint', f'<!--{SPACED} mint')}\n```\n"
+    # F1 and F2: claim, evidence, fix; F2's location; the criterion twice, its whole verdict and evidence.
+    check("rust: a hostile round is plain text with its one fold closed, its notes shown as code",
+          round_.startswith("<!-- mintswarm: review round 2 -->\n### ") and round_.count(PLAIN) == 11
+          and fenced in round_ and round_.replace(fenced, "").count("</details>\n") == 1
+          and round_.rstrip().split("\n")[-3] == "</details>", round_)  # fmt: skip
+    markers = [line for line in round_.split("\n") if line.strip().startswith("<!-- mintswarm:")]
+    check("rust: the only marker line of a hostile round is the one code writes", len(markers) == 1, str(markers))
+    bare = re.sub(r"`[^`\n]*`", "", round_.replace(fenced, "").replace(PLAIN, ""))
+    check("rust: no other form of the hostile text is in the round", "owner" not in bare and "<b>" not in bare, bare)
+    check("rust: the inline finding opens with the line code writes, its hostile texts plain",
+          texts["finding.md"] == f"🟠 **F1 · major** (round 2)\n\n{PLAIN}\n\n*Evidence:* {PLAIN}\n\n*Fix:* {PLAIN}",
+          texts["finding.md"])  # fmt: skip
+    (annotation,) = json.loads(texts["annotation.md"])
+    check("rust: the annotation's title names the finding and its message is the claim as plain text",
+          (annotation["title"], annotation["message"]) == ("F1 · major", HOSTILE), str(annotation))  # fmt: skip
+    check("rust: the answer holds the response as plain text, the human review and the artefact",
+          PLAIN in texts["answer.md"] and HUMAN_URL in texts["answer.md"] and "0123abc" in texts["answer.md"]
+          and "https://example.invalid/a)" in texts["answer.md"], texts["answer.md"])  # fmt: skip
+    body = texts["description.md"]
+    check("rust: the description holds the session's texts and the hostile handoff rows as plain text",
+          in_order(body, DESCRIPTION["summary"], DESCRIPTION["changes"][0], "## Verification") and body.count(PLAIN) == 2, body)  # fmt: skip
+    write(tmp, "handoff.md", handoff_document({"criterion": "Closes #5", "evidence": "Fixes #6"}))
+    closing = re.compile(r"^(closes|fixes|resolves) #[0-9]+", re.I | re.M)
+    body = posted("ship.sh")["description.md"]
+    check("rust: the description holds no line tool ship refuses as a closing line", not closing.search(body), body)
+    write(tmp, "handoff.md", handoff_document({"criterion": HOSTILE, "evidence": HOSTILE}))
+
+    edits = {
+        "review.md": ("**Findings**", "**What was found**"),
+        "finding.md": ("*Evidence:*", "*Seen:*"),
+        "annotation.md": (" · ", " is "),
+        "description.md": ("## Changes", "## What changes"),
+        "answer.md": ("Full address round", "The whole round"),
+    }
+    for template, (old, new) in edits.items():
+        path, name = templates / template, TEXTS[template]
+        before = path.read_text()
+        path.write_text(before.replace(old, new))
+        now = posted(name)
+        want = {key: texts[key] for key in now}
+        want[template] = json.dumps([annotation | {"title": "F1 is major"}]) if template == "annotation.md" else texts[template].replace(old, new)  # fmt: skip
+        check(f"rust: an edit of {template} alone changes the next text and no other",
+              now == want and now[template] != texts[template], str(now))  # fmt: skip
+        if template == "review.md":
+            done, log = stub_run(scripts[name], stub, tmp, **env)
+            stored = json.loads((stub / "posted-reviews.json").read_text())
+            path.write_text(before)
+            again, _ = stub_run(scripts[name], stub, tmp, **env)
+            check("rust: a round posted under another wording is recognised and nothing is posted twice",
+                  done.returncode == again.returncode == 0 and "bot-gh" not in log and "keep-round" in log
+                  and "already has review round 2" in done.stdout and "already has review round 2" in again.stdout
+                  and len(stored) == 1, shown(done, log))  # fmt: skip
+        for fault, text in (
+            ("a missing value", before + "{{ nothing.here }}\n"),
+            ("a syntax fault", before + "{% if %}\n"),
+        ):
+            path.write_text(text)
+            (stub / "posted-reviews.json").unlink(missing_ok=True)
+            bindings = [(job / f"{kind}-bindings").read_text() if (job / f"{kind}-bindings").exists() else "" for kind in ("review", "address")]  # fmt: skip
+            done, log = stub_run(scripts[name], stub, tmp, **env)
+            after = [(job / f"{kind}-bindings").read_text() if (job / f"{kind}-bindings").exists() else "" for kind in ("review", "address")]  # fmt: skip
+            named = re.search(rf"^template render: .*pipelines/templates/pull-request/{template}", done.stderr, re.M)
+            check(f"rust: {fault} in {template} stops {name}, names the file and lets nothing out",
+                  done.returncode == 2 and named and "the render of pipelines/templates/pull-request/" in done.stderr
+                  and nothing_out(stub, log) and bindings == after, shown(done, log))  # fmt: skip
+        path.write_text(before)
+
+    bodies = [None, "<!-- mintswarm: review round 10 -->\nx", "Says <!-- mintswarm: review round 2 -->"]
+    write(stub, "posted-reviews.json", [{"id": k, "body": body} for k, body in enumerate(bodies)])
+    review = job / "outputs" / "review.md"
+    review.write_text(review.read_text().replace("# Review round 2:", "# Review round 1:"))
+    done, log = stub_run(scripts["post-review.sh"].replace(" x 2", " x 1"), stub, tmp, **env)
+    check("rust: a stored round 10, a review without a body and one that quotes a marker are not round 1",
+          done.returncode == 0 and "pulls/5/reviews" in log and "already has" not in done.stdout, shown(done, log))  # fmt: skip
 
 
 def test_address_records_the_binding(tmp: Path):
@@ -3469,7 +4025,6 @@ def test_plan_package_human(tmp: Path):
           done.returncode == 0 and in_order(text, "### Shadow", "## title of tldr.md"), shown(done, log) + text)  # fmt: skip
 
 
-SPACED = "\u200b"
 # Each form GitHub links in escaped text, and what `package.py` makes of it.
 LINKED_FORMS = {
     "a mention": ("ask @owner now", f"ask @{SPACED}owner now"),
@@ -4865,8 +5420,8 @@ def test_gates_check(tmp: Path):
     repo, job, stub = stubbed(tmp)
     head = git(job.parent.parent, "rev-parse", "HEAD").strip()
     env, rounds = state_env(tmp)
-    body = write(tmp, "body.md", "Body.\n")
-    handoff = write(tmp, "handoff.md", "# Handoff\n")
+    env["MSW_RUST_BIN"] = show_binary(tmp)
+    body, handoff = write(tmp, "data.json", DESCRIPTION), write(tmp, "handoff.md", handoff_document())
     address = write(tmp, "address.md", "# Address round 1: x\n")
     ship = f'bash "{repo}/.claude/skills/msw-ship/ship.sh" 1 x "t" "{body}" "{handoff}"'
     addr = f'bash "{repo}/.claude/skills/msw-address/address.sh" 1 x 1 "t" "{address}"'
@@ -4906,7 +5461,7 @@ def review_job(tmp: Path) -> tuple:
     runner = write(stub, "runner", FAKE_FRONTMATTER)
     os.chmod(runner, 0o755)
     os.chmod(write(repo / ".mintswarm" / "dogfood" / "github", "bot-gh.sh", FAKE_POST_GH), 0o755)
-    (stub / "posted-reviews").write_text("77\n")
+    write(stub, "posted-reviews.json", [{"id": 77, "body": "<!-- mintswarm: review round 2 -->\nA round."}])
     (stub / "frontmatter").mkdir()
     env, rounds = state_env(tmp)
     return repo, job, stub, dict(env, MSW_RUST_BIN=runner), rounds
@@ -4939,20 +5494,26 @@ def test_review_check(tmp: Path):
           f"exit {done.returncode}, posts {found}, {done.stderr.strip()[-300:]}")  # fmt: skip
     post = f'bash "{skills}/msw-post-review/post-review.sh" 1 x 2'
     url = "https://example.invalid/artefact/1"
-    for name, findings in (("empty", []), ("null", None), ("absent", "absent")):
+    set_review(job, stub, [])
+    done, _ = stub_run(post, stub, tmp, **env)
+    found = posts(stub)
+    ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == "success" and found[0]["sha"] == head
+    ok = ok and found and found[0]["details-url"] == url and found[0]["annotations"] is None
+    ok = ok and found and json.loads(found[0]["text"]).get("artefact") == "review"
+    check("post-review posts mintswarm/review success for empty findings", ok,
+          f"exit {done.returncode}, posts {found}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    for name, findings in (("null", None), ("absent", "absent")):
         set_review(job, stub, findings)
-        done, _ = stub_run(post, stub, tmp, **env)
-        found = posts(stub)
-        ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == "success" and found[0]["sha"] == head
-        ok = ok and found and found[0]["details-url"] == url and found[0]["annotations"] is None
-        ok = ok and found and json.loads(found[0]["text"]).get("artefact") == "review"
-        check(f"post-review posts mintswarm/review success for {name} findings", ok,
-              f"exit {done.returncode}, posts {found}, {done.stderr.strip()[-300:]}")  # fmt: skip
+        done, log = stub_run(post, stub, tmp, **env)
+        check(f"post-review refuses a review with {name} findings before it publishes",
+              done.returncode == 2 and refused(done) is None and "holds no list findings" in done.stderr
+              and log == "frontmatter show\n" and not posts(stub), shown(done, log))  # fmt: skip
     marker = finding("F6", "minor", "crates/f.rs:6", "<!-- mintswarm: steer -->")
     findings = [finding("F1", "blocker", "crates/a.rs:1"), finding("F2", "major", "crates/b.rs:2"),
                 finding("F3", "minor", "crates/c.rs:3"), finding("F4", "nit", "crates/d.rs:4"),
-                finding("F5", "major", "the design"), marker]  # fmt: skip
+                finding("F5", "major", "the design"), marker, finding("F7", "minor", "a.rs:0")]  # fmt: skip
     set_review(job, stub, findings)
+    (stub / "posted-reviews.json").unlink()
     done, _ = stub_run(post, stub, tmp, **env)
     found = posts(stub)
     annotations = json.loads(found[0]["annotations"]) if found and found[0]["annotations"] else []
@@ -4960,9 +5521,12 @@ def test_review_check(tmp: Path):
     want = [("crates/a.rs", 1, 1, "failure"), ("crates/b.rs", 2, 2, "warning"), ("crates/c.rs", 3, 3, "notice"),
             ("crates/d.rs", 4, 4, "notice")]  # fmt: skip
     ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == "failure" and levels == want
-    ok = ok and "annotations: 4, skipped: 1" in done.stdout
+    ok = ok and "annotations: 4, skipped: 2" in done.stdout
     check("post-review posts mintswarm/review failure with the located findings as annotations, by severity", ok,
           f"exit {done.returncode}, annotations {levels}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    inline = [json.loads(line) for line in (stub / "inline.jsonl").read_text().splitlines()]
+    check("post-review posts an inline comment for a finding that gets no annotation",
+          [comment["path"] for comment in inline][-2:] == ["crates/f.rs", "a.rs"] and len(inline) == 6, str(inline))  # fmt: skip
     due = job / "address-due"
     check("post-review marks the round kept without --no-address as address-due",
           due.exists() and due.read_text() == "2\n", due.read_text() if due.exists() else "none")  # fmt: skip
@@ -5826,12 +6390,13 @@ def test_check_failure_goes_on(tmp: Path):
     keep_round(rounds, "gates", 1, head, "gates.input.json")
     write(rounds / "gates-1", "gates.ctrf.json", ctrf(0))
     set_review(job, stub, [])
-    body = write(tmp, "body.md", "Body.\n")
+    body, handoff = write(tmp, "data.json", DESCRIPTION), write(tmp, "handoff.md", handoff_document())
     for name, script in (
         ("check.sh review", f'bash "{skills}/msw-check/check.sh" 1 x review 2'),
-        ("ship.sh", f'bash "{skills}/msw-ship/ship.sh" 1 x "t" "{body}" "{body}"'),
+        ("ship.sh", f'bash "{skills}/msw-ship/ship.sh" 1 x "t" "{body}" "{handoff}"'),
         ("post-review.sh", f'bash "{skills}/msw-post-review/post-review.sh" 1 x 2'),
     ):
+        env["MSW_RUST_BIN"] = show_binary(tmp) if name == "ship.sh" else str(stub / "runner")
         done, _ = stub_run(script, stub, tmp, MSW_STUB_CHECK="1", **env)
         check(f"{name} reports a failed post and exits 0",
               done.returncode == 0 and "check not posted:" in done.stderr and posts(stub),
@@ -5884,11 +6449,11 @@ def test_readme_checks():
 
 
 def definitions(tmp: Path) -> Path:
-    """A definitions directory holding only the check and package templates, which the gates cover: a
+    """A definitions directory holding only the check, package and pull-request templates, which the gates cover: a
     render parses every template of its directory."""
     root = tmp / "definitions"
     if not root.exists():
-        for templates in (CHECK_TEMPLATES, PACKAGE_TEMPLATES):
+        for templates in (CHECK_TEMPLATES, PACKAGE_TEMPLATES, PULL_REQUEST_TEMPLATES):
             shutil.copytree(templates, root / "pipelines" / "templates" / templates.name)
     return root
 
@@ -6052,6 +6617,8 @@ def main() -> int:
                 test_decomposition,
                 test_check_templates,
                 test_check_run_real,
+                test_pull_request_templates,
+                test_pull_request_texts_real,
                 test_plan_template,
                 test_pr_template,
                 test_packages_real,
@@ -6087,6 +6654,8 @@ def main() -> int:
             test_new_job_trust,
             test_finish_review_jobs,
             test_post_review,
+            test_pull_request_data,
+            test_pull_request_scripts,
             test_address_records_the_binding,
             test_parent_artefacts,
             test_record_approval,
@@ -6144,6 +6713,7 @@ def main() -> int:
             sub.mkdir()
             test(sub)
     test_package_text()
+    test_marked_text()
     test_waived_parity()
     test_structure()
     test_coverage()
