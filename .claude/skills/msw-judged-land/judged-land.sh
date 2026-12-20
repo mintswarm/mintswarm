@@ -3,7 +3,7 @@
 #   (approval.landing and pipeline.landing), through `mintswarm-server tool land --judged N`, N the
 #   landing decision record's artefact number from the binding line landing-post.sh keeps in
 #   outputs/landing-record.binding. The keeper's judged approval checks the record and the PR
-#   (a usable floor whose hits are waived, confidence at the threshold, no unwaived hard trigger,
+#   (a usable, clean floor, confidence at the threshold, no unwaived hard trigger,
 #   the record bound to the PR head, green checks, and a safe verdict of the landing judge on each
 #   changed path of the protected list and on each waived hard trigger) before any write. For a PR
 #   wholly in the folders of pipeline.experimental_folders it ignores the judgement, but for the

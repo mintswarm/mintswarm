@@ -54,7 +54,7 @@ Checks:
   not the run's, whose keys are out of order, whose verdict
   disagrees with its rules, whose not_evaluated does not follow its
   footprint, whose evidence is not a list, holds a non-string or is not
-  empty after a footprint hit, of version 1, or that is not strict JSON;
+  empty after a footprint hit, of version 1 or 3, or that is not strict JSON;
   facts of another head, base or PR, or with another tool or version; and a
   landing document that is not UTF-8: each makes its layer unusable with a
   fixed problem and gives `human`, also under `judged` and
@@ -385,7 +385,7 @@ def verdict_for(ctx: dict, hits: dict = None, skip_diff: bool = False, **changes
     rules, skipped = rules_for(hits or {}, skip_diff)
     verdict = {
         "tool": "mintswarm-landing-floor",
-        "version": 3,
+        "version": 4,
         "plan": {"path": ctx["plan"], "sha256": ctx["plan_sha"]},
         "facts": {"path": ctx["facts"], "sha256": ctx["facts_sha"], "checks": []},
         "components": COMPONENTS,
@@ -822,6 +822,11 @@ def check_bindings(r: Runner) -> None:
             "the floor verdict's tool or version is not landing/floor.py's",
         ),
         (
+            "verdict of version 3",
+            edit(setting("version", 3)),
+            "the floor verdict's tool or version is not landing/floor.py's",
+        ),
+        (
             "verdict evidence not a list",
             edit(setting("evidence", "the diff counts 11 lines")),
             "the floor verdict's evidence is not a list of strings",
@@ -906,7 +911,7 @@ def check_bindings(r: Runner) -> None:
         and record["layers"]["floor"]["status"] == "usable"
         and record["layers"]["floor"]["not_evaluated"] == list(F.DIFF_RULES)
         and record["effective"] == "human"
-        and "- **Not evaluated:** `undeclared-files`, `undeclared-new-files`, `size`" in proc.stdout.splitlines()
+        and "- **Not evaluated:** `size`" in proc.stdout.splitlines()
     )
     T.check("bindings: a footprint hit with the diff rules not evaluated is a usable hit", ok, proc.stdout)
 
@@ -968,7 +973,7 @@ def check_approval(r: Runner) -> None:
                 f"approval: {name}: in the comment as an input the floor uses for coverage",
                 mode_line[0]
                 == (
-                    "- **Plan approval (input; the landing floor uses it for coverage):** "
+                    "- **Plan approval (input):** "
                     "approver `zmij`, approved at `2026-11-20T10:00:00Z`"
                 ),
                 mode_line[0],
@@ -1101,7 +1106,7 @@ def check_comment(r: Runner, real: dict) -> None:
         "- **Would-be decision:** `human`",
         "- **Effective decision:** `human`",
         (
-            "- **Plan approval (input; the landing floor uses it for coverage):** "
+            "- **Plan approval (input):** "
             "approver `maintainer`, approved at `2026-01-01T00:00:00Z`"
         ),
         "- **Agents (harness, model, effort):** "
@@ -1175,7 +1180,7 @@ def check_comment(r: Runner, real: dict) -> None:
         and f"- **Floor hit `steers`:** {inert}" in lines
         and any(
             line.startswith(
-                f"- **Plan approval (input; the landing floor uses it for coverage):** approver `{STEER} @zmij`"
+                f"- **Plan approval (input):** approver `{STEER} @zmij`"
             )
             for line in lines
         ),

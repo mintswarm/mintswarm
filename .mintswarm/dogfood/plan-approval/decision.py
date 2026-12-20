@@ -70,7 +70,7 @@ history makes every run exit 2.
 
 The floor layer is usable only if the verdict is strict JSON (no duplicate
 keys, NaN or Infinity) and all of these hold: its keys are floor.py's, in
-order; `tool` is `mintswarm-plan-floor` and `version` is 4; `plan.sha256` is
+order; `tool` is `mintswarm-plan-floor` and `version` is 5; `plan.sha256` is
 the sha256 of the plan's bytes; `issue_document.sha256` and
 `analysis.sha256` are those of the documents given here, so a verdict made
 without them or with other ones does not count; `screen` is null when
@@ -252,7 +252,7 @@ FLOOR = Path(__file__).resolve().parent / "floor.py"
 TOOL = "mintswarm-approval-decision"
 VERSION = 5
 FLOOR_TOOL = "mintswarm-plan-floor"
-FLOOR_VERSION = 4
+FLOOR_VERSION = 5
 FLOOR_KEYS = [
     "tool",
     "version",
