@@ -21,7 +21,8 @@
 //!
 //! 1. `Why:` and the question's `why`, always;
 //! 2. on a `Must decide` or `Recommended` with options, `Options:` and every option; on an
-//!    `Assumption`, `Alternatives:` and the options its answer does not choose;
+//!    `Assumption` that leaves an option unchosen, `Alternatives:` and the options its answer
+//!    does not choose;
 //! 3. on a `Must decide` with a recommendation, `Recommendation:` and its answer;
 //! 4. `Reason:` and the recommendation's `reason`, whenever there is a recommendation;
 //! 5. `Shape:` and the shape, only where the reading rules would not infer it: always for
@@ -46,8 +47,9 @@
 //! - `open`: the recommendation's free-text `answer`, without a letter.
 //!
 //! **Answers on an `Assumption`**: the chosen options written in full, separated by ` · `, and
-//! the other options under `Alternatives:` in the same form; a `yes_no` assumption answers `yes`
-//! or `no` and gives the other under `Alternatives:`. An assumption is never `open`.
+//! the other options under `Alternatives:` in the same form, a line that appears only when the
+//! assumption leaves an option unchosen; a `yes_no` assumption answers `yes` or `no` and gives
+//! the other under `Alternatives:`. An assumption is never `open`.
 //!
 //! ```text
 //! - **Assumption:** Which reader? → (a) Domain reader: one place
@@ -290,7 +292,9 @@ fn bullet(index: usize, question: &Question) -> Result<Vec<String>, QuestionRule
         };
         head.push_str(ARROW);
         head.push_str(&answer);
-        lines.push(format!("  - Alternatives: {alternatives}"));
+        if !alternatives.is_empty() {
+            lines.push(format!("  - Alternatives: {alternatives}"));
+        }
     } else {
         if !question.options.is_empty() {
             lines.push(format!("  - Options: {}", options(&question.options)));

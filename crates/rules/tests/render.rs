@@ -1,7 +1,7 @@
 //! The plan-approval bodies: the confinement of model text by `span` (`check_span`), the TL;DR
 //! check, and the TL;DR comment, shadow record and approval package of session jobs, against the
 //! bodies the session posted (`tests/fixtures/plan_session.jsonl`), and the readers of a package's
-//! links and `judged_decision`, also on a package of the session's template. The session plans are held in the frontmatter form, so a
+//! links and `judged_decision`, also on packages of the session's templates. The session plans are held in the frontmatter form, so a
 //! package's `Plan sha256:` line names their digest, not the one the session posted.
 
 use std::fs;
@@ -629,4 +629,38 @@ fn the_readers_take_the_templated_package() {
         shadow_record_link(&package),
         Some("https://github.com/o/r/issues/7#issuecomment-69")
     );
+}
+
+/// The packages of which no decision ran, rendered as the one above: of a design, of a decomposition,
+/// and of a plan under the approval mode `human`. Their binding lists read, and they hold no Mode line.
+#[test]
+fn the_readers_take_the_packages_without_a_decision() {
+    for (name, kind, label) in [
+        ("design", ArtefactKind::Design, "Design"),
+        (
+            "decomposition",
+            ArtefactKind::Decomposition,
+            "Decomposition",
+        ),
+        ("plan-human", ArtefactKind::Plan, "Plan"),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/packages")
+            .join(format!("{name}.md"));
+        let package = fs::read_to_string(path).expect("the fixture");
+        let digest = package
+            .lines()
+            .nth(1)
+            .and_then(|line| line.strip_prefix(&format!("{label} sha256: ")))
+            .expect("a digest line");
+        let entries = bindings(&package).expect("a binding list");
+        let read: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.kind, entry.number))
+            .collect();
+        assert_eq!(read, [(kind, 2), (ArtefactKind::Analysis, 1)], "{name}");
+        assert_eq!(entries[0].sha256, digest, "{name}");
+        assert_eq!(judged_decision(&package), None, "{name}");
+        assert_eq!(shadow_record_link(&package), None, "{name}");
+    }
 }

@@ -205,6 +205,28 @@ fn render_questions_prints_the_bullets() {
 }
 
 #[test]
+fn a_single_option_assumption_reads_and_renders_without_alternatives() {
+    let plan = PLAN.replace(
+        "    shape: yes_no\n    recommendation:\n      choice: [yes]\n",
+        "    shape: one\n    options:\n      - {id: a, label: Refuse it, consequence: one byte form}\n    \
+         recommendation:\n      choice: [a]\n",
+    );
+    assert_ne!(plan, PLAN, "the assumption is replaced");
+    let dir = Dir::new();
+    dir.write("plan.md", plan.as_bytes());
+    let shown = dir.run(&["show", "plan.md"]);
+    assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
+    let output = dir.run(&["render", "plan.md", "--key", "questions"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "- **Assumption:** Refuse a BOM? → (a) Refuse it: one byte form\n\
+         \x20 - Why: The reader needs one byte form.\n\
+         \x20 - Reason: Savers write none.\n"
+    );
+}
+
+#[test]
 fn an_unknown_key_is_refused() {
     let dir = Dir::new();
     dir.write("plan.md", PLAN.as_bytes());

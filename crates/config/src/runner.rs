@@ -1,7 +1,8 @@
 //! The runner config: how many jobs a runner runs at once, how often it polls, the wall-clock
 //! limit of each stage, how GitHub calls are retried, the machine's gate slots,
 //! `embedding_model_dir`, the directory holding the embedding model files, `plane_address`,
-//! the URL of the plane the runner connects to, `github`, the GitHub REST base, git host and
+//! the URL of the plane the runner connects to, `runner_id` and `audience`, what the plane's
+//! `Register` answered at `join`, `github`, the GitHub REST base, git host and
 //! trusted root the runner reaches GitHub with, `harnesses`, the harnesses enabled on the
 //! runner, and `usage_poll_interval`, how often their accounts' usage limits are polled.
 //!
@@ -122,6 +123,8 @@ pub struct RunnerConfig {
     gate_wait: Option<Duration>,
     embedding_model_dir: Option<PathBuf>,
     plane_address: Option<String>,
+    runner_id: Option<String>,
+    audience: Option<String>,
     github_api: String,
     git_host: GitHost,
     ca_file: Option<PathBuf>,
@@ -138,6 +141,13 @@ impl RunnerConfig {
 
     /// The key naming the URL of the plane the runner connects to.
     pub const PLANE_ADDRESS: &str = "plane_address";
+
+    /// The key naming the runner's id, which the plane's `Register` answered at `join`.
+    pub const RUNNER_ID: &str = "runner_id";
+
+    /// The key naming the audience of the runner's client assertions, which the plane's
+    /// `Register` answered at `join`.
+    pub const AUDIENCE: &str = "audience";
 
     /// The key naming the harnesses enabled on the runner.
     pub const HARNESSES: &str = "harnesses";
@@ -194,6 +204,18 @@ impl RunnerConfig {
         self.plane_address.as_deref()
     }
 
+    /// `runner_id`: the runner's id that the plane's `Register` answered at `join`, exactly as
+    /// written, `None` when absent.
+    pub fn runner_id(&self) -> Option<&str> {
+        self.runner_id.as_deref()
+    }
+
+    /// `audience`: the audience of the runner's client assertions that the plane's `Register`
+    /// answered at `join`, exactly as written, `None` when absent.
+    pub fn audience(&self) -> Option<&str> {
+        self.audience.as_deref()
+    }
+
     /// `github.api`: the GitHub REST base the runner opens pull requests on, an absolute
     /// `http` or `https` URL with any trailing `/` trimmed, [`DEFAULT_GITHUB_API`] when absent.
     pub fn github_api(&self) -> &str {
@@ -244,7 +266,9 @@ impl RunnerConfig {
 /// exactly as written and is not checked against the file system; the runner resolves a
 /// relative path against the runner directory. `plane_address` is optional and has no default:
 /// it is the URL of the plane the runner connects to, an `http://` or `https://` URL with a
-/// non-empty host, kept exactly as written. `github` is a mapping of `api` (an absolute `http` or
+/// non-empty host, kept exactly as written. `runner_id` and `audience` are optional and have no
+/// default: they are what the plane's `Register` answered at `join`, each a non-empty string on
+/// one line, kept exactly as written. `github` is a mapping of `api` (an absolute `http` or
 /// `https` URL, any trailing `/` trimmed, default [`DEFAULT_GITHUB_API`]), `git`
 /// (`hostname[:port]` as [`GitHost::parse`] reads it, default `github.com`) and `ca_file` (a
 /// non-empty path with no newline and no NUL, kept as written, absent by default). `harnesses`
@@ -268,6 +292,8 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
             "gate_wait",
             RunnerConfig::EMBEDDING_MODEL_DIR,
             RunnerConfig::PLANE_ADDRESS,
+            RunnerConfig::RUNNER_ID,
+            RunnerConfig::AUDIENCE,
             GITHUB,
             RunnerConfig::HARNESSES,
             RunnerConfig::USAGE_POLL_INTERVAL,
@@ -383,6 +409,17 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
         ),
     };
 
+    let runner_id = single_line(
+        map.get(RunnerConfig::RUNNER_ID),
+        &root,
+        RunnerConfig::RUNNER_ID,
+    )?;
+    let audience = single_line(
+        map.get(RunnerConfig::AUDIENCE),
+        &root,
+        RunnerConfig::AUDIENCE,
+    )?;
+
     let harnesses = match map.get(RunnerConfig::HARNESSES) {
         None => Harness::ALL.to_vec(),
         Some(value) => harnesses(value, &root.key(RunnerConfig::HARNESSES))?,
@@ -431,12 +468,26 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
         gate_wait,
         embedding_model_dir,
         plane_address,
+        runner_id,
+        audience,
         github_api,
         git_host: git,
         ca_file: ca,
         harnesses,
         usage_poll_interval: Duration::from_secs(usage_poll_interval),
     })
+}
+
+/// The optional value of the top-level `key`: a non-empty string on one line, kept as written.
+fn single_line(value: Option<&Value>, root: &Path, key: &str) -> Result<Option<String>, Error> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .filter(|text| !text.is_empty() && !text.contains(['\n', '\r']))
+        .map(|text| Some(text.to_owned()))
+        .ok_or_else(|| Error::schema(&root.key(key), "must be a non-empty string on one line"))
 }
 
 /// The harnesses the `harnesses` mapping at `path` enables, in the catalogue's order.

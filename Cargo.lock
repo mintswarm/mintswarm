@@ -1958,7 +1958,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "tokio",
+ "toml",
  "tracing",
  "yaml-rust2",
 ]
@@ -2015,6 +2015,7 @@ dependencies = [
  "tonic-build",
  "tonic-prost",
  "tonic-prost-build",
+ "tonic-types",
  "yaml-rust2",
 ]
 
@@ -2053,6 +2054,7 @@ dependencies = [
  "mintswarm-rules",
  "regex",
  "reqwest 0.12.28",
+ "ring",
  "rusqlite",
  "rustix",
  "serde",
@@ -2068,11 +2070,13 @@ dependencies = [
  "tokio-stream",
  "toml",
  "tonic",
+ "tonic-types",
  "tower",
  "tracing",
  "unicase",
  "unicode-normalization",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

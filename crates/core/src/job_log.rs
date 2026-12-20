@@ -9,7 +9,8 @@
 //!   transaction, takes the id after the head's with [`next_id`], inserts and advances the head.
 //!   A second appender waits for the first to commit and then gets a later id, so `item_seq`
 //!   order is commit order. A locked transaction of the job queue appends the rows of its
-//!   interaction changes as one batch, with consecutive ids. The head is never pruned, so the sequence stays monotonic whatever
+//!   interaction changes as one batch, and the events a locked write makes about its job as
+//!   another, each with consecutive ids. The head is never pruned, so the sequence stays monotonic whatever
 //!   retention deletes.
 //! - **Dedupe.** A runner's event is unique on its outbox position: `runner_id`, `outbox_epoch`
 //!   and `runner_seq`. Storing a position again leaves the one row and reports
@@ -32,7 +33,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Object, Pool, PoolError};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, LeaseEpoch, ProjectId, RunnerId};
-use tokio_postgres::{IsolationLevel, Transaction};
+use tokio_postgres::{IsolationLevel, Statement, Transaction};
 use uuid::Uuid;
 
 use crate::watch::{WatchError, next_id};
@@ -87,6 +88,21 @@ const APPEND_INTERACTIONS: &str = "WITH added AS (\
      head AS (UPDATE mintswarm.job_log_head SET item_seq = $4::uuid) \
      SELECT pg_notify('msw_job_log', o.job_id || ':' || o.item_seq) \
      FROM (SELECT a.job_id, a.item_seq FROM added a ORDER BY a.item_seq) o";
+
+/// Stores one plane event of one job per entry of `$1`, the `item_seq`s, ascending, with the kinds
+/// `$2` and the bodies `$3` at the same places, advances the head and notifies each stored event, in
+/// one statement. `$4` is the job, `$5` its project, `$6` its issue, `$7` the attempt, `$8` the lease
+/// epoch and `$9` the last `item_seq`.
+const APPEND_PLANE: &str = "WITH added AS (\
+         SELECT * FROM unnest($1::uuid[], $2::text[], $3::bytea[]) AS a(item_seq, kind, body)), \
+     stored AS (\
+         INSERT INTO mintswarm.job_log \
+         (item_seq, job_id, project_id, issue, attempt, lease_epoch, kind, body) \
+         SELECT a.item_seq, $4::bigint, $5::text, $6::bigint, $7::text, $8::bigint, a.kind, a.body \
+         FROM added a), \
+     head AS (UPDATE mintswarm.job_log_head SET item_seq = $9::uuid) \
+     SELECT pg_notify('msw_job_log', $4::bigint || ':' || o.item_seq) \
+     FROM (SELECT a.item_seq FROM added a ORDER BY a.item_seq) o";
 
 /// Moves the watermark of runner `$1`, outbox epoch `$2` to seq `$3` when `$3` is the next seq:
 /// 1 with no row, the stored seq plus one otherwise.
@@ -236,6 +252,23 @@ pub struct NewEvent {
     pub body: Vec<u8>,
     /// The runner's own job id for an observed event, which has no plane job; never empty.
     pub runner_job: Option<String>,
+}
+
+/// Events the plane writes about one job, appended together by [`PgJobLog::append_plane_in`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobEvents {
+    /// The job queue's job (`jobs.id`) the events belong to.
+    pub job_id: i64,
+    /// The job's project, when it has one.
+    pub project_id: Option<ProjectId>,
+    /// The job's tracker number, when it has one.
+    pub issue: Option<IssueNumber>,
+    /// The attempt the events belong to; never empty.
+    pub attempt: Option<AttemptId>,
+    /// The attempt's lease epoch, when known.
+    pub lease_epoch: Option<LeaseEpoch>,
+    /// The kind and the body of each event, in the order they are stored.
+    pub events: Vec<(String, Vec<u8>)>,
 }
 
 /// What an append did.
@@ -395,6 +428,27 @@ async fn watermark(tx: &Transaction<'_>, position: &Position<'_>) -> Result<(), 
     Ok(())
 }
 
+/// Locks the head row with `lock`, [`LOCK_HEAD`] prepared on `object`, and gives the `count`
+/// `item_seq`s that follow it, ascending.
+async fn lock_and_count(
+    object: &Object,
+    lock: &Statement,
+    count: usize,
+) -> Result<Vec<Uuid>, PgJobLogError> {
+    let mut last: Option<Uuid> = object
+        .query_one(lock, &[])
+        .await
+        .map_err(PgJobLogError::Query)?
+        .get(0);
+    let mut seqs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let item_seq = next_id(last).map_err(PgJobLogError::Id)?;
+        seqs.push(item_seq);
+        last = Some(item_seq);
+    }
+    Ok(seqs)
+}
+
 /// Appends one plane event with no body per entry of `rows`, a job and a row kind, in order, in the
 /// transaction open on `object`. Each names its interaction's project and issue, from the record
 /// written with the job. No rows send no statement and lock nothing.
@@ -424,17 +478,8 @@ pub(crate) async fn append_interactions_in(
     };
     let lock = prepare(LOCK_HEAD).await?;
     let append = prepare(APPEND_INTERACTIONS).await?;
-    let mut last: Option<Uuid> = object
-        .query_one(&lock, &[])
-        .await
-        .map_err(PgJobLogError::Query)?
-        .get(0);
-    let mut seqs = Vec::with_capacity(rows.len());
-    for _ in rows {
-        let item_seq = next_id(last).map_err(PgJobLogError::Id)?;
-        seqs.push(item_seq);
-        last = Some(item_seq);
-    }
+    let seqs = lock_and_count(object, &lock, rows.len()).await?;
+    let last = seqs.last();
     let (jobs, kinds): (Vec<i64>, Vec<&str>) = rows.iter().copied().unzip();
     object
         .execute(&append, &[&seqs, &jobs, &kinds, &last])
@@ -598,6 +643,67 @@ impl PgJobLog {
         Ok(appended)
     }
 
+    /// Appends `events`, any number of plane events about one job, in order, in the transaction
+    /// open on `object`, a connection of a locked transaction of the job queue. No events send no
+    /// statement and lock nothing.
+    ///
+    /// The contract is [`PgJobLog::append_in`]'s: READ COMMITTED only, checked; an issue or a lease
+    /// epoch above `i64::MAX` and an empty attempt refused before any statement runs; the head lock
+    /// the last lock of the transaction; commit or rollback left to the caller. So the caller holds
+    /// the queue's lock, has made all its other writes before the call, and takes no other lock
+    /// before it commits. The rows are stored, the head moved and the notifications sent in one
+    /// statement after the head lock, whatever the number of events, and both are prepared before
+    /// it.
+    pub async fn append_plane_in(object: &Object, events: &JobEvents) -> Result<(), PgJobLogError> {
+        if events.events.is_empty() {
+            return Ok(());
+        }
+        let bigint = |value: Option<u64>, what| value.map(|v| to_bigint(v, what)).transpose();
+        let issue = bigint(events.issue.as_ref().map(|issue| issue.0), "issue")?;
+        let epoch = events.lease_epoch.as_ref().map(|epoch| epoch.0);
+        let lease_epoch = bigint(epoch, "lease_epoch")?;
+        let attempt = events.attempt.as_ref().map(|attempt| attempt.0.as_str());
+        if attempt.is_some_and(str::is_empty) {
+            return Err(PgJobLogError::OutOfRange("an empty attempt"));
+        }
+        let isolation = object.query_one(ISOLATION, &[]).await;
+        let found: String = isolation.map_err(PgJobLogError::Query)?.get(0);
+        if found != READ_COMMITTED {
+            return Err(PgJobLogError::Isolation { found });
+        }
+        let prepare = async |text| {
+            let statement = object.prepare_cached(text).await;
+            statement.map_err(PgJobLogError::Query)
+        };
+        let lock = prepare(LOCK_HEAD).await?;
+        let append = prepare(APPEND_PLANE).await?;
+        let seqs = lock_and_count(object, &lock, events.events.len()).await?;
+        let (kinds, bodies): (Vec<&str>, Vec<&[u8]>) = events
+            .events
+            .iter()
+            .map(|(kind, body)| (kind.as_str(), body.as_slice()))
+            .unzip();
+        let project = events.project_id.as_ref().map(|project| project.0.as_str());
+        object
+            .execute(
+                &append,
+                &[
+                    &seqs,
+                    &kinds,
+                    &bodies,
+                    &events.job_id,
+                    &project,
+                    &issue,
+                    &attempt,
+                    &lease_epoch,
+                    &seqs.last(),
+                ],
+            )
+            .await
+            .map_err(PgJobLogError::Query)?;
+        Ok(())
+    }
+
     /// Appends `event` as [`PgJobLog::append_in`] does, in a READ COMMITTED transaction of its
     /// own that waits at most the log's lock wait for the head lock, and commits it.
     pub async fn append(&self, event: NewEvent) -> Result<Appended, PgJobLogError> {
@@ -711,8 +817,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        ACKED, ADVANCE_HEAD, APPEND_INTERACTIONS, EVENTS, INSERT, ISOLATION, LOCK_HEAD, LOCK_WAIT,
-        NOTIFY, Notification, PRUNE, PgJobLogError, STORED, WATERMARK, to_bigint,
+        ACKED, ADVANCE_HEAD, APPEND_INTERACTIONS, APPEND_PLANE, EVENTS, INSERT, ISOLATION,
+        LOCK_HEAD, LOCK_WAIT, NOTIFY, Notification, PRUNE, PgJobLogError, STORED, WATERMARK,
+        to_bigint,
     };
 
     const ALL: &[&str] = &[
@@ -724,6 +831,7 @@ mod tests {
         ADVANCE_HEAD,
         NOTIFY,
         APPEND_INTERACTIONS,
+        APPEND_PLANE,
         WATERMARK,
         ACKED,
         PRUNE,

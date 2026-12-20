@@ -8,7 +8,7 @@ A runner talks to the control plane through one gRPC service in the package `min
 
 | RPC | Shape | Authentication | Errors | Purpose |
 | --- | --- | --- | --- | --- |
-| `Register` | unary: `RegisterRequest` → `RegisterResponse` | none; the request carries a registration token, usable up to its use limit until it expires ([runner-registry.md](runner-registry.md#tokens)) | `UNAUTHENTICATED` for an unknown, expired, used-up or revoked token; `FAILED_PRECONDITION` with reason `repository_mismatch` when a listed remote is not among the project's repositories, or `upgrade_required` | registers a new runner with its Ed25519 public key, the stores it already holds (`repositories`, possibly none), its host and protocol minor version (design §9.1) |
+| `Register` | unary: `RegisterRequest` → `RegisterResponse` | none; the request carries a registration token, usable up to its use limit until it expires ([runner-registry.md](runner-registry.md#tokens)) | `UNAUTHENTICATED` for an unknown, expired, used-up or revoked token; `FAILED_PRECONDITION` with the `google.rpc.ErrorInfo` reason `repository_mismatch` when a listed remote is not among the project's repositories, or `upgrade_required` when the protocol minor is below the lowest the plane accepts; the reasons are `REPOSITORY_MISMATCH` and `UPGRADE_REQUIRED` in `mintswarm_proto::runner::v1` | registers a new runner with its Ed25519 public key, the stores it already holds (`repositories`, possibly none), its host and protocol minor version (design §9.1) |
 | `Authenticate` | unary: `AuthenticateRequest` → `AuthenticateResponse` | none; the request carries a client assertion signed with the runner key | `UNAUTHENTICATED` when the assertion fails the plane's checks | exchanges the assertion for an access token, with RFC 7523's names (design §9.2) |
 | `Connect` | bidirectional stream: `ConnectRequest` ⇄ `ConnectResponse` | `authorization: Bearer <access token>` | `FAILED_PRECONDITION` when the first message is not `Hello` or `HelloAck` | the session stream that carries all live traffic (design §5) |
 | `StatBlobs` | unary: `StatBlobsRequest` → `StatBlobsResponse` | access token | none stated | returns which of the given blobs the plane lacks (design §8.2) |
@@ -34,6 +34,22 @@ The plane serves `RunnerService` in a relaxed development mode when its settings
   4. otherwise the plane mints a token from that installation for the target's repository only, narrowed to the intention. The answer's `permissions` are the ones GitHub granted. A plane with no bee token client, or a mint that failed before GitHub was reached, gets `unavailable`, and a mint GitHub refused or failed to answer gets `host_refused`.
 
   The plane's span of a credential request records only its target, its intention and its outcome, and no token is logged. The handler of these rules is the plane's permanent one.
+
+### Joining
+
+A runner joins a plane once, with `mintswarm-runner join <connection string>` in its runner directory (design §9.1). The connection string is `msw1_` followed by the unpadded base64url of a JSON object of the plane's `url`, a registration `token` and, optionally, `ca_fingerprint`: the SHA-256 of the plane's CA certificate's DER bytes in 64 hexadecimal digits, the value `openssl x509 -noout -fingerprint -sha256` shows without its colons. Any other key is refused. `join` checks that the directory can be claimed, connects, generates the runner's Ed25519 key, calls `Register`, and only once `Register` succeeded writes its files; a refused join leaves the directory unchanged. It reads a `Register` refusal by its code and `ErrorInfo` reason, never the `ErrorInfo` domain, and names each cause in its own message.
+
+The channel to the plane (`crates/runner/src/plane_channel.rs`) speaks TLS 1.3, with 1.2 accepted, through rustls, with ALPN `h2`. It trusts the plane's certificate in one of three ways:
+
+- **Pinned**, when the connection string gives a fingerprint: the plane's TLS listener must send its CA certificate in its chain, beside its own certificate. The certificate whose SHA-256 matches is the only root rustls's WebPKI verifier checks the chain and the host name against. The pin is checked during the TLS handshake, so a chain without it fails before any RPC is sent.
+- **CA file**: the runner directory's `ca.pem` is the only root (design §9.3).
+- **Web roots**: the roots of `webpki-roots`, when no fingerprint is given, as behind a platform edge.
+
+Plain HTTP/2 is allowed only to a loopback host, and never with a pinned or given CA.
+
+`join` writes, in this order, `key.ed25519`, the key as PKCS#8 in PEM, with mode 0600; `ca.pem`, the pinned CA certificate in PEM, only when a fingerprint was given; and `runner.yaml`, with `plane_address` (the connection string's `url`), and the `runner_id` and `audience` `Register` answered. The registration token is never written and never printed. `Register` carries the public key, the host, OS and architecture, `workers_total` 1, `runner_version` and `protocol_minor`, with no repositories, tags or account (planned with #914).
+
+A bare `join`, without a connection string, only claims the directory, for the development plane, whose `Register` ignores the token. `run` and the daemon's session do not use this channel yet: `run` connects only over plain http to a loopback host, and the session sends a relaxed `Register` at each start (planned with #198 and #215).
 
 ### GitHub host settings
 
@@ -324,7 +340,7 @@ The plane drops a fenced event whose fence is stale in serve mode. In observe mo
 ## Versioning and features
 
 - The package is `mintswarm.runner.v1`. A breaking change gets a new version directory beside `v1/` (see [repository layout](repository-layout.md)).
-- Inside `v1`, a runner reports its `protocol_minor` in `RegisterRequest` and `Hello`, and the plane its own in `HelloAccepted`. A plane that refuses a runner's minor version says so with `HelloRejected` or the `UpgradeRequired` directive, both carrying `min_protocol_minor`, and `Register` refuses a runner that is too old with `FAILED_PRECONDITION` and reason `upgrade_required`.
+- Inside `v1`, a runner reports its `protocol_minor` in `RegisterRequest` and `Hello`, and the plane its own in `HelloAccepted`. A plane that refuses a runner's minor version says so with `HelloRejected` or the `UpgradeRequired` directive, both carrying `min_protocol_minor`, and `Register` refuses a runner that is too old with `FAILED_PRECONDITION` and the `ErrorInfo` reason `upgrade_required`.
 - `features` are strings. The runner lists those it supports in `Hello`, and `HelloAccepted` returns the negotiated set: those both sides support.
 - `StepKind` is an open enum. The plane never dispatches a kind outside `Hello.step_kinds`, and a runner that receives a kind it does not know answers with `AttemptStartFailed` and reason `unsupported`.
 - The `proto-lint` gate runs `buf lint`. `buf breaking` is not a gate until the runner–plane exchange is live (#483); its category in `api/proto/buf.yaml` is `WIRE_JSON`.

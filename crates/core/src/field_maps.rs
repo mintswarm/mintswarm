@@ -27,7 +27,7 @@
 mod postgres;
 mod sql;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,7 +43,7 @@ use mintswarm_domain::project::{Location, ProjectRecord};
 use mintswarm_domain::role::{ReadPoint, Role};
 use mintswarm_domain::scale::Scale;
 use mintswarm_domain::tracker::Fields;
-use mintswarm_domain::vcs::RepoPath;
+use mintswarm_domain::vcs::{self, EntryKind, Listing, RepoPath};
 use mintswarm_rules::field::{FallbackScope, ReadValue, fallback, read_value};
 use serde_json::{Map, Value, json};
 
@@ -940,9 +940,10 @@ pub fn entry_sha256(entry: &Value) -> String {
 /// locations can share a path and a commit. A row whose blob is missing, or a failing store,
 /// fails the read; the cause is kept for [`PinnedLocations::failure`].
 ///
-/// A listing gives the paths of the settings rows at the commit that have a sha256. The rows are
-/// the documents pinning read, and permission grants are never among them, so the permission tree
-/// is not to be read through this reader.
+/// A listing serves only a path with a settings row at the commit: a regular file for a row with a
+/// sha256, and nothing there for one without. The rows hold only what pinning read, so they cannot
+/// say what any other path holds, and listing one is [`RepoReadError::OutOfRepository`]: a
+/// directory, the permission tree and the ceiling among them, whose row is a definitions row.
 #[derive(Debug)]
 pub struct PinnedLocations<'a, B> {
     rows: &'a [ConfigRow],
@@ -1003,21 +1004,23 @@ impl<B: BlobStore> LocationReader for PinnedLocations<'_, B> {
         &self,
         _location: &Location,
         commit: &RevId,
-        dir: &RepoPath,
-    ) -> Result<Vec<RepoPath>, RepoReadError> {
-        // Documents split from one `config.yaml` share its path.
-        let paths: BTreeSet<&RepoPath> = self
+        path: &RepoPath,
+    ) -> Result<Listing, RepoReadError> {
+        // Documents split from one `config.yaml` share its path and its sha256.
+        let row = self
             .rows
             .iter()
-            .filter(|row| {
-                row.location == LocationKind::Settings
-                    && row.commit == *commit
-                    && row.sha256.is_some()
-                    && row.path.is_inside(dir)
+            .find(|row| {
+                row.location == LocationKind::Settings && row.commit == *commit && row.path == *path
             })
-            .map(|row| &row.path)
-            .collect();
-        Ok(paths.into_iter().cloned().collect())
+            .ok_or(RepoReadError::OutOfRepository)?;
+        Ok(Listing {
+            found: row.sha256.is_some().then(|| vcs::Entry {
+                path: path.clone(),
+                kind: EntryKind::File,
+            }),
+            ..Listing::default()
+        })
     }
 }
 

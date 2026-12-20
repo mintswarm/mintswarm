@@ -244,6 +244,32 @@ fn plane_address_must_be_an_http_url_with_a_host() {
     }
 }
 
+#[test]
+fn runner_id_and_audience_are_optional_and_kept_as_written() {
+    let config = load_runner_config("{}").expect("loads");
+    assert_eq!(config.runner_id(), None);
+    assert_eq!(config.audience(), None);
+    let text = format!(
+        "{}: \"runner-7\"\n{}: \"https://plane.example.com/runner \"\n",
+        RunnerConfig::RUNNER_ID,
+        RunnerConfig::AUDIENCE
+    );
+    let config = load_runner_config(&text).expect("loads");
+    assert_eq!(config.runner_id(), Some("runner-7"));
+    assert_eq!(config.audience(), Some("https://plane.example.com/runner "));
+}
+
+#[test]
+fn runner_id_and_audience_must_be_non_empty_single_line_strings() {
+    for key in [RunnerConfig::RUNNER_ID, RunnerConfig::AUDIENCE] {
+        for value in ["''", "7", "[runner]", "null", "\"a\\nb\"", "\"a\\rb\""] {
+            let text = format!("{key}: {value}\n");
+            let error = load_runner_config(&text).expect_err(value);
+            assert_eq!(error.path(), key, "{key}: {value}: {error}");
+        }
+    }
+}
+
 /// The `git` values the grammar refuses, as criterion 2 of #1481 lists them.
 const REFUSED_GIT: [&str; 7] = [
     "https://git.example.test",

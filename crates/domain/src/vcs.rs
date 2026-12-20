@@ -1,12 +1,38 @@
 //! The version control abstraction, design §8: the trusted store, trees given to stages, and
 //! publishing.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::ids::RevId;
-use crate::plane::Credential;
+
+/// A secret that authenticates a fetch or a push, borrowed for the call.
+///
+/// Its `Debug` never shows the secret: it writes `Token(<redacted>)`.
+#[derive(Clone, Copy)]
+pub struct Token<'a>(&'a str);
+
+impl<'a> Token<'a> {
+    /// Wrap a secret.
+    pub const fn new(secret: &'a str) -> Self {
+        Self(secret)
+    }
+
+    /// The secret itself, for the one place that hands it to the remote.
+    pub const fn expose(self) -> &'a str {
+        self.0
+    }
+}
+
+impl fmt::Debug for Token<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Token")
+            .field(&format_args!("<redacted>"))
+            .finish()
+    }
+}
 
 /// A remote repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +85,195 @@ pub struct TreeEntry {
     /// The git file mode, for example `0o100644`.
     pub mode: u32,
     pub blob: RevId,
+}
+
+/// What an entry of a tree or of a directory on disk is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EntryKind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Directory,
+    /// A symbolic link, whatever its target.
+    Link,
+    /// A submodule.
+    Submodule,
+    /// A directory on disk that holds a `.git` entry: a nested repository or a worktree.
+    NestedRepository,
+    /// A directory on disk that holds nothing, as a submodule that is not checked out leaves.
+    EmptyDirectory,
+    /// Anything else, such as a socket.
+    Other,
+}
+
+impl EntryKind {
+    /// The kind a git file mode names, such as `0o120000` for a symbolic link.
+    ///
+    /// ```
+    /// use mintswarm_domain::vcs::EntryKind;
+    ///
+    /// assert_eq!(EntryKind::from_git_mode(0o100755), EntryKind::File);
+    /// assert_eq!(EntryKind::from_git_mode(0o160000), EntryKind::Submodule);
+    /// ```
+    pub fn from_git_mode(mode: u32) -> EntryKind {
+        match mode & 0o170_000 {
+            0o100_000 => EntryKind::File,
+            0o040_000 => EntryKind::Directory,
+            0o120_000 => EntryKind::Link,
+            0o160_000 => EntryKind::Submodule,
+            _ => EntryKind::Other,
+        }
+    }
+}
+
+impl std::fmt::Display for EntryKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            EntryKind::File => "a regular file",
+            EntryKind::Directory => "a directory",
+            EntryKind::Link => "a symbolic link",
+            EntryKind::Submodule => "a submodule",
+            EntryKind::NestedRepository => "a nested repository",
+            EntryKind::EmptyDirectory => "an empty directory",
+            EntryKind::Other => "neither a file nor a directory",
+        })
+    }
+}
+
+/// An entry with its kind.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Entry {
+    /// Its path, in the form of the listing that holds it.
+    pub path: RepoPath,
+    /// What it is.
+    pub kind: EntryKind,
+}
+
+impl std::fmt::Display for Entry {
+    /// Writes `<path> is <kind>`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is {}",
+            String::from_utf8_lossy(&self.path.0),
+            self.kind
+        )
+    }
+}
+
+/// What is at a path and below it, with nothing left out in silence: an entry that is neither a
+/// regular file nor a directory is in [`found`](Listing::found) or [`others`](Listing::others).
+/// Nothing behind such an entry is listed. Every path starts where the listed path does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// The entry at the listed path, or the first entry on the way to it that is no directory.
+    /// `None` when nothing is there.
+    pub found: Option<Entry>,
+    /// The regular files below the listed path, at any depth, sorted.
+    pub files: Vec<RepoPath>,
+    /// Every entry below the listed path that is neither a regular file nor a directory, sorted.
+    pub others: Vec<Entry>,
+}
+
+impl Listing {
+    /// The listing of `path` in a tree whose entries, at any depth, are `entries`: directories
+    /// among them may be left out, since the paths below them name them. An empty `path` is the
+    /// whole tree.
+    pub fn of_entries(path: &RepoPath, entries: impl IntoIterator<Item = Entry>) -> Listing {
+        let mut listing = Listing::default();
+        if path.0.is_empty() {
+            listing.found = Some(Entry {
+                path: path.clone(),
+                kind: EntryKind::Directory,
+            });
+        }
+        for entry in entries {
+            if entry.path.is_inside(path) {
+                if listing.found.is_none() {
+                    listing.found = Some(Entry {
+                        path: path.clone(),
+                        kind: EntryKind::Directory,
+                    });
+                }
+                listing.add(entry);
+            } else if entry.path == *path
+                || (path.is_inside(&entry.path) && entry.kind != EntryKind::Directory)
+            {
+                listing.found = Some(entry);
+            }
+        }
+        listing.sort();
+        listing
+    }
+
+    /// Adds `entry`, one below the listed path; a directory adds nothing. The caller
+    /// [sorts](Listing::sort) afterwards.
+    pub fn add(&mut self, entry: Entry) {
+        match entry.kind {
+            EntryKind::File => self.files.push(entry.path),
+            EntryKind::Directory => {}
+            _ => self.others.push(entry),
+        }
+    }
+
+    /// Sorts the entries by path.
+    pub fn sort(&mut self) {
+        self.files.sort();
+        self.others.sort();
+    }
+
+    /// The entries in the way of a listing that must be complete:
+    /// [`found`](Listing::found) when it is not a directory, then every one of
+    /// [`others`](Listing::others).
+    pub fn refused(&self) -> Vec<Entry> {
+        self.found
+            .iter()
+            .filter(|entry| entry.kind != EntryKind::Directory)
+            .chain(&self.others)
+            .cloned()
+            .collect()
+    }
+
+    /// Whether a regular file is at `path`, the listed path or one below it, and `false` when
+    /// nothing is.
+    ///
+    /// # Errors
+    ///
+    /// The entry that is at `path` in a file's place, or the first one on the way to it that is
+    /// no directory.
+    pub fn has_plain_file(&self, path: &RepoPath) -> Result<bool, Entry> {
+        let in_the_way = |entry: &&Entry| path.is_inside(&entry.path) || entry.path == *path;
+        if let Some(found) = self
+            .found
+            .as_ref()
+            .filter(|found| found.kind != EntryKind::Directory || found.path == *path)
+        {
+            return match found.kind {
+                EntryKind::File if found.path == *path => Ok(true),
+                _ => Err(found.clone()),
+            };
+        }
+        if let Some(entry) = self.others.iter().find(in_the_way) {
+            return Err(entry.clone());
+        }
+        if self.files.contains(path) {
+            return Ok(true);
+        }
+        if let Some(file) = self.files.iter().find(|file| path.is_inside(file)) {
+            return Err(Entry {
+                path: file.clone(),
+                kind: EntryKind::File,
+            });
+        }
+        let below = self.others.iter().map(|entry| &entry.path);
+        if self.files.iter().chain(below).any(|at| at.is_inside(path)) {
+            return Err(Entry {
+                path: path.clone(),
+                kind: EntryKind::Directory,
+            });
+        }
+        Ok(false)
+    }
 }
 
 /// The commits reachable from `to` and not from `from`.
@@ -245,7 +460,7 @@ pub trait Vcs: Send + Sync {
         &self,
         from: &Remote,
         wants: &[RefOrId],
-        cred: Option<&Credential>,
+        cred: Option<Token<'_>>,
     ) -> Result<FetchReport, Self::Error>;
 
     /// The full id of a revision; never revision syntax from a stage.
@@ -317,6 +532,145 @@ pub trait Vcs: Send + Sync {
         rev: &RevId,
         expect: RemoteHead,
         to: &Remote,
-        cred: &Credential,
+        cred: Token<'_>,
     ) -> Result<PushOutcome, Self::Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry, EntryKind, Listing, RepoPath};
+
+    fn path(text: &str) -> RepoPath {
+        RepoPath(text.as_bytes().to_vec())
+    }
+
+    fn entry(text: &str, kind: EntryKind) -> Entry {
+        Entry {
+            path: path(text),
+            kind,
+        }
+    }
+
+    /// Every kind that is neither a regular file nor a directory.
+    const OTHERS: [EntryKind; 5] = [
+        EntryKind::Link,
+        EntryKind::Submodule,
+        EntryKind::NestedRepository,
+        EntryKind::EmptyDirectory,
+        EntryKind::Other,
+    ];
+
+    #[test]
+    fn a_git_mode_names_its_kind() {
+        for (mode, kind) in [
+            (0o100_644, EntryKind::File),
+            (0o100_755, EntryKind::File),
+            (0o040_000, EntryKind::Directory),
+            (0o120_000, EntryKind::Link),
+            (0o160_000, EntryKind::Submodule),
+            (0o010_000, EntryKind::Other),
+            (0, EntryKind::Other),
+        ] {
+            assert_eq!(EntryKind::from_git_mode(mode), kind, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn every_kind_has_its_words() {
+        for (kind, words) in [
+            (EntryKind::File, "a regular file"),
+            (EntryKind::Directory, "a directory"),
+            (EntryKind::Link, "a symbolic link"),
+            (EntryKind::Submodule, "a submodule"),
+            (EntryKind::NestedRepository, "a nested repository"),
+            (EntryKind::EmptyDirectory, "an empty directory"),
+            (EntryKind::Other, "neither a file nor a directory"),
+        ] {
+            assert_eq!(entry("a/b", kind).to_string(), format!("a/b is {words}"));
+        }
+    }
+
+    #[test]
+    fn a_directory_lists_its_files_and_every_other_entry() {
+        for kind in OTHERS {
+            let listing = Listing::of_entries(
+                &path("d"),
+                [
+                    entry("d/z", EntryKind::File),
+                    entry("d/sub", EntryKind::Directory),
+                    entry("d/sub/odd", kind),
+                    entry("d/a", EntryKind::File),
+                    entry("d2/b", EntryKind::File),
+                    entry("other", kind),
+                ],
+            );
+            assert_eq!(listing.found, Some(entry("d", EntryKind::Directory)));
+            assert_eq!(listing.files, [path("d/a"), path("d/z")]);
+            assert_eq!(listing.others, [entry("d/sub/odd", kind)]);
+            assert_eq!(listing.refused(), [entry("d/sub/odd", kind)]);
+        }
+    }
+
+    #[test]
+    fn what_is_at_the_path_or_on_the_way_is_found_and_refused() {
+        for kind in OTHERS.into_iter().chain([EntryKind::File]) {
+            let at = Listing::of_entries(&path("a/b"), [entry("a/b", kind)]);
+            let above = Listing::of_entries(&path("a/b"), [entry("a", kind)]);
+            assert_eq!(at.refused(), [entry("a/b", kind)]);
+            assert_eq!(above.refused(), [entry("a", kind)]);
+        }
+    }
+
+    #[test]
+    fn nothing_at_the_path_is_found_as_none() {
+        let files = [entry("ab/c", EntryKind::File)];
+        assert_eq!(
+            Listing::of_entries(&path("a"), files.clone()),
+            Listing::default()
+        );
+        let root = Listing::of_entries(&path(""), files);
+        assert_eq!(root.found, Some(entry("", EntryKind::Directory)));
+        assert_eq!(root.files, [path("ab/c")]);
+        assert!(root.refused().is_empty());
+    }
+
+    #[test]
+    fn a_plain_file_is_told_from_anything_in_its_place() {
+        let tree = |kind| [entry("d/a", EntryKind::File), entry("d/s/x", kind)];
+        // Listed from the directory above, and listed at the path itself.
+        for listed in ["d", "d/s/x"] {
+            let has = |kind| {
+                Listing::of_entries(&path(listed), tree(kind)).has_plain_file(&path("d/s/x"))
+            };
+            assert_eq!(has(EntryKind::File), Ok(true), "{listed}");
+            for kind in OTHERS {
+                assert_eq!(has(kind), Err(entry("d/s/x", kind)), "{listed}");
+            }
+        }
+        for listed in ["d", "d/s/x/y"] {
+            for kind in OTHERS.into_iter().chain([EntryKind::File]) {
+                assert_eq!(
+                    Listing::of_entries(&path(listed), tree(kind)).has_plain_file(&path("d/s/x/y")),
+                    Err(entry("d/s/x", kind)),
+                    "{listed}"
+                );
+            }
+        }
+        for listed in ["d", "d/s"] {
+            assert_eq!(
+                Listing::of_entries(&path(listed), tree(EntryKind::File))
+                    .has_plain_file(&path("d/s")),
+                Err(entry("d/s", EntryKind::Directory)),
+                "{listed}"
+            );
+        }
+        for listed in ["d", "d/none"] {
+            assert_eq!(
+                Listing::of_entries(&path(listed), tree(EntryKind::File))
+                    .has_plain_file(&path("d/none")),
+                Ok(false),
+                "{listed}"
+            );
+        }
+    }
 }

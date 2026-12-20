@@ -197,6 +197,17 @@ impl State {
                 not_found
             };
         }
+        if let Some(sha) = rest.strip_prefix("/git/trees/") {
+            // The commit's tree holds the location, whose tree holds the config and no ceiling.
+            let (path, mode, kind) = if sha == BASE {
+                (".mintswarm", "040000", "tree")
+            } else {
+                ("config.yaml", "100644", "blob")
+            };
+            let entry = json!({"path": path, "mode": mode, "type": kind, "sha": "7".repeat(40)});
+            let tree = json!({"sha": sha, "tree": [entry], "truncated": false});
+            return (200, tree.to_string());
+        }
         if rest == format!("/commits/{BASE}") {
             return (200, json!({"sha": BASE}).to_string());
         }

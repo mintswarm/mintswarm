@@ -13,7 +13,7 @@ use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError,
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::{IssueType, Login};
-use mintswarm_domain::vcs::{BranchName, RepoPath};
+use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
 use mintswarm_github::{GitHubReads, GitHubRepoReads, Kinds, Permissions, RetryPolicy, Token};
 use serde_json::{Value, json};
 use support::Responder;
@@ -845,6 +845,27 @@ fn entry(path: &str, mode: &str, kind: &str, sha: &str) -> Value {
     json!({ "path": path, "mode": mode, "type": kind, "sha": sha })
 }
 
+/// A listed entry of `kind` at `path`.
+fn listed(path: &str, kind: EntryKind) -> Entry {
+    Entry {
+        path: RepoPath(path.as_bytes().to_vec()),
+        kind,
+    }
+}
+
+/// The files of `listing`, which found the directory `dir` and nothing else below it.
+fn files_of(listing: &Listing, dir: &str) -> Vec<String> {
+    assert_eq!(listing.found, Some(listed(dir, EntryKind::Directory)));
+    assert!(listing.others.is_empty(), "{:?}", listing.others);
+    file_names(listing)
+}
+
+/// The files of `listing`.
+fn file_names(listing: &Listing) -> Vec<String> {
+    let text = |path: &RepoPath| String::from_utf8(path.0.clone()).unwrap();
+    listing.files.iter().map(text).collect()
+}
+
 fn trees_path(sha: &str) -> String {
     format!("{REPO_PATH}/git/trees/{sha}")
 }
@@ -890,8 +911,12 @@ async fn a_nested_location_lists_only_its_own_subtree() {
         .await
         .unwrap();
     assert_eq!(
-        listing,
-        ["definitions.yaml", "pipelines/a.yaml", "pipelines/z.yaml"]
+        files_of(&listing, "a/b"),
+        [
+            "a/b/definitions.yaml",
+            "a/b/pipelines/a.yaml",
+            "a/b/pipelines/z.yaml"
+        ]
     );
     let requests = responder.requests();
     let paths: Vec<_> = requests.iter().map(|r| r.path.as_str()).collect();
@@ -927,13 +952,13 @@ async fn the_root_lists_every_file_of_the_commit() {
         .list_files(&commit(), "")
         .await
         .unwrap();
-    assert_eq!(listing, ["README.md", "a/x.yaml"]);
+    assert_eq!(files_of(&listing, ""), ["README.md", "a/x.yaml"]);
     let paths: Vec<_> = responder.requests().into_iter().map(|r| r.path).collect();
     assert_eq!(paths, [recursive_path(COMMIT)]);
 }
 
 #[tokio::test]
-async fn symlinks_submodules_and_trees_are_not_listed() {
+async fn links_and_submodules_are_listed_with_their_kinds() {
     let responder = Responder::start().await;
     responder.reply(
         200,
@@ -954,11 +979,18 @@ async fn symlinks_submodules_and_trees_are_not_listed() {
         .list_files(&commit(), "")
         .await
         .unwrap();
-    assert_eq!(listing, ["dir/file.yaml"]);
+    assert_eq!(file_names(&listing), ["dir/file.yaml"]);
+    assert_eq!(
+        listing.others,
+        [
+            listed("link.yaml", EntryKind::Link),
+            listed("vendored", EntryKind::Submodule)
+        ]
+    );
 }
 
 #[tokio::test]
-async fn a_missing_or_non_directory_location_lists_nothing() {
+async fn a_missing_location_finds_nothing_and_a_file_is_found() {
     // No entry of that name.
     let responder = Responder::start().await;
     responder.reply(
@@ -972,7 +1004,7 @@ async fn a_missing_or_non_directory_location_lists_nothing() {
         .list_files(&commit(), ".mintswarm")
         .await
         .unwrap();
-    assert!(listing.is_empty());
+    assert_eq!(listing, Listing::default());
     assert_eq!(responder.requests().len(), 1);
 
     // An entry of that name that is a file.
@@ -987,7 +1019,8 @@ async fn a_missing_or_non_directory_location_lists_nothing() {
         .list_files(&commit(), ".mintswarm")
         .await
         .unwrap();
-    assert!(listing.is_empty());
+    assert_eq!(listing.found, Some(listed(".mintswarm", EntryKind::File)));
+    assert!(listing.files.is_empty() && listing.others.is_empty());
     assert_eq!(responder.requests().len(), 1);
 }
 
@@ -1056,12 +1089,22 @@ async fn a_truncated_subtree_is_walked_three_levels() {
         .await
         .unwrap();
     assert_eq!(
-        listing,
+        file_names(&listing),
         [
-            "a.yaml",
-            "implement/notes.yaml",
-            "implement/shell/build.yaml",
-            "review/z.yaml"
+            "permissions/a.yaml",
+            "permissions/implement/notes.yaml",
+            "permissions/implement/shell/build.yaml",
+            "permissions/review/z.yaml"
+        ]
+    );
+    // The walk keeps what the recursive answer would have listed.
+    assert_eq!(
+        listing.others,
+        [
+            listed("permissions/implement/shell/link.yaml", EntryKind::Link),
+            listed("permissions/implement/shell/vendored", EntryKind::Submodule),
+            listed("permissions/link", EntryKind::Link),
+            listed("permissions/vendored", EntryKind::Submodule)
         ]
     );
     let paths: Vec<_> = responder.requests().into_iter().map(|r| r.path).collect();
@@ -1129,23 +1172,60 @@ async fn a_truncated_walk_is_too_large() {
 }
 
 #[tokio::test]
-async fn a_linked_directory_lists_nothing() {
-    // The listed directory is a link, then a directory on the way to it is one.
-    for dir in ["permissions", "permissions/implement"] {
+async fn a_link_or_submodule_at_the_path_or_on_the_way_is_found() {
+    // The listed path is a link or a submodule, then one on the way to it is.
+    for path in ["permissions", "permissions/implement"] {
+        for (mode, kind, found) in [
+            ("120000", "blob", EntryKind::Link),
+            ("160000", "commit", EntryKind::Submodule),
+        ] {
+            let responder = Responder::start().await;
+            responder.reply(
+                200,
+                tree_answer(&[entry("permissions", mode, kind, HEAD)], false),
+            );
+            let reads = client(&responder);
+            let token = token();
+            let listing = reads
+                .repo_reads(&token)
+                .list_files(&commit(), path)
+                .await
+                .unwrap();
+            assert_eq!(listing.refused(), [listed("permissions", found)], "{path}");
+            assert_eq!(responder.requests().len(), 1, "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_ceiling_that_is_no_plain_file_is_found_by_its_kind() {
+    for (mode, kind, found) in [
+        ("120000", "blob", EntryKind::Link),
+        ("160000", "commit", EntryKind::Submodule),
+        ("040000", "tree", EntryKind::Directory),
+        ("100644", "blob", EntryKind::File),
+    ] {
         let responder = Responder::start().await;
         responder.reply(
             200,
-            tree_answer(&[entry("permissions", "120000", "blob", HEAD)], false),
+            tree_answer(&[entry(".mintswarm", "040000", "tree", TREE_A)], false),
         );
+        responder.reply(
+            200,
+            tree_answer(&[entry("ceiling.yaml", mode, kind, TREE_B)], false),
+        );
+        responder.reply(200, tree_answer(&[], false));
         let reads = client(&responder);
         let token = token();
         let listing = reads
             .repo_reads(&token)
-            .list_files(&commit(), dir)
+            .list_files(&commit(), ".mintswarm/ceiling.yaml")
             .await
             .unwrap();
-        assert!(listing.is_empty(), "{dir}: {listing:?}");
-        assert_eq!(responder.requests().len(), 1, "{dir}");
+        assert_eq!(
+            listing.found,
+            Some(listed(".mintswarm/ceiling.yaml", found))
+        );
     }
 }
 
@@ -1197,7 +1277,13 @@ async fn a_truncated_root_does_not_stop_the_subtree_listing() {
         .list_files(&commit(), ".mintswarm")
         .await
         .unwrap();
-    assert_eq!(listing, ["definitions.yaml", "pipelines/main.yaml"]);
+    assert_eq!(
+        files_of(&listing, ".mintswarm"),
+        [
+            ".mintswarm/definitions.yaml",
+            ".mintswarm/pipelines/main.yaml"
+        ]
+    );
     let paths: Vec<_> = responder.requests().into_iter().map(|r| r.path).collect();
     assert_eq!(paths, [trees_path(COMMIT), recursive_path(TREE_A)]);
     assert!(!paths.contains(&recursive_path(COMMIT)));
@@ -1241,6 +1327,11 @@ async fn a_missing_tree_is_inaccessible_and_a_malformed_one_unexpected() {
         r#"{"sha":"x","truncated":false}"#.to_owned(),
         r#"{"sha":"x","tree":[]}"#.to_owned(),
         tree_answer(&[json!({ "mode": "100644", "type": "blob" })], false),
+        // Without its mode, a blob may be a link.
+        tree_answer(
+            &[json!({ "path": "a", "type": "blob", "sha": HEAD })],
+            false,
+        ),
     ] {
         let responder = Responder::start().await;
         responder.reply(200, body.clone());

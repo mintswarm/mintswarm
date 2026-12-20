@@ -97,10 +97,7 @@ It checks, with no network and no credential:
   `judged-decomposition.sh`, whose stubbed `mintswarm-server tool file-tickets` call is checked
   for its arguments, each `fact` line it prints recorded with `tool fact append`, a `partial`
   exit 3 run again for three rounds in all, and any other exit or a third partial leaving the
-  issue escalated; the package body of
-  `judged-decomposition.sh` holds the related list `tool frontmatter render --key related` prints,
-  which the stubbed `msw_tool` answers with the real binary when it has one, else with a fixed
-  table; its package and that of `plan-package.sh` open with the digest line and, from the third line, the
+  issue escalated; its package and that of `plan-package.sh` open with the digest line and, from the third line, the
   binding list built from the stubbed publish helper's binding lines (plan, analysis and
   decision; decomposition and analysis); `judged-decomposition.sh` on a decomposition with a
   duplicate row refuses `related-stop`, posting nothing and recording no fact; and both scripts
@@ -113,6 +110,15 @@ It checks, with no network and no credential:
   assignment or `awaiting` state; the data `package.py plan` gathers (the decision and the other
   TL;DR bullets, the option taken, the glossary groups, the screen rows, absent lists); and the
   forms `plain` breaks and `raw_problem` refuses;
+- the design and decomposition packages `package-post.sh` posts and `package-request.sh` records: the
+  artefacts published, the data bound, and a bad data file or remark, a failed render and a package the
+  plane cannot read posting nothing; a failed fact, after which the `record` form records the posted
+  package, posting nothing, and refuses any other comment; its refusals, with nothing published, while a decomposition's return is open and unless
+  `judged-decomposition.sh` bound the saved assessment to the decomposition; that script stopping on a
+  failed render before its record and the children; and the floor's result in the data;
+- the approval mode `human`: `save-output.sh plan-floor` runs the dependency screen alone, and
+  `plan-package.sh` posts the TL;DR comment and a package without assessment, decision or Mode line; a
+  failed TL;DR render posts nothing, in `plan_publish` no shadow record either;
 - the keeper stage checks, through a stubbed `mintswarm-server check-run` that logs each post:
   `mintswarm/gates` from `ship.sh` and `address.sh` on the head of a gates round kept there,
   `success` or `failure` by its report, and none without one; `mintswarm/review` `in_progress`
@@ -129,7 +135,7 @@ It checks, with no network and no credential:
   lines; every logged title on one line; and the README skill table naming each post;
 - `.claude/settings.json`: its top-level keys are only `permissions`, holding only the allow list,
   `extraKnownMarketplaces`, and `enabledPlugins`, which enables only the session plugin; and its
-  allow list;
+  allow list, which holds each skill and no Bash rule;
 - a scan of every tracked file under `.claude/` but this one for home and scratch paths, personal
   tokens, digit runs, GitHub node ids and CODEOWNERS logins.
 
@@ -138,11 +144,13 @@ band and decomposition-precondition cases, which then read the frontmatter throu
 the check template cases: each template under `.mintswarm/pipelines/templates/checks/` rendered over
 its samples with the real `tool template render --strict`, and `msw_check_run` through `check.sh` and
 `address.sh` with that render and only `mintswarm-server` stubbed; and the package template cases:
-both templates under `.mintswarm/pipelines/templates/packages/` over their example data and over
+the plan and PR templates under `.mintswarm/pipelines/templates/packages/` over their example data and over
 variants, for what is visible, its order and what each block holds; `plan-package.sh` and
 `pr-ready.sh` with that render, on hostile doubts and reasons and after an edit of the template
 alone; and a package of `msw_render_package` with the parsed lines of the rules crate's fixture
-`packages/plan.md`. It passes `fact request` and `fact decision` to that binary on a
+`packages/plan.md`; the design, decomposition and TL;DR templates and the plan template under `human`
+likewise, through `package-post.sh`, `judged-decomposition.sh` and `plan-package.sh`, against the
+fixtures `design.md`, `decomposition.md` and `plan-human.md`. It passes `fact request` and `fact decision` to that binary on a
 temporary MINTSWARM_JOURNAL seeded with real `stage_run_started` and `confidence_scored` lines,
 then reads each line's eventName and attribute keys; `root` and `append --issue`, which read the
 tracker, stay logged only. Without MSW_IMPL=rust, a fake `frontmatter show` answers the band, plan-precondition and decomposition-precondition cases
@@ -203,7 +211,7 @@ PROCEDURES = {
     "pr ready": "msw-pr-ready",
     "land, with its glossary mode": "msw-land",
     "judged decomposition": "msw-judged-decomposition",
-    "record a hand-posted package": "msw-package-request",
+    "post a design or decomposition package": "msw-package-request",
     "keeper check at a stage's dispatch": "msw-check",
 }
 # The session's hand-written scripts and helpers, each to the checked-in file that replaces it.
@@ -238,6 +246,8 @@ REPLACED = {
     "pr-ready.sh": "msw-pr-ready/pr-ready.sh",
     "judged-decomp.sh": "msw-judged-decomposition/judged-decomposition.sh",
 }
+# The helpers a script sources after common.sh, which leave the shell's options to it.
+SOURCED = ("plan-record.sh", "package-record.sh")
 SOURCE_LINE = 'source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"'
 HERMETIC = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 for _name in ("MSW_RUST_BIN", "MINTSWARM_JOURNAL", "MSW_IMPL", "MSW_TOKEN", "MSW_REPO", "MSW_WORK_BRANCH"):
@@ -1453,7 +1463,7 @@ def test_structure():
             )
         else:
             check(f"{name} sources common.sh first", lines[1:2] == [SOURCE_LINE] and lines[0] == "set -euo pipefail"
-                  if script.name != "plan-record.sh" else lines[0] == SOURCE_LINE, str(lines[:2]))  # fmt: skip
+                  if script.name not in SOURCED else lines[0] == SOURCE_LINE, str(lines[:2]))  # fmt: skip
         if script.parent.name in MERGING and script.name in entry_scripts(script.parent.name):
             check(f"{name} refuses factory branches next", lines[2:3] == ["msw_refuse_factory_branch"], str(lines[2:3]))
         exits = [line for line in lines if re.search(r"\bexit 1\b", line)]
@@ -1604,6 +1614,16 @@ msw_pipeline_state() { msw_stub_log "pipeline-state $1 $2"; }
 msw_state() { msw_stub_log "state $1 $2"; }
 msw_keeper_comment() { msw_stub_log "record"; cat "$2" >>"$MSW_STUB/log"; echo https://example.invalid/record; }
 msw_keeper_comment_at() { msw_stub_log "record"; cat "$2" >>"$MSW_STUB/log"; echo https://example.invalid/record 2026-12-03T11:00:00Z; }
+# msw_comment also keeps the comment as the bee's in $MSW_STUB/comment.json, which a read of it by its
+# number gives back; its URL is $MSW_STUB_COMMENT_URL when set.
+msw_comment() {
+    msw_stub_log "comment $1"
+    cat "$2" >>"$MSW_STUB/comments.md"
+    local url="${MSW_STUB_COMMENT_URL:-https://example.invalid/comment}"
+    jq -n --rawfile body "$2" --arg html_url "$url" '{user: {login: "bee"}, created_at: "2026-12-03T09:00:00Z", $body, $html_url}' \
+        >"$MSW_STUB/comment.json"
+    echo "$url"
+}
 msw_comment_at() {
     msw_stub_log "comment $1"
     cat "$2" >>"$MSW_STUB/comments.md"
@@ -1724,7 +1744,7 @@ msw_stub_tickets() {
 # binary's render; else it prints the one line `title of <the template's file name>`, and for a
 # template under packages/ that line as a `## ` heading, then the remark, mode_line and commands of
 # the data bound as `package=FILE`, those it holds, a blank line between them. For such a template,
-# $MSW_STUB_RENDER_FAIL makes it fail with nothing printed, and $MSW_STUB_NO_MODE leaves out mode_line.
+# $MSW_STUB_RENDER_FAIL, `1` or the template's file name, makes it fail with nothing printed, and $MSW_STUB_NO_MODE leaves out mode_line.
 # Either way the session data bound as `session=FILE` goes to $MSW_STUB/sessions.jsonl and the
 # package data to $MSW_STUB/packages.jsonl, as one compact line.
 msw_stub_template() {
@@ -1741,7 +1761,11 @@ msw_stub_template() {
         prev="$arg"
     done
     case "$template" in
-    */packages/*) [ -z "${MSW_STUB_RENDER_FAIL:-}" ] || { echo "template: a stub fault" >&2; return 1; } ;;
+    */packages/*)
+        case "${MSW_STUB_RENDER_FAIL:-}" in
+        1 | "${template##*/}") echo "template: a stub fault" >&2; return 1 ;;
+        esac
+        ;;
     esac
     if [ -n "${MSW_STUB_REAL:-}" ]; then
         "$MSW_STUB_REAL" tool "$@"
@@ -1780,7 +1804,8 @@ print(json.dumps(record))' "$STUB_LANDING" "$1" "$2"
 # beside it out in inputs/artefacts, then exits $MSW_STUB_JOB_INPUTS (0 when unset); keep-round KIND N: logs both; frontmatter show
 # PATH: $MSW_STUB/frontmatter/<the path's name without .md>.json, else the document's own
 # frontmatter when it is one JSON object, or exit 2, as for a frontmatter that does not read;
-# frontmatter render ARGS...: that binary's output with $MSW_STUB_REAL, else a fixed related table;
+# decomposition-floor ARGS...: exits $MSW_STUB_FLOOR (0 when unset), after it wrote outputs/floor.json for the
+# laid-out decomposition, `clean` on 0 and else a `hit` of the rule coverage, but nothing on 2;
 # size plan PATH: that binary's output with $MSW_STUB_REAL, else a size raised by the planned lines;
 # artefact-name --kind K --issue N --round R: the name in the renderer's form, `<Kind> N rR`;
 # address N ARGS...: logs `address N`, copies the --address document to outputs/address.md and prints the step lines, the address-artefact step's binding
@@ -1840,7 +1865,14 @@ msw_tool() {
         printf '%s%s %s r%s\n' "$(printf '%s' "${3:0:1}" | tr '[:lower:]' '[:upper:]')" "${3:1}" "$5" "$7"
         return
     fi
-    if [ "${1:-}" = decomposition-floor ]; then return "${MSW_STUB_FLOOR:-0}"; fi
+    if [ "${1:-}" = decomposition-floor ]; then
+        [ "${MSW_STUB_FLOOR:-0}" != 2 ] || return 2
+        jq -n --arg sha "$(shasum -a 256 .mintswarm/job/inputs/artefacts/decomposition.md | cut -c1-64)" \
+            --argjson hit "${MSW_STUB_FLOOR:-0}" '(if $hit == 0 then "clean" else "hit" end) as $verdict
+            | {decomposition: {sha256: $sha}, $verdict, rules: [{rule: "coverage", result: $verdict, reasons: []}]}' \
+            >.mintswarm/job/outputs/floor.json
+        return "${MSW_STUB_FLOOR:-0}"
+    fi
     if [ "${1:-}" = address ]; then
         msw_stub_log "address $2"
         if [ -n "${MSW_STUB_ADDRESS_EARLY:-}" ]; then
@@ -1895,14 +1927,6 @@ msw_tool() {
             mkdir -p .mintswarm/job/inputs/landing
             printf '%s\n' "${MSW_STUB_FACTS:-$STUB_FACTS}" >.mintswarm/job/inputs/landing/facts.json
         fi
-        return
-    fi
-    if [ "${1:-}" = frontmatter ] && [ "${2:-}" = render ]; then
-        if [ -n "${MSW_STUB_REAL:-}" ]; then
-            "$MSW_STUB_REAL" tool "$@"
-            return
-        fi
-        printf '%s\n' "$STUB_RELATED"
         return
     fi
     if [ "${1:-}" = size ]; then
@@ -2011,9 +2035,6 @@ msw_gh() {
     esac
 }
 """
-# What the stubbed `msw_tool frontmatter render --key related` prints without a real binary.
-STUB_RELATED = "## Related\n\n| Item | Relation | Evidence |\n| --- | --- | --- |\n| #3 | overlaps | Stub evidence. |"
-STUBS += f"STUB_RELATED='{STUB_RELATED}'\n"
 # The digest the stubbed publish helpers print in every binding line.
 STUB_SHA = "ab" * 32
 STUBS += f"MSW_STUB_SHA={STUB_SHA}\n"
@@ -2051,8 +2072,8 @@ FAKE_GITHUB = {
 
 CHECK_TEMPLATES = ROOT / ".mintswarm" / "pipelines" / "templates" / "checks"
 PACKAGE_TEMPLATES = CHECK_TEMPLATES.parent / "packages"
-# A plan package rendered once over plan.example.json, which the rules crate's readers are tested on.
-PACKAGE = ROOT / "crates" / "rules" / "tests" / "fixtures" / "packages" / "plan.md"
+# Packages rendered once over the example data, which the rules crate's readers are tested on.
+PACKAGES = ROOT / "crates" / "rules" / "tests" / "fixtures" / "packages"
 
 
 def stubbed(tmp: Path) -> tuple:
@@ -2207,6 +2228,19 @@ def plan_document() -> str:
     return '---\nstatus: complete\nartefact: plan\nquestions: []\nreason: ""\n---\n# Plan: x\n'
 
 
+def approval_mode(repo: Path, job: Path, mode: str) -> str:
+    """Moves the job base and the work branch of a stubbed copy to a commit whose config, the one the
+    case has, names the plan approval mode: the commit."""
+    config = repo / ".mintswarm" / "config.yaml"
+    if not config.exists():
+        config.write_text("{}\n")
+    subprocess.run(["yq", "-i", f'.pipeline.plan.approval.mode = "{mode}"', str(config)], check=True)
+    base = commit(repo, "mode", ".mintswarm/config.yaml")
+    git(repo, "update-ref", "refs/remotes/origin/feat/1-x", base)
+    write(job / "inputs", "vcs.json", {"base": base})
+    return base
+
+
 def test_save_output_plan(tmp: Path):
     """save-output plan saves and lays out only; plan-floor runs the screen and the floor once."""
     repo, job, stub = stubbed(tmp)
@@ -2225,6 +2259,7 @@ def test_save_output_plan(tmp: Path):
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
     (job / "inputs" / "artefacts").mkdir(parents=True, exist_ok=True)
     (job / "inputs" / "artefacts" / "plan.md").write_text(plan_text(["AGENTS.md"]))
+    approval_mode(repo, job, "shadow")
     done, log = stub_run(f'bash "{script}" plan-floor 1 x', stub, tmp)
     run1, floor_ = job / "outputs" / "floor-run1.json", job / "outputs" / "floor.json"
     same = run1.is_file() and floor_.is_file() and run1.read_text() == floor_.read_text()
@@ -3023,8 +3058,9 @@ def test_package_request(tmp: Path):
             )
             name = f"records the {kind} request at the comment's time"
         else:
-            ok = done.returncode == 1 and refused(done) == refusal and calls == []
+            ok = done.returncode == 1 and refused(done) == refusal and calls == [] and log == ""
             name = f"refuses {refusal} for a comment not by the bee"
+        ok = ok and (stub / "comments.md").read_text() == ""
         check(f"package-request {name}", ok, f"exit {done.returncode}, calls {calls}, {done.stderr.strip()[-600:]}")
 
 
@@ -3558,6 +3594,81 @@ def test_pr_package_refusals(tmp: Path):
           shown(done, log))  # fmt: skip
 
 
+def human_job(tmp: Path) -> tuple:
+    """plan_job with the real plan-record.sh and the approval mode `human` at the job base, where no
+    assessment, decision or floor record exists."""
+    repo, job, stub, _ = plan_job(tmp)
+    shutil.copy(SKILLS / "msw-plan-package" / "plan-record.sh", repo / ".claude/skills/msw-plan-package/plan-record.sh")
+    approval_mode(repo, job, "human")
+    (job / "inputs" / "issue.md").write_text("# x\n\n- **Issue:** #1\n- **Components:** agents\n")
+    (job / "inputs" / "artefacts" / "plan.md").write_text(
+        plan_text(related=related_rows(("#3", "overlaps"))) + "\nOne line.\n\n" + tldr_section("Maintainer: pick one.")
+    )
+    for name in ("assessment.md", "floor-run1.json"):
+        (job / "outputs" / name).unlink()
+    return repo, job, stub
+
+
+def test_plan_package_human(tmp: Path):
+    """Under `human` plan-floor runs the screen alone, and plan-package.sh posts the TL;DR comment and a
+    package without assessment, decision or Mode line; a failed TL;DR render posts nothing, also
+    in plan_publish, which then posts no shadow record."""
+    repo, job, stub = human_job(tmp)
+    env = {"MSW_RUST_BIN": show_binary(tmp)}
+    skills = repo / ".claude" / "skills"
+    done, log = stub_run(f'bash "{skills}/msw-save-output/save-output.sh" plan-floor 1 x', stub, tmp, **env)
+    check("save-output plan-floor under human runs the screen alone and sets planning",
+          done.returncode == 0 and log == "screen plan\nstate 1 planning\n"
+          and not (job / "outputs" / "floor-run1.json").exists(), shown(done, log))  # fmt: skip
+    script = f'bash "{skills}/msw-plan-package/plan-package.sh" 1 x'
+    done, log = stub_run(f'{script} "" ""', stub, tmp, **env)
+    commands = "<details><summary>Commands</summary>\n\nplan commands\n\n</details>\n"
+    posted = (stub / "comments.md").read_text()
+    comments = f"## title of tldr.md\n{package_head('plan', ('plan', 'analysis'))}title of plan.md\n\n{commands}"
+    check("plan-package under human posts the TL;DR and a package with the plan and analysis entries and no Mode line",
+          done.returncode == 0 and posted == comments, shown(done, log) + posted)  # fmt: skip
+    written = [line for line in log.splitlines() if line.startswith(("publish", "comment", "as-keeper", "state", "server assign"))]  # fmt: skip
+    tip = git(repo, "rev-parse", "refs/remotes/origin/feat/1-x").strip()
+    want = ["publish 1 plan.result.json", "publish 1 analysis.result.json", "comment 1", "comment 1",
+            f"server assign --repo example/repo --base {tip} 1 plan", "state 1 awaiting approval"]  # fmt: skip
+    check("plan-package under human publishes no assessment or decision, then assigns and sets the state",
+          written == want and len(facts(stub)) == 1 and facts(stub)[0][0] == "request", log)  # fmt: skip
+    tldr, bound = [json.loads(line) for line in (stub / "packages.jsonl").read_text().splitlines()]
+    check("plan-package under human binds the TL;DR's bullets and the plan's URL", tldr == {
+        "bullets": ["Changes: a.", "Approach: b.", "Maintainer: pick one."], "plan": "https://example.invalid/artefact/1"
+    }, str(tldr))  # fmt: skip
+    absent = [bound[key] for key in ("assessment", "floor_hits", "mode_line")]
+    absent += [bound["urls"][key] for key in ("assessment", "decision", "shadow")]
+    check("plan-package under human binds null for what did not run",
+          absent == [None] * 6 and bound["decision"] == "pick one." and bound["related"][0]["item"] == "#3"
+          and bound["urls"]["tldr"] == "https://example.invalid/comment", str(bound))  # fmt: skip
+    done, log = stub_run(f'{script} "{write(tmp, "assessment.md", ASSESSMENT)}" ""', stub, tmp, **env)
+    check("plan-package under human refuses an assessment before it publishes anything",
+          done.returncode == 2 and "ASSESSMENT" in done.stderr and log == "" and unposted(stub, log, "awaiting approval"),
+          shown(done, log))  # fmt: skip
+    for name, template, left in (
+        ("TL;DR", "tldr.md", ""),
+        ("package", "plan.md", "## title of tldr.md\n"),
+    ):
+        done, log = stub_run(f'{script} "" ""', stub, tmp, MSW_STUB_RENDER_FAIL=template, **env)
+        ok = done.returncode == 2 and f"pipelines/templates/packages/{template}" in done.stderr and facts(stub) == []
+        ok = ok and (stub / "comments.md").read_text() == left and "assign" not in log and "state 1" not in log
+        check(f"plan-package under human on a failed {name} render names the template and posts nothing after it", ok,
+              shown(done, log))  # fmt: skip
+    (job / "outputs" / "decision.json").write_text("{}\n")
+    (job / "outputs" / "decision.out").write_text("### Shadow\n")
+    (job / "outputs" / "assessment.md").write_text(ASSESSMENT)
+    publish = f'set -euo pipefail; source "{skills}/msw-new-job/common.sh"; source "$(msw_helper plan-record.sh)"; '
+    publish += "PLAN_URL=https://example.invalid/p ASSESSMENT_URL=https://example.invalid/a; plan_publish 1 x"
+    done, log = stub_run(publish, stub, tmp, MSW_STUB_RENDER_FAIL="tldr.md", **env)
+    check("plan_publish on a failed TL;DR render posts no shadow record and publishes no decision",
+          done.returncode == 2 and "packages/tldr.md" in done.stderr and log == "", shown(done, log))  # fmt: skip
+    done, log = stub_run(publish, stub, tmp, **env)
+    text = (stub / "comments.md").read_text()
+    check("plan_publish posts the shadow record, then the TL;DR comment",
+          done.returncode == 0 and in_order(text, "### Shadow", "## title of tldr.md"), shown(done, log) + text)  # fmt: skip
+
+
 SPACED = "\u200b"
 # Each form GitHub links in escaped text, and what `package.py` makes of it.
 LINKED_FORMS = {
@@ -4039,16 +4150,25 @@ def parsed_lines(package: str) -> tuple:
     return lines[: lines.index("-->") + 1], modes, [k for k, line in enumerate(lines) if line.strip().startswith("<!-- mintswarm: bindings")]  # fmt: skip
 
 
-def same_as_fixture(repo: Path, stub: Path, tmp: Path) -> tuple:
+def human_example() -> dict:
+    """The example data of the plan package as it is under the approval mode `human`."""
+    data = example("plan") | {"assessment": None, "floor_hits": None, "mode_line": None}
+    return data | {"urls": data["urls"] | {"assessment": None, "decision": None, "shadow": None}}
+
+
+def same_as_fixture(repo: Path, stub: Path, tmp: Path, name: str = "plan") -> tuple:
     """Whether a package of the example data, rendered by msw_render_package of a stubbed copy, has the
-    parsed lines of the fixture the rules crate reads."""
-    wanted = parsed_lines(PACKAGE.read_text())
+    parsed lines of the fixture `name` the rules crate reads."""
+    wanted = parsed_lines((PACKAGES / f"{name}.md").read_text())
+    kind = name.split("-")[0]
+    data = write(tmp, "example.json", human_example() if name == "plan-human" else example(kind))
     entries = [f"'{line} https://example.invalid/a'" for line in wanted[0][3:-1]]
     script = f'set -euo pipefail; source "{repo}/.claude/skills/msw-new-job/common.sh"; '
-    script += f'msw_render_package plan "{PACKAGE_TEMPLATES}/plan.example.json" {" ".join(entries)}'
+    script += f'msw_render_package {kind} "{data}" {" ".join(entries)}'
     done, _ = stub_run(script, stub, tmp)
     found = parsed_lines(done.stdout) if done.returncode == 0 else None
-    return found == wanted and len(wanted[1]) == 1 and wanted[2] == [2], f"{found} {wanted} {done.stderr[-300:]}"
+    modes = 1 if name == "plan" else 0
+    return found == wanted and len(wanted[1]) == modes and wanted[2] == [2], f"{found} {wanted} {done.stderr[-300:]}"
 
 
 def test_packages_real(tmp: Path):
@@ -4108,6 +4228,189 @@ def test_packages_real(tmp: Path):
     (templates / "plan.md").write_text((PACKAGE_TEMPLATES / "plan.md").read_text())
     ok, detail = same_as_fixture(repo, stub, tmp)
     check("rust: the package of the template has the fixture's parsed lines", ok, detail)
+
+
+def test_other_templates(tmp: Path):
+    """The design, decomposition and TL;DR templates and the plan template under `human`, over their
+    examples and variants: what is visible, in which order, and what is folded."""
+    data = example("design")
+    done = render_package(tmp, "design", data)
+    seen, blocks = folds(done.stdout)
+    check("the design package renders over its example in strict mode", done.returncode == 0, done.stderr[-300:])
+    line = first_line(done.stdout)
+    check("the design package opens with the decision asked for",
+          all(word in line for word in ("approve", "change", "reject", data["decision"])), line)  # fmt: skip
+    asked = [f"{q['question']} Recommended: {q['taken']}" for q in data["questions"]]
+    check("the design package shows the questions, the decisions and the design link in order",
+          in_order(seen, data["decision"], *asked, *data["decisions"], data["urls"]["design"]), seen)  # fmt: skip
+    held = {
+        "Questions in full": [data["questions"][0]["why"], "The table only grows.", data["questions"][1]["reason"]],
+        "Summary and goals": data["summary"],
+        "What this revision changed": data["revision"],
+        "Glossary changes": ["The person who sends a message.", "An old word for a draft."],
+        "Related": ["#8 (overlaps): Its body names the draft table."],
+        "Records": [data["urls"]["analysis"], "no floor, assessment or decision ran"],
+        "Commands": ["`approve`"],
+    }
+    folded_only("design", blocks, seen, held)
+    check(
+        "the design package ends with the Commands", done.stdout.endswith(data["commands"] + "\n"), done.stdout[-200:]
+    )
+    bare = data | {"decision": None, "questions": [], "revision": [], "related": []}
+    seen, blocks = folds(render_package(tmp, "design", bare).stdout)
+    check("a design package without questions says so before the decisions",
+          in_order(seen, "approve, change or reject", "no question open", *data["decisions"])
+          and not any(title.startswith(("Questions", "What this")) for title in blocks), seen)  # fmt: skip
+
+    data = example("decomposition")
+    children = [f"**{child['key']}** ({child['kind']}" for child in data["children"]]
+    doubts = [d["statement"] for d in data["assessment"]["doubts"]]
+    records = [data["urls"]["assessment"], "floor: clean"]
+    held = {
+        "Doubts in full": [d[key] for d in data["assessment"]["doubts"] for key in ("consequence", "resolution")],
+        "Assumptions in full": [data["assumptions"][0]["why"], data["assumptions"][0]["reason"]],
+        "Related": ["#8 (overlaps): Its body names the draft table."],
+        "Remark": [data["remark"]],
+        "Records": records,
+        "Commands": ["`approve`"],
+    }
+    for name, judged, words in (
+        ("for the maintainer", False, ("approve, change or reject", "3 children")),
+        ("judged", True, ("Approve", "3 children", "session takes this decision", "judged-80")),
+    ):
+        done = render_package(tmp, "decomposition", data | {"judged": judged})
+        seen, blocks = folds(done.stdout)
+        line = first_line(done.stdout)
+        check(f"the decomposition package {name} opens with the decision and who takes it",
+              done.returncode == 0 and all(word in line for word in words) and ("Please" in line) != judged,
+              line + done.stderr[-300:])  # fmt: skip
+        parts = ["84 of 100", data["assessment"]["reason"], *doubts, *children, data["urls"]["decomposition"]]
+        check(f"the decomposition package {name} shows the confidence, the doubts and the children in order",
+              in_order(seen, *parts), seen)  # fmt: skip
+        folded_only(f"decomposition {name}", blocks, seen, held)
+    check("the decomposition package gives a child's components, issue, siblings and waits on its line",
+          "- **store** (implementation; store; waits for #41): A table for drafts\n" in seen
+          and "- **editor** (design; already #39; after store, clean-up): How the editor shows a draft\n" in seen, seen)  # fmt: skip
+    hit = {"verdict": "hit", "hits": [{"rule": "coverage", "reasons": ["criterion 2 has no child"]}]}
+    for name, result, words in (
+        ("hit", hit, ["floor: hit", "coverage", "criterion 2 has no child"]),
+        ("missing", None, ["floor gave no result"]),
+    ):
+        seen, blocks = folds(render_package(tmp, "decomposition", data | {"floor": result}).stdout)
+        found = blocks.get("Records", "")
+        check(f"the decomposition package folds a floor result that is {name}",
+              all(word in found and word not in seen for word in words) and "floor: clean" not in found, found)  # fmt: skip
+    question = example("plan")["questions"]
+    one = data | {"questions": question, "children": data["children"][:1], "related": [], "remark": None}
+    seen, blocks = folds(render_package(tmp, "decomposition", one).stdout)
+    check("a decomposition package shows a question the maintainer must answer right below the decision",
+          in_order(seen, "split into 1 child.", "How long are drafts kept? Recommended: Thirty days", "84 of 100")
+          and "Questions and assumptions in full" in blocks and "Remark from the session" not in blocks, seen)  # fmt: skip
+    layer = {"status": "unusable", "band": None, "confidence": None, "reason": None, "hard_triggers": [], "doubts": []}
+    done = render_package(tmp, "decomposition", data | {"assessment": layer})
+    check("the decomposition package renders over an assessment that is unusable",
+          done.returncode == 0 and "**Confidence:** none" in folds(done.stdout)[0], done.stderr[-300:])  # fmt: skip
+
+    data = human_example()
+    done = render_package(tmp, "plan", data)
+    seen, blocks = folds(done.stdout)
+    line = first_line(done.stdout)
+    words = ("confidence", "doubt", "mode", "floor", "assessment", "hard trigger")
+    check("the plan package under human opens with the decision and names no confidence, doubt, floor or mode",
+          done.returncode == 0 and data["decision"] in line and "approve, change or reject" in line
+          and not any(word in done.stdout.lower() for word in words), done.stdout + done.stderr[-300:])  # fmt: skip
+    check("the plan package under human keeps the questions, the TL;DR, the plan link and its other blocks",
+          in_order(seen, data["questions"][0]["question"], *data["tldr"], data["urls"]["plan"])
+          and data["urls"]["tldr"] in blocks.get("Records", "")
+          and {"Glossary changes", "Dependency screen", "Related items", "Commands"} <= set(blocks), done.stdout)  # fmt: skip
+
+    data = example("tldr")
+    done = render_package(tmp, "tldr", data)
+    bullets = "".join(f"- {bullet}\n" for bullet in data["bullets"])
+    check("the TL;DR comment renders over its example in strict mode, a heading, the bullets and the plan's URL",
+          done.returncode == 0 and done.stdout.startswith("### ") and f"\n\n{bullets}\n" in done.stdout
+          and data["plan"] in done.stdout, done.stdout + done.stderr[-300:])  # fmt: skip
+    done = render_package(tmp, "tldr", data | {"bullets": None})
+    check("the TL;DR comment of a plan without a usable TL;DR says so and links the plan",
+          in_order(done.stdout, "no usable TL;DR", data["plan"]), done.stdout)  # fmt: skip
+
+
+def folded_only(name: str, blocks: dict, seen: str, held: dict):
+    """Checks that each title of `held` is one block holding its texts, none of which is visible, and
+    that there is no other block."""
+    for title, parts in held.items():
+        found = [body for summary, body in blocks.items() if summary.startswith(title)]
+        ok = len(found) == 1 and all(part in found[0] and part not in seen for part in parts)
+        check(f"the {name} package folds its {title} block", ok, str(found))
+    check(f"the {name} package has no other block", len(blocks) == len(held), str(list(blocks)))
+
+
+def test_other_packages_real(tmp: Path):
+    """package-post.sh, judged-decomposition.sh and plan-package.sh under `human` with the real render:
+    hostile model text comes out plain, a wording edit of each template alone reaches the next
+    message, and the parsed lines stay those of the fixtures."""
+    hostile = "ask @owner, see [b](c), GH\\-1 or https://example.invalid, <b>bold</b> </details>"
+    plain = f"ask &#64;{SPACED}owner, see [b]{SPACED}(c), GH\\{SPACED}-1 or https:{SPACED}//example.invalid, &#60;b&#62;bold"
+    question = {"id": "q1", "kind": "assumption", "question": hostile, "why": hostile, "shape": "yes_no",
+                "recommendation": {"choice": ["yes"], "reason": hostile}}  # fmt: skip
+    child = {"key": "a", "kind": "implementation", "title": hostile, "components": ["agents"], "depends_on": []}
+    related = [{"item": "#3", "relation": "overlaps", "evidence": hostile}]
+    doubt = dict.fromkeys(("statement", "consequence", "resolution"), hostile)
+    envelope = decomposition_envelope(92, "likely-safe", []) | {"reason": hostile, "doubts": [doubt]}
+
+    def posts_edited(name: str, repo: Path, stub: Path, script: str, template: str, old: str, count: int, **env: str):
+        """The post of `script` and, after `old` is reworded in the template alone, the next one."""
+        done, log = stub_run(script, stub, tmp, **env)
+        text = (stub / "comments.md").read_text()
+        check(f"rust: {name} is posted with hostile text as plain text",
+              done.returncode == 0 and text.count(plain) == count and "@owner" not in text and "](c)" not in text
+              and "://example.invalid," not in text and "<b>" not in text, shown(done, log) + text)  # fmt: skip
+        path = repo / ".mintswarm" / "pipelines" / "templates" / "packages" / template
+        path.write_text(path.read_text().replace(old, "Reworded"))
+        (repo / ".mintswarm/worktrees/mintswarm-1-x/.mintswarm/job/outputs/decomposition-approval.txt").unlink(missing_ok=True)  # fmt: skip
+        done, log = stub_run(script, stub, tmp, **env)
+        edited = (stub / "comments.md").read_text()
+        check(f"rust: an edit of {template} alone changes the next text of {name}",
+              done.returncode == 0 and edited == text.replace(old, "Reworded") != text, shown(done, log))  # fmt: skip
+
+    sub = tmp / "design"
+    sub.mkdir()
+    repo, job, stub, env = post_job(sub, "design", questions=[question], related=related)
+    data = write(sub, "data.json", DESIGN_FILE)
+    script = f'bash "{repo}/.claude/skills/msw-package-request/package-post.sh" 1 x design "{data}"'
+    posts_edited("the design package", repo, stub, script, "design.md", "Please approve", 5, **env)
+    ok, detail = same_as_fixture(repo, stub, sub, "design")
+    check("rust: the design package of the edited template has the fixture's parsed lines", ok, detail)
+    for name, judged in (("the maintainer's decomposition package", False), ("the judged decomposition package", True)):
+        sub = tmp / f"decomposition-{judged}"
+        sub.mkdir()
+        repo, job, stub, env = post_job(sub, "decomposition", questions=[question], related=related, children=[child])
+        assessment = write(sub, "judged.md", assessment_document(envelope, []))
+        shutil.copy(assessment, job / "outputs" / "assessment.md")
+        script = f'bash "{repo}/.claude/skills/msw-package-request/package-post.sh" 1 x decomposition ""'
+        if judged:
+            script = f'bash "{repo}/.claude/skills/msw-judged-decomposition/judged-decomposition.sh" 1 x "{assessment}"'
+        old = "Approve {{ split }}" if judged else "Please approve, change or reject {{ split }}"
+        shown_old = old.replace("{{ split }}", "this split into 1 child")
+        template = repo / ".mintswarm" / "pipelines" / "templates" / "packages" / "decomposition.md"
+        template.write_text(template.read_text().replace(old, shown_old))
+        posts_edited(name, repo, stub, script, "decomposition.md", shown_old, 10, **env)
+        ok, detail = same_as_fixture(repo, stub, sub, "decomposition")
+        check(f"rust: {name} of the edited template has the fixture's parsed lines", ok, detail)
+    sub = tmp / "human"
+    sub.mkdir()
+    repo, job, stub = human_job(sub)
+    plan = job / "inputs" / "artefacts" / "plan.md"
+    plan.write_text(
+        plan_text(questions=[question], related=related) + "\nOne line.\n\n" + tldr_section("Maintainer: x.")
+    )
+    seed(sub / "journal", "plan", "plan")
+    env = {"MINTSWARM_JOURNAL": str(sub / "journal"), "MSW_RUST_BIN": show_binary(sub)}
+    script = f'bash "{repo}/.claude/skills/msw-plan-package/plan-package.sh" 1 x "" ""'
+    posts_edited("the human-mode plan package", repo, stub, script, "plan.md", "Please approve", 5, **env)
+    posts_edited("the TL;DR comment", repo, stub, script, "tldr.md", "Full plan", 5, **env)
+    ok, detail = same_as_fixture(repo, stub, sub, "plan-human")
+    check("rust: the human-mode plan package of the edited template has the fixture's parsed lines", ok, detail)
 
 
 def package_head(kind: str, kinds: tuple) -> str:
@@ -4306,9 +4609,16 @@ def test_judged_decomposition_facts(tmp: Path):
             ok = ok and calls == want and log.endswith("state 1 implementing\n")
             posted = (stub / "comments.md").read_text()
             commands = "<details><summary>Commands</summary>\n\ndecomposition commands\n\n</details>\n"
-            ok = ok and posted.endswith(f"confidence of at least 80.\n\n{STUB_RELATED}\n\n{commands}")
+            head = package_head("decomposition", ("decomposition", "analysis"))
+            ok = ok and posted == f"{head}title of decomposition.md\n\n{commands}"
             ok = ok and "server approvals commands decomposition\n" in log
-            ok = ok and posted.startswith(package_head("decomposition", ("decomposition", "analysis")))
+            bound = bound_package(stub)
+            ok = ok and (bound["judged"], bound["assessment"]["confidence"], bound["floor"]["verdict"]) == (
+                True,
+                92,
+                "clean",
+            )
+            ok = ok and [child["key"] for child in bound["children"]] == ["a"]
             ok = ok and f"- Decomposition sha256: {STUB_SHA}\n" in log
             ok = ok and "MSW_TOKEN" not in log
             ok = ok and posted_judged(log)
@@ -4352,6 +4662,284 @@ def test_judged_decomposition_needs_the_analysis_record(tmp: Path):
     ok = ok and not any(line.startswith(("comment", "publish", "record", "state")) for line in log.splitlines())
     check("judged-decomposition without the analysis record fails before any publish or comment", ok,
           f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
+# A valid data file of a design package.
+DESIGN_FILE = {
+    "decisions": ["One store."],
+    "summary": ["Drafts are kept.", "Goals: none is lost."],
+    "decision": "pick.",
+}
+COMMENT_URL = "https://example.invalid/issues/1#issuecomment-44"
+
+
+def post_job(tmp: Path, kind: str, **frontmatter) -> tuple:
+    """A stubbed copy whose job holds a laid-out design or decomposition, with the frontmatter given, the
+    analysis record and, for a decomposition, an assessment judged-decomposition.sh bound to it; and
+    the environment package-post.sh runs in, with the real binary's journal under MSW_IMPL=rust."""
+    repo, job, stub = stubbed(tmp)
+    artefacts = job / "inputs" / "artefacts"
+    artefacts.mkdir()
+    (job / "inputs" / "issue.md").write_text("# x\n")
+    head = {"status": "complete", "artefact": kind, "questions": [], "reason": "", "related": []}
+    head |= {"glossary": {"terms": [], "remove": []}} | frontmatter
+    text = f"---\n{json.dumps(head)}\n---\n# Design: x\n\nOne line.\n"
+    if kind == "decomposition":
+        head = json.loads(decomposition_text(related=[]).split("\n")[1]) | frontmatter
+        text = f"---\n{json.dumps(head)}\n---\n# Decomposition: x\n\nOne line.\n"
+    (artefacts / f"{kind}.md").write_text(text)
+    for name in (kind, "analysis"):
+        write(artefacts, f"{name}.result.json", {"status": "complete"})
+    if kind == "decomposition":
+        (job / "outputs" / "assessment.md").write_text(ASSESSMENT)
+        write(job / "outputs", "assessment.result.json", {"status": "complete"})
+        (job / "outputs" / "assessment.decomposition.sha256").write_text(
+            digest_of(artefacts / "decomposition.md") + "\n"
+        )
+        write(job / "outputs", "floor.json", floor_record(artefacts / "decomposition.md"))
+    env = {"MSW_RUST_BIN": show_binary(tmp), "MSW_STUB_COMMENT_URL": COMMENT_URL}
+    if REAL:
+        seed(tmp / "journal", "design" if kind == "design" else "decompose", "decomposition")
+        env["MINTSWARM_JOURNAL"] = str(tmp / "journal")
+    return repo, job, stub, env
+
+
+def floor_record(decomposition: Path, *hits: str) -> dict:
+    """The record `tool decomposition-floor` writes for a decomposition, with the rules that hit."""
+    rules = [{"rule": rule, "result": "hit", "reasons": [f"{rule}: see #1"]} for rule in hits]
+    rules.append({"rule": "unique-keys", "result": "clean", "reasons": []})
+    return {
+        "decomposition": {"sha256": digest_of(decomposition)},
+        "verdict": "hit" if hits else "clean",
+        "rules": rules,
+    }
+
+
+def test_package_post(tmp: Path):
+    """package-post.sh publishes, renders, posts and records a design and a decomposition package; a bad
+    data file or remark, a failed render and a package the plane cannot read post nothing."""
+    note = write(tmp, "note.md", "Re-classified from Task to Plan.\n")
+    design = write(tmp, "design.json", DESIGN_FILE)
+    for kind, stage, argument, published in (
+        ("design", "design", design, ["design", "analysis"]),
+        ("decomposition", "decompose", note, ["decomposition", "assessment", "analysis"]),
+    ):
+        sub = tmp / kind
+        sub.mkdir()
+        repo, job, stub, env = post_job(sub, kind, related=related_rows(("#3", "overlaps")))
+        skill = repo / ".claude" / "skills" / "msw-package-request"
+        script = f'bash "{skill}/package-post.sh" 1 x {kind}'
+        done, log = stub_run(f'{script} "{argument}"', stub, sub, **env)
+        head = package_head(kind, (kind, "analysis"))
+        remark = "Re-classified from Task to Plan.\n\n" if kind == "decomposition" else ""
+        body = f"title of {kind}.md\n\n{remark}<details><summary>Commands</summary>\n\n{kind} commands\n\n</details>\n"
+        posted = (stub / "comments.md").read_text()
+        want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", f"{kind}_approval", "--stage", stage]
+        want += ["--url", COMMENT_URL, "--time", "2026-12-03T09:00:00Z"]
+        check(f"package-post posts the {kind} package and records its request at the comment's time",
+              done.returncode == 0 and posted == head + body and facts(stub) == [want]
+              and f"package {COMMENT_URL}\n" in done.stdout, shown(done, log) + posted)  # fmt: skip
+        found = [line.split()[2].split(".")[0] for line in log.splitlines() if line.startswith("publish ")]
+        band = [line for line in log.splitlines() if "verdict set 1 decomp likely-safe" in line]
+        told = [line for line in log.splitlines() if line.startswith(("state", "pipeline-state", "server assign", "record"))]  # fmt: skip
+        check(f"package-post publishes the {kind}'s artefacts and leaves the assignment and the state to the session",
+              found == published and len(band) == (kind == "decomposition") and not told, log)  # fmt: skip
+        bound = bound_package(stub)
+        if kind == "design":
+            ok = (bound["decision"], bound["decisions"], bound["revision"]) == ("pick.", ["One store."], [])
+            ok = ok and bound["urls"] == dict.fromkeys(("design", "analysis"), "https://example.invalid/artefact/1")
+        else:
+            ok = (bound["judged"], bound["assessment"]["confidence"], bound["floor"]) == (False, 92, {"verdict": "clean", "hits": []})  # fmt: skip
+            ok = ok and bound["remark"] == "Re-classified from Task to Plan."
+        check(f"package-post binds the {kind}'s data", ok and bound["related"][0]["item"] == "#3", str(bound))
+
+        def stops(name: str, given: str, *causes: str, **more: str):
+            done, log = stub_run(f'{script} "{given}"', stub, sub, **env, **more)
+            ok = done.returncode == 2 and all(cause in done.stderr for cause in causes)
+            check(f"package-post on {name} names the cause and posts no {kind} package",
+                  ok and unposted(stub, log, "awaiting approval"), shown(done, log))  # fmt: skip
+
+        template = f"pipelines/templates/packages/{kind}.md"
+        stops("a failed render", argument, "a stub fault", template, MSW_STUB_RENDER_FAIL="1")
+        stops("a file that does not exist", str(sub / "absent"), "absent")
+        if kind == "design":
+            stops("no data file", "", "needs a data file")
+            for name, data, cause in (
+                ("an unknown key", DESIGN_FILE | {"title": "x"}, "unknown key title"),
+                ("a missing key", {"summary": ["x"]}, "has no decisions"),
+                ("an empty list", DESIGN_FILE | {"decisions": []}, "decisions is empty"),
+                ("an empty revision", DESIGN_FILE | {"revision": []}, "revision is empty"),
+                ("a text with a closing details tag", DESIGN_FILE | {"summary": ["a", "</details>"]}, "summary[1] holds a <details> tag"),
+                ("a text with a line break", DESIGN_FILE | {"decision": "a\nb"}, "decision holds a line break"),
+            ):  # fmt: skip
+                path = write(sub, "data.json", data)
+                stops(name, path, path, cause)
+        else:
+            path = write(sub, "bad.md", "a\n</details>\n")
+            stops("a remark with a closing details tag", path, path, "holds a <details> tag")
+            stops(
+                "a remark with a Mode line", write(sub, "mode.md", "- **Mode `judged`:** x\n"), template, "a Mode line"
+            )
+            done, log = stub_run(f'{script} ""', stub, sub, **env)
+            check("package-post without a remark posts a package that has none",
+                  done.returncode == 0 and bound_package(stub)["remark"] is None, shown(done, log))  # fmt: skip
+        done, log = stub_run(f'{script} "{argument}"', stub, sub, MSW_STUB_FACT_FAIL="1", **env)
+        check(f"package-post of a {kind} whose fact is not recorded refuses, with the package posted and its URL printed",
+              done.returncode == 1 and refused(done) == "fact-not-recorded" and f"package {COMMENT_URL}\n" in done.stdout
+              and log.splitlines().count("comment 1") == 1, shown(done, log))  # fmt: skip
+
+        def record(issue: int, named: str, url: str) -> tuple:
+            return stub_run(f'bash "{skill}/package-post.sh" record {issue} {named} "{url}"', stub, sub, **env)
+
+        done, log = record(1, kind, COMMENT_URL)
+        check(f"package-post record records that {kind} package afterwards and posts nothing",
+              done.returncode == 0 and facts(stub) == [want] and log == ""
+              and (stub / "comments.md").read_text() == "", shown(done, log))  # fmt: skip
+        comment = json.loads((stub / "comment.json").read_text())
+        other = "decomposition" if kind == "design" else "design"
+        elsewhere = COMMENT_URL.replace("/issues/1#", "/issues/2#")
+        for name, issue, named, url, change in (
+            ("another issue", 2, kind, COMMENT_URL, {}),
+            ("another issue under this one's address", 1, kind, COMMENT_URL, {"html_url": elsewhere}),
+            ("the other kind", 1, other, COMMENT_URL, {}),
+            ("a person", 1, kind, COMMENT_URL, {"user": {"login": "owner"}}),
+            ("no package", 1, kind, COMMENT_URL, {"body": "Looks good.\n"}),
+        ):
+            write(stub, "comment.json", comment | change)
+            done, log = record(issue, named, url)
+            check(f"package-post record of a {kind} refuses the comment of {name}, posting and recording nothing",
+                  refused(done) == "not-a-package" and log == "" and facts(stub) == []
+                  and (stub / "comments.md").read_text() == "", shown(done, log))  # fmt: skip
+
+
+def test_package_post_refusals(tmp: Path):
+    """package-post.sh refuses a decomposition with an open return, and one whose saved assessment
+    judged-decomposition.sh did not bind to it, with nothing published or posted; and
+    judged-decomposition.sh refuses the assessment of an earlier decomposition."""
+    repo, job, stub, env = post_job(tmp, "decomposition")
+    env |= state_env(tmp)[0]
+    skills, artefacts = repo / ".claude" / "skills", job / "inputs" / "artefacts"
+    bound = job / "outputs" / "assessment.decomposition.sha256"
+    trigger = "weakens-safeguard"
+
+    def post() -> tuple:
+        return stub_run(f'bash "{skills}/msw-package-request/package-post.sh" 1 x decomposition ""', stub, tmp, **env)
+
+    def judged(text: str, name: str = "judged.md") -> tuple:
+        document = write(tmp, name, text)
+        command = f'bash "{skills}/msw-judged-decomposition/judged-decomposition.sh" 1 x "{document}"'
+        return stub_run(command, stub, tmp, **env)
+
+    def revise(n: int):
+        (artefacts / "decomposition.md").write_text(decomposition_text(related=[]) + f"\nRevision {n}.\n")
+
+    def refuses(name: str, code: str):
+        done, log = post()
+        check(f"package-post {name} refuses {code} and publishes and posts nothing",
+              refused(done) == code and "publish" not in log and unposted(stub, log, "awaiting approval"),
+              shown(done, log))  # fmt: skip
+
+    first = (artefacts / "decomposition.md").read_text()
+    bound.unlink()
+    refuses("without a bound assessment", "digest-mismatch")
+    old = assessment_document(decomposition_envelope(60, "needs-review", []), [])
+    done, log = judged(old)
+    check("judged-decomposition refuses a low confidence", refused(done) == "low-confidence", shown(done, log))
+    done, log = post()
+    check("package-post posts a decomposition refused for its low confidence, with that confidence",
+          done.returncode == 0 and bound_package(stub)["assessment"]["confidence"] == 60
+          and bound_package(stub)["judged"] is False, shown(done, log))  # fmt: skip
+    revise(1)
+    refuses("after a revision, with the assessment of the old decomposition,", "digest-mismatch")
+    saved = [path.read_bytes() for path in (bound, job / "outputs" / "assessment.md")]
+
+    def stale(name: str, text: str, file: str = "judged.md"):
+        done, log = judged(text, file)
+        check(f"judged-decomposition refuses the old decomposition's assessment {name}",
+              refused(done) == "digest-mismatch" and unposted(stub, log, "implementing"), shown(done, log))  # fmt: skip
+
+    stale("after a revision", old)
+    check("judged-decomposition keeps the binding and the assessment it refused to replace",
+          saved == [path.read_bytes() for path in (bound, job / "outputs" / "assessment.md")], str(saved))  # fmt: skip
+    refuses("after that refusal", "digest-mismatch")
+    stale("under another name", old, "new.md")
+    stale("with other white space", old.replace("\n# ", "\n\n#  ") + "\n\n")
+    done, log = judged(judged_document("assessment", [], triggers=(trigger,), body="Missing."))
+    check("judged-decomposition asks for a missing verdict", refused(done) == "missing-verdict", shown(done, log))
+    refuses("after an assessment without its verdict", "digest-mismatch")
+    stale("also once a newer one was saved", old)
+    done, log = judged(old + "\nA new judgement.\n")
+    check(
+        "judged-decomposition takes a new assessment of the revision",
+        refused(done) == "low-confidence",
+        shown(done, log),
+    )
+    done, log = post()
+    check("package-post posts the revision with its new assessment", done.returncode == 0, shown(done, log))
+    (artefacts / "decomposition.md").write_text(first)
+    done, log = judged(old)
+    check("judged-decomposition takes the old assessment again once its own decomposition is laid out",
+          refused(done) == "low-confidence", shown(done, log))  # fmt: skip
+    done, log = judged(judged_document("assessment", [verdict("unsafe", trigger)], triggers=(trigger,), body="Unsafe."))
+    check("judged-decomposition returns an unsafe decomposition", returned(done, 1), shown(done, log))
+    refuses("with an open return", "unsafe-verdict")
+
+
+def test_judged_decomposition_failed_render(tmp: Path):
+    """A decomposition template that does not render stops judged-decomposition.sh before the package, the
+    keeper's record and the children."""
+    repo, _, stub, env = post_job(tmp, "decomposition")
+    assessment = write(tmp, "judged.md", ASSESSMENT)
+    script = f'bash "{repo}/.claude/skills/msw-judged-decomposition/judged-decomposition.sh" 1 x "{assessment}"'
+    done, log = stub_run(script, stub, tmp, MSW_STUB_RENDER_FAIL="decomposition.md", **env)
+    kept = [line for line in log.splitlines() if line.startswith(("record", "file-tickets", "server release", "state"))]
+    check("judged-decomposition on a failed render names the template and approves and files nothing",
+          done.returncode == 2 and "pipelines/templates/packages/decomposition.md" in done.stderr and not kept
+          and unposted(stub, log, "implementing"), shown(done, log))  # fmt: skip
+
+
+def test_other_package_data(tmp: Path):
+    """The facts `package.py decomposition` gathers: the floor's result in its forms and the children."""
+    rows = [
+        {"key": "a", "kind": "implementation", "title": "See @owner", "components": ["agents"], "depends_on": [],
+         "external_waits": [42], "existing": None},
+        {"key": "b", "kind": "plan", "title": "B", "components": [], "depends_on": ["a"], "existing": 7},
+    ]  # fmt: skip
+    asked = {"id": "q1", "kind": "must_decide", "question": "Is it?", "why": "So.", "shape": "open"}
+    repo, job, _, env = post_job(tmp, "decomposition", children=rows, questions=[asked])
+    values = {"urls": {}, "commands": "c", "judged": False, "remark": {"text": "", "file": ""}}
+    argv = [sys.executable, "-I", str(repo / ".claude/skills/msw-plan-package/package.py"), "decomposition", str(job)]
+    path, decomposition = job / "outputs" / "floor.json", job / "inputs" / "artefacts" / "decomposition.md"
+
+    def run() -> subprocess.CompletedProcess:
+        return subprocess.run([*argv, write(tmp, "v.json", values)], capture_output=True, text=True, env=HERMETIC | env)
+
+    data = json.loads(run().stdout)
+    check("package data takes a child's siblings, waits and issue, and breaks a mention in its title", data["children"] == [
+        {"key": "a", "kind": "implementation", "title": f"See @{SPACED}owner", "components": ["agents"], "existing": None,
+         "after": [], "waits_for": ["#42"]},
+        {"key": "b", "kind": "plan", "title": "B", "components": [], "existing": "#7", "after": ["a"], "waits_for": []},
+    ], str(data["children"]))  # fmt: skip
+    check("package data keeps a question to decide apart from the assumptions",
+          [q["id"] for q in data["questions"]] == ["q1"] and data["assumptions"] == [], str(data))  # fmt: skip
+    other = floor_record(decomposition) | {"decomposition": {"sha256": "0" * 64}}
+    hit = {"verdict": "hit", "hits": [{"rule": "coverage", "reasons": [f"coverage: see #{SPACED}1"]}]}
+    for name, record, want in (
+        ("clean", floor_record(decomposition), {"verdict": "clean", "hits": []}),
+        ("hit", floor_record(decomposition, "coverage"), hit),
+        ("of another decomposition", other, None),
+        ("missing", None, None),
+    ):
+        path.unlink(missing_ok=True)
+        if record is not None:
+            write(path.parent, path.name, record)
+        found = json.loads(run().stdout)["floor"]
+        check(f"package data for a floor result that is {name}", found == want, str(found))
+    for name, text in (("no JSON", "x"), ("no floor record", "[]")):
+        path.write_text(text)
+        done = run()
+        check(f"package data refuses a floor result that is {name}, naming it",
+              done.returncode == 2 and "floor.json" in done.stderr, done.stderr[-300:])  # fmt: skip
 
 
 def test_judged_land_facts(tmp: Path):
@@ -5290,7 +5878,7 @@ def test_decomposition_returns(tmp: Path):
     save(4)
     done, log = judged("Unsafe 3.", unsafe)
     check("the assessment of an answered decomposition return is not judged twice",
-          done.returncode == 2 and "run the judge again" in done.stderr and not filed(log), shown(done, log))  # fmt: skip
+          refused(done) == "digest-mismatch" and "run assess-decomposition" in done.stderr and not filed(log), shown(done, log))  # fmt: skip
     done, log = judged("Unsafe 4.", unsafe)
     check("the fourth unsafe decomposition verdict is refused, for a person",
           done.returncode == 1 and refused(done) == "unsafe-verdict" and "goes to a person" in done.stdout
@@ -5697,6 +6285,8 @@ def main() -> int:
                 test_plan_template,
                 test_pr_template,
                 test_packages_real,
+                test_other_templates,
+                test_other_packages_real,
             ):
                 sub = tmp / test.__name__
                 sub.mkdir()
@@ -5747,6 +6337,7 @@ def main() -> int:
             test_plan_package_facts,
             test_plan_package_refusals,
             test_pr_package_refusals,
+            test_plan_package_human,
             test_package_data,
             test_plan_package_needs_the_analysis_record,
             test_judged_plan_facts,
@@ -5754,6 +6345,10 @@ def main() -> int:
             test_judged_decomposition_facts,
             test_judged_decomposition_related_stop,
             test_judged_decomposition_needs_the_analysis_record,
+            test_judged_decomposition_failed_render,
+            test_package_post,
+            test_package_post_refusals,
+            test_other_package_data,
             test_judged_land_facts,
             test_judged_land_needs_the_landing_record_binding,
             test_gates_check,
