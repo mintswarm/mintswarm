@@ -1,5 +1,7 @@
 //! Calendar time in UTC: the one proleptic Gregorian conversion the workspace uses.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 /// The proleptic Gregorian date `days` days after 1970-01-01, after Howard Hinnant's
 /// `civil_from_days`, for non-negative days only.
 pub fn civil_from_days(days: u64) -> (u64, u64, u64) {
@@ -58,6 +60,22 @@ pub fn format_utc_seconds(secs: u64) -> String {
         of_day / 3600,
         of_day % 3600 / 60,
         of_day % 60
+    )
+}
+
+/// Formats `time` as RFC 3339 in UTC with milliseconds, such as `2024-02-29T12:34:56.789Z`.
+/// A time before the Unix epoch is given as the epoch.
+pub fn format_rfc3339_utc(time: SystemTime) -> String {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = since.as_secs();
+    let (year, month, day) = civil_from_days(secs / 86_400);
+    let of_day = secs % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        of_day / 3600,
+        of_day % 3600 / 60,
+        of_day % 60,
+        since.subsec_millis()
     )
 }
 

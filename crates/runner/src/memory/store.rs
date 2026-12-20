@@ -109,6 +109,7 @@ impl std::fmt::Debug for StoreClone {
 impl StoreClone {
     /// The clone at `<runner_dir>/memory/store.git`, created empty when it is absent, fetching
     /// from and pushing to the git host `host` names with its trusted root, logging to `log`.
+    /// Each of the store's [`GitStore::warnings`] is raised as a `tracing` warning.
     ///
     /// # Errors
     ///
@@ -126,6 +127,9 @@ impl StoreClone {
             GitStore::create(&path, git)
         }
         .map_err(StoreCloneError::Git)?;
+        for warning in store.warnings() {
+            tracing::warn!(store = %path.display(), "{warning}");
+        }
         store.set_git_host(host.clone());
         Ok(StoreClone {
             git: Arc::new(store),
