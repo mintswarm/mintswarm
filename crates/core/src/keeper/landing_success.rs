@@ -249,9 +249,9 @@ impl std::fmt::Debug for OnWait<'_> {
 /// ([`CheckRunPosts::rate_limit_wait`]), it waits that long and starts again, as often as the
 /// host asks. Only the content [`post_success`] posts is written over, and the run is looked up
 /// again after every wait: a run that holds anything else by then, such as a `success` someone
-/// else posted during the wait, is left as it is ([`LandingCheck::Left`]). Each wait is first logged as the [`RESTORE_WAITS`] warning and given to `on_wait`.
-/// A process stopped during a wait leaves the check at `success`, and no later evaluation sets
-/// it back.
+/// else posted during the wait, is left as it is ([`LandingCheck::Left`]). Each wait is first
+/// logged as the [`RESTORE_WAITS`] warning and given to `on_wait`. A process stopped during a
+/// wait leaves the check at `success`, and no later evaluation sets it back.
 pub async fn restore<T: CheckRunPosts>(
     tracker: &T,
     pr: &PrNumber,

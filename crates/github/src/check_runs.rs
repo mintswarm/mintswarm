@@ -215,8 +215,8 @@ impl Annotation {
     }
 }
 
-/// What a [`CheckRunWrites::set`] or a [`CheckRunWrites::replace`] writes on a run. An optional field left unset is neither sent
-/// nor compared, so the run keeps what it holds.
+/// What a [`CheckRunWrites::set`] or a [`CheckRunWrites::replace`] writes on a run. An optional
+/// field left unset is neither sent nor compared, so the run keeps what it holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckRunContent {
     /// The run's `output.title`, at most [`MAX_SUMMARY_CHARS`] characters.
@@ -921,10 +921,10 @@ fn reply_count(reply: &Reply, start: usize, total: usize) -> Result<u64, CheckRu
     Ok(count)
 }
 
-/// Whether `run` already has `state`'s status and conclusion, the content's title and summary, and the
-/// content's text, external id and details URL where it sets them. A content that sets actions
-/// is never the same: GitHub's run object does not return a run's actions, so they cannot be
-/// compared.
+/// Whether `run` already has `state`'s status and conclusion, the content's title and summary,
+/// and the content's text, external id and details URL where it sets them. A content that sets
+/// actions is never the same: GitHub's run object does not return a run's actions, so they
+/// cannot be compared.
 fn same(run: &Value, state: CheckRunState, content: &CheckRunContent) -> bool {
     let (status, conclusion) = state.status_conclusion();
     let text = |pointer: &str| run.pointer(pointer).and_then(Value::as_str);
