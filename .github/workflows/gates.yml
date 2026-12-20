@@ -277,7 +277,7 @@ jobs:
                 if [ "$status" -eq 0 ]; then
                   selected=true
                 else
-                  cause="tool gate-select exited $status: $(head -n 1 "$RUNNER_TEMP/gate-select.err")"
+                  cause="tool gate-select exited $status: $(sed -n '/^{"at":/!{p;q;}' "$RUNNER_TEMP/gate-select.err")"
                 fi
               fi
               ;;

@@ -186,7 +186,8 @@ terms:
     definition: >-
       An approval mode in which an artefact is approved without a person when the floor is
       clean, the assessment names no unwaived hard trigger, its confidence reaches the threshold
-      and each protected path and waived hard trigger has a safe safety verdict.
+      and each protected path, each gate change of a plan and each waived hard trigger has a
+      safe safety verdict.
     kind: "project"
     see: ["approval mode", "safety verdict"]
     not: ["shadow"]
@@ -2606,12 +2607,12 @@ terms:
 
   - term: "safety verdict"
     definition: >-
-      A judge's stated result, safe or unsafe, with its reason, on a change to a protected path
-      or one that fires a waived hard trigger. The judged approval paths approve nothing without
-      a safe one, and an unsafe one returns the work to the stage that made it, at most three
-      times before a person decides.
+      A judge's stated result, safe or unsafe, with its reason, on a change to a protected path,
+      a gate change of a plan, or a change that fires a waived hard trigger. The judged approval
+      paths approve nothing without a safe one, and an unsafe one returns the work to the stage
+      that made it, at most three times before a person decides.
     kind: "project"
-    see: ["protected path", "hard trigger", "assessment", "address round"]
+    see: ["protected path", "gate change", "hard trigger", "assessment", "address round"]
     refs: [".mintswarm/pipelines/agents/landing.md", ".mintswarm/pipelines/agents/assess.md"]
 
   - term: "stable line"
@@ -2807,3 +2808,31 @@ terms:
     kind: "project"
     see: ["finding", "review round", "settled thread"]
     refs: ["crates/domain/src/review_threads.rs"]
+
+  - term: "answer limit"
+    definition: >-
+      The longest the control plane waits for the database's answer to one statement, commit or
+      rollback of a locked transaction or a lock-free read; past it the call fails and the
+      connection is closed. The control plane keeps it itself, so it holds when the server has
+      gone silent.
+    kind: "project"
+    see: ["locked transaction", "lock-free read", "unanswered commit"]
+    refs: ["docs/architecture/job-queue.md#the-postgres-store"]
+
+  - term: "unanswered commit"
+    definition: >-
+      A commit the control plane sent and got no answer to, because the answer limit ran out or
+      the connection broke. It may have happened, so its caller neither reports it as rolled
+      back nor assumes that it succeeded.
+    kind: "project"
+    see: ["locked transaction", "answer limit"]
+    refs: ["docs/architecture/job-queue.md#the-postgres-store"]
+
+  - term: "gate change"
+    definition: >-
+      An edit that a plan declares under gate_changes in its footprint, or that it makes to the
+      project config or to a file that a gate's command names, whether or not the edit adds,
+      removes or alters a gate.
+    kind: "project"
+    see: ["gate", "footprint", "safety verdict"]
+    refs: [".mintswarm/pipelines/agents/assess.md", ".mintswarm/dogfood/plan-approval/README.md"]
