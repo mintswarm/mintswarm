@@ -18,6 +18,7 @@ pub mod guard;
 pub mod plan;
 pub mod revision;
 pub mod state;
+pub mod view;
 
 pub use guard::{ExceededEnd, GuardError, Guarded, Transfer};
 pub use plan::{
@@ -33,3 +34,4 @@ pub use state::{
     Hold, InteractionKind, LiveJob, LiveWork, Owner, PreviousRun, RecordedResult, ReportedFact,
     Resource, ResultEnd, RunEnding, RunState,
 };
+pub use view::{ResultView, RunView, ViewError};

@@ -46,7 +46,8 @@ pub struct RunState {
     pub previous: Option<PreviousRun>,
 }
 
-/// What `previous_run` reads of the run a rematch ended.
+/// What `previous_run` reads of the run a rematch ended. The opening run, which `origin_run`
+/// reads, has the same form ([`super::RunView::opening`]).
 ///
 /// Its `results` stand in commit order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,7 +339,10 @@ pub struct RecordedResult<F = FrameId, R = ResourceId> {
     pub path: CallPath,
     /// How it ended.
     pub end: ResultEnd,
-    /// The revisions it read, each by its run and key.
+    /// The revisions it read, each by its run and key: all that the call was bound to
+    /// ([`super::Bound::read`]), whether it ended with an outcome or with a status. What a call
+    /// ran with is read from here once it has a result, so a revision left out looks like an
+    /// input the call ran without.
     pub read: Vec<RevisionRef>,
     /// The revisions it produced.
     pub produced: Vec<RevisionKey>,
