@@ -129,7 +129,7 @@ use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AssignSettings, RetrySettings};
 use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::watch::v1::watch_service_server::WatchServiceServer;
-use mintswarm_transcode::Transcoder;
+use mintswarm_transcode::{AllowedOrigin, Transcoder};
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -225,12 +225,14 @@ pub enum ServeError {
     },
 }
 
-/// What `serve` gives the watch: where the API listener listens, the retention, and the
-/// receiver's secret, bounds and the plane's own logins.
+/// What `serve` gives the watch: where the API listener listens and the origins it allows, the
+/// retention, and the receiver's secret, bounds and the plane's own logins.
 #[derive(Debug, Clone)]
 pub struct ServeSettings {
     /// The API listener's address.
     pub api_listen: SocketAddr,
+    /// The origins whose pages may call the API listener, beside its own.
+    pub api_origins: Vec<AllowedOrigin>,
     /// The watch log's retention.
     pub retention: Retention,
     /// Where the webhook secret is read from.
@@ -1057,9 +1059,11 @@ pub fn api_services(
 /// `Subscribe` over HTTP JSON at its annotated route and, with the Control API's services, its
 /// `ObserveService`, `ControlService` and `IntakeService` over gRPC and over HTTP JSON at their
 /// annotated routes, through `mintswarm_transcode`, which forwards the `x-mintswarm-client`
-/// header as metadata.
+/// header as metadata and answers only web pages of the listener's own origin and of the allowed
+/// ones.
 pub struct ApiListener {
     listener: TcpListener,
+    origins: Vec<AllowedOrigin>,
     services: Option<Pin<Box<dyn Future<Output = ApiServices> + Send>>>,
 }
 
@@ -1067,6 +1071,7 @@ impl std::fmt::Debug for ApiListener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApiListener")
             .field("listener", &self.listener)
+            .field("origins", &self.origins)
             .field("services", &self.services.is_some())
             .finish()
     }
@@ -1077,6 +1082,7 @@ impl ApiListener {
     pub fn watch_only(listener: TcpListener) -> Self {
         Self {
             listener,
+            origins: Vec::new(),
             services: None,
         }
     }
@@ -1090,15 +1096,24 @@ impl ApiListener {
     ) -> Self {
         Self {
             listener,
+            origins: Vec::new(),
             services: Some(Box::pin(services)),
         }
+    }
+
+    /// Lets the web pages of `origins` call the listener, beside those of its own origin, which
+    /// are the only ones otherwise.
+    #[must_use]
+    pub fn with_origins(mut self, origins: Vec<AllowedOrigin>) -> Self {
+        self.origins = origins;
+        self
     }
 }
 
 /// Serves `api` with `watch` until `stop` resolves: it waits for the Control API's services, if
 /// any, while racing `stop`, then builds the routes once and serves them through the
 /// transcoder, with the Control API's descriptors and identity, forwarding the
-/// `x-mintswarm-client` header. Fails with [`ServeError::Watch`] when the transcoder cannot be
+/// `x-mintswarm-client` header and allowing the listener's origins. Fails with [`ServeError::Watch`] when the transcoder cannot be
 /// built or the listener fails.
 async fn serve_api<S: WatchLog + 'static>(
     api: ApiListener,
@@ -1126,6 +1141,7 @@ async fn serve_api<S: WatchLog + 'static>(
         .clone();
     let service = Transcoder::new(pool, control_api::info())
         .forwarded_headers([CLIENT_HEADER])
+        .allowed_origins(api.origins)
         .service(routes)
         .map_err(|error| {
             api_failed("the API listener's transcoder does not build", error.into())
@@ -2144,7 +2160,7 @@ async fn serve_plane(
         open,
         senders,
         deliveries,
-        ApiListener::with_api(api_listener, services),
+        ApiListener::with_api(api_listener, services).with_origins(settings.api_origins),
         settings.retention,
         Some(relay),
         write_report,
@@ -2878,6 +2894,7 @@ mod tests {
         .expect("the config loads");
         let settings = ServeSettings {
             api_listen: "127.0.0.1:0".parse().expect("an address"),
+            api_origins: Vec::new(),
             retention: Retention::new(Duration::from_secs(60), 10).expect("valid"),
             secret: SecretSource::Env {
                 var: "PATH".to_owned(),

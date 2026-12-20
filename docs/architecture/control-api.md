@@ -420,6 +420,18 @@ Every command, read or write, shares the same output and error form:
 
 None. The API listener is for loopback only: nothing checks who calls it, so publish it on `127.0.0.1` only, as `compose.yaml` does. Authentication and authority are added by [#1654](https://github.com/mintswarm/mintswarm/issues/1654).
 
+Loopback keeps other machines out, but not a web page open in a browser on the same machine, so the listener judges which pages may call it. These are the pages of its own origin and of each allowed origin, which `serve` is given with the repeatable `--api-origin <origin>`, such as `--api-origin http://localhost:5173`. None is given by default. The rule covers gRPC, gRPC-Web, the annotated routes and the transcoder's own routes, and runs before any service does:
+
+1. **Host.** The request's `Host` is an IP address, `localhost` or the host of an allowed origin, on any port. Any other name could be a DNS name that an attacker's page rebound to the listener's address, so it is refused.
+2. **Origin.** The request's `Origin` is an allowed origin, or the listener's own: `http://` followed by its `Host`. Any other is refused, `null` included.
+3. **CORS.** Only allowed origins get CORS headers, so only their pages can read an answer across origins. The preflight of any other page gets none, and its browser stops there.
+
+- **The refusal** is `403` with `PERMISSION_DENIED` and the reason `HOST_NOT_ALLOWED` or `ORIGIN_NOT_ALLOWED` over HTTP JSON, and `PERMISSION_DENIED` without an `ErrorInfo` over gRPC and gRPC-Web.
+- **A request without `Host`** skips the first step and is judged by its `Origin` alone, which then has to be an allowed one. gRPC clients send none over HTTP/2, whose `:authority` is not judged. Browsers always send one over HTTP/1.1 and speak no cleartext HTTP/2. A reverse proxy that passes browser traffic on as cleartext HTTP/2 has to send `Host`, or the first step does not cover it.
+- **A request without `Origin`** passes the second step. Programs such as the CLI and the console MCP send none, but neither do browsers on some `GET`s, such as those of an image or a script. A foreign page can thus make a `GET` run, though it cannot read the answer. On the watch, such a `GET` holds one of the 64 shared streams until it closes. A `GET` route must therefore never change anything.
+
+The rule stops web pages, not programs, which can send any header.
+
 ## Reserved for the scheduler
 
 [#1631](https://github.com/mintswarm/mintswarm/issues/1631) designs the scheduler and adds these to `observe.proto` and `watch.proto`, additively in `v1`. None is declared yet.

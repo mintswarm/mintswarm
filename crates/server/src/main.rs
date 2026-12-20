@@ -42,6 +42,7 @@ use mintswarm_server::webhooks::{
     Limits, PATH, Receiver, SecretSource, Stopped,
 };
 use mintswarm_server::workflow_runs;
+use mintswarm_transcode::AllowedOrigin;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 
@@ -656,6 +657,11 @@ struct ServeArgs {
     /// the Control API and the watch's Subscribe over HTTP JSON at their annotated routes
     #[arg(long, default_value = "127.0.0.1:8788")]
     api_listen: SocketAddr,
+    /// An origin whose web pages may call the API listener, such as http://localhost:5173; may
+    /// be repeated. Pages of the listener's own origin always may, and those of any other origin
+    /// are refused
+    #[arg(long = "api-origin", value_name = "ORIGIN")]
+    api_origins: Vec<AllowedOrigin>,
     /// A login of the plane's own, whose events are classed SELF; may be repeated
     #[arg(long = "self-login", value_name = "LOGIN")]
     self_logins: Vec<String>,
@@ -1988,6 +1994,7 @@ fn run_serve(args: &ServeArgs) -> Result<(), MainError> {
     let retention = Retention::new(args.retention_age, args.retention_events)?;
     let settings = ServeSettings {
         api_listen: args.api_listen,
+        api_origins: args.api_origins.clone(),
         retention,
         secret: args.receiver.secret_source(),
         limits: args.receiver.limits(),
