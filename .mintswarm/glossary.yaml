@@ -2438,10 +2438,11 @@ terms:
     definition: >-
       One of the commits that every job of a work item reads at: a base per code repository, the
       definitions commit and the settings commit. The item's entry job takes them all together
-      and stores with them one row per file or document it read at them and the sha256 of the
-      program compiled from them.
+      and stores with them one row per file or document it read at them, the permission grants
+      excepted, the sha256 of the program compiled from them and the sha256 of the permission
+      policy built from them.
     kind: "project"
-    see: ["work item", "factory definitions", "factory settings"]
+    see: ["work item", "factory definitions", "factory settings", "permission policy"]
     not: ["memory pin"]
     refs: ["docs/architecture/projects.md#pins"]
     symbols: ["ItemPins", "PgPins"]
