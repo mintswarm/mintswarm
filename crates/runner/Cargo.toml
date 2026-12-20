@@ -27,7 +27,8 @@ mintswarm-rules = { path = "../rules" }
 # The version regexes of the capability probes in `src/probe`.
 regex = { workspace = true }
 reqwest = { workspace = true }
-# `join` generates the runner's Ed25519 key in `src/join.rs`.
+# `join` generates the runner's Ed25519 key in `src/join.rs`, and `src/plane_auth.rs` signs client
+# assertions with it.
 ring = { workspace = true }
 rusqlite = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process", "system"] }
