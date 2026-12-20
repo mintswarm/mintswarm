@@ -9,13 +9,13 @@
 //! config, offline and with stdin closed. Neither needs the network.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_rules::exit::Unusable;
 
 use super::super::changed::failure;
-use crate::exec::git::{GitError, GitStore, remove_dropped_env};
+use crate::exec::git::{GitError, GitStore, remove_dropped_env, replace_urls, stderr_start};
 
 /// `dir` canonicalised, when it is a clean checkout of `merge_base` at the top of its worktree.
 pub fn check(dir: &Path, merge_base: &RevId) -> Result<PathBuf, Unusable> {
@@ -67,7 +67,7 @@ pub fn is_clean(dir: &Path) -> Result<bool, Unusable> {
             Unusable::new("the VCS failed")
         })?;
     if !output.status.success() {
-        tracing::warn!(stderr = %String::from_utf8_lossy(&output.stderr), "git status failed");
+        tracing::warn!(stderr = %stderr_start(&output), "git status failed");
         return Err(Unusable::new("the VCS failed"));
     }
     Ok(output.stdout.is_empty())
@@ -95,8 +95,21 @@ pub fn metadata(dir: &Path, context: &str) -> Result<Vec<u8>, Unusable> {
             Unusable::new(format!("cannot run cargo metadata{context}"))
         })?;
     if !output.status.success() {
-        tracing::warn!(stderr = %String::from_utf8_lossy(&output.stderr), "cargo metadata failed");
+        tracing::warn!(stderr = %cargo_stderr(&output), "cargo metadata failed");
         return Err(Unusable::new(format!("cargo metadata failed{context}")));
     }
     Ok(output.stdout)
+}
+
+/// The start of what Cargo wrote to standard error, without what can hold a token: the lines it
+/// quotes from a file, which start with digits or spaces and then a vertical bar, are dropped, and
+/// each URL is replaced by `[url]`. The file's name, the position and the cause stay.
+fn cargo_stderr(output: &Output) -> String {
+    let quoted = |line: &&str| {
+        line.trim_start_matches(|c: char| c == ' ' || c.is_ascii_digit())
+            .starts_with('|')
+    };
+    let start = stderr_start(output);
+    let kept: Vec<&str> = start.lines().filter(|line| !quoted(line)).collect();
+    replace_urls(&kept.join("\n"))
 }

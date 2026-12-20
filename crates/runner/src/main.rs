@@ -16,6 +16,7 @@ use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
+use mintswarm_domain::process_log;
 use mintswarm_github::GITHUB_API;
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::corpus::embed::{Embedder, model_dir};
@@ -864,6 +865,7 @@ fn report(outcome: Outcome) -> Outcome {
 }
 
 fn main() -> ExitCode {
+    process_log::install();
     let cli = Cli::parse();
     let work_dir = match work_dir(cli.work_dir.as_deref()) {
         Ok(dir) => dir,
@@ -878,11 +880,7 @@ fn main() -> ExitCode {
             // clap drops a `--` separator, which save-output.py rejects; the tool checks the
             // arguments after `tool save-output` exactly as given
             let (operands, _) = or_exit!(path_only("save-output"));
-            save_output::run(
-                &operands,
-                &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
-            )
+            save_output::run(&operands, &mut io::stdout().lock(), &mut io::stderr())
         }
         Command::Tool(Tool::MswVcs { .. }) => {
             // as for save-output: the arguments after `tool msw-vcs`, exactly as given
@@ -891,7 +889,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             );
             return ExitCode::from(code);
         }
@@ -912,7 +910,7 @@ fn main() -> ExitCode {
                     clock: SystemTime::now,
                 },
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             );
             return ExitCode::from(code);
         }
@@ -922,7 +920,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::DecompositionFloor { .. }) => {
@@ -931,7 +929,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::PlanDecision { .. }) => {
@@ -940,7 +938,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::PrLabels { .. }) => {
@@ -949,7 +947,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Cla { .. }) => {
@@ -958,7 +956,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::GateSelect { .. }) => {
@@ -967,7 +965,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::GateLaunch { .. }) => {
@@ -977,7 +975,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             );
             return ExitCode::from(code);
         }
@@ -987,7 +985,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::GatePaths { .. }) => {
@@ -996,7 +994,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::RunGates { .. }) => {
@@ -1010,7 +1008,7 @@ fn main() -> ExitCode {
                 std::path::Path::new(SLOT_ROOT),
                 Some(std::ffi::OsStr::new("cargo")),
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             );
             return ExitCode::from(u8::try_from(code).unwrap_or(2));
         }
@@ -1021,7 +1019,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &|name| std::env::var_os(name),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             );
             return ExitCode::from(u8::try_from(code).unwrap_or(2));
         }
@@ -1033,7 +1031,7 @@ fn main() -> ExitCode {
                 &worktree,
                 &|| Stdio::from(io::stderr()),
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             );
             return ExitCode::from(u8::try_from(code).unwrap_or(2));
         }
@@ -1043,7 +1041,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::JobInputs { .. }) => {
@@ -1052,7 +1050,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::NewPackages { .. }) => {
@@ -1061,7 +1059,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Prefetch { .. }) => {
@@ -1070,7 +1068,7 @@ fn main() -> ExitCode {
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
                 &*prefetch::live_transport(),
             )
         }
@@ -1080,7 +1078,7 @@ fn main() -> ExitCode {
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
                 &*screen::live_transport(&argv),
                 popular_names::embedded(),
                 screen::today(),
@@ -1094,7 +1092,7 @@ fn main() -> ExitCode {
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::LandingFloor { .. }) => {
@@ -1103,7 +1101,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::LandingDecision { .. }) => {
@@ -1112,7 +1110,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Artefact { .. }) => {
@@ -1122,7 +1120,7 @@ fn main() -> ExitCode {
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::ApprovalRecord { .. }) => {
@@ -1132,12 +1130,12 @@ fn main() -> ExitCode {
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::ArtefactName { .. }) => {
             let (argv, _) = or_exit!(path_only("artefact-name"));
-            artefact_name::run(&argv, &mut io::stdout().lock(), &mut io::stderr().lock())
+            artefact_name::run(&argv, &mut io::stdout().lock(), &mut io::stderr())
         }
         Command::Tool(Tool::Pr { .. }) => {
             let (argv, worktree) = or_exit!(worker("pr"));
@@ -1147,7 +1145,7 @@ fn main() -> ExitCode {
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Push { .. }) => {
@@ -1158,7 +1156,7 @@ fn main() -> ExitCode {
                 &work_dir,
                 &|name| std::env::var_os(name),
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Field { .. }) => {
@@ -1169,7 +1167,7 @@ fn main() -> ExitCode {
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Ship { .. }) => {
@@ -1182,7 +1180,7 @@ fn main() -> ExitCode {
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::AncestorDecisions { .. }) => {
@@ -1193,7 +1191,7 @@ fn main() -> ExitCode {
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Corpus { .. }) => {
@@ -1219,7 +1217,7 @@ fn main() -> ExitCode {
                         .map_or(0, |since| since.as_secs()),
                 },
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             );
             return ExitCode::from(code);
         }
@@ -1229,7 +1227,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::JobAgent { .. }) => {
@@ -1239,7 +1237,7 @@ fn main() -> ExitCode {
                 &worktree,
                 &work_dir,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Readiness { .. }) => {
@@ -1248,26 +1246,16 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Size { .. }) => {
             let (argv, cwd) = or_exit!(path_only("size"));
-            size::run(
-                &argv,
-                &cwd,
-                &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
-            )
+            size::run(&argv, &cwd, &mut io::stdout().lock(), &mut io::stderr())
         }
         Command::Tool(Tool::Frontmatter { .. }) => {
             let (argv, cwd) = or_exit!(path_only("frontmatter"));
-            frontmatter::run(
-                &argv,
-                &cwd,
-                &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
-            )
+            frontmatter::run(&argv, &cwd, &mut io::stdout().lock(), &mut io::stderr())
         }
         Command::Tool(Tool::Related { .. }) => {
             // 0 clean or every link written, 1 a row no must_decide question names, 2 unusable
@@ -1281,7 +1269,7 @@ fn main() -> ExitCode {
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::GuidelinePack { .. }) => {
@@ -1290,7 +1278,7 @@ fn main() -> ExitCode {
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Address { .. }) => {
@@ -1303,7 +1291,7 @@ fn main() -> ExitCode {
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Fact { .. }) => {
@@ -1329,7 +1317,7 @@ fn main() -> ExitCode {
                 &fact::origin(),
                 SystemTime::now,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Metrics { .. }) => {
@@ -1341,26 +1329,16 @@ fn main() -> ExitCode {
                 journal::directory(std::env::var_os(JOURNAL_ENV).as_deref(), home.as_deref()),
                 SystemTime::now,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
         Command::Tool(Tool::Check { .. }) => {
             let (argv, cwd) = or_exit!(path_only("check"));
-            check::run(
-                &argv,
-                &cwd,
-                &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
-            )
+            check::run(&argv, &cwd, &mut io::stdout().lock(), &mut io::stderr())
         }
         Command::Tool(Tool::Template { .. }) => {
             let (argv, cwd) = or_exit!(path_only("template"));
-            template::run(
-                &argv,
-                &cwd,
-                &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
-            )
+            template::run(&argv, &cwd, &mut io::stdout().lock(), &mut io::stderr())
         }
         Command::Tool(Tool::WallClock { .. }) => {
             let (argv, _) = or_exit!(path_only("wall-clock"));
@@ -1368,7 +1346,7 @@ fn main() -> ExitCode {
                 &argv,
                 &work_dir,
                 &mut io::stdout().lock(),
-                &mut io::stderr().lock(),
+                &mut io::stderr(),
             )
         }
     };

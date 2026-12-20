@@ -1,4 +1,8 @@
-//! The tools behind `mintswarm-runner tool <name>`. The ported dogfood tools keep the command
+//! The tools behind `mintswarm-runner tool <name>`. A stderr line a tool's doc promises is the
+//! tool's own: the warnings raised while it runs may come before it, each one JSON line of
+//! [`mintswarm_domain::process_log`].
+//!
+//! The ported dogfood tools keep the command
 //! line of the Python script each replaces: [`save_output`], the port of `save-output.py`,
 //! [`msw_vcs`], the port of the `msw-vcs` shim, and [`plan_floor`] and [`plan_decision`], the
 //! ports of `plan-approval/floor.py` and `decision.py`. [`decomposition_floor`] is the port of

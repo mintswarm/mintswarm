@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use serde_json::Value;
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
@@ -191,6 +192,22 @@ fn findings(output: &Output) -> String {
 const UNCOVERED: &str = "py: lib/b.py is not covered by its paths, loaded at tools/a.py:2\n\
                          sh: lib/common.sh is not covered by its paths, loaded at tools/a.sh:2\n";
 
+/// The target of the warnings `cargo metadata` raises.
+const CHECKOUT: &str = "mintswarm_runner::tool::gate_select::checkout";
+
+/// The one warning of a run whose `cargo metadata` failed, and the output without its line: the
+/// first line of stderr is a JSON object at warn from [`CHECKOUT`], and one line follows it.
+fn cargo_warning(output: Output) -> (Value, Output) {
+    let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+    let (first, rest) = stderr.split_once('\n').expect("a first line");
+    let warning: Value = serde_json::from_str(first).unwrap_or_else(|_| panic!("{stderr}"));
+    assert_eq!(warning["level"], "WARN", "{stderr}");
+    assert_eq!(warning["target"], CHECKOUT, "{stderr}");
+    assert_eq!(warning["message"], "cargo metadata failed", "{stderr}");
+    let stderr = rest.as_bytes().to_vec();
+    (warning, Output { stderr, ..output })
+}
+
 /// Exit 2, nothing on stdout and one `gate-paths: ` line on stderr, followed by `ours`, the
 /// start of the tool's own message.
 fn assert_unusable(output: &Output, ours: &str) {
@@ -252,10 +269,51 @@ fn a_broken_manifest_exits_2() {
     let fixture = Fixture::new(&config(", \"lib/**\""));
     fixture.write("Cargo.toml", "[workspace\n");
     fixture.commit_all();
-    let output = fixture.run_config();
+    let (_, output) = cargo_warning(fixture.run_config());
     assert_unusable(&output, "cargo metadata");
     let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
     assert!(!stderr.contains("--checkout"), "{stderr}");
+}
+
+/// The warning of a run that must not hold `secret` anywhere on its stderr, and its `stderr`
+/// field, which must not be empty.
+fn assert_no_secret(output: Output, secret: &str) -> String {
+    let all = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!all.contains(secret), "{all}");
+    let (warning, output) = cargo_warning(output);
+    assert_unusable(&output, "cargo metadata");
+    let cause = warning["stderr"].as_str().expect("cargo's stderr");
+    assert!(!cause.is_empty(), "{warning}");
+    cause.to_owned()
+}
+
+#[test]
+fn a_warning_holds_no_token_that_cargo_quotes() {
+    let fixture = Fixture::new(&config(", \"lib/**\""));
+    fixture.write("Cargo.toml", "[workspace]\nmembers = []\n");
+    // Unclosed, so that the config does not parse.
+    fixture.write(
+        ".cargo/config.toml",
+        "[registry]\ntoken = \"made-up-token\n",
+    );
+    fixture.commit_all();
+    let cause = assert_no_secret(fixture.run_config(), "made-up-token");
+    assert!(cause.contains(".cargo/config.toml"), "{cause}");
+}
+
+#[test]
+fn a_warning_holds_no_token_of_a_url_in_cargos_message() {
+    let fixture = Fixture::new(&config(", \"lib/**\""));
+    // The port is no number, so that Cargo's message names the URL outside a quoted line.
+    fixture.write(
+        "Cargo.toml",
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n\
+         a = { git = \"https://user:made-up-token@example.invalid:port/a\" }\n",
+    );
+    fixture.write("src/lib.rs", "\n");
+    fixture.commit_all();
+    let cause = assert_no_secret(fixture.run_config(), "made-up-token");
+    assert!(cause.contains("Cargo.toml"), "{cause}");
 }
 
 #[test]
