@@ -813,6 +813,12 @@ def gate_change_cases(tmp: Path):
         ("after a pipe without a space", "true |tools/x.sh", "tools/x.sh"),
         ("in a subshell", "(cd web && node run.mjs)", "web/run.mjs"),
         ("in a second subshell", "(cd web && node a.mjs) && (cd mcp && node run.mjs)", "mcp/run.mjs"),
+        ("in the directory of a closed subshell", "(cd web && true) && node run.mjs", "web/run.mjs"),
+        ("after a quoted closing parenthesis", "(cd web && echo ')' && node run.mjs)", "web/run.mjs"),
+        ("after an escaped closing parenthesis", "(cd web && find . \\) && node run.mjs)", "web/run.mjs"),
+        ("in a case branch", "(cd web && case $X in a) node run.mjs;; esac)", "web/run.mjs"),
+        ("after a quoted opening parenthesis", "(cd web && echo '(') && (cd mcp && node run.mjs)", "mcp/run.mjs"),
+        ("whose name is shell punctuation", "cat '(&)'", "(&)"),
         ("that a redirection reads", "cat <tools/x.txt", "tools/x.txt"),
         ("that a redirection writes", "true >>tools/x.txt", "tools/x.txt"),
         ("as an option's value", "tool --config=tools/x.yaml", "tools/x.yaml"),
@@ -824,7 +830,6 @@ def gate_change_cases(tmp: Path):
     for form, command, unnamed in (
         ("outside the repository", "cd web && node ../../mcp/x.mjs", "mcp/x.mjs"),
         ("whose quoted name holds a semicolon", "bash 'tools/x.sh;y'", "tools/x.sh"),
-        ("in the directory of a closed subshell", "(cd web && true) && node run.mjs", "web/run.mjs"),
     ):
         gates = write(tmp, "form", {"run": [{"name": "x", "command": command}]})
         case(f"a file {form} needs none", files=(unnamed,), gates=gates)

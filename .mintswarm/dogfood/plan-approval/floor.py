@@ -827,7 +827,7 @@ def shell_words(command: str) -> list:
     return list(lex)
 
 
-def path_steps(directory: list, path: str) -> list:
+def path_steps(directory: tuple, path: str) -> tuple:
     """The segments of path taken from directory, `.`, `..` and empty segments resolved. A path that climbs above the
     root keeps its `..`."""
     steps = list(directory)
@@ -836,13 +836,14 @@ def path_steps(directory: list, path: str) -> list:
             steps.pop()
         elif segment not in ("", "."):
             steps.append(segment)
-    return steps
+    return tuple(steps)
 
 
 def gate_words(gates: dict) -> list:
     """The paths that the commands under run in gates, the pipeline.gates mapping, may name: each word and the part
-    after its first `=`, resolved from the root and from the directory its command has changed to, which a subshell
-    leaves again. Raises InputError for a run that is not a list of commands that split."""
+    after its first `=`, resolved from the root and from each directory its command may be in. A parenthesis may be
+    quoted or end a case pattern, so after a closing one the command may still be in the same directory, or in any that
+    an opening one was read in. Raises InputError for a run that is not a list of commands that split."""
     run_ = gates.get("run")
     if run_ is None:
         run_ = []
@@ -853,19 +854,19 @@ def gate_words(gates: dict) -> list:
         if not isinstance(gate, dict) or not isinstance(gate.get("command"), str):
             raise InputError(f"config: pipeline.gates.run[{index}] must be a mapping with a command string")
         split_command(gate["command"], index)
-        directory, outer, previous = [], [], None
+        root = ()
+        directories, opened, previous = {root}, set(), None
         for word in shell_words(gate["command"]):
+            for name in (word, word.partition("=")[2]):
+                words += ["/".join(path_steps(base, name)) for base in {root} | directories]
             if set(word) <= set("();<>|&"):
                 for character in word:
                     if character == "(":
-                        outer.append(directory)
-                    elif character == ")" and outer:
-                        directory = outer.pop()
-            else:
-                for name in (word, word.partition("=")[2]):
-                    words += ["/".join(path_steps(base, name)) for base in ([], directory)]
-                if previous == "cd":
-                    directory = path_steps(directory, word)
+                        opened |= directories
+                    elif character == ")":
+                        directories |= opened
+            elif previous == "cd":
+                directories = {path_steps(directory, word) for directory in directories}
             previous = word
     return words
 
