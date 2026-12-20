@@ -213,6 +213,7 @@ fn passing() -> World {
             resolved: true,
             first_author: None,
             first_body: None,
+            later_authors: Vec::new(),
         }],
         requested: RequestedReviewers::default(),
         checks_at: head(),
@@ -427,6 +428,7 @@ fn land_py_refusals() {
                     resolved: false,
                     first_author: None,
                     first_body: None,
+                    later_authors: Vec::new(),
                 })
             },
             &[Reason::UnresolvedThreads],

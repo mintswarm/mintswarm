@@ -20,16 +20,22 @@
 #   (what the change does, the decision asked for, external steps and links), outputs/landing.json
 #   when the job has one, and the plan and landing modes of the config at the job base. A DATA_FILE
 #   that is refused and a failed render exit 2, naming the file or the template, before the script
-#   posts, marks or assigns anything.
+#   settles a review thread or posts, marks or assigns anything.
 #   Before it posts the package, and only when the job has a landing-head, it checks that the newest
 #   landing document is of the current head and passed msw_landing_verdicts or took its route to a
 #   person: the job worktree's HEAD is landing-head, outputs/landing.md is there, and
 #   outputs/landing.json was made from it at that head.
+#   Once the package is rendered, and directly before it is posted, the script resolves the PR's
+#   settled review threads as the keeper with `mintswarm-server tool settle-threads`, given the job's address and review artefact
+#   numbers: a fixed finding's thread, and a dispute a later passing review round accepted. Any
+#   other open thread refuses open-threads, and a failure exits 2, both with nothing posted; the
+#   settled threads stay resolved.
 # Refuses unsafe-verdict while a return of the landing is open, before every other step;
 #   digest-mismatch when the worktree's HEAD is not landing-head (run msw-landing-pre, the landing
 #   stage and msw-landing-post) or landing.json was made from another document or at another head
 #   (run msw-landing-post); unreadable-input without landing.json (run msw-landing-post);
 #   unsafe-verdict and missing-verdict as landing-post.sh does;
+#   open-threads when a review thread that is not settled is open;
 #   pr-not-found when the job has no PR; no-job-dir; review-partial as above, which wins over
 #   fact-not-recorded when both apply.
 set -euo pipefail
@@ -68,6 +74,15 @@ python3 -I "$(msw_helper package.py)" pr "$job" "$tmp/values.json" "$data" >"$tm
 msw_template_render packages/pr.md --with "package=$tmp/data.json" >"$tmp/package.md" ||
     msw_fail "the PR package is not posted: $template did not render"
 cd "$MSW_ROOT"
+msw_land_artefacts "$job"
+status=0
+msw_server tool settle-threads "$pr" --repo "$MSW_REPO" --issue "$issue" \
+    ${msw_artefacts[@]+"${msw_artefacts[@]}"} || status=$?
+case "$status" in
+0) ;;
+3) msw_refuse open-threads "PR #$pr has an open review thread that is not settled; see the open: lines above" ;;
+*) msw_fail "mintswarm-server tool settle-threads exited $status" ;;
+esac
 read -r package_url package_at < <(msw_comment_at "$pr" "$tmp/package.md")
 echo "package $package_url"
 msw_gh pr ready "$pr"

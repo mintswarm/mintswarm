@@ -2714,3 +2714,22 @@ terms:
     see: ["suspended job"]
     refs: ["docs/architecture/runner-protocol.md"]
     symbols: ["Checkpoint"]
+
+  - term: "external step"
+    aliases: ["outside step", "step outside the repository"]
+    definition: >-
+      A step that a person, or anything outside the repository, must take for a change to work,
+      such as adding a secret or changing a remote setting. A plan declares it under
+      external_steps in its footprint; ordinary delivery is none.
+    kind: "project"
+    see: ["footprint", "ordinary delivery"]
+    refs: [".mintswarm/stages/plan.md"]
+
+  - term: "ordinary delivery"
+    definition: >-
+      Rebuilding, restarting or redeploying the project's own programs after a merge, the plane
+      included. It is part of the job and never an external step, though a secret, a setting, a
+      permission or a loss of data that comes with it is judged on its own.
+    kind: "project"
+    see: ["external step"]
+    refs: [".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md"]

@@ -73,6 +73,9 @@ It checks, with no network and no credential:
 - `judged-land.sh`'s landing record number, read from the binding line landing-post keeps and
   passed as `tool land --judged`, and its `no-landing-record` refusal without that file, before
   any fetch or tracker call;
+- `pr-ready.sh`'s settle step, right before the package comment: the stubbed `mintswarm-server tool
+  settle-threads` is given the job's address and review artefact numbers, and its exit 3 (refused
+  `open-threads`) and its exit 1 (exit 2) post, mark, write and record nothing;
 - the facts the skills record, through the real `msw_fact` and a stubbed `msw_tool` that logs
   each `tool fact` call as a JSON line and can be made to fail its Nth call: `package-request.sh`,
   `pr-ready.sh`, `record-approval.sh` (on keeper approval and rejection records, with and without
@@ -1436,7 +1439,8 @@ msw_as_keeper() {
 }
 # msw_server ARGS: `mintswarm-server ARGS`, logged and echoed. `assign` prints the owner's login
 # and `release` nothing; `request-review` prints the requested login `owner` and exits
-# $MSW_STUB_REVIEW (0 when unset); none of them printing merge lines; `approvals commands KIND` prints a stand-in
+# $MSW_STUB_REVIEW (0 when unset); `tool settle-threads` exits $MSW_STUB_THREADS (0 when unset);
+# none of them printing merge lines; `approvals commands KIND` prints a stand-in
 # Commands section. For `tool land`, $MSW_STUB_LAND 0
 # (the default) merges, printing the merge lines with `closes: #1`, and anything else refuses with
 # that exit code. With `--judged`, the keeper's approval lines come first, also before a refusal
@@ -1470,6 +1474,7 @@ print(json.dumps({"argv": argv, "summary": read("--summary-file"), "text": read(
         return
         ;;
     esac
+    [ "${1:-} ${2:-}" != "tool settle-threads" ] || return "${MSW_STUB_THREADS:-0}"
     echo "server $*"
     case " $* " in
     *" --judged "*)
@@ -2779,23 +2784,33 @@ def test_pr_ready(tmp: Path):
     want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval", "--stage", "landing"]
     want += ["--stage", "review", "--stage", "address", "--url", "https://example.invalid/comment"]
     want += ["--time", "2026-12-03T10:00:00Z"]
+    settle = "server tool settle-threads 5 --repo example/repo --issue 1 --address-artefact 11 --review-artefact 12\n"
     for case, env in (
         ("done", {}),
         ("partial", {"MSW_STUB_REVIEW": "3"}),
         ("partial-fact", {"MSW_STUB_REVIEW": "3", "MSW_STUB_FACT_FAIL": "1"}),
         ("failed", {"MSW_STUB_REVIEW": "1"}),
+        ("open-threads", {"MSW_STUB_THREADS": "3"}),
+        ("threads-failed", {"MSW_STUB_THREADS": "1"}),
     ):
         sub = tmp / f"pr-ready-{case}"
         sub.mkdir()
         repo, job, stub = stubbed(sub)
+        for kind, number in (("address", 11), ("review", 12)):
+            (job / f"{kind}-bindings").write_text(f"{kind} {STUB_SHA} {number} https://example.invalid/{kind}\n")
         script = repo / ".claude" / "skills" / "msw-pr-ready" / "pr-ready.sh"
         package, base = pr_package(sub, repo, job)
         request = f"server request-review --repo example/repo 5 --base {base}\n"
         assign = f"as-keeper assign-approvers.py assign 5 pr --base {base} --branch mintswarm/1-x\n"
         done, log = stub_run(f'bash "{script}" 1 x "{package}"', stub, sub, **env)
         calls = facts(stub)
-        started = log.startswith("comment 5\nready 5\n" + request)
-        if case == "done":
+        started = log.startswith(settle + "comment 5\nready 5\n" + request)
+        if case in ("open-threads", "threads-failed"):
+            code, refusal = (1, "open-threads") if case == "open-threads" else (2, None)
+            ok = done.returncode == code and refused(done) == refusal and log == settle and calls == []
+            ok = ok and (stub / "comments.md").read_text() == "" and not posts(stub)
+            name = f"pr-ready posts, marks, writes and records nothing on {case}"
+        elif case == "done":
             ok = done.returncode == 0 and calls == [want] and started and log.endswith("state 1 awaiting merge\n")
             ok = ok and assign in log and (stub / "comments.md").read_text() == "## title of pr.md\n"
             bound = bound_package(stub)
@@ -3224,9 +3239,9 @@ def test_plan_package_facts(tmp: Path):
 
 
 def unposted(stub: Path, log: str, state: str) -> bool:
-    """Whether the last stub_run posted no comment, marked no PR ready, assigned nobody and set no
+    """Whether the last stub_run settled no review thread, posted no comment, marked no PR ready, assigned nobody and set no
     `awaiting` state."""
-    told = [line for line in log.splitlines() if line.startswith(("comment ", "ready ", "server assign", "server request-review"))]  # fmt: skip
+    told = [line for line in log.splitlines() if line.startswith(("comment ", "ready ", "server assign", "server request-review", "server tool settle-threads"))]  # fmt: skip
     told += [line for line in log.splitlines() if " assign " in line or line == f"state 1 {state}"]
     return not told and (stub / "comments.md").read_text() == "" and facts(stub) == []
 
@@ -3262,8 +3277,8 @@ def test_plan_package_refusals(tmp: Path):
 
 
 def test_pr_package_refusals(tmp: Path):
-    """pr-ready.sh stops on a failed render and on a bad data file, before it posts, marks or assigns
-    anything; the modes it binds are the config's at the job base."""
+    """pr-ready.sh stops on a failed render and on a bad data file, before it settles a thread or
+    posts, marks or assigns anything; the modes it binds are the config's at the job base."""
     repo, job, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-pr-ready" / "pr-ready.sh"
     package, _ = pr_package(tmp, repo, job)
@@ -4825,8 +4840,9 @@ DISPUTED = {"finding": "S1", "response": "disputed", "detail": "The check still 
 
 
 def quiet(case, done, log: str) -> bool:
-    """No package, no ready PR, no assignment and no verdict check of the last run."""
-    return done.returncode != 0 and not person_writes(log, case.stub) and "server tool land " not in log
+    """No package, no ready PR, no assignment, no settled thread and no verdict check of the last run."""
+    ran = "server tool land " in log or "server tool settle-threads " in log
+    return done.returncode != 0 and not person_writes(log, case.stub) and not ran
 
 
 def test_landing_returns(tmp: Path):

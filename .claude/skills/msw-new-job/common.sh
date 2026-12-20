@@ -487,7 +487,7 @@ msw_land() {
 
 # msw_land_artefacts JOB: sets the array msw_artefacts to `--address-artefact N` and
 # `--review-artefact N` for the number of each address and review binding line of JOB's
-# address-bindings and review-bindings, in that order, for tool land.
+# address-bindings and review-bindings, in that order, for tool land and tool settle-threads.
 msw_land_artefacts() {
     local job="$1" kind line number
     msw_artefacts=()
