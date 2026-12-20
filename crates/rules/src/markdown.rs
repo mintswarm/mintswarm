@@ -181,7 +181,10 @@ fn after_marker(rest: &str) -> Option<&str> {
 pub fn list_item(line: &str) -> Option<ListItem<'_>> {
     let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     let (number, rest) = if digits > 0 {
-        (Some(&line[..digits]), line[digits..].strip_prefix(['.', ')'])?)
+        (
+            Some(&line[..digits]),
+            line[digits..].strip_prefix(['.', ')'])?,
+        )
     } else {
         (None, line.strip_prefix(['-', '*', '+'])?)
     };
