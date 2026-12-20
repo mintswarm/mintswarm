@@ -1042,7 +1042,7 @@ async fn put_blob<B: BlobStore>(blobs: &B, sha256: &str, bytes: &[u8]) -> Result
 ///    here with nothing stored, and a grant that tolerated ones drop is among
 ///    [`Pinned::dropped`];
 /// 7. one row per document, per optional document, `ceiling.yaml` included, and per single or
-///    stage file, with no sha256 for an absent one, and one per file of step 4 whose path has no
+///    stage file, with no sha256 for an absent one, and one per file of step 5 whose path has no
 ///    definitions row yet; a file whose name another definitions document has fails here with
 ///    nothing stored
 ///    ([`PinError::DocumentNameTaken`]). A grant gets no row and no blob: the policy is its one
