@@ -322,7 +322,9 @@ def run_case(tmp: Path, work: Path, ids: list, case: tuple) -> dict:
             raise RuntimeError(f"{name}: floor.py exited {proc.returncode}: {proc.stderr.decode()}")
     if "facts_head" in options:
         # the floor ran on the case's own facts; the decision gets facts for another head
-        (work / FACTS).write_bytes(facts_text(base, ids[head_of(options["facts_head"])], CLEAN_PLAN, steers).encode("utf-8"))
+        (work / FACTS).write_bytes(
+            facts_text(base, ids[head_of(options["facts_head"])], CLEAN_PLAN, steers).encode("utf-8")
+        )
     argv = ["--pr", "1", *common]
     if landing is not None or options.get("landing_flag"):
         argv += ["--landing", DOCUMENT]

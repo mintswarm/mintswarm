@@ -1179,7 +1179,7 @@ fn the_reasons_follow_decide_s_order() {
         record.reasons,
         [
             "mode judged: effective is would_be; nothing merges on effective yet",
-            "floor: clean, 11 of 11 rules",
+            "floor: clean, 6 of 6 rules",
             "judgement: safe 96: the change does what it says",
             "would_be: auto",
             "effective: auto",
@@ -1431,7 +1431,7 @@ fn the_comment_reads_as_decision_py_writes_it() {
     );
     let comment = case.run().expect("usable input").comment().to_owned();
     assert!(comment.contains(
-        "\n- **Floor:** clean, 11 of 11 rules\n- **Floor evidence:** `lines 900 over 500`; \
+        "\n- **Floor:** clean, 6 of 6 rules\n- **Floor evidence:** `lines 900 over 500`; \
          `production 700 over 400`\n"
     ));
 }
