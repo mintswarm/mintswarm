@@ -2855,3 +2855,47 @@ terms:
     kind: "project"
     see: ["connection string", "runner"]
     refs: ["docs/architecture/runner-registry.md#tokens"]
+
+  - term: "attempt"
+    definition: >-
+      One try at running a job, held by one executor under a lease. A job can have several,
+      numbered from 1, and each has its own id.
+    kind: "project"
+    see: ["job", "executor", "lease", "fence", "attempt log"]
+    refs: ["docs/architecture/runner-protocol.md#work"]
+
+  - term: "assignment"
+    definition: >-
+      One job the control plane hands a runner in the answer to a claim: the work, a stage job
+      or a step job, with the lease the runner holds it under and the attempt's number.
+    kind: "project"
+    see: ["claim", "attempt", "lease"]
+    refs: ["docs/architecture/runner-protocol.md#work"]
+    symbols: ["Assignment"]
+
+  - term: "step kind"
+    definition: >-
+      The type of a step job, such as commit, gates or push. A runner declares the kinds it
+      executes when it connects, and the control plane dispatches no other.
+    kind: "project"
+    see: ["assignment", "runner"]
+    refs: ["docs/architecture/runner-protocol.md#versioning-and-features"]
+    symbols: ["StepKind"]
+
+  - term: "fake plane"
+    definition: >-
+      An in-process, in-memory stand-in for the control plane's runner service, against which
+      runner-side code is tested.
+    kind: "project"
+    see: ["control plane", "fake runner"]
+    refs: ["crates/proto/src/fakes/plane.rs"]
+    symbols: ["FakePlane"]
+
+  - term: "fake runner"
+    definition: >-
+      A scripted, in-memory client of the runner protocol, against which the control plane's
+      side of the stream is tested. It simulates its work and runs no harness and no git.
+    kind: "project"
+    see: ["runner", "fake plane"]
+    refs: ["crates/proto/src/fakes/runner.rs"]
+    symbols: ["FakeRunner"]
