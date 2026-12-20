@@ -39,8 +39,9 @@
 //! needs no person's approval. For it [`check_record`] ignores the judgement but its steer
 //! verdicts, an unusable one included, and every floor rule but [`EXEMPT_FLOOR_RULES`]: the floor
 //! layer must be usable, and each of those rules evaluated ([`Reason::FloorFailed`]) without an
-//! open hit ([`Reason::FloorHit`]), and the steers must be settled as for any other. The record's tool, version, pull request and head, and the changed
-//! files, are checked as for any other, so a protected path still needs its safe verdict.
+//! open hit ([`Reason::FloorHit`]), and the steers must be settled as for any other. The record's
+//! tool, version, pull request and head, and the changed files, are checked as for any other, so a
+//! protected path still needs its safe verdict.
 
 use mintswarm_config::{Mode, RepoConfig};
 use mintswarm_domain::ids::{PrNumber, RevId};
