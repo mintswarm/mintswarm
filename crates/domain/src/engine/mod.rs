@@ -14,12 +14,14 @@
 //! Calls are named by their [`CallPlace`](crate::pipeline::load::CallPlace), the one place type,
 //! and the program's call paths, names and outcomes are the types of [`crate::pipeline`].
 
+pub mod bind;
 pub mod guard;
 pub mod plan;
 pub mod revision;
 pub mod state;
 pub mod view;
 
+pub use bind::{BindError, Binding, Bound, BoundInput, BoundRevision, bind};
 pub use guard::{ExceededEnd, GuardError, Guarded, Transfer};
 pub use plan::{
     Attempts, Deletion, DeletionReason, EdgeEnd, EdgeReason, Fate, FrameRef, JobRef, NewEdge,
