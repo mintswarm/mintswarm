@@ -64,6 +64,16 @@ mod mintswarm {
         /// `RunnerServiceClient::new(channel)`.
         pub mod v1 {
             tonic::include_proto!("mintswarm.runner.v1");
+
+            /// The `google.rpc.ErrorInfo` reason of a `FAILED_PRECONDITION` from
+            /// `Register` when a repository the runner holds is not one of the
+            /// project's (design §9.1).
+            pub const REPOSITORY_MISMATCH: &str = "repository_mismatch";
+
+            /// The `google.rpc.ErrorInfo` reason of a `FAILED_PRECONDITION` from
+            /// `Register` when the runner's protocol minor is below the lowest
+            /// the plane accepts (design §9.1, §10).
+            pub const UPGRADE_REQUIRED: &str = "upgrade_required";
         }
 
         /// The `mintswarm.runner.local.v1` package.
