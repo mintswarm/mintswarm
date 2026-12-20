@@ -16,9 +16,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ::ring::signature::Ed25519KeyPair;
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use mintswarm_config::load_runner_config;
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::fakes::plane::{ASSERTION_TYPE, FakePlane, RunningFakePlane};
@@ -339,10 +339,16 @@ async fn check_joined(dir: &Path, running: &RunningFakePlane, url: &str) {
     let text = std::fs::read_to_string(dir.join(runner_dir::RUNNER_YAML)).unwrap();
     assert_eq!(load_runner_config(&text).unwrap(), config);
 
-    // The key is PKCS#8 PEM that the access-token client's signer reads, and the plane holds its
-    // public key: an assertion signed with it authenticates as the runner.
-    let pem = std::fs::read(&key).unwrap();
-    let signer = EncodingKey::from_ed_pem(&pem).expect("an Ed25519 PKCS#8 PEM key");
+    // The key is an Ed25519 PKCS#8 key in PEM, and the plane holds its public key: an EdDSA
+    // assertion signed with it, built here by hand, authenticates as the runner.
+    let pem = std::fs::read_to_string(&key).unwrap();
+    let body: String = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"), "{pem}");
+    let der = STANDARD.decode(body).unwrap();
+    let signer = Ed25519KeyPair::from_pkcs8(&der).expect("an Ed25519 PKCS#8 key");
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -355,7 +361,16 @@ async fn check_joined(dir: &Path, running: &RunningFakePlane, url: &str) {
         "exp": now + 300,
         "jti": "join-test",
     });
-    let assertion = jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &claims, &signer).unwrap();
+    let signing_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(json!({"alg": "EdDSA", "typ": "JWT"}).to_string()),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    );
+    let signature = signer.sign(signing_input.as_bytes());
+    let assertion = format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(signature.as_ref())
+    );
     let channel = Endpoint::from_shared(running.url().to_owned())
         .unwrap()
         .connect()
