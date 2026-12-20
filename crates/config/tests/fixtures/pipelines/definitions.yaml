@@ -108,6 +108,7 @@ actions:
       issue: issue
       analysis: analysis
       design: { kind: design, optional: true }
+      verdict: { kind: verdict, optional: true }   # the safety verdicts that returned the decomposition
       steer: { kind: steer, optional: true }
     outputs: { decomposition: decomposition }
 
@@ -484,8 +485,12 @@ actions:
             issue: { provided: issue }
             analysis: $in.analysis
             design: $in.design
+            verdict: check_verdict:verdict
             steer: approve_decomposition:steer
           rounds:
+            - from: check_verdict
+              max: 3
+              exceeded: [skip]                    # to decomposition_package: a person decides
             - from: approve_decomposition
               max: 10
               exceeded: [stop]
@@ -504,6 +509,7 @@ actions:
             floor: decomposition_floor:record
           outcome:
             above_threshold: [{ skip_to: file_tickets }]
+            unsafe: [{ restart: decompose }]
         - call: build_package
           as: decomposition_package
           with: { subject: decompose:decomposition, floor: decomposition_floor:record, verdict: check_verdict:verdict }

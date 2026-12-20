@@ -515,7 +515,7 @@ An unsafe verdict therefore goes back to the maker even beside a low confidence 
 - there are at most ten doubts, each with its statement, consequence and resolution;
 - `likely-safe` has at least one doubt, and `safe` has none.
 
-**The subjects that need a safe verdict** are the protected paths (`pipeline.landing.protected_paths`) that the judged revision touches, and the waived hard triggers that its judge lists. How the call gets the protected paths and the waived triggers is planned ([#1249](https://github.com/mintswarm/mintswarm/issues/1249)). Until it knows them, a `judged` call never approves.
+**The subjects that need a safe verdict** are the protected paths (`pipeline.landing.protected_paths`) that the judged revision touches, and the waived hard triggers that its judge lists. A decomposition touches no path, so only its listed waived triggers need one. How the call gets the protected paths and the waived triggers is planned ([#1249](https://github.com/mintswarm/mintswarm/issues/1249)). Until it knows them, a `judged` call never approves.
 
 ## Interpolation
 
@@ -886,21 +886,24 @@ The rules below are normative for the types, the loader and the engine.
 **An unsafe safety verdict returns the work at most three times.** `check_verdict`'s outcome `unsafe` ([The outcomes of `check_verdict`](#the-outcomes-of-check_verdict)) goes back to the maker with the verdict, under a guard with `max: 3`. A fourth unsafe verdict goes to a person.
 
 - **A plan.** `unsafe` restarts `write_plan`. At the cap, `exceeded: [skip]` resumes at `plan_package` in the same pass, so `approve_plan` waits for the person, with the verdict in the package.
+- **A decomposition.** `unsafe` restarts `decompose`, in the pipelines `plan` and `design` alike. At the cap, `exceeded: [skip]` resumes at `decomposition_package` in the same pass, so `approve_decomposition` waits for the person, with the verdict in the package. The pack's call gives no mode, so its judge does not run and the outcome is `below_threshold` until the call gets one.
 - **A landing.** `unsafe` leaves `land_stage` as its exit `unsafe`, and the pipeline restarts its implement call. At the cap the implement call's guard escalates, with a reason that names the unsafe verdict and the third return, and stops.
   - The escalation receives the run's resources ([6.7](#67-effects-scopes-and-rewind)), so the PR stays open. It may still be a draft, because only `approve_pr` marks it ready.
   - The person answers with the escalation's existing choices. The run asks for no PR approval.
   - The last verdict is the last `verdict` output of `land_stage` that the run recorded.
-- **How the verdict travels.** `write_plan` reads `check_verdict:verdict`. The implement call reads `land_stage`'s declared output `verdict` and passes it on to `write_code`. That output is assigned on only some paths to the exit `unsafe`, which [6.5](#65-binding-and-definite-assignment) allows for an optional input. As all feedback, the verdict stays bound in the maker's later passes until a newer one replaces it ([6.6](#66-passes-revisions-and-evidence)).
+- **How the verdict travels.** `write_plan` and `decompose` read `check_verdict:verdict`. The implement call reads `land_stage`'s declared output `verdict` and passes it on to `write_code`. That output is assigned on only some paths to the exit `unsafe`, which [6.5](#65-binding-and-definite-assignment) allows for an optional input. As all feedback, the verdict stays bound in the maker's later passes until a newer one replaces it ([6.6](#66-passes-revisions-and-evidence)).
 - **What each restart keeps:**
 
   | Transfer | Kept | Starts again at zero |
   | --- | --- | --- |
   | An unsafe plan restarts `write_plan` | the count of the person's changes | the review rounds, by the reset |
   | A person's `change` restarts `write_plan` | the count of unsafe returns | the review rounds, by the reset |
+  | An unsafe decomposition restarts `decompose` | the count of the person's changes | none |
+  | A person's `change` restarts `decompose` | the count of unsafe returns | none |
   | An unsafe landing restarts the implement call | the replan count on `plan` | the gate and review rounds, in a new `implement_stage` frame |
   | `implement`'s `cannot_proceed` restarts `plan` | the count of landing returns | every count in `plan_stage`, in a new frame |
 
-  The limit therefore holds per entry into `plan_stage` and per run for a landing. A recovery run (`fix_checks`, `resolve_conflict`, `address_changes`) starts its own count at zero.
+  The limit therefore holds per entry into `plan_stage` or `decompose_stage`, and per run for a landing. A recovery run (`fix_checks`, `resolve_conflict`, `address_changes`) starts its own count at zero.
 
 **A reset the loader refuses.** A `run_gates` outcome `fail: [{ reset: { call: write_code, rounds: review_code } }, { restart: write_code }]` consumes the lower-ranked `(write_code, run_gates)` while resetting the higher-ranked `(write_code, review_code)`. A gate failure would then undo the review bound for ever, so the loader refuses it.
 

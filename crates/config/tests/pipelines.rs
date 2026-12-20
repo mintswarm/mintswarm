@@ -13,8 +13,8 @@
 //! four-call construction passes phases 6, 8 and 9. The counter simulation of
 //! `pipeline::testing` shows that the four-call construction exits after `max` restarts of B,
 //! and that the worked example's held resets apply on a person's `do_step` and are dropped on
-//! `accept` and `stop`. It shows too that an unsafe safety verdict returns a plan to `write_plan`
-//! and a change to each pipeline's implement call three times, and that the fourth reaches a
+//! `accept` and `stop`. It shows too that an unsafe safety verdict returns a plan to `write_plan`,
+//! a decomposition to `decompose` and a change to each pipeline's implement call three times, and that the fourth reaches a
 //! person; the loaded program binds the verdict to each maker, and `land_stage` hands it over on
 //! its exit `unsafe` although it is not assigned on every path to it.
 //!
@@ -1297,6 +1297,18 @@ fn visits(run: &Run, at: &CallPath) -> usize {
         .count()
 }
 
+/// The calls `run` visited once it had cancelled a transfer at the bound of `counter`, in order.
+fn visits_after_cancelled(run: &Run, counter: usize) -> Vec<&CallPath> {
+    run.trace
+        .iter()
+        .skip_while(|e| e.kind != EventKind::TransferCancelled(counter))
+        .filter_map(|e| match &e.kind {
+            EventKind::Visit { path, .. } => Some(path),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Runs the worked example's `implementation/plan` with two review rounds per plan, a person who
 /// approves, and the `check_verdict` outcomes `verdicts`, then `above_threshold`.
 fn plan_stage_run(verdicts: &[&str]) -> (FrameView, Run) {
@@ -1352,20 +1364,8 @@ fn an_unsafe_plan_returns_to_its_maker_three_times_and_then_a_person_decides() {
     for event in ahead {
         assert_eq!(event.counters[reviews], 0, "fresh review rounds: {run:#?}");
     }
-    let cancelled = run
-        .trace
-        .iter()
-        .position(|e| e.kind == EventKind::TransferCancelled(returns))
-        .expect("the fourth return is cancelled");
-    let after: Vec<&CallPath> = run.trace[cancelled..]
-        .iter()
-        .filter_map(|e| match &e.kind {
-            EventKind::Visit { path, .. } => Some(path),
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        after[..2],
+        visits_after_cancelled(&run, returns)[..2],
         [&under("plan_package"), &under("approve_plan")],
         "{run:#?}"
     );
@@ -1379,6 +1379,66 @@ fn a_plan_judged_safe_after_one_return_skips_the_person() {
     assert_eq!(run.ending, Ending::Done, "{run:#?}");
     assert_eq!(run.transfers[returns], 1);
     assert_eq!(visits(&run, &path("implementation/plan/approve_plan")), 0);
+}
+
+/// The decompose stage of each pipeline that has one.
+const DECOMPOSE_STAGES: [&str; 2] = ["plan/decompose_stage", "design/decompose_stage"];
+
+/// Runs the worked example's decompose stage at `stage` with a person who approves and the first
+/// `returns` verdicts `unsafe`, then `above_threshold`.
+fn decompose_stage_run(stage: &str, returns: u32) -> (FrameView, Run) {
+    let ir = load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}"));
+    let view = FrameView::from_ir(&ir, &path(stage)).unwrap_or_else(|e| panic!("{e}"));
+    let under = |name: &str| path(&format!("{stage}/{name}"));
+    let mut script = Script::new()
+        .with_default(under("decompose"), outcome("done"))
+        .with_default(under("decomposition_floor"), outcome("clean"))
+        .with_default(under("check_verdict"), outcome("above_threshold"))
+        .with_default(under("decomposition_package"), outcome("done"))
+        .with_default(under("approve_decomposition"), outcome("approve"))
+        .with_default(under("file_tickets"), outcome("done"))
+        .with_default(under("await_children"), outcome("done"))
+        .with_default(under("close_issue"), outcome("done"));
+    for visit in 1..=returns {
+        script = script.with_override(under("check_verdict"), visit, outcome("unsafe"));
+    }
+    let run = simulate(&view, &script, 1000).unwrap_or_else(|e| panic!("{e}"));
+    (view, run)
+}
+
+#[test]
+fn an_unsafe_decomposition_returns_to_its_maker_three_times_and_then_a_person_decides() {
+    for stage in DECOMPOSE_STAGES {
+        let (view, run) = decompose_stage_run(stage, 4);
+        let under = |name: &str| path(&format!("{stage}/{name}"));
+        let returns = counter(&view, "decompose", "check_verdict");
+        let changes = counter(&view, "decompose", "approve_decomposition");
+        assert!(changes < returns, "{stage}: {:?}", view.counters);
+        assert_eq!(view.counters[returns].max, 3, "{stage}");
+        assert_eq!(run.ending, Ending::Done, "{stage}: {run:#?}");
+        assert_eq!(run.transfers[returns], 3, "{stage}");
+        assert_eq!(visits(&run, &under("decompose")), 4, "{stage}");
+        assert_eq!(
+            visits_after_cancelled(&run, returns)[..2],
+            [
+                &under("decomposition_package"),
+                &under("approve_decomposition")
+            ],
+            "{stage}: {run:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_decomposition_judged_safe_after_one_return_skips_the_person() {
+    for stage in DECOMPOSE_STAGES {
+        let (view, run) = decompose_stage_run(stage, 1);
+        let returns = counter(&view, "decompose", "check_verdict");
+        assert_eq!(run.ending, Ending::Done, "{stage}: {run:#?}");
+        assert_eq!(run.transfers[returns], 1, "{stage}");
+        let person = path(&format!("{stage}/approve_decomposition"));
+        assert_eq!(visits(&run, &person), 0, "{stage}");
+    }
 }
 
 /// Runs the worked example's `pipeline` from its first call with `land` returning `unsafe` on its
@@ -1470,16 +1530,23 @@ fn the_verdict_reaches_each_maker_of_the_worked_example() {
             .unwrap_or_else(|| panic!("`{reader}` reads a verdict"))
     };
     let check = "check_verdict:verdict";
-    assert_eq!(bound("implementation/plan/write_plan"), [check]);
-    for (reader, direction) in [
-        ("implementation/plan/write_plan", Direction::Backward),
-        ("implementation/plan/plan_package", Direction::Forward),
+    for (stage, maker, package) in [
+        ("implementation/plan", "write_plan", "plan_package"),
+        (DECOMPOSE_STAGES[0], "decompose", "decomposition_package"),
+        (DECOMPOSE_STAGES[1], "decompose", "decomposition_package"),
     ] {
-        assert_eq!(
-            read("implementation/plan", reader),
-            (check.to_owned(), direction),
-            "{reader}"
-        );
+        let maker = format!("{stage}/{maker}");
+        assert_eq!(bound(&maker), [check], "{stage}");
+        for (reader, direction) in [
+            (maker, Direction::Backward),
+            (format!("{stage}/{package}"), Direction::Forward),
+        ] {
+            assert_eq!(
+                read(stage, &reader),
+                (check.to_owned(), direction),
+                "{reader}"
+            );
+        }
     }
     for (pipeline, implement, land) in LANDINGS {
         let maker = format!("{pipeline}/{implement}");
