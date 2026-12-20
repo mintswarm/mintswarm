@@ -49,7 +49,8 @@
 //! ([`PostedCheckRun::writes_before`]), so a test can order it against a merge, and not seen by
 //! later check run reads. A test may queue the answers of the next posts with
 //! [`FakeTracker::script_check_posts`], answered first to last, and make every post after them
-//! fail, transiently or for good, with [`FakeTracker::fail_check_posts`].
+//! fail, transiently or for good, with [`FakeTracker::fail_check_posts`], or unsent for a
+//! while with [`FakeTracker::pause_check_posts`].
 //!
 //! It implements [`RepoReads`] over the seeded files and the branch tips
 //! [`FakeTracker::set_branch_head`] sets, so a test can move the base branch. A test may script a
@@ -434,6 +435,10 @@ pub enum FakeTrackerError {
     /// is what [`CheckRunPosts::refused_for_good`] says of it. Nothing was posted.
     #[error("the check run post failed")]
     CheckPostFailed { for_good: bool },
+    /// The test paused check run posts with [`FakeTracker::pause_check_posts`]; `wait` is what
+    /// is left of the pause. Nothing was posted.
+    #[error("check run posts are paused")]
+    CheckPostPaused { wait: Duration },
 }
 
 impl ReadFailure for FakeTrackerError {
@@ -463,7 +468,8 @@ impl ReadFailure for FakeTrackerError {
             | Self::ArtifactReadFailed { .. }
             | Self::PermissionFailed { .. }
             | Self::RateLimited { .. }
-            | Self::CheckReadFailed { .. } => true,
+            | Self::CheckReadFailed { .. }
+            | Self::CheckPostPaused { .. } => true,
             _ => false,
         }
     }
@@ -535,6 +541,8 @@ struct State {
     /// The scripted answers of the next check run posts, first to last: `None` accepts a post,
     /// `Some(for_good)` fails it.
     check_post_script: VecDeque<Option<bool>>,
+    /// When the pause of the check run posts ends.
+    check_posts_paused_until: Option<tokio::time::Instant>,
     /// How many times [`Reviews::read_pull`] was called, failed reads included.
     pull_reads: usize,
     check_suites: HashMap<RevId, Vec<CheckSuite>>,
@@ -961,6 +969,7 @@ impl FakeTracker {
                 posted_check_runs: Vec::new(),
                 failing_check_posts: None,
                 check_post_script: VecDeque::new(),
+                check_posts_paused_until: None,
                 pull_reads: 0,
                 check_suites: HashMap::new(),
                 commit_statuses: HashMap::new(),
@@ -1430,6 +1439,12 @@ impl FakeTracker {
     /// fails it with [`FakeTrackerError::CheckPostFailed`].
     pub fn script_check_posts(&self, answers: Vec<Option<bool>>) {
         self.state().check_post_script.extend(answers);
+    }
+
+    /// Makes every check run post in the next `wait`, after the scripted answers, fail unsent
+    /// with [`FakeTrackerError::CheckPostPaused`], as a rate limit's long pause does.
+    pub fn pause_check_posts(&self, wait: Duration) {
+        self.state().check_posts_paused_until = Some(tokio::time::Instant::now() + wait);
     }
 
     /// Every accepted check run post, in order.
@@ -2759,7 +2774,13 @@ impl CheckRunPosts for FakeTracker {
         let mut fake = self.state();
         let failing = match fake.check_post_script.pop_front() {
             Some(answer) => answer,
-            None => fake.failing_check_posts,
+            None => {
+                let now = tokio::time::Instant::now();
+                if let Some(until) = fake.check_posts_paused_until.filter(|until| *until > now) {
+                    return Err(FakeTrackerError::CheckPostPaused { wait: until - now });
+                }
+                fake.failing_check_posts
+            }
         };
         if let Some(for_good) = failing {
             return Err(FakeTrackerError::CheckPostFailed { for_good });
@@ -2780,6 +2801,13 @@ impl CheckRunPosts for FakeTracker {
 
     fn refused_for_good(error: &FakeTrackerError) -> bool {
         matches!(error, FakeTrackerError::CheckPostFailed { for_good: true })
+    }
+
+    fn rate_limit_wait(error: &FakeTrackerError) -> Option<Duration> {
+        match error {
+            FakeTrackerError::CheckPostPaused { wait } => Some(*wait),
+            _ => None,
+        }
     }
 }
 

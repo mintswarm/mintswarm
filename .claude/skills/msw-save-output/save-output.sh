@@ -8,6 +8,7 @@
 #   plan: sets planning; it runs no screen and no floor. A plan that differs from the one an open
 #   return names answers that return, so inputs/return-plan.md goes (msw_lay_returns); with the
 #   same plan the return stays open.
+#   decomposition: a changed decomposition answers its open return (inputs/return-decomposition.md) likewise.
 # save-output.sh plan-floor ISSUE SLUG : runs the dependency screen (tool screen plan) and the plan
 #   floor once on the job's laid-out inputs/artefacts/plan.md, keeps the floor as floor-run1.json and
 #   sets planning. Run once on the plan that leaves the artefact review rounds (Session procedure,
@@ -80,5 +81,6 @@ plan)
     msw_lay_returns "$issue" "$slug" plan
     msw_state "$issue" planning
     ;;
+decomposition) msw_lay_returns "$issue" "$slug" decomposition ;;
 esac
 echo "#$issue $kind saved to $job/outputs/$kind.md"

@@ -1213,7 +1213,7 @@ fn github(base: &str) -> GitHubTracker<OneToken> {
         reviews: ReviewWrites::new(base, owner, repo, limit()).expect("a client"),
         checks: CheckRunWrites::new(base, owner, repo, 1, limit()).expect("a client"),
     };
-    GitHubTracker::new(base, owner, repo, OneToken, clients)
+    GitHubTracker::new(owner, repo, OneToken, clients)
 }
 
 /// Issue `number` as GitHub lists it: every tenth one blocked by `x/y#7`.

@@ -136,8 +136,9 @@ terms:
   - term: "widening"
     aliases: ["footprint widening"]
     definition: >-
-      A change to an approved plan's footprint. It unbinds the plan's approval, which has to be
-      given again.
+      A change to an approved plan's footprint. Before implementation it unbinds the plan's
+      approval, which has to be given again. At landing, a changed file that the plan does not
+      list is no reason to ask a person.
     kind: "project"
     see: ["footprint"]
 
@@ -2274,10 +2275,11 @@ terms:
 
   - term: "suspended job"
     definition: >-
-      A job whose attempt stopped to wait for an interaction job: it holds no lease, keeps its
-      attempts and last executor, and is ready again once nothing blocks it.
+      A job whose attempt stopped without an outcome, to wait for an interaction job or because
+      its runner is draining. It holds no lease, keeps its attempts and last executor, and is
+      ready again once nothing blocks it.
     kind: "project"
-    see: ["interaction job", "blocking edge", "lease"]
+    see: ["interaction job", "blocking edge", "lease", "job checkpoint"]
     refs: ["docs/architecture/job-queue.md"]
 
   - term: "exhausted job"
@@ -2694,3 +2696,21 @@ terms:
     see: ["capability probe"]
     refs: ["crates/config/src/probes.rs"]
     symbols: ["ProbeDefinition"]
+
+  - term: "held interaction"
+    definition: >-
+      An interaction whose job is cancelled while its work item waits for a person to resume or
+      drop it. It takes no answer and has no ending until then.
+    kind: "project"
+    see: ["interaction job", "interaction ending"]
+    refs: ["docs/architecture/job-queue.md#interaction-records"]
+
+  - term: "job checkpoint"
+    definition: >-
+      The saved state of a suspended job that the control plane holds, so that any runner can
+      resume the job. It names the attempt that left it and the commit with the work in
+      progress.
+    kind: "project"
+    see: ["suspended job"]
+    refs: ["docs/architecture/runner-protocol.md"]
+    symbols: ["Checkpoint"]

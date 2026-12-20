@@ -13,7 +13,7 @@ decision 6785a953b06b17eed2e45cc48fb0dd6df3a428e0b16d96b15bbd7967c44a97e6 3
 - **Open question q1:** How long are drafts kept? Recommended: Thirty days
 - **Assumption q2:** Does a draft belong to one author? Taken: yes
 
-**Confidence: Likely safe, 84 of 100.** Every criterion has a test, and a revert undoes the change.
+**Confidence: Likely safe, 84 of 100.** Every criterion has a test; only the clean-up loses data for good, the old drafts it deletes.
 
 **Hard triggers:** not-revertible
 

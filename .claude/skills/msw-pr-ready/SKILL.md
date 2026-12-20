@@ -33,7 +33,7 @@ Posts the approval package on the PR (Session procedure, step 4), marks the PR r
 - `change` (required): what the change does, a list of one or more texts.
 - `links` (required): `review`, the URL of the last review, and the optional `others`, a list of `label` and `url`: the plan artifact and the records step 4 names. Every URL starts with `https://` and holds no space, bracket or angle bracket.
 - `decision` (optional): the decision asked for, shown after a fixed lead-in that asks to approve the PR or request changes; leave it out when there is nothing more to ask.
-- `external_steps` (optional): the steps outside the repository, a list of texts.
+- `external_steps` (optional): the steps outside the repository, a list of texts. Leave out an entry that only rebuilds, restarts or redeploys the project's own programs: that is ordinary delivery (Session procedure, step 8).
 
 Each text is one line of Markdown. It may not hold a `<details>` or `</details>` tag, a code fence that is not closed or not at the start of its line, or any other HTML, such as `<pre>` or a comment `<!-- … -->`; a link as `<https://…>` is fine. It may name HTML in a code span of one backtick on each side, at the start of the text or after a space, with any opening round brackets, straight quotes or asterisks between, as long as every backtick of the text belongs to such a span and it has no other `<`. The exception is a text with a link `](`, or with a reference `][` or a `$` outside its code spans: no code span may then hold the character that ends it, `)`, `]` or `$`, since it can take in a backtick. So a text with a link, a span such as `` `f()` `` and HTML in a code span is refused.
 

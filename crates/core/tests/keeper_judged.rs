@@ -23,6 +23,7 @@ use mintswarm_core::keeper::judged::{
     Policy, PolicyError, Report, Request, approve_judged, steer_body,
 };
 use mintswarm_core::keeper::land::{HeldToken, LandError, Outcome};
+use mintswarm_core::keeper::landing_success::OnWait;
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::testing::tracker::{FakeChange, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
@@ -308,8 +309,8 @@ fn record_url() -> String {
     format!("https://github.com/{REPO}/issues/{PR}/artifacts/{RECORD}")
 }
 
-/// The judged landing policy of the config crate's conformance fixture, which mirrors the live
-/// `.mintswarm/config.yaml`.
+/// The judged landing policy of the config crate's conformance fixture, a snapshot of
+/// `.mintswarm/config.yaml` that may lag it.
 fn policy() -> Policy {
     Policy::from_config(&load_repo_config(REPO_CONFIG).unwrap()).unwrap()
 }
@@ -623,6 +624,7 @@ async fn run_spec(spec: &Spec) -> (Result<Report, LandError<FakeTrackerError>>, 
         merge: &merge,
         dry_run: spec.dry_run,
         retry_delay: Duration::ZERO,
+        on_wait: OnWait(&|_| {}),
     };
     let tokens = HeldToken(Token::new(MERGE_TOKEN.to_owned(), u64::MAX));
     let result = approve_judged(&fake, &tokens, &request).await;
@@ -1062,18 +1064,33 @@ async fn a_waived_trigger_lands_only_with_a_safe_verdict() {
             record["layers"]["judgement"]["safety_verdicts"] = verdicts;
         })
     };
-    let credentials = || json!(["credentials"]);
-    for (name, verdicts) in [
-        ("no verdict", json!([])),
-        ("an unsafe verdict", json!([unsafe_on(&["credentials"])])),
-        ("a safe verdict on a path", json!([safe(&["AGENTS.md"])])),
-    ] {
-        refuses(
-            name,
-            &judged(credentials(), verdicts),
-            &[Reason::SafetyVerdict],
-        )
-        .await;
+    let waived = ["credentials", "not-revertible", "weakens-safeguard"];
+    for trigger in waived {
+        let spec = |verdicts: Value| Spec {
+            policy: Policy {
+                waived_hard_triggers: waived.map(str::to_owned).to_vec(),
+                ..policy()
+            },
+            ..judged(json!([trigger]), verdicts)
+        };
+        for (name, verdicts) in [
+            ("no verdict", json!([])),
+            ("an unsafe verdict", json!([unsafe_on(&[trigger])])),
+            ("a safe verdict on a path", json!([safe(&["AGENTS.md"])])),
+        ] {
+            refuses(
+                &format!("{trigger}: {name}"),
+                &spec(verdicts),
+                &[Reason::SafetyVerdict],
+            )
+            .await;
+        }
+        let (result, _) = run_spec(&spec(json!([safe(&[trigger])]))).await;
+        let outcome = result.unwrap().outcome;
+        assert!(
+            matches!(outcome, Outcome::Merged(_)),
+            "{trigger}: {outcome:?}"
+        );
     }
     refuses(
         "an unsafe verdict on a subject that needs none",
@@ -1442,6 +1459,7 @@ async fn a_head_that_moves_after_the_writes_leaves_the_approval_reported() {
         merge: &merge,
         dry_run: false,
         retry_delay: Duration::ZERO,
+        on_wait: OnWait(&|_| {}),
     };
     let tokens = HeldToken(Token::new(MERGE_TOKEN.to_owned(), u64::MAX));
     let report = approve_judged(&fake, &tokens, &request).await.unwrap();

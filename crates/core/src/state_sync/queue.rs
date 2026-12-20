@@ -87,6 +87,7 @@ use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
 use crate::item_dag::trigger::{self, PickUp, Target, reconcile_job};
 use crate::keeper::evaluate as keeper_evaluate;
 use crate::keeper::land::MergeTokens;
+use crate::keeper::landing_success::{OnWait, RestoreWait};
 use crate::keeper::merge::MergeTracker;
 use crate::keeper::shape::HeadShapes;
 use crate::queue::{PgJobQueue, PgJobQueueError};
@@ -934,11 +935,13 @@ pub struct SettleNeed {
 
 /// The keeper's evaluation of one pull request, set by [`Evaluator::with_keeper`]: a closure
 /// over the evaluator's tracker, so that only that builder needs the merge capabilities. It
-/// takes the evaluator's head shapes store, when it has one.
+/// takes the evaluator's head shapes store, when it has one, and the sink, which gets a line for
+/// each wait the evaluation starts.
 type KeeperHook = Arc<
     dyn Fn(
             PrNumber,
             Option<Arc<dyn HeadShapes>>,
+            Sink,
         ) -> Pin<Box<dyn Future<Output = keeper_evaluate::Evaluation> + Send>>
         + Send
         + Sync,
@@ -1094,7 +1097,12 @@ where
         if entry.pull
             && let Some(keeper) = &self.keeper
         {
-            let mut evaluation = keeper(PrNumber(issue.0), self.head_shapes.clone()).await;
+            let mut evaluation = keeper(
+                PrNumber(issue.0),
+                self.head_shapes.clone(),
+                Arc::clone(&self.sink),
+            )
+            .await;
             let (state, error) = self.append_refusal(&evaluation).await;
             evaluation.line["plane_event"] = state;
             if let Some(error) = error {
@@ -1255,13 +1263,14 @@ where
         let required_ci: Arc<[String]> = required_ci.into();
         let bees: Arc<[Login]> = bees.into();
         self.keeper = Some(Arc::new(
-            move |pr, head_shapes: Option<Arc<dyn HeadShapes>>| {
+            move |pr, head_shapes: Option<Arc<dyn HeadShapes>>, sink: Sink| {
                 let tracker = Arc::clone(&tracker);
                 let settings = Arc::clone(&settings);
                 let work_branch = Arc::clone(&work_branch);
                 let required_ci = Arc::clone(&required_ci);
                 let bees = Arc::clone(&bees);
                 Box::pin(async move {
+                    let on_wait = |wait: &RestoreWait| sink(&wait.line().to_string());
                     keeper_evaluate::evaluate(
                         &*tracker,
                         &settings,
@@ -1271,6 +1280,7 @@ where
                         &bees,
                         head_shapes.as_deref(),
                         keeper_evaluate::RETRY_DELAY,
+                        OnWait(&on_wait),
                     )
                     .await
                 })

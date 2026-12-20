@@ -1081,7 +1081,7 @@ fn github(responder: &Responder) -> GitHubTracker<FixedTokens> {
             .expect("the test setup holds")
             .with_retry(once),
     };
-    GitHubTracker::new(base, "acme", "widgets", FixedTokens, clients)
+    GitHubTracker::new("acme", "widgets", FixedTokens, clients)
 }
 
 /// Issue 7's field values: Priority `P1` under field id 202.

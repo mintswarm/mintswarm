@@ -66,7 +66,8 @@ pub enum CommentError {
         status: u16,
     },
     /// The create kept failing transiently until its retries ran out, or its probe could not
-    /// tell whether an earlier attempt landed; the comment may have been posted.
+    /// tell whether an earlier attempt landed; the comment may have been posted, but not when
+    /// the call made no attempt, as when a rate limit's pause was too long to wait out.
     #[error(transparent)]
     Exhausted(#[from] Exhausted),
     /// The answer is not JSON of the expected shape.
@@ -156,11 +157,12 @@ impl CommentClient {
     /// `key` must be a `<!-- mintswarm: … -->` marker line other than [`NOTE_MARKER`] and
     /// [`STEER_MARKER`], and `body` must hold a line equal to it, lines split at LF and trimmed,
     /// or the call is [`CommentError::Unmarked`] before any request. Each attempt of the create
-    /// waits until the limiter grants it one request, a wait the create's total cuts off for
-    /// every attempt after the first. After an attempt that may have landed, the probe's find is
-    /// returned in place of a second post: the newest comment by `bot` that carries the key,
-    /// whatever its mark. A rate limit that ends the call with a named wait also pauses the
-    /// limiter for that long.
+    /// waits until the limiter grants it one request, for at most the create's total: a first
+    /// attempt whose wait does not fit it ends the call at once, unsent, as
+    /// [`CommentError::Exhausted`] with no attempts. After an attempt that may have landed, the
+    /// probe's find is returned in place of a second post: the newest comment by `bot` that
+    /// carries the key, whatever its mark. A rate limit that ends the call with a named wait also
+    /// pauses the limiter for that long.
     pub async fn post_keyed(
         &self,
         token: &Token,
@@ -237,9 +239,11 @@ impl CommentClient {
         body: &str,
         matches: &(dyn Fn(&Comment) -> bool + Sync),
     ) -> Result<Comment, CommentError> {
-        self.grant().await;
-        let since = format_utc_seconds(self.clock.now().saturating_sub(PROBE_MARGIN.as_secs()));
         let path = format!("{}/comments", self.issue_path(issue.0));
+        self.limiter
+            .first_grant(self.rest.total(), "POST", &path)
+            .await?;
+        let since = format_utc_seconds(self.clock.now().saturating_sub(PROBE_MARGIN.as_secs()));
         let since = since.as_str();
         let probe: Probe<'_> =
             Box::new(move || Box::pin(self.probe(token, issue.0, matches, since)));

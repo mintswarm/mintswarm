@@ -34,7 +34,7 @@
     "status": "usable",
     "band": "Likely safe",
     "confidence": 84,
-    "reason": "Every criterion has a test, and a revert undoes the change.",
+    "reason": "Every criterion has a test; only the clean-up loses data for good, the old drafts it deletes.",
     "hard_triggers": ["not-revertible"],
     "doubts": [
       {

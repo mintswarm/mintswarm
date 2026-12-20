@@ -9,7 +9,7 @@
       "status": "usable",
       "band": "Likely safe",
       "confidence": 88,
-      "reason": "The tests cover each criterion.",
+      "reason": "The tests cover each criterion; only the clean-up loses data for good, the old drafts it deletes.",
       "hard_triggers": ["not-revertible"],
       "doubts": [
         {

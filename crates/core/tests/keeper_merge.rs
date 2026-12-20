@@ -17,6 +17,7 @@ use mintswarm_config::{
 use mintswarm_core::keeper::checks::{Facts, LinkedIssue, Reason};
 use mintswarm_core::keeper::evaluate as keeper_evaluate;
 use mintswarm_core::keeper::land::{HeadBranch, MergeTokens};
+use mintswarm_core::keeper::landing_success::OnWait;
 use mintswarm_core::keeper::merge::{MergeError, Outcome, Posted, Refusal, Report, Request, merge};
 use mintswarm_core::keeper::shape::{HeadShape, HeadShapes, MemoryHeadShapes};
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
@@ -356,9 +357,22 @@ impl MergeTokens<FakeTracker> for CountingTokens {
     }
 }
 
+/// A token source that fails, as the GitHub tracker's does during the merge client's pause after
+/// a rate limit.
+struct LimitedTokens;
+
+impl MergeTokens<FakeTracker> for LimitedTokens {
+    async fn merge_token(&self) -> Result<Token, FakeTrackerError> {
+        Err(FakeTrackerError::RateLimited {
+            issue: IssueNumber(PR),
+            wait: Some(Duration::from_secs(60)),
+        })
+    }
+}
+
 async fn run_merge(
     fake: &FakeTracker,
-    tokens: &CountingTokens,
+    tokens: &impl MergeTokens<FakeTracker>,
     world: &World,
 ) -> Result<Report, MergeError<FakeTrackerError>> {
     run_merge_with_bees(fake, tokens, world, &[login(BEE)]).await
@@ -366,7 +380,7 @@ async fn run_merge(
 
 async fn run_merge_with_bees(
     fake: &FakeTracker,
-    tokens: &CountingTokens,
+    tokens: &impl MergeTokens<FakeTracker>,
     world: &World,
     bees: &[Login],
 ) -> Result<Report, MergeError<FakeTrackerError>> {
@@ -380,6 +394,7 @@ async fn run_merge_with_bees(
         base_rev: &base,
         retry_delay: Duration::ZERO,
         bees,
+        on_wait: OnWait(&|_| {}),
     };
     merge(fake, tokens, &request).await
 }
@@ -1402,6 +1417,7 @@ async fn run_evaluate_with(
         &[],
         head_shapes,
         Duration::ZERO,
+        OnWait(&|_| {}),
     )
     .await
 }
@@ -1764,6 +1780,33 @@ async fn a_passing_pr_is_merged_after_the_post() {
 }
 
 #[tokio::test]
+async fn a_refused_merge_token_posts_no_check_run_and_asks_for_no_merge() {
+    for conclusion in [None, Some("action_required")] {
+        let world = with_landing(conclusion);
+        let fake = fake_of(&world);
+        let error = run_merge(&fake, &LimitedTokens, &world).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                MergeError::Tracker(FakeTrackerError::RateLimited { .. })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(landing_posts(&fake), Vec::new(), "{conclusion:?}");
+        assert!(merges(&fake).is_empty(), "{:?}", fake.writes());
+
+        // The same world with a token does post success and merge, so the refusal alone stopped
+        // both.
+        let fake = fake_of(&world);
+        run_merge(&fake, &CountingTokens::default(), &world)
+            .await
+            .unwrap();
+        assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+        assert_eq!(merges(&fake).len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn a_post_that_fails_once_then_lands_still_merges() {
     let world = passing();
     let fake = fake_of(&world);
@@ -1790,6 +1833,22 @@ async fn a_post_that_may_clear_is_an_error_the_queue_retries() {
     assert!(matches!(error, MergeError::LandingCheck(_)), "{error:?}");
     assert!(merges(&fake).is_empty());
     assert!(fake.posted_check_runs().is_empty());
+
+    // A long pause of the keeper's writes ends the post unsent, and is no refusal either.
+    let world = passing();
+    let fake = fake_of(&world);
+    fake.pause_check_posts(Duration::from_secs(600));
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_merge(&fake, &CountingTokens::default(), &world),
+    )
+    .await
+    .expect("the landing waited out the pause")
+    .unwrap_err();
+    assert!(matches!(error, MergeError::LandingCheck(_)), "{error:?}");
+    assert!(merges(&fake).is_empty());
+    assert!(fake.posted_check_runs().is_empty());
+    assert_eq!(refusals(&fake, &head()), 0);
 
     // A refusal for good is a merge refusal.
     let world = passing();

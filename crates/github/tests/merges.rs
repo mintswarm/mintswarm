@@ -189,6 +189,48 @@ async fn a_rate_limited_attempt_is_sent_again() {
 }
 
 #[tokio::test]
+async fn a_rate_limit_ends_the_next_merge_unsent() {
+    let responder = Responder::start().await;
+    responder.reply_with(
+        429,
+        &[("retry-after", "60")],
+        r#"{"message":"API rate limit exceeded"}"#,
+    );
+    responder.reply(200, recorded("merge_ok"));
+    let client = client(&responder).with_retry(RetryPolicy {
+        attempts: 1,
+        ..RetryPolicy::default()
+    });
+    assert_eq!(client.pause_remaining(), Duration::ZERO);
+    let first = client
+        .merge(&token(), PR, &head(), TITLE)
+        .await
+        .unwrap_err();
+    assert!(!first.may_have_landed(), "{first:?}");
+    assert!(client.pause_remaining() > Duration::from_secs(50));
+
+    // The 60 s would fit the call's total, so a merge that waited would end in the timeout.
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.merge(&token(), PR, &head(), TITLE),
+    )
+    .await
+    .expect("the merge waited out the pause")
+    .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            MergeError::Exhausted(exhausted)
+                if exhausted.attempts == 0
+                    && matches!(exhausted.last, Failure::RateLimited { wait: Some(_) })
+        ),
+        "{error:?}"
+    );
+    assert!(!error.may_have_landed());
+    assert_eq!(responder.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn rate_limits_to_the_end_never_landed() {
     let responder = Responder::start().await;
     for _ in 0..4 {

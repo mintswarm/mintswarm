@@ -19,12 +19,13 @@ use std::fmt;
 use std::future::Future;
 use std::time::{Duration, SystemTime};
 
-use crate::job::interaction::{EndedInteraction, RecordedJob};
+use crate::job::interaction::{Answer, Answered, EndedInteraction, RecordedJob};
 use crate::job::kind::Kind;
 use crate::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkItemKind};
 use crate::runner::v1::AttemptOutcomeKind;
 use mintswarm_domain::ids::{
-    AttemptId, ConsoleSessionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
+    AttemptId, ConsoleSessionId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId,
+    RunnerId, WorkItemId,
 };
 use mintswarm_domain::interaction::EndingRule;
 use mintswarm_domain::plane::Fence;
@@ -712,6 +713,25 @@ pub enum Fenced<T> {
     Stale,
 }
 
+/// Where the work in progress of a suspended attempt is saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointRef {
+    /// The WIP ref.
+    pub wip_ref: String,
+    /// The commit it points at.
+    pub wip_commit: String,
+}
+
+/// What a [`JobQueue::suspend`] left.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuspendedJob {
+    /// The job.
+    pub job: JobId,
+    /// Whether an interaction blocks it. When false, its answer came first, or the caller has
+    /// yet to write the interaction's edge: the job is not held back by one.
+    pub waiting: bool,
+}
+
 /// How an attempt ended, as the attempt log records it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoggedOutcome {
@@ -864,8 +884,8 @@ impl Assigned {
     }
 }
 
-/// A store of the job queue: the storage primitives that both the plane's Postgres store and
-/// the standalone runner's store implement.
+/// A store of the job queue: the storage primitives, the assigner pass, `suspend` and `answer`,
+/// which both the plane's Postgres store and the standalone runner's store implement.
 ///
 /// **The lock rule.** Every primitive that inserts, updates or deletes work items, jobs or edges
 /// runs in one transaction under the queue's one transaction-scoped lock, taken first. `renew` and
@@ -878,8 +898,8 @@ impl Assigned {
 /// History goes to the attempt log, which is never read for readiness.
 ///
 /// The behaviour operations are added by the work that needs them: `cancel`, `resume`, `drop`
-/// and `restart` for the lifecycle, and `suspend` and `answer` for interaction jobs. `assign`,
-/// the assigner pass, is the first of them.
+/// and `restart` for the lifecycle. `assign`, the assigner pass, and `suspend` and `answer`, for
+/// interaction jobs, are the first of them.
 pub trait JobQueue: Send + Sync {
     /// The store's error.
     type Error: std::error::Error + Send + Sync + 'static;
@@ -1007,6 +1027,40 @@ pub trait JobQueue: Send + Sync {
         retries: Retries,
     ) -> impl Future<Output = Result<Fenced<RetryDecision>, Self::Error>> + Send;
 
+    /// Suspends the fenced attempt in one transaction: its lease is released, the job is `open`
+    /// with a new `open_since`, and the attempt is logged as `suspended` with `usage`. The job
+    /// keeps its attempts, last executor, assigned runner, payload and `rerun`. With a
+    /// `checkpoint`, the job's checkpoint becomes that one, of this attempt; without, an earlier
+    /// attempt's stays, since it may be the only saved copy of the work in progress.
+    ///
+    /// It plans no interaction and writes no edge. Whoever opens the interaction that the job
+    /// waits for writes its [`BlockReason::Interaction`] edge, before the suspension or in the same
+    /// transaction. A job that nothing blocks is ready at once: a person answered before the
+    /// attempt suspended, its runner drained, or the edge was forgotten.
+    fn suspend(
+        &self,
+        fence: Fence,
+        usage: Value,
+        checkpoint: Option<CheckpointRef>,
+    ) -> impl Future<Output = Result<Fenced<SuspendedJob>, Self::Error>> + Send;
+
+    /// Ends `interaction` as a person's `answer`, with its outcome as `answered`, in the one
+    /// transaction that deletes its job. The first answer wins.
+    /// [`answerable`](mintswarm_domain::interaction::answerable) decides: an interaction that is
+    /// unknown, has ended, is held or is still blocked by a job gives [`Answered::Refused`], and
+    /// nothing changes. An id that is not a UUID is unknown.
+    ///
+    /// Every job left with no blocker gets a new `open_since`, so the job that a question set or a
+    /// permission request suspended is ready. Nothing else is re-opened. The work behind an
+    /// escalation, whose job has spent its attempts, or behind a `cancelled` interaction stays
+    /// stopped: the caller re-opens the job, or resumes or drops the item, in the same transaction
+    /// as the answer, which takes the store's own form of this call.
+    fn answer(
+        &self,
+        interaction: InteractionId,
+        answer: Answer,
+    ) -> impl Future<Output = Result<Answered<EndedInteraction>, Self::Error>> + Send;
+
     /// Renews the leases `fences` name until now plus `lease`, without the lock, and returns the
     /// fences that are revoked.
     fn renew(
@@ -1082,8 +1136,8 @@ pub trait JobQueue: Send + Sync {
         rule: EndingRule,
     ) -> impl Future<Output = Result<Vec<EndedInteraction>, Self::Error>> + Send;
 
-    /// Appends `record` to the attempt log, for the outcomes no other primitive logs, such as
-    /// `suspended`, `reassigned` and `dropped`.
+    /// Appends `record` to the attempt log, for the outcomes no other operation logs, such as
+    /// `dropped` and `rejected`.
     fn log_attempt(
         &self,
         record: AttemptRecord,

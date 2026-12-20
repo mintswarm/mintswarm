@@ -55,7 +55,7 @@ The routes of a plan review are `analysis` and `plan`.
 2. The real data behind each criterion's check: open the recorded payloads, fixtures or log that the plan and the analysis name, and see whether the check can pass on them. A check that the data contradicts, or that names no data where it needs some, is a finding.
 3. Scope: steps beyond what was asked, judged by meaning. A path outside the issue's components is no finding by itself.
 4. Fit: `AGENTS.md`, `CONTRIBUTING.md` and `docs/architecture/`, and whether the plan updates the documents its change makes stale.
-5. The footprint: whether the steps touch exactly the files the frontmatter's `footprint` declares. Look for the derived files a step forgets: fixtures that embed a changed file, generated schemas and rendered agents.
+5. The footprint: whether the steps touch exactly the files the frontmatter's `footprint` declares. Look for the derived files a step forgets: fixtures that embed a changed file, generated schemas and rendered agents. An `external_steps` entry that only rebuilds, restarts or redeploys the project's own programs, the plane included, is a `major` finding, whose fix is to drop the entry; a plan that leaves such delivery out is never a finding for that. An entry that also needs a secret, a setting or a permission keeps that part.
 6. Tests: whether they keep their worth after the change lands. A test that only shows this diff, such as one that a removed line stays removed, is a finding.
 7. The plan's `glossary` key and its use of terms, as "Glossary review" below says.
 8. The plan's `related` rows, as "Tracker review" below says.

@@ -135,4 +135,9 @@ pub trait CheckRunPosts: TrackerBase {
     /// same post can land, as [`Merges::may_have_landed`](mintswarm_domain::tracker::Merges::may_have_landed)
     /// tells a merge's fate from its error.
     fn refused_for_good(error: &Self::Error) -> bool;
+
+    /// The wait the host named, when a post that failed with `error` ended on a rate limit, sent
+    /// or not; `None` for any other failure. A caller whose post no later run makes waits it out
+    /// and posts again, which is safe since a post reads the run first.
+    fn rate_limit_wait(error: &Self::Error) -> Option<Duration>;
 }
