@@ -10,10 +10,11 @@
 //! its own that the job queue's lock is free, so every test fails when a tracker call is made
 //! while a locked transaction is held. Races are driven from the hooks: another submit either
 //! runs to its end inside a hook, or is spawned and parked at a hook of its own until the test
-//! releases it, always while the submit under test holds no locked transaction.
+//! releases it, or the submit under test is itself spawned and parked at a hook while the test
+//! runs the other one; always while the submit under test holds no locked transaction.
 //!
-//! Every test sets up its own database. Runs only with `--features pg-tests` and a local Postgres
-//! or container image.
+//! Every test of a submission sets up its own database. Runs only with `--features pg-tests` and a
+//! local Postgres or container image.
 
 #![cfg(all(test, feature = "pg-tests"))]
 
@@ -62,6 +63,17 @@ const BOT: &str = "mintswarm-dev-keeper[bot]";
 const SEEDED: [u64; 3] = [1, 2, 3];
 /// The number the first issue a test files gets.
 const FIRST: u64 = 4;
+
+/// How long one step of a test may take. A whole test took at most 29.5 s under heavy load.
+const STEP_LIMIT: Duration = Duration::from_secs(60);
+
+/// Waits for `wait`, one step of a test, and fails the test naming `what` when it takes longer
+/// than [`STEP_LIMIT`]. Steps are never nested: with equal limits the outer one would be named.
+async fn step<T>(what: &str, wait: impl Future<Output = T>) -> T {
+    tokio::time::timeout(STEP_LIMIT, wait)
+        .await
+        .unwrap_or_else(|_| panic!("gave up after {STEP_LIMIT:?} waiting for {what}"))
+}
 
 /// A hook run before a tracker call.
 type Hook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
@@ -326,22 +338,22 @@ async fn setup() -> World {
         tokio::spawn(connection);
         Arc::new(client)
     };
-    let admin = connect().await;
-    let lock_check = connect().await;
-    admin
-        .batch_execute(&format!(
-            "INSERT INTO mintswarm.projects \
-             (project_id, name, weight, row_version, decision_tracker) \
-             VALUES ('{PROJECT}', '{PROJECT}', 1, 1, 'issues'); \
-             INSERT INTO mintswarm.project_trackers \
-             (project_id, tracker_key, kind, locator, role, mapping) \
-             VALUES ('{PROJECT}', 'issues', 'github', 'O/{PROJECT}', 'tracking', 'default'); \
-             INSERT INTO mintswarm.item_dag_nodes \
-             (project_id, repository, issue, depth, state, row_version) VALUES \
-             ('{PROJECT}', 'o/p', 1, 'full', 'open', 1), \
-             ('{PROJECT}', 'o/p', 2, 'full', 'open', 1), \
-             ('{PROJECT}', 'o/p', 3, 'full', 'open', 1);"
-        ))
+    let admin = step("the test's connection", connect()).await;
+    let lock_check = step("the lock check's connection", connect()).await;
+    let rows = format!(
+        "INSERT INTO mintswarm.projects \
+         (project_id, name, weight, row_version, decision_tracker) \
+         VALUES ('{PROJECT}', '{PROJECT}', 1, 1, 'issues'); \
+         INSERT INTO mintswarm.project_trackers \
+         (project_id, tracker_key, kind, locator, role, mapping) \
+         VALUES ('{PROJECT}', 'issues', 'github', 'O/{PROJECT}', 'tracking', 'default'); \
+         INSERT INTO mintswarm.item_dag_nodes \
+         (project_id, repository, issue, depth, state, row_version) VALUES \
+         ('{PROJECT}', 'o/p', 1, 'full', 'open', 1), \
+         ('{PROJECT}', 'o/p', 2, 'full', 'open', 1), \
+         ('{PROJECT}', 'o/p', 3, 'full', 'open', 1);"
+    );
+    step("the project's rows", admin.batch_execute(&rows))
         .await
         .expect("the project is written");
     let pool = Pool::builder(Manager::new(db.config().clone(), NoTls))
@@ -1151,33 +1163,49 @@ async fn taken_over_before_fence_files_nothing() {
     assert_eq!(creates(&world.fake).len(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "waiting for a step that never ends")]
+async fn a_silent_step_is_named() {
+    step("a step that never ends", std::future::pending::<()>()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_commit_changes_nothing() {
     let world = setup().await;
-    let draft = drafted(&world, ticket()).await;
+    let draft = step("the draft", drafted(&world, ticket())).await;
     let claimer = Call::of(&draft);
     let taker = claimer.another();
-    let (service, admin) = (world.service.clone(), Arc::clone(&world.admin));
-    let name = draft.name.clone();
-    let (committed, heard) = oneshot::channel();
     // Past the claimer's fence, the taker takes the claim over, files and commits.
-    world.hooks.on("create_item", async move || {
-        age(&admin, &name, 16).await;
-        taker.send(&service).await.expect("the taker files");
-        let _ = committed.send((row(&admin, &name).await, submit_actions(&admin).await));
-    });
-    let status = claimer
-        .send(&world.service)
+    let (parked, release) = world.hooks.park("create_item");
+    let running = claimer.spawn(&world.service);
+    step("the claimer to park at its create", parked)
         .await
+        .expect("the claimer parks at its create");
+    let aged = age(&world.admin, &draft.name, 16);
+    step("the claim's ageing", aged).await;
+    step("the taker's submit", taker.send(&world.service))
+        .await
+        .expect("the taker files");
+    let read = row(&world.admin, &draft.name);
+    let before = step("the draft's row after the taker's commit", read).await;
+    let counted = submit_actions(&world.admin);
+    let actions = step("the actions after the taker's commit", counted).await;
+    drop(release);
+    let status = step("the claimer's submit to end", running)
+        .await
+        .expect("the claimer ends")
         .expect_err("the late commit is refused");
     assert_eq!(
         refusal(&status),
         refused(Code::FailedPrecondition, "DRAFT_SUBMITTING")
     );
-    let (before, actions) = heard.await.expect("the taker committed");
     assert_eq!(before.1, Some(i64::try_from(FIRST).unwrap()));
-    assert_eq!(row(&world.admin, &draft.name).await, before);
-    assert_eq!(submit_actions(&world.admin).await, actions);
+    let read = row(&world.admin, &draft.name);
+    let after = step("the draft's row after the late commit", read).await;
+    assert_eq!(after, before);
+    let counted = submit_actions(&world.admin);
+    let after = step("the actions after the late commit", counted).await;
+    assert_eq!(after, actions);
     assert_eq!(actions, 1);
     assert!(
         duplicate(&world.fake, FIRST + 1).await,
