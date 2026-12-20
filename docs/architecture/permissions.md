@@ -33,7 +33,7 @@ Planned:
 | Content | Location | Path under the location | Owner (CODEOWNERS) |
 | --- | --- | --- | --- |
 | The ceiling | definitions | `ceiling.yaml` | maintainers only |
-| Agent capabilities (the agent key built; the interim stage-file source: reader built, its use by the policy planned with [#1861](https://github.com/mintswarm/mintswarm/issues/1861)) | definitions | `pipelines/**` (agent `capabilities`), a pipeline pack, or until [#1415](https://github.com/mintswarm/mintswarm/issues/1415) `stages.md` and `stages/**` | as those files |
+| Agent capabilities (the agent key built; the interim stage-file source: reader built, its use by the policy planned with [#1861](https://github.com/mintswarm/mintswarm/issues/1861)) | definitions | `pipelines/**` (agent `capabilities`), a pipeline pack, or until [#1415](https://github.com/mintswarm/mintswarm/issues/1415) `stages.md` | as those files |
 | Permission grants | settings | `permissions/<agent>/<capability>/<name>.yaml` | maintainers |
 | Other factory settings | settings | `settings.yaml`, `mappings/`, `trust.yaml`, `repository-settings/`; for this project the transitional `config.yaml` | as those files |
 
