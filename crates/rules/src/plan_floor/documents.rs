@@ -127,9 +127,9 @@ fn header_questions(document: &frontmatter::Document) -> Vec<(QuestionKind, Stri
 }
 
 /// The plan's related reasons under `blocking-questions`, as `plan_related_reasons` gives them:
-/// one `plan: <relation> <item>: no <kind> question names it` per `duplicate` or `contradicts`
-/// row of the plan's own frontmatter that no [`QuestionKind::MustDecide`] question names, by
-/// [`crate::related::unquestioned`].
+/// one per `duplicate` or `contradicts` row of the plan's own frontmatter that no
+/// [`QuestionKind::MustDecide`] question names, `plan: ` followed by the finding exactly as
+/// [`crate::related::unquestioned`] words it, whose text is fixed.
 ///
 /// A plan whose first line is not exactly `---`, or whose frontmatter does not read, has no
 /// related list: the footprint rule already says so. The questions come from the record when
