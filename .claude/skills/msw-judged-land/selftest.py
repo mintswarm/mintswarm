@@ -5971,12 +5971,10 @@ def test_settings():
     )
     rules = {f"Skill({s})" for s in MERGING + NON_MERGING} | {f"Skill({s} *)" for s in MERGING + NON_MERGING}
     check("settings.json allows every skill", rules <= set(allow), str(sorted(rules - set(allow))))
-    # The one standing rule for a script: it records a posted package and posts nothing.
-    recording = "Bash(bash .claude/skills/msw-package-request/package-request.sh *)"
-    other = [r for r in allow if r not in rules and r != recording]
+    other = [r for r in allow if r not in rules]
     check("settings.json allows nothing else", not other, str(other))
-    merging = [r for r in allow if r.startswith("Bash(") and any(m in r for m in MERGING)]
-    check("settings.json has no Bash rule for a merge or approval script", not merging, str(merging))
+    standing = [r for r in allow if r.split("(", 1)[0] == "Bash"]
+    check("settings.json has no Bash rule", not standing, str(standing))
 
 
 def patterns() -> list:
