@@ -15,18 +15,21 @@ use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::fakes::driver::{WAIT_TIMEOUT, advance_time};
 use mintswarm_proto::fakes::plane::{
     AttemptState, DEFAULT_CLAIM_WAIT_SECONDS, FakePlane, NEED_BLOBS, RunningFakePlane, SeededLease,
+    StoredEvent,
 };
 use mintswarm_proto::fakes::runner::{
-    FakeRunner, LogEntry, PROTOCOL_MINOR, RunnerError, RunnerKey, ScenarioClock, StopMode,
-    UploadPause,
+    AttemptStatus, FakeRunner, LogEntry, PROTOCOL_MINOR, RunnerError, RunnerKey, ScenarioClock,
+    StopMode, UploadPause,
 };
 use mintswarm_proto::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
 use mintswarm_proto::runner::v1::{
-    AuthenticateRequest, AuthenticateResponse, ConnectRequest, ConnectResponse, Directive,
-    GetBlobRequest, GetBlobResponse, HeartbeatAck, HelloAccepted, HelloAck, MemoryStoreLocation,
-    PlaneAttemptState, ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest,
-    RegisterResponse, SessionLimits, SessionTimings, StatBlobsRequest, StatBlobsResponse,
-    claim_result, connect_request, connect_response, directive, hello_ack, runner_event,
+    ArtefactKind, Assignment, AttemptOutcomeKind, AttemptStartFailedReason, AuthenticateRequest,
+    AuthenticateResponse, ClaimResult, CommitParameters, ConnectRequest, ConnectResponse,
+    Directive, GateCommand, GatesParameters, GetBlobRequest, GetBlobResponse, HeartbeatAck,
+    HelloAccepted, HelloAck, Lease, MemoryStoreLocation, PlaneAttemptState, ProjectRepository,
+    PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse, SessionLimits,
+    SessionTimings, StageJob, StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, assignment,
+    claim_result, connect_request, connect_response, directive, hello_ack, runner_event, step_job,
 };
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -309,6 +312,262 @@ async fn the_token_is_refreshed_in_stream_past_the_twenty_minute_mark() {
     runner.heartbeat().await.unwrap();
 }
 
+/// A connected runner with `workers` workers and automatic claiming on.
+async fn claiming(workers: u32) -> (RunningFakePlane, FakeRunner, String) {
+    let (plane, runner, runner_id) = fixture().await;
+    runner.set_workers(workers);
+    runner.set_auto_claim(true);
+    runner.connect().await.unwrap();
+    (plane, runner, runner_id)
+}
+
+fn commit_job() -> StepJob {
+    StepJob {
+        step: StepKind::Commit.into(),
+        parameters: Some(step_job::Parameters::Commit(CommitParameters {
+            message: "feat(core): commit the change".to_owned(),
+        })),
+        ..StepJob::default()
+    }
+}
+
+fn gates_job() -> StepJob {
+    StepJob {
+        step: StepKind::Gates.into(),
+        parameters: Some(step_job::Parameters::Gates(GatesParameters {
+            gates: vec![GateCommand {
+                name: "rust-test".to_owned(),
+                command: "cargo nextest run".to_owned(),
+                timeout_seconds: None,
+            }],
+        })),
+        ..StepJob::default()
+    }
+}
+
+/// The attempt's events the plane stored, fenced ones included, in order.
+fn attempt_events(plane: &RunningFakePlane, runner_id: &str, attempt_id: &str) -> Vec<StoredEvent> {
+    let mut events = plane.events(runner_id);
+    events.retain(|stored| stored.event.attempt_id == attempt_id);
+    events
+}
+
+fn is_started(stored: &StoredEvent) -> bool {
+    matches!(stored.event.body, Some(runner_event::Body::Started(_)))
+}
+
+/// Waits until the plane has stored the attempt's `attempt_started`.
+async fn started(plane: &RunningFakePlane, runner_id: &str, attempt_id: &str) {
+    eventually("the attempt's start", || {
+        attempt_events(plane, runner_id, attempt_id)
+            .iter()
+            .any(is_started)
+    })
+    .await;
+}
+
+/// The reason of a stored `attempt_start_failed`.
+fn start_failure(stored: &StoredEvent) -> Option<AttemptStartFailedReason> {
+    match &stored.event.body {
+        Some(runner_event::Body::StartFailed(failed)) => Some(failed.reason()),
+        _ => None,
+    }
+}
+
+/// How many claims the runner sent.
+fn claims_sent(runner: &FakeRunner) -> usize {
+    runner.with_log(|log| {
+        log.iter()
+            .filter(|entry| {
+                matches!(entry, LogEntry::Sent(_, body)
+                    if matches!(body.as_ref(), connect_request::Body::Claim(_)))
+            })
+            .count()
+    })
+}
+
+/// How many times the runner received an assignment of the attempt.
+fn deliveries(runner: &FakeRunner, attempt_id: &str) -> usize {
+    let names = |assignment: &&Assignment| match &assignment.work {
+        Some(assignment::Work::Stage(stage)) => stage.attempt_id == attempt_id,
+        Some(assignment::Work::Step(step)) => step.attempt_id == attempt_id,
+        None => false,
+    };
+    runner.with_log(|log| {
+        log.iter()
+            .map(|entry| match entry {
+                LogEntry::Received(_, body) => match body.as_ref() {
+                    connect_response::Body::ClaimResult(result) => {
+                        result.assignments.iter().filter(names).count()
+                    }
+                    _ => 0,
+                },
+                _ => 0,
+            })
+            .sum()
+    })
+}
+
+/// Issues a `Cancel` of the attempt at lease epoch `lease_epoch`.
+fn cancel(plane: &RunningFakePlane, runner_id: &str, attempt_id: &str, lease_epoch: u64) {
+    plane.issue_directive(
+        runner_id,
+        directive::Kind::Cancel(directive::Cancel {
+            attempt_id: attempt_id.to_owned(),
+            lease_epoch,
+        }),
+    );
+}
+
+#[tokio::test]
+async fn automatic_claims_start_a_stage_job_and_a_step_job() {
+    let (plane, runner, runner_id) = claiming(2).await;
+
+    plane.assign(&runner_id, "job-1", "attempt-1", 1);
+    plane.assign_work(&runner_id, "job-2", "attempt-2", 2, commit_job());
+
+    for (attempt_id, epoch) in [("attempt-1", 1), ("attempt-2", 2)] {
+        started(&plane, &runner_id, attempt_id).await;
+        let events = attempt_events(&plane, &runner_id, attempt_id);
+        assert!(is_started(&events[0]), "{events:?}");
+        assert_eq!(events[0].event.lease_epoch, epoch);
+        assert!(!events[0].fenced);
+    }
+    let hello = plane.last_hello(&runner_id).unwrap();
+    assert_eq!(hello.workers_total, 2);
+    assert_eq!(
+        hello.step_kinds,
+        [StepKind::Commit, StepKind::Gates, StepKind::Push].map(i32::from)
+    );
+    assert!(!runner.attempt("attempt-1").unwrap().step_job);
+    assert!(runner.attempt("attempt-2").unwrap().step_job);
+}
+
+#[tokio::test]
+async fn a_repeated_attempt_is_ignored_and_a_second_attempt_is_refused_as_duplicate() {
+    let (plane, runner, runner_id) = claiming(2).await;
+    plane.assign(&runner_id, "job-1", "attempt-1", 1);
+    started(&plane, &runner_id, "attempt-1").await;
+
+    plane.assign(&runner_id, "job-1", "attempt-1", 1);
+    plane.assign(&runner_id, "job-1", "attempt-2", 1);
+    eventually("the refusal", || {
+        !attempt_events(&plane, &runner_id, "attempt-2").is_empty()
+    })
+    .await;
+    runner.heartbeat().await.unwrap();
+
+    assert_eq!(deliveries(&runner, "attempt-1"), 2);
+    let first = attempt_events(&plane, &runner_id, "attempt-1");
+    assert!(matches!(first.as_slice(), [only] if is_started(only)));
+    let second = attempt_events(&plane, &runner_id, "attempt-2");
+    assert_eq!(
+        second.iter().map(start_failure).collect::<Vec<_>>(),
+        [Some(AttemptStartFailedReason::Duplicate)]
+    );
+    assert_eq!(second[0].event.lease_epoch, 1);
+    let (_, heartbeat) = plane.last_heartbeat(&runner_id).unwrap();
+    assert_eq!((heartbeat.workers_free, heartbeat.workers_total), (1, 2));
+}
+
+#[tokio::test]
+async fn an_undeclared_step_kind_is_refused_as_unsupported() {
+    let (plane, runner, runner_id) = fixture().await;
+    runner.set_step_kinds([StepKind::Commit]);
+    runner.set_auto_claim(true);
+    runner.connect().await.unwrap();
+    plane.ignore_step_kinds(&runner_id, true);
+
+    plane.assign_work(&runner_id, "job-1", "attempt-1", 1, gates_job());
+    eventually("the refusal", || {
+        !attempt_events(&plane, &runner_id, "attempt-1").is_empty()
+    })
+    .await;
+    runner.heartbeat().await.unwrap();
+
+    let refusals = || {
+        attempt_events(&plane, &runner_id, "attempt-1")
+            .iter()
+            .map(start_failure)
+            .collect::<Vec<_>>()
+    };
+    let unsupported = AttemptStartFailedReason::Unsupported;
+    assert_eq!(refusals(), [Some(unsupported)]);
+    let attempt = runner.attempt("attempt-1").unwrap();
+    assert_eq!(attempt.status, AttemptStatus::Refused(unsupported));
+    assert_eq!(attempt.step, None);
+
+    // The plane still holds the lease, so a new stream brings the attempt again.
+    runner.drop_stream();
+    runner.connect().await.unwrap();
+    eventually("the redelivery", || deliveries(&runner, "attempt-1") == 2).await;
+    runner.heartbeat().await.unwrap();
+    assert_eq!(refusals(), [Some(unsupported)]);
+}
+
+#[tokio::test]
+async fn a_stage_job_stays_silent_after_it_starts() {
+    let (plane, runner, runner_id) = claiming(1).await;
+    plane.assign(&runner_id, "job-1", "attempt-1", 1);
+    started(&plane, &runner_id, "attempt-1").await;
+    let heartbeats = runner.heartbeats_sent();
+
+    advance_time(&runner, &plane, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        runner.heartbeats_sent(),
+        heartbeats + 2,
+        "the timers did not run"
+    );
+    runner.heartbeat().await.unwrap();
+
+    let events = plane.events(&runner_id);
+    assert!(
+        matches!(events.as_slice(), [only] if is_started(only)),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn automatic_claims_follow_no_work_and_free_workers() {
+    let (plane, runner, runner_id) = claiming(1).await;
+    assert_eq!(claims_sent(&runner), 1);
+    advance_time(
+        &runner,
+        &plane,
+        Duration::from_secs(DEFAULT_CLAIM_WAIT_SECONDS.into()),
+    )
+    .await
+    .unwrap();
+    eventually("a claim after no_work", || claims_sent(&runner) == 2).await;
+
+    plane.assign(&runner_id, "job-1", "attempt-1", 1);
+    started(&plane, &runner_id, "attempt-1").await;
+    runner.heartbeat().await.unwrap();
+    assert_eq!(claims_sent(&runner), 2, "no worker is free");
+    cancel(&plane, &runner_id, "attempt-1", 1);
+    eventually("a claim once the worker is free", || {
+        claims_sent(&runner) == 3
+    })
+    .await;
+
+    plane.assign(&runner_id, "job-2", "attempt-2", 1);
+    started(&plane, &runner_id, "attempt-2").await;
+    runner.heartbeat().await.unwrap();
+    assert_eq!(claims_sent(&runner), 3, "no worker is free");
+    runner.set_workers(2);
+    assert_eq!(claims_sent(&runner), 4);
+    cancel(&plane, &runner_id, "attempt-2", 1);
+    eventually("the second attempt's end", || {
+        runner.attempt("attempt-2").unwrap().status
+            == AttemptStatus::Aborted(AttemptOutcomeKind::Cancelled)
+    })
+    .await;
+    runner.heartbeat().await.unwrap();
+    assert_eq!(claims_sent(&runner), 4, "a claim is already open");
+}
+
 /// A plane that answers from a script: `Register` with `register`, and on
 /// `Connect` the `Hello` with `hello_ack` followed by `after_hello`, and
 /// each `Heartbeat` with a `HeartbeatAck`.
@@ -510,4 +769,73 @@ async fn a_body_less_envelope_is_counted_and_the_stream_stays_open() {
     eventually("the envelope to be ignored", || runner.ignored() == 1).await;
     runner.heartbeat().await.unwrap();
     assert!(runner.is_connected());
+}
+
+/// An assignment of a `StageJob` that passes its receive check unless
+/// `lease_epoch` is 0.
+fn stage_assignment(job_id: &str, attempt_id: &str, lease_epoch: u64) -> Assignment {
+    Assignment {
+        work: Some(assignment::Work::Stage(StageJob {
+            job_id: job_id.to_owned(),
+            attempt_id: attempt_id.to_owned(),
+            issue: 1,
+            stage: "implement".to_owned(),
+            harness: "claude".to_owned(),
+            model: "fake-model".to_owned(),
+            base: "ab".repeat(20),
+            instructions: "ab".repeat(20),
+            artefact: ArtefactKind::Plan.into(),
+            round: 1,
+            policy_sha256: "ab".repeat(32),
+            ..StageJob::default()
+        })),
+        lease: Some(Lease {
+            epoch: lease_epoch,
+            expires_at: Some((SystemTime::now() + Duration::from_secs(60)).into()),
+        }),
+        attempt_number: 1,
+        ..Assignment::default()
+    }
+}
+
+#[tokio::test]
+async fn a_claim_result_with_a_malformed_assignment_starts_nothing() {
+    let answer = |request_id: &str, assignments| ConnectResponse {
+        body: Some(connect_response::Body::ClaimResult(ClaimResult {
+            request_id: request_id.to_owned(),
+            assignments,
+            result: None,
+        })),
+    };
+    let runner = stub_runner(Stub {
+        register: registered(),
+        hello_ack: accepted_ack(),
+        after_hello: vec![
+            answer("claim-1", vec![stage_assignment("job-1", "control", 1)]),
+            answer(
+                "claim-2",
+                vec![
+                    stage_assignment("job-2", "beside", 1),
+                    stage_assignment("job-3", "malformed", 0),
+                ],
+            ),
+        ],
+    })
+    .await;
+    runner.register().await.unwrap();
+
+    runner.connect().await.unwrap();
+
+    eventually("the stream to close", || !runner.is_connected()).await;
+    assert!(runner.with_log(|log| log.iter().any(|entry| matches!(
+        entry,
+        LogEntry::Refused(_, error) if error.rule == Rule::Zero
+    ))));
+    assert_eq!(
+        runner.attempt("control").unwrap().status,
+        AttemptStatus::Running
+    );
+    assert_eq!(runner.attempt("beside"), None);
+    assert_eq!(runner.attempt("malformed"), None);
+    assert_eq!(runner.last_seq(), 1, "only the control attempt started");
 }

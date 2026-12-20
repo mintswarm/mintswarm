@@ -53,9 +53,10 @@ use tonic::{Request, Status, Streaming};
 use crate::check::{Receive, ReceiveError, Rule};
 use crate::common::v1::Secret;
 use crate::fakes::plane::{ASSERTION_TYPE, CHUNK_BYTES};
+use crate::fakes::scenarios::WorkStep;
 use crate::runner::v1::runner_service_client::RunnerServiceClient;
 use crate::runner::v1::{
-    AttemptOutcome, AttemptOutcomeKind, AttemptStarted, AuthenticateRequest, BlobPurpose, Claim,
+    AttemptOutcome, AttemptOutcomeKind, AttemptStartFailedReason, AuthenticateRequest, BlobPurpose,
     ClaimResult, ConnectRequest, ConnectResponse, Directive, DirectiveDisposition,
     DirectiveReceipt, EventBatch, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted,
     HelloRejected, HelloRejectionStatus, LoadSummary, PlaneHeldAttempt, Progress, PutBlobHeader,
@@ -65,6 +66,7 @@ use crate::runner::v1::{
 };
 
 mod outbox;
+mod work;
 
 pub use outbox::{MAX_BATCH_EVENTS, Outbox};
 
@@ -188,6 +190,10 @@ pub enum AttemptStatus {
     Running,
     /// The runner stopped its work and reported this outcome.
     Aborted(AttemptOutcomeKind),
+    /// The runner finished its work and reported `succeeded`.
+    Succeeded,
+    /// The runner did not start the attempt, for this reason.
+    Refused(AttemptStartFailedReason),
 }
 
 /// An attempt the runner holds.
@@ -199,6 +205,13 @@ pub struct RunnerAttempt {
     pub lease_epoch: u64,
     /// How far it has got.
     pub status: AttemptStatus,
+    /// The fake head its commits reached, a full commit id; `None` before
+    /// the first.
+    pub head: Option<String>,
+    /// The simulated step it is in, if any.
+    pub step: Option<WorkStep>,
+    /// Whether a `StepJob` assigned it.
+    pub step_job: bool,
 }
 
 /// The runner's state at one instant, recorded when a directive arrives and
@@ -460,6 +473,12 @@ struct Inner {
     uploads_paused: usize,
     ignored: u64,
     claims: u64,
+    workers: u32,
+    /// The step kinds the runner takes and declares.
+    step_kinds: Vec<i32>,
+    auto_claim: bool,
+    /// The `request_id` of the open automatic claim.
+    open_claim: Option<String>,
     log: Vec<LogEntry>,
 }
 
@@ -623,6 +642,7 @@ impl Inner {
             }),
         );
         self.append(event);
+        self.keep_claim();
     }
 
     /// Aborts as lost every running attempt the plane does not hold for the
@@ -806,8 +826,8 @@ impl Shared {
                 inner.last_heartbeat_ack = Some(ack);
             }
             Body::Reauthenticated(_) => inner.reauthenticated += 1,
+            Body::ClaimResult(result) => inner.on_claim_result(&result, now),
             Body::HelloAck(_)
-            | Body::ClaimResult(_)
             | Body::CredentialResponse(_)
             | Body::HeadRecorded(_)
             | Body::PermissionAcknowledgement(_)
@@ -1001,6 +1021,8 @@ impl FakeRunner {
             acked: watch::Sender::new(0),
             inner: Mutex::new(Inner {
                 protocol_minor,
+                workers: 1,
+                step_kinds: work::DEFAULT_STEP_KINDS.map(i32::from).to_vec(),
                 ..Inner::default()
             }),
         })))
@@ -1021,14 +1043,18 @@ impl FakeRunner {
     ///
     /// Returns the call's status or the response's receive-check refusal.
     pub async fn register(&self) -> Result<String, RunnerError> {
+        let (protocol_minor, workers_total) = {
+            let inner = self.lock();
+            (inner.protocol_minor, inner.workers)
+        };
         let request = RegisterRequest {
             registration_token: Some(Secret {
                 value: self.0.registration_token.clone(),
             }),
             public_key: self.0.key.public_key.to_vec(),
             runner_version: RUNNER_VERSION.to_owned(),
-            protocol_minor: self.lock().protocol_minor,
-            workers_total: 1,
+            protocol_minor,
+            workers_total,
             ..RegisterRequest::default()
         };
         let response = self.0.client.clone().register(request).await?.into_inner();
@@ -1174,7 +1200,8 @@ impl FakeRunner {
                 outbox_epoch: inner.outbox.epoch().to_owned(),
                 first_unacked_seq: inner.outbox.first_unacked_seq(),
                 last_seq: inner.outbox.last_seq(),
-                workers_total: 1,
+                workers_total: inner.workers,
+                step_kinds: inner.step_kinds.clone(),
                 mode: RunnerMode::Worker.into(),
                 held_attempts: inner.held(),
                 ..Hello::default()
@@ -1268,11 +1295,14 @@ impl FakeRunner {
             reader: Some(Reader { task, abandon }),
         });
         inner.next_heartbeat = Some(now + heartbeat_every);
+        // The plane dropped the open claims with the old stream.
+        inner.open_claim = None;
         inner.reconcile(&accepted.held_attempts, now);
         for directive in &accepted.pending_directives {
             inner.on_directive(directive, now);
         }
         inner.pump();
+        inner.keep_claim();
         Ok(accepted)
     }
 
@@ -1297,22 +1327,15 @@ impl FakeRunner {
     /// `attempt_started`; returns that event's `seq`.
     pub fn hold_attempt(&self, job_id: &str, attempt_id: &str, lease_epoch: u64) -> u64 {
         let now = self.0.clock.now();
-        let mut inner = self.lock();
-        inner.attempts.insert(
-            attempt_id.to_owned(),
-            RunnerAttempt {
-                job_id: job_id.to_owned(),
-                lease_epoch,
-                status: AttemptStatus::Running,
-            },
-        );
-        inner.append(fenced_event(
-            job_id,
-            attempt_id,
+        let attempt = RunnerAttempt {
+            job_id: job_id.to_owned(),
             lease_epoch,
-            now,
-            runner_event::Body::Started(AttemptStarted {}),
-        ))
+            status: AttemptStatus::Running,
+            head: None,
+            step: None,
+            step_job: false,
+        };
+        self.lock().start(attempt_id, attempt, now)
     }
 
     /// Appends a `Progress` event of the held `attempt_id`, fenced with
@@ -1377,20 +1400,15 @@ impl FakeRunner {
         self.lock().outbox.skip_next();
     }
 
-    /// Sends a `Claim` for one slot and returns its `request_id`.
+    /// Sends a `Claim` for one slot and returns its `request_id`. Unlike an
+    /// automatic claim it asks for no free worker, and the runner starts the
+    /// assignment it brings even without one.
     ///
     /// # Errors
     ///
     /// Returns [`RunnerError::NotConnected`] without an open stream.
     pub fn claim(&self) -> Result<String, RunnerError> {
-        let mut inner = self.lock();
-        inner.claims += 1;
-        let request_id = format!("claim-{}", inner.claims);
-        inner.send(connect_request::Body::Claim(Claim {
-            request_id: request_id.clone(),
-            slots: 1,
-        }))?;
-        Ok(request_id)
+        self.lock().send_claim()
     }
 
     /// Waits for the `ClaimResult` of `request_id`.
@@ -1429,11 +1447,12 @@ impl FakeRunner {
             let mut inner = self.lock();
             let before = inner.heartbeat_acks;
             let held = inner.held();
+            let (workers_free, workers_total) = (inner.workers_free(), inner.workers);
             let last_seq = inner.outbox.last_seq();
             inner.send(connect_request::Body::Heartbeat(Heartbeat {
                 state: RunnerState::Online.into(),
-                workers_free: 1,
-                workers_total: 1,
+                workers_free,
+                workers_total,
                 load: Some(LoadSummary::default()),
                 held,
                 last_seq,
