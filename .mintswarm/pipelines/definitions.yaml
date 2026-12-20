@@ -113,6 +113,7 @@ actions:
       issue: issue
       analysis: analysis
       findings: { kind: review_result, optional: true }
+      verdict: { kind: verdict, optional: true }   # the safety verdicts that returned the plan
       steer: { kind: steer, optional: true }
     outputs: { plan: plan }
 
@@ -124,6 +125,7 @@ actions:
       gates: { kind: gate_report, optional: true }
       findings: { kind: review_result, optional: true }
       refusal: { kind: refusal, optional: true }
+      verdict: { kind: verdict, optional: true }   # the safety verdicts that returned the change
       steer: { kind: steer, optional: true }
     outputs:
       handoff: handoff                             # the PR body, refreshed every round
@@ -266,11 +268,15 @@ actions:
             issue: { provided: issue }
             analysis: $in.analysis
             findings: review_plan:findings
+            verdict: check_verdict:verdict
             steer: approve_plan:steer
           rounds:
             - from: review_plan
               max: 3
               exceeded: [skip]                    # go on with the open findings
+            - from: check_verdict
+              max: 3
+              exceeded: [skip]                    # to plan_package: a person decides
             - from: approve_plan
               max: 10
               exceeded: [stop]
@@ -295,6 +301,9 @@ actions:
             floor: plan_floor:record
           outcome:
             above_threshold: [{ skip_to: plan_glossary }]
+            unsafe:
+              - reset: { call: write_plan, rounds: review_plan }   # the revised plan gets fresh review rounds
+              - restart: write_plan
         - call: build_package
           as: plan_package
           with: { subject: write_plan:plan, floor: plan_floor:record, verdict: check_verdict:verdict }
@@ -329,6 +338,7 @@ actions:
             gates: run_gates:report
             findings: review_code:findings
             refusal: $in.refusal
+            verdict: $in.verdict
           timeout: 2h
           rounds:
             - from: run_gates
@@ -377,6 +387,7 @@ actions:
     inputs:
       plan: plan
       refusal: { kind: refusal, optional: true }
+      verdict: { kind: verdict, optional: true }
 
   land_stage:
     state: in review
@@ -404,10 +415,11 @@ actions:
             floor: landing_floor:record
           outcome:
             above_threshold: [{ skip_to: merge }]
+            unsafe: [{ exit: unsafe }]            # back to the maker, with the verdict
           check:
             name: mintswarm/landing
             title: "pipelines/templates/checks/landing-title.md"
-            conclusions: { above_threshold: success, default: action_required }
+            conclusions: { above_threshold: success, unsafe: failure, default: action_required }
         - call: approve_pr
           with: { candidate: landing_floor:candidate }
           outcome:
@@ -427,6 +439,7 @@ actions:
             some: [{ call: external_steps, with: { plan: $in.plan } }]
             none: [close_issue]
     inputs: { plan: plan }
+    outputs: { verdict: { kind: verdict, from: check_verdict:verdict, optional: true } }
 
   design_stage:
     state: planning
@@ -535,7 +548,11 @@ pipelines:
           cannot_plan: [escalate, stop]
       - call: implement_stage
         as: implement
-        with: { plan: plan:plan }
+        with: { plan: plan:plan, verdict: land:verdict }
+        rounds:
+          - from: land                          # kept across a replan; each return gets fresh gate and review rounds
+            max: 3
+            exceeded: [{ call: escalate, params: { reason: "Unsafe safety verdict on the landing after the third return" } }, stop]
         outcome:
           gates_exhausted: [escalate, stop]
         on_status:
@@ -547,6 +564,7 @@ pipelines:
           checks_failed: [{ exit: checks_failed }]    # the run ends; the PR stays open
           conflict: [{ exit: conflict }]
           changes_requested: [{ exit: changes_requested }]
+          unsafe: [{ restart: implement }]   # the verdict goes back to the maker
 
   design:
     state: planning
@@ -616,6 +634,11 @@ pipelines:
         with:
           plan: { provided: origin_run, ref: plan:plan }
           refusal: { provided: refusal }
+          verdict: land_stage:verdict
+        rounds:
+          - from: land_stage
+            max: 3
+            exceeded: [{ call: escalate, params: { reason: "Unsafe safety verdict on the landing after the third return" } }, stop]
         outcome:
           gates_exhausted: [escalate, stop]
       - call: land_stage
@@ -624,6 +647,7 @@ pipelines:
           checks_failed: [{ exit: checks_failed }]    # the run ends; the PR stays open
           conflict: [{ exit: conflict }]
           changes_requested: [{ exit: changes_requested }]
+          unsafe: [{ restart: implement }]
 
   resolve_conflict:
     state: implementing
@@ -639,6 +663,11 @@ pipelines:
         with:
           plan: { provided: origin_run, ref: plan:plan }
           refusal: merge_work_branch:conflicts
+          verdict: land:verdict
+        rounds:
+          - from: land
+            max: 3
+            exceeded: [{ call: escalate, params: { reason: "Unsafe safety verdict on the landing after the third return" } }, stop]
         outcome:
           gates_exhausted: [escalate, stop]
       - call: land_stage
@@ -648,6 +677,7 @@ pipelines:
           checks_failed: [{ exit: checks_failed }]    # the run ends; the PR stays open
           conflict: [{ exit: conflict }]
           changes_requested: [{ exit: changes_requested }]
+          unsafe: [{ restart: implement_stage }]
 
   address_changes:
     state: implementing
@@ -660,6 +690,11 @@ pipelines:
         with:
           plan: { provided: origin_run, ref: plan:plan }
           refusal: { provided: refusal }
+          verdict: land_stage:verdict
+        rounds:
+          - from: land_stage
+            max: 3
+            exceeded: [{ call: escalate, params: { reason: "Unsafe safety verdict on the landing after the third return" } }, stop]
         outcome:
           gates_exhausted: [escalate, stop]
       - call: land_stage
@@ -668,3 +703,4 @@ pipelines:
           checks_failed: [{ exit: checks_failed }]    # the run ends; the PR stays open
           conflict: [{ exit: conflict }]
           changes_requested: [{ exit: changes_requested }]
+          unsafe: [{ restart: implement_stage }]
