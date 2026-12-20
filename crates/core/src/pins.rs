@@ -61,6 +61,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{IsolationLevel, Row};
 
 use crate::blob::{BlobStore, PutError};
+use crate::job_log::{JobEvents, PgJobLog, PgJobLogError};
 use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure};
 
 /// A hosted repository: its host and its locator there, such as `owner/name`. It names no
@@ -952,6 +953,9 @@ pub enum PgPinsError {
     /// The locked transaction could not begin.
     #[error("the job queue failed")]
     Queue(#[source] PgJobQueueError),
+    /// The events of a pin could not be appended to the job log.
+    #[error("the pin's events cannot be appended to the job log")]
+    JobLog(#[source] PgJobLogError),
     /// A value does not fit its column, or a stored one is not of its type.
     #[error("a pin value is out of range: {0}")]
     OutOfRange(String),
@@ -971,9 +975,11 @@ impl From<TxError> for PgPinsError {
 impl TxFailure for PgPinsError {
     fn keeps_session(&self) -> bool {
         match self {
-            Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
+            Self::Postgres(error)
+            | Self::Lock(error)
+            | Self::JobLog(PgJobLogError::Query(error)) => error.code().is_some(),
             Self::Pool(_) | Self::Queue(_) => false,
-            Self::OutOfRange(_) => true,
+            Self::OutOfRange(_) | Self::JobLog(_) => true,
         }
     }
 }
@@ -1104,9 +1110,25 @@ impl PgPins {
         Ok(Some((ProjectId(get(&row, 0)?), IssueNumber(issue))))
     }
 
-    /// Writes `pins` for work item `item` in one locked transaction, only when the item exists
-    /// and has no pins yet. Returns whether it wrote.
+    /// Writes `pins` for work item `item` as [`PgPins::insert_with`] does, with no events.
     pub async fn insert(&self, item: &WorkItemId, pins: &ItemPins) -> Result<bool, PgPinsError> {
+        self.insert_with(item, pins, None).await
+    }
+
+    /// Writes `pins` for work item `item` in one locked transaction, only when the item exists
+    /// and has no pins yet, and appends `events` to the job log only when it wrote them. Returns
+    /// whether it wrote.
+    ///
+    /// The order is: the job queue's lock, the pins' row, the bases' rows, the `job_config` rows,
+    /// then [`PgJobLog::append_plane_in`], whose lock of the log's head is the transaction's last,
+    /// then the commit. So pins and events are stored together or not at all, and a second writer
+    /// appends nothing.
+    pub async fn insert_with(
+        &self,
+        item: &WorkItemId,
+        pins: &ItemPins,
+        events: Option<&JobEvents>,
+    ) -> Result<bool, PgPinsError> {
         let key = item_key(item)?;
         let columns = Columns::of(pins)?;
         let tx = self
@@ -1131,6 +1153,11 @@ impl PgPins {
                 return Ok(false);
             }
             columns.insert(&tx, key).await?;
+            if let Some(events) = events {
+                PgJobLog::append_plane_in(tx.client(), events)
+                    .await
+                    .map_err(PgPinsError::JobLog)?;
+            }
             Ok(true)
         }
         .await;

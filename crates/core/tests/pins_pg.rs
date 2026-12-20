@@ -16,9 +16,9 @@ use mintswarm_config::STAGE_FILES;
 use mintswarm_core::blob::{BlobStore, PgBlobs};
 use mintswarm_core::executor::pin::{PIN_FAILED, PinHandler};
 use mintswarm_core::executor::{Done, PlaneJobHandler};
-use mintswarm_core::job_log::PgJobLog;
+use mintswarm_core::job_log::{JobEvents, PgJobLog, PgJobLogError};
 use mintswarm_core::migrations;
-use mintswarm_core::pins::{ItemPins, PgPins, pin_item};
+use mintswarm_core::pins::{ItemPins, PgPins, PgPinsError, pin_item};
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
 use mintswarm_core::testing::host::FakeHost;
@@ -894,6 +894,76 @@ async fn a_repin_moves_every_pin_and_row_together() {
             .expect("the insert answers")
     );
     assert_eq!(setup.pins.get(&gone).await.expect("the pins read"), None);
+}
+
+#[tokio::test]
+async fn events_are_appended_only_with_the_pins_they_are_about() {
+    let setup = Setup::new().await;
+    let blobs = PgBlobs::new(setup.pool.clone());
+    let pins = pin_item(&*serve(), &project_record(), &blobs)
+        .await
+        .expect("the item pins");
+    let jobs = setup.enter(1).await;
+    let item = setup.item_of(&jobs[0]).await;
+    let events = JobEvents {
+        job_id: key(&jobs[0]),
+        project_id: Some(ProjectId(PROJECT.into())),
+        issue: Some(IssueNumber(1)),
+        attempt: None,
+        lease_epoch: None,
+        events: vec![
+            ("first".to_owned(), b"1".to_vec()),
+            ("second".to_owned(), b"2".to_vec()),
+        ],
+    };
+    let logged = async || -> i64 {
+        setup
+            .admin
+            .query_one("SELECT count(*) FROM mintswarm.job_log", &[])
+            .await
+            .expect("the log reads")
+            .get(0)
+    };
+    let before = logged().await;
+
+    // An append that fails takes the pins with it.
+    let mut refused = events.clone();
+    refused.issue = Some(IssueNumber(u64::MAX));
+    let error = setup.pins.insert_with(&item, &pins, Some(&refused)).await;
+    assert!(
+        matches!(
+            error,
+            Err(PgPinsError::JobLog(PgJobLogError::OutOfRange(_)))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(setup.stored(&item).await, (0, 0, 0));
+    assert_eq!(logged().await, before);
+
+    // So does a row that cannot be stored, which the events come after.
+    let mut twice = pins.clone();
+    twice.rows.push(twice.rows[0].clone());
+    let error = setup.pins.insert_with(&item, &twice, Some(&events)).await;
+    assert!(matches!(error, Err(PgPinsError::Postgres(_))), "{error:?}");
+    assert_eq!(setup.stored(&item).await, (0, 0, 0));
+    assert_eq!(logged().await, before);
+
+    // Of two writers at once, one writes, and its events are the only ones.
+    let (a, b) = tokio::join!(
+        setup.pins.insert_with(&item, &pins, Some(&events)),
+        setup.pins.insert_with(&item, &pins, Some(&events)),
+    );
+    let wrote = [a, b].map(|wrote| wrote.expect("the insert answers"));
+    assert!(wrote[0] != wrote[1], "{wrote:?}");
+    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS));
+    assert_eq!(logged().await, before + 2);
+    let again = setup.pins.insert_with(&item, &pins, Some(&events)).await;
+    assert!(!again.expect("the insert answers"));
+    // Nor does a gone item get any.
+    let gone = WorkItemId("999999".into());
+    let none = setup.pins.insert_with(&gone, &pins, Some(&events)).await;
+    assert!(!none.expect("the insert answers"));
+    assert_eq!(logged().await, before + 2);
 }
 
 #[tokio::test]
