@@ -338,6 +338,21 @@ fn a_live_directory_survives_a_sweep() {
 }
 
 #[test]
+fn a_released_directory_is_free_while_a_copy_is_open() {
+    let temp = TempDir::new().unwrap();
+    let held = temp.path().join(format!("{PREFIX}held"));
+    std::fs::create_dir(&held).unwrap();
+    let lock = try_lock(&held).unwrap().unwrap();
+    // the copy a child being spawned holds until it execs
+    let copy = lock.file().try_clone().unwrap();
+
+    drop(lock);
+    assert_eq!(sweep(temp.path()), 1);
+    assert!(!held.exists());
+    drop(copy);
+}
+
+#[test]
 fn a_directory_a_sweep_took_first_is_refused_and_kept() {
     let job = Job::new();
     let temp = job.dir.path().join("tmp");
