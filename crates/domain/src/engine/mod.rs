@@ -17,6 +17,7 @@
 pub mod bind;
 pub mod guard;
 pub mod plan;
+pub mod record;
 pub mod revision;
 pub mod state;
 pub mod view;
@@ -28,6 +29,7 @@ pub use plan::{
     NewFrame, NewJob, NewResource, PayloadChange, PayloadUpdate, Plan, PlannedResult, PlannedWork,
     Reopening,
 };
+pub use record::{Ended, RecordError, record_copies, record_outputs};
 pub use revision::{
     Judged, PlannedRevision, Revision, RevisionKey, RevisionRef, RevisionSource, Validity,
 };
