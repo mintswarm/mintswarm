@@ -68,17 +68,18 @@ use tonic::{Request, Status, Streaming};
 
 use crate::check::{Receive, ReceiveError, Rule};
 use crate::common::v1::Secret;
-use crate::fakes::plane::{ASSERTION_TYPE, CHUNK_BYTES};
+use crate::fakes::plane::CHUNK_BYTES;
 use crate::fakes::scenarios::WorkStep;
 use crate::runner::v1::runner_service_client::RunnerServiceClient;
 use crate::runner::v1::{
-    AttemptOutcome, AttemptOutcomeKind, AttemptStartFailedReason, AuthenticateRequest, BlobPurpose,
-    ClaimResult, ConnectRequest, ConnectResponse, Directive, DirectiveDisposition,
-    DirectiveReceipt, EventBatch, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted,
-    HelloRejected, HelloRejectionStatus, LoadSummary, PlaneHeldAttempt, Progress, PutBlobHeader,
-    PutBlobRequest, Reauthenticate, RecordPut, RegisterRequest, RunnerEvent, RunnerMode,
-    RunnerState, SessionLimits, StatBlobsRequest, Warning, connect_request, connect_response,
-    directive, hello_ack, lease_state, progress, put_blob_request, runner_event,
+    ASSERTION_TYPE, AttemptOutcome, AttemptOutcomeKind, AttemptStartFailedReason,
+    AuthenticateRequest, BlobPurpose, ClaimResult, ConnectRequest, ConnectResponse, Directive,
+    DirectiveDisposition, DirectiveReceipt, EventBatch, Heartbeat, HeartbeatAck, HeldAttempt,
+    Hello, HelloAccepted, HelloRejected, HelloRejectionStatus, LoadSummary, PlaneHeldAttempt,
+    Progress, PutBlobHeader, PutBlobRequest, Reauthenticate, RecordPut, RegisterRequest,
+    RunnerEvent, RunnerMode, RunnerState, SessionLimits, StatBlobsRequest, Warning,
+    connect_request, connect_response, directive, hello_ack, lease_state, progress,
+    put_blob_request, runner_event,
 };
 
 mod outbox;
