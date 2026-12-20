@@ -29,6 +29,8 @@ pipeline-state.py msw-new-job
 deps.sh msw-ship
 keep.sh msw-post-review
 plan-record.sh msw-plan-package
+package-record.sh msw-package-request
+package-request.sh msw-package-request
 package.py msw-plan-package
 finish.sh msw-land
 preconditions.py msw-judged-land"
