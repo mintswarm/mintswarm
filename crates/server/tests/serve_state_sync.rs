@@ -49,9 +49,12 @@ use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{Dependency, Direction, Issue, IssueType, Kinds, Login};
 use mintswarm_domain::vcs::BranchName;
+use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
-use mintswarm_proto::job::queue::{AttemptFailure, Job, RetrySettings, Successors};
-use mintswarm_proto::job::v1::JobKind;
+use mintswarm_proto::job::queue::{
+    AttemptFailure, Job, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings, Successors,
+};
+use mintswarm_proto::job::v1::{Executor, InteractionKind, JobKind, WorkItemKind};
 use mintswarm_proto::watch::v1::{WatchEvent, WatchFilter};
 use mintswarm_server::serve::{ApiListener, Report, host, trust_task};
 use mintswarm_server::state_sync::{
@@ -1121,6 +1124,53 @@ async fn a_project_without_tracker_state_gets_reconcile_jobs_only() {
     assert_eq!(world.jobs("JOB_KIND_SWEEP").await, 1);
     assert_eq!(world.jobs_keyed(&sweep_key(&project())).await, 1);
     assert_eq!(world.state_sync_reports(), [(PROJECT.to_owned(), "off")]);
+}
+
+#[tokio::test]
+async fn a_project_without_tracker_state_gets_its_assignments() {
+    let mut world = world().await;
+    seed(&world.fake, 3, true, QUEUED, &[]);
+    world
+        .load_with(AdmissionSettings {
+            state: None,
+            ..admission_settings()
+        })
+        .await;
+    let question = RecordedJob {
+        job: NewJob {
+            scope: NewJobScope::Item(NewWorkItem {
+                project: project(),
+                issue: IssueNumber(3),
+                kind: WorkItemKind::Implementation,
+                parent: None,
+            }),
+            kind: Kind::Interaction(InteractionKind::Answer),
+            executor: Executor::Interactive,
+            requirements: Value::Null,
+            payload: json!({}),
+            priority: 0,
+            delay: Duration::ZERO,
+            coalesce_key: None,
+        },
+        record: Some(NewInteraction {
+            assigned_logins: vec!["ann".to_owned()],
+            ..NewInteraction::default()
+        }),
+    };
+    world
+        .queue
+        .insert(vec![question], Vec::new())
+        .await
+        .expect("the question is stored");
+    let _executor = world.executor(&[JobKind::Effect], |handler| handler).await;
+    until("the assignment", async || {
+        world.jobs("JOB_KIND_EFFECT").await == 0
+    })
+    .await;
+    assert_eq!(
+        world.fake.assignees(&IssueNumber(3)),
+        [Login("ann".to_owned())]
+    );
 }
 
 #[tokio::test]
