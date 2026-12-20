@@ -555,7 +555,6 @@ fn render_takes_the_agent_a_settings_document_names() {
     agent: { harness: codex, model: gpt-5, effort: high }
     approval:
       mode: human
-      limits: { files: 10, lines: 500, new_files: 3 }
   plan-review: { max_rounds: 3 }
   design-review: { max_rounds: 3 }
   decomposition-review: { max_rounds: 3 }

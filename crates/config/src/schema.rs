@@ -4,10 +4,9 @@
 //! validate are checked as they check them, one check for each of theirs:
 //! `plan-approval/floor.py` `validate_config`, `landing/floor.py` `validate_landing`,
 //! `dependencies/new-packages.py` `review_mode`, `report-gates.py` `resolve`,
-//! `readiness/check.py` `review_config`, `readiness/check.py` `trusted_ingest` for
-//! `tracker.ingest.match`, and `github/msw-state.py` `settings`, which covers `tracker.state`,
-//! `tracker.plan_verdict`, `tracker.decomp_verdict` and `tracker.short_title`. A change to any of
-//! those, or to the config's keys, changes this module in the same change. The
+//! `readiness/check.py` `review_config`, and `github/msw-state.py` `settings`, which covers
+//! `tracker.state`, `tracker.plan_verdict`, `tracker.decomp_verdict` and `tracker.short_title`. A
+//! change to any of those, or to the config's keys, changes this module in the same change. The
 //! `tracker.state.options` check is `state.rs` `check_options`, and the shared cases in
 //! `tests/conformance/tracker-state.json` hold it and `settings` to the same outcome and key
 //! path.
@@ -36,9 +35,6 @@
 //! - a `field_id` under `tracker.state`, `tracker.plan_verdict`, `tracker.decomp_verdict` or
 //!   `tracker.short_title`, which `msw-state.py` ignores: field ids are resolved per account and
 //!   are not configuration.
-//!
-//! It is looser in one place: a missing `tracker.ingest.match` reads as `any`, where
-//! `trusted_ingest` reports it as not any or all.
 //!
 //! The `pipeline.gates.format` check is the loader's own: no dogfood tool checks it.
 //!
@@ -148,8 +144,8 @@ use crate::homes::{DocumentKind, HomeError, refuse_homed_blocks};
 use crate::state::{check_options, check_state_section};
 use crate::{
     Action, ActionTable, ActionTrust, ActivityRule, Error, IntakeTrust, Path, People,
-    RoleActionTable, RoleActionTrust, Stage, StateSettings, StatusMode, Trust, TrustMatch,
-    TrustPermission, parse_yaml, shlex_split,
+    RoleActionTable, RoleActionTrust, Stage, StateSettings, StatusMode, Trust, TrustPermission,
+    parse_yaml, shlex_split,
 };
 
 /// `pipeline.gates.summary`: whether an agent summarises gate failures.
@@ -178,37 +174,6 @@ const REVIEW_CLEAR_NAMES: [(&str, ReviewClear); 4] = [
     ("nit", ReviewClear::Nit),
 ];
 
-/// The components and paths whose match sends a plan or a change to a human.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RequireHuman {
-    /// Component names, each defined in `components`.
-    pub components: Vec<String>,
-    /// Path globs.
-    pub paths: Vec<String>,
-}
-
-/// `pipeline.plan.approval.limits`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits {
-    /// Files a plan may touch.
-    pub files: u64,
-    /// Lines a plan may change.
-    pub lines: u64,
-    /// New files a plan may add.
-    pub new_files: u64,
-}
-
-/// One component's entry in `pipeline.plan.approval.limits_by_component`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LimitOverrides {
-    /// Overrides `limits.files`.
-    pub files: Option<u64>,
-    /// Overrides `limits.lines`.
-    pub lines: Option<u64>,
-    /// Overrides `limits.new_files`.
-    pub new_files: Option<u64>,
-}
-
 /// `pipeline.plan.approval`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanApproval {
@@ -216,12 +181,6 @@ pub struct PlanApproval {
     pub mode: Mode,
     /// `min_confidence`, 90 when absent.
     pub min_confidence: u64,
-    /// `require_human`.
-    pub require_human: RequireHuman,
-    /// `limits`.
-    pub limits: Limits,
-    /// `limits_by_component`, by component name.
-    pub limits_by_component: BTreeMap<String, LimitOverrides>,
 }
 
 /// `pipeline.landing`.
@@ -229,14 +188,10 @@ pub struct PlanApproval {
 pub struct Landing {
     /// `mode`.
     pub mode: Mode,
-    /// `require_human`.
-    pub require_human: RequireHuman,
     /// `footprint.lines_factor`.
     pub lines_factor: f64,
     /// `min_confidence`, 95 when absent.
     pub min_confidence: u64,
-    /// `waived_floor_rules`: the landing floor rules a judged landing waives; empty when absent.
-    pub waived_floor_rules: Vec<String>,
     /// `waived_hard_triggers`: the landing judgement's hard triggers a judged landing waives, each
     /// on the judge's safe verdict; empty when absent.
     pub waived_hard_triggers: Vec<String>,
@@ -347,8 +302,6 @@ pub struct Component {
 pub const MIN_CONFIDENCE: u64 = 90;
 /// The default `pipeline.landing.min_confidence`.
 const LANDING_MIN_CONFIDENCE: u64 = 95;
-/// The limit names, in the floor's order.
-const LIMITS: [&str; 3] = ["files", "lines", "new_files"];
 /// `pipeline.non_production` when absent.
 const NON_PRODUCTION: [&str; 9] = [
     "**/tests/**",
@@ -444,10 +397,8 @@ pub(crate) fn block_keys(stage: Stage) -> &'static [&'static str] {
         Stage::Landing => &[
             "agent",
             "mode",
-            "require_human",
             "footprint",
             "min_confidence",
-            "waived_floor_rules",
             "waived_hard_triggers",
             "protected_paths",
         ],
@@ -492,8 +443,7 @@ impl RepoConfig {
             Some(tracker) => check_tracker(tracker, &root.key("tracker"), roles)?,
             None => Tracker::default(),
         };
-        let (components, parsed_components) =
-            check_components(top.get("components"), &root.key("components"))?;
+        let components = check_components(top.get("components"), &root.key("components"))?;
         optional_string_list(top.get("shared"), &root.key("shared"))?;
 
         let pipeline_path = root.key("pipeline");
@@ -514,11 +464,8 @@ impl RepoConfig {
         if let Some(store) = block(Stage::Design).and_then(|design| design.get("store")) {
             string(store, &block_path(Stage::Design).key("store"))?;
         }
-        let plan_approval = check_plan_approval_at(
-            block(Stage::Plan),
-            &block_path(Stage::Plan).key("approval"),
-            components,
-        )?;
+        let plan_approval =
+            check_plan_approval_at(block(Stage::Plan), &block_path(Stage::Plan).key("approval"))?;
         let non_production = match pipeline.get("non_production") {
             None => NON_PRODUCTION.iter().map(|&glob| glob.to_owned()).collect(),
             Some(value) => string_list(value, &pipeline_path.key("non_production"))?,
@@ -527,11 +474,7 @@ impl RepoConfig {
             pipeline.get("experimental_folders"),
             &pipeline_path.key("experimental_folders"),
         )?;
-        let landing = check_landing_at(
-            block(Stage::Landing),
-            &block_path(Stage::Landing),
-            components,
-        )?;
+        let landing = check_landing_at(block(Stage::Landing), &block_path(Stage::Landing))?;
         let dependency_review =
             check_dependencies(block(Stage::Review), &block_path(Stage::Review))?;
         let (review_caps, review_clear) = check_review_at(pipeline, &pipeline_path, block)?;
@@ -583,7 +526,7 @@ impl RepoConfig {
             activity_rules,
             cla,
             tenets,
-            components: parsed_components,
+            components,
             approval,
         })
     }
@@ -786,13 +729,6 @@ fn stage_block<'a>(
     Ok(Some(block))
 }
 
-/// The root's `components` when it is a mapping, else `empty`.
-fn components_or<'a>(root: &'a Value, empty: &'a Map<String, Value>) -> &'a Map<String, Value> {
-    root.get("components")
-        .and_then(Value::as_object)
-        .unwrap_or(empty)
-}
-
 /// `tracker.ingest` of a whole config value, checked on its own: trusting nothing when `tracker`
 /// or `tracker.ingest` is absent.
 pub fn check_ingest(config: &Value) -> Result<Trust, Error> {
@@ -807,10 +743,9 @@ pub fn check_ingest(config: &Value) -> Result<Trust, Error> {
 }
 
 /// `pipeline.plan.approval` of a whole config value, checked on its own, with the keys of
-/// `pipeline.plan` and the root's components when they are a mapping.
+/// `pipeline.plan`.
 pub fn check_plan_approval(config: &Value) -> Result<PlanApproval, Error> {
     let empty = Map::new();
-    let components = components_or(config, &empty);
     let pipeline_path = Path::root().key("pipeline");
     let pipeline = section(config, "pipeline", &pipeline_path)?;
     let plan_path = pipeline_path.key(Stage::Plan.name());
@@ -819,19 +754,17 @@ pub fn check_plan_approval(config: &Value) -> Result<PlanApproval, Error> {
     if plan.is_none() {
         return Err(Error::schema(&approval_path, "is missing"));
     }
-    check_plan_approval_at(plan, &approval_path, components)
+    check_plan_approval_at(plan, &approval_path)
 }
 
-/// `pipeline.landing` of a whole config value, checked on its own, with its block keys and the
-/// root's components when they are a mapping.
+/// `pipeline.landing` of a whole config value, checked on its own, with its block keys.
 pub fn check_landing(config: &Value) -> Result<Landing, Error> {
     let empty = Map::new();
-    let components = components_or(config, &empty);
     let pipeline_path = Path::root().key("pipeline");
     let pipeline = section(config, "pipeline", &pipeline_path)?;
     let landing_path = pipeline_path.key(Stage::Landing.name());
     let landing = stage_block(pipeline, Stage::Landing, &landing_path, &empty)?;
-    check_landing_at(landing, &landing_path, components)
+    check_landing_at(landing, &landing_path)
 }
 
 /// `pipeline.reviewers`, `pipeline.clear` and the review cap of each review stage of a whole
@@ -1200,7 +1133,8 @@ fn kind_entry(
     Ok(Some(string(name, &name_path)?.to_owned()))
 }
 
-/// An ingest block, built into an [`IntakeTrust`]. A missing `match` reads as `any`.
+/// An ingest block, built into an [`IntakeTrust`]. A `match` key is accepted and not read, so a
+/// config that still holds one loads.
 /// `trusted.permission` is allowed only when `permission` is true, and then reads as `write`
 /// when absent; otherwise it is an unknown key, and the result's permission is `write` too.
 fn check_ingest_at(value: &Value, path: &Path, permission: bool) -> Result<IntakeTrust, Error> {
@@ -1242,20 +1176,6 @@ fn check_ingest_at(value: &Value, path: &Path, permission: bool) -> Result<Intak
             };
         }
     }
-    if let Some(value) = map.get("match") {
-        let found = value
-            .as_str()
-            .and_then(|name| TrustMatch::NAMES.iter().find(|(known, _)| *known == name));
-        trust.r#match = match found {
-            Some((_, found)) => *found,
-            None => {
-                return Err(Error::schema(
-                    &path.key("match"),
-                    format!("must be any or all, not {value}"),
-                ));
-            }
-        };
-    }
     Ok(trust)
 }
 
@@ -1265,7 +1185,7 @@ impl IntakeTrust {
         Trust {
             labels: self.labels,
             authors: self.authors,
-            r#match: self.r#match,
+            ..Trust::default()
         }
     }
 }
@@ -1795,15 +1715,11 @@ fn field_map_error(error: &FieldMapError, role: &Path) -> Error {
     Error::schema(&path, error.to_string())
 }
 
-/// The raw `components` map and its parsed entries.
-type CheckedComponents<'a> = (&'a Map<String, Value>, BTreeMap<String, Component>);
-
-/// The components, checked as `validate_config` checks them: the raw map, which the pipeline
-/// checks look names up in, and the parsed entries.
-fn check_components<'a>(
-    value: Option<&'a Value>,
+/// The components, checked as `validate_config` checks them and parsed.
+fn check_components(
+    value: Option<&Value>,
     path: &Path,
-) -> Result<CheckedComponents<'a>, Error> {
+) -> Result<BTreeMap<String, Component>, Error> {
     let components = match value {
         Some(value) => mapping(value, path)?,
         None => return Err(Error::schema(path, "is missing")),
@@ -1823,7 +1739,7 @@ fn check_components<'a>(
         let profile = check_profile(map, &spec_path)?;
         parsed.insert(name.clone(), Component { paths, profile });
     }
-    Ok((components, parsed))
+    Ok(parsed)
 }
 
 /// A component's `system` and `domain`, decoded as [`Profile`].
@@ -1953,52 +1869,16 @@ fn distinct_strings(value: Option<&Value>, path: &Path) -> Result<Vec<String>, E
     Ok(items)
 }
 
-/// `require_human`, absent or null reading as empty, with its components defined.
-fn require_human(
-    value: Option<&Value>,
-    path: &Path,
-    components: &Map<String, Value>,
-) -> Result<RequireHuman, Error> {
-    let map = match value {
-        None | Some(Value::Null) => return Ok(RequireHuman::default()),
-        Some(value) => mapping(value, path)?,
-    };
-    known(map, path, &["components", "paths"])?;
-    let names = optional_string_list(map.get("components"), &path.key("components"))?;
-    let paths = optional_string_list(map.get("paths"), &path.key("paths"))?;
-    if let Some(undefined) = names.iter().find(|name| !components.contains_key(*name)) {
-        return Err(Error::schema(
-            &path.key("components"),
-            format!("names an undefined component: {undefined}"),
-        ));
-    }
-    Ok(RequireHuman {
-        components: names,
-        paths,
-    })
-}
-
 /// `pipeline.plan.approval`, at `path`, from the `plan` block when there is one.
 fn check_plan_approval_at(
     plan: Option<&Map<String, Value>>,
     path: &Path,
-    components: &Map<String, Value>,
 ) -> Result<PlanApproval, Error> {
     let approval = match plan.and_then(|plan| plan.get("approval")) {
         Some(value) => mapping(value, path)?,
         None => return Err(Error::schema(path, "is missing")),
     };
-    known(
-        approval,
-        path,
-        &[
-            "mode",
-            "require_human",
-            "limits",
-            "min_confidence",
-            "limits_by_component",
-        ],
-    )?;
+    known(approval, path, &["mode", "min_confidence"])?;
     let mode = mode(approval.get("mode"), &path.key("mode"))?;
     let min_confidence = match approval.get("min_confidence") {
         None => MIN_CONFIDENCE,
@@ -2009,80 +1889,18 @@ fn check_plan_approval_at(
             Some(100),
         )?,
     };
-    let require_human = require_human(
-        approval.get("require_human"),
-        &path.key("require_human"),
-        components,
-    )?;
-
-    let limits_path = path.key("limits");
-    let limits = match approval.get("limits") {
-        Some(Value::Object(limits)) => limits,
-        _ => return Err(Error::schema(&limits_path, "is missing or not a mapping")),
-    };
-    known(limits, &limits_path, &LIMITS)?;
-    let mut values = [0; 3];
-    for (slot, key) in values.iter_mut().zip(LIMITS) {
-        *slot = match limits.get(key) {
-            Some(value) => bounded(value, &limits_path.key(key), 0, None)?,
-            None => return Err(Error::schema(&limits_path.key(key), "is missing")),
-        };
-    }
-    let [files, lines, new_files] = values;
-    let limits = Limits {
-        files,
-        lines,
-        new_files,
-    };
-
-    let by_path = path.key("limits_by_component");
-    let mut limits_by_component = BTreeMap::new();
-    if let Some(value) = approval.get("limits_by_component") {
-        for (name, overrides) in mapping(value, &by_path)? {
-            let where_ = by_path.key(name);
-            if !components.contains_key(name) {
-                return Err(Error::schema(&where_, "names an undefined component"));
-            }
-            let map = mapping(overrides, &where_)?;
-            known(map, &where_, &LIMITS)?;
-            let get = |key: &str| {
-                map.get(key)
-                    .map(|value| bounded(value, &where_.key(key), 0, None))
-                    .transpose()
-            };
-            let entry = LimitOverrides {
-                files: get("files")?,
-                lines: get("lines")?,
-                new_files: get("new_files")?,
-            };
-            limits_by_component.insert(name.clone(), entry);
-        }
-    }
-
     Ok(PlanApproval {
         mode,
         min_confidence,
-        require_human,
-        limits,
-        limits_by_component,
     })
 }
 
 /// `pipeline.landing`, at `path`, whose keys [`check_pipeline_keys`] has checked.
-fn check_landing_at(
-    landing: Option<&Map<String, Value>>,
-    path: &Path,
-    components: &Map<String, Value>,
-) -> Result<Landing, Error> {
+fn check_landing_at(landing: Option<&Map<String, Value>>, path: &Path) -> Result<Landing, Error> {
     let Some(landing) = landing else {
         return Err(Error::schema(path, "is missing"));
     };
     let mode = mode(landing.get("mode"), &path.key("mode"))?;
-    let require_human = require_human(
-        landing.get("require_human"),
-        &path.key("require_human"),
-        components,
-    )?;
 
     let footprint_path = path.key("footprint");
     let footprint = match landing.get("footprint") {
@@ -2112,10 +1930,6 @@ fn check_landing_at(
             Some(100),
         )?,
     };
-    let waived_floor_rules = distinct_strings(
-        landing.get("waived_floor_rules"),
-        &path.key("waived_floor_rules"),
-    )?;
     let waived_hard_triggers = distinct_strings(
         landing.get("waived_hard_triggers"),
         &path.key("waived_hard_triggers"),
@@ -2124,10 +1938,8 @@ fn check_landing_at(
         distinct_strings(landing.get("protected_paths"), &path.key("protected_paths"))?;
     Ok(Landing {
         mode,
-        require_human,
         lines_factor,
         min_confidence,
-        waived_floor_rules,
         waived_hard_triggers,
         protected_paths,
     })

@@ -14,16 +14,11 @@ use serde_json::Value;
 use crate::exit::Unusable;
 use crate::py::repr_str;
 
-/// The limit names, in the floor's order.
-pub const LIMITS: [&str; 3] = ["files", "lines", "new_files"];
-
 /// The floor's view of the config at the base, for the issue's components.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
     /// `components.<name>.paths` of every component, empty when absent.
     pub paths: BTreeMap<String, Vec<String>>,
-    /// `shared`, empty when absent.
-    pub shared: Vec<String>,
     /// `pipeline.plan.approval.mode`.
     pub mode: Mode,
     /// `pipeline.plan.approval.min_confidence`, 90 when absent.
@@ -31,33 +26,12 @@ pub struct View {
     /// The assess harness and model the config names: `pipeline.assess.agent` over
     /// `pipeline.agent`, as `decision.py`'s `expected_judge` reads them.
     pub expected_judge: ExpectedJudge,
-    /// `require_human.components`.
-    pub rh_components: Vec<String>,
-    /// `require_human.paths`.
-    pub rh_paths: Vec<String>,
-    /// `limits` with, per key, the largest `limits_by_component` override among the components
-    /// applied, in [`LIMITS`] order.
-    pub limits: [u64; 3],
-    /// For each limit an override decides, `limits_by_component.<component>` of the first
-    /// component, in the components' order, that gives the value.
-    pub limit_sources: [Option<String>; 3],
     /// `pipeline.non_production`, the floor's built-in globs when absent.
     pub non_production: Vec<String>,
     /// `pipeline.gates.tests`.
     pub tests: Option<String>,
-    /// `(gate name, word)` for every word of every `pipeline.gates.run` command, and each word
-    /// joined to the directories of the command's earlier `cd`s.
-    pub gate_words: Vec<(String, String)>,
     /// The config's warnings, [`RepoConfig::warnings`].
     pub warnings: Vec<String>,
-}
-
-impl View {
-    /// The limit `key`, one of [`LIMITS`], and the override that decides it, if any.
-    pub fn limit(&self, key: &str) -> (u64, Option<&str>) {
-        let index = LIMITS.iter().position(|k| *k == key).unwrap_or(0);
-        (self.limits[index], self.limit_sources[index].as_deref())
-    }
 }
 
 fn strings(value: Option<&Value>) -> Vec<String> {
@@ -143,7 +117,7 @@ pub fn view(path: &str, bytes: &[u8], components: &[String]) -> Result<View, Unu
 /// same loaded config for `pipeline.landing`, so the config is loaded once.
 pub fn view_of(config: &RepoConfig, components: &[String]) -> Result<View, Unusable> {
     let value = config.value();
-    let (paths, shared) = layout(value);
+    let (paths, _) = layout(value);
     let gates = value
         .get("pipeline")
         .and_then(|pipeline| pipeline.get("gates"));
@@ -151,56 +125,25 @@ pub fn view_of(config: &RepoConfig, components: &[String]) -> Result<View, Unusa
         .and_then(|gates| gates.get("tests"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let mut gate_words = Vec::new();
     if let Some(Value::Array(run)) = gates.and_then(|gates| gates.get("run")) {
         for (index, gate) in run.iter().enumerate() {
             let command = gate.get("command").and_then(Value::as_str).unwrap_or("");
-            let name = gate
-                .get("name")
-                .and_then(Value::as_str)
-                .map_or_else(|| format!("pipeline.gates.run[{index}]"), str::to_owned);
-            let words = shlex_split(command).map_err(|error| {
+            shlex_split(command).map_err(|error| {
                 Unusable::new(format!(
                     "config: pipeline.gates.run[{index}].command: does not split: {error}"
                 ))
             })?;
-            gate_words.extend(command_words(&words).into_iter().map(|w| (name.clone(), w)));
         }
     }
     check_names(components, &paths)?;
     let approval = config.plan_approval();
-    let flat = [
-        approval.limits.files,
-        approval.limits.lines,
-        approval.limits.new_files,
-    ];
-    // Per key, the largest override among the components; the first component wins a tie.
-    let mut chosen: [Option<(u64, &str)>; 3] = [None; 3];
-    for name in components {
-        let Some(o) = approval.limits_by_component.get(name) else {
-            continue;
-        };
-        for (slot, value) in chosen.iter_mut().zip([o.files, o.lines, o.new_files]) {
-            if let Some(value) = value
-                && slot.is_none_or(|(best, _)| value > best)
-            {
-                *slot = Some((value, name.as_str()));
-            }
-        }
-    }
     Ok(View {
         paths,
-        shared,
         mode: approval.mode,
         min_confidence: approval.min_confidence,
         expected_judge: expected_judge(value),
-        rh_components: approval.require_human.components.clone(),
-        rh_paths: approval.require_human.paths.clone(),
-        limits: [0, 1, 2].map(|i| chosen[i].map_or(flat[i], |(value, _)| value)),
-        limit_sources: chosen.map(|c| c.map(|(_, name)| format!("limits_by_component.{name}"))),
         non_production: config.non_production().to_vec(),
         tests,
-        gate_words,
         warnings: config.warnings(),
     })
 }
@@ -232,7 +175,7 @@ fn check_names(
     Ok(())
 }
 
-/// The words `validate_config` derives from one command's split `words`: each word without its
+/// The words that can name a file in one command's split `words`: each word without its
 /// leading `./`s, and, after a `cd ARG`, also joined to the directories of every earlier `cd`.
 pub fn command_words(words: &[String]) -> Vec<String> {
     let mut out = Vec::new();

@@ -1,6 +1,6 @@
 {
   "layers": {
-    "floor": { "status": "usable", "problems": [], "path": ".mintswarm/job/outputs/landing-floor.json", "sha256": null, "verdict": "hit", "rules": [{ "rule": "require-human-paths", "result": "hit", "reasons": ["a changed path under .claude/skills/**"] }], "not_evaluated": [], "evidence": [] },
+    "floor": { "status": "usable", "problems": [], "path": ".mintswarm/job/outputs/landing-floor.json", "sha256": null, "verdict": "hit", "rules": [{ "rule": "size", "result": "hit", "reasons": ["web/public/logo.png is binary or otherwise unmeasurable"] }], "not_evaluated": [], "evidence": [] },
     "judgement": { "status": "usable", "problems": [], "stage": "landing", "path": ".mintswarm/job/outputs/landing.md", "sha256": null, "confidence": 86, "band": "likely-safe", "hard_triggers": [], "doubts": [], "reasons": [] }
   }
 }

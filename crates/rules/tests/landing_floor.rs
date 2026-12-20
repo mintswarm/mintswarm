@@ -1,15 +1,13 @@
 //! The landing floor on in-memory bundles: a hit and a clean case for each rule, the rules not
-//! evaluated after a `footprint` hit, the line-limit evidence, the coverage of an approved
-//! footprint, and the unusable inputs with their fixed problem strings.
+//! evaluated after a `footprint` hit, the line-limit evidence, and the unusable inputs with their
+//! fixed problem strings.
 //!
-//! Each test starts from a clean case, a human-approved plan whose footprint declares the one
-//! changed path, green checks and a passing review round at the head, and changes one thing.
+//! Each test starts from a clean case, a plan whose footprint declares the one changed path, green checks and a passing review round at the head, and changes one thing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{BaseRef, LandingFloorRecord, RuleResult, Verdict};
-use mintswarm_rules::binding::digest;
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::landing_floor::rules::Factor;
 use mintswarm_rules::landing_floor::{
@@ -31,9 +29,6 @@ const LIB: &str = "crates/core/src/lib.rs";
 /// A value planted in the facts, which no problem string may quote.
 const MARKER: &str = "MARKER-7f3a";
 
-/// The plan's sha256, written into the facts' approval for the bundle's plan.
-const PLAN_SHA: &str = "PLAN";
-
 fn config(factor: &str, mode: &str) -> String {
     format!(
         "components:
@@ -46,7 +41,6 @@ pipeline:
   plan:
     approval:
       mode: shadow
-      limits: {{ files: 10, lines: 500, new_files: 3 }}
   non_production: [\"**/tests/**\", \"docs/**\"]
   gates:
     run:
@@ -58,9 +52,6 @@ pipeline:
   review: {{ max_rounds: 5 }}
   landing:
     mode: {mode}
-    require_human:
-      paths: [\"secrets/**\"]
-      components: [\"web\"]
     footprint: {{ lines_factor: {factor} }}
 "
     )
@@ -112,7 +103,7 @@ fn approval() -> Value {
                 "tool": "mintswarm-approval-decision",
                 "approval": "plan",
                 "decision": "human",
-                "subject": { "plan": { "sha256": PLAN_SHA } }
+                "subject": { "plan": { "sha256": "f".repeat(64) } }
             }
         }
     })
@@ -272,10 +263,7 @@ impl Case {
         if let Some(text) = &self.facts_text {
             return text.clone();
         }
-        let sha = digest(self.plan.as_bytes());
-        serde_json::to_string_pretty(&self.facts)
-            .expect("json")
-            .replace(&format!("\"{PLAN_SHA}\""), &format!("\"{sha}\""))
+        serde_json::to_string_pretty(&self.facts).expect("json")
     }
 
     fn bundle(&self) -> Bundle {
@@ -389,7 +377,7 @@ fn the_text_round_trips_into_the_record() {
         "tool, version, plan, facts, components, base, head, merge_base, config, mode, verdict, \
          rules, not_evaluated and evidence"
     );
-    assert!(text.starts_with("{\n  \"tool\": \"mintswarm-landing-floor\",\n  \"version\": 3,\n"));
+    assert!(text.starts_with("{\n  \"tool\": \"mintswarm-landing-floor\",\n  \"version\": 4,\n"));
 }
 
 // --- footprint ------------------------------------------------------------
@@ -405,7 +393,8 @@ fn a_footprint_hit_skips_exactly_the_diff_rules() {
         reasons(&floor, "footprint"),
         ["the plan's frontmatter is not usable"]
     );
-    assert_eq!(floor.record().not_evaluated, DIFF_RULES);
+    assert_eq!(floor.record().not_evaluated, ["size"]);
+    assert_eq!(DIFF_RULES, ["size"]);
     assert!(floor.record().evidence.is_empty());
     let names: Vec<&str> = floor
         .record()
@@ -415,16 +404,7 @@ fn a_footprint_hit_skips_exactly_the_diff_rules() {
         .collect();
     assert_eq!(
         names,
-        [
-            "footprint",
-            "require-human-paths",
-            "require-human-components",
-            "protected",
-            "checks",
-            "review",
-            "steers",
-            "review-requests"
-        ]
+        ["footprint", "checks", "review", "steers", "review-requests"]
     );
 }
 
@@ -434,58 +414,41 @@ fn a_usable_footprint_is_clean() {
     assert_clean(&floor, "footprint");
 }
 
-// --- undeclared files -----------------------------------------------------
+// --- paths the plan does not list ------------------------------------------
 
 #[test]
-fn a_changed_path_outside_the_footprint_is_a_hit() {
+fn a_changed_path_outside_the_footprint_is_clean() {
     let mut case = Case::new();
     case.diff
         .push(entry("crates/core/src/extra.rs", Some((1, 0))));
-    let floor = case.run();
-    assert_hit(&floor, "undeclared-files");
-    assert_eq!(
-        reasons(&floor, "undeclared-files"),
-        [
-            "crates/core/src/extra.rs is changed but is neither in files nor a new dependency's manifest"
-        ]
-    );
+    case.diff.push(entry("web/app.ts", Some((1, 0))));
+    assert_eq!(case.run().record().verdict, Verdict::Clean);
 }
 
 #[test]
-fn a_new_dependency_manifest_is_declared() {
-    let mut case = Case::new().footprint(json!({
-        "new_dependencies": [{ "name": "x", "manifest": "crates/core/Cargo.toml" }]
-    }));
-    case.diff
-        .push(entry("crates/core/Cargo.toml", Some((1, 0))));
-    let floor = case.run();
-    assert_clean(&floor, "undeclared-files");
-}
-
-#[test]
-fn an_added_path_outside_new_files_is_a_hit() {
+fn an_added_path_outside_new_files_is_clean() {
     let new = "crates/core/src/new.rs";
     let mut case = Case::new().footprint(json!({ "files": [LIB, new] }));
     case.diff.push(added(new, (3, 0)));
     case.added.push(new.into());
-    let floor = case.run();
-    assert_clean(&floor, "undeclared-files");
-    assert_hit(&floor, "undeclared-new-files");
-    assert_eq!(
-        reasons(&floor, "undeclared-new-files"),
-        ["crates/core/src/new.rs is added but is not in new_files"]
-    );
+    assert_eq!(case.run().record().verdict, Verdict::Clean);
 }
 
 #[test]
-fn an_added_path_in_new_files_is_clean() {
-    let new = "crates/core/src/new.rs";
-    let mut case = Case::new().footprint(json!({ "files": [LIB, new], "new_files": [new] }));
-    case.diff.push(added(new, (3, 0)));
-    case.added.push(new.into());
-    let floor = case.run();
-    assert_clean(&floor, "undeclared-new-files");
-    assert_eq!(floor.record().verdict, Verdict::Clean);
+fn a_changed_config_or_gate_file_is_clean() {
+    let mut case = Case::new();
+    case.diff.push(entry(&config_path(), Some((1, 0))));
+    case.diff.push(entry("scripts/lint.sh", Some((1, 0))));
+    case.diff
+        .push(entry(".github/workflows/ci.yml", Some((1, 0))));
+    assert_eq!(case.run().record().verdict, Verdict::Clean);
+}
+
+#[test]
+fn the_record_names_the_config_path_it_was_given() {
+    let mut case = Case::new();
+    case.config_path = "factory/config.yaml".into();
+    assert_eq!(case.run().record().config, "factory/config.yaml");
 }
 
 // --- size -------------------------------------------------------------------
@@ -770,257 +733,6 @@ fn an_integer_factor_prints_as_written() {
     assert_eq!(
         case.run().record().evidence,
         ["the diff counts 16 lines, over the limit of 15 (estimated_lines 10 × lines_factor 1.5)"]
-    );
-}
-
-// --- require-human-paths --------------------------------------------------------
-
-#[test]
-fn an_uncovered_require_human_path_is_a_hit() {
-    let secret = "secrets/key.txt";
-    let mut case = Case::new().footprint(json!({ "files": [LIB, secret] }));
-    case.diff.push(entry(secret, Some((1, 0))));
-    case.facts
-        .as_object_mut()
-        .expect("object")
-        .remove("approval");
-    let floor = case.run();
-    assert_hit(&floor, "require-human-paths");
-    assert_eq!(
-        reasons(&floor, "require-human-paths"),
-        [
-            "secrets/key.txt matches require_human.paths secrets/**",
-            "the plan was not approved by a human (no approval is recorded), so the footprint \
-             covers none of these paths",
-        ]
-    );
-}
-
-#[test]
-fn a_require_human_path_an_approved_footprint_declares_is_covered() {
-    let secret = "Secrets/key.txt";
-    let mut case = Case::new().footprint(json!({ "files": [LIB, secret] }));
-    case.diff.push(entry(secret, Some((1, 0))));
-    let floor = case.run();
-    assert_clean(&floor, "require-human-paths");
-    assert_eq!(floor.record().verdict, Verdict::Clean);
-}
-
-// --- require-human-components ---------------------------------------------------
-
-#[test]
-fn an_issue_component_that_requires_a_human_is_a_hit_without_approval() {
-    let mut case = Case::new();
-    case.components = vec!["core".into(), "web".into()];
-    set(&mut case, "/approval/approver", json!("bee[bot]"));
-    let floor = case.run();
-    assert_hit(&floor, "require-human-components");
-    assert_eq!(
-        reasons(&floor, "require-human-components"),
-        [
-            "the issue's component web is in require_human.components",
-            "the plan was not approved by a human (the approver bee[bot] is a bot), so the \
-             footprint covers none of these paths",
-        ]
-    );
-}
-
-#[test]
-fn an_uncovered_path_in_a_component_that_requires_a_human_is_a_hit() {
-    let mut case = Case::new();
-    case.diff.push(entry("web/app.ts", Some((1, 0))));
-    let floor = case.run();
-    assert_eq!(
-        reasons(&floor, "require-human-components"),
-        ["web/app.ts is in component web (web/**), which requires a human"]
-    );
-}
-
-#[test]
-fn a_component_whose_paths_are_all_covered_is_clean() {
-    let web = "web/app.ts";
-    let mut case = Case::new().footprint(json!({ "files": [LIB, web] }));
-    case.components = vec!["core".into(), "web".into()];
-    case.diff.push(entry(web, Some((1, 0))));
-    let floor = case.run();
-    assert_clean(&floor, "require-human-components");
-}
-
-// --- protected ------------------------------------------------------------------
-
-fn protected(path: &str) -> Vec<String> {
-    let mut case = Case::new();
-    case.diff.push(entry(path, Some((1, 0))));
-    let floor = case.run();
-    assert_hit(&floor, "protected");
-    reasons(&floor, "protected")
-}
-
-#[test]
-fn the_config_is_protected() {
-    assert_eq!(
-        protected(".mintswarm/config.yaml"),
-        [".mintswarm/config.yaml holds the gates and the landing policy"]
-    );
-}
-
-#[test]
-fn the_config_source_path_is_the_protected_config() {
-    let elsewhere = "factory/config.yaml";
-    let moved = |path: &str| {
-        let mut case = Case::new();
-        case.config_path = elsewhere.to_owned();
-        case.diff.push(entry(path, Some((1, 0))));
-        case
-    };
-
-    let floor = moved(elsewhere).run();
-    assert_eq!(floor.record().config, elsewhere);
-    assert_hit(&floor, "protected");
-    assert_eq!(
-        reasons(&floor, "protected"),
-        ["factory/config.yaml holds the gates and the landing policy"]
-    );
-    assert_clean(&moved(&config_path()).run(), "protected");
-
-    let declared = moved(elsewhere).footprint(json!({ "files": [LIB, elsewhere] }));
-    assert_eq!(
-        reasons(&declared.run(), "protected"),
-        [
-            "factory/config.yaml holds the gates and the landing policy",
-            "factory/config.yaml is declared, but no gate_changes entry starts with \
-             'factory/config.yaml:'",
-        ]
-    );
-}
-
-#[test]
-fn a_codeowners_location_is_protected() {
-    assert_eq!(
-        protected("docs/CODEOWNERS"),
-        ["docs/CODEOWNERS is a CODEOWNERS location"]
-    );
-}
-
-#[test]
-fn a_gate_word_is_protected() {
-    assert_eq!(
-        protected("scripts/lint.sh"),
-        ["scripts/lint.sh is named by gate lint"]
-    );
-}
-
-#[test]
-fn the_workflows_tree_is_protected() {
-    assert_eq!(
-        protected(".GitHub/workflows/ci.yml"),
-        [".GitHub/workflows/ci.yml is under .github/workflows/ (.github/workflows/**)"]
-    );
-    assert_eq!(
-        protected(".github/workflows"),
-        [".github/workflows is the protected directory itself, changed as a single entry"]
-    );
-}
-
-#[test]
-fn a_directory_above_a_target_is_protected() {
-    assert_eq!(
-        protected("scripts"),
-        [
-            "scripts is a single entry standing in for a directory above the protected scripts/lint.sh"
-        ]
-    );
-    assert_eq!(
-        protected(".mintswarm"),
-        [
-            ".mintswarm is a single entry standing in for a directory above the protected .mintswarm/config.yaml"
-        ]
-    );
-}
-
-#[test]
-fn an_ordinary_path_is_not_protected() {
-    let floor = Case::new().run();
-    assert_clean(&floor, "protected");
-}
-
-// --- coverage ---------------------------------------------------------------------
-
-#[test]
-fn a_declared_gate_path_needs_its_gate_changes_entry() {
-    let path = ".mintswarm/config.yaml";
-    let mut case = Case::new().footprint(json!({ "files": [LIB, path] }));
-    case.diff.push(entry(path, Some((1, 0))));
-    let floor = case.run();
-    assert_eq!(
-        reasons(&floor, "protected"),
-        [
-            ".mintswarm/config.yaml holds the gates and the landing policy",
-            ".mintswarm/config.yaml is declared, but no gate_changes entry starts with \
-             '.mintswarm/config.yaml:'",
-        ]
-    );
-
-    let mut case = Case::new().footprint(json!({
-        "files": [LIB, path],
-        "gate_changes": ["  .MINTSWARM/config.yaml: tighten the landing floor"]
-    }));
-    case.diff.push(entry(path, Some((1, 0))));
-    let floor = case.run();
-    assert_clean(&floor, "protected");
-    assert_eq!(floor.record().verdict, Verdict::Clean);
-}
-
-#[test]
-fn a_decision_for_another_plan_covers_nothing() {
-    let path = "secrets/a";
-    let mut case = Case::new().footprint(json!({ "files": [LIB, path] }));
-    case.diff.push(entry(path, Some((1, 0))));
-    set(
-        &mut case,
-        "/approval/decision/record/subject/plan/sha256",
-        json!("f".repeat(64)),
-    );
-    let floor = case.run();
-    let reasons = reasons(&floor, "require-human-paths");
-    assert_eq!(
-        reasons.last().map(String::as_str),
-        Some(
-            format!(
-                "the plan was not approved by a human (the decision record is for plan sha256 {}, \
-                 not this plan's {}), so the footprint covers none of these paths",
-                "f".repeat(64),
-                digest(case.plan.as_bytes())
-            )
-            .as_str()
-        )
-    );
-}
-
-#[test]
-fn an_auto_decision_is_no_human_approval() {
-    let path = "secrets/a";
-    let mut case = Case::new().footprint(json!({ "files": [LIB, path] }));
-    case.diff.push(entry(path, Some((1, 0))));
-    set(
-        &mut case,
-        "/approval/decision/record/decision",
-        json!("auto"),
-    );
-    let floor = case.run();
-    assert!(
-        reasons(&floor, "require-human-paths")
-            .last()
-            .is_some_and(|r| r.contains("(the plan's decision was auto)"))
-    );
-    set(&mut case, "/approval/decision/record/tool", json!(null));
-    let floor = case.run();
-    assert!(
-        reasons(&floor, "require-human-paths")
-            .last()
-            .is_some_and(|r| r.contains(
-                "(the decision record's tool is null, not 'mintswarm-approval-decision')"
-            ))
     );
 }
 

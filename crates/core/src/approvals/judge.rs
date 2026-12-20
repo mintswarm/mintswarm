@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use mintswarm_config::{
-    AWAITING_APPROVAL, Action, ActionTable, NONE, PLAN_APPROVED, People, Stage, Trust,
+    AWAITING_APPROVAL, Action, ActionTable, NONE, PLAN_APPROVED, People, Stage,
 };
 use mintswarm_domain::field::{FieldChange, options_after};
 use mintswarm_domain::tracker::{Comment, Issue, Login, RepoRole, is_bot};
@@ -58,6 +58,7 @@ use mintswarm_rules::command::{
 use mintswarm_rules::render::decision::{self, Marker, Ruling};
 
 use super::trigger::Sender;
+use crate::tracker::UNTRUSTED_ISSUE;
 
 /// Who approves the issue, as the caller read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,8 +102,8 @@ pub struct Facts<'a> {
     pub issue: &'a Issue,
     /// All its comments, in any order.
     pub comments: &'a [Comment],
-    /// `tracker.ingest`, for check 2.
-    pub trust: &'a Trust,
+    /// Whether the issue passes intake trust, for check 2.
+    pub trusted: bool,
     /// The owner and role, for checks 3 and 4.
     pub approver: Approver<'a>,
     /// The `msw-state` value, `none` when unset.
@@ -230,7 +231,7 @@ impl Refusal {
     pub fn reason(&self) -> String {
         match self {
             Self::Bot => "the sender is a bot".to_owned(),
-            Self::Untrusted => "the issue is not trusted".to_owned(),
+            Self::Untrusted => UNTRUSTED_ISSUE.to_owned(),
             Self::NotTrustedWith(action) => format!(
                 "`tracker.actions.{}` does not trust the issue's owner",
                 action.as_str()
@@ -691,7 +692,7 @@ fn person_checks(
         return Ok(Err(Refusal::Bot));
     }
     // Check 2.
-    if !facts.trust.trusts(facts.issue) {
+    if !facts.trusted {
         return Ok(Err(Refusal::Untrusted));
     }
     // Checks 3 and 4: the action's row, then the owner rule.

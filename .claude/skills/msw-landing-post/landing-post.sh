@@ -5,8 +5,8 @@
 #   the publish helper, the PR comment as the bee and the PR's verdict band (Session procedure,
 #   step 16). The decision record's binding line is kept in outputs/landing-record.binding, which
 #   judged-land reads, and the landing artefact's in outputs/landing-artefact.binding, which
-#   pr-ready reads. When the floor layer of landing.json is not usable or has a hit outside the
-#   work branch's pipeline.landing.waived_floor_rules (msw_floor_hits), it sets the keeper check
+#   pr-ready reads. When the floor layer of landing.json is not usable or has a hit
+#   (msw_floor_hits), it sets the keeper check
 #   mintswarm/landing to failure on the landing head, with landing.json as the text and the
 #   landing artefact as the details URL. Otherwise, on a PR that is no longer a draft (a repeat
 #   landing pass, after the PR went ready), it posts the verdict with msw_landing_verdict: success

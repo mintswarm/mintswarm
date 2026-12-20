@@ -61,9 +61,6 @@ pipeline:
   plan:
     approval:
       mode: shadow
-      require_human:
-        paths: ["widgets/secret/**"]
-      limits: { files: 3, lines: 100, new_files: 2 }
   plan-review: { max_rounds: 3 }
   design-review: { max_rounds: 3 }
   decomposition-review: { max_rounds: 3 }
@@ -132,7 +129,7 @@ def analysis_text() -> str:
     return "# Analysis: a second widget\n\n## What is asked\n\nA second widget.\n\n## Questions\n\n"
 
 
-def plan_text(files: list, new_files: list, lines: int) -> str:
+def plan_text(files: list, new_files: list, lines: int, external_steps: list = ()) -> str:
     """A plan whose frontmatter holds its footprint, as one JSON line, which YAML reads as written, and its size."""
     footprint = {
         "files": files,
@@ -140,7 +137,7 @@ def plan_text(files: list, new_files: list, lines: int) -> str:
         "estimated_lines": lines,
         "production_lines": lines,
         "new_dependencies": [],
-        "external_steps": [],
+        "external_steps": list(external_steps),
         "gate_changes": [],
         "overridden_assumptions": [],
     }
@@ -185,6 +182,9 @@ SCREEN_TEXT = (
     + "\n"
 )
 CLEAN_PLAN = plan_text(["widgets/b.rs", "widgets/mod.rs"], ["widgets/b.rs"], 40)
+LARGE_FILES = [".mintswarm/config.yaml", *(f"widgets/w{n}.rs" for n in range(29))]
+LARGE_PLAN = plan_text(LARGE_FILES, LARGE_FILES[-5:], 4000)
+STEP_PLAN = plan_text(LARGE_FILES, LARGE_FILES[-5:], 4000, ["The maintainer flips a setting."])
 ALL_DOCUMENTS = {"plan": PLAN, "issue_document": ISSUE, "analysis": ANALYSIS, "screen": SCREEN}
 ALL_FILES = {
     PLAN: CLEAN_PLAN,
@@ -207,19 +207,19 @@ def changed(files: dict, **replace) -> dict:
 CASES = [
     ("clean", "head", ["widgets"], ALL_DOCUMENTS, ALL_FILES, []),
     (
-        "limits hit",
+        "large plan on the config clean",
         "head",
         ["widgets"],
         ALL_DOCUMENTS,
-        changed(ALL_FILES, **{PLAN: plan_text([f"widgets/{n}.rs" for n in "bcde"], ["widgets/b.rs"], 400)}),
+        changed(ALL_FILES, **{PLAN: LARGE_PLAN}),
         [],
     ),
     (
-        "require_human path hit",
+        "external step hit",
         "head",
         ["widgets"],
         ALL_DOCUMENTS,
-        changed(ALL_FILES, **{PLAN: plan_text(["widgets/secret/key.rs"], [], 5)}),
+        changed(ALL_FILES, **{PLAN: STEP_PLAN}),
         [],
     ),
     (

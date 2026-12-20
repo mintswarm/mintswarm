@@ -884,23 +884,17 @@ print(best or "")' "$rounds" "$head")" || k=""
     rm -rf "$tmp"
 }
 
-# msw_floor_hits JOB: the landing floor of JOB's outputs/landing.json against the work branch's
-# pipeline.landing.waived_floor_rules: `unusable` when the floor layer is not usable, else the
-# name of each hit rule that is not waived, one a line; nothing for a clean or waived floor.
+# msw_floor_hits JOB: the landing floor of JOB's outputs/landing.json: `unusable` when the floor
+# layer is not usable, else the name of each hit rule, one a line; nothing for a clean floor.
 msw_floor_hits() {
-    local waived=""
-    msw_setup
-    waived="$(git -C "$MSW_ROOT" show "origin/$MSW_WORK_BRANCH:.mintswarm/config.yaml" 2>/dev/null |
-        yq '.pipeline.landing.waived_floor_rules // [] | .[]' 2>/dev/null)" || waived=""
     python3 -I -c 'import json, sys
 layer = json.load(open(sys.argv[1]))["layers"]["floor"]
-waived = set(sys.argv[2].split())
 if layer.get("status") != "usable":
     print("unusable")
 else:
     for rule in layer.get("rules") or []:
-        if rule.get("result") == "hit" and rule.get("rule") not in waived:
-            print(rule.get("rule"))' "$1/outputs/landing.json" "$waived"
+        if rule.get("result") == "hit":
+            print(rule.get("rule"))' "$1/outputs/landing.json"
 }
 
 # msw_pr_draft PR: `true` when PR is a draft and `false` when it is not, from `gh pr view`.
@@ -913,7 +907,7 @@ msw_pr_draft() {
 # outputs/landing-record.binding) passes, the auto-approval band, and to action_required otherwise,
 # when the PR goes to the maintainer; with the landing artefact of outputs/landing-artefact.binding
 # as the details URL and landing.json as the text. It posts nothing, printing why, without the
-# record binding or landing-head, or after an unwaived or unusable floor (msw_floor_hits), which
+# record binding or landing-head, or after a hit or unusable floor (msw_floor_hits), which
 # landing-post.sh posts as failure. The dry run refuses a draft, so callers run it on a ready PR.
 # Returns 0 whether or not the post went through.
 msw_landing_verdict() {
@@ -925,7 +919,7 @@ msw_landing_verdict() {
         return 0
     fi
     if [ -n "$(msw_floor_hits "$job" || echo unusable)" ]; then
-        echo "no landing verdict check: the landing floor has an unwaived hit, which landing-post posted"
+        echo "no landing verdict check: the landing floor has a hit, which landing-post posted"
         return 0
     fi
     head="$(cat "$job/landing-head")"

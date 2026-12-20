@@ -2438,10 +2438,11 @@ terms:
     definition: >-
       One of the commits that every job of a work item reads at: a base per code repository, the
       definitions commit and the settings commit. The item's entry job takes them all together
-      and stores with them one row per file or document it read at them and the sha256 of the
-      program compiled from them.
+      and stores with them one row per file or document it read at them, the permission grants
+      excepted, the sha256 of the program compiled from them and the sha256 of the permission
+      policy built from them.
     kind: "project"
-    see: ["work item", "factory definitions", "factory settings"]
+    see: ["work item", "factory definitions", "factory settings", "permission policy"]
     not: ["memory pin"]
     refs: ["docs/architecture/projects.md#pins"]
     symbols: ["ItemPins", "PgPins"]
@@ -2759,3 +2760,69 @@ terms:
       it while the attempt lives.
     kind: "project"
     refs: ["crates/runner/src/exec/tools.rs"]
+
+  - term: "pipeline agent"
+    aliases: ["pack agent"]
+    definition: >-
+      A named entry of the pipeline definitions that agent actions run: its harness, model,
+      effort, ordered fragments, injected knowledge and agent capabilities, shared by every
+      action that names it.
+    kind: "project"
+    see: ["agent capability", "fragment", "stage"]
+    refs: ["docs/architecture/pipelines.md#documents-and-names"]
+
+  - term: "current revision"
+    definition: >-
+      A revision of a pipeline's run that no later pass of its frame has made stale. A pass
+      makes stale every output produced at or below the call site that its backward transfer
+      went back to.
+    kind: "project"
+    see: ["frame", "pass", "forward reference"]
+    refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
+
+  - term: "forward reference"
+    definition: >-
+      A reference in a pipeline definition to the output of a call that runs before its reader
+      in the same pass. It reads only a valid, current revision.
+    kind: "project"
+    see: ["current revision", "pass"]
+    not: ["backward reference"]
+    refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
+
+  - term: "backward reference"
+    definition: >-
+      A reference in a pipeline definition to the output of a call that does not run before its
+      reader in the same pass, as the feedback of an earlier pass. It reads the latest valid
+      revision, whatever its pass; one in a rewind chain also reads an invalidated one.
+    kind: "project"
+    see: ["pass", "frame"]
+    not: ["forward reference"]
+    refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
+
+  - term: "inline finding"
+    definition: >-
+      A finding posted as a review comment at its line of the pull request, or on its file when
+      the line is outside the diff. Its first line, written by code, names the finding's id and
+      round, and the runner and the keeper read them from it to settle the thread.
+    kind: "project"
+    see: ["finding", "review round", "settled thread"]
+    refs: ["crates/domain/src/review_threads.rs"]
+
+  - term: "answer limit"
+    definition: >-
+      The longest the control plane waits for the database's answer to one statement, commit or
+      rollback of a locked transaction or a lock-free read; past it the call fails and the
+      connection is closed. The control plane keeps it itself, so it holds when the server has
+      gone silent.
+    kind: "project"
+    see: ["locked transaction", "lock-free read", "unanswered commit"]
+    refs: ["docs/architecture/job-queue.md#the-postgres-store"]
+
+  - term: "unanswered commit"
+    definition: >-
+      A commit the control plane sent and got no answer to, because the answer limit ran out or
+      the connection broke. It may have happened, so its caller neither reports it as rolled
+      back nor assumes that it succeeded.
+    kind: "project"
+    see: ["locked transaction", "answer limit"]
+    refs: ["docs/architecture/job-queue.md#the-postgres-store"]

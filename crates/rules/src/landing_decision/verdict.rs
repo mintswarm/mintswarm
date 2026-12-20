@@ -37,7 +37,7 @@ const FLOOR_KEYS: [&str; 14] = [
     "evidence",
 ];
 const FLOOR_TOOL: &str = "mintswarm-landing-floor";
-const FLOOR_VERSION: i64 = 3;
+const FLOOR_VERSION: i64 = 4;
 const FACTS_TOOL: &str = "mintswarm-landing-facts";
 const FACTS_VERSION: i64 = 3;
 /// The kickoff records the facts' approval may bind, in `decision.py`'s order.

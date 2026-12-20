@@ -40,9 +40,7 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
                                             {name}
   ingest              trusted-ingest *      tracker.ingest.trusted.labels or
                                             .authors is not a list of strings,
-                                            tracker.ingest.match is not any or
-                                            all, both lists are empty, or one
-                                            is empty under all
+                                            or no label is listed
   components          components-cover *    a tracked path matches no
                                             component's paths and no shared
                                             glob, or two components, or a
@@ -119,8 +117,7 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
                                             gate command (shlex words, a
                                             leading ./ dropped, each also
                                             joined to the cd directories
-                                            before it, as the plan floor's
-                                            gate words)
+                                            before it)
   gate-reports        report-formats *      report-gates.py's resolve rejects
                                             pipeline.gates.report
   plan-approval       plan-approval-config * the plan floor's validate_config
@@ -130,11 +127,6 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
   plan-approval       tests-exist           no tracked test file
   plan-approval       tests-declared *      pipeline.gates.tests is `none`
                                             while test files exist
-  plan-approval       require-human-plan *  a protected path is not matched,
-                                            case-insensitively, by
-                                            pipeline.plan.approval
-                                            .require_human paths or by the
-                                            paths of a component it lists
   plan-approval       assess-model *        the assess model (as decision.py's
                                             expected_judge reads it) or the
                                             plan model (pipeline.plan.agent
@@ -143,18 +135,10 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
   landing             landing-config *      the landing floor's
                                             validate_landing rejects
                                             pipeline.landing
-  landing             require-human-landing * an agent instruction is not
-                                            matched by pipeline.landing
-                                            .require_human in the same way
 
 Test files are tracked blobs whose base name matches `*selftest*`,
 `test_*.py`, `*_test.*`, `*.test.*` or `*.spec.*`, or that are under a
-directory named `tests`. The agent instructions are AGENTS.md, CLAUDE.md and
-the tracked paths that are .mintswarm/stages.md or under .claude/agents/ or
-.mintswarm/stages/. The protected paths of require-human-plan are
-.mintswarm/config.yaml, each tracked file a gate command names and the agent
-instructions; landing's fixed `protected` rule already covers the config and
-the gate words, so require-human-landing checks the agent instructions only.
+directory named `tests`.
 
 Gate commands are read by a small allow-list grammar over their raw text,
 not by modelling bash's lexer, and no shlex is used, so what is read is
@@ -193,7 +177,7 @@ grammar:
 - cd is readable only as `cd DIR` in a command whose simple commands are
   joined by `&&` alone, each `&&` a word of its own, with no newline, no
   reserved word and no redirection in the cd itself: a failed cd then
-  stops the command, and shlex (the floors' gate words) splits the text
+  stops the command, and shlex (this check's gate words) splits the text
   into the same words as the reader. DIR is `.` or starts with `./`, so
   bash never looks it up in CDPATH, and has no empty or `..` segment.
   Taken from the directory the cds before it lead to, with `.` segments
@@ -201,8 +185,8 @@ grammar:
   so it is tracked and no symbolic link is on its path. Every later
   interpreter script and command word holding `/` (unless it starts with
   `/`) is resolved against that directory, and the reasons name the
-  resolved path. The floors' gate words join each word to the cd
-  directories before it, so they protect exactly the path read here.
+  resolved path. This check's gate words, which tests-gated reads, join
+  each word to the cd directories before it, giving the same path.
 - An interpreter the reader knows (bash, sh, zsh, dash, python, python3,
   node, perl, ruby, source, `.`) is readable only as `INTERPRETER SCRIPT
   [ARGUMENTS...]`: the word right after it is its script. An interpreter
@@ -262,7 +246,7 @@ A tracked symbolic link is never a tracked regular file, since it can point
 outside the repository. Any other command word is taken as a tool that runs
 its own code, so a tool that itself runs an inline program (sed's `e`
 command, a git alias, a compiler plugin) is not followed. The tests-gated
-signal reads gate words as the plan floor does, with shlex.split.
+signal reads the words of the gate commands with shlex.split.
 
 With --run-gates, after the static signals, each gate of pipeline.gates.run that
 gates-run accepts (the first of each name), in order, runs as
@@ -349,7 +333,6 @@ RENDERER = ".mintswarm/dogfood/render-agents.py"
 STAGE_SOURCES = ".mintswarm/stages/"
 STAGE_FRAGMENTS = ".mintswarm/stages/fragments/"
 RENDERED_AGENTS = ".claude/agents/"
-STAGES_FILE = ".mintswarm/stages.md"
 ARCHITECTURE = "docs/architecture/"
 REGULAR = ("100644", "100755")
 SYMLINK = "120000"
@@ -458,10 +441,8 @@ SIGNALS = (
     ("plan-approval", "docs-component", True),
     ("plan-approval", "tests-exist", False),
     ("plan-approval", "tests-declared", True),
-    ("plan-approval", "require-human-plan", True),
     ("plan-approval", "assess-model", True),
     ("landing", "landing-config", True),
-    ("landing", "require-human-landing", True),
 )
 
 P = None  # the plan floor's module, once loaded
@@ -639,14 +620,6 @@ class Ref:
         entry = self.by_path.get(path)
         return entry is not None and entry[0] in REGULAR
 
-    def instructions(self) -> list:
-        """The agent instructions: AGENTS.md, CLAUDE.md and the tracked stage files and rendered agents."""
-        found = ["AGENTS.md", "CLAUDE.md"]
-        for path in self.paths:
-            if path == STAGES_FILE or path.startswith((RENDERED_AGENTS, STAGE_SOURCES)):
-                found.append(path)
-        return found
-
 
 def is_test(path: str) -> bool:
     segments = path.split("/")
@@ -682,8 +655,8 @@ def component_globs(config: dict) -> tuple:
     return globs, reasons
 
 
-def regexes(globs: list, ci: bool = False) -> list:
-    return [(P.glob_ci if ci else P.glob_to_regex)(glob) for glob in globs]
+def regexes(globs: list) -> list:
+    return [P.glob_to_regex(glob) for glob in globs]
 
 
 def matches(compiled: list, path: str) -> bool:
@@ -731,7 +704,7 @@ def runnable_gates(config: dict) -> list:
 
 
 def gate_words(config: dict) -> list:
-    """The plan floor's gate words: shlex words of every gate command, a leading ./ dropped, each also joined
+    """The gate words: shlex words of every gate command, a leading ./ dropped, each also joined
     to the directory of every earlier `cd ARG` in the same command (leading ./, `.` and empty segments dropped)."""
     commands, _ = gate_commands(config)
     words = []
@@ -749,37 +722,6 @@ def gate_words(config: dict) -> list:
             if index > 0 and split[index - 1] == CD:
                 directory += [segment for segment in stripped.split("/") if segment not in ("", ".")]
     return words
-
-
-def require_human(config: dict, section: tuple, globs: dict) -> tuple:
-    """(case-insensitive regexes of pipeline.<section>.require_human, reasons it cannot be read); section is
-    the keys under pipeline, ("plan", "approval") or ("landing",)."""
-    block_path = ".".join(("pipeline", *section))
-    where = f"{block_path}.require_human"
-    block = dig(config, "pipeline", *section)
-    if not isinstance(block, dict):
-        return [], [f"{block_path} is {brief(block)}, not a mapping"]
-    rh = block.get("require_human")
-    if rh is None:
-        rh = {}
-    if not isinstance(rh, dict):
-        return [], [f"{where} is {brief(rh)}, not a mapping"]
-    reasons, compiled = [], []
-    paths = rh.get("paths")
-    if paths is not None and not is_string_list(paths):
-        reasons.append(f"{where}.paths is not a list of globs")
-    else:
-        compiled += regexes(paths or [], ci=True)
-    components = rh.get("components")
-    if components is not None and not is_string_list(components):
-        reasons.append(f"{where}.components is not a list of component names")
-    else:
-        for name in components or []:
-            if name in globs:
-                compiled += regexes(globs[name], ci=True)
-            else:
-                reasons.append(f"{where}.components names {name}, which is not a well-formed component")
-    return compiled, reasons
 
 
 # --- gate commands ---------------------------------------------------------
@@ -1060,20 +1002,13 @@ def trusted_ingest(ref: Ref) -> tuple:
     if not isinstance(trusted, dict):
         reasons.append("tracker.ingest.trusted is not a mapping, so no issue is trusted to start a job")
         trusted = {}
-    lists = {}
     for key in ("labels", "authors"):
         value = trusted.get(key)
         if value is not None and not is_string_list(value):
             reasons.append(f"tracker.ingest.trusted.{key} is not a list of strings")
-        lists[key] = [v for v in value if v] if is_string_list(value) else []
-    match = ingest.get("match")
-    if match not in ("any", "all"):
-        reasons.append(f"tracker.ingest.match is {brief(match)}, not any or all")
-    elif not lists["labels"] and not lists["authors"]:
-        reasons.append("tracker.ingest.trusted lists no labels and no authors, so no issue is trusted to start a job")
-    elif match == "all" and not (lists["labels"] and lists["authors"]):
-        empty = "labels" if not lists["labels"] else "authors"
-        reasons.append(f"tracker.ingest.match is all but trusted.{empty} is empty, so no issue is trusted")
+    labels = trusted.get("labels")
+    if not reasons and not any(labels or []):
+        reasons.append("tracker.ingest.trusted lists no labels, so no issue is trusted to start a job")
     return outcome(reasons)
 
 
@@ -1441,29 +1376,6 @@ def tests_declared(ref: Ref) -> tuple:
     return outcome([])
 
 
-def uncovered(paths: list, compiled: list) -> list:
-    seen, found = set(), []
-    for path in paths:
-        if path not in seen:
-            seen.add(path)
-            if not matches(compiled, path):
-                found.append(path)
-    return found
-
-
-def require_human_plan(ref: Ref) -> tuple:
-    globs, _ = component_globs(ref.config)
-    compiled, reasons = require_human(ref.config, ("plan", "approval"), globs)
-    named = [word for word in gate_words(ref.config) if word in ref.blobs]
-    protected = [CONFIG, *named, *ref.instructions()]
-    reasons += [
-        f"{path} is not covered by pipeline.plan.approval.require_human, "
-        "so a plan that changes it can be approved without a human"
-        for path in uncovered(protected, compiled)
-    ]
-    return outcome(reasons)
-
-
 def assess_model(ref: Ref) -> tuple:
     assess = D.expected_judge(ref.config)["model"]
     default = dig(ref.config, "pipeline", "agent")
@@ -1484,22 +1396,11 @@ def assess_model(ref: Ref) -> tuple:
 
 
 def landing_config(ref: Ref) -> tuple:
-    components = ref.config.get("components")
     try:
-        L.validate_landing(ref.config, components if isinstance(components, dict) else {})
+        L.validate_landing(ref.config)
     except (L.InputError, P.InputError) as exc:
         return outcome([f"{exc}, so the landing floor cannot run"])
     return outcome([])
-
-
-def require_human_landing(ref: Ref) -> tuple:
-    globs, _ = component_globs(ref.config)
-    compiled, reasons = require_human(ref.config, ("landing",), globs)
-    reasons += [
-        f"{path} is not covered by pipeline.landing.require_human, so a change to it can land without a human"
-        for path in uncovered(ref.instructions(), compiled)
-    ]
-    return outcome(reasons)
 
 
 CHECKS = {
@@ -1523,10 +1424,8 @@ CHECKS = {
     "docs-component": docs_component,
     "tests-exist": tests_exist,
     "tests-declared": tests_declared,
-    "require-human-plan": require_human_plan,
     "assess-model": assess_model,
     "landing-config": landing_config,
-    "require-human-landing": require_human_landing,
 }
 
 

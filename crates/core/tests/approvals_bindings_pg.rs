@@ -12,7 +12,7 @@ use std::time::Duration;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
     AWAITING_APPROVAL, Action, ActionTable, ActionTrust, PLAN_APPROVED, People, REQUIRED_OPTIONS,
-    StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    StateOption, StateSettings, StatusMode, Trust,
 };
 use mintswarm_core::approvals::evaluate::evaluate;
 use mintswarm_core::approvals::trigger::ApprovalCause;
@@ -96,8 +96,8 @@ fn settings() -> Settings {
         peer_logins: Vec::new(),
         trust: Trust {
             labels: vec!["mintswarm".to_owned()],
-            authors: Vec::new(),
-            r#match: TrustMatch::Any,
+            authors: vec![Login(fixture::APPROVER.to_owned())],
+            ..Trust::default()
         },
         state: StateSettings {
             source: field_source(),

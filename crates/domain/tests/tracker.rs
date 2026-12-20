@@ -3,9 +3,10 @@
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Artifacts, Assignee, Assignments, CodeOwners, Collaborators, CommentEdits, Comments,
-    Dependency, Direction, Fields, Issue, IssueType, Issues, KindSource, Kinds, LinkKind, Links,
-    Login, Merges, PullLinks, Reactions, Reviews, Statuses, Tracker, TrackerBase, is_bot,
-    is_keeper_app, skips_keeper_check,
+    Dependency, Direction, Fields, Issue, IssueType, Issues, KindSource, Kinds, LabelChange,
+    LabelSetter, LabelSetters, LinkKind, Links, Login, Merges, PullLinks, Reactions, Reviews,
+    SetBy, Statuses, Tracker, TrackerBase, deciding_change, is_bot, is_keeper_app,
+    skips_keeper_check,
 };
 
 // Checked at compile time: any type with every capability is a `Tracker`, and a `Tracker` has
@@ -382,4 +383,90 @@ fn skips_keeper_check_only_for_unrequired_keeper_runs() {
     // With no keeper Apps nothing is skipped.
     assert!(!skips_keeper_check(app, "mintswarm/review", &[], &required));
     assert!(!skips_keeper_check(app, "mintswarm/review", &[], &[]));
+}
+
+fn setter(login: &str) -> LabelSetter {
+    LabelSetter {
+        login: Login(login.to_owned()),
+        bot: is_bot(login, None),
+    }
+}
+
+fn change(label: Option<&str>, added: bool, actor: Option<&str>) -> LabelChange {
+    LabelChange {
+        label: label.map(str::to_owned),
+        added,
+        actor: actor.map(setter),
+    }
+}
+
+#[test]
+fn a_labels_setter_is_the_actor_of_its_newest_change() {
+    let ours = Some("mintswarm");
+    let set = |actor| change(ours, true, Some(actor));
+    let removed = change(ours, false, Some("zmij"));
+    let other = change(Some("other"), true, Some("outsider"));
+    let unnamed = change(None, true, Some("outsider"));
+    let zmij = SetBy::Known(setter("zmij"));
+    // Each row's changes are newest first.
+    for (case, changes, expected) in [
+        ("set", vec![set("zmij")], zmij.clone()),
+        (
+            "set by another",
+            vec![set("outsider")],
+            SetBy::Known(setter("outsider")),
+        ),
+        (
+            "set by a bot",
+            vec![set("bee[bot]")],
+            SetBy::Known(LabelSetter {
+                login: Login("bee[bot]".to_owned()),
+                bot: true,
+            }),
+        ),
+        (
+            "removed and set again",
+            vec![set("zmij"), removed.clone(), set("outsider")],
+            zmij.clone(),
+        ),
+        ("removed last", vec![removed, set("zmij")], SetBy::Unknown),
+        ("no event", Vec::new(), SetBy::Unknown),
+        ("another label's", vec![other.clone()], SetBy::Unknown),
+        (
+            "no actor",
+            vec![change(ours, true, None), set("zmij")],
+            SetBy::Unknown,
+        ),
+        (
+            "an unnamed label newer",
+            vec![unnamed.clone(), set("zmij")],
+            SetBy::Unknown,
+        ),
+        (
+            "an unnamed label older",
+            vec![other, set("zmij"), unnamed],
+            zmij.clone(),
+        ),
+        (
+            "another case",
+            vec![change(Some("MintSwarm"), true, Some("zmij"))],
+            zmij,
+        ),
+    ] {
+        let found = SetBy::of(deciding_change("mintswarm", &changes));
+        assert_eq!(found, expected, "{case}");
+    }
+}
+
+#[test]
+fn two_reads_of_an_issues_setters_merge_label_by_label() {
+    let mut setters = LabelSetters::default();
+    setters.insert("One", SetBy::Known(setter("zmij")));
+    let mut other = LabelSetters::default();
+    other.insert("one", SetBy::Unknown);
+    other.insert("two", SetBy::Unknown);
+    setters.merge(other);
+    assert_eq!(setters.get("one"), Some(&SetBy::Known(setter("zmij"))));
+    assert_eq!(setters.get("TWO"), Some(&SetBy::Unknown));
+    assert_eq!(setters.get("three"), None);
 }

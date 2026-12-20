@@ -127,7 +127,16 @@ where
         Err(error) => return stop("failed", format!("pull request read: {error}"), true),
     };
     let state = settings.state.field_ref();
-    let mut read = match merge::read(tracker, pull, Some(linked), &state, work_branch).await {
+    let mut read = match merge::read(
+        tracker,
+        pull,
+        Some(linked),
+        &state,
+        &settings.trust,
+        work_branch,
+    )
+    .await
+    {
         Ok(read) => read,
         Err(error) => return failed(&pr, &error),
     };
@@ -146,7 +155,6 @@ where
         repo: &settings.repository,
         base: work_branch,
         required_ci,
-        ingest: &settings.trust,
         approve_pr: settings.actions.get(Action::ApprovePr),
         merge: settings.actions.get(Action::Merge),
     };
@@ -161,6 +169,7 @@ where
         facts: read.facts(config, &same_shape),
         keeper: &settings.bot,
         state: &state,
+        trust: &settings.trust,
         base_rev: &read.base_rev,
         retry_delay,
         bees,

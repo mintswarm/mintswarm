@@ -1,8 +1,8 @@
 //! The helpers the tracker tools share: the token from [`TOKEN_VAR`], the `OWNER/NAME` split,
 //! the runtime of one tool run and the reads a tracker tool needs, whether it writes or only
 //! reads, and the keeper's and the bee's logins from their App configs. [`super::artefact`],
-//! [`super::pr`], [`super::field`], [`super::glossary`], [`super::ancestor_decisions`] and
-//! [`super::corpus`] use them.
+//! [`super::pr`], [`super::field`], [`super::glossary`], [`super::ancestor_decisions`],
+//! [`super::intake_trust`] and [`super::corpus`] use them.
 
 use std::path::{Path, PathBuf};
 
@@ -61,8 +61,8 @@ pub(crate) fn reads(api_base: &str, owner: &str, name: &str) -> Result<GitHubRea
 }
 
 /// The `role`'s bot login, `<slug>[bot]`, from its App config at `$variable` when set and
-/// non-empty, else at `under_home` of `$HOME`; [`super::ancestor_decisions`] and `tool corpus
-/// sync` read the keeper's and the bee's this way.
+/// non-empty, else at `under_home` of `$HOME`; [`super::ancestor_decisions`], `tool corpus
+/// sync` and [`super::intake_trust`] read the keeper's and the bee's this way.
 pub(crate) fn app_login(
     env: Env<'_>,
     role: &str,

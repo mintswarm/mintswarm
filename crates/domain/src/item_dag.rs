@@ -9,7 +9,7 @@
 //! [`diff`] compares a row with a fresh read of its issue, an [`Observed`], and gives the
 //! [`NodeChange`]: the row write, the replacement of the row's outgoing edges, and the
 //! [`ReplanCause`]s for the row itself. [`admissible`] is the admission predicate: the trust
-//! answer the caller got from `Trust::trusts_owner`, and a work kind.
+//! answer the caller got from `Trust::eligible`, and a work kind.
 //!
 //! [`node_type`] gives a full row's raw issue type and its [`NodeKind`] from a read of its issue
 //! under `tracker.kinds`, both for the same row write. [`is_work`] tells the rows that are work
@@ -251,7 +251,7 @@ pub struct ObservedIssue {
     pub labels: Vec<String>,
     /// Who filed it, with the owner the caller resolved under D5.
     pub provenance: ItemProvenance,
-    /// The caller's `Trust::trusts_owner` answer over the labels and the owner.
+    /// The caller's `Trust::eligible` answer over the labels and who set them.
     pub trusted: bool,
     /// The issues that block it, as the read lists them.
     pub blockers: Vec<Dependency>,

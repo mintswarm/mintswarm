@@ -21,11 +21,9 @@ and a human message on stderr; 2 with `refused: usage`. Any input it cannot read
 message.
 
 The policy is the maintainer's standing judged-80 policy: threshold 80, the hard triggers
-`credentials`, `not-revertible` and `weakens-safeguard` each waived on a safe verdict, and the floor
-rules on paths, components and size waived: `require-human-paths`, `require-human-components`,
-`component-scope`, `no-component`, `limit-files`, `limit-lines`, `limit-new-files` and
-`gate-changes`. An `external-steps` hit is never waived.
-For plans, a `blocking-questions` hit counts as answered when a Q&A record holds the exact text
+`credentials`, `not-revertible` and `weakens-safeguard` each waived on a safe verdict, and every
+plan floor hit refuses, `external-steps` among them, but for `blocking-questions`:
+a `blocking-questions` hit counts as answered when a Q&A record holds the exact text
 of every `must_decide` and `recommended` question the hit's reasons name, the full text taken from
 the analysis or the plan (its result record, else its frontmatter), never the floor's cut reason.
 A protected path or a waived trigger the judge lists needs a safe verdict in the judge's `safety_verdicts`: a `safe` entry names it and no
@@ -109,16 +107,6 @@ CODES = (
 # those of `pipeline.landing.waived_hard_triggers` in `.mintswarm/config.yaml`.
 THRESHOLD = 80
 WAIVED_TRIGGERS = ("credentials", "not-revertible", "weakens-safeguard")
-WAIVED_FLOOR_RULES = (
-    "require-human-paths",
-    "require-human-components",
-    "component-scope",
-    "no-component",
-    "limit-files",
-    "limit-lines",
-    "limit-new-files",
-    "gate-changes",
-)
 # The plan floor rules that still count for a plan in experimental folders only.
 EXEMPT_FLOOR_RULES = ("footprint", "external-steps", "blocking-questions")
 PLAN_TOOL = "mintswarm-approval-decision"
@@ -521,10 +509,8 @@ def plan(args: dict) -> str:
     check_related(args["--plan"], "plan")
     exempt = exempt_plan(args["--plan"], experimental_folders(args))
     for hit in floor_hits(rec["layers"]["floor"], exempt):
-        if hit in WAIVED_FLOOR_RULES:
-            continue
         if hit != "blocking-questions":
-            refuse("floor-hit", f"plan floor hit outside the waived rules: {hit}")
+            refuse("floor-hit", f"plan floor hit: {hit}")
         questions = plan_questions(rec["layers"]["floor"], {"analysis": args["--analysis"], "plan": args["--plan"]})
         records = qa_records(comments(args["--qa"]), args["--keeper"], args["--bee"], args["--cutover"])
         open_ = [q for q in questions if not any(flat(q) in flat(body) for body in records)]

@@ -1,17 +1,15 @@
-//! `tracker.ingest` loads into a [`Trust`], and [`Trust::trusts_owner`] combines the trusted
-//! labels and owner as `match` says; [`Trust::trusts`] gives the same answer with the author as
-//! the owner. `tracker.actions` loads into an [`ActionTable`] with a row for
-//! every [`Action`], and the loader refuses a table that is not one. [`IntakeTrust::trusts_owner`]
-//! adds the permission rule, and gives [`Trust::trusts_owner`]'s answer with that rule off.
+//! `tracker.ingest` loads into a [`Trust`], and [`Trust::eligible`] judges an issue by who set
+//! its trusted label. `tracker.actions` loads into an [`ActionTable`] with a row for every
+//! [`Action`], and the loader refuses a table that is not one. [`IntakeTrust::eligible`] adds the
+//! permission rule.
 
 #![cfg(test)]
 
 use mintswarm_config::{
-    Action, ActionTable, ActionTrust, IntakeTrust, People, Trust, TrustMatch, TrustPermission,
+    Action, ActionTable, ActionTrust, Eligibility, IntakeTrust, People, Trust, TrustPermission,
     load_repo_config,
 };
-use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::tracker::{Issue, Login, RepoRole};
+use mintswarm_domain::tracker::{LabelSetter, LabelSetters, Login, RepoRole, SetBy, is_bot};
 use serde_json::{Value, json};
 
 const REPO_JSON: &str = include_str!("conformance/repo-config.json");
@@ -39,49 +37,16 @@ fn trust_of(text: &str) -> Trust {
         .clone()
 }
 
-fn issue(labels: &[&str], author: &str) -> Issue {
-    Issue {
-        number: IssueNumber(1),
-        title: "An issue".to_owned(),
-        body: String::new(),
-        state: "open".to_owned(),
-        labels: labels.iter().map(|label| (*label).to_owned()).collect(),
-        issue_type: None,
-        type_name: None,
-        author: Login(author.to_owned()),
-        author_is_bot: false,
-        url: "https://example.invalid/issues/1".to_owned(),
-        state_reason: None,
-        sub_issues: 0,
-        blocked_by: 0,
-        assignees: Vec::new(),
-        updated_at: None,
-        closed_at: None,
-    }
-}
-
-fn trust(r#match: TrustMatch) -> Trust {
+fn trust() -> Trust {
     Trust {
         labels: vec!["mintswarm".to_owned()],
         authors: vec![Login("zmij".to_owned())],
-        r#match,
+        ..Trust::default()
     }
 }
 
 #[test]
 fn ingest_loads_into_trust() {
-    assert_eq!(trust_of(REPO_JSON), trust(TrustMatch::Any));
-
-    let all = variant(|c| {
-        ingest(c).insert("match".to_owned(), json!("all"));
-    });
-    assert_eq!(trust_of(&all), trust(TrustMatch::All));
-
-    let no_match = variant(|c| {
-        ingest(c).remove("match");
-    });
-    assert_eq!(trust_of(&no_match), trust(TrustMatch::Any));
-
     let no_ingest = variant(|c| {
         c.pointer_mut("/tracker")
             .and_then(Value::as_object_mut)
@@ -94,85 +59,23 @@ fn ingest_loads_into_trust() {
         Trust {
             labels: Vec::new(),
             authors: Vec::new(),
-            r#match: TrustMatch::Any,
+            own: Vec::new(),
         }
     );
 }
 
 #[test]
-fn match_other_than_any_or_all_is_rejected() {
-    for value in [
-        json!("some"),
-        json!("ANY"),
-        json!(true),
-        json!(1),
-        Value::Null,
-    ] {
-        let text = variant(|c| {
+fn a_match_key_is_accepted_and_not_read() {
+    let without = variant(|c| {
+        ingest(c).remove("match");
+    });
+    assert_eq!(trust_of(&without), trust());
+    for value in [json!("any"), json!("all"), json!("some"), Value::Null] {
+        let with = variant(|c| {
             ingest(c).insert("match".to_owned(), value.clone());
         });
-        let error = load_repo_config(&text).expect_err("the config is rejected");
-        assert_eq!(error.path(), "tracker.ingest.match", "match: {value}");
+        assert_eq!(trust_of(&with), trust(), "match: {value}");
     }
-}
-
-/// `trust`'s answer for `issue`, after checking that [`Trust::trusts`] gives the same answer
-/// as [`Trust::trusts_owner`] with the issue's author as its owner.
-fn trusts(trust: &Trust, issue: &Issue) -> bool {
-    let answer = trust.trusts(issue);
-    assert_eq!(
-        answer,
-        trust.trusts_owner(&issue.labels, Some(&issue.author)),
-        "trusts and trusts_owner agree for {:?} by {:?}",
-        issue.labels,
-        issue.author
-    );
-    answer
-}
-
-#[test]
-fn any_accepts_label_or_author() {
-    let trust = trust(TrustMatch::Any);
-    assert!(trusts(&trust, &issue(&["mintswarm"], "someone")));
-    assert!(trusts(&trust, &issue(&[], "zmij")));
-    assert!(!trusts(&trust, &issue(&["other"], "someone")));
-    assert!(trusts(&trust, &issue(&["Mintswarm"], "someone")));
-    assert!(trusts(&trust, &issue(&[], "ZMIJ")));
-    assert!(!trusts(&Trust::default(), &issue(&["mintswarm"], "zmij")));
-}
-
-#[test]
-fn all_requires_both() {
-    let trust = trust(TrustMatch::All);
-    assert!(trusts(&trust, &issue(&["other", "mintswarm"], "zmij")));
-    assert!(!trusts(&trust, &issue(&["mintswarm"], "someone")));
-    assert!(!trusts(&trust, &issue(&[], "zmij")));
-    assert!(!trusts(&trust, &issue(&["other"], "someone")));
-
-    let no_authors = Trust {
-        authors: Vec::new(),
-        ..trust.clone()
-    };
-    assert!(!trusts(&no_authors, &issue(&["mintswarm"], "zmij")));
-    let no_labels = Trust {
-        labels: Vec::new(),
-        ..trust
-    };
-    assert!(!trusts(&no_labels, &issue(&["mintswarm"], "zmij")));
-}
-
-#[test]
-fn trusts_owner_without_owner() {
-    let labels =
-        |names: &[&str]| -> Vec<String> { names.iter().map(|name| (*name).to_owned()).collect() };
-    let any = trust(TrustMatch::Any);
-    assert!(any.trusts_owner(&labels(&["mintswarm"]), None));
-    assert!(!any.trusts_owner(&labels(&["other"]), None));
-    assert!(!any.trusts_owner(&[], None));
-
-    let all = trust(TrustMatch::All);
-    assert!(!all.trusts_owner(&labels(&["mintswarm"]), None));
-    assert!(!all.trusts_owner(&[], None));
 }
 
 const TRACKER: &str = "/tracker";
@@ -533,168 +436,155 @@ fn logins(names: &[&str]) -> Vec<Login> {
     names.iter().map(|name| Login((*name).to_owned())).collect()
 }
 
-/// One row of the intake trust table.
-struct Row {
-    authors: &'static [&'static str],
-    permission: TrustPermission,
-    owner: Option<&'static str>,
-    role: Option<RepoRole>,
-    labels: &'static [&'static str],
-    r#match: TrustMatch,
-    trusted: bool,
+/// Who set each label of an issue: a login, `None` for an unknown setter.
+fn set_by(setters: &[(&str, Option<&str>)]) -> LabelSetters {
+    let mut read = LabelSetters::default();
+    for &(label, login) in setters {
+        let set_by = login.map_or(SetBy::Unknown, |login| {
+            SetBy::Known(LabelSetter {
+                login: Login(login.to_owned()),
+                bot: is_bot(login, None),
+            })
+        });
+        read.insert(label, set_by);
+    }
+    read
 }
 
-fn check(row: &Row) {
-    let trust = IntakeTrust {
-        labels: strings(&["mintswarm"]),
-        permission: row.permission,
-        authors: logins(row.authors),
-        r#match: row.r#match,
+#[test]
+fn an_issue_is_eligible_by_who_set_its_trusted_label() {
+    use Eligibility::{Trusted, Unread, Untrusted};
+
+    let trust = Trust {
+        labels: strings(&["mintswarm", "factory"]),
+        authors: logins(&["zmij"]),
+        ..Trust::default()
+    }
+    .with_own(logins(&["mintswarm-dev-bee[bot]"]));
+    let both = &["mintswarm", "factory"][..];
+    for (case, labels, setters, expected) in [
+        (
+            "a listed person",
+            &["mintswarm"][..],
+            &[("mintswarm", Some("zmij"))][..],
+            Trusted,
+        ),
+        (
+            "in another case",
+            &["MintSwarm"],
+            &[("mintswarm", Some("ZMIJ"))],
+            Trusted,
+        ),
+        (
+            "an unlisted one",
+            &["mintswarm"],
+            &[("mintswarm", Some("ann"))],
+            Untrusted,
+        ),
+        (
+            "an own App",
+            &["mintswarm"],
+            &[("mintswarm", Some("mintswarm-dev-bee[bot]"))],
+            Trusted,
+        ),
+        (
+            "a person named like an App's slug",
+            &["mintswarm"],
+            &[("mintswarm", Some("mintswarm-dev-bee"))],
+            Untrusted,
+        ),
+        (
+            "an unknown setter",
+            &["mintswarm"],
+            &[("mintswarm", None)],
+            Untrusted,
+        ),
+        ("a setter not read", &["mintswarm"], &[], Unread),
+        ("no label", &[], &[], Untrusted),
+        (
+            "no trusted label",
+            &["other"],
+            &[("other", Some("zmij"))],
+            Untrusted,
+        ),
+        (
+            "a trusted label that is gone",
+            &["other"],
+            &[("mintswarm", Some("zmij"))],
+            Untrusted,
+        ),
+        (
+            "two, one set well",
+            both,
+            &[("mintswarm", Some("ann")), ("factory", Some("zmij"))],
+            Trusted,
+        ),
+        (
+            "two, one not read",
+            both,
+            &[("mintswarm", Some("ann"))],
+            Unread,
+        ),
+        (
+            "two, one not read beside a good one",
+            both,
+            &[("factory", Some("zmij"))],
+            Trusted,
+        ),
+    ] {
+        let answer = trust.eligible(&strings(labels), &set_by(setters));
+        assert_eq!(answer, expected, "{case}");
+    }
+
+    assert_eq!(trust.carried(&strings(&["other", "Factory"])), ["Factory"]);
+    let set = set_by(&[("mintswarm", Some("zmij"))]);
+    let labels = strings(&["mintswarm"]);
+    let no_labels = Trust {
+        labels: Vec::new(),
+        ..trust.clone()
     };
-    let owner = row.owner.map(|owner| Login(owner.to_owned()));
-    assert_eq!(
-        trust.trusts_owner(&strings(row.labels), owner.as_ref(), row.role),
-        row.trusted,
-        "authors {:?}, permission {:?}, owner {:?} ({:?}), labels {:?}, match {:?}",
-        row.authors,
-        row.permission,
-        row.owner,
-        row.role,
-        row.labels,
-        row.r#match
-    );
+    let no_authors = Trust {
+        authors: Vec::new(),
+        ..trust
+    };
+    for trust in [no_labels, no_authors, Trust::default()] {
+        assert_eq!(trust.eligible(&labels, &set), Untrusted, "{trust:?}");
+    }
 }
 
 #[test]
-fn intake_trust_rule_table() {
-    let mut rows = Vec::new();
-    // Authors empty: the permission rule decides the author half, `none` trusting no one.
-    for permission in PERMISSIONS {
-        for role in OWNER_ROLES {
-            rows.push(Row {
-                authors: &[],
-                permission,
-                owner: Some("someone"),
-                role,
-                labels: &[],
-                r#match: TrustMatch::Any,
-                trusted: at_or_above(role, permission),
-            });
+fn the_permission_rule_judges_the_setter_when_no_author_is_listed() {
+    let labels = strings(&["mintswarm"]);
+    let own = logins(&["mintswarm-dev-bee[bot]"]);
+    let verdict = |trusted| {
+        if trusted {
+            Eligibility::Trusted
+        } else {
+            Eligibility::Untrusted
         }
-    }
-    // Authors listed: the list decides alone, whatever the owner's permission and the rule.
+    };
     for permission in PERMISSIONS {
         for role in OWNER_ROLES {
-            for (owner, trusted) in [("zmij", true), ("ZMIJ", true), ("someone", false)] {
-                rows.push(Row {
-                    authors: &["zmij"],
+            let eligible = |authors: &[&str], setter: Option<&str>| {
+                IntakeTrust {
+                    labels: labels.clone(),
                     permission,
-                    owner: Some(owner),
-                    role,
-                    labels: &[],
-                    r#match: TrustMatch::Any,
-                    trusted,
-                });
-            }
-        }
-    }
-    // No owner: never a trusted author.
-    for permission in PERMISSIONS {
-        for authors in [&[][..], &["zmij"][..]] {
-            rows.push(Row {
-                authors,
-                permission,
-                owner: None,
-                role: Some(RepoRole::Admin),
-                labels: &[],
-                r#match: TrustMatch::Any,
-                trusted: false,
-            });
-        }
-    }
-    // Labels and `match`, as before.
-    let writer = Some(RepoRole::Write);
-    let reader = Some(RepoRole::Read);
-    for (labels, role, r#match, trusted) in [
-        (&["mintswarm"][..], reader, TrustMatch::Any, true),
-        (&["Mintswarm"][..], reader, TrustMatch::Any, true),
-        (&["other"][..], reader, TrustMatch::Any, false),
-        (&["other"][..], writer, TrustMatch::Any, true),
-        (&["mintswarm"][..], writer, TrustMatch::All, true),
-        (&["mintswarm"][..], reader, TrustMatch::All, false),
-        (&["other"][..], writer, TrustMatch::All, false),
-        (&[][..], writer, TrustMatch::All, false),
-    ] {
-        rows.push(Row {
-            authors: &[],
-            permission: TrustPermission::Write,
-            owner: Some("someone"),
-            role,
-            labels,
-            r#match,
-            trusted,
-        });
-    }
-    // `none` leaves only the label half: `any` needs the label, `all` trusts nothing.
-    for (labels, r#match, trusted) in [
-        (&["mintswarm"][..], TrustMatch::Any, true),
-        (&["other"][..], TrustMatch::Any, false),
-        (&["mintswarm"][..], TrustMatch::All, false),
-    ] {
-        rows.push(Row {
-            authors: &[],
-            permission: TrustPermission::Off,
-            owner: Some("someone"),
-            role: Some(RepoRole::Admin),
-            labels,
-            r#match,
-            trusted,
-        });
-    }
-    for row in &rows {
-        check(row);
-    }
-    assert!(!IntakeTrust::default().trusts_owner(
-        &strings(&["mintswarm"]),
-        Some(&Login("zmij".to_owned())),
-        Some(RepoRole::Admin)
-    ));
-}
-
-#[test]
-fn legacy_trust_is_the_rule_with_permission_off() {
-    let label_sets: [&[&str]; 4] = [&[], &["mintswarm"], &["MINTSWARM", "other"], &["other"]];
-    let owners = [None, Some("zmij"), Some("Zmij"), Some("someone")];
-    for authors in [&[][..], &["zmij"][..], &["zmij", "other"][..]] {
-        for labels in [&[][..], &["mintswarm"][..]] {
-            for r#match in [TrustMatch::Any, TrustMatch::All] {
-                let legacy = Trust {
-                    labels: strings(labels),
                     authors: logins(authors),
-                    r#match,
-                };
-                let rule = IntakeTrust {
-                    labels: strings(labels),
-                    permission: TrustPermission::Off,
-                    authors: logins(authors),
-                    r#match,
-                };
-                for issue_labels in label_sets {
-                    for owner in owners {
-                        let owner = owner.map(|owner| Login(owner.to_owned()));
-                        let expected = legacy.trusts_owner(&strings(issue_labels), owner.as_ref());
-                        for role in OWNER_ROLES {
-                            assert_eq!(
-                                rule.trusts_owner(&strings(issue_labels), owner.as_ref(), role),
-                                expected,
-                                "authors {authors:?}, labels {labels:?}, {:?}, issue \
-                                 {issue_labels:?} by {owner:?} ({role:?})",
-                                r#match
-                            );
-                        }
-                    }
                 }
-            }
+                .eligible(&own, &labels, &set_by(&[("mintswarm", setter)]), |_| role)
+            };
+            let case = format!("{permission:?}, {role:?}");
+            assert_eq!(
+                eligible(&[], Some("ann")),
+                verdict(at_or_above(role, permission)),
+                "{case}"
+            );
+            // A list decides alone.
+            assert_eq!(eligible(&["zmij"], Some("ann")), verdict(false), "{case}");
+            assert_eq!(eligible(&["zmij"], Some("Zmij")), verdict(true), "{case}");
+            let bee = Some("mintswarm-dev-bee[bot]");
+            assert_eq!(eligible(&["zmij"], bee), verdict(true), "{case}");
+            assert_eq!(eligible(&[], None), verdict(false), "{case}");
         }
     }
 }

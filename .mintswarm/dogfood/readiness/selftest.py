@@ -22,7 +22,7 @@ byte, and gates that call only python3 and shell builtins.
 Checks:
 
 - ready: every signal passes, the exit is 0, the verdict's keys, `tool`,
-  `version`, `ref`, `config` and `verdict`, the 23 signal identifiers and
+  `version`, `ref`, `config` and `verdict`, the 22 signal identifiers and
   their features in contract order, and the printed lines, which hold no
   temporary path;
 - one mutation per signal and more (an overlap next to an uncovered file,
@@ -44,8 +44,8 @@ Checks:
   expected to fail too): exit 1
   with exactly the expected set of failing signals, each named on its line
   with its feature and the expected reason text; variants that must stay
-  ready (docs/CODEOWNERS, a symlinked CLAUDE.md, partial per-component
-  plan limits with non_production globs, a gate with redirections
+  ready (docs/CODEOWNERS, a symlinked CLAUDE.md, a partial config
+  with non_production globs, a gate with redirections
   and arguments after the script, a ref without render-agents.py, whose
   agents-drift passes as not applicable, the allowed builtins and source,
   the repository's own two gate commands, and a ref
@@ -147,10 +147,8 @@ SIGNALS = [
     ("plan-approval", "docs-component"),
     ("plan-approval", "tests-exist"),
     ("plan-approval", "tests-declared"),
-    ("plan-approval", "require-human-plan"),
     ("plan-approval", "assess-model"),
     ("landing", "landing-config"),
-    ("landing", "require-human-landing"),
 ]
 FEATURE = dict((name, feature) for feature, name in SIGNALS)
 FILE_SIGNALS = {
@@ -249,7 +247,7 @@ def ready_config() -> dict:
                 "implementation": {"issue_type": "Task"},
             },
             "components": {"source": "labels", "label": "component:{name}"},
-            "ingest": {"trusted": {"labels": ["mintswarm"], "authors": ["owner"]}, "match": "any"},
+            "ingest": {"trusted": {"labels": ["mintswarm"], "authors": ["owner"]}},
         },
         "components": {
             "agents": {
@@ -267,11 +265,6 @@ def ready_config() -> dict:
             "plan": {
                 "approval": {
                     "mode": "shadow",
-                    "require_human": {
-                        "components": ["agents"],
-                        "paths": [CONFIG, "tests/**", "AGENTS.md", "CLAUDE.md"],
-                    },
-                    "limits": {"files": 10, "lines": 300, "new_files": 3},
                 },
             },
             "assess": {"agent": {"model": "sonnet"}},
@@ -286,7 +279,6 @@ def ready_config() -> dict:
             },
             "landing": {
                 "mode": "human",
-                "require_human": {"paths": [".mintswarm/**", ".claude/**", "AGENTS.md", "CLAUDE.md"]},
                 "footprint": {"lines_factor": 1.5},
             },
             "plan-review": {"max_rounds": 3},
@@ -566,11 +558,10 @@ def m_gate(command, name="unit"):
 
 
 def m_web(*paths):
-    """Track each path, with web/** in component code and in pipeline.plan.approval.require_human."""
+    """Track each path, with web/** in component code."""
 
     def mutate(config, files):
         config["components"]["code"]["paths"].append("web/**")
-        config["pipeline"]["plan"]["approval"]["require_human"]["paths"].append("web/**")
         for path in paths:
             files[path] = b"x\n"
 
@@ -621,9 +612,8 @@ MAKEFILE_NEEDS = ("make", "cargo", "cargo-sweep", "cargo-nextest")
 
 
 def m_makefile(config, files):
-    """Track a root Makefile, in component code and in pipeline.plan.approval.require_human."""
+    """Track a root Makefile, in component code."""
     config["components"]["code"]["paths"].append("Makefile")
-    config["pipeline"]["plan"]["approval"]["require_human"]["paths"].append("Makefile")
     files["Makefile"] = b"x:\n\ttrue\n"
 
 
@@ -682,14 +672,6 @@ def m_move_codeowners(config, files):
     files["docs/CODEOWNERS"] = files.pop(".github/CODEOWNERS")
 
 
-def m_rh_plan(config, files):
-    config["pipeline"]["plan"]["approval"]["require_human"]["paths"].remove("tests/**")
-
-
-def m_rh_landing(config, files):
-    config["pipeline"]["landing"]["require_human"]["paths"].remove(".claude/**")
-
-
 def m_duplicate_gate(config, files):
     config["pipeline"]["gates"]["run"].append({"name": "unit", "command": "true"})
 
@@ -715,16 +697,16 @@ GAP_CASES = [
         {"tracker-kinds": "has no {name}"},
     ),
     (
-        "no trusted labels or authors",
-        m_set("tracker", "ingest", "trusted", {"labels": [], "authors": []}),
+        "no trusted label, though an author is listed",
+        m_set("tracker", "ingest", "trusted", {"labels": [""], "authors": ["owner"]}),
         {"trusted-ingest"},
-        {"trusted-ingest": "no labels and no authors"},
+        {"trusted-ingest": "tracker.ingest.trusted lists no labels, so no issue is trusted to start a job"},
     ),
     (
-        "match all with no authors",
-        m_all(m_set("tracker", "ingest", "match", "all"), m_set("tracker", "ingest", "trusted", "authors", [])),
+        "trusted labels that are no list",
+        m_set("tracker", "ingest", "trusted", "labels", "mintswarm"),
         {"trusted-ingest"},
-        {"trusted-ingest": "match is all but trusted.authors is empty"},
+        {"trusted-ingest": "tracker.ingest.trusted.labels is not a list of strings"},
     ),
     (
         "an uncovered file",
@@ -1748,32 +1730,25 @@ GAP_CASES = [
         {"report-formats": "no converter for sarif"},
     ),
     (
-        "plan approval limits without lines",
-        m_del("pipeline", "plan", "approval", "limits", "lines"),
+        "plan approval min_confidence below 90",
+        m_set("pipeline", "plan", "approval", "min_confidence", 89),
         {"plan-approval-config"},
-        {"plan-approval-config": "limits must have exactly"},
+        {"plan-approval-config": "min_confidence"},
     ),
     (
-        "plan approval limits for an undefined component",
-        m_set("pipeline", "plan", "approval", "limits_by_component", {"nowhere": {"lines": 600}}),
+        "plan approval with the removed limits",
+        m_set("pipeline", "plan", "approval", "limits", {"files": 10, "lines": 300, "new_files": 3}),
         {"plan-approval-config"},
-        {"plan-approval-config": "limits_by_component.nowhere names an undefined component"},
-    ),
-    (
-        "plan approval limits with an unknown key",
-        m_set("pipeline", "plan", "approval", "limits_by_component", {"code": {"size": 600}}),
-        {"plan-approval-config"},
-        {"plan-approval-config": "unknown keys in pipeline.plan.approval.limits_by_component.code: size"},
+        {"plan-approval-config": "unknown keys in pipeline.plan.approval: limits"},
     ),
     (
         "a config in the shape before the stage blocks",
         m_old_shape,
-        {"assess-model", "gates-run", "plan-approval-config", "require-human-plan", "reviewers", "tests-gated"},
+        {"assess-model", "gates-run", "plan-approval-config", "reviewers", "tests-gated"},
         {
             "plan-approval-config": "config: pipeline.plan.approval is missing, so the plan floor cannot run",
             "gates-run": "pipeline.gates.run is empty",
             "assess-model": "pipeline.assess.agent or pipeline.agent",
-            "require-human-plan": "pipeline.plan.approval is null, not a mapping",
         },
     ),
     ("no docs component", m_rename_docs, {"docs-component"}, {"docs-component": "components.docs has no paths"}),
@@ -1786,12 +1761,6 @@ GAP_CASES = [
             "tests-declared": "pipeline.gates.tests: none while 1 test file exists, so every plan outside the docs "
             "component goes to a human"
         },
-    ),
-    (
-        "a gate script outside plan require_human",
-        m_rh_plan,
-        {"require-human-plan"},
-        {"require-human-plan": "tests/test_ok.py is not covered by pipeline.plan.approval.require_human"},
     ),
     (
         "assess on the plan model",
@@ -1817,15 +1786,14 @@ GAP_CASES = [
         {"landing-config"},
         {"landing-config": "min_confidence"},
     ),
-    (
-        "an agent outside landing require_human",
-        m_rh_landing,
-        {"require-human-landing"},
-        {"require-human-landing": ".claude/agents/msw-probe.md is not covered by pipeline.landing.require_human"},
-    ),
 ]
 
 READY_CASES = [
+    *(
+        (f"an ingest match of {value!r}, which is not read", m_set("tracker", "ingest", "match", value), {})
+        for value in ("any", "all", "some")
+    ),
+    ("a trusted label and no author", m_set("tracker", "ingest", "trusted", {"labels": ["mintswarm"]}), {}),
     # (name, mutation, {signal: reason fragment of a pass})
     *[(f"pipeline.clear: {value}", m_set("pipeline", "clear", value), {}) for value in ("blocker", "minor", "nit")],
     ("no pipeline.clear", m_del("pipeline", "clear"), {}),
@@ -1856,11 +1824,8 @@ READY_CASES = [
     ),
     ("a test named after cd", m_web_gate("cd ./web && python3 tests/test_x.py", "web/tests/test_x.py"), {}),
     (
-        "partial per-component limits and non_production globs",
-        m_all(
-            m_set("pipeline", "plan", "approval", "limits_by_component", {"code": {"lines": 600}}),
-            m_set("pipeline", "non_production", ["**/tests/**", "**/fixtures/**"]),
-        ),
+        "a partial config with non_production globs",
+        m_set("pipeline", "non_production", ["**/tests/**", "**/fixtures/**"]),
         {},
     ),
     (
@@ -2419,7 +2384,7 @@ def main() -> int:
         no_config = check_no_config(sb)
         check_unusable(sb, ready)
         check_worktree(sb, ready, first)
-        gaps = sb.fixture(m_all(m_file("stray.txt", b"x\n"), m_set("pipeline", "gates", "tests", "none"), m_rh_landing))
+        gaps = sb.fixture(m_all(m_file("stray.txt", b"x\n"), m_set("pipeline", "gates", "tests", "none")))
         check_determinism(
             sb, [("the ready fixture", ready), ("a gaps fixture", gaps), ("a ref without a config", no_config)]
         )

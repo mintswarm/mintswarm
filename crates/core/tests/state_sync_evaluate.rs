@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{
     ActionTable, BLOCKED, DONE, IMPLEMENTING, NONE, PLANNING, QUEUED, REQUIRED_OPTIONS,
-    StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    StateOption, StateSettings, StatusMode, Trust,
 };
 use mintswarm_core::approvals::trigger::reduce as approvals_reduce;
 use mintswarm_core::blob::MemoryBlobs;
@@ -21,7 +21,7 @@ use mintswarm_core::state_sync::queue::{Entry, Evaluator};
 use mintswarm_core::state_sync::report;
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::{Outcome, Settings};
-use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite};
+use mintswarm_core::testing::tracker::{FakeCall, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_core::watch::{Normalised, WEBHOOK_KIND};
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
@@ -29,8 +29,8 @@ use mintswarm_domain::field::{
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{
     CloseReason, Comment, Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead,
-    IssueState, IssueType, Issues, Link, LinkKind, Links, Login, Statuses, SubIssue, SubItem,
-    TrackerBase,
+    IssueState, IssueType, Issues, LabelHistory, LabelSetter, LabelSetters, Link, LinkKind, Links,
+    Login, SetBy, Statuses, SubIssue, SubItem, TrackerBase,
 };
 use mintswarm_proto::watch::v1::{
     GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
@@ -64,9 +64,9 @@ fn settings(status: StatusMode) -> Settings {
         bot: Login(BOT.to_owned()),
         peer_logins: Vec::new(),
         trust: Trust {
-            labels: Vec::new(),
+            labels: vec!["mintswarm".to_owned()],
             authors: vec![Login(MAINTAINER.to_owned())],
-            r#match: TrustMatch::Any,
+            ..Trust::default()
         },
         state: StateSettings {
             source: field_source(),
@@ -94,7 +94,7 @@ fn issue(number: u64, open: bool, blocked_by: u64, sub_issues: u64) -> Issue {
         title: format!("Issue {number}"),
         body: String::new(),
         state: if open { "open" } else { "closed" }.to_owned(),
-        labels: Vec::new(),
+        labels: vec!["mintswarm".to_owned()],
         issue_type: Some(IssueType::Implementation),
         type_name: None,
         author: Login(MAINTAINER.to_owned()),
@@ -796,6 +796,16 @@ impl Issues for ConflictingField {
     }
 }
 
+impl LabelHistory for ConflictingField {
+    async fn read_label_setters(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<LabelSetters, FakeTrackerError> {
+        self.0.read_label_setters(issue, labels).await
+    }
+}
+
 impl Links for ConflictingField {
     async fn read_links(&self, issue: IssueNumber) -> Result<Vec<Link>, Self::Error> {
         self.0.read_links(issue).await
@@ -870,6 +880,63 @@ impl Fields for ConflictingField {
     }
 }
 
+/// Has `login` set the trusted label of issue `number`; `None` when who set it is unknown.
+fn label_set_by(fake: &FakeTracker, number: u64, login: Option<&str>) {
+    fake.put_label_setter(
+        &IssueNumber(number),
+        "mintswarm",
+        login.map_or(SetBy::Unknown, |login| {
+            SetBy::Known(LabelSetter {
+                login: Login(login.to_owned()),
+                bot: login.ends_with("[bot]"),
+            })
+        }),
+    );
+}
+
+#[tokio::test]
+async fn who_set_the_label_decides_and_the_issues_author_does_not() {
+    let settings = settings(StatusMode::Off);
+    for (author, setter, trusted) in [
+        ("stranger", Some(MAINTAINER), true),
+        (MAINTAINER, Some("stranger"), false),
+        (MAINTAINER, None, false),
+    ] {
+        let fake = tracker();
+        seed(&fake, 5, true, DONE, &[], 0);
+        let mut seeded = issue(5, true, 0, 0);
+        seeded.author = Login(author.to_owned());
+        fake.add_issue(seeded);
+        label_set_by(&fake, 5, setter);
+        let evaluation =
+            evaluate(&fake, &settings, IssueNumber(5), &no_change(), false, false).await;
+        assert_eq!(
+            !fake.writes().is_empty(),
+            trusted,
+            "by {author}, labelled by {setter:?}: {evaluation:?}"
+        );
+        assert_eq!(evaluation.outcome != Outcome::Skipped, trusted);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_read_of_who_set_the_label_fails_the_evaluation() {
+    let fake = tracker();
+    seed(&fake, 5, true, DONE, &[], 0);
+    fake.fail_next_call(FakeCall::ReadLabelSetters);
+    let evaluation = evaluate(
+        &fake,
+        &settings(StatusMode::Off),
+        IssueNumber(5),
+        &no_change(),
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(evaluation.outcome, Outcome::Failed);
+    assert!(fake.writes().is_empty());
+}
+
 #[tokio::test]
 async fn the_outcome_mapping() {
     let settings = settings(StatusMode::IssueStatus);
@@ -878,9 +945,9 @@ async fn the_outcome_mapping() {
     // An untrusted issue.
     let fake = tracker();
     seed(&fake, 5, true, DONE, &[], 0);
-    let mut stranger = issue(5, true, 0, 0);
-    stranger.author = Login("stranger".to_owned());
-    fake.add_issue(stranger);
+    let mut unlabelled = issue(5, true, 0, 0);
+    unlabelled.labels.clear();
+    fake.add_issue(unlabelled);
     let evaluation = evaluate(&fake, &settings, five.clone(), &no_change(), false, false).await;
     assert_eq!(evaluation.outcome, Outcome::Skipped);
     assert!(fake.writes().is_empty());
