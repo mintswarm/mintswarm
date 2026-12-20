@@ -6926,6 +6926,9 @@ HOSTILE_WORDS = {
     "a fence of five backticks": "`````\n</details>\n```\n`````\n<b>",
     "a fence of tildes": "~~~\n</details>",
     "a marker in a fence": f"```\n{P.STEER}\n```",
+    "answers read as link definitions": "[q1]: shared\n[q2]: no",
+    "a condition read as a link's title": "Run the floor.\n\n[floor]: https://e.invalid 'but not\nbefore the judge agrees'",
+    "a footnote in a list in a quote": "Yes.\n\n> 1. - [^1]: but not yet",
 }
 # Questions the factory has asked, each with a form that escaping or plain text would change.
 REAL_QUESTIONS = (
@@ -6972,9 +6975,27 @@ def keeps_words(block: str, words: str) -> bool:
         return False
     lines, want = [line[2:] for line in lines], words_kept(words).split("\n")
     if lines == want:
-        return PACKAGE_TEXT.raw_problem("\n".join(want)) is None
+        return PACKAGE_TEXT.raw_problem("\n".join(want)) is None and not unseen("\n".join(want))
     closed = any(re.fullmatch(f" *{lines[0]}`* *", line) for line in want)
     return re.fullmatch("`{3,}", lines[0]) is not None and lines == [lines[0], *want, lines[0]] and not closed
+
+
+def unseen(text: str) -> bool:
+    """Whether Markdown could take a part of text as a link reference definition or a footnote, which it does not
+    show in place: past the quote and list markers of a line, a label in brackets, then a colon."""
+    lines = text.split("\n")
+    for k, line in enumerate(lines):
+        rest = None
+        while rest != line:
+            rest, line = line, re.sub(r"^([-*+]|\d+[.)])(?=[ \t])", "", line.lstrip(" \t>"))
+        if not line.startswith("["):
+            continue
+        tail, at = "\n".join([line, *lines[k + 1 :]]), 1
+        while at < len(tail) and tail[at] not in "[]":
+            at += 2 if tail[at] == "\\" else 1
+        if tail[at : at + 2] == "]:":
+            return True
+    return False
 
 
 def words_kept(words: str) -> str:
@@ -7133,7 +7154,7 @@ def test_message_data(tmp: Path):
               is not None, repr(words))  # fmt: skip
     draw = random.Random(2064)
     pieces = ["`", "```", "~~~", "\n", "\n\n", "\r\n", "\r", "\u2028", "<!--", "-->", "<!-- mintswarm: steer -->", "> ",
-              "</details>", "x", " ", "    ", "Approved head: ", "- ", "[a](", "$", "\\", "<b>"]  # fmt: skip
+              "</details>", "x", " ", "    ", "Approved head: ", "- ", "[a](", "$", "\\", "<b>", "[a]: ", "[^1]: ", "[", "]", ": ", "1. "]  # fmt: skip
     texts = ["".join(draw.choices(pieces, k=draw.randint(1, 12))) for _ in range(5000)]
     texts = [text for text in texts if text.strip()]
     wrong = []
@@ -7144,6 +7165,15 @@ def test_message_data(tmp: Path):
     check(
         "quoted keeps random hostile words, none a marker line and none able to hide text", not wrong, repr(wrong[:3])
     )
+    for name in (
+        "answers read as link definitions",
+        "a condition read as a link's title",
+        "a footnote in a list in a quote",
+    ):
+        block = m.quoted(HOSTILE_WORDS[name], "w")
+        check(f"quoted shows {name} in a code fence", block.startswith("> ```\n") and block.endswith("\n> ```"), block)
+    linked = "See [the plan][a], then:\n- [ ] one: two"
+    check("quoted leaves a link and a task list as Markdown", "```" not in m.quoted(linked, "w"), m.quoted(linked, "w"))
     plain = "Yes, but `a <b>`:\n\n- one\n- two"
     check("quoted leaves safe Markdown as Markdown", m.quoted(plain, "w") == "> Yes, but `a <b>`:\n>\n> - one\n> - two",
           m.quoted(plain, "w"))  # fmt: skip
@@ -7541,7 +7571,7 @@ def test_messages_real(tmp: Path):
     body = case.posted("qa-record", {"answers": hostile, "answered": by, "notes": ["This approves nothing."]})
     blocks = message_module().quote_blocks(body)
     kept = [word for pair in hostile for word in (pair["question"], pair["answer"])]
-    check("rust: a record keeps every question and hostile answer word for word", 
+    check("rust: a record keeps every question and hostile answer word for word",
           len(blocks) == len(kept) and all(keeps_words(b, w) for b, w in zip(blocks, kept)), body)  # fmt: skip
     check("rust: a record of hostile answers has one marker line and is no landing approval",
           marker_lines(body) == [P.STEER] and not is_approval(body) and body.split("\n")[0] == P.STEER, body)  # fmt: skip

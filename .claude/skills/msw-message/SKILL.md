@@ -57,7 +57,7 @@ bash .claude/skills/msw-message/message.sh KIND NUMBER DATA_FILE [--again]
 
 - `glossary-replaced`: `url` of the PR that proposes the changes again.
 
-**Exact words.** Questions, answers and `words` are posted as block quotes, unchanged but for line ends and blank lines at the start and the end. Text that could hide what follows, or a marker in it, is shown in a code block inside the quote. Never reword them to fit.
+**Exact words.** Questions, answers and `words` are posted as block quotes, unchanged but for line ends and blank lines at the start and the end. Text that could hide what follows, that holds a marker, or that Markdown would not show, such as `[q1]: shared`, is shown in a code block inside the quote. Never reword them to fit.
 
 **Wording:** the text and the order are the templates of the same names under `.mintswarm/pipelines/templates/messages/` of this checkout; edit one to change the next such message. Code writes the marker lines.
 
