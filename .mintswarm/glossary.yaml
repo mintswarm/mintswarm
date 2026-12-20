@@ -2930,3 +2930,13 @@ terms:
     see: ["client assertion", "registration token"]
     not: ["installation token", "user token"]
     refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "runner note"
+    aliases: ["note comment"]
+    definition: >-
+      A comment on an issue that opens with the marker `<!-- mintswarm: note -->` and gives the
+      issue's jobs information or a question. It counts only when one of mintswarm's own Apps or
+      a person with write access wrote it, and it is never a maintainer's decision.
+    kind: "project"
+    see: ["steer", "bee", "keeper", "review cap"]
+    refs: [".claude/skills/msw-new-job/new-job.sh", ".claude/skills/msw-new-job/SKILL.md"]
