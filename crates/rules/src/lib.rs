@@ -36,6 +36,8 @@
 //!   frontmatter envelope read with the landing triggers, and the judged decision on the landing threshold.
 //! - [`landing_decision`]: the landing decision, `landing/decision.py`'s floor verdict held to its
 //!   bindings, judgement layer and landing mode, with the `landing.json` record and its comment.
+//! - [`check_verdict`]: the outcome of the pipeline built-in `check_verdict`, from the approval
+//!   mode, the threshold, the judge's verdict and the subjects that need a safe one.
 //! - [`landing_facts`]: the landing facts, `landing/collect-facts.py assemble`'s rules over the
 //!   saved GitHub pages of a pull request, its kept rounds and the session's arguments.
 //! - [`cla`]: the CLA check, who must sign a pull request, which version each needs and who has
@@ -79,6 +81,7 @@
 pub mod activity;
 pub mod approver;
 pub mod binding;
+pub mod check_verdict;
 pub mod children;
 pub mod cla;
 pub mod command;
