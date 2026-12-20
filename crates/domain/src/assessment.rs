@@ -5,9 +5,9 @@
 //! the same keys, and `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
 //!
 //! The envelope has a third holder: [`VerdictData`], the data of a `verdict`, the data-only kind
-//! an assessing action outputs, which binds the same envelope to the revision it judged. The proto
-//! `VerdictData` is the source of its generated schema, and `crates/proto/tests/approval_kinds.rs`
-//! keeps the two in agreement.
+//! an assessing action outputs, which binds the same envelope and the safety verdicts beside it to
+//! the revision it judged. The proto `VerdictData` is the source of its generated schema, and
+//! `crates/proto/tests/approval_kinds.rs` keeps the two in agreement.
 //!
 //! The domain refuses what the schemas cannot: a `complete` reply without an envelope
 //! (`read_kind` checks it against the header's status), a band that is none of the five
@@ -102,10 +102,12 @@ pub struct LandingData {
     pub safety_verdicts: Vec<SafetyVerdict>,
 }
 
-/// The data of a `verdict`: the one envelope, unchanged, bound to the revision it judged.
+/// The data of a `verdict`: the one envelope, unchanged, and the safety verdicts beside it, bound
+/// to the revision it judged.
 ///
 /// The envelope is required and never `null`, as the rule table refuses; the verdict's reader,
-/// `check_verdict`, checks the rules that tie the envelope's fields together.
+/// `check_verdict`, checks the rules that tie the envelope's fields together and which subjects
+/// need a safe verdict.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerdictData {
@@ -113,4 +115,7 @@ pub struct VerdictData {
     pub envelope: AssessmentEnvelope,
     /// The digest of the revision judged, on one line and never empty.
     pub revision: String,
+    /// The safety verdicts; absent or `null` reads as none.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub safety_verdicts: Vec<SafetyVerdict>,
 }
