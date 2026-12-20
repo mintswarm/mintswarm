@@ -1,7 +1,9 @@
-//! The fake runner's work: the claims it makes and the assignments it takes.
+//! The fake runner's work: the claims it makes, the assignments it takes, the
+//! steps it simulates and the push credentials they need.
 //!
 //! All of it is plain state under the runner's mutex, moved on only by a
-//! received message or a call, so it needs no task of its own.
+//! received message, a call or the scenario clock, so it needs no task or
+//! timer of its own, and a step waits at no cost until it is released.
 
 use std::time::{Duration, SystemTime};
 

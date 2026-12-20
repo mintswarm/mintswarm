@@ -1,11 +1,16 @@
 #![cfg(test)]
 //! The fake runner against the fake plane and against a scripted stub plane:
 //! stop and resume with the state kept or discarded, the negotiated
-//! features, claims, the receive checks on what it receives, directives
-//! during a paused upload, and the in-stream token refresh.
+//! features, explicit and automatic claims, assignments and their refusals,
+//! simulated steps and how they end, push credentials, the receive checks on
+//! what it receives, directives during a paused upload, and the in-stream
+//! token refresh.
 //!
 //! Every plane runs on a frozen clock, and time moves only through
-//! `driver::advance_time`; every wait is bounded by `WAIT_TIMEOUT`.
+//! `driver::advance_time`, or `FakeRunner::advance` for the runner's clock
+//! alone; every wait is bounded by `WAIT_TIMEOUT`. What must not happen is
+//! checked after a heartbeat's round trip, which shows that the plane has
+//! handled everything the runner sent before.
 
 use std::net::Ipv4Addr;
 use std::time::{Duration, SystemTime};

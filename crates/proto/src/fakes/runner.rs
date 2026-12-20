@@ -7,13 +7,28 @@
 //! every message as it arrives, so a directive is acted on at once, never at
 //! the next heartbeat (#156, Q1): it applies `Ack`s, replays on `Resend`,
 //! uploads blobs again on `NeedBlobs`, receipts each directive and aborts the
-//! attempt a `Cancel` names, and aborts as lost an attempt a `HeartbeatAck`
-//! revokes.
+//! attempt a `Cancel` names, aborts as lost an attempt a `HeartbeatAck`
+//! revokes, and takes the assignments of a `ClaimResult`.
 //!
-//! Its timers, the heartbeat and the token refresh at [`REFRESH_MARGIN`]
-//! left, run on a [`ScenarioClock`] that moves only through
-//! [`FakeRunner::advance`], and the client assertions stay on wall time, as
-//! the fake plane checks them.
+//! The runner has one worker unless [`FakeRunner::set_workers`] says
+//! otherwise, and declares the step kinds it takes
+//! ([`FakeRunner::set_step_kinds`]). It claims when [`FakeRunner::claim`] is
+//! called or, with [`FakeRunner::set_auto_claim`] on, keeps one claim open
+//! while a worker is free. It starts each assigned attempt once, refuses a
+//! second attempt of a running job as a duplicate and a step kind it does
+//! not take as unsupported, and stays silent on a `StageJob` it started.
+//!
+//! Its work is simulated: a commit, gates or push step, begun by a
+//! `StepJob` or by [`FakeRunner::start_step`], runs until
+//! [`FakeRunner::release_step`] or the attempt's end, so a cancel or a
+//! revoked lease can land during one. A commit reaches a fake head, gates
+//! report progress, and a push requests a push credential and keeps it
+//! valid; [`FakeRunner::reject_push`] injects an authentication rejection.
+//!
+//! Its timers, the heartbeat, the token refresh at [`REFRESH_MARGIN`] left
+//! and the push credential renewal below [`PUSH_RENEWAL_MARGIN`], run on a
+//! [`ScenarioClock`] that moves only through [`FakeRunner::advance`], and the
+//! client assertions stay on wall time, as the fake plane checks them.
 //!
 //! Every message the runner receives passes its receive check first
 //! ([`Receive::receive`]). A refused unary response fails the call with
@@ -23,9 +38,9 @@
 //!
 //! [`FakeRunner::stop`] crashes the runner, keeping its in-memory state or
 //! discarding it; discarding starts a new outbox epoch and forgets the held
-//! attempts, the uploaded blobs and the receipted directives, but keeps the
-//! runner id, the key and the access token. [`FakeRunner::resume`] lets it
-//! connect again.
+//! attempts with their steps, the uploaded blobs and the receipted
+//! directives, but keeps the settings, the runner id, the key and the access
+//! token. [`FakeRunner::resume`] lets it connect again.
 //!
 //! Two gates let a driver order the runner's work against the plane's:
 //! [`FakeRunner::hold_replay`] holds the replay after an accepted `Hello`
@@ -1175,7 +1190,8 @@ impl FakeRunner {
     /// On acceptance the runner takes `acked_seq` as acknowledged, aborts as
     /// lost each attempt the plane does not hold at its epoch, receipts the
     /// pending directives, starts its reader task, and replays from
-    /// `acked_seq + 1` unless the replay is held.
+    /// `acked_seq + 1` unless the replay is held. It then requests again the
+    /// push credentials that are due, and makes the automatic claim.
     ///
     /// # Errors
     ///
