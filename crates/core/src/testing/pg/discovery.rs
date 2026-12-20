@@ -4,9 +4,10 @@
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
-use super::PgHarnessError;
+use super::{PgHarnessError, STEP_LIMIT, command};
 
 /// The variable naming a directory that holds `initdb` and `postgres`; it wins over `PATH`.
 pub(crate) const PG_BIN_VAR: &str = "MINTSWARM_PG_BIN";
@@ -63,7 +64,7 @@ impl Environment {
 /// then `docker`, then `podman` on `PATH`.
 pub(crate) fn discover(env: &Environment) -> Result<Backend, PgHarnessError> {
     if !env.is_root
-        && let Some(bindir) = find_binaries(env)
+        && let Some(bindir) = find_binaries(env, STEP_LIMIT)?
     {
         return Ok(Backend::Binaries { bindir });
     }
@@ -81,31 +82,39 @@ pub(crate) fn discover(env: &Environment) -> Result<Backend, PgHarnessError> {
     Err(PgHarnessError::NoBackend)
 }
 
-fn find_binaries(env: &Environment) -> Option<PathBuf> {
+/// The directory of the local binaries, if there is one. A `pg_config` that does not answer
+/// within `limit` is an error; one that fails or cannot run counts as no binaries.
+fn find_binaries(env: &Environment, limit: Duration) -> Result<Option<PathBuf>, PgHarnessError> {
     if let Some(dir) = env.pg_bin.as_ref().filter(|dir| !dir.is_empty()) {
         let dir = PathBuf::from(dir);
         if has_binaries(&dir) {
-            return Some(dir);
+            return Ok(Some(dir));
         }
     }
-    let path = env.path.as_ref()?;
+    let Some(path) = env.path.as_ref() else {
+        return Ok(None);
+    };
     for dir in std::env::split_paths(path) {
         if has_binaries(&dir) {
-            return Some(dir);
+            return Ok(Some(dir));
         }
     }
-    let pg_config = find_on_path(Some(path), "pg_config")?;
-    let output = Command::new(pg_config)
-        .arg("--bindir")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let dir = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
-    has_binaries(&dir).then_some(dir)
+    let Some(pg_config) = find_on_path(Some(path), "pg_config") else {
+        return Ok(None);
+    };
+    let output = match command::output(
+        "pg_config --bindir",
+        Command::new(pg_config).arg("--bindir"),
+        limit,
+    ) {
+        Ok(output) if output.status.success() => output,
+        Err(err @ PgHarnessError::TimedOut { .. }) => return Err(err),
+        Ok(_) | Err(_) => return Ok(None),
+    };
+    Ok(String::from_utf8(output.stdout)
+        .ok()
+        .map(|dir| PathBuf::from(dir.trim()))
+        .filter(|dir| has_binaries(dir)))
 }
 
 fn has_binaries(dir: &Path) -> bool {
@@ -274,6 +283,21 @@ mod tests {
             Backend::Binaries {
                 bindir: bindir.path().to_owned()
             }
+        );
+    }
+
+    #[test]
+    fn a_silent_pg_config_is_named() {
+        let on_path = tempfile::tempdir().unwrap();
+        command::fake(on_path.path(), "pg_config", "exec sleep 60");
+        let env = Environment {
+            path: path_of(&[on_path.path()]),
+            ..Environment::default()
+        };
+        let err = find_binaries(&env, Duration::from_millis(200)).unwrap_err();
+        assert!(
+            matches!(&err, PgHarnessError::TimedOut { step, .. } if step == "pg_config --bindir"),
+            "{err:?}"
         );
     }
 }

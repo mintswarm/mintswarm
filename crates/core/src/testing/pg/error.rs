@@ -63,6 +63,16 @@ pub enum PgHarnessError {
     NotReady {
         /// How long the harness waited.
         waited: Duration,
+        /// Why the last attempt failed.
+        source: Box<PgHarnessError>,
+    },
+    /// A step of the harness did not end within its limit.
+    #[error("gave up after {waited:?} waiting for {step}")]
+    TimedOut {
+        /// What the harness waited for.
+        step: String,
+        /// The step's limit.
+        waited: Duration,
     },
     /// A connection to the instance or a statement on it failed.
     #[error("could not work with the test Postgres instance")]
