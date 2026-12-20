@@ -1545,6 +1545,29 @@ async fn no_entry_that_may_be_a_limit_is_skipped() {
 }
 
 #[tokio::test]
+async fn a_listed_file_that_reads_as_absent_fails_the_pin() {
+    let project = one_repo();
+    for name in ["stages/plan.md", "tenets.yaml", "definitions.yaml"] {
+        let host = serve(&project, BASE_A);
+        // The documents to split, which the loader takes when `definitions.yaml` reads as absent.
+        host.put_file("o/a", BASE_A, ".mintswarm/config.yaml", REPOSITORY);
+        // A deny that is lost with its agent.
+        let (path, text) = grant("plan", "deny", "git push");
+        host.put_file("o/a", SETTINGS_HEAD, &path, &text);
+        let path = format!(".mintswarm/{name}");
+        host.remove_file("o/a", BASE_A, &path);
+        // Absent in the listing too, it is a file the project does not have.
+        pinned(&project, &host).await;
+
+        host.put_entry("o/a", BASE_A, &path, EntryKind::File);
+        let error = refused_pin(&host, &project).await;
+        let body = check_retried(&error, "read_unexpected");
+        assert_eq!(body["location"], "definitions", "{name}");
+        assert_eq!(body["path"], path.as_str());
+    }
+}
+
+#[tokio::test]
 async fn a_stage_file_that_does_not_parse_fails_the_pin() {
     let project = one_repo();
     let host = serve(&project, BASE_A);

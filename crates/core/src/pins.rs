@@ -130,12 +130,14 @@ pub trait PinHost: Send + Sync {
     ) -> impl Future<Output = Result<Listing, RepoReadError>> + Send;
 }
 
-/// A [`LocationReader`] over a [`PinHost`] that keeps the bytes of each read, by sha256, for
-/// this reader only. A listing goes through [`PinHost::list_files`] and keeps nothing.
+/// A [`LocationReader`] over a [`PinHost`] that keeps the bytes of each read, by sha256, and what
+/// it read as absent, for this reader only. A listing goes through [`PinHost::list_files`] and keeps nothing.
 #[derive(Debug)]
 pub struct HostedLocations<'a, H> {
     host: &'a H,
     read: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// The repository, the commit and the path of each read that found no file.
+    absent: Mutex<Vec<(HostedRepo, RevId, RepoPath)>>,
 }
 
 impl<'a, H: PinHost> HostedLocations<'a, H> {
@@ -144,7 +146,26 @@ impl<'a, H: PinHost> HostedLocations<'a, H> {
         Self {
             host,
             read: Mutex::new(BTreeMap::new()),
+            absent: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The first path that `listed`, a listing of `location` at `commit`, shows as a regular file
+    /// and a read gave as absent. Such a file is not absent: the host contradicts itself.
+    fn listed_but_absent(
+        &self,
+        location: &Location,
+        commit: &RevId,
+        listed: &Listing,
+    ) -> Option<RepoPath> {
+        let repo = HostedRepo::of_location(location);
+        let absent = self.absent.lock().unwrap_or_else(PoisonError::into_inner);
+        absent
+            .iter()
+            .filter(|(of, at, _)| *of == repo && at == commit)
+            .map(|(_, _, path)| path)
+            .find(|path| listed.has_plain_file(path) == Ok(true))
+            .cloned()
     }
 
     /// The bytes read, by their sha256.
@@ -165,11 +186,20 @@ impl<H: PinHost> LocationReader for HostedLocations<'_, H> {
         let repo = HostedRepo::of_location(location);
         async move {
             let bytes = self.host.read_file(&repo, commit, path).await?;
-            if let Some(bytes) = &bytes {
-                self.read
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(sha256_hex(bytes), bytes.clone());
+            match &bytes {
+                Some(bytes) => {
+                    self.read
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(sha256_hex(bytes), bytes.clone());
+                }
+                None => {
+                    let read = (repo, commit.clone(), path.clone());
+                    self.absent
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(read);
+                }
             }
             Ok(bytes)
         }
@@ -1001,7 +1031,8 @@ async fn put_blob<B: BlobStore>(blobs: &B, sha256: &str, bytes: &[u8]) -> Result
 ///    documents as read, and actions a `config.yaml` split names by slug stay unmapped, for
 ///    [`ProjectConfig::actions`] to name when they are read;
 /// 4. the listing of the definitions location, with nothing but a regular file, or nothing at all,
-///    in each stage file's place ([`refused_stage_files`]);
+///    in each stage file's place ([`refused_stage_files`]); a file it shows that step 3 read as
+///    absent is an unexpected read error, so that neither an agent nor a document is lost;
 /// 5. the compiled program of the pipeline documents at the definitions commit, against the
 ///    pinned settings and the ceiling at the definitions commit, both read in step 3, or none when
 ///    there are none, with the bytes of every pipeline document and referenced file read for it; a
@@ -1066,6 +1097,13 @@ pub async fn pin_item<H: PinHost, B: BlobStore>(
         return Err(PinError::NotPlainFile {
             location: LocationKind::Definitions,
             entries,
+        });
+    }
+    let absent = reads.listed_but_absent(record.definitions(), &pins.definitions, &listed);
+    if let Some(path) = absent {
+        return Err(PinError::Definitions {
+            path: lossy(&path),
+            error: RepoReadError::Unexpected,
         });
     }
     let compiled = compile_definitions(host, record, &pins, &config, &listed).await?;
