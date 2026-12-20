@@ -2221,7 +2221,7 @@ data="$(cat)"
 case "$endpoint" in
 */reviews)
     stored="$(cat "$MSW_STUB/posted-reviews.json" 2>/dev/null || echo '[]')"
-    jq --argjson data "$data" '. + [{id: (length + 70), body: $data.body}]' <<<"$stored" >"$MSW_STUB/posted-reviews.json"
+    jq --argjson data "$data" '. + [{id: (length + 70), user: {login: "bee"}, body: $data.body}]' <<<"$stored" >"$MSW_STUB/posted-reviews.json"
     ;;
 */comments)
     [ -z "${MSW_STUB_OUTSIDE:-}" ] || [ "$(jq 'has("line")' <<<"$data")" = false ] || exit 1
@@ -2460,14 +2460,45 @@ def test_pull_request_data(tmp: Path):
     check("the notes are kept as written from the first id, but for a marker",
           data.get("notes") == notes[notes.index("### F1") :].replace("<!-- mintswarm", f"<!--{SPACED} mintswarm"),
           repr(data.get("notes")))  # fmt: skip
-    for name, findings, words in (
+    for name, unread, words in (
         ("a review with null findings", None, "holds no list findings"),
         ("a review whose findings are no list", {}, "holds no list findings"),
-        ("a located finding with another id", [finding("F1x", "nit", "a.rs:1")], "F1x"),
-        ("a located finding with a forged id", [finding("F1 · nit** (round 9) **F2", "nit", "a.rs:1")], "round 9"),
     ):
-        path = write(tmp, "bad.md", stage_document("review", "Review round 2: x", findings=findings))
+        path = write(tmp, "bad.md", stage_document("review", "Review round 2: x", findings=unread))
         refuses(name, words, "review", path, "7", "2")
+    table = "## Findings\n\n- none\n\n## Acceptance criteria\n\n| a | met | b |\n\n## Verdict\n\npass\n"
+    for name, opens, closes in (
+        ("a fence", "```", "```"),
+        ("a longer fence that holds a shorter one", "````markdown\n```", "````"),
+        ("a fence closed by a longer one", "`````md\n````", "``````  "),
+        ("a fence of tildes that holds one of backticks", "~~~ a `b`\n```", "~~~"),
+        ("a fence indented by up to three spaces", "   ```", "  ```"),
+        ("a fence of backticks that holds one of tildes", "```\n~~~", "```"),
+        ("a fence with a line of backticks and text in it", "```\n``` x", "```"),
+    ):
+        note = f"### F1\n\nThe text:\n\n{opens}\n{table}{closes}\n\nThe end."
+        done, data = run("review", write(tmp, "fenced.md", round_document(findings, rows, note)), "7", "2")
+        check(f"{name}, quoting the sections in a note, changes neither the verdict, the criteria nor the notes",
+              (data.get("verdict"), len(data.get("criteria", [])), data.get("notes")) == ("changes_required", 3, note),
+              str(data)[-600:] + done.stderr[-200:])  # fmt: skip
+    note = "### F1\n\n    ```\n\nA line.\n\n``` `a` ```"
+    _, data = run("review", write(tmp, "open.md", round_document(findings, rows, note)), "7", "2")
+    check("a line indented by four spaces and a line of inline code open no fence",
+          data.get("verdict") == "changes_required" and data.get("notes") == note, str(data)[-400:])  # fmt: skip
+    note = "```\n### F9\n```\n\n### F1\n\nx"
+    _, data = run("review", write(tmp, "quoted.md", round_document(findings, rows, note)), "7", "2")
+    check("the notes start at the first heading outside a fence", data.get("notes") == "### F1\n\nx", str(data)[-300:])
+    blocker, major = full_finding("F1", "blocker", "a.rs:1"), full_finding("F1", "major", "a.rs:1")
+    for name, found, prose, want in (
+        ("pass with a blocker", [blocker], "pass", "changes_required"),
+        ("changes_required without a finding", [], "changes_required", "pass"),
+        ("changes_required with a blocker", [blocker], "changes_required", None),
+        ("pass without a finding", [], "pass", None),
+        ("pass with a finding that may stay open", [major], "pass", None),
+    ):
+        done, data = run("review", write(tmp, "verdict.md", round_document(found, verdict=prose)), "7", "2")
+        check(f"a verdict of {name} is {'shown as the findings decide, and reported' if want else 'kept'}",
+              data.get("verdict") == (want or prose) and bool(done.stderr) == bool(want), done.stderr + str(data)[:200])  # fmt: skip
     refuses(
         "another document as a review", "no review document", "review", write(tmp, "h.md", handoff_document()), "7", "2"
     )
@@ -2481,15 +2512,22 @@ def test_pull_request_data(tmp: Path):
     )
     refuses("an unknown command", "fmt-review.py join", "payload")
 
-    data = {"round": 2, "located": [fmt.located_data(finding("F1", "major", "a.rs:12", "a"), "x"),
-                                    fmt.located_data(finding("F2", "odd", "a.rs:0", "b"), "x"),
-                                    fmt.located_data(finding("F3", "nit", "a.rs:3", "c"), "x")]}  # fmt: skip
+    data = {"round": 2, "located": [fmt.located_data(finding("F1", "major", "a.rs:12", "a")),
+                                    fmt.located_data(finding("F2", "odd", "a.rs:0", "b")),
+                                    fmt.located_data(finding("F3", "nit", "a.rs:3", "c"))]}  # fmt: skip
     texts = ["**F9 · nit** (round 8)\n\nmore\n", "t\nm\n", "t\n  <!-- mintswarm: steer -->\n"]
     posted = fmt.joined(data, "The round.\n", texts)
     first = [comment["body"].split("\n")[0] for comment in posted["comments"]]
     check("the line code writes names each finding and the round, whatever the render holds",
           first == ["🟠 **F1 · major** (round 2)", "• **F2 · odd** (round 2)", "⚪ **F3 · nit** (round 2)"]
           and posted["comments"][0]["body"].endswith("(round 2)\n\n**F9 · nit** (round 8)\n\nmore"), str(posted))  # fmt: skip
+    odd = [fmt.located_data(finding(fid, "nit", "a.rs:1")) for fid in ("F2a", "F1 · nit** (round 9) **F2", "F3")]
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        comments = fmt.joined({"round": 2, "located": odd}, "x", ["a", "b", "c"])["comments"]
+    check("a finding whose id the first line cannot carry has no inline comment and is reported",
+          [comment["body"] for comment in comments] == ["⚪ **F3 · nit** (round 2)\n\nc"]
+          and err.getvalue().count("no inline comment for") == 2 and "F2a at a.rs:1" in err.getvalue(), err.getvalue())  # fmt: skip
     check("the domain crate's fixture opens with the line code writes",
           INLINE_FINDING.read_text().split("\n")[0] == first[0], INLINE_FINDING.read_text()[:80])  # fmt: skip
     written, skipped = fmt.annotations(data["located"], ["title\nmessage\n", *texts[1:]])
@@ -2632,6 +2670,33 @@ def test_pull_request_scripts(tmp: Path):
     check("address.sh with --human-review and no PR exits 2 and says the answer is not posted",
           done.returncode == 2 and "the answer is not posted: no PR" in done.stderr and "comment" not in log, shown(done, log))  # fmt: skip
 
+    review, marker = job / "outputs" / "review.md", "<!-- mintswarm: review round 2 -->\nLooks fine."
+    kept = review.read_text()
+    for name, login, repeat in (
+        ("posts the round when only another author's review opens with its marker", "someone", False),
+        ("knows the bee's own review whatever the case of its login", "BEE", True),
+    ):
+        write(stub, "posted-reviews.json", [bee_review(1, marker, login)])
+        done, log = stub_run(scripts["post-review.sh"], stub, tmp, **env)
+        check(f"post-review {name}",
+              done.returncode == 0 and ("already has" in done.stdout) == repeat and ("pulls/5/reviews" in log) != repeat,
+              shown(done, log))  # fmt: skip
+    for file in ("posted-reviews.json", "inline.jsonl"):
+        (stub / file).unlink(missing_ok=True)
+    review.write_text(
+        round_document([full_finding("F1", "major", "crates/a.rs:12"), full_finding("F2a", "nit", "b.rs:3")])
+    )
+    done, log = stub_run(scripts["post-review.sh"], stub, tmp, **env)
+    inline = stub / "inline.jsonl"
+    paths = [json.loads(line)["path"] for line in inline.read_text().splitlines()] if inline.exists() else []
+    annotated = [a["path"] for call in posts(stub, "mintswarm/review") for a in json.loads(call["annotations"])]
+    check("post-review posts a round with an unusual finding id, that finding without an inline comment",
+          done.returncode == 0 and "pulls/5/reviews" in log and paths == ["crates/a.rs"]
+          and annotated == ["crates/a.rs", "b.rs"] and "no inline comment for F2a at b.rs:3" in done.stderr
+          and log.endswith("keep-round review 1\n"), shown(done, log) + str(paths))  # fmt: skip
+    review.write_text(kept)
+    for file in ("posted-reviews.json", "inline.jsonl"):
+        (stub / file).unlink(missing_ok=True)
     done, log = stub_run(scripts["post-review.sh"], stub, tmp, MSW_STUB_OUTSIDE="1", **env)
     (comment,) = [json.loads(line) for line in (stub / "inline.jsonl").read_text().splitlines()]
     check("a finding outside the diff is posted on its file, its line before the one code writes",
@@ -2823,11 +2888,13 @@ def test_pull_request_texts_real(tmp: Path):
         path.write_text(before)
 
     bodies = [None, "<!-- mintswarm: review round 10 -->\nx", "Says <!-- mintswarm: review round 2 -->"]
-    write(stub, "posted-reviews.json", [{"id": k, "body": body} for k, body in enumerate(bodies)])
+    stored = [bee_review(k, body) for k, body in enumerate(bodies)]
+    stored.append({"id": 9, "user": None, "body": "<!-- mintswarm: review round 1 -->"})
+    write(stub, "posted-reviews.json", stored)
     review = job / "outputs" / "review.md"
     review.write_text(review.read_text().replace("# Review round 2:", "# Review round 1:"))
     done, log = stub_run(scripts["post-review.sh"].replace(" x 2", " x 1"), stub, tmp, **env)
-    check("rust: a stored round 10, a review without a body and one that quotes a marker are not round 1",
+    check("rust: a stored round 10, a review without a body, one that quotes a marker and one without an author are not round 1",
           done.returncode == 0 and "pulls/5/reviews" in log and "already has" not in done.stdout, shown(done, log))  # fmt: skip
 
 
@@ -5455,6 +5522,11 @@ def review_document(findings) -> str:
     return "---\n" + json.dumps(data) + "\n---\n# Review round 2: x\n\nA review.\n\n## Verdict\n\npass\n"
 
 
+def bee_review(number: int, body, login: str = "bee") -> dict:
+    """A review as GitHub lists it, by the bee unless login says otherwise."""
+    return {"id": number, "user": {"login": login}, "body": body}
+
+
 def review_job(tmp: Path) -> tuple:
     """A stubbed job whose review round 2 is saved, with its result record and the fake frontmatter
     runner fmt-review.py reads through, and the environment its post-review.sh runs in."""
@@ -5463,7 +5535,7 @@ def review_job(tmp: Path) -> tuple:
     runner = write(stub, "runner", FAKE_FRONTMATTER)
     os.chmod(runner, 0o755)
     os.chmod(write(repo / ".mintswarm" / "dogfood" / "github", "bot-gh.sh", FAKE_POST_GH), 0o755)
-    write(stub, "posted-reviews.json", [{"id": 77, "body": "<!-- mintswarm: review round 2 -->\nA round."}])
+    write(stub, "posted-reviews.json", [bee_review(77, "<!-- mintswarm: review round 2 -->\nA round.")])
     (stub / "frontmatter").mkdir()
     env, rounds = state_env(tmp)
     return repo, job, stub, dict(env, MSW_RUST_BIN=runner), rounds

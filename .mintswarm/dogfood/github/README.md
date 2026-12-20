@@ -270,7 +270,7 @@ A helper several skills share lives in the directory of one owner skill, listed 
 | `package-request.sh` | `msw-package-request` | package-post, whose `record` form runs it alone when only the request was not recorded |
 | `package.py` | `msw-plan-package` | plan-record, plan-package, judged-plan, package-record, package-post, pr-ready, and `fmt-review.py`, which loads it |
 | `finish.sh` | `msw-land` | land, judged-land |
-| `preconditions.py` | `msw-judged-land` | judged-plan, judged-decomposition, landing-pre, and its `identities` record-approval and land |
+| `preconditions.py` | `msw-judged-land` | judged-plan, judged-decomposition, landing-pre, and its `identities` record-approval, land and post-review |
 
 Every refusal prints a `refused: <code>` line to stderr, then a human message, and exits 1. The code is the contract: callers and tests match only the code, and the wording beside it may change. Any other failure exits 2; `landing-pre.sh` exits 3 while a check in the assembled landing facts is still running, a wait rather than a refusal. `judged-land.sh` passes the refusals of `mintswarm-server tool land --judged` through instead: their `refused:` lines name the keeper's reasons, and the script exits with the subcommand's code, 1 for a refusal or a failure reaching GitHub and 2 for a usage or config refusal, such as a base config that gives no judged landing policy.
 

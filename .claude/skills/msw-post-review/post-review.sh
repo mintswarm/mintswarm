@@ -12,8 +12,8 @@
 #   Before publishing, it lays the review and its result record out under inputs/artefacts with tool
 #   job-inputs, for the next address round. The review artefact's binding line is appended to the
 #   job's .mintswarm/job/review-bindings, so the keeper's land operation reads the round by number.
-#   Then it renders the round with the artefact's URL and posts it, unless a review on the PR opens
-#   with the marker `<!-- mintswarm: review round ROUND -->`, which code writes above the rendered text.
+#   Then it renders the round with the artefact's URL and posts it, unless a review of the bee's on the PR
+#   opens with the marker `<!-- mintswarm: review round ROUND -->`, which code writes above the rendered text.
 #   A rerun renders and publishes again: the same document keeps its artefact, an identical binding
 #   line is added, and a round already posted is not posted again, nor are its findings.
 #   Before keeping the round it sets the keeper check mintswarm/review on the job worktree's HEAD,
@@ -68,6 +68,8 @@ render_round() {
     render "review round $round" review.md "$tmp/round.md" --with "links=$tmp/links.json"
 }
 
+bee="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities | sed -n 1p)"
+[ -n "$bee" ] || msw_fail "preconditions.py identities printed no bee login"
 formatter="$(msw_helper fmt-review.py)"
 python3 -I "$formatter" review "$review" "$issue" "$round" >"$tmp/data.json" ||
     msw_fail "review round $round is not posted: its data could not be gathered"
@@ -86,7 +88,7 @@ echo "artefact $binding"
 render_round "$url"
 marker="<!-- mintswarm: review round $round -->"
 posted="$(msw_gh api --paginate "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" \
-    --jq ".[] | select((.body // \"\") | startswith(\"$marker\")) | .id" | wc -l | tr -d ' ')"
+    --jq ".[] | select((.user.login // \"\" | ascii_downcase) == (\"$bee\" | ascii_downcase)) | select((.body // \"\") | startswith(\"$marker\")) | .id" | wc -l | tr -d ' ')"
 if [ "$posted" -gt 0 ]; then
     echo "PR #$pr already has review round $round; not posted again"
 else

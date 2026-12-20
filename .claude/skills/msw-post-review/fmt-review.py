@@ -17,12 +17,15 @@ since a strict render faults on a missing one. Frontmatter is read only through 
 - `review`: `issue`, `round`, `verdict`, `summary`, `criteria` (the rows of the acceptance criteria
   table), `findings`, `located`, the findings whose location is PATH:LINE, with `path`, `line` and
   `claim_text`, the claim as plain text for an annotation, and `notes`, the `### <id>` notes. A document
-  whose `findings` is no list is refused, as is a located finding whose id is not one capital letter and
-  digits, the form crates/domain/src/review_threads.rs reads back.
+  whose `findings` is no list is refused. The sections of the prose are found outside its code fences,
+  so a heading the notes quote is none. A verdict that cannot stand beside the findings, which are in
+  the frontmatter, is replaced and reported on stderr: without findings it is `pass`, and with a blocker
+  `changes_required`.
 - `join` takes the rendered round and the rendered findings ({"texts"}, what `tool template render
   --each review.located` prints). It writes the line `<!-- mintswarm: review round N -->` above the
   round and a first line such as `🟠 **F1 · major** (round 2)` above each finding, and prints
-  `inline comments: N`.
+  `inline comments: N`. A finding whose id is not one capital letter and digits, the form
+  crates/domain/src/review_threads.rs reads back, gets no inline comment and is reported on stderr.
 - `annotations` takes the rendered annotations: each text's first line is the title and the rest the
   message, the title when there is no rest; the level is `failure` for a blocker, `warning` for a
   major and `notice` otherwise. It leaves out a finding whose line is below 1 and one with a line that
@@ -58,6 +61,7 @@ PACKAGE = Path(__file__).resolve().parents[1] / "msw-plan-package" / "package.py
 SEVERITY = {"blocker": "🛑", "major": "🟠", "minor": "🟡", "nit": "⚪"}
 LEVEL = {"blocker": "failure", "major": "warning", "minor": "notice", "nit": "notice"}
 MARKER = "<!-- mintswarm:"
+VERDICTS = ("pass", "changes_required", "changes")
 LOCATION = re.compile(r"([^:\s]+):([0-9]+)")
 FINDING_ID = re.compile(r"[A-Z][0-9]+")
 COMMIT = re.compile(r"[0-9a-f]{7,40}")
@@ -127,11 +131,35 @@ def criterion_data(criterion: str, verdict: str, evidence: str) -> dict:
     }
 
 
+def without_fences(md: str) -> str:
+    """The prose with every line of a code fence blanked by as many spaces, so places in it stay the
+    same. A fence opens and closes as in CommonMark: up to three spaces, then three or more backticks
+    or tildes, closed by as many or more of the same, or by the end of the text."""
+    fence, lines = None, []
+    for line in md.split("\n"):
+        if fence is None:
+            opens = re.match(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})", line)
+            fence = opens.group(1) if opens else None
+            lines.append(" " * len(line) if opens else line)
+            continue
+        closes = re.fullmatch(r" {0,3}(`{3,}|~{3,})[ \t]*", line)
+        if closes and closes.group(1)[0] == fence[0] and len(closes.group(1)) >= len(fence):
+            fence = None
+        lines.append(" " * len(line))
+    return "\n".join(lines)
+
+
+def section(md: str, name: str) -> tuple:
+    """The text of the section `## <name>`, and the same text without its code fences."""
+    bare = without_fences(md)
+    found = re.search(rf"^## {name}[ \t]*$(.*?)(?=^## |\Z)", bare, re.M | re.S)
+    return (md[found.start(1) : found.end(1)], found.group(1)) if found else ("", "")
+
+
 def criteria(md: str) -> list:
     """The rows of the acceptance criteria table, a `\\|` in a cell read as a plain bar."""
     rows = []
-    section = re.search(r"^## Acceptance criteria\s*\n(.*?)(?=^## |\Z)", md, re.M | re.S)
-    for line in section.group(1).splitlines() if section else []:
+    for line in section(md, "Acceptance criteria")[1].splitlines():
         if not line.startswith("|") or re.match(r"^\|\s*-", line):
             continue
         cells = [c.strip().replace("\\|", "|") for c in line.strip().strip("|").split(" | ")]
@@ -214,13 +242,37 @@ def finding_data(finding: dict) -> dict:
     }
 
 
-def located_data(finding: dict, path: str):
+def verdict_of(md: str, findings: list, path: str):
+    """The first word of the verdict section, or None without one; one that contradicts the findings
+    gives way to the verdict they leave no doubt about."""
+    words = section(md, "Verdict")[1].split()
+    if not words:
+        return None
+    certain = None
+    if not findings:
+        certain = "pass"
+    elif any(finding.get("severity") == "blocker" for finding in findings):
+        certain = "changes_required"
+    if certain and words[0] in VERDICTS and (words[0] == "pass") != (certain == "pass"):
+        sys.stderr.write(
+            f"fmt-review.py: {path} says {words[0]}, but its findings mean {certain}; shown as {certain}\n"
+        )
+        return certain
+    return words[0]
+
+
+def notes_of(md: str):
+    """The `### <id>` notes of the findings section, or None."""
+    text, bare = section(md, "Findings")
+    first = re.search(r"^### ", bare, re.M)
+    return unmarked(text[first.start() :].strip()) if first else None
+
+
+def located_data(finding: dict):
     """A finding with its place in the diff, or None without a PATH:LINE location."""
     place = LOCATION.fullmatch(str(finding.get("location") or ""))
     if not place:
         return None
-    if not FINDING_ID.fullmatch(str(finding.get("id"))):
-        raise P.DataError(f"{path} has the finding id {finding.get('id')!r}, not one capital letter and digits")
     claim_text = one_line(finding.get("claim") or "")
     return dict(finding_data(finding), path=place.group(1), line=int(place.group(2)), claim_text=claim_text)
 
@@ -228,18 +280,15 @@ def located_data(finding: dict, path: str):
 def review_data(path: str, issue: str, rnd: str) -> dict:
     frontmatter, prose = document(path, "review")
     findings = rows_of(frontmatter, "findings", path)
-    verdict = re.search(r"^## Verdict\s*\n+(\S+)", prose, re.M)
-    section = re.search(r"^## Findings\s*\n(.*?)(?=^## |\Z)", prose, re.M | re.S)
-    notes = re.search(r"^### .*", section.group(1), re.M | re.S) if section else None
     return {
         "issue": int(issue),
         "round": int(rnd),
-        "verdict": marked(verdict.group(1)) if verdict else None,
+        "verdict": marked_or_none(verdict_of(prose, findings, path)),
         "summary": summary_of(prose),
         "criteria": criteria(prose),
         "findings": [finding_data(f) for f in findings],
-        "located": [found for found in (located_data(f, path) for f in findings) if found],
-        "notes": unmarked(notes.group(0).strip()) if notes else None,
+        "located": [found for found in (located_data(f) for f in findings) if found],
+        "notes": notes_of(prose),
     }
 
 
@@ -252,9 +301,15 @@ def bodies(path: str, located: list) -> list:
 
 
 def joined(data: dict, text: str, texts: list) -> dict:
-    """The round and its inline comments, each below the line code reads back."""
+    """The round and its inline comments, each below the line code reads back; a finding whose id that
+    line cannot carry is in the round only."""
     comments = []
     for finding, body in zip(data["located"], texts):
+        if not FINDING_ID.fullmatch(finding["id"]):
+            where = f"{finding['path']}:{finding['line']}"
+            sys.stderr.write(f"fmt-review.py: no inline comment for {finding['id']} at {where}: "
+                             "its id is not one capital letter and digits\n")  # fmt: skip
+            continue
         icon = SEVERITY.get(finding["severity"], "•")
         first = f"{icon} **{finding['id']} · {finding['severity']}** (round {data['round']})"
         comments.append({"path": finding["path"], "line": finding["line"], "side": "RIGHT",
