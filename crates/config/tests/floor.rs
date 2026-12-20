@@ -232,7 +232,8 @@ fn unusable_input_rejected() {
     }
 }
 
-/// The variants `plan-approval/selftest.py` `build_commits` builds and the floor accepts.
+/// The variants `plan-approval/selftest.py` `build_commits` builds and the floor accepts, and
+/// `cd-gates`, this test's own: gate commands that start with `cd`.
 fn plan_approval_accepted() -> Vec<(&'static str, Change)> {
     vec![
         ("human", approval_update("mode", json!("human"))),

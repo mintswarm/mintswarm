@@ -1,5 +1,5 @@
 //! The rule that reads the diff, the line-limit evidence against the footprint, and the rules that
-//! read the facts: `footprint_rules` and `facts_rules` in
+//! read the facts: `diff_rules` and `facts_rules` in
 //! `.mintswarm/dogfood/landing/floor.py`.
 
 use std::collections::BTreeSet;

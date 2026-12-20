@@ -408,9 +408,9 @@ pub fn runnable_gates(config: &Value) -> Vec<RunnableGate> {
     gates
 }
 
-/// The plan floor's gate words: the shlex words of every gate command, a leading `./` dropped,
-/// each also joined to the directory of every earlier `cd ARG` in the same command. A command
-/// shlex cannot split gives none.
+/// The gate words `tests-gated` reads: the shlex words of every gate command, a leading `./`
+/// dropped, each also joined to the directory of every earlier `cd ARG` in the same command. A
+/// command shlex cannot split gives none.
 pub fn gate_words(config: &Value) -> Vec<String> {
     gate_commands(config)
         .unwrap_or_default()

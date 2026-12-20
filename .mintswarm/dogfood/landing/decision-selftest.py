@@ -81,9 +81,8 @@ Checks:
   `model_differs` false; without the option, both are false;
 - the comment: its heading, the PR and commits, the would-be and effective
   decisions, one row per floor hit, the Confidence row with the band's
-  name, score and decisive reason, the plan approval as an input the
-  landing floor uses for coverage, and the agents, from the real config; a
-  differing landing model shows the configured one after it, and the
+  name, score and decisive reason, the plan approval as an input, and the
+  agents, from the real config; a differing landing model shows the configured one after it, and the
   configured model shows today's row;
   hostile text with backticks, newlines, an at-sign and the steer marker
   in the reason, a doubt, a floor reason, the approver and the landing
@@ -970,7 +969,7 @@ def check_approval(r: Runner) -> None:
         T.check(f"approval: {name}: approver and time are inputs", ok, json.dumps(inputs))
         if mode_line := [line for line in proc.stdout.splitlines() if line.startswith("- **Plan approval")]:
             T.check(
-                f"approval: {name}: in the comment as an input the floor uses for coverage",
+                f"approval: {name}: in the comment as an input",
                 mode_line[0] == ("- **Plan approval (input):** " "approver `zmij`, approved at `2026-11-20T10:00:00Z`"),
                 mode_line[0],
             )

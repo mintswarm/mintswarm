@@ -179,7 +179,7 @@ grammar:
 - cd is readable only as `cd DIR` in a command whose simple commands are
   joined by `&&` alone, each `&&` a word of its own, with no newline, no
   reserved word and no redirection in the cd itself: a failed cd then
-  stops the command, and shlex (the floors' gate words) splits the text
+  stops the command, and shlex (this check's gate words) splits the text
   into the same words as the reader. DIR is `.` or starts with `./`, so
   bash never looks it up in CDPATH, and has no empty or `..` segment.
   Taken from the directory the cds before it lead to, with `.` segments
@@ -187,8 +187,8 @@ grammar:
   so it is tracked and no symbolic link is on its path. Every later
   interpreter script and command word holding `/` (unless it starts with
   `/`) is resolved against that directory, and the reasons name the
-  resolved path. The floors' gate words join each word to the cd
-  directories before it, so they protect exactly the path read here.
+  resolved path. This check's gate words, which tests-gated reads, join
+  each word to the cd directories before it, giving the same path.
 - An interpreter the reader knows (bash, sh, zsh, dash, python, python3,
   node, perl, ruby, source, `.`) is readable only as `INTERPRETER SCRIPT
   [ARGUMENTS...]`: the word right after it is its script. An interpreter
