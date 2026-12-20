@@ -30,14 +30,15 @@ use mintswarm_proto::fakes::scenarios::WorkStep;
 use mintswarm_proto::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
 use mintswarm_proto::runner::v1::{
     ArtefactKind, Assignment, AttemptOutcome, AttemptOutcomeKind, AttemptStartFailedReason,
-    AuthenticateRequest, AuthenticateResponse, ClaimResult, CommitParameters, ConnectRequest,
-    ConnectResponse, CredentialRequest, CredentialTarget, Directive, GateCommand, GateResult,
-    GatesParameters, GetBlobRequest, GetBlobResponse, HeartbeatAck, HelloAccepted, HelloAck, Lease,
-    MemoryStoreLocation, PlaneAttemptState, ProjectRepository, PushBinding, PushParameters,
-    PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse, SessionLimits,
-    SessionTimings, StageJob, StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, assignment,
-    claim_result, connect_request, connect_response, credential_request, credential_response,
-    credential_target, directive, hello_ack, progress, runner_event, step_job,
+    AuthenticateRequest, AuthenticateResponse, ClaimRefusalReason, ClaimRefused, ClaimResult,
+    CommitParameters, ConnectRequest, ConnectResponse, CredentialRequest, CredentialTarget,
+    Directive, GateCommand, GateResult, GatesParameters, GetBlobRequest, GetBlobResponse,
+    HeartbeatAck, HelloAccepted, HelloAck, Lease, MemoryStoreLocation, PlaneAttemptState,
+    ProjectRepository, PushBinding, PushParameters, PutBlobRequest, PutBlobResponse,
+    RegisterRequest, RegisterResponse, SessionLimits, SessionTimings, StageJob, StatBlobsRequest,
+    StatBlobsResponse, StepJob, StepKind, assignment, claim_result, connect_request,
+    connect_response, credential_request, credential_response, credential_target, directive,
+    hello_ack, progress, runner_event, step_job,
 };
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -575,7 +576,8 @@ async fn automatic_claims_follow_no_work_and_free_workers() {
     })
     .await;
 
-    plane.assign(&runner_id, "job-2", "attempt-2", 1);
+    // The job's first attempt has ended, so its second is no duplicate.
+    plane.assign(&runner_id, "job-1", "attempt-2", 1);
     started(&plane, &runner_id, "attempt-2").await;
     runner.heartbeat().await.unwrap();
     assert_eq!(claims_sent(&runner), 3, "no worker is free");
@@ -1181,4 +1183,33 @@ async fn a_claim_result_with_a_malformed_assignment_starts_nothing() {
     assert_eq!(runner.attempt("beside"), None);
     assert_eq!(runner.attempt("malformed"), None);
     assert_eq!(runner.last_seq(), 1, "only the control attempt started");
+}
+
+#[tokio::test]
+async fn a_refused_automatic_claim_is_made_again_only_on_the_next_stream() {
+    // The stub refuses `claim-1` on each stream, whatever was claimed there.
+    let refused = ConnectResponse {
+        body: Some(connect_response::Body::ClaimResult(ClaimResult {
+            request_id: "claim-1".to_owned(),
+            assignments: Vec::new(),
+            result: Some(claim_result::Result::Refused(ClaimRefused {
+                reason: ClaimRefusalReason::Observer.into(),
+            })),
+        })),
+    };
+    let runner = stub_runner(Stub {
+        register: registered(),
+        hello_ack: accepted_ack(),
+        after_hello: vec![refused],
+    })
+    .await;
+    runner.register().await.unwrap();
+    runner.set_auto_claim(true);
+
+    // The refusal precedes the heartbeat's ack on the stream.
+    for claims in [1, 2] {
+        runner.connect().await.unwrap();
+        runner.heartbeat().await.unwrap();
+        assert_eq!(claims_sent(&runner), claims);
+    }
 }
