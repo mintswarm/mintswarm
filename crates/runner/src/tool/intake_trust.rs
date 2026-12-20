@@ -380,13 +380,25 @@ fn answer(
             code: TEXT_REFUSAL,
             reason: edited(trust, text, subject, &edit, &from),
         }))),
+        Acceptance::Hidden(from) => {
+            let label = match &from {
+                StartedAt::Label { label, .. } => Some(label.clone()),
+                StartedAt::Creation(_) => trust.carried(&text.labels).into_iter().next(),
+            };
+            Ok(Some(Answer::Refused(Refusal {
+                code: TEXT_REFUSAL,
+                reason: format!(
+                    "{subject}: GitHub does not show an event made after it was created, which \
+                     may have changed its title; {}",
+                    remedy(trust, label.as_deref())
+                ),
+            })))
+        }
         Acceptance::Unread => {
             let part = if !text.title_accounted {
                 "its title"
-            } else if !text.body_accounted {
-                "its body"
             } else {
-                "every event"
+                "its body"
             };
             Err(Unusable::new(format!(
                 "the history GitHub gives of {subject} does not account for {part}"

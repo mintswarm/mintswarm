@@ -126,7 +126,14 @@ mod tests {
             Some(text)
         );
 
-        for place in ["", "/events/0", "/edits/0"] {
+        for place in [
+            "",
+            "/events/0",
+            "/edits/0",
+            "/events/2/change/label",
+            "/events/2/change/label/actor",
+            "/events/1/change/title",
+        ] {
             let mut odd = json.clone();
             odd.pointer_mut(place).expect("the place is there")["odd"] = true.into();
             assert!(

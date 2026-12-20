@@ -153,8 +153,11 @@ impl Trust {
             .chain(text.last_edited_at.as_deref())
             .max();
         let body_settled = index.is_some() && newest_edit.is_some_and(|at| !after(Some(at)));
-        if hidden || !text.title_accounted || !(text.body_accounted || body_settled) {
+        if !text.title_accounted || !(text.body_accounted || body_settled) {
             return Acceptance::Unread;
+        }
+        if hidden {
+            return Acceptance::Hidden(from);
         }
         Acceptance::Accepted(from)
     }
@@ -234,6 +237,10 @@ pub enum Acceptance {
     Edited { edit: TextEdit, from: StartedAt },
     /// The history read does not account for the text, so there is no answer.
     Unread,
+    /// The history accounts for the text, but after its creation, the starting point `from`, holds
+    /// an event the tracker does not show, which may have changed the title. A later read shows it
+    /// no better: a trusted label set by a trusted actor is the one way to take the text in.
+    Hidden(StartedAt),
 }
 
 /// `ingest.trusted.permission` in `trust.yaml`: the least permission on the tracker that trusts

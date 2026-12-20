@@ -904,7 +904,7 @@ fn a_history_that_does_not_account_for_the_text_is_no_answer() {
         assert_eq!(trust.accepts(&text, TextStart::Label), expected, "{case}");
     }
 
-    // From a creation every edit matters, and an event not shown may be a title change.
+    // From a creation every edit matters.
     let parent = |events, edits| text("zmij", &[], events, edits);
     for (case, text) in [
         ("a title", untitled(parent(Vec::new(), Vec::new()))),
@@ -915,10 +915,6 @@ fn a_history_that_does_not_account_for_the_text_is_no_answer() {
                 Some("08:30"),
             ),
         ),
-        (
-            "an event not shown",
-            parent(vec![TextEvent::unnamed()], Vec::new()),
-        ),
     ] {
         assert_eq!(
             trust.accepts(&text, TextStart::LabelOrAuthor),
@@ -926,8 +922,36 @@ fn a_history_that_does_not_account_for_the_text_is_no_answer() {
             "{case}"
         );
     }
-    // Newer than the label event, it may be the label's; older, it changes nothing.
+    // An event not shown may be a title change, and no later read shows it: a parent judged from
+    // its creation is held. That holds for a labelled parent too, when the event not shown is newer
+    // than its label event and so may decide the label.
     let set = || label_event("09:00", "mintswarm", true, Some("zmij"));
+    let written = || StartedAt::Creation(Login("zmij".to_owned()));
+    for (case, labels, events) in [
+        ("an unlabelled parent", &[][..], vec![TextEvent::unnamed()]),
+        (
+            "a labelled parent",
+            &["mintswarm"][..],
+            vec![TextEvent::unnamed(), set()],
+        ),
+    ] {
+        let text = text("zmij", labels, events, Vec::new());
+        assert_eq!(
+            trust.accepts(&text, TextStart::LabelOrAuthor),
+            Acceptance::Hidden(written()),
+            "{case}"
+        );
+    }
+    // A trusted label set again after it starts after it, and the text is taken in.
+    let again = text(
+        "zmij",
+        &["mintswarm"],
+        vec![set(), TextEvent::unnamed()],
+        Vec::new(),
+    );
+    assert_eq!(trust.accepts(&again, TextStart::LabelOrAuthor), accepted());
+
+    // For an issue, newer than the label event it may be the label's; older, it changes nothing.
     for (events, expected) in [
         (vec![TextEvent::unnamed(), set()], Acceptance::NotTakenIn),
         (vec![set(), TextEvent::unnamed()], accepted()),

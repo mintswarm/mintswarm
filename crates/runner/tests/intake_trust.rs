@@ -578,6 +578,28 @@ async fn the_parents_text_is_judged_by_the_same_rule_and_handed_over() {
         );
     }
 
+    // An event GitHub does not show, newer than the label, may have renamed a parent that a trusted
+    // actor wrote and labelled; setting the label again is the remedy.
+    let zmij = person("zmij");
+    for (labels, events, remedy) in [
+        (
+            &["mintswarm"][..],
+            vec![set(LABELLED, "mintswarm", &zmij), Value::Null],
+            again,
+        ),
+        (&[][..], vec![Value::Null], set_one),
+    ] {
+        let (ran, _) = with_parent(&issue(&zmij, labels, &events)).await;
+        assert_refused(
+            &ran,
+            TEXT_REFUSED,
+            &format!(
+                "#5, the parent of #7: GitHub does not show an event made after it was created, \
+                 which may have changed its title; {remedy}"
+            ),
+        );
+    }
+
     let (ran, _) = with_parent(&unlisted(taken_in())).await;
     assert_failed(&ran);
     assert!(ran.stderr.contains("#5, the parent of #7"), "{ran:?}");
