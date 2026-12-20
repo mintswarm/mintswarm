@@ -3312,6 +3312,7 @@ def test_package_data(tmp: Path):
         ("a tag between escaped backticks", "Maintainer: pick \\`<details>\\` now."),
         ("a tag among unequal backtick runs", "Maintainer: pick `a`` <details> ``` now."),
         ("a mention between escaped backticks", "Maintainer: ask \\`@owner\\` now."),
+        ("a tag after maths that holds a backtick", "Maintainer: pick $`$ <details>` now."),
         ("a mention as an HTML entity", "Maintainer: ask &#64;owner now."),
         ("an issue reference with an escaped hyphen", "Maintainer: see GH\\-1."),
     ):
@@ -3454,6 +3455,9 @@ def test_package_text():
         ("a tag in a span after a bracket", "(`<pre>`)"),
         ("a tag after a span in brackets", "Changes (`foo`) and `Vec<T>`."),
         ("a tag after a span in bold", "Adds **`raw_problem`**, which refuses `<pre>`."),
+        ("a tag in a span beside a link", "See [a](x 'y'), `f` and `<pre>`."),
+        ("a tag in a span beside maths in spans", "Reads `$HOME`, `$(x)` and `<pre>`."),
+        ("a tag in a span beside a pattern in a span", "Takes `[a-z][a-z0-9]*` and `<pre>`."),
         ("a tag in a quoted span", '"`<id>`" quoted'),
     ):
         check(f"raw_problem accepts {name}", package.raw_problem(text) is None, str(package.raw_problem(text)))
@@ -3489,6 +3493,11 @@ def test_package_text():
         ("a tag after an escaped opener", "\\<!-- <table> -->", html),
         ("a tag after a closed fence", "```\na\n```\n<pre>", html),
         ("a tag in a span after a bracket that follows a URL", "https://a.invalid/(`<pre>`", html),
+        ("a tag after a link whose title opens with a backtick", "See [a](x '`z') <details>`.", tag),
+        ("a tag after a link whose title holds a backtick", "See [a](x 'y `z') <details>`.", tag),
+        ("a tag after a reference whose label holds a backtick", "[a][x `y] <pre>`\n\n[x `y]: `", "beside a link"),
+        ("a tag after maths that holds a backtick", "$x `y$ <pre>`", "beside a link"),
+        ("a tag in a span beside a link and a span with a bracket", "[a](x) `f()` `<pre>`", "beside a link"),
         ("a tag beside a stray backtick, with what to do", "a ` b `<pre>`", "check the backticks"),
     ):
         found = package.raw_problem(text) or "nothing"
@@ -3514,10 +3523,16 @@ def test_package_text():
         "x",
         "\n",
         "\n\nx ",
+        "[a](x 'y ",
+        "`z') <b>`",
+        "[a][x ",
+        "`y] <b>`",
+        "$",
+        "`$ <b>`",
     ]
     texts = ["x " + "".join(draw.choices(pieces, k=draw.randint(1, 9))) for _ in range(20000)]
     accepted = [text for text in texts if package.raw_problem(text) is None]
-    live = [text for text in accepted if live_html(text)]
+    live = [text for text in accepted if live_html(text) or live_html(text, EARLY)]
     check("raw_problem accepts no random text with live HTML", not live, repr(live[:5]))
     spans = sum("<" in text for text in accepted)
     check("raw_problem accepts some random texts that name HTML in a code span", spans > 100, str(spans))
@@ -3526,12 +3541,21 @@ def test_package_text():
         check(f"raw_problem accepts some random texts with {span}", found > 100, str(found))
 
 
-def live_html(text: str) -> bool:
+# What Markdown reads before the code spans in it: a link's address and title, a reference's label, maths.
+EARLY = re.compile(r"""\]\(\s*[^\s<()]*(\s+('[^']*'|"[^"]*"|\([^()]*\)))?\s*\)|\]\[[^\[\]]*\]|\$[^$]+\$""")
+
+
+def live_html(text: str, early=None) -> bool:
     """Whether a text without fences holds HTML that Markdown leaves live, read as Markdown does:
-    paragraph by paragraph, an escape first, then a code span between two equal runs of backticks."""
+    paragraph by paragraph, an escape first, then a code span between two equal runs of backticks;
+    `early`, when given, is passed over before a code span opens in it."""
     for paragraph in text.split("\n\n"):
         at = 0
         while at < len(paragraph):
+            taken = early and early.match(paragraph, at)
+            if taken:
+                at = taken.end()
+                continue
             run = re.compile("`*").match(paragraph, at).group(0)
             if run:
                 at += len(run)

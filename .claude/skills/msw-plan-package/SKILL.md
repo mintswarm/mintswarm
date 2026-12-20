@@ -26,7 +26,7 @@ A job without `inputs/artefacts/analysis.result.json` fails before the script pu
 - a code fence that is not closed, or that is not at the start of its line, as in a list item;
 - outside a closed code fence, any HTML, such as `<pre>`, `<?` or a comment `<!-- … -->`, and inside one a comment that does not close on its line; a link as `<https://…>` is fine.
 
-A remark may name HTML in a code span of one backtick on each side, on one line, at the start of the line or after a space, with any opening brackets, quotes or asterisks between, as long as every backtick of the remark belongs to such a span and it has no other `<`.
+A remark may name HTML in a code span of one backtick on each side, on one line, at the start of the line or after a space, with any opening round brackets, straight quotes or asterisks between, as long as every backtick of the remark belongs to such a span and it has no other `<`. The exception is a remark with a link `](`, or with a reference `][` or a `$` outside its code spans: no code span may then hold the character that ends it, `)`, `]` or `$`, since it can take in a backtick. So a remark with a link, a span such as `` `f()` `` and HTML in a code span is refused.
 
 **When no package is posted:** a refused remark, a template that does not render, and a package without its one Mode line or with a second binding list opener exit 2, naming the remark's file or the template. Nobody is assigned and the issue does not become `awaiting approval`. Fix the remark or the template and run the skill again; the shadow record and the TL;DR comment, which come first, are then posted again.
 

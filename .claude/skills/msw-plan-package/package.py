@@ -12,7 +12,7 @@ show` ($MSW_RUST_BIN when set, else runner-at-base.sh of this checkout), an abse
 `hard_triggers` or `doubts` read as empty; when the tool cannot run, refuses the frontmatter or shows
 no envelope, it prints `unusable|unusable|`. `tldr` takes the section right after the plan's
 summary line when it is `## TL;DR` with three to six one-line `- ` bullets, none holding a URL, a
-backtick that is unpaired, doubled or after a backslash, or, outside code spans, `@`, `<`, `>`,
+backtick that is unpaired, doubled or after a backslash, or, outside code spans, `@`, `<`, `>`, `$`,
 `](`, `][`, `]:`, a bare `#N`, `owner/repo#N`, `GH-N`, a 40-hex SHA, an escaped punctuation
 character or an HTML entity; otherwise it says the plan has no usable TL;DR.
 
@@ -144,7 +144,7 @@ def safe_bullet(line: str) -> bool:
     if line.count("`") % 2 or re.search(r"``|\\`|://|www\.", line, re.I):
         return False
     bare = re.sub(r"`[^`]*`", " ", line)
-    if re.search(r"[@<>]|\][(\[:]|#\d|GH-\d|\b[0-9a-f]{40}\b", bare, re.I):
+    if re.search(r"[@<>$]|\][(\[:]|#\d|GH-\d|\b[0-9a-f]{40}\b", bare, re.I):
         return False
     return not re.search(r"\\[!-/:-@\[-`{-~]|&#?\w+;", bare)
 
@@ -181,8 +181,8 @@ def related_item(item: str) -> str:
 
 
 FENCE_LIKE = re.compile(r"(?:[ \t>]|[-*+][ \t]|[0-9]{1,9}[.)][ \t])*(?:`{3}|~{3})")
-# A code span that is one beyond doubt, wherever the text stands, after any opening brackets, quotes
-# or asterisks. A line start or a space comes first, so that no bare URL takes in its backtick.
+# A code span that is one beyond doubt, wherever the text stands, after any opening round
+# brackets, straight quotes or asterisks. A line start or a space comes first, so that no bare URL takes in its backtick.
 CODE_SPAN = re.compile(r"(?m)(?:^|(?<=[ \t]))([(\"'*]*)`[^`|\n]+`")
 
 # A tag, a comment, a declaration or an instruction, but not a link in angle brackets such as <https://a.b>.
@@ -218,13 +218,18 @@ def raw_problem(text: str):
     and a `<!--` may open no comment. A link in angle brackets is no HTML. A one-backtick code span on
     one line may name any of these, but only in a text whose every backtick belongs to such a span
     and which holds no other `<`, since a stray backtick can pair with a span's and leave what it
-    holds live."""
+    holds live. A link's address and title, a reference's label and `$` maths are read before code
+    spans and can take in one backtick, so beside one no span may hold the character that ends it."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     problem, outside = scan_fences(lines)
     if problem:
         return problem
-    rest = CODE_SPAN.sub(r"\1", "\n".join(lines))
-    if "`" not in rest and "<" not in rest:
+    text = "\n".join(lines)
+    rest = CODE_SPAN.sub(r"\1", text)
+    spans = "".join(span.group(0) for span in CODE_SPAN.finditer(text))
+    early = (("](" in text, ")"), ("][" in rest, "]"), ("$" in rest, "$"))
+    taken = any(opened and end in spans for opened, end in early)
+    if not taken and "`" not in rest and "<" not in rest:
         return None
     for line in lines:
         if re.search(r"</?details", line, re.I):
@@ -236,6 +241,7 @@ def raw_problem(text: str):
         found = HTML.search(line)
         if found:
             hint = "; check the backticks: each must belong to a `span` after a space" if "`" in rest else ""
+            hint = "; beside a link or `$`, no code span may hold `)`, `]` or `$`" if taken else hint
             return f"HTML, at {found.group(0)}{hint}"
     return None
 

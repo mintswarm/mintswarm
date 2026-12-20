@@ -39,7 +39,7 @@ Every `complete` plan the plan stage returns, `--widened` revisions included, fi
    - the `## TL;DR` line comes right after the title and summary line, before any other `## ` heading;
    - ignoring blank lines, it has three to six lines, and each starts with `- `; anything else, such as prose, an indented continuation line, a nested bullet, a heading or a fence line, makes it unusable, and nothing is dropped or repaired;
    - every line has an even number of backticks, none doubled or after a backslash, which pair up into inline code spans;
-   - outside those code spans, no line holds `@`, `<`, `>`, `](`, `][`, `]:`, a backslash before a punctuation character, an HTML entity, a bare GitHub reference (`#` followed by a digit, `owner/repo#N`, `GH-` followed by a digit) or a run of 40 hexadecimal characters; text inside a code span is exempt from these checks;
+   - outside those code spans, no line holds `@`, `<`, `>`, `$`, `](`, `][`, `]:`, a backslash before a punctuation character, an HTML entity, a bare GitHub reference (`#` followed by a digit, `owner/repo#N`, `GH-` followed by a digit) or a run of 40 hexadecimal characters; text inside a code span is exempt from these checks;
    - no line holds a URL (`://` or `www.`), inside a code span or not.
 
    Otherwise the comment says instead that the plan has no usable TL;DR and links only the plan artifact; the plan's text is then not posted.
