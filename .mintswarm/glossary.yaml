@@ -2940,3 +2940,13 @@ terms:
     kind: "project"
     see: ["steer", "bee", "keeper", "review cap"]
     refs: [".claude/skills/msw-new-job/new-job.sh", ".claude/skills/msw-new-job/SKILL.md"]
+
+  - term: "hold limit"
+    definition: >-
+      The longest a console session may hold a directive: the wall-clock limit of the job's
+      stage, or the default limit for a job of no stage, counted from when the console MCP takes
+      the directive. Past it, the console MCP gives the fence up and releases the directive
+      timed_out.
+    kind: "project"
+    see: ["directive", "fence", "lease", "console MCP"]
+    refs: ["docs/architecture/console-mcp.md#hold-limit"]
