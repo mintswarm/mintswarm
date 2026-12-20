@@ -3911,12 +3911,12 @@ def test_experimental_exemption(tmp: Path):
 
     assessment = str(tmp / "judged.md")
 
-    def judged(text: str, judgement_: dict, verdicts=()) -> tuple:
+    def judged(text: str, judgement_: dict, verdicts=(), hits=("first-of-kind",)) -> tuple:
         write(job / "inputs", "vcs.json", {"base": base})
         (artefacts / "plan.md").write_text(text)
         rec = json.loads((stub / "decision.json").read_text())
         rec["subject"] = {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": base}}
-        rec["layers"] = {"floor": exempt_floor("first-of-kind"), "judgement": judgement_}
+        rec["layers"] = {"floor": exempt_floor(*hits), "judgement": judgement_}
         write(stub, "decision.json", rec)
         triggers = judgement_["hard_triggers"]
         write(tmp, "judged.md", judged_document("assessment", list(verdicts), judgement_["confidence"], triggers))
@@ -3949,7 +3949,7 @@ def test_experimental_exemption(tmp: Path):
         check(f"judged-plan on a protected file in an experimental folder {name}",
               refused(done) == refusal and approved == (refusal is None),
               f"exit {done.returncode}, refused {refused(done)}, {done.stderr.strip()[-300:]}")  # fmt: skip
-    done, log = judged(wider, low)
+    done, log = judged(wider, low, hits=())
     check("judged-plan refuses the same judgement with a file outside",
           refused(done) == "low-confidence" and "record" not in log.splitlines(), f"exit {done.returncode}")  # fmt: skip
 
@@ -3982,7 +3982,7 @@ def test_experimental_exemption(tmp: Path):
     (job / "outputs" / "decision.json").unlink()
     landing("reads the folders at the diff's base without a decision record")
     git(repo, "checkout", "-q", "-B", "feat/1-x", "job")
-    done, _ = judged(wider, plan_judgement(92))
+    done, _ = judged(wider, plan_judgement(92), hits=())
     check("judged-plan approves the revised plan by the ordinary rules",
           done.returncode == 0 and (held / "plan.md").read_text() == wider,
           f"exit {done.returncode}, {done.stderr.strip()[-300:]}")  # fmt: skip

@@ -971,11 +971,7 @@ def check_approval(r: Runner) -> None:
         if mode_line := [line for line in proc.stdout.splitlines() if line.startswith("- **Plan approval")]:
             T.check(
                 f"approval: {name}: in the comment as an input the floor uses for coverage",
-                mode_line[0]
-                == (
-                    "- **Plan approval (input):** "
-                    "approver `zmij`, approved at `2026-11-20T10:00:00Z`"
-                ),
+                mode_line[0] == ("- **Plan approval (input):** " "approver `zmij`, approved at `2026-11-20T10:00:00Z`"),
                 mode_line[0],
             )
     a, b = results["human, no kickoff record"], results["with kickoff records"]
@@ -1105,10 +1101,7 @@ def check_comment(r: Runner, real: dict) -> None:
         "- **Hard triggers:** none",
         "- **Would-be decision:** `human`",
         "- **Effective decision:** `human`",
-        (
-            "- **Plan approval (input):** "
-            "approver `maintainer`, approved at `2026-01-01T00:00:00Z`"
-        ),
+        ("- **Plan approval (input):** " "approver `maintainer`, approved at `2026-01-01T00:00:00Z`"),
         "- **Agents (harness, model, effort):** "
         + "; ".join(
             f"{stage} `{a['harness']}` `{a['model']}` `{a['effort']}`" for stage, a in expected_agents(real).items()
@@ -1178,12 +1171,7 @@ def check_comment(r: Runner, real: dict) -> None:
         f"- **Confidence:** `Likely safe · 85` (min_confidence 95), {inert}" in lines
         and f"- **Doubt:** {inert}; if wrong: {inert}; resolved by: {inert}" in lines
         and f"- **Floor hit `steers`:** {inert}" in lines
-        and any(
-            line.startswith(
-                f"- **Plan approval (input):** approver `{STEER} @zmij`"
-            )
-            for line in lines
-        ),
+        and any(line.startswith(f"- **Plan approval (input):** approver `{STEER} @zmij`") for line in lines),
         proc.stdout,
     )
 

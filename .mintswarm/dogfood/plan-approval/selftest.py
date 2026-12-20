@@ -2459,7 +2459,12 @@ GLOSSARY_ROWS = [
 HOSTILE_PACKAGE = "evil`pkg @someone https://example.invalid/x"
 DECIDER_PLANS = {
     "clean": (plan_text(), issue_document(), analysis_document(), 0),
-    "hit": (plan_text(footprint=base(external_steps=["the maintainer flips a setting"])), issue_document(), analysis_document(), 1),
+    "hit": (
+        plan_text(footprint=base(external_steps=["the maintainer flips a setting"])),
+        issue_document(),
+        analysis_document(),
+        1,
+    ),
     "blocking": (plan_text(), issue_document(), analysis_document(), 1),
     "no footprint": (
         plan_text(footprint=OMIT, status="failed"),
@@ -3599,9 +3604,7 @@ def check_decision_modes(d: Decider) -> None:
     )
     proc, record = d.run("shadow hit safe", config="real", plan="hit")
     expect_decision("shadow hit safe", (proc, record), "human", "human")
-    check_shadow_comment(
-        "shadow hit safe", proc, "hit on `external-steps` (`floor.py` exit 1)", SAFE_LINE, "human"
-    )
+    check_shadow_comment("shadow hit safe", proc, "hit on `external-steps` (`floor.py` exit 1)", SAFE_LINE, "human")
     proc, record = d.run("shadow clean uncertain", config="real", assessment=envelope("uncertain", 30))
     expect_decision("shadow clean uncertain", (proc, record), "human", "human")
     check_shadow_comment(
