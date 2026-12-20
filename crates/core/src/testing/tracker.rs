@@ -50,7 +50,10 @@
 //! later check run reads. A test may queue the answers of the next posts with
 //! [`FakeTracker::script_check_posts`], answered first to last, and make every post after them
 //! fail, transiently or for good, with [`FakeTracker::fail_check_posts`], or unsent for a
-//! while with [`FakeTracker::pause_check_posts`].
+//! while with [`FakeTracker::pause_check_posts`]. [`CheckRunPosts::replace_check_run`] answers
+//! the same way, and compares its expected state, title, summary and external id, where the content
+//! sets one, with the newest recorded post of the name on the commit, never with the seeded check runs; [`FakeTracker::put_check_run`]
+//! records a post by someone else.
 //!
 //! It implements [`RepoReads`] over the seeded files and the branch tips
 //! [`FakeTracker::set_branch_head`] sets, so a test can move the base branch. A test may script a
@@ -243,7 +246,9 @@ pub enum FakeWrite {
     },
 }
 
-/// A check run post the fake accepted, as [`CheckRunPosts::post_check_run`] was given it.
+/// A check run post the fake accepted, as [`CheckRunPosts::post_check_run`] or
+/// [`CheckRunPosts::replace_check_run`] was given it, or the test's own with
+/// [`FakeTracker::put_check_run`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostedCheckRun {
     /// The commit.
@@ -627,6 +632,47 @@ struct State {
 }
 
 impl State {
+    /// Answers the next check run post on `sha`: the next scripted answer, or, with none queued,
+    /// the pause or the failure the test set. A `sha` that is not a full commit id is
+    /// [`FakeTrackerError::InvalidRev`].
+    fn answer_check_post(&mut self, sha: &RevId) -> Result<(), FakeTrackerError> {
+        let failing = match self.check_post_script.pop_front() {
+            Some(answer) => answer,
+            None => {
+                let now = tokio::time::Instant::now();
+                if let Some(until) = self.check_posts_paused_until.filter(|until| *until > now) {
+                    return Err(FakeTrackerError::CheckPostPaused { wait: until - now });
+                }
+                self.failing_check_posts
+            }
+        };
+        if let Some(for_good) = failing {
+            return Err(FakeTrackerError::CheckPostFailed { for_good });
+        }
+        if !is_commit_id(&sha.0) {
+            return Err(FakeTrackerError::InvalidRev { rev: sha.clone() });
+        }
+        Ok(())
+    }
+
+    /// Records a check run post.
+    fn record_check_run(
+        &mut self,
+        sha: &RevId,
+        name: &str,
+        state: CheckRunState,
+        content: CheckRunContent,
+    ) {
+        let writes_before = self.writes.len();
+        self.posted_check_runs.push(PostedCheckRun {
+            sha: sha.clone(),
+            name: name.to_owned(),
+            state,
+            content,
+            writes_before,
+        });
+    }
+
     /// Fails `call` when the test made it fail; the failure is used up.
     fn call(&mut self, call: FakeCall) -> Result<(), FakeTrackerError> {
         match self.failing_calls.remove(&call) {
@@ -1476,6 +1522,17 @@ impl FakeTracker {
     /// with [`FakeTrackerError::CheckPostPaused`], as a rate limit's long pause does.
     pub fn pause_check_posts(&self, wait: Duration) {
         self.state().check_posts_paused_until = Some(tokio::time::Instant::now() + wait);
+    }
+
+    /// Records a check run post by someone else, past any scripted answer, failure or pause.
+    pub fn put_check_run(
+        &self,
+        sha: &RevId,
+        name: &str,
+        state: CheckRunState,
+        content: CheckRunContent,
+    ) {
+        self.state().record_check_run(sha, name, state, content);
     }
 
     /// Every accepted check run post, in order.
@@ -2864,31 +2921,46 @@ impl CheckRunPosts for FakeTracker {
         content: &CheckRunContent,
     ) -> Result<(), Self::Error> {
         let mut fake = self.state();
-        let failing = match fake.check_post_script.pop_front() {
-            Some(answer) => answer,
-            None => {
-                let now = tokio::time::Instant::now();
-                if let Some(until) = fake.check_posts_paused_until.filter(|until| *until > now) {
-                    return Err(FakeTrackerError::CheckPostPaused { wait: until - now });
-                }
-                fake.failing_check_posts
-            }
-        };
-        if let Some(for_good) = failing {
-            return Err(FakeTrackerError::CheckPostFailed { for_good });
-        }
-        if !is_commit_id(&sha.0) {
-            return Err(FakeTrackerError::InvalidRev { rev: sha });
-        }
-        let writes_before = fake.writes.len();
-        fake.posted_check_runs.push(PostedCheckRun {
-            sha,
-            name: name.to_owned(),
-            state,
-            content: content.clone(),
-            writes_before,
-        });
+        fake.answer_check_post(&sha)?;
+        fake.record_check_run(&sha, name, state, content.clone());
         Ok(())
+    }
+
+    /// Answered as [`post_check_run`](CheckRunPosts::post_check_run) is. The newest recorded
+    /// post of `name` on `sha` is the run's present content: nothing is recorded when it has the
+    /// wanted state, title, summary and external id, where one is set, nor when it has neither those nor the expected ones,
+    /// which is `false`.
+    async fn replace_check_run(
+        &self,
+        sha: RevId,
+        name: &str,
+        expected: (CheckRunState, &CheckRunContent),
+        state: CheckRunState,
+        content: &CheckRunContent,
+    ) -> Result<bool, Self::Error> {
+        let mut fake = self.state();
+        fake.answer_check_post(&sha)?;
+        let current = fake
+            .posted_check_runs
+            .iter()
+            .rfind(|post| post.sha == sha && post.name == name);
+        if let Some(current) = current {
+            let holds = |state: CheckRunState, content: &CheckRunContent| {
+                current.state == state
+                    && current.content.title == content.title
+                    && current.content.summary == content.summary
+                    && (content.external_id.is_none()
+                        || current.content.external_id == content.external_id)
+            };
+            if holds(state, content) {
+                return Ok(true);
+            }
+            if !holds(expected.0, expected.1) {
+                return Ok(false);
+            }
+        }
+        fake.record_check_run(&sha, name, state, content.clone());
+        Ok(true)
     }
 
     fn refused_for_good(error: &FakeTrackerError) -> bool {

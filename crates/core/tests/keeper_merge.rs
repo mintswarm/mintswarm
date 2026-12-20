@@ -17,7 +17,7 @@ use mintswarm_config::{
 use mintswarm_core::keeper::checks::{Facts, LinkedIssue, Reason};
 use mintswarm_core::keeper::evaluate as keeper_evaluate;
 use mintswarm_core::keeper::land::{HeadBranch, MergeTokens};
-use mintswarm_core::keeper::landing_success::OnWait;
+use mintswarm_core::keeper::landing_success::{OnWait, RestoreWait};
 use mintswarm_core::keeper::merge::{MergeError, Outcome, Posted, Refusal, Report, Request, merge};
 use mintswarm_core::keeper::shape::{HeadShape, HeadShapes, MemoryHeadShapes};
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
@@ -36,7 +36,7 @@ use mintswarm_domain::tracker::{
     Login, Merged, PullDetail, RepoRole, RequestedReviewers, Review, ReviewThread, SetBy,
 };
 use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::{AssignedEvent, CheckRunState, Token};
+use mintswarm_github::{AssignedEvent, CheckRunContent, CheckRunState, Token};
 use mintswarm_rules::render::decision::{
     Marker, RefusalLine, answer_of, merge_ready_head, read, refusal_line,
 };
@@ -1837,6 +1837,49 @@ async fn a_squash_refused_after_the_post_sets_the_check_back() {
             vec![CheckRunState::Success, CheckRunState::ActionRequired]
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_success_posted_while_the_set_back_waits_stays_in_place() {
+    let world = passing();
+    let fake = fake_of(&world);
+    fake.script_merge(&PrNumber(PR), FakeMerge::NotMergeable);
+    // The success post lands, and the set-back meets the pause.
+    fake.script_check_posts(vec![None]);
+    fake.pause_check_posts(Duration::from_secs(600));
+    let theirs = CheckRunContent::new("Landing: yes", "Judged by someone else.");
+    let on_wait = |_: &RestoreWait| {
+        fake.put_check_run(
+            &head(),
+            LANDING_CHECK,
+            CheckRunState::Success,
+            theirs.clone(),
+        );
+    };
+    let (keeper, state, base) = (login(KEEPER), state_field(), base_rev());
+    let request = Request {
+        facts: world.facts(),
+        keeper: &keeper,
+        state: &state,
+        trust: &world.ingest,
+        base_rev: &base,
+        retry_delay: Duration::ZERO,
+        bees: &[login(BEE)],
+        on_wait: OnWait(&on_wait),
+    };
+    let report = merge(&fake, &CountingTokens::default(), &request)
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Refused { .. }),
+        "{report:?}"
+    );
+    assert_eq!(report.line["landing_check"], "left");
+    assert_eq!(
+        landing_posts(&fake),
+        vec![CheckRunState::Success, CheckRunState::Success]
+    );
+    assert_eq!(fake.posted_check_runs()[1].content, theirs);
 }
 
 #[tokio::test]

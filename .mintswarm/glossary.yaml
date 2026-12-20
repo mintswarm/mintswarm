@@ -695,15 +695,15 @@ terms:
   - term: "approval package"
     aliases: ["package record"]
     definition: >-
-      The comment that asks a person to approve a plan, a decomposition or a change. It opens
-      with the decision asked for and folds what is not needed to decide. For a plan or a
-      decomposition it gives the artefact and its digest, the size, the floor and assessment
-      results where they ran, the mode and the commands that answer it; for a change it is the
+      The comment that asks a person to approve a plan, a design, a decomposition or a change.
+      It opens with the decision asked for and folds what is not needed to decide. For a plan, a
+      design or a decomposition it gives the artefact and its digest, the binding list, the
+      assessment where one ran and the commands that answer it; for a change it is the
       ready-for-review comment on its pull request, which states the modes and links the plan
       and the records that ran.
     kind: "project"
-    see: ["approval mode"]
-    refs: [".mintswarm/dogfood/plan-approval/README.md"]
+    see: ["approval mode", "binding list"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/design-approval/README.md"]
 
   - term: "shadow record"
     definition: >-
@@ -2742,3 +2742,12 @@ terms:
     kind: "project"
     see: ["keeper check", "pipeline pull request", "skipped poster"]
     refs: ["docs/architecture/approvals.md#the-keeper-module"]
+
+  - term: "allowed origin"
+    definition: >-
+      A web origin (scheme, host and port) other than the API listener's own whose pages may
+      call the API listener; mintswarm-server serve is given each one with --api-origin, and
+      none by default.
+    kind: "project"
+    see: ["API listener"]
+    refs: ["docs/architecture/control-api.md#authentication"]

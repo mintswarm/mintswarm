@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use mintswarm_core::intake::{KeeperFilers, TicketFiler, TicketFilers};
 use mintswarm_core::keeper::land::{MergeTokens, TrackerToken};
-use mintswarm_core::keeper::landing_success::{Before, LandingCheck, OnWait, RestoreWait, restore};
+use mintswarm_core::keeper::landing_success::{
+    Before, LandingCheck, OnWait, RESTORED_SUMMARY, RestoreWait, SuccessPost, post_success, restore,
+};
 use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
 use mintswarm_core::mint::MintError;
 use mintswarm_core::pins::github::GitHubPinHost;
@@ -3074,6 +3076,7 @@ async fn a_restore_waits_when_its_second_try_meets_the_rate_limit() {
         &PR,
         &RevId(HEAD.to_owned()),
         Before::Absent,
+        &SuccessPost::unique(),
         OnWait(&on_wait),
     )
     .await;
@@ -3083,4 +3086,94 @@ async fn a_restore_waits_when_its_second_try_meets_the_rate_limit() {
     );
     assert_eq!(*told.lock().unwrap(), [(1, 2)]);
     assert_eq!(github.requests().len(), 4);
+}
+
+/// A look-up's reply listing a completed `mintswarm/landing` run.
+fn listed_landing(conclusion: &str, title: &str, summary: &str) -> String {
+    serde_json::json!({"total_count": 1, "check_runs": [{
+        "id": 31, "name": "mintswarm/landing", "status": "completed", "conclusion": conclusion,
+        "output": {"title": title, "summary": summary, "annotations_count": 0},
+    }]})
+    .to_string()
+}
+
+/// A look-up's reply listing the run as `post` left it.
+fn listed_post(post: &SuccessPost) -> String {
+    let content = post.content();
+    serde_json::json!({"total_count": 1, "check_runs": [{
+        "id": 31, "name": "mintswarm/landing", "status": "completed", "conclusion": "success",
+        "external_id": content.external_id,
+        "output": {"title": content.title, "summary": content.summary, "annotations_count": 0},
+    }]})
+    .to_string()
+}
+
+/// The methods of the requests `github` saw while a restore to `action_required` over `post`
+/// ran, and its result.
+async fn restore_on(github: &SharedResponder, post: &SuccessPost) -> (LandingCheck, Vec<String>) {
+    let landing = restore(
+        &shared_tracker(github),
+        &PR,
+        &RevId(HEAD.to_owned()),
+        Before::Absent,
+        post,
+        OnWait(&|_| {}),
+    )
+    .await;
+    let methods = github.requests().into_iter().map(|r| r.method).collect();
+    (landing, methods)
+}
+
+#[tokio::test]
+async fn a_restore_leaves_a_success_posted_while_its_update_was_limited() {
+    // Someone else's texts, and another attempt's success post, which differs by its id alone.
+    for theirs in [
+        listed_landing("success", "Landing: yes", "Judged."),
+        listed_post(&SuccessPost::unique()),
+    ] {
+        let github = SharedResponder::start().await;
+        let post = SuccessPost::unique();
+        github.reply(200, listed_post(&post));
+        script_limit(&github, "1");
+        github.reply(200, theirs);
+        let (landing, methods) = restore_on(&github, &post).await;
+        assert_eq!(landing, LandingCheck::Left);
+        // The one PATCH is the limited one.
+        assert_eq!(methods, ["GET", "PATCH", "GET"]);
+    }
+}
+
+#[tokio::test]
+async fn a_success_post_is_sent_over_another_attempts() {
+    let github = SharedResponder::start().await;
+    let post = SuccessPost::unique();
+    github.reply(200, listed_post(&SuccessPost::unique()));
+    github.reply(200, r#"{"id": 31}"#);
+    post_success(&shared_tracker(&github), &RevId(HEAD.to_owned()), &post)
+        .await
+        .unwrap();
+    let requests = github.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method, "PATCH");
+    let sent: Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(
+        sent["external_id"].as_str(),
+        post.content().external_id.as_deref()
+    );
+}
+
+#[tokio::test]
+async fn a_restore_that_finds_its_own_content_writes_nothing() {
+    let github = SharedResponder::start().await;
+    let title = "Action required";
+    github.reply(
+        200,
+        listed_landing("action_required", title, RESTORED_SUMMARY),
+    );
+    let (landing, methods) = restore_on(&github, &SuccessPost::unique()).await;
+    assert_eq!(
+        landing,
+        LandingCheck::Restored(CheckRunState::ActionRequired)
+    );
+    assert_eq!(methods, ["GET"]);
 }

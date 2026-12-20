@@ -72,12 +72,12 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    CheckRunContent, CheckRunError, CheckRunState, CheckRunWrites, CommentClient, CommentError,
-    FieldClient, FieldPass, GitHubReads, GitHubRepoReads, IssueFilter, IssueList, IssueQuery,
-    IssueWrites, MAX_PAGES, MergeClient, MergeError, NOTE_MARKER, OpenIssues, Permissions,
-    PullState, PullSummary, PullWriteError, PullWrites, ReadError, ReviewEvent, ReviewWrites,
-    STEER_MARKER, StatusClient, StatusError, Token, TokenClient, TokenError, WriteError,
-    is_commit_id, is_readable_path, releasable,
+    CheckRunContent, CheckRunError, CheckRunOutcome, CheckRunState, CheckRunWrites, CommentClient,
+    CommentError, FieldClient, FieldPass, GitHubReads, GitHubRepoReads, IssueFilter, IssueList,
+    IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError, NOTE_MARKER, OpenIssues,
+    Permissions, PullState, PullSummary, PullWriteError, PullWrites, ReadError, ReviewEvent,
+    ReviewWrites, STEER_MARKER, StatusClient, StatusError, Token, TokenClient, TokenError,
+    WriteError, is_commit_id, is_readable_path, releasable,
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
@@ -1149,6 +1149,28 @@ impl<T: InstallationTokens> CheckRunPosts for GitHubTracker<T> {
             .set(&token, name, &sha, state, content)
             .await?;
         Ok(())
+    }
+
+    /// With a token as [`post_check_run`](CheckRunPosts::post_check_run)'s, minted for this call
+    /// only.
+    async fn replace_check_run(
+        &self,
+        sha: RevId,
+        name: &str,
+        expected: (CheckRunState, &CheckRunContent),
+        state: CheckRunState,
+        content: &CheckRunContent,
+    ) -> Result<bool, Self::Error> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &CheckRunWrites::permissions())
+            .await?;
+        let write = self
+            .clients
+            .checks
+            .replace(&token, name, &sha, expected, state, content)
+            .await?;
+        Ok(write.outcome != CheckRunOutcome::Left)
     }
 
     /// A write GitHub refused (403), did not find (404) or could not process (422); every other
