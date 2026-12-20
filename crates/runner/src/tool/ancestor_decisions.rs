@@ -51,9 +51,10 @@
 //!
 //! The parent's text is judged first, by the rule `tool intake-trust --parent-text` applies
 //! ([`Trust::accepts`]), with the intake trust at the base commit: a text that does not count is
-//! `refused: issue-text-not-accepted` and one line naming the parent, the editor and the time on
-//! stderr, exit 1, and a history that does not account for it exits 2. Further ancestors are not
-//! judged. Once the responses directory and the parent are known, every run that does not exit 0
+//! `refused: issue-text-not-accepted` and one line on stderr, exit 1, naming the parent, the editor
+//! and the time for an edit that does not count, and the parent and the remedy for an event GitHub
+//! does not show after the parent was created; a history that does not account for it exits 2.
+//! Further ancestors are not judged. Once the responses directory and the parent are known, every run that does not exit 0
 //! removes `text-<parent>.json`, so no text that was not accepted is left under
 //! `.mintswarm/job/`; every caller runs fetch before assemble.
 //!

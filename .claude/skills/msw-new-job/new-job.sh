@@ -21,7 +21,7 @@
 # Refuses job-exists for an existing worktree (but for --review, which runs every round),
 #   issue-not-eligible for an issue without a trusted label that a trusted actor set, and
 #   issue-text-not-accepted for a title or body, the issue's or its parent's, that someone who is not
-#   a trusted actor edited since, both before it creates or rewrites anything; --review copies the
+#   a trusted actor edited since, or a parent with an event GitHub does not show, both before it creates or rewrites anything; --review copies the
 #   accepted issue.md, so only the parent's text is judged there, by the ancestor decisions, which
 #   every run but --refresh makes; and no-job-dir for --refresh or --review without the job.
 set -euo pipefail
