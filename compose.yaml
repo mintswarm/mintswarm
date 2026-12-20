@@ -33,6 +33,9 @@ services:
       - /home/msw/.config/mintswarm/serve.yaml
       - --api-listen
       - 0.0.0.0:8788
+      # The UI's development server, at the address Vite prints.
+      - --api-origin
+      - http://localhost:5173
       - --log
       - /var/log/mintswarm/webhooks.jsonl
       - --secret-env

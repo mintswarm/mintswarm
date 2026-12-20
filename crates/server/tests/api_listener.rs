@@ -1,5 +1,5 @@
-//! The API listener of `serve`: the built binary refuses the flag the API listener replaced,
-//! and, with `--features pg-tests`, an end-to-end read over gRPC and HTTP JSON. That test sets
+//! The API listener of `serve`: the built binary refuses the flag the API listener replaced and
+//! an allowed origin that is none, and, with `--features pg-tests`, an end-to-end read over gRPC and HTTP JSON. That test sets
 //! up its own world: a test database holding one project, core's fake tracker as its GitHub, and
 //! the real `reconcile` and `reconcile_pull` handlers on a plane executor, which fill the
 //! work-item DAG from jobs the test enqueues itself. It then serves the API with `serve::host`
@@ -29,6 +29,24 @@ fn serve_refuses_watch_listen() {
         .status()
         .expect("mintswarm-server runs");
     assert_eq!(status.code(), Some(2), "a usage error");
+}
+
+/// A well-formed `--api-origin` gets `serve` as far as its settings file, which is absent here; a
+/// malformed one is a usage error.
+#[test]
+fn serve_takes_an_origin_and_refuses_other_text() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    for (origin, code) in [("http://localhost:5173", 1), ("localhost:5173", 2)] {
+        let status = Command::new(BIN)
+            .args(["serve", "--api-origin", origin, "--config"])
+            .arg(dir.path().join("absent.yaml"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("mintswarm-server runs");
+        assert_eq!(status.code(), Some(code), "{origin}");
+    }
 }
 
 #[cfg(feature = "pg-tests")]
