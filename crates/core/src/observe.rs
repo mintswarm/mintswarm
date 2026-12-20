@@ -63,8 +63,8 @@
 //! `PROJECT_NOT_FOUND`, `ITEM_NOT_FOUND` (a stub too), `PULL_NOT_FOUND` or `JOB_NOT_FOUND` (a
 //! finished job too, or an id that is not the decimal of a `bigint`), `INVALID_ARGUMENT`
 //! with `PAGE_TOKEN_INVALID`, `PAGE_SIZE_INVALID` or `FILTER_INVALID`, `UNAVAILABLE` with
-//! `DATABASE_UNAVAILABLE` when no connection could be had or it closed, and `INTERNAL` with
-//! `DATABASE_FAILED` for any other store error. Numbers and times are checked against what the
+//! `DATABASE_UNAVAILABLE` when no connection could be had, it closed or the database did not
+//! answer in time, and `INTERNAL` with `DATABASE_FAILED` for any other store error. Numbers and times are checked against what the
 //! store holds (a `bigint`, a `timestamptz`) before it is read, so both stores answer alike: a
 //! number above a `bigint` is no item or pull, and a filter or cursor beyond either is
 //! invalid.
@@ -260,21 +260,22 @@ pub(crate) fn invalid_filter(field: &str) -> Status {
     )
 }
 
-/// A store error: `UNAVAILABLE` when no connection could be had or the connection closed,
-/// `INTERNAL` for any other, a refused statement or a column that does not convert included.
+/// A store error: `UNAVAILABLE` when no connection could be had, the connection closed or the
+/// database did not answer in time, `INTERNAL` for any other, a refused statement or a column that
+/// does not convert included.
 fn store_error(failure: TrackedItemsError) -> Status {
     let unreachable = match &failure {
-        TrackedItemsError::Pool(_) => true,
+        TrackedItemsError::Pool(_) | TrackedItemsError::Unanswered(_) => true,
         TrackedItemsError::Postgres(error) => error.is_closed(),
         _ => false,
     };
     read_failed(unreachable, &failure)
 }
 
-/// A job store error, mapped as [`store_error`] maps a DAG store's.
+/// A job store error, a missing answer included, mapped as [`store_error`] maps a DAG store's.
 pub(crate) fn jobs_error(failure: PgJobQueueError) -> Status {
     let unreachable = match &failure {
-        PgJobQueueError::Pool(_) => true,
+        PgJobQueueError::Pool(_) | PgJobQueueError::Unanswered(_) => true,
         PgJobQueueError::Postgres(error) => error.is_closed(),
         _ => false,
     };
@@ -1552,9 +1553,25 @@ mod tests {
     use mintswarm_proto::job::queue::{Holder, Job, JobScope, Lease, RetrySettings};
     use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
     use serde_json::json;
+    use tonic::Code;
+    use tonic_types::StatusExt;
 
-    use super::directive_resource;
-    use crate::queue::{DirectiveRow, ListedJob};
+    use super::{directive_resource, jobs_error, store_error};
+    use crate::item_dag::TrackedItemsError;
+    use crate::queue::{DirectiveRow, ListedJob, PgJobQueueError, Unanswered};
+
+    #[test]
+    fn a_read_with_no_answer_is_unavailable() {
+        let missing = || Unanswered::Statement(Duration::from_secs(30));
+        for status in [
+            store_error(TrackedItemsError::Unanswered(missing())),
+            jobs_error(PgJobQueueError::Unanswered(missing())),
+        ] {
+            assert_eq!(status.code(), Code::Unavailable);
+            let reason = status.get_details_error_info().map(|info| info.reason);
+            assert_eq!(reason.as_deref(), Some("DATABASE_UNAVAILABLE"));
+        }
+    }
 
     /// A plan job of issue 7 that console session `s` holds under `attempt-1`, epoch 2.
     fn held_row(now: SystemTime) -> DirectiveRow {

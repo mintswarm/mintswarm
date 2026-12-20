@@ -119,9 +119,11 @@ terms:
     aliases: ["plan floor", "landing floor"]
     definition: >-
       The deterministic layer of an approval: rules checked by code alone, against a plan (the
-      plan floor) or a change (the landing floor). Any hit sends the item to a person.
+      plan floor) or a change (the landing floor). Any hit sends the item to a person, except a
+      hit of the landing floor's steers rule when every steer it names has a followed steer
+      verdict.
     kind: "project"
-    see: ["assessment", "footprint"]
+    see: ["assessment", "footprint", "steer verdict"]
     refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/landing/README.md"]
 
   - term: "footprint"
@@ -184,12 +186,12 @@ terms:
   - term: "judged"
     aliases: ["judged mode"]
     definition: >-
-      An approval mode in which an artefact is approved without a person when the floor is
-      clean, the assessment names no unwaived hard trigger, its confidence reaches the threshold
-      and each protected path, each gate change of a plan and each waived hard trigger has a
-      safe safety verdict.
+      An approval mode in which an artefact is approved without a person when the floor has no
+      hit but one of steers that all have a followed steer verdict, the assessment names no
+      unwaived hard trigger, its confidence reaches the threshold and each protected path, each
+      gate change of a plan and each waived hard trigger has a safe safety verdict.
     kind: "project"
-    see: ["approval mode", "safety verdict"]
+    see: ["approval mode", "safety verdict", "steer verdict"]
     not: ["shadow"]
     refs: [".mintswarm/dogfood/plan-approval/README.md"]
 
@@ -885,13 +887,14 @@ terms:
   - term: "address round"
     aliases: ["address mode"]
     definition: >-
-      An author stage's answer to a review round, a failed gate round, a human review or a
-      judge's unsafe safety verdict: the implement stage gives each open finding or unsafe entry
-      a response (fixed, disputed with its reasoning, or, for a finding, left with a reason) and
-      fixes the gate failures, and the plan, design and decompose stages return the full revised
-      artefact, with a section that gives each point of the round its response.
+      An author stage's answer to a review round, a failed gate round, a human review, a judge's
+      unsafe safety verdict or a steer verdict of not followed: the implement stage gives each
+      open finding or returned entry a response (fixed, disputed with its reasoning, or, for a
+      finding, left with a reason) and fixes the gate failures, and the plan, design and
+      decompose stages return the full revised artefact, with a section that gives each point of
+      the round its response.
     kind: "project"
-    see: ["review round", "finding", "gate round", "artefact review", "safety verdict"]
+    see: ["review round", "finding", "gate round", "artefact review", "safety verdict", "steer verdict"]
     refs: [".mintswarm/stages/implement.md", ".mintswarm/stages/plan.md", ".mintswarm/stages/design.md", ".mintswarm/stages/decompose.md"]
 
   - term: "handoff"
@@ -2899,3 +2902,31 @@ terms:
     see: ["runner", "fake plane"]
     refs: ["crates/proto/src/fakes/runner.rs"]
     symbols: ["FakeRunner"]
+
+  - term: "steer verdict"
+    definition: >-
+      The landing judge's stated result on one steer given after the plan's approval, with its
+      evidence: followed, not followed, or for a person. The judged landing approves nothing
+      while such a steer has no followed verdict, and one that is not followed returns the work
+      to the implement stage.
+    kind: "project"
+    see: ["steer", "safety verdict", "address round"]
+    refs: [".mintswarm/stages/landing.md"]
+
+  - term: "client assertion"
+    definition: >-
+      A JWT a runner signs with its own Ed25519 key to prove its identity to the plane's
+      Authenticate call. It names the runner id as issuer and subject and the plane's audience,
+      lives at most 5 minutes and is accepted once.
+    kind: "domain"
+    see: ["access token", "runner directory"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "access token"
+    definition: >-
+      The opaque, short-lived bearer token the plane's Authenticate call gives a runner for a
+      client assertion, and which the runner sends with Connect and every blob call.
+    kind: "project"
+    see: ["client assertion", "registration token"]
+    not: ["installation token", "user token"]
+    refs: ["docs/architecture/runner-protocol.md"]

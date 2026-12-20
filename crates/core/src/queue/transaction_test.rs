@@ -911,7 +911,7 @@ async fn rolled_back_grants_leave_nothing() {
             .expect("a granted job");
         let holder = row.listed.job.lease.map(|lease| lease.holder.to_string());
         assert_eq!(holder, Some(format!("session:{SESSION}")));
-        assert_ne!(table(tx.client(), "priority_share").await, share);
+        assert_ne!(table(tx.client().raw(), "priority_share").await, share);
         Err::<(), _>(PgJobQueueError::OutOfRange("the caller's own".to_owned()))
     })
     .await;
@@ -935,7 +935,11 @@ async fn another_sessions_lease_is_stale() {
         let ended =
             PgJobQueue::end_leased_in(tx, &fence, SUCCEEDED, &Value::Null, successors, session)
                 .await;
-        assert_eq!(world(tx.client()).await, before, "refused before any write");
+        assert_eq!(
+            world(tx.client().raw()).await,
+            before,
+            "refused before any write"
+        );
         ended
     })
     .await;
@@ -995,7 +999,11 @@ async fn a_leased_job_is_not_deleted() {
         let deleted =
             PgJobQueue::delete_unleased_in(tx, &[unleased, leased.clone()], &withdraw(Extent::Run))
                 .await;
-        assert_eq!(world(tx.client()).await, before, "refused before any write");
+        assert_eq!(
+            world(tx.client().raw()).await,
+            before,
+            "refused before any write"
+        );
         deleted
     })
     .await;
@@ -1384,7 +1392,7 @@ async fn a_job_and_its_record_commit_together() {
     let before = world(&admin).await;
     let given_up = run(&queue, async |tx| {
         PgJobQueue::insert_in(tx, vec![answer_job().into()], Vec::new()).await?;
-        assert_eq!(table(tx.client(), "interactions").await.len(), 1);
+        assert_eq!(table(tx.client().raw(), "interactions").await.len(), 1);
         Err::<(), _>(PgJobQueueError::OutOfRange("the caller's own".to_owned()))
     })
     .await;

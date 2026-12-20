@@ -38,7 +38,7 @@
 use std::error::Error as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use deadpool_postgres::{Object, Pool, PoolError};
+use deadpool_postgres::{Pool, PoolError};
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::watch::v1::WatchEvent;
 use mintswarm_proto::watch::v1::watch_event::Body;
@@ -50,6 +50,7 @@ use uuid::Uuid;
 
 use super::store::{AppendOutcome, Gap, Page, Pruned, StoreFailure, WatchLog};
 use super::{Cursor, Filter, Retention, WatchError, next_id};
+use crate::queue::{LimitedClient, StatementError, Unanswered};
 
 /// The transaction-level advisory lock appends and prune chunks take: `b"mswmwatc"`, distinct
 /// from the migration and leader locks.
@@ -144,6 +145,9 @@ pub enum PgWatchLogError {
     /// The lock wait ran out (SQLSTATE `55P03`); the call can be retried.
     #[error("the watch log's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
+    /// The database did not answer in time an append in a transaction that has an answer limit.
+    #[error(transparent)]
+    Unanswered(Unanswered),
     /// The stored epoch is not the one read at construction: the store was recreated under a
     /// running instance.
     #[error("the watch log store was recreated: epoch {cached} is now {stored}")]
@@ -166,7 +170,7 @@ impl PgWatchLogError {
     fn keeps_session(&self) -> bool {
         match self {
             Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
-            Self::Pool(_) => false,
+            Self::Pool(_) | Self::Unanswered(_) => false,
             Self::Envelope(_) | Self::Watch(_) | Self::StoreRecreated { .. } => true,
         }
     }
@@ -226,13 +230,15 @@ fn class(reading: &Reading) -> StoreFailure {
     }
 }
 
-/// A Postgres error as a [`PgWatchLogError`]: [`PgWatchLogError::Lock`] for a lock wait that
-/// ran out.
-fn pg(error: tokio_postgres::Error) -> PgWatchLogError {
-    if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
-        PgWatchLogError::Lock(error)
-    } else {
-        PgWatchLogError::Postgres(error)
+/// A statement's error, or a Postgres error, as a [`PgWatchLogError`]: [`PgWatchLogError::Lock`]
+/// for a lock wait that ran out.
+fn pg(error: impl Into<StatementError>) -> PgWatchLogError {
+    match error.into() {
+        StatementError::Postgres(error) if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) => {
+            PgWatchLogError::Lock(error)
+        }
+        StatementError::Postgres(error) => PgWatchLogError::Postgres(error),
+        StatementError::Unanswered(error) => PgWatchLogError::Unanswered(error),
     }
 }
 
@@ -354,7 +360,7 @@ impl PgWatchLog {
         at: SystemTime,
     ) -> Result<AppendOutcome, PgWatchLogError> {
         tx.batch(&self.lock_prologue()).await?;
-        append_locked(tx.object(), event, payload, delivery, at).await
+        append_locked(tx.client(), event, payload, delivery, at).await
     }
 
     async fn read_in(
@@ -483,24 +489,24 @@ impl PgWatchLog {
     }
 }
 
-/// Appends `event` in the READ COMMITTED transaction open on `object`: takes
+/// Appends `event` in the READ COMMITTED transaction open on `client`: takes
 /// [`WATCH_LOG_LOCK_KEY`] in a statement of its own, reads the latest id, stored or pruned, and
 /// inserts. It sends no `BEGIN` and no `SET LOCAL`, so the lock wait is the transaction's own,
 /// and the lock is held to the caller's commit or rollback.
 pub(crate) async fn append_locked(
-    object: &Object,
+    client: &LimitedClient,
     mut event: WatchEvent,
     payload: Vec<u8>,
     delivery: Option<String>,
     at: SystemTime,
 ) -> Result<AppendOutcome, PgWatchLogError> {
-    let lock = object.prepare_cached(LOCK_SQL).await.map_err(pg)?;
-    object
+    let lock = client.prepare_cached(LOCK_SQL).await.map_err(pg)?;
+    client
         .execute(&lock, &[&WATCH_LOG_LOCK_KEY])
         .await
         .map_err(pg)?;
-    let latest = object.prepare_cached(LATEST_SQL).await.map_err(pg)?;
-    let row = object.query_one(&latest, &[]).await.map_err(pg)?;
+    let latest = client.prepare_cached(LATEST_SQL).await.map_err(pg)?;
+    let row = client.query_one(&latest, &[]).await.map_err(pg)?;
     let id = next_id(get(&row, 0)?)?;
     // The envelope keeps `at` but not `id` or `cursor`: the key and the epoch give them.
     event.id.clear();
@@ -520,8 +526,8 @@ pub(crate) async fn append_locked(
         .filter(|subject| subject.number != 0)
         .and_then(|subject| i64::try_from(subject.number).ok());
     let actor_login = event.actor.as_ref().map(|actor| actor.login.clone());
-    let insert = object.prepare_cached(INSERT_SQL).await.map_err(pg)?;
-    let rows = object
+    let insert = client.prepare_cached(INSERT_SQL).await.map_err(pg)?;
+    let rows = client
         .query(
             &insert,
             &[
@@ -576,6 +582,7 @@ impl WatchLog for PgWatchLog {
     fn failure(error: &PgWatchLogError) -> StoreFailure {
         match error {
             error if error.is_retryable() => StoreFailure::Retry,
+            PgWatchLogError::Unanswered(_) => StoreFailure::Retry,
             PgWatchLogError::StoreRecreated { .. } => StoreFailure::Recreated,
             PgWatchLogError::Postgres(error) | PgWatchLogError::Pool(PoolError::Backend(error)) => {
                 class(&reading(error))
@@ -661,22 +668,17 @@ impl WatchLog for PgWatchLog {
     }
 }
 
-/// A transaction of a [`PgWatchLog`], owning its pooled connection.
+/// A transaction of a [`PgWatchLog`], owning its pooled connection, which has no answer limit.
 pub(super) struct Tx {
-    /// Always `Some` until `Drop` takes it.
-    object: Option<Object>,
+    client: LimitedClient,
     /// Set from before `BEGIN` is sent until `COMMIT` or `ROLLBACK` succeeds.
     open: bool,
 }
 
 impl Drop for Tx {
     fn drop(&mut self) {
-        if self.open
-            && let Some(object) = self.object.take()
-        {
-            // Out of the pool for good: dropping the client closes its connection, the server
-            // rolls back and releases the lock, and the pool gets its permit back.
-            drop(Object::take(object));
+        if self.open {
+            self.client.close();
         }
     }
 }
@@ -686,19 +688,17 @@ impl Tx {
     pub(super) async fn new(pool: &Pool) -> Result<Self, PgWatchLogError> {
         let object = pool.get().await.map_err(PgWatchLogError::Pool)?;
         Ok(Self {
-            object: Some(object),
+            client: LimitedClient::unlimited(object),
             open: true,
         })
     }
 
-    pub(super) fn object(&self) -> &Object {
-        self.object
-            .as_ref()
-            .expect("the connection is taken only by Drop")
+    pub(super) fn client(&self) -> &LimitedClient {
+        &self.client
     }
 
     pub(super) async fn batch(&self, sql: &str) -> Result<(), PgWatchLogError> {
-        self.object().batch_execute(sql).await.map_err(pg)
+        self.client.batch_execute(sql).await.map_err(pg)
     }
 
     pub(super) async fn execute(
@@ -706,9 +706,8 @@ impl Tx {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<(), PgWatchLogError> {
-        let object = self.object();
-        let statement = object.prepare_cached(sql).await.map_err(pg)?;
-        object.execute(&statement, params).await.map_err(pg)?;
+        let statement = self.client.prepare_cached(sql).await.map_err(pg)?;
+        self.client.execute(&statement, params).await.map_err(pg)?;
         Ok(())
     }
 
@@ -717,9 +716,8 @@ impl Tx {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, PgWatchLogError> {
-        let object = self.object();
-        let statement = object.prepare_cached(sql).await.map_err(pg)?;
-        object.query(&statement, params).await.map_err(pg)
+        let statement = self.client.prepare_cached(sql).await.map_err(pg)?;
+        self.client.query(&statement, params).await.map_err(pg)
     }
 
     pub(super) async fn query_one(
@@ -727,9 +725,8 @@ impl Tx {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Row, PgWatchLogError> {
-        let object = self.object();
-        let statement = object.prepare_cached(sql).await.map_err(pg)?;
-        object.query_one(&statement, params).await.map_err(pg)
+        let statement = self.client.prepare_cached(sql).await.map_err(pg)?;
+        self.client.query_one(&statement, params).await.map_err(pg)
     }
 
     async fn query_opt(
@@ -737,9 +734,8 @@ impl Tx {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, PgWatchLogError> {
-        let object = self.object();
-        let statement = object.prepare_cached(sql).await.map_err(pg)?;
-        object.query_opt(&statement, params).await.map_err(pg)
+        let statement = self.client.prepare_cached(sql).await.map_err(pg)?;
+        self.client.query_opt(&statement, params).await.map_err(pg)
     }
 
     /// Ends the transaction after `result`: `COMMIT` on success, `ROLLBACK` on an error that
@@ -771,7 +767,16 @@ mod tests {
 
     use tokio_postgres::error::SqlState;
 
-    use super::{Reading, StoreFailure, class, millis};
+    use super::{
+        PgWatchLog, PgWatchLogError, Reading, StoreFailure, Unanswered, WatchLog, class, millis,
+    };
+
+    #[test]
+    fn a_missing_answer_loses_the_session_and_is_retried() {
+        let error = PgWatchLogError::Unanswered(Unanswered::Statement(Duration::from_secs(30)));
+        assert!(!error.keeps_session());
+        assert_eq!(PgWatchLog::failure(&error), StoreFailure::Retry);
+    }
 
     #[test]
     fn lost_connections_and_transient_codes_are_retried() {

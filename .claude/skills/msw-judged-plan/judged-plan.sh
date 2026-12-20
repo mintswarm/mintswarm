@@ -5,8 +5,9 @@
 #   at least 80, no unwaived hard trigger, the plan's and the assessment's digests and the job base
 #   bound, and a safe verdict of the assessment on each protected path in the footprint, one a glob
 #   of pipeline.landing.protected_paths in .mintswarm/config.yaml at the job base matches (in the
-#   work branch's config when the one at the base has no such key), and on each waived hard trigger
-#   it lists. The experimental exemption: for a plan whose every footprint
+#   work branch's config when the one at the base has no such key), on each gate change, with or
+#   without a gate_changes entry, by the gates of the config at the job base, and on each waived
+#   hard trigger it lists. The experimental exemption: for a plan whose every footprint
 #   path lies in a folder of pipeline.experimental_folders at the job base, the judgement, but for
 #   its verdicts on protected paths, and every floor rule but footprint, external-steps and
 #   blocking-questions are ignored, and the approval record names the exemption. Then the decision,
@@ -47,7 +48,7 @@ exempt="$(MSW_REFUSE_HINT="not approved: send the plan to the maintainer with ms
     --plan "$job/inputs/artefacts/plan.md" --analysis "$job/inputs/artefacts/analysis.md" \
     --assessment "$job/outputs/assessment.md" --base "$base" \
     --qa "$tmp/comments.json" --keeper "$keeper" --bee "$bee" --cutover "$cutover" --protected "$tmp/protected" \
-    --experimental "$tmp/experimental")"
+    --gates "$tmp/gates" --experimental "$tmp/experimental")"
 plan_publish "$issue" "$slug"
 confidence="$(python3 -I "$(msw_helper package.py)" band "$job/outputs/assessment.md" | cut -d'|' -f1)"
 sha="$(shasum -a 256 "$job/inputs/artefacts/plan.md" | cut -c1-64)"

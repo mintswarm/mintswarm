@@ -1048,24 +1048,10 @@ fn job_events(count: usize) -> JobEvents {
     }
 }
 
-/// Runs `append_plane_in` of `events` between `begin` and `end`.
-async fn append_plane(
-    pool: &Pool,
-    events: &JobEvents,
-    begin: &str,
-    end: &str,
-) -> Result<(), PgJobLogError> {
-    let object = pool.get().await.expect("a connection");
-    object.batch_execute(begin).await.expect("begun");
-    let result = PgJobLog::append_plane_in(&object, events).await;
-    object.batch_execute(end).await.expect("ended");
-    result
-}
-
 #[tokio::test]
 async fn several_plane_events_of_a_job_keep_their_order_in_one_append() {
     let (db, admin) = setup().await;
-    let pool = pool_on(&db);
+    let log = log_on(&db);
     let before = stored(
         log_on(&db)
             .append(plane_event(1, None, "k"))
@@ -1074,7 +1060,7 @@ async fn several_plane_events_of_a_job_keep_their_order_in_one_append() {
     );
     let (_listen, mut notes) = listener(&db).await;
     let events = job_events(12);
-    append_plane(&pool, &events, "BEGIN", "COMMIT")
+    log.append_plane_between(&events, "BEGIN", "COMMIT")
         .await
         .expect("appended");
     let found = admin
@@ -1104,13 +1090,15 @@ async fn several_plane_events_of_a_job_keep_their_order_in_one_append() {
 #[tokio::test]
 async fn plane_events_are_rolled_back_with_their_transaction_and_refused_outside_read_committed() {
     let (db, admin) = setup().await;
-    let pool = pool_on(&db);
+    let log = log_on(&db);
     let (_listen, mut notes) = listener(&db).await;
-    append_plane(&pool, &job_events(2), "BEGIN", "ROLLBACK")
+    log.append_plane_between(&job_events(2), "BEGIN", "ROLLBACK")
         .await
         .expect("appended");
     let repeatable = "BEGIN ISOLATION LEVEL REPEATABLE READ";
-    let refused = append_plane(&pool, &job_events(2), repeatable, "COMMIT").await;
+    let refused = log
+        .append_plane_between(&job_events(2), repeatable, "COMMIT")
+        .await;
     assert!(
         matches!(refused, Err(PgJobLogError::Isolation { .. })),
         "{refused:?}"
@@ -1120,7 +1108,7 @@ async fn plane_events_are_rolled_back_with_their_transaction_and_refused_outside
     let mut empty = job_events(1);
     empty.attempt = Some(AttemptId(String::new()));
     for events in [wide, empty] {
-        let refused = append_plane(&pool, &events, "BEGIN", "COMMIT").await;
+        let refused = log.append_plane_between(&events, "BEGIN", "COMMIT").await;
         assert!(
             matches!(refused, Err(PgJobLogError::OutOfRange(_))),
             "{refused:?}"
@@ -1136,7 +1124,7 @@ async fn plane_events_are_rolled_back_with_their_transaction_and_refused_outside
         .await
         .expect("the head is locked");
     let no_events = job_events(0);
-    let none = append_plane(&pool, &no_events, "BEGIN", "COMMIT");
+    let none = log.append_plane_between(&no_events, "BEGIN", "COMMIT");
     tokio::time::timeout(DEADLINE, none)
         .await
         .expect("no wait for the head")

@@ -21,10 +21,10 @@ use std::time::SystemTime;
 
 use mintswarm_domain::ids::ProjectId;
 use serde_json::Value;
-use tokio_postgres::{Client, Row};
+use tokio_postgres::Row;
 
 use crate::field_maps::{DecodeError, DriftEntry, drift_from_json};
-use crate::queue::{PgJobQueue, PgJobQueueError, Snapshot};
+use crate::queue::{LimitedClient, PgJobQueue, PgJobQueueError, StatementError, tx_error};
 
 /// Whether project `$1` exists.
 const PROJECT: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.projects WHERE project_id = $1)";
@@ -124,7 +124,7 @@ struct Stored {
 }
 
 /// Reads the three statements on `client`, a snapshot's connection.
-async fn read(client: &Client, project: &ProjectId) -> Result<Stored, tokio_postgres::Error> {
+async fn read(client: &LimitedClient, project: &ProjectId) -> Result<Stored, StatementError> {
     Ok(Stored {
         known: client.query_one(PROJECT, &[&project.0]).await?.try_get(0)?,
         roles: client.query(DRIFT, &[&project.0]).await?,
@@ -176,12 +176,10 @@ fn open_outage(row: &Row) -> Result<OpenOutage, tokio_postgres::Error> {
 
 impl WarningReads for PgJobQueue {
     async fn open_warnings(&self, project: &ProjectId) -> Result<OpenWarnings, WarningsError> {
-        let snapshot = Snapshot::begin(self.pool())
-            .await
-            .map_err(PgJobQueueError::from)?;
+        let snapshot = self.begin_snapshot().await.map_err(PgJobQueueError::from)?;
         let result = read(snapshot.client(), project)
             .await
-            .map_err(PgJobQueueError::Postgres);
+            .map_err(|error| PgJobQueueError::from(tx_error(error)));
         let stored = snapshot.end(result).await?;
         let mut drift = Vec::new();
         for row in &stored.roles {
