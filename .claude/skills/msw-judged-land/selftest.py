@@ -23,6 +23,11 @@ It checks, with no network and no credential:
   `preconditions.py` is `pipeline.landing.waived_hard_triggers` of the live config, and `plan`,
   `verdicts` and `decomposition` pass each with a safe verdict, refuse `missing-verdict` without one
   and `unsafe-verdict` on an unsafe one;
+- the gate changes of a plan, through `plan` and `verdicts`: each file that a gate command of the live
+  config names, and the config, with and without a `gate_changes` entry, also after a `cd`, as a new
+  file and as a manifest, refused `missing-verdict` without a verdict, `unsafe-verdict` on an unsafe
+  one and passed with a safe one; the subject of each way to write an entry; gates that do not read;
+  and, through `judged-plan.sh` and `plan-package.sh`, the rerun, the approval and the return;
 - both forms of `preconditions.py verdicts`: a safe, a missing and an unsafe verdict on a protected
   path and on a waived trigger, an unusable judgement, and a record of another document or head,
   refused `digest-mismatch`;
@@ -269,13 +274,19 @@ def load(name: str, path: Path):
 P = load("msw_preconditions", HERE / "preconditions.py")
 
 
-def run(argv: list) -> tuple:
-    """preconditions.main(argv): the exit code, stdout and the refusal code."""
+def run_message(argv: list) -> tuple:
+    """preconditions.main(argv): the exit code, stdout, the refusal code and the lines after it."""
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = P.main(argv)
-    refused = re.search(r"^refused: (\S+)$", err.getvalue(), re.M)
-    return code, out.getvalue(), refused.group(1) if refused else None
+    refused = re.search(r"^refused: (\S+)$\n?", err.getvalue(), re.M)
+    message = err.getvalue()[refused.end() :] if refused else ""
+    return code, out.getvalue(), refused.group(1) if refused else None, message
+
+
+def run(argv: list) -> tuple:
+    """preconditions.main(argv): the exit code, stdout and the refusal code."""
+    return run_message(argv)[:3]
 
 
 def expect(name: str, argv: list, refusal: str = None):
@@ -382,6 +393,15 @@ def live_protected(tmp: Path) -> str:
     return write(tmp, "protected", done.stdout)
 
 
+def live_gates(tmp: Path) -> str:
+    """A file of `pipeline.gates` in the live `.mintswarm/config.yaml` as JSON, read through `yq` as
+    `msw_plan_policy` reads it at the job base."""
+    config = ROOT / ".mintswarm" / "config.yaml"
+    done = subprocess.run(["yq", "-o=json", ".pipeline.gates // {}", str(config)],
+                          capture_output=True, text=True, check=True)  # fmt: skip
+    return write(tmp, "gates", done.stdout)
+
+
 def test_waived_parity():
     """The plan and decomposition paths waive the triggers the live config gives the judged landing."""
     done = subprocess.run(
@@ -406,11 +426,14 @@ def related_rows(*rows) -> list:
     return [{"item": item, "relation": relation, "evidence": "A case."} for item, relation in rows]
 
 
-def plan_text(files=("crates/runner/src/lib.rs",), questions=(), related=None, manifests=()) -> str:
+def plan_text(files=("crates/runner/src/lib.rs",), questions=(), related=None, manifests=(), new_files=(),
+              gate_changes=()) -> str:  # fmt: skip
     """A plan whose frontmatter, written as one JSON object, which is YAML, holds its questions, a footprint of
-    `files` and a new dependency in each of `manifests`, a size, empty glossary changes and, when given, the related rows.
-    """
-    footprint = {"files": list(files), "new_files": [], "estimated_lines": 1, "production_lines": 1}
+    `files`, `new_files`, the entries `gate_changes` and a new dependency in each of `manifests`, a size, empty
+    glossary changes and, when given, the related rows."""
+    footprint = {"files": list(files), "new_files": list(new_files), "estimated_lines": 1, "production_lines": 1}
+    if gate_changes:
+        footprint["gate_changes"] = list(gate_changes)
     if manifests:
         footprint["new_dependencies"] = [{"name": "left-pad", "manifest": manifest} for manifest in manifests]
     frontmatter = {
@@ -466,7 +489,7 @@ def test_plan(tmp: Path):
 
 
 def plan_cases(tmp: Path):
-    protected = live_protected(tmp)
+    protected, gates = live_protected(tmp), live_gates(tmp)
     question = "Which store keeps the keys?"
     long_ = "Which store keeps the keys " + "and which of the rotation schedules applies to each of them " * 4 + "?"
     keeper, bee, cutover = "keeper-app[bot]", "bee-app[bot]", "2026-12-01T00:00:00Z"
@@ -516,11 +539,11 @@ def plan_cases(tmp: Path):
         argv = ["plan", "--record", write(tmp, "decision.json", rec), "--plan", plan, "--analysis", analysis]
         argv += ["--assessment", assessment]
         argv += ["--base", base, "--qa", write(tmp, "qa.json", [list(comments)]), "--keeper", keeper]
-        argv += ["--bee", bee, "--cutover", cutover, "--protected", protected]
+        argv += ["--bee", bee, "--cutover", cutover, "--protected", protected, "--gates", gates]
         expect(f"plan {name}", argv, refusal)
         if verdicts is not None or status != "usable" or judged:
             alone = ["verdicts", "--record", str(tmp / "decision.json"), "--plan", plan, "--assessment", assessment]
-            alone += ["--base", base, "--protected", protected]
+            alone += ["--base", base, "--protected", protected, "--gates", gates]
             own = refusal if refusal in ("unsafe-verdict", "missing-verdict", "digest-mismatch") else None
             expect(f"verdicts of a plan, {name}", alone, own)
 
@@ -713,6 +736,145 @@ def plan_cases(tmp: Path):
     case("a plan whose frontmatter does not read refuses", "unreadable-input", text="# Plan: x\n")
 
 
+def test_gate_changes(tmp: Path):
+    with show_with(show_binary(tmp)):
+        gate_change_cases(tmp)
+
+
+# A file that a gate command of the live config names and that no protected glob matches.
+GATE_FILE = ".mintswarm/dogfood/readiness/selftest.py"
+PLAIN_FILE = "crates/runner/src/lib.rs"
+
+
+def gate_change_cases(tmp: Path):
+    """The safety verdicts `plan` and the plan form of `verdicts` need on the gate changes of a plan, each
+    case run through both."""
+    protected, live = live_protected(tmp), live_gates(tmp)
+    matching = P.load("msw_plan_floor", P.PLAN_FLOOR).matching
+    check("no protected glob matches the gate file of these cases",
+          not matching(P.protected_globs(protected), GATE_FILE, ci=True))  # fmt: skip
+
+    def case(name, refusal=None, files=(GATE_FILE,), entries=(), verdicts=(), hits=(), confidence=92,
+             status="usable", globs=protected, gates=live, manifests=(), new_files=(), names=(), others=()):  # fmt: skip
+        """`names` are the subjects the refusal's message holds once each, `others` those it does not hold."""
+        text = plan_text(files, manifests=manifests, new_files=new_files, gate_changes=entries)
+        plan = write(tmp, "plan.md", text)
+        assessment = write(tmp, "assessment.md", judged_document("assessment", list(verdicts), confidence))
+        layer = dict(plan_judgement(confidence), status=status, sha256=digest_of(assessment))
+        rec = {
+            "tool": P.PLAN_TOOL,
+            "version": 5,
+            "subject": {"plan": {"sha256": digest_of(plan)}, "base": {"commit": BASE}},
+            "layers": {"floor": floor(*hits), "judgement": layer},
+        }
+        bound = ["--record", write(tmp, "decision.json", rec), "--plan", plan, "--assessment", assessment]
+        bound += ["--base", BASE, "--protected", globs, "--gates", gates]
+        whole = ["plan", *bound, "--analysis", write(tmp, "analysis.md", "# Analysis\n")]
+        whole += ["--qa", write(tmp, "qa.json", [[]]), "--keeper", "k", "--bee", "b"]
+        whole += ["--cutover", "2026-12-01T00:00:00Z"]
+        own = refusal if refusal in ("unsafe-verdict", "missing-verdict", "unreadable-input") else None
+        for what, argv, wanted in (("plan", whole, refusal), ("verdicts", ["verdicts", *bound], own)):
+            code, _, refused, message = run_message(argv)
+            ok = code == (1 if wanted else 0) and refused == wanted
+            if wanted:
+                ok = ok and all(message.count(n) == 1 for n in names) and not any(n in message for n in others)
+            check(f"gate changes, {what}: {name}", ok,
+                  f"exit {code}, refused {refused}, wanted {wanted}, {message.strip()!r}")  # fmt: skip
+
+    claim = "one case more; no gate is added, removed or altered"
+    for name, files, entries, subject in (
+        ("with an entry", (GATE_FILE,), (f"{GATE_FILE}: {claim}",), GATE_FILE),
+        ("without an entry", (GATE_FILE,), (), GATE_FILE),
+        ("upper-cased", (GATE_FILE.upper(),), (), GATE_FILE.upper()),
+        ("with an entry for a file not in files", (PLAIN_FILE,), (f"{GATE_FILE}: {claim}",), GATE_FILE),
+    ):
+        for given, refusal, verdicts in (
+            ("no verdict", "missing-verdict", ()),
+            ("a safe verdict", None, (verdict("safe", subject),)),
+            ("an unsafe verdict", "unsafe-verdict", (verdict("unsafe", subject),)),
+            ("a safe verdict on another file", "missing-verdict", (verdict("safe", PLAIN_FILE),)),
+        ):
+            case(f"{name}, {given}", refusal, files, entries, verdicts, names=(subject,))
+
+    moved = write(tmp, "moved", {"run": [{"name": "x", "command": "cd ./tools && cd checks/ && python3 ./run.py"}]})
+    inner = "tools/checks/run.py"
+    for path in (inner, "run.py"):
+        case(f"{path} after two cd, no verdict", "missing-verdict", (path,), gates=moved, names=(path,))
+    case("a file after two cd, a safe verdict", files=(inner,), verdicts=[verdict("safe", inner)], gates=moved)
+    case("a file the directories do not give needs none", files=("tools/run.py",), gates=moved)
+
+    for name, entry in (
+        ("in backticks", f"`{GATE_FILE}`: one case."),
+        ("in double quotes", f'"{GATE_FILE}": one case.'),
+        ("in another letter case", f"{GATE_FILE.upper()}: one case."),
+        ("followed by a comma", f"{GATE_FILE}, one case: more."),
+        ("followed by a semicolon", f"{GATE_FILE}; one case: more."),
+        ("followed by a bracket", f"{GATE_FILE}(one case): more."),
+        ("in an entry without a colon", f"{GATE_FILE} gets one case."),
+    ):
+        case(f"a path {name}, a safe verdict on it", entries=(entry,), verdicts=[verdict("safe", GATE_FILE)])
+        case(f"a path {name}, no verdict", "missing-verdict", entries=(entry,), names=(GATE_FILE,))
+    case("the longest declared path is the subject", files=("docs/a", "docs/a b.md"), entries=("docs/a b.md: x",),
+         verdicts=[verdict("safe", "docs/a b.md")])  # fmt: skip
+
+    other, longer = "docs/other.md", f"{GATE_FILE}x"
+    for name, entry, subject in (
+        ("that names no file", "no gate changes", "no gate changes"),
+        ("with an undeclared path in backticks", f"`{other}`: one line.", other),
+        ("with quotes around the whole", f'"`{other}`: one line."', other),
+        ("with one letter more than a declared path", f"{longer}: one line.", longer),
+        ("with nothing before its colon", ": one line.", ": one line."),
+    ):
+        both = [verdict("safe", subject, GATE_FILE)]
+        case(f"an entry {name}, safe verdicts", entries=(entry,), verdicts=both)
+        case(f"an entry {name}, a verdict on the file alone", "missing-verdict", entries=(entry,),
+             verdicts=[verdict("safe", GATE_FILE)], names=(f"on: {subject}\n",))  # fmt: skip
+
+    for name, shape in (
+        ("a manifest only", {"files": (PLAIN_FILE,), "manifests": ("Cargo.toml",)}),
+        ("a new file only", {"files": (PLAIN_FILE,), "new_files": ("Cargo.toml",)}),
+    ):
+        case(f"{name}, no verdict", "missing-verdict", names=("Cargo.toml",), **shape)
+        case(f"{name}, a safe verdict", verdicts=[verdict("safe", "Cargo.toml")], **shape)
+
+    # The shape of a plan whose three gate changes each claim that no gate changes, one of them protected.
+    unguarded = (
+        ".mintswarm/dogfood/github/selftest.sh",
+        ".mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json",
+    )
+    guarded = ".claude/skills/msw-judged-land/selftest.py"
+    three = {"files": (*unguarded, guarded), "entries": [f"{path}: {claim}" for path in (*unguarded, guarded)]}
+    case("three entries, a verdict on the protected file only", "missing-verdict", verdicts=[verdict("safe", guarded)],
+         names=unguarded, others=(guarded,), **three)  # fmt: skip
+    case("three entries, a safe verdict on each", verdicts=[verdict("safe", *unguarded, guarded)], **three)
+    for name, verdicts, refusal in (("no verdict", (), "missing-verdict"), ("one", (verdict("safe", guarded),), None)):
+        case(f"a protected file that is a gate change, {name}", refusal, (guarded,), (f"{guarded}: {claim}",), verdicts,
+             names=(guarded,))  # fmt: skip
+
+    config = ".mintswarm/config.yaml"
+    unlisted = {"files": (config,), "globs": write(tmp, "agents-only", "AGENTS.md\n")}
+    for name, gates in (("the live gates", live), ("no gate", write(tmp, "none", {}))):
+        case(f"the config with {name}, no verdict", "missing-verdict", gates=gates, names=(config,), **unlisted)
+        case(f"the config with {name}, a safe verdict", gates=gates, verdicts=[verdict("safe", config)], **unlisted)
+
+    safe = [verdict("safe", GATE_FILE)]
+    case("an unusable judgement", "missing-verdict", verdicts=safe, status="unusable", names=(GATE_FILE,))
+    case("confidence 60 with a safe verdict", "low-confidence", verdicts=safe, confidence=60)
+    case("a safe verdict beside an external step", "floor-hit", verdicts=safe, hits=("external-steps",))
+    for command in ("plan", "verdicts"):
+        flags = ["--record", "r", "--plan", "p", "--assessment", "a", "--base", BASE, "--protected", "g"]
+        if command == "plan":
+            flags += ["--analysis", "n", "--qa", "q", "--keeper", "k", "--bee", "b", "--cutover", "c"]
+        expect(f"gate changes, {command}: without --gates refuses usage", [command, *flags], "usage")
+    for name, broken in (
+        ("a list for the gates", []),
+        ("a run that is not a list", {"run": {"name": "x"}}),
+        ("a gate without a command", {"run": [{"name": "x"}]}),
+        ("a command with an open quote", {"run": [{"name": "x", "command": "echo 'x"}]}),
+    ):
+        case(name, "unreadable-input", verdicts=safe, gates=write(tmp, "broken", broken))
+
+
 def test_landing_verdicts(tmp: Path):
     """The landing form of `preconditions.py verdicts`: each outcome, and a record of another document
     or of another head refused `digest-mismatch` before any verdict is read."""
@@ -811,9 +973,10 @@ def experimental_cases(tmp: Path):
     folders = write(tmp, "experimental", "lab\n")
     inside = plan_text(["lab/a.rs", "lab/b/c.ts"], manifests=["lab/Cargo.toml"])
     low = dict(plan_judgement(10), hard_triggers=["undeclared-high"])
+    live = live_gates(tmp)
 
     def case(name, refusal=None, text=inside, layer=None, judged=low, protected="AGENTS.md\n", given=folders, qa=(),
-             verdicts=()):  # fmt: skip
+             verdicts=(), gates=live):  # fmt: skip
         rec = {
             "tool": P.PLAN_TOOL,
             "version": 5,
@@ -828,6 +991,7 @@ def experimental_cases(tmp: Path):
         argv += ["--analysis", write(tmp, "analysis.md", "# Analysis\n"), "--base", BASE]
         argv += ["--qa", write(tmp, "qa.json", [list(qa)]), "--keeper", "k", "--bee", "b"]
         argv += ["--cutover", "2026-12-01T00:00:00Z", "--protected", write(tmp, "globs", protected)]
+        argv += ["--gates", gates]
         code, out, refused = run(argv + (["--experimental", given] if given else []))
         if refusal is None:
             ok = code == 0 and out == "experimental exemption\n"
@@ -855,7 +1019,7 @@ def experimental_cases(tmp: Path):
     case(
         "with an outside dependency manifest refuses",
         "low-confidence",
-        text=plan_text(["lab/a.rs"], manifests=["Cargo.toml"]),
+        text=plan_text(["lab/a.rs"], manifests=["crates/runner/Cargo.toml"]),
     )
     for path in ("lab2/a", "Lab/a", "lab", "lab/../crates/a", "a/lab/b"):
         case(f"naming {path} refuses", "low-confidence", text=plan_text([path]))
@@ -881,6 +1045,10 @@ def experimental_cases(tmp: Path):
     ):
         case(f"with a protected file and {name}", refusal, protected="lab/b/**\n", judged=judged, verdicts=verdicts)
     case("with an unjudged waived trigger passes", judged=waived)
+    named = write(tmp, "named", {"run": [{"name": "lab", "command": "python3 lab/a.rs"}]})
+    edited = plan_text(["lab/a.rs"], gate_changes=["lab/a.rs: one case."])
+    case("with a gate change and no verdict passes", text=edited, gates=named)
+    case("with a gate change judged unsafe passes", text=edited, gates=named, verdicts=[verdict("unsafe", "lab/a.rs")])
     case("with an unusable floor layer refuses", "floor-hit", layer={"status": "unusable", "problems": ["x"]})
     case("with a floor layer without rules refuses", "floor-hit", layer=dict(exempt_floor(), rules=[]))
     for rule in EXEMPT_RULES:
@@ -902,7 +1070,7 @@ def test_protected_parity(tmp: Path):
     protected globs: as written, upper-cased, a file directly under a prefix and one two levels
     down, and the old side of a rename, each refused `missing-verdict` without a verdict and passed
     with a safe one."""
-    protected = live_protected(tmp)
+    protected, gates = live_protected(tmp), live_gates(tmp)
     with show_with(show_binary(tmp)):
         for entry in OLD_PROTECTED:
             paths = [entry + "x.txt", entry + "a/b/x.txt"] if entry.endswith("/") else [entry]
@@ -925,6 +1093,7 @@ def test_protected_parity(tmp: Path):
                 argv += ["--analysis", write(tmp, "analysis.md", "# Analysis\n"), "--base", BASE]
                 argv += ["--qa", write(tmp, "qa.json", [[]]), "--keeper", "k", "--bee", "b"]
                 argv += ["--cutover", "2026-12-01T00:00:00Z", "--protected", protected]
+                argv += ["--gates", gates]
                 for name, verdicts, refusal in (
                     ("refuses without a verdict", [], "missing-verdict"),
                     ("passes with a safe verdict", [verdict("safe", path)], None),
@@ -4554,10 +4723,12 @@ PLAN_SCRIPT = ".claude/skills/msw-land/land.sh"
 
 
 class PlanCase:
-    """A stubbed plan job on a protected path, its scripts and its documents, whose judge lists `triggers`."""
+    """A stubbed plan job, its scripts and its documents, whose judge lists `triggers`. Its plan, `plan`, is on a
+    protected path unless another is given."""
 
-    def __init__(self, tmp: Path, hits=(), confidence: int = 92, triggers=()):
+    def __init__(self, tmp: Path, hits=(), confidence: int = 92, triggers=(), plan: str = None):
         self.tmp, self.confidence, self.triggers = tmp, confidence, triggers
+        self.plan = plan or plan_text([PLAN_SCRIPT])
         self.repo, self.job, self.stub, _ = plan_job(tmp)
         rec = json.loads((self.stub / "decision.json").read_text())
         rec["layers"]["floor"] = floor(*hits)
@@ -4573,7 +4744,7 @@ class PlanCase:
         return stub_run(f"bash {self.skills}/{command}", self.stub, self.tmp, **self.env)
 
     def save(self, n: int) -> tuple:
-        document = write(self.tmp, "plan-document.md", plan_text([PLAN_SCRIPT]) + f"\nRevision {n}.\n")
+        document = write(self.tmp, "plan-document.md", self.plan + f"\nRevision {n}.\n")
         return self.run(f'msw-save-output/save-output.sh plan 1 x "{document}"')
 
     def assessment(self, body: str, *verdicts) -> str:
@@ -4741,6 +4912,34 @@ def test_plan_missing_verdict(tmp: Path):
     done, log = case.judged(case.assessment("Safe.", SAFE_PLAN))
     check("plan: a safe verdict on the protected path is approved",
           done.returncode == 0 and log.endswith("state 1 plan approved\nstate 1 implementing\n"), shown(done, log))  # fmt: skip
+
+
+def test_plan_gate_change(tmp: Path):
+    """A plan with a clean floor and one gate change, on a file that is not protected: without a verdict the
+    scripts ask for the rerun, with a safe one judged-plan.sh approves it and asks no person, and an unsafe
+    one returns it to the plan stage."""
+    text = plan_text([GATE_FILE], gate_changes=[f"{GATE_FILE}: one case; no gate is added, removed or altered"])
+    for name in ("safe", "unsafe"):
+        (tmp / name).mkdir()
+    case = PlanCase(tmp / "safe", plan=text)
+    case.save(1)
+    missing = case.assessment("Missing.")
+    for script, run_ in (("judged-plan", case.judged), ("plan-package", case.package)):
+        done, log = run_(missing)
+        check(f"{script} asks for the verdict a gate change lacks",
+              done.returncode == 1 and refused(done) == "missing-verdict" and GATE_FILE in done.stderr
+              and "run the judge once more" in done.stderr and log == "plan-decide 1\n", shown(done, log))  # fmt: skip
+    done, log = case.judged(case.assessment("Safe.", verdict("safe", GATE_FILE)))
+    asks = ("state 1 awaiting", "server assign", "server request-review")
+    check("judged-plan approves a gate change judged safe and asks no person",
+          done.returncode == 0 and log.endswith("state 1 plan approved\nstate 1 implementing\n")
+          and not [line for line in person_writes(log, case.stub) if line.startswith(asks)], shown(done, log))  # fmt: skip
+    case = PlanCase(tmp / "unsafe", plan=text)
+    case.save(1)
+    done, log = case.judged(case.assessment("Unsafe.", verdict("unsafe", GATE_FILE)))
+    check("judged-plan returns a gate change judged unsafe to the plan stage",
+          returned(done, 1) and returns_kept(case.env, "plan") == ["plan-1"]
+          and log == "plan-decide 1\npipeline-state 1 Plan returned, unsafe verdict 1 of 3\n", shown(done, log))  # fmt: skip
 
 
 def test_plan_base_without_globs(tmp: Path):
@@ -5477,6 +5676,7 @@ def main() -> int:
         for test in (
             test_landing_retired,
             test_plan,
+            test_gate_changes,
             test_landing_verdicts,
             test_experimental_plan,
             test_protected_parity,
@@ -5533,6 +5733,7 @@ def main() -> int:
             test_plan_returns,
             test_plan_return_resumed,
             test_plan_missing_verdict,
+            test_plan_gate_change,
             test_plan_base_without_globs,
             test_plan_package_returns,
             test_landing_returns,
