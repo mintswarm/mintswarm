@@ -841,7 +841,10 @@ async fn an_exhausted_job_is_reopened_without_an_escalation() {
     world.make_due().await;
     until("the assignment", async || world.effects().await == 0).await;
     assert_eq!(world.tracker.assignees(), ["ann"]);
-    let failed = failed.lock().unwrap_or_else(PoisonError::into_inner);
+    let failed = failed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     assert_eq!(failed.last(), Some(&RetryDecision::Escalate), "{failed:?}");
     let escalations = "SELECT count(*) FROM mintswarm.jobs \
                        WHERE kind = 'INTERACTION_KIND_ESCALATION'";
