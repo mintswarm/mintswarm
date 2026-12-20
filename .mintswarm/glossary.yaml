@@ -2751,3 +2751,11 @@ terms:
     kind: "project"
     see: ["API listener"]
     refs: ["docs/architecture/control-api.md#authentication"]
+
+  - term: "tool directory"
+    definition: >-
+      The per-attempt directory msw-attempt-<id> in the system temporary directory, holding the
+      read tools' clients and the socket the runner answers them on; the runner holds a lock on
+      it while the attempt lives.
+    kind: "project"
+    refs: ["crates/runner/src/exec/tools.rs"]
