@@ -2733,3 +2733,12 @@ terms:
     kind: "project"
     see: ["external step"]
     refs: [".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md"]
+
+  - term: "landing check"
+    definition: >-
+      The keeper check mintswarm/landing on a pull request's head: it shows the landing
+      judgement's verdict, is success when the pull request may land, and is skipped on a pull
+      request that is not a pipeline pull request.
+    kind: "project"
+    see: ["keeper check", "pipeline pull request", "skipped poster"]
+    refs: ["docs/architecture/approvals.md#the-keeper-module"]

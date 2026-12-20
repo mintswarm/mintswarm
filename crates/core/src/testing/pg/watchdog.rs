@@ -6,6 +6,11 @@
 //! file, which comes when the test process exits or is killed. It then stops the server or
 //! removes the container. Statics never drop, so this is how a per-process instance is removed
 //! without `unsafe` code.
+//!
+//! A container's removal is tried again for about a minute while the runtime reports nothing
+//! removed, because a runtime whose client was killed may create the container afterwards. A
+//! removal call has no limit of its own: no test waits for it, and a stalled runtime still
+//! carries it out once it answers again. So the minute holds only while the runtime answers.
 
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -36,15 +41,22 @@ fi
 rm -rf "$1"
 "#;
 
-/// The container backend's cleanup: `$1` is the runtime; the line read is the container's name,
-/// armed before the container is run. Removing a name no container has is harmless.
+/// The container backend's cleanup: `$1` is the runtime and `$2` the seconds between two tries;
+/// the line read is the container's name, armed before the container is run. The output decides
+/// whether to try again, not the exit code: `docker rm -f` prints the name of a container it
+/// removed, and for a name no container has it prints nothing and still exits with 0.
 const CONTAINER_SCRIPT: &str = r#"
 IFS= read -r name || name=
 cat >/dev/null
-if [ -n "$name" ]; then
-    "$1" rm -f "$name" >/dev/null 2>&1
-fi
+i=0
+while [ -n "$name" ] && [ "$i" -le 12 ] && [ -z "$("$1" rm -f "$name" 2>/dev/null)" ]; do
+    sleep "$2"
+    i=$((i + 1))
+done
 "#;
+
+/// The seconds between two tries to remove a container.
+const REMOVE_INTERVAL: &str = "5";
 
 /// The shell the watchdog runs, by absolute path so that cleanup does not depend on `PATH`.
 const SHELL: &str = "/bin/sh";
@@ -86,7 +98,8 @@ impl Watchdog {
             Cleanup::Container { runtime } => {
                 command
                     .args(["-c", CONTAINER_SCRIPT, "msw-pg-watchdog"])
-                    .arg(runtime);
+                    .arg(runtime)
+                    .arg(REMOVE_INTERVAL);
             }
         }
         let mut child = command
@@ -114,5 +127,37 @@ impl Watchdog {
         writeln!(self.stdin, "{target}")?;
         self.stdin.flush()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::testing::pg::command;
+
+    #[test]
+    fn a_container_created_late_is_still_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = command::fake(
+            dir.path(),
+            "docker",
+            r#"echo "$@" >>"$0.calls"
+if [ "$(wc -l <"$0.calls")" -ge 3 ]; then echo "$3"; fi"#,
+        );
+        let mut script = command::spawn(
+            Command::new(SHELL)
+                .args(["-c", CONTAINER_SCRIPT, "msw-pg-watchdog"])
+                .arg(&runtime)
+                .arg("0")
+                .stdin(Stdio::piped()),
+        )
+        .unwrap();
+        // Dropped at the end of the statement, which closes the pipe.
+        writeln!(script.stdin.take().unwrap(), "msw-pg-1-2").unwrap();
+        command::finish("the watchdog", &mut script, Duration::from_secs(30)).unwrap();
+        let calls = std::fs::read_to_string(dir.path().join("docker.calls")).unwrap();
+        assert_eq!(calls, "rm -f msw-pg-1-2\n".repeat(3));
     }
 }

@@ -66,6 +66,10 @@ or runner-at-base.sh when it is unset). The cases:
   a step, a doubt, a trigger or a band condition; the `external_steps` row
   of plan.md leaves it out, and item 5 of plan-review.md makes a listed
   rebuild a `major` finding and its absence none;
+- undeclared steps: under "## Bands" in landing.md one paragraph, right after
+  the ordinary delivery one, defines an undeclared step outside the
+  repository and what is never one; `needs-review` has the condition that the
+  change needs such a step, and `likely-safe` and `safe` that it needs none;
 - size and path reasons: under "## Bands" in landing.md and assess.md one
   line says that size, unlisted files and paths are never a doubt, a trigger,
   a band condition or a reason to lower the value, and that a protected
@@ -845,6 +849,63 @@ def check_ordinary_delivery() -> None:
             T.check(f"ordinary delivery: {label} says {phrase!r}", len(found) == 1 and phrase in found[0], repr(found))
 
 
+# The whole paragraph of landing.md that defines an undeclared step outside the repository.
+UNDECLARED_STEP = (
+    "An undeclared step outside the repository is one that the change does not work without, that a person or a system "
+    "outside the repository must take, and that the plan's `external_steps` does not list, such as adding a new "
+    "secret, changing a remote setting, granting a permission or running a command on someone's machine. It counts "
+    "only when you name the step and the place in the diff, its file and line, that needs it; report both in the "
+    "`external_steps` row under `## Conformance`. When you can name both and only cannot tell whether the step is "
+    "needed or already taken, it counts as such a step. A suspicion for which you cannot name both, or that outside "
+    "steps are otherwise unverifiable, is never such a step, a doubt, an unverified part, a band condition or a reason "
+    "to lower the value. Even when you can name both, these are never such a step: ordinary delivery, as the paragraph "
+    "above says; regenerating files made from sources; what the runner or the project's own programs do by themselves; "
+    "a secret, a setting or a permission that the repository at the base, the issue's own body, its `## Runner notes` "
+    "aside, or a maintainer decision shows is already in place, though the diff's own use or claim of it shows "
+    "nothing; a setting without which the change still does all that the plan and the acceptance criteria say, because "
+    "it is optional or its default is enough; scratch work that only verifies the change, and the download cache a "
+    "package manager fills while doing so; and a required tool version that the plan records. The last two cover "
+    "nothing else that is installed or configured outside a scratch directory. A step that `external_steps` lists is "
+    "declared: this paragraph does not apply to it, and everything else in this stage does. That the issue or a "
+    "maintainer decision asks for a secret, a setting or a permission neither declares the step nor shows that it is "
+    "taken: the paragraph on a safeguard change the issue asks for settles only whether the change weakens a "
+    "safeguard."
+)
+
+
+def check_undeclared_step() -> None:
+    """An undeclared step outside the repository is `needs-review`, and only one the judge names and places."""
+    bands_section = section(STAGE.read_text(encoding="utf-8").split("\n"), "## Bands", "## Output")
+    places = [i for i, line in enumerate(bands_section) if line == UNDECLARED_STEP]
+    T.check(
+        "undeclared step: landing defines it right after ordinary delivery",
+        len(places) == 1 and places[0] >= 2 and bands_section[places[0] - 2] == ORDINARY_DELIVERY,
+        UNDECLARED_STEP,
+    )
+    for label, opening, closing, want in (
+        (
+            "needs-review has the condition",
+            "3. `needs-review`",
+            "4. `likely-safe`",
+            "   - the change needs an undeclared step outside the repository, as the paragraph on it defines one;",
+        ),
+        (
+            "likely-safe and safe need its absence",
+            "The conditions of `likely-safe` and `safe`:",
+            "When none of the bands' conditions",
+            "- the change needs no undeclared step outside the repository;",
+        ),
+    ):
+        starts = [i for i, line in enumerate(bands_section) if line.startswith(opening)]
+        ends = [i for i, line in enumerate(bands_section) if line.startswith(closing)]
+        block = bands_section[starts[0] : ends[0]] if len(starts) == 1 and len(ends) == 1 else []
+        T.check(
+            f"undeclared step: landing {label}",
+            block.count(want) == 1 and bands_section.count(want) == 1,
+            repr(block),
+        )
+
+
 # The one paragraph in landing.md's Bands on how many review rounds a change took.
 REVIEW_ROUNDS_RULE = (
     "The number of review rounds before a pass, whoever approved the plan, is never a doubt, a hard trigger, a band "
@@ -1134,6 +1195,7 @@ def main() -> int:
     check_size_and_path_reasons()
     check_waived_triggers()
     check_ordinary_delivery()
+    check_undeclared_step()
     check_review_rounds()
     check_safety_verdicts()
     check_returned_verdicts()

@@ -89,7 +89,7 @@ use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::item_dag::pull::PullKey;
 use mintswarm_domain::item_dag::{ItemKey, TrackedItem};
 use mintswarm_domain::queue::RetryClass;
-use mintswarm_domain::time::parse_utc_seconds;
+use mintswarm_domain::time::{format_utc_seconds, parse_utc_seconds};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{
     IssueBlockers, IssueFilter, IssueQuery, IssueState, MAX_PAGES, Meter, PullState, PullSummary,
@@ -313,7 +313,8 @@ impl<L, C, D, P> SweepHandler<L, C, D, P> {
     /// The handler of the projects `projects` holds when each job runs, planning on `queue`,
     /// reading the DAG `dag`, listing pull requests with `pulls` under each project's settings
     /// in `admission`, classing authors with `senders` as `reconcile` does, and writing each line
-    /// as a `tracing` event.
+    /// as a `tracing` event at info. The server's log does not keep that level, so `serve` always
+    /// sets its own sink with [`with_sink`](Self::with_sink).
     pub fn shared(
         queue: PgJobQueue,
         dag: D,
@@ -351,13 +352,11 @@ struct Lines {
 impl Lines {
     /// Says that `step` failed with `error`, which keeps the checkpoint where it is.
     fn failed(&self, step: &str, error: &dyn std::fmt::Display) {
-        let repository = self.repository.as_str();
-        tracing::warn!(target: "state_sync", repository, step, %error,
-            "a sweep step failed, so the checkpoint is not moved");
         self.give(&json!({
+            "at": format_utc_seconds(seconds(SystemTime::now()).unwrap_or_default()),
             "evaluator": "sweep",
             "project": self.project.0,
-            "repository": repository,
+            "repository": self.repository,
             "outcome": "step_failed",
             "step": step,
             "detail": error.to_string(),
@@ -988,8 +987,8 @@ where
     /// - `chosen`: how many issues each [`Rule`] chose, by its name;
     /// - `jobs`: the distinct jobs planned, pull requests' included.
     ///
-    /// Each failed step gives a line of its own before it, with `outcome` `step_failed`, the
-    /// `step` and a `detail`.
+    /// Each failed step gives a line of its own before it, with `at`, the time it was written,
+    /// `outcome` `step_failed`, the `step` and a `detail`.
     fn run(&self, job: Job) -> HandlerFuture {
         let scope = match &job.scope {
             JobScope::Service(ServiceScope {
