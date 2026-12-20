@@ -239,7 +239,8 @@ pub struct Store {
     conn: Connection,
     /// The runner directory, the outbox mode and the clock.
     ctx: Context,
-    /// The open lock file; its `flock` is released when it is closed.
+    /// The open lock file; its `flock` is released once every copy of the descriptor is closed. A
+    /// child being spawned can hold one until it execs.
     _lock: File,
 }
 
