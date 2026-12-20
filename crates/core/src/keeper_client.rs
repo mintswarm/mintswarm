@@ -79,7 +79,7 @@ use mintswarm_github::{
 use crate::mint::{MintError, MintSource, keeper_token_client};
 use crate::tracker::Listing;
 use crate::tracker::github::{
-    GitHubTrackerError, assign_missing, comment_key, issue_type_name, release_own,
+    GitHubTrackerError, assign_missing, comment_key, issue_type_name, own_assignees, release_own,
     request_and_check, write_issue_type,
 };
 use crate::watch::bee_configs;
@@ -712,7 +712,22 @@ impl Assignments for KeeperClient {
     /// person made, as the plane's tracker does.
     async fn release(&self, issue: IssueNumber) -> Result<(), Self::Error> {
         let token = self.write_token().await?;
-        Ok(release_own(&self.reads, &self.writes, &token, issue, &self.own_logins).await?)
+        let own = &self.own_logins;
+        Ok(release_own(&self.reads, &self.writes, &token, issue, own, None).await?)
+    }
+
+    /// The people whose assignment the keeper or a bee made, as the plane's tracker reads them.
+    async fn own_assignees(&self, issue: IssueNumber) -> Result<Vec<Login>, Self::Error> {
+        let token = self.write_token().await?;
+        Ok(own_assignees(&self.reads, &token, issue, &self.own_logins).await?)
+    }
+
+    /// Removes those of the assignments the keeper or a bee made whose person is in `who`, as the
+    /// plane's tracker does.
+    async fn release_named(&self, issue: IssueNumber, who: Vec<Login>) -> Result<(), Self::Error> {
+        let token = self.write_token().await?;
+        let own = &self.own_logins;
+        Ok(release_own(&self.reads, &self.writes, &token, issue, own, Some(&who)).await?)
     }
 }
 
