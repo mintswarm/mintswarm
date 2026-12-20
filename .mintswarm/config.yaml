@@ -452,7 +452,7 @@ pipeline:
         paths: ["crates/**", "xtask/**", "tests/**"]
       # build/pipeline-packs stays empty until the pipeline pack repository exists.
       - name: pipelines-check
-        command: "make -f Makefile cargo-build -- -p mintswarm-runner && mkdir -p build/pipeline-packs && build/target/debug/mintswarm-runner tool check pipelines --definitions .mintswarm --packs build/pipeline-packs --config .mintswarm/config.yaml"
+        command: "make -f Makefile cargo-build -- -p mintswarm-runner && mkdir -p build/pipeline-packs && build/target/debug/mintswarm-runner tool check pipelines --definitions .mintswarm --packs build/pipeline-packs --config .mintswarm/config.yaml --settings .mintswarm"
         crates: [mintswarm-runner]
         paths: [".mintswarm/**"]
       - name: sync-check

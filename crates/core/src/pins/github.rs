@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use mintswarm_domain::hosting::{Host, RepoReadError, RepoReads};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::tracker::Login;
-use mintswarm_domain::vcs::{BranchName, RepoPath};
+use mintswarm_domain::vcs::{BranchName, Listing, RepoPath};
 use mintswarm_github::{GitHubReads, GitHubRepoReads, Kinds, Token};
 
 use super::{HostedRepo, PinHost};
@@ -118,7 +118,7 @@ impl<T: InstallationTokens> PinHost for GitHubPinHost<T> {
         repo: &HostedRepo,
         rev: &RevId,
         dir: &str,
-    ) -> Result<Vec<String>, RepoReadError> {
+    ) -> Result<Listing, RepoReadError> {
         let (reads, token) = self.reads(repo).await?;
         reads.repo_reads(&token).list_files(rev, dir).await
     }
