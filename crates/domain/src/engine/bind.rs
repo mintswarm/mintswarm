@@ -5,18 +5,20 @@
 //! reference is forward, backward or in a `rewind` chain.
 //!
 //! `$in.<name>` gives what the holder ran with, the call whose action's chain or whose sequence's
-//! call list the reader stands in. The holder's own `with` is read for it in one of three ways:
+//! call list the reader stands in. The holder's own `with` is read for it, and a `$in` there leads
+//! to the next holder up. Each is read in one of three ways:
 //!
-//! 1. **The holder has a result.** The revisions that the result names as read, whatever has
+//! 1. **A call on the way has a result:** the holder, or a call below it that the `$in` has come
+//!    through. The revisions that the result nearest to the reader names as read, whatever has
 //!    happened to them since.
-//! 2. **It has none, and no `rewind` chain leads to it.** As a call that is bound now: the holder
-//!    has not run yet, or it is a sequence that still runs, so nothing it reads has moved.
-//! 3. **It has none, and a `rewind` chain leads to it.** As of the moment the holder was reached:
-//!    it was abandoned or lost before it finished, and its frame may have gone on since.
+//! 2. **None has, and no `rewind` chain leads to the holder.** As a call that is bound now: the
+//!    holder has not run yet, or it is a sequence that still runs, so nothing it reads in its run
+//!    has moved.
+//! 3. **None has, and a `rewind` chain leads to the holder.** As of the moment the holder was
+//!    reached: it was abandoned or lost before it finished, and its frame may have gone on since.
 //!
-//! A cross-run reference is the exception, since an opening run can still go on: it gives what
-//! the nearest call with a result on the way up to it has read, and without one what the origin
-//! run has now.
+//! Without a result, a cross-run reference gives what the origin run has now, in both cases: an
+//! opening run can still go on.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -260,7 +262,8 @@ enum Found {
 enum How<'a> {
     /// As those of a call that is bound now.
     Now,
-    /// From the revisions that the call's result names as read.
+    /// From the revisions that a result names as read: the call's own, or that of a call which
+    /// read them through it.
     Recorded(&'a [RevisionRef]),
     /// As of the moment the call was reached.
     Reached,
@@ -271,8 +274,8 @@ enum How<'a> {
 struct Trail<'a> {
     /// Whether a `rewind` chain has.
     rewound: bool,
-    /// What the nearest call with a result names as read: this call, else one that stands in its
-    /// chains or its call list and reads the input through `$in`.
+    /// What the call with a result that is nearest to the reader names as read: one that has led
+    /// here through `$in`, else this call.
     recorded: Option<&'a [RevisionRef]>,
 }
 
@@ -361,17 +364,16 @@ impl<'a> Call<'a> {
             return Ok(Found::Absent);
         };
         let rewound = trail.rewound || self.scope.rewind;
-        let recorded = holder.recorded(view)?;
+        let recorded = match trail.recorded {
+            Some(read) => Some(read),
+            None => holder.recorded(view)?,
+        };
         let how = match recorded {
             Some(read) => How::Recorded(read),
             None if rewound && !holder.scope.rewind => How::Reached,
             None => How::Now,
         };
-        let trail = Trail {
-            rewound,
-            recorded: recorded.or(trail.recorded),
-        };
-        holder.read(view, binding, how, trail)
+        holder.read(view, binding, how, Trail { rewound, recorded })
     }
 
     /// The revisions that this call's first result names as read; `None` when it has no result.
@@ -574,6 +576,9 @@ fn provided(
 
 /// The revision of the run `origin` among `recorded`, what a call has read, that `reference`
 /// names, whatever its validity now. When there is none, the call ran without the input.
+///
+/// A result does not say which input read which revision. When a call has read two revisions of
+/// one output, the first in the order of [`RevisionRef`] counts for every input that names it.
 fn recorded_origin_revision(
     origin: &PreviousRun,
     reference: &CrossRunRef,

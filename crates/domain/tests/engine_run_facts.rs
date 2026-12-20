@@ -1467,6 +1467,69 @@ fn what_a_finished_call_read_of_the_opening_run_stays() {
     assert_eq!(error, Err(BindError::UnknownRevision(Box::new(v1.key))));
 }
 
+/// What the `rewind` chains of `c` and of its inner call read, for every state of both calls and
+/// of the opening run. `v1` stood when the inner call ran, and `c` is bound again when it ends.
+#[test]
+fn the_nearest_result_gives_the_opening_run_s_revision() {
+    let program = recovering();
+    let mut unchanged = Run::new(&program, "p");
+    unchanged.made("root", &at("w", 1), "plan", "v1");
+    let mut redone = unchanged.clone();
+    redone
+        .passes("root", &[0])
+        .made("root", &at("w", 2), "plan", "v2");
+    let mut undone = unchanged.clone();
+    undone.mark("v1", Validity::Invalidated);
+    let mut both_undone = redone.clone();
+    both_undone.mark("v2", Validity::Invalidated);
+    let read = |sha: &str| RevisionRef {
+        run: RunId("old".to_owned()),
+        key: redone.key_of(sha),
+    };
+
+    let (c, inner) = (at("c", 1), at("inner", 1));
+    // What `c` read when it ended, the opening run now, and what a call without a result gets.
+    for (ended, origin, resolved) in [
+        (None, &unchanged, Some("v1")),
+        (None, &redone, Some("v2")),
+        (None, &undone, None),
+        (Some("v1"), &unchanged, Some("v1")),
+        (Some("v1"), &redone, Some("v1")),
+        (Some("v1"), &undone, Some("v1")),
+        (Some("v2"), &redone, Some("v2")),
+        (Some("v2"), &both_undone, Some("v2")),
+    ] {
+        for inner_finished in [false, true] {
+            let mut run = Run::new(&program, "rec");
+            run.opening = Some(origin.as_origin());
+            run.enter("o1", "root", &c);
+            if inner_finished {
+                run.finished("o1", &inner, &[]);
+                run.state.results.last_mut().unwrap().read = vec![read("v1")];
+            }
+            if let Some(sha) = ended {
+                run.finished("root", &c, &[]);
+                run.state.results.last_mut().unwrap().read = vec![read(sha)];
+            }
+            let of_inner = if inner_finished { Some("v1") } else { resolved };
+            for (id, place, expected) in [("root", &c, resolved), ("o1", &inner, of_inner)] {
+                let undo = below(place, REWIND);
+                match expected {
+                    Some(sha) => assert_eq!(
+                        run.reads(id, &undo),
+                        format!("plan={sha}"),
+                        "{id}, c read {ended:?}, inner finished: {inner_finished}"
+                    ),
+                    None => assert_eq!(
+                        run.cause(id, &undo),
+                        absent("origin_run", Some("old"), "w:plan")
+                    ),
+                }
+            }
+        }
+    }
+}
+
 /// A pipeline with the producers `x` and `y` around `s`, a sequence with the optional inputs `a`
 /// from `x` and `b` from `y`, whose `rewind` chain reads both. `jump` can go on at `s`, and `end`
 /// restarts at `jump`.
@@ -1734,6 +1797,50 @@ fn a_sequence_in_a_rewind_chain_passes_the_exception_up() {
     assert_eq!(run.reads("u1", &at("r", 1)), "a=undone b=own");
     run.mark("own", Validity::Invalidated);
     assert_eq!(run.reads("u1", &at("r", 1)), "a=undone");
+}
+
+/// A late job of the undone frame can end while the sequence that undoes it still runs.
+#[test]
+fn a_finished_call_keeps_its_input_while_its_sequence_is_rewinding() {
+    let undoing = sequence(
+        json!([{ "call": "hooked", "with": { "a": "$in.a" } }, { "call": "r", "with": { "a": "$in.a" } }]),
+        json!({ "inputs": { "a": any() } }),
+    );
+    let outer = sequence(
+        json!([
+            { "call": "r", "as": "jump", "rounds": [from("x")], "outcome": { "first": [{ "skip_to": "x" }] } },
+            { "call": "w", "as": "x", "outcome": again("jump") },
+        ]),
+        json!({ "rewind": [{ "call": "undoing", "with": { "a": "x:plan" } }] }),
+    );
+    let hooked = agent(json!({
+        "inputs": { "a": any() },
+        "after": [{ "call": "r", "with": { "a": "$in.a" } }],
+    }));
+    let program = rewound(
+        json!({ "hooked": hooked, "undoing": undoing, "outer": outer }),
+        json!([{ "call": "outer" }]),
+    );
+    let hook = below(&at("hooked", 1), own_after());
+    for (stood, read) in [(true, "a=good"), (false, "")] {
+        let mut run = Run::new(&program, "p");
+        run.enter("o1", "root", &at("outer", 1))
+            .passes("o1", &[0])
+            .status("o1", FrameStatus::Abandoned)
+            .enter("u1", "root", &below(&at("outer", 1), REWIND));
+        if stood {
+            run.made_as("o1", &at("x", 1), "plan", "good", Validity::Invalidated);
+        }
+        assert_eq!(run.reads("u1", &at("hooked", 1)), read);
+        let recorded: &[&str] = if stood { &["good"] } else { &[] };
+        run.finished("u1", &at("hooked", 1), recorded)
+            .made_as("o1", &at("x", 2), "plan", "late", Validity::Invalidated)
+            .finished("o1", &at("x", 2), &[])
+            .late();
+        assert_eq!(run.reads("u1", &hook), read);
+        // The next call of the sequence, bound for the first time, reads the late output.
+        assert_eq!(run.reads("u1", &at("r", 1)), "a=late");
+    }
 }
 
 /// `m`, whose `before` hook reads its input `a` and whose `on_status` handlers read `b` and `a`.
