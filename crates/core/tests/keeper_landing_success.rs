@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use mintswarm_core::keeper::landing_success::{
-    Before, LandingCheck, OnWait, RestoreWait, before, is_keeper_landing, own_slug, post_success,
-    restore,
+    Before, LandingCheck, OnWait, RestoreWait, SuccessPost, before, is_keeper_landing, own_slug,
+    post_success, restore,
 };
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
@@ -144,7 +144,9 @@ fn the_skipped_posters_matcher_takes_every_keeper_app() {
 async fn the_success_post_is_tried_once_more_on_a_failure_that_may_clear() {
     let fake = FakeTracker::new(keeper());
     fake.script_check_posts(vec![Some(false), None]);
-    post_success(&fake, &head()).await.unwrap();
+    post_success(&fake, &head(), &SuccessPost::unique())
+        .await
+        .unwrap();
     let posts = fake.posted_check_runs();
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0].state, CheckRunState::Success);
@@ -154,7 +156,9 @@ async fn the_success_post_is_tried_once_more_on_a_failure_that_may_clear() {
     // Two failures that may clear: the second's error.
     let fake = FakeTracker::new(keeper());
     fake.script_check_posts(vec![Some(false), Some(false), None]);
-    let error = post_success(&fake, &head()).await.unwrap_err();
+    let error = post_success(&fake, &head(), &SuccessPost::unique())
+        .await
+        .unwrap_err();
     assert!(matches!(
         error,
         FakeTrackerError::CheckPostFailed { for_good: false }
@@ -166,14 +170,18 @@ async fn the_success_post_is_tried_once_more_on_a_failure_that_may_clear() {
 async fn the_success_post_is_not_tried_again_when_refused_for_good() {
     let fake = FakeTracker::new(keeper());
     fake.script_check_posts(vec![Some(true), None]);
-    let error = post_success(&fake, &head()).await.unwrap_err();
+    let error = post_success(&fake, &head(), &SuccessPost::unique())
+        .await
+        .unwrap_err();
     assert!(matches!(
         error,
         FakeTrackerError::CheckPostFailed { for_good: true }
     ));
     assert!(fake.posted_check_runs().is_empty());
     // The unused scripted answer accepts the next post: only one was tried.
-    post_success(&fake, &head()).await.unwrap();
+    post_success(&fake, &head(), &SuccessPost::unique())
+        .await
+        .unwrap();
     assert_eq!(fake.posted_check_runs().len(), 1);
 }
 
@@ -192,7 +200,15 @@ async fn the_restore_sets_the_earlier_state_or_action_required() {
     ];
     for (earlier, expected) in cases {
         let fake = FakeTracker::new(keeper());
-        let landing = restore(&fake, &PrNumber(1), &head(), earlier, OnWait(&|_| {})).await;
+        let landing = restore(
+            &fake,
+            &PrNumber(1),
+            &head(),
+            earlier,
+            &SuccessPost::unique(),
+            OnWait(&|_| {}),
+        )
+        .await;
         assert_eq!(landing, LandingCheck::Restored(expected), "{earlier:?}");
         let posts = fake.posted_check_runs();
         assert_eq!(posts.len(), 1);
@@ -209,6 +225,7 @@ async fn the_restore_is_tried_once_more_and_reports_a_failure() {
         &PrNumber(1),
         &head(),
         Before::Absent,
+        &SuccessPost::unique(),
         OnWait(&|_| {}),
     )
     .await;
@@ -225,6 +242,7 @@ async fn the_restore_is_tried_once_more_and_reports_a_failure() {
         &PrNumber(1),
         &head(),
         Before::Absent,
+        &SuccessPost::unique(),
         OnWait(&|_| {}),
     )
     .await;
@@ -240,6 +258,7 @@ async fn the_restore_is_tried_once_more_and_reports_a_failure() {
         &PrNumber(1),
         &head(),
         Before::Absent,
+        &SuccessPost::unique(),
         OnWait(&|_| {}),
     )
     .await;
@@ -253,7 +272,9 @@ async fn a_long_pause_fails_the_success_post_at_once_and_delays_the_restore() {
     let fake = FakeTracker::new(keeper());
     fake.pause_check_posts(PAUSE);
     let start = tokio::time::Instant::now();
-    let error = post_success(&fake, &head()).await.unwrap_err();
+    let error = post_success(&fake, &head(), &SuccessPost::unique())
+        .await
+        .unwrap_err();
     assert!(
         matches!(error, FakeTrackerError::CheckPostPaused { .. }),
         "{error:?}"
@@ -280,6 +301,7 @@ async fn a_long_pause_fails_the_success_post_at_once_and_delays_the_restore() {
             &PrNumber(1),
             &head(),
             Before::Absent,
+            &SuccessPost::unique(),
             OnWait(&on_wait),
         )
         .await;
@@ -305,7 +327,8 @@ async fn restore_through_a_pause(
     during: impl Fn(&FakeTracker) + Sync,
 ) -> (LandingCheck, FakeTracker) {
     let fake = FakeTracker::new(keeper());
-    post_success(&fake, &head()).await.unwrap();
+    let post = SuccessPost::unique();
+    post_success(&fake, &head(), &post).await.unwrap();
     fake.pause_check_posts(Duration::from_secs(600));
     let waits = Mutex::new(0);
     let on_wait = |_: &RestoreWait| {
@@ -317,6 +340,7 @@ async fn restore_through_a_pause(
         &PrNumber(1),
         &head(),
         Before::State(CheckRunState::Failure),
+        &post,
         OnWait(&on_wait),
     )
     .await;
@@ -348,4 +372,41 @@ async fn the_keepers_own_success_is_set_back_after_the_wait() {
     assert_eq!(landing, LandingCheck::Restored(CheckRunState::Failure));
     let states: Vec<_> = fake.posted_check_runs().iter().map(|p| p.state).collect();
     assert_eq!(states, [CheckRunState::Success, CheckRunState::Failure]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_attempts_success_post_during_the_wait_stays_in_place() {
+    const PAUSE: Duration = Duration::from_secs(600);
+    let fake = FakeTracker::new(keeper());
+    let (own, rival) = (SuccessPost::unique(), SuccessPost::unique());
+    post_success(&fake, &head(), &own).await.unwrap();
+    fake.pause_check_posts(PAUSE);
+    // The rival is another process, which the pause does not hold back.
+    let on_wait = |_: &RestoreWait| fake.script_check_posts(vec![None]);
+    let pr = PrNumber(1);
+    let sha = head();
+    let earlier = Before::State(CheckRunState::Failure);
+    let (landing, posted) = tokio::join!(
+        restore(&fake, &pr, &sha, earlier, &own, OnWait(&on_wait)),
+        async {
+            tokio::time::sleep(PAUSE / 2).await;
+            post_success(&fake, &sha, &rival).await
+        }
+    );
+    posted.unwrap();
+    assert_eq!(landing, LandingCheck::Left);
+    let posts = fake.posted_check_runs();
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    assert_eq!(posts[1].state, CheckRunState::Success);
+    assert_eq!(&posts[1].content, rival.content());
+}
+
+#[tokio::test]
+async fn both_tries_of_a_success_post_send_the_same_content() {
+    let post = SuccessPost::unique();
+    assert_ne!(post, SuccessPost::unique());
+    let fake = FakeTracker::new(keeper());
+    fake.script_check_posts(vec![Some(false), None]);
+    post_success(&fake, &head(), &post).await.unwrap();
+    assert_eq!(&fake.posted_check_runs()[0].content, post.content());
 }

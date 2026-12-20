@@ -51,8 +51,8 @@
 //! [`FakeTracker::script_check_posts`], answered first to last, and make every post after them
 //! fail, transiently or for good, with [`FakeTracker::fail_check_posts`], or unsent for a
 //! while with [`FakeTracker::pause_check_posts`]. [`CheckRunPosts::replace_check_run`] answers
-//! the same way, and compares its expected state, title and summary with the newest recorded post
-//! of the name on the commit, never with the seeded check runs; [`FakeTracker::put_check_run`]
+//! the same way, and compares its expected state, title, summary and external id, where the content
+//! sets one, with the newest recorded post of the name on the commit, never with the seeded check runs; [`FakeTracker::put_check_run`]
 //! records a post by someone else.
 //!
 //! It implements [`RepoReads`] over the seeded files and the branch tips
@@ -2836,7 +2836,7 @@ impl CheckRunPosts for FakeTracker {
 
     /// Answered as [`post_check_run`](CheckRunPosts::post_check_run) is. The newest recorded
     /// post of `name` on `sha` is the run's present content: nothing is recorded when it has the
-    /// wanted state, title and summary, nor when it has neither those nor the expected ones,
+    /// wanted state, title, summary and external id, where one is set, nor when it has neither those nor the expected ones,
     /// which is `false`.
     async fn replace_check_run(
         &self,
@@ -2857,6 +2857,8 @@ impl CheckRunPosts for FakeTracker {
                 current.state == state
                     && current.content.title == content.title
                     && current.content.summary == content.summary
+                    && (content.external_id.is_none()
+                        || current.content.external_id == content.external_id)
             };
             if holds(state, content) {
                 return Ok(true);

@@ -34,7 +34,6 @@ use std::process::Command;
 use std::time::Duration;
 
 use mintswarm_config::test_fixtures::REPO_CONFIG;
-use mintswarm_core::keeper::landing_success::APPROVED_SUMMARY;
 use mintswarm_core::mint::MintSource;
 use mintswarm_github::RetryPolicy;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
@@ -455,15 +454,20 @@ fn success_post_requests(existing: Option<u64>) -> Vec<String> {
 }
 
 /// Scripts the rollback after a refused merge call: the lookup listing the posted run, as the
-/// keeper's success post left it, and its update.
+/// keeper's success post left it, external id included, and its update.
 fn script_restore(server: &Responder) {
-    let mut posted = landing_run(31, "success");
-    posted["output"]["title"] = "Passed".into();
-    posted["output"]["summary"] = APPROVED_SUMMARY.into();
-    server.reply(
-        200,
-        serde_json::json!({"total_count": 1, "check_runs": [posted]}).to_string(),
-    );
+    server.reply_from(200, |requests| {
+        let post = requests
+            .iter()
+            .rfind(|request| request.method == "POST" && request.path.ends_with("/check-runs"))
+            .unwrap();
+        let post: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+        let mut posted = landing_run(31, "success");
+        posted["external_id"] = post["external_id"].clone();
+        posted["output"]["title"] = post["output"]["title"].clone();
+        posted["output"]["summary"] = post["output"]["summary"].clone();
+        serde_json::json!({"total_count": 1, "check_runs": [posted]}).to_string()
+    });
     server.reply(
         200,
         serde_json::json!({
