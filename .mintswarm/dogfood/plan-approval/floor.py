@@ -771,15 +771,7 @@ def validate_config(config: dict, names: list) -> dict:
     tests = gates.get("tests")
     if tests is not None and not isinstance(tests, str):
         raise InputError("config: pipeline.gates.tests must be a string")
-    run_ = gates.get("run")
-    if run_ is None:
-        run_ = []
-    if not isinstance(run_, list):
-        raise InputError("config: pipeline.gates.run must be a list")
-    for index, gate in enumerate(run_):
-        if not isinstance(gate, dict) or not isinstance(gate.get("command"), str):
-            raise InputError(f"config: pipeline.gates.run[{index}] must be a mapping with a command string")
-        split_command(gate["command"], index)
+    gate_words(gates)
 
     if "" in names:
         raise InputError("--components has an empty name")
@@ -824,6 +816,32 @@ def split_command(command: str, index: int) -> list:
     except ValueError as exc:
         why = "a backslash ends the command" if lex.state in lex.escape else "a quote is not closed"
         raise InputError(f"config: pipeline.gates.run[{index}].command: does not split: {why}") from exc
+
+
+def gate_words(gates: dict) -> list:
+    """The words of every command under run in gates, the pipeline.gates mapping, a leading ./ dropped. Each word
+    after a `cd` comes also joined to the directories its command has changed to. Raises InputError for a run that
+    is not a list of commands that split."""
+    run_ = gates.get("run")
+    if run_ is None:
+        run_ = []
+    if not isinstance(run_, list):
+        raise InputError("config: pipeline.gates.run must be a list")
+    words = []
+    for index, gate in enumerate(run_):
+        if not isinstance(gate, dict) or not isinstance(gate.get("command"), str):
+            raise InputError(f"config: pipeline.gates.run[{index}] must be a mapping with a command string")
+        directories, previous = [], None
+        for word in split_command(gate["command"], index):
+            while word.startswith("./"):
+                word = word[2:]
+            words.append(word)
+            if directories:
+                words.append("/".join([*directories, word]))
+            if previous == "cd":
+                directories += [segment for segment in word.split("/") if segment not in ("", ".")]
+            previous = word
+    return words
 
 
 def prepare(commit: str, components: list, plan: bytes, git_dir=None) -> tuple:
