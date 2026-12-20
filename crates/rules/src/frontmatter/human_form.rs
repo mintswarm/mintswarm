@@ -13,9 +13,9 @@
 //! - a gate's output in a `gate_report`, a `candidate`'s diff, a `refusal`'s content, a `steer`'s
 //!   text and a `floor_record` hit's detail are written as cleaned lines inside a fenced block;
 //! - a `verdict`'s envelope strings are carried as [`envelope::lines`] carries them, and its
-//!   revision, an `approval_record`'s subject, an `approval_package`'s digests, a `candidate`'s
-//!   commits and digests, a `pr_ref`'s head and run, and a `steer`'s time and edit time are code
-//!   spans;
+//!   safety verdicts' subjects and reasons, its revision, an `approval_record`'s subject, an
+//!   `approval_package`'s digests, a `candidate`'s commits and digests, a `pr_ref`'s head and run,
+//!   and a `steer`'s time and edit time are code spans;
 //! - a `review_result`'s findings are carried as [`findings::bullets`] carries them, the location
 //!   in a code span;
 //! - a `plan_data`'s file and new-file paths, and each dependency's name and manifest, are code
@@ -90,12 +90,14 @@
 //!   backtick longer than the cleaned output's longest backtick run, at least three.
 //!
 //! A `verdict` is its envelope's lines, as [`envelope::lines`] writes them for the packages and
-//! the landing comments, followed by its revision as a code span:
+//! the landing comments, then one line per safety verdict, in order and none without one, with its
+//! serde result, `safe` or `unsafe`, and last its revision as a code span:
 //!
 //! ```text
 //! - **Confidence:** `<band name> · <confidence>`, <reason>
 //! - **Hard triggers:** <every listed trigger in code spans, or none>
 //! - **Doubt:** <statement>; if wrong: <consequence>; resolved by: <resolution>
+//! - **Safety verdict:** <result> on <every subject in code spans>: `<reason>`
 //! - **Revision:** `<revision>`
 //! ```
 //!
@@ -373,7 +375,8 @@ use mintswarm_domain::{
     CandidateData, DataFrontmatter, DecompositionChild, DecompositionData, DesignData,
     FloorOutcome, FloorRecordData, Footprint, GateReportData, GateReportStatus, GateReportVerdict,
     PlanData, PrRefData, RefusalData, RefusalKind, RelatedItem, ResultData, ResultStatus,
-    ReviewResultData, SizeJudgement, SteerData, SteerSource, TicketRefsData, VerdictData,
+    ReviewResultData, SafetyResult, SizeJudgement, SteerData, SteerSource, TicketRefsData,
+    VerdictData,
 };
 
 use super::{RenderError, envelope, findings, questions, related, responses};
@@ -784,8 +787,25 @@ fn fenced(info: &str, text: &str) -> String {
 /// The form of a `verdict`.
 fn verdict_form(verdict: &VerdictData) -> String {
     let mut out = envelope::lines(&verdict.envelope);
+    for entry in &verdict.safety_verdicts {
+        let subjects: Vec<String> = entry.subjects.iter().map(|s| span(s)).collect();
+        out.push_str(&format!(
+            "- **Safety verdict:** {} on {}: {}\n",
+            safety_result(entry.result),
+            subjects.join(", "),
+            span(&entry.reason)
+        ));
+    }
     out.push_str(&format!("- **Revision:** {}\n", span(&verdict.revision)));
     out
+}
+
+/// The serde name of `result`.
+const fn safety_result(result: SafetyResult) -> &'static str {
+    match result {
+        SafetyResult::Safe => "safe",
+        SafetyResult::Unsafe => "unsafe",
+    }
 }
 
 /// The form of an `approval_record`.
