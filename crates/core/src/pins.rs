@@ -198,7 +198,7 @@ pub struct ConfigRow {
 
 /// A work item's pins: the base of each code repository, the definitions and settings commits,
 /// the documents and files read at them, ordered by location and then document name, and the
-/// sha256 of the compiled program.
+/// sha256s of the compiled program and of the permission policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemPins {
     /// The base commit of each code repository, by its key.
@@ -211,6 +211,10 @@ pub struct ItemPins {
     /// The sha256 of the compiled program's canonical bytes, which the blob store holds under
     /// it; `None` when the definitions hold no pipeline document.
     pub program: Option<String>,
+    /// The sha256 of the permission policy's canonical bytes, which the blob store holds under it.
+    /// Every pin builds one, so `None`, on pins stored before there was a policy, means that there
+    /// is none, never that it is open.
+    pub policy: Option<String>,
 }
 
 /// Why pinning failed.
@@ -929,6 +933,7 @@ pub async fn pin_item<H: PinHost, B: BlobStore>(
         pins,
         rows,
         program,
+        policy: None,
     })
 }
 
@@ -1118,6 +1123,7 @@ impl PgPins {
                         &pins.pins.definitions.0,
                         &pins.pins.settings.0,
                         &pins.program,
+                        &pins.policy,
                     ],
                 )
                 .await?;
@@ -1150,6 +1156,7 @@ impl PgPins {
                         &pins.pins.definitions.0,
                         &pins.pins.settings.0,
                         &pins.program,
+                        &pins.policy,
                     ],
                 )
                 .await?;
@@ -1207,6 +1214,7 @@ impl PgPins {
             settings: RevId(get(&row, 1)?),
         };
         let program: Option<String> = get(&row, 2)?;
+        let policy: Option<String> = get(&row, 3)?;
         let mut bases = BTreeMap::new();
         for row in tx
             .query(sql::BASES, &[&key])
@@ -1238,6 +1246,7 @@ impl PgPins {
             pins,
             rows,
             program,
+            policy,
         }))
     }
 }
