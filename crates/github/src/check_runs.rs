@@ -24,6 +24,15 @@
 //! no batch ends the write in [`CheckRunError::AnnotationsOutOfStep`], after its fields are set,
 //! rather than resend or drop annotations.
 //!
+//! [`CheckRunWrites::set`] writes over whatever the run holds. [`CheckRunWrites::replace`] writes
+//! only over a state and content its caller names, and leaves a run that holds anything else:
+//! every writer of the App shares its one run, so the content alone tells whose write it holds.
+//! It takes its grant and waits out a pause before its look-up, and looks the run up again before
+//! every resend of the update, so no wait lies between a look-up and the update that follows it.
+//! GitHub's update takes no precondition, so a write by someone else between the last look-up and
+//! the moment GitHub applies the update is still overwritten, also when GitHub applies it after
+//! the client gave up on its reply. A create is not conditional either.
+//!
 //! A content may also set the run's buttons, as [`CheckRunAction`]s from the closed table
 //! [`CHECK_RUN_ACTIONS`]. GitHub's run object does not return a run's actions, so a run can
 //! never be found already holding them: a write whose content sets actions is always sent.
@@ -33,6 +42,7 @@ use std::sync::Arc;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::mpsc;
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::retry::{Exhausted, RetryPolicy};
@@ -205,7 +215,7 @@ impl Annotation {
     }
 }
 
-/// What a [`CheckRunWrites::set`] writes on a run. An optional field left unset is neither sent
+/// What a [`CheckRunWrites::set`] or a [`CheckRunWrites::replace`] writes on a run. An optional field left unset is neither sent
 /// nor compared, so the run keeps what it holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckRunContent {
@@ -315,7 +325,7 @@ impl CheckRunContent {
     }
 }
 
-/// What a [`CheckRunWrites::set`] did.
+/// What a [`CheckRunWrites::set`] or a [`CheckRunWrites::replace`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckRunOutcome {
     /// No run of the name was found, and one was created.
@@ -324,9 +334,12 @@ pub enum CheckRunOutcome {
     Updated,
     /// The run of the name already had the content and the annotations; nothing was written.
     Unchanged,
+    /// The run of the name held neither the expected content nor the wanted one, and was left as
+    /// it is; only [`CheckRunWrites::replace`] answers it.
+    Left,
 }
 
-/// The run a [`CheckRunWrites::set`] left on the commit.
+/// The run a [`CheckRunWrites::set`] or a [`CheckRunWrites::replace`] left on the commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckRunWrite {
     /// The run's id.
@@ -427,6 +440,9 @@ struct RunRef<'a> {
     path: &'a str,
 }
 
+/// A state and content a run may hold.
+type Held<'a> = (CheckRunState, &'a CheckRunContent);
+
 /// Sets the check runs of one repository as one App.
 #[derive(Debug)]
 pub struct CheckRunWrites {
@@ -488,6 +504,41 @@ impl CheckRunWrites {
         state: CheckRunState,
         content: &CheckRunContent,
     ) -> Result<CheckRunWrite, CheckRunError> {
+        self.write(token, name, head, None, state, content).await
+    }
+
+    /// Sets the check run `name` on commit `head` to `state` with `content`, as
+    /// [`set`](Self::set) does, but writes over no run that holds anything else than the
+    /// `expected` state and content: such a run is [`CheckRunOutcome::Left`]. A run that already
+    /// holds `state` and `content` is [`CheckRunOutcome::Unchanged`], also when an update of
+    /// this call put them there and its reply was lost, and with no run one is created.
+    ///
+    /// The run is looked up after every wait: after the limiter's grant, after a pause of these
+    /// writes, and before each resend of the update. `content` carries no annotations, since
+    /// their batches are not conditional.
+    pub async fn replace(
+        &self,
+        token: &Token,
+        name: &str,
+        head: &RevId,
+        expected: (CheckRunState, &CheckRunContent),
+        state: CheckRunState,
+        content: &CheckRunContent,
+    ) -> Result<CheckRunWrite, CheckRunError> {
+        self.write(token, name, head, Some(expected), state, content)
+            .await
+    }
+
+    /// [`set`](Self::set) with no `expected` content, [`replace`](Self::replace) with one.
+    async fn write(
+        &self,
+        token: &Token,
+        name: &str,
+        head: &RevId,
+        expected: Option<Held<'_>>,
+        state: CheckRunState,
+        content: &CheckRunContent,
+    ) -> Result<CheckRunWrite, CheckRunError> {
         if !is_commit_id(&head.0) {
             return Err(PullWriteError::InvalidRev.into());
         }
@@ -496,12 +547,23 @@ impl CheckRunWrites {
         let fields = content.fields(status, conclusion);
         let annotations = &content.annotations;
         let lookup = self.lookup_path(name, head);
-        let listed = self.success(self.rest.get(&lookup, token, None).await)?;
+        if expected.is_some() {
+            // Before the look-up, so that no wait for a grant follows it.
+            self.first_grant("PATCH", &self.runs_path()).await?;
+        }
+        let listed = loop {
+            let listed = self.success(self.rest.get(&lookup, token, None).await)?;
+            // A pause that another call started meanwhile would hold back the write: the next
+            // look-up waits it out instead.
+            if expected.is_none() || self.rest.pause_remaining().is_zero() {
+                break listed;
+            }
+        };
         let found = first_run(&listed)?;
         if let Some(run) = found {
             let id = run_id(&run, &lookup)?;
             let count = annotations_count(&run);
-            let equal = same(&run, status, conclusion, content);
+            let equal = same(&run, state, content);
             let path = format!("{}/{id}", self.runs_path());
             let pending = count < annotations.len() as u64;
             if !pending && equal {
@@ -509,6 +571,20 @@ impl CheckRunWrites {
                     id,
                     outcome: CheckRunOutcome::Unchanged,
                 });
+            }
+            if let Some(expected) = expected {
+                if !same(&run, expected.0, expected.1) {
+                    return Ok(CheckRunWrite {
+                        id,
+                        outcome: CheckRunOutcome::Left,
+                    });
+                }
+                if !pending {
+                    let wanted = (state, content);
+                    return self
+                        .patch_expected(token, &lookup, &path, &fields, expected, wanted)
+                        .await;
+                }
             }
             if !pending || !count.is_multiple_of(ANNOTATION_BATCH as u64) {
                 let mut id = id;
@@ -551,7 +627,9 @@ impl CheckRunWrites {
             create["output"]["annotations"] = batch(annotations, 0);
         }
         let path = self.runs_path();
-        self.first_grant("POST", &path).await?;
+        if expected.is_none() {
+            self.first_grant("POST", &path).await?;
+        }
         let probe: Probe<'_> = Box::new(move || Box::pin(self.probe(token, name, head, None)));
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let created = self.rest.create(&path, token, &create, probe, gate).await;
@@ -572,6 +650,80 @@ impl CheckRunWrites {
             id,
             outcome: CheckRunOutcome::Created,
         })
+    }
+
+    /// Sends `fields` to the run at `path`, which the `lookup` just found holding `expected`, and
+    /// looks it up again before every resend: the first look-up that finds anything else ends
+    /// the call with what [`look_again`](Self::look_again) says of it.
+    async fn patch_expected(
+        &self,
+        token: &Token,
+        lookup: &str,
+        path: &str,
+        fields: &Value,
+        expected: Held<'_>,
+        wanted: Held<'_>,
+    ) -> Result<CheckRunWrite, CheckRunError> {
+        let (end, mut ended) = mpsc::channel(1);
+        let gate: Gate<'_> = Box::new(move || {
+            let end = end.clone();
+            Box::pin(async move {
+                self.grant().await;
+                if let Some(result) = self.look_again(token, lookup, expected, wanted).await {
+                    // The receiver lives as long as the PATCH this gate belongs to, and takes
+                    // the result before the gate could send another.
+                    let _ = end.send(result).await;
+                    // The gate never opens, so nothing is sent again.
+                    std::future::pending::<()>().await;
+                }
+            })
+        });
+        // Taking a result drops the PATCH's future, which cancels no request. Only the gate
+        // sends a result, and the retry layer runs a gate only between two attempts: it awaits
+        // the gate after the attempt before has ended and before it starts the next one, never
+        // beside one. After its result the gate stays pending, so no later attempt starts.
+        tokio::select! {
+            biased;
+            Some(result) = ended.recv() => result,
+            // Idempotent: the PATCH sets the run's fields whatever they held, and carries no
+            // annotations.
+            sent = self.rest.patch(path, token, fields, gate) => {
+                let id = reply_id(&self.success(sent)?)?;
+                Ok(CheckRunWrite {
+                    id,
+                    outcome: CheckRunOutcome::Updated,
+                })
+            }
+        }
+    }
+
+    /// Looks the run up before a resend of an update. `None`, send again, when it still holds
+    /// `expected` or is not listed; otherwise the result that ends the write: the run already
+    /// holds `wanted`, it holds something else, or the look-up failed.
+    async fn look_again(
+        &self,
+        token: &Token,
+        lookup: &str,
+        expected: Held<'_>,
+        wanted: Held<'_>,
+    ) -> Option<Result<CheckRunWrite, CheckRunError>> {
+        let look = async {
+            let listed = self.success(self.rest.get(lookup, token, None).await)?;
+            let Some(run) = first_run(&listed)? else {
+                return Ok(None);
+            };
+            // The wanted content first: an earlier attempt may have landed.
+            let outcome = if same(&run, wanted.0, wanted.1) {
+                CheckRunOutcome::Unchanged
+            } else if same(&run, expected.0, expected.1) {
+                return Ok(None);
+            } else {
+                CheckRunOutcome::Left
+            };
+            let id = run_id(&run, lookup)?;
+            Ok(Some(CheckRunWrite { id, outcome }))
+        };
+        look.await.transpose()
     }
 
     /// Sends the batches of `annotations` from the one `count` gives, each in a probed PATCH of
@@ -769,11 +921,12 @@ fn reply_count(reply: &Reply, start: usize, total: usize) -> Result<u64, CheckRu
     Ok(count)
 }
 
-/// Whether `run` already has `status`, `conclusion`, the content's title and summary, and the
+/// Whether `run` already has `state`'s status and conclusion, the content's title and summary, and the
 /// content's text, external id and details URL where it sets them. A content that sets actions
 /// is never the same: GitHub's run object does not return a run's actions, so they cannot be
 /// compared.
-fn same(run: &Value, status: &str, conclusion: Option<&str>, content: &CheckRunContent) -> bool {
+fn same(run: &Value, state: CheckRunState, content: &CheckRunContent) -> bool {
+    let (status, conclusion) = state.status_conclusion();
     let text = |pointer: &str| run.pointer(pointer).and_then(Value::as_str);
     let unset_or = |pointer: &str, wanted: &Option<String>| {
         wanted
