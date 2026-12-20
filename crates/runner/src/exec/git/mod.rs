@@ -44,7 +44,7 @@ pub use bundle::{
 };
 pub use commit_files::FileChange;
 pub use diff::{DIFF_OPTIONS, HUNK_OPTIONS, PATCH_OPTIONS, PINNED_OPTIONS};
-pub(crate) use env::remove_dropped_env;
+pub(crate) use env::{remove_dropped_env, stderr_start};
 pub use fresh_store::{FreshStore, FreshStoreError, STORE_PREFIX};
 pub use location::GitLocationReader;
 pub use push::{BranchPush, CommitIdentities};

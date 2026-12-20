@@ -207,7 +207,7 @@ pub fn client_main(tool: Tool) -> ExitCode {
         .lock()
         .write_all(&reply.stdout)
         .and_then(|()| io::stdout().lock().flush())
-        .and_then(|()| io::stderr().lock().write_all(&reply.stderr));
+        .and_then(|()| io::stderr().write_all(&reply.stderr));
     match written {
         Ok(()) => ExitCode::from(reply.exit),
         Err(_) => ExitCode::from(1),
