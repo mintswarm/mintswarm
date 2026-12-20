@@ -943,7 +943,7 @@ If every job's executor returns, every automatic execution reaches completion, f
   - Its validity is a stored status: `valid`, `superseded` or `invalidated`.
   - A new revision of the same call path and output in the frame supersedes the previous one.
   - `mark_invalidated` runs when the frame is abandoned with no successor.
-  - Two more revisions are `invalidated` (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)): the output of a late job, which supersedes nothing, and the output that a call site has produced in the pass in which a `skip` or a status then ends it.
+  - Two more revisions are `invalidated` (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)): the output of a late job, which supersedes nothing, and the output that a call site has produced in the pass in which an ordinary `skip` or a status then ends it.
 - **Current revisions.** A revision produced at position `p` in pass `k` is current unless some later pass of the frame, up to the current one, was started by a transfer whose target position is at or before `p`.
   - A restart therefore makes stale every output at or below its target, and leaves the outputs above it current.
   - Staleness is derived from the pass history and never stored.

@@ -139,10 +139,10 @@ pub fn record_outputs(
 /// Each declared output whose `from` has a valid, current revision gets one, whatever the exit.
 /// The caller keeps two orders:
 ///
-/// - When an exit also ends the call site it was issued from, through a `skip` or a status, that
-///   site's revisions of this pass are marked invalidated in the plan first, then come the
-///   copies, and only then does the parent go on. Otherwise the parent would get a valid copy of
-///   an output that counts as absent.
+/// - When an exit also ends the call site it was issued from, through an ordinary `skip` or a
+///   status, that site's revisions of this pass are marked invalidated in the plan first, then
+///   come the copies, and only then does the parent go on. Otherwise the parent would get a valid
+///   copy of an output that counts as absent.
 /// - An inner frame leaves before the frame around it, so an original stands before its copies.
 pub fn record_copies(
     program: &CompiledProgram,
