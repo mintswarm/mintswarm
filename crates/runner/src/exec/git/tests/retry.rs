@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output};
 use std::time::Duration;
 
-use mintswarm_domain::plane::Credential;
 use mintswarm_domain::retry::RetryPolicy;
-use mintswarm_domain::vcs::{RefOrId, Vcs};
+use mintswarm_domain::vcs::{RefOrId, Token, Vcs};
 
 use super::super::retry::{NETWORK_MARKERS, UNKNOWN_ATTEMPTS, run};
 use super::super::{FetchFailure, GitError, GitStore};
@@ -208,13 +207,10 @@ fn an_exhausted_unknown_failure_is_recorded_without_secrets() {
     let token = format!("msw-test-token-{}", std::process::id());
     let message = own_unknown(&token);
     let (store, count) = wrapped(&fx, "recorded", u32::MAX, 128, &message);
-    let cred = Credential {
-        token: token.clone(),
-        expires_at: "2026-11-25T01:00:00Z".to_owned(),
-        permissions: vec!["contents:read".to_owned()],
-    };
     let record = || {
-        let err = store.fetch(&fx.remote(), &side(), Some(&cred)).unwrap_err();
+        let err = store
+            .fetch(&fx.remote(), &side(), Some(Token::new(&token)))
+            .unwrap_err();
         let GitError::FetchExhausted {
             last: FetchFailure::Unknown,
             unrecognised: Some(record),

@@ -160,7 +160,7 @@ impl PgWatchLog {
         }
         for PlaneEvent { event, delivery } in events {
             append_locked(
-                tx.object(),
+                tx.client(),
                 event,
                 Vec::new(),
                 Some(delivery),

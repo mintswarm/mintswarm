@@ -3,8 +3,8 @@
 //! Every locking primitive runs in a [`LockedTx`] (`locked.rs`), which owns its pooled
 //! connection and sends `BEGIN`, `COMMIT` and `ROLLBACK` itself. An error that leaves the
 //! session healthy rolls back and returns the connection to the pool; a transport error, a
-//! failed `ROLLBACK` or a future dropped while the transaction is open takes the connection out
-//! of the pool and closes it, so the server rolls back and releases the lock.
+//! missing answer, a failed `ROLLBACK` or a future dropped while the transaction is open takes the
+//! connection out of the pool and closes it, so the server rolls back and releases the lock.
 //!
 //! The [`JobReads`] calls run in one [`Snapshot`] each and take no lock. Each runs the project
 //! query first, except the read of one job and the budget read, which are one statement each.
@@ -49,6 +49,7 @@ use crate::item_dag::PgItemDag;
 use super::interactions::{
     Deleted, Named, RecordWriter, check_record, check_records, delete_in, refresh_open_since_in,
 };
+use super::limited::{LimitedClient, StatementError, Unanswered};
 use super::locked::{LockBounds, LockReport, LockedTx, Snapshot, TxError, TxFailure};
 use super::rows::{self, from_bigint, get, job_id, job_key, json_text, to_bigint};
 use super::{
@@ -104,6 +105,10 @@ pub enum PgJobQueueError {
     /// the call can be retried.
     #[error("the job queue's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
+    /// The database did not answer a locked transaction or a lock-free read in time, or did not
+    /// answer its commit, which may have happened.
+    #[error(transparent)]
+    Unanswered(Unanswered),
     /// The edge would close a cycle; nothing changed.
     #[error("job {} blocked by job {} would close a cycle", blocked.0, blocker.0)]
     Cycle {
@@ -174,6 +179,7 @@ impl From<TxError> for PgJobQueueError {
             TxError::Pool(error) => Self::Pool(error),
             TxError::Postgres(error) => Self::Postgres(error),
             TxError::Lock(error) => Self::Lock(error),
+            TxError::Unanswered(error) => Self::Unanswered(error),
             error @ TxError::LogId(_) => Self::OutOfRange(error.to_string()),
         }
     }
@@ -183,20 +189,16 @@ impl TxFailure for PgJobQueueError {
     fn keeps_session(&self) -> bool {
         match self {
             Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
-            Self::Pool(_) => false,
+            Self::Pool(_) | Self::Unanswered(_) => false,
             _ => true,
         }
     }
 }
 
-/// A Postgres error as a [`PgJobQueueError`]: [`PgJobQueueError::Lock`] for a lock wait that
-/// ran out.
-pub(super) fn pg(error: tokio_postgres::Error) -> PgJobQueueError {
-    if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
-        PgJobQueueError::Lock(error)
-    } else {
-        PgJobQueueError::Postgres(error)
-    }
+/// A statement's error, or a Postgres error, as a [`PgJobQueueError`]: [`PgJobQueueError::Lock`]
+/// for a lock wait that ran out.
+pub(super) fn pg(error: impl Into<StatementError>) -> PgJobQueueError {
+    TxError::from(error.into()).into()
 }
 
 /// `duration` in seconds for `make_interval`, at most [`DELAY_MAX`].
@@ -368,7 +370,8 @@ impl PgJobQueue {
     }
 
     /// The queue with a lock wait of `lock_wait` and an idle limit of `idle`, each rounded up to
-    /// whole milliseconds, at least 1 and at most `i32::MAX`, keeping any lock report.
+    /// whole milliseconds, at least 1 and at most `i32::MAX`, keeping any lock report. The answer
+    /// limit is that lock wait and [`ANSWER_MARGIN`](super::ANSWER_MARGIN).
     #[must_use]
     pub fn with_lock_bounds(self, lock_wait: Duration, idle: Duration) -> Self {
         Self {
@@ -383,6 +386,15 @@ impl PgJobQueue {
     pub fn with_lock_report(self, report: LockReport) -> Self {
         Self {
             bounds: self.bounds.with_report(report),
+            ..self
+        }
+    }
+
+    /// The queue, where `silence` also ends the waits in flight for an answer when it is given.
+    #[cfg(all(test, feature = "pg-tests"))]
+    pub(crate) fn with_silence(self, silence: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            bounds: self.bounds.with_silence(silence),
             ..self
         }
     }
@@ -410,7 +422,7 @@ impl PgJobQueue {
         let kind = kind
             .map(|kind| rows::kind_name(Kind::Interaction(kind)))
             .transpose()?;
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = self.begin_snapshot().await?;
         let result = read_interactions(snapshot.client(), project, kind, login).await;
         snapshot.end(result).await
     }
@@ -543,6 +555,12 @@ impl PgJobQueue {
     /// [`LockedTx::finish`].
     pub(crate) async fn begin_locked(&self) -> Result<LockedTx, PgJobQueueError> {
         Ok(LockedTx::begin(&self.pool, &self.bounds).await?)
+    }
+
+    /// Begins a [`Snapshot`] on the queue's pool under its answer limit, for a lock-free read the
+    /// caller ends with [`Snapshot::end`].
+    pub(crate) async fn begin_snapshot(&self) -> Result<Snapshot, TxError> {
+        Snapshot::begin(&self.pool, &self.bounds).await
     }
 
     /// The kept clock of the caller's locked transaction `tx`.
@@ -2417,7 +2435,7 @@ impl JobQueue for PgJobQueue {
 
 /// The reads of `select` on the snapshot's connection `client`.
 async fn read_jobs(
-    client: &deadpool_postgres::Object,
+    client: &LimitedClient,
     select: &JobSelect,
 ) -> Result<ListedJobs, PgJobQueueError> {
     match select {
@@ -2476,7 +2494,7 @@ async fn read_jobs(
 /// The open interaction jobs of `project`, of the stored kind name `kind` or of every kind, that
 /// assign `login` or whomever they assign, on the snapshot's connection `client`.
 async fn read_interactions(
-    client: &deadpool_postgres::Object,
+    client: &LimitedClient,
     project: &ProjectId,
     kind: Option<&str>,
     login: Option<&str>,
@@ -2520,7 +2538,7 @@ async fn read_interactions(
 /// What the runners of `project` last reported of their accounts, on the snapshot's connection
 /// `client`, each runner live within `liveness`.
 async fn read_budget(
-    client: &deadpool_postgres::Object,
+    client: &LimitedClient,
     project: &ProjectId,
     liveness: Duration,
 ) -> Result<ListedBudget, PgJobQueueError> {
@@ -2573,7 +2591,7 @@ async fn read_budget(
 
 /// The stage runs `query` names on the snapshot's connection `client`.
 async fn read_stage_runs(
-    client: &deadpool_postgres::Object,
+    client: &LimitedClient,
     query: &RunQuery,
 ) -> Result<ListedRuns, PgJobQueueError> {
     let head = client
@@ -2636,7 +2654,7 @@ async fn read_stage_runs(
 /// The directive read of `query` on the snapshot's connection `client`, the stride schedule
 /// laid over the base of `settings`.
 async fn read_directives(
-    client: &deadpool_postgres::Object,
+    client: &LimitedClient,
     query: &DirectiveQuery,
     settings: &PrioritySettings,
 ) -> Result<ListedDirectives, PgJobQueueError> {
@@ -2694,7 +2712,7 @@ async fn read_directives(
 
 impl JobReads for PgJobQueue {
     async fn jobs(&self, select: &JobSelect) -> Result<ListedJobs, PgJobQueueError> {
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = self.begin_snapshot().await?;
         let result = read_jobs(snapshot.client(), select).await;
         snapshot.end(result).await
     }
@@ -2704,13 +2722,13 @@ impl JobReads for PgJobQueue {
         project: &ProjectId,
         liveness: Duration,
     ) -> Result<ListedBudget, PgJobQueueError> {
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = self.begin_snapshot().await?;
         let result = read_budget(snapshot.client(), project, liveness).await;
         snapshot.end(result).await
     }
 
     async fn stage_runs(&self, query: &RunQuery) -> Result<ListedRuns, PgJobQueueError> {
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = self.begin_snapshot().await?;
         let result = read_stage_runs(snapshot.client(), query).await;
         snapshot.end(result).await
     }
@@ -2720,7 +2738,7 @@ impl JobReads for PgJobQueue {
         query: &DirectiveQuery,
     ) -> Result<ListedDirectives, PgJobQueueError> {
         let settings = self.settings_of(&query.project);
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = self.begin_snapshot().await?;
         let result = read_directives(snapshot.client(), query, &settings).await;
         snapshot.end(result).await
     }

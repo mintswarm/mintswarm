@@ -654,7 +654,7 @@ fn has_transaction_control(text: &str) -> bool {
 /// Whether a `COMMIT` error means the transaction was rolled back: a database error of
 /// severity `ERROR` on a session that is still open. Anything else, a closed connection, an
 /// I/O error, `FATAL`, `PANIC` or a missing reply, leaves the outcome unknown.
-fn commit_rolled_back(client: &Client, error: &tokio_postgres::Error) -> bool {
+pub(crate) fn commit_rolled_back(client: &Client, error: &tokio_postgres::Error) -> bool {
     !client.is_closed()
         && error
             .as_db_error()

@@ -14,7 +14,6 @@
 use std::collections::BTreeSet;
 use std::time::SystemTime;
 
-use deadpool_postgres::Object;
 use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::watch::v1::UntrustedText;
 use tokio_postgres::Row;
@@ -24,7 +23,7 @@ use uuid::Uuid;
 use super::sql;
 use super::ticket::TicketContent;
 use crate::observe::timestamp;
-use crate::queue::{LockedTx, PgJobQueueError, tx_error};
+use crate::queue::{LimitedClient, LockedTx, PgJobQueueError, tx_error};
 
 #[cfg(all(test, feature = "pg-tests"))]
 mod claim_test;
@@ -395,7 +394,7 @@ pub(super) async fn stale_claim(tx: &LockedTx, key: &DraftKey) -> Result<bool, P
 
 /// Runs the read `text` on `client`, the connection of a locked transaction or a snapshot.
 pub(super) async fn rows(
-    client: &Object,
+    client: &LimitedClient,
     text: &str,
     params: &[&(dyn ToSql + Sync)],
 ) -> Result<Vec<Row>, PgJobQueueError> {
@@ -408,7 +407,7 @@ pub(super) async fn rows(
 
 /// The draft `key`, read on `client`; `None` when there is none.
 pub(super) async fn draft(
-    client: &Object,
+    client: &LimitedClient,
     key: &DraftKey,
 ) -> Result<Option<StoredDraft>, PgJobQueueError> {
     rows(client, sql::DRAFT, &[&key.project, &key.id])
@@ -426,7 +425,7 @@ pub(super) async fn project_exists(tx: &LockedTx, project: &str) -> Result<bool,
 /// The issue numbers `content` names, as its parent or a blocker, that have a full row in the
 /// tracker repository of `project`'s work-item DAG, read on `client`.
 pub(super) async fn known_issues(
-    client: &Object,
+    client: &LimitedClient,
     project: &str,
     content: &TicketContent,
 ) -> Result<BTreeSet<u64>, PgJobQueueError> {

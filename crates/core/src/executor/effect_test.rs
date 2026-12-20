@@ -37,9 +37,10 @@ use tokio_postgres::{Client, Config, NoTls};
 use super::effect::{EffectHandler, EffectProject};
 use super::{ExecutorReport, Handlers, PlaneExecutor, PlaneJobHandler, Timings};
 use crate::migrations;
-use crate::queue::{InteractionOutcome, PgJobQueue};
+use crate::queue::{InteractionOutcome, PgJobQueue, PgJobQueueError};
 use crate::state_sync::Served;
 use crate::state_sync::queue::PENDING_RETRY;
+use crate::testing::pg::silent::{Last, Relay, bounded, pool};
 use crate::testing::pg::{self, TestDatabase};
 use crate::testing::tracker::{FakeCall, FakeTracker, FakeTrackerError, FakeWrite};
 
@@ -51,6 +52,9 @@ const RETRIES: Retries = Retries {
     max_attempts: 5,
     backoff_seconds: 0,
 };
+
+/// What only the read of the interactions that assign someone holds.
+const ASSIGNING_READ: &str = "i.assigned_logins, o.interaction_id IS NULL";
 
 /// The bound on every wait.
 const DEADLINE: Duration = Duration::from_secs(15);
@@ -400,7 +404,34 @@ impl World {
     }
 
     fn handler(&self) -> EffectHandler<Scripted> {
-        EffectHandler::shared(self.queue.clone(), self.projects.clone())
+        self.handler_on(&self.queue)
+    }
+
+    /// The handler reading and recording on `queue`.
+    fn handler_on(&self, queue: &PgJobQueue) -> EffectHandler<Scripted> {
+        EffectHandler::shared(queue.clone(), self.projects.clone())
+    }
+
+    /// The world's queue behind a [`Relay`] that goes silent as `last` says on the first message
+    /// with `trigger` on a connection that has sent `arming`.
+    async fn silenced(
+        &self,
+        arming: &'static str,
+        trigger: &'static str,
+        last: Last,
+    ) -> PgJobQueue {
+        let relay = Relay::start(self.db.config(), arming, trigger, last).await;
+        PgJobQueue::new(pool(relay.config())).with_silence(relay.silence())
+    }
+
+    /// How many `effect` jobs hold a payload key that begins with `prefix`.
+    async fn holding(&self, prefix: &str) -> i64 {
+        self.count(&format!(
+            "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'JOB_KIND_EFFECT' \
+             AND EXISTS (SELECT 1 FROM jsonb_object_keys(payload) AS k \
+             WHERE starts_with(k, '{prefix}'))"
+        ))
+        .await
     }
 
     async fn open(&self, names: &[&str]) -> JobId {
@@ -791,6 +822,62 @@ async fn an_attempt_without_its_lease_removes_nobody() {
         assert_eq!(world.tracker.inner.writes(), [assigned(&["ann"])]);
         world.settle().await;
     }
+}
+
+#[tokio::test]
+async fn an_unanswered_record_of_a_removal_removes_nobody() {
+    for (last, recorded) in [(Last::Passed, 1), (Last::Held, 0)] {
+        let world = World::new(true).await;
+        world.ended_after_assigning(&["ann"]).await;
+        let queue = world.silenced("restore:ann", "COMMIT", last).await;
+        let taken = world.take().await;
+        let Err(failure) = bounded(world.handler_on(&queue).run(taken.job)).await else {
+            panic!("the attempt fails");
+        };
+        assert_eq!(world.tracker.inner.writes(), [assigned(&["ann"])]);
+        // It waits for the queue's lock, so for the end of the unanswered transaction.
+        world
+            .queue
+            .fail(taken.fence, failure, Value::Null, RETRIES)
+            .await
+            .expect("the job fails");
+        assert_eq!(world.holding("restore:ann").await, recorded, "{last:?}");
+        assert!(world.settle().await.iter().all(|ok| *ok), "{last:?}");
+        assert_eq!(world.tracker.assignees(), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn an_unanswered_read_of_the_interactions_changes_nothing() {
+    let world = World::new(false).await;
+    world.open(&["ann"]).await;
+    let queue = world.silenced(ASSIGNING_READ, "ROLLBACK", Last::Held).await;
+    let taken = world.take().await;
+    let ran = bounded(world.handler_on(&queue).run(taken.job)).await;
+    assert!(ran.is_err());
+    assert_eq!(world.tracker.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_unanswered_plan_is_planned_again_into_the_same_job() {
+    let world = World::new(false).await;
+    world.open(&["ann"]).await;
+    assert_eq!(world.settle().await, [true]);
+    let queue = world
+        .silenced("effect:sync_assignment", "COMMIT", Last::Passed)
+        .await;
+    let project = ProjectId(PROJECT.to_owned());
+    let planned = bounded(queue.plan_assignments(&project, &ISSUE)).await;
+    assert!(
+        matches!(&planned, Err(PgJobQueueError::Unanswered(error)) if error.may_have_committed()),
+        "{planned:?}"
+    );
+    bounded(queue.plan_assignments(&project, &ISSUE))
+        .await
+        .expect("the relay answers again");
+    assert_eq!(world.effects().await, 1);
+    assert_eq!(world.settle().await, [true]);
+    assert_eq!(world.tracker.assignees(), ["ann"]);
 }
 
 #[tokio::test]

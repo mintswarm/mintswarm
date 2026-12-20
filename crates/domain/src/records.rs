@@ -14,6 +14,23 @@ use crate::assessment::SafetyVerdict;
 use crate::ids::{IssueNumber, PrNumber, RevId};
 use crate::review::Severity;
 
+/// The kinds of trusted record, as design §12 lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordKind {
+    Floor,
+    Decision,
+    Round,
+    Facts,
+    LandingFloor,
+    LandingDecision,
+    Bundle,
+    Packages,
+    Prefetch,
+    Ctrf,
+    MergeReady,
+}
+
 /// A JSON value that keeps its object keys in order and its integers apart from its floats.
 ///
 /// Used where a record embeds a value the Python leaves open, and to compare records by structure.

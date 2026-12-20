@@ -26,8 +26,10 @@ use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{Coalesced, JobQueue, NewJob, NewJobScope, ServiceScope};
 use mintswarm_proto::job::v1::{Executor, InteractionKind, JobKind};
 use serde_json::{Map, Value, json};
+use tokio_postgres::Row;
 use uuid::Uuid;
 
+use super::limited::LimitedClient;
 use super::locked::LockedTx;
 use super::postgres::{PgJobQueue, PgJobQueueError, insert_job_in, merge_held_in, pg};
 use super::rows::{self, from_bigint, get, to_bigint};
@@ -166,10 +168,29 @@ async fn plan_in(
     Ok(())
 }
 
+/// The rows of [`PgJobQueue::assigning_interactions`] on the snapshot's connection `client`, for
+/// the stored kind names `kinds`.
+async fn read_assigning(
+    client: &LimitedClient,
+    project: &str,
+    issue: i64,
+    kinds: &[&str],
+    named: &[Uuid],
+) -> Result<Vec<Row>, PgJobQueueError> {
+    let statement = client
+        .prepare_cached(sql::ASSIGNING_INTERACTIONS)
+        .await
+        .map_err(pg)?;
+    client
+        .query(&statement, &[&project, &issue, &kinds, &named])
+        .await
+        .map_err(pg)
+}
+
 impl PgJobQueue {
     /// The interactions of `issue` in `project` that list someone, of the four kinds that assign
     /// the people they list: the open ones, and of the ended ones those of `named`, in the order
-    /// they opened. Read without the lock, in one statement.
+    /// they opened. Read without the lock, in a [`Snapshot`](super::Snapshot).
     pub(crate) async fn assigning_interactions(
         &self,
         project: &ProjectId,
@@ -181,15 +202,11 @@ impl PgJobQueue {
             .map(|kind| rows::kind_name(Kind::Interaction(*kind)))
             .collect::<Result<Vec<_>, _>>()?;
         let issue = to_bigint(issue.0, "issue")?;
-        let object = self.pool().get().await.map_err(PgJobQueueError::Pool)?;
-        let statement = object
-            .prepare_cached(sql::ASSIGNING_INTERACTIONS)
-            .await
-            .map_err(pg)?;
-        object
-            .query(&statement, &[&project.0, &issue, &kinds, &named])
-            .await
-            .map_err(pg)?
+        let snapshot = self.begin_snapshot().await?;
+        let read = read_assigning(snapshot.client(), &project.0, issue, &kinds, named).await;
+        snapshot
+            .end(read)
+            .await?
             .iter()
             .map(|row| {
                 Ok(AssigningInteraction {

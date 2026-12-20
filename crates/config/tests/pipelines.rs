@@ -47,6 +47,10 @@
 //! the worked example, the four-call construction and a call list whose inner `exceeded` chain
 //! restarts an outer loop, under generated and scripted outcomes, with the frame's state used as
 //! it is and written and read back after every rule.
+//!
+//! For every binding that the loader's definite-assignment check reads, in the worked example, the
+//! chain fixtures and a fixture that binds in every chain, the read scope of the reader's place
+//! gives the direction the loader recorded.
 
 #![cfg(test)]
 
@@ -62,9 +66,9 @@ use mintswarm_domain::digest::{canonical_json, sha256_hex};
 use mintswarm_domain::permissions::{Capability, Ceiling};
 use mintswarm_domain::pipeline::load::{
     CallPlace, CompiledProgram, ContextCeiling, Direction, DocumentSet, Driver, EntryCategory,
-    EntryRef, ExpandedCall, FileOrigin, FrontmatterCheck, Ir, KindCheck, LimitLevel, LoadContext,
-    LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, PlaceChain, PlaceStep,
-    PlacedCall, ProgramCall, ProgramFile, ProgramFrameKey, ProgramReadError, Reach,
+    EntryRef, ExpandedCall, FileOrigin, FrontmatterCheck, Holder, Ir, KindCheck, LimitLevel,
+    LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, PlaceChain,
+    PlaceStep, PlacedCall, ProgramCall, ProgramFile, ProgramFrameKey, ProgramReadError, Reach,
     RepositorySettings, ResolvedSettings, RouteSource, Safeguard, Sha256, Slot, SourceFile, Target,
     compile, load, walked_calls,
 };
@@ -72,8 +76,8 @@ use mintswarm_domain::pipeline::testing::{Ending, EventKind, FrameView, Run, Scr
 use mintswarm_domain::pipeline::{
     Action, ActionImpl, Actions, Agent, ArtefactRef, CallPath, CallSite, Chain, ChainEntry,
     CheckConclusion, CustomKind, Document, EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import,
-    Name, Outcome, PackManifest, PackName, PackWord, ParamDecl, ParamValue, Pipeline, SemVer,
-    SettingRef, StatusKey,
+    InputBinding, Name, Outcome, PackManifest, PackName, PackWord, ParamDecl, ParamValue, Pipeline,
+    PlaceholderRef, Segment, SemVer, SettingRef, StatusKey,
 };
 use mintswarm_domain::records::Mode;
 use serde::de::DeserializeOwned;
@@ -3205,6 +3209,228 @@ fn each_chain_of_the_chains_fixture_resolves_to_its_call_and_what_follows() {
                 .collect()
         )
     );
+}
+
+/// Every chain of a call site, of a sequence action and of the calls in them, each with a call that
+/// binds an output of the list it reads.
+const BOUND_CHAINS: &str = r#"
+version: 1
+agents: { w: {} }
+artefacts: { note: {} }
+actions:
+  a: { impl: { kind: agent, agent: w }, outputs: { note: note }, outcomes: [done, again] }
+  r:
+    impl: { kind: agent, agent: w }
+    inputs: { x: { kind: note, optional: true }, y: { kind: note, optional: true } }
+    outcomes: [done, again]
+  ask:
+    impl: { kind: human, who: { action: approve }, prompt: Well? }
+    outputs: { note: note }
+    outcomes: [done, again]
+  s:
+    impl:
+      kind: sequence
+      calls:
+        - { call: a, as: first, rounds: [{ from: last, max: 1, exceeded: [skip] }] }
+        - { call: r, as: last, with: { x: first:note }, outcome: { again: [{ restart: first }] } }
+    after:
+      - call: r
+        as: left
+        with: { x: first:note }
+        before: [{ call: r, as: deeper, with: { x: first:note } }]
+    outcome: { done: [{ call: r, as: routed, with: { x: first:note } }] }
+    on_status: { failed: [{ call: r, as: handled, with: { x: first:note } }, stop] }
+    rewind: [{ call: r, as: undo, with: { x: first:note } }]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - { call: r, as: top, with: { x: mid:note, y: end:note }, rounds: [{ from: end, max: 1, exceeded: [skip] }] }
+      - call: ask
+        as: mid
+        rounds:
+          - { from: mid, max: 1, exceeded: [{ call: r, as: cap, with: { x: mid:note, y: end:note } }, skip] }
+        before:
+          - call: r
+            as: early
+            with: { x: mid:note }
+            after: [{ call: r, as: deeper, with: { x: mid:note } }]
+        after:
+          - call: r
+            as: late
+            with: { x: mid:note, y: end:note }
+            before: [{ call: r, as: deeper, with: { x: mid:note } }]
+        on_status: { failed: [{ call: r, as: caught, with: { x: mid:note } }, stop] }
+        timeouts: [{ after: 1d, then: [{ call: r, as: waited, with: { x: mid:note } }] }]
+        outcome: { again: [{ call: r, as: routed, with: { x: mid:note } }, { restart: mid }] }
+      - { call: s }
+      - { call: a, as: end, outcome: { again: [{ restart: top }] } }
+"#;
+
+/// A read as the loader records it: the frame's path, the reader, its input, the reference, and
+/// whether it is forward.
+type Read = (CallPath, CallPath, Name, ArtefactRef, bool);
+
+/// Every artefact reference that a call of a run of `program` binds, directly or in a template,
+/// with the direction its place's read scope gives.
+fn scoped_reads(program: &CompiledProgram, ir: &Ir) -> BTreeSet<Read> {
+    let mut expanded = Vec::new();
+    ir.table
+        .rows
+        .values()
+        .for_each(|row| expanded_calls(row, &mut expanded));
+    let mut frames: Vec<ProgramFrameKey> = ir
+        .namespace
+        .pipelines
+        .keys()
+        .map(|name| program.root_frame(name).unwrap())
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut reads = BTreeSet::new();
+    while let Some(key) = frames.pop() {
+        if !seen.insert(frame_id(&key.path, key.call.as_ref())) {
+            continue;
+        }
+        let sites = &program.frame(&key).unwrap().sites;
+        let lister = Lister {
+            expanded: &expanded,
+            frame: &key.path,
+            sites,
+            found: HashMap::new(),
+        };
+        for place in lister.list().into_values().flat_map(|call| call.places) {
+            let call = program.resolve_place(&key, &place).unwrap();
+            let scope = program.read_scope(&key, &place).unwrap();
+            let list: &[CallSite] = match scope.holder {
+                Holder::Frame => sites,
+                Holder::Call { steps } => {
+                    let mut holder = place.clone();
+                    holder.steps.truncate(steps);
+                    let holder = program.resolve_place(&key, &holder).unwrap();
+                    match holder
+                        .occurrence
+                        .action
+                        .as_ref()
+                        .map(|action| &action.impl_)
+                    {
+                        Some(ActionImpl::Sequence { calls }) => calls,
+                        _ => &[],
+                    }
+                }
+            };
+            for (input, binding) in &call.site.with {
+                let references: Vec<&ArtefactRef> = match binding {
+                    InputBinding::Artefact(reference) => vec![reference],
+                    InputBinding::Template(template) => template
+                        .0
+                        .iter()
+                        .filter_map(|segment| match segment {
+                            Segment::Placeholder(PlaceholderRef::Artefact(reference)) => {
+                                Some(reference)
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for reference in references {
+                    let producer = list
+                        .iter()
+                        .position(|site| *name_of(site) == reference.call)
+                        .unwrap_or_else(|| panic!("{place:?} reads `{reference}` in no list"));
+                    let forward = scope.direction(producer) == Direction::Forward;
+                    let reader = call.path.clone();
+                    let read = (
+                        key.path.clone(),
+                        reader,
+                        input.clone(),
+                        reference.clone(),
+                        forward,
+                    );
+                    reads.insert(read);
+                }
+            }
+            frames.extend(call.expands);
+        }
+    }
+    reads
+}
+
+#[test]
+fn the_read_scope_agrees_with_the_loader() {
+    let worked = (
+        compile_worked_example(DEFINITIONS),
+        load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}")),
+    );
+    let context = LoadContext::default().with_tracker_actions(["approve"]);
+    let fixtures = [
+        FOUR_CALL,
+        COLLIDING_SEQUENCES,
+        SHARED_GUARDED_SITE,
+        CHAINS,
+        ONE_OCCURRENCE,
+        NESTED_CALL,
+        CHAIN_CALLED_SEQUENCE,
+        BOUND_CHAINS,
+    ]
+    .map(|text| {
+        let input = || fixture_input("calls.yaml", text);
+        (
+            compile(input(), &context).unwrap_or_else(|errors| panic!("{errors:#?}")),
+            load(input(), &context).unwrap_or_else(|failure| panic!("{failure}")),
+        )
+    });
+    let mut compared = Vec::new();
+    for (program, ir) in [worked].into_iter().chain(fixtures) {
+        let recorded: BTreeSet<Read> = ir
+            .assignment
+            .frames
+            .iter()
+            .flat_map(|(frame, assignment)| {
+                assignment.reads.iter().map(|read| {
+                    (
+                        frame.clone(),
+                        read.reader.clone(),
+                        read.input.clone(),
+                        read.reference.clone(),
+                        read.direction == Direction::Forward,
+                    )
+                })
+            })
+            .collect();
+        let scoped = scoped_reads(&program, &ir);
+        assert_eq!(
+            recorded.difference(&scoped).next(),
+            None,
+            "a read of the loader that no place gives"
+        );
+        let opposite = |read: &Read| {
+            (
+                read.0.clone(),
+                read.1.clone(),
+                read.2.clone(),
+                read.3.clone(),
+                !read.4,
+            )
+        };
+        // The loader walks no chain of an action that its call site overrides, so it may have no
+        // read for a place, but never only the opposite one.
+        for read in scoped {
+            assert!(
+                recorded.contains(&read) || !recorded.contains(&opposite(&read)),
+                "the loader reads the other way: {read:?}"
+            );
+        }
+        compared.push(recorded);
+    }
+    let count =
+        |reads: &BTreeSet<Read>, forward: bool| reads.iter().filter(|r| r.4 == forward).count();
+    for at in [0, compared.len() - 1] {
+        for forward in [true, false] {
+            assert!(count(&compared[at], forward) > 3, "{at} {forward}");
+        }
+    }
 }
 
 /// `fix` in two outcome chains of one call site, each going on differently, and in two `exceeded`

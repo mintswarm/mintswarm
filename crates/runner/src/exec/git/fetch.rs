@@ -6,8 +6,7 @@ use std::ffi::OsString;
 use std::process::Command;
 
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::plane::Credential;
-use mintswarm_domain::vcs::{FetchReport, FetchedRef, RefOrId, Remote};
+use mintswarm_domain::vcs::{FetchReport, FetchedRef, RefOrId, Remote, Token};
 
 use super::env::{failure, success};
 use super::read::{id_text, resolve};
@@ -30,7 +29,7 @@ pub(super) fn fetch(
     store: &GitStore,
     from: &Remote,
     wants: &[RefOrId],
-    cred: Option<&Credential>,
+    cred: Option<Token<'_>>,
 ) -> Result<FetchReport, GitError> {
     check_url(&from.url, store.allow_file)?;
     check_remote_name(&from.name)?;
@@ -68,7 +67,7 @@ pub(super) fn fetch(
     args.extend(refspecs.iter().map(String::as_str));
     let output = retry::run(
         &store.retry,
-        cred.map(|c| c.token.as_str()),
+        cred.map(Token::expose),
         || store.output(credential_command(store, cred, &args), "fetch"),
         random_unit,
         std::thread::sleep,
@@ -84,7 +83,7 @@ pub(super) fn fetch(
 /// bundle for that host's URLs only.
 pub(super) fn credential_command(
     store: &GitStore,
-    cred: Option<&Credential>,
+    cred: Option<Token<'_>>,
     args: &[&str],
 ) -> Command {
     let settings = store.git_host();
@@ -99,7 +98,7 @@ pub(super) fn credential_command(
             config.push(OsString::from(CREDENTIAL_HELPER));
             let mut command = store.command_with(&config, args);
             command
-                .env("MSW_TOKEN", &cred.token)
+                .env("MSW_TOKEN", cred.expose())
                 .env("MSW_GIT_HOST", settings.host.as_str());
             command
         }

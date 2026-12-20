@@ -1,12 +1,8 @@
 //! Contract tests: the record types against their committed fixtures, the plane types through
 //! serde_json, the code host's lack of a merge, and the ten steps.
 
-use std::convert::Infallible;
 use std::fmt::Debug;
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::pin;
-use std::task::{Context, Poll, Waker};
 
 use mintswarm_domain::ids::{
     AttemptId, DirectiveId, IssueNumber, JobId, LeaseEpoch, PrNumber, RepoKey, RevId, RunnerId, Seq,
@@ -15,15 +11,15 @@ use mintswarm_domain::plane::{
     Assignment, AttemptPhase, AttemptSuspended, Checkpoint, CheckpointFile, Credential,
     CredentialBinding, CredentialFence, CredentialRequest, CredentialTarget, Directive,
     DirectiveDisposition, DirectiveKind, DirectiveReceipt, Fence, HarnessInfo, Heartbeat,
-    HeldAttempt, HelloAck, JobEvent, JobOutcome, Lease, MemoryStoreLocation, PlaneLink,
-    ProbeSummary, Record, RecordKind, RunnerInfo, RunnerMode, RunnerState, StepStatus,
-    SuspendReason, Work,
+    HeldAttempt, HelloAck, JobEvent, JobOutcome, Lease, MemoryStoreLocation, ProbeSummary, Record,
+    RunnerInfo, RunnerMode, RunnerState, StepStatus, SuspendReason, Work,
 };
 use mintswarm_domain::records::{
     AgentEntry, ApprovalInputs, ApprovalRef, BaseRef, Bound, ConfigRef, Decision, DecisionRecord,
     FactsInput, FactsRecord, FloorRecord, Json, KickoffRecord, LandingAgents,
     LandingDecisionRecord, LandingFloorLayer, LandingFloorRecord, LandingInputs,
-    LandingJudgementLayer, LandingLayers, LandingSubject, LayerStatus, Mode, RoundRecord, Ruling,
+    LandingJudgementLayer, LandingLayers, LandingSubject, LayerStatus, Mode, RecordKind,
+    RoundRecord, Ruling,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_domain::work::{
@@ -824,75 +820,6 @@ fn missing_fence_is_rejected() {
     assert!(serde_json::from_str::<JobEvent>(&event).is_ok());
     let record = record.replacen('{', r#"{"lease_epoch": 1, "#, 1);
     assert!(serde_json::from_str::<Record>(&record).is_ok());
-}
-
-/// A `PlaneLink` that implements only the required methods, so the defaults are what is tested.
-struct Stub;
-
-impl PlaneLink for Stub {
-    type Error = Infallible;
-
-    async fn hello(&self, info: RunnerInfo) -> Result<HelloAck, Infallible> {
-        Ok(HelloAck {
-            runner: info.runner,
-            acked: Seq(0),
-            memory_store: Some(memory_store()),
-        })
-    }
-
-    async fn claim(&self, _slots: u32) -> Result<Vec<Assignment>, Infallible> {
-        Ok(vec![])
-    }
-
-    async fn heartbeat(&self, _hb: Heartbeat) -> Result<Vec<Directive>, Infallible> {
-        Ok(vec![])
-    }
-
-    async fn report(&self, _ev: JobEvent) -> Result<(), Infallible> {
-        Ok(())
-    }
-
-    async fn suspend(&self, _ev: AttemptSuspended) -> Result<(), Infallible> {
-        Ok(())
-    }
-
-    async fn put_record(&self, _rec: Record) -> Result<(), Infallible> {
-        Ok(())
-    }
-
-    async fn credential(&self, _req: CredentialRequest) -> Result<Credential, Infallible> {
-        Ok(Credential {
-            token: "secret".into(),
-            expires_at: "2026-11-23T13:00:00Z".into(),
-            permissions: vec![],
-        })
-    }
-
-    async fn acked(&self) -> Result<Seq, Infallible> {
-        Ok(Seq(0))
-    }
-}
-
-fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
-    let mut cx = Context::from_waker(Waker::noop());
-    pin!(future).poll(&mut cx)
-}
-
-#[test]
-fn plane_link_defaults() {
-    let stub = Stub;
-    let receipt = DirectiveReceipt {
-        seq: Seq(1),
-        directive: DirectiveId("dir-1".into()),
-        fence: None,
-        disposition: DirectiveDisposition::Unsupported,
-    };
-    assert!(matches!(
-        poll_once(stub.receipt(receipt)),
-        Poll::Ready(Ok(()))
-    ));
-    let notify = stub.directive_notify();
-    assert!(poll_once(notify.notified()).is_pending());
 }
 
 #[test]
