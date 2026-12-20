@@ -116,15 +116,16 @@ terms:
     see: ["steer", "question set"]
 
   - term: "floor"
-    aliases: ["plan floor", "landing floor"]
+    aliases: ["plan floor", "decomposition floor", "landing floor"]
     definition: >-
       The deterministic layer of an approval: rules checked by code alone, against a plan (the
-      plan floor) or a change (the landing floor). Any hit sends the item to a person, except a
-      hit of the landing floor's steers rule when every steer it names has a followed steer
-      verdict.
+      plan floor), a decomposition (the decomposition floor) or a change (the landing floor). A
+      hit sends the item to a person, except that a decomposition floor hit first reruns
+      decompose once, and a hit of the landing floor's steers rule does not when every steer it
+      names has a followed steer verdict.
     kind: "project"
     see: ["assessment", "footprint", "steer verdict"]
-    refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/landing/README.md"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/landing/README.md", "crates/rules/src/decomposition_floor.rs"]
 
   - term: "footprint"
     definition: >-
@@ -2960,3 +2961,14 @@ terms:
     kind: "project"
     see: ["intake trust", "trusted actor", "label setter"]
     refs: ["docs/architecture/project-trackers.md#intake-trust"]
+
+  - term: "Coverage table"
+    definition: >-
+      The table under a decomposition's `## Coverage` heading that names each acceptance
+      criterion of the parent by its number, the top-level items of a checklist or bullet list
+      counted 1, 2, 3 in order, and the children that cover it; the decomposition floor's
+      coverage rule checks it against the parent's criteria.
+    kind: "project"
+    see: ["floor"]
+    not: ["coverage"]
+    refs: [".mintswarm/stages/decompose.md"]
