@@ -15,8 +15,9 @@ use crate::fakes::scenarios::WorkStep;
 use crate::runner::v1::{
     Assignment, AttemptOutcomeKind, AttemptStartFailed, AttemptStartFailedReason, AttemptStarted,
     Claim, ClaimResult, CredentialFence, CredentialRequest, CredentialResponse, CredentialTarget,
-    GateResult, Progress, PushBinding, StepKind, assignment, claim_result, connect_request,
-    credential_request, credential_response, credential_target, progress, runner_event,
+    GateResult, Progress, PushBinding, PushParameters, StepKind, assignment, claim_result,
+    connect_request, credential_request, credential_response, credential_target, progress,
+    runner_event, step_job,
 };
 
 /// The least time a push credential may have left: the runner asks for
@@ -34,12 +35,16 @@ const FAKE_GATE: &str = "fake-gate";
 /// The repository a simulated push goes to.
 const PUSH_REPO_KEY: &str = "app";
 
-/// The branch a simulated push goes to.
+/// The branch a simulated push goes to when no assignment names one.
 const PUSH_BRANCH: &str = "fake-runner/job";
 
 /// The credential state of one attempt's push step.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Push {
+    /// The branch to push.
+    branch: String,
+    /// The commit the branch is expected at on the remote, when one is.
+    expected_remote_head: Option<String>,
     /// The id of the unanswered credential request.
     request: Option<String>,
     /// When the credential held expires; `None` without one.
@@ -49,6 +54,18 @@ pub(super) struct Push {
 }
 
 impl Push {
+    /// A push of what `parameters` say, or of the fake's branch without them;
+    /// it holds no credential yet.
+    fn new(parameters: Option<&PushParameters>) -> Self {
+        Self {
+            branch: parameters.map_or_else(|| PUSH_BRANCH.to_owned(), |push| push.branch.clone()),
+            expected_remote_head: parameters.and_then(|push| push.expected_remote_head.clone()),
+            request: None,
+            expires_at: None,
+            rejections: 0,
+        }
+    }
+
     /// Whether to ask for a credential: no request is unanswered, and the
     /// credential held, if any, has less than [`PUSH_RENEWAL_MARGIN`] left.
     fn due(&self, now: SystemTime) -> bool {
@@ -134,7 +151,7 @@ impl Inner {
     fn take(&mut self, assignment: &Assignment, at: SystemTime) {
         let (job_id, attempt_id, step) = match &assignment.work {
             Some(assignment::Work::Stage(stage)) => (&stage.job_id, &stage.attempt_id, None),
-            Some(assignment::Work::Step(step)) => (&step.job_id, &step.attempt_id, Some(step.step)),
+            Some(assignment::Work::Step(step)) => (&step.job_id, &step.attempt_id, Some(step)),
             // The `ClaimResult` check refuses an assignment without work or lease.
             None => return,
         };
@@ -148,7 +165,7 @@ impl Inner {
             job_id: job_id.clone(),
             lease_epoch: lease.epoch,
             status: AttemptStatus::Running,
-            head: None,
+            head: step.and_then(|step| step.head.clone()),
             step: None,
             step_job: step.is_some(),
         };
@@ -163,7 +180,7 @@ impl Inner {
         // The `ClaimResult` check lets a step kind this build does not know
         // pass; the assignment's own check refuses it.
         if assignment.clone().receive().is_err()
-            || step.is_some_and(|kind| !self.step_kinds.contains(&kind))
+            || step.is_some_and(|step| !self.step_kinds.contains(&step.step))
         {
             self.refuse(
                 attempt_id,
@@ -174,8 +191,14 @@ impl Inner {
             return;
         }
         self.start(attempt_id, attempt, at);
-        if let Some(step) = step.and_then(simulated) {
-            self.begin(attempt_id, step, at);
+        if let Some(job) = step
+            && let Some(step) = simulated(job.step)
+        {
+            let push = match &job.parameters {
+                Some(step_job::Parameters::Push(push)) => Some(push),
+                _ => None,
+            };
+            self.begin(attempt_id, step, push, at);
         }
     }
 
@@ -237,8 +260,15 @@ impl Inner {
     }
 
     /// Puts the running attempt in `step`: a commit reaches its head at once,
-    /// gates report that they started, and a push asks for its credential.
-    fn begin(&mut self, attempt_id: &str, step: WorkStep, at: SystemTime) {
+    /// gates report that they started, and a push, of what `push` says if the
+    /// assignment has parameters, asks for its credential.
+    fn begin(
+        &mut self,
+        attempt_id: &str,
+        step: WorkStep,
+        push: Option<&PushParameters>,
+        at: SystemTime,
+    ) {
         let Ok(attempt) = self.running(attempt_id) else {
             return;
         };
@@ -255,7 +285,7 @@ impl Inner {
                 at,
             ),
             WorkStep::Push => {
-                self.pushes.insert(attempt_id.to_owned(), Push::default());
+                self.pushes.insert(attempt_id.to_owned(), Push::new(push));
                 self.renew_pushes(at);
             }
         }
@@ -336,13 +366,19 @@ impl Inner {
             .head
             .clone()
             .unwrap_or_else(|| fake_head(attempt_id, None));
+        let push = self
+            .pushes
+            .get(attempt_id)
+            .ok_or_else(|| RunnerError::WrongStep(attempt_id.to_owned()))?;
+        let (branch, expected_remote_head) =
+            (push.branch.clone(), push.expected_remote_head.clone());
         self.credential_requests += 1;
         let request_id = format!("credential-{}", self.credential_requests);
         let binding = PushBinding {
-            branch: PUSH_BRANCH.to_owned(),
+            branch,
             changes_bundle_sha256: sha256_hex(commit.as_bytes()),
             commit,
-            expected_remote_head: None,
+            expected_remote_head,
         };
         let request = CredentialRequest {
             request_id: request_id.clone(),
@@ -443,7 +479,7 @@ impl FakeRunner {
         if inner.running(attempt_id)?.step.is_some() {
             return Err(RunnerError::WrongStep(attempt_id.to_owned()));
         }
-        inner.begin(attempt_id, step, now);
+        inner.begin(attempt_id, step, None, now);
         Ok(())
     }
 

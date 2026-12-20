@@ -22,8 +22,9 @@
 //! `StepJob` or by [`FakeRunner::start_step`], runs until
 //! [`FakeRunner::release_step`] or the attempt's end, so a cancel or a
 //! revoked lease can land during one. A commit reaches a fake head, gates
-//! report progress, and a push requests a push credential and keeps it
-//! valid; [`FakeRunner::reject_push`] injects an authentication rejection.
+//! report progress, and a push requests a push credential for what its
+//! assignment names and keeps it valid; [`FakeRunner::reject_push`] injects an
+//! authentication rejection.
 //!
 //! Its timers, the heartbeat, the token refresh at [`REFRESH_MARGIN`] left
 //! and the push credential renewal below [`PUSH_RENEWAL_MARGIN`], run on a
@@ -221,8 +222,8 @@ pub struct RunnerAttempt {
     pub lease_epoch: u64,
     /// How far it has got.
     pub status: AttemptStatus,
-    /// The fake head its commits reached, a full commit id; `None` before
-    /// the first.
+    /// The head its `StepJob` named or its simulated commits reached, a full
+    /// commit id; `None` without either.
     pub head: Option<String>,
     /// The simulated step it is in, if any.
     pub step: Option<WorkStep>,

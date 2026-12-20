@@ -353,14 +353,16 @@ fn gates_job() -> StepJob {
     }
 }
 
+/// A push of branch `job` to commit `cd…`, expected at `ef…` on the remote.
 fn push_job() -> StepJob {
     StepJob {
         step: StepKind::Push.into(),
+        head: Some("cd".repeat(20)),
         parameters: Some(step_job::Parameters::Push(PushParameters {
             remote: repository().remote,
             branch: "job".to_owned(),
             work_branch: "main".to_owned(),
-            expected_remote_head: None,
+            expected_remote_head: Some("ef".repeat(20)),
         })),
         ..StepJob::default()
     }
@@ -820,6 +822,14 @@ async fn a_push_credential_is_renewed_below_five_minutes() {
     }
     let requests = push_requests(&plane);
     assert_ne!(requests[0].request_id, requests[1].request_id);
+    for request in &requests {
+        let Some(credential_request::Binding::Push(push)) = &request.binding else {
+            panic!("not a push: {request:?}");
+        };
+        assert_eq!(push.branch, "job");
+        assert_eq!(push.commit, "cd".repeat(20));
+        assert_eq!(push.expected_remote_head, Some("ef".repeat(20)));
+    }
 
     // The renewal still unanswered is the one more request after a rejection.
     runner.reject_push("attempt-1").unwrap();
@@ -846,7 +856,9 @@ async fn a_second_push_rejection_fails_the_attempt() {
     granted(&plane, &runner, "attempt-1").await;
     runner.reject_push("attempt-1").unwrap();
     let stored = ended(&plane, &runner_id, "attempt-1").await;
-    assert_eq!(outcome(&stored).unwrap().kind(), AttemptOutcomeKind::Failed);
+    let failed = outcome(&stored).unwrap();
+    assert_eq!(failed.kind(), AttemptOutcomeKind::Failed);
+    assert_eq!(failed.head, push_job().head);
     runner.heartbeat().await.unwrap();
     assert_eq!(push_requests(&plane).len(), 2);
 }
