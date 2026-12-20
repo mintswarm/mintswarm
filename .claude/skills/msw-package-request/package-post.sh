@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # package-post.sh ISSUE SLUG design DATA_FILE : posts the approval package of the job's laid-out
 #   design; package-post.sh ISSUE SLUG decomposition NOTE_FILE : that of a decomposition which goes to
-#   the maintainer (Session procedure, step 19 and step 11, item 4).
+#   the maintainer (Session procedure, step 19 and step 11, item 4); package-post.sh record ISSUE
+#   design|decomposition PACKAGE_URL : records the request of a package already posted, and only that.
 #   It publishes the artefacts from their result records through the publish helper (the design and the
 #   analysis; or the decomposition, its assessment and the analysis, with the verdict band), renders the
 #   template packages/<kind>.md of this checkout over the data package.py gathers (msw_render_package),
@@ -12,17 +13,31 @@
 #   A file that does not exist fails before anything is published; a text that could break a fold, a
 #   failed render and a failed check exit 2, naming the file or the template, with nothing posted. The
 #   script assigns nobody and sets no state.
+#   The record form posts and publishes nothing: it runs package-request.sh once it has read that the
+#   comment at PACKAGE_URL is on ISSUE.
 # Refuses no-job-dir; for a decomposition, before the fetch and before anything is published,
 #   unsafe-verdict while its return is open and digest-mismatch unless judged-decomposition.sh bound
 #   the saved assessment to it; and after the post package-request.sh's not-a-package and
-#   fact-not-recorded: the package stands, and that script is run again with the printed URL.
+#   fact-not-recorded: the package stands, and the record form is run with the printed URL. The record
+#   form refuses not-a-package also for a comment that is not on ISSUE.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 # shellcheck source=../msw-package-request/package-record.sh
 source "$(msw_helper package-record.sh)"
 
-[ "$#" -eq 4 ] || msw_fail "usage: package-post.sh ISSUE SLUG design DATA_FILE | ISSUE SLUG decomposition NOTE_FILE"
+[ "$#" -eq 4 ] || msw_fail "usage: package-post.sh ISSUE SLUG design DATA_FILE | ISSUE SLUG decomposition NOTE_FILE | record ISSUE design|decomposition PACKAGE_URL"
+if [ "$1" = record ]; then
+    issue="$2" kind="$3" url="$4" comment="${4##*issuecomment-}"
+    case "$issue" in '' | *[!0-9]*) msw_fail "not an issue number: $issue" ;; esac
+    case "$comment" in '' | *[!0-9]*) msw_fail "not a comment URL: $url" ;; esac
+    cd "$MSW_ROOT"
+    found="$(msw_gh api "repos/{owner}/{repo}/issues/comments/$comment" | jq -r .html_url)" || msw_fail "cannot read $url"
+    [[ "$found" = "$url" && "$url" = */issues/"$issue"#issuecomment-"$comment" ]] ||
+        msw_refuse not-a-package "$url is not a comment on #$issue"
+    bash "$(msw_helper package-request.sh)" "$issue" "$kind" "$url"
+    exit 0
+fi
 issue="$1" slug="$2" kind="$3" file=""
 case "$issue" in '' | *[!0-9]*) msw_fail "not an issue number: $issue" ;; esac
 case "$kind" in

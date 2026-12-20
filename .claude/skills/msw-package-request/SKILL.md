@@ -40,16 +40,16 @@ What a text or a remark may not hold is what `msw-plan-package` lists for its re
 
 - `unsafe-verdict`: the decomposition's return for an unsafe verdict is still open (`.mintswarm/dogfood/github/README.md`, "Returned verdicts"); nothing was published.
 - `digest-mismatch`: no assessment that `msw-judged-decomposition` took past its verdict check belongs to the laid-out decomposition, as after a revision; nothing was published. Run the assessment on it, then that skill.
-- `not-a-package`: the posted comment is not the bee's, or does not open with the package's marker.
+- `not-a-package`: the posted comment is not the bee's, or does not open with the package's marker; or, with `record`, it is not on the issue.
 - `fact-not-recorded`: the package stands, and only its request is missing.
 - `no-job-dir`.
 
 Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 
-**When only recording failed**, do not run the skill again, since it would post a second package. Run the recording script with the printed URL; it posts nothing, and running it again writes the same fact ids:
+**When only recording failed**, do not run the command above again, since it would post a second package. Run the script's `record` form with the printed URL; it posts and publishes nothing, and running it again writes the same fact ids:
 
 ```
-bash .claude/skills/msw-package-request/package-request.sh ISSUE design|decomposition PACKAGE_URL
+bash .claude/skills/msw-package-request/package-post.sh record ISSUE design|decomposition PACKAGE_URL
 ```
 
 **Facts:** one `decision_requested` (`tool fact request --kind design_approval --stage design` or `--kind decomposition_approval --stage decompose`, with the comment's URL and GitHub's `created_at`) and the `wait_started` it opens. The judged decomposition path records its own request.

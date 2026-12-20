@@ -107,8 +107,8 @@ It checks, with no network and no credential:
   forms `plain` breaks and `raw_problem` refuses;
 - the design and decomposition packages `package-post.sh` posts and `package-request.sh` records: the
   artefacts published, the data bound, and a bad data file or remark, a failed render and a package the
-  plane cannot read posting nothing; a failed fact, after which `package-request.sh` records the posted
-  package; its refusals, with nothing published, while a decomposition's return is open and unless
+  plane cannot read posting nothing; a failed fact, after which the `record` form records the posted
+  package, posting nothing, and refuses any other comment; its refusals, with nothing published, while a decomposition's return is open and unless
   `judged-decomposition.sh` bound the saved assessment to the decomposition; that script stopping on a
   failed render before its record and the children; and the floor's result in the data;
 - the approval mode `human`: `save-output.sh plan-floor` runs the dependency screen alone, and
@@ -130,7 +130,7 @@ It checks, with no network and no credential:
   lines; every logged title on one line; and the README skill table naming each post;
 - `.claude/settings.json`: its top-level keys are only `permissions`, holding only the allow list,
   `extraKnownMarketplaces`, and `enabledPlugins`, which enables only the session plugin; and its
-  allow list, each skill and, as the one script, `package-request.sh`, which posts nothing;
+  allow list, which holds each skill and no Bash rule;
 - a scan of every tracked file under `.claude/` but this one for home and scratch paths, personal
   tokens, digit runs, GitHub node ids and CODEOWNERS logins.
 
@@ -1419,8 +1419,10 @@ msw_keeper_comment_at() { msw_stub_log "record"; cat "$2" >>"$MSW_STUB/log"; ech
 msw_comment() {
     msw_stub_log "comment $1"
     cat "$2" >>"$MSW_STUB/comments.md"
-    jq -n --rawfile body "$2" '{user: {login: "bee"}, created_at: "2026-12-03T09:00:00Z", $body}' >"$MSW_STUB/comment.json"
-    echo "${MSW_STUB_COMMENT_URL:-https://example.invalid/comment}"
+    local url="${MSW_STUB_COMMENT_URL:-https://example.invalid/comment}"
+    jq -n --rawfile body "$2" --arg html_url "$url" '{user: {login: "bee"}, created_at: "2026-12-03T09:00:00Z", $body, $html_url}' \
+        >"$MSW_STUB/comment.json"
+    echo "$url"
 }
 msw_comment_at() {
     msw_stub_log "comment $1"
@@ -4585,9 +4587,29 @@ def test_package_post(tmp: Path):
         check(f"package-post of a {kind} whose fact is not recorded refuses, with the package posted and its URL printed",
               done.returncode == 1 and refused(done) == "fact-not-recorded" and f"package {COMMENT_URL}\n" in done.stdout
               and log.splitlines().count("comment 1") == 1, shown(done, log))  # fmt: skip
-        done, log = stub_run(f'bash "{skill}/package-request.sh" 1 {kind} "{COMMENT_URL}"', stub, sub, **env)
-        check(f"package-request records that {kind} package afterwards and posts nothing",
-              done.returncode == 0 and facts(stub) == [want] and log == "", shown(done, log))  # fmt: skip
+
+        def record(issue: int, named: str, url: str) -> tuple:
+            return stub_run(f'bash "{skill}/package-post.sh" record {issue} {named} "{url}"', stub, sub, **env)
+
+        done, log = record(1, kind, COMMENT_URL)
+        check(f"package-post record records that {kind} package afterwards and posts nothing",
+              done.returncode == 0 and facts(stub) == [want] and log == ""
+              and (stub / "comments.md").read_text() == "", shown(done, log))  # fmt: skip
+        comment = json.loads((stub / "comment.json").read_text())
+        other = "decomposition" if kind == "design" else "design"
+        elsewhere = COMMENT_URL.replace("/issues/1#", "/issues/2#")
+        for name, issue, named, url, change in (
+            ("another issue", 2, kind, COMMENT_URL, {}),
+            ("another issue under this one's address", 1, kind, COMMENT_URL, {"html_url": elsewhere}),
+            ("the other kind", 1, other, COMMENT_URL, {}),
+            ("a person", 1, kind, COMMENT_URL, {"user": {"login": "owner"}}),
+            ("no package", 1, kind, COMMENT_URL, {"body": "Looks good.\n"}),
+        ):
+            write(stub, "comment.json", comment | change)
+            done, log = record(issue, named, url)
+            check(f"package-post record of a {kind} refuses the comment of {name}, posting and recording nothing",
+                  refused(done) == "not-a-package" and log == "" and facts(stub) == []
+                  and (stub / "comments.md").read_text() == "", shown(done, log))  # fmt: skip
 
 
 def test_package_post_refusals(tmp: Path):

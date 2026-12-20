@@ -266,7 +266,7 @@ A helper several skills share lives in the directory of one owner skill, listed 
 | `keep.sh` | `msw-post-review` | post-review |
 | `plan-record.sh` | `msw-plan-package` | plan-package, judged-plan |
 | `package-record.sh` | `msw-package-request` | package-post, judged-decomposition |
-| `package-request.sh` | `msw-package-request` | package-post, and the session when only the request was not recorded |
+| `package-request.sh` | `msw-package-request` | package-post, whose `record` form runs it alone when only the request was not recorded |
 | `package.py` | `msw-plan-package` | plan-record, plan-package, judged-plan, package-record, package-post, pr-ready |
 | `finish.sh` | `msw-land` | land, judged-land |
 | `preconditions.py` | `msw-judged-land` | judged-plan, judged-decomposition, landing-pre, and its `identities` record-approval and land |
