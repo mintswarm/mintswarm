@@ -20,15 +20,18 @@
 # The sha256 of the decomposition goes to outputs/assessment.decomposition.sha256 once the floor has run:
 #   it binds the saved assessment to it, for package-post.sh. An assessment refused before that, as
 #   unsafe-verdict or missing-verdict, is bound to nothing.
+# An assessment belongs to the decomposition it was first given for: outputs/assessment.decompositions
+#   keeps a line for each, the sha256 of the assessment without its white space and the decomposition's.
+#   Given again for another decomposition, it is refused, with the saved assessment and its binding kept.
 # A package that does not render exits 2 naming the template, before the keeper's record and before any
 #   child is filed.
 # Before the floor, msw_decomposition_verdicts returns an unsafe decomposition to the decompose stage
 #   (unsafe-verdict), at most three times, and asks for one rerun of assess-decomposition for a missing
 #   verdict (missing-verdict); past either limit the check below refuses and it goes to a person.
 # Refuses factory-branch first; no-job-dir; unsafe-verdict while a return of the decomposition is open;
-#   document-invalid; on a failed check passes its refusal
-#   code through, having published nothing; fact-not-recorded at the end when a fact was not
-#   recorded.
+#   document-invalid; digest-mismatch for the assessment of another decomposition; on a failed check
+#   passes its refusal code through, having published nothing; fact-not-recorded at the end when a
+#   fact was not recorded.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -46,8 +49,18 @@ decomposition="$job/inputs/artefacts/decomposition.md"
 [ -f "$job/inputs/artefacts/analysis.result.json" ] || msw_fail "no inputs/artefacts/analysis.result.json in the job"
 msw_refuse_open_return "$issue" "$slug" decomposition
 bound="$job/outputs/assessment.decomposition.sha256"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+msw_save_document "$assessment" "$tmp/assessment.md"
+LC_ALL=C tr -d '[:space:]' <"$tmp/assessment.md" >"$tmp/assessment.text"
+given="$(msw_sha256 "$tmp/assessment.text")" laid_out="$(msw_sha256 "$decomposition")"
+judged="$job/outputs/assessment.decompositions"
+owner="$(awk -v given="$given" '$1 == given { print $2; exit }' "$judged" 2>/dev/null)" || owner=""
+[ -z "$owner" ] || [ "$owner" = "$laid_out" ] ||
+    msw_refuse digest-mismatch "$assessment was given before for another decomposition (sha256 $owner): run assess-decomposition on the laid-out one and give its new document"
 rm -f "$bound"
 msw_save_document "$assessment" "$job/outputs/assessment.md"
+[ -n "$owner" ] || printf '%s %s\n' "$given" "$laid_out" >>"$judged"
 msw_fetch
 msw_decomposition_verdicts "$issue" "$slug"
 floor_exit=0
@@ -60,8 +73,6 @@ MSW_REFUSE_HINT="not approved: send the decomposition to the maintainer with its
 
 cd "$MSW_ROOT"
 work="$(git rev-parse "origin/$MSW_WORK_BRANCH")"
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
 decomposition_publish "$issue" "$job"
 # A rerun reuses the package and the record an earlier run posted, kept beside the children map.
 posted="$job/outputs/decomposition-approval.txt"

@@ -4592,7 +4592,8 @@ def test_package_post(tmp: Path):
 
 def test_package_post_refusals(tmp: Path):
     """package-post.sh refuses a decomposition with an open return, and one whose saved assessment
-    judged-decomposition.sh did not bind to it, with nothing published or posted."""
+    judged-decomposition.sh did not bind to it, with nothing published or posted; and
+    judged-decomposition.sh refuses the assessment of an earlier decomposition."""
     repo, job, stub, env = post_job(tmp, "decomposition")
     env |= state_env(tmp)[0]
     skills, artefacts = repo / ".claude" / "skills", job / "inputs" / "artefacts"
@@ -4602,8 +4603,8 @@ def test_package_post_refusals(tmp: Path):
     def post() -> tuple:
         return stub_run(f'bash "{skills}/msw-package-request/package-post.sh" 1 x decomposition ""', stub, tmp, **env)
 
-    def judged(text: str) -> tuple:
-        document = write(tmp, "judged.md", text)
+    def judged(text: str, name: str = "judged.md") -> tuple:
+        document = write(tmp, name, text)
         command = f'bash "{skills}/msw-judged-decomposition/judged-decomposition.sh" 1 x "{document}"'
         return stub_run(command, stub, tmp, **env)
 
@@ -4616,9 +4617,11 @@ def test_package_post_refusals(tmp: Path):
               refused(done) == code and "publish" not in log and unposted(stub, log, "awaiting approval"),
               shown(done, log))  # fmt: skip
 
+    first = (artefacts / "decomposition.md").read_text()
     bound.unlink()
     refuses("without a bound assessment", "digest-mismatch")
-    done, log = judged(assessment_document(decomposition_envelope(60, "needs-review", []), []))
+    old = assessment_document(decomposition_envelope(60, "needs-review", []), [])
+    done, log = judged(old)
     check("judged-decomposition refuses a low confidence", refused(done) == "low-confidence", shown(done, log))
     done, log = post()
     check("package-post posts a decomposition refused for its low confidence, with that confidence",
@@ -4626,9 +4629,35 @@ def test_package_post_refusals(tmp: Path):
           and bound_package(stub)["judged"] is False, shown(done, log))  # fmt: skip
     revise(1)
     refuses("after a revision, with the assessment of the old decomposition,", "digest-mismatch")
+    saved = [path.read_bytes() for path in (bound, job / "outputs" / "assessment.md")]
+
+    def stale(name: str, text: str, file: str = "judged.md"):
+        done, log = judged(text, file)
+        check(f"judged-decomposition refuses the old decomposition's assessment {name}",
+              refused(done) == "digest-mismatch" and unposted(stub, log, "implementing"), shown(done, log))  # fmt: skip
+
+    stale("after a revision", old)
+    check("judged-decomposition keeps the binding and the assessment it refused to replace",
+          saved == [path.read_bytes() for path in (bound, job / "outputs" / "assessment.md")], str(saved))  # fmt: skip
+    refuses("after that refusal", "digest-mismatch")
+    stale("under another name", old, "new.md")
+    stale("with other white space", old.replace("\n# ", "\n\n#  ") + "\n\n")
     done, log = judged(judged_document("assessment", [], triggers=(trigger,), body="Missing."))
     check("judged-decomposition asks for a missing verdict", refused(done) == "missing-verdict", shown(done, log))
     refuses("after an assessment without its verdict", "digest-mismatch")
+    stale("also once a newer one was saved", old)
+    done, log = judged(old + "\nA new judgement.\n")
+    check(
+        "judged-decomposition takes a new assessment of the revision",
+        refused(done) == "low-confidence",
+        shown(done, log),
+    )
+    done, log = post()
+    check("package-post posts the revision with its new assessment", done.returncode == 0, shown(done, log))
+    (artefacts / "decomposition.md").write_text(first)
+    done, log = judged(old)
+    check("judged-decomposition takes the old assessment again once its own decomposition is laid out",
+          refused(done) == "low-confidence", shown(done, log))  # fmt: skip
     done, log = judged(judged_document("assessment", [verdict("unsafe", trigger)], triggers=(trigger,), body="Unsafe."))
     check("judged-decomposition returns an unsafe decomposition", returned(done, 1), shown(done, log))
     refuses("with an open return", "unsafe-verdict")
@@ -5597,7 +5626,7 @@ def test_decomposition_returns(tmp: Path):
     save(4)
     done, log = judged("Unsafe 3.", unsafe)
     check("the assessment of an answered decomposition return is not judged twice",
-          done.returncode == 2 and "run the judge again" in done.stderr and not filed(log), shown(done, log))  # fmt: skip
+          refused(done) == "digest-mismatch" and "run assess-decomposition" in done.stderr and not filed(log), shown(done, log))  # fmt: skip
     done, log = judged("Unsafe 4.", unsafe)
     check("the fourth unsafe decomposition verdict is refused, for a person",
           done.returncode == 1 and refused(done) == "unsafe-verdict" and "goes to a person" in done.stdout

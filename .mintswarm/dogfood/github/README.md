@@ -291,7 +291,7 @@ Every refusal prints a `refused: <code>` line to stderr, then a human message, a
 | `branch-not-deleted` | the merged PR's head branch is still there after the bee's DELETE | land, also `--glossary` |
 | `open-threads` | a review thread of the PR that is not settled is open; nothing was posted | pr-ready |
 | `review-partial` | an approval group's own code owners could not be asked for review; the tracker writes stand, and the skill is not run again for it | pr-ready |
-| `digest-mismatch` | the approved file is not the record's digest; the record was made from another judge's document, or at another head; the job has a newer head than its landing; or the saved assessment was not made for the laid-out decomposition | `preconditions.py`, pr-ready for the newer head, and package-post for the decomposition |
+| `digest-mismatch` | the approved file is not the record's digest; the record was made from another judge's document, or at another head; the job has a newer head than its landing; or the saved or given assessment was not made for the laid-out decomposition | `preconditions.py`, pr-ready for the newer head, and package-post and judged-decomposition for the decomposition |
 | `record-tool` | the decision record is not the expected tool and version | `preconditions.py` |
 | `base-mismatch` | the plan decision read another base than the job's | `preconditions.py` |
 | `floor-hit` | a floor rule hit, the floor layer is unusable, or a rule an exempt plan still answers to has no result | `preconditions.py` |
