@@ -2640,10 +2640,12 @@ terms:
 
   - term: "intake trust"
     definition: >-
-      The rule that says which issues may enter work: an issue is eligible when it carries a
-      trusted label whose label setter is a trusted actor, whoever wrote the issue.
+      The rule that says which issues may enter work and which text a job works from: an issue
+      is eligible when it carries a trusted label whose label setter is a trusted actor, whoever
+      wrote the issue, and a job works from the title and body of its issue and of the parent
+      only while they are accepted text.
     kind: "project"
-    see: ["label setter", "trusted actor", "admission"]
+    see: ["label setter", "trusted actor", "admission", "accepted text"]
     refs: ["docs/architecture/project-trackers.md#intake-trust"]
 
   - term: "label setter"
@@ -2656,11 +2658,11 @@ terms:
 
   - term: "trusted actor"
     definition: >-
-      Someone whose setting of a trusted label takes an issue into work: an account the
-      project's intake trust lists, or one of the Apps mintswarm itself works as, which are
-      never listed.
+      Someone whose setting of a trusted label takes an issue into work, and whose later edits
+      of its title and body count: an account the project's intake trust lists, or one of the
+      Apps mintswarm itself works as, which are never listed.
     kind: "project"
-    see: ["intake trust", "label setter", "bee", "keeper"]
+    see: ["intake trust", "label setter", "accepted text", "bee", "keeper"]
 
   - term: "interaction ending"
     aliases: ["ending"]
@@ -2950,3 +2952,11 @@ terms:
     kind: "project"
     see: ["directive", "fence", "lease", "console MCP"]
     refs: ["docs/architecture/console-mcp.md#hold-limit"]
+
+  - term: "accepted text"
+    definition: >-
+      The title and body of an issue that a trusted actor took in by setting the trusted label,
+      or wrote, with no later edit by anyone who is not a trusted actor.
+    kind: "project"
+    see: ["intake trust", "trusted actor", "label setter"]
+    refs: ["docs/architecture/project-trackers.md#intake-trust"]
