@@ -22,6 +22,8 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
+# The subscriber that writes a process's log of warnings.
+tracing = { workspace = true }
 
 [dev-dependencies]
 yaml-rust2 = { workspace = true }
