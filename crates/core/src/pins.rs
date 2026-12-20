@@ -56,7 +56,7 @@ use mintswarm_domain::pipeline::load::{
     document_set,
 };
 use mintswarm_domain::project::{CodeRepository, Location, ProjectRecord};
-use mintswarm_domain::vcs::{BranchName, RepoPath};
+use mintswarm_domain::vcs::{BranchName, Listing, RepoPath};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{IsolationLevel, Row};
 
@@ -108,30 +108,16 @@ pub trait PinHost: Send + Sync {
         path: &RepoPath,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send;
 
-    /// The paths of every regular file under directory `dir` in commit `rev` of `repo`,
-    /// relative to `dir` and sorted; every file of the commit for an empty `dir`, and none for a
-    /// `dir` that is not there. Symbolic links and submodules are left out, and a `dir` that is a
-    /// link, or is reached through one, lists nothing.
+    /// What is at `dir` in commit `rev` of `repo`, and every file and other entry below it, as
+    /// [`Listing`] describes it, with paths from the repository's root; the whole commit for an
+    /// empty `dir`. Symbolic links and submodules are listed with their kinds. A repository or a
+    /// commit the host does not serve is an error, never an empty listing.
     fn list_files(
         &self,
         repo: &HostedRepo,
         rev: &RevId,
         dir: &str,
-    ) -> impl Future<Output = Result<Vec<String>, RepoReadError>> + Send;
-}
-
-/// `files`, paths relative to the directory `dir`, as paths from the repository's root.
-pub(crate) fn under_dir(dir: &str, files: Vec<String>) -> Vec<RepoPath> {
-    files
-        .into_iter()
-        .map(|file| {
-            RepoPath(if dir.is_empty() {
-                file.into_bytes()
-            } else {
-                format!("{dir}/{file}").into_bytes()
-            })
-        })
-        .collect()
+    ) -> impl Future<Output = Result<Listing, RepoReadError>> + Send;
 }
 
 /// A [`LocationReader`] over a [`PinHost`] that keeps the bytes of each read, by sha256, for
@@ -183,12 +169,11 @@ impl<H: PinHost> LocationReader for HostedLocations<'_, H> {
         &self,
         location: &Location,
         commit: &RevId,
-        dir: &RepoPath,
-    ) -> Result<Vec<RepoPath>, RepoReadError> {
-        let dir = std::str::from_utf8(&dir.0).map_err(|_| RepoReadError::InvalidPath)?;
+        path: &RepoPath,
+    ) -> Result<Listing, RepoReadError> {
+        let path = std::str::from_utf8(&path.0).map_err(|_| RepoReadError::InvalidPath)?;
         let repo = HostedRepo::of_location(location);
-        let files = self.host.list_files(&repo, commit, dir).await?;
-        Ok(under_dir(dir, files))
+        self.host.list_files(&repo, commit, path).await
     }
 }
 
@@ -632,6 +617,31 @@ fn under(location: &Location, name: &str) -> String {
     }
 }
 
+/// The name under the directory of `location` of `path`, a path from the repository's root; `None`
+/// for a path outside the directory, or one that is not UTF-8.
+fn name_under<'a>(location: &Location, path: &'a RepoPath) -> Option<&'a str> {
+    let text = std::str::from_utf8(&path.0).ok()?;
+    if location.path.is_empty() {
+        return Some(text);
+    }
+    text.strip_prefix(location.path.as_str())?.strip_prefix('/')
+}
+
+/// What the definitions location holds at `pins.definitions`.
+async fn list_definitions<H: PinHost>(
+    host: &H,
+    location: &Location,
+    pins: &Pins,
+) -> Result<Listing, PinError> {
+    let repo = HostedRepo::of_location(location);
+    host.list_files(&repo, &pins.definitions, &location.path)
+        .await
+        .map_err(|error| PinError::Definitions {
+            path: location.path.clone(),
+            error,
+        })
+}
+
 /// Whether the pipeline document `value` holds a non-empty `imports` sequence. Any other
 /// `imports` value is left to the loader, which reports its form.
 fn has_imports(value: &serde_json::Value) -> bool {
@@ -669,8 +679,8 @@ struct CompiledDefinitions {
 
 /// The compiled program of the definitions of `record` at `pins.definitions`, against the
 /// pinned settings and the ceiling at the definitions commit, both of `config`, with the bytes of every file read for it, or `None` when the
-/// location holds no pipeline document. It lists the location through `host`, reads and
-/// parses the document set ([`document_set`]), and refuses a set with imports before
+/// location holds no pipeline document. From `listed`, the listing of the location, it reads and
+/// parses the document set ([`document_set`]) through `host`, and refuses a set with imports before
 /// compiling. It compiles twice, with no packs: first against the listing with [`UNREAD`] for
 /// every file it has not read, then, after reading the files the first program's manifest
 /// serves from the project, against the listing with their sha256s. The kind schemas
@@ -683,19 +693,18 @@ async fn compile_definitions<H: PinHost>(
     record: &ProjectRecord,
     pins: &Pins,
     config: &ProjectConfig,
+    listed: &Listing,
 ) -> Result<Option<CompiledDefinitions>, PinError> {
     let location = record.definitions();
     let repo = HostedRepo::of_location(location);
-    let mut listing: BTreeMap<String, String> = host
-        .list_files(&repo, &pins.definitions, &location.path)
-        .await
-        .map_err(|error| PinError::Definitions {
-            path: location.path.clone(),
-            error,
-        })?
-        .into_iter()
-        .map(|file| (file, UNREAD.to_owned()))
-        .collect();
+    let mut listing = BTreeMap::new();
+    for path in &listed.files {
+        let name = name_under(location, path).ok_or_else(|| PinError::Definitions {
+            path: String::from_utf8_lossy(&path.0).into_owned(),
+            error: RepoReadError::InvalidPath,
+        })?;
+        listing.insert(name.to_owned(), UNREAD.to_owned());
+    }
     let paths = document_set(&listing);
     if paths.is_empty() {
         return Ok(None);
@@ -876,7 +885,8 @@ pub async fn pin_item<H: PinHost, B: BlobStore>(
     let config = load_project_config(&reads, record, &pins, None)
         .await
         .map_err(PinError::Config)?;
-    let compiled = compile_definitions(host, record, &pins, &config).await?;
+    let listed = list_definitions(host, record.definitions(), &pins).await?;
+    let compiled = compile_definitions(host, record, &pins, &config, &listed).await?;
     let mut rows = config_rows(&config, &pins);
     let mut read = reads.into_read();
     let program = match compiled {

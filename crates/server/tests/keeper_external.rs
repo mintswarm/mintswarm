@@ -21,7 +21,7 @@ use mintswarm_domain::data_kinds::WorkflowRunsData;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::project::Location;
-use mintswarm_domain::vcs::RepoPath;
+use mintswarm_domain::vcs::{Entry, EntryKind, Listing, RepoPath};
 use mintswarm_github::RetryPolicy;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_server::{pr, review, workflow_runs};
@@ -75,7 +75,8 @@ fn base_config() -> String {
 }
 
 /// Serves [`base_config`] as `.mintswarm/config.yaml` and nothing else, recording what each read
-/// gave, in order.
+/// gave, in order. It answers alike for every location and commit, so a path it lists nothing at is
+/// absent everywhere.
 #[derive(Default)]
 struct Recorder {
     reads: Mutex<Vec<(String, Option<String>)>>,
@@ -98,13 +99,13 @@ impl LocationReader for Recorder {
         &self,
         _location: &Location,
         _commit: &RevId,
-        dir: &RepoPath,
-    ) -> impl Future<Output = Result<Vec<RepoPath>, RepoReadError>> + Send {
-        let config = RepoPath(b".mintswarm/config.yaml".to_vec());
-        ready(Ok(Some(config)
-            .filter(|path| path.is_inside(dir))
-            .into_iter()
-            .collect()))
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Listing, RepoReadError>> + Send {
+        let config = Entry {
+            path: RepoPath(b".mintswarm/config.yaml".to_vec()),
+            kind: EntryKind::File,
+        };
+        ready(Ok(Listing::of_entries(path, [config])))
     }
 }
 
@@ -122,7 +123,8 @@ async fn the_recorder_lists_its_one_file() {
             .list(record.definitions(), &base, &path(dir))
             .await
             .unwrap();
-        assert_eq!(listed, vec![path(".mintswarm/config.yaml"); files], "{dir}");
+        let expected = vec![path(".mintswarm/config.yaml"); files];
+        assert_eq!(listed.files, expected, "{dir}");
     }
     assert!(recorder.reads.into_inner().unwrap().is_empty());
 }

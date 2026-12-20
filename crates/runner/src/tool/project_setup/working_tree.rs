@@ -10,30 +10,26 @@
 //! symbolic links followed, resolves outside the location directory, so a read never leaves the
 //! location.
 //!
-//! A directory is listed by walking it. One outside the location's path is refused, and so is one
-//! that is a symbolic link or is reached through one. Below it the walk follows no symbolic link
-//! and leaves out links, every entry named `.git` and every directory that holds a `.git` entry,
-//! a nested repository or a worktree, such as the job worktrees under `.mintswarm/worktrees/`. A
-//! file the repository tracks in such a directory is therefore left out too, with no error.
+//! A path in the location is listed by [`list_disk`] from the top of the working tree, so a link,
+//! a nested repository, an empty directory and a special file are listed with their kinds, at the
+//! path, on the way to it and below it, and nothing behind them is. The job worktrees under
+//! `.mintswarm/worktrees/` are such nested repositories. A path outside the location is refused.
 
 use std::ffi::OsStr;
 use std::fs;
 use std::future::{Future, ready};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use mintswarm_config::LocationReader;
+use mintswarm_config::{DiskError, LocationReader, list_disk};
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::project::{CodeRepository, Location};
-use mintswarm_domain::vcs::RepoPath;
+use mintswarm_domain::vcs::{Listing, RepoPath};
 use mintswarm_rules::io_phrase::read_phrase;
 
 use super::in_tree;
-
-/// The name of a git directory or file, which a listing never enters or lists.
-const GIT: &str = ".git";
 
 /// Reads one in-tree location of a code repository from the working tree whose top is `top`.
 pub(crate) struct WorkingTreeReader<'a> {
@@ -131,112 +127,32 @@ impl<'a> WorkingTreeReader<'a> {
         fs::read(&file).map(Some).map_err(unreadable)
     }
 
-    fn list_now(
-        &self,
-        location: &Location,
-        dir: &RepoPath,
-    ) -> Result<Vec<RepoPath>, RepoReadError> {
+    fn list_now(&self, location: &Location, path: &RepoPath) -> Result<Listing, RepoReadError> {
         if !self.serves(location) {
             return Err(RepoReadError::OutOfRepository);
         }
         let location = RepoPath(self.location.as_bytes().to_vec());
-        if *dir != location && !dir.is_inside(&location) {
+        if *path != location && !path.is_inside(&location) {
             return Err(RepoReadError::Transport(format!(
                 "{} in the working tree is outside the location",
-                String::from_utf8_lossy(&dir.0)
+                String::from_utf8_lossy(&path.0)
             )));
         }
-        let Some(root) = self.directory(dir)? else {
-            return Ok(Vec::new());
-        };
-        let mut paths = Vec::new();
-        let mut pending = vec![(root, dir.clone())];
-        while let Some((directory, shown)) = pending.pop() {
-            let unreadable = |error: io::Error| unlisted(&shown, &error);
-            for entry in fs::read_dir(&directory).map_err(unreadable)? {
-                let entry = entry.map_err(unreadable)?;
-                let name = entry.file_name();
-                if name == GIT {
-                    continue;
-                }
-                let path = join(&shown, name.as_bytes());
-                // The entry's own kind: a symbolic link is not followed.
-                let kind = entry.file_type().map_err(|error| unlisted(&path, &error))?;
-                if kind.is_file() {
-                    paths.push(path);
-                } else if kind.is_dir() {
-                    let inner = entry.path();
-                    if kind_of(&inner.join(GIT), &path)?.is_none() {
-                        pending.push((inner, path));
-                    }
-                }
+        list_disk(self.top, path).map_err(|error| match error {
+            DiskError::InvalidPath(_) => RepoReadError::InvalidPath,
+            DiskError::Io {
+                path: entry,
+                source,
+            } => {
+                let shown = entry.strip_prefix(self.top).unwrap_or(&entry);
+                RepoReadError::Transport(format!(
+                    "cannot list {}: {}",
+                    shown.display(),
+                    read_phrase(source.kind())
+                ))
             }
-        }
-        paths.sort();
-        Ok(paths)
+        })
     }
-
-    /// The directory `dir` on disk, or `None` when there is none. A path with an empty, `.` or
-    /// `..` segment is [`RepoReadError::InvalidPath`], and one that is a symbolic link, or is
-    /// reached through one, is refused with [`RepoReadError::Transport`].
-    fn directory(&self, dir: &RepoPath) -> Result<Option<PathBuf>, RepoReadError> {
-        let mut directory = self.top.to_owned();
-        if dir.0.is_empty() {
-            return Ok(Some(directory));
-        }
-        let segments: Vec<&[u8]> = dir.0.split(|byte| *byte == b'/').collect();
-        if segments
-            .iter()
-            .any(|segment| matches!(*segment, b"" | b"." | b".."))
-        {
-            return Err(RepoReadError::InvalidPath);
-        }
-        for segment in segments {
-            directory.push(OsStr::from_bytes(segment));
-            let Some(kind) = kind_of(&directory, dir)? else {
-                return Ok(None);
-            };
-            if kind.is_symlink() {
-                return Err(RepoReadError::Transport(format!(
-                    "{} in the working tree is a symbolic link, or is reached through one",
-                    String::from_utf8_lossy(&dir.0)
-                )));
-            }
-            if !kind.is_dir() {
-                return Ok(None);
-            }
-        }
-        Ok(Some(directory))
-    }
-}
-
-/// `name` in the directory `dir`, a path from the repository's root.
-fn join(dir: &RepoPath, name: &[u8]) -> RepoPath {
-    let mut path = dir.0.clone();
-    if !path.is_empty() {
-        path.push(b'/');
-    }
-    path.extend_from_slice(name);
-    RepoPath(path)
-}
-
-/// The kind of the entry at `path`, a symbolic link not followed, or `None` when there is none;
-/// `shown` is the directory a failure names.
-fn kind_of(path: &Path, shown: &RepoPath) -> Result<Option<fs::FileType>, RepoReadError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(Some(metadata.file_type())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(unlisted(shown, &error)),
-    }
-}
-
-/// The error of a listing that failed with `error` at `shown`.
-fn unlisted(shown: &RepoPath, error: &io::Error) -> RepoReadError {
-    RepoReadError::Transport(format!(
-        "cannot list {}: {}",
-        String::from_utf8_lossy(&shown.0),
-        read_phrase(error.kind())
-    ))
 }
 
 impl LocationReader for WorkingTreeReader<'_> {
@@ -253,9 +169,9 @@ impl LocationReader for WorkingTreeReader<'_> {
         &self,
         location: &Location,
         _commit: &RevId,
-        dir: &RepoPath,
-    ) -> impl Future<Output = Result<Vec<RepoPath>, RepoReadError>> + Send {
-        ready(self.list_now(location, dir))
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Listing, RepoReadError>> + Send {
+        ready(self.list_now(location, path))
     }
 }
 
@@ -264,7 +180,7 @@ mod tests {
     use mintswarm_domain::hosting::Host;
     use mintswarm_domain::ids::RepoKey;
     use mintswarm_domain::setup::ProjectSetup;
-    use mintswarm_domain::vcs::BranchName;
+    use mintswarm_domain::vcs::{BranchName, Entry, EntryKind};
 
     use super::*;
 
@@ -322,20 +238,34 @@ mod tests {
         fs::write(file, "x").expect("a file");
     }
 
-    /// The listing of `dir` in the location `factory` of the working tree `top`.
-    fn list(top: &Path, dir: &str) -> Result<Vec<String>, RepoReadError> {
+    /// The listing of `path` in the location `factory` of the working tree `top`.
+    fn list(top: &Path, path: &str) -> Result<Listing, RepoReadError> {
         let repository = repository();
         let reader = WorkingTreeReader::new(top, &repository, "factory");
-        let dir = RepoPath(dir.as_bytes().to_vec());
-        let paths = reader.list_now(&location("acme/widgets", "factory"), &dir)?;
-        Ok(paths
-            .into_iter()
-            .map(|path| String::from_utf8(path.0).expect("a UTF-8 path"))
-            .collect())
+        let path = RepoPath(path.as_bytes().to_vec());
+        reader.list_now(&location("acme/widgets", "factory"), &path)
+    }
+
+    /// The entry of `kind` at `path`.
+    fn entry(path: &str, kind: EntryKind) -> Entry {
+        Entry {
+            path: RepoPath(path.as_bytes().to_vec()),
+            kind,
+        }
+    }
+
+    /// `paths` as the files of a listing.
+    fn files(paths: &[&str]) -> Vec<RepoPath> {
+        let path = |text: &&str| RepoPath(text.as_bytes().to_vec());
+        paths.iter().map(path).collect()
+    }
+
+    fn link(target: &str, top: &Path, at: &str) {
+        std::os::unix::fs::symlink(target, top.join(at)).expect("a symbolic link");
     }
 
     #[test]
-    fn a_directory_lists_its_regular_files() {
+    fn a_directory_lists_its_files_and_every_other_entry() {
         let top = tree();
         for path in [
             "factory/permissions/implement/shell/b.yaml",
@@ -345,63 +275,104 @@ mod tests {
         ] {
             put(top.path(), path);
         }
-        for (target, link) in [
-            ("a.yaml", "factory/permissions/link.yaml"),
-            ("implement", "factory/permissions/review"),
-        ] {
-            std::os::unix::fs::symlink(target, top.path().join(link)).expect("a symbolic link");
-        }
-        let permissions = [
-            "factory/permissions/a.yaml",
-            "factory/permissions/implement/shell/b.yaml",
-        ]
-        .map(str::to_owned);
+        link("a.yaml", top.path(), "factory/permissions/link.yaml");
+        link("implement", top.path(), "factory/permissions/review");
+        fs::create_dir_all(top.path().join("factory/permissions/plan/shell"))
+            .expect("an empty directory");
+        let socket = top.path().join("factory/permissions/socket");
+        let _socket = std::os::unix::net::UnixListener::bind(socket).expect("a socket");
+        let listing = list(top.path(), "factory/permissions").expect("a listing");
         assert_eq!(
-            list(top.path(), "factory/permissions"),
-            Ok(permissions.to_vec())
+            listing.files,
+            files(&[
+                "factory/permissions/a.yaml",
+                "factory/permissions/implement/shell/b.yaml",
+            ])
+        );
+        assert_eq!(
+            listing.refused(),
+            [
+                entry("factory/permissions/link.yaml", EntryKind::Link),
+                entry("factory/permissions/plan/shell", EntryKind::EmptyDirectory),
+                entry("factory/permissions/review", EntryKind::Link),
+                entry("factory/permissions/socket", EntryKind::Other),
+            ]
         );
         let whole = list(top.path(), "factory").expect("the location lists");
-        assert_eq!(whole.len(), 4, "{whole:?}");
-        assert!(whole.contains(&"factory/config.yaml".to_owned()));
-        for empty in [
-            "factory/absent",
-            "factory/config.yaml",
-            "factory/config.yaml/x",
-        ] {
-            assert_eq!(list(top.path(), empty), Ok(Vec::new()), "{empty}");
+        assert_eq!(whole.files.len(), 4, "{whole:?}");
+        assert!(whole.files.contains(&files(&["factory/config.yaml"])[0]));
+        assert_eq!(list(top.path(), "factory/absent"), Ok(Listing::default()));
+        for at in ["factory/config.yaml", "factory/config.yaml/x"] {
+            let listing = list(top.path(), at).expect("a listing");
+            assert_eq!(
+                listing.refused(),
+                [entry("factory/config.yaml", EntryKind::File)],
+                "{at}"
+            );
         }
     }
 
     #[test]
-    fn a_nested_repository_is_not_listed() {
+    fn a_nested_repository_is_listed_by_its_kind_and_not_entered() {
         let top = tree();
         put(top.path(), "factory/worktrees/a/tracked.yaml");
         put(top.path(), "factory/worktrees/a/.git/config");
         put(top.path(), "factory/worktrees/b/deep/tracked.yaml");
         put(top.path(), "factory/worktrees/b/.git");
         put(top.path(), "factory/worktrees/kept.yaml");
+        let nested = [
+            entry("factory/worktrees/a", EntryKind::NestedRepository),
+            entry("factory/worktrees/b", EntryKind::NestedRepository),
+        ];
+        let listing = list(top.path(), "factory").expect("a listing");
         assert_eq!(
-            list(top.path(), "factory"),
-            Ok(vec![
-                "factory/config.yaml".to_owned(),
-                "factory/worktrees/kept.yaml".to_owned()
-            ])
+            listing.files,
+            files(&["factory/config.yaml", "factory/worktrees/kept.yaml"])
         );
+        assert_eq!(listing.refused(), nested);
+        // At the path, and on the way to it.
+        for at in ["factory/worktrees/b", "factory/worktrees/b/deep"] {
+            let listing = list(top.path(), at).expect("a listing");
+            assert_eq!(listing.refused(), nested[1..], "{at}");
+            assert!(listing.files.is_empty(), "{at}");
+        }
     }
 
     #[test]
-    fn a_linked_directory_is_refused_by_a_listing() {
+    fn a_link_at_the_path_or_on_the_way_is_found() {
         let top = tree();
         put(top.path(), "factory/real/shell/a.yaml");
-        std::os::unix::fs::symlink("real", top.path().join("factory/permissions"))
-            .expect("a symbolic link");
-        for dir in ["factory/permissions", "factory/permissions/shell"] {
-            let listed = list(top.path(), dir);
-            assert!(
-                matches!(listed, Err(RepoReadError::Transport(_))),
-                "{dir}: {listed:?}"
+        link("real", top.path(), "factory/permissions");
+        for at in ["factory/permissions", "factory/permissions/shell"] {
+            let listing = list(top.path(), at).expect("a listing");
+            assert_eq!(
+                listing.refused(),
+                [entry("factory/permissions", EntryKind::Link)],
+                "{at}"
             );
         }
+        // A location that is itself a link is on the way too, and a `.git` entry at the top is
+        // not.
+        let top = tempfile::tempdir().expect("a temporary directory");
+        put(top.path(), ".git");
+        put(top.path(), "real/permissions/a.yaml");
+        link("real", top.path(), "factory");
+        let listing = list(top.path(), "factory/permissions").expect("a listing");
+        assert_eq!(listing.refused(), [entry("factory", EntryKind::Link)]);
+    }
+
+    #[test]
+    fn a_ceiling_that_is_no_plain_file_is_found_by_its_kind() {
+        let top = tree();
+        put(top.path(), "factory/real.yaml");
+        let ceiling = "factory/ceiling.yaml";
+        link("real.yaml", top.path(), ceiling);
+        let kind = || list(top.path(), ceiling).expect("a listing").refused();
+        assert_eq!(kind(), [entry(ceiling, EntryKind::Link)]);
+        fs::remove_file(top.path().join(ceiling)).expect("the link goes");
+        put(top.path(), "factory/ceiling.yaml/x");
+        let listing = list(top.path(), ceiling).expect("a listing");
+        assert_eq!(listing.found, Some(entry(ceiling, EntryKind::Directory)));
     }
 
     #[test]

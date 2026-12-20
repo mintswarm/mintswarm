@@ -20,7 +20,7 @@ use mintswarm_config::{
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{RepoKey, RevId};
 use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
-use mintswarm_domain::vcs::{BranchName, RepoPath};
+use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_server::setup::{
     self, DEFAULT_DOCUMENT, REFUSED, Request, SETTINGS_BRANCH, document_path, flow_scalar,
@@ -378,15 +378,22 @@ impl LocationReader for Reader {
         &self,
         location: &Location,
         _commit: &RevId,
-        dir: &RepoPath,
-    ) -> impl Future<Output = Result<Vec<RepoPath>, RepoReadError>> + Send {
-        ready(Ok(self
-            .files
-            .keys()
-            .filter(|(repository, _)| *repository == location.repository)
-            .map(|(_, path)| RepoPath(path.as_bytes().to_vec()))
-            .filter(|path| path.is_inside(dir))
-            .collect()))
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Listing, RepoReadError>> + Send {
+        let held = self.files.keys();
+        let held = held.filter(|(repository, _)| *repository == location.repository);
+        let entries: Vec<Entry> = held
+            .map(|(_, path)| Entry {
+                path: RepoPath(path.as_bytes().to_vec()),
+                kind: EntryKind::File,
+            })
+            .collect();
+        // It cannot say what a repository it holds nothing of has.
+        ready(if entries.is_empty() {
+            Err(RepoReadError::Inaccessible)
+        } else {
+            Ok(Listing::of_entries(path, entries))
+        })
     }
 }
 
@@ -416,14 +423,22 @@ fn the_fake_lists_the_files_under_a_directory() {
     }
     let commit = RevId("1111111111111111111111111111111111111111".to_owned());
     let path = |text: &str| RepoPath(text.as_bytes().to_vec());
-    let listed = block_on(reader.list(&location, &commit, &path("factory/mappings")));
+    let list = |location: &Location, at: &str| block_on(reader.list(location, &commit, &path(at)));
     assert_eq!(
-        listed,
-        Ok(vec![
+        list(&location, "factory/mappings")
+            .expect("a listing")
+            .files,
+        [
             path("factory/mappings/a.yaml"),
             path("factory/mappings/b.yaml")
-        ])
+        ]
     );
+    assert_eq!(list(&location, "absent"), Ok(Listing::default()));
+    let unknown = Location {
+        repository: "octo/unknown".to_owned(),
+        ..location.clone()
+    };
+    assert_eq!(list(&unknown, "absent"), Err(RepoReadError::Inaccessible));
 }
 
 #[test]

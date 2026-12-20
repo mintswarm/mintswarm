@@ -19,6 +19,8 @@
 //! pipeline packs into the pipeline loader's input. [`LoadContextFromConfig`] and
 //! [`read_load_context`] build the loader's context from a project config or a settings
 //! directory, and [`read_ceiling`] reads the ceiling of a definitions directory for it.
+//! [`list_disk`] lists a path on disk with every entry's kind, links and nested repositories
+//! included.
 //!
 //! [`parse_stage_definition`] parses a stage definition, `stages/<stage>.md`, into its
 //! [`StageFrontmatter`] and its body, and [`stage_capabilities`] gives the agent capabilities
@@ -29,6 +31,7 @@
 
 mod activity;
 mod cla;
+mod disk;
 mod documents;
 mod github;
 mod homes;
@@ -51,6 +54,7 @@ use std::fmt;
 
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
 pub use cla::{Cla, ClaVersion, document_holds_line};
+pub use disk::{DiskError, list_disk};
 pub use documents::{
     AgentBlock, ArtefactReviewSettings, DefinitionsDocument, DesignSettings, GatesSettings,
     LandingSettings, MappingDocument, PlanSettings, RepositoryComponent, RepositoryDocument,

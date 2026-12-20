@@ -1,6 +1,6 @@
 //! The git location reader on scratch repositories: it refuses a location outside the tree of
-//! its repository before any store read, reads an in-tree path at a commit, lists the regular
-//! files under a directory, and serves the
+//! its repository before any store read, reads an in-tree path at a commit, lists a path with the
+//! kinds of its entries, and serves the
 //! project config loader, whose view of a transitional `config.yaml` is that file's config.
 
 use std::path::Path;
@@ -12,7 +12,7 @@ use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::project::{Location, ProjectRecord};
-use mintswarm_domain::vcs::{BranchName, RepoPath};
+use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
 use tempfile::TempDir;
 
 use super::super::{GitLocationReader, GitStore};
@@ -49,14 +49,16 @@ fn config_path() -> String {
 /// A scratch repository on `master` with `files` committed and the setup file for
 /// `acme/widgets` written in its work tree; its store and the commit.
 fn scratch(dir: &Path, files: &[(&str, &str)]) -> (GitStore, RevId) {
-    scratch_with_links(dir, files, &[])
+    scratch_with(dir, files, &[], &[])
 }
 
-/// [`scratch`] with `links` committed too, each a path and the target of the symbolic link there.
-fn scratch_with_links(
+/// [`scratch`] with `links` committed too, each a path and the target of the symbolic link there,
+/// and a submodule at each path of `submodules`.
+fn scratch_with(
     dir: &Path,
     files: &[(&str, &str)],
     links: &[(&str, &str)],
+    submodules: &[&str],
 ) -> (GitStore, RevId) {
     let git = |args: &[&str]| {
         let mut command = fixture_command(None);
@@ -73,6 +75,10 @@ fn scratch_with_links(
     for (path, target) in links {
         std::os::unix::fs::symlink(target, dir.join(path)).unwrap();
         git(&["add", "--", path]);
+    }
+    for path in submodules {
+        let entry = format!("160000,{},{path}", "4".repeat(40));
+        git(&["update-index", "--add", "--cacheinfo", &entry]);
     }
     git(&["commit", "-q", "-m", "base"]);
     write_setup(dir, "acme/widgets", "master");
@@ -108,14 +114,22 @@ fn list(
     location: &Location,
     commit: &RevId,
     dir: &str,
-) -> Result<Vec<RepoPath>, RepoReadError> {
+) -> Result<Listing, RepoReadError> {
     block_on(reader.list(location, commit, &RepoPath(dir.as_bytes().to_vec())))
 }
 
+/// The entry of `kind` at `path`.
+fn entry(path: &str, kind: EntryKind) -> Entry {
+    Entry {
+        path: RepoPath(path.as_bytes().to_vec()),
+        kind,
+    }
+}
+
 #[test]
-fn a_directory_lists_its_regular_files_at_the_commit() {
+fn a_path_lists_its_files_and_every_other_entry_at_the_commit() {
     let dir = TempDir::new().unwrap();
-    let (store, commit) = scratch_with_links(
+    let (store, commit) = scratch_with(
         dir.path(),
         &[
             ("permissions/implement/shell/b.yaml", "x"),
@@ -127,6 +141,7 @@ fn a_directory_lists_its_regular_files_at_the_commit() {
             ("permissions/review", "implement"),
             ("linked", "permissions"),
         ],
+        &["permissions/vendored", "submodule"],
     );
     // A file that is not committed is not at the commit.
     std::fs::write(dir.path().join("permissions/new.yaml"), "x").unwrap();
@@ -138,18 +153,38 @@ fn a_directory_lists_its_regular_files_at_the_commit() {
         path("permissions/a.yaml"),
         path("permissions/implement/shell/b.yaml"),
     ];
-    assert_eq!(list("permissions"), under);
+    let others = [
+        entry("permissions/link.yaml", EntryKind::Link),
+        entry("permissions/review", EntryKind::Link),
+        entry("permissions/vendored", EntryKind::Submodule),
+    ];
+    let listing = list("permissions");
+    assert_eq!(
+        listing.found,
+        Some(entry("permissions", EntryKind::Directory))
+    );
+    assert_eq!(listing.files, under);
+    assert_eq!(listing.refused(), others);
     let mut all = vec![path("permissions-old/c.yaml")];
     all.extend(under);
-    assert_eq!(list(""), all);
-    // A missing directory, a file, a linked directory and one reached through a link.
-    for at in [
-        "absent",
-        "permissions/a.yaml",
-        "linked",
-        "permissions/review/shell",
+    assert_eq!(list("").files, all);
+    assert_eq!(list("absent"), Listing::default());
+    // A file, a link and a submodule at the path, and each on the way to it.
+    for (at, found, kind) in [
+        ("permissions/a.yaml", "permissions/a.yaml", EntryKind::File),
+        ("linked", "linked", EntryKind::Link),
+        ("linked/shell", "linked", EntryKind::Link),
+        ("submodule", "submodule", EntryKind::Submodule),
+        ("submodule/shell", "submodule", EntryKind::Submodule),
+        (
+            "permissions/review/shell",
+            "permissions/review",
+            EntryKind::Link,
+        ),
     ] {
-        assert!(list(at).is_empty(), "{at}");
+        let listing = list(at);
+        assert_eq!(listing.refused(), [entry(found, kind)], "{at}");
+        assert!(listing.files.is_empty(), "{at}");
     }
 }
 

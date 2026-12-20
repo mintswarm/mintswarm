@@ -47,7 +47,7 @@ use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
 use mintswarm_domain::permissions::Ceiling;
 use mintswarm_domain::project::{AppRole, CodeRepository, Location, ProjectRecord, Tracker};
 use mintswarm_domain::role::roles;
-use mintswarm_domain::vcs::RepoPath;
+use mintswarm_domain::vcs::{Listing, RepoPath};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
@@ -66,8 +66,7 @@ use crate::schema::{
 };
 use crate::{Error, Formatter, IntakeTrust, Path, RepoConfig, RoleActionTable, parse_yaml};
 
-/// Reads a file, or lists the files under a directory, at a commit of a location, without a
-/// clone.
+/// Reads a file, or lists what is at a path, at a commit of a location, without a clone.
 pub trait LocationReader: Send + Sync {
     /// The bytes of the file at `path`, a path from the repository's root, in commit `commit` of
     /// `location`'s repository; `None` when there is no file there.
@@ -78,25 +77,26 @@ pub trait LocationReader: Send + Sync {
         path: &RepoPath,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send;
 
-    /// The regular files under the directory `dir`, at any depth, in commit `commit` of
-    /// `location`'s repository: sorted, each as a path from the repository's root, which
-    /// [`read`](LocationReader::read) takes. `dir` is a path from the repository's root too, and
-    /// an empty one is the whole commit.
+    /// What is at `path` in commit `commit` of `location`'s repository, and every file and other
+    /// entry below it, as [`Listing`] describes it. `path` and the listed paths start at the
+    /// repository's root, as [`read`](LocationReader::read) takes them, and an empty `path` is the
+    /// whole commit.
     ///
-    /// Symbolic links and submodules are left out, and a `dir` that is missing, or is a file,
-    /// lists nothing. On GitHub and git, a `dir` that is a symbolic link, or is reached through
-    /// one, lists nothing either; the working tree reader refuses it. The working tree reader also
-    /// leaves out nested repositories: every file under a directory below `dir` that holds a
-    /// `.git` entry, files the outer repository tracks included.
+    /// Nothing is left out in silence: a symbolic link, a submodule and, on disk, a nested
+    /// repository, an empty directory and a special file are in the listing with their kinds. A
+    /// listing that found nothing means one thing only: the reader serves this path, and nothing is
+    /// there.
     ///
-    /// An empty or short answer therefore does not prove that the repository has no other files
-    /// under `dir`.
+    /// # Errors
+    ///
+    /// Why the listing failed. A path, commit or location the reader does not serve is one, never
+    /// an empty listing.
     fn list(
         &self,
         location: &Location,
         commit: &RevId,
-        dir: &RepoPath,
-    ) -> impl Future<Output = Result<Vec<RepoPath>, RepoReadError>> + Send;
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Listing, RepoReadError>> + Send;
 }
 
 /// The commits a load reads each location at.

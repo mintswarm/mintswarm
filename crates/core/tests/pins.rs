@@ -24,9 +24,9 @@ use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
 use mintswarm_domain::pipeline::load::{DocumentSet, LoadContext, LoadInput, compile};
-use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::project::{Location, ProjectRecord};
 use mintswarm_domain::queue::RetryClass;
-use mintswarm_domain::vcs::{BranchName, RepoPath};
+use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
 use serde_json::{Value, json};
 
 const BASE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -415,18 +415,55 @@ async fn the_hosted_reader_lists_the_files_under_a_directory() {
     }
     let reads = HostedLocations::new(&host);
     let commit = RevId(SETTINGS_HEAD.to_owned());
+    let entry = |text: &str, kind| Entry {
+        path: repo_path(text),
+        kind,
+    };
+    for (path, kind) in [
+        ("permissions/link.yaml", EntryKind::Link),
+        ("permissions/vendored", EntryKind::Submodule),
+        ("linked", EntryKind::Link),
+    ] {
+        host.put_entry("o/a", SETTINGS_HEAD, path, kind);
+    }
     let list = async |dir: RepoPath| reads.list(project.settings(), &commit, &dir).await;
     assert_eq!(
         list(repo_path("permissions")).await,
-        Ok(vec![
-            repo_path("permissions/a.yaml"),
-            repo_path("permissions/implement/shell/b.yaml")
-        ])
+        Ok(Listing {
+            found: Some(entry("permissions", EntryKind::Directory)),
+            files: vec![
+                repo_path("permissions/a.yaml"),
+                repo_path("permissions/implement/shell/b.yaml")
+            ],
+            others: vec![
+                entry("permissions/link.yaml", EntryKind::Link),
+                entry("permissions/vendored", EntryKind::Submodule)
+            ],
+        })
     );
-    let root = list(repo_path("")).await.expect("the root lists");
+    let root = list(repo_path("")).await.expect("the root lists").files;
     assert!(root.contains(&repo_path("settings.yaml")), "{root:?}");
     assert!(root.contains(&repo_path("permissions/a.yaml")), "{root:?}");
-    assert_eq!(list(repo_path("absent")).await, Ok(Vec::new()));
+    assert_eq!(list(repo_path("absent")).await, Ok(Listing::default()));
+    for linked in ["linked", "linked/below"] {
+        let listing = list(repo_path(linked)).await.expect("the link lists");
+        assert_eq!(listing.refused(), [entry("linked", EntryKind::Link)]);
+    }
+    // A commit, and a repository, the host holds nothing of.
+    let unknown = RevId(FACTORY_HEAD.replace('f', "e"));
+    let absent = repo_path("absent");
+    assert_eq!(
+        reads.list(project.settings(), &unknown, &absent).await,
+        Err(RepoReadError::Inaccessible)
+    );
+    let elsewhere = Location {
+        repository: "o/unknown".to_owned(),
+        ..project.settings().clone()
+    };
+    assert_eq!(
+        reads.list(&elsewhere, &commit, &absent).await,
+        Err(RepoReadError::Inaccessible)
+    );
     assert_eq!(
         list(RepoPath(b"\xff".to_vec())).await,
         Err(RepoReadError::InvalidPath)
@@ -435,7 +472,7 @@ async fn the_hosted_reader_lists_the_files_under_a_directory() {
 }
 
 #[tokio::test]
-async fn the_pinned_reader_lists_the_settings_rows_under_a_directory() {
+async fn the_pinned_reader_lists_only_the_paths_of_settings_rows() {
     let row =
         |location, document: &str, path: &str, commit: &str, sha256: Option<&str>| ConfigRow {
             location,
@@ -495,18 +532,53 @@ async fn the_pinned_reader_lists_the_settings_rows_under_a_directory() {
     let reads = PinnedLocations::new(&rows, &blobs);
     let project = one_repo();
     let commit = RevId(SETTINGS_HEAD.to_owned());
-    let list = async |dir: &str| {
+    let list = async |path: &str| {
         reads
-            .list(project.settings(), &commit, &repo_path(dir))
+            .list(project.settings(), &commit, &repo_path(path))
             .await
-            .expect("the rows list")
     };
+    // A row with a sha256 is a file, and one without is known to be absent.
+    for path in ["f/config.yaml", "f/mappings/x.yaml", "f2/b.yaml"] {
+        let found = Entry {
+            path: repo_path(path),
+            kind: EntryKind::File,
+        };
+        let listing = Listing {
+            found: Some(found),
+            ..Listing::default()
+        };
+        assert_eq!(list(path).await, Ok(listing), "{path}");
+    }
     assert_eq!(
-        list("f").await,
-        [repo_path("f/config.yaml"), repo_path("f/mappings/x.yaml")]
+        list("f/repository-settings/a.yaml").await,
+        Ok(Listing::default())
     );
-    assert_eq!(list("").await.len(), 3);
-    assert!(list("absent").await.is_empty());
+    // The rows cannot say what a directory holds, nor what a path without a settings row is: the
+    // ceiling, whose present row is a definitions row, the permission tree, and a row at another
+    // commit.
+    for path in [
+        "",
+        "f",
+        "f/mappings",
+        "f/ceiling.yaml",
+        "f/permissions",
+        "absent",
+        "f/mappings/old.yaml",
+    ] {
+        assert_eq!(
+            list(path).await,
+            Err(RepoReadError::OutOfRepository),
+            "{path}"
+        );
+    }
+    // Nor does a reader without any settings row take the permission tree as empty.
+    let reads = PinnedLocations::new(&[], &blobs);
+    assert_eq!(
+        reads
+            .list(project.settings(), &commit, &repo_path("permissions"))
+            .await,
+        Err(RepoReadError::OutOfRepository)
+    );
 }
 
 #[tokio::test]
