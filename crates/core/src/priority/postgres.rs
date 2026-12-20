@@ -1,6 +1,9 @@
 //! [`PgPriority`]: a project's priority columns in Postgres, read without a lock for a pass's
 //! due set, and recomputed and written in one locked transaction of the job queue.
 
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
+
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
