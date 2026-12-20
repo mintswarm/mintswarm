@@ -71,7 +71,9 @@
 //! whitespace trimmed. The one exception is the repeat after a lifted loop bound (step 4), posted
 //! again with the same line. For people, each reason is
 //! listed as its [`Reason::summary`]; a missing required CI check's summary is followed by the
-//! missing names, `a required CI check is missing: <name>, <name>`. Each posted refusal is
+//! missing names, `a required CI check is missing: <name>, <name>`, and the summary of
+//! [`Reason::IssueUntrusted`] by what makes the issue pass: a trusted actor sets its trusted
+//! label, and a label that is already there is removed and set again. Each posted refusal is
 //! reported as the [`Report::refusal`] ([`Refusal`]), with the posted comment's id, and a skipped
 //! one is not, so a caller that streams refusals streams each post once.
 //!
@@ -398,8 +400,9 @@ fn line_of(reasons: &[Reason], missing_ci: &[String]) -> RefusalLine {
     }
 }
 
-/// `reasons` as a refusal lists them: each one's [`Reason::summary`], with the names
-/// `missing_ci` after that of [`Reason::NoRequiredCiCheck`].
+/// The fixed texts of `reasons`, which [`posted_texts`] adds to and a refusal without a stable line
+/// is compared with: each one's [`Reason::summary`], with the names `missing_ci` after that of
+/// [`Reason::NoRequiredCiCheck`].
 fn texts_of(reasons: &[Reason], missing_ci: &[String]) -> Vec<String> {
     reasons
         .iter()
