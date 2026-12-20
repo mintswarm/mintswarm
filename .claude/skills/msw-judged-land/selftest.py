@@ -2008,15 +2008,19 @@ msw_stub_filter() {
     printf '%s\n' "${2:-}"
 }
 # msw_stub_answer NAME ARGS...: as `gh api ARGS`, the script's own --jq filter over the JSON values of
-# $MSW_STUB/NAME, one page at a time. With $MSW_STUB/NAME.status, or a 404 without either file, the body
-# on stdout, the status line on stderr and exit 1; the status `none` is a failure with no output.
+# $MSW_STUB/NAME, one page a line and one page at a time, the first alone without --paginate. With
+# $MSW_STUB/NAME.status, or a 404 without either file, the body on stdout, the status line on stderr and
+# exit 1; the status `none` is a failure with no output.
 msw_stub_answer() {
     local file="$MSW_STUB/$1" status=404
     shift
     if [ -f "$file.status" ]; then
         status="$(cat "$file.status")"
     elif [ -f "$file" ]; then
-        jq -rc "$(msw_stub_filter "$@")" "$file"
+        case " $* " in
+        *" --paginate "*) jq -rc "$(msw_stub_filter "$@")" "$file" ;;
+        *) head -1 "$file" | jq -rc "$(msw_stub_filter "$@")" ;;
+        esac
         return
     fi
     [ "$status" != none ] || return 1
