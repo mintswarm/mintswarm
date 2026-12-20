@@ -48,6 +48,7 @@ use mintswarm_domain::item_dag::{
     Edge, EdgeKind, ItemKey, ItemProvenance, ItemRow, ItemState, Observed, ObservedIssue, RowWrite,
     Surface, TrackerFields, diff, reconcile_key,
 };
+use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{Dependency, Direction, Issue, IssueType, Kinds, Login};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::test_fixtures::responder::Responder;
@@ -138,7 +139,7 @@ fn admission_settings() -> AdmissionSettings {
 
 /// `YYYY-MM-DDTHH:MM:SSZ` as a time.
 fn at(text: &str) -> SystemTime {
-    let seconds = mintswarm_domain::time::parse_utc_seconds(text).expect("a UTC time");
+    let seconds = parse_utc_seconds(text).expect("a UTC time");
     SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
 }
 
@@ -1067,6 +1068,8 @@ async fn a_failed_blockers_query_over_more_than_ten_issues_plans_none_of_them() 
         assert_eq!(lines[0]["outcome"], "step_failed");
         assert_eq!(lines[0]["step"], "blockers query");
         assert!(lines[0]["detail"].is_string());
+        let at = lines[0]["at"].as_str().and_then(parse_utc_seconds);
+        assert!(at.is_some(), "{lines:?}");
     }
     // The evaluations are on the queue, so the time they were taken from moves.
     assert_eq!(world.listed_at().await.as_deref(), Some(SECOND));

@@ -210,6 +210,18 @@ pub fn binary(args: &[&str], vars: &[(&str, &OsString)]) -> std::process::Output
         .expect("cannot run mintswarm-server")
 }
 
+/// Splits `stderr` into the warnings of the process's log, as JSON, and every other line.
+pub fn split_warnings(stderr: &str) -> (Vec<serde_json::Value>, Vec<&str>) {
+    let (mut warnings, mut rest) = (Vec::new(), Vec::new());
+    for line in stderr.lines() {
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(json) if json["level"] == "WARN" => warnings.push(json),
+            _ => rest.push(line),
+        }
+    }
+    (warnings, rest)
+}
+
 /// Text with PEM armour lines and every line break removed.
 pub fn pem_body(pem: &[u8]) -> String {
     String::from_utf8_lossy(pem)

@@ -111,7 +111,8 @@ pub const TRIGGERED_PRIORITY: i32 = 0;
 pub const SWEEP_PRIORITY: i32 = -1;
 
 /// Where each evaluation's JSON line goes, state-sync's and approvals' alike, told apart by the
-/// line's `evaluator`; by default a `tracing` event of target `state_sync`.
+/// line's `evaluator`; by default a `tracing` event of target `state_sync` at info, which the
+/// server's log does not keep, so `serve` always sets its own with [`Evaluator::with_sink`].
 pub type Sink = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The payload key of the sweep cause.
@@ -991,7 +992,8 @@ where
     B: BlobStore,
 {
     /// The evaluators of `settings.repository` with `tracker` and `blobs`, writing each line as
-    /// a `tracing` event, with approvals off.
+    /// a `tracing` event at info, with approvals off. The server's log does not keep that level,
+    /// so `serve` always sets its own sink with [`with_sink`](Self::with_sink).
     ///
     /// `settings.peer_logins` must not repeat `settings.bot`.
     pub fn new(tracker: Arc<T>, blobs: Arc<B>, settings: Settings) -> Self {
