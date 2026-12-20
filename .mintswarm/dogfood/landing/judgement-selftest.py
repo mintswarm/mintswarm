@@ -1082,8 +1082,8 @@ GATE_PHRASES = (
     "each declared path that is `.mintswarm/config.yaml` or that a `pipeline.gates.run` command names.",
     "The declared paths are the footprint's `files`, its `new_files` and the manifests of its `new_dependencies`; "
     "paths are compared without regard to case.",
-    "The subject is the declared path, as the footprint spells it. One verdict serves a file that is also a "
-    "protected path.",
+    "The subject is the declared path, as the footprint spells it.",
+    "One verdict serves a file that is also a protected path.",
     "A file that the Steps change, and that is `.mintswarm/config.yaml` or that a `pipeline.gates.run` command names, "
     "needs a verdict even when the footprint does not declare it; its subject is the path as the Steps write it.",
     "- **The subject of an entry:** strip spaces, backticks and quotes from both ends of the entry. The subject is "
