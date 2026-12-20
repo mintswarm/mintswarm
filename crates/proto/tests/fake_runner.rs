@@ -10,7 +10,7 @@
 use std::net::Ipv4Addr;
 use std::time::{Duration, SystemTime};
 
-use mintswarm_proto::check::Rule;
+use mintswarm_proto::check::{Receive as _, ReceiveError, Rule};
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::fakes::driver::{WAIT_TIMEOUT, advance_time};
 use mintswarm_proto::fakes::plane::{
@@ -21,15 +21,18 @@ use mintswarm_proto::fakes::runner::{
     AttemptStatus, FakeRunner, LogEntry, PROTOCOL_MINOR, RunnerError, RunnerKey, ScenarioClock,
     StopMode, UploadPause,
 };
+use mintswarm_proto::fakes::scenarios::WorkStep;
 use mintswarm_proto::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
 use mintswarm_proto::runner::v1::{
-    ArtefactKind, Assignment, AttemptOutcomeKind, AttemptStartFailedReason, AuthenticateRequest,
-    AuthenticateResponse, ClaimResult, CommitParameters, ConnectRequest, ConnectResponse,
-    Directive, GateCommand, GatesParameters, GetBlobRequest, GetBlobResponse, HeartbeatAck,
-    HelloAccepted, HelloAck, Lease, MemoryStoreLocation, PlaneAttemptState, ProjectRepository,
-    PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse, SessionLimits,
-    SessionTimings, StageJob, StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, assignment,
-    claim_result, connect_request, connect_response, directive, hello_ack, runner_event, step_job,
+    ArtefactKind, Assignment, AttemptOutcome, AttemptOutcomeKind, AttemptStartFailedReason,
+    AuthenticateRequest, AuthenticateResponse, ClaimResult, CommitParameters, ConnectRequest,
+    ConnectResponse, CredentialRequest, CredentialTarget, Directive, GateCommand, GateResult,
+    GatesParameters, GetBlobRequest, GetBlobResponse, HeartbeatAck, HelloAccepted, HelloAck, Lease,
+    MemoryStoreLocation, PlaneAttemptState, ProjectRepository, PushBinding, PutBlobRequest,
+    PutBlobResponse, RegisterRequest, RegisterResponse, SessionLimits, SessionTimings, StageJob,
+    StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, assignment, claim_result,
+    connect_request, connect_response, credential_request, credential_target, directive, hello_ack,
+    progress, runner_event, step_job,
 };
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -566,6 +569,169 @@ async fn automatic_claims_follow_no_work_and_free_workers() {
     .await;
     runner.heartbeat().await.unwrap();
     assert_eq!(claims_sent(&runner), 4, "a claim is already open");
+}
+
+/// The stored attempt outcome, when the event is one.
+fn outcome(stored: &StoredEvent) -> Option<&AttemptOutcome> {
+    match &stored.event.body {
+        Some(runner_event::Body::Outcome(outcome)) => Some(outcome),
+        _ => None,
+    }
+}
+
+/// Waits for the attempt's outcome, its last event, and returns it.
+async fn ended(plane: &RunningFakePlane, runner_id: &str, attempt_id: &str) -> StoredEvent {
+    let last = || {
+        attempt_events(plane, runner_id, attempt_id)
+            .pop()
+            .filter(|stored| outcome(stored).is_some())
+    };
+    eventually("the attempt's outcome", || last().is_some()).await;
+    last().unwrap()
+}
+
+/// The stored progress, when the event is any.
+fn gate(stored: &StoredEvent) -> Option<&progress::Event> {
+    match &stored.event.body {
+        Some(runner_event::Body::Progress(progress)) => progress.event.as_ref(),
+        _ => None,
+    }
+}
+
+/// Passes `commit` through the receive checks' commit-id rule, as the commit
+/// of a push binding.
+fn commit_rule(commit: &str) -> Result<(), ReceiveError> {
+    let push = PushBinding {
+        branch: "job".to_owned(),
+        commit: commit.to_owned(),
+        expected_remote_head: None,
+        changes_bundle_sha256: "ab".repeat(32),
+    };
+    let request = CredentialRequest {
+        request_id: "request-1".to_owned(),
+        target: Some(CredentialTarget {
+            place: Some(credential_target::Place::RepoKey("app".to_owned())),
+        }),
+        fence: None,
+        binding: Some(credential_request::Binding::Push(push)),
+    };
+    ConnectRequest {
+        body: Some(connect_request::Body::CredentialRequest(request)),
+    }
+    .receive()
+    .map(drop)
+}
+
+#[tokio::test]
+async fn a_cancel_during_a_commit_ends_cancelled_with_the_head_it_reached() {
+    let (plane, runner, runner_id) = claiming(1).await;
+    plane.assign_work(&runner_id, "job-1", "attempt-1", 1, commit_job());
+    eventually("the commit to run", || {
+        runner
+            .attempt("attempt-1")
+            .is_some_and(|attempt| attempt.step == Some(WorkStep::Commit))
+    })
+    .await;
+    let head = runner.attempt("attempt-1").unwrap().head.unwrap();
+
+    cancel(&plane, &runner_id, "attempt-1", 1);
+    let stored = ended(&plane, &runner_id, "attempt-1").await;
+
+    let cancelled = outcome(&stored).unwrap();
+    assert_eq!(cancelled.kind(), AttemptOutcomeKind::Cancelled);
+    assert_eq!(cancelled.head.as_ref(), Some(&head));
+    assert!(!stored.fenced);
+    commit_rule(&head).unwrap();
+    assert_eq!(
+        commit_rule(&head[1..]).unwrap_err().rule,
+        Rule::MalformedCommit
+    );
+    assert_eq!(runner.attempt("attempt-1").unwrap().step, None);
+}
+
+#[tokio::test]
+async fn a_lease_revoked_during_gates_ends_the_attempt_lost() {
+    let (plane, runner, runner_id) = claiming(1).await;
+    plane.assign_work(&runner_id, "job-1", "attempt-1", 3, gates_job());
+    eventually("the gates to start", || {
+        attempt_events(&plane, &runner_id, "attempt-1").len() == 2
+    })
+    .await;
+
+    assert!(plane.revoke_lease("attempt-1"));
+    runner.heartbeat().await.unwrap();
+    ended(&plane, &runner_id, "attempt-1").await;
+
+    let events = attempt_events(&plane, &runner_id, "attempt-1");
+    let [start, gates, lost] = events.as_slice() else {
+        panic!("not a start, a gate start and an outcome: {events:?}");
+    };
+    assert!(is_started(start));
+    assert!(matches!(gate(gates), Some(progress::Event::GateStarted(_))));
+    assert_eq!(outcome(lost).unwrap().kind(), AttemptOutcomeKind::Lost);
+    assert!(events.iter().all(|stored| stored.event.lease_epoch == 3));
+    // The plane no longer holds the lease when the outcome arrives.
+    assert_eq!((gates.fenced, lost.fenced), (false, true));
+}
+
+#[tokio::test]
+async fn a_released_step_ends_its_step_job_and_leaves_a_stage_job_running() {
+    let (plane, runner, runner_id) = claiming(3).await;
+    plane.assign_work(&runner_id, "job-1", "commit", 1, commit_job());
+    plane.assign_work(&runner_id, "job-2", "gates", 1, gates_job());
+    plane.assign(&runner_id, "job-3", "stage", 1);
+    for attempt_id in ["commit", "gates", "stage"] {
+        started(&plane, &runner_id, attempt_id).await;
+    }
+    let passed = |stored: &StoredEvent| {
+        matches!(gate(stored), Some(progress::Event::GateFinished(finished))
+            if finished.result() == GateResult::Passed)
+    };
+
+    let head = runner.attempt("commit").unwrap().head;
+    assert!(head.is_some());
+    for (attempt_id, head) in [("commit", head), ("gates", None)] {
+        runner.release_step(attempt_id).unwrap();
+        let stored = ended(&plane, &runner_id, attempt_id).await;
+        let outcome = outcome(&stored).unwrap();
+        assert_eq!(outcome.kind(), AttemptOutcomeKind::Succeeded);
+        assert_eq!(outcome.head, head);
+        assert_eq!(
+            runner.attempt(attempt_id).unwrap().status,
+            AttemptStatus::Succeeded
+        );
+        assert!(matches!(
+            runner.release_step(attempt_id),
+            Err(RunnerError::UnknownAttempt(_))
+        ));
+    }
+    let gates = attempt_events(&plane, &runner_id, "gates");
+    assert!(passed(&gates[gates.len() - 2]), "{gates:?}");
+
+    let mut heads = Vec::new();
+    for step in [WorkStep::Commit, WorkStep::Commit, WorkStep::Gates] {
+        runner.start_step("stage", step).unwrap();
+        assert!(matches!(
+            runner.start_step("stage", step),
+            Err(RunnerError::WrongStep(_))
+        ));
+        runner.release_step("stage").unwrap();
+        assert!(matches!(
+            runner.release_step("stage"),
+            Err(RunnerError::WrongStep(_))
+        ));
+        heads.push(runner.attempt("stage").unwrap().head.unwrap());
+    }
+    assert_ne!(heads[0], heads[1], "each commit reaches a new head");
+    assert_eq!(heads[1], heads[2], "gates commit nothing");
+    runner.heartbeat().await.unwrap();
+    assert_eq!(
+        runner.attempt("stage").unwrap().status,
+        AttemptStatus::Running
+    );
+    let stage = attempt_events(&plane, &runner_id, "stage");
+    assert_eq!(stage.len(), 3, "a start and the gates' progress: {stage:?}");
+    assert!(passed(&stage[2]));
 }
 
 /// A plane that answers from a script: `Register` with `register`, and on

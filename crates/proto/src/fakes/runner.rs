@@ -300,8 +300,11 @@ pub enum RunnerError {
     NotConnected,
     /// The stream ended before the awaited answer.
     StreamEnded,
-    /// The runner holds no attempt with this id.
+    /// The runner holds no attempt with this id, or the call needs a running
+    /// one.
     UnknownAttempt(String),
+    /// The current step of the attempt with this id does not allow the call.
+    WrongStep(String),
     /// The plane did not answer within [`ANSWER_TIMEOUT`].
     Timeout(&'static str),
     /// The plane answered something the protocol does not allow there.
@@ -325,6 +328,9 @@ impl fmt::Display for RunnerError {
             Self::NotConnected => f.write_str("the runner has no open stream"),
             Self::StreamEnded => f.write_str("the stream ended before the answer"),
             Self::UnknownAttempt(id) => write!(f, "the runner holds no attempt {id}"),
+            Self::WrongStep(id) => {
+                write!(f, "the step of attempt {id} does not allow the call")
+            }
             Self::Timeout(what) => write!(f, "no {what} within {ANSWER_TIMEOUT:?}"),
             Self::Protocol(detail) => write!(f, "protocol violation: {detail}"),
         }
@@ -620,25 +626,29 @@ impl Inner {
         }
     }
 
-    /// Stops the attempt's work and appends its outcome.
-    fn abort(&mut self, attempt_id: &str, kind: AttemptOutcomeKind, at: SystemTime) {
+    /// Ends the running attempt's work and appends its outcome, with the head
+    /// it reached, then claims again if due.
+    fn end(&mut self, attempt_id: &str, kind: AttemptOutcomeKind, at: SystemTime) {
         let Some(attempt) = self.attempts.get_mut(attempt_id) else {
             return;
         };
         if attempt.status != AttemptStatus::Running {
             return;
         }
-        attempt.status = AttemptStatus::Aborted(kind);
-        let (job_id, lease_epoch) = (attempt.job_id.clone(), attempt.lease_epoch);
+        attempt.status = match kind {
+            AttemptOutcomeKind::Succeeded => AttemptStatus::Succeeded,
+            kind => AttemptStatus::Aborted(kind),
+        };
+        attempt.step = None;
         let event = fenced_event(
-            &job_id,
+            &attempt.job_id,
             attempt_id,
-            lease_epoch,
+            attempt.lease_epoch,
             at,
             runner_event::Body::Outcome(AttemptOutcome {
                 kind: kind.into(),
                 reason: String::new(),
-                head: None,
+                head: attempt.head.clone(),
             }),
         );
         self.append(event);
@@ -660,7 +670,7 @@ impl Inner {
             .map(|(id, _)| id.clone())
             .collect();
         for id in stale {
-            self.abort(&id, AttemptOutcomeKind::Lost, at);
+            self.end(&id, AttemptOutcomeKind::Lost, at);
         }
     }
 
@@ -696,7 +706,7 @@ impl Inner {
             }),
         ));
         if let Some(attempt_id) = cancelled {
-            self.abort(&attempt_id, AttemptOutcomeKind::Cancelled, at);
+            self.end(&attempt_id, AttemptOutcomeKind::Cancelled, at);
         }
         self.log.push(LogEntry::ReceiptSent(self.moment(&id, at)));
     }
@@ -819,7 +829,7 @@ impl Shared {
                             .get(&lease.attempt_id)
                             .is_some_and(|attempt| attempt.lease_epoch == lease.lease_epoch)
                     {
-                        inner.abort(&lease.attempt_id, AttemptOutcomeKind::Lost, now);
+                        inner.end(&lease.attempt_id, AttemptOutcomeKind::Lost, now);
                     }
                 }
                 inner.heartbeat_acks += 1;
