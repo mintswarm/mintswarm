@@ -8,7 +8,7 @@ use super::footprint::Footprint;
 use super::rule;
 use crate::glob::matching;
 use crate::json;
-use crate::py::{flat, lower};
+use crate::py::flat;
 
 /// The component whose paths `tests-none` allows.
 const DOCS: &str = "docs";
@@ -178,116 +178,10 @@ fn screen_reasons(footprint: &Footprint, screen: Option<&str>) -> Vec<String> {
     reasons
 }
 
-/// The rules from `require-human-paths` to `overridden-assumptions`, in order, as `evaluate`
-/// gives them; `config` is the path of the config's source document, which holds the gate
-/// definitions, and `screen` is the screen record's text, or `None` when none is given.
-pub fn evaluate(
-    footprint: &Footprint,
-    components: &[String],
-    view: &View,
-    config: &str,
-    screen: Option<&str>,
-) -> Vec<RuleResult> {
-    let declared = footprint.declared();
-    let no_paths: Vec<String> = Vec::new();
-    let paths_of = |name: &str| view.paths.get(name).unwrap_or(&no_paths);
+/// The rules from `dependency-screen` to `overridden-assumptions`, in order, as `evaluate` gives
+/// them; `screen` is the screen record's text, or `None` when none is given.
+pub fn evaluate(footprint: &Footprint, view: &View, screen: Option<&str>) -> Vec<RuleResult> {
     let mut results = Vec::new();
-
-    let mut reasons = Vec::new();
-    for path in &declared {
-        for glob in matching(&view.rh_paths, path, true) {
-            reasons.push(format!("{path} matches require_human.paths {glob}"));
-        }
-    }
-    results.push(rule("require-human-paths", reasons));
-
-    let mut reasons = Vec::new();
-    for component in components {
-        if view.rh_components.contains(component) {
-            reasons.push(format!(
-                "the issue's component {component} is in require_human.components"
-            ));
-        }
-    }
-    for path in &declared {
-        for name in &view.rh_components {
-            for glob in matching(paths_of(name), path, true) {
-                reasons.push(format!(
-                    "{path} is in component {name} ({glob}), which requires a human"
-                ));
-            }
-        }
-    }
-    results.push(rule("require-human-components", reasons));
-
-    let in_shared = |path: &str| !matching(&view.shared, path, false).is_empty();
-    let outside = match components {
-        [one] => format!("component {one}"),
-        _ => format!("components {}", components.join(", ")),
-    };
-    let reasons = declared
-        .iter()
-        .filter(|path| {
-            components
-                .iter()
-                .all(|c| matching(paths_of(c), path, false).is_empty())
-                && !in_shared(path)
-        })
-        .map(|path| format!("{path} is outside {outside} and shared"))
-        .collect();
-    results.push(rule("component-scope", reasons));
-
-    let reasons = declared
-        .iter()
-        .filter(|path| {
-            !in_shared(path)
-                && !view
-                    .paths
-                    .values()
-                    .any(|globs| !matching(globs, path, false).is_empty())
-        })
-        .map(|path| format!("{path} is in no component and not in shared"))
-        .collect();
-    results.push(rule("no-component", reasons));
-
-    let split = footprint
-        .files
-        .iter()
-        .any(|path| !matching(&view.non_production, path, false).is_empty());
-    // The limit counts production_lines; the reason names them so when they differ from
-    // estimated_lines or a declared path is non-production.
-    let lines = u64::from(footprint.production_lines);
-    let lines_label = if split || lines < u64::from(footprint.estimated_lines) {
-        "production_lines"
-    } else {
-        "lines"
-    };
-    for (name, key, label, value) in [
-        (
-            "limit-files",
-            "files",
-            "files",
-            footprint.files.len() as u64,
-        ),
-        ("limit-lines", "lines", lines_label, lines),
-        (
-            "limit-new-files",
-            "new_files",
-            "new_files",
-            footprint.new_files.len() as u64,
-        ),
-    ] {
-        let (limit, source) = view.limit(key);
-        let source = source.map_or_else(String::new, |s| format!(" ({s})"));
-        let reasons = if value > limit {
-            vec![format!(
-                "{label} is {value}, over the limit of {limit}{source}"
-            )]
-        } else {
-            Vec::new()
-        };
-        results.push(rule(name, reasons));
-    }
 
     results.push(rule("dependency-screen", screen_reasons(footprint, screen)));
 
@@ -298,31 +192,10 @@ pub fn evaluate(
         .collect();
     results.push(rule("external-steps", reasons));
 
-    let mut reasons: Vec<String> = footprint
-        .gate_changes
-        .iter()
-        .map(|change| format!("declared gate change: {change}"))
-        .collect();
-    let config = lower(config);
-    for path in &declared {
-        let lowered = lower(path);
-        if lowered == config {
-            reasons.push(format!(
-                "{path} holds the gate definitions (pipeline.gates.run)"
-            ));
-        }
-        for (name, word) in &view.gate_words {
-            if lowered == lower(word) {
-                reasons.push(format!("{path} is named by gate {name}"));
-            }
-        }
-    }
-    results.push(rule("gate-changes", reasons));
-
     let mut reasons = Vec::new();
     if view.tests.as_deref() == Some("none") {
-        let docs = paths_of(DOCS);
-        for path in &declared {
+        let docs = view.paths.get(DOCS).map_or(&[][..], Vec::as_slice);
+        for path in footprint.declared() {
             if matching(docs, path, false).is_empty() {
                 reasons.push(format!(
                     "pipeline.gates.tests is none and {path} is outside component {DOCS}"

@@ -210,7 +210,7 @@ pub enum Reason {
     RecordHead,
     /// A judged landing's floor layer is not usable, left rules not evaluated, or has no rules.
     FloorFailed,
-    /// A landing floor rule the judged landing policy does not waive hit.
+    /// A landing floor rule hit.
     FloorHit,
     /// The landing judgement holds a hard trigger the judged landing policy does not waive.
     HardTrigger,

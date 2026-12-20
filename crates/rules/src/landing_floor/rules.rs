@@ -1,5 +1,5 @@
-//! The rules that read the diff against the footprint, the line-limit evidence, and the rules
-//! that read the facts: `footprint_rules` and `facts_rules` in
+//! The rule that reads the diff, the line-limit evidence against the footprint, and the rules that
+//! read the facts: `footprint_rules` and `facts_rules` in
 //! `.mintswarm/dogfood/landing/floor.py`.
 
 use std::collections::BTreeSet;
@@ -229,31 +229,13 @@ fn evidence(
     evidence
 }
 
-/// The rules that read the diff against a usable `footprint`, in order, and the evidence.
+/// The `size` rule over the diff, and the evidence against a usable `footprint`.
 pub fn diff(
     footprint: &Footprint,
     bundle: &Bundle,
     factor: &Factor,
     view: &View,
-) -> (Vec<RuleResult>, Vec<String>) {
-    let declared = footprint.declared();
-    let undeclared = bundle
-        .diff
-        .iter()
-        .filter(|entry| !declared.contains(&entry.path.as_str()))
-        .map(|entry| {
-            format!(
-                "{} is changed but is neither in files nor a new dependency's manifest",
-                entry.path
-            )
-        })
-        .collect();
-    let undeclared_new = bundle
-        .added
-        .iter()
-        .filter(|path| !footprint.new_files.contains(path))
-        .map(|path| format!("{path} is added but is not in new_files"))
-        .collect();
+) -> (RuleResult, Vec<String>) {
     let unmeasurable = unmeasurable(bundle);
     let evidence = evidence(footprint, bundle, &unmeasurable, *factor, view);
     let size = bundle
@@ -275,14 +257,7 @@ pub fn diff(
             }
         })
         .collect();
-    (
-        vec![
-            rule("undeclared-files", undeclared),
-            rule("undeclared-new-files", undeclared_new),
-            rule("size", size),
-        ],
-        evidence,
-    )
+    (rule("size", size), evidence)
 }
 
 /// Whether the base has a `.github/workflows` entry, names compared case-insensitively.

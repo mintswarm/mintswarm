@@ -29,7 +29,7 @@ const FLOOR_KEYS: [&str; 13] = [
     "not_evaluated",
 ];
 const FLOOR_TOOL: &str = "mintswarm-plan-floor";
-const FLOOR_VERSION: i64 = 4;
+const FLOOR_VERSION: i64 = 5;
 
 /// What the verdict is held to: the digests of the plan and the documents the decision was given,
 /// the base commit, the components and the mode at the base.

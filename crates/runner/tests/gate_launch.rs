@@ -46,7 +46,6 @@ pipeline:
   plan:
     approval:
       mode: human
-      limits: { files: 10, lines: 500, new_files: 3 }
   plan-review: { max_rounds: 3 }
   design-review: { max_rounds: 3 }
   decomposition-review: { max_rounds: 3 }

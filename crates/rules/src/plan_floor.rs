@@ -9,7 +9,7 @@
 //!
 //! - [`footprint`]: the footprint, read from the plan's frontmatter, and the `footprint` rule's
 //!   two reasons;
-//! - [`config`]: the floor's view of the config at the base, with the gate words;
+//! - [`config`]: the floor's view of the config at the base;
 //! - [`rules`]: the rules that read the footprint, with the dependency screen;
 //! - [`documents`]: the three document rules.
 
@@ -28,21 +28,13 @@ use crate::json::{self, Style};
 
 /// The rules that read the footprint, not evaluated after a `footprint` hit: `floor.py`'s
 /// `FOOTPRINT_RULES`.
-pub const FOOTPRINT_RULES: std::ops::Range<usize> = 1..13;
+pub const FOOTPRINT_RULES: std::ops::Range<usize> = 1..5;
 
 /// The rules, in the order they are evaluated and reported.
-pub const RULES: [&str; 16] = [
+pub const RULES: [&str; 8] = [
     "footprint",
-    "require-human-paths",
-    "require-human-components",
-    "component-scope",
-    "no-component",
-    "limit-files",
-    "limit-lines",
-    "limit-new-files",
     "dependency-screen",
     "external-steps",
-    "gate-changes",
     "tests-none",
     "overridden-assumptions",
     "blocking-questions",
@@ -356,13 +348,7 @@ pub(crate) fn evaluate(bundle: &Bundle) -> Result<Evaluation, Unusable> {
         ),
         Ok(parsed) => {
             let mut results = vec![rule("footprint", Vec::new())];
-            results.extend(rules::evaluate(
-                &parsed,
-                &bundle.components,
-                &view,
-                &bundle.config.path,
-                screen,
-            ));
+            results.extend(rules::evaluate(&parsed, &view, screen));
             (results, Some(parsed))
         }
     };

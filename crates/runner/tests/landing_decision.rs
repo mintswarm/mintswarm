@@ -53,7 +53,6 @@ pipeline:
   plan:
     approval:
       mode: shadow
-      limits: {{ files: 10, lines: 500, new_files: 3 }}
   non_production: [\"**/tests/**\"]
   gates:
     run:
@@ -67,8 +66,6 @@ pipeline:
     agent: {{ model: sonnet }}
     mode: {mode}
     min_confidence: {min_confidence}
-    require_human:
-      paths: [\"secrets/**\"]
     footprint: {{ lines_factor: 1.15 }}
 "
     )

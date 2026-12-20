@@ -94,8 +94,8 @@ fn old_shape(config: &mut Value) {
 }
 
 /// The `config` variants `plan-approval/selftest.py` `build_commits` builds and the floor rejects:
-/// those `check_unusable_input` lists, with `MIN_CONFIDENCE_INVALID`, `SIZE_INVALID` and
-/// `REMOVED_LIMIT`.
+/// those `check_unusable_input` lists, with `MIN_CONFIDENCE_INVALID` and
+/// `NON_PRODUCTION_INVALID`; [`unknown_key_names_path`] holds its removed keys.
 fn plan_approval_rejected() -> Vec<(&'static str, Change)> {
     vec![
         (
@@ -110,55 +110,10 @@ fn plan_approval_rejected() -> Vec<(&'static str, Change)> {
         ),
         ("mode-always", approval_update("mode", json!("always"))),
         ("mode-never", approval_update("mode", json!("never"))),
-        (
-            "limit-negative",
-            Box::new(|c| set(c, &format!("{APPROVAL}/limits"), "files", json!(-1))),
-        ),
-        (
-            "limit-true",
-            Box::new(|c| set(c, &format!("{APPROVAL}/limits"), "lines", json!(true))),
-        ),
-        (
-            "undefined-component",
-            Box::new(|c| {
-                at(c, &format!("{APPROVAL}/require_human/components"))
-                    .as_array_mut()
-                    .expect("a list")
-                    .push(json!("nowhere"));
-            }),
-        ),
-        (
-            "missing-limit",
-            Box::new(|c| remove(c, &format!("{APPROVAL}/limits"), "new_files")),
-        ),
         ("min-89", approval_update("min_confidence", json!(89))),
         ("min-101", approval_update("min_confidence", json!(101))),
         ("min-true", approval_update("min_confidence", json!(true))),
         ("min-string", approval_update("min_confidence", json!("95"))),
-        (
-            "lbc-undefined",
-            approval_update("limits_by_component", json!({"nowhere": {"lines": 1}})),
-        ),
-        (
-            "lbc-unknown-key",
-            approval_update("limits_by_component", json!({"docs": {"size": 1}})),
-        ),
-        (
-            "lbc-negative",
-            approval_update("limits_by_component", json!({"docs": {"lines": -1}})),
-        ),
-        (
-            "lbc-true",
-            approval_update("limits_by_component", json!({"docs": {"lines": true}})),
-        ),
-        (
-            "lbc-not-mapping",
-            approval_update("limits_by_component", json!({"docs": 5})),
-        ),
-        (
-            "lbc-list",
-            approval_update("limits_by_component", json!([])),
-        ),
         (
             "non-production-string",
             Box::new(|c| set(c, "/pipeline", "non_production", json!("**/tests/**"))),
@@ -167,33 +122,15 @@ fn plan_approval_rejected() -> Vec<(&'static str, Change)> {
             "non-production-numbers",
             Box::new(|c| set(c, "/pipeline", "non_production", json!([1]))),
         ),
-        (
-            "limit-new-dependencies",
-            Box::new(|c| {
-                set(
-                    c,
-                    &format!("{APPROVAL}/limits"),
-                    "new_dependencies",
-                    json!(0),
-                )
-            }),
-        ),
-        (
-            "lbc-new-dependencies",
-            approval_update(
-                "limits_by_component",
-                json!({"docs": {"new_dependencies": 0}}),
-            ),
-        ),
     ]
 }
 
 #[test]
 fn plan_approval_selftest_variants_rejected() {
     let variants = plan_approval_rejected();
-    // Ten named in `check_unusable_input`, the four of `MIN_CONFIDENCE_INVALID`, the eight of
-    // `SIZE_INVALID` and the two of `REMOVED_LIMIT`.
-    assert_eq!(variants.len(), 24);
+    // Six named in `check_unusable_input`, the four of `MIN_CONFIDENCE_INVALID` and the two of
+    // `NON_PRODUCTION_INVALID`.
+    assert_eq!(variants.len(), 12);
     for (name, change) in variants {
         let text = variant(change);
         let got = load_repo_config(&text);
@@ -219,10 +156,6 @@ fn landing_rejected() -> Vec<(&'static str, Change)> {
             landing_update("post_merge_watch", json!(true)),
         ),
         (
-            "require-human-unknown-key",
-            Box::new(|c| set(c, &format!("{LANDING}/require_human"), "limits", json!([]))),
-        ),
-        (
             "footprint-unknown-key",
             Box::new(move |c| set(c, &footprint(), "files_factor", json!(2))),
         ),
@@ -242,10 +175,6 @@ fn landing_rejected() -> Vec<(&'static str, Change)> {
         (
             "footprint-missing",
             Box::new(|c| remove(c, LANDING, "footprint")),
-        ),
-        (
-            "undefined-component",
-            landing_update("require_human", json!({"components": ["nowhere"]})),
         ),
         (
             "plan-approval-invalid",
@@ -277,8 +206,9 @@ fn landing_rejected() -> Vec<(&'static str, Change)> {
 #[test]
 fn landing_selftest_variants_rejected() {
     let variants = landing_rejected();
-    // The 24 rejected `variant(...)` calls of `landing/floor-selftest.py` `build_commits`.
-    assert_eq!(variants.len(), 24);
+    // The rejected `variant(...)` calls of `landing/floor-selftest.py` `build_commits`, but for
+    // its removed keys, which `landing_policy.rs` holds.
+    assert_eq!(variants.len(), 22);
     for (name, change) in variants {
         let mut text = variant(change);
         // As the self-test splices raw text in place of a placeholder string.
@@ -330,13 +260,6 @@ fn plan_approval_accepted() -> Vec<(&'static str, Change)> {
             }),
         ),
         (
-            "component-limits",
-            approval_update(
-                "limits_by_component",
-                json!({"docs": {"lines": 400}, "web": {"lines": 500, "files": 12}, "cli": {"lines": 400}}),
-            ),
-        ),
-        (
             "tested",
             Box::new(|c| set(c, "/pipeline/gates", "tests", json!("cargo test"))),
         ),
@@ -352,31 +275,7 @@ fn plan_approval_accepted() -> Vec<(&'static str, Change)> {
                 run.push(json!({"name": "nested-script", "command": "cd ./web && cd ./apps && bash y.sh"}));
             }),
         ),
-        (
-            "dropped",
-            Box::new(|c| {
-                at(c, &format!("{APPROVAL}/require_human/paths"))
-                    .as_array_mut()
-                    .expect("a list")
-                    .retain(|path| path != ".mintswarm/dogfood/github/**");
-            }),
-        ),
     ]
-}
-
-/// Plan approval under `human`, landing under `landing`, with `web` among the landing's
-/// require-human components, as `landing/floor-selftest.py` builds `plan-human-<landing>`.
-fn plan_human(landing: &'static str) -> Change {
-    Box::new(move |c| {
-        set(c, APPROVAL, "mode", json!("human"));
-        set(c, LANDING, "mode", json!(landing));
-        set(
-            c,
-            &format!("{LANDING}/require_human"),
-            "components",
-            json!(["web"]),
-        );
-    })
 }
 
 /// The variants `landing/floor-selftest.py` `build_commits` builds and the floor accepts.
@@ -388,15 +287,8 @@ fn landing_accepted() -> Vec<(&'static str, Change)> {
             "dangerously-auto",
             landing_update("mode", json!("dangerously-auto")),
         ),
-        ("plan-human-shadow", plan_human("shadow")),
-        ("plan-human-judged", plan_human("judged")),
         ("factor-1.15", factor(json!(1.15))),
         ("factor-1", factor(json!(1))),
-        (
-            "rh-web",
-            landing_update("require_human", json!({"components": ["web"]})),
-        ),
-        ("no-rh", landing_update("require_human", json!({}))),
         (
             "min-confidence-90",
             landing_update("min_confidence", json!(90)),
@@ -421,19 +313,6 @@ fn selftest_accepted_variants_load() {
     }
     let config = load_repo_config(&variant(factor(json!(1.15)))).expect("factor-1.15 loads");
     assert_eq!(config.landing().lines_factor, 1.15);
-    let config = load_repo_config(&variant(approval_update(
-        "limits_by_component",
-        json!({"docs": {"lines": 400}, "web": {"lines": 500, "files": 12}, "cli": {"lines": 400}}),
-    )))
-    .expect("component-limits loads");
-    assert_eq!(
-        config.plan_approval().limits_by_component["docs"].lines,
-        Some(400)
-    );
-    assert_eq!(
-        config.plan_approval().limits_by_component["web"].files,
-        Some(12)
-    );
 }
 
 #[test]
@@ -453,8 +332,16 @@ fn unknown_key_names_path() {
             approval_update("extra", json!(true)),
         ),
         (
-            "pipeline.plan.approval.limits_by_component.docs.size",
-            approval_update("limits_by_component", json!({"docs": {"size": 1}})),
+            "pipeline.plan.approval.require_human",
+            approval_update("require_human", json!({"paths": ["AGENTS.md"]})),
+        ),
+        (
+            "pipeline.plan.approval.limits",
+            approval_update("limits", json!({"files": 10, "lines": 500, "new_files": 3})),
+        ),
+        (
+            "pipeline.plan.approval.limits_by_component",
+            approval_update("limits_by_component", json!({"docs": {"lines": 400}})),
         ),
         (
             "pipeline.landing.footprint.files_factor",
@@ -678,7 +565,7 @@ fn tracker_verdict_values() {
 }
 
 /// A config with `summary: on`, which yq reads as the string "on" (YAML 1.2), not a bool.
-const SUMMARY_ON: &str = "components: {}\npipeline:\n  plan:\n    approval:\n      mode: human\n      limits: {files: 1, lines: 1, new_files: 1}\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: {lines_factor: 1}\n  gates:\n    summary: on\n";
+const SUMMARY_ON: &str = "components: {}\npipeline:\n  plan:\n    approval:\n      mode: human\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: {lines_factor: 1}\n  gates:\n    summary: on\n";
 
 /// The stages that run review rounds, each with a required `max_rounds`.
 const REVIEW_STAGES: [Stage; 4] = [
