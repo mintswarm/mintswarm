@@ -7003,7 +7003,7 @@ MESSAGE_STUBS = r"""
 # state of pull request 1 in $MSW_STUB/pr, unreadable without the file. Any other call fails the case.
 # msw_stub_post LOGIN FILE: posts FILE as $MSW_STUB_POST says: unset stores it and prints its URL; `before` fails
 # with nothing stored; `after` stores it and fails; `other` stores it as another login and fails, naming the
-# URL on stderr as mintswarm-server does; `mute` stores it and prints nothing.
+# URL on stderr as mintswarm-server does; `both` stores it, prints its URL and fails; `mute` stores it and prints nothing.
 msw_stub_post() {
     local login="$1" url
     if [ "${MSW_STUB_POST:-}" = before ]; then echo "stub: GitHub did not answer" >&2; return 1; fi
@@ -7016,6 +7016,7 @@ msw_stub_post() {
     case "${MSW_STUB_POST:-}" in
     after) echo "stub: the answer was lost" >&2; return 1 ;;
     other) echo "stub: posted at $url by someone, do not post it again" >&2; return 1 ;;
+    both) echo "$url"; return 1 ;;
     mute) return ;;
     esac
     echo "$url"
@@ -7172,7 +7173,10 @@ def test_message_data(tmp: Path):
         ("a marker after CRLF", f"{whole}\r\n{APPROVAL}"),
         ("nothing", " \n\n"),
     ):
-        check(f"check refuses a record with {name}", m.body_problem("qa-record", data, body) is not None, body)
+        problem = m.body_problem("qa-record", data, body)
+        named = name not in ("a dropped question", "a changed word") or "the question 'Which?' word for word" in problem
+        check(f"check refuses a record with {name}", problem is not None and named, f"{problem}: {body}")
+    check("check refuses a render of nothing but blank lines", m.body_problem("needs-input", {}, " \n\n") == "is empty")
     check("check refuses a marker line in every other kind",
           all(m.body_problem(kind, {}, f"x\n{NOTE}") for kind in MESSAGES if kind not in ("qa-record", "steer")))  # fmt: skip
 
@@ -7289,12 +7293,12 @@ def test_message_script(tmp: Path):
         nothing(f"{kind} over a data file with an unknown key", kind, data=case.valid[kind] | {"odd": 1}, stderr="odd")
         nothing(f"{kind} after a failed read of the comments", kind, MSW_STUB_READ_FAIL="1", stderr="could not be read")
         for fault, first_run in (("failed before it landed", "before"), ("lost its answer", "after"),
-                                 ("landed under another login", "other"), ("printed no URL", "mute")):  # fmt: skip
+                                 ("landed under another login", "other"), ("printed its URL and failed", "both"), ("printed no URL", "mute")):  # fmt: skip
             case.empty()
             done, log = case.run(kind, MSW_STUB_POST=first_run)
             check(f"a {kind} post that {fault} exits 2, says it may stand there and is not repeated",
                   done.returncode == 2 and f"may stand on #1" in done.stderr and done.stdout == ""
-                  and log.count("comment 1") == 1 and (first_run == "mute" or "stub: " in done.stderr), shown(done, log))  # fmt: skip
+                  and log.count("comment 1") == 1 and (first_run in ("both", "mute") or "stub: " in done.stderr), shown(done, log))  # fmt: skip
             done, log = case.run(kind)
             if first_run == "before":
                 check(f"the next run posts the {kind} that did not land", done.returncode == 0 and len(case.comments()) == 1
