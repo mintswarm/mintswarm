@@ -318,30 +318,27 @@ async fn the_binary_run_writes_a_warning_to_its_log_and_its_ready_line_whole() {
     let plane = seeded().start().await.unwrap();
     let (tmp, dir) = runner_dir(plane.url());
     let bin = tmp.path().join("bin");
-    let mut child = {
-        let _opening = opening();
-        // A `git` that gives no version, so the probe leaves the version unknown.
-        std::fs::create_dir(&bin).unwrap();
-        let git = bin.join("git");
-        std::fs::write(
-            &git,
-            format!(
-                "#!/bin/sh\n[ \"$1\" = --version ] && exit 1\nexec '{}' \"$@\"\n",
-                real_git().display()
-            ),
-        )
+    // A `git` that gives no version, so the probe leaves the version unknown.
+    std::fs::create_dir(&bin).unwrap();
+    let git = bin.join("git");
+    std::fs::write(
+        &git,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && exit 1\nexec '{}' \"$@\"\n",
+            real_git().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = Command::new(BIN)
+        .arg("run")
+        .current_dir(&dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Command::new(BIN)
-            .arg("run")
-            .current_dir(&dir)
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
     let stderr = child.stderr.take().unwrap();
     let _running = Running(Some(child));
     let ready = format!("mintswarm-runner: running in {}", dir.display());
