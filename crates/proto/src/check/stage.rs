@@ -27,11 +27,6 @@ pub enum QuestionViolation {
         /// The question's id.
         id: String,
     },
-    /// An `assumption` has no valid option besides those it chooses.
-    AssumptionNoAlternative {
-        /// The question's id.
-        id: String,
-    },
     /// `question` is empty or only whitespace.
     EmptyQuestion {
         /// The question's id.
@@ -42,7 +37,8 @@ pub enum QuestionViolation {
         /// The question's id.
         id: String,
     },
-    /// A shape of `one` or `several` has fewer than two options.
+    /// A `must_decide` or `recommended` question of shape `one` or `several`
+    /// has fewer than two options.
     TooFewOptions {
         /// The question's id.
         id: String,
@@ -144,16 +140,13 @@ impl fmt::Display for QuestionViolation {
             QuestionViolation::AssumptionOpen { id } => {
                 write!(f, "{id}: an assumption cannot have shape open")
             }
-            QuestionViolation::AssumptionNoAlternative { id } => {
-                write!(
-                    f,
-                    "{id}: an assumption needs an option besides those it chooses"
-                )
-            }
             QuestionViolation::EmptyQuestion { id } => write!(f, "{id}: question is empty"),
             QuestionViolation::EmptyWhy { id } => write!(f, "{id}: why is empty"),
             QuestionViolation::TooFewOptions { id } => {
-                write!(f, "{id}: shapes one and several need at least two options")
+                write!(
+                    f,
+                    "{id}: must_decide and recommended questions of shape one or several need at least two options; ask an open question when they cannot be named"
+                )
             }
             QuestionViolation::YesNoOptions { id } => {
                 write!(f, "{id}: yes_no options must be exactly yes and no")
@@ -357,29 +350,26 @@ fn valid_choices(question: &Question, shape: QuestionShape) -> Vec<&str> {
 ///    `assumption` need a recommendation.
 /// 2. `AssumptionOpen` on `shape`: an `assumption` has shape `one`,
 ///    `several` or `yes_no`.
-/// 3. `AssumptionNoAlternative` on `options`: an `assumption` of another
-///    shape has at least one valid choice id (see 10) besides those its
-///    recommendation chooses.
-/// 4. `EmptyQuestion` on `question` and `EmptyWhy` on `why`: neither is empty
+/// 3. `EmptyQuestion` on `question` and `EmptyWhy` on `why`: neither is empty
 ///    or whitespace.
-/// 5. `TooFewOptions` on `options`: `one` and `several` have at least two
-///    options.
-/// 6. `YesNoOptions` on `options`: `yes_no` has no options, or exactly two
+/// 4. `TooFewOptions` on `options`: `must_decide` and `recommended` questions
+///    of shape `one` or `several` have at least two options.
+/// 5. `YesNoOptions` on `options`: `yes_no` has no options, or exactly two
 ///    with the ids `yes` and `no`.
-/// 7. `OpenWithOptions` on `options`: `open` has no options.
-/// 8. `DuplicateOptionId` on `options`, once per option id that two or more
+/// 6. `OpenWithOptions` on `options`: `open` has no options.
+/// 7. `DuplicateOptionId` on `options`, once per option id that two or more
 ///    options share, in order of first use.
 ///
 /// With a recommendation:
 ///
-/// 9. `ChoiceCount` on `recommendation.choice`: it holds exactly one id for
+/// 8. `ChoiceCount` on `recommendation.choice`: it holds exactly one id for
 ///    `one` and `yes_no`, at least one for `several`, and none for `open`.
-/// 10. `UnknownChoice` on `recommendation.choice`, once per bad id in
-///     `choice` order, except for `open`: each id is an option id, or `yes` or
-///     `no` for `yes_no` without options.
-/// 11. `DuplicateChoice` on `recommendation.choice`, once per id that
+/// 9. `UnknownChoice` on `recommendation.choice`, once per bad id in
+///    `choice` order, except for `open`: each id is an option id, or `yes` or
+///    `no` for `yes_no` without options.
+/// 10. `DuplicateChoice` on `recommendation.choice`, once per id that
 ///     `choice` holds more than once, in order of first use.
-/// 12. `AnswerNotOpen` on `recommendation.answer`: `answer` is set only for
+/// 11. `AnswerNotOpen` on `recommendation.answer`: `answer` is set only for
 ///     `open`.
 fn question_violations(
     question: &Question,
@@ -400,15 +390,8 @@ fn question_violations(
             QuestionViolation::MissingRecommendation { id: id() },
         ));
     }
-    if kind == QuestionKind::Assumption {
-        if shape == QuestionShape::Open {
-            out.push(("shape", QuestionViolation::AssumptionOpen { id: id() }));
-        } else if valid.iter().all(|v| choice.iter().any(|c| c == v)) {
-            out.push((
-                "options",
-                QuestionViolation::AssumptionNoAlternative { id: id() },
-            ));
-        }
+    if kind == QuestionKind::Assumption && shape == QuestionShape::Open {
+        out.push(("shape", QuestionViolation::AssumptionOpen { id: id() }));
     }
     if question.question.trim().is_empty() {
         out.push(("question", QuestionViolation::EmptyQuestion { id: id() }));
@@ -417,7 +400,9 @@ fn question_violations(
         out.push(("why", QuestionViolation::EmptyWhy { id: id() }));
     }
     match shape {
-        QuestionShape::One | QuestionShape::Several if question.options.len() < 2 => {
+        QuestionShape::One | QuestionShape::Several
+            if kind != QuestionKind::Assumption && question.options.len() < 2 =>
+        {
             out.push(("options", QuestionViolation::TooFewOptions { id: id() }));
         }
         QuestionShape::YesNo if !question.options.is_empty() => {
