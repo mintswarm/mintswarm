@@ -16,6 +16,14 @@ use rustix::io::Errno;
 pub(crate) struct FileLock(File);
 
 impl FileLock {
+    /// Take an exclusive `flock` on `file`, waiting while another open file holds it. A wait that
+    /// a signal interrupts is not retried: it is returned as an error of kind
+    /// [`io::ErrorKind::Interrupted`], with no lock held.
+    pub(crate) fn exclusive(file: File) -> io::Result<FileLock> {
+        flock(&file, FlockOperation::LockExclusive)?;
+        Ok(FileLock(file))
+    }
+
     /// Take an exclusive `flock` on `file` without waiting. `Ok(None)` when another open file
     /// holds it.
     pub(crate) fn try_exclusive(file: File) -> io::Result<Option<FileLock>> {
