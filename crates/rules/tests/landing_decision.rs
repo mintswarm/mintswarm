@@ -112,15 +112,11 @@ pipeline:
   landing:
     mode: {mode}
     min_confidence: {min_confidence}
-    require_human:
-      paths: [\"secrets/**\"]
-      components: [\"web\"]
     footprint: {{ lines_factor: 1.5 }}
   plan:
     approval:
       mode: {plan_mode}
       min_confidence: {plan_min}
-      limits: {{ files: 10, lines: 500, new_files: 3 }}
 "
     )
 }
@@ -241,7 +237,7 @@ impl Case {
     fn clean_verdict(&self, mode: &str) -> Json {
         obj(vec![
             ("tool", s("mintswarm-landing-floor")),
-            ("version", Json::Int(3)),
+            ("version", Json::Int(4)),
             (
                 "plan",
                 obj(vec![
@@ -700,8 +696,8 @@ fn each_binding_has_its_problem() {
     let cases: Vec<(&str, Json, &str)> = vec![
         ("tool", s("mintswarm-plan-floor"), TOOL_OR_VERSION),
         ("version", Json::Bool(true), TOOL_OR_VERSION),
-        ("version", Json::Float(3.0), TOOL_OR_VERSION),
-        ("version", Json::Int(2), TOOL_OR_VERSION),
+        ("version", Json::Float(4.0), TOOL_OR_VERSION),
+        ("version", Json::Int(3), TOOL_OR_VERSION),
         (
             "plan",
             obj(vec![("path", s(PLAN_PATH)), ("sha256", s("0"))]),
@@ -1183,7 +1179,7 @@ fn the_reasons_follow_decide_s_order() {
         record.reasons,
         [
             "mode judged: effective is would_be; nothing merges on effective yet",
-            "floor: clean, 11 of 11 rules",
+            "floor: clean, 6 of 6 rules",
             "judgement: safe 96: the change does what it says",
             "would_be: auto",
             "effective: auto",
@@ -1374,7 +1370,7 @@ fn the_comment_reads_as_decision_py_writes_it() {
         "- **Hard triggers:** none",
         "- **Would-be decision:** `human`",
         "- **Effective decision:** `human`",
-        "- **Plan approval (input; the landing floor uses it for coverage):** approver \
+        "- **Plan approval (input):** approver \
          `maintainer`, approved at `2026-01-01T00:00:00Z`",
         "- **Agents (harness, model, effort):** implement `claude` `opus` `high`; review \
          `claude` `sonnet` `high`; landing `claude` `haiku` (configured `opus`) `high`",
@@ -1411,7 +1407,7 @@ fn the_comment_reads_as_decision_py_writes_it() {
         [
             "- **Floor:** hit on `footprint`",
             "- **Floor hit `footprint`:** `no footprint`",
-            "- **Not evaluated:** `undeclared-files`, `undeclared-new-files`, `size`",
+            "- **Not evaluated:** `size`",
             "- **Judgement:** not run: mode `dangerously-auto` runs no landing stage and decides \
              on the floor.",
         ]
@@ -1435,7 +1431,7 @@ fn the_comment_reads_as_decision_py_writes_it() {
     );
     let comment = case.run().expect("usable input").comment().to_owned();
     assert!(comment.contains(
-        "\n- **Floor:** clean, 11 of 11 rules\n- **Floor evidence:** `lines 900 over 500`; \
+        "\n- **Floor:** clean, 6 of 6 rules\n- **Floor evidence:** `lines 900 over 500`; \
          `production 700 over 400`\n"
     ));
 }

@@ -90,10 +90,9 @@ pub use record::DEFAULT_MEMORY_BRANCH;
 pub use runner::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};
 pub use schema::{
     ApprovalKnob, Component, Crates, DEFAULT_DEADMISSION_GRACE, DependencyReview, Formatter,
-    GatesSummary, LIB_PACKAGES, Landing, LimitOverrides, Limits, MIN_CONFIDENCE, Mode, PACKAGES,
-    PlanApproval, RepoConfig, RequireHuman, ReviewCaps, ReviewClear, RunGate, check_ingest,
-    check_landing, check_plan_approval, check_report, check_review, load_repo_config,
-    load_repo_config_with_roles,
+    GatesSummary, LIB_PACKAGES, Landing, MIN_CONFIDENCE, Mode, PACKAGES, PlanApproval, RepoConfig,
+    ReviewCaps, ReviewClear, RunGate, check_ingest, check_landing, check_plan_approval,
+    check_report, check_review, load_repo_config, load_repo_config_with_roles,
 };
 pub use setup::load_project_setup;
 pub use shlex::{SplitError, shlex_split};

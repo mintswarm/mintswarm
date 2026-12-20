@@ -126,7 +126,7 @@ def skip_under_rust(check: str, test: str, path: str) -> None:
 
 COMPONENTS = {"docs": {"description": "The documentation."}}
 LANDING = {"mode": "human", "footprint": {"lines_factor": 1.5}}
-APPROVAL = {"mode": "human", "limits": {"files": 10, "lines": 500, "new_files": 3}}
+APPROVAL = {"mode": "human"}
 
 
 def config(review=None) -> bytes:

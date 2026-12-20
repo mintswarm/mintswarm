@@ -44,7 +44,7 @@ Checks:
 - config: the checkout's config has no pipeline.approve_plan and has the
   expected pipeline.plan.approval and pipeline.non_production;
 - verdict shape, on every case that exits 0 or 1: the verdict's keys in
-  order, version 4, the 16 rule identifiers in order across `rules` and
+  order, version 5, the 8 rule identifiers in order across `rules` and
   `not_evaluated`, which is empty or the footprint rules after a `footprint`
   hit, results and reasons, `verdict` against the rules and the exit code,
   `plan`, `issue_document`, `analysis` and `screen` against the files given
@@ -58,14 +58,9 @@ Checks:
   `pipeline.landing.mode: dangerously-auto` the one warning names that
   key; under `mode: human` the floor does not run: exit 2, no verdict and
   the reason;
-- single-rule hits: each rule hit by a case derived from the clean base,
-  and each limit clean at its value and a hit one over; tests/** and
-  xtask/** in the tooling component are clean on both require-human
-  rules, and .github/workflows/**, also differently cased, is a
-  `require-human-paths` hit; crates/rules/** and crates/github/** have a
-  component, both in domain; with two components a path in either is clean
-  on `component-scope` and a path outside both is a hit naming both, and
-  `agents` among two components is one `require-human-components` reason;
+- single rules: each rule hit by a case derived from the clean base; a plan
+  with many files, one with many lines, one with a gate file and one with a
+  path of no component are clean on every rule;
 - footprint unusable: a plan without frontmatter, with an unclosed one or
   another kind's, a failed plan without a footprint or with a bad path in
   it, a complete or needs_input plan without a footprint or a size, a bad
@@ -76,13 +71,14 @@ Checks:
   plan's frontmatter not usable or holding no footprint, the footprint
   rules not evaluated and the document rules evaluated; a failed plan with
   a valid footprint is clean on every rule;
-- base ref: with a worktree config and a HEAD commit that drop a
-  require_human path, `--base` at the earlier commit still gives the hit;
+- base ref: with a worktree config and a HEAD commit whose
+  `pipeline.gates.tests` is `none`, `--base` at the earlier commit is still
+  clean on `tests-none`, and at HEAD it is a hit;
 - historic fixtures: fixtures/plan-{9,12,14,19,20,10}.md, their footprint
   and size in the frontmatter, with a Verification table and Questions
   appended, against the real config give
-  the expected 16 results and reasons, plan-10.md a `require-human-paths`
-  hit naming AGENTS.md; at `nodocs`, plan-20.md and plan-10.md are also
+  the expected 8 results and reasons, plan-14.md and plan-19.md
+  `external-steps` hits; at `nodocs`, plan-20.md and plan-10.md are also
   `first-of-kind` hits;
 - blocking-questions: every case gets a result record without questions
   unless it gives its own; with a record beside the analysis or the plan,
@@ -110,13 +106,8 @@ Checks:
   --issue-document; `cli` at `dropped`, `api` (`feat(api)!:`), `docs`,
   `core` and `core,web` (both scoped by `feat(core,web):`) and `docs,web`
   with the header in another order are clean;
-- production lines: an eight-key footprint is measured by production_lines,
-  clean at the lines limit and a hit one over, whatever estimated_lines,
-  with a fixture among its files or without a non-production file; the hit
-  names production_lines when they are below estimated_lines or a file is
-  non-production, and lines when they equal estimated_lines without one;
-  production_lines above estimated_lines, negative or `true` is a
-  `footprint` hit, the plan's frontmatter not usable;
+- production lines: production_lines above estimated_lines, negative or
+  `true` is a `footprint` hit, the plan's frontmatter not usable;
 - dependency screen, with records shaped as dependencies/screen.py writes
   them: no packages with no record or with an empty one, and a package
   screened without a disqualifier but with alarming evidence (a large size,
@@ -133,21 +124,13 @@ Checks:
   reasons; an unusable record is a hit without packages declared too;
   record text in a reason is one line, cut to 200 characters; and after a
   `footprint` hit, `dependency-screen` is not evaluated;
-- per-component limits, at `component-limits` (docs lines 400, web lines
-  500 and files 12, cli lines 400): a docs plan of 350 lines is clean, of
-  401 a hit naming the override, a tooling plan one line over the flat
-  lines limit a hit, and the docs plan's files limit stays the flat one; with several
-  components each key takes the largest override: `docs,web` and `web,docs`
-  are clean at 500 lines and a hit at 501 naming web's override, `docs,web`
-  is clean at 12 files, `docs,tooling` keeps the flat files limit, and the
-  tie of `docs,cli` and `cli,docs` at 400 lines names the first component's
-  override;
 - unusable input: bad arguments (among them an empty, a repeated and an
   undefined name in --components, each with its reason), plans, documents (missing, unreadable, not
   UTF-8, given twice or with an empty value), refs and configs (among them
   a `min_confidence` of 89, 101, `true` or `"95"`, a
-  limits_by_component or non_production of the wrong shape, the removed
-  `new_dependencies` limit in `limits` or in limits_by_component, and a
+  non_production of the wrong shape, each of the removed keys
+  `require_human`, `limits` and `limits_by_component`, which the reason
+  names, and a
   config in the shape before the stage blocks, which names the missing
   pipeline.plan.approval under Python), screen
   records (missing, unreadable, not UTF-8, given twice or with an empty
@@ -166,7 +149,8 @@ Checks:
   without one it is the catch-all's `floor.py: internal error: unexpected
   PermissionError`;
 - glob semantics: floor.py's glob_to_regex matches a pinned table of
-  patterns by paths, and pinned edge cases;
+  patterns by paths, and pinned edge cases, and `matching` with `ci=True`
+  matches whatever the case;
 - decision record shape, on every decision run that exits 0 or 1: the
   record's keys (version 5) and each layer's keys in order, the subject, the
   mode, `min_confidence` (90 unless the config sets it), the floor layer's
@@ -288,7 +272,7 @@ Checks:
 - object store, with every run's TMPDIR an empty sandbox directory: a git
   on PATH that logs its arguments shows the store made there and the base,
   the config and the history read through `--git-dir` at it; a replace ref
-  on the base (a looser config), info/grafts, GIT_GRAFT_FILE,
+  on the base (a config without tests), info/grafts, GIT_GRAFT_FILE,
   `git replace --graft`, GIT_REPLACE_REF_BASE and a commit-graph patched in
   its CDAT chunk to give the base no parents (cutting off its only `(cli)`
   commit) each fool a plain git command and leave floor.py's verdict the
@@ -417,24 +401,16 @@ def tool_argv(script: Path, args: list) -> list:
 
 RULES = [
     "footprint",
-    "require-human-paths",
-    "require-human-components",
-    "component-scope",
-    "no-component",
-    "limit-files",
-    "limit-lines",
-    "limit-new-files",
     "dependency-screen",
     "external-steps",
-    "gate-changes",
     "tests-none",
     "overridden-assumptions",
     "blocking-questions",
     "acceptance-criteria",
     "first-of-kind",
 ]
-FOOTPRINT_RULES = RULES[1:13]
-DOCUMENT_RULES = RULES[13:]
+FOOTPRINT_RULES = RULES[1:5]
+DOCUMENT_RULES = RULES[5:]
 VERDICT_KEYS = [
     "tool",
     "version",
@@ -467,22 +443,6 @@ CRITERIA = [
 ]
 EXPECTED_APPROVAL = {
     "mode": "shadow",
-    "require_human": {
-        "components": ["agents"],
-        "paths": [
-            ".mintswarm/config.yaml",
-            ".mintswarm/dogfood/github/**",
-            "AGENTS.md",
-            "CLAUDE.md",
-            ".github/workflows/**",
-            "Makefile",
-        ],
-    },
-    "limits": {"files": 25, "lines": 500, "new_files": 3},
-    "limits_by_component": {
-        "domain": {"lines": 2000, "files": 25, "new_files": 12},
-        "runner": {"lines": 2000, "files": 25, "new_files": 12},
-    },
 }
 EXPECTED_NON_PRODUCTION = [
     "**/tests/**",
@@ -535,36 +495,12 @@ ADDRESS_ROUND = (
     "The issue keeps the page under `docs/architecture/`, so moving it would widen the scope.\n"
 )
 HISTORIC = {
-    "plan-9.md": (
-        "agents",
-        {
-            "require-human-components",
-            "gate-changes",
-        },
-    ),
-    "plan-12.md": (
-        "agents",
-        {
-            "require-human-paths",
-            "require-human-components",
-            "limit-lines",
-            "gate-changes",
-        },
-    ),
-    "plan-14.md": (
-        "agents",
-        {
-            "require-human-paths",
-            "require-human-components",
-            "limit-lines",
-            "limit-new-files",
-            "external-steps",
-            "gate-changes",
-        },
-    ),
+    "plan-9.md": ("agents", set()),
+    "plan-12.md": ("agents", set()),
+    "plan-14.md": ("agents", {"external-steps"}),
     "plan-19.md": ("tooling", {"external-steps"}),
     "plan-20.md": ("docs", set()),
-    "plan-10.md": ("docs", {"require-human-paths"}),
+    "plan-10.md": ("docs", set()),
 }
 DEFAULT = object()  # Runner.run: generate the document
 NO_ASSESSMENT = object()  # Decider.decide: no assessment arguments
@@ -931,7 +867,7 @@ def check_shape(name: str, proc, verdict, args: dict, commit: str, mode: str) ->
         problems.append(f"verdict {verdict.get('verdict')!r} against the rules")
     if proc.returncode != (1 if hit else 0):
         problems.append(f"exit {proc.returncode} with verdict {verdict.get('verdict')!r}")
-    if verdict.get("tool") != "mintswarm-plan-floor" or verdict.get("version") != 4:
+    if verdict.get("tool") != "mintswarm-plan-floor" or verdict.get("version") != 5:
         problems.append("tool or version")
     for key in ("plan", "issue_document", "analysis", "screen"):
         path = args.get(key)
@@ -1152,94 +1088,15 @@ def check_clean_base(r: Runner) -> None:
     )
 
 
-def check_single_rules(r: Runner, limits: dict) -> None:
-    expect_hit(r, "CLAUDE.md", base(files=["CLAUDE.md"]), "require-human-paths", only=True, reason="CLAUDE.md")
-    expect_hit(r, "agents.md", base(files=["agents.md"]), "require-human-paths", reason="AGENTS.md")
-    human_rules = ["require-human-paths", "require-human-components"]
-    expect_clean(r, "tests/e2e.rs", base(files=["tests/e2e.rs"]), human_rules, components="tooling")
-    expect_clean(r, "xtask/src/main.rs", base(files=["xtask/src/main.rs"]), human_rules, components="tooling")
-    expect_hit(
-        r,
-        ".github/workflows/ci.yml",
-        base(files=[".github/workflows/ci.yml"]),
-        "require-human-paths",
-        reason=".github/workflows/**",
-        components="tooling",
-    )
-    expect_clean(
-        r,
-        ".github/workflows/ci.yml component",
-        base(files=[".github/workflows/ci.yml"]),
-        ["require-human-components"],
-        components="tooling",
-    )
-    expect_hit(r, "web/index.html", base(files=["web/index.html"]), "component-scope")
-    expect_clean(r, "Cargo.toml", base(files=["Cargo.toml"]), ["component-scope", "no-component"])
-    expect_clean(
-        r,
-        "crates/rules and crates/github",
-        base(files=["crates/rules/src/lib.rs", "crates/github/src/lib.rs"]),
-        ["no-component"],
-    )
-    scope_rules = ["component-scope", "no-component"]
-    expect_clean(
-        r, "crates/rules/src/lib.rs", base(files=["crates/rules/src/lib.rs"]), scope_rules, components="domain"
-    )
-    expect_clean(
-        r, "crates/github/src/lib.rs", base(files=["crates/github/src/lib.rs"]), scope_rules, components="domain"
-    )
-    expect_clean(r, "LICENSE.md", base(files=["LICENSE.md"]), ["component-scope", "no-component"])
-    expect_clean(
-        r,
-        "a path in either of two components",
-        base(files=["crates/rules/src/lib.rs", "crates/runner/src/lib.rs"]),
-        scope_rules,
-        components="domain,runner",
-    )
-    expect_hit(
-        r,
-        "a path outside both of two components",
-        base(files=["crates/rules/src/lib.rs", "web/index.html"]),
-        "component-scope",
-        reasons=["web/index.html is outside components domain, runner and shared"],
-        components="domain,runner",
-    )
-    expect_hit(
-        r,
-        "web/index.html outside a single component",
-        base(files=["web/index.html"]),
-        "component-scope",
-        reasons=["web/index.html is outside component docs and shared"],
-    )
-    expect_hit(
-        r,
-        "one of two components in require_human",
-        base(files=["docs/a.md"]),
-        "require-human-components",
-        reasons=["the issue's component agents is in require_human.components"],
-        components="docs,agents",
-    )
-    expect_hit(r, "unowned-root-file", base(files=["unowned-root-file"]), "no-component")
-
-    def docs_files(n: int) -> list:
-        return [f"docs/limit-{i}.md" for i in range(n)]
-
-    n = limits["files"]
-    expect_clean(r, f"files at {n}", base(files=docs_files(n)), ["limit-files"])
-    expect_hit(r, f"files at {n + 1}", base(files=docs_files(n + 1)), "limit-files", only=True)
-    n = limits["lines"]
-    expect_clean(r, f"lines at {n}", base(estimated_lines=n), ["limit-lines"])
-    expect_hit(r, f"lines at {n + 1}", base(estimated_lines=n + 1), "limit-lines", only=True)
-    n = limits["new_files"]
-    expect_clean(r, f"new files at {n}", base(files=docs_files(n), new_files=docs_files(n)), ["limit-new-files"])
-    expect_hit(
-        r,
-        f"new files at {n + 1}",
-        base(files=docs_files(n + 1), new_files=docs_files(n + 1)),
-        "limit-new-files",
-        only=True,
-    )
-
+def check_single_rules(r: Runner) -> None:
+    many = [f"docs/many-{i}.md" for i in range(60)]
+    for name, footprint in (
+        ("many files, all new", base(files=many, new_files=many)),
+        ("many lines", base(estimated_lines=9000)),
+        ("a gate file", base(files=[".mintswarm/config.yaml"], gate_changes=["whitespace: new base"])),
+        ("a path of no component", base(files=["unowned-root-file"])),
+    ):
+        expect_clean(r, name, footprint, RULES)
     expect_hit(
         r,
         "external step",
@@ -1247,41 +1104,6 @@ def check_single_rules(r: Runner, limits: dict) -> None:
         "external-steps",
         only=True,
         reason="flips a setting",
-    )
-    expect_hit(
-        r,
-        "gate_changes entry",
-        base(gate_changes=["whitespace: new base"]),
-        "gate-changes",
-        only=True,
-        reason="whitespace: new base",
-    )
-    expect_hit(
-        r,
-        "render-agents.py",
-        base(files=[".mintswarm/dogfood/render-agents.py"]),
-        "gate-changes",
-        reason="agents-drift",
-        components="agents",
-    )
-    expect_hit(r, "config.yaml", base(files=[".mintswarm/config.yaml"]), "gate-changes", reason="pipeline.gates.run")
-    expect_hit(
-        r,
-        ".GitHub/Workflows/CI.yml",
-        base(files=[".GitHub/Workflows/CI.yml"]),
-        "require-human-paths",
-        reason=".github/workflows/**",
-    )
-    expect_hit(
-        r, "Config.yaml case", base(files=[".MintSwarm/Config.yaml"]), "gate-changes", reason="pipeline.gates.run"
-    )
-    expect_hit(
-        r,
-        "Render-Agents.py case",
-        base(files=[".mintswarm/dogfood/Render-Agents.py"]),
-        "gate-changes",
-        reason="agents-drift",
-        components="agents",
     )
     expect_hit(
         r, "tests none", base(files=["web/index.html"]), "tests-none", only=True, components="web", config="untested"
@@ -1299,27 +1121,6 @@ def check_single_rules(r: Runner, limits: dict) -> None:
     expect_clean(r, "tests cargo", base(files=["web/index.html"]), ["tests-none"], components="web", config="tested")
     expect_hit(
         r,
-        "a script after cd",
-        base(files=["web/x.sh"]),
-        "gate-changes",
-        reason="web/x.sh is named by gate web-script",
-        components="web",
-        config="cd-gates",
-    )
-    expect_hit(
-        r,
-        "a script after two cds",
-        base(files=["web/apps/y.sh"]),
-        "gate-changes",
-        reason="web/apps/y.sh is named by gate nested-script",
-        components="web",
-        config="cd-gates",
-    )
-    expect_clean(
-        r, "a script beside the cd", base(files=["web/y.sh"]), ["gate-changes"], components="web", config="cd-gates"
-    )
-    expect_hit(
-        r,
         "overridden assumption",
         base(overridden_assumptions=[{"assumption": "A1", "reason": "the analysis was wrong"}]),
         "overridden-assumptions",
@@ -1333,40 +1134,7 @@ def eight_keys(production_lines: int, **changes) -> dict:
     return base(production_lines=production_lines, **changes)
 
 
-def check_production_lines(r: Runner, limits: dict) -> None:
-    n = limits["lines"]
-    split = ["docs/guide.md", "docs/fixtures/big.md"]
-    expect_clean(r, "production lines at the limit", eight_keys(n, files=split, estimated_lines=2000), ["limit-lines"])
-    expect_hit(
-        r,
-        "production lines one over",
-        eight_keys(n + 1, files=split, estimated_lines=2000),
-        "limit-lines",
-        only=True,
-        reasons=[f"production_lines is {n + 1}, over the limit of {n}"],
-    )
-    expect_clean(
-        r,
-        "no non-production file, production lines at the limit",
-        eight_keys(n, estimated_lines=2000),
-        ["limit-lines"],
-    )
-    expect_hit(
-        r,
-        "no non-production file, production lines one over",
-        eight_keys(n + 1, estimated_lines=2000),
-        "limit-lines",
-        only=True,
-        reasons=[f"production_lines is {n + 1}, over the limit of {n}"],
-    )
-    expect_hit(
-        r,
-        "no non-production file, production lines equal to estimated_lines",
-        eight_keys(n + 1, estimated_lines=n + 1),
-        "limit-lines",
-        only=True,
-        reasons=[f"lines is {n + 1}, over the limit of {n}"],
-    )
+def check_production_lines(r: Runner) -> None:
     for label, value in (("above estimated_lines", 7), ("negative", -1), ("true", True)):
         proc, verdict = r.run(f"production_lines {label}", plan_text(footprint=eight_keys(value)))
         T.check(
@@ -1618,92 +1386,6 @@ def check_dependency_screen(r: Runner, sb: Sandbox, commits: dict) -> None:
     )
 
 
-def check_component_limits(r: Runner, limits: dict) -> None:
-    config = "component-limits"
-    tooling = ["xtask/src/main.rs"]
-    expect_clean(r, "docs override at 350", base(estimated_lines=350), ["limit-lines"], config=config)
-    expect_hit(
-        r,
-        "docs override at 401",
-        base(estimated_lines=401),
-        "limit-lines",
-        only=True,
-        reasons=["lines is 401, over the limit of 400 (limits_by_component.docs)"],
-        config=config,
-    )
-    expect_hit(
-        r,
-        f"tooling default at {limits['lines'] + 1}",
-        base(files=tooling, estimated_lines=limits["lines"] + 1),
-        "limit-lines",
-        reasons=[f"lines is {limits['lines'] + 1}, over the limit of {limits['lines']}"],
-        components="tooling",
-        config=config,
-    )
-    n = limits["files"]
-    docs = [f"docs/limit-{i}.md" for i in range(n + 1)]
-    expect_clean(r, f"docs override, files at {n}", base(files=docs[:n]), ["limit-files"], config=config)
-    expect_hit(
-        r,
-        f"docs override, files at {n + 1}",
-        base(files=docs),
-        "limit-files",
-        only=True,
-        reasons=[f"files is {n + 1}, over the limit of {n}"],
-        config=config,
-    )
-    both = ["docs/a.md", "web/index.html"]
-    expect_clean(
-        r,
-        "docs and web at 500",
-        base(files=both, estimated_lines=500),
-        ["limit-lines"],
-        components="docs,web",
-        config=config,
-    )
-    expect_hit(
-        r,
-        "docs and web at 501",
-        base(files=both, estimated_lines=501),
-        "limit-lines",
-        reasons=["lines is 501, over the limit of 500 (limits_by_component.web)"],
-        components="docs,web",
-        config=config,
-    )
-    expect_hit(
-        r,
-        "web and docs at 501",
-        base(files=both, estimated_lines=501),
-        "limit-lines",
-        reasons=["lines is 501, over the limit of 500 (limits_by_component.web)"],
-        components="web,docs",
-        config=config,
-    )
-    twelve = [f"docs/limit-{i}.md" for i in range(11)] + ["web/index.html"]
-    expect_clean(
-        r, "docs and web, files at 12", base(files=twelve), ["limit-files"], components="docs,web", config=config
-    )
-    expect_hit(
-        r,
-        f"docs and tooling, flat files at {n + 1}",
-        base(files=[f"docs/limit-{i}.md" for i in range(n)] + tooling),
-        "limit-files",
-        reasons=[f"files is {n + 1}, over the limit of {n}"],
-        components="docs,tooling",
-        config=config,
-    )
-    for names, source in (("docs,cli", "docs"), ("cli,docs", "cli")):
-        expect_hit(
-            r,
-            f"{names} tied at 401",
-            base(files=["docs/a.md", "crates/cli/src/main.rs"], estimated_lines=401),
-            "limit-lines",
-            reasons=[f"lines is 401, over the limit of 400 (limits_by_component.{source})"],
-            components=names,
-            config=config,
-        )
-
-
 # The footprint rule's two fixed reasons, as floor.py and rules::plan_floor::footprint word them.
 NOT_USABLE = "the plan's frontmatter is not usable"
 NO_FOOTPRINT = "the plan's frontmatter holds no footprint"
@@ -1797,50 +1479,46 @@ def check_unusable_footprints(r: Runner) -> None:
 def check_base_ref(r: Runner, sb: Sandbox) -> None:
     worktree = json.loads((sb.repo / CONFIG_PATH).read_text(encoding="utf-8"))
     T.check(
-        "base ref: the worktree config drops the github path",
-        ".mintswarm/dogfood/github/**" not in worktree["pipeline"]["plan"]["approval"]["require_human"]["paths"],
+        "base ref: the worktree config has no tests",
+        worktree["pipeline"]["gates"]["tests"] == "none",
     )
-    footprint = base(files=[".mintswarm/dogfood/github/push.sh"])
+    footprint = base(files=["web/index.html"])
     proc, verdict = r.run(
         "base ref: --base base",
         plan_text(footprint=footprint),
-        components="agents",
+        components="web",
         ref="base",
         commit=r.commits["real"],
     )
     T.check(
-        "base ref: --base base gives require-human-paths a hit",
-        results_of(verdict).get("require-human-paths") == "hit"
-        and any(".mintswarm/dogfood/github/**" in x for x in reasons_of(verdict, "require-human-paths")),
+        "base ref: --base base gives tests-none clean",
+        results_of(verdict).get("tests-none") == "clean",
         proc.stdout,
     )
     proc, verdict = r.run(
         "base ref: --base HEAD",
         plan_text(footprint=footprint),
-        components="agents",
+        components="web",
         ref="HEAD",
         commit=r.commits["dropped"],
     )
     T.check(
-        "base ref: --base HEAD gives require-human-paths clean",
-        results_of(verdict).get("require-human-paths") == "clean",
+        "base ref: --base HEAD gives tests-none a hit",
+        results_of(verdict).get("tests-none") == "hit",
         proc.stdout,
     )
 
 
 def check_historic(r: Runner) -> None:
     fixture_reasons = {
-        "plan-9.md": ("require-human-components", "the issue's component agents"),
-        "plan-12.md": ("require-human-components", "the issue's component agents"),
-        "plan-14.md": ("require-human-paths", ".mintswarm/dogfood/github/**"),
+        "plan-14.md": ("external-steps", "bot identity"),
         "plan-19.md": ("external-steps", "Code Owner review"),
-        "plan-10.md": ("require-human-paths", "AGENTS.md"),
     }
     cases = [(fixture, component, hits, "real") for fixture, (component, hits) in HISTORIC.items()]
     # At `nodocs` no commit is scoped (docs) yet, so a docs issue is the first of its kind.
     cases += [
         ("plan-20.md", "docs", {"first-of-kind"}, "nodocs"),
-        ("plan-10.md", "docs", {"require-human-paths", "first-of-kind"}, "nodocs"),
+        ("plan-10.md", "docs", {"first-of-kind"}, "nodocs"),
     ]
     for fixture, component, hits, config in cases:
         name = f"fixture {fixture}" + (f" at {config}" if config != "real" else "")
@@ -2415,13 +2093,9 @@ def check_unusable_input(sb: Sandbox, commits: dict) -> None:
         "mode-sometimes",
         "mode-always",
         "mode-never",
-        "limit-negative",
-        "limit-true",
-        "undefined-component",
-        "missing-limit",
         *MIN_CONFIDENCE_INVALID,
-        *SIZE_INVALID,
-        *REMOVED_LIMIT,
+        *NON_PRODUCTION_INVALID,
+        *REMOVED_KEYS,
         "gate-open-quote",
         "gate-trailing-backslash",
         "not-yaml",
@@ -2524,6 +2198,14 @@ def check_unusable_input(sb: Sandbox, commits: dict) -> None:
             f"unusable config mode-{old}: the reason names {new}",
             proc.stderr.strip().startswith(f"{FLOOR_PREFIX}config: pipeline.plan.approval.mode")
             and proc.stderr.strip().endswith(f"; {old} is now {new}"),
+            proc.stderr.strip(),
+        )
+
+    for variant, key in REMOVED_KEYS.items():
+        proc, verdict = sb.floor(["--plan", good, "--components", "docs", "--base", commits[variant]])
+        T.check(
+            f"unusable config {variant}: refused as unknown, naming the key",
+            "unknown" in proc.stderr and re.search(rf"\b{key}\b", proc.stderr) is not None,
             proc.stderr.strip(),
         )
 
@@ -2777,7 +2459,12 @@ GLOSSARY_ROWS = [
 HOSTILE_PACKAGE = "evil`pkg @someone https://example.invalid/x"
 DECIDER_PLANS = {
     "clean": (plan_text(), issue_document(), analysis_document(), 0),
-    "hit": (plan_text(footprint=base(files=["CLAUDE.md"])), issue_document(), analysis_document(), 1),
+    "hit": (
+        plan_text(footprint=base(external_steps=["the maintainer flips a setting"])),
+        issue_document(),
+        analysis_document(),
+        1,
+    ),
     "blocking": (plan_text(), issue_document(), analysis_document(), 1),
     "no footprint": (
         plan_text(footprint=OMIT, status="failed"),
@@ -3603,6 +3290,7 @@ def check_decision_judged(d: Decider) -> None:
         ("mode", setter("mode", value="dangerously-auto")),
         ("tool", setter("tool", value="another-floor")),
         ("version 1", setter("version", value=1)),
+        ("version 4", setter("version", value=4)),
         ("issue_document sha256", setter("issue_document", "sha256", value="0" * 64)),
         ("analysis sha256", setter("analysis", "sha256", value="0" * 64)),
         ("issue_document null", setter("issue_document", value=None)),
@@ -3916,9 +3604,7 @@ def check_decision_modes(d: Decider) -> None:
     )
     proc, record = d.run("shadow hit safe", config="real", plan="hit")
     expect_decision("shadow hit safe", (proc, record), "human", "human")
-    check_shadow_comment(
-        "shadow hit safe", proc, "hit on `require-human-paths` (`floor.py` exit 1)", SAFE_LINE, "human"
-    )
+    check_shadow_comment("shadow hit safe", proc, "hit on `external-steps` (`floor.py` exit 1)", SAFE_LINE, "human")
     proc, record = d.run("shadow clean uncertain", config="real", assessment=envelope("uncertain", 30))
     expect_decision("shadow clean uncertain", (proc, record), "human", "human")
     check_shadow_comment(
@@ -4423,16 +4109,16 @@ def check_object_store(sb: Sandbox, commits: dict) -> None:
     def write(name: str, content: str) -> str:
         return sb.write_plan(f"store {name}", content)
 
-    # A: the config at the base, read at `real`; a looser config is at `dropped`
+    # A: the config at the base, read at `real`; a config without tests is at `dropped`
     config_args = [
         "--plan",
-        write("config plan", plan_text(footprint=base(files=[".mintswarm/dogfood/github/push.sh"]))),
+        write("config plan", plan_text(footprint=base(files=["web/index.html"]))),
         "--components",
-        "agents",
+        "web",
         "--base",
         commits["real"],
         "--issue-document",
-        write("config issue", issue_document(components="agents")),
+        write("config issue", issue_document(components="web")),
         "--analysis",
         write("config analysis", analysis_document()),
     ]
@@ -4454,8 +4140,8 @@ def check_object_store(sb: Sandbox, commits: dict) -> None:
         proc, verdict = sb.floor(args)
         expected[key] = (proc.returncode, verdict)
     T.check(
-        "object store: the untampered config case is a require-human-paths hit",
-        results_of(expected["config"][1]).get("require-human-paths") == "hit",
+        "object store: the untampered config case is tests-none clean",
+        results_of(expected["config"][1]).get("tests-none") == "clean",
         str(expected["config"]),
     )
     T.check(
@@ -4836,6 +4522,18 @@ def check_globs() -> None:
     ]
     wrong = [(p, s) for p, s, want in pinned if bool(floor.glob_to_regex(p).fullmatch(s)) != want]
     T.check("glob semantics: pinned cases", not wrong, str(wrong))
+    folded = [
+        (".GitHub/Workflows/CI.yml", [".github/workflows/**"]),
+        ("readme.md", ["README.md"]),
+        ("README.md", ["readme.md"]),
+        ("docs/a.md", []),
+    ]
+    globs = [".github/workflows/**", "README.md", "readme.md"]
+    for path, want in folded:
+        got = floor.matching(globs, path, ci=True)
+        want = [g for g in globs if any(g.lower() == w.lower() for w in want)]
+        T.check(f"glob semantics: {path} whatever the case", got == want, str(got))
+    T.check("glob semantics: the case counts without ci", floor.matching(["README.md"], "readme.md") == [])
 
 
 def check_stdlib() -> None:
@@ -5031,23 +4729,20 @@ def check_size_floor(r: Runner) -> None:
 MIN_CONFIDENCE_INVALID = {"min-89": 89, "min-101": 101, "min-true": True, "min-string": "95"}
 
 
-# Config variants whose limits_by_component or pipeline.non_production is unusable input.
-SIZE_INVALID = {
-    "lbc-undefined": {"limits_by_component": {"nowhere": {"lines": 1}}},
-    "lbc-unknown-key": {"limits_by_component": {"docs": {"size": 1}}},
-    "lbc-negative": {"limits_by_component": {"docs": {"lines": -1}}},
-    "lbc-true": {"limits_by_component": {"docs": {"lines": True}}},
-    "lbc-not-mapping": {"limits_by_component": {"docs": 5}},
-    "lbc-list": {"limits_by_component": []},
-    "non-production-string": {"non_production": "**/tests/**"},
-    "non-production-numbers": {"non_production": [1]},
+# Config variants whose pipeline.non_production is unusable input.
+NON_PRODUCTION_INVALID = {"non-production-string": "**/tests/**", "non-production-numbers": [1]}
+
+
+# Config variants that give a removed pipeline.plan.approval key a value it once took: unusable input.
+REMOVED_KEYS = {
+    "removed-require-human": "require_human",
+    "removed-limits": "limits",
+    "removed-limits-by-component": "limits_by_component",
 }
-
-
-# Config variants that still give the removed new_dependencies limit: unusable input.
-REMOVED_LIMIT = {
-    "limit-new-dependencies": lambda approval: approval["limits"].update(new_dependencies=0),
-    "lbc-new-dependencies": lambda approval: approval.update(limits_by_component={"docs": {"new_dependencies": 0}}),
+REMOVED_VALUES = {
+    "require_human": {"components": ["agents"], "paths": ["AGENTS.md"]},
+    "limits": {"files": 25, "lines": 500, "new_files": 3},
+    "limits_by_component": {"docs": {"lines": 400}},
 }
 
 
@@ -5063,7 +4758,7 @@ def old_shape(config: dict) -> None:
     pipeline["review"].update(reviewers=pipeline.pop("reviewers"), clear=pipeline.pop("clear"))
 
 
-def build_commits(sb: Sandbox) -> tuple:
+def build_commits(sb: Sandbox) -> dict:
     real_bytes = CONFIG.read_bytes()
     real = yq_json(CONFIG)
     commits = {"noconfig": sb.commit_empty("no config")}
@@ -5083,10 +4778,6 @@ def build_commits(sb: Sandbox) -> tuple:
     variant("mode-sometimes", lambda c: approval(c).update(mode="sometimes"))
     variant("mode-always", lambda c: approval(c).update(mode="always"))
     variant("mode-never", lambda c: approval(c).update(mode="never"))
-    variant("limit-negative", lambda c: approval(c)["limits"].update(files=-1))
-    variant("limit-true", lambda c: approval(c)["limits"].update(lines=True))
-    variant("undefined-component", lambda c: approval(c)["require_human"]["components"].append("nowhere"))
-    variant("missing-limit", lambda c: approval(c)["limits"].pop("new_files"))
     variant("human", lambda c: approval(c).update(mode="human"))
     variant("judged", lambda c: approval(c).update(mode="judged"))
     variant("dangerously-auto", lambda c: approval(c).update(mode="dangerously-auto"))
@@ -5095,32 +4786,16 @@ def build_commits(sb: Sandbox) -> tuple:
     variant("min-100", lambda c: approval(c).update(mode="judged", min_confidence=100))
     for name, value in MIN_CONFIDENCE_INVALID.items():
         variant(name, lambda c, value=value: approval(c).update(min_confidence=value))
-    for name, change in SIZE_INVALID.items():
-        target = lambda c, change=change: c["pipeline"] if "non_production" in change else approval(c)  # noqa: E731
-        variant(name, lambda c, change=change, target=target: target(c).update(change))
-    for name, change in REMOVED_LIMIT.items():
-        variant(name, lambda c, change=change: change(approval(c)))
-    variant(
-        "component-limits",
-        lambda c: approval(c).update(
-            limits_by_component={"docs": {"lines": 400}, "web": {"lines": 500, "files": 12}, "cli": {"lines": 400}}
-        ),
-    )
+    for name, value in NON_PRODUCTION_INVALID.items():
+        variant(name, lambda c, value=value: c["pipeline"].update(non_production=value))
+    for name, key in REMOVED_KEYS.items():
+        variant(name, lambda c, key=key: approval(c).update({key: REMOVED_VALUES[key]}))
     variant("tested", lambda c: c["pipeline"]["gates"].update(tests="cargo test"))
     variant("untested", lambda c: c["pipeline"]["gates"].update(tests="none"))
-    variant(
-        "cd-gates",
-        lambda c: c["pipeline"]["gates"]["run"].extend(
-            [
-                {"name": "web-script", "command": "cd ./web && bash x.sh"},
-                {"name": "nested-script", "command": "cd ./web && cd ./apps && bash y.sh"},
-            ]
-        ),
-    )
     commits["real"] = sb.commit_config(real_bytes, "real")
     sb.git("tag", "base")
     sb.commit_empty("feat(cli): seen after base")
-    variant("dropped", lambda c: approval(c)["require_human"]["paths"].remove(".mintswarm/dogfood/github/**"))
+    variant("dropped", lambda c: c["pipeline"]["gates"].update(tests="none"))
     # Configs that do not load, kept aside from HEAD, which stays at `dropped`.
     for name, command in (("gate-open-quote", "python3 'x"), ("gate-trailing-backslash", "python3 x\\")):
         config = copy.deepcopy(real)
@@ -5134,7 +4809,7 @@ def build_commits(sb: Sandbox) -> tuple:
     approval(judged).update(mode="judged")
     for name, glossary in (("judged-glossary", BASE_GLOSSARY.encode("utf-8")), ("judged-broken-glossary", b"- a\n")):
         commits[name] = sb.commit_files_aside({CONFIG_PATH: as_json(judged), GLOSSARY_PATH: glossary}, name)
-    return commits, approval(real)["limits"]
+    return commits
 
 
 def main() -> int:
@@ -5145,13 +4820,12 @@ def main() -> int:
     check_config()
     with tempfile.TemporaryDirectory(prefix="msw-floor-") as tmp:
         sb = Sandbox(Path(tmp))
-        commits, limits = build_commits(sb)
+        commits = build_commits(sb)
         runner = Runner(sb, commits)
         check_clean_base(runner)
-        check_single_rules(runner, limits)
-        check_production_lines(runner, limits)
+        check_single_rules(runner)
+        check_production_lines(runner)
         check_dependency_screen(runner, sb, commits)
-        check_component_limits(runner, limits)
         check_unusable_footprints(runner)
         check_base_ref(runner, sb)
         check_historic(runner)

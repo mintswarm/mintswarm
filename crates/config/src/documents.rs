@@ -238,7 +238,7 @@ pub struct PlanSettings {
     /// The stage's agent choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Value>,
-    /// The plan approval mode and limits.
+    /// The plan approval mode and lowest confidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<Value>,
 }
@@ -296,18 +296,12 @@ pub struct LandingSettings {
     /// The landing mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<Value>,
-    /// The paths and components that send a change to a human.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub require_human: Option<Value>,
     /// The footprint check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footprint: Option<Value>,
     /// The lowest confidence a judged landing accepts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_confidence: Option<Value>,
-    /// The landing floor rules the keeper's judged landing waives.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waived_floor_rules: Option<Value>,
     /// The landing judgement's hard triggers the keeper's judged landing waives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waived_hard_triggers: Option<Value>,

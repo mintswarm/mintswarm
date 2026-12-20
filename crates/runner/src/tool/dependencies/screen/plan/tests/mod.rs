@@ -1125,13 +1125,7 @@ fn floor_screen(root: &Path) -> (Verdict, Vec<String>) {
         &components,
     )
     .unwrap();
-    let results = mintswarm_rules::plan_floor::rules::evaluate(
-        &footprint,
-        &components,
-        &view,
-        ".mintswarm/config.yaml",
-        Some(&screen),
-    );
+    let results = mintswarm_rules::plan_floor::rules::evaluate(&footprint, &view, Some(&screen));
     let found = results
         .into_iter()
         .find(|result| result.rule == "dependency-screen")
