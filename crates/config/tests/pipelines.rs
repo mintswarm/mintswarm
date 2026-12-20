@@ -1677,7 +1677,17 @@ fn a_second_stop_for_the_agents_component_escalates_and_stops() {
             [&path(&format!("{at}/write_code/escalate"))],
             "{at}"
         );
-        assert_eq!(visits(&run, &path(&format!("{at}/run_gates"))), 0, "{at}");
+        assert_eq!(
+            visited(&run, &at),
+            [
+                "write_code",
+                "write_code/add_label",
+                "write_code",
+                "write_code/add_label",
+                "write_code/escalate",
+            ],
+            "{at}: the gates never run"
+        );
     }
 }
 
