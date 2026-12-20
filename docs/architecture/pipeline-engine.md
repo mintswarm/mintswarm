@@ -81,6 +81,11 @@ Three limits remain. The first two belong to case 3, and neither makes a require
 
 **The duty of `read`.** Every step that records an outcome or a status of a call puts into the result's `read` all that the call was bound to (`Bound::read`), so this holds for a call whose hook or assessment failed, for a human call that a timeout ends, for a sequence call, and for the call that a failover fails at `ATTEMPT_CAP`. Where no job's bindings are at hand, the step binds the call again before its plan records an output of the call or moves the frame. The result stands in the plan before the chains of the call are bound, and a call that has a result and is then given a status keeps the `read` of the first. A lost attempt and a `provided_absent` failure are no result for this. When a call has an output and no result that counts, `bind` gives an error.
 
+**A sequence that reads the opening run** is bound again when it ends, and no stored fact says what it was bound to before. Its `origin_run` references are therefore resolved at its end:
+
+- **The revision has been redone.** The sequence's `read` names the new one, and so do the sequence's own chains. The chains of the calls that finished in it keep what those calls ran with.
+- **The revision has become absent.** The sequence cannot be bound, so the step records the status `failed` with the cause `provided_absent` in place of the sequence's outcome, with an empty `read`, and no output of the sequence. A sequence that ends with a status keeps that status, with the same cause and an empty `read`. Such a result is none for `$in`, so a chain of the sequence that reads this input fails with the same cause, and no required input is silently absent.
+
 ## Recording and the review facts
 
 One rule builds every planned revision. `record_outputs` records the outputs of a job that has ended, with the kinds their action declares, and `record_copies` the declared outputs of a sequence whose frame leaves.
