@@ -352,7 +352,9 @@ impl PinError {
         match self {
             Self::Head { location, .. } => *location,
             Self::Config(
-                ProjectConfigError::Read { kind, .. } | ProjectConfigError::Missing { kind, .. },
+                ProjectConfigError::Read { kind, .. }
+                | ProjectConfigError::Missing { kind, .. }
+                | ProjectConfigError::NotPlainFile { kind, .. },
             ) => Some(*kind),
             Self::Config(ProjectConfigError::MissingMapping { .. }) => Some(LocationKind::Settings),
             Self::Definitions { .. }
@@ -370,6 +372,7 @@ impl PinError {
             Self::Config(
                 ProjectConfigError::Read { document, .. }
                 | ProjectConfigError::Missing { document, .. }
+                | ProjectConfigError::NotPlainFile { document, .. }
                 | ProjectConfigError::Document { document, .. }
                 | ProjectConfigError::Misplaced { document, .. }
                 | ProjectConfigError::InRecord { document, .. }
@@ -387,6 +390,7 @@ impl PinError {
             Self::Config(
                 ProjectConfigError::Read { path, .. }
                 | ProjectConfigError::Missing { path, .. }
+                | ProjectConfigError::NotPlainFile { path, .. }
                 | ProjectConfigError::MissingMapping { path, .. },
             )
             | Self::Definitions { path, .. }

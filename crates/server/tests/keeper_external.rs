@@ -74,12 +74,18 @@ fn base_config() -> String {
     config
 }
 
+/// What a load asked for: a file read, with what it gave, or a path listed.
+enum Asked {
+    Read(String, Option<String>),
+    Listed(String),
+}
+
 /// Serves [`base_config`] as `.mintswarm/config.yaml` and nothing else, recording what each read
-/// gave, in order. It answers alike for every location and commit, so a path it lists nothing at is
+/// gave and each path listed, in order. It answers alike for every location and commit, so a path it lists nothing at is
 /// absent everywhere.
 #[derive(Default)]
 struct Recorder {
-    reads: Mutex<Vec<(String, Option<String>)>>,
+    asked: Mutex<Vec<Asked>>,
 }
 
 impl LocationReader for Recorder {
@@ -91,7 +97,8 @@ impl LocationReader for Recorder {
     ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send {
         let path = String::from_utf8(path.0.clone()).unwrap();
         let text = (path == ".mintswarm/config.yaml").then(base_config);
-        self.reads.lock().unwrap().push((path, text.clone()));
+        let read = Asked::Read(path, text.clone());
+        self.asked.lock().unwrap().push(read);
         ready(Ok(text.map(String::into_bytes)))
     }
 
@@ -105,6 +112,8 @@ impl LocationReader for Recorder {
             path: RepoPath(b".mintswarm/config.yaml".to_vec()),
             kind: EntryKind::File,
         };
+        let listed = Asked::Listed(String::from_utf8(path.0.clone()).unwrap());
+        self.asked.lock().unwrap().push(listed);
         ready(Ok(Listing::of_entries(path, [config])))
     }
 }
@@ -126,11 +135,13 @@ async fn the_recorder_lists_its_one_file() {
         let expected = vec![path(".mintswarm/config.yaml"); files];
         assert_eq!(listed.files, expected, "{dir}");
     }
-    assert!(recorder.reads.into_inner().unwrap().is_empty());
+    let asked = recorder.asked.into_inner().unwrap();
+    assert!(asked.iter().all(|asked| matches!(asked, Asked::Listed(_))));
 }
 
 /// Scripts the read mint and the project config load at [`BASE`] as the keeper reads it: each
-/// file the loader reads, found, or missing at a commit GitHub knows.
+/// file the loader reads, found, or missing at a commit GitHub knows, and the trees that show no
+/// ceiling.
 async fn script_config(server: &Responder) {
     let record = load_project_setup(&setup_text())
         .unwrap()
@@ -152,15 +163,27 @@ async fn script_config(server: &Responder) {
         mintswarm_config::ReviewClear::Minor
     );
     script_mint(server, KEEPER_TOKEN);
-    for (path, text) in recorder.reads.into_inner().unwrap() {
-        match text {
-            Some(text) => server.reply(200, contents(&path, &text)),
-            None => {
+    for asked in recorder.asked.into_inner().unwrap() {
+        match asked {
+            Asked::Read(path, Some(text)) => server.reply(200, contents(&path, &text)),
+            Asked::Read(_, None) => {
                 server.reply(404, NOT_FOUND);
                 server.reply(200, format!(r#"{{"sha": "{BASE}"}}"#));
             }
+            // The commit's tree, then the location's, which has no such file.
+            Asked::Listed(path) => {
+                assert_eq!(path, ".mintswarm/ceiling.yaml");
+                server.reply(200, tree(".mintswarm", "040000", "tree"));
+                server.reply(200, tree("config.yaml", "100644", "blob"));
+            }
         }
     }
+}
+
+/// A tree reply with one entry, whose sha is [`BASE`].
+fn tree(path: &str, mode: &str, kind: &str) -> String {
+    let entry = json!({ "path": path, "mode": mode, "type": kind, "sha": BASE });
+    json!({ "sha": BASE, "tree": [entry], "truncated": false }).to_string()
 }
 
 /// A contents reply holding `text`.

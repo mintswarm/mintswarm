@@ -398,6 +398,34 @@ async fn the_ceiling_has_a_definitions_row_present_or_absent() {
     check_file(&pins, &blobs, "ceiling.yaml", CEILING).await;
 }
 
+#[tokio::test]
+async fn a_ceiling_that_is_no_plain_file_fails_the_pin_before_the_compile() {
+    const CEILING: &str = ".mintswarm/ceiling.yaml";
+    let project = one_repo();
+    for (path, kind) in [
+        (CEILING, EntryKind::Link),
+        (CEILING, EntryKind::Submodule),
+        (CEILING, EntryKind::Directory),
+        (".mintswarm", EntryKind::Link),
+    ] {
+        // Definitions that do not compile, which the compile would refuse.
+        let host = serve_program(&project, "judged", "version: 1\nunknown_key: 1\n");
+        // What a link to an open ceiling reads as.
+        host.put_file("o/a", BASE_A, CEILING, "{}\n");
+        host.put_entry("o/a", BASE_A, path, kind);
+        // The store refuses every put, so a pin that stored a blob first would fail otherwise.
+        let error = pin_item(&host, &project, &MemoryBlobs::with_limit(0))
+            .await
+            .expect_err("no plain file");
+        assert_eq!(error.class(), "invalid_config", "{path} {kind}");
+        assert!(!error.is_transient() && !error.is_refused());
+        assert_eq!(error.location(), Some(LocationKind::Definitions));
+        assert_eq!(error.document(), Some("ceiling.yaml"));
+        assert_eq!(error.path(), Some(CEILING));
+        assert_eq!(failure(&error).retry_after, Some(PENDING_RETRY));
+    }
+}
+
 fn repo_path(text: &str) -> RepoPath {
     RepoPath(text.as_bytes().to_vec())
 }

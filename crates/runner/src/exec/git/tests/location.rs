@@ -6,7 +6,8 @@
 use std::path::Path;
 
 use mintswarm_config::{
-    CONFIG_FILE, LocationReader, Pins, load_project_config, load_project_setup, load_repo_config,
+    CONFIG_FILE, LocationReader, Pins, ProjectConfig, ProjectConfigError, load_project_config,
+    load_project_setup, load_repo_config,
 };
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
@@ -253,4 +254,59 @@ fn the_view_through_the_reader_is_the_config_at_the_base() {
         assert_eq!(source.sha256, sha256_hex(CONFIG.as_bytes()));
         assert_eq!(source.commit, commit);
     }
+}
+
+#[test]
+fn a_ceiling_that_is_no_plain_file_is_refused_at_every_load() {
+    let ceiling = format!("{SETUP_LOCATION}/ceiling.yaml");
+    let below = format!("{ceiling}/x");
+    let config = config_path();
+    let files: &[(&str, &str)] = &[(&config, CONFIG)];
+    let with_directory: &[(&str, &str)] = &[(&config, CONFIG), (&below, "x")];
+    for (files, links, submodules, kind) in [
+        (with_directory, &[][..], &[][..], EntryKind::Directory),
+        (files, &[], &[ceiling.as_str()], EntryKind::Submodule),
+        (
+            files,
+            &[(ceiling.as_str(), "config.yaml")],
+            &[],
+            EntryKind::Link,
+        ),
+        // A link whose target text is an open ceiling.
+        (files, &[(ceiling.as_str(), "{}")], &[], EntryKind::Link),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let (store, commit) = scratch_with(dir.path(), files, links, submodules);
+        let error = load(&store, &commit).unwrap_err();
+        let ProjectConfigError::NotPlainFile { path, entry, .. } = &error else {
+            panic!("{kind}: {error:?}");
+        };
+        assert_eq!((path, entry.kind), (&ceiling, kind));
+    }
+
+    // The location itself a link: it is on the way to the ceiling and the permission tree.
+    let dir = TempDir::new().unwrap();
+    let files = [("real/config.yaml", CONFIG)];
+    let (store, commit) = scratch_with(dir.path(), &files, &[("linked", "real")], &[]);
+    let record = record();
+    let reader = GitLocationReader::new(&store, &record.repositories()[0]);
+    for below in ["linked/ceiling.yaml", "linked/permissions"] {
+        let listing = list(&reader, record.definitions(), &commit, below).unwrap();
+        assert_eq!(
+            listing.refused(),
+            [entry("linked", EntryKind::Link)],
+            "{below}"
+        );
+    }
+}
+
+/// The project config of `store` at `commit`.
+fn load(store: &GitStore, commit: &RevId) -> Result<ProjectConfig, ProjectConfigError> {
+    let record = record();
+    let reader = GitLocationReader::new(store, &record.repositories()[0]);
+    let pins = Pins {
+        definitions: commit.clone(),
+        settings: commit.clone(),
+    };
+    block_on(load_project_config(&reader, &record, &pins, None))
 }

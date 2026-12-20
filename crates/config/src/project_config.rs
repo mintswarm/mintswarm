@@ -47,7 +47,7 @@ use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
 use mintswarm_domain::permissions::Ceiling;
 use mintswarm_domain::project::{AppRole, CodeRepository, Location, ProjectRecord, Tracker};
 use mintswarm_domain::role::roles;
-use mintswarm_domain::vcs::{Listing, RepoPath};
+use mintswarm_domain::vcs::{Entry, Listing, RepoPath};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
@@ -332,9 +332,8 @@ impl ProjectConfig {
     /// The project's ceiling: the one `ceiling.yaml` holds, or the open ceiling when the file is
     /// absent.
     ///
-    /// Absent is what the reader takes as no file, which can include a path that is a directory,
-    /// a submodule or a symbolic link, and what a reader returns for a symbolic link is loaded as
-    /// a file's bytes are: the loader cannot tell these cases from a plain file or a missing one.
+    /// Absent means that the reader's listing found nothing at the path: the load refuses anything
+    /// there that is no regular file, and a listing that fails.
     pub fn ceiling(&self) -> Ceiling {
         match &self.ceiling.document {
             Some(document) => document.typed.clone(),
@@ -389,6 +388,18 @@ pub enum ProjectConfigError {
         kind: LocationKind,
         /// The path read.
         path: String,
+    },
+    /// Something that is not a regular file is in a document's place, or on the way to it, so the
+    /// document is neither present nor absent.
+    NotPlainFile {
+        /// The document.
+        document: String,
+        /// The kind of its location.
+        kind: LocationKind,
+        /// The document's path.
+        path: String,
+        /// What is there: the entry at the path, or the first one on the way that is no directory.
+        entry: Entry,
     },
     /// A document fails its checks.
     Document {
@@ -481,6 +492,15 @@ impl fmt::Display for ProjectConfigError {
                 kind,
                 path,
             } => write!(f, "{document} is missing at {kind}: there is no {path}"),
+            Self::NotPlainFile {
+                document,
+                kind,
+                path,
+                entry,
+            } => write!(
+                f,
+                "{document}: {path} at {kind} is not a plain file: {entry}"
+            ),
             Self::Document { document, error } => write!(f, "{document}: {error}"),
             Self::Misplaced {
                 document,
@@ -833,14 +853,39 @@ async fn read_definitions<R: LocationReader>(
 /// `ceiling.yaml` of the definitions commit of `at`, parsed, or `None` when absent: read from its
 /// own file whichever [`DefinitionsShape`] the commit has. A null document stays null, which the
 /// home check refuses, so that a ceiling that lost its content is not read as an open one.
+///
+/// The path is listed before it is read, so that only a path with nothing at it is absent: a link,
+/// a directory or a submodule there, or on the way to it, is refused
+/// ([`ProjectConfigError::NotPlainFile`]), and a failed listing, or a listed file that is absent
+/// when read, is a read error.
 async fn read_ceiling<R: LocationReader>(
     at: &At<'_, R>,
 ) -> Result<Option<Raw>, ProjectConfigError> {
     let name = DocumentKind::Ceiling.template();
-    let (path, bytes) = at.read(name).await?;
-    let Some(bytes) = bytes else {
-        return Ok(None);
+    let path = under(at.location, name);
+    let read_error = |error| ProjectConfigError::Read {
+        document: name.to_owned(),
+        kind: at.kind,
+        path: path.clone(),
+        error,
     };
+    let repo_path = RepoPath(path.as_bytes().to_vec());
+    let listing = at.reads.list(at.location, at.commit, &repo_path).await;
+    let listing = listing.map_err(read_error)?;
+    let present =
+        listing
+            .has_plain_file(&repo_path)
+            .map_err(|entry| ProjectConfigError::NotPlainFile {
+                document: name.to_owned(),
+                kind: at.kind,
+                path: path.clone(),
+                entry,
+            })?;
+    if !present {
+        return Ok(None);
+    }
+    let (path, bytes) = at.read(name).await?;
+    let bytes = bytes.ok_or_else(|| read_error(RepoReadError::Unexpected))?;
     Ok(Some(Raw {
         value: parse_text(name, &bytes)?,
         source: at.source(name, &path, &bytes),
@@ -1126,7 +1171,8 @@ fn finish<T: DeserializeOwned>(raw: Raw) -> Result<Document<T>, ProjectConfigErr
 ///    names, each required and each mapping once, in the order the record's trackers first name
 ///    them, `ceiling.yaml`, `trust.yaml` and each repository's
 ///    `repository-settings/<repo-key>.yaml`, each optional, at its kind's pin under its location's
-///    path, `ceiling.yaml` always from its own file, then the single files and the stage
+///    path, `ceiling.yaml` always from its own file and listed first, so that it is refused when it
+///    is no plain file and absent only when nothing is there, then the single files and the stage
 ///    files, each optional; a kind whose project document is absent but whose location holds
 ///    `config.yaml` is split from it instead, every derived document recording `config.yaml`'s path
 ///    and sha256, which only a project with one repository and one tracker may do, and the settings

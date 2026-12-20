@@ -2584,7 +2584,92 @@ fn an_absent_ceiling_is_open_and_keeps_its_path() {
     assert_eq!(optional.name, "ceiling.yaml");
     assert_eq!(optional.path, RepoPath(b".mintswarm/ceiling.yaml".to_vec()));
     assert!(optional.document.is_none());
-    assert_eq!(reader.reads_of(".mintswarm/ceiling.yaml"), 1);
+    assert_eq!(reader.reads_of(".mintswarm/ceiling.yaml"), 0);
+}
+
+#[test]
+fn a_ceiling_that_is_no_plain_file_is_refused() {
+    const PATH: &str = ".mintswarm/ceiling.yaml";
+    let project = one_repo();
+    for kind in [EntryKind::Link, EntryKind::Submodule, EntryKind::Directory] {
+        // Reading the path gives an open ceiling, as a link's target may, or nothing.
+        for text in [Some("{}\n"), None] {
+            let mut reader = with_ceiling(&project, "{}\n");
+            if text.is_none() {
+                let key = (
+                    project.definitions().repository.clone(),
+                    DEFINITIONS_PIN.to_owned(),
+                    PATH.to_owned(),
+                );
+                reader.files.remove(&key);
+            }
+            reader.put_entry(project.definitions(), DEFINITIONS_PIN, PATH, kind);
+            let error = load(&reader, &project).expect_err("no plain file");
+            let ProjectConfigError::NotPlainFile { path, entry, .. } = &error else {
+                panic!("{kind}: {error:?}");
+            };
+            assert_eq!((path.as_str(), entry.kind), (PATH, kind));
+            assert_eq!(reader.reads_of(PATH), 0, "{kind}");
+        }
+    }
+}
+
+#[test]
+fn a_link_on_the_way_to_the_ceiling_is_refused() {
+    let project = one_repo();
+    let mut reader = with_ceiling(&project, CEILING);
+    reader.put_entry(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        ".mintswarm",
+        EntryKind::Link,
+    );
+    let error = load(&reader, &project).expect_err("a link on the way");
+    let ProjectConfigError::NotPlainFile { entry, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(entry.to_string(), ".mintswarm is a symbolic link");
+}
+
+#[test]
+fn a_ceiling_the_reader_cannot_list_is_never_open() {
+    let project = one_repo();
+    for error in [
+        RepoReadError::OutOfRepository,
+        RepoReadError::Inaccessible,
+        RepoReadError::TooLarge,
+    ] {
+        let mut reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+        reader.list_error = Some(error.clone());
+        let failed = load(&reader, &project).expect_err("the listing fails");
+        assert!(
+            matches!(&failed, ProjectConfigError::Read { error: read, .. } if *read == error),
+            "{failed:?}"
+        );
+    }
+}
+
+#[test]
+fn a_listed_ceiling_that_reads_as_absent_is_never_open() {
+    let project = one_repo();
+    let mut reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    reader.put_entry(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        ".mintswarm/ceiling.yaml",
+        EntryKind::File,
+    );
+    let error = load(&reader, &project).expect_err("the file is gone");
+    assert!(
+        matches!(
+            &error,
+            ProjectConfigError::Read {
+                error: RepoReadError::Unexpected,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]
