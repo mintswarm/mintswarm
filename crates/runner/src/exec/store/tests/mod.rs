@@ -3,6 +3,7 @@
 mod blobs;
 mod leases;
 mod outbox;
+mod probes;
 mod schema;
 mod unrecognised;
 

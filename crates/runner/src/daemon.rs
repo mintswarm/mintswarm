@@ -4,17 +4,24 @@
 //!
 //! [`start`] opens the runner directory with [`runner_dir::open`], which checks the plane
 //! address and the job tools socket's path, takes the directory's lock and makes `run/` with mode
-//! 0700. It then opens the memory store's clone ([`StoreClone`]) at `memory/store.git` and the
+//! 0700. It then runs the start-up probe, the built-in and machine definitions ([`probe`]), at
+//! once on a thread of its own, waiting at most the longest probe timeout, and records its
+//! results in the store. It then opens the memory store's clone ([`StoreClone`]) at
+//! `memory/store.git` with the probe's `tool.git` result, and the
 //! job records ([`JobRecords`]) in `run/jobs/`, and binds the job tools socket `run/tools.sock`
 //! with [`ToolsServer::bind`]: a socket already there was left by a killed daemon, since the lock
 //! is held, and is removed; any other entry there stops the start and is left in place. The
 //! socket gets mode 0600, and only then does the daemon write the ready line
 //! `mintswarm-runner: running in <dir>`. It starts the usage poll of each harness the config
 //! enables ([`crate::harness::usage`]), beside the session and whatever its state, so that a
-//! hanging CLI delays no heartbeat. It spawns the [`session::Session`], which registers once, then
-//! authenticates and opens a `Connect` stream with an observer `Hello` on every cycle, heartbeats
-//! with the latest limits the polls read, answers credential requests by their `request_id` and
-//! reconnects with backoff, and last serves [`JobTools`] on the socket. The service's saves open
+//! hanging CLI delays no heartbeat, and the probe [`probe::Timer`], which probes again every
+//! [`probe::PROBE_INTERVAL`] and publishes the capabilities when the store reports a change. It
+//! spawns the [`session::Session`], which registers once, then authenticates and opens a
+//! `Connect` stream with an observer `Hello` carrying the latest capabilities on every cycle,
+//! heartbeats with the latest limits the polls read and the capabilities' digest, sends a
+//! `CapabilitiesUpdate` when they change, answers credential requests by their `request_id` and
+//! reconnects with backoff, and last serves [`JobTools`] on the socket. The probes and the polls
+//! run with the environment [`start_with`] is given, the process's for [`start`]. The service's saves open
 //! their pull requests on the runner config's `github.api`, GitHub's API
 //! ([`mintswarm_github::GITHUB_API`]) by default, for the repository the memory store's remote
 //! names on its `github.git` ([`PullRequestHost::from_config`]). The clone fetches and pushes with
@@ -32,11 +39,12 @@
 //! blocking task except a memory store fetch, which runs in the clone's own blocking task; the
 //! clone's fetch lock and git's own lock files guard that fetch.
 //!
-//! [`Daemon::shutdown`] stops the server and the usage polls side by side. It signals both to
-//! end, waits at most [`SHUTDOWN_GRACE`] for the serve task and the poll tasks together, aborts
-//! what is left after that, and removes the socket. A CLI under way is asked to end and killed
-//! when it does not, which takes less than the grace. Dropping the daemon aborts the server and
-//! the polls, which kills such a CLI at once, and removes the socket as well.
+//! [`Daemon::shutdown`] stops the server, the usage polls and the probe timer side by side. It
+//! signals them to end, waits at most [`SHUTDOWN_GRACE`] for the serve task, the poll tasks and
+//! the timer task together, aborts what is left after that, and removes the socket. A CLI or
+//! probe under way is asked to end and killed when it does not, which takes less than the grace.
+//! Dropping the daemon aborts the server, the polls and the timer, which kills such a CLI or
+//! probe at once, and removes the socket as well.
 //!
 //! The daemon writes no journal and no step records, and its log names no token.
 
@@ -44,25 +52,30 @@ pub mod job_records;
 pub mod job_tools;
 pub mod session;
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mintswarm_config::RunnerConfig;
+use mintswarm_domain::facts::catalogue::Harness;
+use tokio::sync::watch;
 
 use crate::exec::git::{GitHostSettings, unknown_git_probe};
 use crate::exec::store::Store;
-use crate::harness::usage::Polls;
+use crate::harness::usage::{Polls, Setup};
 use crate::memory::save::PullRequestHost;
 use crate::memory::store::{StoreClone, StoreCloneError};
+use crate::probe::{self, Capabilities, PROBE_INTERVAL, Timer};
 use crate::runner_dir::{self, RunnerDirError, TOOLS_SOCKET};
 use job_records::{JobRecords, RecordError};
 use job_tools::{JobTools, SocketError, ToolsServer};
 use session::{Backoff, DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_CAP, Session, SessionConfig};
 
-/// The longest [`Daemon::shutdown`] waits for the job tools server and the usage polls, side by
-/// side, to stop gracefully.
+/// The longest [`Daemon::shutdown`] waits for the job tools server, the usage polls and the probe
+/// timer, side by side, to stop gracefully.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Why the daemon did not start.
@@ -110,8 +123,8 @@ impl Write for SharedLog {
     }
 }
 
-/// A running daemon: the job tools server, the session, the usage polls, and the store, with it
-/// the runner directory's lock.
+/// A running daemon: the job tools server, the session, the usage polls, the probe timer, and
+/// the store, with it the runner directory's lock.
 #[derive(Debug)]
 pub struct Daemon {
     config: RunnerConfig,
@@ -119,6 +132,7 @@ pub struct Daemon {
     tools: ToolsServer,
     session: Arc<Session>,
     polls: Polls,
+    probes: Timer,
     // Dropped last, so the lock outlives the server and the session.
     _held: Arc<Mutex<Store>>,
 }
@@ -139,22 +153,24 @@ impl Daemon {
         self.tools.path()
     }
 
-    /// Stops the job tools server and the usage polls side by side: signals both to end, waits
-    /// at most [`SHUTDOWN_GRACE`] for the serve task and the poll tasks together and aborts what
-    /// is left after that, which stops accepting and kills a CLI still running, and removes the
-    /// socket in both cases. Handlers still running on their connections' tasks end with the
-    /// runtime.
+    /// Stops the job tools server, the usage polls and the probe timer side by side: signals
+    /// them to end, waits at most [`SHUTDOWN_GRACE`] for the serve task, the poll tasks and the
+    /// timer task together and aborts what is left after that, which stops accepting and kills a
+    /// CLI or probe still running, and removes the socket in both cases. Handlers still running
+    /// on their connections' tasks end with the runtime.
     pub async fn shutdown(&mut self) {
         tokio::join!(
             self.tools.shutdown(SHUTDOWN_GRACE),
-            self.polls.shutdown(SHUTDOWN_GRACE)
+            self.polls.shutdown(SHUTDOWN_GRACE),
+            self.probes.shutdown(SHUTDOWN_GRACE)
         );
     }
 }
 
-/// Opens the runner directory `dir`, starts the session with the plane and the usage polls of the
-/// config's harnesses, with the CLIs on this process's `PATH`, and serves the job tools socket on
-/// the current tokio runtime, logging to `log`, with the default reconnect backoff.
+/// Opens the runner directory `dir`, probes the machine, starts the session with the plane, the
+/// usage polls of the config's harnesses and the probe timer, with this process's environment,
+/// and serves the job tools socket on the current tokio runtime, logging to `log`, with the
+/// default reconnect backoff.
 ///
 /// # Errors
 ///
@@ -163,11 +179,13 @@ pub fn start(dir: &Path, log: impl Write + Send + 'static) -> Result<Daemon, Dae
     start_with(
         dir,
         Backoff::new(DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_CAP),
+        std::env::vars_os().collect(),
         log,
     )
 }
 
-/// [`start`] with the reconnect backoff `backoff`, which tests shorten.
+/// [`start`] with the reconnect backoff `backoff`, which tests shorten, and the environment
+/// `environment` the probes and the usage polls run with, whose `PATH` finds their CLIs.
 ///
 /// # Errors
 ///
@@ -178,14 +196,27 @@ pub fn start(dir: &Path, log: impl Write + Send + 'static) -> Result<Daemon, Dae
 pub fn start_with(
     dir: &Path,
     backoff: Backoff,
+    environment: BTreeMap<OsString, OsString>,
     log: impl Write + Send + 'static,
 ) -> Result<Daemon, DaemonError> {
-    let (config, store) = runner_dir::open(dir)?;
-    let held = Arc::new(Mutex::new(store));
+    let (config, mut store) = runner_dir::open(dir)?;
     let mut log = SharedLog::new(log);
+    let capabilities = start_up_probe(dir, config.harnesses(), &environment, &log);
+    if let Err(err) = store.record_probes(&capabilities.results) {
+        // The results still go to the plane; the timer records the next ones.
+        let _ = writeln!(
+            log,
+            "mintswarm-runner: probes: cannot record the results: {err}"
+        );
+    }
+    let git = capabilities
+        .result("tool.git")
+        .cloned()
+        .unwrap_or_else(unknown_git_probe);
+    let held = Arc::new(Mutex::new(store));
     let clone = StoreClone::open(
         dir,
-        &unknown_git_probe(),
+        &git,
         &GitHostSettings::from_config(&config, dir),
         log.clone(),
     )
@@ -203,10 +234,21 @@ pub fn start_with(
     let (polls, limits) = Polls::spawn(
         config.harnesses(),
         config.usage_poll_interval(),
-        std::env::vars_os().collect(),
+        environment.clone(),
         log.clone(),
     );
     session_config.limits = limits;
+    let (publish, published) = watch::channel(capabilities);
+    session_config.capabilities = published;
+    let probes = Timer::spawn(
+        dir.to_path_buf(),
+        config.harnesses().to_vec(),
+        PROBE_INTERVAL,
+        environment,
+        Arc::clone(&held),
+        publish,
+        log.clone(),
+    );
     let session = Arc::new(Session::spawn(session_config, log));
     let service = JobTools::new(
         Arc::clone(&session),
@@ -221,6 +263,44 @@ pub fn start_with(
         tools,
         session,
         polls,
+        probes,
         _held: held,
+    })
+}
+
+/// Runs the built-in and machine probes of `dir` at once, on a thread with a runtime of its own
+/// so that the caller's runtime need not be driven, and gives what they found. When the thread
+/// cannot run them, it logs why and gives nothing, so that the daemon still starts.
+fn start_up_probe(
+    dir: &Path,
+    enabled: &[Harness],
+    environment: &BTreeMap<OsString, OsString>,
+    log: &SharedLog,
+) -> Capabilities {
+    let ran = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| format!("its runtime cannot be built: {err}"))?;
+                let mut log = log.clone();
+                let merged = probe::local(dir, &mut log);
+                let setup = Setup::new(environment.clone());
+                Ok(runtime.block_on(probe::probe(&merged, enabled, &setup, &mut log)))
+            })
+            .join()
+            .unwrap_or_else(|_| Err("its thread panicked".to_owned()))
+    });
+    ran.unwrap_or_else(|why: String| {
+        let mut log = log.clone();
+        // A log that cannot be written leaves the daemon starting.
+        let _ = writeln!(
+            log,
+            "mintswarm-runner: probes: the start-up probe did not run, {why}; the daemon starts \
+             with no capabilities until the next run"
+        );
+        let _ = log.flush();
+        Capabilities::default()
     })
 }

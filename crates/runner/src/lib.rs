@@ -21,7 +21,9 @@
 //! with its embedding facade [`corpus::embed`]. A memory's layout, its reader and writer, the
 //! output check that passes or refuses it before it is written, the runner's clone of the memory
 //! store and recall at a revision are [`memory`]. The daemon
-//! `mintswarm-runner run` starts, with its session with the plane, is [`daemon`].
+//! `mintswarm-runner run` starts, with its session with the plane, is [`daemon`]. The capability
+//! probe engine, which the daemon and `mintswarm-runner probe` run and whose results `Hello`
+//! carries, is [`probe`].
 
 /// What stays on the runner whoever owns the job loop.
 pub mod exec {
@@ -46,6 +48,8 @@ pub mod journal;
 pub mod memory;
 
 pub mod popular_names;
+
+pub mod probe;
 
 pub mod runner_dir;
 

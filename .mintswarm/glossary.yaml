@@ -136,8 +136,9 @@ terms:
   - term: "widening"
     aliases: ["footprint widening"]
     definition: >-
-      A change to an approved plan's footprint. It unbinds the plan's approval, which has to be
-      given again.
+      A change to an approved plan's footprint. Before implementation it unbinds the plan's
+      approval, which has to be given again. At landing, a changed file that the plan does not
+      list is no reason to ask a person.
     kind: "project"
     see: ["footprint"]
 
@@ -817,11 +818,12 @@ terms:
   - term: "runner directory"
     definition: >-
       The directory a runner is joined and run in. It holds the runner's runner.yaml, its store,
-      its service file, its project's tracker corpus and its run/ directory, with the job tools
-      service's socket and the job records, and nothing else. A runner serves one project, so
-      runners for several projects are separate runner directories.
+      its service file, its project's tracker corpus, its machine's probe definitions under
+      probes/ and its run/ directory, with the job tools service's socket and the job records,
+      and nothing else. A runner serves one project, so runners for several projects are
+      separate runner directories.
     kind: "project"
-    see: ["runner", "project", "tracker corpus", "job tools service", "job record"]
+    see: ["runner", "project", "tracker corpus", "job tools service", "job record", "probe definition"]
     refs: ["crates/runner/src/runner_dir.rs"]
 
   - term: "assessment envelope"
@@ -2273,10 +2275,11 @@ terms:
 
   - term: "suspended job"
     definition: >-
-      A job whose attempt stopped to wait for an interaction job: it holds no lease, keeps its
-      attempts and last executor, and is ready again once nothing blocks it.
+      A job whose attempt stopped without an outcome, to wait for an interaction job or because
+      its runner is draining. It holds no lease, keeps its attempts and last executor, and is
+      ready again once nothing blocks it.
     kind: "project"
-    see: ["interaction job", "blocking edge", "lease"]
+    see: ["interaction job", "blocking edge", "lease", "job checkpoint"]
     refs: ["docs/architecture/job-queue.md"]
 
   - term: "exhausted job"
@@ -2673,3 +2676,41 @@ terms:
     kind: "project"
     see: ["finding", "address round", "review round", "merge refusal"]
     refs: ["crates/core/src/keeper/threads.rs"]
+
+  - term: "capability probe"
+    definition: >-
+      A check a runner runs on its machine to find whether it has a capability, such as a tool,
+      a toolchain or a harness, and its version and facts. It reports unknown when it fails or
+      times out, and its results are reported to the plane, which matches them against a job's
+      requirements.
+    kind: "project"
+    see: ["probe definition", "harness"]
+    refs: ["crates/domain/src/probe.rs", "api/proto/mintswarm/runner/v1/connect.proto"]
+
+  - term: "probe definition"
+    definition: >-
+      A YAML file that defines one capability probe by its id, kind, detection methods and
+      timeout. The built-in definitions are replaced by the machine's, and those by the
+      repository's, by id.
+    kind: "project"
+    see: ["capability probe"]
+    refs: ["crates/config/src/probes.rs"]
+    symbols: ["ProbeDefinition"]
+
+  - term: "held interaction"
+    definition: >-
+      An interaction whose job is cancelled while its work item waits for a person to resume or
+      drop it. It takes no answer and has no ending until then.
+    kind: "project"
+    see: ["interaction job", "interaction ending"]
+    refs: ["docs/architecture/job-queue.md#interaction-records"]
+
+  - term: "job checkpoint"
+    definition: >-
+      The saved state of a suspended job that the control plane holds, so that any runner can
+      resume the job. It names the attempt that left it and the commit with the work in
+      progress.
+    kind: "project"
+    see: ["suspended job"]
+    refs: ["docs/architecture/runner-protocol.md"]
+    symbols: ["Checkpoint"]

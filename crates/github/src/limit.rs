@@ -7,6 +7,10 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use tokio::time::Instant;
+
+use mintswarm_domain::retry::{Exhausted, Failure};
+
 use crate::token::Clock;
 
 /// At most this many content-creating requests a minute.
@@ -106,6 +110,36 @@ impl ContentLimiter {
         }
         state.minute.take();
         state.hour.take();
+        Ok(())
+    }
+
+    /// Waits for a grant for the first attempt of the write `method` `path`, for at most
+    /// `total` in all, the time the write itself may take. When the next wait does not
+    /// fit, the write ends at once, unsent, as [`Exhausted`] with no attempts and that wait.
+    pub(crate) async fn first_grant(
+        &self,
+        total: Duration,
+        method: &str,
+        path: &str,
+    ) -> Result<(), Exhausted> {
+        // `None` when the total is too long for the clock to reach: no bound in practice.
+        let end = Instant::now().checked_add(total);
+        while let Err(wait) = self.try_acquire() {
+            let until = Instant::now().checked_add(wait);
+            let fits = match (until, end) {
+                (Some(until), Some(end)) => until <= end,
+                (None, _) => false,
+                (Some(_), None) => true,
+            };
+            if !fits {
+                return Err(Exhausted {
+                    endpoint: format!("{method} {path}"),
+                    attempts: 0,
+                    last: Failure::RateLimited { wait: Some(wait) },
+                });
+            }
+            tokio::time::sleep(wait).await;
+        }
         Ok(())
     }
 

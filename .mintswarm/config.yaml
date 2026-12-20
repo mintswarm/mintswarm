@@ -236,7 +236,7 @@ pipeline:
     crate_inputs:
       mintswarm-proto: ["api/proto/**", "api/schemas/glossary/v1/glossary.schema.yaml"]
       mintswarm-domain: ["api/proto/**"]
-      mintswarm-runner: ["defaults/activity/rules.yaml", "defaults/dependencies/popular-names.json", "defaults/packs/**", "packaging/systemd/mintswarm-runner.service", "packaging/launchd/mintswarm-runner.plist"]
+      mintswarm-runner: ["defaults/activity/rules.yaml", "defaults/probes/**", "defaults/dependencies/popular-names.json", "defaults/packs/**", "packaging/systemd/mintswarm-runner.service", "packaging/launchd/mintswarm-runner.plist"]
       mintswarm-rules: [".mintswarm/stages/landing.md"]
     # Each gate's paths: the globs whose change selects it, covering what its command reads that
     # Cargo cannot see; whitespace and experimental-check declare neither paths nor crates and run on
@@ -309,7 +309,7 @@ pipeline:
       - name: landing-judgement-selftest
         command: "make -f Makefile cargo-build -- -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/landing/judgement-selftest.py"
         crates: [mintswarm-runner]
-        paths: [".mintswarm/dogfood/**", ".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md", ".mintswarm/stages/assess-decomposition.md", ".mintswarm/stages/implement.md", ".mintswarm/stages/plan.md", ".mintswarm/stages/review.md"]
+        paths: [".mintswarm/dogfood/**", ".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md", ".mintswarm/stages/assess-decomposition.md", ".mintswarm/stages/decompose.md", ".mintswarm/stages/implement.md", ".mintswarm/stages/plan.md", ".mintswarm/stages/plan-review.md", ".mintswarm/stages/review.md"]
       - name: landing-decision-selftest
         command: "make -f Makefile cargo-build -- -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/landing/decision-selftest.py"
         crates: [mintswarm-runner]
@@ -540,7 +540,9 @@ pipeline:
     # under approval.landing; the decision tool's records do not read them, so mode stays shadow.
     # The landing floor rules a judged landing waives: the floor still records their hits.
     waived_floor_rules: [require-human-paths, require-human-components, undeclared-files, undeclared-new-files, protected]
-    waived_hard_triggers: [credentials]  # triggers a judged landing waives, each only with the judge's safe verdict
+    # The hard triggers the judged paths waive, each only with the judge's safe verdict. The plan and
+    # decomposition paths hold the same list as WAIVED_TRIGGERS in preconditions.py.
+    waived_hard_triggers: [credentials, not-revertible, weakens-safeguard]
     # The files the judged approval paths run or trust: a change to one needs a safe verdict of the
     # judge, and an unsafe one returns the work to its stage. Matched case-insensitively, on both
     # sides of a rename, by tool land --judged and by preconditions.py plan (through judged-plan.sh).

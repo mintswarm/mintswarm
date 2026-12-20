@@ -1,0 +1,7 @@
+# bash; `GNU bash, version 5.2.37(1)-release`.
+id: bash
+kind: tool
+detect:
+  - command: bash --version
+    version_regex: 'version (\d+(?:\.\d+)*)'
+timeout: 10

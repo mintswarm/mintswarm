@@ -33,8 +33,8 @@ pub const HARD_TRIGGERS: [&str; 8] = [
     "inconsistent-inputs",
 ];
 
-/// The landing triggers that route the change to a person without changing the confidence or the
-/// band, in `judgement.py`'s order.
+/// The landing triggers that route the change to a person, unless the judged approval paths waive
+/// them on a safe verdict, without changing the confidence or the band, in `judgement.py`'s order.
 pub const AUTHORITY_TRIGGERS: [&str; 3] = ["weakens-safeguard", "credentials", "not-revertible"];
 
 /// The landing document's envelope rules: the kind `landing`, [`NOUN`], [`HARD_TRIGGERS`] and

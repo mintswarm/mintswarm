@@ -513,7 +513,7 @@ impl CheckRunWrites {
             if !pending || !count.is_multiple_of(ANNOTATION_BATCH as u64) {
                 let mut id = id;
                 if !equal {
-                    self.grant().await;
+                    self.first_grant("PATCH", &path).await?;
                     let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
                     // Idempotent: the PATCH sets the run's fields whatever they held, and
                     // carries no annotations.
@@ -551,7 +551,7 @@ impl CheckRunWrites {
             create["output"]["annotations"] = batch(annotations, 0);
         }
         let path = self.runs_path();
-        self.grant().await;
+        self.first_grant("POST", &path).await?;
         let probe: Probe<'_> = Box::new(move || Box::pin(self.probe(token, name, head, None)));
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let created = self.rest.create(&path, token, &create, probe, gate).await;
@@ -590,7 +590,7 @@ impl CheckRunWrites {
             let end = (start + ANNOTATION_BATCH).min(total);
             let mut body = fields.clone();
             body["output"]["annotations"] = batch(annotations, start);
-            self.grant().await;
+            self.first_grant("PATCH", run.path).await?;
             let probe: Probe<'_> = Box::new(move || {
                 let batch = Some((start as u64, end as u64));
                 Box::pin(self.probe(token, run.name, run.head, batch))
@@ -673,6 +673,15 @@ impl CheckRunWrites {
 
     fn runs_path(&self) -> String {
         format!("/repos/{}/{}/check-runs", self.owner, self.repo)
+    }
+
+    /// Waits for the limiter's grant of the first attempt of `method` `path`, for at most the
+    /// total of one call; a longer wait ends the write unsent.
+    async fn first_grant(&self, method: &str, path: &str) -> Result<(), PullWriteError> {
+        self.limiter
+            .first_grant(self.rest.total(), method, path)
+            .await?;
+        Ok(())
     }
 
     /// Waits until the limiter grants one request.

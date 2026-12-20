@@ -256,7 +256,7 @@ EXPECTED_LANDING = {
         "undeclared-new-files",
         "protected",
     ],
-    "waived_hard_triggers": ["credentials"],
+    "waived_hard_triggers": ["credentials", "not-revertible", "weakens-safeguard"],
 }
 HISTORIC = {
     "bb7f812": ("plan-20.md", "docs", {}),

@@ -16,8 +16,8 @@ use std::time::Duration;
 use mintswarm_domain::ids::{PrNumber, RevId};
 use mintswarm_domain::tracker::{Login, Review};
 use mintswarm_github::{
-    Clock, ContentLimiter, DiffSide, LineComment, Permissions, PullWriteError, RetryPolicy,
-    ReviewEvent, ReviewWrites, Token,
+    Clock, ContentLimiter, DiffSide, Exhausted, Failure, LineComment, Permissions, PullWriteError,
+    RetryPolicy, ReviewEvent, ReviewWrites, Token,
 };
 use support::{Request, Responder};
 
@@ -365,4 +365,48 @@ async fn an_ambiguous_dismissal_of_a_standing_review_keeps_its_error() {
         "{dismissed:?}"
     );
     assert_eq!(responder.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn a_long_pause_ends_the_next_writes_unsent() {
+    let responder = Responder::start().await;
+    let limiter = Arc::new(ContentLimiter::new(Clock::system()));
+    limiter.pause(Duration::from_secs(600));
+    let client = ReviewWrites::new(&responder.base, "acme", "widgets", limiter)
+        .unwrap()
+        .with_retry(two_attempts());
+    let token = token();
+    let (commit, author) = (RevId(COMMIT.to_owned()), Login(AUTHOR.to_owned()));
+    let sent = tokio::time::timeout(Duration::from_secs(5), async {
+        [
+            client
+                .submit(
+                    &token,
+                    PrNumber(42),
+                    &commit,
+                    ReviewEvent::Approve,
+                    BODY,
+                    &[],
+                    &author,
+                )
+                .await,
+            client.dismiss(&token, PrNumber(42), 77, MESSAGE).await,
+        ]
+    })
+    .await
+    .expect("a write waited for the limiter's pause");
+    for result in sent {
+        assert!(
+            matches!(
+                result,
+                Err(PullWriteError::Exhausted(Exhausted {
+                    attempts: 0,
+                    last: Failure::RateLimited { wait: Some(_) },
+                    ..
+                }))
+            ),
+            "{result:?}"
+        );
+    }
+    assert!(responder.requests().is_empty());
 }

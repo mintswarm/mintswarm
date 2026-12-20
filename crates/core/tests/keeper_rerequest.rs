@@ -14,6 +14,7 @@ use mintswarm_config::{
 };
 use mintswarm_core::keeper::checks::Reason;
 use mintswarm_core::keeper::evaluate::{Evaluation, evaluate};
+use mintswarm_core::keeper::landing_success::OnWait;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::testing::tracker::{FakeCall, FakeTracker, FakeWrite};
 use mintswarm_domain::field::FieldSource;
@@ -212,6 +213,7 @@ async fn run(fake: &FakeTracker) -> Evaluation {
         &[login(BEE)],
         None,
         Duration::ZERO,
+        OnWait(&|_| {}),
     )
     .await
 }

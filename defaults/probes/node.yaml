@@ -1,0 +1,7 @@
+# Node.js; `v25.2.0`.
+id: node
+kind: toolchain
+detect:
+  - command: node --version
+    version_regex: '^\s*v(\d+(?:\.\d+)*)'
+timeout: 10

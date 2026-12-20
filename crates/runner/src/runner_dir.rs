@@ -2,7 +2,8 @@
 //! directory it is started in, which holds its `runner.yaml`, its store, the service file that
 //! starts it, its project's tracker corpus
 //! ([`crate::corpus::OWNED_ENTRIES`]: `corpus.sqlite` with its `-wal` and `-shm` files,
-//! `corpus.lock` and `models`) and the daemon's run directory `run/` (mode 0700), which holds
+//! `corpus.lock` and `models`), the machine's probe definitions `probes/`
+//! ([`PROBES_DIR`]) and the daemon's run directory `run/` (mode 0700), which holds
 //! the job tools socket `run/tools.sock` and the job records `run/jobs/`, and nothing else.
 //! `runner.yaml`'s `embedding_model_dir` names the directory holding the embedding model files
 //! ([`crate::corpus::embed::model_dir`]), and its `plane_address` the plane the daemon connects
@@ -41,6 +42,10 @@ const RUNNER_YAML_TEXT: &str = "\
 # `add-service` need plane_address, the URL of the plane the runner connects to.
 {}
 ";
+
+/// The machine's capability probe definitions, at the top of the runner directory: `*.yaml`
+/// files that replace the built-in definitions by id ([`crate::probe::machine`]).
+pub const PROBES_DIR: &str = "probes";
 
 /// The daemon's run directory, at the top of the runner directory: mode 0700, holding the job
 /// tools socket [`TOOLS_SOCKET`] and the job records `run/jobs/`.
@@ -174,15 +179,16 @@ impl ServiceKind {
 }
 
 /// Whether a runner owns the top-level entry `name`: one of the store's entries, one of the
-/// corpus's, `runner.yaml`, the run directory `run/` (with the job tools socket `run/tools.sock`
-/// and the job records `run/jobs/`), or a service file `mintswarm-runner-<12 hex
-/// digits>.service` or `.plist`.
+/// corpus's, `runner.yaml`, the machine's probe definitions `probes/`, the run directory `run/`
+/// (with the job tools socket `run/tools.sock` and the job records `run/jobs/`), or a service
+/// file `mintswarm-runner-<12 hex digits>.service` or `.plist`.
 pub fn is_owned(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
     name == RUNNER_YAML
         || name == RUN_DIR
+        || name == PROBES_DIR
         || store::owned_entries().any(|owned| owned == name)
         || corpus::OWNED_ENTRIES.contains(&name)
         || is_service(name)

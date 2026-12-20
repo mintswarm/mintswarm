@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_github::{
-    Clock, ContentLimiter, LabelWrites, Permissions, RetryPolicy, Token, WriteError,
+    Clock, ContentLimiter, Exhausted, Failure, LabelWrites, Permissions, RetryPolicy, Token,
+    WriteError,
 };
 use support::{Request, Responder};
 
@@ -184,6 +185,33 @@ async fn an_ambiguous_add_is_retried() {
     let requests = responder.requests();
     assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|request| request.method == "POST"));
+}
+
+#[tokio::test]
+async fn a_long_pause_ends_the_next_write_unsent() {
+    let responder = Responder::start().await;
+    responder.reply_with(429, &[("retry-after", "600")], "{}");
+    let client = client(&responder);
+    let first = client.add(&token(), IssueNumber(7), &[LABEL]).await;
+    assert!(matches!(first, Err(WriteError::Exhausted(_))), "{first:?}");
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.remove(&token(), IssueNumber(7), LABEL),
+    )
+    .await
+    .expect("the remove waited for the limiter's pause");
+    assert!(
+        matches!(
+            second,
+            Err(WriteError::Exhausted(Exhausted {
+                attempts: 0,
+                last: Failure::RateLimited { wait: Some(_) },
+                ..
+            }))
+        ),
+        "{second:?}"
+    );
+    assert_eq!(responder.requests().len(), 1);
 }
 
 #[tokio::test]

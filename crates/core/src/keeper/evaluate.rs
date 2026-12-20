@@ -30,7 +30,8 @@
 //! Each evaluation gives one JSON line: the poster's `keeper-skipped` line, [`merge::Report::line`]
 //! for a merge that ran, and otherwise `evaluator` (`keeper-merge`), `pr`, `outcome` (`skipped`
 //! or `failed`) and `detail`. When step 6's rule tried anything, the line also has
-//! `review_again`, one entry for each person ([`Asked::entries`]).
+//! `review_again`, one entry for each person ([`Asked::entries`]). A wait before the merge sets
+//! `mintswarm/landing` back is told to the caller when it starts, before that line.
 
 use std::time::Duration;
 
@@ -42,6 +43,7 @@ use serde_json::{Value, json};
 
 use super::checks;
 use super::land::{MergeTokens, settled_from};
+use super::landing_success::OnWait;
 use super::merge::{self, Config, MergeError, MergeTracker, Refusal, Request};
 use super::pipeline_pull::is_pipeline_pull;
 use super::rerequest::{self, Asked};
@@ -71,7 +73,8 @@ pub struct Evaluation {
 /// factory pull requests merge into, `required_ci`, the repository's required CI check names,
 /// and `bees`, the bee's logins the pipeline pull request rule compares the author with, with the
 /// approved shape's chain read from `head_shapes` when given, as the module doc describes,
-/// waiting `retry_delay` between reads of a pull request whose mergeability is not known yet.
+/// waiting `retry_delay` between reads of a pull request whose mergeability is not known yet, and
+/// telling `on_wait` of each wait before `mintswarm/landing` is set back.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one input the evaluation reads"
@@ -85,6 +88,7 @@ pub async fn evaluate<T>(
     bees: &[Login],
     head_shapes: Option<&dyn HeadShapes>,
     retry_delay: Duration,
+    on_wait: OnWait<'_>,
 ) -> Evaluation
 where
     T: MergeTracker + MergeTokens<T> + CheckRunPosts,
@@ -169,6 +173,7 @@ where
         base_rev: &read.base_rev,
         retry_delay,
         bees,
+        on_wait,
     };
     let evaluation = match merge::merge(tracker, tracker, &request).await {
         Ok(report) => Evaluation {

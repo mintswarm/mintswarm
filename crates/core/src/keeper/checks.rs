@@ -231,15 +231,15 @@ pub enum Reason {
 
 impl Reason {
     /// The reason as one short sentence without a closing full stop: the text a merge refusal
-    /// lists (followed by the missing names for [`Reason::NoRequiredCiCheck`]), and so the key
-    /// of the reason set it was posted for.
+    /// lists (followed by the missing names for [`Reason::NoRequiredCiCheck`]).
+    ///
+    /// These texts are fixed. A refusal posted before refusals carried a stable line is recognised
+    /// by them, so an edit here would make it count as another refusal. Change what a refusal says
+    /// where it is rendered, keyed by the reason's name.
     pub fn summary(self) -> &'static str {
         match self {
             Reason::NoLinkedIssue => "the branch links no issue",
-            Reason::IssueUntrusted => {
-                "the linked issue is not trusted: a trusted actor must set its trusted label, \
-                 and a label that is already there must be removed and set again"
-            }
+            Reason::IssueUntrusted => "the linked issue is not trusted",
             Reason::IssueNotAwaitingMerge => "the linked issue is not awaiting merge",
             Reason::NotOpen => "the pull request is not open",
             Reason::Draft => "the pull request is a draft",

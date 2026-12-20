@@ -2050,6 +2050,7 @@ dependencies = [
  "mintswarm-glossary",
  "mintswarm-proto",
  "mintswarm-rules",
+ "regex",
  "reqwest 0.12.28",
  "rusqlite",
  "rustix",

@@ -2,8 +2,13 @@
 //!
 //! Every interaction but a `capacity` one has a permanent record. It is open while its job is in
 //! the queue, and the transaction that deletes the job writes its [`InteractionEnding`].
+//! [`answerable`] decides whether a person's answer may end it.
+
+use std::time::SystemTime;
 
 use crate::engine::DeletionReason;
+use crate::ids::IdentityId;
+use crate::ownership::Client;
 
 /// How an interaction ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,4 +119,148 @@ pub struct EndingRule {
     pub reason: String,
     /// What the deletion acts on.
     pub extent: Extent,
+}
+
+/// The person who answers an interaction and the client they use. It names them by their
+/// identity, their tracker login, or both, so an answer by nobody cannot be written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answerer {
+    /// A person without a linked tracker login.
+    Identity {
+        /// Who answers.
+        identity: IdentityId,
+        /// Where.
+        client: Client,
+    },
+    /// A person known only by their tracker login.
+    Login {
+        /// Who answers.
+        login: String,
+        /// Where.
+        client: Client,
+    },
+    /// A person whose identity has a linked tracker login.
+    Linked {
+        /// Who answers.
+        identity: IdentityId,
+        /// Their tracker login.
+        login: String,
+        /// Where.
+        client: Client,
+    },
+}
+
+impl Answerer {
+    /// The identity, the tracker login and the client, as an outcome records them.
+    pub fn into_parts(self) -> (Option<IdentityId>, Option<String>, Client) {
+        match self {
+            Self::Identity { identity, client } => (Some(identity), None, client),
+            Self::Login { login, client } => (None, Some(login), client),
+            Self::Linked {
+                identity,
+                login,
+                client,
+            } => (Some(identity), Some(login), client),
+        }
+    }
+}
+
+/// How an interaction ended, as its outcome records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedEnding {
+    /// The ending.
+    pub ending: InteractionEnding,
+    /// When it ended.
+    pub at: SystemTime,
+    /// Why, when the ending says so.
+    pub reason: Option<String>,
+    /// Who ended it, if a person with an identity did.
+    pub identity: Option<IdentityId>,
+    /// Their tracker login, if known.
+    pub login: Option<String>,
+    /// Where they did it.
+    pub client: Option<Client>,
+}
+
+/// What an answer finds under an interaction's id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoundInteraction {
+    /// The interaction is open: its job is in the queue.
+    Open {
+        /// Whether it is held: its job is cancelled while its work item waits for a person to
+        /// resume or drop it.
+        held: bool,
+        /// Whether a job still blocks its job.
+        blocked: bool,
+    },
+    /// The interaction has ended.
+    Ended(RecordedEnding),
+}
+
+/// Why an answer is refused. A refused answer changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnswerRefusal {
+    /// No interaction has the id.
+    NotFound,
+    /// The interaction is held.
+    Held,
+    /// A job still blocks the interaction, so it is not answerable yet.
+    Blocked,
+    /// An earlier answer won. What its outcome does not record is `None`.
+    AlreadyAnswered {
+        /// When it was answered.
+        at: SystemTime,
+        /// Who answered, if they have an identity.
+        identity: Option<IdentityId>,
+        /// Their tracker login, if known.
+        login: Option<String>,
+        /// Where they answered.
+        client: Option<Client>,
+    },
+    /// The interaction ended without an answer.
+    Ended {
+        /// How.
+        ending: InteractionEnding,
+        /// Why; always set for `deadline` and `withdrawn`.
+        reason: Option<String>,
+        /// When.
+        at: SystemTime,
+    },
+}
+
+impl AnswerRefusal {
+    /// The refusal's stable name, or `None` for a refusal that has none.
+    pub const fn name(&self) -> Option<&'static str> {
+        match self {
+            Self::Held => Some("INTERACTION_HELD"),
+            Self::NotFound | Self::Blocked | Self::AlreadyAnswered { .. } | Self::Ended { .. } => {
+                None
+            }
+        }
+    }
+}
+
+/// Whether a person's answer may end the interaction `found` under its id, `None` when no
+/// interaction has it. The first answer wins, and an interaction that is both held and blocked is
+/// refused as held.
+pub fn answerable(found: Option<FoundInteraction>) -> Result<(), AnswerRefusal> {
+    match found {
+        None => Err(AnswerRefusal::NotFound),
+        Some(FoundInteraction::Ended(ended)) => Err(match ended.ending {
+            InteractionEnding::Answered => AnswerRefusal::AlreadyAnswered {
+                at: ended.at,
+                identity: ended.identity,
+                login: ended.login,
+                client: ended.client,
+            },
+            ending => AnswerRefusal::Ended {
+                ending,
+                reason: ended.reason,
+                at: ended.at,
+            },
+        }),
+        Some(FoundInteraction::Open { held: true, .. }) => Err(AnswerRefusal::Held),
+        Some(FoundInteraction::Open { blocked: true, .. }) => Err(AnswerRefusal::Blocked),
+        Some(FoundInteraction::Open { .. }) => Ok(()),
+    }
 }

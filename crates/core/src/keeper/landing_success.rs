@@ -14,14 +14,22 @@
 //!   event.
 //!
 //! Each write is tried once more when its failure may clear, and never when the host refused it
-//! for good ([`CheckRunPosts::refused_for_good`]).
+//! for good ([`CheckRunPosts::refused_for_good`]). Through a rate limit's long pause
+//! [`post_success`] fails at once, so no merge follows on facts read before the pause, while
+//! [`restore`] waits the pause out: a later evaluation takes the `success` it finds for the
+//! state to keep, so nothing else would set the run back. It tells its caller of each wait
+//! before it starts ([`OnWait`]).
 //!
 //! [`is_keeper_landing`] is the skipped poster's wider matcher: the keeper's own run or one by
 //! any App `tracker.actions.merge.apps` lists.
 
+use std::time::Duration;
+
 use mintswarm_domain::ids::{PrNumber, RevId};
 use mintswarm_domain::tracker::{CheckRun, Login, is_keeper_app};
 use mintswarm_github::{CheckRunContent, CheckRunState};
+
+use serde_json::{Value, json};
 
 use super::pr::state_title;
 use super::skipped::LANDING_CHECK;
@@ -34,6 +42,13 @@ pub const APPROVED_SUMMARY: &str =
 /// The summary of a run the keeper set back after a merge that did not happen.
 pub const RESTORED_SUMMARY: &str =
     "The keeper's merge did not happen, so the check is set back to what it was before.";
+
+/// The event of a wait before the keeper sets the check back, in the log and in
+/// [`RestoreWait::line`].
+pub const RESTORE_WAITS: &str = "landing_check_restore_waits";
+
+/// The shortest wait between two rounds of a [`restore`].
+const MIN_WAIT: Duration = Duration::from_secs(1);
 
 /// `keeper`'s App slug: the login without a `[bot]` suffix, matched ignoring ASCII case.
 pub fn own_slug(keeper: &Login) -> &str {
@@ -161,18 +176,89 @@ pub async fn post_success<T: CheckRunPosts>(tracker: &T, sha: &RevId) -> Result<
     post_with_retry(tracker, sha, CheckRunState::Success, APPROVED_SUMMARY).await
 }
 
+/// A wait [`restore`] is about to make: a rate limit that names how long it lasts holds back the
+/// post that sets [`LANDING_CHECK`] back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreWait {
+    /// The pull request.
+    pub pr: PrNumber,
+    /// The head whose check still reads `success`.
+    pub head: RevId,
+    /// How long the wait lasts.
+    pub wait: Duration,
+}
+
+impl RestoreWait {
+    /// The wait in whole seconds, rounded up.
+    pub fn secs(&self) -> u64 {
+        self.wait.as_secs() + u64::from(self.wait.subsec_nanos() > 0)
+    }
+
+    /// The wait's JSON line among the keeper's evaluation lines: `evaluator` (`keeper-merge`),
+    /// `event` ([`RESTORE_WAITS`]), `pr`, `head` and `wait_secs`.
+    pub fn line(&self) -> Value {
+        json!({
+            "evaluator": "keeper-merge",
+            "event": RESTORE_WAITS,
+            "pr": self.pr.0,
+            "head": self.head.0,
+            "wait_secs": self.secs(),
+        })
+    }
+}
+
+/// What a caller does with each [`RestoreWait`] before it starts, so that a wait shows while it
+/// lasts: the plane writes its JSON line, and `tool land` a line on stderr.
+#[derive(Clone, Copy)]
+pub struct OnWait<'a>(pub &'a (dyn Fn(&RestoreWait) + Send + Sync));
+
+impl std::fmt::Debug for OnWait<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnWait")
+    }
+}
+
 /// Sets [`LANDING_CHECK`] on `sha` of `pr` back to `before`'s state ([`Before::restored`]),
 /// titled with the state's fixed title and [`RESTORED_SUMMARY`], tried once more when the
 /// failure may clear: [`LandingCheck::Restored`], or [`LandingCheck::RestoreFailed`] after the
 /// `landing_check_restore_failed` warning.
+///
+/// When the last try ended on a rate limit that names its wait
+/// ([`CheckRunPosts::rate_limit_wait`]), it waits that long and starts again, as often as the
+/// host asks. Each wait is first logged as the [`RESTORE_WAITS`] warning and given to `on_wait`.
+/// A process stopped during a wait leaves the check at `success`, and no later evaluation sets
+/// it back.
 pub async fn restore<T: CheckRunPosts>(
     tracker: &T,
     pr: &PrNumber,
     sha: &RevId,
     before: Before,
+    on_wait: OnWait<'_>,
 ) -> LandingCheck {
     let state = before.restored();
-    match post_with_retry(tracker, sha, state, RESTORED_SUMMARY).await {
+    let posted = loop {
+        let posted = post_with_retry(tracker, sha, state, RESTORED_SUMMARY).await;
+        let Some(wait) = posted.as_ref().err().and_then(T::rate_limit_wait) else {
+            break posted;
+        };
+        let waits = RestoreWait {
+            pr: pr.clone(),
+            head: sha.clone(),
+            // A host that names no real wait is not asked again without one.
+            wait: wait.max(MIN_WAIT),
+        };
+        tracing::warn!(
+            target: "keeper",
+            event = RESTORE_WAITS,
+            pr = pr.0,
+            head = %sha.0,
+            wait_secs = waits.secs(),
+            "mintswarm/landing stays at success until a rate limit's wait is over"
+        );
+        (on_wait.0)(&waits);
+        tokio::time::sleep(waits.wait).await;
+    };
+    match posted {
         Ok(()) => LandingCheck::Restored(state),
         Err(error) => {
             tracing::warn!(

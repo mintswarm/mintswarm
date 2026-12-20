@@ -6,6 +6,10 @@
 //! against a plane that accepts connections but never answers, a credential request fails at
 //! once and a hung call is retried after its timeout.
 //!
+//! The daemon probes before it serves: a hanging machine probe is `unknown` in its `Hello` and the
+//! daemon keeps heartbeating, and a session sends one `CapabilitiesUpdate` per change of its
+//! capabilities, with their digest in every heartbeat.
+//!
 //! The job tools socket is served while the daemon runs, with mode 0600 in a 0700 `run/`; the
 //! binary removes it and exits cleanly on SIGINT and SIGTERM; a stale socket does not stop the
 //! next start, and a directory in its place does. `ProjectFacts` and `Status` are called over the
@@ -16,6 +20,8 @@
 
 #![cfg(test)]
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -35,11 +41,14 @@ use mintswarm_proto::runner::local::v1::job_tools_service_client::JobToolsServic
 use mintswarm_proto::runner::local::v1::{
     PlaneConnectionState, ProjectFactsRequest, ProjectRepository as LocalRepository, StatusRequest,
 };
-use mintswarm_proto::runner::v1::{MemoryStoreLocation, PlaneAttemptState, ProjectRepository};
+use mintswarm_proto::runner::v1::{
+    self as wire, MemoryStoreLocation, PlaneAttemptState, ProjectRepository, probe_result,
+};
 use mintswarm_runner::daemon::session::{
     Backoff, CredentialError, Session, SessionConfig, SessionState, Status,
 };
 use mintswarm_runner::daemon::{self, Daemon, DaemonError};
+use mintswarm_runner::probe::{self, Capabilities};
 use mintswarm_runner::runner_dir::{self, claim};
 use rustix::process::{Pid, Signal};
 use tempfile::TempDir;
@@ -144,12 +153,27 @@ impl Write for Log {
     }
 }
 
-/// Starts the daemon in `dir` with the fast backoff, logging to a fresh [`Log`].
+/// An environment whose `PATH` is `path` alone, so that the probes find no real CLI but what
+/// `path` holds.
+fn environment(path: &str) -> BTreeMap<OsString, OsString> {
+    BTreeMap::from([(OsString::from("PATH"), OsString::from(path))])
+}
+
+/// A `PATH` that names no directory, on which every probe is `unknown` at once.
+const NO_PATH: &str = "/nonexistent-mintswarm-probe-path";
+
+/// Starts the daemon in `dir` with the fast backoff and no CLI on its `PATH`, logging to a fresh
+/// [`Log`].
 fn start(dir: &Path) -> (Daemon, Log) {
+    start_on(dir, NO_PATH)
+}
+
+/// [`start`] with `path` as the probes' `PATH`.
+fn start_on(dir: &Path, path: &str) -> (Daemon, Log) {
     let log = Log::default();
     let daemon = {
         let _opening = opening();
-        daemon::start_with(dir, fast(), log.clone()).unwrap()
+        daemon::start_with(dir, fast(), environment(path), log.clone()).unwrap()
     };
     (daemon, log)
 }
@@ -700,7 +724,7 @@ async fn a_directory_at_the_socket_path_stops_the_start_and_is_left_in_place() {
     let log = Log::default();
     let error = {
         let _opening = opening();
-        daemon::start_with(&dir, fast(), log.clone()).unwrap_err()
+        daemon::start_with(&dir, fast(), environment(NO_PATH), log.clone()).unwrap_err()
     };
     assert!(matches!(error, DaemonError::Socket(_)), "{error:?}");
     assert!(socket.is_dir());
@@ -763,4 +787,135 @@ async fn status_answers_the_runner_version_and_the_plane_connection() {
         .into_inner();
     assert_eq!(status.runner_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(status.plane_connection(), PlaneConnectionState::Connected);
+}
+
+#[tokio::test]
+async fn a_hanging_machine_probe_leaves_the_daemon_running() {
+    let plane = seeded().heartbeat_seconds(1).start().await.unwrap();
+    let (_tmp, dir) = runner_dir(plane.url());
+    let probes = dir.join(runner_dir::PROBES_DIR);
+    std::fs::create_dir(&probes).unwrap();
+    std::fs::write(
+        probes.join("hang.yaml"),
+        "id: hang\nkind: tool\ndetect:\n  - command: sleep 30\n    version_regex: '(\\d+)'\ntimeout: 0.5\n",
+    )
+    .unwrap();
+    let started = Instant::now();
+    let (daemon, _log) = start_on(&dir, "/bin:/usr/bin");
+    assert!(started.elapsed() < BOUND, "{:?}", started.elapsed());
+    tokio::time::timeout(BOUND, daemon.session().wait_connected())
+        .await
+        .expect("the daemon connects within the bound")
+        .expect("the session connects");
+
+    let hello = plane.last_hello(DEV_RUNNER_ID).expect("a Hello");
+    let hang = hello
+        .capabilities
+        .iter()
+        .find(|result| result.id == "tool.hang")
+        .expect("tool.hang in the Hello");
+    assert_eq!(hang.source, "machine");
+    assert!(
+        matches!(hang.result, Some(probe_result::Result::Unknown(_))),
+        "{hang:?}"
+    );
+    assert!(
+        hello
+            .capabilities
+            .iter()
+            .any(|result| result.id == "tool.git"),
+        "the built-ins report beside it"
+    );
+    let deadline = Instant::now() + BOUND;
+    loop {
+        if let Some((count, heartbeat)) = plane.last_heartbeat(DEV_RUNNER_ID)
+            && count >= 2
+        {
+            assert_eq!(
+                heartbeat.capabilities_digest,
+                probe::digest(&hello.capabilities)
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "the daemon stopped heartbeating");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Capabilities holding the one result `tool.git` of `version`.
+fn git_capabilities(version: &str) -> Capabilities {
+    Capabilities {
+        results: vec![wire::ProbeResult {
+            id: "tool.git".to_owned(),
+            source: "builtin".to_owned(),
+            observed_at: Some(mintswarm_proto::prost_types::Timestamp {
+                seconds: 1_795_564_800,
+                nanos: 0,
+            }),
+            result: Some(probe_result::Result::Known(probe_result::Known {
+                version: Some(version.to_owned()),
+                facts: BTreeMap::new(),
+            })),
+        }],
+        harnesses: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_changed_capability_is_sent_once_as_a_capabilities_update() {
+    let plane = seeded().heartbeat_seconds(1).start().await.unwrap();
+    let (publish, published) = tokio::sync::watch::channel(git_capabilities("2.47.1"));
+    let mut config = session_config(plane.url().to_owned(), Duration::from_secs(5));
+    config.capabilities = published;
+    let session = Session::spawn(config, Log::default());
+    tokio::time::timeout(BOUND, session.wait_connected())
+        .await
+        .expect("the session connects within the bound")
+        .expect("the session connects");
+    let hello = plane.last_hello(DEV_RUNNER_ID).expect("a Hello");
+    assert_eq!(hello.capabilities, git_capabilities("2.47.1").results);
+    assert!(plane.capabilities_updates(DEV_RUNNER_ID).is_empty());
+
+    publish.send_replace(git_capabilities("2.48.0"));
+    let deadline = Instant::now() + BOUND;
+    while plane.capabilities_updates(DEV_RUNNER_ID).is_empty() {
+        assert!(Instant::now() < deadline, "no CapabilitiesUpdate was sent");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let digest = probe::digest(&git_capabilities("2.48.0").results);
+    let deadline = Instant::now() + BOUND;
+    loop {
+        if let Some((_, heartbeat)) = plane.last_heartbeat(DEV_RUNNER_ID)
+            && heartbeat.capabilities_digest == digest
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no heartbeat carried the new digest"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let updates = plane.capabilities_updates(DEV_RUNNER_ID);
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0].capabilities, git_capabilities("2.48.0").results);
+
+    // A closed sender is no further change: the session goes on heartbeating.
+    drop(publish);
+    let count = plane
+        .last_heartbeat(DEV_RUNNER_ID)
+        .map_or(0, |(count, _)| count);
+    let deadline = Instant::now() + BOUND;
+    while plane
+        .last_heartbeat(DEV_RUNNER_ID)
+        .map_or(0, |(count, _)| count)
+        <= count
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the session stopped heartbeating"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(plane.capabilities_updates(DEV_RUNNER_ID).len(), 1);
 }

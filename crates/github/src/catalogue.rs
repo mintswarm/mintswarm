@@ -30,11 +30,12 @@ pub struct GitHubFieldCatalogue {
 
 impl GitHubFieldCatalogue {
     /// A catalogue for `owner/repo` on the API at `api_base`, calling with `token` and retrying
-    /// with the default [`RetryPolicy`].
+    /// with the default [`RetryPolicy`]. It pauses every later call after a rate limit that names
+    /// a wait.
     pub fn new(api_base: &str, owner: &str, repo: &str, token: Token) -> Result<Self, ClientError> {
         check_names(owner, repo)?;
         Ok(Self {
-            rest: Rest::new(api_base, RetryPolicy::default())?,
+            rest: Rest::pausing(api_base, RetryPolicy::default())?,
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             token,
@@ -55,25 +56,7 @@ impl GitHubFieldCatalogue {
     /// The id of the organisation's issue field named `name`, or `field_missing` when the
     /// organisation has no field of that name.
     pub async fn field_id(&self, name: &str) -> Result<u64, FieldError> {
-        for page in 1..=MAX_PAGES {
-            let path = format!(
-                "/orgs/{}/issue-fields?per_page={PER_PAGE}&page={page}",
-                self.owner
-            );
-            let bad = || FieldError::Transport(format!("GET {path}: not the expected JSON"));
-            let body = success(&self.get(&path).await?)?;
-            let fields = body.as_array().ok_or_else(bad)?;
-            if let Some(field) = fields
-                .iter()
-                .find(|field| field.get("name").and_then(Value::as_str) == Some(name))
-            {
-                return field.get("id").and_then(Value::as_u64).ok_or_else(bad);
-            }
-            if fields.len() < PER_PAGE {
-                break;
-            }
-        }
-        Err(FieldError::Field(FieldFinding::FieldMissing))
+        organisation_field_id(&self.rest, &self.token, &self.owner, name).await
     }
 
     /// Every option of the organisation's issue field `field_id`, mapped or not.
@@ -132,6 +115,32 @@ impl GitHubFieldCatalogue {
         }
         Ok(options)
     }
+}
+
+/// The id of the issue field named `name` of the organisation `owner`, read through `rest` with
+/// `token`, or `field_missing` when the organisation has no field of that name.
+pub(crate) async fn organisation_field_id(
+    rest: &Rest,
+    token: &Token,
+    owner: &str,
+    name: &str,
+) -> Result<u64, FieldError> {
+    for page in 1..=MAX_PAGES {
+        let path = format!("/orgs/{owner}/issue-fields?per_page={PER_PAGE}&page={page}");
+        let bad = || FieldError::Transport(format!("GET {path}: not the expected JSON"));
+        let body = success(&rest.get(&path, token, None).await?)?;
+        let fields = body.as_array().ok_or_else(bad)?;
+        if let Some(field) = fields
+            .iter()
+            .find(|field| field.get("name").and_then(Value::as_str) == Some(name))
+        {
+            return field.get("id").and_then(Value::as_u64).ok_or_else(bad);
+        }
+        if fields.len() < PER_PAGE {
+            break;
+        }
+    }
+    Err(FieldError::Field(FieldFinding::FieldMissing))
 }
 
 /// The body of a successful reply, or the reply classified as a read's error.

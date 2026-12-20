@@ -1,0 +1,7 @@
+# The Rust toolchain; `rustc 1.92.0 (ded5c06cf 2025-12-08)`.
+id: rust
+kind: toolchain
+detect:
+  - command: rustc --version
+    version_regex: 'rustc (\d+(?:\.\d+)*)'
+timeout: 10

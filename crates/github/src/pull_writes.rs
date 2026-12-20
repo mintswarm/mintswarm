@@ -91,7 +91,8 @@ pub enum PullWriteError {
         /// The HTTP status.
         status: u16,
     },
-    /// The call kept failing transiently until its retries ran out; it may have landed.
+    /// The call kept failing transiently until its retries ran out; it may have landed, but not
+    /// when it made no attempt, as when a rate limit's pause was too long to wait out.
     #[error(transparent)]
     Exhausted(#[from] Exhausted),
     /// The answer is not JSON of the expected shape.
@@ -172,7 +173,9 @@ impl PullWrites {
             "body": body,
             "draft": draft,
         });
-        self.grant().await;
+        self.limiter
+            .first_grant(self.rest.total(), "POST", &path)
+            .await?;
         let probe: Probe<'_> = Box::new(move || Box::pin(self.probe(token, head, base)));
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let created = self.rest.create(&path, token, &request, probe, gate).await;
@@ -188,7 +191,9 @@ impl PullWrites {
         labels: &[&str],
     ) -> Result<(), PullWriteError> {
         let path = labels_path(&self.owner, &self.repo, pr.0);
-        self.grant().await;
+        self.limiter
+            .first_grant(self.rest.total(), "POST", &path)
+            .await?;
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let sent = post_labels(&self.rest, &path, token, labels, gate).await;
         self.success(sent).map(|_| ())
@@ -211,7 +216,9 @@ impl PullWrites {
         );
         let reviewers: Vec<&str> = logins.iter().map(|login| login.0.as_str()).collect();
         let request = serde_json::json!({ "reviewers": reviewers });
-        self.grant().await;
+        self.limiter
+            .first_grant(self.rest.total(), "POST", &path)
+            .await?;
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         // Idempotent: requesting a reviewer already requested leaves them requested once.
         let sent = self
@@ -247,7 +254,9 @@ impl PullWrites {
                     "query": RESOLVE,
                     "variables": { "thread": thread_id },
                 });
-                self.grant().await;
+                self.limiter
+                    .first_grant(self.rest.total(), "POST", GRAPHQL_PATH)
+                    .await?;
                 // Idempotent: resolving a resolved thread leaves it resolved.
                 self.rest
                     .post_idempotent_gated(GRAPHQL_PATH, token, &request, gate)
@@ -258,7 +267,9 @@ impl PullWrites {
                     "query": REPLY_AND_RESOLVE,
                     "variables": { "thread": thread_id, "body": body },
                 });
-                self.grant().await;
+                self.limiter
+                    .first_grant(self.rest.total(), "POST", GRAPHQL_PATH)
+                    .await?;
                 let probe: Probe<'_> =
                     Box::new(move || Box::pin(self.thread_probe(token, thread_id, body)));
                 self.rest

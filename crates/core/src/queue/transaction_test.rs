@@ -12,17 +12,21 @@ use mintswarm_domain::ids::{
     AttemptId, ConsoleSessionId, IdentityId, InteractionId, IssueNumber, JobId, LeaseEpoch,
     ProjectId,
 };
-use mintswarm_domain::interaction::{AskKind, EndingRule, Extent, InteractionEnding};
+use mintswarm_domain::interaction::{
+    AnswerRefusal, Answerer, AskKind, EndingRule, Extent, InteractionEnding,
+};
 use mintswarm_domain::ownership::Client as PersonClient;
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries, RetryDecision};
-use mintswarm_proto::job::interaction::{EndedInteraction, NewAsk, NewInteraction, RecordedJob};
+use mintswarm_proto::job::interaction::{
+    Answer, Answered, EndedInteraction, NewAsk, NewInteraction, RecordedJob,
+};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::EscalationPayload;
 use mintswarm_proto::job::queue::{
-    AssignSettings, AttemptFailure, Coalesced, ContinueFor, Edge, EdgeEnd, Fenced, Holder, Job,
-    JobQueue, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, OfferTake, RetrySettings,
-    Successors, TakeFilter, Taken,
+    AssignSettings, AttemptFailure, CheckpointRef, Coalesced, ContinueFor, Edge, EdgeEnd, Fenced,
+    Holder, Job, JobQueue, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, OfferTake,
+    RetrySettings, Successors, SuspendedJob, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1::{
@@ -34,7 +38,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio_postgres::{AsyncMessage, Client, NoTls};
 
 use super::postgres::ChargedJob;
-use super::transaction::{Attempts, EndedWait, SuspendedJob};
+use super::transaction::{AnsweredWait, Attempts, EndedWait};
 use super::{
     InteractionOutcome, JobReads, JobRefusal, JobSelect, LockedTx, PgJobQueue, PgJobQueueError,
 };
@@ -268,6 +272,7 @@ async fn world(client: &Client) -> Vec<Vec<String>> {
         "jobs",
         "job_blocks",
         "job_attempts",
+        "job_checkpoints",
         "priority_share",
         "asks",
         "interactions",
@@ -1166,6 +1171,62 @@ async fn a_stale_complete_writes_nothing_and_wakes_no_one() {
     assert_eq!(heard(&admin, &mut channels).await, ["msw_jobs"]);
 }
 
+/// A person's answer.
+fn answer() -> Answer {
+    Answer {
+        outcome: Some("chosen".to_owned()),
+        answer: json!({ "choice": ["yes"] }),
+        answerer: Answerer::Login {
+            login: "ann".to_owned(),
+            client: PersonClient::Tracker,
+        },
+        source_url: None,
+    }
+}
+
+/// A `suspend` with a stale fence and a refused `answer` are answered as values, are rolled back
+/// and wake no one; the job's own fence then suspends it, with a notification.
+#[tokio::test]
+async fn a_stale_suspend_and_a_refused_answer_wake_no_one() {
+    let (db, queue, admin) = setup().await;
+    let (id, fence) = held(&queue, &admin, JobKind::Plan, SESSION).await;
+    let blocked = insert(&queue, answer_job()).await;
+    link(&queue, &blocked, &id).await;
+    let blocked = interaction_of(&admin, &blocked).await;
+    let checkpoint = CheckpointRef {
+        wip_ref: "refs/wip/1".to_owned(),
+        wip_commit: "c".to_owned(),
+    };
+    let (_listening, mut channels) = listener(&db).await;
+    let before = world(&admin).await;
+    let suspend = async |fence: &Fence| {
+        queue
+            .suspend(fence.clone(), Value::Null, Some(checkpoint.clone()))
+            .await
+            .expect("the queue answers")
+    };
+
+    let old = Fence {
+        lease_epoch: LeaseEpoch(fence.lease_epoch.0 + 1),
+        ..fence.clone()
+    };
+    assert_eq!(suspend(&old).await, Fenced::Stale);
+    let refused = queue.answer(blocked, answer()).await;
+    assert_eq!(
+        refused.expect("the queue answers"),
+        Answered::Refused(AnswerRefusal::Blocked)
+    );
+    assert_eq!(world(&admin).await, before);
+    assert!(heard(&admin, &mut channels).await.is_empty());
+
+    let suspended = SuspendedJob {
+        job: id,
+        waiting: false,
+    };
+    assert_eq!(suspend(&fence).await, Fenced::Accepted(suspended));
+    assert_eq!(heard(&admin, &mut channels).await, ["msw_jobs"]);
+}
+
 /// Every interaction kind with a record.
 fn recorded_kinds() -> impl Iterator<Item = InteractionKind> {
     specified::<InteractionKind>().filter(|kind| Kind::Interaction(*kind).has_record())
@@ -1208,6 +1269,19 @@ async fn outcomes(admin: &Client) -> Vec<(JobId, String, Option<String>)> {
 /// The outcome of `job` as [`outcomes`] gives a withdrawal for `reason`.
 fn gone(job: &JobId, reason: &str) -> (JobId, String, Option<String>) {
     (job.clone(), "withdrawn".to_owned(), Some(reason.to_owned()))
+}
+
+/// The id of the record of `job`.
+async fn interaction_of(admin: &Client, job: &JobId) -> InteractionId {
+    let id: uuid::Uuid = admin
+        .query_one(
+            "SELECT interaction_id FROM mintswarm.interactions WHERE job_id = $1",
+            &[&key(job)],
+        )
+        .await
+        .expect("it has a record")
+        .get(0);
+    InteractionId(id.to_string())
 }
 
 /// Checks that every interaction has an outcome exactly when its job is gone, and that every live
@@ -1983,15 +2057,7 @@ async fn an_observed_ending_is_stored_whole() {
                 .await
                 .expect("the interaction is held");
         }
-        let id: uuid::Uuid = admin
-            .query_one(
-                "SELECT interaction_id FROM mintswarm.interactions WHERE job_id = $1",
-                &[&key(&behind.job)],
-            )
-            .await
-            .expect("it has a record")
-            .get(0);
-        let id = InteractionId(id.to_string());
+        let id = interaction_of(&admin, &behind.job).await;
         let open = queue.interaction(&id).await.expect("the queue answers");
         let open = open.expect("a record");
         assert_eq!(open.ended, None);
@@ -2022,6 +2088,119 @@ async fn an_observed_ending_is_stored_whole() {
         );
         check_records_match(&admin).await;
     }
+}
+
+/// Answers the interaction `id` in the caller's transaction, with one plane job as its
+/// successor.
+async fn answer_with_successor(
+    tx: &LockedTx,
+    id: &InteractionId,
+) -> Result<AnsweredWait, PgJobQueueError> {
+    let jobs = vec![plane_job().into()];
+    match PgJobQueue::answer_in(tx, id, answer(), jobs, Vec::new()).await? {
+        Answered::Accepted(wait) => Ok(wait),
+        Answered::Refused(refusal) => panic!("not answered: {refusal:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_answer_commits_or_rolls_back_whole() {
+    for kind in recorded_kinds() {
+        let (_db, queue, admin) = setup().await;
+        let job = insert(&queue, interaction(kind)).await;
+        let id = interaction_of(&admin, &job).await;
+        let before = world(&admin).await;
+
+        let given_up = run(&queue, async |tx| {
+            answer_with_successor(tx, &id).await?;
+            Err::<(), _>(PgJobQueueError::OutOfRange("the caller's own".to_owned()))
+        })
+        .await;
+
+        assert!(given_up.is_err());
+        assert_eq!(world(&admin).await, before, "{kind:?}");
+        assert!(read(&queue, &job).await.is_some());
+
+        let wait = run(&queue, async |tx| answer_with_successor(tx, &id).await)
+            .await
+            .expect("the answer commits");
+
+        let ended = EndedInteraction {
+            interaction: id.clone(),
+            job: job.clone(),
+            kind,
+        };
+        assert_eq!(wait.ended, ended);
+        assert_eq!(read(&queue, &job).await, None);
+        assert_eq!(
+            outcomes(&admin).await,
+            [(job, "answered".to_owned(), None)],
+            "{kind:?}"
+        );
+        assert_eq!(wait.successors, [take_one(&queue).await.job.id]);
+        check_records_match(&admin).await;
+    }
+}
+
+/// An answered escalation leaves its exhausted job exhausted, and an answered `cancelled`
+/// interaction its cancelled job cancelled. Only the caller's own re-opening brings a job back.
+#[tokio::test]
+async fn an_answer_reopens_nothing_behind_an_escalation() {
+    for reopens in [false, true] {
+        let (_db, queue, admin) = setup().await;
+        let charged = ChargedJob {
+            job: plane_job().into(),
+            attempts: RETRIES.max_attempts - 1,
+        };
+        let id = insert(&queue, charged).await;
+        let fence = take_one(&queue).await.fence;
+        let failed = queue
+            .fail(fence, AttemptOutcomeKind::Failed, Value::Null, RETRIES)
+            .await
+            .expect("the queue answers");
+        assert_eq!(failed, Fenced::Accepted(RetryDecision::Escalate));
+        let escalation = insert(&queue, interaction(InteractionKind::Escalation)).await;
+        link(&queue, &id, &escalation).await;
+        let escalation = interaction_of(&admin, &escalation).await;
+
+        run(&queue, async |tx| {
+            let (jobs, edges) = (Vec::new(), Vec::new());
+            let answered = PgJobQueue::answer_in(tx, &escalation, answer(), jobs, edges).await?;
+            assert!(matches!(answered, Answered::Accepted(_)), "{answered:?}");
+            if reopens {
+                PgJobQueue::reopen_in(tx, &id, Attempts::Reset).await?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("the answer commits");
+
+        if reopens {
+            assert_eq!(take_one(&queue).await.job.id, id);
+        } else {
+            let job = read(&queue, &id).await.expect("it is kept");
+            assert_eq!(job.attempts, RETRIES.max_attempts);
+            assert!(take(&queue).await.is_empty(), "it stays exhausted");
+        }
+    }
+
+    let (_db, queue, admin) = setup().await;
+    let id = insert(&queue, plane_job()).await;
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_CANCELLED' WHERE id = $1",
+            &[&key(&id)],
+        )
+        .await
+        .expect("the job is cancelled");
+    let cancelled = insert(&queue, interaction(InteractionKind::Cancelled)).await;
+    link(&queue, &id, &cancelled).await;
+    let cancelled = interaction_of(&admin, &cancelled).await;
+    let answered = queue.answer(cancelled, answer()).await;
+    let answered = answered.expect("the queue answers");
+    assert!(matches!(answered, Answered::Accepted(_)), "{answered:?}");
+    let job = read(&queue, &id).await.expect("it is kept");
+    assert_eq!(job.status, JobStatus::Cancelled);
 }
 
 /// The job and kind of every job-log row in `item_seq` order, which are then deleted, so the next

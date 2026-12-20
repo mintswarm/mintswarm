@@ -7,18 +7,18 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::ids::{
-    AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
+    AttemptId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
 use mintswarm_domain::interaction::EndingRule;
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
-use mintswarm_proto::job::interaction::{EndedInteraction, RecordedJob};
+use mintswarm_proto::job::interaction::{Answer, Answered, EndedInteraction, RecordedJob};
 use mintswarm_proto::job::kind::{Kind, Step};
 use mintswarm_proto::job::queue::{
-    AssignSettings, Assigned, AttemptFailure, AttemptRecord, Carry, Coalesced, Completed,
-    ContinueFor, Edge, EdgeEnd, Expired, Expiry, Fenced, HeldRenewal, Holder, Job, JobFence,
-    JobQueue, JobScope, LoggedOutcome, MoveReason, NewEdge, NewJob, NewJobScope, OfferTake,
-    RetrySettings, RuleError, ServiceScope, Successors, TakeFilter, Taken,
+    AssignSettings, Assigned, AttemptFailure, AttemptRecord, Carry, CheckpointRef, Coalesced,
+    Completed, ContinueFor, Edge, EdgeEnd, Expired, Expiry, Fenced, HeldRenewal, Holder, Job,
+    JobFence, JobQueue, JobScope, LoggedOutcome, MoveReason, NewEdge, NewJob, NewJobScope,
+    OfferTake, RetrySettings, RuleError, ServiceScope, Successors, SuspendedJob, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1;
@@ -543,8 +543,8 @@ fn logged_outcomes_round_trip_their_names() {
     assert_eq!(LoggedOutcome::from_str_name("expired"), None);
 }
 
-/// A store that declares exactly the storage primitives and the assigner pass. It compiles only
-/// while `JobQueue` has no other required method.
+/// A store that declares exactly the storage primitives, the assigner pass, `suspend` and
+/// `answer`. It compiles only while `JobQueue` has no other required method.
 struct Primitives;
 
 impl JobQueue for Primitives {
@@ -592,6 +592,23 @@ impl JobQueue for Primitives {
         _: Value,
         _: Retries,
     ) -> Result<Fenced<RetryDecision>, Self::Error> {
+        unimplemented!()
+    }
+
+    async fn suspend(
+        &self,
+        _: Fence,
+        _: Value,
+        _: Option<CheckpointRef>,
+    ) -> Result<Fenced<SuspendedJob>, Self::Error> {
+        unimplemented!()
+    }
+
+    async fn answer(
+        &self,
+        _: InteractionId,
+        _: Answer,
+    ) -> Result<Answered<EndedInteraction>, Self::Error> {
         unimplemented!()
     }
 

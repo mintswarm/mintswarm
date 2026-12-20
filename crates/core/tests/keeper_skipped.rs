@@ -12,6 +12,7 @@ use mintswarm_config::{
     StatusMode, Trust,
 };
 use mintswarm_core::keeper::evaluate::{Evaluation, evaluate};
+use mintswarm_core::keeper::landing_success::OnWait;
 use mintswarm_core::keeper::pipeline_pull::is_pipeline_pull;
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::state_sync::Settings;
@@ -132,6 +133,7 @@ async fn run_with(fake: &FakeTracker, bees: &[Login]) -> Evaluation {
         bees,
         None,
         Duration::ZERO,
+        OnWait(&|_| {}),
     )
     .await
 }

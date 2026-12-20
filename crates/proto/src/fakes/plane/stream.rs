@@ -531,9 +531,12 @@ impl Session {
                     detail: String::new(),
                 }));
             }),
-            Body::Capabilities(_) | Body::Telemetry(_) | Body::PermissionRequest(_) => {
-                self.checked(|_| {})
-            }
+            Body::Capabilities(update) => self.checked(|stream| {
+                let mut state = stream.plane.lock();
+                let runner = state.ledger.runner(&stream.runner_id);
+                runner.capabilities_updates.push(update);
+            }),
+            Body::Telemetry(_) | Body::PermissionRequest(_) => self.checked(|_| {}),
         }
     }
 

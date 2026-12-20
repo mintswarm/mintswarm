@@ -2,7 +2,8 @@
 # judged-decomposition.sh ISSUE SLUG ASSESSMENT : approves a decomposition under the maintainer's
 #   standing judged-80 policy, only when the decomposition floor exits 0 and preconditions.py
 #   decomposition passes on the decomposition and the assessment (no duplicate or contradicts row
-#   in the related list, confidence of at least 80, no unwaived hard trigger).
+#   in the related list, confidence of at least 80, no unwaived hard trigger, and a safe safety verdict
+#   on each waived one the judge lists).
 #   Then the decomposition artefact and its assessment artefact, published from their result
 #   records through the publish helper, the analysis published again from its result record (which
 #   reuses its round), the verdict, the package with the decomposition's sha256 from its binding
@@ -16,7 +17,11 @@
 #   non-zero exit, or a third partial, leaves the issue escalated. Last, the package's
 #   decision_requested, the record's decision_taken by a delegated actor and the root of the
 #   decomposed issue, ending at the record's created_at.
-# Refuses factory-branch first; no-job-dir; document-invalid; on a failed check passes its refusal
+# Before the floor, msw_decomposition_verdicts returns an unsafe decomposition to the decompose stage
+#   (unsafe-verdict), at most three times, and asks for one rerun of assess-decomposition for a missing
+#   verdict (missing-verdict); past either limit the check below refuses and it goes to a person.
+# Refuses factory-branch first; no-job-dir; unsafe-verdict while a return of the decomposition is open;
+#   document-invalid; on a failed check passes its refusal
 #   code through, having published nothing; fact-not-recorded at the end when a fact was not
 #   recorded.
 set -euo pipefail
@@ -32,12 +37,15 @@ base="$(msw_job_base "$job")"
 decomposition="$job/inputs/artefacts/decomposition.md"
 [ -f "$decomposition" ] || msw_fail "no inputs/artefacts/decomposition.md in the job"
 [ -f "$job/inputs/artefacts/analysis.result.json" ] || msw_fail "no inputs/artefacts/analysis.result.json in the job"
+msw_refuse_open_return "$issue" "$slug" decomposition
 msw_save_document "$assessment" "$job/outputs/assessment.md"
 msw_fetch
+msw_decomposition_verdicts "$issue" "$slug"
 floor_exit=0
 (cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" decomposition-floor --worktree . --decomposition .mintswarm/job/inputs/artefacts/decomposition.md \
     --issue-document .mintswarm/job/inputs/issue.md --base "$base") || floor_exit=$?
-msw_check python3 -I "$(msw_helper preconditions.py)" decomposition --decomposition "$decomposition" \
+MSW_REFUSE_HINT="not approved: send the decomposition to the maintainer with its approval package (Session procedure, step 11)" \
+    msw_check python3 -I "$(msw_helper preconditions.py)" decomposition --decomposition "$decomposition" \
     --assessment "$job/outputs/assessment.md" --floor-exit "$floor_exit"
 
 cd "$MSW_ROOT"
@@ -78,10 +86,12 @@ else
     echo "package $package"
 fi
 ids="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
+keeper="$(sed -n 2p <<<"$ids")" decided_at="$(date -u +%FT%TZ)"
 {
     printf '<!-- mintswarm: decomposition approved -->\n<!-- mintswarm: steer -->\n'
+    msw_decided_line approved "$keeper" "$decided_at" judged-80
     printf "**Decomposition approved** by \`%s\` at \`%s\` under the maintainer's standing judged-80 policy.\n\n" \
-        "$(sed -n 2p <<<"$ids")" "$(date -u +%FT%TZ)"
+        "$keeper" "$decided_at"
     printf -- '- Package: %s\n- Decomposition sha256: %s\n\n> Judged: %s, floor clean ([assessment](%s)).\n' \
         "$package" "$sha" "$confidence" "$assessed"
 } >"$tmp/record.md"
@@ -116,6 +126,6 @@ msw_pipeline_state "$issue" "Decomposed (tracked through its children)" "Decompo
 msw_state "$issue" implementing
 msw_fact request --issue "$issue" --kind decomposition_approval --stage decompose --url "$package" --time "$package_at"
 msw_fact decision --issue "$issue" --kind decomposition_approval --stage decompose --url "$record" \
-    --request-url "$package" --time "$record_at" --actor-kind delegated --actor "$(sed -n 2p <<<"$ids")" --verdict approved
+    --request-url "$package" --time "$record_at" --actor-kind delegated --actor "$keeper" --verdict approved
 msw_fact root --issue "$issue" --outcome decomposed --end "$record_at"
 msw_facts_done

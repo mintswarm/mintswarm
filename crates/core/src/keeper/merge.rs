@@ -63,9 +63,13 @@
 //!    failed. The merge stands whatever is found.
 //!
 //! A merge refusal is posted once per head and reason set: it is skipped only when the keeper's
-//! latest merge refusal at that head, the last of [`Facts::comments`] in host order, already has
-//! that body, compared with CRLF read as LF and trailing whitespace trimmed. The one exception is
-//! the repeat after a lifted loop bound (step 4), posted again with the same body. Each reason is
+//! latest merge refusal at that head, the last of [`Facts::comments`] in host order, was for the
+//! same reasons and the same missing required CI checks. Both are compared by the refusal's
+//! stable line ([`RefusalLine`]), which holds the reasons' names and the whole check names, so the
+//! wording is never read. A refusal posted before refusals carried the line is compared with the
+//! text it would have had then ([`old_merge_refusal`]), with CRLF read as LF and trailing
+//! whitespace trimmed. The one exception is the repeat after a lifted loop bound (step 4), posted
+//! again with the same line. For people, each reason is
 //! listed as its [`Reason::summary`]; a missing required CI check's summary is followed by the
 //! missing names, `a required CI check is missing: <name>, <name>`. Each posted refusal is
 //! reported as the [`Report::refusal`] ([`Refusal`]), with the posted comment's id, and a skipped
@@ -106,7 +110,8 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_rules::render::decision::{
-    Marker, answer_of, merge_ready, merge_ready_head, merge_refused, pr_hint, read as read_marker,
+    Marker, RefusalLine, answer_of, merge_ready, merge_ready_head, merge_refused,
+    old_merge_refusal, pr_hint, read as read_marker, refusal_line,
 };
 use serde_json::{Value, json};
 
@@ -114,7 +119,7 @@ use super::checks::{self, Facts, LinkedIssue, Reason, evaluate};
 use super::land::{
     HeadBranch, LandError, MergeTokens, Squashed, head_branch, settled, snapshot, squash,
 };
-use super::landing_success::{self, LandingCheck};
+use super::landing_success::{self, LandingCheck, OnWait};
 use super::pipeline_pull::is_pipeline_pull;
 use crate::tracker::{CheckRunPosts, is_eligible};
 
@@ -141,6 +146,8 @@ pub struct Request<'a> {
     /// author with: only a pipeline pull request gets the success post and the loop bound, so
     /// with none nothing is posted and nothing bounded.
     pub bees: &'a [Login],
+    /// What is told of each wait before `mintswarm/landing` is set back.
+    pub on_wait: OnWait<'a>,
 }
 
 /// The capabilities the keeper's evaluation reads and writes through: [`merge`], and the repeated
@@ -374,6 +381,65 @@ fn normalised(body: &str) -> String {
     body.replace("\r\n", "\n").trim_end().to_owned()
 }
 
+/// The keeper's latest merge refusal at `head` among `own`.
+fn latest_refusal<'c>(own: &[&'c Comment], head: &RevId) -> Option<&'c Comment> {
+    own.iter()
+        .rev()
+        .copied()
+        .find(|comment| read_marker(&comment.body) == Some(Marker::MergeRefused(head.clone())))
+}
+
+/// The stable line of a refusal for `reasons`, with the missing required CI checks `missing_ci`.
+/// The names are the ones the `plane.merge_refused` event gives.
+fn line_of(reasons: &[Reason], missing_ci: &[String]) -> RefusalLine {
+    RefusalLine {
+        reasons: reasons.iter().map(|reason| format!("{reason:?}")).collect(),
+        missing: missing_ci.to_vec(),
+    }
+}
+
+/// `reasons` as a refusal lists them: each one's [`Reason::summary`], with the names
+/// `missing_ci` after that of [`Reason::NoRequiredCiCheck`].
+fn texts_of(reasons: &[Reason], missing_ci: &[String]) -> Vec<String> {
+    reasons
+        .iter()
+        .map(|reason| match reason {
+            Reason::NoRequiredCiCheck if !missing_ci.is_empty() => {
+                format!("{}: {}", reason.summary(), missing_ci.join(", "))
+            }
+            _ => reason.summary().to_owned(),
+        })
+        .collect()
+}
+
+/// `reasons` as a refusal posted now lists them: [`texts_of`], with the way out after that of
+/// [`Reason::IssueUntrusted`].
+fn posted_texts(reasons: &[Reason], missing_ci: &[String]) -> Vec<String> {
+    let texts = texts_of(reasons, missing_ci);
+    reasons
+        .iter()
+        .zip(texts)
+        .map(|(reason, text)| match reason {
+            Reason::IssueUntrusted => format!(
+                "{text}: a trusted actor must set its trusted label, and a label that is already \
+                 there must be removed and set again"
+            ),
+            _ => text,
+        })
+        .collect()
+}
+
+/// Whether the merge refusal `body` at `head` was posted for `reasons` and `missing_ci`: by its
+/// stable line or, when it has none, by the text such a refusal had before refusals carried one.
+fn refused_for(body: &str, head: &RevId, reasons: &[Reason], missing_ci: &[String]) -> bool {
+    if let Some(line) = refusal_line(body) {
+        return line == line_of(reasons, missing_ci);
+    }
+    let texts = texts_of(reasons, missing_ci);
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    old_merge_refusal(head, &texts).is_some_and(|old| normalised(&old) == normalised(body))
+}
+
 /// The writes of one run: the tracker, the pull request, its issue number and linked issue,
 /// what was posted and the refusal posted, if any.
 struct Writer<'t, T> {
@@ -398,8 +464,8 @@ impl<T: MergeTracker> Writer<'_, T> {
     }
 
     /// Posts the merge refusal at `head` for `reasons`, the missing required CI check names
-    /// `missing_ci` after the summary of [`Reason::NoRequiredCiCheck`], unless `own`'s latest
-    /// refusal at that head already has its body and `force` does not hold; whether it was posted.
+    /// `missing_ci` among them, unless `own`'s latest refusal at that head was already for the same
+    /// reasons and names ([`refused_for`]) and `force` does not hold; whether it was posted.
     /// A posted refusal is kept as the run's [`Refusal`].
     async fn refuse(
         &mut self,
@@ -409,24 +475,14 @@ impl<T: MergeTracker> Writer<'_, T> {
         missing_ci: &[String],
         force: bool,
     ) -> Result<bool, MergeError<T::Error>> {
-        let texts: Vec<String> = reasons
-            .iter()
-            .map(|reason| match reason {
-                Reason::NoRequiredCiCheck if !missing_ci.is_empty() => {
-                    format!("{}: {}", reason.summary(), missing_ci.join(", "))
-                }
-                _ => reason.summary().to_owned(),
-            })
-            .collect();
+        let texts = posted_texts(reasons, missing_ci);
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let Some(body) = merge_refused(head, &texts) else {
+        let Some(body) = merge_refused(head, &line_of(reasons, missing_ci), &texts) else {
             return Ok(false);
         };
-        let latest = own
-            .iter()
-            .rev()
-            .find(|comment| read_marker(&comment.body) == Some(Marker::MergeRefused(head.clone())));
-        if !force && latest.is_some_and(|comment| normalised(&comment.body) == normalised(&body)) {
+        let repeat = latest_refusal(own, head)
+            .is_some_and(|latest| refused_for(&latest.body, head, reasons, missing_ci));
+        if repeat && !force {
             return Ok(false);
         }
         let comment = self.post(body, Posted::Refusal).await?;
@@ -757,20 +813,13 @@ where
 }
 
 /// The reason of the keeper's latest merge refusal at `head` among `own`, and when it was
-/// posted, when its body is the one-reason refusal for [`Reason::NotMergeable`] or for
+/// posted, when it is the one-reason refusal for [`Reason::NotMergeable`] or for
 /// [`Reason::LandingCheckNotPosted`]: the refusals that bound a pipeline pull request's merge.
 fn bounding_refusal<'c>(own: &[&'c Comment], head: &RevId) -> Option<(Reason, &'c str)> {
-    let latest = own
-        .iter()
-        .rev()
-        .find(|comment| read_marker(&comment.body) == Some(Marker::MergeRefused(head.clone())))?;
-    let body = normalised(&latest.body);
+    let latest = latest_refusal(own, head)?;
     [Reason::NotMergeable, Reason::LandingCheckNotPosted]
         .into_iter()
-        .find(|reason| {
-            merge_refused(head, &[reason.summary()])
-                .is_some_and(|refusal| normalised(&refusal) == body)
-        })
+        .find(|reason| refused_for(&latest.body, head, &[*reason], &[]))
         .map(|reason| (reason, latest.created_at.as_str()))
 }
 
@@ -941,6 +990,7 @@ where
         &fresh.pull.title,
         request.retry_delay,
         before,
+        request.on_wait,
     )
     .await?;
     *landing = check.map(LandingCheck::name);

@@ -63,7 +63,7 @@ On the command path, a fresh approval runs:
 
 1. `write::check_and_store`: each listed artefact is read by its number, put in canonical form and its sha256 compared with the entry's. Only when every one matches is each canonical body put into the blob store;
 2. the `+1` reaction on the command comment;
-3. the record, the commit point, with the answer marker `<!-- mintswarm: answer ID -->` and the repeated binding list;
+3. the record, the commit point, with the answer marker `<!-- mintswarm: answer ID -->`, the [stable line](#stable-lines) of the decision and the repeated binding list;
 4. `msw-state` set to the decision's target, and the issue status repaired;
 5. the plane's own assignments released;
 6. for a plan package with a Mode line, the shadow record's maintainer line and the maintainer's decision in the `decision` artefact.
@@ -89,7 +89,7 @@ A failure may clear when the tracker was not reached, kept failing until the cal
 The second evaluation finishes what the first left, a write that landed although it failed included:
 
 - an answered command is skipped;
-- a recorded decision's steps run while the value is in its window, its target included. A record made from a `plan approved` label is finished as one that answers a command is, with the person and time it names;
+- a recorded decision's steps run while the value is in its window, its target included. A record made from a `plan approved` label is finished as one that answers a command is, with the person and time its stable line names;
 - a delivery of a current package finds the issue already `awaiting approval` with the package undecided, and repairs the status and assigns the owner, each only when it is not so already.
 
 Two failures carry `retry: false` whatever failed, because the next evaluation would not take the step up, and a clean second run would hide them:
@@ -104,6 +104,50 @@ The write just before either step, the set-back's value and the late decision's 
 Each round's package binds its own `decision` artefact, the one published with that round's package, so its bytes are checked and stored as they stood when the package was posted. Once the record is posted, step 6 edits that artefact to add the maintainer's decision: it is located by the number in the record's `decision` entry, never by the Mode line's link, and it is not checked again, since step 1 checked it. A retried step 6 reads the number from the record and reads the artefact once, for the edit. The plan artefact is never edited.
 
 An old record, with only a digest line and no `decision` entry, writes no decision artefact.
+
+## Stable lines
+
+Code never reads a record's ruling sentence, its note or a refusal's text, so those can change without breaking a reader. Who decided what, and why something was refused, stand in a stable line: one JSON object in an HTML comment, which a person does not see. A record's other fixed lines are still read and keep their form: its marker lines, its `- Package:` line, the digest line directly after it and the [binding list](#the-binding-list). `<`, `>` and `@` are written as `\u003c`, `\u003e` and `\u0040`, so no value closes the comment or mentions anyone.
+
+```text
+<!-- mintswarm: decided {"ruling":"approved","by":"zmij","at":"2026-12-19T15:23:36Z","policy":null} -->
+<!-- mintswarm: refused {"reasons":["NoRequiredCiCheck"],"missing":["gates","lint"]} -->
+```
+
+### The `decided` line
+
+Every approval and rejection record holds it, directly after the steer line or, when there is one, the answer marker. It gives the ruling, who decided, when, and the policy: `null` for a person's own decision, `"judged-80"` for an approval under the maintainer's standing policy. The plane and `tool approval-record` write it with `decision::record`, and the skills `msw-judged-plan` and `msw-judged-decomposition` with `msw_decided_line` (`.claude/skills/msw-new-job/common.sh`).
+
+Every reader applies one rule, after making CRLF into LF and stripping each line:
+
+1. **Place.** The line is looked for on line three, or on line four when line three is an answer marker (a positive id without a leading zero), and nowhere else. A copy in a note never counts.
+2. **Absent.** The line there does not open with `<!-- mintswarm: decided `, as in a record posted before records carried it. Only then is the record's sentence read.
+3. **Unusable.** The line opens so, but it does not end with ` -->`, the text between is not one JSON object with the keys `ruling`, `by`, `at` and `policy` and no other, `ruling`, `by` or `at` is empty or not a string, `policy` is neither `null` nor a string that is not empty, or the ruling is not the marker's. The comment is then no record, and its sentence is not consulted.
+4. **Read.** Anything else. Only an explicit `policy: null` means a person.
+
+A new key therefore goes to every reader before any writer.
+
+The rule is written three times: `decision::decision_line` in Rust, Python in `record-approval.sh` and jq in `landing-pre.sh`. The same bad lines are tested through all three. Their JSON parsers still differ on two shapes, which no writer makes and which are accepted: a value holding a lone surrogate escape such as `"\ud800"`, which only `landing-pre.sh` may take, and a repeated key whose earlier value not every parser reads, such as `NaN` or `1e999`.
+
+What each reader does with a line that reads, by its policy and ruling:
+
+| Reader | `null`, either ruling | `judged-80`, approved | `judged-80`, rejected | Any other policy |
+| --- | --- | --- | --- | --- |
+| `decision::decided_by`, which finishes an approval given by a label | the approver and the time | nothing | nothing | nothing |
+| `children::approval_sentence`, the approval a filed child names | the approving comment or, without one, the ruling | the ruling, under the policy | nothing | nothing |
+| `msw-record-approval` (`record-approval.sh`) | records the person's decision | skips the record | refuses `not-a-record` | refuses `not-a-record` |
+| `msw-landing-pre` (`landing-pre.sh`), which selects approved plans only | takes the approver | takes the approver | never read | takes the approver |
+
+No writer makes a rejection under `judged-80`, since both judged skills only approve.
+
+### The `refused` line
+
+A merge refusal and the "no owner" refusal of a command hold it as their second line, after the marker. `reasons` holds the reasons' names in guard order, as the `plane.merge_refused` event gives them, and `missing` the whole names of the missing required CI checks. No other answer to a command is read back, so no other has the line. Its readers are:
+
+- the merge's repeat check and loop bound ([The keeper's merge](#the-keepers-merge));
+- the approval judge: a command whose only answers are refusals for `NoOwner` is judged again, since the issue may since read as unowned.
+
+A refusal without the line, posted before refusals carried it, is compared with fixed copies of the texts it could have had: `decision::old_refusal`, `decision::old_merge_refusal` and, for each merge reason, `Reason::summary`. Those texts are never edited; a change of wording belongs where the refusal is rendered.
 
 ## The tool
 
@@ -122,15 +166,15 @@ A factory pull request is approved by a GitHub review, never by a comment. `keep
 4. The loop bound, on a pipeline pull request only: when the keeper's latest merge refusal at the head lists `NotMergeable` alone or `LandingCheckNotPosted` alone, and no person's `APPROVED` review was submitted after it, the run is not ready with that reason, and nothing is read, posted, minted or merged. Each keeper check-run write completes a check suite, which plans another evaluation, so without the bound a refused merge would post, fail and set the check back again and again. A person's newer approval lifts it for one run, and a push gives a new head, whose refusals do not match. A lifted run that fails the same way posts its refusal again, so the latest refusal is dated at the last attempt and each newer approval buys exactly one attempt. A merge GitHub refused for a reason that later clears, such as the kill switch undone, waits for that approval or push.
 5. A merge-ready pull request is read again, waiting while GitHub works out whether it is mergeable. A head other than the evaluated one is refused with `HeadNotApproved`. Otherwise every fact `evaluate` judges is read again: the linked issue, who set its trusted label ([intake trust](project-trackers.md#intake-trust)) and its `msw-state`, the reviews, the review threads, the requested reviewers, the approval groups (the CODEOWNERS file at the base branch's current tip, over the changed files), each approver's role on the repository, and the check runs, the check suites and the statuses at the head. Only the base config is kept from the caller (the repository, the base branch, its required CI checks, `tracker.ingest`, and the `approve_pr` and `merge` rows), with the caller's `same_shape` ([The approved shape](#the-approved-shape)). `evaluate` then runs again on those fresh facts. A failing guard, a pull request field that changed, or a base tip other than the one the caller read the CODEOWNERS file at (`ChangedDuringChecks`), is refused, and no record, token or merge follows. The keeper bypasses the ruleset, so GitHub does not check its merge again.
 6. The merge-ready record, `<!-- mintswarm: merge ready -->`, names the head on its `Head:` line, the approving reviews and the checks guard 5 judges. It is posted once per head, so a run after a crash between the record and the merge posts no second one.
-7. In this order: one merge token is minted for the call; on a pipeline pull request, the keeper sets `mintswarm/landing` to `success` on the head, unless its own run there, in the re-read's check runs, is already `success`, retrying once a post that may clear; the squash merge is pinned to the head and titled `<title> (#N)`; and the token is dropped. A post that still fails asks for no merge: refused for good (403, 404 or 422), it is refused with `LandingCheckNotPosted`; otherwise the evaluation fails and the queue retries it. A moved head is refused with `HeadNotApproved` and a merge GitHub refuses with `NotMergeable`. After a post, a merge that lands nothing, those two, a merge error or a pull request that does not read merged, sets the check back, with one retry, to its earlier state (`in_progress` for a run not completed, `action_required` for a conclusion no state can post), or to `action_required` when the head had no keeper run, since GitHub cannot delete a check run; so no unmerged head keeps `success` for a person to merge by hand. A failure that may have landed is answered by the read-back, never by a second merge, and sets nothing back.
+7. In this order: one merge token is minted for the call, unless the merge client's pause after a rate limit runs: then the token is refused before the success post, no check run is posted and no merge is asked for, the evaluation fails and the queue retries it, reading every fact again; on a pipeline pull request, the keeper sets `mintswarm/landing` to `success` on the head, unless its own run there, in the re-read's check runs, is already `success`, retrying once a post that may clear; the squash merge is pinned to the head and titled `<title> (#N)`; and the token is dropped. A post that still fails asks for no merge: refused for good (403, 404 or 422), it is refused with `LandingCheckNotPosted`; otherwise, as when a rate limit's pause on the keeper's writes is too long for one call and the post ends unsent, the evaluation fails and the queue retries it. A moved head is refused with `HeadNotApproved` and a merge GitHub refuses with `NotMergeable`. After a post, a merge that lands nothing, those two, a merge error or a pull request that does not read merged, sets the check back, with one retry, to its earlier state (`in_progress` for a run not completed, `action_required` for a conclusion no state can post), or to `action_required` when the head had no keeper run, since GitHub cannot delete a check run; so that no unmerged head keeps `success` for a person to merge by hand. Setting it back waits out every rate limit that names its wait, since no later evaluation would do it. A plane or a `tool land` stopped during that wait leaves the check at `success` on an unmerged head, and the next evaluation keeps it, since the check run it reads does not tell it from the `success` a judged landing leaves. So each wait is recorded before it starts, with the pull request, the head and the seconds: by the plane as a JSON line, and by `tool land` as a `waiting` line on stderr. A failure that may have landed is answered by the read-back, never by a second merge, and sets nothing back.
 8. The read-back: merged at the recorded head releases the pull request's assignees; merged at another head is reported and releases nothing.
 9. The head branch is read back with the keeper's read-only repository token (`contents` and `metadata` read). While it still reads it is read again up to 5 times, the retry delay apart, as GitHub deletes it shortly after the merge, and is then reported `kept`. A read that finds nothing is `deleted` only when the base branch then reads and a second head read still finds nothing: a missing branch and a read the credential cannot make answer alike, so a refused read is never taken for a deletion. Any other failed read is `unknown`. The merge stands whatever is found; the same read follows `tool land`'s merges, which print it as a `head_branch:` line.
 
 Guard 5, the check guard `keeper::checks` shares with `tool land`, reads the repository's `required_ci` from its project setup (`ProjectSetup::required_ci`, `[gates]` when the setup lists none): each name needs a run by github-actions that completed with `success`, its suite among the commit's and every run of that suite by github-actions, and a `skipped` run or suite passes only outside those runs' suites. With `required_ci: []` no particular CI check is required, and every present run and suite that is not a keeper App's must still succeed. The plane passes the names of the tracked repository to its evaluators, and `tool land` reads them from the setup file.
 
-The merge token is an installation token of the keeper App with `Permissions::merge` only, scoped to the one repository (`GitHubTracker::merge_token`, through `keeper::land::TrackerToken`). Every other write uses the narrower token of the tracker's write set, which holds the decision-write set, except the check-run posts and the review requests, whose tokens [The keeper module](#the-keeper-module)'s Identity item gives.
+The merge token is an installation token of the keeper App with `Permissions::merge` only, scoped to the one repository (`GitHubTracker::merge_token`, through `keeper::land::TrackerToken`). While the pause a rate limit started on the merge client runs, `GitHubTracker::merge_token` refuses it, since a merge never waits for a pause another merge caused. Every other write uses the narrower token of the tracker's write set, which holds the decision-write set, except the check-run posts and the review requests, whose tokens [The keeper module](#the-keeper-module)'s Identity item gives.
 
-A merge refusal, `<!-- mintswarm: merge refused <head sha> -->`, lists each reason as its `Reason::summary`, a missing required CI check's followed by the missing names (`a required CI check is missing: gates, ci`). It is posted once per head and reason set: it is skipped only when the keeper's latest refusal at that head already has the same body, so a reason set that comes back after another one is posted again. The one exception is the repeat after a lifted loop bound (step 4), posted again with the same body.
+A merge refusal, `<!-- mintswarm: merge refused <head sha> -->`, lists each reason as its `Reason::summary`, a missing required CI check's followed by the missing names (`a required CI check is missing: gates, ci`). It is posted once per head and reason set: it is skipped only when the keeper's latest refusal at that head was for the same reasons and the same missing checks, as its [`refused` line](#the-refused-line) says, so a reason set that comes back after another one is posted again. The wording is never compared. The one exception is the repeat after a lifted loop bound (step 4), posted again for the same reasons.
 
 Each merge refusal the keeper posts is appended to the watch log as one `plane.merge_refused` plane event, keyed by the posted comment's id, so the session holding the pull request's job hears of it ([session-plugin.md](session-plugin.md#rules), the `merge-refused` rule). The event's subject is the pull request, its actor the plane with the keeper's login, and it carries the refused head, every reason's name, the linked issue and the form-checked head branch. A refusal skipped as a repeat posts nothing and appends nothing, so the same head and reason set is streamed once; the repeat after a lifted loop bound is a new comment and streams again. The keeper's evaluation line says what became of the event in `plane_event`: `appended`, `duplicate`, `failed` with `plane_event_error`, `off` when `serve` has no watch log to append to, or `null` when no refusal was posted. A failed append, once its retries on transient store errors run out, is lost: the evaluation is not tried again for it, since a retry would skip the repeat post and append nothing.
 
@@ -144,7 +188,7 @@ The outcome maps onto the job table's `ReviewPr` wait:
 | refused after the record (`NotMergeable`, or `LandingCheckNotPosted` refused for good) | `PrApproved`, then `MergeRefused`, escalated |
 | refused before the record, or not ready | none; the next evaluation decides |
 
-Each run also gives one JSON line, `evaluator: keeper-merge`, whose `head_branch` is `deleted`, `kept` or `unknown` for a merged outcome and `null` for any other, and whose `landing_check` says what became of `mintswarm/landing` on the head: `kept` (already `success`), `posted`, `restored`, `restore_failed`, `not_posted` (refused for good), or `null` when the success post did not run. A restore that fails on an exit with an error, a merge error or a pull request that does not read merged, shows only in the `landing_check_restore_failed` log event. The line also has `review_again` when the evaluation tried to ask for a dismissed approval again ("Review again" in [The keeper module](#the-keeper-module)).
+Each run also gives one JSON line, `evaluator: keeper-merge`, whose `head_branch` is `deleted`, `kept` or `unknown` for a merged outcome and `null` for any other, and whose `landing_check` says what became of `mintswarm/landing` on the head: `kept` (already `success`), `posted`, `restored`, `restore_failed`, `not_posted` (refused for good), or `null` when the success post did not run. A restore that fails on an exit with an error, a merge error or a pull request that does not read merged, shows only in the `landing_check_restore_failed` log event. A wait before the check is set back gives a line of its own when it starts, with `event: landing_check_restore_waits`, `pr`, `head` and `wait_secs`. The evaluation's line also has `review_again` when the evaluation tried to ask for a dismissed approval again ("Review again" in [The keeper module](#the-keeper-module)).
 
 ## The approved shape
 
@@ -160,7 +204,7 @@ An approval counts at the pull request's head, and at any older commit whose sha
 
 1. The read and the guards: the pull request, the head branch's issue, the pull request guard and the approved head, the answered bot threads resolved, then the checks, statuses, threads and the approval steer or the glossary conditions.
 2. The re-read and comparison: every fact is read again, the pull request's fields must not have changed (`ChangedDuringChecks`) and every guard must still hold.
-3. The keeper's merge token is minted.
+3. The keeper's merge token is minted. While the merge client's pause after a rate limit runs, the token is refused, and the operation ends with an error before the success post: no check run is posted and no merge is asked for.
 4. Outside glossary mode, on a pipeline pull request, `mintswarm/landing` is set to `success` on the head as the keeper, unless the keeper's own run among the check runs of step 2 is already `success`, as a judged landing leaves it, with one retry. A post that still fails is refused with `LandingCheckNotPosted`, and no merge is asked for. In glossary mode no post is made, so a glossary pull request keeps `skipped`.
 5. The squash merge, pinned to the head. A moved head is refused with `HeadNotApproved` and a merge GitHub refuses with `NotMergeable`. After a post, a merge that lands nothing sets the check back as in "The keeper's merge", step 7; a refusal whose rollback failed says in its detail that the check stays at `success`.
 6. The read-back, and the head branch's fate.

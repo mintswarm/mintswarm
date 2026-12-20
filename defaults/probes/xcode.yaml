@@ -1,0 +1,7 @@
+# Xcode, on macOS only; `Xcode 26.1.1`.
+id: xcode
+kind: toolchain
+detect:
+  - command: xcodebuild -version
+    version_regex: 'Xcode (\d+(?:\.\d+)*)'
+timeout: 10
