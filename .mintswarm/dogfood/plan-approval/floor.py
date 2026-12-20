@@ -771,15 +771,7 @@ def validate_config(config: dict, names: list) -> dict:
     tests = gates.get("tests")
     if tests is not None and not isinstance(tests, str):
         raise InputError("config: pipeline.gates.tests must be a string")
-    run_ = gates.get("run")
-    if run_ is None:
-        run_ = []
-    if not isinstance(run_, list):
-        raise InputError("config: pipeline.gates.run must be a list")
-    for index, gate in enumerate(run_):
-        if not isinstance(gate, dict) or not isinstance(gate.get("command"), str):
-            raise InputError(f"config: pipeline.gates.run[{index}] must be a mapping with a command string")
-        split_command(gate["command"], index)
+    gate_words(gates)
 
     if "" in names:
         raise InputError("--components has an empty name")
@@ -824,6 +816,59 @@ def split_command(command: str, index: int) -> list:
     except ValueError as exc:
         why = "a backslash ends the command" if lex.state in lex.escape else "a quote is not closed"
         raise InputError(f"config: pipeline.gates.run[{index}].command: does not split: {why}") from exc
+
+
+def shell_words(command: str) -> list:
+    """The words of a command that split_command splits, with the unquoted shell punctuation ;, &, |, <, > and the
+    parentheses in words of their own."""
+    lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    return list(lex)
+
+
+def path_steps(directory: tuple, path: str) -> tuple:
+    """The segments of path taken from directory, `.`, `..` and empty segments resolved. A path that climbs above the
+    root keeps its `..`."""
+    steps = list(directory)
+    for segment in path.split("/"):
+        if segment == ".." and steps and steps[-1] != "..":
+            steps.pop()
+        elif segment not in ("", "."):
+            steps.append(segment)
+    return tuple(steps)
+
+
+def gate_words(gates: dict) -> list:
+    """The paths that the commands under run in gates, the pipeline.gates mapping, may name: each word and the part
+    after its first `=`, resolved from the root and from each directory its command may be in. A parenthesis may be
+    quoted or end a case pattern, so after a closing one the command may still be in the same directory, or in any that
+    an opening one was read in. Raises InputError for a run that is not a list of commands that split."""
+    run_ = gates.get("run")
+    if run_ is None:
+        run_ = []
+    if not isinstance(run_, list):
+        raise InputError("config: pipeline.gates.run must be a list")
+    words = []
+    for index, gate in enumerate(run_):
+        if not isinstance(gate, dict) or not isinstance(gate.get("command"), str):
+            raise InputError(f"config: pipeline.gates.run[{index}] must be a mapping with a command string")
+        split_command(gate["command"], index)
+        root = ()
+        directories, opened, previous = {root}, set(), None
+        for word in shell_words(gate["command"]):
+            for name in (word, word.partition("=")[2]):
+                words += ["/".join(path_steps(base, name)) for base in {root} | directories]
+            if set(word) <= set("();<>|&"):
+                for character in word:
+                    if character == "(":
+                        opened |= directories
+                    elif character == ")":
+                        directories |= opened
+            elif previous == "cd":
+                directories = {path_steps(directory, word) for directory in directories}
+            previous = word
+    return words
 
 
 def prepare(commit: str, components: list, plan: bytes, git_dir=None) -> tuple:

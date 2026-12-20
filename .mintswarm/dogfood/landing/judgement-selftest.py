@@ -98,6 +98,13 @@ or runner-at-base.sh when it is unset). The cases:
   `fixed` or `disputed`, never `left`, asks no question and takes the text as
   data; implement.md numbers the round by review.md, and plan.md and
   decompose.md place their section; review.md raises no finding on an answer with an `S` id;
+- gate changes: assess.md reads the gate commands, and its "## Safety verdicts"
+  asks a verdict on each `gate_changes` entry, each declared path that is
+  the config or that a gate's command names, and each such file that the Steps
+  change and the footprint does not declare, gives the rule on an entry's
+  subject, and has the judge look in the Steps and not take an entry's claim as
+  evidence; its mechanical-only condition, "## Output" and rule 9 of plan.md
+  agree;
 - tracker agreement: in assess.md and assess-decomposition.md the
   `missed-duplicate` line under band 1 names `first_seq`, "at or below",
   `tracker-seed.md` and the query, and assess.md's "## Inputs" lists
@@ -1065,6 +1072,58 @@ def check_returned_verdicts() -> None:
     T.check(f"returned verdicts: review says {phrase!r}", phrase in review, "")
 
 
+GATE_INPUT = (
+    "for `pipeline.landing.protected_paths`, `pipeline.landing.waived_hard_triggers` and the commands of "
+    "`pipeline.gates.run` only."
+)
+GATE_PHRASES = (
+    "A protected path, a gate change or a waived hard trigger never sends a plan to a person by itself",
+    "- **A gate change needs one too:** each `gate_changes` entry of the footprint, and, with or without an entry, "
+    "each declared path that is `.mintswarm/config.yaml` or that a `pipeline.gates.run` command names.",
+    "The declared paths are the footprint's `files`, its `new_files` and the manifests of its `new_dependencies`; "
+    "paths are compared without regard to case.",
+    "The subject is the declared path, as the footprint spells it.",
+    "One verdict serves a file that is also a protected path.",
+    "A file that the Steps change, and that is `.mintswarm/config.yaml` or that a `pipeline.gates.run` command names, "
+    "needs a verdict even when the footprint does not declare it; its subject is the path as the Steps write it.",
+    "- **The subject of an entry:** strip spaces, backticks and quotes from both ends of the entry. The subject is "
+    "the longest declared path that the entry starts with, when no letter, digit, `.`, `_`, `-` or `/` follows it. "
+    "When there is none, it is the entry's own text: what stands before its first colon, stripped the same way, or "
+    "the whole stripped entry when that leaves nothing.",
+    "find in the Steps what changes in the file, and name the step in the reason.",
+    "An entry's claim that no gate is added, removed or altered is no evidence.",
+    "An edit that adds, removes or alters a gate, or makes a check weaker, is judged on that: say what the gate no "
+    "longer catches and whether the issue asks for it.",
+    "When the Steps do not show what changes in the file, the result is `unsafe`.",
+    "A `subject` is the exact path, the trigger's identifier or the own text of a gate change's entry.",
+    "A subject that your dispatch names as missing is copied exactly.",
+)
+GATE_CONDITION = (
+    "- every `gate_changes` entry names a file the check covers, and the Steps show that no gate is added, removed "
+    "or altered."
+)
+GATE_OUTPUT = "`subjects` (a non-empty list of paths, trigger identifiers and own texts of entries)"
+GATE_STEPS = (
+    "The assess judge gives each such file a safety verdict on what the steps say: a step says what changes in the "
+    "file and what its gates check afterwards, because an entry's claim that no gate changes is no evidence."
+)
+
+
+def check_gate_changes() -> None:
+    lines = ASSESS.read_text(encoding="utf-8").split("\n")
+    for title, until, phrases in (
+        ("## Inputs", "## Reading", (GATE_INPUT,)),
+        ("## Mechanical-only plans", "## Safety verdicts", (GATE_CONDITION,)),
+        ("## Safety verdicts", "## Bands", GATE_PHRASES),
+        ("## Output", "## Status", (GATE_OUTPUT,)),
+    ):
+        text = "\n".join(section(lines, title, until))
+        for phrase in phrases:
+            T.check(f"gate changes: assess says {phrase!r} under {title}", phrase in text, "")
+    rule = [line for line in PLAN.read_text(encoding="utf-8").split("\n") if line.startswith("9. ")]
+    T.check("gate changes: rule 9 of plan.md asks for the steps", [GATE_STEPS in line for line in rule] == [True], "")
+
+
 DECOMPOSITION_TRIGGERS = (
     "criterion-uncovered",
     "contradicts-design",
@@ -1199,6 +1258,7 @@ def main() -> int:
     check_review_rounds()
     check_safety_verdicts()
     check_returned_verdicts()
+    check_gate_changes()
     check_decomposition_stage()
     check_tracker_stage()
     check_stdlib()
