@@ -2798,3 +2798,12 @@ terms:
     see: ["pass", "frame"]
     not: ["forward reference"]
     refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
+
+  - term: "inline finding"
+    definition: >-
+      A finding posted as a review comment at its line of the pull request, or on its file when
+      the line is outside the diff. Its first line, written by code, names the finding's id and
+      round, and the runner and the keeper read them from it to settle the thread.
+    kind: "project"
+    see: ["finding", "review round", "settled thread"]
+    refs: ["crates/domain/src/review_threads.rs"]
