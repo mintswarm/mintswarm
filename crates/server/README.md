@@ -77,7 +77,7 @@ It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops servi
 
 Every subcommand writes each warning and error its code raises to stderr as one JSON line, such as `{"at":"…","level":"WARN","target":"mintswarm_core::observe","message":"a Control API read failed","error":"…"}`, in the form [the plane's log](../../docs/architecture/metrics.md#the-planes-log) gives. stdout never carries one.
 
-- Where an exit code below promises one line on stderr, it means the command's own line; warnings may come before it.
+- Where this document promises one line on stderr for an exit, it means the command's own line; warnings may come before it.
 - The `file` key store gives one warning at each read of a key.
 - A 5xx answer over HTTP JSON also gives a line whose target starts with `tower_http`, beside the warning that says what failed.
 
