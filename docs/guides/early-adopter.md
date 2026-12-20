@@ -194,11 +194,10 @@ Write `.claude/settings.json`, which pre-approves the session skills and nothing
 
 ```sh
 ls -d .claude/skills/msw-*/ | xargs -n 1 basename | jq -R . | jq -s '
-  {permissions: {allow: (map("Skill(\(.))", "Skill(\(.) *)")
-    + ["Bash(bash .claude/skills/msw-package-request/package-request.sh *)"])}}' > .claude/settings.json
+  {permissions: {allow: map("Skill(\(.))", "Skill(\(.) *)")}}' > .claude/settings.json
 ```
 
-It lists `Skill(<name>)` and `Skill(<name> *)` for each of the seventeen skills, and the one `Bash` rule that `msw-package-request` needs, as mintswarm's own `.claude/settings.json` does.
+It lists `Skill(<name>)` and `Skill(<name> *)` for each of the seventeen skills and no `Bash` rule, as mintswarm's own `.claude/settings.json` does.
 
 ### Commit and push
 
@@ -827,4 +826,4 @@ Install a new tag's binaries and tooling together, never one without the other: 
    5. relink `build/mcp/job-mcp` to the new plugin's bundle, as in section 7;
    6. restart the session.
 
-Your own files are never in the tooling, so an upgrade never overwrites them: the gate setup action, `.gitignore`, `.mintswarm/config.yaml`, the project setup file, the glossary, `.claude/settings.json` and `.github/CODEOWNERS`. After the copy, check that `.claude/settings.json` still lists every skill the new tooling has; regenerate it as in section 3 when a skill was added.
+Your own files are never in the tooling, so an upgrade never overwrites them: the gate setup action, `.gitignore`, `.mintswarm/config.yaml`, the project setup file, the glossary, `.claude/settings.json` and `.github/CODEOWNERS`. After the copy, check that `.claude/settings.json` still lists every skill the new tooling has and holds no `Bash` rule; regenerate it as in section 3 when either is not so.
