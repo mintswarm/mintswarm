@@ -150,7 +150,7 @@ No string reads as two forms:
 The pipeline language has one list of reserved words, kept in code in [`crates/domain/src/pipeline/reserved.rs`](../../crates/domain/src/pipeline/reserved.rs), its single source. The loader refuses each one at phase 2 ([The `check` tool](#the-check-tool)) as an entry name (an agent, a kind, an action or a pipeline) and as an `as:` name. The list holds:
 
 - **Control and state words:** `do_step`, `skip`, `skip_to`, `restart`, `exit`, `stop`, `rematch`, `reset` and `default`. `default` is a routing key and never an outcome.
-- **Built-in actions,** the catalogue of the [#952](https://github.com/mintswarm/mintswarm/issues/952) design, which includes `post_review` ([Built-in actions](#built-in-actions)): `assign`, `await_children`, `build_package`, `check_external_steps`, `check_review`, `check_verdict`, `close_issue`, `commit`, `decomposition_floor`, `escalate`, `file_tickets`, `index_corpus`, `land_glossary`, `landing_floor`, `mark_pr_ready`, `merge`, `merge_work_branch`, `open_draft_pr`, `plan_floor`, `post_comment`, `post_review`, `propose_glossary`, `publish`, `push`, `record_decisions`, `release_assignments`, `request_review`, `resolve_threads` and `set_issue_type`.
+- **Built-in actions,** the catalogue of the [#952](https://github.com/mintswarm/mintswarm/issues/952) design, which includes `post_review`, with `add_label`, planned in [#1418](https://github.com/mintswarm/mintswarm/issues/1418) ([Built-in actions](#built-in-actions)): `add_label`, `assign`, `await_children`, `build_package`, `check_external_steps`, `check_review`, `check_verdict`, `close_issue`, `commit`, `decomposition_floor`, `escalate`, `file_tickets`, `index_corpus`, `land_glossary`, `landing_floor`, `mark_pr_ready`, `merge`, `merge_work_branch`, `open_draft_pr`, `plan_floor`, `post_comment`, `post_review`, `propose_glossary`, `publish`, `push`, `record_decisions`, `release_assignments`, `request_review`, `resolve_threads` and `set_issue_type`.
 - **Built-in kinds,** the data-only artefact kinds: `access_request`, `address_data`, `analysis_data`, `approval_package`, `approval_record`, `assumptions`, `candidate`, `decomposition_data`, `design_data`, `floor_record`, `gate_report`, `glossary_changes`, `plan_data`, `pr_ref`, `questions`, `refusal`, `result`, `review_result`, `steer`, `ticket_refs` and `verdict`.
 - **Providers** ([6.5](#65-binding-and-definite-assignment)): `issue`, `glossary`, `ancestor_decisions`, `tenets`, `memories`, `corpus_seed`, `memory_index`, `pr_diff`, `pr_delta`, `kept_rounds`, `comment`, `previous_run` and `origin_run`, and `refusal`, which shares its name with the built-in kind listed above.
 - **Provided kinds,** the kinds a provider supplies that no artefact kind registers: `decisions`, which `ancestor_decisions` supplies, and `corpus_seed`, `glossary`, `issue`, `kept_rounds`, `memories`, `memory_index`, `pr_delta`, `pr_diff` and `tenets`, which share their names with their providers.
@@ -246,7 +246,7 @@ A pipeline is a top-level sequence with a trigger: an entry under `pipelines` ha
 
 ### Built-in actions
 
-The built-in catalogue is closed in code. The signatures of the built-ins in the catalogue today, and the provider table, are kept in [`crates/domain/src/pipeline/builtins.rs`](../../crates/domain/src/pipeline/builtins.rs). The table lists the built-ins that join them with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), as does the planned `pr` provider: the GitHub label, check-run, PR, review and comment actions, the formatting built-in and the CLA record built-ins. Each is usable by any pipeline; the external-contribution pipelines are the first that use them. `file_tickets` is described below the table. The other built-ins (`merge`, `publish`, `open_draft_pr`, `assign`, `escalate`, `check_verdict`, `check_review`, `await_children` and `land_glossary`) are described where this document uses them. A built-in acts on the run's subject, the work item's issue or the PR of a PR-subject run, unless an input names the PR. Every one returns [6.1](#61-actions-and-results)'s result.
+The built-in catalogue is closed in code. The signatures of the built-ins in the catalogue today, and the provider table, are kept in [`crates/domain/src/pipeline/builtins.rs`](../../crates/domain/src/pipeline/builtins.rs). `add_label`'s signature is one of them already, while the job that runs it is planned ([#1249](https://github.com/mintswarm/mintswarm/issues/1249)). The other rows of the table list the built-ins and extensions that join them with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), as does the planned `pr` provider: the other GitHub label actions, the check-run, PR, review and comment actions, the formatting built-in and the CLA record built-ins. Each is usable by any pipeline; the external-contribution pipelines are the first that use them. `file_tickets` is described below the table. The other built-ins (`merge`, `publish`, `open_draft_pr`, `assign`, `escalate`, `check_verdict`, `check_review`, `await_children` and `land_glossary`) are described where this document uses them. Unless an input names the PR, a built-in acts on the run's subject: the work item's issue in a run that owns a work item, the landing recovery runs (`fix_checks`, `resolve_conflict` and `address_changes`) included although a `pr` trigger starts them, and the PR in a run that owns only a PR. Every one returns [6.1](#61-actions-and-results)'s result.
 
 | Built-in | Params | Inputs | Outputs | Outcomes | Identity | Lifetime |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -859,6 +859,16 @@ The rules below are normative for the types, the loader and the engine.
       exceeded:
         - call: review_cap
           with: { findings: review_code:findings }
+    - from: write_code
+      max: 1
+      exceeded:
+        - call: escalate
+          params: { reason: "The implement stage still misses the agents component after its label was added" }
+        - stop
+  outcome:
+    agents_component_missing:
+      - { call: add_label, params: { label: "component:agents" } }
+      - restart: write_code
 - call: run_gates
   outcome: { fail: [{ restart: write_code }] }
 # …
@@ -870,8 +880,9 @@ The rules below are normative for the types, the loader and the engine.
       - restart: write_code
 ```
 
-- Both counters guard `write_code`, and `from: review_code` (position 5) ranks above `from: run_gates` (position 2).
+- Three counters guard `write_code`. From the highest rank they are `from: review_code` (position 5), `from: run_gates` (position 2) and `from: write_code` (position 1).
 - `review_code`'s `change_request` resets `(write_code, run_gates)` and restarts `write_code`, consuming `(write_code, review_code)`. This is legal.
+- `write_code`'s `agents_component_missing` restarts `write_code` itself and consumes `(write_code, write_code)`. It resets nothing, and no chain resets its counter.
 - At the cap, that reset is held with `review_cap`'s wait. It applies only if the person chooses `continue`, which `review_cap` routes to `[do_step]`, and gives the extra pass a fresh gate budget. Otherwise it is dropped.
 - In `plan_stage`, three counters guard `write_plan`. From the highest rank they are `from: approve_plan` (position 6), `from: check_verdict` (position 4) and `from: review_plan` (position 2). `approve_plan`'s `change` and `check_verdict`'s `unsafe` each reset `(write_plan, review_plan)` and consume their own counter. This is legal.
 
@@ -882,6 +893,16 @@ The rules below are normative for the types, the loader and the engine.
   - `accept: [skip]` resumes after `review_code`, which ends the sequence with `done`. `write_code:handoff` and the draft PR are current from this pass.
   - `continue: [do_step]` applies the held gate reset and runs `write_code` once more, in a new pass.
   - `stop: [stop]` stops.
+
+**A missing `agents` component is added once.** The implement stage stops when the work needs a path of the `agents` component and the issue lacks that component. `write_code` then returns its outcome `agents_component_missing`, whose name names the component. Its call site in `implement_stage`, which the four pipelines that implement share, calls `add_label` with `component:agents` and restarts `write_code`, under a guard with `max: 1`. No person takes part.
+
+- **Other failures keep their routes.** An outcome is routed at once, while `failed` is retried first and `cannot_proceed` keeps its meaning "plan again" in `implementation`.
+- **The second run sees the label,** because the `issue` provider and the components the job carries are read when each job is made ([6.5](#65-binding-and-definite-assignment)).
+- **The `commit` hook runs before the route** ([6.2](#62-routing)). What the stage left is committed on the branch, and the second run goes on from there.
+- **The outputs are owed.** The call is `complete`, so it returns its `handoff`, and its `address` when `findings` is bound. The restart makes both stale, so the stopped run's handoff never becomes the PR body. The gate report, the findings and the verdict stay bound for the second run.
+- **The limit.** A second `agents_component_missing` in the same `implement_stage` frame calls `add_label` again, and the guard then cancels the restart, escalates with a reason that names the component, and stops. The escalation receives the run's resources ([6.7](#67-effects-scopes-and-rewind)), so the PR stays open. An `add_label` that fails is an uncaught status and also ends with a person.
+- **The check.** `mintswarm/address` concludes `neutral` for this outcome, because the round neither answered the review nor failed. Its `from` is `review_code`, so the run after the label does not post it again.
+- **Planned:** the runner writing the outcome ([#1248](https://github.com/mintswarm/mintswarm/issues/1248)), the job of `add_label` ([#1249](https://github.com/mintswarm/mintswarm/issues/1249)), the engine that runs the route and reads the issue afresh ([#1253](https://github.com/mintswarm/mintswarm/issues/1253)) and the check ([#1616](https://github.com/mintswarm/mintswarm/issues/1616)). Until the runner writes outcomes, the stage replies `failed` with a `reason` in a fixed form, and the session adds the label and runs the stage again (`.mintswarm/dogfood/github/README.md`, step 7 of its session procedure).
 
 **An unsafe safety verdict returns the work at most three times.** `check_verdict`'s outcome `unsafe` ([The outcomes of `check_verdict`](#the-outcomes-of-check_verdict)) goes back to the maker with the verdict, under a guard with `max: 3`. A fourth unsafe verdict goes to a person.
 
@@ -902,6 +923,7 @@ The rules below are normative for the types, the loader and the engine.
   | A person's `change` restarts `decompose` | the count of unsafe returns | none |
   | An unsafe landing restarts the implement call | the replan count on `plan` | the gate and review rounds, in a new `implement_stage` frame |
   | `implement`'s `cannot_proceed` restarts `plan` | the count of landing returns | every count in `plan_stage`, in a new frame |
+  | `write_code`'s `agents_component_missing` restarts `write_code` | the gate and review rounds | none |
 
   The limit therefore holds per entry into `plan_stage` or `decompose_stage`, and per run for a landing. A recovery run (`fix_checks`, `resolve_conflict`, `address_changes`) starts its own count at zero.
 
@@ -952,6 +974,7 @@ If every job's executor returns, every automatic execution reaches completion, f
   - `any<X>` accepts a kind whose frontmatter message is the data message of the data-only kind `X`, or holds it as a top-level field that is not repeated: `X` itself, a custom kind whose `frontmatter: { builtin }` is `X`, and, for `any<glossary_changes>`, a kind whose frontmatter is `plan_data`, `analysis_data` or `design_data`, which hold the glossary changes. A template fits only `any`.
 - **The frame a reference reads.** A call site in a pipeline's call list, and the calls in its chains, read the pipeline's call list, which has no inputs; one in a sequence's call list, and the calls in its chains, read that sequence's call list and inputs. An action's own chains (its hooks, outcome map, `on_status` and `rewind`) read its own inputs and, for a sequence, its own call list. Its own inputs are those its call ran with (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)): an input the call ran without stays absent in its `after` hooks, its outcome chains and its handlers, whatever has been produced since. A sequence's `origin_run` inputs are the exception, since the opening run can go on while the sequence runs ([pipeline-engine.md](pipeline-engine.md#the-view-and-the-bindings)). A call in the chains of a built-in call reads that built-in call's frame, however deep the chains nest. The call list of a sequence called from a chain, at any depth, reads that sequence's call list and inputs, and its own chains read its own frame. A call that phase 3 cut, which occurs only in definitions that phase 6 refuses, is checked against the action's definition in its holder's frame, its `$param` `who` taken from that call site's own values. A call in a trigger's `limit.exceeded` chain reads nothing.
 - **Providers** are a closed list in code: `issue`, `glossary`, `ancestor_decisions`, `tenets`, `memories`, `corpus_seed`, `memory_index`, `pr_diff`, `pr_delta`, `kept_rounds`, `comment`, `refusal`, `pr` (planned), `previous_run` and `origin_run`.
+- **`issue`** is read when each job is made, never once per run (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The engine must read the issue afresh from the tracker for every job, its labels included, and take the components the job carries from that same read. A restarted call therefore sees a label that an earlier call of the run added. `implement_stage` relies on this when it adds the missing `agents` component ([6.4](#64-loops-and-termination)).
 - **`pr`** (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418)) is the PR, of kind `pull_request`, as read when the run is admitted, not when the event arrived: a pending event is admitted later and coalesced ([6.8](#68-triggers)), and the run acts on the head as it is then. `pr_diff` is read in the same read, so `pr` and `pr_diff` always describe the same head, and every built-in that binds `pr.head.sha` acts on that head.
 - **No opening run.** A pipeline with a lifecycle `pr` trigger, a check-event `pr` trigger or a PR-subject `comment` trigger ([6.8](#68-triggers)) has no opening run, so `{ provided: origin_run }` in it is a load error (`no_opening_run`).
 - **Cross-run references.** `previous_run` and `origin_run` take `ref: <call path>:<output>`. The call path is relative and is read from the origin pipeline's root: `plan:plan` names the output `plan` of the call site `plan` at the root of the pipeline whose run is the origin.
@@ -1093,7 +1116,7 @@ If every job's executor returns, every automatic execution reaches completion, f
   | --- | --- | --- |
   | resource | draft PR (`open_draft_pr`), child tickets (`file_tickets`), assignments (`assign`) | by its rewind, only when its owner is abandoned (below) |
   | revision | published artefact (`publish`) | never rewound; it is superseded, or invalidated when abandoned without a successor |
-  | persistent | landed glossary change (`land_glossary`); planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418): labels, check runs, reviews, comments, close and reopen, approved workflow runs, signature records and commit rows ([Built-in actions](#built-in-actions)) | kept across replanning |
+  | persistent | landed glossary change (`land_glossary`); an added label (`add_label`, its job planned, [#1249](https://github.com/mintswarm/mintswarm/issues/1249)); planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418): removed labels, check runs, reviews, comments, close and reopen, approved workflow runs, signature records and commit rows ([Built-in actions](#built-in-actions)) | kept across replanning |
   | irreversible | a committed merge | never; a restart that would cross it is refused ([6.3](#63-control-expressions)). A refused merge commits nothing and sets no barrier |
 
   Persistent effects are kept across replanning and never rewound. A later call supersedes one where its built-in says so, as a keyed `post_comment` edits its comment in place.
