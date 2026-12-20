@@ -3,6 +3,12 @@
 //! guards, held resets and passes ([`FrameState::transfer`], [`FrameState::end_exceeded`],
 //! [`FrameState::next_pass`]).
 //!
+//! A step reads the run through a [`RunView`], the state together with the plan built so far. Over
+//! it stand the rules that bind a call's inputs ([`bind()`]), that record revisions with the facts
+//! the review log reads ([`record_outputs`], [`record_copies`]), and that find the last push, the
+//! committed merges and the attempts charged to a call ([`last_push`], [`committed_merges`],
+//! [`charged_attempts`]).
+//!
 //! `docs/architecture/pipeline-engine.md` describes the model, and how a plan meets the queue.
 //!
 //! Nothing here makes an id, reads a clock or draws a random value. Runs, frames, resources and
@@ -18,6 +24,7 @@ pub mod bind;
 pub mod guard;
 pub mod plan;
 pub mod record;
+pub mod results;
 pub mod revision;
 pub mod state;
 pub mod view;
@@ -30,6 +37,7 @@ pub use plan::{
     Reopening,
 };
 pub use record::{Ended, RecordError, record_copies, record_outputs};
+pub use results::{Push, charged_attempts, committed_merges, last_push};
 pub use revision::{
     Judged, PlannedRevision, Revision, RevisionKey, RevisionRef, RevisionSource, Validity,
 };
