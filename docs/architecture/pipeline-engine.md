@@ -84,7 +84,9 @@ Three limits remain. The first two belong to case 3, and neither makes a require
 **A sequence that reads the opening run** is bound again when it ends, and no stored fact says what it was bound to before. Its `origin_run` references are therefore resolved at its end:
 
 - **The revision has been redone.** The sequence's `read` names the new one, and so do the sequence's own chains. The chains of the calls that finished in it keep what those calls ran with.
-- **The revision has become absent.** The sequence cannot be bound, so the step records the status `failed` with the cause `provided_absent` in place of the sequence's outcome, with an empty `read`, and no output of the sequence. A sequence that ends with a status keeps that status, with the same cause and an empty `read`. Such a result is none for `$in`, so a chain of the sequence that reads this input fails with the same cause, and no required input is silently absent.
+- **The revision has been invalidated, and no valid one has taken its place.** The sequence can then not be bound again. What its result's `read` holds is open to the step that ends a sequence, and to [#1250](https://github.com/mintswarm/mintswarm/issues/1250), which decides whether `origin_run` reads an invalidated revision. The sequence's result, its outcome and its outputs, must not be lost for it: the sequence was bound when it was entered, and its calls have done their work. Two ways keep the outcome:
+  - The `read` of the sequence is fixed when its frame is entered.
+  - Only a chain that reads the missing input fails, with `provided_absent`. When the opening run has made a new revision by then, the chain gets that one.
 
 ## Recording and the review facts
 
