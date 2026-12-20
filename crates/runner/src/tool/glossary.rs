@@ -41,8 +41,9 @@ use std::sync::Arc;
 
 use mintswarm_domain::glossary::{self, Changes, FILE};
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::plane::Credential;
-use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, Remote, RemoteHead, RepoPath, Vcs};
+use mintswarm_domain::vcs::{
+    self, BranchName, Identity, PushOutcome, Remote, RemoteHead, RepoPath, Vcs,
+};
 use mintswarm_github::{Clock, ContentLimiter, GITHUB_API, PullWrites};
 use mintswarm_glossary::changes::parse_changes;
 use mintswarm_glossary::{apply, body, decode, title};
@@ -245,18 +246,19 @@ fn propose(
             &who,
         )
         .map_err(|e| e.to_string())?;
-    let credential = Credential {
-        token: token.expose().to_owned(),
-        expires_at: String::new(),
-        permissions: Vec::new(),
-    };
     let remote = Remote {
         name: "origin".to_owned(),
         url: format!("https://github.com/{owner}/{name}.git"),
     };
     let branch = BranchName(request.branch.clone());
     match store
-        .push(&branch, &commit, RemoteHead::Absent, &remote, &credential)
+        .push(
+            &branch,
+            &commit,
+            RemoteHead::Absent,
+            &remote,
+            vcs::Token::new(token.expose()),
+        )
         .map_err(|e| e.to_string())?
     {
         PushOutcome::Pushed(_) => {}

@@ -1,0 +1,8 @@
+{
+  "bullets": [
+    "Changes: the draft store and its migration.",
+    "Approach: one row per author, read through the `store` crate.",
+    "Maintainer: choose how long drafts are kept."
+  ],
+  "plan": "https://github.com/o/r/issues/7/artifacts/2"
+}

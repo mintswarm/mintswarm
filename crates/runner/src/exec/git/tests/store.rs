@@ -8,8 +8,7 @@ use std::process::{Command, Output, Stdio};
 
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{JobId, RepoKey, RevId};
-use mintswarm_domain::plane::Credential;
-use mintswarm_domain::vcs::{RefOrId, Remote, Vcs};
+use mintswarm_domain::vcs::{RefOrId, Remote, Token, Vcs};
 use mintswarm_proto::runner::v1::probe_result;
 
 use super::super::fetch::credential_command;
@@ -299,14 +298,6 @@ fn open_checks_git_version() {
     assert!(!refused.exists());
 }
 
-fn credential(token: &str) -> Credential {
-    Credential {
-        token: token.to_owned(),
-        expires_at: "2026-11-25T01:00:00Z".to_owned(),
-        permissions: vec!["contents:read".to_owned()],
-    }
-}
-
 /// Every file under `dir`, recursively.
 fn files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -347,7 +338,7 @@ fn fetch_keeps_credential_out_of_argv_config_and_urls() {
         RefOrId::Id(fx.main.clone()),
     ];
     let report = store
-        .fetch(&fx.remote(), &wants, Some(&credential(&token)))
+        .fetch(&fx.remote(), &wants, Some(Token::new(&token)))
         .unwrap();
     let fetched: Vec<(&str, &RevId)> = report
         .refs
@@ -481,7 +472,7 @@ fn credential_helper_answers_only_github_https() {
         ("protocol=http\nhost=github.com\n\n", false),
     ] {
         let mut command =
-            credential_command(&store, Some(&credential(&token)), &["credential", "fill"]);
+            credential_command(&store, Some(Token::new(&token)), &["credential", "fill"]);
         command.stdin(Stdio::piped());
         let mut child = command.spawn().unwrap();
         child
@@ -598,7 +589,7 @@ fn credential_helper_answers_the_configured_host_in_any_case() {
     ] {
         store.set_git_host(settings(host, None));
         let output = run_with_input(
-            credential_command(&store, Some(&credential(&token)), &["credential", "fill"]),
+            credential_command(&store, Some(Token::new(&token)), &["credential", "fill"]),
             request,
         );
         assert_eq!(
@@ -626,8 +617,8 @@ fn ssl_ca_info_args(command: &Command) -> Vec<String> {
 fn no_command_line_carries_ssl_ca_info_by_default() {
     let fx = Fixture::new();
     let store = fx.store("no-root");
-    for cred in [Some(credential("t")), None] {
-        let command = credential_command(&store, cred.as_ref(), &["fetch", "https://x/o/r"]);
+    for cred in [Some(Token::new("t")), None] {
+        let command = credential_command(&store, cred, &["fetch", "https://x/o/r"]);
         assert_eq!(ssl_ca_info_args(&command), Vec::<String>::new());
     }
     let mut configured = fx.store("host-no-root");
@@ -641,8 +632,8 @@ fn a_root_is_passed_for_the_git_host_only_on_each_command_line() {
     let fx = Fixture::new();
     let mut store = fx.store("root");
     store.set_git_host(settings("LocalHost:8443", Some("/certs/root.pem")));
-    for cred in [Some(credential("t")), None] {
-        let command = credential_command(&store, cred.as_ref(), &["fetch", "https://x/o/r"]);
+    for cred in [Some(Token::new("t")), None] {
+        let command = credential_command(&store, cred, &["fetch", "https://x/o/r"]);
         assert_eq!(
             ssl_ca_info_args(&command),
             ["http.https://localhost:8443/.sslCAInfo=/certs/root.pem"]

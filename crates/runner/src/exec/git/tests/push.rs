@@ -6,7 +6,7 @@ use std::process::Command;
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::plane::Credential;
-use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, RemoteHead, Vcs};
+use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, RemoteHead, Token, Vcs};
 
 use super::{Fixture, fixture_git, script, text};
 use crate::exec::git::{BranchPush, GitError};
@@ -17,6 +17,11 @@ fn credential() -> Credential {
         expires_at: "2099-01-01T00:00:00Z".to_owned(),
         permissions: vec!["contents:write".to_owned()],
     }
+}
+
+/// The token of [`credential`], for `Vcs::push`.
+fn token() -> Token<'static> {
+    Token::new("unused-by-file-remotes")
 }
 
 /// Where `branch` is in the fixture's source repository, if it exists.
@@ -52,7 +57,7 @@ fn a_new_branch_is_pushed_and_a_retry_counts_as_done() {
             &fixture.side,
             RemoteHead::Absent,
             &to,
-            &credential(),
+            token(),
         )
         .unwrap();
     assert_eq!(pushed, PushOutcome::Pushed(fixture.side.clone()));
@@ -67,7 +72,7 @@ fn a_new_branch_is_pushed_and_a_retry_counts_as_done() {
             &fixture.side,
             RemoteHead::Absent,
             &to,
-            &credential(),
+            token(),
         )
         .unwrap();
     assert_eq!(again, PushOutcome::Pushed(fixture.side.clone()));
@@ -84,7 +89,7 @@ fn a_stale_expected_head_is_rejected_with_the_actual_one() {
             &fixture.side,
             RemoteHead::Absent,
             &to,
-            &credential(),
+            token(),
         )
         .unwrap();
     assert_eq!(
@@ -97,7 +102,7 @@ fn a_stale_expected_head_is_rejected_with_the_actual_one() {
     );
     let wrong = RemoteHead::At(fixture.merged.clone());
     let rejected = store
-        .push(&branch("main"), &fixture.side, wrong, &to, &credential())
+        .push(&branch("main"), &fixture.side, wrong, &to, token())
         .unwrap();
     assert_eq!(
         rejected,
@@ -112,7 +117,7 @@ fn the_expected_head_allows_an_update() {
     let to = fixture.remote();
     let expect = RemoteHead::At(fixture.main.clone());
     let pushed = store
-        .push(&branch("main"), &fixture.merged, expect, &to, &credential())
+        .push(&branch("main"), &fixture.merged, expect, &to, token())
         .unwrap();
     assert_eq!(pushed, PushOutcome::Pushed(fixture.merged.clone()));
     assert_eq!(
@@ -131,17 +136,11 @@ fn bad_branches_and_ids_are_refused_before_git_runs() {
         &fixture.side,
         RemoteHead::Absent,
         &to,
-        &credential(),
+        token(),
     );
     assert!(matches!(bad, Err(GitError::RefName(_))), "{bad:?}");
     let short = RevId("abc".to_owned());
-    let bad = store.push(
-        &branch("ok"),
-        &short,
-        RemoteHead::Absent,
-        &to,
-        &credential(),
-    );
+    let bad = store.push(&branch("ok"), &short, RemoteHead::Absent, &to, token());
     assert!(bad.is_err());
 }
 
