@@ -1,12 +1,39 @@
 //! The version control abstraction, design §8: the trusted store, trees given to stages, and
 //! publishing.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::ids::RevId;
 use crate::plane::Credential;
+
+/// A secret that authenticates a fetch or a push, borrowed for the call.
+///
+/// Its `Debug` never shows the secret: it writes `Token(<redacted>)`.
+#[derive(Clone, Copy)]
+pub struct Token<'a>(&'a str);
+
+impl<'a> Token<'a> {
+    /// Wrap a secret.
+    pub const fn new(secret: &'a str) -> Self {
+        Self(secret)
+    }
+
+    /// The secret itself, for the one place that hands it to the remote.
+    pub const fn expose(self) -> &'a str {
+        self.0
+    }
+}
+
+impl fmt::Debug for Token<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Token")
+            .field(&format_args!("<redacted>"))
+            .finish()
+    }
+}
 
 /// A remote repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
