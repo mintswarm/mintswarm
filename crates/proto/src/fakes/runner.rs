@@ -69,6 +69,7 @@ mod outbox;
 mod work;
 
 pub use outbox::{MAX_BATCH_EVENTS, Outbox};
+pub use work::PUSH_RENEWAL_MARGIN;
 
 /// How long before its access token expires the runner refreshes it: 20
 /// minutes (#156, Q4).
@@ -485,6 +486,11 @@ struct Inner {
     auto_claim: bool,
     /// The `request_id` of the open automatic claim.
     open_claim: Option<String>,
+    /// How many credential requests were sent; it numbers the next one and
+    /// is never reset, so no request id is used twice.
+    credential_requests: u64,
+    /// The push of each attempt whose step is one, by attempt id.
+    pushes: BTreeMap<String, work::Push>,
     log: Vec<LogEntry>,
 }
 
@@ -640,6 +646,7 @@ impl Inner {
             kind => AttemptStatus::Aborted(kind),
         };
         attempt.step = None;
+        self.pushes.remove(attempt_id);
         let event = fenced_event(
             &attempt.job_id,
             attempt_id,
@@ -837,8 +844,8 @@ impl Shared {
             }
             Body::Reauthenticated(_) => inner.reauthenticated += 1,
             Body::ClaimResult(result) => inner.on_claim_result(&result, now),
+            Body::CredentialResponse(response) => inner.on_credential(&response),
             Body::HelloAck(_)
-            | Body::CredentialResponse(_)
             | Body::HeadRecorded(_)
             | Body::PermissionAcknowledgement(_)
             | Body::PermissionAnswered(_)
@@ -1305,13 +1312,16 @@ impl FakeRunner {
             reader: Some(Reader { task, abandon }),
         });
         inner.next_heartbeat = Some(now + heartbeat_every);
-        // The plane dropped the open claims with the old stream.
+        // The plane dropped the open claims and the held push requests with
+        // the old stream.
         inner.open_claim = None;
+        inner.forget_push_requests();
         inner.reconcile(&accepted.held_attempts, now);
         for directive in &accepted.pending_directives {
             inner.on_directive(directive, now);
         }
         inner.pump();
+        inner.renew_pushes(now);
         inner.keep_claim();
         Ok(accepted)
     }
@@ -1506,8 +1516,10 @@ impl FakeRunner {
 
     /// Moves the runner's clock forward by `by` and runs the timers that fall
     /// due, awaiting each answer: an in-stream token refresh when
-    /// [`REFRESH_MARGIN`] or less is left, then a heartbeat. Without an open
-    /// stream no timer runs; the token is refreshed at the next connect.
+    /// [`REFRESH_MARGIN`] or less is left, then a heartbeat. Then it sends the
+    /// push credential requests that are due, without awaiting their answers,
+    /// as a plane may hold them. Without an open stream no timer runs; the
+    /// token is refreshed at the next connect.
     ///
     /// # Errors
     ///
@@ -1529,6 +1541,8 @@ impl FakeRunner {
         if due {
             self.heartbeat().await?;
         }
+        let now = self.0.clock.now();
+        self.lock().renew_pushes(now);
         Ok(())
     }
 
@@ -1608,6 +1622,7 @@ impl FakeRunner {
             inner.attempts.clear();
             inner.blobs.clear();
             inner.receipted.clear();
+            inner.pushes.clear();
         }
         inner.log.push(LogEntry::Stopped(mode));
         self.0.publish_acked(&inner);

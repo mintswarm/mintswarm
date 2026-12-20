@@ -3,7 +3,7 @@
 //! All of it is plain state under the runner's mutex, moved on only by a
 //! received message or a call, so it needs no task of its own.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use super::{
     AttemptStatus, FakeRunner, Inner, RunnerAttempt, RunnerError, fenced_event, sha256_hex,
@@ -12,9 +12,14 @@ use crate::check::Receive as _;
 use crate::fakes::scenarios::WorkStep;
 use crate::runner::v1::{
     Assignment, AttemptOutcomeKind, AttemptStartFailed, AttemptStartFailedReason, AttemptStarted,
-    Claim, ClaimResult, GateResult, Progress, StepKind, assignment, claim_result, connect_request,
-    progress, runner_event,
+    Claim, ClaimResult, CredentialFence, CredentialRequest, CredentialResponse, CredentialTarget,
+    GateResult, Progress, PushBinding, StepKind, assignment, claim_result, connect_request,
+    credential_request, credential_response, credential_target, progress, runner_event,
 };
+
+/// The least time a push credential may have left: the runner asks for
+/// another once less than 5 minutes remain.
+pub const PUSH_RENEWAL_MARGIN: Duration = Duration::from_secs(5 * 60);
 
 /// The step kinds a runner declares unless set otherwise: the ones it
 /// simulates.
@@ -24,11 +29,41 @@ pub(super) const DEFAULT_STEP_KINDS: [StepKind; 3] =
 /// The name of the gate a simulated gates step runs.
 const FAKE_GATE: &str = "fake-gate";
 
+/// The repository a simulated push goes to.
+const PUSH_REPO_KEY: &str = "app";
+
+/// The branch a simulated push goes to.
+const PUSH_BRANCH: &str = "fake-runner/job";
+
+/// The credential state of one attempt's push step.
+#[derive(Debug, Default)]
+pub(super) struct Push {
+    /// The id of the unanswered credential request.
+    request: Option<String>,
+    /// When the credential held expires; `None` without one.
+    expires_at: Option<SystemTime>,
+    /// How many times the push's authentication was rejected.
+    rejections: u32,
+}
+
+impl Push {
+    /// Whether to ask for a credential: no request is unanswered, and the
+    /// credential held, if any, has less than [`PUSH_RENEWAL_MARGIN`] left.
+    fn due(&self, now: SystemTime) -> bool {
+        self.request.is_none()
+            && self
+                .expires_at
+                .and_then(|expires_at| expires_at.duration_since(now).ok())
+                .is_none_or(|left| left < PUSH_RENEWAL_MARGIN)
+    }
+}
+
 /// The step the runner simulates for a `StepJob` of `kind`, if any.
 fn simulated(kind: i32) -> Option<WorkStep> {
     match StepKind::try_from(kind) {
         Ok(StepKind::Commit) => Some(WorkStep::Commit),
         Ok(StepKind::Gates) => Some(WorkStep::Gates),
+        Ok(StepKind::Push) => Some(WorkStep::Push),
         _ => None,
     }
 }
@@ -158,6 +193,7 @@ impl Inner {
             runner_event::Body::Started(AttemptStarted {}),
         );
         self.attempts.insert(attempt_id.to_owned(), attempt);
+        self.pushes.remove(attempt_id);
         self.append(event)
     }
 
@@ -199,7 +235,7 @@ impl Inner {
     }
 
     /// Puts the running attempt in `step`: a commit reaches its head at once,
-    /// and gates report that they started.
+    /// gates report that they started, and a push asks for its credential.
     fn begin(&mut self, attempt_id: &str, step: WorkStep, at: SystemTime) {
         let Ok(attempt) = self.running(attempt_id) else {
             return;
@@ -216,7 +252,10 @@ impl Inner {
                 }),
                 at,
             ),
-            WorkStep::Push => {}
+            WorkStep::Push => {
+                self.pushes.insert(attempt_id.to_owned(), Push::default());
+                self.renew_pushes(at);
+            }
         }
     }
 
@@ -229,6 +268,7 @@ impl Inner {
             .step
             .take()
             .ok_or_else(|| RunnerError::WrongStep(attempt_id.to_owned()))?;
+        self.pushes.remove(attempt_id);
         if step == WorkStep::Gates {
             self.progress(
                 attempt_id,
@@ -259,6 +299,104 @@ impl Inner {
         );
         self.append(event);
     }
+
+    /// Sends a credential request for each push that is due one, never
+    /// awaiting the answer; without an open stream it sends none.
+    pub(super) fn renew_pushes(&mut self, now: SystemTime) {
+        if self.live.is_none() {
+            return;
+        }
+        let due: Vec<String> = self
+            .pushes
+            .iter()
+            .filter(|(_, push)| push.due(now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for attempt_id in due {
+            // A stream that ended in between asks again on the next connect.
+            let request = self.request_push(&attempt_id).ok();
+            if let Some(push) = self.pushes.get_mut(&attempt_id) {
+                push.request = request;
+            }
+        }
+    }
+
+    /// Sends a push credential request of the attempt, fenced by its lease,
+    /// and returns its `request_id`.
+    fn request_push(&mut self, attempt_id: &str) -> Result<String, RunnerError> {
+        let attempt = self.running(attempt_id)?;
+        let fence = CredentialFence {
+            job_id: attempt.job_id.clone(),
+            attempt_id: attempt_id.to_owned(),
+            lease_epoch: attempt.lease_epoch,
+        };
+        let commit = attempt
+            .head
+            .clone()
+            .unwrap_or_else(|| fake_head(attempt_id, None));
+        self.credential_requests += 1;
+        let request_id = format!("credential-{}", self.credential_requests);
+        let binding = PushBinding {
+            branch: PUSH_BRANCH.to_owned(),
+            changes_bundle_sha256: sha256_hex(commit.as_bytes()),
+            commit,
+            expected_remote_head: None,
+        };
+        let request = CredentialRequest {
+            request_id: request_id.clone(),
+            target: Some(CredentialTarget {
+                place: Some(credential_target::Place::RepoKey(PUSH_REPO_KEY.to_owned())),
+            }),
+            fence: Some(fence),
+            binding: Some(credential_request::Binding::Push(binding)),
+        };
+        self.send(connect_request::Body::CredentialRequest(request))?;
+        Ok(request_id)
+    }
+
+    /// Applies the answer to the push waiting for it, if one still is. A
+    /// denial leaves the push due, so the next advance asks again.
+    pub(super) fn on_credential(&mut self, response: &CredentialResponse) {
+        let Some(push) = self
+            .pushes
+            .values_mut()
+            .find(|push| push.request.as_ref() == Some(&response.request_id))
+        else {
+            return;
+        };
+        push.request = None;
+        if let Some(credential_response::Result::Credential(credential)) = &response.result {
+            push.expires_at = credential
+                .expires_at
+                .and_then(|expires_at| expires_at.try_into().ok());
+        }
+    }
+
+    /// Forgets the unanswered requests, which ended with their stream.
+    pub(super) fn forget_push_requests(&mut self) {
+        for push in self.pushes.values_mut() {
+            push.request = None;
+        }
+    }
+
+    /// Rejects the credential the attempt's push holds: the first time the
+    /// runner asks for another, the second the attempt fails.
+    fn reject(&mut self, attempt_id: &str, at: SystemTime) -> Result<(), RunnerError> {
+        self.running(attempt_id)?;
+        let push = self
+            .pushes
+            .get_mut(attempt_id)
+            .filter(|push| push.expires_at.is_some())
+            .ok_or_else(|| RunnerError::WrongStep(attempt_id.to_owned()))?;
+        push.expires_at = None;
+        push.rejections += 1;
+        if push.rejections > 1 {
+            self.end(attempt_id, AttemptOutcomeKind::Failed, at);
+        } else {
+            self.renew_pushes(at);
+        }
+        Ok(())
+    }
 }
 
 impl FakeRunner {
@@ -288,9 +426,10 @@ impl FakeRunner {
 
     /// Begins the simulated `step` on the running `attempt_id`, which is in
     /// none. The step runs until [`release_step`](Self::release_step), or
-    /// until the attempt ends. A commit reaches a new fake head at once, and
-    /// gates report `gate_started`. The assignment of a `StepJob` begins its
-    /// step by itself.
+    /// until the attempt ends. A commit reaches a new fake head at once,
+    /// gates report `gate_started`, and a push requests a push credential and
+    /// keeps it valid. The assignment of a `StepJob` begins its step by
+    /// itself.
     ///
     /// # Errors
     ///
@@ -317,5 +456,26 @@ impl FakeRunner {
     pub fn release_step(&self, attempt_id: &str) -> Result<(), RunnerError> {
         let now = self.clock().now();
         self.lock().release(attempt_id, now)
+    }
+
+    /// Makes the remote reject the credential the push of the running
+    /// `attempt_id` holds. After the first rejection the runner asks for a
+    /// credential once more, a renewal already unanswered counting as that
+    /// request; after the second the attempt fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunnerError::UnknownAttempt`] for an attempt that is not
+    /// running, or [`RunnerError::WrongStep`] for one that holds no push
+    /// credential.
+    pub fn reject_push(&self, attempt_id: &str) -> Result<(), RunnerError> {
+        let now = self.clock().now();
+        self.lock().reject(attempt_id, now)
+    }
+
+    /// When the push credential `attempt_id` holds expires; `None` without
+    /// one.
+    pub fn push_credential_expiry(&self, attempt_id: &str) -> Option<SystemTime> {
+        self.lock().pushes.get(attempt_id)?.expires_at
     }
 }

@@ -28,11 +28,11 @@ use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, ClaimResult, CommitParameters, ConnectRequest,
     ConnectResponse, CredentialRequest, CredentialTarget, Directive, GateCommand, GateResult,
     GatesParameters, GetBlobRequest, GetBlobResponse, HeartbeatAck, HelloAccepted, HelloAck, Lease,
-    MemoryStoreLocation, PlaneAttemptState, ProjectRepository, PushBinding, PutBlobRequest,
-    PutBlobResponse, RegisterRequest, RegisterResponse, SessionLimits, SessionTimings, StageJob,
-    StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, assignment, claim_result,
-    connect_request, connect_response, credential_request, credential_target, directive, hello_ack,
-    progress, runner_event, step_job,
+    MemoryStoreLocation, PlaneAttemptState, ProjectRepository, PushBinding, PushParameters,
+    PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse, SessionLimits,
+    SessionTimings, StageJob, StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, assignment,
+    claim_result, connect_request, connect_response, credential_request, credential_response,
+    credential_target, directive, hello_ack, progress, runner_event, step_job,
 };
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -343,6 +343,19 @@ fn gates_job() -> StepJob {
                 command: "cargo nextest run".to_owned(),
                 timeout_seconds: None,
             }],
+        })),
+        ..StepJob::default()
+    }
+}
+
+fn push_job() -> StepJob {
+    StepJob {
+        step: StepKind::Push.into(),
+        parameters: Some(step_job::Parameters::Push(PushParameters {
+            remote: repository().remote,
+            branch: "job".to_owned(),
+            work_branch: "main".to_owned(),
+            expected_remote_head: None,
         })),
         ..StepJob::default()
     }
@@ -732,6 +745,153 @@ async fn a_released_step_ends_its_step_job_and_leaves_a_stage_job_running() {
     let stage = attempt_events(&plane, &runner_id, "stage");
     assert_eq!(stage.len(), 3, "a start and the gates' progress: {stage:?}");
     assert!(passed(&stage[2]));
+
+    runner.start_step("stage", WorkStep::Push).unwrap();
+    granted(&plane, &runner, "stage").await;
+    runner.release_step("stage").unwrap();
+    assert_eq!(runner.push_credential_expiry("stage"), None);
+    runner.advance(Duration::from_secs(120)).await.unwrap();
+    runner.heartbeat().await.unwrap();
+    assert_eq!(
+        runner.attempt("stage").unwrap().status,
+        AttemptStatus::Running
+    );
+    assert_eq!(
+        push_requests(&plane).len(),
+        1,
+        "a released push asks no more"
+    );
+}
+
+/// The push credential requests the plane received, in order.
+fn push_requests(plane: &RunningFakePlane) -> Vec<CredentialRequest> {
+    let mut requests: Vec<CredentialRequest> = plane
+        .credential_requests()
+        .into_iter()
+        .map(|entry| entry.request)
+        .collect();
+    requests
+        .retain(|request| matches!(request.binding, Some(credential_request::Binding::Push(_))));
+    requests
+}
+
+/// Grants the attempt a push credential for 360 s and waits until the
+/// runner, which holds none, has it.
+async fn granted(plane: &RunningFakePlane, runner: &FakeRunner, attempt_id: &str) {
+    let lifetime = Duration::from_secs(360);
+    assert_eq!(runner.push_credential_expiry(attempt_id), None);
+    plane.grant_push_credential(attempt_id, lifetime);
+    eventually("the push credential", || {
+        runner.push_credential_expiry(attempt_id) == Some(plane.now() + lifetime)
+    })
+    .await;
+}
+
+/// A runner whose only attempt, `attempt-1` at lease epoch 4, pushes with a
+/// credential for 360 s.
+async fn pushing() -> (RunningFakePlane, FakeRunner, String) {
+    let (plane, runner, runner_id) = claiming(1).await;
+    plane.assign_work(&runner_id, "job-1", "attempt-1", 4, push_job());
+    started(&plane, &runner_id, "attempt-1").await;
+    granted(&plane, &runner, "attempt-1").await;
+    (plane, runner, runner_id)
+}
+
+#[tokio::test]
+async fn a_push_credential_is_renewed_below_five_minutes() {
+    let (plane, runner, _) = pushing().await;
+    let first = push_requests(&plane);
+    let fence = first[0].fence.as_ref().unwrap();
+    assert_eq!(
+        (&*fence.job_id, &*fence.attempt_id, fence.lease_epoch),
+        ("job-1", "attempt-1", 4)
+    );
+
+    // Only the runner's clock moves, so the plane's lease does not run out.
+    for (seconds, requests, left) in [(60, 1, 300), (60, 2, 240), (10, 2, 230)] {
+        runner.advance(Duration::from_secs(seconds)).await.unwrap();
+        runner.heartbeat().await.unwrap();
+        assert_eq!(push_requests(&plane).len(), requests, "{left} s are left");
+    }
+    let requests = push_requests(&plane);
+    assert_ne!(requests[0].request_id, requests[1].request_id);
+
+    // The renewal still unanswered is the one more request after a rejection.
+    runner.reject_push("attempt-1").unwrap();
+    runner.heartbeat().await.unwrap();
+    assert_eq!(push_requests(&plane).len(), 2);
+}
+
+#[tokio::test]
+async fn a_second_push_rejection_fails_the_attempt() {
+    let (plane, runner, runner_id) = pushing().await;
+
+    runner.reject_push("attempt-1").unwrap();
+    runner.heartbeat().await.unwrap();
+    assert_eq!(push_requests(&plane).len(), 2);
+    assert!(matches!(
+        runner.reject_push("attempt-1"),
+        Err(RunnerError::WrongStep(_))
+    ));
+    assert_eq!(
+        runner.attempt("attempt-1").unwrap().status,
+        AttemptStatus::Running
+    );
+
+    granted(&plane, &runner, "attempt-1").await;
+    runner.reject_push("attempt-1").unwrap();
+    let stored = ended(&plane, &runner_id, "attempt-1").await;
+    assert_eq!(outcome(&stored).unwrap().kind(), AttemptOutcomeKind::Failed);
+    runner.heartbeat().await.unwrap();
+    assert_eq!(push_requests(&plane).len(), 2);
+}
+
+#[tokio::test]
+async fn a_denied_push_asks_again_at_the_next_advance() {
+    let (plane, runner, runner_id) = claiming(1).await;
+    plane.assign_work(&runner_id, "job-1", "attempt-1", 1, push_job());
+    eventually("the push request", || push_requests(&plane).len() == 1).await;
+
+    // Revoking the lease denies the held request.
+    assert!(plane.revoke_lease("attempt-1"));
+    let denied = |entry: &LogEntry| match entry {
+        LogEntry::Received(_, body) => match body.as_ref() {
+            connect_response::Body::CredentialResponse(response) => matches!(
+                response.result,
+                Some(credential_response::Result::Denied(_))
+            ),
+            _ => false,
+        },
+        _ => false,
+    };
+    eventually("the denial", || {
+        runner.with_log(|log| log.iter().any(denied))
+    })
+    .await;
+    runner.advance(Duration::from_secs(1)).await.unwrap();
+
+    eventually("the second request", || push_requests(&plane).len() == 2).await;
+}
+
+#[tokio::test]
+async fn a_reconnect_claims_again_and_asks_again_for_a_push() {
+    let (plane, runner, runner_id) = claiming(2).await;
+    plane.assign_work(&runner_id, "job-1", "attempt-1", 1, push_job());
+    eventually("the push request", || push_requests(&plane).len() == 1).await;
+    runner.heartbeat().await.unwrap();
+    assert_eq!(claims_sent(&runner), 2);
+
+    runner.drop_stream();
+    runner.connect().await.unwrap();
+    runner.heartbeat().await.unwrap();
+
+    assert_eq!(claims_sent(&runner), 3);
+    let requests = push_requests(&plane);
+    assert_eq!(requests.len(), 2);
+    assert_ne!(requests[0].request_id, requests[1].request_id);
+    granted(&plane, &runner, "attempt-1").await;
+    plane.assign(&runner_id, "job-2", "attempt-2", 1);
+    started(&plane, &runner_id, "attempt-2").await;
 }
 
 /// A plane that answers from a script: `Register` with `register`, and on
