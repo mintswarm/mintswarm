@@ -17,7 +17,9 @@ use serde::de::IntoDeserializer;
 use super::rule;
 use crate::frontmatter::{self, ReadError};
 use crate::json;
-use crate::markdown::{document_lines, headings, is_py_space, issue_body, py_strip, section};
+use crate::markdown::{
+    document_lines, headings, is_py_space, issue_body, list_item, py_strip, section,
+};
 use crate::py::{flat, repr_str};
 use crate::related;
 
@@ -201,30 +203,10 @@ fn normalise(text: &str) -> String {
         .join(" ")
 }
 
-/// What follows a list marker when `rest` is all of the line after it: `None` unless it is empty
-/// or starts with a space or tab, which `(?:[ \t]+|$)(.*)` then drops.
-fn after_marker(rest: &str) -> Option<&str> {
-    if rest.is_empty() || rest.starts_with([' ', '\t']) {
-        Some(rest.trim_start_matches([' ', '\t']))
-    } else {
-        None
-    }
-}
-
-/// The text of a criterion item on `line`, by `floor.py`'s `ITEM` and `CHECKBOX`.
+/// The text of a criterion item on `line`, by `floor.py`'s `ITEM` and `CHECKBOX`: the text of
+/// its [`list_item`].
 fn item(line: &str) -> Option<&str> {
-    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let rest = if digits > 0 {
-        line[digits..].strip_prefix(['.', ')'])?
-    } else {
-        line.strip_prefix(['-', '*', '+'])?
-    };
-    let rest = after_marker(rest)?;
-    let boxed = rest
-        .strip_prefix("[ ]")
-        .or_else(|| rest.strip_prefix("[x]"))
-        .and_then(after_marker);
-    Some(boxed.unwrap_or(rest))
+    list_item(line).map(|i| i.text)
 }
 
 /// The issue's criteria, as `issue_criteria` reads them.
