@@ -630,7 +630,7 @@ fn signal_trusted_ingest() {
         "trusted-ingest",
         Fixture::new().config(setting(
             "tracker/ingest/trusted",
-            json!({"labels": [], "authors": []}),
+            json!({"labels": [], "authors": ["owner"]}),
         )),
     );
 }
@@ -1017,7 +1017,7 @@ fn delegated_signals_report_the_section_check_error() {
     let rows: [(&str, &str, Value, Check); 5] = [
         (
             "trusted-ingest",
-            "tracker/ingest/match",
+            "tracker/ingest/trusted/labels",
             json!("some"),
             |c| error(mintswarm_config::check_ingest(c)),
         ),
@@ -1096,8 +1096,24 @@ fn outcome(name: &str, edit: impl FnOnce(&mut Value), result: &str) {
 }
 
 #[test]
-fn deliberate_change_missing_ingest_match_passes() {
+fn an_ingest_match_is_not_read() {
     outcome("trusted-ingest", without("tracker/ingest/match"), "pass");
+    for value in [json!("any"), json!("all"), json!("some")] {
+        outcome(
+            "trusted-ingest",
+            setting("tracker/ingest/match", value),
+            "pass",
+        );
+    }
+}
+
+#[test]
+fn a_trusted_label_is_enough_for_the_signal() {
+    outcome(
+        "trusted-ingest",
+        setting("tracker/ingest/trusted/authors", json!([])),
+        "pass",
+    );
 }
 
 #[test]
@@ -1273,7 +1289,7 @@ fn trusted_ingest_drops_empty_strings() {
         "trusted-ingest",
         setting(
             "tracker/ingest/trusted",
-            json!({"labels": [""], "authors": []}),
+            json!({"labels": [""], "authors": ["owner"]}),
         ),
         "fail",
     );

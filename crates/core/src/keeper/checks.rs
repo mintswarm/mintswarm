@@ -15,12 +15,14 @@
 //! as a [`Reason`] class, each at most once and in guard order, so a reply keyed on the reason
 //! set does not depend on how the guards are written. [`Reason::summary`] is the reason set's
 //! rendered key: the text a merge refusal lists for each reason, with
-//! [`Outcome::missing_ci`] naming the missing required CI checks. The approvals are collected by the
+//! [`Outcome::missing_ci`] naming the missing required CI checks, and with what makes the issue
+//! pass after that of [`Reason::IssueUntrusted`]: a trusted actor sets its trusted label, and a
+//! label that is already there is removed and set again. The approvals are collected by the
 //! private `approvals` module, which states when an approval stands.
 
 use std::collections::BTreeMap;
 
-use mintswarm_config::{AWAITING_MERGE, ActionTrust, Trust};
+use mintswarm_config::{AWAITING_MERGE, ActionTrust};
 use mintswarm_domain::approval::ApprovalGroup;
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::tracker::{
@@ -52,6 +54,8 @@ pub struct LinkedIssue<'a> {
     pub issue: &'a Issue,
     /// Its `msw-state` value; `None` when it has none.
     pub state: Option<&'a str>,
+    /// Whether it passes intake trust, as the same read found.
+    pub trusted: bool,
 }
 
 /// What [`evaluate`] reads of one pull request and its surroundings.
@@ -69,8 +73,6 @@ pub struct Facts<'a> {
     /// The issue its branch names (see [`linked_issue`]); `None` when it has none or it could
     /// not be found.
     pub linked: Option<LinkedIssue<'a>>,
-    /// `tracker.ingest`, which the linked issue must pass.
-    pub ingest: &'a Trust,
     /// The `approve_pr` row of `tracker.actions`.
     pub approve_pr: &'a ActionTrust,
     /// The `merge` row of `tracker.actions`, read at the base: its `apps` are the keeper Apps,
@@ -117,7 +119,7 @@ pub struct Facts<'a> {
 pub enum Reason {
     /// The branch names no issue, no issue was supplied, or the supplied one is another.
     NoLinkedIssue,
-    /// The linked issue is not trusted by `tracker.ingest`.
+    /// The linked issue does not pass intake trust.
     IssueUntrusted,
     /// The linked issue's `msw-state` is not `awaiting merge`.
     IssueNotAwaitingMerge,
@@ -231,7 +233,9 @@ pub enum Reason {
 
 impl Reason {
     /// The reason as one short sentence without a closing full stop: the text a merge refusal
-    /// lists (followed by the missing names for [`Reason::NoRequiredCiCheck`]).
+    /// lists (followed by the missing names for [`Reason::NoRequiredCiCheck`], and for
+    /// [`Reason::IssueUntrusted`] by what makes the issue pass: a trusted actor sets its trusted
+    /// label, and a label that is already there is removed and set again).
     ///
     /// These texts are fixed. A refusal posted before refusals carried a stable line is recognised
     /// by them, so an edit here would make it count as another refusal. Change what a refusal says
@@ -468,7 +472,7 @@ fn check_linked(facts: &Facts<'_>, reasons: &mut Reasons) {
         reasons.push(Reason::NoLinkedIssue);
         return;
     };
-    reasons.push_if(!facts.ingest.trusts(linked.issue), Reason::IssueUntrusted);
+    reasons.push_if(!linked.trusted, Reason::IssueUntrusted);
     reasons.push_if(
         linked.state != Some(AWAITING_MERGE),
         Reason::IssueNotAwaitingMerge,

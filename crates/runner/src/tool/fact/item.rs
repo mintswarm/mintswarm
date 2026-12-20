@@ -23,11 +23,11 @@
 
 use std::path::Path;
 
-use mintswarm_config::{RepoConfig, load_project_config};
+use mintswarm_config::{IntakeTrust, ProjectConfig, RepoConfig, load_project_config};
 use mintswarm_domain::facts::Item;
 use mintswarm_domain::facts::ids::ItemKey;
 use mintswarm_domain::field::LabelPattern;
-use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::ids::{IssueNumber, RepoKey};
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_github::{GitHubReads, Token};
 use serde_json::Value;
@@ -167,6 +167,22 @@ pub fn base_config(cwd: &Path, base: &str) -> Result<RepoConfig, String> {
 
 /// [`base_config`], for a caller already on a runtime.
 pub async fn base_config_async(cwd: &Path, base: &str) -> Result<RepoConfig, String> {
+    let (config, repo_key) = base_project(cwd, base).await?;
+    config
+        .view(&repo_key)
+        .map(|view| view.config().clone())
+        .ok_or_else(|| format!("the project config at {base} has no view of {repo_key}"))
+}
+
+/// The intake trust of the project config at `base`, read as [`base_config`] reads it. A
+/// repository's view does not hold it, since it is the project's.
+pub async fn base_intake_trust(cwd: &Path, base: &str) -> Result<IntakeTrust, String> {
+    let (config, _) = base_project(cwd, base).await?;
+    Ok(config.intake_trust().clone())
+}
+
+/// The project config at `base`, with the key of the checkout's repository.
+async fn base_project(cwd: &Path, base: &str) -> Result<(ProjectConfig, RepoKey), String> {
     let checkout = GitStore::open_checkout(cwd).map_err(|_| "not in a repository".to_owned())?;
     let id = checked_base(&checkout.store, base)
         .map_err(|_| format!("{base:?} is not a full commit id"))?;
@@ -176,15 +192,7 @@ pub async fn base_config_async(cwd: &Path, base: &str) -> Result<RepoConfig, Str
     let config = load_project_config(&reader, &record, &pins(&id), None)
         .await
         .map_err(|error| format!("the project config at {base}: {error}"))?;
-    config
-        .view(&repository.repo_key)
-        .map(|view| view.config().clone())
-        .ok_or_else(|| {
-            format!(
-                "the project config at {base} has no view of {}",
-                repository.repo_key
-            )
-        })
+    Ok((config, repository.repo_key.clone()))
 }
 
 #[cfg(test)]

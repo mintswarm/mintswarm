@@ -9,8 +9,8 @@
 //!    as transient, waiting at least [`TRANSIENT_RETRY_MIN`], before any read or write, so a
 //!    project is never judged without them (D4).
 //! 2. **Reads, outside any lock.** For a number in the project's repository: the issue itself,
-//!    without its comments, then its blockers and its parent, and the parent's state when the
-//!    DAG has no row for it. An issue the tracker does not find is `gone`. When a
+//!    without its comments, then who set the trusted labels it carries, its blockers and its
+//!    parent, and the parent's state when the DAG has no row for it. An issue the tracker does not find is `gone`. When a
 //!    `tracker.state` or `tracker.short_title` role is in field mode and the row is predicted
 //!    full, by the same judge the write uses over the lock-free rows, the field-mode roles are
 //!    read by name in one read; a field-class finding keeps the values the row holds, and is
@@ -18,7 +18,7 @@
 //!    state comes from the blockers read of the lowest-keyed row it blocks. A rate limit fails the attempt as
 //!    `ATTEMPT_OUTCOME_KIND_THROTTLED`, with the host's wait; any other error fails it.
 //! 3. **Write, under the lock.** One `LockedTx` of the job queue: it re-reads the row and its
-//!    parent, resolves the owner (D5), judges trust and whether the row is full, applies
+//!    parent, resolves the owner (D5), judges whether the row is full, applies
 //!    [`diff`], writes the row with its tracker fields, its edges and stubs and its bookkeeping,
 //!    refreshes the stubs in other repositories the blockers read shows changed, and coalesces
 //!    one `replan` per number the change concerns. A full row whose field-mode roles were not
@@ -52,6 +52,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use mintswarm_config::Eligibility;
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldSource, read_labels};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{
@@ -62,7 +63,8 @@ use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::retry::Failure;
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{
-    Collaborators, Dependency, Direction, Issue, Issues, Links, Login, ParentIssue,
+    Collaborators, Dependency, Direction, Issue, Issues, LabelHistory, LabelSetters, Links, Login,
+    ParentIssue,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -110,6 +112,15 @@ pub trait ReconcileReads: Send + Sync {
         issue: IssueNumber,
     ) -> impl Future<Output = Result<Vec<Dependency>, Self::Error>> + Send;
 
+    /// Who set each of `labels`, which the issue carries.
+    fn read_label_setters(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> impl Future<Output = Result<LabelSetters, Self::Error>> + Send;
+
     /// Its parent, if any.
     fn read_parent(
         &self,
@@ -156,7 +167,7 @@ impl<T> TrackerReads<T> {
 
 impl<T> ReconcileReads for TrackerReads<T>
 where
-    T: Issues + Links + Collaborators + NamedFieldReads,
+    T: Issues + LabelHistory + Links + Collaborators + NamedFieldReads,
     T::Error: ReadFailure,
 {
     type Error = T::Error;
@@ -179,6 +190,16 @@ where
         self.tracker
             .read_dependencies(issue, Direction::BlockedBy)
             .await
+    }
+
+    async fn read_label_setters(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<LabelSetters, T::Error> {
+        self.tracker.read_label_setters(issue, labels).await
     }
 
     async fn read_parent(
@@ -339,6 +360,16 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             }
             Err(error) => return Err(failure(&error)),
         };
+        let carried = settings.trust.carried(&issue.labels);
+        let setters = if carried.is_empty() {
+            LabelSetters::default()
+        } else {
+            self.reads
+                .read_label_setters(own, settings, key.issue().clone(), &carried)
+                .await
+                .map_err(|error| failure(&error))?
+        };
+        let trusted = settings.trust.eligible(&issue.labels, &setters) == Eligibility::Trusted;
         let blockers = self
             .reads
             .read_blockers(own, settings, key.issue().clone())
@@ -379,8 +410,8 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             let predicted = judge(
                 &self.senders,
                 own,
-                settings,
                 &issue,
+                trusted,
                 || {
                     parent_owner(
                         &self.senders,
@@ -410,6 +441,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
         }
         Ok(Read::Full(Box::new(FullRead {
             issue,
+            trusted,
             blockers,
             parent,
             parent_state,
@@ -478,8 +510,8 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 let judged = judge(
                     &self.senders,
                     own,
-                    settings,
                     &full.issue,
+                    full.trusted,
                     || {
                         parent_owner(
                             &self.senders,
@@ -678,6 +710,8 @@ impl<R: ReconcileReads + 'static> PlaneJobHandler for Reconcile<R> {
 /// A full read of an issue in the project's repository.
 struct FullRead {
     issue: Issue,
+    /// Whether it passes intake trust, by who set its trusted labels.
+    trusted: bool,
     blockers: Vec<Dependency>,
     parent: Option<ParentIssue>,
     /// The parent's state, read when the DAG held no row for it.
@@ -711,14 +745,15 @@ pub(crate) fn is_self(senders: &ProjectSenders, own: &str, login: &Login, bot: b
 }
 
 /// The one judge of a full read of `issue`, in the project's repository `own`, whose row is
-/// `current`: the provenance, the trust answer, and whether the read makes a full row. The owner
+/// `current` and which intake trust answered `trusted`: the provenance and whether the read
+/// makes a full row. The owner
 /// follows D5: the person who filed the issue; for an issue the plane filed, the one
 /// `parent_owner` gives; and none for any other bot.
 pub(crate) fn judge(
     senders: &ProjectSenders,
     own: &str,
-    settings: &AdmissionSettings,
     issue: &Issue,
+    trusted: bool,
     parent_owner: impl FnOnce() -> Option<Login>,
     current: Option<&TrackedItem>,
 ) -> Judged {
@@ -739,9 +774,6 @@ pub(crate) fn judge(
             parent_owner.as_ref(),
         ),
     };
-    let trusted = settings
-        .trust
-        .trusts_owner(&issue.labels, provenance.owner.as_ref());
     Judged {
         provenance,
         trusted,

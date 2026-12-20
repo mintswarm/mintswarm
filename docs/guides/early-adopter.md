@@ -359,7 +359,7 @@ decision_tracker: acme--widgets
 - **Replace `components`** with your own: one entry per part of your repository, each with a `description` and its `paths`. Keep an `agents` component that covers the tooling's paths: the stages treat its paths as protected, and with `pipeline.plan.approval.require_human.components` the plan floor records each plan that touches it.
 - **Replace `shared`** with the files any component may touch.
 - **Replace each mintswarm value:**
-  - `tracker.ingest.trusted.authors`: your maintainers' logins;
+  - `tracker.ingest.trusted.authors`: your maintainers' logins, the people who may set the trusted label. An issue enters work only when it carries a label of `tracker.ingest.trusted.labels` that one of them, or one of your own Apps, the keeper and the bee, set; an issue one of them wrote without the label does not. Leave the Apps out of the list, since their logins come from their App configs. A `match` key in `tracker.ingest` is accepted and not read, so even `match: all` counts no author as a reporter;
   - `tracker.actions.merge.apps`: your keeper's slug. `mintswarm-server tool land` acts only as a keeper whose slug is listed there;
   - `tracker.actions.merge.required_checks`: the keeper checks, check runs by your keeper, that must succeed for a merge (mintswarm's own config lists `mintswarm/cla`). It is optional, empty when absent, and no other row may hold it;
   - `pipeline.reviewers`: your default reviewers;
@@ -427,7 +427,6 @@ tracker:
     trusted:
       labels: [mintswarm]
       authors: [alice]
-    match: any
   actions:
     approve_plan:          { people: issue_owner, apps: [] }
     approve_design:        { people: issue_owner, apps: [] }
@@ -528,7 +527,7 @@ It reports, as `activity:` findings, a gate whose command the runner's default a
 - **Issue types.** The organisation's issue types include `Design`, `Plan` and `Task`, the names `tracker.kinds` uses. `Goal` and `Idea` are optional types, named by `tracker.kinds.goal` and `tracker.kinds.idea`: a Goal is a milestone-tracking issue that is not work, and using goals as targets and in the UI is planned; an Idea is not work.
 - **Issue fields.** An organisation admin creates the organisation issue fields once: `msw-state`, a single select whose options are the names in `tracker.state.options`, `plan approved` included; `msw-plan` and `msw-decomp`, single selects with the options `blocked`, `uncertain`, `needs-review`, `likely-safe` and `safe`, in that order; `msw-short-title`, free text; and `Effort`, a single select with the options in `tracker.fields.size.options`. The bot cannot read the organisation's fields, so once the first issue exists, set each field on it in GitHub and run `python3 .mintswarm/dogfood/github/msw-state.py fields resolve <issue> --base origin/main`, which learns their ids into `~/.config/mintswarm/issue-fields.json`. Where issue fields are not available, every block takes `source: labels` instead.
 - **Issue status.** `tracker.state.status: issue_status` sets GitHub's issue status from the state's `status`: the repository's statuses must include `Todo`, `In progress`, `In review` and `Done`, or set `status: off`.
-- **Labels.** Create `mintswarm`, the trusted label in `tracker.ingest.trusted.labels`, and one `component:<name>` label per component.
+- **Labels.** Create `mintswarm`, the trusted label in `tracker.ingest.trusted.labels`, and one `component:<name>` label per component. To hand an issue to mintswarm, a maintainer sets `mintswarm` on it. When someone else set the label first, remove it and set it again, since only who set it last counts.
 - **Conventions.** The stages follow your `AGENTS.md` and `CONTRIBUTING.md`. Write them, with your language, style and commit rules.
 
 ### Gates
@@ -713,7 +712,7 @@ systemctl --user enable --now mintswarm-serve
 journalctl --user -u mintswarm-serve -f
 ```
 
-- `MSW_KEEPER_CONFIG` names the keeper's config, which `serve` uses to read `tracker.ingest.trusted.authors` from your work branch and to tell the keeper's own events, classed SELF, from a person's. The keeper is the plane's App, so its bot login is the plane's own. `serve` reads the keeper's key once at start, and does not start without the keeper's config and key while it serves a project with a code repository.
+- `MSW_KEEPER_CONFIG` names the keeper's config, which `serve` uses to read `tracker.ingest.trusted.authors` from your work branch and to tell the keeper's own events, classed SELF, from a person's. The keeper is the plane's App, so its bot login is the plane's own. The issues that the keeper or the bee labels are trusted too, the bee's only when `serve` can read the bee's config, which `MSW_APP_CONFIG` names, or else `~/.config/mintswarm/bee-app.json`. `serve` reads the keeper's key once at start, and does not start without the keeper's config and key while it serves a project with a code repository.
 - The `--key-store`, `--key-service` and `--key-account` flags must match the `put` above. Without them `serve` reads the secret from `MSW_WEBHOOK_SECRET`, and exits 1 when that is unset.
 - A key store that needs a session, such as a locked GNOME Keyring, must be unlocked before the unit starts.
 - `--api-listen` and the `serving the API on` line apply from the first pre-release after `v0.1.0-rc.1`. That tag's `serve` serves only the watch on 8788, under a flag and a line of its own that [its README](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#webhooks-and-the-watch) names; with it, use those in the unit.

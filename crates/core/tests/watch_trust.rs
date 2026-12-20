@@ -38,6 +38,7 @@ use tokio::time::Instant;
 const REPOSITORY: &str = "acme/widgets";
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 const PLANE: &str = "mintswarm-dev-keeper[bot]";
+const BEE: &str = "mintswarm-dev-bee[bot]";
 /// The smallest config the loader accepts that trusts `alice`.
 const CONFIG: &str = "tracker:
   ingest:
@@ -312,6 +313,7 @@ fn trunk_source(
         &repository.repository,
         repository.setup.work_branch.clone(),
         login(PLANE),
+        &[login(BEE)],
     )
     .expect("the source builds")
 }
@@ -334,6 +336,8 @@ async fn a_trusted_author_on_the_work_branch_is_a_maintainer() {
 
     let settings = source.load().await.expect("the settings load");
     assert_eq!(settings.trust.authors, [login("alice")]);
+    // The Apps mintswarm works as are trusted without a config entry.
+    assert_eq!(settings.trust.own, [login(PLANE), login(BEE)]);
 
     let senders = senders(&[widgets()]);
     let admission = ProjectAdmission::default();

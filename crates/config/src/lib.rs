@@ -107,8 +107,8 @@ pub use state::{
     StateSettings, StatusMode, TrackerField,
 };
 pub use trust::{
-    Action, ActionTable, ActionTrust, IntakeTrust, People, RoleActionTable, RoleActionTrust, Trust,
-    TrustMatch, TrustPermission,
+    Action, ActionTable, ActionTrust, Eligibility, IntakeTrust, People, RoleActionTable,
+    RoleActionTrust, Trust, TrustPermission,
 };
 pub use yaml::parse_yaml;
 

@@ -40,9 +40,7 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
                                             {name}
   ingest              trusted-ingest *      tracker.ingest.trusted.labels or
                                             .authors is not a list of strings,
-                                            tracker.ingest.match is not any or
-                                            all, both lists are empty, or one
-                                            is empty under all
+                                            or no label is listed
   components          components-cover *    a tracked path matches no
                                             component's paths and no shared
                                             glob, or two components, or a
@@ -1060,20 +1058,13 @@ def trusted_ingest(ref: Ref) -> tuple:
     if not isinstance(trusted, dict):
         reasons.append("tracker.ingest.trusted is not a mapping, so no issue is trusted to start a job")
         trusted = {}
-    lists = {}
     for key in ("labels", "authors"):
         value = trusted.get(key)
         if value is not None and not is_string_list(value):
             reasons.append(f"tracker.ingest.trusted.{key} is not a list of strings")
-        lists[key] = [v for v in value if v] if is_string_list(value) else []
-    match = ingest.get("match")
-    if match not in ("any", "all"):
-        reasons.append(f"tracker.ingest.match is {brief(match)}, not any or all")
-    elif not lists["labels"] and not lists["authors"]:
-        reasons.append("tracker.ingest.trusted lists no labels and no authors, so no issue is trusted to start a job")
-    elif match == "all" and not (lists["labels"] and lists["authors"]):
-        empty = "labels" if not lists["labels"] else "authors"
-        reasons.append(f"tracker.ingest.match is all but trusted.{empty} is empty, so no issue is trusted")
+    labels = trusted.get("labels")
+    if not reasons and not any(labels or []):
+        reasons.append("tracker.ingest.trusted lists no labels, so no issue is trusted to start a job")
     return outcome(reasons)
 
 

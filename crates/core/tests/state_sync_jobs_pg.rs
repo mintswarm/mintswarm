@@ -20,7 +20,7 @@ use std::time::Duration;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
     BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
-    Trust, TrustMatch,
+    Trust,
 };
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
@@ -57,11 +57,11 @@ use mintswarm_domain::queue::Retries;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
     Comment, CommentEdits, Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue,
-    IssueRead, IssueState, IssueType, Issues, Kinds, Link, Links, Login, ParentIssue, PullDetail,
-    Reactions, RepoRole, Statuses, SubIssue, SubItem, TrackerBase,
+    IssueRead, IssueState, IssueType, Issues, Kinds, LabelHistory, LabelSetters, Link, Links,
+    Login, ParentIssue, PullDetail, Reactions, RepoRole, Statuses, SubIssue, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
-use mintswarm_github::{IssueBlockers, IssueFilter, IssueList, IssueQuery, PullSummary};
+use mintswarm_github::{IssueFilter, IssueList, IssueQuery, OpenIssues, PullSummary};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     Coalesced, Holder, Job, JobQueue, JobScope, LoggedOutcome, RetrySettings, ServiceScope,
@@ -200,10 +200,7 @@ impl Listing for Hooked {
 }
 
 impl BlockersListing for Hooked {
-    async fn list_issue_blockers(
-        &self,
-        filter: &IssueFilter,
-    ) -> Result<IssueBlockers, Self::Error> {
+    async fn list_issue_blockers(&self, filter: &IssueFilter) -> Result<OpenIssues, Self::Error> {
         self.inner.list_issue_blockers(filter).await
     }
 }
@@ -269,6 +266,16 @@ impl Issues for Hooked {
         state: IssueState,
     ) -> Result<(), Self::Error> {
         self.inner.set_issue_state(issue, state).await
+    }
+}
+
+impl LabelHistory for Hooked {
+    async fn read_label_setters(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<LabelSetters, Self::Error> {
+        self.inner.read_label_setters(issue, labels).await
     }
 }
 
@@ -478,7 +485,7 @@ fn trust() -> Trust {
     Trust {
         labels: vec![LABEL.to_owned()],
         authors: vec![Login(MAINTAINER.to_owned())],
-        r#match: TrustMatch::Any,
+        ..Trust::default()
     }
 }
 

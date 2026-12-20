@@ -8,14 +8,37 @@ pub mod github;
 use std::future::Future;
 use std::time::Duration;
 
+use mintswarm_config::{Eligibility, Trust};
 use mintswarm_domain::field::FieldError;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::retry::{Exhausted, Failure};
-use mintswarm_domain::tracker::TrackerBase;
+use mintswarm_domain::tracker::{Issue, LabelHistory, TrackerBase};
 use mintswarm_github::{
-    CheckRunContent, CheckRunState, IssueBlockers, IssueFilter, IssueList, IssueQuery, PullSummary,
+    CheckRunContent, CheckRunState, IssueFilter, IssueList, IssueQuery, OpenIssues, PullSummary,
 };
+
+/// Whether `issue` passes the intake trust `trust`, with the setters of its trusted labels read
+/// now: the one way a single issue is judged. An issue that carries no trusted label fails it
+/// with no request. A failed read is an error, never an answer.
+pub async fn is_eligible<T: LabelHistory>(
+    tracker: &T,
+    trust: &Trust,
+    issue: &Issue,
+) -> Result<bool, T::Error> {
+    let carried = trust.carried(&issue.labels);
+    if carried.is_empty() {
+        return Ok(false);
+    }
+    let setters = tracker
+        .read_label_setters(issue.number.clone(), &carried)
+        .await?;
+    Ok(trust.eligible(&issue.labels, &setters) == Eligibility::Trusted)
+}
+
+/// Why an issue that fails intake trust is refused, with what makes it pass.
+pub const UNTRUSTED_ISSUE: &str = "the issue is not trusted: a trusted actor must set its \
+     trusted label, and a label that is already there must be removed and set again";
 
 /// What kind of failure a tracker read ended in, as a caller that reads the tracker on the
 /// plane's behalf must tell apart.
@@ -102,16 +125,18 @@ pub trait Listing: Send + Sync {
 }
 
 /// Lists the blockers of a repository's open issues, many issues a request: what a [`Listing`]'s
-/// entries only count.
+/// entries only count. The same read gives who set the label the issues are listed by.
 pub trait BlockersListing: Listing {
-    /// The blockers of the open issues `filter` names, each with its repository and state. An
+    /// The blockers of the open issues `filter` names, each with its repository and state, and
+    /// who set the filter's label. An
     /// issue or a blocker the tracker does not show is missing from the reply, so a caller
     /// checks each list against its listing entry's
-    /// [`blocked_by`](mintswarm_domain::tracker::Issue::blocked_by).
+    /// [`blocked_by`](mintswarm_domain::tracker::Issue::blocked_by). An issue whose label's
+    /// setter the reply does not show is missing from [`OpenIssues::setters`]: it was not read.
     fn list_issue_blockers(
         &self,
         filter: &IssueFilter,
-    ) -> impl Future<Output = Result<IssueBlockers, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<OpenIssues, Self::Error>> + Send;
 }
 
 /// Posts a check run on a commit as the tracker's App: the keeper's skipped poster and its merge

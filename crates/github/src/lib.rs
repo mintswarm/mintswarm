@@ -25,8 +25,9 @@
 //! [`PullSummary`], which carry no title, body or login, and [`GitHubReads::list_pulls_into`]
 //! those into one base branch. [`GitHubReads::read_timed_check_runs`] reads every check run on a
 //! commit as a [`TimedCheckRun`], with its App's id and slug and when it completed.
-//! [`GitHubReads::list_issue_blockers`] reads the blockers of the open issues of a label or an
-//! author, a hundred issues a page (a read-only GraphQL query).
+//! [`GitHubReads::list_issue_blockers`] reads the blockers of the open issues that carry a
+//! label, with who set that label, a hundred issues a page (a read-only GraphQL query), and
+//! [`GitHubReads::read_label_setters`] who set the labels of one issue, from its label events.
 //! [`comment_mark`] tells steers and notes from other comments. For the tracker corpus, [`GitHubReads::list_corpus_items`] lists issues
 //! and pull requests since a time, [`GitHubReads::list_corpus_comments`] the repository's
 //! comments since a time, both on every page and outside the ETag cache, and
@@ -163,6 +164,7 @@ mod issue_blockers;
 mod jwt;
 mod key_store;
 mod label_events;
+mod label_setters;
 mod labels;
 mod limit;
 mod membership;
@@ -212,7 +214,9 @@ pub use fields::{FieldClient, FieldPass};
 pub use git_data::{EMPTY_TREE, GitDataError, GitDataWrites};
 pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError, valid_slug};
 pub use installations::{UserInstallation, UserInstallationReads};
-pub use issue_blockers::{BLOCKERS_PER_ISSUE, IssueBlockers, IssueFilter};
+pub use issue_blockers::{
+    BLOCKERS_PER_ISSUE, IssueBlockers, IssueFilter, LABEL_EVENTS_PER_ISSUE, OpenIssues,
+};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_jwt};
 pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key};
 pub use label_events::LabelEventReads;

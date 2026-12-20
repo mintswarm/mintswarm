@@ -172,6 +172,11 @@ impl<T: Transport> Retrying<T> {
         }
     }
 
+    /// The bounds of each call's retries.
+    pub fn policy(&self) -> &RetryPolicy {
+        &self.policy
+    }
+
     /// The layer with `policy` in place of its own.
     pub fn with_policy(mut self, policy: RetryPolicy) -> Self {
         self.policy = policy;

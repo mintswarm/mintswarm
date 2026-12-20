@@ -36,10 +36,10 @@ use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, Host, RepoRead
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
-    CommentReads, Comments, Cursor, Dependency, Fields, IssueType, Issues, Links, Login,
-    MergeOutcome, Merged, Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers,
-    ReviewApprovals, ReviewRequests, ReviewThread, ReviewTimeline, ReviewTimelineEvent, Reviews,
-    Statuses, SubItem, ThreadWrites,
+    CommentReads, Comments, Cursor, Dependency, Fields, IssueType, Issues, LabelHistory,
+    LabelSetter, Links, Login, MergeOutcome, Merged, Merges, ParentIssue, Reactions, RepoRole,
+    RequestedReviewers, ReviewApprovals, ReviewRequests, ReviewThread, ReviewTimeline,
+    ReviewTimelineEvent, Reviews, SetBy, Statuses, SubItem, ThreadWrites,
 };
 use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
@@ -432,6 +432,38 @@ async fn reuses_the_learned_id_on_a_later_write() {
         requests[1].body.contains(r#""value":"L""#),
         "{}",
         requests[1].body
+    );
+}
+
+#[tokio::test]
+async fn who_set_an_issues_labels_is_read_with_the_issue_read_token() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        r#"{"data": {"repository": {"issue": {"timelineItems": {
+            "pageInfo": {"hasPreviousPage": false, "startCursor": null},
+            "nodes": [{
+                "__typename": "LabeledEvent",
+                "label": {"name": "mintswarm"},
+                "actor": {"__typename": "Bot", "login": "mintswarm-dev-bee"}
+            }]
+        }}}}}"#,
+    );
+    let (tracker, asked) = recording_tracker(&responder);
+    let setters = tracker
+        .read_label_setters(ISSUE, &["mintswarm".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(
+        setters.get("mintswarm"),
+        Some(&SetBy::Known(LabelSetter {
+            login: Login("mintswarm-dev-bee[bot]".to_owned()),
+            bot: true,
+        }))
+    );
+    assert_eq!(
+        asked.lock().unwrap().as_slice(),
+        [GitHubTracker::<FixedTokens>::issue_read_permissions()]
     );
 }
 
@@ -1143,13 +1175,16 @@ async fn lists_blockers_with_a_token_of_the_reads_client_alone() {
     let reply = r#"{"data":{"repository":{"issues":{
         "pageInfo":{"hasNextPage":false,"endCursor":null},
         "nodes":[{"number":7,"blockedBy":{"nodes":[
-            {"number":9,"state":"OPEN","repository":{"nameWithOwner":"acme/other"}}]}}]}}}}"#;
+            {"number":9,"state":"OPEN","repository":{"nameWithOwner":"acme/other"}}]},
+          "timelineItems":{"pageInfo":{"hasPreviousPage":false,"startCursor":null},"nodes":[
+            {"__typename":"LabeledEvent","label":{"name":"mintswarm"},
+             "actor":{"__typename":"User","login":"zmij"}}]}}]}}}}"#;
     responder.reply(200, reply);
     let (tracker, asked) = recording_tracker(&responder);
     let filter = IssueFilter::Label("mintswarm".into());
-    let blockers = tracker.list_issue_blockers(&filter).await.unwrap();
+    let open = tracker.list_issue_blockers(&filter).await.unwrap();
     assert_eq!(
-        blockers,
+        open.blockers,
         [(
             ISSUE,
             vec![Dependency {
@@ -1160,6 +1195,11 @@ async fn lists_blockers_with_a_token_of_the_reads_client_alone() {
         )]
         .into()
     );
+    let zmij = SetBy::Known(LabelSetter {
+        login: Login("zmij".into()),
+        bot: false,
+    });
+    assert_eq!(open.setters[&ISSUE].get("mintswarm"), Some(&zmij));
     assert_eq!(
         *asked.lock().expect("poisoned"),
         [GitHubReads::permissions()]

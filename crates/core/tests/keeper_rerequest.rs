@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use mintswarm_config::{
     AWAITING_MERGE, Action, ActionTable, ActionTrust, People, StateOption, StateSettings,
-    StatusMode, Trust, TrustMatch,
+    StatusMode, Trust,
 };
 use mintswarm_core::keeper::checks::Reason;
 use mintswarm_core::keeper::evaluate::{Evaluation, evaluate};
@@ -179,8 +179,9 @@ fn settings() -> Settings {
         peer_logins: Vec::new(),
         trust: Trust {
             labels: vec!["mintswarm".to_owned()],
-            authors: Vec::new(),
-            r#match: TrustMatch::Any,
+            // The fake takes the linked issue's author, ada, as the one who set its label.
+            authors: vec![login(ADA)],
+            ..Trust::default()
         },
         state: StateSettings {
             source: state_source(),
