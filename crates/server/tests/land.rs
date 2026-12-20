@@ -453,14 +453,21 @@ fn success_post_requests(existing: Option<u64>) -> Vec<String> {
     requests
 }
 
-/// Scripts the rollback after a refused merge call: the lookup listing the posted run, at
-/// `success`, and its update.
+/// Scripts the rollback after a refused merge call: the lookup listing the posted run, as the
+/// keeper's success post left it, external id included, and its update.
 fn script_restore(server: &Responder) {
-    server.reply(
-        200,
-        serde_json::json!({"total_count": 1, "check_runs": [landing_run(31, "success")]})
-            .to_string(),
-    );
+    server.reply_from(200, |requests| {
+        let post = requests
+            .iter()
+            .rfind(|request| request.method == "POST" && request.path.ends_with("/check-runs"))
+            .unwrap();
+        let post: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+        let mut posted = landing_run(31, "success");
+        posted["external_id"] = post["external_id"].clone();
+        posted["output"]["title"] = post["output"]["title"].clone();
+        posted["output"]["summary"] = post["output"]["summary"].clone();
+        serde_json::json!({"total_count": 1, "check_runs": [posted]}).to_string()
+    });
     server.reply(
         200,
         serde_json::json!({
@@ -1300,7 +1307,7 @@ fn landing_record(hits: &[&str], confidence: u32, triggers: &[&str]) -> String {
         "harness": "claude", "model": "opus", "effort": "high", "configured_model": "opus",
         "model_given": false, "model_differs": false,
     });
-    let mut rules: Vec<serde_json::Value> = ["footprint", "require-human-paths", "steers"]
+    let mut rules: Vec<serde_json::Value> = ["footprint", "size", "steers"]
         .iter()
         .map(|name| serde_json::json!({"rule": name, "result": "clean", "reasons": []}))
         .collect();
@@ -1415,10 +1422,7 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
     home.put_keeper();
     let repository = repository();
     let server = Responder::start().await;
-    script_judged_checks(
-        &server,
-        &landing_record(&["require-human-paths"], 85, &["credentials"]),
-    );
+    script_judged_checks(&server, &landing_record(&[], 85, &["credentials"]));
     // The resolution after the checks: no answered thread.
     server.reply(200, NO_THREADS);
     script_mint(&server, REVIEW_TOKEN);
@@ -1599,20 +1603,15 @@ async fn judged_reads_the_policy_at_base_only() {
     let home = Home::new();
     home.put_keeper();
     let repository = repository();
-    // The base holds threshold 80 with no waivers; a later commit and the worktree loosen it to
-    // threshold 0, waiving the hit rule and the trigger. A record that only the loosened policy
+    // The base holds threshold 80 and waives no trigger; a later commit and the worktree loosen it
+    // to threshold 0, waiving the trigger. A record that only the loosened policy
     // passes is refused with nothing written, and passes once the base itself loosens it.
     let strict = commit(
         repository.dir.path(),
-        &REPO_CONFIG
-            .replace(
-                "waived_floor_rules: [require-human-paths, require-human-components, undeclared-files, undeclared-new-files, protected]",
-                "waived_floor_rules: []",
-            )
-            .replace(
-                "waived_hard_triggers: [credentials]",
-                "waived_hard_triggers: []",
-            ),
+        &REPO_CONFIG.replace(
+            "waived_hard_triggers: [credentials]",
+            "waived_hard_triggers: []",
+        ),
     );
     let loose_config = REPO_CONFIG.replace("    threshold: 80\n", "    threshold: 0\n");
     let loose = commit(repository.dir.path(), &loose_config);
@@ -1621,7 +1620,7 @@ async fn judged_reads_the_policy_at_base_only() {
         &loose_config,
     )
     .unwrap();
-    let record = landing_record(&["require-human-paths"], 70, &["credentials"]);
+    let record = landing_record(&[], 70, &["credentials"]);
     for (base, code) in [(strict, FAILED), (loose, 0)] {
         let server = Responder::start().await;
         script_judged_checks(&server, &record);
@@ -1636,7 +1635,7 @@ async fn judged_reads_the_policy_at_base_only() {
         if code == FAILED {
             assert_eq!(
                 outcome.stderr.matches("refused: ").count(),
-                3,
+                2,
                 "{}",
                 outcome.stderr
             );

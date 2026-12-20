@@ -12,15 +12,13 @@
 //! and vectors one to one in each change's transaction, and search refuses while `meta.model` is
 //! not the embedder's model.
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mintswarm_domain::ids::{IssueNumber, TrackerKey};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
-use rustix::fs::FlockOperation;
-use rustix::io::Errno;
 
 use super::apply::{Applied, Change, apply_in};
 use super::embed::{EmbedError, Embedder};
@@ -30,6 +28,7 @@ use super::stored::AuthorRow;
 use super::trackers::{self, SyncedTracker};
 use super::vectors::{self, follow, sync_model};
 use super::{CORPUS_FILE, LOCK_FILE};
+use crate::file_lock::FileLock;
 
 /// The version of the schema below. A file of another version is rebuilt by a writer and
 /// refused by a reader.
@@ -290,8 +289,8 @@ pub(crate) fn sql(context: &str) -> impl FnOnce(rusqlite::Error) -> CorpusError 
 pub struct CorpusWriter {
     /// The connection, dropped before the lock.
     conn: Connection,
-    /// The locked `corpus.lock`; closing it releases the lock.
-    _lock: File,
+    /// The locked `corpus.lock`; dropping the guard releases the lock.
+    _lock: FileLock,
 }
 
 impl CorpusWriter {
@@ -573,7 +572,7 @@ pub fn stored_source(dir: &Path) -> Result<Option<String>, CorpusError> {
 }
 
 /// Take `dir`'s `corpus.lock` without waiting, creating it with mode 0600.
-fn take_lock(dir: &Path) -> Result<File, CorpusError> {
+fn take_lock(dir: &Path) -> Result<FileLock, CorpusError> {
     let path = dir.join(LOCK_FILE);
     let file = OpenOptions::new()
         .read(true)
@@ -583,11 +582,9 @@ fn take_lock(dir: &Path) -> Result<File, CorpusError> {
         .mode(LOCK_MODE)
         .open(&path)
         .map_err(io(&path, "cannot open the corpus lock"))?;
-    match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(file),
-        Err(errno) if errno == Errno::WOULDBLOCK => Err(CorpusError::Locked { path }),
-        Err(errno) => Err(io(&path, "cannot lock")(errno.into())),
-    }
+    FileLock::try_exclusive(file)
+        .map_err(io(&path, "cannot lock"))?
+        .ok_or(CorpusError::Locked { path })
 }
 
 /// `meta`'s source and schema version, or `None` when the file has no `meta` table or row.
@@ -695,4 +692,21 @@ fn drop_table(tx: &Transaction<'_>, name: &str) -> Result<(), CorpusError> {
     let quoted = name.replace('"', "\"\"");
     tx.execute_batch(&format!("DROP TABLE IF EXISTS \"{quoted}\""))
         .map_err(sql("cannot drop a corpus table"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_writer_frees_the_lock_while_a_copy_is_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let writer = CorpusWriter::open(dir.path(), SourceKind::GitHub).unwrap();
+        // the copy a child being spawned holds until it execs
+        let copy = writer._lock.file().try_clone().unwrap();
+
+        drop(writer);
+        CorpusWriter::open(dir.path(), SourceKind::GitHub).unwrap();
+        drop(copy);
+    }
 }

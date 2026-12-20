@@ -5,7 +5,8 @@
 //! fields, compared only when set, and annotations in batches of 50 that resume from the run's
 //! count, a landed batch found by the probe never sent again; actions sent as given, an empty
 //! list sent empty, a content with actions always written, too many or too long actions refused
-//! before any request, and the action table within GitHub's limits.
+//! before any request, and the action table within GitHub's limits. A conditional write replaces
+//! only the content it expects, and looks the run up again before each resend of its update.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -157,6 +158,44 @@ async fn set_pending(writes: &CheckRunWrites) -> Result<CheckRunWrite, CheckRunE
             &CheckRunContent::new(PENDING_TITLE, PENDING_SUMMARY),
         )
         .await
+}
+
+/// The fixture's run as another writer left it: done, at `conclusion`, with `title` and
+/// `summary`.
+fn held(conclusion: &str, title: &str, summary: &str) -> String {
+    listed(&run(0, |run| {
+        run["status"] = "completed".into();
+        run["conclusion"] = conclusion.into();
+        run["output"]["title"] = title.into();
+        run["output"]["summary"] = summary.into();
+    }))
+}
+
+/// Replaces the pending content, which [`OWN`] lists, with the done one.
+async fn replace_pending(writes: &CheckRunWrites) -> Result<CheckRunWrite, CheckRunError> {
+    writes
+        .replace(
+            &token(),
+            NAME,
+            &head(),
+            (
+                CheckRunState::InProgress,
+                &CheckRunContent::new(PENDING_TITLE, PENDING_SUMMARY),
+            ),
+            CheckRunState::Success,
+            &CheckRunContent::new(DONE_TITLE, DONE_SUMMARY),
+        )
+        .await
+}
+
+/// What a write of the fixture's run did.
+fn did(outcome: CheckRunOutcome) -> Result<CheckRunWrite, CheckRunError> {
+    Ok(CheckRunWrite { id: 5001, outcome })
+}
+
+/// The methods of the requests GitHub saw, in order.
+fn methods(responder: &Responder) -> Vec<String> {
+    responder.requests().into_iter().map(|r| r.method).collect()
 }
 
 async fn set_done(writes: &CheckRunWrites) -> Result<CheckRunWrite, CheckRunError> {
@@ -962,4 +1001,114 @@ async fn a_long_pause_ends_every_write_of_a_run_unsent() {
         assert_eq!(requests.len(), 1, "{requests:?}");
         assert_eq!(requests[0].method, "GET");
     }
+}
+
+#[tokio::test]
+async fn a_replace_updates_only_the_expected_run() {
+    let cases = [
+        // The expected content, the wanted one, a foreign one in the wanted state, and the
+        // expected texts in another state.
+        (
+            OWN.to_owned(),
+            CheckRunOutcome::Updated,
+            vec!["GET", "PATCH"],
+        ),
+        (
+            held("success", DONE_TITLE, DONE_SUMMARY),
+            CheckRunOutcome::Unchanged,
+            vec!["GET"],
+        ),
+        (
+            held("success", "Landing: yes", "Judged safe."),
+            CheckRunOutcome::Left,
+            vec!["GET"],
+        ),
+        (
+            held("failure", PENDING_TITLE, PENDING_SUMMARY),
+            CheckRunOutcome::Left,
+            vec!["GET"],
+        ),
+    ];
+    for (found, outcome, sent) in cases {
+        let responder = Responder::start().await;
+        responder.reply(200, found);
+        responder.reply(200, UPDATED);
+        let replaced = replace_pending(&client(&responder)).await;
+        assert_eq!(replaced, did(outcome));
+        assert_eq!(methods(&responder), sent, "{outcome:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_replace_creates_the_run_when_there_is_none() {
+    let responder = Responder::start().await;
+    responder.reply(200, NONE);
+    responder.reply(201, CREATED);
+    let replaced = replace_pending(&client(&responder)).await;
+    assert_eq!(replaced, did(CheckRunOutcome::Created));
+    assert_eq!(methods(&responder), ["GET", "POST"]);
+}
+
+/// Scripts a rate limit that names `wait` seconds.
+fn script_limit(responder: &Responder, wait: &str) {
+    responder.reply_with(
+        429,
+        &[("retry-after", wait)],
+        r#"{"message":"API rate limit exceeded"}"#,
+    );
+}
+
+#[tokio::test]
+async fn a_resend_leaves_a_run_someone_else_changed_during_the_wait() {
+    let responder = Responder::start().await;
+    responder.reply(200, OWN);
+    script_limit(&responder, "1");
+    responder.reply(200, held("success", "Landing: yes", "Judged safe."));
+    let replaced = replace_pending(&client(&responder)).await;
+    assert_eq!(replaced, did(CheckRunOutcome::Left));
+    // The one PATCH was answered before the look-up that ended the call.
+    assert_eq!(methods(&responder), ["GET", "PATCH", "GET"]);
+}
+
+#[tokio::test]
+async fn an_update_that_landed_without_its_reply_is_not_sent_again() {
+    let responder = Responder::start().await;
+    responder.reply(200, OWN);
+    responder.reply(502, r#"{"message":"Bad gateway"}"#);
+    responder.reply(200, held("success", DONE_TITLE, DONE_SUMMARY));
+    let replaced = replace_pending(&client(&responder)).await;
+    assert_eq!(replaced, did(CheckRunOutcome::Unchanged));
+    assert_eq!(methods(&responder), ["GET", "PATCH", "GET"]);
+}
+
+#[tokio::test]
+async fn a_resend_goes_out_while_the_run_holds_the_expected_content() {
+    let responder = Responder::start().await;
+    responder.reply(200, OWN);
+    script_limit(&responder, "1");
+    responder.reply(200, OWN);
+    responder.reply(200, UPDATED);
+    let replaced = replace_pending(&client(&responder)).await;
+    assert_eq!(replaced, did(CheckRunOutcome::Updated));
+    assert_eq!(methods(&responder), ["GET", "PATCH", "GET", "PATCH"]);
+}
+
+#[tokio::test]
+async fn a_limited_look_up_before_a_resend_ends_the_replace_with_its_wait() {
+    let responder = Responder::start().await;
+    responder.reply(200, OWN);
+    responder.reply(502, r#"{"message":"Bad gateway"}"#);
+    script_limit(&responder, "600");
+    let replaced = replace_pending(&client(&responder)).await;
+    assert!(
+        matches!(
+            &replaced,
+            Err(CheckRunError::Write(PullWriteError::Exhausted(Exhausted {
+                last: Failure::RateLimited { wait: Some(wait) },
+                ..
+            }))) if *wait == Duration::from_secs(600)
+        ),
+        "{replaced:?}"
+    );
+    assert_eq!(methods(&responder), ["GET", "PATCH", "GET"]);
 }

@@ -8,8 +8,8 @@
 //! missing. The cases are translated, not copied: the old `gh pr checks` buckets are check runs
 //! and suites, which the land guards read; a record whose confidence is `true` no longer reads
 //! as a landing decision record, so it refuses `RecordTool`; the old `--record-only` pass is the
-//! dry run; and the old usage refusal is the policy the base config must give before anything
-//! is read.
+//! dry run; the old usage refusal is the policy the base config must give before anything is
+//! read; and no floor hit is waived, so the old pass of a `require-human-components` hit refuses.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -61,11 +61,11 @@ const RETIRED_CASES: [(&str, &str); 63] = [
     ),
     (
         "landing waived require-human-components passes",
-        "waived_floor_rules_and_hard_triggers_pass",
+        "each_refusal_writes_nothing",
     ),
     (
         "landing waived credentials trigger passes",
-        "waived_floor_rules_and_hard_triggers_pass",
+        "waived_hard_triggers_pass",
     ),
     ("landing checks hit refuses", "each_refusal_writes_nothing"),
     ("landing review hit refuses", "each_refusal_writes_nothing"),
@@ -346,12 +346,7 @@ fn statuses(state: &str) -> CombinedStatus {
 fn rules(hits: &[&str]) -> Value {
     let names = [
         "footprint",
-        "undeclared-files",
-        "undeclared-new-files",
         "size",
-        "require-human-paths",
-        "require-human-components",
-        "protected",
         "checks",
         "review",
         "steers",
@@ -703,50 +698,8 @@ async fn a_passing_pr_is_resolved_approved_steered_and_merged_in_order() {
 }
 
 #[tokio::test]
-async fn waived_floor_rules_and_hard_triggers_pass() {
+async fn waived_hard_triggers_pass() {
     let cases = [
-        (
-            "a require-human-components hit",
-            with_record(|record| {
-                record["layers"]["floor"]["rules"] = rules(&["require-human-components"]);
-            }),
-        ),
-        (
-            "a require-human-paths hit",
-            with_record(|record| {
-                record["layers"]["floor"]["rules"] = rules(&["require-human-paths"]);
-            }),
-        ),
-        (
-            "an undeclared-files hit",
-            with_record(|record| {
-                record["layers"]["floor"]["rules"] = rules(&["undeclared-files"]);
-            }),
-        ),
-        (
-            "an undeclared-new-files hit",
-            with_record(|record| {
-                record["layers"]["floor"]["rules"] = rules(&["undeclared-new-files"]);
-            }),
-        ),
-        (
-            "a protected hit",
-            with_record(|record| {
-                record["layers"]["floor"]["rules"] = rules(&["protected"]);
-            }),
-        ),
-        (
-            "every waived hit together",
-            with_record(|record| {
-                record["layers"]["floor"]["rules"] = rules(&[
-                    "require-human-paths",
-                    "require-human-components",
-                    "undeclared-files",
-                    "undeclared-new-files",
-                    "protected",
-                ]);
-            }),
-        ),
         (
             "a credentials trigger",
             with_record(|record| {
@@ -854,9 +807,30 @@ async fn each_refusal_writes_nothing() {
         &[Reason::FloorFailed],
     );
     // floor-hit
-    for hit in ["footprint", "size", "checks", "review", "steers"] {
+    for hit in [
+        "footprint",
+        "size",
+        "checks",
+        "review",
+        "steers",
+        "review-requests",
+    ] {
         add(
             &format!("a {hit} hit"),
+            with_record(|record| record["layers"]["floor"]["rules"] = rules(&[hit])),
+            &[Reason::FloorHit],
+        );
+    }
+    // a record of an older floor, whose hits on rules the floor no longer has still count
+    for hit in [
+        "require-human-paths",
+        "require-human-components",
+        "undeclared-files",
+        "undeclared-new-files",
+        "protected",
+    ] {
+        add(
+            &format!("an old record's {hit} hit"),
             with_record(|record| record["layers"]["floor"]["rules"] = rules(&[hit])),
             &[Reason::FloorHit],
         );
@@ -1177,9 +1151,9 @@ async fn an_experimental_pr_lands_whatever_the_judgement_and_the_other_floor_rul
         ("a weakens-safeguard trigger", |record| {
             record["layers"]["judgement"]["hard_triggers"] = json!(["weakens-safeguard"]);
         }),
-        ("the diff rules not evaluated", |record| {
+        ("the diff rule not evaluated", |record| {
             let floor = &mut record["layers"]["floor"];
-            floor["not_evaluated"] = json!(["undeclared-files", "size"]);
+            floor["not_evaluated"] = json!(["size"]);
             let kept = ["footprint", "checks", "review", "steers", "review-requests"];
             let mut kept_rules = rules(&["footprint"]);
             kept_rules

@@ -64,7 +64,8 @@ use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, Comment, CommentEdits,
-    Comments, FieldHistory, Fields, Issue, Issues, Login, Reactions, RepoRole, Statuses, is_bot,
+    Comments, FieldHistory, Fields, Issue, Issues, LabelHistory, Login, Reactions, RepoRole,
+    Statuses, is_bot,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_rules::approver::IssueOwner;
@@ -81,7 +82,7 @@ use super::write::{self, Checked, Decided, Effects, Failed, target_of};
 use crate::blob::BlobStore;
 use crate::state_sync::Settings;
 use crate::state_sync::evaluate::CLOSED;
-use crate::tracker::ReadFailure;
+use crate::tracker::{ReadFailure, is_eligible};
 
 /// The set-back reason when no one judged who set `plan approved`.
 const UNREAD_SENDER: &str = "`plan approved` was set by hand, and who set it cannot be read";
@@ -148,6 +149,7 @@ where
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + LabelHistory
         + CodeOwners
         + RepoReads,
     T::Error: ReadFailure,
@@ -386,6 +388,7 @@ where
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + LabelHistory
         + CodeOwners
         + RepoReads,
     T::Error: ReadFailure,
@@ -418,7 +421,9 @@ where
         line["sha256"] = package.sha256.clone().into();
     }
     let current = package.as_ref().filter(|package| package.sha256.is_some());
-    let trusted = settings.trust.trusts(&read.issue);
+    let trusted = is_eligible(tracker, &settings.trust, &read.issue)
+        .await
+        .map_err(|error| Failed::tracker("label setter read", &error))?;
     let mut reads = Reads::default();
     // The value the evaluation carries on with: the first read, then each step's write.
     let mut state = first.clone();
@@ -485,7 +490,7 @@ where
                     let facts = Facts {
                         issue: &read.issue,
                         comments,
-                        trust: &settings.trust,
+                        trusted,
                         approver,
                         state: &state,
                         history: None,
@@ -620,7 +625,7 @@ where
     let judged = judge::judge(&Facts {
         issue: &read.issue,
         comments: seen,
-        trust: &settings.trust,
+        trusted,
         approver: owner.as_ref().map_or(Approver::NotRead, |owner| {
             approver_of(owner.as_ref(), &reads.roles)
         }),

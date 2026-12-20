@@ -1,8 +1,8 @@
 //! The GitHub tracker: the capability traits the plane uses ([`Issues`], [`Links`], [`Fields`],
 //! [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
-//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`ReviewTimeline`], [`FieldHistory`]
-//! and [`Merges`])
+//! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`ReviewTimeline`], [`FieldHistory`],
+//! [`LabelHistory`] and [`Merges`])
 //! over the `mintswarm-github` clients, design §9, the sweep's [`Listing`] of issues and [`BlockersListing`], and the
 //! keeper's [`CheckRunPosts`].
 //!
@@ -15,7 +15,7 @@
 //! Every issue call asks its [`InstallationTokens`] for one installation token,
 //! [`GitHubTracker::permissions`], the union of the permissions of the clients it serves: the
 //! decision-write set with the reads its calls make. It opens a fresh pass of the client it uses, so each
-//! call reads GitHub again. An issue read, a comment read, an artefact read and a field history
+//! call reads GitHub again. An issue read, a comment read, an artefact read, a label setters read and a field history
 //! read ask instead for an issues-read token, [`GitHubTracker::issue_read_permissions`], and the pull request,
 //! review timeline, check, CODEOWNERS and collaborator permission reads for a read-only token,
 //! [`GitHubTracker::read_permissions`]. A thread's reply and resolution asks for the merge's
@@ -67,17 +67,17 @@ use mintswarm_domain::tracker::{
     TrackerBase,
 };
 use mintswarm_domain::tracker::{
-    CommentReads, FieldHistory, ReviewApprovals, ReviewRequests, ReviewTimeline,
-    ReviewTimelineEvent, ThreadWrites,
+    CommentReads, FieldHistory, LabelHistory, LabelSetters, ReviewApprovals, ReviewRequests,
+    ReviewTimeline, ReviewTimelineEvent, ThreadWrites,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    CheckRunContent, CheckRunError, CheckRunState, CheckRunWrites, CommentClient, CommentError,
-    FieldClient, FieldPass, GitHubReads, GitHubRepoReads, IssueBlockers, IssueFilter, IssueList,
-    IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError, NOTE_MARKER, Permissions,
-    PullState, PullSummary, PullWriteError, PullWrites, ReadError, ReviewEvent, ReviewWrites,
-    STEER_MARKER, StatusClient, StatusError, Token, TokenClient, TokenError, WriteError,
-    is_commit_id, is_readable_path, releasable,
+    CheckRunContent, CheckRunError, CheckRunOutcome, CheckRunState, CheckRunWrites, CommentClient,
+    CommentError, FieldClient, FieldPass, GitHubReads, GitHubRepoReads, IssueFilter, IssueList,
+    IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError, NOTE_MARKER, OpenIssues,
+    Permissions, PullState, PullSummary, PullWriteError, PullWrites, ReadError, ReviewEvent,
+    ReviewWrites, STEER_MARKER, StatusClient, StatusError, Token, TokenClient, TokenError,
+    WriteError, is_commit_id, is_readable_path, releasable,
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
@@ -509,10 +509,7 @@ impl<T: InstallationTokens> Listing for GitHubTracker<T> {
 
 impl<T: InstallationTokens> BlockersListing for GitHubTracker<T> {
     /// The issue reads' blockers query, under a token of those reads alone.
-    async fn list_issue_blockers(
-        &self,
-        filter: &IssueFilter,
-    ) -> Result<IssueBlockers, Self::Error> {
+    async fn list_issue_blockers(&self, filter: &IssueFilter) -> Result<OpenIssues, Self::Error> {
         let token = self
             .tokens
             .token(&self.owner, &self.repo, &GitHubReads::permissions())
@@ -521,6 +518,25 @@ impl<T: InstallationTokens> BlockersListing for GitHubTracker<T> {
             .clients
             .reads
             .list_issue_blockers(&token, filter)
+            .await?)
+    }
+}
+
+impl<T: InstallationTokens> LabelHistory for GitHubTracker<T> {
+    /// The issue's label events, under a token that reads issues.
+    async fn read_label_setters(
+        &self,
+        issue: IssueNumber,
+        labels: &[String],
+    ) -> Result<LabelSetters, Self::Error> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &Self::issue_read_permissions())
+            .await?;
+        Ok(self
+            .clients
+            .reads
+            .read_label_setters(&token, issue, labels)
             .await?)
     }
 }
@@ -1133,6 +1149,28 @@ impl<T: InstallationTokens> CheckRunPosts for GitHubTracker<T> {
             .set(&token, name, &sha, state, content)
             .await?;
         Ok(())
+    }
+
+    /// With a token as [`post_check_run`](CheckRunPosts::post_check_run)'s, minted for this call
+    /// only.
+    async fn replace_check_run(
+        &self,
+        sha: RevId,
+        name: &str,
+        expected: (CheckRunState, &CheckRunContent),
+        state: CheckRunState,
+        content: &CheckRunContent,
+    ) -> Result<bool, Self::Error> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &CheckRunWrites::permissions())
+            .await?;
+        let write = self
+            .clients
+            .checks
+            .replace(&token, name, &sha, expected, state, content)
+            .await?;
+        Ok(write.outcome != CheckRunOutcome::Left)
     }
 
     /// A write GitHub refused (403), did not find (404) or could not process (422); every other

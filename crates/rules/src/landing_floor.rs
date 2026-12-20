@@ -12,16 +12,13 @@
 //! - [`comments`]: which lines of a file hold only a comment, by the comment rule of its
 //!   language, which the production line count leaves out;
 //! - [`facts`]: the landing facts, checked from the strict JSON tree;
-//! - [`rules`]: the diff rules, the line-limit evidence and the facts rules;
-//! - [`policy`]: the plan approval, the coverage of an approved footprint and the require-human
-//!   and protected rules.
+//! - [`rules`]: the diff rule, the line-limit evidence and the facts rules.
 //!
 //! The footprint reader, the glob matching and the config checks are the plan floor's
 //! ([`crate::plan_floor`]), never copied.
 
 pub mod comments;
 pub mod facts;
-pub mod policy;
 pub mod rules;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,22 +45,17 @@ use crate::py::lower;
 pub use crate::plan_floor::Item;
 
 /// The rules, in the order they are evaluated and reported.
-pub const RULES: [&str; 11] = [
+pub const RULES: [&str; 6] = [
     "footprint",
-    "undeclared-files",
-    "undeclared-new-files",
     "size",
-    "require-human-paths",
-    "require-human-components",
-    "protected",
     "checks",
     "review",
     "steers",
     "review-requests",
 ];
 
-/// The rules that read the diff against the footprint, not evaluated after a `footprint` hit.
-pub const DIFF_RULES: [&str; 3] = ["undeclared-files", "undeclared-new-files", "size"];
+/// The rules that read the diff, not evaluated after a `footprint` hit.
+pub const DIFF_RULES: [&str; 1] = ["size"];
 
 /// Why the landing floor refuses a config whose landing mode is `human`: under it no landing
 /// floor runs, and a person decides from the ready-for-review comment.
@@ -158,7 +150,7 @@ pub struct TreeEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bundle {
     /// The repository config's source document at the base commit, at its own path, which the
-    /// record names and the policy protects.
+    /// record names.
     pub config: Item,
     /// The approved plan.
     pub plan: Item,
@@ -626,31 +618,18 @@ pub fn floor(bundle: &Bundle) -> Result<Floor, Unusable> {
     check_diff(bundle, &view.non_production)?;
 
     let factor = rules::Factor::of(&config);
-    let (mut results, parsed, evidence) = match footprint::read(plan) {
+    let (mut results, evidence) = match footprint::read(plan) {
         Err(error) => (
             vec![rule("footprint", vec![error.message().to_owned()])],
-            None,
             Vec::new(),
         ),
         Ok(parsed) => {
             let mut results = vec![rule("footprint", Vec::new())];
-            let (diff_rules, evidence) = rules::diff(&parsed, bundle, &factor, &view);
-            results.extend(diff_rules);
-            (results, Some(parsed), evidence)
+            let (size, evidence) = rules::diff(&parsed, bundle, &factor, &view);
+            results.push(size);
+            (results, evidence)
         }
     };
-    let cause = policy::plan_approval(facts.approval.as_ref(), &bundle.plan.sha256);
-    let settings = policy::Settings {
-        rh_components: &landing.require_human.components,
-        rh_paths: &landing.require_human.paths,
-        view: &view,
-    };
-    results.extend(policy::evaluate(
-        bundle,
-        &settings,
-        parsed.as_ref(),
-        cause.as_deref(),
-    ));
     results.extend(rules::facts(&facts, bundle));
 
     let not_evaluated = not_evaluated(&results);

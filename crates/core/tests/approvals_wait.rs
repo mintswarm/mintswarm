@@ -8,20 +8,20 @@
 
 use mintswarm_config::{
     AWAITING_APPROVAL, Action, ActionTable, ActionTrust, NONE, PLAN_APPROVED, PLANNING, People,
-    StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    StateOption, StateSettings, StatusMode, Trust,
 };
 use mintswarm_core::approvals::evaluate::evaluate;
 use mintswarm_core::approvals::judge::Refusal;
 use mintswarm_core::approvals::trigger::{ApprovalCause, Sender};
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::state_sync::Settings;
-use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
+use mintswarm_core::testing::tracker::{FakeCall, FakeTracker, FakeWrite};
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::records::Json;
 use mintswarm_domain::tracker::{
-    Artifact, AssignmentReason, Comment, Issue, IssueType, Login, RepoRole,
+    Artifact, AssignmentReason, Comment, Issue, IssueType, LabelSetter, Login, RepoRole, SetBy,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::AssignedEvent;
@@ -104,7 +104,7 @@ fn settings(source: &FieldSource) -> Settings {
         trust: Trust {
             labels: vec!["mintswarm".to_owned()],
             authors: vec![Login(MAINTAINER.to_owned())],
-            r#match: TrustMatch::Any,
+            ..Trust::default()
         },
         state: StateSettings {
             source: source.clone(),
@@ -314,6 +314,20 @@ fn issue(number: u64, value: &str, kind: PackageKind, source: &FieldSource) -> F
         source,
         Some(package(number, kind)),
     )
+}
+
+/// Has `login` set the trusted label of issue `number`; `None` when who set it is unknown.
+fn label_set_by(fake: &FakeTracker, number: u64, login: Option<&str>) {
+    fake.put_label_setter(
+        &IssueNumber(number),
+        "mintswarm",
+        login.map_or(SetBy::Unknown, |login| {
+            SetBy::Known(LabelSetter {
+                login: Login(login.to_owned()),
+                bot: login.ends_with("[bot]"),
+            })
+        }),
+    );
 }
 
 fn add(fake: &FakeTracker, number: u64, id: u64, login: &str, minute: u32, body: &str) {
@@ -623,6 +637,7 @@ async fn an_opening_without_an_owner_sets_the_value_only() {
         &source,
         Some(package(24, PackageKind::Plan)),
     );
+    label_set_by(&fake, 24, Some(MAINTAINER));
     let line = run(&fake, 24, &source, ApprovalCause::Opened, None).await;
     assert_eq!(
         fake.writes(),
@@ -689,6 +704,44 @@ async fn a_package_on_an_untrusted_issue_sets_nothing_and_assigns_no_one() {
         Some(package(27, PackageKind::Plan)),
     );
     let line = run(&fake, 27, &source, ApprovalCause::Opened, None).await;
+    assert!(fake.writes().is_empty(), "{line}");
+}
+
+#[tokio::test]
+async fn who_set_the_label_decides_an_opening_and_the_issues_author_does_not() {
+    let source = field_source();
+    for (author, setter, opens) in [
+        ("stranger", Some(MAINTAINER), true),
+        (MAINTAINER, Some("stranger"), false),
+        (MAINTAINER, None, false),
+    ] {
+        let mut record = issue_record(28);
+        record.author = Login(author.to_owned());
+        let fake = seeded(
+            record,
+            PLANNING,
+            &source,
+            Some(package(28, PackageKind::Plan)),
+        );
+        label_set_by(&fake, 28, setter);
+        let line = run(&fake, 28, &source, ApprovalCause::Opened, None).await;
+        assert_eq!(
+            fake.writes()
+                .contains(&set_field(28, &source, AWAITING_APPROVAL)),
+            opens,
+            "by {author}, labelled by {setter:?}: {line}"
+        );
+        assert_eq!(fake.writes().is_empty(), !opens, "{line}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_read_of_who_set_the_label_fails_the_evaluation() {
+    let source = field_source();
+    let fake = issue(29, PLANNING, PackageKind::Plan, &source);
+    fake.fail_next_call(FakeCall::ReadLabelSetters);
+    let line = run(&fake, 29, &source, ApprovalCause::Opened, None).await;
+    assert_eq!(line["outcome"], "failed", "{line}");
     assert!(fake.writes().is_empty(), "{line}");
 }
 
@@ -1175,7 +1228,7 @@ const WORK_BRANCH: &str = "master";
 /// The work branch's head, where CODEOWNERS is read.
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
-/// A trusted issue `number` the bee filed at `value`, with a current `kind` package, and the
+/// An issue `number` the bee filed and the maintainer labelled, at `value`, with a current `kind` package, and the
 /// work branch at [`HEAD`] holding `codeowners` when given.
 fn unowned(
     number: u64,
@@ -1188,6 +1241,7 @@ fn unowned(
     record.author = Login("mintswarm-dev-bee[bot]".to_owned());
     record.author_is_bot = true;
     let fake = seeded(record, value, source, Some(package(number, kind)));
+    label_set_by(&fake, number, Some(MAINTAINER));
     fake.set_branch_head(&BranchName(WORK_BRANCH.to_owned()), RevId(HEAD.to_owned()));
     if let Some(text) = codeowners {
         fake.put_file(&RevId(HEAD.to_owned()), ".github/CODEOWNERS", text);

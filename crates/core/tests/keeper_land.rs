@@ -65,7 +65,7 @@ use mintswarm_domain::tracker::{
     Merged, PullDetail, RepoRole, Review, ReviewComment, ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::{CheckRunState, Token};
+use mintswarm_github::{CheckRunContent, CheckRunState, Token};
 
 const REPO: &str = "mintswarm/mintswarm";
 const KEEPER: &str = "mintswarm-dev-keeper[bot]";
@@ -2701,6 +2701,31 @@ async fn a_squash_refused_after_the_post_sets_the_check_back() {
             vec![CheckRunState::Success, CheckRunState::ActionRequired]
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_says_when_someone_else_changed_the_check_meanwhile() {
+    const PAUSE: Duration = Duration::from_secs(600);
+    let mut spec = passing();
+    spec.merges = vec![FakeMerge::NotMergeable];
+    let fake = seed(&spec);
+    // The success post lands, and the set-back meets the pause.
+    fake.script_check_posts(vec![None]);
+    fake.pause_check_posts(PAUSE);
+    let theirs = CheckRunContent::new("Landing: yes", "Judged by someone else.");
+    let (report, ()) = tokio::join!(land_on(&fake, &spec), async {
+        tokio::time::sleep(PAUSE / 2).await;
+        fake.put_check_run(&sha(), LANDING_CHECK, CheckRunState::Success, theirs);
+    });
+    let Outcome::Refused(refusals) = report.unwrap().outcome else {
+        panic!("not refused");
+    };
+    assert_eq!(refusals[0].reason, Reason::NotMergeable);
+    assert!(refusals[0].detail.contains("was not set back"));
+    assert_eq!(
+        landing_posts(&fake),
+        vec![CheckRunState::Success, CheckRunState::Success]
+    );
 }
 
 #[tokio::test]

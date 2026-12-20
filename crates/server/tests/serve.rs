@@ -788,6 +788,7 @@ async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_pro
         &tokio::sync::mpsc::unbounded_channel().0,
         &keeper.tokens,
         &keeper.bot,
+        &keeper.bees,
         |_: &Report| {},
     );
     assert_eq!(loops.len(), 2);
@@ -1020,6 +1021,7 @@ async fn run_refuses_projects_that_share_a_repository_before_binding() {
     let config = load_plane_config(&text, |_| None).expect("each entry is valid on its own");
     let settings = ServeSettings {
         api_listen: "127.0.0.1:0".parse().expect("an address"),
+        api_origins: Vec::new(),
         retention: retention(),
         secret: SecretSource::Env {
             var: "MSW_TEST_UNSET_SECRET".to_owned(),
@@ -1279,9 +1281,12 @@ projects:
         );
     }
 
+    /// The origin [`spawn_serve`] allows.
+    const UI_ORIGIN: &str = "http://localhost:5173";
+
     /// Writes a `mintswarm.yaml` for the test database `db` listening on `listen`, with the
     /// project `widgets` and `extra` appended, and spawns `serve` on it in `dir`, its API
-    /// listener on `api`.
+    /// listener on `api`, allowing [`UI_ORIGIN`].
     fn spawn_serve(
         db: &pg::TestDatabase,
         dir: &tempfile::TempDir,
@@ -1311,6 +1316,8 @@ github:
             .arg("serve")
             .arg("--api-listen")
             .arg(api.to_string())
+            .arg("--api-origin")
+            .arg(UI_ORIGIN)
             .arg("--config")
             .arg(&config)
             .env("HOME", home.path())
@@ -1373,6 +1380,7 @@ github:
 
     #[tokio::test]
     async fn serve_answers_observe_and_watch_on_api_listen() {
+        use super::support::split_warnings;
         use mintswarm_proto::control::v1::observe_service_client::ObserveServiceClient;
         use mintswarm_proto::control::v1::{ListProjectsRequest, ListProjectsResponse};
         use mintswarm_proto::watch::v1::GetServerInfoRequest;
@@ -1408,6 +1416,21 @@ github:
         let status = response.status().as_u16();
         let body = response.text().await.expect("a body");
         assert_eq!(status, 200, "{body}");
+        for (origin, answered, readable_by) in [
+            (UI_ORIGIN, 200, Some(UI_ORIGIN)),
+            ("http://evil.example", 403, None),
+        ] {
+            let response = reqwest::Client::new()
+                .get(format!("http://{api}/v1/projects"))
+                .header("origin", origin)
+                .send()
+                .await
+                .expect("the API listener answers HTTP");
+            assert_eq!(response.status().as_u16(), answered, "{origin}");
+            let allowed = response.headers().get("access-control-allow-origin");
+            let allowed = allowed.map(|value| value.to_str().expect("an ASCII origin"));
+            assert_eq!(allowed, readable_by, "{origin}");
+        }
         let descriptor = mintswarm_proto::descriptor_pool()
             .expect("the descriptors decode")
             .get_message_by_name("mintswarm.control.v1.ListProjectsResponse")
@@ -1417,7 +1440,14 @@ github:
             .expect("ProtoJSON")
             .transcode_to()
             .expect("a ListProjectsResponse");
-        drop(serving.kill());
+        let stderr = serving.kill();
+
+        let (warnings, _) = split_warnings(&stderr);
+        let of_the_transcoder = |warning: &serde_json::Value| {
+            let target = warning["target"].as_str();
+            target.is_some_and(|target| target.starts_with("structured_proxy"))
+        };
+        assert!(!warnings.iter().any(of_the_transcoder), "{stderr}");
 
         assert_eq!(over_http, over_grpc);
         let projects: Vec<&str> = over_grpc

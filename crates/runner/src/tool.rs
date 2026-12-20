@@ -71,7 +71,7 @@
 //! renderer [`artefact`] names by. [`approval_record`] prints the keeper's approval or rejection
 //! record from a package and the approval's facts, through the plane's own record renderer, after
 //! checking each listed artefact's canonical sha256 on the issue for an approval.
-//! [`tracker`] holds the helpers [`artefact`], [`pr`], [`field`] and [`glossary`] share: the token
+//! [`tracker`] holds the helpers [`artefact`], [`pr`], [`field`], [`intake_trust`] and [`glossary`] share: the token
 //! read, the repository split, the runtime and the reads client.
 //!
 //! [`push`] pushes a job branch to GitHub as the bee, the port of `github/push.sh`, refusing what
@@ -163,6 +163,12 @@
 //! `inputs/artefacts/` with the record beside it, all or none. It is checked by `rust-test` rather
 //! than a self-test.
 //!
+//! [`intake_trust`] has no Python counterpart: it says whether an issue is eligible for work, by
+//! the same [`Trust::eligible`](mintswarm_config::Trust::eligible) the plane applies, from the
+//! config at a base commit and the issue's label history, read with `MSW_TOKEN`, exiting 1 with
+//! `refused: issue-not-eligible` when it is not. It is checked by `rust-test` rather than a
+//! self-test.
+//!
 //! [`job_agent`] has no Python counterpart: run by the dogfood session, it binds a stage of a job
 //! on the runner daemon over the job tools socket and writes the git-ignored per-job agent
 //! `.claude/agents/msw-job-<job>--<step>.md`, the stage's agent with the job MCP's tools and its
@@ -180,7 +186,7 @@
 //! decomposition-floor, plan-decision, pr-labels, cla, gate-select, gate-launch, glossary, gate-paths,
 //! run-gates, commit, report-gates, keep-round, job-inputs, new-packages, landing-facts,
 //! landing-floor, landing-decision, pr, push, field, ship, address, ancestor-decisions, render-agents, job-agent,
-//! readiness and guideline-pack. The path-only tools, which open no checkout and resolve their path operands
+//! intake-trust, readiness and guideline-pack. The path-only tools, which open no checkout and resolve their path operands
 //! against the current directory, refuse it: save-output, artefact, artefact-name, approval-record, size,
 //! frontmatter, check, template, prefetch, screen, metrics and wall-clock. corpus, fact and related decide per subcommand:
 //! corpus seed, fact end, fact root, fact append with `--repo` and related write require it, and
@@ -211,6 +217,7 @@ pub mod gate_paths;
 pub mod gate_select;
 pub mod glossary;
 pub mod guideline_pack;
+pub mod intake_trust;
 pub mod job_agent;
 pub mod job_inputs;
 pub mod keep_round;

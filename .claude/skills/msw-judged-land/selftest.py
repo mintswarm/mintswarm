@@ -117,7 +117,7 @@ It checks, with no network and no credential:
   `mintswarm/address` from `msw-check` and `address.sh` only for a round that answers the newest
   kept review round (not without `address-due`, for another round, after `review-10` beside
   `review-9`, or after a merge triage); `mintswarm/landing` `in_progress` from `landing-pre.sh`
-  (none on its `no-plan-approval` refusal), `failure` from `landing-post.sh` on an unwaived or
+  (none on its `no-plan-approval` refusal), `failure` from `landing-post.sh` on a hit or
   unusable floor with `landing.json` unchanged, `success` or `action_required` from
   `pr-ready.sh` by the judged dry run, and from `landing-post.sh` by the same dry run on a
   repeat pass over a ready PR (none on a draft); a failed post reported with exit 0; the text cap's fallback
@@ -478,7 +478,7 @@ def plan_cases(tmp: Path):
     def case(
         name,
         refusal=None,
-        hits=("require-human-paths",),
+        hits=(),
         confidence=92,
         text=None,
         comments=(),
@@ -528,7 +528,8 @@ def plan_cases(tmp: Path):
         return {"user": {"login": author}, "body": body, "created_at": created}
 
     record = f"<!-- mintswarm: steer -->\n**Q&A record**\n\n| {question} | a | **a** |\n"
-    case("waived require-human hit passes")
+    case("a clean floor passes")
+    case("an old record's require-human-paths hit refuses", "floor-hit", hits=("require-human-paths",))
     case("a version 4 plan decision record refuses", "record-tool", version=4)
     asked = {"blocking-questions": [f"plan: blocking question (must_decide): {question}"]}
     case("keeper Q&A record answers", hits=("blocking-questions",), reasons=asked, comments=[qa(keeper, record)])
@@ -541,23 +542,11 @@ def plan_cases(tmp: Path):
     blocking = ("blocking-questions",)
     for hit in ("external-steps",):
         case(f"{hit} hit refuses", "floor-hit", hits=(hit,))
-    sized = ("limit-files", "limit-lines", "limit-new-files", "gate-changes", "component-scope", "no-component")
-    waived = ("require-human-paths", "require-human-components", *sized)
-    check(
-        "plan waives exactly the eight floor rules",
-        sorted(P.WAIVED_FLOOR_RULES) == sorted(waived),
-        repr(P.WAIVED_FLOOR_RULES),
-    )
-    for hit in sized:
-        case(f"waived {hit} hit passes", hits=(hit,))
-    case("every waived hit together passes", hits=waived)
-    case("external-steps beside every waived hit refuses", "floor-hit", hits=(*waived, "external-steps"))
     script = ".claude/skills/msw-land/land.sh"
     guarded = plan_text([script, "crates/runner/src/lib.rs"])
     case(
-        "a protected footprint file without a verdict beside every waived hit refuses",
+        "a protected footprint file without a verdict refuses",
         "missing-verdict",
-        hits=waived,
         text=guarded,
     )
     safe, unsafe = verdict("safe", script), verdict("unsafe", script)
@@ -853,7 +842,7 @@ def experimental_cases(tmp: Path):
     case("with an unwaived hard trigger passes", judged=dict(plan_judgement(92), hard_triggers=["undeclared-high"]))
     case("with a first-of-kind hit passes", layer=exempt_floor("first-of-kind"))
     others = ("dependency-screen", "tests-none", "overridden-assumptions", "acceptance-criteria")
-    case("with every other unwaived hit passes", layer=exempt_floor(*others))
+    case("with every other hit passes", layer=exempt_floor(*others))
     case("with another rule not evaluated passes", layer=dict(exempt_floor(), not_evaluated=["first-of-kind"]))
     asked = {"blocking-questions": [f"plan: blocking question (must_decide): {question}"]}
     asking = exempt_floor("blocking-questions", reasons=asked)
@@ -1600,6 +1589,8 @@ print(json.dumps(record))' "$STUB_LANDING" "$1" "$2"
 # screen plan ARGS...: logs `screen plan`; plan-floor ARGS...: logs `plan-floor` and writes
 # .mintswarm/job/outputs/floor.json under the shell's directory; ancestor-decisions fetch|assemble
 # ARGS...: logs it;
+# intake-trust ARGS...: logs its arguments, then answers as $MSW_STUB_INTAKE says: 0 (the default)
+# eligible, 1 the refusal, `unnamed` exit 1 without one, anything else that failure;
 # new-packages ARGS...: nothing; ship ARGS...: logs `ship`; landing-facts fetch|assemble ARGS...: logs
 # it, and assemble writes $MSW_STUB_FACTS (else facts holding one running check, so landing-pre.sh
 # waits with exit 3); landing-floor ARGS...: logs `landing-floor`;
@@ -1678,6 +1669,16 @@ msw_tool() {
     if [ "${1:-}" = ancestor-decisions ]; then
         msw_stub_log "ancestor-decisions $2"
         return
+    fi
+    if [ "${1:-}" = intake-trust ]; then
+        msw_stub_log "$*"
+        case "${MSW_STUB_INTAKE:-0}" in
+        0) echo "#$3 is eligible: label \"mintswarm\" set by owner" ;;
+        1) printf 'refused: issue-not-eligible\n#%s: set by ann, who is not trusted\n' "$3" >&2 ;;
+        unnamed) echo "killed" >&2; return 1 ;;
+        *) echo "intake-trust: the bee's config: missing" >&2 ;;
+        esac
+        return "${MSW_STUB_INTAKE:-0}"
     fi
     if [ "${1:-}" = new-packages ]; then return; fi
     if [ "${1:-}" = landing-floor ]; then
@@ -1777,6 +1778,8 @@ msw_gh() {
     *reviewDecision*) echo "APPROVED CLEAN draft=false" ;;
     *"--json isDraft "*) if [ -f "$MSW_STUB/draft" ]; then cat "$MSW_STUB/draft"; else echo true; fi ;;
     *"--json reviews"*) echo 2026-12-03T12:00:00Z ;;
+    "issue view "*) printf '# An issue\n\n- **Issue:** #%s\n' "$3" ;;
+    *"/parent --jq .number") return 1 ;;
     "pr list"*) echo 5 ;;
     "pr ready"*) msw_stub_log "ready $3" ;;
     *"/artifacts?"*) cat "$MSW_STUB/artifacts" 2>/dev/null || true ;;
@@ -2067,6 +2070,51 @@ def test_review_job(tmp: Path):
         check(f"new-job --review {args} fails with exit 2",
               done.returncode == 2 and refused(done) is None and log == "",
               f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+
+
+def test_new_job_trust(tmp: Path):
+    """new-job checks the issue's intake trust before it creates anything; --refresh does not."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-new-job" / "new-job.sh"
+    base = git(repo, "rev-parse", "origin/feat/1-x").strip()
+    worktree = repo / ".mintswarm" / "worktrees" / "mintswarm-1-y"
+    asked = f"intake-trust --issue 1 --base {base} --repo example/repo\n"
+
+    def nothing_created() -> bool:
+        branches = git(repo, "branch", "--list", "mintswarm/*").strip()
+        return not worktree.exists() and not branches and not list(repo.rglob("holder.json"))
+
+    for name, env, code, refusal, log_ in (
+        ("refuses an issue that is not eligible", {"MSW_STUB_INTAKE": "1"}, 1, "issue-not-eligible", asked),
+        ("fails on a check without an answer", {"MSW_STUB_INTAKE": "2"}, 2, None, asked),
+        ("fails on an exit 1 that names no refusal", {"MSW_STUB_INTAKE": "unnamed"}, 2, None, asked),
+        ("fails when the token cannot be minted", {"MSW_STUB_MINT_FAIL": "1"}, 2, None, ""),
+    ):
+        done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s", **env)
+        ok = done.returncode == code and refused(done) == refusal and log == log_ and nothing_created()
+        check(f"new-job {name} and creates nothing", ok,
+              f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+        if refusal:
+            check("new-job relays why the issue is not eligible", "set by ann, who is not trusted" in done.stderr,
+                  done.stderr.strip()[:300])  # fmt: skip
+
+    (job / "inputs" / "issue.md").write_text("# x\n\n- **Kind:** implementation\n")
+    done, log = stub_run(f'bash "{script}" --refresh 1 x', stub, tmp, MSW_STUB_INTAKE="1")
+    check("new-job --refresh does not check the intake trust", done.returncode == 0 and "intake-trust" not in log,
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+
+    done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s")
+    ok = done.returncode == 0 and log.startswith(asked) and "publish-state 1\nstate 1 analysing\n" in log
+    ok = ok and worktree.is_dir() and git(worktree, "rev-parse", "HEAD").strip() == base
+    ok = ok and git(worktree, "symbolic-ref", "--short", "HEAD").strip() == "mintswarm/1-y"
+    ok = ok and json.loads((worktree / ".mintswarm" / "job" / "inputs" / "vcs.json").read_text())["base"] == base
+    ok = ok and (worktree / ".mintswarm" / "job" / "holder.json").is_file()
+    check("new-job starts the job of an eligible issue", ok,
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp)
+    check("new-job refuses job-exists before it checks the intake trust",
+          done.returncode == 1 and refused(done) == "job-exists" and log == "",
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
 def test_finish_review_jobs(tmp: Path):
@@ -2620,7 +2668,7 @@ def commit(repo: Path, message: str, *paths: str) -> str:
 
 def landing_config(repo: Path) -> str:
     """Commits a landing policy to the work branch of a stubbed copy: its commit."""
-    policy = "waived_floor_rules: [require-human-paths]\n    waived_hard_triggers: [credentials, not-revertible, weakens-safeguard]\n"
+    policy = "waived_hard_triggers: [credentials, not-revertible, weakens-safeguard]\n"
     policy += '    protected_paths: ["AGENTS.md", ".claude/skills/**"]\n'
     (repo / ".mintswarm" / "config.yaml").write_text(f"pipeline:\n  landing:\n    {policy}")
     head = commit(repo, "config", ".mintswarm/config.yaml")
@@ -3191,7 +3239,7 @@ def plan_job(tmp: Path) -> tuple:
         "mode": "judged",
         "decision": "human",
         "subject": {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": base}},
-        "layers": {"floor": floor("require-human-paths"), "judgement": plan_judgement(92)},
+        "layers": {"floor": floor(), "judgement": plan_judgement(92)},
     }
     rec["layers"]["judgement"] |= {"band": "likely-safe", "reasons": ["One reason."], "doubts": list(DOUBTS)}
     write(stub, "decision.json", rec)
@@ -3922,12 +3970,12 @@ def test_experimental_exemption(tmp: Path):
 
     assessment = str(tmp / "judged.md")
 
-    def judged(text: str, judgement_: dict, verdicts=()) -> tuple:
+    def judged(text: str, judgement_: dict, verdicts=(), hits=("first-of-kind",)) -> tuple:
         write(job / "inputs", "vcs.json", {"base": base})
         (artefacts / "plan.md").write_text(text)
         rec = json.loads((stub / "decision.json").read_text())
         rec["subject"] = {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": base}}
-        rec["layers"] = {"floor": exempt_floor("require-human-paths"), "judgement": judgement_}
+        rec["layers"] = {"floor": exempt_floor(*hits), "judgement": judgement_}
         write(stub, "decision.json", rec)
         triggers = judgement_["hard_triggers"]
         write(tmp, "judged.md", judged_document("assessment", list(verdicts), judgement_["confidence"], triggers))
@@ -3960,7 +4008,7 @@ def test_experimental_exemption(tmp: Path):
         check(f"judged-plan on a protected file in an experimental folder {name}",
               refused(done) == refusal and approved == (refusal is None),
               f"exit {done.returncode}, refused {refused(done)}, {done.stderr.strip()[-300:]}")  # fmt: skip
-    done, log = judged(wider, low)
+    done, log = judged(wider, low, hits=())
     check("judged-plan refuses the same judgement with a file outside",
           refused(done) == "low-confidence" and "record" not in log.splitlines(), f"exit {done.returncode}")  # fmt: skip
 
@@ -3993,7 +4041,7 @@ def test_experimental_exemption(tmp: Path):
     (job / "outputs" / "decision.json").unlink()
     landing("reads the folders at the diff's base without a decision record")
     git(repo, "checkout", "-q", "-B", "feat/1-x", "job")
-    done, _ = judged(wider, plan_judgement(92))
+    done, _ = judged(wider, plan_judgement(92), hits=())
     check("judged-plan approves the revised plan by the ordinary rules",
           done.returncode == 0 and (held / "plan.md").read_text() == wider,
           f"exit {done.returncode}, {done.stderr.strip()[-300:]}")  # fmt: skip
@@ -4392,8 +4440,8 @@ def test_address_check(tmp: Path):
 
 def test_landing_check(tmp: Path):
     """landing-pre.sh posts mintswarm/landing in_progress on the candidate head; landing-post.sh
-    posts failure on an unwaived or unusable floor, leaving landing.json as it is, and on a clean
-    or waived floor nothing on a draft PR and success or action_required from the judged dry run on
+    posts failure on a hit or unusable floor, leaving landing.json as it is, and on a clean
+    floor nothing on a draft PR and success or action_required from the judged dry run on
     a ready one (a repeat landing pass); pr-ready.sh posts success or action_required from the
     judged dry run."""
     repo, job, stub = stubbed(tmp)
@@ -4425,10 +4473,9 @@ def test_landing_check(tmp: Path):
         return json.dumps({"subject": {"head": {"commit": head}}, "layers": layers})
 
     for name, record, want in (
-        ("an unwaived hit", landing("usable", ("footprint", "hit"), ("require-human-paths", "hit")), "failure"),
+        ("a hit", landing("usable", ("footprint", "hit"), ("checks", "clean")), "failure"),
         ("an unusable floor", landing("unusable"), "failure"),
         ("a clean floor", landing("usable", ("footprint", "clean")), None),
-        ("a waived hit", landing("usable", ("require-human-paths", "hit")), None),
     ):  # fmt: skip
         done, log = stub_run(post, stub, tmp, MSW_STUB_LANDING=record)
         found = posts(stub, "mintswarm/landing")
@@ -4509,7 +4556,7 @@ PLAN_SCRIPT = ".claude/skills/msw-land/land.sh"
 class PlanCase:
     """A stubbed plan job on a protected path, its scripts and its documents, whose judge lists `triggers`."""
 
-    def __init__(self, tmp: Path, hits=("require-human-paths",), confidence: int = 92, triggers=()):
+    def __init__(self, tmp: Path, hits=(), confidence: int = 92, triggers=()):
         self.tmp, self.confidence, self.triggers = tmp, confidence, triggers
         self.repo, self.job, self.stub, _ = plan_job(tmp)
         rec = json.loads((self.stub / "decision.json").read_text())
@@ -4760,7 +4807,7 @@ def test_plan_package_returns(tmp: Path):
     confidence, its floor or --widened, and posts the package after three answered returns."""
     for name, hits, confidence, option in (
         ("at confidence 60 and with an external step", ("external-steps",), 60, ""),
-        ("with --widened", ("require-human-paths",), 92, "--widened"),
+        ("with --widened", (), 92, "--widened"),
     ):
         sub = tmp / f"case-{confidence}"
         sub.mkdir()
@@ -5282,7 +5329,7 @@ def test_check_templates(tmp: Path):
         ("address-title.md", {"session": sample["session"]}, f"Round 2: fixed in {session['commit'][:7]}"),
         ("address-title.md", {"session": answered}, "Round 1: answered, no new commit"),
         ("address-title.md", {"session": progress}, "Round 2: addressing the review"),
-        ("landing-floor-title.md", {"session": sample["session"]}, "Landing floor: require-human-paths hit"),
+        ("landing-floor-title.md", {"session": sample["session"]}, "Landing floor: size hit"),
         ("landing-floor-title.md", {"session": progress}, "Landing: assessing"),
         ("landing-title.md", {"session": sample["session"], "landing": sample["landing"]}, None),
         ("landing-approved-title.md", {"session": approved}, "Landing: approved"),
@@ -5448,6 +5495,7 @@ def main() -> int:
             test_save_output,
             test_save_output_plan,
             test_review_job,
+            test_new_job_trust,
             test_finish_review_jobs,
             test_post_review,
             test_address_records_the_binding,

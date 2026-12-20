@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
-    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
 };
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
@@ -35,7 +35,7 @@ use mintswarm_core::state_sync::queue::{SWEEP_PRIORITY, evaluate_key};
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
 use mintswarm_core::testing::item_dag::full_row;
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, PullListingCall};
+use mintswarm_core::testing::tracker::{FakeCall, FakePulls, FakeTracker, PullListingCall};
 use mintswarm_core::tracker::BlockersListing;
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
 use mintswarm_core::watch::{AdmissionSettings, ProjectAdmission, ProjectSenders, Senders};
@@ -49,7 +49,9 @@ use mintswarm_domain::item_dag::{
     Surface, TrackerFields, diff, reconcile_key,
 };
 use mintswarm_domain::time::parse_utc_seconds;
-use mintswarm_domain::tracker::{Dependency, Direction, Issue, IssueType, Kinds, Login};
+use mintswarm_domain::tracker::{
+    Dependency, Direction, Issue, IssueType, Kinds, LabelHistory, LabelSetter, Login, SetBy,
+};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::{
@@ -102,8 +104,8 @@ fn pull_key(repository: &str, number: u64) -> PullKey {
 fn trust() -> Trust {
     Trust {
         labels: vec![LABEL.to_owned()],
-        authors: Vec::new(),
-        r#match: TrustMatch::Any,
+        authors: vec![Login("maintainer".to_owned())],
+        ..Trust::default()
     }
 }
 
@@ -324,7 +326,7 @@ impl World {
     }
 
     /// An executor running the sweep over `listing`, its commit, and `others`.
-    fn executor_over<L: BlockersListing + 'static>(
+    fn executor_over<L: BlockersListing + LabelHistory + 'static>(
         &self,
         listing: Arc<L>,
         evaluates: bool,
@@ -1078,6 +1080,106 @@ async fn a_failed_blockers_query_over_more_than_ten_issues_plans_none_of_them() 
     assert_eq!(world.line()["clean"], true);
 }
 
+/// A world at [`NOW`] over `count` trusted-labelled open issues an outsider labelled, none with a
+/// row, each one's label event outside the sweep's window, updated in the order of their numbers.
+async fn outside_the_window(count: u64) -> World {
+    let world = world().await;
+    for number in 1..=count {
+        seed_issue(
+            &world.tracker,
+            number,
+            &format!("2026-12-01T00:00:{number:02}Z"),
+        );
+        world.tracker.put_label_setter(
+            &IssueNumber(number),
+            LABEL,
+            SetBy::Known(LabelSetter {
+                login: Login("mallory".to_owned()),
+                bot: false,
+            }),
+        );
+        world.tracker.hide_label_setters(&IssueNumber(number), true);
+    }
+    world
+}
+
+#[tokio::test]
+async fn an_untrusted_issue_outside_the_window_plans_nothing_on_any_sweep() {
+    let world = outside_the_window(1).await;
+    let _executor = world.executor(true, &[], &[]);
+    for sweep in 1..=2 {
+        world.sweep().await;
+        world.assert_planned(&[], &[]).await;
+        let line = world.line();
+        assert_eq!(line["clean"], true, "sweep {sweep}");
+        assert_eq!(line["unread_setters"], 0, "sweep {sweep}");
+        assert_eq!(
+            world.tracker.setter_reads(),
+            vec![IssueNumber(1); sweep],
+            "one read of its own history a sweep"
+        );
+        until("the checkpoint", async || {
+            world.checkpoint().await.as_deref() == Some(NOW)
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_trusted_issue_outside_the_window_gets_its_pair() {
+    let world = outside_the_window(1).await;
+    world.tracker.put_label_setter(
+        &IssueNumber(1),
+        LABEL,
+        SetBy::Known(LabelSetter {
+            login: Login("maintainer".to_owned()),
+            bot: false,
+        }),
+    );
+    let _executor = world.executor(true, &[], &[]);
+    world.sweep().await;
+    world.assert_pair(1).await;
+}
+
+#[tokio::test]
+async fn eleven_unread_issues_make_ten_reads_and_the_oldest_is_counted() {
+    let world = outside_the_window(11).await;
+    let _executor = world.executor(true, &[], &[]);
+    world.sweep().await;
+    world.assert_planned(&[], &[]).await;
+    let read = world.tracker.setter_reads();
+    let latest: Vec<_> = (2..=11).rev().map(IssueNumber).collect();
+    assert_eq!(read, latest);
+    let line = world.line();
+    assert_eq!(line["unread_setters"], 1);
+    assert_eq!(line["clean"], true);
+}
+
+#[tokio::test]
+async fn a_failed_read_of_a_setter_leaves_it_unread_and_the_run_clean() {
+    let world = outside_the_window(1).await;
+    world.tracker.fail_next_call(FakeCall::ReadLabelSetters);
+    let _executor = world.executor(true, &[], &[]);
+    world.sweep().await;
+    world.assert_planned(&[], &[]).await;
+    let line = world.line();
+    assert_eq!(line["unread_setters"], 1);
+    assert_eq!(line["clean"], true);
+}
+
+#[tokio::test]
+async fn a_failed_query_over_more_than_ten_issues_with_no_row_reads_no_setter() {
+    let world = outside_the_window(11).await;
+    world.tracker.fail_blockers(true);
+    let _executor = world.executor(true, &[], &[]);
+    world.sweep().await;
+    world.assert_planned(&[], &[]).await;
+    assert_eq!(world.tracker.setter_reads(), []);
+    let line = world.line();
+    assert_eq!(line["clean"], false);
+    assert_eq!(line["unread_setters"], 11);
+}
+
 #[tokio::test]
 async fn after_a_failed_issue_listing_the_next_sweep_takes_the_updates_from_the_old_time() {
     let mut world = filled().await;
@@ -1254,7 +1356,15 @@ fn blockers_json(number: u64) -> Value {
     } else {
         json!([])
     };
-    json!({ "number": number, "blockedBy": { "nodes": blockers } })
+    json!({
+        "number": number,
+        "blockedBy": { "nodes": blockers },
+        "timelineItems": { "pageInfo": { "hasPreviousPage": false, "startCursor": null }, "nodes": [{
+            "__typename": "LabeledEvent",
+            "label": { "name": LABEL },
+            "actor": { "__typename": "User", "login": "maintainer" },
+        }] },
+    })
 }
 
 /// The same issue's row, as a `reconcile` stores it.

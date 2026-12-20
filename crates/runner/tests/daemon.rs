@@ -98,27 +98,9 @@ fn fast() -> Backoff {
     Backoff::new(Duration::from_millis(20), Duration::from_millis(100))
 }
 
-/// Held while a test opens a runner directory's store, in `claim` or in a daemon's start, and
-/// while it spawns the binary.
-///
-/// The daemon's start runs git, which the runner starts with fork and exec, and the tests spawn
-/// the binary. A child between fork and exec holds a copy of every descriptor of this process,
-/// the store locks of the other tests included. A test that closed its directory's lock in
-/// `claim` and takes it again in `start` would find it held by such a child; one claim, start or
-/// spawn at a time keeps the tests apart.
-static OPENING: Mutex<()> = Mutex::new(());
-
-/// Holds [`OPENING`].
-fn opening() -> std::sync::MutexGuard<'static, ()> {
-    OPENING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// A joined runner directory whose `runner.yaml` names the plane at `url` and enables no harness,
 /// so that no daemon of these tests runs a real CLI.
 fn runner_dir(url: &str) -> (TempDir, PathBuf) {
-    let _opening = opening();
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().canonicalize().unwrap().join("runner");
     std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -171,10 +153,7 @@ fn start(dir: &Path) -> (Daemon, Log) {
 /// [`start`] with `path` as the probes' `PATH`.
 fn start_on(dir: &Path, path: &str) -> (Daemon, Log) {
     let log = Log::default();
-    let daemon = {
-        let _opening = opening();
-        daemon::start_with(dir, fast(), environment(path), log.clone()).unwrap()
-    };
+    let daemon = daemon::start_with(dir, fast(), environment(path), log.clone()).unwrap();
     (daemon, log)
 }
 
@@ -189,7 +168,13 @@ async fn wait_for(daemon: &Daemon, what: &str, ready: impl FnMut(&Status) -> boo
 
 /// A started seeded plane, a runner directory naming it and a connected daemon there.
 async fn connected() -> (RunningFakePlane, TempDir, PathBuf, Daemon, Log) {
-    let plane = seeded().start().await.unwrap();
+    connected_to(seeded().start().await.unwrap()).await
+}
+
+/// `plane`, a runner directory naming it and a connected daemon there.
+async fn connected_to(
+    plane: RunningFakePlane,
+) -> (RunningFakePlane, TempDir, PathBuf, Daemon, Log) {
     let (tmp, dir) = runner_dir(plane.url());
     let (daemon, log) = start(&dir);
     tokio::time::timeout(BOUND, daemon.session().wait_connected())
@@ -251,17 +236,14 @@ impl Drop for Running {
 async fn the_binary_run_connects_to_the_plane_in_runner_yaml() {
     let plane = seeded().start().await.unwrap();
     let (_tmp, dir) = runner_dir(plane.url());
-    let mut child = {
-        let _opening = opening();
-        Command::new(BIN)
-            .arg("run")
-            .current_dir(&dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
+    let mut child = Command::new(BIN)
+        .arg("run")
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let stderr = child.stderr.take().unwrap();
     let _running = Running(Some(child));
     let expected = format!("mintswarm-runner: connected to {}", plane.url());
@@ -394,7 +376,10 @@ async fn the_binary_run_writes_a_warning_to_its_log_and_its_ready_line_whole() {
 
 #[tokio::test]
 async fn the_daemon_reconnects_after_the_plane_restarts_on_the_same_address() {
-    let (plane, _tmp, _dir, daemon, _log) = connected().await;
+    // A child another test is spawning may hold a copy of the stopped plane's listening socket.
+    // `start_at` binds the address all the same, if both planes are started with it.
+    let first = seeded().start_at(([127, 0, 0, 1], 0).into()).await.unwrap();
+    let (plane, _tmp, _dir, daemon, _log) = connected_to(first).await;
     let url = plane.url().to_owned();
     let addr = url.strip_prefix("http://").unwrap().parse().unwrap();
 
@@ -742,17 +727,14 @@ async fn the_binary_removes_the_socket_on_sigint_and_sigterm_and_exits_cleanly()
     for signal in [Signal::INT, Signal::TERM] {
         let (_tmp, dir) = runner_dir(plane.url());
         let socket = dir.join(runner_dir::TOOLS_SOCKET);
-        let mut child = {
-            let _opening = opening();
-            Command::new(BIN)
-                .arg("run")
-                .current_dir(&dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap()
-        };
+        let mut child = Command::new(BIN)
+            .arg("run")
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
         let stderr = child.stderr.take().unwrap();
         let mut running = Running(Some(child));
         let ready = format!("mintswarm-runner: running in {}", dir.display());
@@ -826,10 +808,7 @@ async fn a_directory_at_the_socket_path_stops_the_start_and_is_left_in_place() {
         .unwrap();
 
     let log = Log::default();
-    let error = {
-        let _opening = opening();
-        daemon::start_with(&dir, fast(), environment(NO_PATH), log.clone()).unwrap_err()
-    };
+    let error = daemon::start_with(&dir, fast(), environment(NO_PATH), log.clone()).unwrap_err();
     assert!(matches!(error, DaemonError::Socket(_)), "{error:?}");
     assert!(socket.is_dir());
     assert!(!log.text().contains("running in"), "{}", log.text());

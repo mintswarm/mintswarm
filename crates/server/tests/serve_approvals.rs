@@ -23,7 +23,7 @@ use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_config::{
     AWAITING_APPROVAL, AWAITING_MERGE, Action, ActionTable, ActionTrust, PLAN_APPROVED, People,
-    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
 };
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
@@ -122,9 +122,9 @@ fn admission_settings() -> AdmissionSettings {
     };
     AdmissionSettings {
         trust: Trust {
-            labels: Vec::new(),
+            labels: vec!["mintswarm".to_owned()],
             authors: vec![login(MAINTAINER)],
-            r#match: TrustMatch::Any,
+            ..Trust::default()
         },
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
@@ -172,7 +172,7 @@ fn seed_issue(fake: &FakeTracker, number: u64, value: &str) {
         title: format!("Issue {number}"),
         body: String::new(),
         state: "open".to_owned(),
-        labels: Vec::new(),
+        labels: vec!["mintswarm".to_owned()],
         issue_type: Some(IssueType::Implementation),
         type_name: None,
         author: login(MAINTAINER),

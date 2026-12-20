@@ -86,7 +86,7 @@ use super::checks::steers::{self, SteerFacts};
 use super::checks::{
     BRANCH_PREFIX, Reason, Reasons, Refusal, check_pull, check_runs, check_statuses, check_threads,
 };
-use super::landing_success::{self, Before, LandingCheck, OnWait};
+use super::landing_success::{self, Before, LandingCheck, OnWait, SuccessPost};
 use super::pipeline_pull::is_pipeline_pull;
 use super::threads::{Answered, Resolution, resolve_answered};
 use crate::mint::{MintError, MintSource, keeper_token_client};
@@ -633,15 +633,19 @@ where
         request.on_wait,
     )
     .await?;
-    let stays = if check == Some(LandingCheck::RestoreFailed) {
-        "; setting mintswarm/landing back failed, so it stays at success"
-    } else {
-        ""
+    let landing_check = match check {
+        Some(LandingCheck::RestoreFailed) => {
+            "; setting mintswarm/landing back failed, so it stays at success"
+        }
+        Some(LandingCheck::Left) => {
+            "; someone else changed mintswarm/landing meanwhile, so it was not set back"
+        }
+        _ => "",
     };
     let refused = |reason, detail: String| {
         Outcome::Refused(vec![Refusal {
             reason,
-            detail: detail + stays,
+            detail: detail + landing_check,
         }])
     };
     Ok(match squashed {
@@ -708,7 +712,8 @@ pub(super) enum Squashed {
 /// of each rate limit's wait it makes first. A read-back
 /// that fails sets nothing back, since the merge may have landed. Beside an `Ok` outcome comes
 /// what became of the check, `None` when `landing` is `None` or the post failed; on the two
-/// error exits a failed restore shows only in the `landing_check_restore_failed` log event.
+/// error exits a failed restore shows only in the `landing_check_restore_failed` log event, and
+/// a check left as someone else changed it only in `landing_check_left`.
 ///
 /// # Errors
 ///
@@ -735,11 +740,12 @@ where
 {
     let token = tokens.merge_token().await.map_err(LandError::Tracker)?;
     let mut check = None;
+    let post = SuccessPost::unique();
     if let Some(before) = landing {
         if before == Before::Success {
             check = Some(LandingCheck::Kept);
         } else {
-            if let Err(error) = landing_success::post_success(tracker, sha).await {
+            if let Err(error) = landing_success::post_success(tracker, sha, &post).await {
                 return Ok((
                     Squashed::LandingNotPosted {
                         for_good: T::refused_for_good(&error),
@@ -754,7 +760,7 @@ where
     let posted = check == Some(LandingCheck::Posted);
     let set_back = async |check: Option<LandingCheck>| match (posted, landing) {
         (true, Some(before)) => {
-            Some(landing_success::restore(tracker, pr, sha, before, on_wait).await)
+            Some(landing_success::restore(tracker, pr, sha, before, &post, on_wait).await)
         }
         _ => check,
     };

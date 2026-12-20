@@ -1,7 +1,6 @@
-//! The keeper's judged landing policy: `pipeline.landing.waived_floor_rules`,
-//! `pipeline.landing.waived_hard_triggers` and `pipeline.landing.protected_paths`, and the
-//! `approval.<knob>` knobs read back typed. The variants are built from yq's JSON for the
-//! repository config.
+//! The keeper's judged landing policy: `pipeline.landing.waived_hard_triggers` and
+//! `pipeline.landing.protected_paths`, and the `approval.<knob>` knobs read back typed. The
+//! variants are built from yq's JSON for the repository config.
 
 #![cfg(test)]
 
@@ -57,26 +56,12 @@ fn refused_at(config: Value, path: &str) {
     assert_eq!(error.path(), path, "{error}");
 }
 
-const KEYS: [&str; 3] = [
-    "waived_floor_rules",
-    "waived_hard_triggers",
-    "protected_paths",
-];
+const KEYS: [&str; 2] = ["waived_hard_triggers", "protected_paths"];
 
 #[test]
 fn the_snapshot_policy_is_read_typed() {
     let config = load(real()).unwrap_or_else(|error| panic!("{error}"));
     let landing = config.landing();
-    assert_eq!(
-        landing.waived_floor_rules,
-        [
-            "require-human-paths",
-            "require-human-components",
-            "undeclared-files",
-            "undeclared-new-files",
-            "protected",
-        ]
-    );
     assert_eq!(landing.waived_hard_triggers, ["credentials"]);
     assert!(
         landing
@@ -105,7 +90,6 @@ fn absent_or_null_keys_read_as_empty() {
             let config = load(config).unwrap_or_else(|error| panic!("{key}: {error}"));
             let landing = config.landing();
             let read = match key {
-                "waived_floor_rules" => &landing.waived_floor_rules,
                 "waived_hard_triggers" => &landing.waived_hard_triggers,
                 _ => &landing.protected_paths,
             };
@@ -133,10 +117,16 @@ fn a_non_list_a_blank_entry_and_a_duplicate_are_refused() {
 
 #[test]
 fn an_unknown_landing_key_is_refused() {
-    refused_at(
-        with_landing("protected", json!(["a"])),
-        "pipeline.landing.protected",
-    );
+    for (key, value) in [
+        ("protected", json!(["a"])),
+        ("require_human", json!({"paths": ["secrets/**"]})),
+        ("waived_floor_rules", json!(["size"])),
+    ] {
+        let path = format!("pipeline.landing.{key}");
+        let error = load(with_landing(key, value)).expect_err(key);
+        assert_eq!(error.to_string(), format!("{path}: unknown key"));
+        assert_eq!(error.path(), path);
+    }
 }
 
 #[test]

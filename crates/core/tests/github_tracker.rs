@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use mintswarm_core::intake::{KeeperFilers, TicketFiler, TicketFilers};
 use mintswarm_core::keeper::land::{MergeTokens, TrackerToken};
-use mintswarm_core::keeper::landing_success::{Before, LandingCheck, OnWait, RestoreWait, restore};
+use mintswarm_core::keeper::landing_success::{
+    Before, LandingCheck, OnWait, RESTORED_SUMMARY, RestoreWait, SuccessPost, post_success, restore,
+};
 use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
 use mintswarm_core::mint::MintError;
 use mintswarm_core::pins::github::GitHubPinHost;
@@ -34,10 +36,10 @@ use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, Host, RepoRead
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
-    CommentReads, Comments, Cursor, Dependency, Fields, IssueType, Issues, Links, Login,
-    MergeOutcome, Merged, Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers,
-    ReviewApprovals, ReviewRequests, ReviewThread, ReviewTimeline, ReviewTimelineEvent, Reviews,
-    Statuses, SubItem, ThreadWrites,
+    CommentReads, Comments, Cursor, Dependency, Fields, IssueType, Issues, LabelHistory,
+    LabelSetter, Links, Login, MergeOutcome, Merged, Merges, ParentIssue, Reactions, RepoRole,
+    RequestedReviewers, ReviewApprovals, ReviewRequests, ReviewThread, ReviewTimeline,
+    ReviewTimelineEvent, Reviews, SetBy, Statuses, SubItem, ThreadWrites,
 };
 use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
@@ -430,6 +432,38 @@ async fn reuses_the_learned_id_on_a_later_write() {
         requests[1].body.contains(r#""value":"L""#),
         "{}",
         requests[1].body
+    );
+}
+
+#[tokio::test]
+async fn who_set_an_issues_labels_is_read_with_the_issue_read_token() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        r#"{"data": {"repository": {"issue": {"timelineItems": {
+            "pageInfo": {"hasPreviousPage": false, "startCursor": null},
+            "nodes": [{
+                "__typename": "LabeledEvent",
+                "label": {"name": "mintswarm"},
+                "actor": {"__typename": "Bot", "login": "mintswarm-dev-bee"}
+            }]
+        }}}}}"#,
+    );
+    let (tracker, asked) = recording_tracker(&responder);
+    let setters = tracker
+        .read_label_setters(ISSUE, &["mintswarm".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(
+        setters.get("mintswarm"),
+        Some(&SetBy::Known(LabelSetter {
+            login: Login("mintswarm-dev-bee[bot]".to_owned()),
+            bot: true,
+        }))
+    );
+    assert_eq!(
+        asked.lock().unwrap().as_slice(),
+        [GitHubTracker::<FixedTokens>::issue_read_permissions()]
     );
 }
 
@@ -1141,13 +1175,16 @@ async fn lists_blockers_with_a_token_of_the_reads_client_alone() {
     let reply = r#"{"data":{"repository":{"issues":{
         "pageInfo":{"hasNextPage":false,"endCursor":null},
         "nodes":[{"number":7,"blockedBy":{"nodes":[
-            {"number":9,"state":"OPEN","repository":{"nameWithOwner":"acme/other"}}]}}]}}}}"#;
+            {"number":9,"state":"OPEN","repository":{"nameWithOwner":"acme/other"}}]},
+          "timelineItems":{"pageInfo":{"hasPreviousPage":false,"startCursor":null},"nodes":[
+            {"__typename":"LabeledEvent","label":{"name":"mintswarm"},
+             "actor":{"__typename":"User","login":"zmij"}}]}}]}}}}"#;
     responder.reply(200, reply);
     let (tracker, asked) = recording_tracker(&responder);
     let filter = IssueFilter::Label("mintswarm".into());
-    let blockers = tracker.list_issue_blockers(&filter).await.unwrap();
+    let open = tracker.list_issue_blockers(&filter).await.unwrap();
     assert_eq!(
-        blockers,
+        open.blockers,
         [(
             ISSUE,
             vec![Dependency {
@@ -1158,6 +1195,11 @@ async fn lists_blockers_with_a_token_of_the_reads_client_alone() {
         )]
         .into()
     );
+    let zmij = SetBy::Known(LabelSetter {
+        login: Login("zmij".into()),
+        bot: false,
+    });
+    assert_eq!(open.setters[&ISSUE].get("mintswarm"), Some(&zmij));
     assert_eq!(
         *asked.lock().expect("poisoned"),
         [GitHubReads::permissions()]
@@ -3034,6 +3076,7 @@ async fn a_restore_waits_when_its_second_try_meets_the_rate_limit() {
         &PR,
         &RevId(HEAD.to_owned()),
         Before::Absent,
+        &SuccessPost::unique(),
         OnWait(&on_wait),
     )
     .await;
@@ -3043,4 +3086,94 @@ async fn a_restore_waits_when_its_second_try_meets_the_rate_limit() {
     );
     assert_eq!(*told.lock().unwrap(), [(1, 2)]);
     assert_eq!(github.requests().len(), 4);
+}
+
+/// A look-up's reply listing a completed `mintswarm/landing` run.
+fn listed_landing(conclusion: &str, title: &str, summary: &str) -> String {
+    serde_json::json!({"total_count": 1, "check_runs": [{
+        "id": 31, "name": "mintswarm/landing", "status": "completed", "conclusion": conclusion,
+        "output": {"title": title, "summary": summary, "annotations_count": 0},
+    }]})
+    .to_string()
+}
+
+/// A look-up's reply listing the run as `post` left it.
+fn listed_post(post: &SuccessPost) -> String {
+    let content = post.content();
+    serde_json::json!({"total_count": 1, "check_runs": [{
+        "id": 31, "name": "mintswarm/landing", "status": "completed", "conclusion": "success",
+        "external_id": content.external_id,
+        "output": {"title": content.title, "summary": content.summary, "annotations_count": 0},
+    }]})
+    .to_string()
+}
+
+/// The methods of the requests `github` saw while a restore to `action_required` over `post`
+/// ran, and its result.
+async fn restore_on(github: &SharedResponder, post: &SuccessPost) -> (LandingCheck, Vec<String>) {
+    let landing = restore(
+        &shared_tracker(github),
+        &PR,
+        &RevId(HEAD.to_owned()),
+        Before::Absent,
+        post,
+        OnWait(&|_| {}),
+    )
+    .await;
+    let methods = github.requests().into_iter().map(|r| r.method).collect();
+    (landing, methods)
+}
+
+#[tokio::test]
+async fn a_restore_leaves_a_success_posted_while_its_update_was_limited() {
+    // Someone else's texts, and another attempt's success post, which differs by its id alone.
+    for theirs in [
+        listed_landing("success", "Landing: yes", "Judged."),
+        listed_post(&SuccessPost::unique()),
+    ] {
+        let github = SharedResponder::start().await;
+        let post = SuccessPost::unique();
+        github.reply(200, listed_post(&post));
+        script_limit(&github, "1");
+        github.reply(200, theirs);
+        let (landing, methods) = restore_on(&github, &post).await;
+        assert_eq!(landing, LandingCheck::Left);
+        // The one PATCH is the limited one.
+        assert_eq!(methods, ["GET", "PATCH", "GET"]);
+    }
+}
+
+#[tokio::test]
+async fn a_success_post_is_sent_over_another_attempts() {
+    let github = SharedResponder::start().await;
+    let post = SuccessPost::unique();
+    github.reply(200, listed_post(&SuccessPost::unique()));
+    github.reply(200, r#"{"id": 31}"#);
+    post_success(&shared_tracker(&github), &RevId(HEAD.to_owned()), &post)
+        .await
+        .unwrap();
+    let requests = github.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method, "PATCH");
+    let sent: Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(
+        sent["external_id"].as_str(),
+        post.content().external_id.as_deref()
+    );
+}
+
+#[tokio::test]
+async fn a_restore_that_finds_its_own_content_writes_nothing() {
+    let github = SharedResponder::start().await;
+    let title = "Action required";
+    github.reply(
+        200,
+        listed_landing("action_required", title, RESTORED_SUMMARY),
+    );
+    let (landing, methods) = restore_on(&github, &SuccessPost::unique()).await;
+    assert_eq!(
+        landing,
+        LandingCheck::Restored(CheckRunState::ActionRequired)
+    );
+    assert_eq!(methods, ["GET"]);
 }

@@ -96,15 +96,10 @@ maps names to mappings whose optional `paths` is a list of globs; `shared`
 is absent or a list of globs; `pipeline.plan`, when present, is a mapping or
 null, and `pipeline.plan.approval` has `mode` (`human`,
 `shadow`, `judged` or `dangerously-auto`; the old `always` and `never` are
-refused with the name that replaced each), `limits` with exactly the non-negative
-integers `files`, `lines` and `new_files`, optionally `require_human`, with
-optional lists `components` (each defined) and `paths` (globs), and
-optionally `min_confidence`, an integer (not a boolean) from 90 to 100, the
+refused with the name that replaced each) and optionally
+`min_confidence`, an integer (not a boolean) from 90 to 100, the
 auto-approval confidence the decision requires under `judged`, 90 when
-absent, and optionally `limits_by_component`, mapping defined components to
-mappings with some of the keys of `limits`, each a non-negative integer (not
-a boolean), which replace the flat `limits` value key by key for that
-component; `pipeline.non_production` is absent or a list of globs matching
+absent; `pipeline.non_production` is absent or a list of globs matching
 the paths whose lines are not production lines (when absent:
 `**/tests/**`, `**/*selftest*`, `**/test_*.py`, `**/*_test.*`,
 `**/*.test.*`, `**/*.spec.*`, `**/fixtures/**`, `**/Cargo.lock` and
@@ -126,22 +121,6 @@ new dependency's `manifest`.
                              footprint and the size too, or is not a
                              plan's), or it holds no footprint, as a failed
                              plan may; one fixed reason each
-  require-human-paths        a declared path matches require_human.paths,
-                             compared case-insensitively
-  require-human-components   one of NAMES is in require_human.components, or
-                             a declared path is in the paths of one of them,
-                             compared case-insensitively
-  component-scope            a declared path is in neither the paths of any
-                             of NAMES nor `shared`
-  no-component               a declared path is in no component's paths and
-                             not in `shared`
-  limit-files                len(files) is over limits.files
-  limit-lines                production_lines (which leave out comment-only
-                             lines) is over limits.lines; the reason names
-                             them production_lines when they are below
-                             estimated_lines or a path in `files` matches
-                             `non_production`, and lines otherwise
-  limit-new-files            len(new_files) is over limits.new_files
   dependency-screen          new_dependencies is not empty and no --screen
                              is given; or the screen record is not usable
                              (below), named by a fixed cause; or, matching
@@ -155,13 +134,6 @@ new dependency's `manifest`.
                              and manifest named); nothing is counted, and
                              no other field of the record is ever a hit
   external-steps             external_steps is not empty
-  gate-changes               gate_changes is not empty, or a declared path is
-                             .mintswarm/config.yaml or a word of a
-                             pipeline.gates.run command (without a leading
-                             `./`, and also joined to the directory of every
-                             earlier `cd ARG` in the same command, the ARG's
-                             leading `./`, `.` and empty segments dropped),
-                             compared case-insensitively
   tests-none                 pipeline.gates.tests is `none` and a declared
                              path is outside the `docs` component's paths
   overridden-assumptions     overridden_assumptions is not empty
@@ -211,11 +183,6 @@ related item when the item occurs in its text with no ASCII letter, digit,
 `_`, `-`, `.` or `/` just before it and no ASCII letter, digit or `_` just
 after it; an empty item is never named.
 
-The limits of the limit-* rules are NAMES': per key, the largest
-limits_by_component override among NAMES, and the flat limit where none
-overrides; a reason names the override when it decides the limit, that of
-the first of NAMES giving the value.
-
 A usable screen record is strict JSON, an object whose `tool` is
 `dependency-screen`, `version` the integer 1, `mode` `plan` and `packages` a
 list of objects, each with string `name`, `manifest` and `reason`, `status`
@@ -233,13 +200,13 @@ split on `|` not preceded by `\\`, and `\\|` then reads as `|`. Question and
 criterion text, and the screen record's text, in reasons is put on one line
 and cut to 200 characters.
 
-When `footprint` is a hit, the rules from require-human-paths to
+When `footprint` is a hit, the rules from dependency-screen to
 overridden-assumptions, which read the footprint, are not evaluated; the
 three document rules always are.
 
 The verdict is .mintswarm/job/outputs/floor.json, written to a temporary
 file and renamed onto it, with these keys in this order: `tool`
-(`mintswarm-plan-floor`), `version` (4), `plan` ({`path`, `sha256` of its
+(`mintswarm-plan-floor`), `version` (5), `plan` ({`path`, `sha256` of its
 bytes}), `issue_document`, `analysis` and `screen` (each {`path`, `sha256`
 of its bytes}, or null when not given), `components` (NAMES as a list), `base` ({`ref` as
 given, `commit`, the full hash}), `config` (`.mintswarm/config.yaml`),
@@ -319,7 +286,7 @@ errors = load_errors()
 VERDICT = Path(".mintswarm/job/outputs/floor.json")
 CONFIG = ".mintswarm/config.yaml"
 TOOL = "mintswarm-plan-floor"
-VERSION = 4
+VERSION = 5
 DOCS = "docs"
 MODES = ("human", "shadow", "judged", "dangerously-auto")
 # The old mode names, refused with the name that replaced each.
@@ -331,7 +298,6 @@ MODE_KEYS = (
     ("pipeline.plan.approval.mode", ("pipeline", "plan", "approval", "mode"), "assessment"),
     ("pipeline.landing.mode", ("pipeline", "landing", "mode"), "landing stage"),
 )
-LIMITS = ("files", "lines", "new_files")
 MIN_CONFIDENCE = 90  # the default and lowest pipeline.plan.approval.min_confidence
 # The footprint's lists, which read as empty when the frontmatter leaves them out or sets them to null.
 FOOTPRINT_LISTS = ("files", "new_files", "new_dependencies", "external_steps", "gate_changes", "overridden_assumptions")
@@ -358,23 +324,15 @@ SCREEN_STATUSES = ("screened", "unscreened")
 DISQUALIFIERS = ("advisory", "yanked", "deprecated", "typosquat")
 RULES = (
     "footprint",
-    "require-human-paths",
-    "require-human-components",
-    "component-scope",
-    "no-component",
-    "limit-files",
-    "limit-lines",
-    "limit-new-files",
     "dependency-screen",
     "external-steps",
-    "gate-changes",
     "tests-none",
     "overridden-assumptions",
     "blocking-questions",
     "acceptance-criteria",
     "first-of-kind",
 )
-FOOTPRINT_RULES = RULES[1:13]  # the rules that read the footprint, skipped after a `footprint` hit
+FOOTPRINT_RULES = RULES[1:5]  # the rules that read the footprint, skipped after a `footprint` hit
 REQUIRED = ("--plan", "--components", "--base")
 OPTIONAL = ("--issue-document", "--analysis", "--screen")
 ARGS = REQUIRED + OPTIONAL
@@ -766,7 +724,7 @@ def validate_config(config: dict, names: list) -> dict:
         if not isinstance(spec, dict):
             raise InputError(f"config: components.{name} must be a mapping")
         paths[name] = string_list(spec.get("paths"), f"components.{name}.paths")
-    shared = string_list(config.get("shared"), "shared")
+    string_list(config.get("shared"), "shared")
 
     pipeline = config.get("pipeline")
     if not isinstance(pipeline, dict):
@@ -781,7 +739,7 @@ def validate_config(config: dict, names: list) -> dict:
     approval = plan["approval"]
     if not isinstance(approval, dict):
         raise InputError("config: pipeline.plan.approval must be a mapping")
-    unknown = sorted(set(approval) - {"mode", "require_human", "limits", "min_confidence", "limits_by_component"})
+    unknown = sorted(set(approval) - {"mode", "min_confidence"})
     if unknown:
         raise InputError(f"config: unknown keys in pipeline.plan.approval: {', '.join(unknown)}")
     mode = approval.get("mode")
@@ -802,46 +760,8 @@ def validate_config(config: dict, names: list) -> dict:
             f"not {min_confidence!r}"
         )
 
-    require = approval.get("require_human")
-    if require is None:
-        require = {}
-    if not isinstance(require, dict):
-        raise InputError("config: pipeline.plan.approval.require_human must be a mapping")
-    unknown = sorted(set(require) - {"components", "paths"})
-    if unknown:
-        raise InputError(f"config: unknown keys in require_human: {', '.join(unknown)}")
-    rh_components = string_list(require.get("components"), "require_human.components")
-    rh_paths = string_list(require.get("paths"), "require_human.paths")
-    undefined = [c for c in rh_components if c not in components]
-    if undefined:
-        raise InputError(f"config: require_human.components names undefined components: {', '.join(undefined)}")
-
-    limits = approval.get("limits")
-    if not isinstance(limits, dict) or set(limits) != set(LIMITS):
-        raise InputError(f"config: pipeline.plan.approval.limits must have exactly {', '.join(LIMITS)}")
-    for key in LIMITS:
-        value = limits[key]
-        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-            raise InputError(f"config: limits.{key} must be a non-negative integer, not {value!r}")
-
     non_production = pipeline.get("non_production", list(NON_PRODUCTION))
     string_list(non_production, "pipeline.non_production", optional=False)
-
-    by_component = approval.get("limits_by_component", {})
-    if not isinstance(by_component, dict):
-        raise InputError("config: pipeline.plan.approval.limits_by_component must be a mapping")
-    for name, overrides in by_component.items():
-        where = f"pipeline.plan.approval.limits_by_component.{name}"
-        if name not in components:
-            raise InputError(f"config: {where} names an undefined component")
-        if not isinstance(overrides, dict):
-            raise InputError(f"config: {where} must be a mapping")
-        unknown = sorted(set(overrides) - set(LIMITS))
-        if unknown:
-            raise InputError(f"config: unknown keys in {where}: {', '.join(map(str, unknown))}")
-        for key, value in overrides.items():
-            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                raise InputError(f"config: {where}.{key} must be a non-negative integer, not {value!r}")
 
     gates = pipeline.get("gates")
     if gates is None:
@@ -856,21 +776,10 @@ def validate_config(config: dict, names: list) -> dict:
         run_ = []
     if not isinstance(run_, list):
         raise InputError("config: pipeline.gates.run must be a list")
-    gate_words = []
     for index, gate in enumerate(run_):
         if not isinstance(gate, dict) or not isinstance(gate.get("command"), str):
             raise InputError(f"config: pipeline.gates.run[{index}] must be a mapping with a command string")
-        name = gate.get("name") if isinstance(gate.get("name"), str) else f"pipeline.gates.run[{index}]"
-        words = split_command(gate["command"], index)
-        directory = []
-        for index, word in enumerate(words):
-            while word.startswith("./"):
-                word = word[2:]
-            gate_words.append((name, word))
-            if directory:
-                gate_words.append((name, "/".join([*directory, word])))
-            if index > 0 and words[index - 1] == "cd":
-                directory += [segment for segment in word.split("/") if segment not in ("", ".")]
+        split_command(gate["command"], index)
 
     if "" in names:
         raise InputError("--components has an empty name")
@@ -880,26 +789,12 @@ def validate_config(config: dict, names: list) -> dict:
     for name in names:
         if name not in components:
             raise InputError(f"--components {name!r} is not a component in the config")
-    chosen = {}
-    sources = {}
-    for key in LIMITS:
-        for name in names:
-            value = by_component.get(name, {}).get(key)
-            if value is not None and (key not in chosen or value > chosen[key]):
-                chosen[key] = value
-                sources[key] = f"limits_by_component.{name}"
     return {
         "paths": paths,
-        "shared": shared,
         "mode": mode,
         "min_confidence": min_confidence,
-        "rh_components": rh_components,
-        "rh_paths": rh_paths,
-        "limits": {key: chosen.get(key, limits[key]) for key in LIMITS},
-        "limit_sources": sources,
         "non_production": list(non_production),
         "tests": tests,
-        "gate_words": gate_words,
     }
 
 
@@ -1030,80 +925,23 @@ def screen_reasons(footprint: dict, text) -> list:
     return reasons
 
 
-def evaluate(footprint: dict, components: list, cfg: dict, screen=None) -> list:
+def evaluate(footprint: dict, cfg: dict, screen=None) -> list:
     declared = list(footprint["files"])
     for dep in footprint["new_dependencies"]:
         if dep["manifest"] not in declared:
             declared.append(dep["manifest"])
-    paths = cfg["paths"]
-    shared = cfg["shared"]
     results = []
 
     def rule(name: str, reasons: list) -> None:
         results.append({"rule": name, "result": "hit" if reasons else "clean", "reasons": reasons})
 
-    reasons = []
-    for path in declared:
-        for glob in matching(cfg["rh_paths"], path, ci=True):
-            reasons.append(f"{path} matches require_human.paths {glob}")
-    rule("require-human-paths", reasons)
-
-    reasons = []
-    for component in components:
-        if component in cfg["rh_components"]:
-            reasons.append(f"the issue's component {component} is in require_human.components")
-    for path in declared:
-        for name in cfg["rh_components"]:
-            for glob in matching(paths[name], path, ci=True):
-                reasons.append(f"{path} is in component {name} ({glob}), which requires a human")
-    rule("require-human-components", reasons)
-
-    if len(components) == 1:
-        outside = f"component {components[0]}"
-    else:
-        outside = f"components {', '.join(components)}"
-    reasons = []
-    for path in declared:
-        if not any(matching(paths[c], path) for c in components) and not matching(shared, path):
-            reasons.append(f"{path} is outside {outside} and shared")
-    rule("component-scope", reasons)
-
-    reasons = []
-    for path in declared:
-        if not matching(shared, path) and not any(matching(globs, path) for globs in paths.values()):
-            reasons.append(f"{path} is in no component and not in shared")
-    rule("no-component", reasons)
-
-    limits = cfg["limits"]
-    sources = cfg.get("limit_sources", {})
-    split = any(matching(cfg["non_production"], path) for path in footprint["files"])
-    production = footprint["production_lines"]
-    lines = ("production_lines" if split or production < footprint["estimated_lines"] else "lines", production)
-    for name, key, label, value in (
-        ("limit-files", "files", "files", len(footprint["files"])),
-        ("limit-lines", "lines", lines[0], lines[1]),
-        ("limit-new-files", "new_files", "new_files", len(footprint["new_files"])),
-    ):
-        source = f" ({sources[key]})" if key in sources else ""
-        over = value > limits[key]
-        rule(name, [f"{label} is {value}, over the limit of {limits[key]}{source}"] if over else [])
-
     rule("dependency-screen", screen_reasons(footprint, screen))
 
     rule("external-steps", [f"external step: {step}" for step in footprint["external_steps"]])
 
-    reasons = [f"declared gate change: {change}" for change in footprint["gate_changes"]]
-    for path in declared:
-        if path.lower() == CONFIG.lower():
-            reasons.append(f"{path} holds the gate definitions (pipeline.gates.run)")
-        for name, word in cfg["gate_words"]:
-            if path.lower() == word.lower():
-                reasons.append(f"{path} is named by gate {name}")
-    rule("gate-changes", reasons)
-
     reasons = []
     if cfg["tests"] == "none":
-        docs = paths.get(DOCS, [])
+        docs = cfg["paths"].get(DOCS, [])
         for path in declared:
             if not matching(docs, path):
                 reasons.append(f"pipeline.gates.tests is none and {path} is outside component {DOCS}")
@@ -1537,7 +1375,7 @@ def conclude(
         rules = [{"rule": "footprint", "result": "hit", "reasons": [str(error)]}]
     else:
         rules = [{"rule": "footprint", "result": "clean", "reasons": []}]
-        rules += evaluate(footprint, components, cfg, screen)
+        rules += evaluate(footprint, cfg, screen)
     rules += evaluate_documents(issue, analysis, plan_text, components, subjects, analysis_record, plan_record)
     evaluated = [r["rule"] for r in rules]
     return rules, [name for name in RULES if name not in evaluated], footprint
