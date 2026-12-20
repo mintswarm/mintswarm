@@ -32,7 +32,8 @@
 //! - **Records of interactions.** Every interaction job but a `capacity` one has a permanent
 //!   record in `mintswarm.interactions`, written with the job by the one insert, and an outcome in
 //!   `mintswarm.interaction_outcomes`, written by the one deletion (`interactions.rs`), so a record
-//!   has an outcome exactly when its job is gone.
+//!   has an outcome exactly when its job is gone. Both writes plan the issue's one assignment job
+//!   (`assignees.rs`) in the same transaction when the interaction assigns someone.
 //! - **Presence without the lock.** The runner presence writes and reads (`presence.rs`) are
 //!   single statements on registered runners' rows that take no lock, since presence is not
 //!   queue state. They stamp
@@ -53,6 +54,7 @@
 //!
 //! [`JobQueue`]: mintswarm_proto::job::queue::JobQueue
 
+mod assignees;
 mod interactions;
 mod locked;
 mod postgres;
@@ -86,6 +88,7 @@ use mintswarm_proto::job::v1::{InteractionKind, JobKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 
+pub(crate) use assignees::{Asked, SYNC_ASSIGNMENT, action, idle_payload};
 pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure, pg as tx_error};
 pub use locked::{LockReport, LockWait};
 pub use postgres::{JobRefusal, PgJobQueue, PgJobQueueError};

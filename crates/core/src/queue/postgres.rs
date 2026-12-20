@@ -944,36 +944,15 @@ impl PgJobQueue {
             return Err(PgJobQueueError::NoCoalesceKey(job.kind));
         };
         check_record(job.kind, record.as_ref())?;
-        let payload = json_text(&job.payload);
-        let Some(row) = tx.query_opt(sql::COALESCE_FIND, &[&key]).await? else {
-            let ids = insert_in(tx, vec![RecordedJob { job, record }.into()], Vec::new()).await?;
-            let id = ids
-                .into_iter()
-                .next()
-                .ok_or_else(|| PgJobQueueError::OutOfRange("an insert gave no id".to_owned()))?;
-            return Ok(Coalesced::Inserted(id));
-        };
-        let held_key: i64 = get(&row, 0)?;
-        let held = rows::kind(&get::<String>(&row, 1)?)?;
-        if held != job.kind {
-            return Err(PgJobQueueError::CoalesceKind { key, held });
+        if let Some(merged) = merge_held_in(tx, &key, &job).await? {
+            return Ok(merged);
         }
-        let id = job_id(held_key);
-        let status = rows::status(&get::<String>(&row, 2)?)?;
-        let refused: bool = get(&row, 3)?;
-        if status == JobStatus::Cancelled || refused {
-            return Ok(Coalesced::Unchanged(id));
-        }
-        tx.execute(
-            sql::COALESCE_MERGE,
-            &[&held_key, &payload, &seconds(job.delay)],
-        )
-        .await?;
-        Ok(if status == JobStatus::Leased {
-            Coalesced::Rerun(id)
-        } else {
-            Coalesced::Merged(id)
-        })
+        let ids = insert_in(tx, vec![RecordedJob { job, record }.into()], Vec::new()).await?;
+        let id = ids
+            .into_iter()
+            .next()
+            .ok_or_else(|| PgJobQueueError::OutOfRange("an insert gave no id".to_owned()))?;
+        Ok(Coalesced::Inserted(id))
     }
 
     /// [`JobQueue::coalesce`], except that a held job it merges into, waiting or leased, also
@@ -1484,6 +1463,79 @@ pub(super) fn uncharged(jobs: Vec<impl Into<RecordedJob>>) -> Vec<ChargedJob> {
     jobs.into_iter().map(|job| job.into().into()).collect()
 }
 
+/// Merges `job` into the job that holds its coalesce key `key`, as [`JobQueue::coalesce`] does, in
+/// the open transaction; `None`, with nothing written, when no job holds it.
+pub(super) async fn merge_held_in(
+    tx: &LockedTx,
+    key: &str,
+    job: &NewJob,
+) -> Result<Option<Coalesced>, PgJobQueueError> {
+    let Some(row) = tx.query_opt(sql::COALESCE_FIND, &[&key]).await? else {
+        return Ok(None);
+    };
+    let held_key: i64 = get(&row, 0)?;
+    let held = rows::kind(&get::<String>(&row, 1)?)?;
+    if held != job.kind {
+        let key = key.to_owned();
+        return Err(PgJobQueueError::CoalesceKind { key, held });
+    }
+    let id = job_id(held_key);
+    let status = rows::status(&get::<String>(&row, 2)?)?;
+    let refused: bool = get(&row, 3)?;
+    if status == JobStatus::Cancelled || refused {
+        return Ok(Some(Coalesced::Unchanged(id)));
+    }
+    tx.execute(
+        sql::COALESCE_MERGE,
+        &[&held_key, &json_text(&job.payload), &seconds(job.delay)],
+    )
+    .await?;
+    Ok(Some(if status == JobStatus::Leased {
+        Coalesced::Rerun(id)
+    } else {
+        Coalesced::Merged(id)
+    }))
+}
+
+/// Inserts the row of `job` alone, with its starting `attempts`, in the open transaction and gives
+/// its key. An interaction's record is its caller's to write.
+pub(super) async fn insert_job_in(
+    tx: &LockedTx,
+    job: &NewJob,
+    attempts: u32,
+) -> Result<i64, PgJobQueueError> {
+    let attempts = i32::try_from(attempts)
+        .map_err(|_| PgJobQueueError::OutOfRange(format!("attempts {attempts}")))?;
+    let (work_item, project, issue) = scope_columns(tx, job).await?;
+    let requirements = json_text(&job.requirements);
+    let payload = json_text(&job.payload);
+    let row = tx
+        .query_one(
+            sql::INSERT_JOB,
+            &[
+                &work_item,
+                &project,
+                &issue,
+                &rows::kind_name(job.kind)?,
+                &rows::executor_name(job.executor)?,
+                &requirements,
+                &payload,
+                &job.priority,
+                &seconds(job.delay),
+                &job.coalesce_key,
+                &attempts,
+            ],
+        )
+        .await
+        .map_err(|error| match (error.refusal(), &job.coalesce_key) {
+            (Some((&SqlState::UNIQUE_VIOLATION, _)), Some(key)) => {
+                PgJobQueueError::DuplicateCoalesceKey(key.clone())
+            }
+            _ => error.into(),
+        })?;
+    get(&row, 0)
+}
+
 /// Inserts `jobs`, each with its starting attempts and an interaction's record, and `edges` in
 /// the open transaction and gives the new jobs' ids. A missing or an unexpected record is refused
 /// before the first write.
@@ -1506,36 +1558,7 @@ pub(super) async fn insert_in(
     let mut keys = Vec::with_capacity(jobs.len());
     for ChargedJob { job, attempts } in &jobs {
         let RecordedJob { job, record } = job;
-        let attempts = i32::try_from(*attempts)
-            .map_err(|_| PgJobQueueError::OutOfRange(format!("attempts {attempts}")))?;
-        let (work_item, project, issue) = scope_columns(tx, job).await?;
-        let requirements = json_text(&job.requirements);
-        let payload = json_text(&job.payload);
-        let row = tx
-            .query_one(
-                sql::INSERT_JOB,
-                &[
-                    &work_item,
-                    &project,
-                    &issue,
-                    &rows::kind_name(job.kind)?,
-                    &rows::executor_name(job.executor)?,
-                    &requirements,
-                    &payload,
-                    &job.priority,
-                    &seconds(job.delay),
-                    &job.coalesce_key,
-                    &attempts,
-                ],
-            )
-            .await
-            .map_err(|error| match (error.refusal(), &job.coalesce_key) {
-                (Some((&SqlState::UNIQUE_VIOLATION, _)), Some(key)) => {
-                    PgJobQueueError::DuplicateCoalesceKey(key.clone())
-                }
-                _ => error.into(),
-            })?;
-        let key: i64 = get(&row, 0)?;
+        let key = insert_job_in(tx, job, *attempts).await?;
         if let Some(record) = record {
             records.write(tx, key, job.kind, &job.scope, record).await?;
         }
