@@ -18,14 +18,19 @@
 //!    that revision is not known: `below_threshold`;
 //! 2. a safety verdict is `unsafe`: `unsafe`, so the work goes back to its maker before its low
 //!    confidence or its hard trigger sends it to a person;
-//! 3. a hard trigger is listed that the policy does not waive: `below_threshold`;
-//! 4. the confidence is below the threshold, or there is no threshold: `below_threshold`;
-//! 5. the subjects that need a safe verdict are not known, or one of them, or a listed waived
+//! 3. the band is `blocked`, so the work is broken or cannot be judged: `below_threshold`,
+//!    whatever the threshold;
+//! 4. a hard trigger is listed that the policy does not waive: `below_threshold`;
+//! 5. the confidence is below the threshold, or there is no threshold: `below_threshold`;
+//! 6. the subjects that need a safe verdict are not known, or one of them, or a listed waived
 //!    trigger, is not covered: `below_threshold`;
-//! 6. otherwise: `above_threshold`.
+//! 7. otherwise: `above_threshold`.
 //!
-//! A verdict is unusable when its confidence is over 100 or outside its band's range in [`BANDS`],
-//! or when [`SafetyVerdict::problem`] refuses one of its safety verdicts. A subject is covered when
+//! A verdict is unusable when its envelope breaks a rule that the approval paths check too and
+//! that needs no trigger list: the confidence is over 100 or outside its band's range, the reason
+//! is blank, a hard trigger is repeated, there are more than ten doubts or one lacks a text, or
+//! the band is `likely-safe` without a doubt or `safe` with one. It is unusable too when
+//! [`SafetyVerdict::problem`] refuses one of its safety verdicts. A subject is covered when
 //! a safe verdict names it and no unsafe one does. Every absent input fails closed: only a complete
 //! [`Judged`], or the mode `dangerously-auto`, gives `above_threshold`.
 //!
@@ -33,10 +38,10 @@
 //! `failed`, not with an outcome. No job calls the rule yet; the one that will is planned with
 //! [#1249](https://github.com/mintswarm/mintswarm/issues/1249).
 
-use mintswarm_domain::records::Mode;
+use mintswarm_domain::records::{Band, Mode};
 use mintswarm_domain::{AssessmentEnvelope, SafetyResult, SafetyVerdict, VerdictData};
 
-use crate::plan_decision::envelope::BANDS;
+use crate::plan_decision::envelope::envelope_usable;
 
 /// An outcome of `check_verdict`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -105,6 +110,7 @@ fn judged_outcome(judged: &Judged<'_>) -> VerdictOutcome {
     }
     let AssessmentEnvelope {
         confidence,
+        band,
         hard_triggers,
         ..
     } = &verdict.envelope;
@@ -120,21 +126,16 @@ fn judged_outcome(judged: &Judged<'_>) -> VerdictOutcome {
             .chain(hard_triggers)
             .all(|subject| covered(subject, safety))
     });
-    if waived && confident && all_covered {
+    if *band != Band::Blocked && waived && confident && all_covered {
         VerdictOutcome::AboveThreshold
     } else {
         VerdictOutcome::BelowThreshold
     }
 }
 
-/// Whether the confidence is at most 100 and within its band's range, and every safety verdict is
-/// usable.
+/// Whether the envelope keeps its rules and every safety verdict is usable.
 fn usable(verdict: &VerdictData) -> bool {
-    let envelope = &verdict.envelope;
-    let in_band = BANDS.iter().any(|(_, band, _, low, high)| {
-        *band == envelope.band && (*low..=*high).contains(&envelope.confidence)
-    });
-    in_band
+    envelope_usable(&verdict.envelope)
         && verdict
             .safety_verdicts
             .iter()

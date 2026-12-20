@@ -1,10 +1,12 @@
 //! `rules::check_verdict`: the outcome names against the built-in catalogue, the mode table, one
 //! case per line of the `judged` order, the precedence of an unsafe entry, every input that fails
 //! closed when it is absent, a document `read_data` refuses, and a sweep over combinations of the
-//! inputs, which finds `above_threshold` and `unsafe` only where every condition for them holds.
+//! inputs, the threshold 0 among them, which finds `above_threshold` and `unsafe` only where every
+//! condition for them holds. The band `blocked` never approves, and an envelope that breaks a rule
+//! the approval paths check without a trigger list is unusable.
 
 use mintswarm_domain::pipeline::builtins::signature;
-use mintswarm_domain::records::{Band, Mode};
+use mintswarm_domain::records::{Band, Doubt, Mode};
 use mintswarm_domain::{
     ArtefactKind, AssessmentEnvelope, DataFrontmatter, SafetyResult, SafetyVerdict, VerdictData,
     read_data,
@@ -32,7 +34,15 @@ fn entry(result: SafetyResult, subjects: &[&str]) -> SafetyVerdict {
     }
 }
 
-/// A verdict on [`HEAD`].
+fn doubt(statement: &str) -> Doubt {
+    Doubt {
+        statement: statement.to_owned(),
+        consequence: "A guard is lost.".to_owned(),
+        resolution: "Read the guard.".to_owned(),
+    }
+}
+
+/// A verdict on [`HEAD`], with one doubt when its band is `likely-safe`, which needs one.
 fn verdict(
     band: Band,
     confidence: u32,
@@ -45,7 +55,10 @@ fn verdict(
             band,
             hard_triggers: owned(triggers),
             reason: "The guards hold.".to_owned(),
-            doubts: Vec::new(),
+            doubts: (band == Band::LikelySafe)
+                .then(|| doubt("The guard may move."))
+                .into_iter()
+                .collect(),
         },
         revision: HEAD.to_owned(),
         safety_verdicts,
@@ -149,6 +162,77 @@ fn a_missing_or_unusable_verdict_is_below_the_threshold() {
     ] {
         assert_eq!(judged(&verdict), BelowThreshold, "{name}");
     }
+}
+
+/// One break of an envelope rule, applied to a verdict that approves.
+type Break = (&'static str, fn(&mut AssessmentEnvelope));
+
+#[test]
+fn an_envelope_the_approval_paths_refuse_is_below_the_threshold() {
+    let breaks: [Break; 9] = [
+        ("no reason", |envelope| envelope.reason.clear()),
+        ("a blank reason", |envelope| {
+            envelope.reason = " \u{200b}".to_owned();
+        }),
+        ("a repeated trigger", |envelope| {
+            envelope.hard_triggers.push(WAIVED.to_owned());
+        }),
+        ("likely-safe without a doubt", |envelope| {
+            envelope.doubts.clear();
+        }),
+        ("safe with a doubt", |envelope| {
+            envelope.band = Band::Safe;
+            envelope.confidence = 100;
+        }),
+        ("more than ten doubts", |envelope| {
+            envelope.doubts = vec![doubt("One of many."); 11];
+        }),
+        ("a doubt without a statement", |envelope| {
+            envelope.doubts[0].statement.clear();
+        }),
+        ("a doubt without a consequence", |envelope| {
+            envelope.doubts[0].consequence.clear();
+        }),
+        ("a doubt without a resolution", |envelope| {
+            envelope.doubts[0].resolution.clear();
+        }),
+    ];
+    for (name, change) in breaks {
+        let mut verdict = approving();
+        assert_eq!(judged(&verdict), AboveThreshold);
+        change(&mut verdict.envelope);
+        assert_eq!(judged(&verdict), BelowThreshold, "{name}");
+        verdict.safety_verdicts = vec![entry(SafetyResult::Unsafe, &[PATH])];
+        assert_eq!(
+            judged(&verdict),
+            BelowThreshold,
+            "{name}, with an unsafe entry"
+        );
+    }
+    let mut ten = approving();
+    ten.envelope.doubts = vec![doubt("One of many."); 10];
+    assert_eq!(judged(&ten), AboveThreshold, "ten doubts are usable");
+}
+
+#[test]
+fn the_band_blocked_never_approves() {
+    let at_zero = |verdict: &VerdictData| judged_with(verdict, |judged| judged.threshold = Some(0));
+    let safe = || vec![entry(SafetyResult::Safe, &[PATH, WAIVED])];
+    for triggers in [&[][..], &[WAIVED]] {
+        let blocked = verdict(Band::Blocked, 0, triggers, safe());
+        assert_eq!(at_zero(&blocked), BelowThreshold, "{triggers:?}");
+    }
+    assert_eq!(
+        at_zero(&verdict(Band::Uncertain, 1, &[], safe())),
+        AboveThreshold,
+        "a threshold of 0 approves any other band"
+    );
+    let unsafe_ = vec![entry(SafetyResult::Unsafe, &[PATH])];
+    assert_eq!(
+        at_zero(&verdict(Band::Blocked, 0, &[], unsafe_)),
+        Unsafe,
+        "an unsafe entry wins over the band"
+    );
 }
 
 #[test]
@@ -323,7 +407,7 @@ fn a_sweep_finds_no_other_way_to_approve_or_return() {
         (Band::LikelySafe, 79, false),
         (Band::Safe, 101, false),
     ];
-    let thresholds = [None, Some(80), Some(101)];
+    let thresholds = [None, Some(0), Some(80), Some(101)];
     let revisions = [(None, false), (Some("other"), false), (Some(HEAD), true)];
     let triggers: [&[&str]; 3] = [&[], &[WAIVED], &["credentials"]];
     let waivers: [&[&str]; 2] = [&[], &[WAIVED]];
@@ -381,6 +465,7 @@ fn a_sweep_finds_no_other_way_to_approve_or_return() {
                                         let read = present && in_band && same;
                                         let approves = read
                                             && !bad
+                                            && band != Band::Blocked
                                             && threshold.is_some_and(|t| confidence >= t)
                                             && listed
                                                 .iter()

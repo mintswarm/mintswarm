@@ -495,17 +495,25 @@ In `judged` mode the first line that holds decides:
 | --- | --- | --- |
 | 1 | The verdict is missing or unusable, or is on another revision, or the revision being decided is not known | `below_threshold` |
 | 2 | Any safety verdict is `unsafe` | `unsafe` |
-| 3 | A hard trigger is listed that the policy does not waive | `below_threshold` |
-| 4 | The confidence is below the threshold, or there is no threshold | `below_threshold` |
-| 5 | The subjects that need a safe verdict are not known, or one of them, or a listed waived trigger, has no safe verdict | `below_threshold` |
-| 6 | None of the above | `above_threshold` |
+| 3 | The band is `blocked`, whatever the threshold | `below_threshold` |
+| 4 | A hard trigger is listed that the policy does not waive | `below_threshold` |
+| 5 | The confidence is below the threshold, or there is no threshold | `below_threshold` |
+| 6 | The subjects that need a safe verdict are not known, or one of them, or a listed waived trigger, has no safe verdict | `below_threshold` |
+| 7 | None of the above | `above_threshold` |
 
 An unsafe verdict therefore goes back to the maker even beside a low confidence or an unwaived hard trigger. The revised work is judged again, and they count then.
 
 **A missing verdict never approves.** There are two cases:
 
 - **The assessment fails.** It has spent its retries, or is refused, and gives no verdict. The call ends with the status `failed`, not with an outcome, and its own job does not run ([How a plan meets the queue](pipeline-engine.md#how-a-plan-meets-the-queue)). The pipeline pack catches `failed` nowhere on this path, so it goes to the engine's escalation (planned, [#1247](https://github.com/mintswarm/mintswarm/issues/1247)).
-- **The call's own job runs without a usable verdict.** The rule gives `below_threshold`. This covers a verdict that is absent, does not read or is on another revision, a confidence outside its band's range, and a safety verdict without a subject or a reason. Any other absent input, such as the mode or the threshold, gives the same.
+- **The call's own job runs without a usable verdict.** The rule gives `below_threshold`. This covers a verdict that is absent, does not read, is on another revision or is unusable. Any other absent input, such as the mode or the threshold, gives the same.
+
+**A verdict is unusable** when a safety verdict has no subject or no reason, or when the envelope breaks one of these rules, which the approval paths check too:
+
+- the confidence is at most 100 and within its band's range;
+- the reason is not blank, and no hard trigger is repeated;
+- there are at most ten doubts, each with its statement, consequence and resolution;
+- `likely-safe` has at least one doubt, and `safe` has none.
 
 **The subjects that need a safe verdict** are the protected paths (`pipeline.landing.protected_paths`) that the judged revision touches, and the waived hard triggers that its judge lists. How the call gets the protected paths and the waived triggers is planned ([#1249](https://github.com/mintswarm/mintswarm/issues/1249)). Until it knows them, a `judged` call never approves.
 

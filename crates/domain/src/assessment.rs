@@ -106,8 +106,8 @@ pub struct LandingData {
 /// to the revision it judged.
 ///
 /// The envelope is required and never `null`, as the rule table refuses; the verdict's reader,
-/// `check_verdict`, checks the rules that tie the envelope's fields together and which subjects
-/// need a safe verdict.
+/// `check_verdict`, checks the rules that tie the envelope's fields together, all but those that
+/// need the judge's list of triggers, and which subjects need a safe verdict.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerdictData {
