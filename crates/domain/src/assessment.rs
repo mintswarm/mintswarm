@@ -1,8 +1,9 @@
 //! The data keys of an assessment's and a landing document's frontmatter: the envelope, which
 //! carries the judgement's confidence, band, hard triggers, decisive reason and doubts, and the
-//! safety verdicts beside it, one or more per protected path or waived hard trigger. The proto
-//! `AssessmentData` and `LandingData` are the source of the generated schemas; these types read
-//! the same keys, and `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
+//! safety verdicts beside it, one or more per protected path, gate change of a plan or waived hard
+//! trigger. The proto `AssessmentData` and `LandingData` are the source of the generated schemas;
+//! these types read the same keys, and `crates/proto/tests/frontmatter.rs` keeps the two in
+//! agreement.
 //!
 //! The envelope has a third holder: [`VerdictData`], the data of a `verdict`, the data-only kind
 //! an assessing action outputs, which binds the same envelope to the revision it judged. The proto
@@ -48,11 +49,13 @@ pub enum SafetyResult {
     Unsafe,
 }
 
-/// A judge's verdict on a change to protected paths, or one that fires waived hard triggers.
+/// A judge's verdict on a change to protected paths, on gate changes of a plan, or on a change that
+/// fires waived hard triggers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SafetyVerdict {
-    /// The exact paths or hard trigger identifiers the verdict is about.
+    /// The exact paths, hard trigger identifiers or own texts of a plan's gate change entries the
+    /// verdict is about.
     pub subjects: Vec<String>,
     pub result: SafetyResult,
     /// Why; for an unsafe result, the flaw and its place, or what must be shown.
