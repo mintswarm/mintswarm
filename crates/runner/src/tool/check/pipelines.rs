@@ -33,7 +33,9 @@
 //! - a `ceiling.yaml` that is refused;
 //! - what is no regular file in a stage file's place, or on the way to one;
 //! - a symbolic link, a nested repository, an empty directory or a special file in the permission
-//!   tree, or at it.
+//!   tree, or at it;
+//! - a stage file, the `ceiling.yaml` or the permission tree found only under another letter case,
+//!   on a disk that ignores it: the pin reads names in their exact case and would find nothing.
 //!
 //! # Output
 //!
@@ -50,7 +52,8 @@
 //! set whose chains nest deeper than the JSON reader allows gives it.
 //!
 //! With `--settings` there follows one line for each refused source, `<path>: not_plain_file: ` and
-//! what it is, one for the first stage file that does not parse, `<path>: stage_invalid: ` and why,
+//! what it is, or `<path>: wrong_case: ` and its spelling on disk; one for the first stage file
+//! that does not parse, `<path>: stage_invalid: ` and why,
 //! or one for each error of the policy: its file, its code and what is wrong. The path of a stage
 //! file starts in `--definitions`, that of a grant in `--settings`. An error that the pin tolerates,
 //! leaving the grant out, is a warning: its line starts with `warning: `.
@@ -70,8 +73,8 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use mintswarm_config::{
-    DiskError, DiskGrantsError, PipelinesReadError, STAGE_FILES, StageFileError, list_disk,
-    parse_yaml, project_policy, read_ceiling, read_definitions, read_disk_grants,
+    DiskError, DiskGrantsError, PERMISSION_TREE, PipelinesReadError, STAGE_FILES, StageFileError,
+    list_disk, parse_yaml, project_policy, read_ceiling, read_definitions, read_disk_grants,
     read_load_context, read_packs,
 };
 use mintswarm_domain::permissions::CeilingFile;
@@ -241,8 +244,9 @@ fn is_link(dir: &Path) -> Result<bool, Unusable> {
 }
 
 /// The stage files of the definitions directory `definitions`, by name. What is no regular file in
-/// the place of one, or on the way to it, is added to `refused`, once. Each is looked up by its own path, so on a
-/// disk that ignores letter case a file under another case is found, as `ceiling.yaml` is.
+/// the place of one, or on the way to it, is added to `refused`, once. Each is looked up by its own
+/// path, so on a disk that ignores letter case a file under another case is found, as
+/// `ceiling.yaml` is; [`wrong_case`] reports it.
 fn stage_files(
     definitions: &Path,
     refused: &mut Vec<Entry>,
@@ -265,6 +269,59 @@ fn stage_files(
     Ok(files)
 }
 
+/// The line for the source `path` of the directory `dir` when the disk finds it only under another
+/// letter case; none when nothing is there.
+fn wrong_case(dir: &Path, path: &str) -> Result<Option<String>, Unusable> {
+    let io = |path: PathBuf, source| disk(DiskError::Io { path, source });
+    let full = dir.join(path);
+    match fs::symlink_metadata(&full) {
+        Ok(_) => {}
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(source) => return Err(io(full, source)),
+    }
+    let held = held_path(path, |parent| {
+        let parent = dir.join(parent);
+        fs::read_dir(&parent)
+            .and_then(|entries| {
+                entries
+                    .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                    .collect()
+            })
+            .map_err(|source| io(parent, source))
+    })?;
+    Ok((held != path).then(|| {
+        format!(
+            "{path}: wrong_case: on disk it is `{held}`, and the pin reads names in their exact \
+             letter case"
+        )
+    }))
+}
+
+/// The path `path` as the directories on it spell it: each segment as it is where its directory
+/// holds that very name, or else as the name there that differs only in letter case. A segment with
+/// neither stays as it is. `names` gives the names in a directory by its path, empty for the first.
+fn held_path<E>(path: &str, names: impl Fn(&str) -> Result<Vec<String>, E>) -> Result<String, E> {
+    // Both ways, since some letters are one only in upper case and others only in lower case.
+    let fold = |name: &str| name.to_lowercase().to_uppercase();
+    let mut held = String::new();
+    for segment in path.split('/') {
+        let names = names(&held)?;
+        let name = if names.iter().any(|name| name == segment) {
+            segment
+        } else {
+            let other = names.iter().find(|name| fold(name) == fold(segment));
+            other.map_or(segment, String::as_str)
+        };
+        if !held.is_empty() {
+            held.push('/');
+        }
+        held.push_str(name);
+    }
+    Ok(held)
+}
+
 /// Builds the permission policy from the stage files of the directory `definitions`, its ceiling
 /// `ceiling` and the permission tree of `settings`, and adds its errors and warnings to
 /// `findings`, or the sources it refuses.
@@ -284,11 +341,18 @@ fn check_policy(
         }
         Err(error) => return Err(Unusable::new(error.to_string())),
     };
-    if !refused.is_empty() {
+    let mut miscased = Vec::new();
+    miscased.extend(wrong_case(definitions, CEILING)?);
+    for name in stages.keys() {
+        miscased.extend(wrong_case(definitions, name)?);
+    }
+    miscased.extend(wrong_case(settings, PERMISSION_TREE)?);
+    if !refused.is_empty() || !miscased.is_empty() {
         findings.errors.extend(refused.iter().map(|entry| {
             let path = String::from_utf8_lossy(&entry.path.0);
             format!("{path}: not_plain_file: it is {}", entry.kind)
         }));
+        findings.errors.extend(miscased);
         return Ok(());
     }
     let stage_file = |name: &str| {
@@ -336,4 +400,52 @@ fn read_back(program: &CompiledProgram) -> Result<(), String> {
 
 fn unusable(error: PipelinesReadError) -> Unusable {
     Unusable::new(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use super::held_path;
+
+    /// The path `path` in directories that hold the paths `files`, matched by their exact case.
+    fn held(path: &str, files: &[&str]) -> String {
+        let names = |dir: &str| {
+            let under = |file: &&str| {
+                let rest = if dir.is_empty() {
+                    file
+                } else {
+                    file.strip_prefix(dir)?.strip_prefix('/')?
+                };
+                rest.split('/').next().map(str::to_owned)
+            };
+            Ok::<_, Infallible>(files.iter().filter_map(under).collect())
+        };
+        held_path(path, names).unwrap()
+    }
+
+    #[test]
+    fn a_path_is_spelt_as_its_directories_hold_it() {
+        for (path, files, expected) in [
+            ("stages/plan.md", &["stages/plan.md"][..], "stages/plan.md"),
+            ("stages/plan.md", &["Stages/plan.md"], "Stages/plan.md"),
+            ("stages/plan.md", &["stages/Plan.md"], "stages/Plan.md"),
+            ("stages/plan.md", &["STAGES/Plan.MD"], "STAGES/Plan.MD"),
+            ("ceiling.yaml", &["Ceiling.yaml"], "Ceiling.yaml"),
+            ("permissions", &["Permissions/plan/a.yaml"], "Permissions"),
+            // Letters beyond ASCII that the disk takes for an `s` and a `k`.
+            ("permissions", &["permi\u{17f}sions/a"], "permi\u{17f}sions"),
+            ("k.yaml", &["\u{212a}.yaml"], "\u{212a}.yaml"),
+            // The exact name wins beside another case.
+            (
+                "ceiling.yaml",
+                &["Ceiling.yaml", "ceiling.yaml"],
+                "ceiling.yaml",
+            ),
+            // No name differs only in case.
+            ("ceiling.yaml", &["ceiling.yml"], "ceiling.yaml"),
+        ] {
+            assert_eq!(held(path, files), expected, "{path} in {files:?}");
+        }
+    }
 }

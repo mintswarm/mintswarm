@@ -538,30 +538,51 @@ fn no_entry_of_the_permission_tree_is_skipped() {
     drop(socket);
 }
 
-/// On a disk that ignores letter case the ceiling and the stage files are found under another case.
-/// They must not be looked up by the listed names alone, which would lose them. On any other disk
-/// they are absent, and there is nothing to check.
+/// On a disk that ignores letter case a source under another case is found, and is an error that
+/// names both spellings, since the pin does not find it. On any other disk it is absent here too.
 #[test]
-fn sources_under_another_letter_case_are_not_lost_where_the_disk_finds_them() {
-    let project = Project::new("read, shell");
-    project.grant("plan", "deny", "git push");
-    let move_to = |from: &str, to: &str| {
-        fs::rename(project.path(from), project.path(to)).expect("moved");
-    };
-    move_to("definitions/stages", "definitions/moved");
-    move_to("definitions/moved", "definitions/Stages");
-    if !project.path("definitions/stages").exists() {
-        return;
-    }
-    // Without its agent the deny would be a warning.
-    assert_clean(&project.check());
-    move_to("definitions/Stages/plan.md", "definitions/Stages/moved");
-    move_to("definitions/Stages/moved", "definitions/Stages/Plan.md");
-    assert_clean(&project.check());
+fn a_source_under_another_letter_case_is_an_error_where_the_disk_finds_it() {
+    for (from, to, named) in [
+        (
+            "definitions/stages",
+            "definitions/Stages",
+            "stages/plan.md: wrong_case: on disk it is `Stages/plan.md`,",
+        ),
+        (
+            "definitions/stages/plan.md",
+            "definitions/stages/Plan.md",
+            "stages/plan.md: wrong_case: on disk it is `stages/Plan.md`,",
+        ),
+        (
+            "definitions/ceiling.yaml",
+            "definitions/Ceiling.yaml",
+            "ceiling.yaml: wrong_case: on disk it is `Ceiling.yaml`,",
+        ),
+        (
+            "settings/permissions",
+            "settings/Permissions",
+            "permissions: wrong_case: on disk it is `Permissions`,",
+        ),
+    ] {
+        let project = Project::new("read, shell");
+        project.grant("plan", "deny", "git push");
+        project.write("definitions/ceiling.yaml", "capabilities: [read, shell]\n");
+        assert_clean(&project.check());
 
-    project.write("definitions/Ceiling.yaml", "capabilities: [read]\n");
-    let line = "stages/plan.md: CapabilityBeyondCeiling: agent `plan`: `shell`";
-    assert_one_error(&project.check(), line);
+        let aside = project.path("aside");
+        fs::rename(project.path(from), &aside).expect("moved aside");
+        fs::rename(&aside, project.path(to)).expect("moved back");
+        let output = project.check();
+        if project.path(from).exists() {
+            assert_one_error(&output, named);
+        } else {
+            // Without its stage file the agent is unknown; the other two are optional.
+            let out = stdout(&output);
+            assert_eq!(output.status.code(), Some(0), "{out}{}", stderr(&output));
+            let unknown = out.contains("UnknownAgent: agent `plan`");
+            assert_eq!(unknown, named.starts_with("stages/"), "{to}: {out}");
+        }
+    }
 }
 
 #[test]
