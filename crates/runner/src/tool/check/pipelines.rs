@@ -240,12 +240,14 @@ fn is_link(dir: &Path) -> Result<bool, Unusable> {
     }
 }
 
-/// The stage files of the definitions directory `definitions`, by name, and what is no regular file
-/// in the place of one, or on the way to it, each once. Each is looked up by its own path, so on a
+/// The stage files of the definitions directory `definitions`, by name. What is no regular file in
+/// the place of one, or on the way to it, is added to `refused`, once. Each is looked up by its own path, so on a
 /// disk that ignores letter case a file under another case is found, as `ceiling.yaml` is.
-fn stage_files(definitions: &Path) -> Result<(BTreeMap<String, Vec<u8>>, Vec<Entry>), Unusable> {
+fn stage_files(
+    definitions: &Path,
+    refused: &mut Vec<Entry>,
+) -> Result<BTreeMap<String, Vec<u8>>, Unusable> {
     let mut files = BTreeMap::new();
-    let mut refused = Vec::new();
     for name in STAGE_FILES {
         let path = RepoPath(name.as_bytes().to_vec());
         match list_disk(definitions, &path)
@@ -260,7 +262,7 @@ fn stage_files(definitions: &Path) -> Result<(BTreeMap<String, Vec<u8>>, Vec<Ent
             Err(entry) => refused.push(entry),
         }
     }
-    Ok((files, refused))
+    Ok(files)
 }
 
 /// Builds the permission policy from the stage files of the directory `definitions`, its ceiling
@@ -272,7 +274,8 @@ fn check_policy(
     ceiling: CeilingFile,
     findings: &mut Findings,
 ) -> Result<(), Unusable> {
-    let (stages, mut refused) = stage_files(definitions)?;
+    let mut refused = Vec::new();
+    let stages = stage_files(definitions, &mut refused)?;
     let grants = match read_disk_grants(settings) {
         Ok(grants) => grants,
         Err(DiskGrantsError::Refused(entries)) => {
