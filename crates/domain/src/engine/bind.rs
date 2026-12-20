@@ -13,6 +13,10 @@
 //!    has not run yet, or it is a sequence that still runs, so nothing it reads has moved.
 //! 3. **It has none, and a `rewind` chain leads to it.** As of the moment the holder was reached:
 //!    it was abandoned or lost before it finished, and its frame may have gone on since.
+//!
+//! A cross-run reference is the exception, since an opening run can still go on: it gives what
+//! the nearest call with a result on the way up to it has read, and without one what the origin
+//! run has now.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -20,7 +24,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::plan::FrameRef;
-use super::revision::{RevisionKey, RevisionRef, Validity};
+use super::revision::{Revision, RevisionKey, RevisionRef, Validity};
 use super::state::{Cause, PreviousRun, ResultEnd};
 use super::view::{RunView, SeenRevision, ViewError, is_current, is_site_output};
 use crate::ids::{FrameId, RunId};
@@ -119,7 +123,7 @@ pub enum BindError {
     Unbound(Name),
     /// The call at this place in the frame has an output and no result that says what it read.
     NoResult(FrameRef, CallPlace),
-    /// A result names a revision as read that the run does not have.
+    /// A result names a revision as read that its run does not have.
     UnknownRevision(Box<RevisionKey>),
 }
 
@@ -145,7 +149,7 @@ impl fmt::Display for BindError {
                 "the call at {place:?} in {frame:?} has an output, but no result says what it read"
             ),
             BindError::UnknownRevision(key) => {
-                write!(f, "a result read {key:?}, which the run does not have")
+                write!(f, "a result read {key:?}, which its run does not have")
             }
         }
     }
@@ -183,7 +187,7 @@ pub fn bind(view: &RunView<'_>, frame: &FrameRef, place: &CallPlace) -> Result<B
     for (input, binding) in &call.placed.site.with {
         let optional = optional_input(view, &call.placed, input)
             .ok_or_else(|| BindError::UnknownInput(input.clone()))?;
-        match call.read(view, binding, How::Now, false)? {
+        match call.read(view, binding, How::Now, Trail::default())? {
             Found::Present(bound) => {
                 inputs.insert(input.clone(), bound);
             }
@@ -262,6 +266,16 @@ enum How<'a> {
     Reached,
 }
 
+/// What has led to the call whose `with` is read.
+#[derive(Clone, Copy, Default)]
+struct Trail<'a> {
+    /// Whether a `rewind` chain has.
+    rewound: bool,
+    /// What the nearest call with a result names as read: this call, else one that stands in its
+    /// chains or its call list and reads the input through `$in`.
+    recorded: Option<&'a [RevisionRef]>,
+}
+
 /// A call whose `with` is read: the one that is bound, or a holder further up.
 struct Call<'a> {
     frame: FrameRef,
@@ -283,19 +297,19 @@ impl<'a> Call<'a> {
     }
 
     /// What `binding`, one of this call's `with`, gives when its references are read as `how`
-    /// says. `rewound` is whether a `rewind` chain has led here.
+    /// says.
     fn read(
         &self,
         view: &RunView<'a>,
         binding: &InputBinding,
         how: How<'a>,
-        rewound: bool,
+        trail: Trail<'a>,
     ) -> Result<Found, BindError> {
         match binding {
             InputBinding::Artefact(reference) => self.reference(view, reference, how),
-            InputBinding::Input(input) => self.holder_input(view, &input.0, rewound),
+            InputBinding::Input(input) => self.holder_input(view, &input.0, trail),
             InputBinding::Param(param) => Err(BindError::Unsubstituted(param.0.clone())),
-            InputBinding::Provider(provider) => Ok(provided(view, provider)),
+            InputBinding::Provider(provider) => provided(view, provider, trail.recorded),
             InputBinding::Template(template) => {
                 let mut bound = Vec::new();
                 let mut absent = false;
@@ -307,9 +321,7 @@ impl<'a> Call<'a> {
                         PlaceholderRef::Artefact(reference) => {
                             self.reference(view, reference, how)?
                         }
-                        PlaceholderRef::Input(input) => {
-                            self.holder_input(view, &input.0, rewound)?
-                        }
+                        PlaceholderRef::Input(input) => self.holder_input(view, &input.0, trail)?,
                         PlaceholderRef::Param(param) => {
                             return Err(BindError::Unsubstituted(param.0.clone()));
                         }
@@ -333,7 +345,7 @@ impl<'a> Call<'a> {
         &self,
         view: &RunView<'a>,
         input: &Name,
-        rewound: bool,
+        trail: Trail<'a>,
     ) -> Result<Found, BindError> {
         let (frame, place) = match self.scope.holder {
             Holder::Call { steps } => (self.frame.clone(), self.place.holder(steps)),
@@ -348,13 +360,18 @@ impl<'a> Call<'a> {
         let Some(binding) = holder.placed.site.with.get(input) else {
             return Ok(Found::Absent);
         };
-        let rewound = rewound || self.scope.rewind;
-        let how = match holder.recorded(view)? {
+        let rewound = trail.rewound || self.scope.rewind;
+        let recorded = holder.recorded(view)?;
+        let how = match recorded {
             Some(read) => How::Recorded(read),
             None if rewound && !holder.scope.rewind => How::Reached,
             None => How::Now,
         };
-        holder.read(view, binding, how, rewound)
+        let trail = Trail {
+            rewound,
+            recorded: recorded.or(trail.recorded),
+        };
+        holder.read(view, binding, how, trail)
     }
 
     /// The revisions that this call's first result names as read; `None` when it has no result.
@@ -523,17 +540,27 @@ fn bound_revision(run: &RunId, revision: SeenRevision<'_>) -> BoundInput {
 }
 
 /// What `provider` gives: the provider itself, or the revision its `ref` names in an origin run.
-fn provided(view: &RunView<'_>, provider: &Provider) -> Found {
+/// That is the one among `recorded`, when a call with a result has read it.
+fn provided(
+    view: &RunView<'_>,
+    provider: &Provider,
+    recorded: Option<&[RevisionRef]>,
+) -> Result<Found, BindError> {
     let (origin, also_invalidated) = match provider.provided.as_str() {
         "previous_run" => (view.state.previous.as_ref(), true),
         "origin_run" => (view.opening, false),
         _ => (None, false),
     };
     let Some(reference) = &provider.reference else {
-        return Found::Present(BoundInput::Provider(provider.provided.clone()));
+        return Ok(Found::Present(BoundInput::Provider(
+            provider.provided.clone(),
+        )));
     };
+    if let (Some(origin), Some(recorded)) = (origin, recorded) {
+        return recorded_origin_revision(origin, reference, recorded);
+    }
     let found = origin.and_then(|origin| origin_revision(origin, reference, also_invalidated));
-    found.map_or_else(
+    Ok(found.map_or_else(
         || {
             Found::Failed(Cause::ProvidedAbsent {
                 provider: provider.provided.clone(),
@@ -542,7 +569,43 @@ fn provided(view: &RunView<'_>, provider: &Provider) -> Found {
             })
         },
         Found::Present,
-    )
+    ))
+}
+
+/// The revision of the run `origin` among `recorded`, what a call has read, that `reference`
+/// names, whatever its validity now. When there is none, the call ran without the input.
+fn recorded_origin_revision(
+    origin: &PreviousRun,
+    reference: &CrossRunRef,
+    recorded: &[RevisionRef],
+) -> Result<Found, BindError> {
+    // A revision's path starts with the pipeline's name, and a reference's does not.
+    let named = recorded.iter().find(|read| {
+        read.run == origin.run
+            && read.key.path.0.get(1..) == Some(reference.path.0.as_slice())
+            && read.key.output == reference.output
+    });
+    let Some(named) = named else {
+        return Ok(Found::Absent);
+    };
+    let revision = origin
+        .revisions
+        .iter()
+        .find(|revision| revision.key == named.key)
+        .ok_or_else(|| BindError::UnknownRevision(Box::new(named.key.clone())))?;
+    Ok(Found::Present(origin_input(origin, revision)))
+}
+
+/// `revision` of the run `origin` as an input.
+fn origin_input(origin: &PreviousRun, revision: &Revision) -> BoundInput {
+    BoundInput::Revision(BoundRevision {
+        revision: RevisionRef {
+            run: origin.run.clone(),
+            key: revision.key.clone(),
+        },
+        kind: revision.kind.clone(),
+        sha256: revision.sha256.clone(),
+    })
 }
 
 /// The revision that `reference` names in the run `origin`, which may be pinned to other
@@ -596,12 +659,5 @@ fn origin_revision(
             }
         })
         .max_by_key(|revision| revision.key.pass())?;
-    Some(BoundInput::Revision(BoundRevision {
-        revision: RevisionRef {
-            run: origin.run.clone(),
-            key: revision.key.clone(),
-        },
-        kind: revision.kind.clone(),
-        sha256: revision.sha256.clone(),
-    }))
+    Some(origin_input(origin, revision))
 }

@@ -69,12 +69,14 @@ A step reads a run through a **view** (`RunView`): the compiled program, the sto
 
 1. **The holder has a result.** The result's `read` names the revisions it ran with, whatever has happened to them since. When none of them fits the reference, the call ran without the input.
 2. **It has none, and no `rewind` chain leads to it.** Its `with` is bound as that of a call bound now. The holder has not run yet, or it is a sequence that still runs, so nothing it reads has moved.
-3. **It has none, and a `rewind` chain leads to it.** Its `with` is bound as of the moment the holder was reached: only what stood before it in its pass counts, a forward reference reads what was current in that pass, and the output of a late job never counts. A holder that itself stands in a `rewind` chain reads by that chain's rule.
+3. **It has none, and a `rewind` chain leads to it.** Its `with` is bound as of the moment the holder was reached: only what stood before it in its pass counts, a forward reference reads what was current in that pass, and the output of a late job never counts. A holder that itself stands in a `rewind` chain reads by that chain's rule. An `origin_run` reference is resolved at the time of the rewind, not as of that moment, unless the next paragraph gives a recorded one.
+
+A **cross-run reference** in the `with` of a holder without a result gives what the nearest call with a result on the way up to that holder has read, such as a finished call of a sequence that still runs. The opening run can still go on, so its revisions can move in between. Without such a call the reference is resolved in the origin run as it is now, in case 2 as in case 3.
 
 Case 3 has two limits, and neither makes a required input absent:
 
-- An output that a `skip` or a status had invalidated before the holder was reached looks like one that an abandonment invalidated, so an optional input can appear although the call ran without it.
-- While a sequence that a `rewind` chain calls still runs, a late job of the undone frame can end, and a later binding of the sequence's `$in` then reads that job's output.
+- An output that an ordinary `skip` or a status had invalidated before the holder was reached looks like one that an abandonment invalidated, so an optional input can appear although the call ran without it.
+- While a sequence that a `rewind` chain calls still runs, a late job of the undone frame can end, and a later binding of the sequence's `$in` then reads that job's output, even in a chain of a call that finished in the sequence before.
 
 **The duty of `read`.** Every step that records an outcome or a status of a call puts into the result's `read` all that the call was bound to (`Bound::read`), so this holds for a call whose hook or assessment failed, for a human call that a timeout ends, for a sequence call, and for the call that a failover fails at `ATTEMPT_CAP`. Where no job's bindings are at hand, the step binds the call again before its plan records an output of the call or moves the frame. The result stands in the plan before the chains of the call are bound, and a call that has a result and is then given a status keeps the `read` of the first. A lost attempt and a `provided_absent` failure are no result for this. When a call has an output and no result that counts, `bind` gives an error.
 
@@ -88,7 +90,7 @@ One rule builds every planned revision. `record_outputs` records the outputs of 
   - **At the review cap** is a call that stands in an `exceeded` chain and refers to a review that its place's own call site made in the same frame. In nested `exceeded` chains every step has that site as its `from`.
   - **What it judged** follows from the evidence subject: an artefact by its kind and sha256, `pr_diff` or `pr_delta` by name, whether bound or declared, or, for a review, what that review judged. It is nothing for a late output whose subject is a review, for any other provider and without an `evidence` declaration.
 - **Copies.** A copy refers to the revision it repeats and has no other fact. An inner frame leaves before the frame around it, so an original always stands before its copies.
-- **The order at an exit.** When a `skip` or a status ends a call site that has already produced, the step marks that site's revisions of the pass `invalidated`. When the same chain also leaves the frame, the marking comes first, then the copies, and only then does control go on in the parent. An accepting `skip` of an `exceeded` chain marks nothing.
+- **The order at an exit.** When an ordinary `skip` or a status ends a call site that has already produced, the step marks that site's revisions of the pass `invalidated`. When the same chain also leaves the frame, the marking comes first, then the copies, and only then does control go on in the parent. An accepting `skip` of an `exceeded` chain marks nothing.
 
 ## Facts from the results
 

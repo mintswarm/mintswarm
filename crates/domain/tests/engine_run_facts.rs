@@ -1360,6 +1360,113 @@ fn a_hook_of_a_sequence_action_hands_on_what_it_read_inside() {
     assert_eq!(run.reads("root", &below(&hook, own_after())), "plan=inner");
 }
 
+/// A recovery whose site `c` calls the sequence `outer` with the opening run's plan. `outer` hands
+/// it to `inner`. Both actions read it again in their `after` chain, the second time in a
+/// template, and in their `rewind` chain.
+fn recovering() -> CompiledProgram {
+    let chains = |mut fields: Value| {
+        fields["inputs"] = json!({ "a": "plan" });
+        fields["after"] = json!([
+            { "call": "need", "with": { "plan": "$in.a" } },
+            { "call": "post_comment", "with": { "body": { "template": "From {$in.a}" } } },
+        ]);
+        fields["rewind"] = json!([{ "call": "need", "as": "undo", "with": { "plan": "$in.a" } }]);
+        fields
+    };
+    let inner = agent(chains(json!({})));
+    let outer = sequence(
+        json!([{ "call": "inner", "with": { "a": "$in.a" } }]),
+        chains(json!({})),
+    );
+    let mut pipelines = p(json!([
+        { "call": "w" },
+        { "call": "open_draft_pr", "with": { "body": "w:plan" } },
+    ]));
+    pipelines["rec"] = json!({
+        "trigger": { "pr": { "head": "mintswarm/*", "events": ["checks_failed"] } },
+        "state": "implementing",
+        "calls": [{
+            "call": "outer",
+            "as": "c",
+            "with": { "a": { "provided": "origin_run", "ref": "w:plan" } },
+        }],
+    });
+    program(json!({ "inner": inner, "outer": outer }), pipelines)
+}
+
+/// The opening run can still run, so what it made can move after a call of this run has read it.
+#[test]
+fn what_a_finished_call_read_of_the_opening_run_stays() {
+    let program = recovering();
+    let mut origin = Run::new(&program, "p");
+    origin.made("root", &at("w", 1), "plan", "v1");
+    let v1 = RevisionRef {
+        run: RunId("old".to_owned()),
+        key: origin.key_of("v1"),
+    };
+    let mut redone = origin.clone();
+    redone
+        .passes("root", &[0])
+        .made("root", &at("w", 2), "plan", "v2");
+    let mut undone = origin.clone();
+    undone.mark("v1", Validity::Invalidated);
+
+    let (c, inner) = (at("c", 1), at("inner", 1));
+    let mut run = Run::new(&program, "rec");
+    run.opening = Some(origin.as_origin());
+    run.enter("o1", "root", &c);
+    assert_eq!(run.reads("o1", &inner), "a=v1");
+
+    // `inner` has finished, and `outer`, whose binding names the opening run, still runs.
+    run.finished("o1", &inner, &[]);
+    run.state.results[0].read = vec![v1.clone()];
+    for origin in [&origin, &redone, &undone] {
+        run.opening = Some(origin.as_origin());
+        for chain in [own_after(), REWIND] {
+            assert_eq!(run.reads("o1", &below(&inner, chain)), "plan=v1");
+        }
+        let comment = nth(&inner, own_after(), 1);
+        assert_eq!(run.reads("o1", &comment), "body=[$in.a:v1]");
+    }
+    // A holder without a result reads what the opening run has now.
+    run.opening = Some(redone.as_origin());
+    assert_eq!(run.reads("root", &below(&c, REWIND)), "plan=v2");
+    run.opening = Some(undone.as_origin());
+    assert_eq!(
+        run.cause("root", &below(&c, REWIND)),
+        absent("origin_run", Some("old"), "w:plan")
+    );
+
+    run.status("o1", FrameStatus::Left)
+        .finished("root", &c, &[]);
+    run.state.results[1].read = vec![v1.clone()];
+    for origin in [&origin, &redone, &undone] {
+        run.opening = Some(origin.as_origin());
+        for run in [&run, &run.with_last_result_planned()] {
+            for chain in [own_after(), REWIND] {
+                assert_eq!(run.reads("root", &below(&c, chain)), "plan=v1");
+            }
+            let comment = nth(&c, own_after(), 1);
+            assert_eq!(run.reads("root", &comment), "body=[$in.a:v1]");
+        }
+    }
+
+    // A result that names no such revision says that the call ran without the input.
+    let hook = below(&c, own_after());
+    let mut absent = run.clone();
+    absent.state.results[1].read.clear();
+    assert_eq!(
+        bind(&absent.view(), &stored("root"), &hook),
+        Err(BindError::Unbound(name("plan")))
+    );
+
+    let mut without = origin.clone();
+    without.state.revisions.clear();
+    run.opening = Some(without.as_origin());
+    let error = bind(&run.view(), &stored("root"), &hook);
+    assert_eq!(error, Err(BindError::UnknownRevision(Box::new(v1.key))));
+}
+
 /// A pipeline with the producers `x` and `y` around `s`, a sequence with the optional inputs `a`
 /// from `x` and `b` from `y`, whose `rewind` chain reads both. `jump` can go on at `s`, and `end`
 /// restarts at `jump`.
