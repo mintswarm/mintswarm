@@ -12,13 +12,14 @@ use mintswarm_domain::plane::{
     CredentialBinding, CredentialFence, CredentialRequest, CredentialTarget, Directive,
     DirectiveDisposition, DirectiveKind, DirectiveReceipt, Fence, HarnessInfo, Heartbeat,
     HeldAttempt, HelloAck, JobEvent, JobOutcome, Lease, MemoryStoreLocation, ProbeSummary, Record,
-    RecordKind, RunnerInfo, RunnerMode, RunnerState, StepStatus, SuspendReason, Work,
+    RunnerInfo, RunnerMode, RunnerState, StepStatus, SuspendReason, Work,
 };
 use mintswarm_domain::records::{
     AgentEntry, ApprovalInputs, ApprovalRef, BaseRef, Bound, ConfigRef, Decision, DecisionRecord,
     FactsInput, FactsRecord, FloorRecord, Json, KickoffRecord, LandingAgents,
     LandingDecisionRecord, LandingFloorLayer, LandingFloorRecord, LandingInputs,
-    LandingJudgementLayer, LandingLayers, LandingSubject, LayerStatus, Mode, RoundRecord, Ruling,
+    LandingJudgementLayer, LandingLayers, LandingSubject, LayerStatus, Mode, RecordKind,
+    RoundRecord, Ruling,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_domain::work::{

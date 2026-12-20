@@ -9,7 +9,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{AttemptId, DirectiveId, JobId, LeaseEpoch, RepoKey, RevId, RunnerId, Seq};
-use crate::records::Bound;
+use crate::records::{Bound, RecordKind};
 use crate::vcs::BranchName;
 use crate::work::{Limit, StageJob, StageOutcome, StepJob, StepKind, Usage};
 
@@ -343,23 +343,6 @@ pub struct JobEvent {
     pub outcome: Option<JobOutcome>,
     pub usage: Option<Usage>,
     pub warnings: Vec<String>,
-}
-
-/// The kinds of trusted record, as design §12 lists them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecordKind {
-    Floor,
-    Decision,
-    Round,
-    Facts,
-    LandingFloor,
-    LandingDecision,
-    Bundle,
-    Packages,
-    Prefetch,
-    Ctrf,
-    MergeReady,
 }
 
 /// A self-describing record, bound by sha256 to its bytes and to the inputs it read.
