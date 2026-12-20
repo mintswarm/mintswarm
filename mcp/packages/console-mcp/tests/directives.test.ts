@@ -523,6 +523,8 @@ describe("the directive tools", () => {
       expect(result.isError).toBe(true);
       expect(JSON.parse(result.text)).toEqual(HOLD_LIMIT_REPORT);
       expect(releaseCases()).toEqual([...attempts, "timedOut"]);
+      // Once the hold limit has the fence, the release reports at once and waits for no renewal.
+      expect(waits()).toBe(retry ? 1 : 0);
       expect(on.console.leases.fence("2")).toEqual(fenceOf(review));
     });
 
