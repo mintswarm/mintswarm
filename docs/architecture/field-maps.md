@@ -82,7 +82,7 @@ The current adapters return a value the map does not name as `Err(OptionUnmapped
 
 ## Findings and fallback
 
-A finding is reported once per `config_sha256`: one `field_map_drift` event in the [job log](job-log.md#subjects), with the job that read or wrote as its subject and a body naming the tracker key, role, finding, option, issue and `config_sha256`, and one operator warning through the `OperatorWarnings` sink, `tracing` in the plane, after the commit. No tracker issue or comment is written about drift.
+A finding is reported once per `config_sha256`: one `field_map_drift` event in the [job log](job-log.md#subjects), with the job that read or wrote as its subject and a body naming the tracker key, role, finding, option, issue and `config_sha256`, and one operator warning through the `OperatorWarnings` sink, which in the plane is a warning in [the plane's log](metrics.md#the-planes-log), after the commit. No tracker issue or comment is written about drift.
 
 A mapping finding is identified by its finding and option; `labels_conflict` by its issue. Each `drift` entry holds `finding`, `option`, `issue`, `issues`, `since_revision`, `reported_at`, `opened_at` and `cleared_at`, its times in whole microseconds since the Unix epoch. `reported_at` is when the entry was first reported, and `opened_at` when it was added or last came back; an entry stored without `opened_at` reads as opened at its `reported_at`. A cleared entry stays listed, with `cleared_at`, as the marker that it was reported; when its finding comes back under the same sha256 it is revived silently, with a new `since_revision` and a new `opened_at`. `drift` is so bounded by the (finding, option) pairs and the conflicting issues, and resets with the sha256.
 
@@ -130,6 +130,6 @@ Every write sets the transaction's `lock_timeout` to `FIELD_MAPS_LOCK_WAIT`, one
 - `LastGood` after a transport error, the caller's last good value, recorded as unreadable; the default with no finding when the caller has none;
 - `Unresolved` when the mapping cannot be resolved: a host error at the head, a blob or pins error, an item without pins, or a refused tracker. It carries the caller's last good value, as unreadable; without one no value is known, and the consumer treats the read as an unset field until the mapping resolves. No role-level default exists outside the mapping, so none is invented.
 
-A recording failure gives the reading evaluated against the unlocked row. Both failures are logged with `tracing::warn!` and record nothing. Nothing is written to the tracker when the mapping cannot be resolved.
+A recording failure gives the reading evaluated against the unlocked row. Both failures are warnings in [the plane's log](metrics.md#the-planes-log) and record nothing. Nothing is written to the tracker when the mapping cannot be resolved.
 
 The plane never lists a field's options: no plane code names the `FieldCatalogue` trait, `field_options` or `label_options`, or imports `mintswarm_domain::field::*`, and a scan in each crate's own tests checks it: `crates/core/tests/field_maps.rs` over `crates/core/src`, and `crates/server/tests/field_catalogue.rs` over `crates/server/src`. Resolving a field's id by its name stays in the tracker adapter.

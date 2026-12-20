@@ -73,6 +73,14 @@ It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops servi
 - **Evaluation lines.** Each evaluation is one JSON line on stderr, such as `{"evaluator":"state_sync","issue":523,"cause":"triggered","value_before":"queued","value_after":"blocked","outcome":"written",…}`; an evaluation that ends `failed` or `deferred` is retried by the job queue, and so is an approvals evaluation whose line says `"retry":true`.
 - **Sweep lines.** Each sweep is one JSON line on stderr with the GitHub requests it sent and the quota left, such as `{"evaluator":"sweep","project":"mintswarm",…,"requests":{"rest":12,"graphql":7,"not_modified":0},"quota":{"core":{"remaining":4988,"limit":5000},…},"issues":650,…,"jobs":9}` ([item-dag.md](../../docs/architecture/item-dag.md#the-sweeps-log-line)); a step that failed is a `step_failed` line before it.
 
+### Warnings
+
+Every subcommand writes each warning and error its code raises to stderr as one JSON line, such as `{"at":"…","level":"WARN","target":"mintswarm_core::observe","message":"a Control API read failed","error":"…"}`, in the form [the plane's log](../../docs/architecture/metrics.md#the-planes-log) gives. stdout never carries one.
+
+- Where an exit code below promises one line on stderr, it means the command's own line; warnings may come before it.
+- The `file` key store gives one warning at each read of a key.
+- A 5xx answer over HTTP JSON also gives a line whose target starts with `tower_http`, beside the warning that says what failed.
+
 ### The settings
 
 ```yaml
@@ -260,7 +268,7 @@ Stop them with `docker compose stop serve ngrok`. It sends SIGTERM, so `serve` s
 mintswarm-server migrate --config mintswarm.yaml
 ```
 
-It applies the migrations built into the binary to the database of the settings, prints how many it applied, and exits 0, or 1 with the error on stderr. It uses only `database`, but the whole file must load, `listen` included, with the same overrides as `serve`. Two runs at once, or a run beside `serve`, are safe: each takes the migration lock in turn. `migrate new <name>` creates an empty migration in the source tree instead.
+It applies the migrations built into the binary to the database of the settings, prints how many it applied, and exits 0, or 1 with the error on stderr. Its warnings, such as a migration the ledger records that the binary has no file for, are lines of the form under [Warnings](#warnings). It uses only `database`, but the whole file must load, `listen` included, with the same overrides as `serve`. Two runs at once, or a run beside `serve`, are safe: each takes the migration lock in turn. `migrate new <name>` creates an empty migration in the source tree instead.
 
 ## Applying the `msw-state` rule once
 

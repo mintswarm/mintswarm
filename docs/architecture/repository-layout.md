@@ -8,7 +8,7 @@ mintswarm/
 ├── Cargo.lock
 ├── rust-toolchain.toml     # pinned Rust toolchain
 ├── rustfmt.toml
-├── clippy.toml             # clippy settings for the workspace
+├── clippy.toml             # clippy settings for each crate without its own
 ├── deny.toml               # cargo-deny dependency policy
 ├── dist-workspace.toml     # cargo-dist release settings
 ├── compose.yaml            # development compose file
