@@ -125,11 +125,25 @@ fn assumption_of_shape_open() {
 
 #[test]
 fn assumption_choosing_every_option() {
-    let mut q = question("q1", Assumption, Several);
-    q.recommendation = recommend(&["a", "b"]);
+    let mut single = question("q1", Assumption, One);
+    single.options = options(&["a"]);
+    let mut every = question("q2", Assumption, Several);
+    every.recommendation = recommend(&["a", "b"]);
+    for q in [single, every] {
+        assert_eq!(outcome(OutcomeStatus::Complete, vec![q]).check(), Ok(()));
+    }
+}
+
+#[test]
+fn assumption_without_options() {
+    let mut q = question("q1", Assumption, One);
+    q.options = vec![];
     assert_eq!(
         violations_of(q),
-        vec![QuestionViolation::AssumptionNoAlternative { id: id("q1") }]
+        vec![QuestionViolation::UnknownChoice {
+            id: id("q1"),
+            choice: "a".into()
+        }]
     );
 }
 
@@ -139,14 +153,11 @@ fn assumption_yes_no_choosing_both() {
     q.recommendation = recommend(&["yes", "no"]);
     assert_eq!(
         violations_of(q),
-        vec![
-            QuestionViolation::AssumptionNoAlternative { id: id("q1") },
-            QuestionViolation::ChoiceCount {
-                id: id("q1"),
-                shape: YesNo,
-                count: 2
-            },
-        ]
+        vec![QuestionViolation::ChoiceCount {
+            id: id("q1"),
+            shape: YesNo,
+            count: 2
+        }]
     );
 }
 
@@ -290,12 +301,21 @@ fn wrong_choice_count() {
 
 #[test]
 fn too_few_options() {
-    let mut q = question("q1", MustDecide, Several);
-    q.options = options(&["a"]);
-    assert_eq!(
-        violations_of(q),
-        vec![QuestionViolation::TooFewOptions { id: id("q1") }]
-    );
+    for kind in [MustDecide, Recommended] {
+        for shape in [One, Several] {
+            let mut q = question("q1", kind, shape);
+            q.options = options(&["a"]);
+            let violations = violations_of(q);
+            assert_eq!(
+                violations,
+                vec![QuestionViolation::TooFewOptions { id: id("q1") }]
+            );
+            assert_eq!(
+                violations[0].to_string(),
+                "q1: must_decide and recommended questions of shape one or several need at least two options; ask an open question when they cannot be named"
+            );
+        }
+    }
 }
 
 #[test]

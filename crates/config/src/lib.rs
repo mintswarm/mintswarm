@@ -19,20 +19,27 @@
 //! pipeline packs into the pipeline loader's input. [`LoadContextFromConfig`] and
 //! [`read_load_context`] build the loader's context from a project config or a settings
 //! directory, and [`read_ceiling`] reads the ceiling of a definitions directory for it.
+//! [`list_disk`] lists a path on disk with every entry's kind, links and nested repositories
+//! included.
 //!
 //! [`parse_stage_definition`] parses a stage definition, `stages/<stage>.md`, into its
 //! [`StageFrontmatter`] and its body, and [`stage_capabilities`] gives the agent capabilities
 //! each stage declares.
+//!
+//! [`read_grants`] reads the permission tree of a settings location, and [`project_policy`] builds
+//! the permission policy from it, the stage files and the ceiling.
 //!
 //! YAML is read natively, with the same result as `yq -p=yaml -o=json .` (yq v4.45.1) gives for
 //! it, and the repository config is then checked as the dogfood floors check it.
 
 mod activity;
 mod cla;
+mod disk;
 mod documents;
 mod github;
 mod homes;
 mod mapping;
+mod permission_sources;
 mod pipelines;
 mod plane;
 mod probes;
@@ -51,6 +58,7 @@ use std::fmt;
 
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
 pub use cla::{Cla, ClaVersion, document_holds_line};
+pub use disk::{DiskError, list_disk};
 pub use documents::{
     AgentBlock, ArtefactReviewSettings, DefinitionsDocument, DesignSettings, GatesSettings,
     LandingSettings, MappingDocument, PlanSettings, RepositoryComponent, RepositoryDocument,
@@ -66,6 +74,10 @@ pub use homes::{
     has_home_under, home_of, leaf_paths, normalise, split,
 };
 pub use mapping::TrackerMapping;
+pub use permission_sources::{
+    DiskGrantsError, GrantsError, PERMISSION_TREE, project_policy, read_disk_grants, read_grants,
+    refused_stage_files,
+};
 pub use pipelines::{
     LoadContextFromConfig, PipelinesReadError, read_ceiling, read_definitions, read_load_context,
     read_packs,
