@@ -19,6 +19,10 @@ It checks, with no network and no credential:
   under a prefix and as the old side of a rename, refused `missing-verdict` by `preconditions.py
   plan` without a safety verdict and passed with a safe one, with the globs of `pipeline.landing.protected_paths` in the live `.mintswarm/config.yaml`,
   read through `yq`;
+- the waived triggers, `credentials`, `not-revertible` and `weakens-safeguard`: the list of
+  `preconditions.py` is `pipeline.landing.waived_hard_triggers` of the live config, and `plan`,
+  `verdicts` and `decomposition` pass each with a safe verdict, refuse `missing-verdict` without one
+  and `unsafe-verdict` on an unsafe one;
 - both forms of `preconditions.py verdicts`: a safe, a missing and an unsafe verdict on a protected
   path and on a waived trigger, an unusable judgement, and a record of another document or head,
   refused `digest-mismatch`;
@@ -27,6 +31,9 @@ It checks, with no network and no credential:
   answered returns and the fourth unsafe verdict on the route to a person, every script refusing
   while a return is open with nothing new written, a run stopped after each write completed by the
   next script, the one rerun for a missing verdict, and the plan and landing counts kept apart;
+  the same three returns and the route to a person when the judge finds only `not-revertible` or
+  `weakens-safeguard` unsafe; and the returns of a decomposition through `judged-decomposition.sh` and
+  `save-output.sh`, with the one rerun for a missing verdict;
 - a changed path that git would quote or that holds U+2028, read as it is; and a plan of a job base
   without `protected_paths`, checked with the work branch's globs, where a malformed config refuses;
 - `package.py band` and `preconditions.py decomposition` on assessments whose envelope is in their
@@ -346,6 +353,10 @@ OLD_PROTECTED = (
 )
 
 
+# The hard triggers the judged paths waive, each only with a safe verdict.
+WAIVED = ("credentials", "not-revertible", "weakens-safeguard")
+
+
 def live_protected(tmp: Path) -> str:
     """A file of the globs of `pipeline.landing.protected_paths` in the live `.mintswarm/config.yaml`,
     one per line, read through `yq` as judged-plan.sh reads it at the job base."""
@@ -353,6 +364,16 @@ def live_protected(tmp: Path) -> str:
     done = subprocess.run(["yq", ".pipeline.landing.protected_paths // [] | .[]", str(config)],
                           capture_output=True, text=True, check=True)  # fmt: skip
     return write(tmp, "protected", done.stdout)
+
+
+def test_waived_parity():
+    """The plan and decomposition paths waive the triggers the live config gives the judged landing."""
+    done = subprocess.run(
+        ["yq", ".pipeline.landing.waived_hard_triggers // [] | .[]", str(ROOT / ".mintswarm" / "config.yaml")],
+        capture_output=True, text=True, check=True)  # fmt: skip
+    check("the waived triggers are the live config's", P.WAIVED_TRIGGERS == tuple(done.stdout.split()),
+          f"{P.WAIVED_TRIGGERS} against {done.stdout.split()}")  # fmt: skip
+    check("the waived triggers are exactly the three", P.WAIVED_TRIGGERS == WAIVED, repr(P.WAIVED_TRIGGERS))
 
 
 def test_landing_retired(tmp: Path):
@@ -544,7 +565,7 @@ def plan_cases(tmp: Path):
         "an unsafe verdict refuses before a related row, the floor and another trigger",
         "unsafe-verdict",
         hits=("external-steps",),
-        triggers=("weakens-safeguard",),
+        triggers=("undeclared-high",),
         text=plan_text([script], related=related_rows(("#12", "duplicate"))),
         verdicts=[unsafe],
     )
@@ -555,16 +576,20 @@ def plan_cases(tmp: Path):
     for status in ("usable", "unusable"):
         case(f"another assessment's digest, {status}", "digest-mismatch", text=guarded, verdicts=[safe],
              status=status, judged="0" * 64)  # fmt: skip
-    case(
-        "a credentials trigger with a safe verdict",
-        triggers=("credentials",),
-        verdicts=[verdict("safe", "credentials")],
-    )
-    case("a credentials trigger without a verdict", "missing-verdict", triggers=("credentials",), verdicts=[])
-    case("a credentials trigger with an unsafe verdict", "unsafe-verdict", triggers=("credentials",),
-         verdicts=[verdict("unsafe", "credentials")])  # fmt: skip
-    case("an unwaived trigger with a safe verdict", "hard-trigger", triggers=("weakens-safeguard",),
-         verdicts=[verdict("safe", "weakens-safeguard")])  # fmt: skip
+    for trigger in WAIVED:
+        case(f"a {trigger} trigger with a safe verdict", triggers=(trigger,), verdicts=[verdict("safe", trigger)])
+        case(f"a {trigger} trigger without a verdict", "missing-verdict", triggers=(trigger,), verdicts=[])
+        case(f"a {trigger} trigger with an unsafe verdict", "unsafe-verdict", triggers=(trigger,),
+             verdicts=[verdict("unsafe", trigger)])  # fmt: skip
+        case(f"a {trigger} trigger with a safe verdict at 79", "low-confidence", confidence=79, triggers=(trigger,),
+             verdicts=[verdict("safe", trigger)])  # fmt: skip
+        case(f"a {trigger} trigger with a safe verdict beside an external step", "floor-hit", hits=("external-steps",),
+             triggers=(trigger,), verdicts=[verdict("safe", trigger)])  # fmt: skip
+    case("an unwaived trigger with a safe verdict", "hard-trigger", triggers=("undeclared-high",),
+         verdicts=[verdict("safe", "undeclared-high")])  # fmt: skip
+    case("every waived trigger with a safe verdict", triggers=WAIVED, verdicts=[verdict("safe", *WAIVED)])
+    case("an undeclared-high beside a waived trigger with a safe verdict", "hard-trigger",
+         triggers=("undeclared-high", "not-revertible"), verdicts=[verdict("safe", "not-revertible")])  # fmt: skip
     case(
         "bee record after the cut-over refuses",
         "unanswered-question",
@@ -687,7 +712,7 @@ def test_landing_verdicts(tmp: Path):
     """The landing form of `preconditions.py verdicts`: each outcome, and a record of another document
     or of another head refused `digest-mismatch` before any verdict is read."""
     protected = write(tmp, "protected", "AGENTS.md\n.claude/skills/**\n")
-    waived = write(tmp, "waived", "credentials\n")
+    waived = write(tmp, "waived", "".join(f"{trigger}\n" for trigger in WAIVED))
 
     def case(name, refusal=None, paths=("AGENTS.md", "README.md"), verdicts=(), triggers=(), status="usable",
              judged=None, head=HEAD, folders=None):  # fmt: skip
@@ -709,10 +734,17 @@ def test_landing_verdicts(tmp: Path):
     case("an unsafe verdict", "unsafe-verdict", verdicts=[unsafe])
     case("a safe and an unsafe verdict", "unsafe-verdict", verdicts=[safe, unsafe])
     case("one of two paths covered", "missing-verdict", paths=("AGENTS.md", ".claude/skills/x"), verdicts=[safe])
-    case("a waived trigger without a verdict", "missing-verdict", paths=("README.md",), triggers=("credentials",))
-    case("a waived trigger with a safe verdict", paths=("README.md",), triggers=("credentials",),
-         verdicts=[verdict("safe", "credentials")])  # fmt: skip
-    case("an unwaived trigger, which the keeper refuses", paths=("README.md",), triggers=("not-revertible",))
+    for waiver in WAIVED:
+        listed = dict(paths=("README.md",), triggers=(waiver,))
+        case(f"a {waiver} trigger without a verdict", "missing-verdict", **listed)
+        case(f"a {waiver} trigger with a safe verdict", verdicts=[verdict("safe", waiver)], **listed)
+        case(
+            f"a {waiver} trigger with an unsafe verdict",
+            "unsafe-verdict",
+            verdicts=[verdict("unsafe", waiver)],
+            **listed,
+        )
+    case("an unwaived trigger, which the keeper refuses", paths=("README.md",), triggers=("outside-footprint",))
     case("an unusable judgement", "missing-verdict", status="unusable", verdicts=[safe])
     for name, file in ODD_NAMES.items():
         odd = f".claude/skills/{file}"
@@ -773,7 +805,7 @@ def experimental_cases(tmp: Path):
     question = "Which store keeps the keys?"
     folders = write(tmp, "experimental", "lab\n")
     inside = plan_text(["lab/a.rs", "lab/b/c.ts"], manifests=["lab/Cargo.toml"])
-    low = dict(plan_judgement(10), hard_triggers=["weakens-safeguard"])
+    low = dict(plan_judgement(10), hard_triggers=["undeclared-high"])
 
     def case(name, refusal=None, text=inside, layer=None, judged=low, protected="AGENTS.md\n", given=folders, qa=(),
              verdicts=()):  # fmt: skip
@@ -802,7 +834,7 @@ def experimental_cases(tmp: Path):
     case("with confidence 10 and an unwaived trigger passes")
     case("with confidence 10 alone passes", judged=plan_judgement(10))
     case("with an unusable judgement passes", judged=unusable)
-    case("with an unwaived hard trigger passes", judged=dict(plan_judgement(92), hard_triggers=["weakens-safeguard"]))
+    case("with an unwaived hard trigger passes", judged=dict(plan_judgement(92), hard_triggers=["undeclared-high"]))
     case("with a first-of-kind hit passes", layer=exempt_floor("first-of-kind"))
     others = ("dependency-screen", "tests-none", "overridden-assumptions", "acceptance-criteria")
     case("with every other unwaived hit passes", layer=exempt_floor(*others))
@@ -937,11 +969,14 @@ def show_binary(tmp: Path) -> str:
     return str(fake)
 
 
-def assessment_document(envelope) -> str:
-    """An assessment with envelope in its frontmatter, written as one JSON object, which is YAML."""
+def assessment_document(envelope, verdicts=None) -> str:
+    """An assessment with envelope, and the safety verdicts unless None, in its frontmatter, written as one
+    JSON object, which is YAML."""
     frontmatter = {"status": "complete", "artefact": "assessment", "questions": [], "reason": ""}
     if envelope is not None:
         frontmatter["envelope"] = envelope
+    if verdicts is not None:
+        frontmatter["safety_verdicts"] = verdicts
     return f"---\n{json.dumps(frontmatter)}\n---\n# Assessment\n\nThe judgement.\n"
 
 
@@ -972,13 +1007,26 @@ def test_decomposition(tmp: Path):
         with show_with(binary):
             expect(f"decomposition {name}", argv, refusal)
 
-    def judged(confidence, band, triggers=None):
-        return assessment_document(decomposition_envelope(confidence, band, triggers))
+    def judged(confidence, band, triggers=None, verdicts=None):
+        return assessment_document(decomposition_envelope(confidence, band, triggers), verdicts)
 
     case("confidence 85 passes", judged(85, "likely-safe", []))
     case("confidence 79 refuses", judged(79, "needs-review", []), "low-confidence")
     case("a trigger refuses", judged(90, "likely-safe", ["outside-scope"]), "hard-trigger")
-    case("the credentials trigger passes", judged(90, "likely-safe", ["credentials"]))
+    for trigger in WAIVED:
+        for name, verdicts, refusal in (
+            ("a safe verdict passes", [verdict("safe", trigger)], None),
+            ("no verdict refuses", [], "missing-verdict"),
+            ("no verdict key refuses", None, "missing-verdict"),
+            ("an unsafe verdict refuses", [verdict("unsafe", trigger)], "unsafe-verdict"),
+        ):
+            text = judged(90, "likely-safe", [trigger], verdicts)
+            case(f"the {trigger} trigger with {name}", text, refusal)
+            argv = ["verdicts", "--decomposition", str(tmp / "d.md"), "--assessment", str(tmp / "a.md")]
+            with show_with(binary):
+                expect(f"verdicts of a decomposition, the {trigger} trigger with {name}", argv, refusal)
+    case("an unsafe verdict refuses before a low confidence",
+         judged(79, "needs-review", [], [verdict("unsafe", "credentials")]), "unsafe-verdict")  # fmt: skip
     case("a failed floor refuses", judged(90, "likely-safe", []), "floor-failed", exit_="1")
     case("an envelope without hard_triggers passes at 85", judged(85, "likely-safe"))
     case("a frontmatter the tool refuses", judged(85, "risky", []), "unreadable-input")
@@ -2497,7 +2545,7 @@ def commit(repo: Path, message: str, *paths: str) -> str:
 
 def landing_config(repo: Path) -> str:
     """Commits a landing policy to the work branch of a stubbed copy: its commit."""
-    policy = "waived_floor_rules: [require-human-paths]\n    waived_hard_triggers: [credentials]\n"
+    policy = "waived_floor_rules: [require-human-paths]\n    waived_hard_triggers: [credentials, not-revertible, weakens-safeguard]\n"
     policy += '    protected_paths: ["AGENTS.md", ".claude/skills/**"]\n'
     (repo / ".mintswarm" / "config.yaml").write_text(f"pipeline:\n  landing:\n    {policy}")
     head = commit(repo, "config", ".mintswarm/config.yaml")
@@ -3168,7 +3216,7 @@ def test_experimental_exemption(tmp: Path):
         check(f"landing-pre.sh {name}", (done.returncode, refused(done), floored) == want,
               f"exit {done.returncode}, refused {refused(done)}, floor {floored}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
-    low = dict(plan_judgement(10), hard_triggers=["weakens-safeguard"])
+    low = dict(plan_judgement(10), hard_triggers=["undeclared-high"])
     inside, wider = plan_text(["lab/a.sh"]), plan_text(["lab/a.sh", "run.sh"])
     done, log = judged(inside, low)
     ok = done.returncode == 0 and log.endswith("state 1 plan approved\nstate 1 implementing\n")
@@ -3734,10 +3782,10 @@ PLAN_SCRIPT = ".claude/skills/msw-land/land.sh"
 
 
 class PlanCase:
-    """A stubbed plan job on a protected path, its scripts and its documents."""
+    """A stubbed plan job on a protected path, its scripts and its documents, whose judge lists `triggers`."""
 
-    def __init__(self, tmp: Path, hits=("require-human-paths",), confidence: int = 92):
-        self.tmp, self.confidence = tmp, confidence
+    def __init__(self, tmp: Path, hits=("require-human-paths",), confidence: int = 92, triggers=()):
+        self.tmp, self.confidence, self.triggers = tmp, confidence, triggers
         self.repo, self.job, self.stub, _ = plan_job(tmp)
         rec = json.loads((self.stub / "decision.json").read_text())
         rec["layers"]["floor"] = floor(*hits)
@@ -3757,7 +3805,8 @@ class PlanCase:
         return self.run(f'msw-save-output/save-output.sh plan 1 x "{document}"')
 
     def assessment(self, body: str, *verdicts) -> str:
-        return write(self.tmp, "judged.md", judged_document("assessment", list(verdicts), self.confidence, body=body))
+        text = judged_document("assessment", list(verdicts), self.confidence, self.triggers, body)
+        return write(self.tmp, "judged.md", text)
 
     def judged(self, document: str) -> tuple:
         return self.run(f'msw-judged-plan/judged-plan.sh 1 x "{document}"')
@@ -4007,10 +4056,11 @@ def test_plan_package_returns(tmp: Path):
 
 
 class LandingCase:
-    """A stubbed job with a PR that changes AGENTS.md, a protected path, its scripts and documents."""
+    """A stubbed job with a PR that changes AGENTS.md, a protected path, its scripts and documents, whose
+    judge lists `triggers`."""
 
-    def __init__(self, tmp: Path, draft: bool = True):
-        self.tmp = tmp
+    def __init__(self, tmp: Path, draft: bool = True, triggers=()):
+        self.tmp, self.triggers = tmp, triggers
         self.repo, self.job, self.stub = stubbed(tmp)
         base = landing_config(self.repo)
         write(self.job / "inputs", "vcs.json", {"base": base})
@@ -4042,7 +4092,7 @@ class LandingCase:
         return self.run("msw-landing-pre/landing-pre.sh 1 x", **env)
 
     def judge(self, body: str, *verdicts):
-        self.landing.write_text(judged_document("landing", list(verdicts), body=body))
+        self.landing.write_text(judged_document("landing", list(verdicts), triggers=self.triggers, body=body))
 
     def post(self, **env: str) -> tuple:
         return self.run("msw-landing-post/landing-post.sh 1 x", **env)
@@ -4143,6 +4193,119 @@ def test_landing_returns(tmp: Path):
         states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
         check(f"pr-ready passes the fourth unsafe verdict on {what} to a person",
               done.returncode == 0 and "comment 5" in log and states == ["action_required"], shown(done, log))  # fmt: skip
+
+
+def test_trigger_returns(tmp: Path):
+    """A plan and a PR whose protected path is judged safe go back to their stage three times for an unsafe
+    verdict on the trigger alone, and the fourth time to a person; a plan with a safe one is approved."""
+    for trigger in ("not-revertible", "weakens-safeguard"):
+        unsafe = verdict("unsafe", trigger)
+        sub = tmp / f"plan-{trigger}"
+        sub.mkdir()
+        case = PlanCase(sub, triggers=(trigger,))
+        for n in (1, 2, 3):
+            case.save(n)
+            done, log = case.judged(case.assessment(f"Unsafe {n}.", SAFE_PLAN, unsafe))
+            check(f"an unsafe {trigger} on a plan makes return {n} and goes to no person",
+                  returned(done, n) and not person_writes(log, case.stub), shown(done, log))  # fmt: skip
+        case.save(4)
+        document = case.assessment("Unsafe 4.", SAFE_PLAN, unsafe)
+        done, log = case.judged(document)
+        check(f"the fourth unsafe {trigger} on a plan is not approved",
+              done.returncode == 1 and refused(done) == "unsafe-verdict" and "msw-plan-package" in done.stderr
+              and not person_writes(log, case.stub), shown(done, log))  # fmt: skip
+        done, log = case.package(document)
+        check(f"the fourth unsafe {trigger} on a plan goes to a person",
+              done.returncode == 0 and log.endswith("state 1 awaiting approval\n")
+              and len(returns_kept(case.env, "plan")) == 3, shown(done, log))  # fmt: skip
+        done, log = case.judged(case.assessment("Safe.", SAFE_PLAN, verdict("safe", trigger)))
+        check(f"a plan with a safe verdict on {trigger} is approved",
+              done.returncode == 0 and log.endswith("state 1 plan approved\nstate 1 implementing\n"),
+              shown(done, log))  # fmt: skip
+        sub = tmp / f"landing-{trigger}"
+        sub.mkdir()
+        case = LandingCase(sub, draft=False, triggers=(trigger,))
+        for n in (1, 2, 3):
+            case.pre()
+            case.judge(f"Unsafe {n}.", SAFE_PR, unsafe)
+            done, log = case.post()
+            check(f"an unsafe {trigger} on a PR makes return {n} and goes to no person",
+                  returned(done, n) and quiet(case, done, log) and case.answer.is_file(), shown(done, log))  # fmt: skip
+            case.change(n + 1)
+            case.address(FIXED)
+        case.pre()
+        case.judge("Unsafe 4.", SAFE_PR, unsafe)
+        done, log = case.post()
+        states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
+        check(f"the fourth unsafe {trigger} on a PR goes to a person",
+              done.returncode == 0 and "goes to a person" in done.stdout and states == ["action_required"]
+              and len(returns_kept(case.env, "landing")) == 3, shown(done, log) + str(states))  # fmt: skip
+
+
+def test_decomposition_returns(tmp: Path):
+    """An unsafe decomposition goes back to the decompose stage three times and the fourth time to a person;
+    while a return is open the script refuses; a missing verdict asks for one rerun, and a safe one files."""
+    repo, job, stub = stubbed(tmp)
+    (job / "inputs" / "artefacts").mkdir()
+    write(job / "inputs" / "artefacts", "analysis.result.json", {"status": "complete"})
+    (job / "inputs" / "issue.md").write_text("# x\n")
+    env = {**state_env(tmp)[0], "MSW_RUST_BIN": show_binary(tmp)}
+    skills = repo / ".claude" / "skills"
+    answer = job / "inputs" / "return-decomposition.md"
+    review = repo / ".mintswarm/worktrees/mintswarm-1-x-decomposition-review/.mintswarm/job/inputs/review-round.md"
+    trigger = "weakens-safeguard"
+
+    def save(n: int) -> tuple:
+        document = write(tmp, "decomposition.md", decomposition_text(related=[]) + f"\nRevision {n}.\n")
+        command = f'bash "{skills}/msw-save-output/save-output.sh" decomposition 1 x "{document}"'
+        return stub_run(command, stub, tmp, **env)
+
+    def judged(body: str, *verdicts) -> tuple:
+        text = judged_document("assessment", list(verdicts), triggers=(trigger,), body=body)
+        document = write(tmp, "judged.md", text)
+        command = f'bash "{skills}/msw-judged-decomposition/judged-decomposition.sh" 1 x "{document}"'
+        return stub_run(command, stub, tmp, **env)
+
+    def filed(log: str) -> bool:
+        return "file-tickets " in log or "comment 1" in log or bool(person_writes(log, stub))
+
+    safe, unsafe = verdict("safe", trigger), verdict("unsafe", trigger)
+    for n in (1, 2, 3):
+        save(n)
+        check(f"a changed decomposition leaves no return open before judgement {n}", not answer.exists())
+        review.parent.mkdir(parents=True, exist_ok=True)
+        review.write_text("Round: 2\n")
+        done, log = judged(f"Unsafe {n}.", unsafe)
+        check(f"decomposition return {n} goes to the decompose stage and to no person",
+              returned(done, n) and log == f"pipeline-state 1 Decomposition returned, unsafe verdict {n} of 3\n"
+              and returns_kept(env, "decomposition") == [f"decomposition-{k}" for k in range(1, n + 1)]
+              and answer.is_file() and not review.exists(), shown(done, log))  # fmt: skip
+        done, log = judged("Safe.", safe)
+        check(f"the open decomposition return {n} refuses a safe document", returned(done, n) and log == "",
+              shown(done, log))  # fmt: skip
+        save(n)
+        check(f"a decomposition saved unchanged leaves return {n} open", answer.is_file())
+    save(4)
+    done, log = judged("Unsafe 3.", unsafe)
+    check("the assessment of an answered decomposition return is not judged twice",
+          done.returncode == 2 and "run the judge again" in done.stderr and not filed(log), shown(done, log))  # fmt: skip
+    done, log = judged("Unsafe 4.", unsafe)
+    check("the fourth unsafe decomposition verdict is refused, for a person",
+          done.returncode == 1 and refused(done) == "unsafe-verdict" and "goes to a person" in done.stdout
+          and "approval package" in done.stderr and not answer.exists() and not filed(log)
+          and len(returns_kept(env, "decomposition")) == 3, shown(done, log))  # fmt: skip
+    done, log = judged("Missing 1.")
+    check("the first missing decomposition verdict asks for a rerun",
+          refused(done) == "missing-verdict" and "once more" in done.stderr and trigger in done.stderr
+          and not filed(log), shown(done, log))  # fmt: skip
+    done, log = judged("Missing 2.")
+    check("a decomposition verdict missing after the rerun is refused, for a person",
+          refused(done) == "missing-verdict" and "approval package" in done.stderr and not filed(log),
+          shown(done, log))  # fmt: skip
+    done, log = judged("Safe.", safe)
+    check("a decomposition with a safe verdict on the trigger is approved and filed",
+          done.returncode == 0 and "file-tickets " in log and log.endswith("state 1 implementing\n"),
+          shown(done, log))  # fmt: skip
 
 
 def test_landing_return_resumed(tmp: Path):
@@ -4586,6 +4749,8 @@ def main() -> int:
             test_plan_base_without_globs,
             test_plan_package_returns,
             test_landing_returns,
+            test_trigger_returns,
+            test_decomposition_returns,
             test_landing_return_resumed,
             test_landing_missing_verdict,
             test_landing_odd_names,
@@ -4597,6 +4762,7 @@ def main() -> int:
             sub = tmp / test.__name__
             sub.mkdir()
             test(sub)
+    test_waived_parity()
     test_structure()
     test_coverage()
     test_keeper_routes()

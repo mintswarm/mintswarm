@@ -42,8 +42,8 @@ pub const HARD_TRIGGERS: [&str; 7] = [
     "undeclared-high",
 ];
 
-/// The hard triggers that only route the plan to a person: listed in any band, never forcing
-/// `blocked`; in `decision.py`'s order.
+/// The hard triggers that route the plan to a person, unless the judged approval paths waive them on
+/// a safe verdict: listed in any band, never forcing `blocked`; in `decision.py`'s order.
 pub const AUTHORITY_TRIGGERS: [&str; 4] = [
     "not-revertible",
     "credentials",

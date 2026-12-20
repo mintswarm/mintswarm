@@ -308,8 +308,8 @@ fn record_url() -> String {
     format!("https://github.com/{REPO}/issues/{PR}/artifacts/{RECORD}")
 }
 
-/// The judged landing policy of the config crate's conformance fixture, which mirrors the live
-/// `.mintswarm/config.yaml`.
+/// The judged landing policy of the config crate's conformance fixture, a snapshot of
+/// `.mintswarm/config.yaml` that may lag it.
 fn policy() -> Policy {
     Policy::from_config(&load_repo_config(REPO_CONFIG).unwrap()).unwrap()
 }
@@ -1062,18 +1062,33 @@ async fn a_waived_trigger_lands_only_with_a_safe_verdict() {
             record["layers"]["judgement"]["safety_verdicts"] = verdicts;
         })
     };
-    let credentials = || json!(["credentials"]);
-    for (name, verdicts) in [
-        ("no verdict", json!([])),
-        ("an unsafe verdict", json!([unsafe_on(&["credentials"])])),
-        ("a safe verdict on a path", json!([safe(&["AGENTS.md"])])),
-    ] {
-        refuses(
-            name,
-            &judged(credentials(), verdicts),
-            &[Reason::SafetyVerdict],
-        )
-        .await;
+    let waived = ["credentials", "not-revertible", "weakens-safeguard"];
+    for trigger in waived {
+        let spec = |verdicts: Value| Spec {
+            policy: Policy {
+                waived_hard_triggers: waived.map(str::to_owned).to_vec(),
+                ..policy()
+            },
+            ..judged(json!([trigger]), verdicts)
+        };
+        for (name, verdicts) in [
+            ("no verdict", json!([])),
+            ("an unsafe verdict", json!([unsafe_on(&[trigger])])),
+            ("a safe verdict on a path", json!([safe(&["AGENTS.md"])])),
+        ] {
+            refuses(
+                &format!("{trigger}: {name}"),
+                &spec(verdicts),
+                &[Reason::SafetyVerdict],
+            )
+            .await;
+        }
+        let (result, _) = run_spec(&spec(json!([safe(&[trigger])]))).await;
+        let outcome = result.unwrap().outcome;
+        assert!(
+            matches!(outcome, Outcome::Merged(_)),
+            "{trigger}: {outcome:?}"
+        );
     }
     refuses(
         "an unsafe verdict on a subject that needs none",
