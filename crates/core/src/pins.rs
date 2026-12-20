@@ -13,12 +13,17 @@
 //!   bytes into a [`BlobStore`] under their sha256, which [`ItemPins::program`] records; with no
 //!   pipeline document there is no program. Of the location's other files it reads only those
 //!   the program's manifest references, kind schemas included, so an unreferenced file is never
-//!   read. Every file the pin reads has a row and a blob: each document and file gives a
-//!   [`ConfigRow`], the pipeline documents and the referenced files included, and every distinct
-//!   blob goes into the store. An optional file absent at its commit gives a row with no sha256.
-//! - **Storing.** [`PgPins::insert`] writes the pins, the bases and the rows in one locked
+//!   read. Then it builds the permission policy from the stage files and the ceiling at the
+//!   definitions commit and the grants at the settings commit, and stores its canonical bytes as a
+//!   blob too, under the sha256 [`ItemPins::policy`] records. Every file the pin reads has a row
+//!   and a blob, but for the grants, which are pinned only inside the policy: each document and
+//!   file gives a [`ConfigRow`], the pipeline documents and the referenced files included, and
+//!   every distinct blob goes into the store. An optional file absent at its commit gives a row
+//!   with no sha256.
+//! - **Storing.** [`PgPins::insert_with`] writes the pins, the bases and the rows in one locked
 //!   transaction of the job queue, only when the work item has no pins yet, so the first writer
-//!   wins and config pushed later changes nothing. [`PgPins::repin`] replaces all of them
+//!   wins and config pushed later changes nothing, and appends the `grant_dropped` events of the
+//!   grants the policy leaves out in the same transaction. [`PgPins::repin`] replaces all of them
 //!   together, the one way pins move. Both stamp `pinned_at` with the plane's clock.
 //!   [`PgPins::clear`] removes all of them, so that the next `pin` job takes them afresh; a
 //!   caller that clears adds that job in the same transaction. Every statement is in
@@ -30,7 +35,9 @@
 //!   `pipeline_invalid`) and a definitions set with imports (`pipeline_imports`). The `pin`
 //!   handler refuses its job on them, so it is never retried and stays, blocking `prepare`,
 //!   until a person cancels or deletes it, with no automatic re-pin; it retries every other
-//!   cause later, so the item stays `queued`.
+//!   cause later, a policy that does not build (`policy_invalid`), a stage file that does not parse
+//!   (`stage_invalid`) and what is no plain file among their sources (`not_plain_file`) included,
+//!   so the item stays `queued`.
 //!
 //! [`github::GitHubPinHost`] is the GitHub host; `crate::testing::host` has a fake one.
 
@@ -45,18 +52,20 @@ use std::time::Duration;
 
 use deadpool_postgres::PoolError;
 use mintswarm_config::{
-    LoadContextFromConfig, LocationKind, LocationReader, Pins, ProjectConfig, ProjectConfigError,
-    load_project_config, parse_yaml,
+    GrantsError, LoadContextFromConfig, LocationKind, LocationReader, Pins, ProjectConfig,
+    ProjectConfigError, load_project_config, parse_yaml, project_policy, read_grants,
+    refused_stage_files,
 };
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::{Host, RepoReadError};
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RepoKey, RevId, WorkItemId};
+use mintswarm_domain::permissions::{BuildError, CeilingFile, Effect, Policy, PolicyBuild};
 use mintswarm_domain::pipeline::load::{
     CompiledProgram, DocumentSet, FileOrigin, LoadContext, LoadError, LoadInput, compile,
     document_set,
 };
 use mintswarm_domain::project::{CodeRepository, Location, ProjectRecord};
-use mintswarm_domain::vcs::{BranchName, Listing, RepoPath};
+use mintswarm_domain::vcs::{BranchName, Entry, Listing, RepoPath};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{IsolationLevel, Row};
 
@@ -218,6 +227,29 @@ pub struct ItemPins {
     pub policy: Option<String>,
 }
 
+/// A grant that tolerated errors alone keep out of the pinned policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DroppedGrant {
+    /// The grant's path under the settings location, such as
+    /// `permissions/plan/shell/<name>.yaml`.
+    pub path: String,
+    /// The agent its path names; `None` for a file directly in the permission tree.
+    pub agent: Option<String>,
+    /// Its effect; `None` when the file does not say.
+    pub effect: Option<Effect>,
+    /// Everything wrong with it.
+    pub errors: Vec<BuildError>,
+}
+
+/// What [`pin_item`] gives: the pins to store, and what their policy leaves out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pinned {
+    /// The pins.
+    pub pins: ItemPins,
+    /// The grants the policy does not hold, by path.
+    pub dropped: Vec<DroppedGrant>,
+}
+
 /// Why pinning failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PinError {
@@ -276,6 +308,33 @@ pub enum PinError {
         /// The referenced file's path, from the repository's root.
         path: String,
     },
+    /// What is no regular file is in a stage file's place, or on the way to one, or what is
+    /// neither a regular file nor a directory is in the permission tree, at it, or on the way to
+    /// it. Skipping it could lose a limit.
+    NotPlainFile {
+        /// The kind of the location it is in: the definitions for a stage file, the settings for
+        /// the permission tree.
+        location: LocationKind,
+        /// What is there, one or more, with paths from the repository's root.
+        entries: Vec<Entry>,
+    },
+    /// The permission tree could not be listed, or a grant of it read.
+    Grants {
+        /// The path listed or read, from the repository's root.
+        path: String,
+        /// Why it failed.
+        error: RepoReadError,
+    },
+    /// A stage file does not parse, so the capabilities of its agent are unknown.
+    StageFile {
+        /// The file, from the repository's root.
+        path: String,
+        /// What is wrong.
+        detail: String,
+    },
+    /// The sources of the permission policy have errors that are not tolerated
+    /// ([`BuildError::is_tolerated`]): all of those.
+    Policy(Vec<BuildError>),
 }
 
 /// A read error's class.
@@ -300,14 +359,16 @@ impl PinError {
         match self {
             Self::Head { error, .. }
             | Self::Config(ProjectConfigError::Read { error, .. })
-            | Self::Definitions { error, .. } => Some(error),
+            | Self::Definitions { error, .. }
+            | Self::Grants { error, .. } => Some(error),
             _ => None,
         }
     }
 
     /// The error's class, a label of our own: `read_<class>` for a failed read, such as
     /// `read_rate_limited`, `missing_document`, `invalid_config`, `blob_refused`, `blob_store`,
-    /// `unknown_project`, `pipeline_invalid`, `pipeline_imports` or `document_name_taken`.
+    /// `unknown_project`, `pipeline_invalid`, `pipeline_imports`, `document_name_taken`,
+    /// `not_plain_file`, `stage_invalid` or `policy_invalid`.
     pub fn class(&self) -> &'static str {
         if let Some(error) = self.read_error() {
             return read_class(error);
@@ -323,7 +384,10 @@ impl PinError {
             Self::Pipeline(_) | Self::PipelineYaml { .. } => "pipeline_invalid",
             Self::Imports { .. } => "pipeline_imports",
             Self::DocumentNameTaken { .. } => "document_name_taken",
-            Self::Head { .. } | Self::Definitions { .. } => "read_unexpected",
+            Self::NotPlainFile { .. } => "not_plain_file",
+            Self::StageFile { .. } => "stage_invalid",
+            Self::Policy(_) => "policy_invalid",
+            Self::Head { .. } | Self::Definitions { .. } | Self::Grants { .. } => "read_unexpected",
         }
     }
 
@@ -366,7 +430,10 @@ impl PinError {
             | Self::PipelineYaml { .. }
             | Self::Pipeline(_)
             | Self::Imports { .. }
+            | Self::StageFile { .. }
             | Self::DocumentNameTaken { .. } => Some(LocationKind::Definitions),
+            Self::NotPlainFile { location, .. } => Some(*location),
+            Self::Grants { .. } => Some(LocationKind::Settings),
             _ => None,
         }
     }
@@ -399,6 +466,8 @@ impl PinError {
                 | ProjectConfigError::MissingMapping { path, .. },
             )
             | Self::Definitions { path, .. }
+            | Self::Grants { path, .. }
+            | Self::StageFile { path, .. }
             | Self::DocumentNameTaken { path, .. } => Some(path),
             _ => None,
         }
@@ -455,6 +524,28 @@ impl fmt::Display for PinError {
                 "{path} cannot be pinned: the definitions already have a document named \
                  {document}, read from another file"
             ),
+            Self::NotPlainFile { location, entries } => {
+                write!(f, "the {location} hold what is not a plain file")?;
+                for entry in entries {
+                    write!(f, "; {entry}")?;
+                }
+                Ok(())
+            }
+            Self::Grants { path, error } => write!(f, "reading {path} failed: {error}"),
+            Self::StageFile { path, detail } => {
+                write!(f, "the stage file {path} does not parse: {detail}")
+            }
+            Self::Policy(errors) => {
+                let count = errors.len();
+                write!(
+                    f,
+                    "the permission policy does not build, with {count} error(s)"
+                )?;
+                for error in errors {
+                    write!(f, "; {error}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -817,6 +908,73 @@ async fn read_listed<H: PinHost>(
     })
 }
 
+/// The permission policy of `record`, with the grants it leaves out: from the stage files and the
+/// ceiling of `config`, both at the definitions commit, and the grants at `pins.settings`, read
+/// through `reads`. The ceiling's denies cite its row: the path and the sha256 it was read with.
+async fn pinned_policy<R: LocationReader>(
+    reads: &R,
+    record: &ProjectRecord,
+    pins: &Pins,
+    config: &ProjectConfig,
+) -> Result<(Policy, Vec<DroppedGrant>), PinError> {
+    let grants = read_grants(reads, record.settings(), &pins.settings)
+        .await
+        .map_err(|error| match error {
+            GrantsError::Read { path, error } => PinError::Grants { path, error },
+            GrantsError::Refused(entries) => PinError::NotPlainFile {
+                location: LocationKind::Settings,
+                entries,
+            },
+        })?;
+    let ceiling = config.ceiling_document().document.as_ref();
+    let ceiling = ceiling.map(|document| CeilingFile {
+        path: lossy(&document.source().path),
+        blob: document.source().sha256.clone(),
+        ceiling: document.typed().clone(),
+    });
+    let stage_file = |name: &str| {
+        let file = config.file(name)?;
+        let entry = file.entry.as_ref()?;
+        Some((lossy(&file.path), entry.bytes.as_slice()))
+    };
+    let PolicyBuild {
+        policy,
+        errors,
+        dropped,
+    } = project_policy(stage_file, ceiling.as_ref(), &grants).map_err(|error| {
+        PinError::StageFile {
+            path: error.path,
+            detail: error.error.to_string(),
+        }
+    })?;
+    let (mut tolerated, fatal): (Vec<_>, Vec<_>) =
+        errors.into_iter().partition(BuildError::is_tolerated);
+    if !fatal.is_empty() {
+        return Err(PinError::Policy(fatal));
+    }
+    let dropped = dropped
+        .into_iter()
+        .map(|path| {
+            let errors: Vec<_> = tolerated
+                .extract_if(.., |error| error.file == path)
+                .collect();
+            let first = errors.first();
+            DroppedGrant {
+                agent: first.and_then(|error| error.agent.clone()),
+                effect: first.and_then(|error| error.effect),
+                path,
+                errors,
+            }
+        })
+        .collect();
+    Ok((policy, dropped))
+}
+
+/// `path` as text, with what is not UTF-8 replaced.
+fn lossy(path: &RepoPath) -> String {
+    String::from_utf8_lossy(&path.0).into_owned()
+}
+
 /// Puts `bytes` into `blobs` under `sha256`.
 async fn put_blob<B: BlobStore>(blobs: &B, sha256: &str, bytes: &[u8]) -> Result<(), PinError> {
     blobs.put(sha256, bytes).await.map_err(|error| match error {
@@ -842,22 +1000,30 @@ async fn put_blob<B: BlobStore>(blobs: &B, sha256: &str, bytes: &[u8]) -> Result
 /// 3. [`load_project_config`] at both commits, with no App slug pairs: the pin records the
 ///    documents as read, and actions a `config.yaml` split names by slug stay unmapped, for
 ///    [`ProjectConfig::actions`] to name when they are read;
-/// 4. the compiled program of the pipeline documents at the definitions commit, against the
-///    pinned settings and the ceiling at the definitions commit, both read in step 3, or none when there are none, with the bytes of every pipeline
-///    document and referenced file read for it; a set that does not parse or compile, or that
-///    holds imports, fails here with nothing stored;
-/// 5. one row per document, per optional document, `ceiling.yaml` included, and per single or
+/// 4. the listing of the definitions location, with nothing but a regular file, or nothing at all,
+///    in each stage file's place ([`refused_stage_files`]);
+/// 5. the compiled program of the pipeline documents at the definitions commit, against the
+///    pinned settings and the ceiling at the definitions commit, both read in step 3, or none when
+///    there are none, with the bytes of every pipeline document and referenced file read for it; a
+///    set that does not parse or compile, or that holds imports, fails here with nothing stored;
+/// 6. the permission policy ([`project_policy`]), from the stage files and the ceiling of step 3
+///    and the grants at the settings commit ([`read_grants`]); an error that is not tolerated fails
+///    here with nothing stored, and a grant that tolerated ones drop is among
+///    [`Pinned::dropped`];
+/// 7. one row per document, per optional document, `ceiling.yaml` included, and per single or
 ///    stage file, with no sha256 for an absent one, and one per file of step 4 whose path has no
 ///    definitions row yet; a file whose name another definitions document has fails here with
 ///    nothing stored
-///    ([`PinError::DocumentNameTaken`]);
-/// 6. a [`BlobStore::put`] for every distinct sha256 of the rows, so for every file read, and
-///    one for the program's canonical bytes under its sha256.
+///    ([`PinError::DocumentNameTaken`]). A grant gets no row and no blob: the policy is its one
+///    pinned form;
+/// 8. a [`BlobStore::put`] for every distinct sha256 of the rows, so for every file read but the
+///    grants, and one for the canonical bytes of the program and of the policy, each under its
+///    sha256.
 pub async fn pin_item<H: PinHost, B: BlobStore>(
     host: &H,
     record: &ProjectRecord,
     blobs: &B,
-) -> Result<ItemPins, PinError> {
+) -> Result<Pinned, PinError> {
     let mut bases = BTreeMap::new();
     for repository in record.repositories() {
         let branch = &repository.setup.work_branch;
@@ -895,7 +1061,15 @@ pub async fn pin_item<H: PinHost, B: BlobStore>(
         .await
         .map_err(PinError::Config)?;
     let listed = list_definitions(host, record.definitions(), &pins).await?;
+    let entries = refused_stage_files(&listed, &record.definitions().path);
+    if !entries.is_empty() {
+        return Err(PinError::NotPlainFile {
+            location: LocationKind::Definitions,
+            entries,
+        });
+    }
     let compiled = compile_definitions(host, record, &pins, &config, &listed).await?;
+    let (policy, dropped) = pinned_policy(&reads, record, &pins, &config).await?;
     let mut rows = config_rows(&config, &pins);
     let mut read = reads.into_read();
     let program = match compiled {
@@ -929,12 +1103,17 @@ pub async fn pin_item<H: PinHost, B: BlobStore>(
         }
         None => None,
     };
-    Ok(ItemPins {
-        bases,
-        pins,
-        rows,
-        program,
-        policy: None,
+    let policy_sha256 = policy.sha256();
+    put_blob(blobs, &policy_sha256, &policy.canonical_bytes()).await?;
+    Ok(Pinned {
+        pins: ItemPins {
+            bases,
+            pins,
+            rows,
+            program,
+            policy: Some(policy_sha256),
+        },
+        dropped,
     })
 }
 
