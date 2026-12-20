@@ -53,8 +53,12 @@ import "mintswarm/control/v1/resources.proto";
 // its results are read (#1799); nothing is read or written, and the lease is
 // kept.
 //
-// `UNAVAILABLE` when GitHub could not be read; the console MCP retries with
-// the same request id while it keeps renewing.
+// `UNAVAILABLE` when GitHub could not be read, the database could not be
+// reached or did not answer in time, or a lock wait ran out; the console MCP
+// retries with the same `request_id` while it keeps renewing. After a missing
+// answer of the database the acknowledgement or release may have been made, so
+// the call is sent again with the same `request_id`: if it was made, that gets
+// the stored answer.
 service ControlService {
   // Takes a pending directive's job for `session` under a lease and answers
   // the held directive. An acknowledgement by the session that already holds

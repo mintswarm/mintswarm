@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
-use deadpool_postgres::{Object, Pool};
+use deadpool_postgres::Pool;
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::pull::{
@@ -34,7 +34,6 @@ use mintswarm_domain::item_dag::{
 use mintswarm_domain::tracker::{Assignee, Login};
 use mintswarm_proto::watch::v1::WatchEvent;
 use tokio_postgres::Row;
-use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
 
 use super::sql;
@@ -44,19 +43,17 @@ use super::{
     StoredPull, TrackedItems, TrackedItemsError, Written, check, check_against, check_pull,
     issue_bigint, number_bigint, open_blockers_of, unread_integer, with_edges, written_pull,
 };
-use crate::queue::{LockBounds, LockReport, LockedTx, Snapshot};
+use crate::queue::{
+    LimitedClient, LockBounds, LockReport, LockedTx, Snapshot, StatementError, tx_error,
+};
 use crate::store::RowVersion;
 use crate::watch::PgWatchLogError;
 use crate::watch::postgres::append_locked;
 
-/// A Postgres error as a [`TrackedItemsError`]: [`TrackedItemsError::Lock`] for a lock wait
-/// that ran out.
-fn pg(error: tokio_postgres::Error) -> TrackedItemsError {
-    if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
-        TrackedItemsError::Lock(error)
-    } else {
-        TrackedItemsError::Postgres(error)
-    }
+/// A statement's error, or a Postgres error, as a [`TrackedItemsError`]:
+/// [`TrackedItemsError::Lock`] for a lock wait that ran out.
+fn pg(error: impl Into<StatementError>) -> TrackedItemsError {
+    tx_error(error).into()
 }
 
 /// Column `index` of `row`.
@@ -99,7 +96,7 @@ fn key_of(
 
 /// Runs `text` with `params` on `client`.
 async fn query(
-    client: &Object,
+    client: &LimitedClient,
     text: &str,
     params: &[&(dyn ToSql + Sync)],
 ) -> Result<Vec<Row>, TrackedItemsError> {
@@ -110,7 +107,7 @@ async fn query(
 /// The stored row of `key` with its edges, read on `client`, in a transaction the caller
 /// holds.
 async fn read_item(
-    client: &Object,
+    client: &LimitedClient,
     key: &ItemKey,
 ) -> Result<Option<StoredItem>, TrackedItemsError> {
     let project = key.project();
@@ -224,7 +221,7 @@ fn stored_item(
 
 /// The active set of `project`, read on `client`, sorted by key.
 async fn read_active_set(
-    client: &Object,
+    client: &LimitedClient,
     project: &ProjectId,
 ) -> Result<Vec<ActiveItem>, TrackedItemsError> {
     let mut items = query(client, sql::ACTIVE_SET, &[&project.0])
@@ -243,7 +240,7 @@ async fn read_active_set(
 
 /// Every pull row's times and link in `project`, read on `client`, sorted by key.
 async fn read_pull_stamps(
-    client: &Object,
+    client: &LimitedClient,
     project: &ProjectId,
 ) -> Result<Vec<PullStamp>, TrackedItemsError> {
     let mut stamps = query(client, sql::PULL_STAMPS, &[&project.0])
@@ -292,7 +289,7 @@ fn pull_at(key: &PullKey) -> Result<(&str, &str, i64), TrackedItemsError> {
 
 /// The stored pull row of `key`, read on `client`, in a transaction the caller holds.
 async fn read_pull(
-    client: &Object,
+    client: &LimitedClient,
     key: &PullKey,
 ) -> Result<Option<StoredPull>, TrackedItemsError> {
     let (project, repository, number) = pull_at(key)?;
@@ -399,7 +396,7 @@ fn project_view(row: &Row) -> Result<ProjectView, TrackedItemsError> {
 
 /// The project `project`, read first in a Control API read.
 async fn read_project(
-    client: &Object,
+    client: &LimitedClient,
     project: &ProjectId,
 ) -> Result<Option<ProjectView>, TrackedItemsError> {
     query(client, sql::PROJECT, &[&project.0])
@@ -415,7 +412,7 @@ fn limit_bigint(limit: usize) -> i64 {
 }
 
 async fn read_projects(
-    client: &Object,
+    client: &LimitedClient,
     page: &ProjectQuery,
 ) -> Result<Listed<ProjectView>, TrackedItemsError> {
     let after = page.after.as_ref().map(|after| after.0.as_str());
@@ -436,7 +433,7 @@ async fn read_projects(
 type PageEdge = (i64, EdgeKind, ItemKey, ItemState, Depth);
 
 async fn page_edges(
-    client: &Object,
+    client: &LimitedClient,
     text: &str,
     project: &ProjectId,
     repository: &str,
@@ -477,7 +474,7 @@ fn names_or_null<T: Copy>(values: &[T], name: fn(T) -> &'static str) -> Option<V
 }
 
 async fn read_list(
-    client: &Object,
+    client: &LimitedClient,
     read: &ItemQuery,
 ) -> Result<Listed<ListedItem>, TrackedItemsError> {
     let Some(project) = read_project(client, &read.project).await? else {
@@ -595,7 +592,7 @@ async fn read_list(
 
 /// `pulls` of `project`, each with the reference of its linked row, read on `client`.
 async fn with_links(
-    client: &Object,
+    client: &LimitedClient,
     project: &ProjectId,
     pulls: Vec<StoredPull>,
 ) -> Result<Vec<ListedPull>, TrackedItemsError> {
@@ -632,7 +629,7 @@ async fn with_links(
 }
 
 async fn read_pulls(
-    client: &Object,
+    client: &LimitedClient,
     read: &PullQuery,
 ) -> Result<Listed<ListedPull>, TrackedItemsError> {
     let Some(project) = read_project(client, &read.project).await? else {
@@ -681,7 +678,7 @@ async fn read_pulls(
 }
 
 async fn read_pull_listed(
-    client: &Object,
+    client: &LimitedClient,
     key: &PullKey,
 ) -> Result<Listed<ListedPull>, TrackedItemsError> {
     let Some(project) = read_project(client, key.project()).await? else {
@@ -1192,6 +1189,7 @@ fn watch_error(error: PgWatchLogError) -> TrackedItemsError {
         PgWatchLogError::Lock(error) => TrackedItemsError::Lock(error),
         PgWatchLogError::Postgres(error) => TrackedItemsError::Postgres(error),
         PgWatchLogError::Pool(error) => TrackedItemsError::Pool(error),
+        PgWatchLogError::Unanswered(error) => TrackedItemsError::Unanswered(error),
         PgWatchLogError::Watch(error) => TrackedItemsError::OutOfRange(error.to_string()),
         error => TrackedItemsError::Invalid(error.to_string()),
     }
@@ -1254,7 +1252,7 @@ impl PgItemDag {
 
     /// The stored row of `key`, read in a snapshot of its own without the lock.
     async fn snapshot_item(&self, key: &ItemKey) -> Result<Option<StoredItem>, TrackedItemsError> {
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = Snapshot::begin(&self.pool, &self.bounds).await?;
         let result = read_item(snapshot.client(), key).await;
         snapshot.end(result).await
     }
@@ -1369,13 +1367,13 @@ impl ItemDag for PgItemDag {
     }
 
     async fn active_set(&self, project: &ProjectId) -> Result<Vec<ActiveItem>, TrackedItemsError> {
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = Snapshot::begin(&self.pool, &self.bounds).await?;
         let result = read_active_set(snapshot.client(), project).await;
         snapshot.end(result).await
     }
 
     async fn pull_stamps(&self, project: &ProjectId) -> Result<Vec<PullStamp>, TrackedItemsError> {
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = Snapshot::begin(&self.pool, &self.bounds).await?;
         let result = read_pull_stamps(snapshot.client(), project).await;
         snapshot.end(result).await
     }
@@ -1384,25 +1382,25 @@ impl ItemDag for PgItemDag {
         &self,
         query: &ProjectQuery,
     ) -> Result<Listed<ProjectView>, TrackedItemsError> {
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = Snapshot::begin(&self.pool, &self.bounds).await?;
         let result = read_projects(snapshot.client(), query).await;
         snapshot.end(result).await
     }
 
     async fn list(&self, query: &ItemQuery) -> Result<Listed<ListedItem>, TrackedItemsError> {
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = Snapshot::begin(&self.pool, &self.bounds).await?;
         let result = read_list(snapshot.client(), query).await;
         snapshot.end(result).await
     }
 
     async fn pulls(&self, query: &PullQuery) -> Result<Listed<ListedPull>, TrackedItemsError> {
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = Snapshot::begin(&self.pool, &self.bounds).await?;
         let result = read_pulls(snapshot.client(), query).await;
         snapshot.end(result).await
     }
 
     async fn pull(&self, key: &PullKey) -> Result<Listed<ListedPull>, TrackedItemsError> {
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = Snapshot::begin(&self.pool, &self.bounds).await?;
         let result = read_pull_listed(snapshot.client(), key).await;
         snapshot.end(result).await
     }
