@@ -24,8 +24,8 @@ It checks, with no network and no credential:
   `verdicts` and `decomposition` pass each with a safe verdict, refuse `missing-verdict` without one
   and `unsafe-verdict` on an unsafe one;
 - the gate changes of a plan, through `plan` and `verdicts`: each file that a gate command of the live
-  config names, and the config, with and without a `gate_changes` entry, also after a `cd`, as a new
-  file and as a manifest, refused `missing-verdict` without a verdict, `unsafe-verdict` on an unsafe
+  config names, and the config, with and without a `gate_changes` entry, also after a `cd`, in each
+  shell form a command may name it in, as a new file and as a manifest, refused `missing-verdict` without a verdict, `unsafe-verdict` on an unsafe
   one and passed with a safe one; the subject of each way to write an entry; gates that do not read;
   and, through `judged-plan.sh` and `plan-package.sh`, the rerun, the approval and the return;
 - both forms of `preconditions.py verdicts`: a safe, a missing and an unsafe verdict on a protected
@@ -802,6 +802,32 @@ def gate_change_cases(tmp: Path):
         case(f"{path} after two cd, no verdict", "missing-verdict", (path,), gates=moved, names=(path,))
     case("a file after two cd, a safe verdict", files=(inner,), verdicts=[verdict("safe", inner)], gates=moved)
     case("a file the directories do not give needs none", files=("tools/run.py",), gates=moved)
+    for form, command, named in (
+        ("after a `cd` and a `..`", "cd web && node ../mcp/x.mjs", "mcp/x.mjs"),
+        ("after a `cd` back", "cd web/apps && cd .. && node run.mjs", "web/run.mjs"),
+        ("through a `..` at the root", "node web/../mcp/x.mjs", "mcp/x.mjs"),
+        ("with a `.` and an empty segment", "bash tools/.//x.sh", "tools/x.sh"),
+        ("after a `cd` that a semicolon ends", "cd web; node run.mjs", "web/run.mjs"),
+        ("before a semicolon", "bash tools/x.sh; true", "tools/x.sh"),
+        ("before an ampersand without a space", "bash tools/x.sh&& true", "tools/x.sh"),
+        ("after a pipe without a space", "true |tools/x.sh", "tools/x.sh"),
+        ("in a subshell", "(cd web && node run.mjs)", "web/run.mjs"),
+        ("in a second subshell", "(cd web && node a.mjs) && (cd mcp && node run.mjs)", "mcp/run.mjs"),
+        ("that a redirection reads", "cat <tools/x.txt", "tools/x.txt"),
+        ("that a redirection writes", "true >>tools/x.txt", "tools/x.txt"),
+        ("as an option's value", "tool --config=tools/x.yaml", "tools/x.yaml"),
+        ("as an option's value after a `cd`", "cd web && tool --config=../tools/x.yaml", "tools/x.yaml"),
+    ):
+        gates = write(tmp, "form", {"run": [{"name": "x", "command": command}]})
+        case(f"a file {form}, no verdict", "missing-verdict", (named,), gates=gates, names=(named,))
+        case(f"a file {form}, a safe verdict", files=(named,), verdicts=[verdict("safe", named)], gates=gates)
+    for form, command, unnamed in (
+        ("outside the repository", "cd web && node ../../mcp/x.mjs", "mcp/x.mjs"),
+        ("whose quoted name holds a semicolon", "bash 'tools/x.sh;y'", "tools/x.sh"),
+        ("in the directory of a closed subshell", "(cd web && true) && node run.mjs", "web/run.mjs"),
+    ):
+        gates = write(tmp, "form", {"run": [{"name": "x", "command": command}]})
+        case(f"a file {form} needs none", files=(unnamed,), gates=gates)
 
     for name, entry in (
         ("in backticks", f"`{GATE_FILE}`: one case."),

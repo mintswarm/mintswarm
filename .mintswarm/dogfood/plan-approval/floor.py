@@ -818,10 +818,31 @@ def split_command(command: str, index: int) -> list:
         raise InputError(f"config: pipeline.gates.run[{index}].command: does not split: {why}") from exc
 
 
+def shell_words(command: str) -> list:
+    """The words of a command that split_command splits, with the unquoted shell punctuation ;, &, |, <, > and the
+    parentheses in words of their own."""
+    lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    return list(lex)
+
+
+def path_steps(directory: list, path: str) -> list:
+    """The segments of path taken from directory, `.`, `..` and empty segments resolved. A path that climbs above the
+    root keeps its `..`."""
+    steps = list(directory)
+    for segment in path.split("/"):
+        if segment == ".." and steps and steps[-1] != "..":
+            steps.pop()
+        elif segment not in ("", "."):
+            steps.append(segment)
+    return steps
+
+
 def gate_words(gates: dict) -> list:
-    """The words of every command under run in gates, the pipeline.gates mapping, a leading ./ dropped. Each word
-    after a `cd` comes also joined to the directories its command has changed to. Raises InputError for a run that
-    is not a list of commands that split."""
+    """The paths that the commands under run in gates, the pipeline.gates mapping, may name: each word and the part
+    after its first `=`, resolved from the root and from the directory its command has changed to, which a subshell
+    leaves again. Raises InputError for a run that is not a list of commands that split."""
     run_ = gates.get("run")
     if run_ is None:
         run_ = []
@@ -831,15 +852,20 @@ def gate_words(gates: dict) -> list:
     for index, gate in enumerate(run_):
         if not isinstance(gate, dict) or not isinstance(gate.get("command"), str):
             raise InputError(f"config: pipeline.gates.run[{index}] must be a mapping with a command string")
-        directories, previous = [], None
-        for word in split_command(gate["command"], index):
-            while word.startswith("./"):
-                word = word[2:]
-            words.append(word)
-            if directories:
-                words.append("/".join([*directories, word]))
-            if previous == "cd":
-                directories += [segment for segment in word.split("/") if segment not in ("", ".")]
+        split_command(gate["command"], index)
+        directory, outer, previous = [], [], None
+        for word in shell_words(gate["command"]):
+            if set(word) <= set("();<>|&"):
+                for character in word:
+                    if character == "(":
+                        outer.append(directory)
+                    elif character == ")" and outer:
+                        directory = outer.pop()
+            else:
+                for name in (word, word.partition("=")[2]):
+                    words += ["/".join(path_steps(base, name)) for base in ([], directory)]
+                if previous == "cd":
+                    directory = path_steps(directory, word)
             previous = word
     return words
 
