@@ -31,8 +31,8 @@ use tokio::task::JoinHandle;
 
 use super::plane::{CHUNK_BYTES, FakePlane, Restart, RunningFakePlane, SeededLease};
 use super::runner::{
-    AttemptStatus, FakeRunner, LogEntry, PROTOCOL_MINOR, RunnerError, RunnerKey, ScenarioClock,
-    StopMode, UploadPause, sha256_hex,
+    AttemptStatus, FakeRunner, LogEntry, RunnerError, RunnerKey, ScenarioClock, StopMode,
+    UploadPause, sha256_hex,
 };
 use super::scenarios::{Action, Attempt, Expectation, Fault, Outcome, Scenario, Step};
 use crate::fakes::plane::AttemptState;
@@ -48,7 +48,8 @@ pub const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const REGISTRATION_TOKEN: &str = "scenario-registration-token";
 
 /// The lowest protocol minor the plane of an outdated-runner scenario
-/// accepts; the outdated runner speaks one below it.
+/// accepts. The outdated runner registers at it, as `Register` refuses a
+/// lower minor too, and then speaks one below it at `Hello`.
 const UPGRADE_MIN_MINOR: u32 = 1;
 
 /// How often a wait on the plane's state looks again.
@@ -322,6 +323,8 @@ impl<'s> Run<'s> {
         let outdated = scenario
             .steps
             .contains(&Step::Action(Action::OutdatedRunnerConnects));
+        // The runner registers at the plane's minimum; an outdated runner
+        // lowers its minor only before its `Hello`.
         let min_minor = if outdated { UPGRADE_MIN_MINOR } else { 0 };
         let plane = FakePlane::new("acme", [repository])
             .frozen_clock()
@@ -338,7 +341,7 @@ impl<'s> Run<'s> {
             plane.url(),
             REGISTRATION_TOKEN,
             RunnerKey::RFC8032_TEST_1,
-            PROTOCOL_MINOR,
+            min_minor,
             ScenarioClock::new(plane.now()),
         )
         .map_err(error)?;

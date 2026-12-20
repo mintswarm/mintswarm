@@ -2014,6 +2014,7 @@ dependencies = [
  "tonic-build",
  "tonic-prost",
  "tonic-prost-build",
+ "tonic-types",
  "yaml-rust2",
 ]
 
