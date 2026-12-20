@@ -537,6 +537,47 @@ async fn concurrent_callers_share_one_refresh() {
 }
 
 #[tokio::test]
+async fn a_waiter_takes_the_outcome_of_a_slow_refresh() {
+    // The failing refresh takes a minute, so its pause is over when it ends: the waiting caller
+    // gets the held token because it waited, and makes no call of its own.
+    let fixture = Fixture::holding(minutes(60)).await;
+    fixture.clock.advance(minutes(41));
+    let release = fixture.plane.hold(unavailable());
+    let mut first = pin!(fixture.source.token());
+    let mut second = pin!(fixture.source.token());
+    drive_until_arrived(first.as_mut(), &fixture.plane, 2).await;
+    assert!(poll_once(second.as_mut()).await.is_pending());
+    fixture.clock.advance(minutes(1));
+    release.send(()).unwrap();
+    assert_eq!(text(&first.await.unwrap()), "one");
+    assert_eq!(text(&second.await.unwrap()), "one");
+    assert_eq!(fixture.plane.calls(), 2);
+}
+
+#[tokio::test]
+async fn a_success_clears_the_failure_before_it() {
+    let fixture = Fixture::new().await;
+    fixture.plane.answer(unavailable());
+    let error = fixture.source.token().await.unwrap_err();
+    assert_eq!(error, AuthError::Failed(Code::Unavailable));
+
+    // The next refresh succeeds, and its token expires before the waiting caller runs: that
+    // caller refreshes, and does not get the error of the first refresh.
+    let expires_at = fixture.clock.wall() + seconds(30);
+    let release = fixture.plane.hold(token("one", expires_at));
+    let mut first = pin!(fixture.source.token());
+    let mut second = pin!(fixture.source.token());
+    drive_until_arrived(first.as_mut(), &fixture.plane, 2).await;
+    assert!(poll_once(second.as_mut()).await.is_pending());
+    release.send(()).unwrap();
+    assert_eq!(text(&first.await.unwrap()), "one");
+    fixture.clock.advance(seconds(30));
+    fixture.script_token("two", minutes(60));
+    assert_eq!(text(&second.await.unwrap()), "two");
+    assert_eq!(fixture.plane.calls(), 3);
+}
+
+#[tokio::test]
 async fn a_dropped_caller_does_not_block_the_next() {
     // With a valid token held: both a waiting and a new caller get it without another call.
     let fixture = Fixture::holding(minutes(60)).await;
