@@ -43,8 +43,9 @@ const UNTRUSTED =
 /** The sentences a write tool's description carries about its `request_id`. */
 const REQUEST_ID = [
   "The call sends this session's id and a request_id, a fresh UUID unless request_id is given, and sends it again with the same request_id while the plane answers UNAVAILABLE, up to three times; a failed call's line ends with [request_id <uuid>].",
-  "Pass that request_id back, with the same etag and content, only to resend a write whose answer was lost, or that failed with TRACKER_FAILED or DATABASE_FAILED once the cause is fixed.",
-  "A resend of a write whose answer was lost gets that first answer and changes nothing; a failed call stores no answer, so a resend after TRACKER_FAILED or DATABASE_FAILED is evaluated again, and for submit_ticket it resumes the submit it began.",
+  "Pass that request_id back, with the same etag and content, only to resend a write whose answer was lost, that still fails UNAVAILABLE after those tries, or that failed with TRACKER_FAILED or DATABASE_FAILED once the cause is fixed.",
+  "A write that failed UNAVAILABLE may have been made, as one whose answer was lost, so never send it with a new request_id: if it was made, the resend gets that first answer and changes nothing, and if not, it is evaluated again.",
+  "Any other failed call stores no answer, so a resend after TRACKER_FAILED or DATABASE_FAILED is evaluated again, and for submit_ticket it resumes the submit it began.",
   "Both hold only within this console MCP's session: a request_id from another session is a new request.",
   "After ETAG_STALE, read the draft with validate_ticket and send the write again with its new etag and no request_id.",
 ].join(" ");

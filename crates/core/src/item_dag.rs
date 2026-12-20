@@ -75,7 +75,7 @@ use mintswarm_domain::item_dag::{
 };
 use mintswarm_proto::watch::v1::WatchEvent;
 
-use crate::queue::{TxError, TxFailure};
+use crate::queue::{TxError, TxFailure, Unanswered};
 use crate::store::RowVersion;
 
 pub use memory::{MemoryItemDag, MemoryLockedItems};
@@ -629,6 +629,10 @@ pub enum TrackedItemsError {
     /// No connection could be taken from the pool.
     #[error("no connection to the work-item DAG's database")]
     Pool(#[source] deadpool_postgres::PoolError),
+    /// The database did not answer in time, or did not answer the commit, which may have
+    /// happened.
+    #[error(transparent)]
+    Unanswered(Unanswered),
     /// A value is out of the store's or the domain's range.
     #[error("a work-item DAG value is out of range: {0}")]
     OutOfRange(String),
@@ -645,7 +649,10 @@ impl TrackedItemsError {
 
     /// Whether the error aborts a Postgres transaction.
     fn poisons(&self) -> bool {
-        matches!(self, Self::Lock(_) | Self::Postgres(_) | Self::Pool(_))
+        matches!(
+            self,
+            Self::Lock(_) | Self::Postgres(_) | Self::Pool(_) | Self::Unanswered(_)
+        )
     }
 }
 
@@ -655,6 +662,7 @@ impl From<TxError> for TrackedItemsError {
             TxError::Pool(error) => Self::Pool(error),
             TxError::Postgres(error) => Self::Postgres(error),
             TxError::Lock(error) => Self::Lock(error),
+            TxError::Unanswered(error) => Self::Unanswered(error),
             error @ TxError::LogId(_) => Self::OutOfRange(error.to_string()),
         }
     }
@@ -664,7 +672,7 @@ impl TxFailure for TrackedItemsError {
     fn keeps_session(&self) -> bool {
         match self {
             Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
-            Self::Pool(_) => false,
+            Self::Pool(_) | Self::Unanswered(_) => false,
             _ => true,
         }
     }

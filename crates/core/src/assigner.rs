@@ -9,7 +9,9 @@
 //! append runs after the pass's transaction, on a task of its own, so assignment never waits on
 //! the watch store: the task waits until the watch log has opened, reads the raised jobs back
 //! with [`pending_events`], and appends each event. A lost append is covered by the session's
-//! own pull of its directives.
+//! own pull of its directives. So are the events of a pass whose commit got no answer: its
+//! `capacity` jobs may be raised, the next pass then finds nothing to raise, and neither appends
+//! their events, so the loop logs a warning.
 //!
 //! Dropping the [`Assigner`] aborts its tasks.
 
@@ -147,7 +149,17 @@ impl Assigner {
                             ));
                         }
                     }
-                    Err(error) => report(&AssignerReport::QueueFailed(&error)),
+                    Err(error) => {
+                        if sink.is_some()
+                            && let PgJobQueueError::Unanswered(missing) = &error
+                            && missing.may_have_committed()
+                        {
+                            tracing::warn!(target: "assigner", %error,
+                                "capacity jobs may be raised without their \
+                                 plane.directive_pending events");
+                        }
+                        report(&AssignerReport::QueueFailed(&error));
+                    }
                 }
                 while appends.try_join_next().is_some() {}
                 tokio::select! {
