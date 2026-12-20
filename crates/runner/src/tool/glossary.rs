@@ -26,7 +26,7 @@
 //!
 //! `--changes-from` takes the changes from an approved stage artefact instead (an analysis, a
 //! design document or a plan): its frontmatter's `glossary` key, as
-//! `.mintswarm/stages/fragments/glossary.md` defines it, holds the changes in the changes file's
+//! `.mintswarm/pipelines/fragments/glossary.md` defines it, holds the changes in the changes file's
 //! format. The frontmatter is read through `mintswarm_rules::frontmatter::read`, which `tool
 //! plan-decision` shares to list a plan's changes, before anything else, token included. Empty
 //! `terms` and `remove` print that there is nothing to propose and exit 0, committing and pushing

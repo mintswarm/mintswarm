@@ -1,33 +1,99 @@
 # mintswarm's own pipelines, in the spelling docs/architecture/pipelines.md fixes. Built-in
 # kinds, providers and actions are only named here, never defined. The pack is local until
-# pack-repo publishes it: references are paths relative to .mintswarm/, and the agents use the
-# stage files in .mintswarm/stages/ until pack-agents moves them.
+# pack-repo publishes it: references are paths relative to .mintswarm/. Each agent runs one stage
+# file of .mintswarm/pipelines/agents/, with the model its tier gives, its capabilities, and the
+# fragments of .mintswarm/pipelines/fragments/ it includes.
 version: 1
 
 # ── Agents ──────────────────────────────────────────────────────────────────────────────────
 agents:
   analyst:
     model: opus
-    fragments: ["stages/analyse.md"]
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/analyse.md"
+      - "pipelines/fragments/review-route.md"
+      - "pipelines/fragments/glossary.md"
+      - "pipelines/fragments/tracker.md"
+      - "pipelines/fragments/memories.md"
+      - "pipelines/fragments/outputs.md"
   designer:
     model: opus
-    fragments: ["stages/design.md", "stages/fragments/glossary.md"]
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/design.md"
+      - "pipelines/fragments/address-artefact.md"
+      - "pipelines/fragments/review-route.md"
+      - "pipelines/fragments/glossary.md"
+      - "pipelines/fragments/tracker.md"
+      - "pipelines/fragments/memories.md"
+      - "pipelines/fragments/outputs.md"
   planner:
     model: opus
-    fragments: ["stages/plan.md", "stages/fragments/glossary.md"]
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/plan.md"
+      - "pipelines/fragments/address-artefact.md"
+      - "pipelines/fragments/review-route.md"
+      - "pipelines/fragments/glossary.md"
+      - "pipelines/fragments/tracker.md"
+      - "pipelines/fragments/memories.md"
+      - "pipelines/fragments/outputs.md"
   decomposer:
     model: opus
-    fragments: ["stages/decompose.md"]
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/decompose.md"
+      - "pipelines/fragments/address-artefact.md"
+      - "pipelines/fragments/review-route.md"
+      - "pipelines/fragments/tracker.md"
+      - "pipelines/fragments/memories.md"
+      - "pipelines/fragments/outputs.md"
   coder:
     model: opus
-    fragments: ["stages/implement.md"]
+    capabilities: [read, search, shell, edit]
+    fragments:
+      - "pipelines/agents/implement.md"
+      - "pipelines/fragments/memories.md"
+      - "pipelines/fragments/outputs.md"
   reviewer:
     model: opus
-    fragments: ["stages/review.md", "stages/fragments/glossary-review.md"]
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/review.md"
+      - "pipelines/fragments/memories.md"
+      - "pipelines/fragments/outputs.md"
+      - "pipelines/fragments/glossary-review.md"
   assessor:
-    model: sonnet                      # differs from the producers' model
-    fragments: ["stages/assess.md"]
-  merge_triager: { model: haiku, fragments: ["stages/merge-triage.md"] }
+    model: sonnet
+    capabilities: [read, shell]
+    fragments:
+      - "pipelines/agents/assess.md"
+      - "pipelines/fragments/glossary.md"
+      - "pipelines/fragments/glossary-review.md"
+      - "pipelines/fragments/tracker.md"
+      - "pipelines/fragments/tracker-review.md"
+      - "pipelines/fragments/outputs.md"
+  decomposition_assessor:
+    model: opus
+    capabilities: [read, shell]
+    fragments:
+      - "pipelines/agents/assess-decomposition.md"
+      - "pipelines/fragments/tracker.md"
+      - "pipelines/fragments/tracker-review.md"
+      - "pipelines/fragments/outputs.md"
+  landing_assessor:
+    model: opus
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/landing.md"
+      - "pipelines/fragments/outputs.md"
+  merge_triager:
+    model: haiku
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/merge-triage.md"
+      - "pipelines/fragments/outputs.md"
 
 # ── Artefact kinds ──────────────────────────────────────────────────────────────────────────
 artefacts:
@@ -154,7 +220,7 @@ actions:
     outputs: { verdict: verdict }
 
   assess_decomposition:
-    impl: { kind: agent, agent: assessor, fragments: ["stages/assess-decomposition.md"] }
+    impl: { kind: agent, agent: decomposition_assessor }
     inputs:
       issue: issue
       analysis: analysis
@@ -164,7 +230,7 @@ actions:
     outputs: { verdict: verdict }
 
   assess_landing:
-    impl: { kind: agent, agent: assessor, fragments: ["stages/landing.md"] }
+    impl: { kind: agent, agent: landing_assessor }
     inputs: { issue: issue, plan: plan, candidate: candidate, rounds: kept_rounds, floor: floor_record }
     outputs: { verdict: verdict }
 

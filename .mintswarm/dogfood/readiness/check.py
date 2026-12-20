@@ -81,8 +81,8 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
                                             docs/architecture/
   agent-instructions  agents-drift          the checker's own renderer, run
                                             over a temporary copy of the ref's
-                                            .mintswarm/stages/*.md,
-                                            .mintswarm/stages/fragments/*.md and
+                                            .mintswarm/pipelines/agents/*.md,
+                                            .mintswarm/pipelines/fragments/*.md and
                                             .claude/agents/msw-*.md, reports
                                             a source error or drift (its
                                             missing:, differs: and orphan:
@@ -150,8 +150,8 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
 Test files are tracked blobs whose base name matches `*selftest*`,
 `test_*.py`, `*_test.*`, `*.test.*` or `*.spec.*`, or that are under a
 directory named `tests`. The agent instructions are AGENTS.md, CLAUDE.md and
-the tracked paths that are .mintswarm/stages.md or under .claude/agents/ or
-.mintswarm/stages/. The protected paths of require-human-plan are
+the tracked paths that are .mintswarm/stages.md or under .claude/agents/,
+.mintswarm/pipelines/agents/ or .mintswarm/pipelines/fragments/. The protected paths of require-human-plan are
 .mintswarm/config.yaml, each tracked file a gate command names and the agent
 instructions; landing's fixed `protected` rule already covers the config and
 the gate words, so require-human-landing checks the agent instructions only.
@@ -346,8 +346,8 @@ TOOL = "mintswarm-readiness"
 VERSION = 1
 CONFIG = ".mintswarm/config.yaml"
 RENDERER = ".mintswarm/dogfood/render-agents.py"
-STAGE_SOURCES = ".mintswarm/stages/"
-STAGE_FRAGMENTS = ".mintswarm/stages/fragments/"
+STAGE_SOURCES = ".mintswarm/pipelines/agents/"
+STAGE_FRAGMENTS = ".mintswarm/pipelines/fragments/"
 RENDERED_AGENTS = ".claude/agents/"
 STAGES_FILE = ".mintswarm/stages.md"
 ARCHITECTURE = "docs/architecture/"
@@ -643,7 +643,7 @@ class Ref:
         """The agent instructions: AGENTS.md, CLAUDE.md and the tracked stage files and rendered agents."""
         found = ["AGENTS.md", "CLAUDE.md"]
         for path in self.paths:
-            if path == STAGES_FILE or path.startswith((RENDERED_AGENTS, STAGE_SOURCES)):
+            if path == STAGES_FILE or path.startswith((RENDERED_AGENTS, STAGE_SOURCES, STAGE_FRAGMENTS)):
                 found.append(path)
         return found
 
@@ -1217,7 +1217,7 @@ def architecture_docs(ref: Ref) -> tuple:
 
 
 def drift_scope(path: str) -> bool:
-    """A path the renderer reads or owns: .mintswarm/stages/*.md, .mintswarm/stages/fragments/*.md or
+    """A path the renderer reads or owns: .mintswarm/pipelines/agents/*.md, .mintswarm/pipelines/fragments/*.md or
     .claude/agents/msw-*.md."""
     if path.startswith(STAGE_FRAGMENTS):
         return fnmatchcase(path[len(STAGE_FRAGMENTS) :], "*.md") and "/" not in path[len(STAGE_FRAGMENTS) :]
@@ -1252,12 +1252,18 @@ def render_copy(ref: Ref, selected: list) -> list:
 
     try:
         (root / STAGE_SOURCES).mkdir(parents=True)
+        (root / STAGE_FRAGMENTS).mkdir(parents=True)
         (root / RENDERED_AGENTS).mkdir(parents=True)
         for path in selected:
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_bytes(ref.blob(path))
-        saved = (R.ROOT, R.SOURCES, R.TARGET)
-        R.ROOT, R.SOURCES, R.TARGET = root, root / STAGE_SOURCES, root / RENDERED_AGENTS
+        saved = (R.ROOT, R.SOURCES, R.FRAGMENTS, R.TARGET)
+        R.ROOT, R.SOURCES, R.FRAGMENTS, R.TARGET = (
+            root,
+            root / STAGE_SOURCES,
+            root / STAGE_FRAGMENTS,
+            root / RENDERED_AGENTS,
+        )
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
@@ -1265,7 +1271,7 @@ def render_copy(ref: Ref, selected: list) -> list:
         except (R.SourceError, OSError, UnicodeDecodeError) as exc:
             return [f"{clean(str(exc))}, so the stage agents cannot be rendered"]
         finally:
-            R.ROOT, R.SOURCES, R.TARGET = saved
+            R.ROOT, R.SOURCES, R.FRAGMENTS, R.TARGET = saved
     finally:
         shutil.rmtree(tmp)
     lines = sorted(

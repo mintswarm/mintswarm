@@ -30,7 +30,7 @@ or runner-at-base.sh when it is unset). The cases:
 - consumable as is: judgement() gives the envelope's own values, with the
   keys of plan-approval/decision.py's judgement layer, in its order;
 - stage agreement: the band ranges under "## Bands" in
-  .mintswarm/stages/landing.md are judgement.py's, its worked example's
+  .mintswarm/pipelines/agents/landing.md are judgement.py's, its worked example's
   frontmatter envelope, read through `tool frontmatter show`, has the five
   envelope keys, the stage holds no json fence, and no line of the example
   starts with `Risk:`; in
@@ -103,7 +103,7 @@ or runner-at-base.sh when it is unset). The cases:
   `tracker-seed.md` and the query, and assess.md's "## Inputs" lists
   `tracker-calls.jsonl` and `tracker-seed.md`;
 - decomposition stage agreement: the band lines under "## Bands" in
-  .mintswarm/stages/assess-decomposition.md (identifier, display name and
+  .mintswarm/pipelines/agents/assess-decomposition.md (identifier, display name and
   range) are assess.md's, in order, with both start-at-top phrases; its
   unusable triggers are exactly criterion-uncovered, contradicts-design,
   outside-scope, missed-duplicate and work-dropped; its worked example's
@@ -137,12 +137,12 @@ if os.environ.get("MSW_RUST_BIN"):
 
 HERE = Path(__file__).resolve().parent
 JUDGEMENT = HERE / "judgement.py"
-STAGE = HERE.parent.parent / "stages" / "landing.md"
-ASSESS = HERE.parent.parent / "stages" / "assess.md"
-DECOMPOSITION = HERE.parent.parent / "stages" / "assess-decomposition.md"
-DECOMPOSE = HERE.parent.parent / "stages" / "decompose.md"
-PLAN = HERE.parent.parent / "stages" / "plan.md"
-PLAN_REVIEW = HERE.parent.parent / "stages" / "plan-review.md"
+STAGE = HERE.parent.parent / "pipelines" / "agents" / "landing.md"
+ASSESS = HERE.parent.parent / "pipelines" / "agents" / "assess.md"
+DECOMPOSITION = HERE.parent.parent / "pipelines" / "agents" / "assess-decomposition.md"
+DECOMPOSE = HERE.parent.parent / "pipelines" / "agents" / "decompose.md"
+PLAN = HERE.parent.parent / "pipelines" / "agents" / "plan.md"
+PLAN_REVIEW = HERE.parent.parent / "pipelines" / "agents" / "plan-review.md"
 NOUN = "landing document"
 
 

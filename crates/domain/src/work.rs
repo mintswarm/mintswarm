@@ -25,7 +25,7 @@ pub struct StageJob {
     pub issue: IssueNumber,
     /// The issue's components, in the issue's order.
     pub components: Vec<String>,
-    /// The stage's name, as in `.mintswarm/stages/<stage>.md`.
+    /// The stage's name, as in `.mintswarm/pipelines/agents/<stage>.md`.
     pub stage: String,
     pub harness: String,
     pub model: String,

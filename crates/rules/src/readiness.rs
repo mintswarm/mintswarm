@@ -39,10 +39,10 @@ pub const VERSION: u64 = 1;
 pub const RENDERER: &str = ".mintswarm/dogfood/render-agents.py";
 
 /// The stage sources.
-pub const STAGE_SOURCES: &str = ".mintswarm/stages/";
+pub const STAGE_SOURCES: &str = ".mintswarm/pipelines/agents/";
 
 /// The stage fragments.
-pub const STAGE_FRAGMENTS: &str = ".mintswarm/stages/fragments/";
+pub const STAGE_FRAGMENTS: &str = ".mintswarm/pipelines/fragments/";
 
 /// The rendered agents.
 pub const RENDERED_AGENTS: &str = ".claude/agents/";
@@ -170,7 +170,8 @@ impl Tree {
     }
 
     /// The agent instructions: `AGENTS.md`, `CLAUDE.md` and the tracked paths that are
-    /// `.mintswarm/stages.md` or under `.claude/agents/` or `.mintswarm/stages/`.
+    /// `.mintswarm/stages.md` or under `.claude/agents/`, `.mintswarm/pipelines/agents/` or
+    /// `.mintswarm/pipelines/fragments/`.
     pub fn instructions(&self) -> Vec<String> {
         let mut found = vec!["AGENTS.md".to_owned(), "CLAUDE.md".to_owned()];
         found.extend(
@@ -180,6 +181,7 @@ impl Tree {
                     *path == STAGES_FILE
                         || path.starts_with(RENDERED_AGENTS)
                         || path.starts_with(STAGE_SOURCES)
+                        || path.starts_with(STAGE_FRAGMENTS)
                 })
                 .cloned(),
         );

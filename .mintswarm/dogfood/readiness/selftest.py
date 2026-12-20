@@ -184,7 +184,7 @@ AGENT_SOURCE = (
 )
 AGENT_RENDERED = (
     b"---\n"
-    b"# Generated from .mintswarm/stages/probe.md by .mintswarm/dogfood/render-agents.py; do not edit.\n"
+    b"# Generated from .mintswarm/pipelines/agents/probe.md by .mintswarm/dogfood/render-agents.py; do not edit.\n"
     b"name: msw-probe\n"
     b'description: "mintswarm probe stage. Reads the repository."\n'
     b"tools: Read, Bash\n"
@@ -204,7 +204,7 @@ FRAGMENT_SOURCE = (
 )
 FRAGMENT_RENDERED = (
     b"---\n"
-    b"# Generated from .mintswarm/stages/probe.md and .mintswarm/stages/fragments/shared.md"
+    b"# Generated from .mintswarm/pipelines/agents/probe.md and .mintswarm/pipelines/fragments/shared.md"
     b" by .mintswarm/dogfood/render-agents.py; do not edit.\n"
     b"name: msw-probe\n"
     b'description: "mintswarm probe stage. Reads the repository."\n'
@@ -253,7 +253,13 @@ def ready_config() -> dict:
         },
         "components": {
             "agents": {
-                "paths": [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/stages/**", ".mintswarm/dogfood/**"]
+                "paths": [
+                    ".claude/agents/**",
+                    ".mintswarm/stages.md",
+                    ".mintswarm/pipelines/agents/**",
+                    ".mintswarm/pipelines/fragments/**",
+                    ".mintswarm/dogfood/**",
+                ]
             },
             "code": {"paths": ["src/**", "tests/**"], "reviewers": ["@coder"]},
             "docs": {"paths": ["docs/**", "AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "README.md"]},
@@ -308,7 +314,7 @@ def ready_files() -> dict:
         "src/main.py": b"print('main')\n",
         "tests/test_ok.py": b"print('ok')\n",
         ".mintswarm/stages.md": b"# Stage conventions\n",
-        ".mintswarm/stages/probe.md": AGENT_SOURCE,
+        ".mintswarm/pipelines/agents/probe.md": AGENT_SOURCE,
         ".claude/agents/msw-probe.md": AGENT_RENDERED,
         RENDERER_PATH: RENDERER.read_bytes(),
     }
@@ -851,15 +857,15 @@ GAP_CASES = [
     ),
     (
         "a broken stage source",
-        m_file(".mintswarm/stages/probe.md", b"no frontmatter\n"),
+        m_file(".mintswarm/pipelines/agents/probe.md", b"---\nno frontmatter\n"),
         {"agents-drift"},
-        {"agents-drift": ".mintswarm/stages/probe.md: must start with a '---' line"},
+        {"agents-drift": ".mintswarm/pipelines/agents/probe.md:2: expected 'key: value'"},
     ),
     (
         "a stage including a fragment the ref lacks",
-        m_file(".mintswarm/stages/probe.md", FRAGMENT_SOURCE),
+        m_file(".mintswarm/pipelines/agents/probe.md", FRAGMENT_SOURCE),
         {"agents-drift"},
-        {"agents-drift": "includes fragment `shared`, but .mintswarm/stages/fragments/shared.md does not exist"},
+        {"agents-drift": "includes fragment `shared`, but .mintswarm/pipelines/fragments/shared.md does not exist"},
     ),
     (
         "no gates",
@@ -1866,10 +1872,15 @@ READY_CASES = [
     (
         "a stage including a fragment",
         m_all(
-            m_file(".mintswarm/stages/probe.md", FRAGMENT_SOURCE),
-            m_file(".mintswarm/stages/fragments/shared.md", b"Shared instructions.\n"),
+            m_file(".mintswarm/pipelines/agents/probe.md", FRAGMENT_SOURCE),
+            m_file(".mintswarm/pipelines/fragments/shared.md", b"Shared instructions.\n"),
             m_file(".claude/agents/msw-probe.md", FRAGMENT_RENDERED),
         ),
+        {},
+    ),
+    (
+        "a markdown file without frontmatter beside the stages",
+        m_file(".mintswarm/pipelines/agents/triage.md", b"Pack agent instructions, not a stage.\n"),
         {},
     ),
     ("a ref without render-agents.py", m_no_renderer, {"agents-drift": "not applicable: the ref has no"}),

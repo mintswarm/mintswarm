@@ -35,8 +35,8 @@ pub const USAGE: &str = "usage: mintswarm-runner tool check config --config FILE
                          mintswarm-runner tool check pipelines --definitions DIR --packs DIR... \
                          --config FILE [--settings DIR]; \
                          mintswarm-runner tool check sync --stages FILE --stage-dir DIR \
-                         --agents DIR --runner-sources DIR --cargo-toml FILE --toolchain FILE \
-                         --dockerignore FILE";
+                         --fragment-dir DIR --agents DIR --runner-sources DIR --cargo-toml FILE \
+                         --toolchain FILE --dockerignore FILE";
 
 /// Runs the check `argv` names first, on the rest of `argv`, in the working directory `cwd`.
 /// Failures to write either stream are ignored.

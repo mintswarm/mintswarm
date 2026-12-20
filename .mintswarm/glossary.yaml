@@ -148,7 +148,7 @@ terms:
       confidence from 0 to 100 in a named band, with hard triggers, a reason and doubts.
     kind: "project"
     see: ["band", "hard trigger", "floor"]
-    refs: [".mintswarm/stages/assess.md"]
+    refs: [".mintswarm/pipelines/agents/assess.md"]
 
   - term: "band"
     aliases: ["confidence band"]
@@ -157,7 +157,7 @@ terms:
       needs-review, likely-safe and safe.
     kind: "project"
     see: ["assessment"]
-    refs: [".mintswarm/stages/assess.md"]
+    refs: [".mintswarm/pipelines/agents/assess.md"]
 
   - term: "hard trigger"
     definition: >-
@@ -168,7 +168,7 @@ terms:
       needs a safety verdict instead.
     kind: "project"
     see: ["assessment", "safety verdict"]
-    refs: [".mintswarm/stages/assess.md"]
+    refs: [".mintswarm/pipelines/agents/assess.md"]
 
   - term: "shadow"
     aliases: ["shadow mode"]
@@ -373,7 +373,7 @@ terms:
     kind: "project"
     see: ["stage", "pack", "glossary"]
     not: ["part"]
-    refs: [".mintswarm/stages/README.md", "docs/architecture/pipelines.md#references"]
+    refs: [".mintswarm/pipelines/agents/README.md", "docs/architecture/pipelines.md#references"]
 
   - term: "command"
     definition: >-
@@ -832,7 +832,7 @@ terms:
       frontmatter: its confidence, band, hard triggers, decisive reason and doubts.
     kind: "project"
     see: ["assessment", "band", "hard trigger", "doubt"]
-    refs: [".mintswarm/stages/assess.md"]
+    refs: [".mintswarm/pipelines/agents/assess.md"]
 
   - term: "doubt"
     definition: >-
@@ -841,7 +841,7 @@ terms:
       one and a safe envelope none.
     kind: "project"
     see: ["assessment envelope", "band"]
-    refs: [".mintswarm/stages/assess.md"]
+    refs: [".mintswarm/pipelines/agents/assess.md"]
 
   - term: "short title"
     definition: >-
@@ -878,7 +878,7 @@ terms:
       findings still open.
     kind: "project"
     see: ["review round", "route back"]
-    refs: [".mintswarm/stages/review.md"]
+    refs: [".mintswarm/pipelines/agents/review.md"]
 
   - term: "address round"
     aliases: ["address mode"]
@@ -890,7 +890,7 @@ terms:
       artefact, with a section that gives each point of the round its response.
     kind: "project"
     see: ["review round", "finding", "gate round", "artefact review", "safety verdict"]
-    refs: [".mintswarm/stages/implement.md", ".mintswarm/stages/plan.md", ".mintswarm/stages/design.md", ".mintswarm/stages/decompose.md"]
+    refs: [".mintswarm/pipelines/agents/implement.md", ".mintswarm/pipelines/agents/plan.md", ".mintswarm/pipelines/agents/design.md", ".mintswarm/pipelines/agents/decompose.md"]
 
   - term: "handoff"
     definition: >-
@@ -899,7 +899,7 @@ terms:
       criterion to its evidence.
     kind: "project"
     see: ["stage"]
-    refs: [".mintswarm/stages/implement.md"]
+    refs: [".mintswarm/pipelines/agents/implement.md"]
 
   - term: "job log"
     definition: >-
@@ -2503,7 +2503,7 @@ terms:
       pipeline.clear and read at the base: blocker, major, minor or nit, and major when absent.
     kind: "project"
     see: ["finding", "review cap"]
-    refs: [".mintswarm/config.yaml", ".mintswarm/stages/review.md"]
+    refs: [".mintswarm/config.yaml", ".mintswarm/pipelines/agents/review.md"]
     symbols: ["ReviewClear"]
 
   - term: "guard fact"
@@ -2611,7 +2611,7 @@ terms:
       times before a person decides.
     kind: "project"
     see: ["protected path", "hard trigger", "assessment", "address round"]
-    refs: [".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md"]
+    refs: [".mintswarm/pipelines/agents/landing.md", ".mintswarm/pipelines/agents/assess.md"]
 
   - term: "stable line"
     definition: >-
@@ -2723,7 +2723,7 @@ terms:
       external_steps in its footprint; ordinary delivery is none.
     kind: "project"
     see: ["footprint", "ordinary delivery"]
-    refs: [".mintswarm/stages/plan.md"]
+    refs: [".mintswarm/pipelines/agents/plan.md"]
 
   - term: "ordinary delivery"
     definition: >-
@@ -2732,7 +2732,7 @@ terms:
       permission or a loss of data that comes with it is judged on its own.
     kind: "project"
     see: ["external step"]
-    refs: [".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md"]
+    refs: [".mintswarm/pipelines/agents/landing.md", ".mintswarm/pipelines/agents/assess.md"]
 
   - term: "landing check"
     definition: >-

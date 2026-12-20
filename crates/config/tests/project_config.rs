@@ -440,14 +440,14 @@ fn stage_files_are_read_at_the_definitions_commit() {
     reader.put(
         project.definitions(),
         DEFINITIONS_PIN,
-        "stages/plan.md",
+        "pipelines/agents/plan.md",
         "# Plan\n",
     );
     // The same file at the settings commit is never read.
     reader.put(
         project.definitions(),
         SETTINGS_PIN,
-        "stages/review.md",
+        "pipelines/agents/review.md",
         "# Review\n",
     );
     let config = load(&reader, &project).expect("the documents load");
@@ -458,17 +458,23 @@ fn stage_files_are_read_at_the_definitions_commit() {
         assert_eq!(reader.reads_of(&format!(".mintswarm/{name}")), 1, "{name}");
     }
     let plan = config
-        .file("stages/plan.md")
-        .expect("stages/plan.md is listed");
-    assert_eq!(plan.path, RepoPath(b".mintswarm/stages/plan.md".to_vec()));
-    let entry = plan.entry.as_ref().expect("stages/plan.md is present");
+        .file("pipelines/agents/plan.md")
+        .expect("pipelines/agents/plan.md is listed");
+    assert_eq!(
+        plan.path,
+        RepoPath(b".mintswarm/pipelines/agents/plan.md".to_vec())
+    );
+    let entry = plan
+        .entry
+        .as_ref()
+        .expect("pipelines/agents/plan.md is present");
     assert_eq!(entry.bytes, b"# Plan\n");
     assert_eq!(entry.source.kind, LocationKind::Definitions);
     assert_eq!(entry.source.commit.0, DEFINITIONS_PIN);
     assert_eq!(entry.source.sha256, sha256_hex(b"# Plan\n"));
     let review = config
-        .file("stages/review.md")
-        .expect("stages/review.md is listed");
+        .file("pipelines/agents/review.md")
+        .expect("pipelines/agents/review.md is listed");
     assert!(review.entry.is_none());
 }
 
@@ -479,7 +485,7 @@ fn stage_capabilities_names_the_file_of_an_unknown_capability() {
     reader.put(
         project.definitions(),
         DEFINITIONS_PIN,
-        "stages/plan.md",
+        "pipelines/agents/plan.md",
         "---\nname: plan\ndescription: d\ncapabilities: [read, fly]\ntier: strong\n---\n# Plan\n",
     );
     let config = load(&reader, &project).expect("the documents load");
@@ -498,7 +504,7 @@ fn stage_capabilities_names_the_file_of_an_unknown_capability() {
     );
     assert_eq!(
         error.to_string(),
-        "factory/stages/plan.md: unknown capabilities: fly"
+        "factory/pipelines/agents/plan.md: unknown capabilities: fly"
     );
 }
 
@@ -2475,10 +2481,14 @@ fn the_fake_lists_the_files_under_a_directory() {
     let project = one_repo();
     let mut reader = FakeReader::default();
     let location = project.definitions();
-    for name in ["ceiling.yaml", "stages/plan.md", "stages-old/plan.md"] {
+    for name in [
+        "ceiling.yaml",
+        "pipelines/agents/plan.md",
+        "pipelines/agents-old/plan.md",
+    ] {
         reader.put(location, DEFINITIONS_PIN, name, "x");
     }
-    reader.put(location, SETTINGS_PIN, "stages/review.md", "x");
+    reader.put(location, SETTINGS_PIN, "pipelines/agents/review.md", "x");
     let list = |dir: &str| {
         block_on(reader.list(
             location,
@@ -2488,8 +2498,8 @@ fn the_fake_lists_the_files_under_a_directory() {
         .expect("the listing")
     };
     assert_eq!(
-        list(".mintswarm/stages"),
-        [RepoPath(b".mintswarm/stages/plan.md".to_vec())]
+        list(".mintswarm/pipelines/agents"),
+        [RepoPath(b".mintswarm/pipelines/agents/plan.md".to_vec())]
     );
     assert_eq!(list("").len(), 3);
     assert!(list(".mintswarm/absent").is_empty());

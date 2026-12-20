@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/landing.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/pipelines/agents/landing.md and .mintswarm/pipelines/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-landing
 description: "mintswarm landing stage. Rates one finished change's auto-approval confidence, 0 to 100 in a named band, with hard triggers, a reason and doubts, against its approved plan, from the issue, the plan, the diff, the code around it, the PR facts and the kept rounds — never the implementer's reasoning. Read-only."
 tools: Read, Grep, Glob, Bash

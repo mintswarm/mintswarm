@@ -146,7 +146,12 @@ fn serve_on(host: &FakeHost, base: &str, settings_head: &str, settings: &str) {
     host.set_head("o/a", "mintswarm-settings", settings_head);
     host.put_file("o/a", base, ".mintswarm/definitions.yaml", "{}\n");
     host.put_file("o/a", base, ".mintswarm/repositories/o--a.yaml", REPOSITORY);
-    host.put_file("o/a", base, ".mintswarm/stages/plan.md", PLAN_STAGE);
+    host.put_file(
+        "o/a",
+        base,
+        ".mintswarm/pipelines/agents/plan.md",
+        PLAN_STAGE,
+    );
     host.put_file("o/a", settings_head, "settings.yaml", settings);
     host.put_file("o/a", settings_head, "mappings/default.yaml", MAPPING);
 }
@@ -526,9 +531,9 @@ async fn an_absent_stage_file_is_stored_with_a_null_sha256() {
             .expect("the row is there")
             .get(0)
     };
-    assert_eq!(sha256_of("stages/review.md").await, None);
+    assert_eq!(sha256_of("pipelines/agents/review.md").await, None);
     assert_eq!(sha256_of("tenets.yaml").await, None);
-    let plan = sha256_of("stages/plan.md").await;
+    let plan = sha256_of("pipelines/agents/plan.md").await;
     assert_eq!(plan, Some(sha256_hex(PLAN_STAGE.as_bytes())));
     let blobs = PgBlobs::new(setup.pool.clone());
     assert_eq!(
@@ -830,7 +835,12 @@ async fn a_repin_moves_every_pin_and_row_together() {
 
     let host = FakeHost::new();
     serve_on(&host, NEW_BASE, NEW_SETTINGS_HEAD, NEW_SETTINGS);
-    host.put_file("o/a", NEW_BASE, ".mintswarm/stages/review.md", "# Review\n");
+    host.put_file(
+        "o/a",
+        NEW_BASE,
+        ".mintswarm/pipelines/agents/review.md",
+        "# Review\n",
+    );
     let mut moved: ItemPins = pin_item(&host, &project_record(), &blobs)
         .await
         .expect("the item pins again");

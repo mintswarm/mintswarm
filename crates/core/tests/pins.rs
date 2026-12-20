@@ -156,7 +156,7 @@ fn one_repo() -> ProjectRecord {
 }
 
 /// A host serving every document of `project` with its definitions at `definitions`: the work
-/// branch heads, the settings ref's head, the documents and `stages/plan.md`.
+/// branch heads, the settings ref's head, the documents and `pipelines/agents/plan.md`.
 fn serve(project: &ProjectRecord, definitions: &str) -> FakeHost {
     let host = FakeHost::new();
     host.set_head("o/a", "main", BASE_A);
@@ -178,7 +178,12 @@ fn serve(project: &ProjectRecord, definitions: &str) -> FakeHost {
             text,
         );
     }
-    host.put_file("o/a", definitions, &defs("stages/plan.md"), PLAN_STAGE);
+    host.put_file(
+        "o/a",
+        definitions,
+        &defs("pipelines/agents/plan.md"),
+        PLAN_STAGE,
+    );
     host.put_file("o/a", SETTINGS_HEAD, "settings.yaml", SETTINGS);
     host.put_file("o/a", SETTINGS_HEAD, "mappings/default.yaml", MAPPING);
     host
@@ -253,9 +258,9 @@ async fn every_document_read_gets_a_row_with_location_path_commit_and_sha256() {
             MAPPING,
         ),
         (
-            "stages/plan.md",
+            "pipelines/agents/plan.md",
             LocationKind::Definitions,
-            ".mintswarm/stages/plan.md",
+            ".mintswarm/pipelines/agents/plan.md",
             BASE_A,
             PLAN_STAGE,
         ),
@@ -282,7 +287,10 @@ async fn an_absent_stage_file_gets_a_row_with_a_null_sha256() {
     let project = one_repo();
     let host = serve(&project, BASE_A);
     let (pins, _) = pinned(&project, &host).await;
-    for name in STAGE_FILES.iter().filter(|name| **name != "stages/plan.md") {
+    for name in STAGE_FILES
+        .iter()
+        .filter(|name| **name != "pipelines/agents/plan.md")
+    {
         let row = pins
             .rows
             .iter()
@@ -658,7 +666,7 @@ async fn valid_definitions_store_the_program_under_its_sha256() {
                 ("definitions.yaml", "{}\n"),
                 ("pipelines/p.yaml", text.as_str()),
                 ("repositories/o--a.yaml", REPOSITORY),
-                ("stages/plan.md", PLAN_STAGE),
+                ("pipelines/agents/plan.md", PLAN_STAGE),
             ]
             .into_iter()
             .map(|(path, bytes)| (path.to_owned(), sha256_hex(bytes.as_bytes())))
@@ -939,9 +947,13 @@ async fn a_rate_limited_listing_is_transient_with_the_hosts_wait() {
 #[tokio::test]
 async fn a_referenced_stage_file_keeps_its_one_row() {
     let project = one_repo();
-    let host = serve_program(&project, "judged", &fragment_pipeline("stages/plan.md"));
+    let host = serve_program(
+        &project,
+        "judged",
+        &fragment_pipeline("pipelines/agents/plan.md"),
+    );
     let (pins, blobs) = pinned(&project, &host).await;
-    check_file(&pins, &blobs, "stages/plan.md", PLAN_STAGE).await;
+    check_file(&pins, &blobs, "pipelines/agents/plan.md", PLAN_STAGE).await;
     // Only the pipeline document adds a row.
     assert_eq!(pins.rows.len(), 4 + 3 + 3 + STAGE_FILES.len() + 1);
 }

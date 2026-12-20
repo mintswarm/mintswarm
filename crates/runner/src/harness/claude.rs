@@ -28,9 +28,6 @@ pub const GENERATOR: &str = ".mintswarm/dogfood/render-agents.py";
 /// The file in a stage directory that is not a stage.
 pub const STAGE_README: &str = "README.md";
 
-/// The subdirectory of a stage directory that holds the fragments.
-pub const FRAGMENTS: &str = "fragments";
-
 /// The prefix of an agent file's name, before the stage.
 pub const AGENT_PREFIX: &str = "msw-";
 
@@ -124,16 +121,19 @@ pub fn spliced(
     Ok((frontmatter, body))
 }
 
-/// The sources an agent's header names: the stage file in `given`, then its fragments.
-pub fn sources(given: &Path, frontmatter: &StageFrontmatter) -> String {
+/// The sources an agent's header names: the stage file in the stage directory `given`, then its
+/// fragments in the fragments directory `fragments`.
+pub fn sources(given: &Path, fragments: &Path, frontmatter: &StageFrontmatter) -> String {
     let dir = given.display().to_string();
     let dir = dir.trim_end_matches('/');
+    let fragments = fragments.display().to_string();
+    let fragments = fragments.trim_end_matches('/');
     std::iter::once(format!("{dir}/{}.md", frontmatter.name))
         .chain(
             frontmatter
                 .includes
                 .iter()
-                .map(|name| format!("{dir}/{FRAGMENTS}/{name}.md")),
+                .map(|name| format!("{fragments}/{name}.md")),
         )
         .collect::<Vec<_>>()
         .join(" and ")

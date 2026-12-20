@@ -433,7 +433,7 @@ The settings check, `mintswarm/settings-check`, is advisory. The keeper App repo
 | Class | Paths | Mintswarm-authored PR | Person's PR |
 | --- | --- | --- | --- |
 | C, ceiling | `L/ceiling.yaml` (definitions) | refused | cover; phase 9 and the policy build against the settings head |
-| D, definitions | `L/pipelines/**`, pack imports, and until [#1415](https://github.com/mintswarm/mintswarm/issues/1415) `L/stages.md` and `L/stages/**` | phase 9 and the policy build against the settings head; out of tree, also a covering person's approval | the same; out of tree, also cover |
+| D, definitions | `L/pipelines/**`, pack imports, and until [#1415](https://github.com/mintswarm/mintswarm/issues/1415) `L/stages.md` | phase 9 and the policy build against the settings head; out of tree, also a covering person's approval | the same; out of tree, also cover |
 | P, permissions | `L/permissions/**` (settings) | only as a permission-change PR: an open change authorisation approved by its person, a diff equal to the record, and cover; then the policy build against the definitions head | cover; the policy build |
 | S, settings | the other settings documents, and for this project `L/config.yaml` as a whole until [#917](https://github.com/mintswarm/mintswarm/issues/917) | a settings-change PR held to its change authorisation, as for P; in tree, also a `mintswarm/*` job PR whose head a person owning the paths approved, never counting the keeper; then the home check and schemas | cover; the home check and schemas |
 | O, ownership | `.github/CODEOWNERS`, `CODEOWNERS`, `docs/CODEOWNERS` at the location repository's root | only with an approving review from a repository admin | the same; self-cover only for an admin author |

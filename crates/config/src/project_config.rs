@@ -8,7 +8,7 @@
 //! repository at the settings location, each optional, an absent one trusting no one; `ceiling.yaml`
 //! at the definitions location, optional too, an absent one being the open ceiling, and always read
 //! from its own file, beside a transitional `config.yaml` too; and the single files `stages.md`,
-//! `tenets.yaml` and `glossary.yaml`, then the stage files `stages/<stage>.md`
+//! `tenets.yaml` and `glossary.yaml`, then the stage files `pipelines/agents/<stage>.md`
 //! ([`STAGE_FILES`](crate::STAGE_FILES)), at the definitions location, each optional. A mapping is
 //! read once, however many trackers name it. Every key is checked against its home
 //! ([`HOMES`](crate::HOMES)), component names must be unique across the repository files, and each
@@ -164,7 +164,7 @@ pub struct FileEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SingleFile {
     /// The file's name under the definitions location, such as `stages.md` or
-    /// `stages/plan.md`.
+    /// `pipelines/agents/plan.md`.
     pub name: &'static str,
     /// The path read, from the repository's root, whether or not the file is present.
     pub path: RepoPath,
@@ -352,7 +352,7 @@ impl ProjectConfig {
         &self.files
     }
 
-    /// The single or stage file named `name`, such as `stages.md` or `stages/plan.md`.
+    /// The single or stage file named `name`, such as `stages.md` or `pipelines/agents/plan.md`.
     pub fn file(&self, name: &str) -> Option<&SingleFile> {
         self.files.iter().find(|file| file.name == name)
     }

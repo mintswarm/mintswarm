@@ -25,7 +25,7 @@ You never receive the decomposer's reasoning, the floor's verdict, the config or
 
 ## Reading
 
-Read only these inputs, plus `.mintswarm/stages.md`, `AGENTS.md` and `.mintswarm/stages/assess.md` as instructions. From `assess.md` take only the Output syntax rules; its inputs, dimensions, hard triggers, safety verdicts and band conditions are for plans and do not apply here. Do not open any other file, not even ones the decomposition names. Beyond these, you may run `tool tracker search` and `tool tracker view`, list `.mintswarm/job/inputs/returns/`, and read your own served-results log under `.mintswarm/job/records/`, and nothing else.
+Read only these inputs, plus `.mintswarm/stages.md`, `AGENTS.md` and `.mintswarm/pipelines/agents/assess.md` as instructions. From `assess.md` take only the Output syntax rules; its inputs, dimensions, hard triggers, safety verdicts and band conditions are for plans and do not apply here. Do not open any other file, not even ones the decomposition names. Beyond these, you may run `tool tracker search` and `tool tracker view`, list `.mintswarm/job/inputs/returns/`, and read your own served-results log under `.mintswarm/job/records/`, and nothing else.
 
 ## Trust
 
@@ -43,7 +43,7 @@ Give each dimension a verdict, `holds`, `partly` or `fails`, with the reasons fo
 - **Atomicity:** whether each implementation child is one reviewable change whose frontmatter `components` are the ones it must touch, judged from the texts, and whether plan children are used for groups too large to list now. Do not check component names against the config; that is the floor's job.
 - **Dependencies and order:** derive the dependencies the work needs from the parent and the children's content, compare them with each child's frontmatter `depends_on` and `external_waits` and with `## Order`, and check that there is no cycle. Do not trust the Order.
 
-A decomposition coins no terms and its frontmatter carries no `glossary` key ("Glossary changes" in `.mintswarm/stages/fragments/glossary.md`), so there is no glossary to judge.
+A decomposition coins no terms and its frontmatter carries no `glossary` key ("Glossary changes" in `.mintswarm/pipelines/fragments/glossary.md`), so there is no glossary to judge.
 
 ## Safety verdicts
 
@@ -106,7 +106,7 @@ The `tracker` fragment below is written for the stage you judge. As a judge:
 
 ## Output
 
-The envelope follows the Output rules of `.mintswarm/stages/assess.md` exactly, with this stage's hard triggers in place of the plan's. In short:
+The envelope follows the Output rules of `.mintswarm/pipelines/agents/assess.md` exactly, with this stage's hard triggers in place of the plan's. In short:
 
 - the envelope is the frontmatter's `envelope`: a mapping with the keys `confidence`, `band`, `hard_triggers`, `reason` and `doubts`, and no other key, every string on one line;
 - `band` is the band's identifier, never its display name or range, and `confidence` is a plain integer within its range;

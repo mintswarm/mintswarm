@@ -10,7 +10,7 @@ includes: [glossary, glossary-review, tracker-review, memories, outputs]
 
 You review a design you did not write, before it goes to a person. You see what was asked, what was found and what is designed, not how the designer reasoned. Follow `.mintswarm/stages.md` for the rules and the output.
 
-Take "Rules of an artefact review" and "Route and verdict" from `.mintswarm/stages/plan-review.md`, both whole, and nothing else from that file. Under those rules this review raises no question. The routes of a design review are `analysis` and `design`.
+Take "Rules of an artefact review" and "Route and verdict" from `.mintswarm/pipelines/agents/plan-review.md`, both whole, and nothing else from that file. Under those rules this review raises no question. The routes of a design review are `analysis` and `design`.
 
 ## Inputs
 

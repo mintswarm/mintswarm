@@ -2,7 +2,8 @@
 """Render the Claude Code stage agents from the harness-neutral definitions.
 
 Dogfooding stand-in for the runner's harness adapter. Reads every stage
-definition in .mintswarm/stages/<stage>.md (README.md excepted):
+definition in .mintswarm/pipelines/agents/<stage>.md (README.md, and any .md
+that does not open with a `---` line, excepted):
 
     ---
     name: plan
@@ -19,9 +20,9 @@ each included fragment spliced in. The frontmatter is a YAML subset: flat
 `key: value` lines with literal values, and inline `capabilities: [a, b]` and
 `includes: [a, b]` lists; blank lines and `#` comments are ignored.
 `description` is written out as a double-quoted YAML scalar. The vocabulary is
-documented in .mintswarm/stages/README.md.
+documented in .mintswarm/pipelines/agents/README.md.
 
-A fragment is .mintswarm/stages/fragments/<name>.md, plain Markdown without
+A fragment is .mintswarm/pipelines/fragments/<name>.md, plain Markdown without
 frontmatter. A stage's `includes` (optional, possibly empty) names the
 fragments it takes. Each replaces the marker line `<!-- fragment: <name> -->`
 in the body when there is one, and is otherwise appended after the body, in
@@ -49,7 +50,8 @@ import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCES = ROOT / ".mintswarm" / "stages"
+SOURCES = ROOT / ".mintswarm" / "pipelines" / "agents"
+FRAGMENTS = ROOT / ".mintswarm" / "pipelines" / "fragments"
 TARGET = ROOT / ".claude" / "agents"
 SCRIPT = ".mintswarm/dogfood/render-agents.py"
 
@@ -167,8 +169,8 @@ def quote(value: str) -> str:
 
 
 def fragments_dir() -> Path:
-    # Derived from SOURCES at each call: readiness/check.py points SOURCES at a copy.
-    return SOURCES / "fragments"
+    # Read at each call: readiness/check.py points FRAGMENTS at a copy.
+    return FRAGMENTS
 
 
 def load_fragments() -> dict:
@@ -226,8 +228,8 @@ def render(stage: dict) -> str:
     ordered = [tool for tool in TOOL_ORDER if tool in tools]
     name = stage["name"]
     sources = " and ".join(
-        [f".mintswarm/stages/{name}.md"]
-        + [f".mintswarm/stages/fragments/{fragment}.md" for fragment in stage["includes"]]
+        [f".mintswarm/pipelines/agents/{name}.md"]
+        + [f".mintswarm/pipelines/fragments/{fragment}.md" for fragment in stage["includes"]]
     )
     return (
         "---\n"
@@ -241,8 +243,16 @@ def render(stage: dict) -> str:
     )
 
 
+def opens_with_frontmatter(path: Path) -> bool:
+    """Whether the file opens with the `---` line a stage definition starts with; a .md that does not,
+    such as a pack agent fragment, is not a stage definition."""
+    with path.open("rb") as handle:
+        first = handle.readline()
+    return first.removesuffix(b"\n").removesuffix(b"\r") == b"---"
+
+
 def load() -> dict:
-    sources = sorted(p for p in SOURCES.glob("*.md") if p.name != "README.md")
+    sources = sorted(p for p in SOURCES.glob("*.md") if p.name != "README.md" and opens_with_frontmatter(p))
     if not sources:
         raise SourceError(f"no stage definitions in {rel(SOURCES)}")
     fragments = load_fragments()
