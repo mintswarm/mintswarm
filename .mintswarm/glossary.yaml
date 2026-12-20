@@ -2760,3 +2760,13 @@ terms:
       it while the attempt lives.
     kind: "project"
     refs: ["crates/runner/src/exec/tools.rs"]
+
+  - term: "pipeline agent"
+    aliases: ["pack agent"]
+    definition: >-
+      A named entry of the pipeline definitions that agent actions run: its harness, model,
+      effort, ordered fragments, injected knowledge and agent capabilities, shared by every
+      action that names it.
+    kind: "project"
+    see: ["agent capability", "fragment", "stage"]
+    refs: ["docs/architecture/pipelines.md#documents-and-names"]
