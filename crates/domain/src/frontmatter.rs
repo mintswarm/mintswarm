@@ -55,7 +55,8 @@ use crate::design::DesignData;
 use crate::glossary::Changes;
 use crate::handoff::{HandoffData, VerificationRow};
 use crate::plan::PlanData;
-use crate::question::{Question, QuestionOption, Recommendation, Reference, null_as_default};
+use crate::question::{Question, QuestionOption, Recommendation, Reference};
+use crate::reading::null_as_default;
 use crate::related::RelatedItem;
 use crate::review::{
     AddressData, ExternalTriageData, Finding, FindingResponse, MergeTriageData, ReviewData,

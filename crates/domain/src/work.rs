@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::artefact::ArtefactKind;
 use crate::ids::{AttemptId, IssueNumber, JobId, RevId};
-use crate::question::{Question, QuestionViolation, repeated};
+use crate::question::{Question, QuestionViolation};
+use crate::reading::repeated;
 
 /// A file written into a job's inputs, bound by its sha256.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

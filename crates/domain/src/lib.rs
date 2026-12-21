@@ -47,6 +47,7 @@ pub mod project;
 pub mod projection;
 pub mod question;
 pub mod queue;
+pub mod reading;
 pub mod record_kinds;
 pub mod records;
 pub mod related;
