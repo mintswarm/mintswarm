@@ -3070,3 +3070,31 @@ terms:
     see: ["action record", "Control API"]
     refs: ["docs/architecture/control-api.md#the-watch-stream"]
     symbols: ["ActionRef"]
+
+  - term: "call-path table"
+    definition: >-
+      The loader's expansion of a project's pipelines: one row per call site of a pipeline's
+      call list and of every sequence it calls, by absolute call path, each with the called
+      action's substituted definition and the calls its chains hold.
+    kind: "project"
+    see: ["call path", "call site", "compiled program"]
+    refs: ["docs/architecture/pipelines.md#load-time-parameters"]
+
+  - term: "expansion limit"
+    definition: >-
+      One of the loader's two fixed bounds on a project's pipeline definitions, on how many
+      calls they may expand to in one load and on how deep those calls may nest, past which it
+      refuses the definitions.
+    kind: "project"
+    see: ["call-path table", "call path", "load budget"]
+    refs: ["docs/architecture/pipelines.md#the-check-tool"]
+
+  - term: "load budget"
+    definition: >-
+      The fixed amount of work one load of a project's pipeline definitions may spend, counted
+      in units for each step it follows and each piece of data it copies, past which the loader
+      refuses the definitions.
+    kind: "project"
+    see: ["expansion limit", "call-path table"]
+    not: ["account budget"]
+    refs: ["docs/architecture/pipelines.md#the-check-tool"]
