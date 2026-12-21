@@ -117,7 +117,10 @@ It checks, with no network and no credential:
   each bad PR data file stopping the script with the template or the file named and no package,
   assignment or `awaiting` state; the data `package.py plan` gathers (the decision and the other
   TL;DR bullets, the option taken, the glossary groups, the screen rows, absent lists); and the
-  forms `plain` breaks and `raw_problem` refuses;
+  forms `plain` breaks and `raw_problem` refuses: what could break a fold and, naming the line, a link
+  or footnote definition, also in a quote or list item, a link without text, words after a fence's
+  first and a table row with more cells than its header, while the same in a fence or code span
+  passes;
 - the design and decomposition packages `package-post.sh` posts and `package-request.sh` records: the
   artefacts published, the data bound, and a bad data file or remark, a failed render and a package the
   plane cannot read posting nothing; a failed fact, after which the `record` form records the posted
@@ -2965,6 +2968,7 @@ def test_pull_request_data(tmp: Path):
         ("an open fence in a note", DESCRIPTION | {"notes": [{"title": "a", "text": "```\nb"}]}, "notes[0].text holds a code fence"),
         ("an open comment in a note", DESCRIPTION | {"notes": [{"title": "a", "text": "a <!-- b"}]}, "notes[0].text holds a comment"),
         ("a fold in a note", DESCRIPTION | {"notes": [{"title": "a", "text": "<details>"}]}, "notes[0].text holds a <details>"),
+        ("a link definition in a note", DESCRIPTION | {"notes": [{"title": "a", "text": "[q1]: shared"}]}, "notes[0].text holds a link or footnote definition"),
     ):  # fmt: skip
         path = write(tmp, "bad.json", value)
         refuses(f"a description with {name}, naming the file", words, "description", path, handoff)
@@ -4375,6 +4379,8 @@ def test_plan_package_refusals(tmp: Path):
     stops("a remark with an open code fence", "```\na\n", "a code fence that is not closed", None)
     stops("a remark with an open pre block", "<pre>\nx\n", "holds HTML, at <pre", None)
     stops("a remark with a comment closed on a later line", "<!-- a\n-->\n", "a comment <!--", None)
+    stops("a remark with a link definition", "[q1]: shared\n", "holds a link or footnote definition", None)
+    stops("a remark after two blank lines with a link definition", "\n\n[q1]: shared\n", "on line 3", None)
     done, log = stub_run(f'bash "{script}" 1 x "{assessment}" "{tmp}/absent.md"', stub, tmp)
     check("plan-package on a remark file that does not exist fails before it publishes anything",
           done.returncode == 2 and "absent.md" in done.stderr and log == "", shown(done, log))  # fmt: skip
@@ -4400,6 +4406,7 @@ def test_pr_package_refusals(tmp: Path):
         ("a text with a closing details tag", {"change": ["a", "</details>"]}, "change[1] holds a <details> tag"),
         ("a text with an open code fence", {"external_steps": ["```"]}, "external_steps[0] holds a code fence that is not closed"),
         ("a text with an open comment", {"decision": "<!--"}, "decision holds a comment <!--"),
+        ("a text with a link definition", {"change": ["a", "[q1]: shared"]}, "change[1] holds a link or footnote definition"),
     ):  # fmt: skip
         write(tmp, "package.json", valid | data)
         env = {"MSW_STUB_RENDER_FAIL": "1"} if not data else {}
@@ -4700,9 +4707,26 @@ def test_package_text():
         ("a tag in a span beside maths in spans", "Reads `$HOME`, `$(x)` and `<pre>`."),
         ("a tag in a span beside a pattern in a span", "Takes `[a-z][a-z0-9]*` and `<pre>`."),
         ("a tag in a quoted span", '"`<id>`" quoted'),
+        ("a definition in a fence", "```\n[q1]: shared\n```"),
+        ("a quoted definition in a fence", "```\n> [q1]: shared\n```"),
+        ("a listed definition in a fence", "```\n- [q1]: shared\n```"),
+        ("a definition in a code span", "`[q1]: shared`"),
+        ("a definition in a code span over two lines", "see `a\n[q1]: b` here"),
+        ("a link without text in a double-backtick span over two lines", "see ``a\n[](x)`` here"),
+        ("a link without text in a code span", "a `[](x)` b"),
+        ("a fence with one word after its run", "```sh\nx\n```"),
+        ("a table with an escaped pipe in a cell", "| a | b |\n|---|---|\n| x \\| y | z |"),
+        ("a table with a pipe in a code span that keeps the count", "| a | b |\n|---|---|\n| `x|y` |"),
+        ("a reference link without a definition", "[a](x) and [b][c]"),
+        ("a done task with a colon", "- [x] done: yes"),
+        ("a setext heading", "Title\n---\ntext"),
     ):
         check(f"raw_problem accepts {name}", package.raw_problem(text) is None, str(package.raw_problem(text)))
     tag, fence, comment, html = "<details> tag", "a code fence", "a comment <!--", "HTML, at <"
+    definition, cells = (
+        "a link or footnote definition",
+        "more cells than its header, which GitHub does not show, on line 3",
+    )
     for name, text, want in (
         ("a tag between lone backticks in two paragraphs", "a ` b\n\n</details>\n\nc ` d", tag),
         ("a tag in a span after a line with a lone backtick", "a ` b\nc `</details>` d", tag),
@@ -4740,6 +4764,54 @@ def test_package_text():
         ("a tag after maths that holds a backtick", "$x `y$ <pre>`", "beside a link"),
         ("a tag in a span beside a link and a span with a bracket", "[a](x) `f()` `<pre>`", "beside a link"),
         ("a tag beside a stray backtick, with what to do", "a ` b `<pre>`", "check the backticks"),
+        ("a definition", "[q1]: shared", definition),
+        ("a definition after a paragraph, with its line", "a\n\n[q1]: shared", "on line 3"),
+        ("a quoted definition", "> [q1]: shared", definition),
+        ("a definition in a list item", "- [q1]: shared", definition),
+        ("a definition in a numbered list item", "1. [q1]: shared", definition),
+        ("a definition after a task checkbox", "- [ ] [q1]: s", definition),
+        ("a footnote definition", "[^1]: note", definition),
+        ("a definition between backticks a blank line parts", "a ` b\n\n[q1]: x\n\nc ` d", "on line 3"),
+        ("a quoted definition between backticks", "a ` b\n> [q1]: x\nc `", "on line 2"),
+        ("a footnote definition between backticks", "a ` b\n[^1]: note\nc ` d", "on line 2"),
+        ("a quoted footnote definition between backticks", "> a ` b\n> [^1]: note\n> c ` d", "on line 2"),
+        ("a footnote definition between backticks in a list item", "- a ` b\n  [^1]: note\n  c ` d", "on line 2"),
+        ("a definition after a heading that holds a backtick", "# a ` b\n[q1]: x\nc `", "on line 2"),
+        (
+            "a link without text after a heading that holds a backtick",
+            "# a ` b\n[](x)\nc `",
+            "a link without text, which Markdown does not show, on line 2",
+        ),
+        ("a definition after indented code that holds a backtick", "    a ` b\n[q1]: x\nc `", "on line 2"),
+        ("a definition between backticks after a heading", "a ` b\n# h\n[q1]: x\nc ` d", "on line 3"),
+        ("a definition between backticks after a break", "a ` b\n***\n[q1]: x\nc ` d", "on line 3"),
+        ("a definition between backticks after an underscore break", "a ` b\n___\n[q1]: x\nc `", "on line 3"),
+        ("a definition between backticks after a setext underline", "a ` b\n===\n[q1]: x\nc `", "on line 3"),
+        ("a definition between backticks after a dash underline", "a ` b\n---\n[q1]: x\nc `", "on line 3"),
+        (
+            "a link without text between backticks after a heading",
+            "a ` b\n# h\n[](x)\nc `",
+            "a link without text, which Markdown does not show, on line 3",
+        ),
+        ("a definition whose label spans two lines", "[a\nb]: c", definition),
+        ("a reference link with its definition", "See [x][q1].\n\n[q1]: https://e.invalid", "write a link inline"),
+        ("a reference link with its definition, with its line", "See [x][q1].\n\n[q1]: https://e.invalid", "on line 3"),
+        ("a link without text", "[](shared)", "a link without text"),
+        ("an image without text", "x ![ ](y)", "a link without text"),
+        ("words after a fence's first", "```sh hidden words\nx\n```", "words after its first"),
+        ("a table row with an extra cell", "| a | b |\n|---|---|\n| 1 | 2 | 3 |", cells),
+        ("a table without edge pipes with an extra cell", "a | b\n--|--\n1 | 2 | 3", cells),
+        ("a quoted table with an extra cell", "> | a | b |\n> |---|---|\n> | 1 | 2 | 3 |", cells),
+        (
+            "a table in a list item with an extra cell",
+            "- | a | b |\n  |---|---|\n  | 1 | 2 | 3 |",
+            cells,
+        ),
+        (
+            "a table after a task checkbox with an extra cell",
+            "- [ ] | a | b |\n      |---|---|\n      | 1 | 2 | 3 |",
+            cells,
+        ),
     ):
         found = package.raw_problem(text) or "nothing"
         check(f"raw_problem refuses {name}", want in found, found)
@@ -5589,6 +5661,7 @@ def test_package_post(tmp: Path):
                 ("an empty list", DESIGN_FILE | {"decisions": []}, "decisions is empty"),
                 ("an empty revision", DESIGN_FILE | {"revision": []}, "revision is empty"),
                 ("a text with a closing details tag", DESIGN_FILE | {"summary": ["a", "</details>"]}, "summary[1] holds a <details> tag"),
+                ("a text with a link definition", DESIGN_FILE | {"summary": ["[q1]: shared"]}, "summary[0] holds a link or footnote definition"),
                 ("a text with a line break", DESIGN_FILE | {"decision": "a\nb"}, "decision holds a line break"),
             ):  # fmt: skip
                 path = write(sub, "data.json", data)
@@ -5596,6 +5669,13 @@ def test_package_post(tmp: Path):
         else:
             path = write(sub, "bad.md", "a\n</details>\n")
             stops("a remark with a closing details tag", path, path, "holds a <details> tag")
+            path = write(sub, "definition.md", "a\n\n[q1]: shared\n")
+            stops(
+                "a remark with a link definition",
+                path,
+                path,
+                "holds a link or footnote definition, which Markdown does not show, on line 3",
+            )
             stops(
                 "a remark with a Mode line", write(sub, "mode.md", "- **Mode `judged`:** x\n"), template, "a Mode line"
             )
