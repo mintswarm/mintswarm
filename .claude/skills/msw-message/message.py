@@ -40,11 +40,6 @@ FORMATTER = Path(__file__).resolve().parents[1] / "msw-post-review" / "fmt-revie
 TITLE = re.compile(r"# (?:(Plan|Design|Decomposition) review|Review) round ([1-9][0-9]*):")
 # Wider than any reader's own comparison, so that no spacing or case of a marker gets past it.
 MARKER_LINE = re.compile(r"[\s\ufeff]*<!--\s*mintswarm", re.I)
-# What opens as a link reference definition or a footnote, `[label]:`, after any quote markers, list markers
-# and task checkboxes. Markdown shows neither where it stands. The label may have several lines.
-DEFINITION = re.compile(
-    r"^(?:[ \t>]|[-*+][ \t]|[0-9]{1,9}[.)][ \t]|\[[ \txX]\][ \t])*\[(?:\\.|[^\[\]\\])*\]:", re.M | re.S
-)
 
 
 def load_formatter():
@@ -76,7 +71,7 @@ def quoted(value, key: str) -> str:
     if not lines:
         raise P.DataError(f"{key} is not a text")
     text = "\n".join(lines)
-    if P.raw_problem(text) or DEFINITION.search(text):
+    if P.raw_problem(text):
         fence = "`" * max(3, 1 + max((len(run) for run in re.findall("`+", text)), default=0))
         lines = [fence, *lines, fence]
     return "\n".join(f"> {line}" if line else ">" for line in lines)
