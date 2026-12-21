@@ -16,12 +16,12 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_config::PrioritySettings;
 use mintswarm_domain::engine::DeletionReason;
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::{
     AttemptId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
 use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::item_dag::ItemKey;
-use mintswarm_domain::plane::Fence;
 use mintswarm_domain::priority::ShareState;
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{self, Candidate, RunnerPresence, StatsTable, capacity_key};

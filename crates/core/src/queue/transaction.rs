@@ -14,12 +14,12 @@
 use std::collections::HashMap;
 
 use mintswarm_domain::engine::DeletionReason;
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::{AttemptId, InteractionId, IssueNumber, JobId, ProjectId};
 use mintswarm_domain::interaction::{
     AnswerRefusal, EndingRule, Extent, FoundInteraction, InteractionEnding, RecordedEnding,
     answerable,
 };
-use mintswarm_domain::plane::Fence;
 use mintswarm_proto::job::interaction::{Answer, Answered, EndedInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::EscalationPayload;

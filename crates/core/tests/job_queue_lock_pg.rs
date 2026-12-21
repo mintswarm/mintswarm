@@ -20,10 +20,10 @@ use mintswarm_core::queue::{
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::engine::DeletionReason;
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::{AttemptId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId};
 use mintswarm_domain::interaction::{Answerer, EndingRule, Extent};
 use mintswarm_domain::ownership::Client as PersonClient;
-use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_proto::job::interaction::Answer;
 use mintswarm_proto::job::kind::Kind;

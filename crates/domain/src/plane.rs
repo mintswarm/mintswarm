@@ -280,12 +280,7 @@ pub struct Directive {
     pub kind: DirectiveKind,
 }
 
-/// The attempt and lease epoch a write is fenced by.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Fence {
-    pub attempt: AttemptId,
-    pub lease_epoch: LeaseEpoch,
-}
+pub use crate::ids::Fence;
 
 /// What the runner did with a directive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
