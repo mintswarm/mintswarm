@@ -1419,3 +1419,67 @@ impl<'s> Run<'s> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::v1::{
+        AttemptStarted, ClaimResult, EventBatch, Lease, RunnerEvent, StageJob,
+    };
+
+    fn started(attempt_id: &str, lease_epoch: u64) -> LogEntry {
+        LogEntry::Sent(
+            1,
+            Box::new(connect_request::Body::Events(EventBatch {
+                events: vec![RunnerEvent {
+                    seq: 1,
+                    job_id: "job-A".to_owned(),
+                    attempt_id: attempt_id.to_owned(),
+                    lease_epoch,
+                    body: Some(runner_event::Body::Started(AttemptStarted {})),
+                    ..RunnerEvent::default()
+                }],
+            })),
+        )
+    }
+
+    fn claim_result(attempt_id: &str, epoch: u64) -> LogEntry {
+        LogEntry::Received(
+            1,
+            Box::new(connect_response::Body::ClaimResult(ClaimResult {
+                request_id: "claim-1".to_owned(),
+                assignments: vec![Assignment {
+                    work: Some(assignment::Work::Stage(StageJob {
+                        job_id: "job-A".to_owned(),
+                        attempt_id: attempt_id.to_owned(),
+                        ..StageJob::default()
+                    })),
+                    lease: Some(Lease {
+                        epoch,
+                        expires_at: None,
+                    }),
+                    ..Assignment::default()
+                }],
+                ..ClaimResult::default()
+            })),
+        )
+    }
+
+    #[test]
+    fn a_start_counts_as_delivered_only_after_its_claim_result() {
+        let alone = [started("attempt-A", 1)];
+        let late = [started("attempt-A", 1), claim_result("attempt-A", 1)];
+        let first = [claim_result("attempt-A", 1), started("attempt-A", 1)];
+
+        assert_eq!(undelivered(&alone).as_deref(), Some("attempt-A"));
+        assert_eq!(undelivered(&late).as_deref(), Some("attempt-A"));
+        assert_eq!(undelivered(&first), None);
+    }
+
+    #[test]
+    fn a_claim_result_at_another_epoch_does_not_deliver_the_start() {
+        let log = [claim_result("attempt-A", 1), started("attempt-A", 2)];
+
+        assert_eq!(undelivered(&log).as_deref(), Some("attempt-A"));
+    }
+}
