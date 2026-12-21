@@ -8,7 +8,8 @@
 //! rule that refuses leaves the plan as it was.
 
 use super::ending::{
-    ASSIGN, EndingError, Endings, atomically, delete, in_rewind, set_owner, set_state,
+    ASSIGN, EndingError, Endings, atomically, delete, in_rewind, in_rewind_chain, set_owner,
+    set_state,
 };
 use super::plan::{
     DeletionReason, EdgeEnd, EdgeReason, FrameRef, JobRef, NewEdge, NewJob, Plan, PlannedWork,
@@ -168,7 +169,7 @@ impl<'a> Endings<'a> {
                 Owner::Interaction(_) => true,
                 Owner::Frame(frame) => {
                     resource.effect == ASSIGN
-                        || self.in_rewind_chain(&view, &FrameRef::Stored(frame.clone()))
+                        || in_rewind_chain(&view, &FrameRef::Stored(frame.clone()))
                 }
             };
             if !kept && running.as_ref() != Some(&resource.id) {
@@ -323,13 +324,14 @@ impl<'a> Endings<'a> {
 
     /// The resource whose rewind is running: while a live job of a rewind chain exists, the
     /// newest resource that an abandoned frame owns, an assignment excepted. Rewinds run one at a
-    /// time, the newest first, and a resource is retired only when its whole chain has ended.
+    /// time, the newest first, and a resource is retired only when its whole chain has ended. The
+    /// finished job is not running, as for the other live jobs the rules read.
     fn running_rewind(&self, view: &RunView<'_>) -> Option<ResourceRef> {
         let running = self.state.jobs.iter().any(|job| match &job.work {
             LiveWork::Call { frame, place, .. } => {
-                !deleted(view.plan, &job.id)
-                    && (in_rewind(place)
-                        || self.in_rewind_chain(view, &FrameRef::Stored(frame.clone())))
+                self.finished != Some(&job.id)
+                    && !deleted(view.plan, &job.id)
+                    && (in_rewind(place) || in_rewind_chain(view, &FrameRef::Stored(frame.clone())))
             }
             _ => false,
         });
@@ -346,22 +348,6 @@ impl<'a> Endings<'a> {
             })
             .last()
             .map(|resource| resource.id)
-    }
-
-    /// Whether `frame` belongs to a rewind chain: the place that entered it, or a frame above it,
-    /// holds a `rewind` step.
-    fn in_rewind_chain(&self, view: &RunView<'_>, frame: &FrameRef) -> bool {
-        let mut at = frame.clone();
-        for _ in 0..=view.frames().count() {
-            let Some((parent, place)) = view.frame(&at).and_then(|seen| seen.entered_by) else {
-                return false;
-            };
-            if in_rewind(place) {
-                return true;
-            }
-            at = parent;
-        }
-        false
     }
 }
 

@@ -693,20 +693,7 @@ impl<'a> Endings<'a> {
     /// Whether the call at `place` in `frame` belongs to a rewind chain: its place, or the place
     /// that entered its frame or a frame above it, holds a `rewind` step.
     fn is_rewind(&self, view: &RunView<'_>, frame: &FrameRef, place: &CallPlace) -> bool {
-        if in_rewind(place) {
-            return true;
-        }
-        let mut at = frame.clone();
-        for _ in 0..=view.frames().count() {
-            let Some((parent, place)) = view.frame(&at).and_then(|seen| seen.entered_by) else {
-                return false;
-            };
-            if in_rewind(place) {
-                return true;
-            }
-            at = parent;
-        }
-        false
+        in_rewind(place) || in_rewind_chain(view, frame)
     }
 
     /// The active frames below `frame`, from the top down. A frame entered through a `rewind`
@@ -818,6 +805,22 @@ pub(super) fn in_rewind(place: &CallPlace) -> bool {
         .steps
         .iter()
         .any(|step| matches!(step.chain, PlaceChain::Rewind { .. }))
+}
+
+/// Whether `frame` belongs to a rewind chain: the place that entered it, or a frame above it,
+/// holds a `rewind` step.
+pub(super) fn in_rewind_chain(view: &RunView<'_>, frame: &FrameRef) -> bool {
+    let mut at = frame.clone();
+    for _ in 0..=view.frames().count() {
+        let Some((parent, place)) = view.frame(&at).and_then(|seen| seen.entered_by) else {
+            return false;
+        };
+        if in_rewind(place) {
+            return true;
+        }
+        at = parent;
+    }
+    false
 }
 
 /// Puts the new state of `frame` into `plan`: in place for a frame the plan enters or has
