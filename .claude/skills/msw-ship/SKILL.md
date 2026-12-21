@@ -24,7 +24,7 @@ Fetches the work branch, mints one bee token with `mintswarm-server token` and r
 }
 ```
 
-`notes` is optional; each gets a section of its own. The texts are the session's own Markdown: an open code fence, a `<details>` tag or other HTML outside a code span is refused, naming the key. No line may be a closing line: ship adds `Closes #N` or `Refs #N` as the last line.
+`notes` is optional; each gets a section of its own. The texts are the session's own Markdown: what `msw-plan-package` lists for its remark is refused, naming the key. No line may be a closing line: ship adds `Closes #N` or `Refs #N` as the last line.
 
 When the description cannot be rendered, ship stops before anything is pushed: the script renders it before it mints the token, and `tool ship` itself stops at its `handoff` step, before the push, when HANDOFF does not read as a handoff with its `verification` list. A DATA_FILE that is refused, a HANDOFF without that list and a failed render exit 2 with a `nothing is pushed: …` line, the last naming the template to mend. A failed ship is resumed at its failed step by invoking the skill again, which renders the description again; a PR already open keeps its own.
 
