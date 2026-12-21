@@ -5,9 +5,11 @@
 //! [`load`] and [`layout`] are shared with [`crate::pr_labels`], which reads the components and
 //! `shared` the same way.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use mintswarm_config::{Error as ConfigError, RepoConfig, load_repo_config, shlex_split};
+use mintswarm_config::{
+    Error as ConfigError, RepoConfig, is_shell_punctuation, load_repo_config, shlex_split,
+};
 use mintswarm_domain::records::{ExpectedJudge, Mode};
 use serde_json::Value;
 
@@ -175,27 +177,92 @@ fn check_names(
     Ok(())
 }
 
-/// The words that can name a file in one command's split `words`: each word without its
-/// leading `./`s, and, after a `cd ARG`, also joined to the directories of every earlier `cd`.
-pub fn command_words(words: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut directory: Vec<String> = Vec::new();
-    for (index, original) in words.iter().enumerate() {
-        let mut word = original.as_str();
-        while let Some(rest) = word.strip_prefix("./") {
-            word = rest;
+/// One path a gate command may name, from [`command_paths`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandPath {
+    /// The index of the word it comes from.
+    pub word: usize,
+    /// Whether the name it comes from, the word or its part after the first `=`, starts with `/`.
+    pub absolute: bool,
+    /// The path, its segments joined with `/`: empty at the root, and starting with `..` when it
+    /// climbs above the root.
+    pub path: String,
+}
+
+/// What one gate command may name, from [`command_paths`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommandPaths {
+    /// Every path, in word order.
+    pub paths: Vec<CommandPath>,
+    /// Every directory the command may be in, joined with `/`: the root, empty, first, then the
+    /// others in the order a word first leads to them, sorted among those one word gives.
+    pub dirs: Vec<String>,
+}
+
+/// `floor.py`'s `path_steps`: the segments of `path` taken from `directory`, `.` and empty
+/// segments dropped and `..` dropping one segment, unless there is none or the last is `..`, so a
+/// path that climbs above the root keeps its `..`.
+pub fn path_steps(directory: &[String], path: &str) -> Vec<String> {
+    let mut steps = directory.to_vec();
+    for segment in path.split('/') {
+        if segment == ".." && steps.last().is_some_and(|last| last != "..") {
+            steps.pop();
+        } else if !matches!(segment, "" | ".") {
+            steps.push(segment.to_owned());
         }
-        out.push(word.to_owned());
-        if !directory.is_empty() {
-            out.push(format!("{}/{word}", directory.join("/")));
+    }
+    steps
+}
+
+/// The paths one command may name, read from its `words`, split by
+/// [`mintswarm_config::shell_words`], as `floor.py`'s `gate_words` reads them: each word, and the
+/// part after its first `=` (empty when it has none), taken by [`path_steps`] from the root and
+/// from each directory the command may be in. The word after a `cd` moves every such directory.
+/// A word of shell punctuation widens them instead: a parenthesis may be quoted or end a case
+/// pattern, so after a `)` the command may still be where it is, or in any directory it was in
+/// at a `(`.
+pub fn command_paths(words: &[String]) -> CommandPaths {
+    let root: Vec<String> = Vec::new();
+    let mut directories: BTreeSet<Vec<String>> = BTreeSet::from([root.clone()]);
+    let mut opened: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut seen: BTreeSet<Vec<String>> = BTreeSet::from([root.clone()]);
+    let mut out = CommandPaths {
+        paths: Vec::new(),
+        dirs: vec![String::new()],
+    };
+    let mut previous: Option<&str> = None;
+    for (index, word) in words.iter().enumerate() {
+        let value = word.split_once('=').map_or("", |(_, value)| value);
+        for name in [word.as_str(), value] {
+            let bases = std::iter::once(&root).chain(directories.iter().filter(|d| **d != root));
+            for base in bases {
+                out.paths.push(CommandPath {
+                    word: index,
+                    absolute: name.starts_with('/'),
+                    path: path_steps(base, name).join("/"),
+                });
+            }
         }
-        if index > 0 && words[index - 1] == "cd" {
-            directory.extend(
-                word.split('/')
-                    .filter(|segment| !matches!(*segment, "" | "."))
-                    .map(str::to_owned),
-            );
+        if is_shell_punctuation(word) {
+            for c in word.chars() {
+                if c == '(' {
+                    opened.extend(directories.iter().cloned());
+                } else if c == ')' {
+                    directories.extend(opened.iter().cloned());
+                }
+            }
+        } else if previous == Some("cd") {
+            directories = directories
+                .iter()
+                .map(|directory| path_steps(directory, word))
+                .collect();
         }
+        for directory in &directories {
+            if seen.insert(directory.clone()) {
+                out.dirs.push(directory.join("/"));
+            }
+        }
+        previous = Some(word);
     }
     out
 }
@@ -238,27 +305,85 @@ mod tests {
         );
     }
 
+    /// The paths of `command`, split by `shell_words`, as `word: path` lines.
+    fn paths(command: &str) -> Vec<String> {
+        let words = mintswarm_config::shell_words(command).unwrap_or_default();
+        command_paths(&words)
+            .paths
+            .into_iter()
+            .map(|p| format!("{}: {}", p.word, p.path))
+            .collect()
+    }
+
     #[test]
     fn cd_directories_join_later_words() {
         let words = split("cd ./web && cd ./apps && bash y.sh");
+        let read = command_paths(&words);
+        let paths: Vec<String> = read
+            .paths
+            .iter()
+            .map(|p| format!("{}: {}", p.word, p.path))
+            .collect();
         assert_eq!(
-            command_words(&words),
+            paths,
             [
-                "cd",
-                "web",
-                "&&",
-                "web/&&",
-                "cd",
-                "web/cd",
-                "apps",
-                "web/apps",
-                "&&",
-                "web/apps/&&",
-                "bash",
-                "web/apps/bash",
-                "y.sh",
-                "web/apps/y.sh",
+                "0: cd",
+                "0: ",
+                "1: web",
+                "1: ",
+                "2: &&",
+                "2: web/&&",
+                "2: ",
+                "2: web",
+                "3: cd",
+                "3: web/cd",
+                "3: ",
+                "3: web",
+                "4: apps",
+                "4: web/apps",
+                "4: ",
+                "4: web",
+                "5: &&",
+                "5: web/apps/&&",
+                "5: ",
+                "5: web/apps",
+                "6: bash",
+                "6: web/apps/bash",
+                "6: ",
+                "6: web/apps",
+                "7: y.sh",
+                "7: web/apps/y.sh",
+                "7: ",
+                "7: web/apps",
             ]
+        );
+        assert_eq!(read.dirs, ["", "web", "web/apps"]);
+        assert!(read.paths.iter().all(|p| !p.absolute));
+    }
+
+    #[test]
+    fn subshells_and_semicolons_keep_every_directory() {
+        let read = paths("(cd web; node a.mjs) && node ../b.mjs --x=/c");
+        for want in [
+            "2: web",
+            "4: web/node",
+            "5: web/a.mjs",
+            "9: b.mjs",
+            "9: ../b.mjs",
+            "10: --x=/c",
+            "10: c",
+            "10: web/c",
+        ] {
+            assert!(read.contains(&want.to_owned()), "{want} in {read:?}");
+        }
+        let words = mintswarm_config::shell_words("(cd web; node a.mjs) && node ../b.mjs --x=/c")
+            .unwrap_or_default();
+        let read = command_paths(&words);
+        assert_eq!(read.dirs, ["", "web"]);
+        assert!(
+            read.paths
+                .iter()
+                .any(|p| p.word == 10 && p.absolute && p.path == "c")
         );
     }
 }

@@ -4,9 +4,14 @@
 //! [`findings`] gives three groups, in this order.
 //!
 //! **Argument coverage.** For each `gates.run` entry that declares `paths` or `crates` (a gate
-//! with `paths: []`, or with neither, always runs and is exempt), it starts from the command's
-//! words, as the plan floor derives them, with each `NAME=path` word read as its value, and
-//! follows the load sites of every script it reaches:
+//! with `paths: []`, or with neither, always runs and is exempt), it starts from the paths the
+//! command may name, read as the plan floor's `gate_words` reads them
+//! ([`command_paths`](crate::plan_floor::config::command_paths)): the command is split with
+//! shell punctuation in words of its own, each word and its part after the first `=` count, `.`
+//! and `..` are resolved, and every directory a `cd` may have led to counts, subshells and case
+//! branches included. A name that starts with `/` or climbs out of the repository is never a
+//! load. It follows the load sites of every script it reaches, resolving their relative literals
+//! from each of those directories:
 //!
 //! - a command word that is a tracked file, or a directory holding tracked files, is a load at
 //!   the site `command`; a word under `build/` is a build output and is not, and neither is the
@@ -72,12 +77,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::ops::Bound;
 
-use mintswarm_config::{RepoConfig, RunGate, shlex_split};
+use mintswarm_config::{RepoConfig, RunGate, is_shell_punctuation, shell_words};
 
 use crate::exit::Unusable;
 use crate::gate_select::Member;
 use crate::glob::Glob;
-use crate::plan_floor::config::command_words;
+use crate::plan_floor::config::command_paths;
 
 /// The closure that gives a tracked file's bytes, or `None` when it has none.
 pub type ReadFile<'r> = dyn FnMut(&str) -> Result<Option<Vec<u8>>, Unusable> + 'r;
@@ -491,19 +496,6 @@ fn file(path: &str) -> Load {
     }
 }
 
-/// `word` with a leading `NAME=` taken away, `NAME` a shell variable name.
-fn assigned(word: &str) -> &str {
-    match word.split_once('=') {
-        Some((name, value))
-            if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
-        {
-            value
-        }
-        _ => word,
-    }
-}
-
 /// The indices of `words` that are cargo's subcommand or the value of its `--color` or `-Z`
 /// flag; the values of `-C` and `--config` are stepped over but stay loads.
 fn cargo_words(words: &[String]) -> HashSet<usize> {
@@ -524,22 +516,12 @@ fn cargo_words(words: &[String]) -> HashSet<usize> {
             }
         }
         if let Some(sub) = words.get(j)
-            && !matches!(sub.as_str(), "&&" | "||" | ";" | "|")
+            && !is_shell_punctuation(sub)
         {
             marked.insert(j);
         }
     }
     marked
-}
-
-/// The index of the word of `words` that each output of [`command_words`] comes from.
-fn origins(words: &[String]) -> Vec<usize> {
-    let mut out = Vec::new();
-    for k in 0..words.len() {
-        let extra = command_words(&words[..=k]).len() - command_words(&words[..k]).len();
-        out.extend(std::iter::repeat_n(k, extra));
-    }
-    out
 }
 
 /// Every path `gate`'s command loads, transitively, with its first site.
@@ -548,21 +530,18 @@ fn walk(
     tree: &Tree<'_>,
     reader: &mut Reader<'_>,
 ) -> Result<BTreeMap<Load, Site>, Unusable> {
-    let words: Vec<String> = shlex_split(&gate.command)
-        .unwrap_or_default()
-        .iter()
-        .map(|word| assigned(word).to_owned())
-        .collect();
-    let dirs = working_dirs(&words);
+    let words = shell_words(&gate.command).unwrap_or_default();
+    let read = command_paths(&words);
+    let dirs = read.dirs;
     let mut loads = BTreeMap::new();
     let mut queue: Vec<String> = Vec::new();
 
     let skipped = cargo_words(&words);
-    for (word, origin) in command_words(&words).into_iter().zip(origins(&words)) {
-        if skipped.contains(&origin) {
+    for entry in read.paths {
+        if skipped.contains(&entry.word) || entry.absolute {
             continue;
         }
-        let Some(path) = resolve("", &word).filter(|path| !path.is_empty()) else {
+        let Some(path) = resolve("", &entry.path).filter(|path| !path.is_empty()) else {
             continue;
         };
         if path == "build" || path.starts_with("build/") {
@@ -626,27 +605,6 @@ fn load(
             add(loads, file(path), site.clone());
         }
     }
-}
-
-/// The directories a command runs in: the root, written as an empty path, and the directory
-/// after each `cd ARG`, joined to the earlier ones as the plan floor joins them.
-fn working_dirs(words: &[String]) -> Vec<String> {
-    let mut dirs = vec![String::new()];
-    let mut directory: Vec<&str> = Vec::new();
-    for (index, word) in words.iter().enumerate() {
-        if index > 0 && words[index - 1] == "cd" {
-            let mut word = word.as_str();
-            while let Some(rest) = word.strip_prefix("./") {
-                word = rest;
-            }
-            directory.extend(
-                word.split('/')
-                    .filter(|segment| !matches!(*segment, "" | ".")),
-            );
-            dirs.push(directory.join("/"));
-        }
-    }
-    dirs
 }
 
 /// The directory of the repository path `path`, empty at the root.
