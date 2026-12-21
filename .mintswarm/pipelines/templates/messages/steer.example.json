@@ -1,0 +1,6 @@
+{
+  "about": "the order of the checks",
+  "words": "> Run the floor first.\n>\n> Then the judge, as in `docs/architecture/approvals.md`.",
+  "given": { "by": "the maintainer", "url": null, "date": "2026-12-19" },
+  "decision": ["The floor runs before the assessment.", "The second criterion is read that way."]
+}

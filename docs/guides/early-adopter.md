@@ -197,7 +197,7 @@ ls -d .claude/skills/msw-*/ | xargs -n 1 basename | jq -R . | jq -s '
   {permissions: {allow: map("Skill(\(.))", "Skill(\(.) *)")}}' > .claude/settings.json
 ```
 
-It lists `Skill(<name>)` and `Skill(<name> *)` for each of the seventeen skills and no `Bash` rule, as mintswarm's own `.claude/settings.json` does.
+It lists `Skill(<name>)` and `Skill(<name> *)` for each of the eighteen skills and no `Bash` rule, as mintswarm's own `.claude/settings.json` does.
 
 ### Commit and push
 
