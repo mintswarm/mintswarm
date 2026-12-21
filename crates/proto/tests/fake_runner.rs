@@ -19,8 +19,7 @@ use mintswarm_proto::check::{Receive as _, ReceiveError, Rule};
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::fakes::driver::{WAIT_TIMEOUT, advance_time};
 use mintswarm_proto::fakes::plane::{
-    AttemptState, DEFAULT_CLAIM_WAIT_SECONDS, FakePlane, NEED_BLOBS, RunningFakePlane, SeededLease,
-    StoredEvent,
+    AttemptState, DEFAULT_CLAIM_WAIT_SECONDS, FakePlane, NEED_BLOBS, RunningFakePlane, StoredEvent,
 };
 use mintswarm_proto::fakes::runner::{
     AttemptStatus, FakeRunner, LogEntry, PROTOCOL_MINOR, RunnerError, RunnerKey, ScenarioClock,
@@ -33,12 +32,12 @@ use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, ClaimRefusalReason, ClaimRefused, ClaimResult,
     CommitParameters, ConnectRequest, ConnectResponse, CredentialRequest, CredentialTarget,
     Directive, GateCommand, GateResult, GatesParameters, GetBlobRequest, GetBlobResponse,
-    HeartbeatAck, HelloAccepted, HelloAck, Lease, MemoryStoreLocation, PlaneAttemptState,
-    ProjectRepository, PushBinding, PushParameters, PutBlobRequest, PutBlobResponse,
-    RegisterRequest, RegisterResponse, SessionLimits, SessionTimings, StageJob, StatBlobsRequest,
-    StatBlobsResponse, StepJob, StepKind, assignment, claim_result, connect_request,
-    connect_response, credential_request, credential_response, credential_target, directive,
-    hello_ack, progress, runner_event, step_job,
+    HeartbeatAck, HelloAccepted, HelloAck, Lease, MemoryStoreLocation, ProjectRepository,
+    PushBinding, PushParameters, PutBlobRequest, PutBlobResponse, RegisterRequest,
+    RegisterResponse, SessionLimits, SessionTimings, StageJob, StatBlobsRequest, StatBlobsResponse,
+    StepJob, StepKind, assignment, claim_result, connect_request, connect_response,
+    credential_request, credential_response, credential_target, directive, hello_ack, progress,
+    runner_event, step_job,
 };
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -119,19 +118,6 @@ fn first_replayed(runner: &FakeRunner) -> Option<u64> {
     })
 }
 
-fn seed(plane: &RunningFakePlane, runner: &FakeRunner, runner_id: &str, attempt_id: &str) {
-    plane.seed_lease(SeededLease {
-        runner_id: runner_id.to_owned(),
-        job_id: "job-1".to_owned(),
-        attempt_id: attempt_id.to_owned(),
-        lease_epoch: 1,
-        state: PlaneAttemptState::Assigned,
-        expires_at: None,
-        outbox_epoch: Some(runner.outbox_epoch()),
-    });
-    runner.hold_attempt("job-1", attempt_id, 1);
-}
-
 #[tokio::test]
 async fn resuming_with_the_state_kept_replays_from_the_ack() {
     let (plane, runner, runner_id) = fixture().await;
@@ -164,9 +150,8 @@ async fn resuming_with_the_state_kept_replays_from_the_ack() {
 
 #[tokio::test]
 async fn resuming_with_the_state_discarded_starts_a_new_epoch() {
-    let (plane, runner, runner_id) = fixture().await;
-    runner.connect().await.unwrap();
-    seed(&plane, &runner, &runner_id, "attempt-1");
+    let (plane, runner, runner_id) = claiming(1).await;
+    plane.assign(&runner_id, "job-1", "attempt-1", 1);
     acked(&runner, 1).await;
     let epoch = runner.outbox_epoch();
     let expiry = runner.access_token_expiry();
@@ -235,9 +220,10 @@ async fn a_claim_is_answered_no_work_once_the_claim_wait_passes() {
 
 #[tokio::test]
 async fn a_cancel_is_receipted_while_an_upload_is_paused() {
-    let (plane, runner, runner_id) = fixture().await;
-    runner.connect().await.unwrap();
-    seed(&plane, &runner, &runner_id, "attempt-1");
+    let (plane, runner, runner_id) = claiming(1).await;
+    plane.assign(&runner_id, "job-1", "attempt-1", 1);
+    // The upload needs the attempt the runner holds.
+    started(&plane, &runner_id, "attempt-1").await;
     let pause = UploadPause::new();
     let uploader = runner.clone();
     let held = pause.clone();

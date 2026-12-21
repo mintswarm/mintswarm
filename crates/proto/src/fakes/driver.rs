@@ -799,7 +799,8 @@ impl<'s> Run<'s> {
                 let pushing = self
                     .epochs
                     .keys()
-                    .map(|label| attempt_id(Attempt(*label)))
+                    .copied()
+                    .map(|label| attempt_id(Attempt(label)))
                     .find(|id| {
                         self.runner
                             .attempt(id)
