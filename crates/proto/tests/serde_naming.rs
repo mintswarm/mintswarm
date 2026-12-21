@@ -374,7 +374,7 @@ fn writes_a_singular_unspecified_enum_as_null() {
 fn writes_an_unset_present_message_as_null() {
     assert_eq!(
         to_value(&VerdictData::default()).expect("writes"),
-        json!({"envelope": null, "revision": ""})
+        json!({"envelope": null, "revision": "", "safety_verdicts": []})
     );
 }
 
