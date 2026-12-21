@@ -216,9 +216,12 @@ pub struct RunRow {
 pub enum FrameStatus {
     /// Running.
     Active,
-    /// Left through its end.
+    /// It was left through an exit or by falling off its end, or its resources were handed over,
+    /// so that what a late job of it makes goes where they went.
     Left,
-    /// Abandoned by a transfer or a rematch.
+    /// It ended with its resources still to be undone, and was neither left nor handed over. Its
+    /// valid revisions are invalidated, and the resources it owns stay with it until rewind
+    /// chains have undone them.
     Abandoned,
 }
 

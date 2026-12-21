@@ -4,10 +4,12 @@
 
 use std::fmt;
 
-use super::plan::{FrameRef, Plan};
+use super::plan::{FrameRef, JobRef, Plan};
 use super::revision::{RevisionKey, RevisionRef, Validity};
-use super::state::{FrameState, PreviousRun, RecordedResult, ReportedFact, ResultEnd, RunState};
-use crate::ids::FrameId;
+use super::state::{
+    FrameState, Owner, PreviousRun, RecordedResult, ReportedFact, ResultEnd, RunState,
+};
+use crate::ids::{FrameId, JobId, ResourceId};
 use crate::pipeline::load::{
     CallPlace, CompiledProgram, Holder, PlaceError, ProgramFrameKey, Sha256, site_name,
 };
@@ -112,6 +114,27 @@ pub(super) struct SeenRevision<'a> {
     pub(super) validity: Validity,
 }
 
+/// A resource of the state, by its id, or one the plan records, by its index in
+/// [`Plan::resources`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ResourceRef {
+    /// A resource that exists.
+    Stored(ResourceId),
+    /// A resource the plan records.
+    New(usize),
+}
+
+/// A resource of the state or of the plan.
+#[derive(Debug, Clone)]
+pub(super) struct SeenResource<'a> {
+    /// The resource.
+    pub(super) id: ResourceRef,
+    /// Its effect.
+    pub(super) effect: &'a str,
+    /// Its owner, the plan's when the plan moves it.
+    pub(super) owner: Owner<FrameId, JobRef>,
+}
+
 /// Whether a revision at the site position `position`, produced in the pass `made_in`, is current
 /// in the pass `as_of` of a frame with the passes of `state`: no transfer that started a pass
 /// after `made_in`, up to `as_of`, went back to that position or above it.
@@ -171,16 +194,20 @@ impl<'a> RunView<'a> {
         }
     }
 
-    /// The frame that the call at `place` in `frame` entered, whatever its status; `None` when it
-    /// has entered none.
-    pub(super) fn entered(&self, frame: &FrameRef, place: &CallPlace) -> Option<FrameRef> {
+    /// Every frame: the state's, then those the plan enters.
+    pub(super) fn frames(&self) -> impl Iterator<Item = FrameRef> + use<'a> {
         let stored = self
             .state
             .frames
             .iter()
             .map(|frame| FrameRef::Stored(frame.id.clone()));
-        let new = (0..self.plan.frames.len()).map(FrameRef::New);
-        stored.chain(new).find(|entered| {
+        stored.chain((0..self.plan.frames.len()).map(FrameRef::New))
+    }
+
+    /// The frame that the call at `place` in `frame` entered, whatever its status; `None` when it
+    /// has entered none.
+    pub(super) fn entered(&self, frame: &FrameRef, place: &CallPlace) -> Option<FrameRef> {
+        self.frames().find(|entered| {
             self.frame(entered)
                 .and_then(|entered| entered.entered_by)
                 .is_some_and(|(parent, at)| parent == *frame && at == place)
@@ -246,6 +273,32 @@ impl<'a> RunView<'a> {
         Ok(list.sites.iter().position(|found| site_name(found) == site))
     }
 
+    /// The resources: the state's, oldest first, with the owner the plan gives them, then those
+    /// the plan records, in its order.
+    pub(super) fn resources(&self) -> impl Iterator<Item = SeenResource<'a>> + use<'a> {
+        let moved = &self.plan.moved;
+        let stored = self.state.resources.iter().map(|resource| {
+            let changed = moved.iter().rfind(|(id, _)| *id == resource.id);
+            SeenResource {
+                id: ResourceRef::Stored(resource.id.clone()),
+                effect: &resource.effect,
+                owner: changed
+                    .map_or_else(|| live_owner(&resource.owner), |(_, owner)| owner.clone()),
+            }
+        });
+        let planned = self
+            .plan
+            .resources
+            .iter()
+            .enumerate()
+            .map(|(index, resource)| SeenResource {
+                id: ResourceRef::New(index),
+                effect: &resource.effect,
+                owner: resource.owner.clone(),
+            });
+        stored.chain(planned)
+    }
+
     /// The revisions: the state's, with the validity the plan gives them, then the plan's own.
     pub(super) fn revisions(&self) -> impl Iterator<Item = SeenRevision<'a>> + use<'a> {
         let validities = &self.plan.validities;
@@ -300,6 +353,15 @@ impl<'a> RunView<'a> {
             .filter(|revision| revision.validity == Validity::Valid)
             .filter(|revision| is_current(state, position, revision.key.pass(), state.pass()))
             .max_by_key(|revision| revision.key.pass())
+    }
+}
+
+/// `owner`, a stored owner, as a plan names it.
+fn live_owner(owner: &Owner<FrameId, JobId>) -> Owner<FrameId, JobRef> {
+    match owner {
+        Owner::Frame(frame) => Owner::Frame(frame.clone()),
+        Owner::Interaction(job) => Owner::Interaction(JobRef::Live(job.clone())),
+        Owner::WorkItem => Owner::WorkItem,
     }
 }
 
