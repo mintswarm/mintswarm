@@ -617,7 +617,7 @@ pub enum Naming {
 
 /// The `<ENUM_NAME>_` prefix of `descriptor`'s values: its name in upper snake
 /// case, for example `QUESTION_KIND_` for `QuestionKind`.
-fn enum_prefix(descriptor: &EnumDescriptor) -> String {
+pub(crate) fn enum_prefix(descriptor: &EnumDescriptor) -> String {
     let mut prefix = String::new();
     for (index, c) in descriptor.name().chars().enumerate() {
         if c.is_ascii_uppercase() && index > 0 {
@@ -630,7 +630,7 @@ fn enum_prefix(descriptor: &EnumDescriptor) -> String {
 }
 
 /// The serde name of `value`: its name after its enum's prefix, in lower case.
-fn serde_name(value: &EnumValueDescriptor) -> Result<String, Error> {
+pub(crate) fn serde_name(value: &EnumValueDescriptor) -> Result<String, Error> {
     value
         .name()
         .strip_prefix(&enum_prefix(value.parent_enum()))
