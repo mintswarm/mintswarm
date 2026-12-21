@@ -3041,3 +3041,32 @@ terms:
     kind: "project"
     see: ["frontmatter", "question set"]
     refs: ["api/proto/mintswarm/runner/v1/events.proto"]
+
+  - term: "action availability"
+    aliases: ["availability"]
+    definition: >-
+      What the plane offers a person for one action on one item: act as them, confirm with a
+      fresh sign-in first, open the action on GitHub at a fallback URL, or hide it, with the
+      reason when it is not act.
+    kind: "project"
+    see: ["GitHub link", "Control API", "fallback URL"]
+    refs: ["docs/architecture/authentication.md#availability"]
+    symbols: ["ActionAvailability", "AvailabilityState", "AvailabilityReason"]
+
+  - term: "fallback URL"
+    definition: >-
+      The GitHub page where a person performs an action themselves when the plane cannot perform
+      it as them, named by the action's availability or by a refused write.
+    kind: "project"
+    see: ["action availability"]
+    refs: ["docs/architecture/authentication.md#availability"]
+    symbols: ["ActionRefusal"]
+
+  - term: "echo"
+    definition: >-
+      A watch event that reflects a write the plane made, and names that write's action id in
+      its action reference.
+    kind: "project"
+    see: ["action record", "Control API"]
+    refs: ["docs/architecture/control-api.md#the-watch-stream"]
+    symbols: ["ActionRef"]
