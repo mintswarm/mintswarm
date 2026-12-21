@@ -21,13 +21,13 @@ pub mod signals;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mintswarm_config::shlex_split;
+use mintswarm_config::shell_words;
 use mintswarm_domain::records::Json;
 use serde_json::{Map, Value};
 
 use crate::exit::Unusable;
 use crate::json::{self, Style};
-use crate::plan_floor::config::command_words;
+use crate::plan_floor::config::command_paths;
 
 /// The tool name the verdict carries.
 pub const TOOL: &str = "mintswarm-readiness";
@@ -408,15 +408,16 @@ pub fn runnable_gates(config: &Value) -> Vec<RunnableGate> {
     gates
 }
 
-/// The gate words `tests-gated` reads: the shlex words of every gate command, a leading `./`
-/// dropped, each also joined to the directory of every earlier `cd ARG` in the same command. A
-/// command shlex cannot split gives none.
+/// The gate words `tests-gated` reads: the paths every gate command may name, read as the plan
+/// floor's `gate_words` reads them ([`command_paths`]), a name starting with `/` taken from the
+/// root as `floor.py` takes it. A command that does not split gives none.
 pub fn gate_words(config: &Value) -> Vec<String> {
     gate_commands(config)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|(_, command)| shlex_split(command).ok())
-        .flat_map(|words| command_words(&words))
+        .filter_map(|(_, command)| shell_words(command).ok())
+        .flat_map(|words| command_paths(&words).paths)
+        .map(|entry| entry.path)
         .collect()
 }
 
