@@ -34,11 +34,12 @@ use super::runner::{
     AttemptStatus, FakeRunner, LogEntry, RunnerError, RunnerKey, ScenarioClock, StopMode,
     UploadPause, sha256_hex,
 };
-use super::scenarios::{Action, Attempt, Expectation, Fault, Outcome, Scenario, Step};
+use super::scenarios::{Action, Attempt, Expectation, Fault, Outcome, Scenario, Step, WorkStep};
 use crate::fakes::plane::AttemptState;
 use crate::runner::v1::{
-    AttemptOutcomeKind, GoAwayReason, HelloRejectionStatus, PlaneAttemptState, ProjectRepository,
-    connect_request, connect_response, directive, hello_ack, runner_event,
+    Assignment, AttemptOutcomeKind, CommitParameters, GateCommand, GatesParameters, GoAwayReason,
+    HelloRejectionStatus, PlaneAttemptState, ProjectRepository, PushParameters, StepJob, StepKind,
+    assignment, connect_request, connect_response, directive, hello_ack, runner_event, step_job,
 };
 
 /// The longest the driver waits for one expectation's evidence.
@@ -56,6 +57,11 @@ const REGISTRATION_TOKEN: &str = "scenario-registration-token";
 /// accepts. The outdated runner registers at it, as `Register` refuses a
 /// lower minor too, and then speaks one below it at `Hello`.
 const UPGRADE_MIN_MINOR: u32 = 1;
+
+/// The workers of every scenario's runner: one for the attempt that runs,
+/// and one more, so a repeated or second assignment still meets an open
+/// claim.
+const WORKERS: u32 = 2;
 
 /// How often a wait on the plane's state looks again.
 const POLL: Duration = Duration::from_millis(2);
@@ -289,6 +295,84 @@ fn error(error: RunnerError) -> String {
     error.to_string()
 }
 
+/// The repository every scenario's plane serves.
+fn repository() -> ProjectRepository {
+    ProjectRepository {
+        repo_key: "app".to_owned(),
+        remote: "git@example.com:acme/app.git".to_owned(),
+        work_branch: "main".to_owned(),
+    }
+}
+
+/// A `StepJob` of `step`, with the parameters it needs. A commit names no
+/// `head`, so any head the attempt shows is one its commit reached; a push
+/// goes to branch `job` from commit `cd…`, expected at `ef…` on the remote.
+fn step_job(step: WorkStep) -> StepJob {
+    let (kind, head, parameters) = match step {
+        WorkStep::Commit => (
+            StepKind::Commit,
+            None,
+            step_job::Parameters::Commit(CommitParameters {
+                message: "feat(core): commit the change".to_owned(),
+            }),
+        ),
+        WorkStep::Gates => (
+            StepKind::Gates,
+            None,
+            step_job::Parameters::Gates(GatesParameters {
+                gates: vec![GateCommand {
+                    name: "rust-test".to_owned(),
+                    command: "cargo nextest run".to_owned(),
+                    timeout_seconds: None,
+                }],
+            }),
+        ),
+        WorkStep::Push => (
+            StepKind::Push,
+            Some("cd".repeat(20)),
+            step_job::Parameters::Push(PushParameters {
+                remote: repository().remote,
+                branch: "job".to_owned(),
+                work_branch: "main".to_owned(),
+                expected_remote_head: Some("ef".repeat(20)),
+            }),
+        ),
+    };
+    StepJob {
+        step: kind.into(),
+        head,
+        parameters: Some(parameters),
+        ..StepJob::default()
+    }
+}
+
+/// The attempt an assignment carries.
+fn assigned_attempt(assignment: &Assignment) -> Option<&str> {
+    match &assignment.work {
+        Some(assignment::Work::Stage(stage)) => Some(&stage.attempt_id),
+        Some(assignment::Work::Step(step)) => Some(&step.attempt_id),
+        None => None,
+    }
+}
+
+/// How many times `log` shows an assignment of `attempt_id` received in a
+/// `ClaimResult`.
+fn deliveries(log: &[LogEntry], attempt_id: &str) -> usize {
+    log.iter()
+        .map(|entry| match entry {
+            LogEntry::Received(_, body) => match body.as_ref() {
+                connect_response::Body::ClaimResult(result) => result
+                    .assignments
+                    .iter()
+                    .filter(|assignment| assigned_attempt(assignment) == Some(attempt_id))
+                    .count(),
+                _ => 0,
+            },
+            _ => 0,
+        })
+        .sum()
+}
+
 /// An upload the driver started and did not await.
 struct OpenUpload {
     pause: UploadPause,
@@ -311,8 +395,10 @@ struct Run<'s> {
     runner_id: String,
     /// The current lease epoch of each attempt the plane granted.
     epochs: HashMap<&'static str, u64>,
-    /// The `seq` of the last event the driver had the runner append for each
-    /// attempt.
+    /// How many times the driver had the plane assign each attempt.
+    assignments: HashMap<&'static str, usize>,
+    /// The `seq` of the last progress or record event the driver had the
+    /// runner append for each attempt.
     last_events: HashMap<&'static str, u64>,
     /// The sha256 of each attempt's uploaded blob.
     digests: HashMap<&'static str, String>,
@@ -329,18 +415,13 @@ struct Run<'s> {
 
 impl<'s> Run<'s> {
     async fn start(scenario: &'s Scenario) -> Result<Self, String> {
-        let repository = ProjectRepository {
-            repo_key: "app".to_owned(),
-            remote: "git@example.com:acme/app.git".to_owned(),
-            work_branch: "main".to_owned(),
-        };
         let outdated = scenario
             .steps
             .contains(&Step::Action(Action::OutdatedRunnerConnects));
         // The runner registers at the plane's minimum; an outdated runner
         // lowers its minor only before its `Hello`.
         let min_minor = if outdated { UPGRADE_MIN_MINOR } else { 0 };
-        let plane = FakePlane::new("acme", [repository])
+        let plane = FakePlane::new("acme", [repository()])
             .frozen_clock()
             .registration_token(
                 REGISTRATION_TOKEN,
@@ -359,6 +440,8 @@ impl<'s> Run<'s> {
             ScenarioClock::new(plane.now()),
         )
         .map_err(error)?;
+        runner.set_workers(WORKERS);
+        runner.set_auto_claim(true);
         runner.hold_replay(true);
         let runner_id = runner.register().await.map_err(error)?;
         Ok(Self {
@@ -367,6 +450,7 @@ impl<'s> Run<'s> {
             runner,
             runner_id,
             epochs: HashMap::new(),
+            assignments: HashMap::new(),
             last_events: HashMap::new(),
             digests: HashMap::new(),
             replay_held: false,
@@ -401,16 +485,51 @@ impl<'s> Run<'s> {
         }
     }
 
-    fn seed(&self, attempt: Attempt, epoch: u64, state: PlaneAttemptState, outbox: bool) {
-        self.plane.seed_lease(SeededLease {
-            runner_id: self.runner_id.clone(),
-            job_id: job_id(attempt),
-            attempt_id: attempt_id(attempt),
-            lease_epoch: epoch,
-            state,
-            expires_at: None,
-            outbox_epoch: outbox.then(|| self.runner.outbox_epoch()),
-        });
+    /// The work step the next `RunnerStartsStep` of `attempt` after step
+    /// `index` names, if one follows.
+    fn next_step(&self, index: usize, attempt: Attempt) -> Option<WorkStep> {
+        self.scenario
+            .steps
+            .iter()
+            .skip(index + 1)
+            .find_map(|step| match *step {
+                Step::Action(Action::RunnerStartsStep {
+                    attempt: next,
+                    step,
+                }) if next == attempt => Some(step),
+                _ => None,
+            })
+    }
+
+    /// Has the plane assign `attempt` of `job` under lease `epoch`: a
+    /// `StepJob` of the step the attempt's next `RunnerStartsStep` names, or
+    /// a `StageJob` when none follows. Returns once the runner has received
+    /// the assignment in a `ClaimResult` as often as the driver had it sent;
+    /// the runner logs a `ClaimResult` and takes its assignments under one
+    /// lock, so the assignment is then handled too.
+    async fn assign(
+        &mut self,
+        index: usize,
+        attempt: Attempt,
+        job: &str,
+        epoch: u64,
+    ) -> Result<(), String> {
+        let id = attempt_id(attempt);
+        match self.next_step(index, attempt) {
+            Some(step) => {
+                self.plane
+                    .assign_work(&self.runner_id, job, &id, epoch, step_job(step));
+            }
+            None => self.plane.assign(&self.runner_id, job, &id, epoch),
+        }
+        self.epochs.insert(attempt.0, epoch);
+        let sent = self.assignments.entry(attempt.0).or_default();
+        *sent += 1;
+        let sent = *sent;
+        eventually("the assignment in a ClaimResult", || {
+            (self.runner.with_log(|log| deliveries(log, &id)) >= sent).then_some(())
+        })
+        .await
     }
 
     async fn connect(&mut self) -> Result<(), String> {
@@ -449,13 +568,7 @@ impl<'s> Run<'s> {
                 Ok(())
             }
             Action::PlaneSendsAssignment { attempt, epoch } => {
-                self.seed(attempt, epoch, PlaneAttemptState::Assigned, true);
-                self.epochs.insert(attempt.0, epoch);
-                let seq = self
-                    .runner
-                    .hold_attempt(&job_id(attempt), &attempt_id(attempt), epoch);
-                self.last_events.insert(attempt.0, seq);
-                Ok(())
+                self.assign(index, attempt, &job_id(attempt), epoch).await
             }
             Action::RunnerReportsProgress { attempt, epoch } => {
                 let seq = self
@@ -486,7 +599,15 @@ impl<'s> Run<'s> {
                 }
             }
             Action::PlaneRegrantsLease { attempt, epoch } => {
-                self.seed(attempt, epoch, PlaneAttemptState::Started, false);
+                self.plane.seed_lease(SeededLease {
+                    runner_id: self.runner_id.clone(),
+                    job_id: job_id(attempt),
+                    attempt_id: attempt_id(attempt),
+                    lease_epoch: epoch,
+                    state: PlaneAttemptState::Started,
+                    expires_at: None,
+                    outbox_epoch: None,
+                });
                 self.epochs.insert(attempt.0, epoch);
                 Ok(())
             }
