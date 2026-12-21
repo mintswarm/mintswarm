@@ -448,3 +448,241 @@ fn canonical_maps_line_endings_and_final_newlines() {
         assert_eq!(canonical(&once), once, "{text:?}");
     }
 }
+
+/// A `complete` analysis with no questions.
+const COMPLETE_ANALYSIS: &str = "---\nstatus: complete\nartefact: analysis\nquestions: []\n\
+reason: \"\"\nsplit: { proposed: false, reason: none, finding: '' }\n\
+size: { value: M, reasons: [One reason.] }\nshort_title: Floor rules\n\
+glossary: { terms: [], remove: [] }\n---\n# Analysis: floor rules\n\nDone.\n";
+
+/// A `needs_input` analysis whose questions have options with and without `trade_off`, a
+/// recommendation with and without `answer`, and references of every kind.
+const NEEDS_INPUT_ANALYSIS: &str = concat!(
+    "---\n",
+    "status: needs_input\n",
+    "artefact: analysis\n",
+    "questions:\n",
+    "  - id: q1\n",
+    "    kind: recommended\n",
+    "    question: Which parser?\n",
+    "    why: It decides the component.\n",
+    "    shape: one\n",
+    "    options:\n",
+    "      - {id: a, label: domain, consequence: Types and parser together., trade_off: A wider crate.}\n",
+    "      - {id: b, label: runner, consequence: Only the runner parses.}\n",
+    "    recommendation: {choice: [a], reason: The types live in domain.}\n",
+    "    references:\n",
+    "      - {kind: file, target: crates/domain/src/lib.rs, lines: 1-20}\n",
+    "      - {kind: artefact, target: analysis}\n",
+    "      - {kind: ticket, target: \"#2147\"}\n",
+    "      - {kind: design, target: \"§4.2\"}\n",
+    "      - {kind: answer, target: s1/q2}\n",
+    "      - {kind: url, target: \"https://example.com/a\"}\n",
+    "  - id: q2\n",
+    "    kind: must_decide\n",
+    "    question: What should the reader be called?\n",
+    "    why: The docs name it.\n",
+    "    shape: open\n",
+    "    recommendation: {answer: The frontmatter reader, reason: It reads the frontmatter.}\n",
+    "  - id: q3\n",
+    "    kind: assumption\n",
+    "    question: Does the record keep its keys?\n",
+    "    why: Old rounds still read.\n",
+    "    shape: yes_no\n",
+    "    recommendation: {choice: [\"yes\"], reason: Nothing else changes.}\n",
+    "  - id: q4\n",
+    "    kind: must_decide\n",
+    "    question: Who owns the reader?\n",
+    "    why: Its crate follows.\n",
+    "    shape: open\n",
+    "reason: \"\"\n",
+    "split: { proposed: false, reason: none, finding: '' }\n",
+    "size: { value: M, reasons: [One reason.] }\n",
+    "short_title: Floor rules\n",
+    "glossary: { terms: [], remove: [] }\n",
+    "---\n",
+    "# Analysis: floor rules\n\nFour questions.\n",
+);
+
+/// A `failed` plan with a reason, a commit and a PR title.
+const FAILED_PLAN: &str = "---\nstatus: failed\nartefact: plan\nquestions: []\n\
+reason: \"The gates never pass.\"\ncommit: \"feat(rules): pin the record\"\n\
+pr_title: \"feat(rules): pin the saver record\"\n---\n# Plan: the record\n\nFailed.\n";
+
+/// The record the base saver wrote for the `complete` analysis, at stage round 2, byte for byte.
+const COMPLETE_RECORD: &str = r##"{
+  "status": "complete",
+  "artefact": "analysis",
+  "round": 2,
+  "outputs": [
+    {
+      "kind": "analysis",
+      "path": ".mintswarm/job/outputs/analysis.md",
+      "sha256": "d493a1f3221448a0b0f1189b966550428b0b16312f911ef6feb384a40c7e0a23"
+    }
+  ],
+  "questions": [],
+  "reason": "",
+  "commit": null,
+  "pr_title": null
+}
+"##;
+
+/// The record the base saver wrote for the `needs_input` analysis, at stage round 2, byte for byte.
+const NEEDS_INPUT_RECORD: &str = r##"{
+  "status": "needs_input",
+  "artefact": "analysis",
+  "round": 2,
+  "outputs": [
+    {
+      "kind": "analysis",
+      "path": ".mintswarm/job/outputs/analysis.md",
+      "sha256": "1d07c981cb76f93c68fdc07bdd920972b331b2a047a64dbbbd718b8e24f750ce"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q1",
+      "kind": "recommended",
+      "question": "Which parser?",
+      "why": "It decides the component.",
+      "shape": "one",
+      "options": [
+        {
+          "id": "a",
+          "label": "domain",
+          "consequence": "Types and parser together.",
+          "trade_off": "A wider crate."
+        },
+        {
+          "id": "b",
+          "label": "runner",
+          "consequence": "Only the runner parses.",
+          "trade_off": null
+        }
+      ],
+      "recommendation": {
+        "choice": [
+          "a"
+        ],
+        "answer": null,
+        "reason": "The types live in domain."
+      },
+      "references": [
+        {
+          "kind": "file",
+          "target": "crates/domain/src/lib.rs",
+          "lines": "1-20"
+        },
+        {
+          "kind": "artefact",
+          "target": "analysis",
+          "lines": null
+        },
+        {
+          "kind": "ticket",
+          "target": "#2147",
+          "lines": null
+        },
+        {
+          "kind": "design",
+          "target": "§4.2",
+          "lines": null
+        },
+        {
+          "kind": "answer",
+          "target": "s1/q2",
+          "lines": null
+        },
+        {
+          "kind": "url",
+          "target": "https://example.com/a",
+          "lines": null
+        }
+      ]
+    },
+    {
+      "id": "q2",
+      "kind": "must_decide",
+      "question": "What should the reader be called?",
+      "why": "The docs name it.",
+      "shape": "open",
+      "options": [],
+      "recommendation": {
+        "choice": [],
+        "answer": "The frontmatter reader",
+        "reason": "It reads the frontmatter."
+      },
+      "references": []
+    },
+    {
+      "id": "q3",
+      "kind": "assumption",
+      "question": "Does the record keep its keys?",
+      "why": "Old rounds still read.",
+      "shape": "yes_no",
+      "options": [],
+      "recommendation": {
+        "choice": [
+          "yes"
+        ],
+        "answer": null,
+        "reason": "Nothing else changes."
+      },
+      "references": []
+    },
+    {
+      "id": "q4",
+      "kind": "must_decide",
+      "question": "Who owns the reader?",
+      "why": "Its crate follows.",
+      "shape": "open",
+      "options": [],
+      "recommendation": null,
+      "references": []
+    }
+  ],
+  "reason": "",
+  "commit": null,
+  "pr_title": null
+}
+"##;
+
+/// The record the base saver wrote for the `failed` plan, at stage round 2, byte for byte.
+const FAILED_RECORD: &str = r##"{
+  "status": "failed",
+  "artefact": "plan",
+  "round": 2,
+  "outputs": [
+    {
+      "kind": "plan",
+      "path": ".mintswarm/job/outputs/plan.md",
+      "sha256": "e4b9552957902a28812c94ee321197706cbd599d78a41e968c814b3c6dc244f0"
+    }
+  ],
+  "questions": [],
+  "reason": "The gates never pass.",
+  "commit": "feat(rules): pin the record",
+  "pr_title": "feat(rules): pin the saver record"
+}
+"##;
+
+#[test]
+fn the_record_is_the_base_saver_record() {
+    for (document, path, record) in [
+        (
+            COMPLETE_ANALYSIS,
+            ".mintswarm/job/outputs/analysis.md",
+            COMPLETE_RECORD,
+        ),
+        (
+            NEEDS_INPUT_ANALYSIS,
+            ".mintswarm/job/outputs/analysis.md",
+            NEEDS_INPUT_RECORD,
+        ),
+        (FAILED_PLAN, ".mintswarm/job/outputs/plan.md", FAILED_RECORD),
+    ] {
+        let captured = capture(&reply_of(document), 2, path).expect("saved");
+        assert_eq!(captured.record, record, "{document}");
+    }
+}
