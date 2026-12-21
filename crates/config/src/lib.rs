@@ -107,7 +107,7 @@ pub use schema::{
     check_report, check_review, load_repo_config, load_repo_config_with_roles,
 };
 pub use setup::load_project_setup;
-pub use shlex::{SplitError, shell_words, shlex_split};
+pub use shlex::{SplitError, is_shell_punctuation, shell_words, shlex_split};
 pub use stage_definition::{
     StageDefinitionError, StageFileError, StageFrontmatter, Tier, parse_stage_definition,
     stage_capabilities, valid_fragment_name,

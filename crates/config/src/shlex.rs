@@ -49,6 +49,12 @@ fn is_punctuation(c: char) -> bool {
     matches!(c, '(' | ')' | ';' | '<' | '>' | '|' | '&')
 }
 
+/// Whether `word` is made only of the shell punctuation `();<>|&` that [`shell_words`] puts in
+/// words of its own, as `floor.py`'s `gate_words` tests a word; an empty word counts, as there.
+pub fn is_shell_punctuation(word: &str) -> bool {
+    word.chars().all(is_punctuation)
+}
+
 /// The state machine of both splitters; `punctuation` makes runs of [`is_punctuation`]
 /// characters words of their own.
 fn split(text: &str, punctuation: bool) -> Result<Vec<String>, SplitError> {
@@ -199,6 +205,16 @@ mod tests {
         assert_eq!(words("cargo build;true"), ["cargo", "build", ";", "true"]);
         assert_eq!(words(r#"a"b"(c"#), ["ab", "(", "c"]);
         assert_eq!(words("x 2>&1"), ["x", "2", ">&", "1"]);
+    }
+
+    #[test]
+    fn punctuation_words_are_made_only_of_shell_punctuation() {
+        for word in [";", ";;", ")&&", ">>", ">&", "(", ""] {
+            assert!(is_shell_punctuation(word), "{word:?}");
+        }
+        for word in ["a;", "x", "2", "(&)x", "#"] {
+            assert!(!is_shell_punctuation(word), "{word:?}");
+        }
     }
 
     #[test]

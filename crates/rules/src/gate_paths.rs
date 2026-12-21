@@ -77,7 +77,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::ops::Bound;
 
-use mintswarm_config::{RepoConfig, RunGate, shell_words};
+use mintswarm_config::{RepoConfig, RunGate, is_shell_punctuation, shell_words};
 
 use crate::exit::Unusable;
 use crate::gate_select::Member;
@@ -516,7 +516,7 @@ fn cargo_words(words: &[String]) -> HashSet<usize> {
             }
         }
         if let Some(sub) = words.get(j)
-            && !sub.chars().all(|c| "();<>|&".contains(c))
+            && !is_shell_punctuation(sub)
         {
             marked.insert(j);
         }

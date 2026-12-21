@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mintswarm_config::{Error as ConfigError, RepoConfig, load_repo_config, shlex_split};
+use mintswarm_config::{
+    Error as ConfigError, RepoConfig, is_shell_punctuation, load_repo_config, shlex_split,
+};
 use mintswarm_domain::records::{ExpectedJudge, Mode};
 use serde_json::Value;
 
@@ -197,12 +199,6 @@ pub struct CommandPaths {
     pub dirs: Vec<String>,
 }
 
-/// The shell punctuation that [`mintswarm_config::shell_words`] puts in words of its own.
-fn is_punctuation(word: &str) -> bool {
-    word.chars()
-        .all(|c| matches!(c, '(' | ')' | ';' | '<' | '>' | '|' | '&'))
-}
-
 /// `floor.py`'s `path_steps`: the segments of `path` taken from `directory`, `.` and empty
 /// segments dropped and `..` dropping one segment, unless there is none or the last is `..`, so a
 /// path that climbs above the root keeps its `..`.
@@ -247,7 +243,7 @@ pub fn command_paths(words: &[String]) -> CommandPaths {
                 });
             }
         }
-        if is_punctuation(word) {
+        if is_shell_punctuation(word) {
             for c in word.chars() {
                 if c == '(' {
                     opened.extend(directories.iter().cloned());
