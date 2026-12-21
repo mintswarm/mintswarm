@@ -17,6 +17,10 @@
 //! a decomposition to `decompose` and a change to each pipeline's implement call three times, and that the fourth reaches a
 //! person; the loaded program binds the verdict to each maker, and `land_stage` hands it over on
 //! its exit `unsafe` although it is not assigned on every path to it.
+//! And it shows that in each pipeline that implements, `write_code`'s `agents_component_missing`
+//! adds the label of the conformance config's `agents` component and runs `write_code` once more,
+//! that a second one escalates and stops, and that the implement calls route their statuses as
+//! before.
 //!
 //! Through `compile`, the worked example compiles, keeping the approving outcomes of `approve` and
 //! `approve_pr`; the four-call construction compiles, its view
@@ -321,7 +325,7 @@ impl SiteCheck {
 
 #[test]
 fn fixture_carries_the_pack_checks() {
-    use CheckConclusion::{ActionRequired, Failure, InProgress, Success};
+    use CheckConclusion::{ActionRequired, Failure, InProgress, Neutral, Success};
 
     let doc = document();
     let mut checks: Vec<SiteCheck> = all_calls(&doc)
@@ -353,7 +357,11 @@ fn fixture_carries_the_pack_checks() {
     };
     let address = SiteCheck {
         from: Some(name("review_code")),
-        ..SiteCheck::new("write_code", "mintswarm/address", &[("done", Success)])
+        ..SiteCheck::new(
+            "write_code",
+            "mintswarm/address",
+            &[("agents_component_missing", Neutral), ("done", Success)],
+        )
     };
     assert_eq!(
         checks,
@@ -896,6 +904,7 @@ fn the_worked_example_loads_and_reports() {
         [
             ("write_code".to_owned(), "review_code".to_owned(), 0),
             ("write_code".to_owned(), "run_gates".to_owned(), 1),
+            ("write_code".to_owned(), "write_code".to_owned(), 2),
         ]
     );
 
@@ -1587,6 +1596,147 @@ fn each_landing_escalates_its_fourth_unsafe_verdict_with_the_reason() {
             .map(|reason| serde_json::to_value(reason).unwrap())
             .collect();
         assert_eq!(reasons, [UNSAFE_LANDING], "{pipeline}");
+    }
+}
+
+/// Runs the implement call at `at` with `write_code` returning `agents_component_missing` on
+/// `stops`, its other visits `done`, the first gate run failing and nothing to review.
+fn missing_component_run(at: &str, stops: &[u32]) -> (FrameView, Run) {
+    let ir = load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}"));
+    let view = FrameView::from_ir(&ir, &path(at)).unwrap_or_else(|e| panic!("{e}"));
+    let under = |name: &str| path(&format!("{at}/{name}"));
+    let mut script = Script::new()
+        .with_default(under("write_code"), outcome("done"))
+        .with_default(under("write_code/add_label"), outcome("done"))
+        .with_default(under("write_code/escalate"), outcome("done"))
+        .with_default(under("run_gates"), outcome("pass"))
+        .with_override(under("run_gates"), 1, outcome("fail"))
+        .with_default(under("push"), outcome("done"))
+        .with_default(under("check_review"), outcome("current"));
+    for visit in stops {
+        script = script.with_override(
+            under("write_code"),
+            *visit,
+            outcome("agents_component_missing"),
+        );
+    }
+    let run = simulate(&view, &script, 1000).unwrap_or_else(|e| panic!("{e}"));
+    (view, run)
+}
+
+/// The calls `run` visited, in order, by their paths below `at`.
+fn visited(run: &Run, at: &str) -> Vec<String> {
+    run.trace
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Visit { path, .. } => Some(path.to_string()),
+            _ => None,
+        })
+        .map(|visit| visit[at.len() + 1..].to_owned())
+        .collect()
+}
+
+#[test]
+fn a_missing_agents_component_gets_its_label_and_implement_runs_again() {
+    for (pipeline, implement, _) in LANDINGS {
+        let at = format!("{pipeline}/{implement}");
+        let (view, run) = missing_component_run(&at, &[2]);
+        let reruns = counter(&view, "write_code", "write_code");
+        let gates = counter(&view, "write_code", "run_gates");
+        assert_eq!(view.counters[reruns].max, 1, "{at}");
+        assert_eq!(run.ending, Ending::Exit(outcome("done")), "{at}: {run:#?}");
+        assert_eq!(run.transfers[reruns], 1, "{at}");
+        assert_eq!(run.counters[gates], 1, "{at}: the gate count is kept");
+        assert_eq!(
+            visited(&run, &at),
+            [
+                "write_code",
+                "run_gates",
+                "write_code",
+                "write_code/add_label",
+                "write_code",
+                "run_gates",
+                "push",
+                "check_review",
+            ],
+            "{at}"
+        );
+    }
+}
+
+#[test]
+fn a_second_stop_for_the_agents_component_escalates_and_stops() {
+    for (pipeline, implement, _) in LANDINGS {
+        let at = format!("{pipeline}/{implement}");
+        let (view, run) = missing_component_run(&at, &[1, 2]);
+        let reruns = counter(&view, "write_code", "write_code");
+        assert_eq!(run.ending, Ending::Stop, "{at}: {run:#?}");
+        assert_eq!(run.transfers[reruns], 1, "{at}");
+        assert_eq!(
+            visits_after_cancelled(&run, reruns),
+            [&path(&format!("{at}/write_code/escalate"))],
+            "{at}"
+        );
+        assert_eq!(
+            visited(&run, &at),
+            [
+                "write_code",
+                "write_code/add_label",
+                "write_code",
+                "write_code/add_label",
+                "write_code/escalate",
+            ],
+            "{at}: the gates never run"
+        );
+    }
+}
+
+#[test]
+fn the_label_added_is_the_agents_components_label() {
+    let config = parse_yaml(CONFIG_YAML).expect("the conformance config is YAML");
+    assert!(
+        config["components"].get("agents").is_some(),
+        "`agents` is a component"
+    );
+    let label = config["tracker"]["components"]["label"]
+        .as_str()
+        .expect("the config writes tracker.components.label")
+        .replace("{name}", "agents");
+    let program = compile_worked_example(DEFINITIONS);
+    for (pipeline, implement, _) in LANDINGS {
+        let at = format!("{pipeline}/{implement}/write_code/add_label");
+        let labels: Vec<Value> = program.calls[&path(&at)]
+            .occurrences
+            .iter()
+            .map(|o| serde_json::to_value(&o.site.params[&name("label")]).unwrap())
+            .collect();
+        assert_eq!(labels, [label.as_str()], "{at}");
+    }
+}
+
+#[test]
+fn the_implement_calls_route_their_statuses_as_before() {
+    let ir = load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}"));
+    let caught = |at: &str| -> Vec<(StatusKey, Chain)> {
+        ir.routing.calls[&path(at)]
+            .iter()
+            .flat_map(|call| &call.routing.statuses)
+            .filter(|(_, route)| route.source != RouteSource::Unrouted)
+            .map(|(status, route)| (*status, route.chain.clone()))
+            .collect()
+    };
+    for (pipeline, implement, _) in LANDINGS {
+        let at = format!("{pipeline}/{implement}");
+        assert_eq!(caught(&format!("{at}/write_code")), [], "{at}");
+        let expected = if pipeline == "implementation" {
+            vec![(
+                StatusKey::CannotProceed,
+                Chain(vec![ChainEntry::Restart(name("plan"))]),
+            )]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(caught(&at), expected, "{at}");
     }
 }
 
