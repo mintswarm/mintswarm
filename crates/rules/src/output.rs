@@ -482,12 +482,21 @@ fn record(outcome: &StageResult) -> String {
 ///
 /// # Errors
 ///
-/// The text is not JSON, or [`serde_naming::from_value`] refuses it, such as an unknown status
-/// or a value of the wrong type.
+/// The text is not JSON, [`serde_naming::from_value`] refuses it, such as for an unknown status
+/// or a value of the wrong type, or its `status` or `artefact` is absent or `null`, so the record
+/// says nothing of the stage.
 pub fn read_record(text: &str) -> Result<StageResult, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|error| format!("not JSON: {error}"))?;
-    serde_naming::from_value(&value, Read::Lenient).map_err(|error| error.to_string())
+    let record: StageResult =
+        serde_naming::from_value(&value, Read::Lenient).map_err(|error| error.to_string())?;
+    if record.status == 0 {
+        return Err("status: absent or null".to_owned());
+    }
+    if record.artefact == 0 {
+        return Err("artefact: absent or null".to_owned());
+    }
+    Ok(record)
 }
 
 /// Captures the document of `reply` at stage round `round`, to be saved at `path`.

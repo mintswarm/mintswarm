@@ -3,7 +3,7 @@
 //! transcript, `docs/architecture/metrics.md` "Run harvest".
 //!
 //! `--run` is the subagent's agent id (ASCII letters, digits, `-` and `_`), and `--outcome` the
-//! stage's `<name>.result.json`, the [`StageOutcome`] `save-output` wrote. In order, the tool:
+//! stage's `<name>.result.json`, the `StageResult` `save-output` wrote. In order, the tool:
 //!
 //! 1. finds exactly one `projects/*/*/subagents/agent-<id>.jsonl` under `CLAUDE_CONFIG_DIR`
 //!    when it is set and not empty, otherwise under `$HOME/.claude`, and reads the
@@ -12,7 +12,8 @@
 //!    file holding a `stage_run_started` fact whose `mintswarm.run.id` is the id, taking that
 //!    file's last match. Each skipped part it meets is one `fact end: <path>: skipped <reason>`
 //!    line on stderr;
-//! 3. deserialises the outcome as a [`StageOutcome`];
+//! 3. reads the outcome as a `StageResult` with [`read_record`], which ignores a key that names
+//!    no field, so a record an older saver wrote still reads;
 //! 4. reads `metrics.activity` from `.mintswarm/config.yaml` in the job's worktree, the
 //!    `--worktree` the tool requires and PATH resolves against, through
 //!    [`load_repo_config`], as the project rules above the defaults of
@@ -43,11 +44,11 @@ use mintswarm_config::load_repo_config;
 use mintswarm_domain::facts::ids::ItemKey;
 use mintswarm_domain::facts::{Fact, Item, LogFact, kinds};
 use mintswarm_domain::tracker::IssueType;
-use mintswarm_domain::work::StageOutcome;
 use mintswarm_proto::otlp::{self, Origin};
 use mintswarm_rules::activity::Rules;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::output::harvest::harvest;
+use mintswarm_rules::output::read_record;
 use mintswarm_rules::run_facts::{self, RunInputs};
 
 use crate::activity::default_activity_rules;
@@ -159,7 +160,7 @@ fn end(
     let started = find_started(&dir, &args.run, stderr)?;
     let outcome_text = fs::read_to_string(&args.outcome)
         .map_err(|e| Unusable::new(format!("{}: {e}", args.outcome.display())))?;
-    let outcome: StageOutcome = serde_json::from_str(&outcome_text).map_err(|e| {
+    let outcome = read_record(&outcome_text).map_err(|e| {
         Unusable::new(format!(
             "{}: not a stage outcome: {e}",
             args.outcome.display()
