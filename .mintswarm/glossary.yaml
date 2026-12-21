@@ -1045,7 +1045,7 @@ terms:
     kind: "project"
     see: ["credential target", "fence"]
     refs: ["docs/architecture/runner-protocol.md"]
-    symbols: ["CredentialBinding"]
+    symbols: ["credential_request::Binding"]
 
   - term: "per-job agent"
     definition: >-
