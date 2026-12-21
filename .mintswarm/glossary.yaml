@@ -870,9 +870,9 @@ terms:
     definition: >-
       The YAML block that opens a stage artefact: the header, which is the stage result, and the
       data keys of the artefact's kind, checked against the kind's generated schema and the
-      domain reader.
+      frontmatter reader.
     kind: "project"
-    see: ["artefact kind"]
+    see: ["artefact kind", "stage result"]
     refs: ["docs/architecture/runner-protocol.md#frontmatter"]
 
   - term: "finding"
@@ -2115,7 +2115,7 @@ terms:
       the stage, and a set of assumptions alone does not.
     kind: "project"
     see: ["assumption", "interaction job", "auto-acceptance"]
-    refs: ["crates/domain/src/question.rs"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto", "crates/proto/src/check/stage.rs"]
 
   - term: "assumption"
     definition: >-
@@ -2124,7 +2124,7 @@ terms:
       overrules it, and it is never approved.
     kind: "project"
     see: ["question set", "intervention", "auto-acceptance"]
-    refs: ["crates/domain/src/question.rs"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto", "crates/proto/src/check/stage.rs"]
 
   - term: "auto-acceptance"
     definition: >-
@@ -3031,3 +3031,13 @@ terms:
     kind: "project"
     see: ["gate", "gate change"]
     refs: [".mintswarm/dogfood/plan-approval/floor.py"]
+
+  - term: "stage result"
+    definition: >-
+      What a stage returns: its status, the kind of its artefact, its questions and assumptions,
+      a reason when it failed and, for implement and address, a proposed commit message and PR
+      title. The artefact's frontmatter header holds it, and the saver adds the stage round and
+      the saved outputs.
+    kind: "project"
+    see: ["frontmatter", "question set"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto"]
