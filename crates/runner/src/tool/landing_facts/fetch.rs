@@ -10,9 +10,17 @@
 //! are checked and before anything is created or sent. It sends GETs only: the pull request,
 //! then each of the script's six listings page by page from 1, `per_page=100`, up to the first
 //! page with fewer than 100 items; a listing whose 30th page is full is a failure, and no 31st
-//! page is asked for. Each page is parsed only to check its shape and count its items, and is
-//! saved byte for byte as GitHub sent it, as `DIR/<name>.<K>.json`, beside `DIR/request.json`
-//! with `pr`, `issue`, `head` and `fetched_at`. Everything is written into a `DIR.tmp-*`
+//! page is asked for. Each page is parsed only to check its shape, count its items and find their
+//! authors, and is saved byte for byte as GitHub sent it, as `DIR/<name>.<K>.json`, beside
+//! `DIR/request.json` with `pr`, `issue`, `head` and `fetched_at`.
+//!
+//! Beyond the script, it then asks for the repository permission of each person who wrote an item
+//! of the four comment and review listings, once a login whatever its case, and saves the roles by
+//! lower-case login in `DIR/permissions.json`. A permission it cannot read is left out, with a
+//! `landing-facts: ` line on stderr, and does not fail the fetch: `assemble` takes that person's
+//! steers as untrusted unless the config trusts them.
+//!
+//! Everything is written into a `DIR.tmp-*`
 //! directory beside DIR, which replaces DIR only once every page is saved; on any failure DIR is
 //! left as it was and the temporary directory is removed. Should DIR, once moved aside for the
 //! swap, fail to move back, it is kept in a `DIR.old-*` directory that the failure names.
@@ -23,6 +31,7 @@
 //! `ancestor-decisions fetch`, whose failures exit 2. Each failure prints one `landing-facts: `
 //! line on stderr. No process runs.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -32,9 +41,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mintswarm_domain::records::Json;
 use mintswarm_domain::time::format_utc_seconds;
+use mintswarm_domain::tracker::{Login, RepoRole, is_bot};
 use mintswarm_github::{GitHubReads, ReadError, Token};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::json::{self, Style};
+use mintswarm_rules::landing_facts::PERMISSIONS;
 use mintswarm_rules::py::repr_str;
 use serde_json::Value;
 
@@ -57,7 +68,7 @@ const MAX_PAGES: u32 = 30;
 
 /// The listings after the pull request, in the script's order: the saved name, the path under
 /// the repository with `{pr}`, `{issue}` and `{head}` to fill in, and the key the items are
-/// under, or `None` for a page that is itself the list.
+/// under, or `None` for a page that is itself the list, which holds what people wrote.
 const LISTINGS: [(&str, &str, Option<&str>); 6] = [
     (
         "check-runs",
@@ -120,7 +131,14 @@ pub(super) fn fetch(
     stderr: &mut impl Write,
 ) -> Outcome {
     match fetch_pages(argv, cwd, env, api_base) {
-        Ok((pages, shown)) => {
+        Ok((Saved { pages, unread }, shown)) => {
+            for (login, error) in unread {
+                let _ = writeln!(
+                    stderr,
+                    "landing-facts: cannot read the permission of {login}, whose steers count as \
+                     untrusted unless the config trusts them: {error}"
+                );
+            }
             let _ = writeln!(stdout, "fetched {pages} pages into {shown}");
             let _ = stdout.flush();
             Ok(Verdict::Clean)
@@ -156,13 +174,20 @@ fn is_full_hash(head: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Saves the pages; the number of pages saved and DIR as given.
+/// What a fetch saved.
+struct Saved {
+    pages: usize,
+    /// The logins whose permission could not be read, each with why.
+    unread: Vec<(String, ReadError)>,
+}
+
+/// Saves the pages and the permissions; what was saved and DIR as given.
 fn fetch_pages(
     argv: &[OsString],
     cwd: &Path,
     env: Lookup<'_>,
     api_base: &str,
-) -> Result<(usize, String)> {
+) -> Result<(Saved, String)> {
     let flags = plan_args::parse(argv, &SPEC)?;
     let (owner, name) = split_repo(flags.required("--repo")).map_err(refused)?;
     let request = Request {
@@ -198,14 +223,14 @@ fn fetch_pages(
                 "cannot create a temporary directory next to {shown}: {error}"
             ))
         })?;
-    let pages =
+    let saved =
         runtime()
             .map_err(failed)?
             .block_on(fetch_into(tmp.path(), &reads, &token, &request))?;
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755))
         .map_err(|error| failed(format!("cannot open up {}: {error}", tmp.path().display())))?;
     replace_dir(tmp, &out, &dir_name, &shown)?;
-    Ok((pages, shown))
+    Ok((saved, shown))
 }
 
 /// Saves `bytes` as `name` in `dir`, in a new file.
@@ -228,13 +253,13 @@ fn parse(bytes: &[u8], what: &str) -> Result<Value> {
     serde_json::from_slice(bytes).map_err(|error| failed(format!("{what}: not JSON: {error}")))
 }
 
-/// Saves every page into `dir`; the number of pages saved.
+/// Saves every page into `dir`, then the permissions of the people who wrote their items.
 async fn fetch_into(
     dir: &Path,
     reads: &GitHubReads,
     token: &Token,
     request: &Request,
-) -> Result<usize> {
+) -> Result<Saved> {
     let pr = request.pr;
     let pull_path = format!("pulls/{pr}");
     let raw = reads
@@ -247,20 +272,47 @@ async fn fetch_into(
         )));
     }
     save(dir, "pull.1.json", &raw)?;
-    let mut saved = 1;
+    let mut pages = 1;
+    let mut people = BTreeMap::new();
     for (name, template, key) in LISTINGS {
         let path = template
             .replace("{pr}", &pr.to_string())
             .replace("{issue}", &request.issue.to_string())
             .replace("{head}", &request.head);
-        saved += listing(dir, reads, token, name, &path, key).await?;
+        pages += listing(dir, reads, token, name, &path, key, &mut people).await?;
     }
+    let unread = permissions(dir, reads, token, people).await?;
     save(dir, "request.json", request_text(request).as_bytes())?;
-    Ok(saved)
+    Ok(Saved { pages, unread })
+}
+
+/// Saves the role on the repository of each of `people`, read once each; those that could not be
+/// read, which the saved file leaves out.
+async fn permissions(
+    dir: &Path,
+    reads: &GitHubReads,
+    token: &Token,
+    people: BTreeMap<String, Login>,
+) -> Result<Vec<(String, ReadError)>> {
+    let mut roles: BTreeMap<String, RepoRole> = BTreeMap::new();
+    let mut unread = Vec::new();
+    for (folded, login) in people {
+        match reads.read_permission(token, &login).await {
+            Ok(role) => {
+                roles.insert(folded, role);
+            }
+            Err(error) => unread.push((login.0, error)),
+        }
+    }
+    let text = serde_json::to_vec(&roles)
+        .map_err(|error| failed(format!("cannot write {PERMISSIONS}: {error}")))?;
+    save(dir, PERMISSIONS, &text)?;
+    Ok(unread)
 }
 
 /// Saves the pages of the listing `name` at `path` from 1, up to the first with fewer than a
-/// full page of items under `key`; the number of pages saved.
+/// full page of items under `key`; the number of pages saved. The authors of a listing without a
+/// `key` who are people go to `people`, by lower-case login.
 async fn listing(
     dir: &Path,
     reads: &GitHubReads,
@@ -268,6 +320,7 @@ async fn listing(
     name: &str,
     path: &str,
     key: Option<&str>,
+    people: &mut BTreeMap<String, Login>,
 ) -> Result<usize> {
     for page in 1..=MAX_PAGES {
         let what = format!("{name} page {page}");
@@ -284,11 +337,26 @@ async fn listing(
             failed(format!("{what}: the response is not {shape}"))
         })?;
         save(dir, &format!("{name}.{page}.json"), &raw)?;
+        if key.is_none() {
+            for login in data.as_array().into_iter().flatten().filter_map(person) {
+                people
+                    .entry(login.to_ascii_lowercase())
+                    .or_insert_with(|| Login(login.to_owned()));
+            }
+        }
         if items < PER_PAGE {
             return Ok(page as usize);
         }
     }
     Err(failed(format!("{name}: more than {MAX_PAGES} pages")))
+}
+
+/// The login of `item`'s author when a person: not a bot, and not a deleted user.
+fn person(item: &Value) -> Option<&str> {
+    let user = item.get("user")?;
+    let login = user.get("login")?.as_str()?;
+    let user_type = user.get("type").and_then(Value::as_str);
+    (!login.is_empty() && !is_bot(login, user_type)).then_some(login)
 }
 
 /// The number of a page's items: the page itself when `key` is `None`, else the list under

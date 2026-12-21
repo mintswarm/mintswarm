@@ -55,7 +55,7 @@ use std::sync::LazyLock;
 use mintswarm_domain::analysis::AnalysisData;
 use mintswarm_domain::artefact::{ArtefactKind, FieldRules, MessageRules, NullRule, StringBreach};
 use mintswarm_domain::assessment::{
-    AssessmentData, AssessmentEnvelope, LandingData, SafetyVerdict,
+    AssessmentData, AssessmentEnvelope, LandingData, SafetyVerdict, SteerVerdict,
 };
 use mintswarm_domain::decomposition::DecompositionData;
 use mintswarm_domain::design::DesignData;
@@ -342,7 +342,7 @@ pub enum KindFrontmatter {
     Decomposition(Frontmatter<DecompositionData>),
     /// An assessment, with its envelope and safety verdicts.
     Assessment(Frontmatter<AssessmentData>),
-    /// A landing document, with its envelope and safety verdicts.
+    /// A landing document, with its envelope, safety verdicts and steer verdicts.
     Landing(Frontmatter<LandingData>),
     /// A review round, with its findings.
     Review(Frontmatter<ReviewData>),
@@ -410,6 +410,25 @@ impl KindFrontmatter {
             Self::Assessment(frontmatter) => Some(&frontmatter.data.safety_verdicts),
             Self::Landing(frontmatter) => Some(&frontmatter.data.safety_verdicts),
             Self::Plain(_)
+            | Self::Analysis(_)
+            | Self::Design(_)
+            | Self::Plan(_)
+            | Self::Decomposition(_)
+            | Self::Review(_)
+            | Self::Address(_)
+            | Self::Handoff(_)
+            | Self::MergeTriage(_)
+            | Self::ExternalTriage(_) => None,
+        }
+    }
+
+    /// The steer verdicts of a landing document, empty when the key is absent or `null`; `None`
+    /// for a kind that carries none.
+    pub fn steer_verdicts(&self) -> Option<&[SteerVerdict]> {
+        match self {
+            Self::Landing(frontmatter) => Some(&frontmatter.data.steer_verdicts),
+            Self::Assessment(_)
+            | Self::Plain(_)
             | Self::Analysis(_)
             | Self::Design(_)
             | Self::Plan(_)
@@ -532,6 +551,7 @@ impl KindFrontmatter {
 /// [`FrontmatterError::NoDataType`] for a kind whose [`ArtefactKind::data_message`] is set but
 /// that no arm here reads, [`FrontmatterError::Data`] for a `complete` assessment or landing
 /// document without an envelope, for a safety verdict that [`SafetyVerdict::problem`] refuses, for
+/// a steer verdict that [`SteerVerdict::problem`] refuses or a second one on the same steer, for
 /// analysis data that [`AnalysisData::problem`] refuses, for design data that
 /// [`DesignData::problem`] refuses, for plan data that [`PlanData::problem`] refuses, for review, address, handoff, merge triage and external triage data that
 /// [`ReviewData::problem`], [`AddressData::problem`], [`HandoffData::problem`],
@@ -600,6 +620,7 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
             let read: Frontmatter<LandingData> = Frontmatter::from_value(kind, value)?;
             envelope_present(&read.header, read.data.envelope.as_ref())?;
             safety_verdicts_usable(&read.data.safety_verdicts)?;
+            steer_verdicts_usable(&read.data.steer_verdicts)?;
             Ok(KindFrontmatter::Landing(read))
         }
         _ if kind.is_data_only() => Err(FrontmatterError::DataOnly { kind }),
@@ -659,6 +680,25 @@ fn envelope_present(
         return Err(FrontmatterError::Data(
             "a complete reply needs an envelope".to_owned(),
         ));
+    }
+    Ok(())
+}
+
+/// Refuses the first steer verdict that [`SteerVerdict::problem`] refuses or that is on the same
+/// steer as one before it; the schema cannot.
+fn steer_verdicts_usable(verdicts: &[SteerVerdict]) -> Result<(), FrontmatterError> {
+    for (index, verdict) in verdicts.iter().enumerate() {
+        let repeated = verdicts[..index]
+            .iter()
+            .any(|earlier| earlier.steer == verdict.steer);
+        let problem = verdict
+            .problem()
+            .or_else(|| repeated.then_some("is on a steer that has one already"));
+        if let Some(problem) = problem {
+            return Err(FrontmatterError::Data(format!(
+                "steer_verdicts[{index}] {problem}"
+            )));
+        }
     }
     Ok(())
 }
@@ -905,7 +945,7 @@ mod tests {
 
     use mintswarm_domain::analysis::SplitReason;
     use mintswarm_domain::artefact::ArtefactKind;
-    use mintswarm_domain::assessment::{SafetyResult, SafetyVerdict};
+    use mintswarm_domain::assessment::{SafetyResult, SafetyVerdict, SteerResult, SteerVerdict};
     use mintswarm_domain::decomposition::ChildKind;
     use mintswarm_domain::glossary::{Changes, TermKind};
     use mintswarm_domain::records::{Band, Doubt};
@@ -1657,6 +1697,45 @@ mod tests {
                     "{kind:?} {verdict}: {read:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn steer_verdicts_read_on_a_landing_document_only() {
+        let entry =
+            json!({ "steer": "https://x/1", "result": "not_followed", "evidence": "No test." });
+        let read = judged(ArtefactKind::Landing, |value| {
+            value["steer_verdicts"] = json!([entry]);
+        })
+        .expect("a steer verdict reads");
+        assert_eq!(
+            read.steer_verdicts(),
+            Some(
+                &[SteerVerdict {
+                    steer: "https://x/1".to_owned(),
+                    result: SteerResult::NotFollowed,
+                    evidence: "No test.".to_owned(),
+                }][..]
+            )
+        );
+        let absent = judged(ArtefactKind::Landing, |_| {}).expect("no list reads");
+        assert_eq!(absent.steer_verdicts(), Some(&[][..]));
+        let assessment = judged(ArtefactKind::Assessment, |_| {}).expect("an assessment");
+        assert_eq!(assessment.steer_verdicts(), None);
+        let refused = judged(ArtefactKind::Assessment, |value| {
+            value["steer_verdicts"] = json!([entry]);
+        });
+        assert!(refused.is_err(), "{refused:?}");
+    }
+
+    #[test]
+    fn steer_results_are_named_as_they_are_written() {
+        for result in [
+            SteerResult::Followed,
+            SteerResult::NotFollowed,
+            SteerResult::ForAPerson,
+        ] {
+            assert_eq!(json!(result), json!(result.name()));
         }
     }
 

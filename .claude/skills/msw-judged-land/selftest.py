@@ -39,6 +39,11 @@ It checks, with no network and no credential:
   the same three returns and the route to a person when the judge finds only `not-revertible` or
   `weakens-safeguard` unsafe; and the returns of a decomposition through `judged-decomposition.sh` and
   `save-output.sh`, with the one rerun for a missing verdict;
+- the steer verdicts of a landing: each code of `preconditions.py verdicts` and their order; a trusted
+  person's steer that is not followed, which returns a draft and a ready PR in the same count as an
+  unsafe verdict, with the `S` ids numbered through both lists; the one rerun for a missing one, an
+  unlisted URL and an untrusted person's `not_followed`; `mintswarm/landing` at `success` on a hit of
+  `steers` alone; and `landing-pre.sh`, which leaves no `landing.md` once the facts are written;
 - a changed path that git would quote or that holds U+2028, read as it is; and a plan of a job base
   without `protected_paths`, checked with the work branch's globs, where a malformed config refuses;
 - `package.py band` and `preconditions.py decomposition` on assessments whose envelope is in their
@@ -495,14 +500,30 @@ def verdict(result: str, *subjects: str) -> dict:
     return {"subjects": list(subjects), "result": result, "reason": f"The change is {result}."}
 
 
-def judged_document(kind: str, verdicts, confidence: int = 92, triggers=(), body: str = "The judgement.") -> str:
+STEERS_PAGE = "https://example.invalid/pull/5#issuecomment-"
+
+
+def steer(n: int, trusted: bool = True) -> dict:
+    """Steer `n` as the landing record lists it under `inputs.steers`."""
+    listed = {"url": f"{STEERS_PAGE}{n}", "author": "someone", "sha256": "0" * 64}
+    return {**listed, "trusted": True} if trusted else listed
+
+
+def steer_verdict(result: str, n: int) -> dict:
+    return {"steer": f"{STEERS_PAGE}{n}", "result": result, "evidence": f"Steer {n} is {result}."}
+
+
+def judged_document(kind: str, verdicts, confidence: int = 92, triggers=(), body: str = "The judgement.",
+                    steers=()) -> str:  # fmt: skip
     """An assessment or a landing document whose frontmatter, one JSON object, holds an envelope and, when
-    `verdicts` is not None, its safety verdicts."""
+    `verdicts` is not None, its safety verdicts, and the steer verdicts `steers` when there are any."""
     band = "safe" if confidence >= 95 else "likely-safe" if confidence >= 80 else "needs-review"
     envelope = {"confidence": confidence, "band": band, "reason": "r", "hard_triggers": list(triggers)}
     head = {"status": "complete", "artefact": kind, "questions": [], "reason": "", "envelope": envelope}
     if verdicts is not None:
         head["safety_verdicts"] = verdicts
+    if steers:
+        head["steer_verdicts"] = list(steers)
     return f"---\n{json.dumps(head)}\n---\n# Judgement\n\n{body}\n"
 
 
@@ -959,12 +980,16 @@ def test_landing_verdicts(tmp: Path):
     waived = write(tmp, "waived", "".join(f"{trigger}\n" for trigger in WAIVED))
 
     def case(name, refusal=None, paths=("AGENTS.md", "README.md"), verdicts=(), triggers=(), status="usable",
-             judged=None, head=HEAD, folders=None):  # fmt: skip
+             judged=None, head=HEAD, folders=None, steers=(), answers=None):  # fmt: skip
         document = write(tmp, "landing.md", judged_document("landing", list(verdicts), 90, triggers))
         layer = {"status": status, "sha256": judged or digest_of(document), "hard_triggers": list(triggers)}
         if verdicts:
             layer["safety_verdicts"] = list(verdicts)
+        if answers is not None:
+            layer["steer_verdicts"] = answers
         rec = {"subject": {"head": {"commit": head}}, "layers": {"judgement": layer}}
+        if steers:
+            rec["inputs"] = {"steers": list(steers)}
         argv = ["verdicts", "--record", write(tmp, "landing.json", rec), "--landing", document, "--head", HEAD]
         argv += ["--paths", path_list(tmp, paths), "--protected", protected]
         if folders is not None:
@@ -1009,6 +1034,41 @@ def test_landing_verdicts(tmp: Path):
          **dict(trigger, paths=(*inside, "README.md")))  # fmt: skip
     case("no folder, no exemption", "unsafe-verdict", verdicts=[covered, other], **dict(trigger, folders=""))
     case("a verdict of an unknown result", "unreadable-input", verdicts=[dict(safe, result="unknown")])
+    listed, plain = (steer(1), steer(2, trusted=False)), dict(paths=("README.md",))
+    followed = [steer_verdict("followed", 1), steer_verdict("followed", 2)]
+    unmet, outside = steer_verdict("not_followed", 1), steer_verdict("not_followed", 2)
+    stray = {result: steer_verdict(result, 3) for result in ("followed", "not_followed", "for_a_person")}
+    for name, refusal, answers, more in (
+        ("each steer followed", None, followed, {}),
+        ("a steer for a person, which the keeper refuses", None, [followed[0], steer_verdict("for_a_person", 2)], {}),
+        ("no steer verdict", "missing-verdict", None, {}),
+        ("one steer without a verdict", "missing-verdict", followed[:1], {}),
+        ("a trusted person's unmet steer", "unsafe-verdict", [unmet, followed[1]], {}),
+        ("a trusted person's unmet steer and one without a verdict", "unsafe-verdict", [unmet], {}),
+        ("an untrusted person's unmet steer", "missing-verdict", [followed[0], outside], {}),
+        ("both persons' unmet steers", "missing-verdict", [unmet, outside], {}),
+        ("an untrusted person's unmet steer and an unsafe verdict", "missing-verdict", [followed[0], outside],
+         {"paths": ("AGENTS.md",), "verdicts": [unsafe]}),
+        ("an unmet URL that is not listed", "missing-verdict", [*followed, stray["not_followed"]], {}),
+        ("an unmet URL that is not listed and an unsafe verdict", "missing-verdict",
+         [*followed, stray["not_followed"]], {"paths": ("AGENTS.md",), "verdicts": [unsafe]}),
+        ("a followed URL that is not listed", "missing-verdict", [*followed, stray["followed"]], {}),
+        ("a URL for a person that is not listed", "missing-verdict", [*followed, stray["for_a_person"]], {}),
+        ("a URL that is not listed and no steer", "missing-verdict", [stray["followed"]], {"steers": ()}),
+        ("a missing steer verdict and an unsafe verdict", "unsafe-verdict", None,
+         {"paths": ("AGENTS.md",), "verdicts": [unsafe]}),
+        ("followed steers and no safety verdict", "missing-verdict", followed, {"paths": ("AGENTS.md",)}),
+        ("followed steers and an unusable judgement", "missing-verdict", followed, {"status": "unusable"}),
+        ("an unmet steer and an unusable judgement", "missing-verdict", [unmet], {"status": "unusable"}),
+        ("an unmet steer of an experimental change", "unsafe-verdict", [unmet, followed[1]],
+         {"paths": ("lab/a.rs",), "folders": "lab\n"}),
+        ("a missing steer verdict of an experimental change", "missing-verdict", [],
+         {"paths": ("lab/a.rs",), "folders": "lab\n"}),
+        ("an unknown result", "unreadable-input", [dict(unmet, result="unknown")], {}),
+        ("steer verdicts that are no list", "unreadable-input", {"steer": "x"}, {}),
+        ("a listed steer without a URL", "unreadable-input", followed, {"steers": ({"author": "x"},)}),
+    ):  # fmt: skip
+        case(name, refusal, **{**plain, "steers": listed, "answers": answers, **more})
     for what, other in (("another document", {"judged": "0" * 64}), ("another head", {"head": BASE})):
         for name, verdicts in (("safe", [safe]), ("unsafe", [unsafe]), ("missing", [])):
             case(f"a record of {what} with a {name} verdict", "digest-mismatch", verdicts=verdicts, **other)
@@ -1837,8 +1897,9 @@ msw_stub_template() {
     printf 'title of %s' "$(basename "$template")"
 }
 # msw_stub_record DOCUMENT HEAD: the landing record of DOCUMENT at HEAD: STUB_LANDING, a clean floor and
-# the judgement band likely-safe, bound to both, with the triggers and the safety verdicts of
-# DOCUMENT's frontmatter when it is one JSON object.
+# the judgement band likely-safe, bound to both, with the triggers, the safety verdicts and the steer
+# verdicts of DOCUMENT's frontmatter when it is one JSON object. With the JSON list $MSW_STUB_STEERS it
+# lists those steers under inputs, and the floor's rule `steers` hits.
 msw_stub_record() {
     python3 -I -c 'import hashlib, json, sys
 record, data = json.loads(sys.argv[1]), open(sys.argv[2], "rb").read()
@@ -1850,9 +1911,14 @@ try:
     layer["hard_triggers"] = shown["envelope"]["hard_triggers"]
     layer["status"] = "usable"
     layer["safety_verdicts"] = shown.get("safety_verdicts") or []
+    layer["steer_verdicts"] = shown.get("steer_verdicts") or []
 except (ValueError, IndexError):
     pass
-print(json.dumps(record))' "$STUB_LANDING" "$1" "$2"
+steers = json.loads(sys.argv[4])
+if steers:
+    record["inputs"] = {"steers": steers}
+    record["layers"]["floor"]["rules"].append({"rule": "steers", "result": "hit", "reasons": ["a steer"]})
+print(json.dumps(record))' "$STUB_LANDING" "$1" "$2" "${MSW_STUB_STEERS:-[]}"
 }
 # msw_tool --head REF TOOL [--worktree DIR] ARGS...: a worker tool without --worktree or a
 # path-only tool with one fails the case; the --worktree is then dropped but for fact:
@@ -6420,7 +6486,7 @@ def test_plan_returns(tmp: Path):
         # the second return is made by plan-package.sh, the others by judged-plan.sh
         done, log = case.package(document) if n == 2 else case.judged(document)
         ok = returned(done, n) and returns_kept(case.env, "plan") == [f"plan-{k}" for k in range(1, n + 1)]
-        ok = ok and log == f"plan-decide 1\npipeline-state 1 Plan returned, unsafe verdict {n} of 3\n"
+        ok = ok and log == f"plan-decide 1\npipeline-state 1 Plan returned by the judge, {n} of 3\n"
         ok = ok and answer.read_text() == Path(document).read_text() and not case.review.exists()
         check(f"plan return {n} goes to the plan stage and to no person", ok, shown(done, log))
         before = case.files()
@@ -6569,7 +6635,7 @@ def test_plan_gate_change(tmp: Path):
     done, log = case.judged(case.assessment("Unsafe.", verdict("unsafe", GATE_FILE)))
     check("judged-plan returns a gate change judged unsafe to the plan stage",
           returned(done, 1) and returns_kept(case.env, "plan") == ["plan-1"]
-          and log == "plan-decide 1\npipeline-state 1 Plan returned, unsafe verdict 1 of 3\n", shown(done, log))  # fmt: skip
+          and log == "plan-decide 1\npipeline-state 1 Plan returned by the judge, 1 of 3\n", shown(done, log))  # fmt: skip
 
 
 def test_plan_base_without_globs(tmp: Path):
@@ -6691,8 +6757,13 @@ class LandingCase:
     def pre(self, **env: str) -> tuple:
         return self.run("msw-landing-pre/landing-pre.sh 1 x", **env)
 
-    def judge(self, body: str, *verdicts):
-        self.landing.write_text(judged_document("landing", list(verdicts), triggers=self.triggers, body=body))
+    def steer(self, *steers):
+        """The steers the landing record lists from now on, with a floor hit of `steers`."""
+        self.env["MSW_STUB_STEERS"] = json.dumps(list(steers))
+
+    def judge(self, body: str, *verdicts, steers=()):
+        text = judged_document("landing", list(verdicts), triggers=self.triggers, body=body, steers=steers)
+        self.landing.write_text(text)
 
     def post(self, **env: str) -> tuple:
         return self.run("msw-landing-post/landing-post.sh 1 x", **env)
@@ -6739,7 +6810,7 @@ def test_landing_returns(tmp: Path):
             ok = returned(done, n) and quiet(case, done, log) and case.answer.is_file()
             ok = ok and case.answer.read_text() == document
             ok = ok and returns_kept(case.env, "landing") == [f"landing-{k}" for k in range(1, n + 1)]
-            ok = ok and log.endswith(f"pipeline-state 1 Landing returned, unsafe verdict {n} of 3\n")
+            ok = ok and log.endswith(f"pipeline-state 1 Landing returned by the judge, {n} of 3\n")
             kept = case.returns / f"landing-{n}" / "return.json"
             record = json.loads(kept.read_text()) if kept.is_file() else None
             ok = ok and record == {"document": "landing.md", "sha256": digest_of(case.landing), "review_round": 2}
@@ -6878,7 +6949,7 @@ def test_decomposition_returns(tmp: Path):
         review.write_text("Round: 2\n")
         done, log = judged(f"Unsafe {n}.", unsafe)
         check(f"decomposition return {n} goes to the decompose stage and to no person",
-              returned(done, n) and log == f"pipeline-state 1 Decomposition returned, unsafe verdict {n} of 3\n"
+              returned(done, n) and log == f"pipeline-state 1 Decomposition returned by the judge, {n} of 3\n"
               and returns_kept(env, "decomposition") == [f"decomposition-{k}" for k in range(1, n + 1)]
               and answer.is_file() and not review.exists(), shown(done, log))  # fmt: skip
         done, log = judged("Safe.", safe)
@@ -6928,7 +6999,7 @@ def test_landing_return_resumed(tmp: Path):
                 shutil.rmtree(laid)
             done, log = run()
             check(f"{name} completes a landing return stopped after write {written}",
-                  returned(done, 1) and log == "pipeline-state 1 Landing returned, unsafe verdict 1 of 3\n"
+                  returned(done, 1) and log == "pipeline-state 1 Landing returned by the judge, 1 of 3\n"
                   and case.files() == want, shown(done, log))  # fmt: skip
     # An answer whose run stopped before the inputs were laid out again.
     (case.returns / "landing-1" / "address.md").write_text("x\n")
@@ -6957,6 +7028,122 @@ def test_landing_missing_verdict(tmp: Path):
     done, log = case.post()
     check("after a return and a dispute at the same head a missing verdict asks for a rerun again",
           refused(done) == "missing-verdict" and "once more" in done.stderr, shown(done, log))  # fmt: skip
+
+
+def test_steer_returns(tmp: Path):
+    """A trusted person's steer that a PR does not follow returns it, in one count with the unsafe verdicts;
+    the returned entries are numbered through both lists; and the fourth return goes to a person."""
+    unmet, met = steer_verdict("not_followed", 1), steer_verdict("followed", 2)
+    second = dict(FIXED, finding="S2")
+    for draft in (True, False):
+        what = "a draft PR" if draft else "a ready PR"
+        sub = tmp / ("draft" if draft else "ready")
+        sub.mkdir()
+        case = LandingCase(sub, draft)
+        case.steer(steer(1), steer(2, trusted=False))
+        for n, name, safety, steers in (
+            (1, "an unmet steer", SAFE_PR, (unmet, met)),
+            (2, "an unsafe verdict", UNSAFE_PR, (steer_verdict("followed", 1), met)),
+            (3, "both", UNSAFE_PR, (met, unmet)),
+        ):
+            case.pre()
+            case.judge(f"Returned {n}.", safety, steers=steers)
+            document = case.landing.read_text()
+            done, log = case.post()
+            ok = returned(done, n) and quiet(case, done, log) and case.answer.read_text() == document
+            ok = ok and "judge returned the work" in done.stderr
+            check(f"{name} on {what} makes return {n} and goes to no person",
+                  ok and log.endswith(f"pipeline-state 1 Landing returned by the judge, {n} of 3\n"),
+                  shown(done, log))  # fmt: skip
+            case.change(n + 1)
+            if name == "both":
+                for part, left in ((FIXED, "S2"), (second, "S1")):
+                    done, log = case.address(part)
+                    check(f"an answer to {part['finding']} alone leaves the return of both lists on {what} open",
+                          case.answer.exists() and f"returned entries ({left})" in done.stdout,
+                          shown(done, log) + done.stdout)  # fmt: skip
+                done, log = case.address(FIXED, second)
+            else:
+                done, log = case.address(FIXED)
+            check(f"the answers to return {n} of {what} close it",
+                  done.returncode == 0 and not case.answer.exists()
+                  and (case.returns / f"landing-{n}" / "address.md").is_file(), shown(done, log))  # fmt: skip
+        case.pre()
+        case.judge("Returned 4.", SAFE_PR, steers=(unmet, met))
+        done, log = case.post()
+        states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
+        check(f"the fourth return of {what}, for a steer, takes the route to a person",
+              done.returncode == 0 and "returned by the judge 3 times already" in done.stdout
+              and len(returns_kept(case.env, "landing")) == 3
+              and states == ([] if draft else ["action_required"]), shown(done, log) + str(states))  # fmt: skip
+
+
+def test_steer_reruns(tmp: Path):
+    """A missing steer verdict, a verdict on an unlisted URL and an untrusted person's `not_followed` ask for one
+    rerun and return nothing, not even beside an entry that would; then the PR goes to a person."""
+    followed, outside = steer_verdict("followed", 1), steer_verdict("not_followed", 2)
+    unmet, stray = steer_verdict("not_followed", 1), steer_verdict("not_followed", 3)
+    both = [followed, steer_verdict("followed", 2)]
+    for draft in (True, False):
+        what = "a draft PR" if draft else "a ready PR"
+        for k, (name, named, safety, steers) in enumerate((
+            ("a missing steer verdict", 2, SAFE_PR, [followed]),
+            ("a followed URL that is not listed", 3, SAFE_PR, [*both, steer_verdict("followed", 3)]),
+            ("an unmet URL that is not listed", 3, SAFE_PR, [*both, stray]),
+            ("an untrusted person's unmet steer", 2, SAFE_PR, [followed, outside]),
+            ("an untrusted person's unmet steer beside a trusted one's", 2, SAFE_PR, [unmet, outside]),
+            ("an untrusted person's unmet steer beside an unsafe verdict", 2, UNSAFE_PR, [followed, outside]),
+        )):  # fmt: skip
+            sub = tmp / f"{'draft' if draft else 'ready'}-{k}"
+            sub.mkdir()
+            case = LandingCase(sub, draft)
+            case.steer(steer(1), steer(2, trusted=False))
+            case.pre()
+            case.judge("First.", safety, steers=steers)
+            done, log = case.post()
+            check(f"{name} on {what} asks for a rerun and returns nothing",
+                  refused(done) == "missing-verdict" and f"{STEERS_PAGE}{named}" in done.stderr
+                  and quiet(case, done, log) and not returns_kept(case.env, "landing"), shown(done, log))  # fmt: skip
+            case.judge("Second.", safety, steers=steers)
+            done, log = case.post()
+            states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
+            check(f"{name} on {what} goes to a person after the rerun",
+                  done.returncode == 0 and "goes to a person" in done.stdout
+                  and not returns_kept(case.env, "landing")
+                  and states == ([] if draft else ["action_required"]), shown(done, log) + str(states))  # fmt: skip
+    case = LandingCase(tmp)
+    case.steer(steer(1))
+    case.pre()
+    case.judge("Nothing.")
+    done, log = case.post()
+    check("the one rerun names the path and the steer that both lack a verdict",
+          refused(done) == "missing-verdict" and " on: AGENTS.md;" in done.stderr
+          and f"{STEERS_PAGE}1;" in done.stderr, shown(done, log))  # fmt: skip
+
+
+def test_followed_steers_land(tmp: Path):
+    """A hit of `steers` alone leaves mintswarm/landing to the judged dry run, on a draft and on a ready PR; and
+    landing-pre.sh removes landing.md once it assembles the facts."""
+    for draft in (True, False):
+        what = "a draft PR" if draft else "a ready PR"
+        sub = tmp / ("draft" if draft else "ready")
+        sub.mkdir()
+        case = LandingCase(sub, draft)
+        case.steer(steer(1))
+        case.pre()
+        case.judge("Followed.", SAFE_PR, steers=[steer_verdict("followed", 1)])
+        for code, want in (("0", "success"), ("1", "action_required")):
+            done, log = case.post(MSW_STUB_LAND=code)
+            states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
+            check(f"landing-post on {what} with followed steers and a dry run that exits {code}",
+                  done.returncode == 0 and states == ([] if draft else [want]), shown(done, log) + str(states))  # fmt: skip
+            done, log = case.ready(MSW_STUB_LAND=code)
+            states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
+            check(f"pr-ready on {what} with followed steers posts {want} when the dry run exits {code}",
+                  done.returncode == 0 and states == [want], shown(done, log) + str(states))  # fmt: skip
+        done, log = case.pre(MSW_STUB_FACTS="")
+        check(f"landing-pre on {what} that stops after the facts leaves no landing.md",
+              done.returncode == 3 and not case.landing.exists(), shown(done, log))  # fmt: skip
 
 
 def test_landing_odd_names(tmp: Path):
@@ -8136,6 +8323,9 @@ def main() -> int:
             test_decomposition_returns,
             test_landing_return_resumed,
             test_landing_missing_verdict,
+            test_steer_returns,
+            test_steer_reruns,
+            test_followed_steers_land,
             test_landing_odd_names,
             test_returns_counted_apart,
             test_pr_ready_verdicts,

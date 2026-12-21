@@ -1333,6 +1333,268 @@ fn the_record_carries_a_usable_document_s_safety_verdicts() {
     }
 }
 
+// --- the steers given after the plan's approval ---------------------------------------------
+
+const ASKED: &str = "https://github.com/acme/widgets/pull/7#issuecomment-1";
+const NOTED: &str = "https://github.com/acme/widgets/issues/50#issuecomment-2";
+const ELSEWHERE: &str = "https://github.com/acme/widgets/pull/7#issuecomment-9";
+
+/// The facts' entry of the steer at `url`, with `body` when given.
+fn steer_entry(url: &str, body: Option<&str>) -> Json {
+    let mut entry = vec![
+        ("kind", s("pr-comment")),
+        ("author", s("maintainer")),
+        ("time", s("2026-01-02T00:00:00Z")),
+        ("edited_at", Json::Null),
+        ("url", s(url)),
+        ("via", s("account")),
+    ];
+    if let Some(body) = body {
+        entry.push(("body", s(body)));
+        entry.push(("trusted", Json::Bool(true)));
+    }
+    obj(entry)
+}
+
+/// The safe landing document with a verdict of each `(steer, result)`.
+fn with_steer_verdicts(document: &str, verdicts: &[(&str, &str)]) -> String {
+    let entries: String = verdicts
+        .iter()
+        .map(|(steer, result)| {
+            format!("  - {{steer: \"{steer}\", result: {result}, evidence: \"a.rs:3 does it\"}}\n")
+        })
+        .collect();
+    document.replacen(
+        "\n---\n# Landing",
+        &format!("\nsteer_verdicts:\n{entries}---\n# Landing"),
+        1,
+    )
+}
+
+/// The usable case under `mode` whose facts list `steers`, with a floor hit naming each when
+/// `hit`, and with `verdicts` in its landing document.
+fn steered(mode: &str, steers: &[Json], hit: bool, verdicts: &[(&str, &str)]) -> Case {
+    let mut case = Case::under(mode);
+    let facts = with(&facts_tree(), "steers", Json::Array(steers.to_vec()));
+    case.facts = Some(text_of(&facts).into_bytes());
+    case.verdict = Some(case.clean_verdict(mode));
+    if hit {
+        let reasons: Vec<String> = steers.iter().map(|_| "it is a steer".to_owned()).collect();
+        let reasons: Vec<&str> = reasons.iter().map(String::as_str).collect();
+        case.hit("steers", &reasons);
+    }
+    if mode != "dangerously-auto" && !verdicts.is_empty() {
+        let document = landing_doc(96, "safe", &[], "the change does what it says");
+        case.landing(with_steer_verdicts(&document, verdicts));
+    }
+    case
+}
+
+fn two_steers() -> Vec<Json> {
+    vec![
+        steer_entry(ASKED, Some("Rename it.")),
+        steer_entry(NOTED, Some("")),
+    ]
+}
+
+#[test]
+fn followed_steers_alone_are_no_reason_for_a_person() {
+    let case = steered(
+        "judged",
+        &two_steers(),
+        true,
+        &[(ASKED, "followed"), (NOTED, "followed")],
+    );
+    let decided = case.run().expect("usable input");
+    let record = decided.record();
+    assert_eq!(record.would_be, Decision::Auto);
+    assert_eq!(record.effective, Decision::Auto);
+    // the floor's own result stands as it was read
+    assert_eq!(record.layers.floor.verdict, Some(Verdict::Hit));
+    let steers = &record.inputs.steers;
+    assert_eq!(steers.len(), 2);
+    assert_eq!(steers[0].url, ASKED);
+    assert_eq!(steers[0].sha256, digest(b"Rename it."));
+    assert_eq!(steers[1].sha256, digest(b""));
+    assert!(steers.iter().all(|steer| steer.trusted));
+    assert!(record.reasons.contains(&format!(
+        "steer verdict: followed on {ASKED}: a.rs:3 does it"
+    )));
+    assert!(
+        !record
+            .reasons
+            .iter()
+            .any(|reason| reason.starts_with("steers: "))
+    );
+    assert!(decided.comment().contains(&format!(
+        "- **Steer verdict `followed`:** {}: {}",
+        span(ASKED),
+        span("a.rs:3 does it")
+    )));
+    assert!(!decided.comment().contains("Steer not settled"));
+    let back: LandingDecisionRecord =
+        serde_json::from_str(decided.text()).expect("the text is the record");
+    assert_eq!(&back, record);
+}
+
+#[test]
+fn every_steer_that_is_not_settled_needs_a_person() {
+    let one = || vec![steer_entry(ASKED, Some("Rename it."))];
+    type Row<'a> = (&'a str, Vec<Json>, bool, Vec<(&'a str, &'a str)>, &'a str);
+    let mut cases: Vec<Row<'_>> = Vec::new();
+    for hit in [true, false] {
+        cases.extend([
+            (
+                "not followed",
+                one(),
+                hit,
+                vec![(ASKED, "not_followed")],
+                "not_followed",
+            ),
+            (
+                "for a person",
+                one(),
+                hit,
+                vec![(ASKED, "for_a_person")],
+                "for_a_person",
+            ),
+            ("no verdict", one(), hit, vec![], "has no followed verdict"),
+            (
+                "one of two without a verdict",
+                two_steers(),
+                hit,
+                vec![(ASKED, "followed")],
+                "has no followed verdict",
+            ),
+        ]);
+        for result in ["followed", "not_followed", "for_a_person"] {
+            cases.push((
+                "a verdict on another URL",
+                one(),
+                hit,
+                vec![(ASKED, "followed"), (ELSEWHERE, result)],
+                "none of the recorded steers",
+            ));
+        }
+    }
+    // without a recorded steer at all
+    for result in ["followed", "not_followed", "for_a_person"] {
+        cases.push((
+            "a verdict and no steer",
+            Vec::new(),
+            false,
+            vec![(ELSEWHERE, result)],
+            "none of the recorded steers",
+        ));
+    }
+    for (name, steers, hit, verdicts, reason) in cases {
+        let case = steered("judged", &steers, hit, &verdicts);
+        let decided = case.run().expect("usable input");
+        let record = decided.record();
+        assert_eq!(record.would_be, Decision::Human, "{name}, hit {hit}");
+        assert!(
+            record
+                .reasons
+                .iter()
+                .any(|line| line.starts_with("steers: ") && line.contains(reason)),
+            "{name}, hit {hit}: {:?}",
+            record.reasons
+        );
+        assert!(
+            decided.comment().contains("- **Steer not settled:** "),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_steer_without_its_text_in_the_facts_is_not_recorded() {
+    let cases = [
+        vec![steer_entry(ASKED, None)],
+        vec![
+            steer_entry(ASKED, Some("Rename it.")),
+            steer_entry(NOTED, None),
+        ],
+    ];
+    for steers in cases {
+        let case = steered("judged", &steers, true, &[]);
+        let decided = case.run().expect("usable input");
+        assert!(decided.record().inputs.steers.is_empty());
+        assert!(!decided.text().contains("\"steers\": ["));
+        assert_eq!(decided.record().would_be, Decision::Human);
+        assert!(!decided.comment().contains("Steer not settled"));
+
+        let verdicts = [(ASKED, "followed"), (NOTED, "followed")];
+        let case = steered("judged", &steers, true, &verdicts[..steers.len()]);
+        assert_eq!(case.record().would_be, Decision::Human);
+    }
+}
+
+#[test]
+fn facts_that_are_not_the_floors_give_no_steer() {
+    let mut case = steered("judged", &two_steers(), true, &[]);
+    case.verdict_set("facts", obj(vec![("sha256", s("another"))]));
+    let record = case.record();
+    assert_eq!(record.layers.floor.status, LayerStatus::Unusable);
+    assert!(record.inputs.steers.is_empty());
+    assert_eq!(record.would_be, Decision::Human);
+}
+
+#[test]
+fn an_unusable_judgement_settles_no_steer_and_keeps_its_verdicts() {
+    let document = landing_doc(96, "blocked", &[], "the change does what it says");
+    for (result, reason) in [
+        ("followed", "has no followed verdict of a usable judgement"),
+        ("not_followed", "is not_followed"),
+    ] {
+        let mut case = steered("judged", &[steer_entry(ASKED, Some("Do."))], true, &[]);
+        case.landing(with_steer_verdicts(&document, &[(ASKED, result)]));
+        let record = case.record();
+        assert_eq!(record.layers.judgement.status, LayerStatus::Unusable);
+        assert_eq!(record.layers.judgement.steer_verdicts.len(), 1);
+        assert_eq!(record.would_be, Decision::Human);
+        assert!(
+            record.reasons.iter().any(|line| line.contains(reason)),
+            "{:?}",
+            record.reasons
+        );
+    }
+}
+
+#[test]
+fn followed_steers_clear_no_other_hit_and_no_low_confidence() {
+    let mut case = steered(
+        "judged",
+        &[steer_entry(ASKED, Some("Do."))],
+        true,
+        &[(ASKED, "followed")],
+    );
+    let rules = RULES
+        .iter()
+        .map(|name| match *name {
+            "steers" => rule(name, &["it is a steer"]),
+            "checks" => rule(name, &["a check failed"]),
+            _ => rule(name, &[]),
+        })
+        .collect();
+    case.verdict_set("rules", Json::Array(rules));
+    assert_eq!(case.record().would_be, Decision::Human);
+
+    let mut case = steered("judged", &[steer_entry(ASKED, Some("Do."))], true, &[]);
+    let low = landing_doc(90, "likely-safe", &[], "a doubt");
+    case.landing(with_steer_verdicts(&low, &[(ASKED, "followed")]));
+    assert_eq!(case.record().would_be, Decision::Human);
+}
+
+#[test]
+fn without_a_landing_stage_a_steer_needs_a_person() {
+    let case = steered("dangerously-auto", &two_steers(), true, &[]);
+    let record = case.record();
+    assert_eq!(record.layers.judgement.status, LayerStatus::NotRun);
+    assert_eq!(record.would_be, Decision::Human);
+    assert_eq!(record.effective, Decision::Human);
+}
+
 // --- the comment ---------------------------------------------------------------------------
 
 #[test]

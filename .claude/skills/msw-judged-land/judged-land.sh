@@ -3,16 +3,19 @@
 #   (approval.landing and pipeline.landing), through `mintswarm-server tool land --judged N`, N the
 #   landing decision record's artefact number from the binding line landing-post.sh keeps in
 #   outputs/landing-record.binding. The keeper's judged approval checks the record and the PR
-#   (a usable, clean floor, confidence at the threshold, no unwaived hard trigger,
-#   the record bound to the PR head, green checks, and a safe verdict of the landing judge on each
-#   changed path of the protected list and on each waived hard trigger) before any write. For a PR
+#   (a usable floor with no hit but one of `steers` that the judge's steer verdicts settle,
+#   confidence at the threshold, no unwaived hard trigger, the record bound to the PR head, green
+#   checks, a safe verdict of the landing judge on each changed path of the protected list and on
+#   each waived hard trigger, a `followed` verdict on each steer of the record and no other steer
+#   verdict, and the live steers of the PR and the issue as the judge read them, with no reject and
+#   no open request for changes) before any write. For a PR
 #   wholly in the folders of pipeline.experimental_folders it ignores the judgement, but for the
-#   verdicts on protected paths, and every floor rule but checks, review, steers and
-#   review-requests. Only then does it resolve the answered bot threads, post the keeper's APPROVE review
-#   and approval steer and land the PR. msw_land passes the job's address and review artefact
-#   numbers and, once merged, records pr_merged and the item root. Then finish.sh, and last the
-#   keeper's review, from the subcommand's `approved:` lines, as the landing's decision_taken by
-#   a delegated actor.
+#   safety verdicts on protected paths and every steer verdict, and every floor rule but checks,
+#   review, steers and review-requests. Only then does it resolve the answered bot threads, post the
+#   keeper's APPROVE review and approval steer and land the PR. msw_land passes the job's address
+#   and review artefact numbers and, once merged, records pr_merged and the item root. Then
+#   finish.sh, and last the keeper's review, from the subcommand's `approved:` lines, as the
+#   landing's decision_taken by a delegated actor.
 # Refuses factory-branch first; no-job-dir; no-landing-record, offline before any tracker call, when
 #   outputs/landing-record.binding is missing or holds no artefact number; pr-not-found;
 #   fact-not-recorded after finish.sh when a fact was not recorded. When tool land does not land

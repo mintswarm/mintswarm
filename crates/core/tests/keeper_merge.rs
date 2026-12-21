@@ -1160,7 +1160,10 @@ const POSTED_SUMMARIES: [(Reason, &str); 51] = [
         Reason::SteerOnGlossaryPr,
         "a steer is on the glossary pull request",
     ),
-    (Reason::SteerOnJudgedPr, "a steer is on the pull request"),
+    (
+        Reason::SteerOnJudgedPr,
+        "a steer on the pull request or its issue is not settled",
+    ),
     (
         Reason::RecordTool,
         "the landing decision record does not read as one",

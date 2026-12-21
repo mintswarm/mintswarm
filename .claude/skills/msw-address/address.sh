@@ -15,8 +15,8 @@
 #   commit that round reviewed, titled with the new commit, the address frontmatter as its text and
 #   the round's address artefact as its details URL. Any other round prints `no address check:
 #   <reason>`. address-due is removed once tool address succeeds.
-#   While a return of the landing is open (msw_answer_return), a document that answers every unsafe
-#   entry by its S id is kept as that return's answer, and inputs/return-landing.md goes; after any
+#   While a return of the landing is open (msw_answer_return), a document that answers every returned
+#   entry, an unsafe safety verdict or a `not_followed` steer verdict, by its S id is kept as that return's answer, and inputs/return-landing.md goes; after any
 #   other round the script says that the return is still open.
 #   With --human-review=URL, the URL of the human review the round answers, the script also posts the
 #   answer on the PR as the bee: the template pull-request/answer.md under

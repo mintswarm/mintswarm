@@ -16,7 +16,9 @@ Steps 2 and 3 of the landing sequence in the docstring of `.mintswarm/dogfood/la
 
 **Keeper check:** once the plan approval is found, `mintswarm/landing` is set to `in_progress` on the candidate head, titled `Landing: assessing`, also on a run that then waits with exit 3. A post that fails prints `check not posted: …` and the skill goes on.
 
-**Open return:** while the implement stage has not answered the landing judge's unsafe verdict, it refuses `unsafe-verdict` with the return's number, before it posts the check, removes `landing.md` or runs the floor (`.mintswarm/dogfood/github/README.md`, "Returned verdicts").
+**Open return:** while the implement stage has not answered a landing return, made for an unsafe safety verdict or a steer verdict of `not_followed`, it refuses `unsafe-verdict` with the return's number, before it posts the check, removes `landing.md` or runs the floor (`.mintswarm/dogfood/github/README.md`, "Returned verdicts").
+
+**Steers:** the facts hold the text of each steer given or edited after the plan's approval, for the judge's steer verdicts. Right before it assembles them, the skill removes `outputs/landing.md`, so a run that stops or waits after that leaves no document whose judge read other text.
 
 **Experimental exemption:** right before the landing floor it holds the diff to the approved plan. When every path of that plan lies in a folder of `pipeline.experimental_folders`, read at the base the plan's approval read (`subject.base.commit` of `outputs/decision.json`, else the diff's base), and a path of the diff does not, it refuses `plan-exemption-lost`: revise the plan to name the outside files, then take it through its review rounds, its floor and the ordinary approval, and run this skill again.
 

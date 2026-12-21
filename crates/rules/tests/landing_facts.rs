@@ -12,10 +12,12 @@ use mintswarm_domain::records::{
     Band, BaseRef, Check, CheckSource, FactsRecord, GateVerdict, Json, ReviewVerdict, RuleResult,
     Steer, SteerKind, SteerVia, Verdict,
 };
+use mintswarm_domain::tracker::Login;
 use mintswarm_rules::binding::digest;
 use mintswarm_rules::json;
 use mintswarm_rules::landing_facts::{
-    Args, Entry, Inputs, KeptRounds, Refusal, Responses, RoundEntry, assemble, facts_text, summary,
+    Args, Entry, Inputs, KeptRounds, PERMISSIONS, Refusal, Responses, RoundEntry, assemble,
+    facts_text, summary,
 };
 use mintswarm_rules::landing_floor::{self, Bundle, Item};
 use serde_json::{Value, json};
@@ -350,6 +352,7 @@ struct Case {
     keeper: Option<&'static str>,
     keeper_apps: Vec<String>,
     required_checks: Vec<String>,
+    trusted_authors: Vec<Login>,
 }
 
 impl Case {
@@ -365,6 +368,7 @@ impl Case {
             keeper: Some(KEEPER),
             keeper_apps: vec![KEEPER_APP.to_owned()],
             required_checks: vec![REQUIRED.to_owned()],
+            trusted_authors: Vec::new(),
         }
     }
 
@@ -381,6 +385,7 @@ impl Case {
             keeper: self.keeper,
             keeper_apps: &self.keeper_apps,
             required_checks: &self.required_checks,
+            trusted_authors: &self.trusted_authors,
         })
     }
 
@@ -421,7 +426,29 @@ fn steer(
         edited_at: edited_at.map(|t| format!("2026-11-22T{t}Z")),
         url,
         via,
+        body: None,
+        trusted: false,
+        path: None,
+        line: None,
+        diff_hunk: None,
+        state: None,
     }
+}
+
+/// `steers` without their text, trust and place, which the tests on those check.
+fn bare(steers: Vec<Steer>) -> Vec<Steer> {
+    steers
+        .into_iter()
+        .map(|s| Steer {
+            body: None,
+            trusted: false,
+            path: None,
+            line: None,
+            diff_hunk: None,
+            state: None,
+            ..s
+        })
+        .collect()
 }
 
 /// `facts-selftest.py`'s `EXPECTED_STEERS`.
@@ -986,7 +1013,7 @@ fn a_gates_round_without_a_report_was_not_kept() {
 
 #[test]
 fn steers_are_people_and_the_marked_keeper_and_not_the_bee_or_other_bots() {
-    assert_eq!(Case::new().facts().steers, expected_steers());
+    assert_eq!(bare(Case::new().facts().steers), expected_steers());
 }
 
 #[test]
@@ -998,7 +1025,7 @@ fn the_approval_excluded_by_id() {
     )
     .unwrap();
     let facts = case.facts();
-    assert_eq!(facts.steers, expected_steers());
+    assert_eq!(bare(facts.steers), expected_steers());
     assert_eq!(facts.approval.approval_ref.as_deref(), Some("9001"));
 }
 
@@ -1017,7 +1044,7 @@ fn without_url_or_id_the_approval_comment_after_the_time_is_a_steer() {
         None,
     ));
     want.sort_by(|a, b| (&a.time, &a.url).cmp(&(&b.time, &b.url)));
-    assert_eq!(facts.steers, want);
+    assert_eq!(bare(facts.steers), want);
     assert_eq!(facts.approval.approval_ref, None);
 }
 
@@ -1054,6 +1081,179 @@ fn another_keeper_makes_no_marked_steer() {
     case.keeper = Some("other-keeper[bot]");
     let facts = case.facts();
     assert!(facts.steers.iter().all(|s| s.via == SteerVia::Account));
+}
+
+/// The entry of `page` whose `html_url` ends in `#<anchor>`.
+fn item<'a>(page: &'a mut Value, anchor: &str) -> &'a mut Value {
+    let end = format!("#{anchor}");
+    page.as_array_mut()
+        .expect("a listing")
+        .iter_mut()
+        .find(|item| {
+            item["html_url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with(&end))
+        })
+        .expect("the item is saved")
+}
+
+/// The facts' steer whose URL ends in `#<anchor>`.
+fn steer_at(facts: &FactsRecord, anchor: &str) -> Steer {
+    let end = format!("#{anchor}");
+    facts
+        .steers
+        .iter()
+        .find(|steer| steer.url.ends_with(&end))
+        .expect("the steer is in the facts")
+        .clone()
+}
+
+#[test]
+fn each_kind_of_steer_carries_its_text_and_its_place() {
+    let mut case = Case::new();
+    let edits: [(&str, &str, Value); 5] = [
+        (
+            "pr-comments.1.json",
+            "issuecomment-2001",
+            json!({"body": "Rename it.\r\n\n> quoted"}),
+        ),
+        (
+            "reviews.1.json",
+            "pullrequestreview-3001",
+            json!({"body": null, "state": "CHANGES_REQUESTED"}),
+        ),
+        (
+            "review-comments.1.json",
+            "discussion_r4001",
+            json!({"body": "Not here.", "path": "a/b.rs", "line": 12, "original_line": 9,
+                   "diff_hunk": "@@ -1 +1 @@\n-a\n+b"}),
+        ),
+        (
+            "review-comments.1.json",
+            "discussion_r4002",
+            json!({"path": "a/c.rs", "line": null, "original_line": 7}),
+        ),
+        (
+            "issue-comments.1.json",
+            "issuecomment-1101",
+            json!({"path": "no.rs", "line": 3, "state": "open", "diff_hunk": "@@"}),
+        ),
+    ];
+    for (name, anchor, fields) in edits {
+        let Some(Entry::Bytes(bytes)) = case.responses.entries.get(name) else {
+            panic!("{name} is saved");
+        };
+        let mut page: Value = serde_json::from_slice(bytes).unwrap();
+        let entry = item(&mut page, anchor);
+        for (key, value) in fields.as_object().unwrap() {
+            entry[key] = value.clone();
+        }
+        let bytes = serde_json::to_vec(&page).unwrap();
+        case.responses
+            .entries
+            .insert(name.to_owned(), Entry::Bytes(bytes));
+    }
+    let facts = case.facts();
+    let comment = steer_at(&facts, "issuecomment-2001");
+    assert_eq!(comment.body.as_deref(), Some("Rename it.\r\n\n> quoted"));
+    let review = steer_at(&facts, "pullrequestreview-3001");
+    assert_eq!(
+        (review.body.as_deref(), review.state.as_deref()),
+        (Some(""), Some("CHANGES_REQUESTED"))
+    );
+    let inline = steer_at(&facts, "discussion_r4001");
+    assert_eq!(
+        (
+            inline.body.as_deref(),
+            inline.path.as_deref(),
+            inline.line,
+            inline.diff_hunk.as_deref()
+        ),
+        (
+            Some("Not here."),
+            Some("a/b.rs"),
+            Some(12),
+            Some("@@ -1 +1 @@\n-a\n+b")
+        )
+    );
+    assert_eq!(steer_at(&facts, "discussion_r4002").line, Some(7));
+    let marked = steer_at(&facts, "issuecomment-1101");
+    assert!(marked.body.is_some_and(|body| body.contains("steer -->")));
+    assert_eq!(
+        (marked.path, marked.line, marked.diff_hunk, marked.state),
+        (None, None, None, None),
+        "a comment has no place"
+    );
+    let text = facts_text(&facts).unwrap();
+    assert_eq!(serde_json::from_str::<FactsRecord>(&text).unwrap(), facts);
+}
+
+#[test]
+fn a_steer_is_trusted_by_its_marker_its_author_or_write_access() {
+    let name = "pr-comments.1.json";
+    let trusted = |roles: Option<Value>, authors: &[&str]| {
+        // the association GitHub gives decides nothing
+        let mut page = page(name);
+        item(&mut page, "issuecomment-2001")["author_association"] = json!("MEMBER");
+        let mut case = Case::new();
+        case.responses = with_page(name, &page);
+        if let Some(roles) = roles {
+            let bytes = roles.to_string().into_bytes();
+            let entries = &mut case.responses.entries;
+            entries.insert(PERMISSIONS.to_owned(), Entry::Bytes(bytes));
+        }
+        case.trusted_authors = authors.iter().map(|a| Login((*a).to_owned())).collect();
+        let facts = case.facts();
+        let marked = steer_at(&facts, "issuecomment-1101");
+        assert!(marked.trusted, "the keeper's marked comment");
+        steer_at(&facts, "issuecomment-2001").trusted
+    };
+    for role in ["admin", "maintain", "write"] {
+        assert!(trusted(Some(json!({"alice": role})), &[]), "{role}");
+    }
+    for roles in [
+        Some(json!({"alice": "triage"})),
+        Some(json!({"alice": "read"})),
+        Some(json!({"alice": "no_access"})),
+        // not read, and nobody's read
+        Some(json!({"bob": "admin"})),
+        None,
+    ] {
+        assert!(!trusted(roles.clone(), &["bob"]), "{roles:?}");
+        assert!(trusted(roles.clone(), &["bob", "ALICE"]), "{roles:?}");
+    }
+}
+
+#[test]
+fn saved_roles_that_do_not_read_are_refused() {
+    for bytes in [&b"{"[..], b"[]", br#"{"alice": "owner"}"#] {
+        let mut case = Case::new();
+        let entries = &mut case.responses.entries;
+        entries.insert(PERMISSIONS.to_owned(), Entry::Bytes(bytes.to_vec()));
+        case.refused(PERMISSIONS);
+    }
+}
+
+#[test]
+fn a_steer_whose_body_is_no_text_is_refused() {
+    let mut items = page("review-comments.1.json");
+    items[0]["body"] = json!(4);
+    let mut case = Case::new();
+    case.responses = with_page("review-comments.1.json", &items);
+    case.refused("an item body is not a string");
+}
+
+#[test]
+fn an_untrusted_steer_writes_no_empty_key() {
+    let text = facts_text(&Case::new().facts()).unwrap();
+    for key in [
+        "trusted\": false",
+        "path\": null",
+        "line\": null",
+        "state\": null",
+    ] {
+        assert!(!text.contains(key), "{key}");
+    }
 }
 
 #[test]

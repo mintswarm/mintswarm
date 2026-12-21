@@ -32,7 +32,10 @@
 //! the other tools; the setup file and the config file are both read at `--base`, never from the
 //! worktree, and the config file is loaded by [`load_repo_config`], as the merge guard loads it.
 //! Its `apps` and `required_checks` go to [`assemble`], which leaves out the check runs of those
-//! Apps whose names the list does not hold. A setup file that is missing or unusable at the base,
+//! Apps whose names the list does not hold. The same config's `tracker.ingest.trusted.authors` are
+//! the logins whose steers [`assemble`] marks as trusted beside those of the people whose saved
+//! role can write to the repository. A
+//! setup file that is missing or unusable at the base,
 //! no config file at the base, or one that does not load, is refused.
 //!
 //! The keeper's config is read only when [`assemble`] meets a counted bot item with the steer
@@ -51,7 +54,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mintswarm_config::{Action, ActionTrust, load_repo_config};
+use mintswarm_config::{Action, RepoConfig, load_repo_config};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_github::AppConfig;
@@ -140,7 +143,8 @@ fn facts(argv: &[OsString], cwd: &Path, env: Lookup<'_>) -> Result<String, Unusa
     let responses = read_responses(cwd, &args.responses)?;
     let rounds_dir = check_rounds_location(Path::new(&args.rounds), cwd, &checkout)?;
     let rounds = read_rounds(&rounds_dir, &args.rounds)?;
-    let merge = merge_row(&checkout, &base)?;
+    let config = base_config(&checkout, &base)?;
+    let merge = config.actions().get(Action::Merge);
     let mut inputs = Inputs {
         args: &args,
         head: &head,
@@ -153,6 +157,7 @@ fn facts(argv: &[OsString], cwd: &Path, env: Lookup<'_>) -> Result<String, Unusa
         keeper: None,
         keeper_apps: &merge.apps,
         required_checks: &merge.required_checks,
+        trusted_authors: &config.trust().authors,
     };
     let record = match assemble(&inputs) {
         Ok(record) => record,
@@ -214,10 +219,9 @@ fn resolve(checkout: &Checkout, reference: &str, name: &str) -> Result<String, U
     Ok(commit)
 }
 
-/// The `tracker.actions.merge` row of the definitions location's config file, at the path the
-/// setup file at the commit `base` names and with its bytes at `base`, loaded by
-/// [`load_repo_config`].
-fn merge_row(checkout: &Checkout, base: &str) -> Result<ActionTrust, Unusable> {
+/// The definitions location's config file, at the path the setup file at the commit `base` names
+/// and with its bytes at `base`, loaded by [`load_repo_config`].
+fn base_config(checkout: &Checkout, base: &str) -> Result<RepoConfig, Unusable> {
     let base = RevId(base.to_owned());
     let at = "the base";
     let record =
@@ -230,9 +234,7 @@ fn merge_row(checkout: &Checkout, base: &str) -> Result<ActionTrust, Unusable> {
         .ok_or_else(|| Unusable::new(format!("no {path} at the base")))?;
     let text = String::from_utf8(bytes)
         .map_err(|_| Unusable::new(format!("{path} at the base: not UTF-8 text")))?;
-    let config = load_repo_config(&text)
-        .map_err(|error| Unusable::new(format!("{path} at the base: {error}")))?;
-    Ok(config.actions().get(Action::Merge).clone())
+    load_repo_config(&text).map_err(|error| Unusable::new(format!("{path} at the base: {error}")))
 }
 
 /// The bytes of the file at `path` under `cwd`, when given, read without following a symbolic

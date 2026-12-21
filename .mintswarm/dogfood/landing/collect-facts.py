@@ -145,7 +145,11 @@ ensure_ascii off):
                  the frontmatter, must be `# Review round <n>:`; a kept
                  address.md must read the same way as an address document
   steers         sorted by time, kind and url, {kind, author, time,
-                 edited_at, url, via}; see below
+                 edited_at, url, via}; see below. The runner's `tool
+                 landing-facts`, which the landing sequence runs, adds
+                 body, trusted when it is true, path, line and diff_hunk
+                 for a review-comment and state for a review ("The landing
+                 sequence" in README.md); this script writes none of them
   review_requests
                  the logins in the saved pull's `requested_reviewers`
                  that also have an APPROVED or CHANGES_REQUESTED review

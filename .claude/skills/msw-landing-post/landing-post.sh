@@ -5,8 +5,8 @@
 #   the publish helper, the PR comment as the bee and the PR's verdict band (Session procedure,
 #   step 16). The decision record's binding line is kept in outputs/landing-record.binding, which
 #   judged-land reads, and the landing artefact's in outputs/landing-artefact.binding, which
-#   pr-ready reads. When the floor layer of landing.json is not usable or has a hit
-#   (msw_floor_hits), it sets the keeper check
+#   pr-ready reads. When the floor layer of landing.json is not usable or has a hit other than
+#   `steers` (msw_floor_hits), it sets the keeper check
 #   mintswarm/landing to failure on the landing head, with landing.json as the text and the
 #   landing artefact as the details URL. Otherwise, on a PR that is no longer a draft (a repeat
 #   landing pass, after the PR went ready), it posts the verdict with msw_landing_verdict: success
@@ -14,9 +14,10 @@
 #   check stays in_progress for pr-ready, as the dry run refuses drafts. A failed post is reported
 #   and the script goes on. Run after msw-landing-pre and the landing stage.
 #   After the artefacts and the comment, and before the floor, the verdict check and the band,
-#   msw_landing_verdicts returns an unsafe PR to the implement stage (unsafe-verdict), at most three
-#   times, and asks for one rerun of the landing stage for a missing verdict (missing-verdict),
-#   leaving mintswarm/landing in progress; past either limit the PR goes on to a person.
+#   msw_landing_verdicts returns a PR with an unsafe safety verdict, or with a trusted person's
+#   steer that it does not follow, to the implement stage (unsafe-verdict), at most three
+#   times, and asks for one rerun of the landing stage for a missing safety or steer verdict
+#   (missing-verdict), leaving mintswarm/landing in progress; past either limit the PR goes on to a person.
 # Refuses no-job-dir; unsafe-verdict while a return of the landing is open, before the decision
 #   runs or anything is published; pr-not-found; unsafe-verdict and missing-verdict as above.
 set -euo pipefail
