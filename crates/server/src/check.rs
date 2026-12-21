@@ -79,13 +79,14 @@ pub const ACTION_KIND_HEADER: &str = "| `ActionKind` value |";
 
 /// The enums, messages and package the authentication doc names in backticks, besides the
 /// service's methods.
-pub const CONTRACT_NAMES: [&str; 8] = [
+pub const CONTRACT_NAMES: [&str; 9] = [
     "ActionKind",
     "AvailabilityState",
     "AvailabilityReason",
     "ClientKind",
     "LinkState",
     "ActionAvailability",
+    "ActionRefusal",
     "Secret",
     "mintswarm.common.v1",
 ];

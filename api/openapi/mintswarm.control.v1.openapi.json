@@ -97,6 +97,63 @@
         },
         "type": "object"
       },
+      "ActionAvailability": {
+        "properties": {
+          "action": {
+            "enum": [
+              "ACTION_KIND_UNSPECIFIED",
+              "ACTION_KIND_COMMENT",
+              "ACTION_KIND_EDIT_COMMENT",
+              "ACTION_KIND_REACT",
+              "ACTION_KIND_UPDATE_ARTEFACT",
+              "ACTION_KIND_ADD_LABEL",
+              "ACTION_KIND_REMOVE_LABEL",
+              "ACTION_KIND_SET_FIELD",
+              "ACTION_KIND_REVIEW",
+              "ACTION_KIND_APPROVE_DESIGN",
+              "ACTION_KIND_APPROVE_PLAN",
+              "ACTION_KIND_APPROVE_DECOMPOSITION",
+              "ACTION_KIND_SETTINGS_WRITE",
+              "ACTION_KIND_BRANCH_PROTECTION",
+              "ACTION_KIND_RULESETS",
+              "ACTION_KIND_REPOSITORY_SETTINGS",
+              "ACTION_KIND_ISSUE_TYPES",
+              "ACTION_KIND_ISSUE_FIELDS",
+              "ACTION_KIND_MERGE"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "enum": [
+              "AVAILABILITY_REASON_UNSPECIFIED",
+              "AVAILABILITY_REASON_NO_LINK",
+              "AVAILABILITY_REASON_LINK_BROKEN",
+              "AVAILABILITY_REASON_INSUFFICIENT_ROLE",
+              "AVAILABILITY_REASON_NOT_TRUSTED",
+              "AVAILABILITY_REASON_APP_PERMISSION_MISSING",
+              "AVAILABILITY_REASON_ENDPOINT_REFUSES_USER_TOKEN",
+              "AVAILABILITY_REASON_NON_INTERACTIVE_SESSION",
+              "AVAILABILITY_REASON_ACTING_DISABLED",
+              "AVAILABILITY_REASON_GITHUB_REFUSED"
+            ],
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "AVAILABILITY_STATE_UNSPECIFIED",
+              "AVAILABILITY_STATE_ACT",
+              "AVAILABILITY_STATE_CONFIRM",
+              "AVAILABILITY_STATE_OPEN_ON_GITHUB",
+              "AVAILABILITY_STATE_HIDDEN"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "Budget": {
         "properties": {
           "accounts": {
@@ -417,6 +474,12 @@
           "assignees": {
             "items": {
               "$ref": "#/components/schemas/Person"
+            },
+            "type": "array"
+          },
+          "availability": {
+            "items": {
+              "$ref": "#/components/schemas/ActionAvailability"
             },
             "type": "array"
           },
@@ -946,6 +1009,12 @@
           "approvedBy": {
             "items": {
               "type": "string"
+            },
+            "type": "array"
+          },
+          "availability": {
+            "items": {
+              "$ref": "#/components/schemas/ActionAvailability"
             },
             "type": "array"
           },

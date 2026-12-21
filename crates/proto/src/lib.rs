@@ -134,7 +134,8 @@ mod mintswarm {
     pub mod auth {
         /// Version 1 of the authentication contract (design #634, §13): the
         /// availability types, `ActionAvailability` with `ActionKind`,
-        /// `AvailabilityState` and `AvailabilityReason` (`availability.proto`);
+        /// `AvailabilityState` and `AvailabilityReason`, and `ActionRefusal`,
+        /// the detail of a refused write (`availability.proto`);
         /// and `AuthService`, its messages, `ClientKind` and `LinkState`
         /// (`auth.proto`), with the generated tonic client and server. Its
         /// secrets are `common::v1::Secret`.
@@ -161,8 +162,9 @@ mod mintswarm {
         /// and responses (`intake.proto`); each with the generated tonic
         /// client and server. Its titles, the text of a ticket draft and a
         /// review log's findings are `watch::v1::UntrustedText`, its job
-        /// enums those of `job::v1`, and a review log's verdicts, severities
-        /// and answers the artefact enums of `runner::v1`.
+        /// enums those of `job::v1`, a review log's verdicts, severities
+        /// and answers the artefact enums of `runner::v1`, and the
+        /// `availability` of `Item` and `Pull` is `auth::v1::ActionAvailability`.
         ///
         /// Like every client in this crate, the client has no `connect(dst)`
         /// constructor: build one with `ObserveServiceClient::new(channel)`,

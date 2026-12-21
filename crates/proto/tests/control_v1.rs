@@ -374,6 +374,91 @@ fn item_has_issue_type() {
     assert!(!field.is_list());
 }
 
+/// The items a person can act on, `Item` and `Pull`, carry the availability
+/// of each action on them (design #634, §13) as a repeated
+/// `mintswarm.auth.v1.ActionAvailability`.
+#[test]
+fn the_actionable_items_carry_availability() {
+    for (name, number) in [("Item", 28), ("Pull", 24)] {
+        let field = message(name)
+            .get_field_by_name("availability")
+            .unwrap_or_else(|| panic!("{name} has availability"));
+        assert_eq!(field.number(), number, "{name}.availability");
+        assert!(field.is_list(), "{name}.availability is repeated");
+        match field.kind() {
+            Kind::Message(kind) => assert_eq!(
+                kind.full_name(),
+                "mintswarm.auth.v1.ActionAvailability",
+                "{name}.availability"
+            ),
+            other => panic!("{name}.availability is {other:?}"),
+        }
+    }
+}
+
+/// Availability is returned only in Control API responses (design #634,
+/// §13): no `mintswarm.watch.v1` message holds an `auth.v1` type, and no
+/// `watch.v1` file imports `availability.proto`.
+#[test]
+fn watch_v1_carries_no_availability() {
+    let pool = pool();
+    let watch: Vec<_> = pool
+        .files()
+        .filter(|file| file.package_name() == "mintswarm.watch.v1")
+        .collect();
+    assert!(!watch.is_empty(), "the pool holds mintswarm.watch.v1");
+    for file in &watch {
+        assert!(
+            !file
+                .dependencies()
+                .any(|dependency| dependency.name() == "mintswarm/auth/v1/availability.proto"),
+            "{} imports availability.proto",
+            file.name()
+        );
+    }
+    for message in pool
+        .all_messages()
+        .filter(|message| message.package_name() == "mintswarm.watch.v1")
+    {
+        for field in message.fields() {
+            let type_name = match field.kind() {
+                Kind::Message(kind) => kind.full_name().to_owned(),
+                Kind::Enum(kind) => kind.full_name().to_owned(),
+                _ => continue,
+            };
+            assert!(
+                !type_name.starts_with("mintswarm.auth.v1."),
+                "{} is {type_name}",
+                field.full_name()
+            );
+        }
+    }
+}
+
+/// Every `action_id` in `mintswarm.control.v1` follows the action-id rule of
+/// `resources.proto` (design #634, §11.2): a singular string, documented as
+/// the id that `mintswarm.watch.v1.ActionRef` of the write's echo holds. No
+/// served write carries one yet, so the test binds the writes that add one.
+#[test]
+fn every_action_id_is_the_watch_action_ref() {
+    for message in pool()
+        .all_messages()
+        .filter(|message| message.package_name() == PACKAGE)
+    {
+        for field in message.fields().filter(|field| field.name() == "action_id") {
+            let name = field.full_name();
+            assert_eq!(field.kind(), Kind::String, "{name} is a string");
+            assert!(!field.is_list(), "{name} is singular");
+            let comment = mintswarm_proto::leading_comment(name)
+                .unwrap_or_else(|| panic!("{name} has a leading comment"));
+            assert!(
+                comment.contains("mintswarm.watch.v1.ActionRef"),
+                "{name}'s comment names mintswarm.watch.v1.ActionRef: {comment}"
+            );
+        }
+    }
+}
+
 /// In each List request, `page_size` and `page_token` are the two
 /// highest-numbered fields; each List response has the repeated resource
 /// under its plural at 1 and `next_page_token` at 2, and nothing else.
