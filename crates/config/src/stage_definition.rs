@@ -1,7 +1,7 @@
 //! The stage definition parser, and the interim source of the agent capabilities.
 //!
 //! [`parse_stage_definition`] reads a stage file's frontmatter by the subset
-//! `.mintswarm/stages/README.md` describes, as `render-agents.py` does, and keeps the body byte
+//! `.mintswarm/pipelines/agents/README.md` describes, as `render-agents.py` does, and keeps the body byte
 //! for byte. [`stage_capabilities`] gives the capabilities each stage of [`STAGE_FILES`]
 //! declares, and goes away with that list.
 
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use mintswarm_domain::permissions::Capability;
 
-use crate::homes::STAGE_FILES;
+use crate::homes::{STAGE_DIR, STAGE_FILES};
 
 /// The frontmatter keys, all required, in the order a missing one is reported.
 const KEYS: [&str; 4] = ["name", "description", "capabilities", "tier"];
@@ -163,6 +163,17 @@ fn disallowed(c: char) -> bool {
 enum Field {
     Text(String),
     List(Vec<String>),
+}
+
+/// Whether `bytes` open with the `---` line a stage definition's frontmatter starts with, the
+/// line [`parse_stage_definition`] requires first. A `.md` beside the stage files that does
+/// not, such as a pack agent fragment, is not a stage definition.
+pub fn opens_with_frontmatter(bytes: &[u8]) -> bool {
+    let first = bytes
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    first.strip_suffix(b"\r").unwrap_or(first) == b"---"
 }
 
 /// Parse the definition of `stage` from its bytes; the frontmatter and the body.
@@ -332,7 +343,7 @@ pub struct StageFileError {
 /// The capabilities each stage declares, by stage name, in source order with duplicates kept.
 ///
 /// `file` gives the path and the bytes of the stage file it is asked for by name, such as
-/// `stages/plan.md`, or `None` when it is absent; it is asked for each of [`STAGE_FILES`] in
+/// `pipelines/agents/plan.md`, or `None` when it is absent; it is asked for each of [`STAGE_FILES`] in
 /// order. An absent stage is left out, and the first file that does not parse is the error.
 pub fn stage_capabilities<'a>(
     file: impl Fn(&str) -> Option<(String, &'a [u8])>,
@@ -342,7 +353,7 @@ pub fn stage_capabilities<'a>(
         let Some((path, bytes)) = file(name) else {
             continue;
         };
-        let stage = name.strip_prefix("stages/").unwrap_or(name);
+        let stage = name.strip_prefix(STAGE_DIR).unwrap_or(name);
         let stage = stage.strip_suffix(".md").unwrap_or(stage);
         let (frontmatter, _) =
             parse_stage_definition(stage, bytes).map_err(|error| StageFileError { path, error })?;

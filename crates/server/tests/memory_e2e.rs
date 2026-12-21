@@ -800,8 +800,8 @@ fn the_memory_store_works_end_to_end_from_nothing() {
         .join("project-setup.yaml");
     std::fs::create_dir_all(setup.parent().expect("a parent")).expect("dogfood/ is made");
     std::fs::write(&setup, SETUP).expect("the setup file is written");
-    let stages = root.join(".mintswarm").join("stages");
-    std::fs::create_dir_all(&stages).expect("stages/ is made");
+    let stages = root.join(".mintswarm").join("pipelines").join("agents");
+    std::fs::create_dir_all(&stages).expect("pipelines/agents/ is made");
     std::fs::write(stages.join(format!("{STAGE}.md")), STAGE_FILE).expect("the stage is written");
     // The session MCP starts the runner at this fixed path under its root
     // (mcp/packages/session-mcp/src/main.ts); built from parts, so no literal names it.

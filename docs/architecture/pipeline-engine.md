@@ -1,6 +1,6 @@
 # Pipeline engine
 
-**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The engine that runs a [compiled program](pipelines.md#the-check-tool) is planned. Its pure model is in `domain::engine`: the run state, the plan, the rules of one frame, and the rules that bind a call, record its revisions and read the recorded results. Nothing calls it yet. The step that walks a call list, how frames and runs end, and the writer that loads a run and writes a plan are planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). The language it interprets is [pipelines.md](pipelines.md), and the queue a plan is written to is [job-queue.md](job-queue.md).
+**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The engine that runs a [compiled program](pipelines.md#the-check-tool) is planned. Its pure model is in `domain::engine`: the run state, the plan, the rules of one frame, the rules that bind a call, record its revisions and read the recorded results, and the rules by which a frame ends ([How a frame ends](#how-a-frame-ends)). Nothing calls it yet. The step that walks a call list, how runs end, and the writer that loads a run and writes a plan are planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). The language it interprets is [pipelines.md](pipelines.md), and the queue a plan is written to is [job-queue.md](job-queue.md).
 
 The engine is a pure function. A step takes a run's state, the compiled program and the job that has just finished, and gives a plan: everything the queue and the run's tables have to change. It makes no id, reads no clock and draws no random value, so the same state always gives the same plan. The plane loads the state and writes the plan in one transaction.
 
@@ -14,6 +14,7 @@ The engine is a pure function. A step takes a run's state, the compiled program 
 - [`crates/domain/src/engine/bind.rs`](../../crates/domain/src/engine/bind.rs): `bind`, what each input of a call reads.
 - [`crates/domain/src/engine/record.rs`](../../crates/domain/src/engine/record.rs): `record_outputs` and `record_copies`, which build every planned revision.
 - [`crates/domain/src/engine/results.rs`](../../crates/domain/src/engine/results.rs): `last_push`, `committed_merges` and `charged_attempts`.
+- [`crates/domain/src/engine/ending.rs`](../../crates/domain/src/engine/ending.rs): `Endings`, the rules by which a frame leaves, is abandoned or restarts, and what goes with its jobs.
 - Ids are text in the engine: `RunId`, `FrameId`, `ResourceId` and `JobId` of [`crates/domain/src/ids.rs`](../../crates/domain/src/ids.rs). The plane mints them, and the writer converts them to its own.
 
 ## The run state
@@ -23,7 +24,7 @@ The engine is a pure function. A step takes a run's state, the compiled program 
 - **Frames.** Each frame is one entry into a pipeline's or a sequence's call list: its call path, the `CallPlace` in its parent that entered it (none for the root frame, whose path is the pipeline's name), and its `FrameState`. A frame's program key follows from the place that entered it.
 - **A frame's state.** The position of control, as the site's index in the call list, counted from 0; the target position of each backward transfer that started a pass, as the same index counted from 0, so that the pass is their number plus one; whether the frame is active, left or abandoned; its counters, keyed by guarded call and `from`, where an absent counter reads as 0; and at most one hold.
 - **Revisions,** each named by its key: its frame, the place of the call that produced it, its call path and its output. Its pass is that of its place. A revision holds its kind, its sha256 and its validity.
-- **Resources,** oldest first, each with its effect, what the effect made, and its owner: a frame, an interaction job or the work item.
+- **Resources,** oldest first, each with its effect, what the effect made, and its owner: a frame, an interaction job or the work item. A resource that an idempotent built-in finds again gets no new row and keeps its owner.
 - **Recorded results,** in commit order. A recorded result is what the engine records of one finished invocation: its frame and place, its call path, how it ended, the revisions it read and produced, the resources it made, the facts its built-in reported (a push, a committed merge, an escalation raised) and whether its job came late. It ended with an outcome, with a status and perhaps its cause, with a lost attempt, or, for a late job only, by suspending.
 - **The closing value:** the ending a step settled and who receives what late jobs still make. It is absent while the run runs.
 - **Live jobs:** every live job of the work item, whether it is leased, and the jobs it blocks. A call job holds its frame, its place and whether it is late. An interaction holds its kind where the engine knows one (`answer`, escalation, `capacity`, `cancelled`), and is held without one otherwise, whoever opened it. The item's `prepare`, `release` and `await_merged` are told apart, and every other job is held as such.
@@ -59,7 +60,7 @@ A place is resolved through `CompiledProgram::resolve_place` to its call, with t
 
 ## The view and the bindings
 
-A step reads a run through a **view** (`RunView`): the compiled program, the stored state and the plan built so far. What the plan adds or changes, frames, revisions, validities and results, is seen as if it were stored. A rule that records something appends it to the plan, and the next rule finds it there, so a copy of a copy works within one plan.
+A step reads a run through a **view** (`RunView`): the compiled program, the stored state and the plan built so far. What the plan adds or changes, frames and their states, revisions, validities, resources with the owners the plan gives them, and results, is seen as if it were stored. A rule that records something appends it to the plan, and the next rule finds it there, so a copy of a copy works within one plan.
 
 `bind` gives what a call runs with: each input that is present, as a revision with its kind and sha256, a provider's name, or the placeholders of a template with what each is bound to; and the outputs the call must then produce, `required_when` included. An absent optional input is left out. An absent cross-run reference fails the call with the cause `provided_absent`, which names the provider, the run and the reference. An absent required input is an error, since the loader refuses such a definition.
 
@@ -79,7 +80,7 @@ Three limits remain. The first two belong to case 3, and neither makes a require
 - While a sequence that a `rewind` chain calls still runs, a late job of the undone frame can end, and a call of the sequence that is bound later then reads that job's output through `$in`.
 - A result does not say which input read which revision. A call can read two revisions of one output of the opening run, one through `$in` and one by an `origin_run` reference of its own, when that run has gone on in between. Its own chains then get the same one for both inputs: the first in the order of the revisions' keys, which within one frame is that of the earlier pass.
 
-**The duty of `read`.** Every step that records an outcome or a status of a call puts into the result's `read` all that the call was bound to (`Bound::read`), so this holds for a call whose hook or assessment failed, for a human call that a timeout ends, for a sequence call, and for the call that a failover fails at `ATTEMPT_CAP`. Where no job's bindings are at hand, the step binds the call again before its plan records an output of the call or moves the frame. The result stands in the plan before the chains of the call are bound, and a call that has a result and is then given a status keeps the `read` of the first. A lost attempt and a `provided_absent` failure are no result for this. When a call has an output and no result that counts, `bind` gives an error.
+**The duty of `read`.** Every step that records an outcome or a status of a call puts into the result's `read` all that the call was bound to (`Bound::read`), so this holds for a call whose hook or assessment failed, for a human call that a timeout ends, for a sequence call, and for the call that a failover fails at `ATTEMPT_CAP`. Where no job's bindings are at hand, the step binds the call again before its plan records an output of the call or moves the frame. The result stands in the plan before the chains of the call are bound, and a call that has a result and is then given a status keeps the `read` of the first. A lost attempt, a `provided_absent` failure and a refused `restart` whose `read` is empty are no result for this: the call was never bound, or read no revision, and binding it now gives the same. A refused `restart` that names revisions counts like any other result. When a call has an output and no result that counts, `bind` gives an error.
 
 **A sequence that reads the opening run** is bound again when it ends, and no stored fact says what it was bound to before. Its `origin_run` references are therefore resolved at its end:
 
@@ -110,6 +111,112 @@ Three facts are read from the recorded results alone, those of the plan included
 
 A push and a merge of a late job count, since they changed the branch. The position of a late push orders its report only: the branch may have moved earlier, so a call recorded before it is not known to be on the pushed head.
 
+## How a frame ends
+
+**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The rules are in `engine::ending`, and nothing calls them yet. The steps that call them, the walk of a call list, how runs end and the rewinds, are planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). [pipelines.md §6.3](pipelines.md#63-control-expressions), [§6.4](pipelines.md#64-loops-and-termination) and [§6.7](pipelines.md#67-effects-scopes-and-rewind) are the language's rules.
+
+`Endings` holds the compiled program, the stored state and the job whose end the step handles. Each rule appends to the step's plan and reads the run through the view, so it sees what the same plan has already added. The finished job may still stand among the live jobs, and no rule deletes it or marks it late.
+
+| Rule | What it does |
+| --- | --- |
+| `settle` | A control expression has taken effect at a call site of the frame: the active frames below it are abandoned |
+| `clear` | `settle`, and the call jobs of the frame itself end. A `restart` that goes ahead and the failover restart clear the frame they go back in |
+| `restart` | The barrier, then the guard, then `clear`. It gives `Ahead`, `Cancelled` with the guarded call and its `rounds` entry, or `Refused` with where the refusal's status goes |
+| `leave` | `settle`, then the frame's resources but an assignment go to its parent frame, and the frame is marked left. Nothing is undone. It refuses a root frame, whose exit is how a run ends, and leaves the frame's own live jobs to its caller |
+| `abandon` | The frame and the active frames below it are marked abandoned |
+| `end_job` | An unleased call job is deleted with the interactions that block it, and a leased one is marked late |
+| `withdraw_blockers` | The interactions that block a job which itself ends are deleted, as for a late job that suspends |
+| `end_interaction` | Everything an interaction owns goes to its call's frame |
+| `late_owner` | Who owns what a late job of a frame made |
+| `crosses_merge` | Whether going back to a site of a frame would cross a committed merge |
+
+**What an abandonment does.** It covers the active frames from the abandoned one down, collected from the top down. A frame entered through a `rewind` step stays with everything below it, and so does a frame that has already ended. Each abandoned frame drops its hold (`ExceededEnd::CutOff`), each of its revisions that has no successor is marked `invalidated`, a superseded one stays as it is, and its resources stay with it until rewind chains have undone them. Frames that had left below it keep their valid revisions. Its call jobs end as `end_job` ends them, bound and unbound alike, the finished job and a job whose place holds a `rewind` step excepted. A planned call job in a frame that ends is an error, since jobs are planned after the endings.
+
+**What goes with a deleted job.** `end_job` and `withdraw_blockers` follow the blocking jobs up, each once:
+
+- every open interaction, except an escalation, a `cancelled` one and the finished job, is deleted as `withdrawn`, whatever its kind;
+- so is every blocking call job whose call is a human action, since the queue holds a human call as an interaction. A human call of a rewind chain stays: its place, or the place that entered its frame or a frame above it, holds a `rewind` step;
+- a leased job and any other job are not followed.
+
+Each deleted interaction gives what it owns to its call's frame (`end_interaction`): a human call to its own frame, any other interaction to the frame of the call it blocks. A deleted human call does the same. A job that one plan deletes twice is listed once, and `deadline` wins over `withdrawn` in either order.
+
+**Ownership.** A normal leave hands every resource of the frame to its parent frame, except an `assign` resource, which the frame owns once its interaction has ended and which is then due for release ([point 10](#how-a-plan-meets-the-queue)). A resource that the same plan recorded changes its owner in place, and each moved resource has one entry in the plan. A resource that an idempotent built-in finds again keeps its owner.
+
+**What a late job made** (`late_owner`). An assignment goes to the job's own frame, where it is due for release. Anything else goes up from the job's frame while the frame has left: the first frame that is active or abandoned owns it, so an abandoned frame has it undone. Above a root frame that has left, the heir of the closing value owns it, the plan's before the state's, and without one the rule gives an error. A frame whose resources were handed over is therefore marked left, never abandoned ([#1936](https://github.com/mintswarm/mintswarm/issues/1936)).
+
+**The barrier** (`crosses_merge`). A merge counts when a result in the restarted frame, or in any frame below it whatever that frame's status, reports a committed merge, late or not, in the state or in the plan. Following the entering calls up gives its call site in the restarted frame. The restart crosses the merge when that site stands at or after the target, in whatever pass. A refused merge reports no fact, so it sets no barrier, and a merge still leased is no barrier until its result is recorded. Only a `restart` is refused here; the check stays callable for the other transfers that go backwards.
+
+### Where a refused restart's status goes
+
+A refused `restart` records `failed` at the issuing call, `Transfer::issuer`, and the rule decides in this order:
+
+1. **`CallList`, when the frame's hold was issued by the same call.** The refused `restart` ends the `exceeded` chain of that call's own cancelled transfer, and a status that leaves an `exceeded` chain leaves the call list that holds its root.
+2. **`Up`, when the call already has a `failed` result at that place that is not late.** Its `failed` handler has had its turn. A late result routed nothing, so it does not count.
+3. **`Handler`, otherwise:** the issuing call's own routing of `failed`, as any status of that call. A handler of `cannot_proceed` whose `restart` is refused therefore still reaches the `failed` handler, once.
+
+The hold comes first because both can be true: a `failed` handler restarts a guarded call, that transfer is cancelled, and the `exceeded` chain's own `restart` is refused. The loader's graph (`report.rs`) has no edge for a refusal itself, and each destination is a node it already reaches: a hook's uncaught status goes to the status dispatch of the call site that holds the hook (`Up::Holder`), and that of a call in an outcome, status, timeout or `exceeded` chain to the status exit of the call list that holds the root (`Up::List`), also below a hook. The status exit of a sequence's call list is the status dispatch of the sequence call, and that of a pipeline's list is the end of the run.
+
+| Chain that ends in the `restart` | First refusal | Why |
+| --- | --- | --- |
+| `before` of the call | `Handler` | The call has not run and has no result |
+| `after` of the call | `Handler` | It has an outcome and no `failed` result. The outcome still to be dispatched is dropped |
+| Outcome chain | `Handler` | The same |
+| `on_status`, `cannot_proceed` | `Handler` | Its `failed` handler has not run |
+| `on_status`, `failed` | `Up` | It has a `failed` result |
+| A timeout step of a human call | `Handler` | The refusal ends the wait and is the call's status |
+| `exceeded`, also one nested by a further cancelled `restart` | `CallList` | The hold names the issuing call, and a nested transfer keeps the issuer |
+| `rewind`, an action's own chain, a trigger's limit chain | Cannot occur | These have no call list, and the loader refuses a `restart` in them |
+
+In the `exceeded` row the issuing call is the one whose transfer was cancelled; in every other row it holds the chain. `Handler` is the issuing call's own dispatch, and without a handler of `failed` the status goes on as `Up` does.
+
+| Issuing call | `Up` | `CallList` |
+| --- | --- | --- |
+| A site of a pipeline's call list | Out of the list, to the engine's escalation | The same |
+| A site of a sequence's call list | Out of the frame, to the status dispatch of the sequence call in the parent frame | The same |
+| A `before` or `after` hook | To the status dispatch of the call site that holds the hook. A hold around it stays | Out of the list, past that call site |
+| A call in an outcome, status, timeout or `exceeded` chain, also below a hook | Out of the list | The same |
+
+A sequence call that receives the status of its frame treats it as its own: its handler has its turn, then its own `Up` applies. The frame it entered stays active until a control expression takes effect in the parent.
+
+**Why every program ends:**
+
+- A refusal starts no pass, raises no counter and applies no reset. Between two passes there are therefore only the chains of the calls of this pass.
+- **At one place, each chain starts at most once in a pass.** A call ends once, so its hooks, its outcome chain or the handler of its status start once. A hook's status is recorded on its call site as the status it is, and it is the first status that call site gets. Only a refusal can then start a second handler there, that of `failed`, and it does so once: the step records each refusal as `failed`, so `Up` applies to the next one. An `exceeded` chain starts from a cancelled transfer of that call; another cancelled `restart` in it starts a further `exceeded` chain, which the acyclic `exceeded` graph bounds, and a refused one goes out of the call list.
+- **`Up` from a hook reaches its call site at most once.** A status ends the hook batch, and the call site has then not ended, or has ended with an outcome, so it has no status yet.
+- **`Up` from another call, and `CallList`, end all work in the call list for this pass.** The sequence call gets one status from its frame, and the same argument holds in the parent. At the root nothing is left to catch it.
+- **There are finitely many places,** since the invocation graph and the `exceeded` graph are acyclic, and the passes stay bounded by the measure of [§6.4](pipelines.md#termination), which a refusal does not change.
+
+**Why a `do_step` always finds its hold.** While a hold is in place, control is in the `exceeded` chain it was made for, hooks and handlers below it included. A transfer issued in that chain replaces the hold, and control never comes back to what ran before: the new chain ends by a new pass, past the root, out of the frame, or with a status out of the call list. `Handler`, and `Up` from a hook, happen only when no transfer of the issuing call was cancelled, so they leave the surrounding hold in place for a `do_step` there. The one way back would be a human call whose timeout chain issued the transfer, answered afterwards; contract 5 rules it out.
+
+### What the later steps rely on
+
+1. **When a frame leaves,** the sequence call is bound again. An exit that also ends its call site then marks that site's revisions. `record_copies` follows, then the sequence's result, with the bound `read` and the keys that `record_copies` returned as `produced`, and then `leave`. Inner frames go before outer ones.
+2. **When a status is caught,** the sequence call is bound again and its status recorded before its handler starts. The calls of the handler are bound before the rule that abandons, because an abandonment invalidates what they read. A handler's own sequence that leaves settles nothing for the frame the status left.
+3. **In a restart,** the barrier comes before the guard. A refused restart therefore raises no counter, drops no hold and starts no `exceeded` chain. A cancelled one changes only the frame's hold.
+4. **A refusal's result** stands at `Transfer::issuer`, with the status `failed` and the cause `crosses_merge`, which names the target.
+   - Its `read` is that of the call's first result that is not late and ended with an outcome or a status. When the call has none, as for a `restart` that ends its `before` chain or a timeout chain, it is what the caller gives as `ran_with`: the bindings of the call's job, else a new binding, or nothing when that binding fails with `provided_absent`. Giving none when the call has no result is an error.
+   - Its routing follows `RefusedTo`. The step records every status of a call before it starts the handler, the status that a hook gives its call site included, as the status it is, since `Up` relies on it.
+   - The call's waiting jobs, such as the rest of a `before` batch, are ended by the caller through `end_job`, as after a failed hook.
+5. **The hold.**
+   - After a refusal, `restart` leaves it in place. The step ends it (`ExceededEnd::Status`) when a status leaves the call list, which `CallList` always means and `Up` means for every call but a hook, and not before.
+   - A `restart` issued from a timeout chain, written in the chain or issued by a call in it, ends the human call's wait as soon as it acts, also when it is cancelled or refused. Before the `exceeded` chain or the handler starts, the step ends the human call through `end_job` as `deadline`. No answer can then reach the call, and nothing comes back to it.
+   - An `exceeded` chain that is cut off from outside, as by a failover or by its frame's abandonment, has its hold ended then (`ExceededEnd::CutOff`).
+6. **Endings come before new work:** a step calls these rules before it plans the next job.
+7. **An error leaves the plan as it was.**
+
+### Which ending records a result
+
+| Ending | Records a result | Its `read` | Recorded by |
+| --- | --- | --- | --- |
+| A frame leaves with `done` or an `exit` | The sequence call's outcome, with the keys of its copies as `produced` | The sequence call bound again | The step that ends the frame ([#1938](https://github.com/mintswarm/mintswarm/issues/1938)), in the order of contract 1 |
+| A status leaves a frame | The sequence call's status | The sequence call bound again | The same step, before the handler starts (contract 2) |
+| A status leaves the root frame uncaught | None here | | How runs end ([#1936](https://github.com/mintswarm/mintswarm/issues/1936)) |
+| A frame is abandoned or settled | None | | |
+| A `restart` goes ahead or is cancelled | None | | |
+| A `restart` is refused | `failed` with `crosses_merge` at the issuing call | Contract 4 | `restart` itself |
+| An unleased call job is deleted | None | | |
+| A late job ends or suspends | Its own, marked late | What its job carried | The step that handles its end |
+
 ## How a plan meets the queue
 
 Every step follows this model. It says how a pure plan acts on jobs that are already in the queue, through the operations of [Writes in a caller's transaction](job-queue.md#the-postgres-store) in `crates/core/src/queue/`.
@@ -124,14 +231,14 @@ Every step follows this model. It says how a pure plan acts on jobs that are alr
    - The unleased call jobs, bound or not, of a frame that is abandoned or restarted, of a batch whose hook failed, and of a timeout chain whose wait is over. The `check_verdict` job behind a failed assessment is one of them.
    - A failover's own `prepare`, when a further failover replaces it or the run closes.
    - A kept job that a person's `cancel` gives up, and the unleased jobs of a rewind chain that it gives up.
-   - With each of them, every open interaction that blocks it, whatever its kind and whoever opened it, as `withdrawn`, except an escalation, a `cancelled` interaction and a job of a rewind chain, which stay. `delete_unleased_in` withdraws them by itself with the jobs they block, so the plan names none of them; naming one too is harmless. It leaves an escalation and a `cancelled` interaction open, and never takes a blocker that is not an interaction. It does not tell a rewind chain's human call from any other, and would withdraw it with a job that waits for the rewinds (point 9); how the plan's writer keeps that call is planned ([#1944](https://github.com/mintswarm/mintswarm/issues/1944)). A plan that ends a human call as `deadline` names that call alone, since a named interaction gets the rule's ending, and the interactions that block the call go as `withdrawn`.
+   - With each of them, every open interaction that blocks it, whatever its kind and whoever opened it, as `withdrawn`, except an escalation, a `cancelled` interaction and a job of a rewind chain, which stay. The plan names each of them, a human call that blocks the job included, since the queue holds a human call as an interaction ([How a frame ends](#how-a-frame-ends)). `delete_unleased_in` would also withdraw them by itself with the jobs they block, so naming them is harmless. It leaves an escalation and a `cancelled` interaction open, and never takes a blocker that is not an interaction. It does not tell a rewind chain's human call from any other, and would withdraw it with a job that waits for the rewinds (point 9); how the plan's writer keeps that call is planned ([#1944](https://github.com/mintswarm/mintswarm/issues/1944)). The writer passes the jobs of each reason in a call of its own. A plan that ends a human call as `deadline` names that call with that reason, since a named interaction gets the rule's ending, and the interactions that block the call go as `withdrawn`.
    - The `capacity` interaction that blocks a rewind job which a failover keeps. The job itself stays.
    - On entry without a match, the item's `prepare` and `release`. When the cancel path has ended, the item's `await_merged`.
    - Never any other rewind job, an escalation, a `cancelled` interaction or a leased job: `delete_unleased_in` refuses the whole call when one job is leased.
-   - **A late job** is a leased job whose call is no longer wanted. It runs to its end, which records its result as late and routes nothing. What it made goes where its frame's resources went. When it suspends instead, that is its end too: its result is recorded as suspended and late, the job ends, and the interactions that block it are withdrawn or stay as those of a deleted job.
+   - **A late job** is a leased job whose call is no longer wanted. It runs to its end, which records its result as late and routes nothing. What it made goes where its frame's resources went (`Endings::late_owner`), and an assignment it made goes to its call's frame. When it suspends instead, that is its end too: its result is recorded as suspended and late, the job ends, and the interactions that block it are withdrawn or stay as those of a deleted job.
 6. **`release` waits for everything.** Every job a plan inserts blocks the item's `release` until it ends, interactions, rewinds and a new `pin` included, and so does the interaction that an `escalate` result names. New jobs and edges are written before anything ends or is deleted, so `release` never has a moment without a blocker, and the work item and its pins stay. No operation on a caller's transaction removes an edge, and none is needed: an edge goes with its blocker.
 7. **`prepare` runs once per entry.** The first jobs of a run wait for it, and later jobs carry their own bindings. A failover plans a new `prepare`; the run's next call waits for it, and so does every bound job that is live or planned while it is. That `prepare` is deleted only in the plan that closes the run, and one that is leased by then is waited for, as a late job is.
-8. **A status decides nothing until it is settled.** A frame that a status leaves stays active and keeps its resources while handlers run. It is abandoned only when a control expression takes effect at an enclosing call site; a `restart` whose guard cancels it has not taken effect, so the end of the `exceeded` chain decides. A handler that runs calls and then passes the status up settles nothing. At the root, uncaught, or at a `stop` after an `escalate`, no frame has been abandoned for that status, so nothing is rewound and the escalation receives everything.
+8. **A status decides nothing until it is settled.** A frame that a status leaves stays active and keeps its resources while handlers run. It is abandoned only when a control expression takes effect at an enclosing call site; a `restart` whose guard cancels it, or that the barrier refuses, has not taken effect, so the end of the `exceeded` chain or of the next handler decides. A handler that runs calls and then passes the status up settles nothing. At the root, uncaught, or at a `stop` after an `escalate`, no frame has been abandoned for that status, so nothing is rewound and the escalation receives everything. The rules are in [How a frame ends](#how-a-frame-ends).
 9. **Rewinds.** A resource is undone by a chain, and retired, its row deleted, when the whole chain has ended. What is still to be undone is read from the state: the resources that abandoned frames still own, run one at a time, the newest first. A job that waits for the rewinds is blocked by the running one, and each further rewind job takes over that edge. A rewind chain that a status leaves escalates; a `continue` or a `steer` runs it again from its start, and a `cancel` gives it up. A resource whose rewind is running is never moved, handed over or undone twice. A failover keeps a rewind chain: its live bound jobs wait for the new `prepare`, and the loss is charged to the chain's call.
 10. **An assignment belongs to its interaction.** When an interaction ends or is deleted, the same plan moves its assignments to the call's frame and starts their release. An `assign` resource that a frame owns is due for release, and nothing else records it; no leave, hand-over or root exit moves it, and it is not among the resources of point 9. What a late `assign` made goes to its call's frame too. Every `assign` job a plan inserts is blocked by each assignment release of the run that is still live, and by each late `assign`, whose release takes over its edge.
 11. **Closing a run** is one write: it stores the outcome and releases the ownership, in the step that finds no rewind, late job or cancel path still running. Until then the run stays active, and the closing value keeps the outcome it will have.

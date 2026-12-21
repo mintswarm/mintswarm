@@ -8,7 +8,7 @@ Dogfooding stand-in for the control plane's size estimate. PATH is read as
 UTF-8, relative to the working directory.
 
 Both sizes are `size.value` in the document's frontmatter
-(`.mintswarm/stages/analyse.md`, `.mintswarm/stages/plan.md`), read through
+(`.mintswarm/pipelines/agents/analyse.md`, `.mintswarm/pipelines/agents/plan.md`), read through
 `mintswarm-runner tool frontmatter show`, the command floor.py's
 frontmatter_command gives ($MSW_RUST_BIN when it is set, runner-at-base.sh
 otherwise), so the domain reader has checked it; the prose is never read.

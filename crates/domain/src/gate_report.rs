@@ -4,7 +4,7 @@
 //! the two in agreement.
 //!
 //! The document is this data alone, with no stage-result header, and
-//! [`read_data`](crate::frontmatter::read_data) reads it. The counts are not checked against the
+//! `mintswarm_proto::frontmatter::read_data` reads it. The counts are not checked against the
 //! gates list.
 
 use serde::{Deserialize, Serialize};

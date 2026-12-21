@@ -3,7 +3,9 @@
 //! [`check`] canonicalises the directory and requires that it is the top of a worktree, that its
 //! `HEAD` is the merge base, and that `git status --porcelain --untracked-files=normal` prints
 //! nothing ([`is_clean`]): no modified tracked file and no untracked file that is not ignored,
-//! since an untracked manifest would change the member graph unseen. [`metadata`] runs
+//! since an untracked manifest would change the member graph unseen. When `git status` fails, its
+//! whole standard error is masked by [`mask_quoted`] and redacted as the fetch excerpt is, by
+//! [`redact`], before it is cut and logged. [`metadata`] runs
 //! `cargo metadata --format-version 1 --no-deps --offline` there, with the checkout as its
 //! working directory so that rustup and Cargo take the merge base's toolchain file and Cargo
 //! config, offline and with stdin closed. Neither needs the network.
@@ -15,7 +17,7 @@ use mintswarm_domain::ids::RevId;
 use mintswarm_rules::exit::Unusable;
 
 use super::super::changed::failure;
-use crate::exec::git::{GitError, GitStore, remove_dropped_env, stderr_start};
+use crate::exec::git::{GitError, GitStore, redact, remove_dropped_env};
 
 /// `dir` canonicalised, when it is a clean checkout of `merge_base` at the top of its worktree.
 pub fn check(dir: &Path, merge_base: &RevId) -> Result<PathBuf, Unusable> {
@@ -67,10 +69,36 @@ pub fn is_clean(dir: &Path) -> Result<bool, Unusable> {
             Unusable::new("the VCS failed")
         })?;
     if !output.status.success() {
-        tracing::warn!(stderr = %stderr_start(&output), "git status failed");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        tracing::warn!(
+            stderr = %redact(&mask_quoted(&stderr), None),
+            "git status failed"
+        );
         return Err(Unusable::new("the VCS failed"));
     }
     Ok(output.stdout.is_empty())
+}
+
+/// What stands for the text [`mask_quoted`] masks.
+const QUOTED: &str = "[quoted]";
+
+/// `text` with everything from its first `'` or `"` to its last, both included and across lines,
+/// replaced by [`QUOTED`]; a lone quote character masks the rest of the text, and a text without
+/// one comes back as it is.
+///
+/// git may repeat a value of a broken configuration between quotes, and it does not escape a quote
+/// inside the value, so quotes are not paired: an apostrophe before or inside a value, or a value
+/// across lines, cannot leave the value behind. Masking too much only shortens the diagnostic.
+fn mask_quoted(text: &str) -> String {
+    let is_quote = |c: char| matches!(c, '\'' | '"');
+    let Some(first) = text.find(is_quote) else {
+        return text.to_owned();
+    };
+    let end = match text.rfind(is_quote) {
+        Some(last) if last > first => last + 1,
+        _ => text.len(),
+    };
+    format!("{}{QUOTED}{}", &text[..first], &text[end..])
 }
 
 /// What `cargo metadata --format-version 1 --no-deps --offline` prints for the workspace whose
@@ -216,7 +244,8 @@ fn cargo_file(path: &str, dir: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::known_wording;
+    use super::{known_wording, mask_quoted};
+    use crate::exec::git::redact;
 
     /// A directory with a manifest, and the manifest's canonical path.
     fn checkout() -> (tempfile::TempDir, String) {
@@ -286,5 +315,58 @@ mod tests {
         let (dir, _) = checkout();
         let stderr = "Caused by:\n".repeat(100);
         assert_eq!(known_wording(&stderr, dir.path()).lines().count(), 20);
+    }
+
+    /// A made-up value of letters alone, with letters outside `a`–`f`, that no id or number rule
+    /// would catch.
+    const VALUE: &str = "madeupsecretvalue";
+
+    /// `masked` holds no part of [`VALUE`] and holds `[quoted]`.
+    fn assert_masked(text: &str, masked: &str) {
+        assert!(!masked.contains(VALUE), "{text:?} gives {masked:?}");
+        assert!(!masked.contains("madeup"), "{text:?} gives {masked:?}");
+        assert!(masked.contains("[quoted]"), "{text:?} gives {masked:?}");
+    }
+
+    #[test]
+    fn mask_quoted_masks_a_single_or_double_quoted_value() {
+        for text in [
+            format!("fatal: bad config value '{VALUE}' for our own key"),
+            format!("fatal: bad config value \"{VALUE}\" for our own key"),
+        ] {
+            let masked = mask_quoted(&text);
+            assert_masked(&text, &masked);
+            assert_eq!(masked, "fatal: bad config value [quoted] for our own key");
+        }
+    }
+
+    #[test]
+    fn mask_quoted_does_not_pair_quotes() {
+        for text in [
+            format!("fatal: our key's value is '{VALUE}' here"),
+            format!("fatal: the value 'it's {VALUE}' is bad"),
+            format!("fatal: the value '{VALUE}\nstill {VALUE}' is bad"),
+            format!("fatal: a lone quote ' before {VALUE} to the end"),
+        ] {
+            assert_masked(&text, &mask_quoted(&text));
+        }
+        assert_eq!(
+            mask_quoted(&format!("fatal: lone ' {VALUE}")),
+            "fatal: lone [quoted]"
+        );
+    }
+
+    #[test]
+    fn mask_quoted_runs_before_the_cut() {
+        let text = format!("{} '{VALUE}{VALUE}' and more", "w".repeat(190));
+        let logged = redact(&mask_quoted(&text), None);
+        assert!(!logged.contains("madeup"), "{logged}");
+        assert!(logged.contains("[quoted]"), "{logged}");
+    }
+
+    #[test]
+    fn mask_quoted_keeps_a_text_without_quotes() {
+        let text = "fatal: our own wording\nwith two lines";
+        assert_eq!(mask_quoted(text), text);
     }
 }

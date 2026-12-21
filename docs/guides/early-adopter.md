@@ -33,7 +33,7 @@ The release [`v0.1.0-rc.1`](https://github.com/mintswarm/mintswarm/releases/tag/
 `tree/` holds, at their repository paths:
 
 - the session skills, `.claude/skills/msw-*/`;
-- the stage sources and pipelines, `.mintswarm/stages.md`, `.mintswarm/stages/` and `.mintswarm/pipelines/`;
+- the stage sources and pipelines, `.mintswarm/stages.md` and `.mintswarm/pipelines/`;
 - the session scripts, `.mintswarm/dogfood/`, without mintswarm's own project setup file;
 - `defaults/dependencies/popular-names.json`, which the session script `.mintswarm/dogfood/dependencies/screen.py` and its self-test read (the plan's dependency screen, `mintswarm-runner tool screen plan`, carries its own copy built into the binary);
 - two workflows, `.github/workflows/mintswarm-gates.yml` and `.github/workflows/mintswarm-glossary.yml`, with the yq action they use, `.github/actions/mintswarm-yq/`.
@@ -197,7 +197,7 @@ ls -d .claude/skills/msw-*/ | xargs -n 1 basename | jq -R . | jq -s '
   {permissions: {allow: map("Skill(\(.))", "Skill(\(.) *)")}}' > .claude/settings.json
 ```
 
-It lists `Skill(<name>)` and `Skill(<name> *)` for each of the seventeen skills and no `Bash` rule, as mintswarm's own `.claude/settings.json` does.
+It lists `Skill(<name>)` and `Skill(<name> *)` for each of the eighteen skills and no `Bash` rule, as mintswarm's own `.claude/settings.json` does.
 
 ### Commit and push
 
@@ -445,7 +445,7 @@ components:
     paths: [".github/**"]
   agents:
     description: "the mintswarm tooling: stages, session scripts, skills, agents and the glossary"
-    paths: [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/stages/**", ".mintswarm/pipelines/**",
+    paths: [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/pipelines/**",
             ".mintswarm/glossary.yaml", ".mintswarm/dogfood/**", "defaults/dependencies/**",
             ".claude/skills/**", ".claude/settings.json"]
 

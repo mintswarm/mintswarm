@@ -1,5 +1,5 @@
 //! The frontmatter schemas of the data-only `verdict`, `approval_record` and `approval_package`
-//! kinds and the domain `read_data` agree. Each kind is evidence and data-only over its own
+//! kinds and the frontmatter reader's `read_data` agree. Each kind is evidence and data-only over its own
 //! message, and the approvable class stays with analysis, design, plan and decomposition. The
 //! repository holds one assessment envelope message, carrying exactly the fields #868 names, and
 //! the verdict wraps it, beside the safety verdicts. The approval record's outcome is an open single-line string and the
@@ -14,7 +14,8 @@ mod subset;
 
 use std::collections::BTreeSet;
 
-use mintswarm_domain::{ArtefactKind, DataFrontmatter, FrontmatterError, SafetyResult, read_data};
+use mintswarm_domain::{ArtefactKind, SafetyResult};
+use mintswarm_proto::frontmatter::{DataFrontmatter, FrontmatterError, read_data};
 use mintswarm_proto::schema;
 use prost_reflect::{Cardinality, Kind, MessageDescriptor};
 use serde_json::{Value, json};

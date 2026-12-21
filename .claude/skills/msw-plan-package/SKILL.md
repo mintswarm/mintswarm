@@ -22,11 +22,17 @@ A job without `inputs/artefacts/analysis.result.json` fails before the script pu
 
 **Wording:** the package's text and order are the template `.mintswarm/pipelines/templates/packages/plan.md` of this checkout, rendered over the data `package.py plan` gathers; edit the template to change them. The blocks it shares with the design and decomposition packages are in `parts.md` beside it, and the TL;DR comment is the template `tldr.md` there. The script writes the lines the plane reads: those down to the end of the binding list, the Mode line and the Commands section `mintswarm-server approvals commands plan` prints.
 
-**What a remark may not hold**, since it could end its block early or hide what follows:
+**What a remark may not hold**, since it could end its block early, hide what follows or hold words Markdown does not show:
 
 - a `<details>` or `</details>` tag;
 - a code fence that is not closed, or that is not at the start of its line, as in a list item;
 - outside a closed code fence, any HTML, such as `<pre>`, `<?` or a comment `<!-- … -->`, and inside one a comment that does not close on its line; a link as `<https://…>` is fine.
+- outside a closed code fence, a line that opens, after any quote or list markers or task checkbox, as a link or footnote definition `[label]:`, so a reference link is written inline instead; the refusal names the line;
+- outside a closed code fence, a link or image without text, such as `[](x)`; the refusal names the line;
+- a code fence whose opening line has more than one word after its run of backticks or tildes, such as `` ```sh words ``; the refusal names the line;
+- outside a closed code fence, a table row with more cells than its header, a table in a list item included; the refusal names the line.
+
+These are refused in the plan and decomposition remark, in the design and PR package texts and in the PR description's texts and notes, which `msw-ship` checks: each names its file or key, and for a remark the line is that of its file.
 
 A remark may name HTML in a code span of one backtick on each side, on one line, at the start of the line or after a space, with any opening round brackets, straight quotes or asterisks between, as long as every backtick of the remark belongs to such a span and it has no other `<`. The exception is a remark with a link `](`, or with a reference `][` or a `$` outside its code spans: no code span may then hold the character that ends it, `)`, `]` or `$`, since it can take in a backtick. So a remark with a link, a span such as `` `f()` `` and HTML in a code span is refused.
 

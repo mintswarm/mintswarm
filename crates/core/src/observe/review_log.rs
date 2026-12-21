@@ -21,10 +21,10 @@ use mintswarm_domain::gate_report::{GateReportData, GateReportStatus, GateReport
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::records::ReviewVerdict;
 use mintswarm_domain::{
-    AddressData, DataFrontmatter, Finding, FindingResponse, ReviewResultData, Severity,
-    review::Response,
+    AddressData, Finding, FindingResponse, ReviewResultData, Severity, review::Response,
 };
 use mintswarm_proto::control::v1 as pb;
+use mintswarm_proto::frontmatter::DataFrontmatter;
 use mintswarm_proto::runner::v1 as runner;
 use mintswarm_rules::frontmatter::read_data_document;
 use prost::Message;

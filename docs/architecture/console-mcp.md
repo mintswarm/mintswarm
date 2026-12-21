@@ -93,22 +93,22 @@ The directive tools take, hold and release directives as this session, through t
 - **`directive_list`** makes one `ListDirectives` call with this session's UUID as `session`, and answers the response's proto JSON.
 - **`directive_acknowledge`** makes one `AcknowledgeDirective` call with a fresh `request_id`. On `UNAVAILABLE` it tries again at once with the same `request_id`, at most twice more. A granted directive is held from then on: it is renewed, and its hold limit starts. A job that is gone or not offered, `DIRECTIVE_NOT_FOUND`, is a no-op, answered `{ "no_op": true, "reason", "message" }` and not as an error. Every other refusal, `DIRECTIVE_TAKEN` included, is the usual error line. Without hold limits it is refused before any call.
 - **`directive_release`** releases the directive this session holds for `job`, under its fence. `abandoned` is an empty object. `published` names where the result is, with exactly one of `artefacts` (a list of `{ number, sha256 }`), `head` (the full commit id pushed) or `outcome`. A job this session holds no directive of is refused before any call; `timed_out` is not offered, since only the hold limit releases with it. The call carries a fresh `request_id`. On `UNAVAILABLE` it waits for the next renewal and tries again with the same `request_id`, after every renewal outcome, until:
-  - the plane answers otherwise, which is reported;
+  - the plane answers otherwise, which is reported, except a refusal of a fence the hold limit took;
   - a renewal answers the fence `revoked`, after which it tries one last time and reports that answer;
   - the fence's last `expires_at` passes, when it reports the `UNAVAILABLE` refusal with lease `unknown`;
-  - the hold limit takes the fence, when it reports the hold limit's release.
+  - the hold limit takes the fence, during an attempt or a wait. An attempt under way is awaited first: if the plane answers it with success, that release is reported, and otherwise the hold limit's release is.
 
   A successful release gives the fence up, so it is no longer renewed.
 
 ### Refusal report
 
-A refused release answers one `isError` line of JSON, `{ "refusal": { "code", "reason", "message" }, "lease" }`, with no case of its own for any result or code. The refusal is the gRPC code's name, the `ErrorInfo` reason in domain `mintswarm.dev` (left out when the status carries none) and the message. The lease is taken from a fresh `RenewDirectives` call of that fence, never from the refusal:
+A refused release answers one `isError` line of JSON, `{ "refusal": { "code", "reason", "message" }, "lease" }`, with no case of its own for any result or code. The refusal is the gRPC code's name, the `ErrorInfo` reason in domain `mintswarm.dev` (left out when the status carries none) and the message. When the hold limit took the fence, the hold limit's report below takes the place of the refusal. Otherwise the lease is taken from a fresh `RenewDirectives` call of that fence, never from the refusal:
 
 - `held`: the renewal renewed it, so the session still holds the lease and may release again;
 - `revoked`: the renewal answered it revoked, and the fence is no longer renewed;
 - `unknown`: the renewal failed, and the fence is kept until a renewal answers it.
 
-A release whose fence the hold limit took while the release waited answers `{ "hold_limit": { "released": true, "directive" } | { "released": false }, "lease": "unknown" }` once the hold limit's own release has ended.
+A release that does not succeed, and whose fence the hold limit took at any time during the call (during an attempt, the wait, or the renewal after a refusal), answers `{ "hold_limit": { "released": true, "directive" } | { "released": false }, "lease": "unknown" }` once the hold limit's own release has ended.
 
 ## Ticket tools
 
@@ -149,7 +149,7 @@ While the session holds any directive, the console MCP calls `RenewDirectives` e
 
 A failed renewal keeps the fences and is tried again an interval later. A freshly taken fence is renewed once at once, which gives its `expires_at`; when that fails, it expires three intervals after its grant.
 
-A fence is given up when a release of it succeeds or when its hold limit passes. A given-up fence is never renewed or adopted again, also after a restart; it leaves the given-up set once a renewal's `held` no longer lists it.
+A fence is given up when a release of it succeeds or when its hold limit passes. A given-up fence is never renewed or adopted again, also after a restart; it leaves the given-up set once a renewal's `held` no longer lists it. The hold limit's release of a fence stays known for the life of the process.
 
 The console MCP runs exactly two timers, renewal and the hold limit, through its `Scheduler`; a delay past 2^31 - 1 ms is capped, and the timer is armed again for what is left. It has no polling loop: every tool, `tail_events` and `get_event` included, answers from calls made for that call, and a caller that wants later events calls `tail_events` again with its cursor.
 

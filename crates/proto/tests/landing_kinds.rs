@@ -1,5 +1,5 @@
 //! The frontmatter schemas of the data-only `candidate`, `pr_ref` and `refusal` kinds and the
-//! domain `read_data` agree. Each kind is evidence and data-only over its own message, and the
+//! frontmatter reader's `read_data` agree. Each kind is evidence and data-only over its own message, and the
 //! candidate's message holds exactly the six fields the issue lists. Both readers accept the same
 //! samples, the candidate's with a multi-line diff, and refuse the same mutations, among them a
 //! refusal kind of `unspecified` and of `opened`, a `pr` trigger's lifecycle event. The refusal
@@ -12,7 +12,8 @@ mod subset;
 use std::collections::BTreeSet;
 
 use mintswarm_domain::pipeline::PrEvent;
-use mintswarm_domain::{ArtefactKind, RefusalKind, read_data};
+use mintswarm_domain::{ArtefactKind, RefusalKind};
+use mintswarm_proto::frontmatter::read_data;
 use mintswarm_proto::schema;
 use prost_reflect::MessageDescriptor;
 use serde_json::{Value, json};

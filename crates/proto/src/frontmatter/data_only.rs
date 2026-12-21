@@ -3,36 +3,39 @@
 //! into [`DataFrontmatter`], one variant per data-only kind. [`read_data_beside_header`] reads the
 //! same data from a frontmatter that may hold the header's keys beside it.
 //!
-//! It applies the data message's generated rule table, [`crate::artefact::message_rules`], as
+//! It applies the data message's generated rule table, [`mintswarm_domain::artefact::message_rules`], as
 //! [`read_kind`](super::read_kind) applies it to a kind's data keys, and refuses any key that is
-//! not a field of the variant's type, as serde derive names them.
+//! not a field of the variant's type, as serde derive names them, or, for the generated
+//! `QuestionsData` and `AssumptionsData`, as their descriptors name them.
 
+use mintswarm_domain::access_request::AccessRequestData;
+use mintswarm_domain::action_result::ResultData;
+use mintswarm_domain::analysis::AnalysisData;
+use mintswarm_domain::approval_data::{ApprovalPackageData, ApprovalRecordData};
+use mintswarm_domain::artefact::ArtefactKind;
+use mintswarm_domain::assessment::VerdictData;
+use mintswarm_domain::decomposition::DecompositionData;
+use mintswarm_domain::design::DesignData;
+use mintswarm_domain::feedback_kinds::{ReviewResultData, SteerData};
+use mintswarm_domain::gate_report::GateReportData;
+use mintswarm_domain::glossary::Changes;
+use mintswarm_domain::landing_kinds::{CandidateData, PrRefData, RefusalData};
+use mintswarm_domain::plan::PlanData;
+use mintswarm_domain::record_kinds::{FloorRecordData, TicketRefsData};
+use mintswarm_domain::review::{AddressData, finding_ids_problem};
+use prost::{Message, Name};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use super::{
-    FrontmatterError, Header, check_object, questions_unknown_key, safety_verdicts_usable,
-    struct_fields,
+    FrontmatterError, check_object, descriptor, is_header_key, questions_unknown_key,
+    required_present, safety_verdicts_usable, struct_fields,
 };
-use crate::access_request::AccessRequestData;
-use crate::action_result::ResultData;
-use crate::analysis::AnalysisData;
-use crate::approval_data::{ApprovalPackageData, ApprovalRecordData};
-use crate::artefact::ArtefactKind;
-use crate::assessment::VerdictData;
-use crate::decomposition::DecompositionData;
-use crate::design::DesignData;
-use crate::feedback_kinds::{ReviewResultData, SteerData};
-use crate::gate_report::GateReportData;
-use crate::glossary::Changes;
-use crate::landing_kinds::{CandidateData, PrRefData, RefusalData};
-use crate::plan::PlanData;
-use crate::question::{AssumptionsData, QuestionKind, QuestionsData};
-use crate::record_kinds::{FloorRecordData, TicketRefsData};
-use crate::review::{AddressData, finding_ids_problem};
+use crate::runner::v1::{AssumptionsData, QuestionKind, QuestionsData};
+use crate::serde_naming::{self, Read};
 
 /// A data-only kind's document, read as the type its data needs: one variant per data-only kind.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DataFrontmatter {
     /// A `result`: the status, outcome and artefacts an action returns.
     Result(ResultData),
@@ -160,12 +163,12 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
             match data
                 .assumptions
                 .iter()
-                .find(|item| item.kind != QuestionKind::Assumption)
+                .find(|item| item.kind() != QuestionKind::Assumption)
             {
                 Some(item) => Err(FrontmatterError::Data(format!(
                     "assumptions item {} has kind {}, not assumption",
                     item.id,
-                    kind_name(item.kind)
+                    kind_name(item.kind())
                 ))),
                 None => Ok(DataFrontmatter::Assumptions(data)),
             }
@@ -243,15 +246,16 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
     };
     check_object(
         &object,
-        kind.data_message().and_then(crate::artefact::message_rules),
+        kind.data_message()
+            .and_then(mintswarm_domain::artefact::message_rules),
         "$",
     )?;
     reader(object)
 }
 
 /// Reads `value` as the data of the data-only `kind`, from a frontmatter that may hold the
-/// header's keys beside it, as a document of a custom kind does. Each key of
-/// [`Header::field_names`] is dropped, except one the kind's data message has itself, such as a
+/// header's keys beside it, as a document of a custom kind does. Each of the
+/// [`header_keys`](super::header_keys) is dropped, except one the kind's data message has itself, such as a
 /// `gate_report`'s `commit`; [`read_data`] then reads the rest, so any other unknown key is
 /// refused.
 ///
@@ -265,12 +269,9 @@ pub fn read_data_beside_header(
     if let Value::Object(object) = &mut value {
         let fields = kind
             .data_message()
-            .and_then(crate::artefact::message_rules)
+            .and_then(mintswarm_domain::artefact::message_rules)
             .map_or(&[][..], |rules| rules.fields);
-        object.retain(|key, _| {
-            !Header::field_names().contains(&key.as_str())
-                || fields.iter().any(|field| field.name == key)
-        });
+        object.retain(|key, _| !is_header_key(key) || fields.iter().any(|field| field.name == key));
     }
     read_data(kind, value)
 }
@@ -278,23 +279,37 @@ pub fn read_data_beside_header(
 /// The serde name of a question's `kind`, as a document writes it.
 const fn kind_name(kind: QuestionKind) -> &'static str {
     match kind {
+        QuestionKind::Unspecified => "unspecified",
         QuestionKind::MustDecide => "must_decide",
         QuestionKind::Recommended => "recommended",
         QuestionKind::Assumption => "assumption",
     }
 }
 
-/// Reads `object` as `D`, whose one field `key` is a list of questions: refuses first a key that is
-/// no field of `D`, then a key inside the list that is no field of a question or its parts.
-fn read_list<D: DeserializeOwned>(
+/// Reads `object` as the generated `D`, whose one field `key` is a list of questions: refuses
+/// first a key that is no field of `D`, then a key inside the list that is no field of a question
+/// or its parts, then a required key of a question or its parts that is absent or `null`, and
+/// then what [`serde_naming::from_value`] refuses.
+fn read_list<D: Message + Name + Default>(
     object: Map<String, Value>,
     key: &str,
 ) -> Result<D, FrontmatterError> {
-    known_keys::<D>(&object)?;
+    let message = descriptor::<D>();
+    if let Some(unknown) = object
+        .keys()
+        .find(|name| message.get_field_by_name(name).is_none())
+    {
+        return Err(FrontmatterError::UnknownKey {
+            key: unknown.clone(),
+        });
+    }
     if let Some(list) = object.get(key) {
         questions_unknown_key(list, &format!("$.{key}"))?;
     }
-    deserialise(object)
+    let value = Value::Object(object);
+    required_present(&value, &message, &[], "$").map_err(FrontmatterError::Data)?;
+    serde_naming::from_value(&value, Read::Strict)
+        .map_err(|error| FrontmatterError::Data(error.to_string()))
 }
 
 /// Reads `object` as `D`, refusing first a key that is no field of `D`.
@@ -322,17 +337,18 @@ fn deserialise<D: DeserializeOwned>(object: Map<String, Value>) -> Result<D, Fro
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{DataFrontmatter, read_data, read_data_beside_header};
-    use crate::access_request::AccessRequestData;
-    use crate::action_result::{ResultArtefact, ResultData, ResultStatus};
-    use crate::artefact::ArtefactKind;
-    use crate::frontmatter::FrontmatterError;
-    use crate::gate_report::{
+    use mintswarm_domain::access_request::AccessRequestData;
+    use mintswarm_domain::action_result::{ResultArtefact, ResultData, ResultStatus};
+    use mintswarm_domain::artefact::ArtefactKind;
+    use mintswarm_domain::gate_report::{
         GateReportData, GateReportEntry, GateReportStatus, GateReportVerdict,
     };
-    use crate::question::{
-        AssumptionsData, Question, QuestionKind, QuestionOption, QuestionShape, QuestionsData,
-        Recommendation,
+
+    use super::{DataFrontmatter, read_data, read_data_beside_header};
+    use crate::frontmatter::FrontmatterError;
+    use crate::runner::v1::{
+        AssumptionsData, Question, QuestionKind, QuestionOption, QuestionRecommendation,
+        QuestionShape, QuestionsData,
     };
 
     fn result(value: Value) -> Result<DataFrontmatter, FrontmatterError> {
@@ -446,10 +462,10 @@ mod tests {
     fn question(kind: QuestionKind) -> Question {
         Question {
             id: "q1".to_owned(),
-            kind,
+            kind: kind.into(),
             question: "Which reader?".to_owned(),
             why: "It decides where the arms go.".to_owned(),
-            shape: QuestionShape::One,
+            shape: QuestionShape::One.into(),
             options: vec![
                 QuestionOption {
                     id: "a".to_owned(),
@@ -464,7 +480,7 @@ mod tests {
                     trade_off: Some("far".to_owned()),
                 },
             ],
-            recommendation: Some(Recommendation {
+            recommendation: Some(QuestionRecommendation {
                 choice: vec!["a".to_owned()],
                 answer: None,
                 reason: "The types live in domain.".to_owned(),

@@ -1361,21 +1361,6 @@ impl FakeRunner {
         inner.outbox.last_seq()
     }
 
-    /// Holds `attempt_id` of `job_id` under `lease_epoch` and appends its
-    /// `attempt_started`; returns that event's `seq`.
-    pub fn hold_attempt(&self, job_id: &str, attempt_id: &str, lease_epoch: u64) -> u64 {
-        let now = self.0.clock.now();
-        let attempt = RunnerAttempt {
-            job_id: job_id.to_owned(),
-            lease_epoch,
-            status: AttemptStatus::Running,
-            head: None,
-            step: None,
-            step_job: false,
-        };
-        self.lock().start(attempt_id, attempt, now)
-    }
-
     /// Appends a `Progress` event of the held `attempt_id`, fenced with
     /// `lease_epoch`; returns its `seq`.
     ///
