@@ -63,8 +63,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::plane::Credential;
-use mintswarm_domain::vcs::{BranchName, DiffOpts, Remote, RemoteHead, RepoPath, Vcs};
+use mintswarm_domain::vcs::{BranchName, DiffOpts, Remote, RemoteHead, RepoPath, Token, Vcs};
 use mintswarm_github::{BEE_CONFIG_VAR, BotIdentity};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 
@@ -327,15 +326,11 @@ fn push(
         name: "github".to_owned(),
         url: target,
     };
-    let cred = Credential {
-        token,
-        expires_at: String::new(),
-        permissions: Vec::new(),
-    };
+    let cred = Token::new(&token);
     let branch_name = BranchName(branch.clone());
     let old_head = match &lease {
         Some(lease) => Ok(Some(lease.clone())),
-        None => match store.remote_branch_head(&branch_name, &remote, &cred) {
+        None => match store.remote_branch_head(&branch_name, &remote, cred) {
             Ok(RemoteHead::At(id)) => Ok(Some(id)),
             Ok(RemoteHead::Absent) => Ok(None),
             Err(error) => Err(error.to_string()),
@@ -347,7 +342,7 @@ fn push(
             &head,
             lease.as_ref(),
             &remote,
-            &cred,
+            cred,
         )
         .map_err(git)?;
     match pushed {

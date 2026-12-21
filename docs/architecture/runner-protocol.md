@@ -146,7 +146,7 @@ The envelope rules, as the proto comments state them (design §5.3):
   - the project's current `repositories`, never empty, as `ProjectRepository` entries, so a repository added to the project reaches the runner on its next stream;
   - `memory_store`, the `MemoryStoreLocation` (`remote` and `branch`) of the project's memory store, unset when the project has none; the runner is told it and never discovers it.
 
-On the plane, `RunnerLink::hello(info, remotes, outbox_epoch)` in `crates/core/src/runner_link.rs` answers a `Hello`. It refuses a runner that is not registered, answers `HelloOutcome::Revoked` with nothing written for a revoked one ([runner-registry.md](runner-registry.md#revocation)) and `HelloOutcome::RepositoryMismatch` for a foreign remote. Otherwise it answers `HelloOutcome::Accepted` with the `acked_seq` of the runner's `outbox_epoch`, 0 when nothing is acknowledged, and the `SessionLimits`: 4 MiB messages, 1024 items and 4 MiB in flight, the blob store's size limit (64 MiB by default) and the link's claim wait.
+On the plane, `RunnerLink::hello(runner, hello, remotes, outbox_epoch)` in `crates/core/src/runner_link.rs` answers the `Hello` of the runner the session authenticated. It refuses a runner that is not registered, answers `HelloOutcome::Revoked` with nothing written for a revoked one ([runner-registry.md](runner-registry.md#revocation)) and `HelloOutcome::RepositoryMismatch` for a foreign remote. Otherwise it answers `HelloOutcome::Accepted` with the `acked_seq` of the runner's `outbox_epoch`, 0 when nothing is acknowledged, and the `SessionLimits`: 4 MiB messages, 1024 items and 4 MiB in flight, the blob store's size limit (64 MiB by default) and the link's claim wait.
 
 During the session:
 

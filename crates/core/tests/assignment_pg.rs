@@ -19,17 +19,12 @@ use mintswarm_core::runner_link::{
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{
-    AttemptId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
+    AttemptId, Fence, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
 };
 use mintswarm_domain::interaction::Answerer;
 use mintswarm_domain::ownership::Client as PersonClient;
-use mintswarm_domain::plane::{
-    AttemptPhase, Fence, HarnessInfo, Heartbeat, HeldAttempt, ProbeSummary, RunnerInfo, RunnerMode,
-    RunnerState, Work,
-};
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_domain::time::format_utc_seconds;
-use mintswarm_domain::work::{Limit, StepKind};
 use mintswarm_proto::job::assignment::capacity_key;
 use mintswarm_proto::job::interaction::{Answer, Answered, NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
@@ -40,7 +35,12 @@ use mintswarm_proto::job::queue::{
 use mintswarm_proto::job::v1::{
     BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
 };
-use mintswarm_proto::runner::v1::AttemptOutcomeKind;
+use mintswarm_proto::prost_types::Timestamp;
+use mintswarm_proto::runner::v1::assignment::Work;
+use mintswarm_proto::runner::v1::{
+    Assignment, AttemptOutcomeKind, Harness, Heartbeat, HeldAttempt, Hello, ProbeResult,
+    RunnerMode, RunnerState, StepKind, probe_result, usage,
+};
 use serde_json::{Value, json};
 use tokio_postgres::{AsyncMessage, Client, NoTls};
 
@@ -98,60 +98,54 @@ fn key(id: &JobId) -> i64 {
     id.0.parse().expect("a stored id is a decimal")
 }
 
-/// A worker runner with harness `claude` running `opus`, probe `git` passed and step `gates`.
-fn info(runner: &str, workers: u32) -> RunnerInfo {
-    RunnerInfo {
-        runner: rid(runner),
-        version: "0.1.0".into(),
+/// The `Hello` of a worker runner with harness `claude` running `opus`, probe `git` passed and
+/// step `gates`.
+fn hello(workers: u32) -> Hello {
+    Hello {
+        runner_version: "0.1.0".into(),
         host: "host".into(),
-        harnesses: vec![HarnessInfo {
+        harnesses: vec![Harness {
             id: "claude".into(),
             version: "2.0".into(),
             models: vec!["opus".into()],
+            ..Harness::default()
         }],
-        probes: vec![ProbeSummary {
+        capabilities: vec![ProbeResult {
             id: "git".into(),
-            passed: true,
+            result: Some(probe_result::Result::Known(probe_result::Known::default())),
+            ..ProbeResult::default()
         }],
-        account: None,
-        workers,
-        repository: "o/r".into(),
-        mode: RunnerMode::Worker,
-        features: vec![],
-        step_kinds: vec![StepKind::Gates],
-        protocol_minor: 0,
-        held_attempts: vec![],
+        workers_total: workers,
+        mode: RunnerMode::Worker.into(),
+        step_kinds: vec![StepKind::Gates.into()],
+        ..Hello::default()
     }
 }
 
-fn heartbeat(runner: &str, free: u32) -> Heartbeat {
+/// An online runner's heartbeat with `free` free workers.
+fn heartbeat(free: u32) -> Heartbeat {
     Heartbeat {
-        runner: rid(runner),
-        state: RunnerState::Online,
+        state: RunnerState::Online.into(),
         workers_free: free,
         workers_total: free.max(1),
-        load: 0.0,
-        throttled_until: None,
-        held: vec![],
-        suspended_kept: vec![],
-        budget: vec![],
+        ..Heartbeat::default()
     }
 }
 
-/// Registers `info`'s runner to `project` unless it is registered already, says hello as
-/// `info`, then sends `hb`.
-async fn join_as(queue: &PgJobQueue, project: &str, info: RunnerInfo, hb: Heartbeat) {
-    match register_runner(queue.pool(), &ProjectId(project.into()), &info.runner).await {
+/// Registers `runner` to `project` unless it is registered already, says `hello`, then sends
+/// `hb`.
+async fn join_as(queue: &PgJobQueue, project: &str, runner: &str, hello: Hello, hb: Heartbeat) {
+    match register_runner(queue.pool(), &ProjectId(project.into()), &rid(runner)).await {
         Ok(_) | Err(RegistryError::RunnerExists(_)) => {}
         Err(error) => panic!("the runner registers: {error:?}"),
     }
     let written = queue
-        .hello_presence(&info, "i-1", LEASE)
+        .hello_presence(&rid(runner), &hello, "i-1", LEASE)
         .await
         .expect("the queue answers");
     assert!(written.is_some(), "the runner is registered");
     let written = queue
-        .heartbeat_presence(&hb, "i-1", LEASE)
+        .heartbeat_presence(&rid(runner), &hb, "i-1", LEASE)
         .await
         .expect("the queue answers");
     assert!(written.is_some(), "the runner said hello");
@@ -159,13 +153,7 @@ async fn join_as(queue: &PgJobQueue, project: &str, info: RunnerInfo, hb: Heartb
 
 /// Joins a fitting runner of the project with `free` free workers.
 async fn join(queue: &PgJobQueue, runner: &str, free: u32) {
-    join_as(
-        queue,
-        PROJECT,
-        info(runner, free.max(1)),
-        heartbeat(runner, free),
-    )
-    .await;
+    join_as(queue, PROJECT, runner, hello(free.max(1)), heartbeat(free)).await;
 }
 
 fn assign_settings() -> AssignSettings {
@@ -368,24 +356,31 @@ async fn settle() {
 
 fn held(attempt: &str, epoch: u64) -> HeldAttempt {
     HeldAttempt {
-        attempt: AttemptId(attempt.into()),
-        lease_epoch: LeaseEpoch(epoch),
-        phase: AttemptPhase::Started,
+        attempt_id: attempt.into(),
+        lease_epoch: epoch,
+        phase: "started".into(),
     }
 }
 
-fn step_attempt(work: &Work) -> AttemptId {
+fn step_attempt(work: Option<&Work>) -> AttemptId {
     match work {
-        Work::Step(step) => step.attempt.clone(),
-        Work::Stage(stage) => stage.attempt.clone(),
+        Some(Work::Step(step)) => AttemptId(step.attempt_id.clone()),
+        Some(Work::Stage(stage)) => AttemptId(stage.attempt_id.clone()),
+        None => panic!("the assignment has its work"),
     }
 }
 
-fn step_job(work: &Work) -> JobId {
+fn step_job(work: Option<&Work>) -> JobId {
     match work {
-        Work::Step(step) => step.job.clone(),
-        Work::Stage(stage) => stage.job.clone(),
+        Some(Work::Step(step)) => JobId(step.job_id.clone()),
+        Some(Work::Stage(stage)) => JobId(stage.job_id.clone()),
+        None => panic!("the assignment has its work"),
     }
+}
+
+/// The lease epoch an assignment carries.
+fn lease_epoch(assignment: &Assignment) -> LeaseEpoch {
+    LeaseEpoch(assignment.lease.as_ref().expect("a lease").epoch)
 }
 
 /// Lets the job's lease lapse and expires it.
@@ -405,6 +400,7 @@ async fn lapse(queue: &PgJobQueue, admin: &Client, job: &JobId) {
     assert_eq!(expired.len(), 1);
 }
 
+/// Reset times that do not read as RFC 3339, which only a stored budget can hold.
 const UNREADABLE: &[&str] = &[
     "now",
     "yesterday",
@@ -413,13 +409,52 @@ const UNREADABLE: &[&str] = &[
     "2026-13-01T00:00:00Z",
 ];
 
-fn limit(used: f64, resets_at: Option<&str>) -> Limit {
-    Limit {
+/// 10000-01-01T00:00:00Z, a time RFC 3339 cannot write.
+const UNWRITABLE: Timestamp = Timestamp {
+    seconds: 253_402_300_800,
+    nanos: 0,
+};
+
+/// One second before 0001-01-01T00:00:00Z, a time RFC 3339 cannot write.
+const BEFORE_YEAR_ONE: Timestamp = Timestamp {
+    seconds: -62_135_596_801,
+    nanos: 0,
+};
+
+/// The throttles a heartbeat can carry that RFC 3339 cannot write.
+const UNWRITABLE_THROTTLES: [Timestamp; 2] = [UNWRITABLE, BEFORE_YEAR_ONE];
+
+/// 2999-01-01T00:00:00Z.
+const FAR_FUTURE: Timestamp = Timestamp {
+    seconds: 32_472_144_000,
+    nanos: 0,
+};
+
+/// 2020-01-01T00:00:00Z.
+const PAST: Timestamp = Timestamp {
+    seconds: 1_577_836_800,
+    nanos: 0,
+};
+
+fn limit(used: f64, resets_at: Option<Timestamp>) -> usage::Limit {
+    usage::Limit {
         name: "five_hour".into(),
         used_percent: used,
-        resets_at: resets_at.map(str::to_owned),
+        resets_at,
         observed_at: None,
     }
+}
+
+/// Writes `budget` straight into `runner`'s row, as a budget stored before heartbeats carried
+/// timestamps could hold it.
+async fn store_budget(admin: &Client, runner: &str, budget: &Value) {
+    admin
+        .execute(
+            "UPDATE mintswarm.runners SET budget = $2::text::jsonb WHERE runner_id = $1",
+            &[&runner, &budget.to_string()],
+        )
+        .await
+        .expect("the test database answers");
 }
 
 #[tokio::test]
@@ -433,110 +468,115 @@ async fn assigns_only_a_fitting_runner() {
     let (_db, queue, admin) = setup().await;
     // Every misfit sorts before the fitting runner and has more free workers, so it would win
     // were it taken as fitting.
-    let mut misfits: Vec<(String, RunnerInfo, Heartbeat, &str)> = Vec::new();
-    let mut add = |name: String, info: RunnerInfo, hb: Heartbeat, project: &'static str| {
-        misfits.push((name, info, hb, project));
+    let mut misfits: Vec<(String, Hello, Heartbeat, &str)> = Vec::new();
+    let mut add = |name: String, hello: Hello, hb: Heartbeat, project: &'static str| {
+        misfits.push((name, hello, hb, project));
     };
     add(
         "a-observer".into(),
-        RunnerInfo {
-            mode: RunnerMode::Observer,
-            ..info("a-observer", 4)
+        Hello {
+            mode: RunnerMode::Observer.into(),
+            ..hello(4)
         },
-        heartbeat("a-observer", 4),
+        heartbeat(4),
         PROJECT,
     );
     add(
         "a-draining".into(),
-        info("a-draining", 4),
+        hello(4),
         Heartbeat {
-            state: RunnerState::Draining,
-            ..heartbeat("a-draining", 4)
+            state: RunnerState::Draining.into(),
+            ..heartbeat(4)
         },
         PROJECT,
     );
     add(
         "a-paused".into(),
-        info("a-paused", 4),
+        hello(4),
         Heartbeat {
-            state: RunnerState::Paused,
-            ..heartbeat("a-paused", 4)
+            state: RunnerState::Paused.into(),
+            ..heartbeat(4)
         },
         PROJECT,
     );
-    add(
-        "a-other".into(),
-        info("a-other", 4),
-        heartbeat("a-other", 4),
-        OTHER_PROJECT,
-    );
+    add("a-other".into(), hello(4), heartbeat(4), OTHER_PROJECT);
     add(
         "a-codex".into(),
-        RunnerInfo {
-            harnesses: vec![HarnessInfo {
+        Hello {
+            harnesses: vec![Harness {
                 id: "codex".into(),
                 version: "1".into(),
-                models: vec![],
+                ..Harness::default()
             }],
-            ..info("a-codex", 4)
+            ..hello(4)
         },
-        heartbeat("a-codex", 4),
+        heartbeat(4),
         PROJECT,
     );
     add(
         "a-no-gates".into(),
-        RunnerInfo {
+        Hello {
             step_kinds: vec![],
-            ..info("a-no-gates", 4)
+            ..hello(4)
         },
-        heartbeat("a-no-gates", 4),
+        heartbeat(4),
         PROJECT,
     );
     add(
         "a-throttled".into(),
-        info("a-throttled", 4),
+        hello(4),
         Heartbeat {
-            throttled_until: Some("2999-01-01T00:00:00.123456Z".into()),
-            ..heartbeat("a-throttled", 4)
+            throttled_until: Some(Timestamp {
+                seconds: 32_472_144_000,
+                nanos: 123_456_000,
+            }),
+            ..heartbeat(4)
         },
         PROJECT,
     );
-    for (index, value) in UNREADABLE.iter().enumerate() {
+    for (index, value) in UNWRITABLE_THROTTLES.into_iter().enumerate() {
         let name = format!("a-throttle-{index}");
         add(
             name.clone(),
-            info(&name, 4),
+            hello(4),
             Heartbeat {
-                throttled_until: Some((*value).to_owned()),
-                ..heartbeat(&name, 4)
+                throttled_until: Some(value),
+                ..heartbeat(4)
             },
             PROJECT,
         );
     }
-    let resets: Vec<Option<&str>> = std::iter::once(Some("2999-01-01T00:00:00Z"))
-        .chain(std::iter::once(None))
-        .chain(UNREADABLE.iter().map(|value| Some(*value)))
-        .collect();
-    for (index, resets_at) in resets.into_iter().enumerate() {
+    for (index, resets_at) in [Some(FAR_FUTURE), None].into_iter().enumerate() {
         let name = format!("a-budget-{index}");
         add(
             name.clone(),
-            info(&name, 4),
+            hello(4),
             Heartbeat {
                 budget: vec![limit(40.0, None), limit(100.0, resets_at)],
-                ..heartbeat(&name, 4)
+                ..heartbeat(4)
             },
             PROJECT,
         );
     }
-    add(
-        "a-unseen".into(),
-        info("a-unseen", 4),
-        heartbeat("a-unseen", 4),
-        PROJECT,
-    );
-    for (_, info, hb, project) in misfits {
-        join_as(&queue, project, info, hb).await;
+    // A stored reset time that does not read leaves its limit used up.
+    let mut stored_budgets = Vec::new();
+    for (index, value) in UNREADABLE.iter().enumerate() {
+        let name = format!("a-budget-unreadable-{index}");
+        add(name.clone(), hello(4), heartbeat(4), PROJECT);
+        stored_budgets.push((
+            name,
+            json!([
+                {"name": "five_hour", "used_percent": 40.0, "resets_at": null, "observed_at": null},
+                {"name": "five_hour", "used_percent": 100.0, "resets_at": value, "observed_at": null},
+            ]),
+        ));
+    }
+    add("a-unseen".into(), hello(4), heartbeat(4), PROJECT);
+    for (name, hello, hb, project) in misfits {
+        join_as(&queue, project, &name, hello, hb).await;
+    }
+    for (name, budget) in &stored_budgets {
+        store_budget(&admin, name, budget).await;
     }
     unsee(&admin, "a-unseen").await;
     join(&queue, "z-fit", 1).await;
@@ -553,10 +593,11 @@ async fn budget_resets_by_plane_time() {
     join_as(
         &queue,
         PROJECT,
-        info("a", 2),
+        "a",
+        hello(2),
         Heartbeat {
-            budget: vec![limit(100.0, Some("2020-01-01T00:00:00Z"))],
-            ..heartbeat("a", 2)
+            budget: vec![limit(100.0, Some(PAST))],
+            ..heartbeat(2)
         },
     )
     .await;
@@ -574,9 +615,10 @@ async fn live_runner_that_no_longer_fits_moves_at_once() {
     set_assigned(&admin, &job, "a").await;
     queue
         .heartbeat_presence(
+            &rid("a"),
             &Heartbeat {
-                state: RunnerState::Draining,
-                ..heartbeat("a", 2)
+                state: RunnerState::Draining.into(),
+                ..heartbeat(2)
             },
             "i-1",
             LEASE,
@@ -619,7 +661,7 @@ async fn claim_takes_only_own_assignments_up_to_slots() {
     };
     assert_eq!(assignments.len(), 2);
     for assignment in &assignments {
-        let job = step_job(&assignment.work);
+        let job = step_job(assignment.work.as_ref());
         assert!(mine.contains(&job));
         let row = admin
             .query_one(
@@ -632,7 +674,7 @@ async fn claim_takes_only_own_assignments_up_to_slots() {
         assert_eq!(row.get::<_, String>(0), JobStatus::Leased.as_str_name());
         assert_eq!(row.get::<_, String>(1), "a");
         assert_eq!(
-            assignment.lease.epoch,
+            lease_epoch(assignment),
             LeaseEpoch(row.get::<_, i64>(2) as u64)
         );
         let expires: SystemTime = row.get(3);
@@ -640,8 +682,17 @@ async fn claim_takes_only_own_assignments_up_to_slots() {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        assert_eq!(assignment.lease.expires_at, format_utc_seconds(secs));
-        assert_eq!(step_attempt(&assignment.work).0, row.get::<_, String>(4));
+        assert_eq!(
+            assignment.lease.as_ref().and_then(|lease| lease.expires_at),
+            Some(Timestamp {
+                seconds: i64::try_from(secs).unwrap(),
+                nanos: 0,
+            })
+        );
+        assert_eq!(
+            step_attempt(assignment.work.as_ref()).0,
+            row.get::<_, String>(4)
+        );
         assert!(assignment.checkpoint.is_none());
     }
     let status: String = admin
@@ -661,21 +712,23 @@ async fn claim_is_refused_for_observers_draining_paused_throttled_and_spent_runn
     join_as(
         &queue,
         PROJECT,
-        RunnerInfo {
-            mode: RunnerMode::Observer,
-            ..info("o", 2)
+        "o",
+        Hello {
+            mode: RunnerMode::Observer.into(),
+            ..hello(2)
         },
-        heartbeat("o", 2),
+        heartbeat(2),
     )
     .await;
     for (name, state) in [("d", RunnerState::Draining), ("p", RunnerState::Paused)] {
         join_as(
             &queue,
             PROJECT,
-            info(name, 2),
+            name,
+            hello(2),
             Heartbeat {
-                state,
-                ..heartbeat(name, 2)
+                state: state.into(),
+                ..heartbeat(2)
             },
         )
         .await;
@@ -683,20 +736,22 @@ async fn claim_is_refused_for_observers_draining_paused_throttled_and_spent_runn
     join_as(
         &queue,
         PROJECT,
-        info("t", 2),
+        "t",
+        hello(2),
         Heartbeat {
-            throttled_until: Some("2999-01-01T00:00:00Z".into()),
-            ..heartbeat("t", 2)
+            throttled_until: Some(FAR_FUTURE),
+            ..heartbeat(2)
         },
     )
     .await;
     join_as(
         &queue,
         PROJECT,
-        info("b", 2),
+        "b",
+        hello(2),
         Heartbeat {
-            budget: vec![limit(100.0, Some("2999-01-01T00:00:00Z"))],
-            ..heartbeat("b", 2)
+            budget: vec![limit(100.0, Some(FAR_FUTURE))],
+            ..heartbeat(2)
         },
     )
     .await;
@@ -910,11 +965,11 @@ async fn resume_after_suspension(kept: bool) -> String {
     assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("c"));
     join(&queue, "a", 4).await;
     let hb = Heartbeat {
-        suspended_kept: if kept { vec![job.clone()] } else { vec![] },
-        ..heartbeat("b", 1)
+        suspended_kept: if kept { vec![job.0.clone()] } else { vec![] },
+        ..heartbeat(1)
     };
     queue
-        .heartbeat_presence(&hb, "i-1", LEASE)
+        .heartbeat_presence(&rid("b"), &hb, "i-1", LEASE)
         .await
         .expect("the queue answers");
     age_assignment(&admin, &job, 121.0).await;
@@ -967,8 +1022,8 @@ async fn claimed(link: &RunnerLink, runner: &str) -> Fence {
         panic!("{runner} has an assignment");
     };
     Fence {
-        attempt: step_attempt(&assignments[0].work),
-        lease_epoch: assignments[0].lease.epoch.clone(),
+        attempt: step_attempt(assignments[0].work.as_ref()),
+        lease_epoch: lease_epoch(&assignments[0]),
     }
 }
 
@@ -1015,7 +1070,7 @@ async fn a_suspended_job_returns_to_its_runner() {
     let ClaimAnswer::Assignments(assignments) = claim(&link, "a", 1).await else {
         panic!("a gets its job back");
     };
-    assert_eq!(step_job(&assignments[0].work), job);
+    assert_eq!(step_job(assignments[0].work.as_ref()), job);
 }
 
 #[tokio::test]
@@ -1039,11 +1094,11 @@ async fn an_unassigned_suspended_job_goes_to_the_runner_that_kept_it() {
             .expect("the assignment is cleared");
         join(&queue, "b", 4).await;
         let hb = Heartbeat {
-            suspended_kept: if kept { vec![job.clone()] } else { vec![] },
-            ..heartbeat("a", 1)
+            suspended_kept: if kept { vec![job.0.clone()] } else { vec![] },
+            ..heartbeat(1)
         };
         queue
-            .heartbeat_presence(&hb, "i-1", LEASE)
+            .heartbeat_presence(&rid("a"), &hb, "i-1", LEASE)
             .await
             .expect("the queue answers");
 
@@ -1079,19 +1134,22 @@ async fn heartbeat_renews_held_and_revokes_stale() {
     let ClaimAnswer::Assignments(assignments) = claim(&link, "a", 1).await else {
         panic!("a has an assignment");
     };
-    let attempt = step_attempt(&assignments[0].work);
-    let epoch = assignments[0].lease.epoch.0;
+    let attempt = step_attempt(assignments[0].work.as_ref());
+    let epoch = lease_epoch(&assignments[0]).0;
     let before = lease_expiry(&admin, &job).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     let answer = link
-        .heartbeat(&Heartbeat {
-            held: vec![
-                held(&attempt.0, epoch),
-                held(&attempt.0, epoch - 1),
-                held("made-up", epoch),
-            ],
-            ..heartbeat("a", 1)
-        })
+        .heartbeat(
+            &rid("a"),
+            &Heartbeat {
+                held: vec![
+                    held(&attempt.0, epoch),
+                    held(&attempt.0, epoch - 1),
+                    held("made-up", epoch),
+                ],
+                ..heartbeat(1)
+            },
+        )
         .await
         .unwrap();
     let after = lease_expiry(&admin, &job).await;
@@ -1135,15 +1193,21 @@ async fn heartbeat_with_fractional_throttle_still_renews() {
     let ClaimAnswer::Assignments(assignments) = claim(&link, "a", 1).await else {
         panic!("a has an assignment");
     };
-    let attempt = step_attempt(&assignments[0].work);
-    let epoch = assignments[0].lease.epoch.0;
-    let send = |throttle: &str| Heartbeat {
+    let attempt = step_attempt(assignments[0].work.as_ref());
+    let epoch = lease_epoch(&assignments[0]).0;
+    let send = |throttle: Timestamp| Heartbeat {
         held: vec![held(&attempt.0, epoch)],
-        throttled_until: Some(throttle.to_owned()),
-        ..heartbeat("a", 1)
+        throttled_until: Some(throttle),
+        ..heartbeat(1)
     };
     let answer = link
-        .heartbeat(&send("2999-01-01T00:00:00.123456789Z"))
+        .heartbeat(
+            &rid("a"),
+            &send(Timestamp {
+                seconds: 32_472_144_000,
+                nanos: 123_456_789,
+            }),
+        )
         .await
         .unwrap();
     assert!(matches!(answer.leases[0].1, LeaseState::Renewed { .. }));
@@ -1158,8 +1222,8 @@ async fn heartbeat_with_fractional_throttle_still_renews() {
     // 2999-01-01T00:00:00Z is 32472144000 s after the epoch; Postgres keeps microseconds.
     assert_eq!(micros, 32_472_144_000_123_457);
     assert!(stored.throttled);
-    for value in ["now", "yesterday", "2026-12-03T10:00:00"] {
-        let answer = link.heartbeat(&send(value)).await.unwrap();
+    for value in UNWRITABLE_THROTTLES {
+        let answer = link.heartbeat(&rid("a"), &send(value)).await.unwrap();
         assert!(
             matches!(answer.leases[0].1, LeaseState::Renewed { .. }),
             "{value}"
@@ -1217,8 +1281,8 @@ async fn failed_job_keeps_its_assignment_after_backoff() {
         panic!("a has an assignment");
     };
     let fence = Fence {
-        attempt: step_attempt(&assignments[0].work),
-        lease_epoch: assignments[0].lease.epoch.clone(),
+        attempt: step_attempt(assignments[0].work.as_ref()),
+        lease_epoch: lease_epoch(&assignments[0]),
     };
     queue
         .fail(
@@ -1250,10 +1314,11 @@ async fn budget_comes_from_latest_heartbeat() {
     join_as(
         &queue,
         PROJECT,
-        info("a", 2),
+        "a",
+        hello(2),
         Heartbeat {
-            budget: vec![limit(100.0, Some("2999-01-01T00:00:00Z"))],
-            ..heartbeat("a", 2)
+            budget: vec![limit(100.0, Some(FAR_FUTURE))],
+            ..heartbeat(2)
         },
     )
     .await;
@@ -1264,7 +1329,7 @@ async fn budget_comes_from_latest_heartbeat() {
     );
     // A hello leaves the budget as the last heartbeat gave it.
     queue
-        .hello_presence(&info("a", 2), "i-1", LEASE)
+        .hello_presence(&rid("a"), &hello(2), "i-1", LEASE)
         .await
         .unwrap()
         .expect("a is registered");
@@ -1273,9 +1338,10 @@ async fn budget_comes_from_latest_heartbeat() {
     assert!(assign(&queue).await.is_empty());
     queue
         .heartbeat_presence(
+            &rid("a"),
             &Heartbeat {
-                budget: vec![limit(40.0, Some("2999-01-01T00:00:00Z"))],
-                ..heartbeat("a", 2)
+                budget: vec![limit(40.0, Some(FAR_FUTURE))],
+                ..heartbeat(2)
             },
             "i-1",
             LEASE,
@@ -1296,7 +1362,7 @@ async fn a_heartbeat_that_changes_nothing_notifies_no_one() {
     assert!(count.load(Ordering::SeqCst) > 0, "a new runner notifies");
     count.store(0, Ordering::SeqCst);
     let written = queue
-        .heartbeat_presence(&heartbeat("a", 1), "i-1", LEASE)
+        .heartbeat_presence(&rid("a"), &heartbeat(1), "i-1", LEASE)
         .await
         .unwrap()
         .unwrap();
@@ -1305,9 +1371,10 @@ async fn a_heartbeat_that_changes_nothing_notifies_no_one() {
     assert_eq!(count.load(Ordering::SeqCst), 0);
     let written = queue
         .heartbeat_presence(
+            &rid("a"),
             &Heartbeat {
-                state: RunnerState::Draining,
-                ..heartbeat("a", 1)
+                state: RunnerState::Draining.into(),
+                ..heartbeat(1)
             },
             "i-1",
             LEASE,
@@ -1321,7 +1388,7 @@ async fn a_heartbeat_that_changes_nothing_notifies_no_one() {
     // An unknown runner writes nothing.
     assert!(
         queue
-            .heartbeat_presence(&heartbeat("nobody", 1), "i-1", LEASE)
+            .heartbeat_presence(&rid("nobody"), &heartbeat(1), "i-1", LEASE)
             .await
             .unwrap()
             .is_none()

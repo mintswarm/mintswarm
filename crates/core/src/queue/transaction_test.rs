@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_domain::engine::DeletionReason;
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::{
     AttemptId, ConsoleSessionId, IdentityId, InteractionId, IssueNumber, JobId, LeaseEpoch,
     ProjectId,
@@ -16,7 +17,6 @@ use mintswarm_domain::interaction::{
     AnswerRefusal, Answerer, AskKind, EndingRule, Extent, InteractionEnding,
 };
 use mintswarm_domain::ownership::Client as PersonClient;
-use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries, RetryDecision};
 use mintswarm_proto::job::interaction::{
     Answer, Answered, EndedInteraction, NewAsk, NewInteraction, RecordedJob,

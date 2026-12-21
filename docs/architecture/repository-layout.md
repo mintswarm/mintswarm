@@ -189,6 +189,7 @@ Not in this repository: the commercial crates, the Node BFF and the deployment c
   - `proto` ← `transcode`
   - `proto` ← `cli`
   - `proto` ← `rules`
+  - `proto` ← `github`
   - `github` ← `core`
   - `github` ← `runner`
   - `github` ← `server`

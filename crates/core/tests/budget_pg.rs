@@ -21,11 +21,11 @@ use mintswarm_core::testing::registry::register_runner;
 use mintswarm_core::watch::ProjectAdmission;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{ProjectId, RunnerId};
-use mintswarm_domain::plane::{HarnessInfo, Heartbeat, RunnerInfo, RunnerMode, RunnerState};
-use mintswarm_domain::work::Limit;
 use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::job::queue::RetrySettings;
 use mintswarm_proto::prost_types::Timestamp;
+use mintswarm_proto::runner::v1::{Harness, Heartbeat, Hello, RunnerMode, RunnerState, usage};
+use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 use tonic::{Code, Request, Status};
 use tonic_types::StatusExt;
@@ -51,6 +51,13 @@ const FUTURE_AT: Timestamp = Timestamp {
 const LATER_AT: Timestamp = Timestamp {
     seconds: 32_485_190_400,
     nanos: 500_000_000,
+};
+
+/// 10000-01-01T00:00:00Z, a time RFC 3339 cannot write: a heartbeat's throttle at it is stored
+/// as unreadable.
+const UNWRITABLE: Timestamp = Timestamp {
+    seconds: 253_402_300_800,
+    nanos: 0,
 };
 
 struct Plane {
@@ -107,7 +114,7 @@ impl Plane {
 
     async fn hello(&self, runner: &str, account: Option<&str>) -> PresenceWritten {
         self.queue
-            .hello_presence(&info(runner, account), "i-1", LEASE)
+            .hello_presence(&RunnerId(runner.to_owned()), &hello(account), "i-1", LEASE)
             .await
             .expect("the queue answers")
             .expect("the runner is registered")
@@ -120,23 +127,38 @@ impl Plane {
     }
 
     /// Reports `limits` and `throttled_until` for `runner`.
-    async fn report(&self, runner: &str, limits: Vec<Limit>, throttled_until: Option<&str>) {
+    async fn report(
+        &self,
+        runner: &str,
+        limits: Vec<usage::Limit>,
+        throttled_until: Option<Timestamp>,
+    ) {
         let heartbeat = Heartbeat {
-            runner: RunnerId(runner.to_owned()),
-            state: RunnerState::Online,
+            state: RunnerState::Online.into(),
             workers_free: 1,
             workers_total: 1,
-            load: 0.0,
-            throttled_until: throttled_until.map(str::to_owned),
-            held: vec![],
-            suspended_kept: vec![],
+            throttled_until,
             budget: limits,
+            ..Heartbeat::default()
         };
         self.queue
-            .heartbeat_presence(&heartbeat, "i-1", LEASE)
+            .heartbeat_presence(&RunnerId(runner.to_owned()), &heartbeat, "i-1", LEASE)
             .await
             .expect("the queue answers")
             .expect("the runner said hello");
+    }
+
+    /// Stores `limits` as `runner`'s budget, written straight to its row, so a time a heartbeat
+    /// cannot carry stays in the stored text.
+    async fn store_budget(&self, runner: &str, limits: Vec<Value>) {
+        let budget = Value::Array(limits).to_string();
+        self.admin
+            .execute(
+                "UPDATE mintswarm.runners SET budget = $2::text::jsonb WHERE runner_id = $1",
+                &[&runner, &budget],
+            )
+            .await
+            .expect("the test database answers");
     }
 
     /// Asks for the budget of `project`, with runners live within `liveness`.
@@ -173,46 +195,49 @@ impl Plane {
     }
 }
 
-/// A worker runner with the harnesses `codex` and `claude` on `account`.
-fn info(runner: &str, account: Option<&str>) -> RunnerInfo {
-    let harness = |id: &str| HarnessInfo {
+/// The `Hello` of a worker runner with the harnesses `codex` and `claude` on `account`.
+fn hello(account: Option<&str>) -> Hello {
+    let harness = |id: &str| Harness {
         id: id.to_owned(),
         version: "2.0".to_owned(),
-        models: vec![],
+        ..Harness::default()
     };
-    RunnerInfo {
-        runner: RunnerId(runner.to_owned()),
-        version: "0.1.0".to_owned(),
+    Hello {
+        runner_version: "0.1.0".to_owned(),
         host: "host".to_owned(),
         harnesses: vec![harness("codex"), harness("claude")],
-        probes: vec![],
-        account: account.map(str::to_owned),
-        workers: 1,
-        repository: "o/r".to_owned(),
-        mode: RunnerMode::Worker,
-        features: vec![],
-        step_kinds: vec![],
-        protocol_minor: 0,
-        held_attempts: vec![],
+        account: account.unwrap_or_default().to_owned(),
+        workers_total: 1,
+        mode: RunnerMode::Worker.into(),
+        ..Hello::default()
     }
 }
 
-/// The limit `name`, with `used_percent` used; a NaN is stored as no number.
-fn limit(name: &str, used_percent: f64, resets_at: Option<&str>) -> Limit {
-    Limit {
+/// The heartbeat limit `name`, with `used_percent` used.
+fn limit(name: &str, used_percent: f64, resets_at: Option<Timestamp>) -> usage::Limit {
+    usage::Limit {
         name: name.to_owned(),
         used_percent,
-        resets_at: resets_at.map(str::to_owned),
+        resets_at,
         observed_at: None,
     }
 }
 
-/// `limit` measured at `observed_at`.
-fn measured(limit: Limit, observed_at: &str) -> Limit {
-    Limit {
-        observed_at: Some(observed_at.to_owned()),
-        ..limit
-    }
+/// The stored limit `name`, with `used_percent` used, a NaN stored as no number, and its reset
+/// time as stored text.
+fn stored(name: &str, used_percent: f64, resets_at: Option<&str>) -> Value {
+    json!({
+        "name": name,
+        "used_percent": used_percent,
+        "resets_at": resets_at,
+        "observed_at": null,
+    })
+}
+
+/// The stored limit `limit` measured at `observed_at`, as stored text.
+fn measured(mut limit: Value, observed_at: &str) -> Value {
+    limit["observed_at"] = json!(observed_at);
+    limit
 }
 
 /// The nicknames of `budget`'s accounts, each with its runners.
@@ -234,16 +259,15 @@ async fn sql_reads_each_limit_of_a_report() {
     let plane = setup().await;
     plane.connect("r1", Some("work")).await;
     plane
-        .report(
+        .store_budget(
             "r1",
             vec![
-                limit("a", 90.0, Some(PAST)),
-                limit("b", 41.5, Some(LATER)),
-                limit("c", 30.0, Some("tomorrow")),
-                limit("d", f64::NAN, Some(FUTURE)),
-                limit("e", 0.0, None),
+                stored("a", 90.0, Some(PAST)),
+                stored("b", 41.5, Some(LATER)),
+                stored("c", 30.0, Some("tomorrow")),
+                stored("d", f64::NAN, Some(FUTURE)),
+                stored("e", 0.0, None),
             ],
-            None,
         )
         .await;
     let budget = plane.budget().await;
@@ -290,16 +314,15 @@ async fn the_measurement_time_is_read_back_from_a_report() {
     let plane = setup().await;
     plane.connect("r1", Some("work")).await;
     plane
-        .report(
+        .store_budget(
             "r1",
             vec![
-                measured(limit("a", 41.5, Some(LATER)), PAST),
-                measured(limit("b", 30.0, Some(FUTURE)), LATER),
-                measured(limit("c", 20.0, Some(FUTURE)), "this morning"),
-                limit("d", 10.0, Some(FUTURE)),
-                measured(limit("e", 90.0, Some(PAST)), PAST),
+                measured(stored("a", 41.5, Some(LATER)), PAST),
+                measured(stored("b", 30.0, Some(FUTURE)), LATER),
+                measured(stored("c", 20.0, Some(FUTURE)), "this morning"),
+                stored("d", 10.0, Some(FUTURE)),
+                measured(stored("e", 90.0, Some(PAST)), PAST),
             ],
-            None,
         )
         .await;
     plane.connect("r2", Some("old")).await;
@@ -397,7 +420,11 @@ async fn a_runner_is_live_within_the_service_s_window() {
     for runner in ["r1", "r2"] {
         plane.connect(runner, Some(runner)).await;
         plane
-            .report(runner, vec![limit("five_hour", 60.0, None)], Some("soon"))
+            .report(
+                runner,
+                vec![limit("five_hour", 60.0, None)],
+                Some(UNWRITABLE),
+            )
             .await;
     }
     plane
@@ -454,9 +481,9 @@ async fn a_runner_is_live_within_the_service_s_window() {
 async fn a_throttle_is_served_while_it_is_in_force() {
     let plane = setup().await;
     for (runner, until) in [
-        ("r1", Some(FUTURE)),
-        ("r2", Some(PAST)),
-        ("r3", Some("later today")),
+        ("r1", Some(FUTURE_AT)),
+        ("r2", Some(PAST_AT)),
+        ("r3", Some(UNWRITABLE)),
         ("r4", None),
     ] {
         plane.connect(runner, None).await;
@@ -537,7 +564,7 @@ async fn each_empty_part_of_the_answer_has_its_meaning() {
     assert!(connected.accounts[0].limits.is_empty(), "no limits yet");
 
     plane
-        .report("r1", vec![limit("five_hour", 80.0, Some(PAST))], None)
+        .report("r1", vec![limit("five_hour", 80.0, Some(PAST_AT))], None)
         .await;
     assert_eq!(
         plane.budget().await.accounts[0].limits,
@@ -574,7 +601,7 @@ async fn each_empty_part_of_the_answer_has_its_meaning() {
 async fn a_changed_nickname_clears_the_figures() {
     let plane = setup().await;
     plane.connect("r1", None).await;
-    let report = || plane.report("r1", vec![limit("five_hour", 80.0, None)], Some(FUTURE));
+    let report = || plane.report("r1", vec![limit("five_hour", 80.0, None)], Some(FUTURE_AT));
     let figures = |budget: pb::Budget| {
         assert_eq!(budget.accounts.len(), 1);
         let account = &budget.accounts[0];

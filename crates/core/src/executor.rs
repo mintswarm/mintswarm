@@ -66,8 +66,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::JobId;
-use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{

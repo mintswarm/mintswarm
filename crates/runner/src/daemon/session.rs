@@ -41,7 +41,6 @@ use std::future::Future;
 use std::io::Write;
 use std::time::Duration;
 
-use mintswarm_domain::plane::{Credential, CredentialRequest};
 use mintswarm_proto::check::Receive;
 use mintswarm_proto::link::{self, FromWireError};
 use mintswarm_proto::runner::v1 as wire;
@@ -240,7 +239,7 @@ pub struct PushedHead {
 }
 
 /// The reply of a waiting credential request.
-type CredentialReply = oneshot::Sender<Result<Credential, CredentialError>>;
+type CredentialReply = oneshot::Sender<Result<wire::Credential, CredentialError>>;
 
 /// The reply of a waiting head report.
 type ReportReply = oneshot::Sender<Result<(), ReportError>>;
@@ -370,7 +369,7 @@ impl Session {
         }
     }
 
-    /// Asks the plane for a credential for `request`, numbered by a fresh `request_id`, at
+    /// Asks the plane for a credential for `request`, under a fresh `request_id` in place of its own, at
     /// once; the returned future waits for the answer with that id.
     ///
     /// # Errors
@@ -383,14 +382,14 @@ impl Session {
     /// expiry.
     pub fn credential(
         &self,
-        request: &CredentialRequest,
-    ) -> impl Future<Output = Result<Credential, CredentialError>> + Send + 'static {
-        let request_id = Uuid::now_v7().to_string();
-        let (reply, answer) = oneshot::channel();
-        let command = Command::Credential {
-            request: link::credential_request(&request_id, request),
-            reply,
+        request: &wire::CredentialRequest,
+    ) -> impl Future<Output = Result<wire::Credential, CredentialError>> + Send + 'static {
+        let request = wire::CredentialRequest {
+            request_id: Uuid::now_v7().to_string(),
+            ..request.clone()
         };
+        let (reply, answer) = oneshot::channel();
+        let command = Command::Credential { request, reply };
         let sent = self.commands.send(command).is_ok();
         async move {
             if !sent {
@@ -884,7 +883,7 @@ impl Supervisor {
                 };
                 let result = match answer.result? {
                     credential_response::Result::Credential(granted) => {
-                        Credential::try_from(&granted).map_err(CredentialError::Malformed)
+                        link::granted(granted).map_err(CredentialError::Malformed)
                     }
                     credential_response::Result::Denied(denied) => Err(CredentialError::Denied {
                         reason: wire::CredentialDenialReason::try_from(denied.reason)

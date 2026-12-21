@@ -33,15 +33,15 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::hosting::GitHost;
-use mintswarm_domain::ids::{JobId, RunnerId};
-use mintswarm_domain::plane::{
-    Assignment, Fence, Heartbeat, Lease, RunnerInfo, RunnerMode, RunnerState,
-};
+use mintswarm_domain::ids::{AttemptId, Fence, JobId, LeaseEpoch, RunnerId};
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_proto::job::assignment::work_from_payload;
 use mintswarm_proto::job::queue::{Fenced, Holder, JobQueue, RetrySettings, TakeFilter};
 use mintswarm_proto::job::v1::Executor;
-use mintswarm_proto::runner::v1::AttemptOutcomeKind;
+use mintswarm_proto::prost_types::Timestamp;
+use mintswarm_proto::runner::v1::{
+    Assignment, AttemptOutcomeKind, Heartbeat, Hello, Lease, RunnerMode, RunnerState,
+};
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -301,8 +301,8 @@ impl RunnerLink {
         self
     }
 
-    /// Answers the `Hello` of the registered runner `info` describes, which lists the stores
-    /// it holds by their `remotes` and sends from outbox epoch `outbox_epoch`: answers
+    /// Answers the `hello` of the registered `runner` the session authenticated, which lists
+    /// the stores it holds by their `remotes` and sends from outbox epoch `outbox_epoch`: answers
     /// [`HelloOutcome::Revoked`] for a revoked runner, checks every remote against its
     /// project's repositories, then records its capabilities, then writes its presence, and
     /// answers the epoch's acknowledged seq and the session limits. A revoked runner or a
@@ -311,17 +311,18 @@ impl RunnerLink {
     /// [`RunnerLinkError::UnknownRunner`] for a runner that is not registered.
     pub async fn hello(
         &self,
-        info: &RunnerInfo,
+        runner: &RunnerId,
+        hello: &Hello,
         remotes: &[String],
         outbox_epoch: &str,
     ) -> Result<HelloOutcome, RunnerLinkError> {
-        let unknown = || RunnerLinkError::UnknownRunner(info.runner.clone());
-        match self.registration(&info.runner).await? {
+        let unknown = || RunnerLinkError::UnknownRunner(runner.clone());
+        match self.registration(runner).await? {
             None => return Err(unknown()),
             Some(RunnerRegistration { revoked: true, .. }) => return Ok(HelloOutcome::Revoked),
             Some(_) => {}
         }
-        match self.registry.check_remotes(&info.runner, remotes).await {
+        match self.registry.check_remotes(runner, remotes).await {
             Ok(_) => {}
             Err(RegistryError::RepositoryMismatch { remote }) => {
                 return Ok(HelloOutcome::RepositoryMismatch { remote });
@@ -333,7 +334,7 @@ impl RunnerLink {
         // finds them identical and adds nothing.
         match self
             .registry
-            .record_capabilities(&info.runner, &capabilities_json(info))
+            .record_capabilities(runner, &capabilities_json(hello))
             .await
         {
             Ok(_) => {}
@@ -344,19 +345,19 @@ impl RunnerLink {
         }
         let Some(presence) = self
             .queue
-            .hello_presence(info, &self.instance, self.settings.lease)
+            .hello_presence(runner, hello, &self.instance, self.settings.lease)
             .await?
         else {
             // The presence write skips a revoked runner, so a revocation since the check above
             // is answered as one.
-            return match self.registration(&info.runner).await? {
+            return match self.registration(runner).await? {
                 Some(RunnerRegistration { revoked: true, .. }) => Ok(HelloOutcome::Revoked),
                 _ => Err(unknown()),
             };
         };
         let acked_seq = self
             .log
-            .acked_seq(&info.runner, outbox_epoch)
+            .acked_seq(runner, outbox_epoch)
             .await
             .map_err(RunnerLinkError::Log)?
             .unwrap_or(0);
@@ -422,30 +423,32 @@ impl RunnerLink {
             })
     }
 
-    /// Renews every attempt `hb` holds, then writes its presence, and answers one lease state
-    /// per held attempt with the plane's clock. [`RunnerLinkError::Revoked`] for a revoked
+    /// Renews every attempt the heartbeat `hb` of `runner` holds, then writes its presence, and
+    /// answers one lease state per held attempt with the plane's clock. [`RunnerLinkError::Revoked`] for a revoked
     /// runner, with nothing renewed: the renewal locks the runner's row `FOR SHARE`, so a
     /// revocation committed during the call is seen too.
-    pub async fn heartbeat(&self, hb: &Heartbeat) -> Result<HeartbeatAnswer, RunnerLinkError> {
-        if let Some(RunnerRegistration { revoked: true, .. }) =
-            self.registration(&hb.runner).await?
-        {
-            return Err(RunnerLinkError::Revoked(hb.runner.clone()));
+    pub async fn heartbeat(
+        &self,
+        runner: &RunnerId,
+        hb: &Heartbeat,
+    ) -> Result<HeartbeatAnswer, RunnerLinkError> {
+        if let Some(RunnerRegistration { revoked: true, .. }) = self.registration(runner).await? {
+            return Err(RunnerLinkError::Revoked(runner.clone()));
         }
         let plane_time = self.queue.plane_time().await?;
         let fences: Vec<Fence> = hb
             .held
             .iter()
             .map(|held| Fence {
-                attempt: held.attempt.clone(),
-                lease_epoch: held.lease_epoch.clone(),
+                attempt: AttemptId(held.attempt_id.clone()),
+                lease_epoch: LeaseEpoch(held.lease_epoch),
             })
             .collect();
         let revoked = self
             .queue
-            .renew_unless_revoked(&hb.runner, fences.clone(), self.settings.lease)
+            .renew_unless_revoked(runner, fences.clone(), self.settings.lease)
             .await?
-            .ok_or_else(|| RunnerLinkError::Revoked(hb.runner.clone()))?;
+            .ok_or_else(|| RunnerLinkError::Revoked(runner.clone()))?;
         let expires_at = rfc3339(plane_time + self.settings.lease);
         let leases = fences
             .into_iter()
@@ -462,7 +465,7 @@ impl RunnerLink {
             .collect();
         let (unreadable, presence_failed) = match self
             .queue
-            .heartbeat_presence(hb, &self.instance, self.settings.lease)
+            .heartbeat_presence(runner, hb, &self.instance, self.settings.lease)
             .await
         {
             Ok(Some(written)) if written.throttle_unreadable => (vec!["throttled_until"], None),
@@ -555,15 +558,14 @@ impl RunnerLink {
                         .job
                         .lease
                         .as_ref()
-                        .map(|lease| rfc3339(lease.expires_at))
-                        .unwrap_or_default();
+                        .map(|lease| whole_seconds(lease.expires_at));
                     assignments.push(Assignment {
-                        work,
-                        lease: Lease {
-                            epoch: taken.fence.lease_epoch.clone(),
+                        work: Some(work),
+                        lease: Some(Lease {
+                            epoch: taken.fence.lease_epoch.0,
                             expires_at,
-                        },
-                        checkpoint: None,
+                        }),
+                        ..Assignment::default()
                     });
                 }
                 Err(error) => {
@@ -591,10 +593,21 @@ impl RunnerLink {
     }
 }
 
+/// `time`'s seconds since the Unix epoch, rounded down, 0 before it.
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 /// `time` as RFC 3339 in whole seconds, rounded down, so it is never later than `time`.
 fn rfc3339(time: SystemTime) -> String {
-    let secs = time
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    format_utc_seconds(secs)
+    format_utc_seconds(unix_seconds(time))
+}
+
+/// `time` as a timestamp in whole seconds, rounded down, so it is never later than `time`.
+fn whole_seconds(time: SystemTime) -> Timestamp {
+    Timestamp {
+        seconds: i64::try_from(unix_seconds(time)).unwrap_or(i64::MAX),
+        nanos: 0,
+    }
 }

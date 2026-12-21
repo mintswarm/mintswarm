@@ -39,7 +39,6 @@ pub mod ownership;
 pub mod permissions;
 pub mod pipeline;
 pub mod plan;
-pub mod plane;
 pub mod priority;
 pub mod probe;
 pub mod process_log;
@@ -62,7 +61,6 @@ pub mod tenets;
 pub mod time;
 pub mod tracker;
 pub mod vcs;
-pub mod work;
 
 pub use access_request::AccessRequestData;
 pub use action_result::{ResultArtefact, ResultData, ResultStatus};

@@ -335,7 +335,7 @@ impl Fixture {
         self.run_with(&self.handler(), &key(number)).await
     }
 
-    async fn complete(&self, fence: mintswarm_domain::plane::Fence, done: Done) {
+    async fn complete(&self, fence: mintswarm_domain::ids::Fence, done: Done) {
         self.queue
             .complete(
                 fence,

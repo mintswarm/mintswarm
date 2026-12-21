@@ -23,12 +23,12 @@ use crate::job::interaction::{Answer, Answered, EndedInteraction, RecordedJob};
 use crate::job::kind::Kind;
 use crate::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkItemKind};
 use crate::runner::v1::AttemptOutcomeKind;
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::{
     AttemptId, ConsoleSessionId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId,
     RunnerId, WorkItemId,
 };
 use mintswarm_domain::interaction::EndingRule;
-use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use serde_json::Value;
 

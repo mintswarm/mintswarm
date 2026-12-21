@@ -6,17 +6,17 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId};
-use mintswarm_domain::plane::{Fence, HarnessInfo, ProbeSummary, RunnerMode, RunnerState, Work};
+use mintswarm_domain::ids::{AttemptId, Fence, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId};
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
-use mintswarm_domain::work::StepKind;
 use mintswarm_proto::job::assignment::{
-    Candidate, Misfit, Requirements, RunnerPresence, RunnerStats, WorkPayloadError, capacity_key,
-    decide, fits, misfit, score, seen_within, work_from_payload,
+    Candidate, Misfit, ProbeSummary, Requirements, RunnerPresence, RunnerStats, WorkPayloadError,
+    capacity_key, decide, fits, misfit, score, seen_within, work_from_payload,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AssignedJob, Holder, Job, JobScope, MoveReason};
 use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
+use mintswarm_proto::runner::v1::assignment::Work;
+use mintswarm_proto::runner::v1::{ArtefactKind, Harness, RunnerMode, RunnerState, StepKind};
 use serde_json::{Value, json};
 
 fn t0() -> SystemTime {
@@ -69,10 +69,11 @@ fn presence(name: &str) -> RunnerPresence {
         workers_total: 2,
         load: 0.0,
         suspended_kept: vec![],
-        harnesses: vec![HarnessInfo {
+        harnesses: vec![Harness {
             id: "claude".into(),
             version: "2.0".into(),
             models: vec!["opus".into()],
+            ..Harness::default()
         }],
         probes: vec![
             ProbeSummary {
@@ -254,10 +255,11 @@ fn every_misfit_is_found_and_never_fits() {
 #[test]
 fn an_empty_model_list_reads_as_any_model() {
     let p = project();
-    let unknown = |id: &str| HarnessInfo {
+    let unknown = |id: &str| Harness {
         id: id.into(),
         version: "2.0".into(),
         models: vec![],
+        ..Harness::default()
     };
     let named = read(json!({"harness": "claude", "model": "sonnet"})).expect("reads");
     let unnamed = read(json!({"model": "sonnet"})).expect("reads");
@@ -268,7 +270,7 @@ fn an_empty_model_list_reads_as_any_model() {
     assert_eq!(misfit(Some(&named), Some(&p), &runner), None);
     assert_eq!(misfit(Some(&unnamed), Some(&p), &runner), None);
     let listed = RunnerPresence {
-        harnesses: vec![HarnessInfo {
+        harnesses: vec![Harness {
             models: vec!["opus".into()],
             ..unknown("claude")
         }],
@@ -685,9 +687,9 @@ fn work_reads_from_the_payload_with_the_job_and_attempt() {
     };
     match work_from_payload(&j, &fence).expect("reads") {
         Work::Step(step) => {
-            assert_eq!(step.job, JobId("42".into()));
-            assert_eq!(step.attempt, AttemptId("att-1".into()));
-            assert_eq!(step.step, StepKind::Gates);
+            assert_eq!(step.job_id, "42");
+            assert_eq!(step.attempt_id, "att-1");
+            assert_eq!(step.step(), StepKind::Gates);
         }
         other => panic!("{other:?}"),
     }
@@ -701,4 +703,66 @@ fn work_reads_from_the_payload_with_the_job_and_attempt() {
         work_from_payload(&j, &fence),
         Err(WorkPayloadError::Unreadable(_))
     ));
+    // A stored job missing a key its hand-written type required is refused.
+    j.payload = json!({"work": {"kind": "step", "job": {"step": "gates"}}});
+    assert!(matches!(
+        work_from_payload(&j, &fence),
+        Err(WorkPayloadError::Unreadable(_))
+    ));
+    let mut without_round = stage_job();
+    without_round
+        .as_object_mut()
+        .expect("an object")
+        .remove("round");
+    j.payload = json!({"work": {"kind": "stage", "job": without_round}});
+    assert!(matches!(
+        work_from_payload(&j, &fence),
+        Err(WorkPayloadError::Unreadable(_))
+    ));
+    let mut no_sha = stage_job();
+    no_sha["inputs"][0]
+        .as_object_mut()
+        .expect("an object")
+        .remove("sha256");
+    j.payload = json!({"work": {"kind": "stage", "job": no_sha}});
+    assert!(matches!(
+        work_from_payload(&j, &fence),
+        Err(WorkPayloadError::Unreadable(_))
+    ));
+    // An input without its size reads, as 0.
+    j.payload = json!({"work": {"kind": "stage", "job": stage_job()}});
+    match work_from_payload(&j, &fence).expect("reads") {
+        Work::Stage(stage) => {
+            assert_eq!(stage.job_id, "42");
+            assert_eq!(stage.attempt_id, "att-1");
+            assert_eq!(stage.issue, 7);
+            assert_eq!(stage.artefact(), ArtefactKind::Plan);
+            assert_eq!(stage.round, 1);
+            assert_eq!(stage.effort, None);
+            assert_eq!(stage.inputs.len(), 1);
+            assert_eq!(stage.inputs[0].path, "issue.md");
+            assert_eq!(stage.inputs[0].size, 0);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A stage job in the form the payloads were stored in, with the stored `job` and `attempt`
+/// keys and an input without its size.
+fn stage_job() -> Value {
+    json!({
+        "job": "x",
+        "attempt": "y",
+        "issue": 7,
+        "components": ["core"],
+        "stage": "plan",
+        "harness": "claude",
+        "model": "opus",
+        "effort": null,
+        "base": "a".repeat(40),
+        "instructions": "b".repeat(40),
+        "artefact": "plan",
+        "round": 1,
+        "inputs": [{"path": "issue.md", "sha256": "c".repeat(64)}],
+    })
 }
