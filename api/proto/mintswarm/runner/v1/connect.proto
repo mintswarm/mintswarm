@@ -434,7 +434,7 @@ message StageJob {
   uint64 issue = 3;
   // The issue's components, in the issue's order.
   repeated string components = 4;
-  // The stage's name, as in `.mintswarm/stages/<stage>.md`.
+  // The stage's name, as in `.mintswarm/pipelines/agents/<stage>.md`.
   string stage = 5;
   // The harness that runs the stage, for example `claude`.
   string harness = 6;

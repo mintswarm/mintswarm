@@ -38,8 +38,9 @@ pub struct RunState {
     /// Its recorded results, in commit order.
     #[serde(deserialize_with = "read_results")]
     pub results: Vec<RecordedResult>,
-    /// The work item's live jobs: the run's call jobs and every open interaction, whatever its
-    /// kind and whoever opened it, and the item's other jobs.
+    /// The work item's live jobs: the run's call jobs, a human call among them, and every open
+    /// interaction, whatever its kind and whoever opened it, and the item's other jobs. It may
+    /// hold the job whose end the step handles.
     pub jobs: Vec<LiveJob>,
     /// The run that the rematch which started this run ended; `None` for a run that no rematch
     /// started.
@@ -150,9 +151,12 @@ impl FrameState {
 pub enum FrameStatus {
     /// It runs.
     Active,
-    /// It was left through an exit, or by falling off its end.
+    /// It was left through an exit or by falling off its end, or its resources were handed over,
+    /// so that what a late job of it makes goes where they went.
     Left,
-    /// It was abandoned, its resources still to be undone.
+    /// It ended with its resources still to be undone, and was neither left nor handed over. Its
+    /// valid revisions are invalidated, and the resources it owns stay with it until rewind
+    /// chains have undone them.
     Abandoned,
 }
 
@@ -307,8 +311,10 @@ pub enum Owner<F = FrameId, J = JobId> {
 pub struct Closing<J = JobId> {
     /// The ending.
     pub ending: RunEnding,
-    /// Who receives what a late job makes; `None` leaves it with its abandoned frame, to be
-    /// undone.
+    /// Who receives what a late job makes once its frame and every frame above it have left, the
+    /// root frame included; `None` when nothing has gone to an heir. What a late job of an
+    /// abandoned frame makes stays with that frame, to be undone, and an `assign` goes to its
+    /// call's frame.
     pub heir: Option<Owner<FrameId, J>>,
 }
 
@@ -388,6 +394,12 @@ pub enum Cause {
         /// The reference.
         reference: CrossRunRef,
     },
+    /// A `restart` that would cross a committed merge, refused on the call whose chain issued
+    /// it.
+    CrossesMerge {
+        /// The `restart` target.
+        restart: Name,
+    },
 }
 
 /// A fact a built-in reported with its result.
@@ -402,7 +414,8 @@ pub enum ReportedFact {
     Escalated(JobId),
 }
 
-/// A live job of the work item.
+/// A live job of the work item. A human call is a call job, which the queue holds as an
+/// interaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveJob {

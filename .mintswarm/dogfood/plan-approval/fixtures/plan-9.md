@@ -8,19 +8,19 @@ footprint:
     - ".mintswarm/dogfood/render-agents.py"
     - ".mintswarm/dogfood/save-output.py"
     - ".mintswarm/stages.md"
-    - ".mintswarm/stages/analyse.md"
-    - ".mintswarm/stages/decompose.md"
-    - ".mintswarm/stages/plan.md"
-    - ".mintswarm/stages/review.md"
-    - ".mintswarm/stages/gates.md"
-    - ".mintswarm/stages/implement.md"
+    - ".mintswarm/pipelines/agents/analyse.md"
+    - ".mintswarm/pipelines/agents/decompose.md"
+    - ".mintswarm/pipelines/agents/plan.md"
+    - ".mintswarm/pipelines/agents/review.md"
+    - ".mintswarm/pipelines/agents/gates.md"
+    - ".mintswarm/pipelines/agents/implement.md"
     - ".claude/agents/msw-analyse.md"
     - ".claude/agents/msw-decompose.md"
     - ".claude/agents/msw-plan.md"
     - ".claude/agents/msw-review.md"
     - ".claude/agents/msw-gates.md"
     - ".claude/agents/msw-implement.md"
-    - ".mintswarm/stages/README.md"
+    - ".mintswarm/pipelines/agents/README.md"
   new_files:
     - ".mintswarm/dogfood/save-output.py"
   estimated_lines: 342
@@ -51,5 +51,5 @@ Derived from the approved plan of #9, merged as e867c3f, component `agents`. `fi
 1. **Renderer** — files: `.mintswarm/dogfood/render-agents.py`.
 2. **Save script** — files: `.mintswarm/dogfood/save-output.py` (new).
 3. **Convention** — files: `.mintswarm/stages.md`.
-4. **Stage definitions** — files: `.mintswarm/stages/analyse.md`, `.mintswarm/stages/decompose.md`, `.mintswarm/stages/plan.md`, `.mintswarm/stages/review.md`, `.mintswarm/stages/gates.md`, `.mintswarm/stages/implement.md`, and the regenerated `.claude/agents/msw-analyse.md`, `.claude/agents/msw-decompose.md`, `.claude/agents/msw-plan.md`, `.claude/agents/msw-review.md`, `.claude/agents/msw-gates.md`, `.claude/agents/msw-implement.md`.
-5. **Vocabulary and README** — files: `.mintswarm/stages/README.md`.
+4. **Stage definitions** — files: `.mintswarm/pipelines/agents/analyse.md`, `.mintswarm/pipelines/agents/decompose.md`, `.mintswarm/pipelines/agents/plan.md`, `.mintswarm/pipelines/agents/review.md`, `.mintswarm/pipelines/agents/gates.md`, `.mintswarm/pipelines/agents/implement.md`, and the regenerated `.claude/agents/msw-analyse.md`, `.claude/agents/msw-decompose.md`, `.claude/agents/msw-plan.md`, `.claude/agents/msw-review.md`, `.claude/agents/msw-gates.md`, `.claude/agents/msw-implement.md`.
+5. **Vocabulary and README** — files: `.mintswarm/pipelines/agents/README.md`.

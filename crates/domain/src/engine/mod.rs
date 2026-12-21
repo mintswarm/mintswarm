@@ -7,7 +7,8 @@
 //! it stand the rules that bind a call's inputs ([`bind()`]), that record revisions with the facts
 //! the review log reads ([`record_outputs`], [`record_copies`]), and that find the last push, the
 //! committed merges and the attempts charged to a call ([`last_push`], [`committed_merges`],
-//! [`charged_attempts`]).
+//! [`charged_attempts`]). The rules by which a frame ends, leaves, is abandoned or restarts, and
+//! what goes with its jobs, stand over the view too ([`Endings`]).
 //!
 //! `docs/architecture/pipeline-engine.md` describes the model, and how a plan meets the queue.
 //!
@@ -21,6 +22,7 @@
 //! and the program's call paths, names and outcomes are the types of [`crate::pipeline`].
 
 pub mod bind;
+pub mod ending;
 pub mod guard;
 pub mod plan;
 pub mod record;
@@ -30,6 +32,7 @@ pub mod state;
 pub mod view;
 
 pub use bind::{BindError, Binding, Bound, BoundInput, BoundRevision, bind};
+pub use ending::{EndingError, Endings, RefusedTo, Restarted};
 pub use guard::{ExceededEnd, GuardError, Guarded, Transfer};
 pub use plan::{
     Attempts, Deletion, DeletionReason, EdgeEnd, EdgeReason, Fate, FrameRef, JobRef, NewEdge,

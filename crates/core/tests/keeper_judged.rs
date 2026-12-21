@@ -54,7 +54,7 @@ const ADDRESS_1: &str = "---\nstatus: complete\nartefact: address\nquestions: []
 
 /// Each check name of the retired `test_landing` and `test_rename`, as the base selftest printed
 /// it, with the test here that holds the case now.
-const RETIRED_CASES: [(&str, &str); 63] = [
+const RETIRED_CASES: [(&str, &str); 64] = [
     (
         "landing clean record passes",
         "a_passing_pr_is_resolved_approved_steered_and_merged_in_order",
@@ -136,7 +136,11 @@ const RETIRED_CASES: [(&str, &str); 63] = [
         "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
-        "landing a change to .mintswarm/stages/x.txt refuses",
+        "landing a change to .mintswarm/pipelines/agents/x.txt refuses",
+        "a_protected_change_lands_only_with_a_safe_verdict",
+    ),
+    (
+        "landing a change to .mintswarm/pipelines/fragments/x.txt refuses",
         "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
@@ -1020,7 +1024,7 @@ async fn needs_a_safe_verdict(path: &str, file: &ChangedFile) {
 #[tokio::test]
 async fn a_protected_change_lands_only_with_a_safe_verdict() {
     let globs = policy().protected_paths;
-    assert_eq!(globs.len(), 43, "{globs:?}");
+    assert_eq!(globs.len(), 44, "{globs:?}");
     for glob in globs {
         let path = glob.replace("**", "x.txt");
         needs_a_safe_verdict(&path, &changed(&path, None)).await;
@@ -1460,7 +1464,7 @@ async fn a_head_that_moves_after_the_writes_leaves_the_approval_reported() {
 fn every_retired_case_has_its_test() {
     let source = include_str!("keeper_judged.rs");
     let names: BTreeSet<&str> = RETIRED_CASES.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names.len(), 63, "the retired cases are 63 distinct names");
+    assert_eq!(names.len(), 64, "the retired cases are 64 distinct names");
     for (case, test) in RETIRED_CASES {
         assert!(
             source.contains(&format!("fn {test}(")),

@@ -8,9 +8,9 @@
 use mintswarm_domain::pipeline::builtins::signature;
 use mintswarm_domain::records::{Band, Doubt, Mode};
 use mintswarm_domain::{
-    ArtefactKind, AssessmentEnvelope, DataFrontmatter, SafetyResult, SafetyVerdict, VerdictData,
-    read_data,
+    ArtefactKind, AssessmentEnvelope, SafetyResult, SafetyVerdict, VerdictData,
 };
+use mintswarm_proto::frontmatter::{DataFrontmatter, read_data};
 use mintswarm_rules::check_verdict::VerdictOutcome::{AboveThreshold, BelowThreshold, Unsafe};
 use mintswarm_rules::check_verdict::{Judged, VerdictOutcome, outcome};
 use serde_json::json;

@@ -19,6 +19,8 @@
       "Skill(msw-landing-post *)",
       "Skill(msw-landing-pre)",
       "Skill(msw-landing-pre *)",
+      "Skill(msw-message)",
+      "Skill(msw-message *)",
       "Skill(msw-new-job)",
       "Skill(msw-new-job *)",
       "Skill(msw-package-request)",

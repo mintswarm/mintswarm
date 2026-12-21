@@ -154,7 +154,7 @@ pub(crate) fn envelope_problems(
     let Ok(document) = crate::frontmatter::read(text) else {
         return Err(format!("the {noun}'s frontmatter is not usable"));
     };
-    if document.frontmatter.header().artefact != rules.kind {
+    if document.frontmatter.kind() != rules.kind {
         return Err(format!(
             "the {noun}'s artefact is not {}",
             rules.kind.as_str()

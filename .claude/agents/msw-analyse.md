@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/analyse.md and .mintswarm/stages/fragments/review-route.md and .mintswarm/stages/fragments/glossary.md and .mintswarm/stages/fragments/tracker.md and .mintswarm/stages/fragments/memories.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/pipelines/agents/analyse.md and .mintswarm/pipelines/fragments/review-route.md and .mintswarm/pipelines/fragments/glossary.md and .mintswarm/pipelines/fragments/tracker.md and .mintswarm/pipelines/fragments/memories.md and .mintswarm/pipelines/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-analyse
 description: "mintswarm analyse stage. Studies one issue (design, plan or implementation) against the repository and its parent artefacts and returns an analysis. Read-only."
 tools: Read, Grep, Glob, Bash

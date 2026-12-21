@@ -4,12 +4,14 @@
 #![cfg(test)]
 
 use mintswarm_domain::ArtefactKind;
-use mintswarm_domain::question::QuestionViolation;
-use mintswarm_domain::work::{OutcomeStatus, StageOutcome, StageOutput};
+use mintswarm_proto::check::QuestionViolation;
+use mintswarm_proto::runner::v1::{
+    ArtefactKind as WireKind, QuestionKind, StageOutput, StageResult, StageStatus,
+};
 use mintswarm_rules::binding::digest;
 use mintswarm_rules::output::{
     CONTENT_RULE, EXPECTED, EXPECTED_RULE, QUESTIONS, RULES, canonical, capture,
-    capture_transcript, check_expected,
+    capture_transcript, check_expected, read_record,
 };
 
 const PATH: &str = ".mintswarm/job/outputs/review.md";
@@ -45,20 +47,15 @@ fn refused(reply: &str) -> &'static str {
     }
 }
 
-fn outcome(
-    status: OutcomeStatus,
-    artefact: ArtefactKind,
-    outputs: &[&str],
-    reason: &str,
-) -> StageOutcome {
-    StageOutcome {
-        status,
-        artefact,
+fn outcome(status: StageStatus, artefact: WireKind, outputs: &[&str], reason: &str) -> StageResult {
+    StageResult {
+        status: status.into(),
+        artefact: artefact.into(),
         round: 1,
         outputs: outputs
             .iter()
             .map(|path| StageOutput {
-                kind: artefact,
+                kind: artefact.into(),
                 path: path.to_string(),
                 sha256: "ab".repeat(32),
             })
@@ -83,12 +80,12 @@ fn a_valid_reply_gives_its_document_and_record() {
     let captured = capture(&reply(), 1, PATH).expect("the reply is saved");
     assert_eq!(captured.document, DOCUMENT);
     assert_eq!(captured.characters, DOCUMENT.chars().count());
-    let expected = StageOutcome {
-        status: OutcomeStatus::Complete,
-        artefact: ArtefactKind::Review,
+    let expected = StageResult {
+        status: StageStatus::Complete.into(),
+        artefact: WireKind::Review.into(),
         round: 1,
         outputs: vec![StageOutput {
-            kind: ArtefactKind::Review,
+            kind: WireKind::Review.into(),
             path: PATH.into(),
             sha256: digest(DOCUMENT.as_bytes()),
         }],
@@ -98,7 +95,7 @@ fn a_valid_reply_gives_its_document_and_record() {
         pr_title: None,
     };
     assert_eq!(captured.outcome, expected);
-    let record: StageOutcome = serde_json::from_str(&captured.record).unwrap();
+    let record = read_record(&captured.record).expect("the record reads");
     assert_eq!(record, expected);
 }
 
@@ -112,11 +109,12 @@ reason: The types live in domain.}\nreason: \"\"\ncommit: \"feat(domain): add th
 pr_title: \"feat(domain): a parser\"\nverification: []\n---\n# Handoff: a parser\n\nDone.\n";
     let captured = capture(&reply_of(document), 3, "out/handoff.md").expect("saved");
     let outcome = &captured.outcome;
-    assert_eq!(outcome.status, OutcomeStatus::NeedsInput);
-    assert_eq!(outcome.artefact, ArtefactKind::Handoff);
+    assert_eq!(outcome.status(), StageStatus::NeedsInput);
+    assert_eq!(outcome.artefact(), WireKind::Handoff);
     assert_eq!(outcome.round, 3);
     assert_eq!(outcome.questions.len(), 1);
     assert_eq!(outcome.questions[0].id, "q1");
+    assert_eq!(outcome.questions[0].kind(), QuestionKind::Recommended);
     assert_eq!(
         outcome.commit.as_deref(),
         Some("feat(domain): add the parser")
@@ -125,7 +123,7 @@ pr_title: \"feat(domain): a parser\"\nverification: []\n---\n# Handoff: a parser
     assert_eq!(
         outcome.outputs,
         [StageOutput {
-            kind: ArtefactKind::Handoff,
+            kind: WireKind::Handoff.into(),
             path: "out/handoff.md".into(),
             sha256: digest(captured.document.as_bytes()),
         }]
@@ -277,14 +275,14 @@ fn check_expected_accepts_the_stage_outcome() {
     let outputs = [".mintswarm/job/outputs/plan.md"];
     assert!(
         check_expected(
-            &outcome(OutcomeStatus::Complete, ArtefactKind::Plan, &outputs, ""),
+            &outcome(StageStatus::Complete, WireKind::Plan, &outputs, ""),
             ArtefactKind::Plan
         )
         .is_ok()
     );
     let failed = outcome(
-        OutcomeStatus::Failed,
-        ArtefactKind::Plan,
+        StageStatus::Failed,
+        WireKind::Plan,
         &outputs,
         "the gates never pass",
     );
@@ -296,18 +294,13 @@ fn check_expected_names_each_field() {
     let outputs = [".mintswarm/job/outputs/plan.md"];
     let cases = [
         (
-            outcome(
-                OutcomeStatus::Complete,
-                ArtefactKind::Analysis,
-                &outputs,
-                "",
-            ),
+            outcome(StageStatus::Complete, WireKind::Analysis, &outputs, ""),
             "artefact:",
         ),
         (
             outcome(
-                OutcomeStatus::Complete,
-                ArtefactKind::Plan,
+                StageStatus::Complete,
+                WireKind::Plan,
                 &[".mintswarm/job/outputs/analysis.md"],
                 "",
             ),
@@ -315,28 +308,23 @@ fn check_expected_names_each_field() {
         ),
         (
             outcome(
-                OutcomeStatus::Complete,
-                ArtefactKind::Plan,
+                StageStatus::Complete,
+                WireKind::Plan,
                 &[".mintswarm/job/outputs/plan.md", "extra.md"],
                 "",
             ),
             "outputs:",
         ),
         (
-            outcome(OutcomeStatus::Complete, ArtefactKind::Plan, &[], ""),
+            outcome(StageStatus::Complete, WireKind::Plan, &[], ""),
             "outputs:",
         ),
         (
-            outcome(OutcomeStatus::Failed, ArtefactKind::Plan, &outputs, ""),
+            outcome(StageStatus::Failed, WireKind::Plan, &outputs, ""),
             "reason:",
         ),
         (
-            outcome(
-                OutcomeStatus::Failed,
-                ArtefactKind::Plan,
-                &outputs,
-                " \t\u{3000}",
-            ),
+            outcome(StageStatus::Failed, WireKind::Plan, &outputs, " \t\u{3000}"),
             "reason:",
         ),
     ];
@@ -348,7 +336,7 @@ fn check_expected_names_each_field() {
         assert_eq!(found.len(), 1, "{}", fault.fault);
         assert!(found[0].starts_with(field), "{}", fault.fault);
     }
-    let all = outcome(OutcomeStatus::Failed, ArtefactKind::Review, &["x.md"], "");
+    let all = outcome(StageStatus::Failed, WireKind::Review, &["x.md"], "");
     let fault = check_expected(&all, ArtefactKind::Plan).expect_err("three mismatches");
     let fields: Vec<&str> = listed(&fault.fault)
         .iter()
@@ -447,4 +435,262 @@ fn canonical_maps_line_endings_and_final_newlines() {
         let once = canonical(text);
         assert_eq!(canonical(&once), once, "{text:?}");
     }
+}
+
+/// A `complete` analysis with no questions.
+const COMPLETE_ANALYSIS: &str = "---\nstatus: complete\nartefact: analysis\nquestions: []\n\
+reason: \"\"\nsplit: { proposed: false, reason: none, finding: '' }\n\
+size: { value: M, reasons: [One reason.] }\nshort_title: Floor rules\n\
+glossary: { terms: [], remove: [] }\n---\n# Analysis: floor rules\n\nDone.\n";
+
+/// A `needs_input` analysis whose questions have options with and without `trade_off`, a
+/// recommendation with and without `answer`, and references of every kind.
+const NEEDS_INPUT_ANALYSIS: &str = concat!(
+    "---\n",
+    "status: needs_input\n",
+    "artefact: analysis\n",
+    "questions:\n",
+    "  - id: q1\n",
+    "    kind: recommended\n",
+    "    question: Which parser?\n",
+    "    why: It decides the component.\n",
+    "    shape: one\n",
+    "    options:\n",
+    "      - {id: a, label: domain, consequence: Types and parser together., trade_off: A wider crate.}\n",
+    "      - {id: b, label: runner, consequence: Only the runner parses.}\n",
+    "    recommendation: {choice: [a], reason: The types live in domain.}\n",
+    "    references:\n",
+    "      - {kind: file, target: crates/domain/src/lib.rs, lines: 1-20}\n",
+    "      - {kind: artefact, target: analysis}\n",
+    "      - {kind: ticket, target: \"#2147\"}\n",
+    "      - {kind: design, target: \"§4.2\"}\n",
+    "      - {kind: answer, target: s1/q2}\n",
+    "      - {kind: url, target: \"https://example.com/a\"}\n",
+    "  - id: q2\n",
+    "    kind: must_decide\n",
+    "    question: What should the reader be called?\n",
+    "    why: The docs name it.\n",
+    "    shape: open\n",
+    "    recommendation: {answer: The frontmatter reader, reason: It reads the frontmatter.}\n",
+    "  - id: q3\n",
+    "    kind: assumption\n",
+    "    question: Does the record keep its keys?\n",
+    "    why: Old rounds still read.\n",
+    "    shape: yes_no\n",
+    "    recommendation: {choice: [\"yes\"], reason: Nothing else changes.}\n",
+    "  - id: q4\n",
+    "    kind: must_decide\n",
+    "    question: Who owns the reader?\n",
+    "    why: Its crate follows.\n",
+    "    shape: open\n",
+    "reason: \"\"\n",
+    "split: { proposed: false, reason: none, finding: '' }\n",
+    "size: { value: M, reasons: [One reason.] }\n",
+    "short_title: Floor rules\n",
+    "glossary: { terms: [], remove: [] }\n",
+    "---\n",
+    "# Analysis: floor rules\n\nFour questions.\n",
+);
+
+/// A `failed` plan with a reason, a commit and a PR title.
+const FAILED_PLAN: &str = "---\nstatus: failed\nartefact: plan\nquestions: []\n\
+reason: \"The gates never pass.\"\ncommit: \"feat(rules): pin the record\"\n\
+pr_title: \"feat(rules): pin the saver record\"\n---\n# Plan: the record\n\nFailed.\n";
+
+/// The record the base saver wrote for the `complete` analysis, at stage round 2, byte for byte.
+const COMPLETE_RECORD: &str = r##"{
+  "status": "complete",
+  "artefact": "analysis",
+  "round": 2,
+  "outputs": [
+    {
+      "kind": "analysis",
+      "path": ".mintswarm/job/outputs/analysis.md",
+      "sha256": "d493a1f3221448a0b0f1189b966550428b0b16312f911ef6feb384a40c7e0a23"
+    }
+  ],
+  "questions": [],
+  "reason": "",
+  "commit": null,
+  "pr_title": null
+}
+"##;
+
+/// The record the base saver wrote for the `needs_input` analysis, at stage round 2, byte for byte.
+const NEEDS_INPUT_RECORD: &str = r##"{
+  "status": "needs_input",
+  "artefact": "analysis",
+  "round": 2,
+  "outputs": [
+    {
+      "kind": "analysis",
+      "path": ".mintswarm/job/outputs/analysis.md",
+      "sha256": "1d07c981cb76f93c68fdc07bdd920972b331b2a047a64dbbbd718b8e24f750ce"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q1",
+      "kind": "recommended",
+      "question": "Which parser?",
+      "why": "It decides the component.",
+      "shape": "one",
+      "options": [
+        {
+          "id": "a",
+          "label": "domain",
+          "consequence": "Types and parser together.",
+          "trade_off": "A wider crate."
+        },
+        {
+          "id": "b",
+          "label": "runner",
+          "consequence": "Only the runner parses.",
+          "trade_off": null
+        }
+      ],
+      "recommendation": {
+        "choice": [
+          "a"
+        ],
+        "answer": null,
+        "reason": "The types live in domain."
+      },
+      "references": [
+        {
+          "kind": "file",
+          "target": "crates/domain/src/lib.rs",
+          "lines": "1-20"
+        },
+        {
+          "kind": "artefact",
+          "target": "analysis",
+          "lines": null
+        },
+        {
+          "kind": "ticket",
+          "target": "#2147",
+          "lines": null
+        },
+        {
+          "kind": "design",
+          "target": "§4.2",
+          "lines": null
+        },
+        {
+          "kind": "answer",
+          "target": "s1/q2",
+          "lines": null
+        },
+        {
+          "kind": "url",
+          "target": "https://example.com/a",
+          "lines": null
+        }
+      ]
+    },
+    {
+      "id": "q2",
+      "kind": "must_decide",
+      "question": "What should the reader be called?",
+      "why": "The docs name it.",
+      "shape": "open",
+      "options": [],
+      "recommendation": {
+        "choice": [],
+        "answer": "The frontmatter reader",
+        "reason": "It reads the frontmatter."
+      },
+      "references": []
+    },
+    {
+      "id": "q3",
+      "kind": "assumption",
+      "question": "Does the record keep its keys?",
+      "why": "Old rounds still read.",
+      "shape": "yes_no",
+      "options": [],
+      "recommendation": {
+        "choice": [
+          "yes"
+        ],
+        "answer": null,
+        "reason": "Nothing else changes."
+      },
+      "references": []
+    },
+    {
+      "id": "q4",
+      "kind": "must_decide",
+      "question": "Who owns the reader?",
+      "why": "Its crate follows.",
+      "shape": "open",
+      "options": [],
+      "recommendation": null,
+      "references": []
+    }
+  ],
+  "reason": "",
+  "commit": null,
+  "pr_title": null
+}
+"##;
+
+/// The record the base saver wrote for the `failed` plan, at stage round 2, byte for byte.
+const FAILED_RECORD: &str = r##"{
+  "status": "failed",
+  "artefact": "plan",
+  "round": 2,
+  "outputs": [
+    {
+      "kind": "plan",
+      "path": ".mintswarm/job/outputs/plan.md",
+      "sha256": "e4b9552957902a28812c94ee321197706cbd599d78a41e968c814b3c6dc244f0"
+    }
+  ],
+  "questions": [],
+  "reason": "The gates never pass.",
+  "commit": "feat(rules): pin the record",
+  "pr_title": "feat(rules): pin the saver record"
+}
+"##;
+
+#[test]
+fn the_record_is_the_base_saver_record() {
+    for (document, path, record) in [
+        (
+            COMPLETE_ANALYSIS,
+            ".mintswarm/job/outputs/analysis.md",
+            COMPLETE_RECORD,
+        ),
+        (
+            NEEDS_INPUT_ANALYSIS,
+            ".mintswarm/job/outputs/analysis.md",
+            NEEDS_INPUT_RECORD,
+        ),
+        (FAILED_PLAN, ".mintswarm/job/outputs/plan.md", FAILED_RECORD),
+    ] {
+        let captured = capture(&reply_of(document), 2, path).expect("saved");
+        assert_eq!(captured.record, record, "{document}");
+    }
+}
+
+#[test]
+fn read_record_ignores_an_unknown_key_and_refuses_a_record_without_status_or_artefact() {
+    let mut extra: serde_json::Value = serde_json::from_str(NEEDS_INPUT_RECORD).unwrap();
+    extra["later"] = serde_json::json!({ "key": 1 });
+    let read = read_record(&extra.to_string()).expect("an unknown key is ignored");
+    assert_eq!(
+        read,
+        read_record(NEEDS_INPUT_RECORD).expect("the record reads")
+    );
+    for key in ["status", "artefact"] {
+        let mut value: serde_json::Value = serde_json::from_str(FAILED_RECORD).unwrap();
+        value.as_object_mut().unwrap().remove(key);
+        assert!(read_record(&value.to_string()).is_err(), "{key} absent");
+        value[key] = serde_json::Value::Null;
+        assert!(read_record(&value.to_string()).is_err(), "{key} null");
+    }
+    assert!(read_record("{}").is_err());
+    assert!(read_record("not json").is_err());
 }

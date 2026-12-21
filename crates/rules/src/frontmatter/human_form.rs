@@ -2,7 +2,7 @@
 //! artefact's data, which interpolation substitutes for an artefact of that kind.
 //!
 //! [`render`] matches every [`DataFrontmatter`] variant, one per data-only kind, with no wildcard
-//! arm, so a data-only kind that [`mintswarm_domain::read_data`] reads but that has no form here
+//! arm, so a data-only kind that [`mintswarm_proto::frontmatter::read_data`] reads but that has no form here
 //! does not compile.
 //!
 //! # Contract
@@ -372,12 +372,12 @@ use mintswarm_domain::glossary::Changes;
 use mintswarm_domain::records::{ReviewVerdict, SteerVia};
 use mintswarm_domain::{
     AccessRequestData, AddressData, AnalysisData, ApprovalPackageData, ApprovalRecordData,
-    CandidateData, DataFrontmatter, DecompositionChild, DecompositionData, DesignData,
-    FloorOutcome, FloorRecordData, Footprint, GateReportData, GateReportStatus, GateReportVerdict,
-    PlanData, PrRefData, RefusalData, RefusalKind, RelatedItem, ResultData, ResultStatus,
-    ReviewResultData, SafetyResult, SizeJudgement, SteerData, SteerSource, TicketRefsData,
-    VerdictData,
+    CandidateData, DecompositionChild, DecompositionData, DesignData, FloorOutcome,
+    FloorRecordData, Footprint, GateReportData, GateReportStatus, GateReportVerdict, PlanData,
+    PrRefData, RefusalData, RefusalKind, RelatedItem, ResultData, ResultStatus, ReviewResultData,
+    SafetyResult, SizeJudgement, SteerData, SteerSource, TicketRefsData, VerdictData,
 };
+use mintswarm_proto::frontmatter::DataFrontmatter;
 
 use super::{RenderError, envelope, findings, questions, related, responses};
 use crate::render::{fence_len, inert, is_removed, span};

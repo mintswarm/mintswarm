@@ -3,7 +3,7 @@
 //! the same keys, and `crates/proto/tests/data_only.rs` keeps the two in agreement.
 //!
 //! The document is this data alone, with no stage-result header, and
-//! [`read_data`](crate::frontmatter::read_data) reads it. Checking the outcome against the
+//! `mintswarm_proto::frontmatter::read_data` reads it. Checking the outcome against the
 //! action's known outcomes is the engine's.
 
 use serde::{Deserialize, Serialize};

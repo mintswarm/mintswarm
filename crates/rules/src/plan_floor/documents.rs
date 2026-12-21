@@ -3,21 +3,23 @@
 //! `blocking-questions` also holds the plan's `duplicate` and `contradicts` rows that no
 //! [`QuestionKind::MustDecide`] question names, by the relation stop rule of [`crate::related`].
 //!
-//! Every question kind is a [`QuestionKind`] of the frontmatter header, and its name is its serde
-//! form: the floor holds no kind name of its own, and every decision on a kind is an exhaustive
-//! match, so a kind the header adds fails to compile here until the floor handles it.
+//! Every question kind is a generated `runner::v1` [`QuestionKind`] of the frontmatter header, and
+//! its name is its serde naming: the floor holds no kind name of its own, and every decision on a
+//! kind is an exhaustive match, so a kind the header adds fails to compile here until the floor
+//! handles it. The unspecified kind never reaches the floor, since both readers refuse it.
 
 use std::collections::BTreeSet;
 
-use mintswarm_domain::question::QuestionKind;
 use mintswarm_domain::records::{Json, RuleResult};
-use serde::Deserialize;
-use serde::de::IntoDeserializer;
+use mintswarm_proto::runner::v1::QuestionKind;
+use mintswarm_proto::serde_naming::{enum_from_value, enum_to_value};
 
 use super::rule;
 use crate::frontmatter::{self, ReadError};
 use crate::json;
-use crate::markdown::{document_lines, headings, is_py_space, issue_body, py_strip, section};
+use crate::markdown::{
+    document_lines, headings, is_py_space, issue_body, list_item, py_strip, section,
+};
 use crate::py::{flat, repr_str};
 use crate::related;
 
@@ -30,7 +32,7 @@ const COMPONENTS: &str = "- **Components:**";
 fn blocks(kind: QuestionKind) -> bool {
     match kind {
         QuestionKind::MustDecide | QuestionKind::Recommended => true,
-        QuestionKind::Assumption => false,
+        QuestionKind::Assumption | QuestionKind::Unspecified => false,
     }
 }
 
@@ -39,7 +41,7 @@ fn blocks(kind: QuestionKind) -> bool {
 fn names_related(kind: QuestionKind) -> bool {
     match kind {
         QuestionKind::MustDecide => true,
-        QuestionKind::Recommended | QuestionKind::Assumption => false,
+        QuestionKind::Recommended | QuestionKind::Assumption | QuestionKind::Unspecified => false,
     }
 }
 
@@ -49,13 +51,16 @@ fn next_kind(kind: Option<QuestionKind>) -> Option<QuestionKind> {
         None => Some(QuestionKind::MustDecide),
         Some(QuestionKind::MustDecide) => Some(QuestionKind::Recommended),
         Some(QuestionKind::Recommended) => Some(QuestionKind::Assumption),
-        Some(QuestionKind::Assumption) => None,
+        Some(QuestionKind::Assumption | QuestionKind::Unspecified) => None,
     }
 }
 
-/// The name of `kind`: its serde form.
+/// The full proto name of [`QuestionKind`].
+const QUESTION_KIND: &str = "mintswarm.runner.v1.QuestionKind";
+
+/// The name of `kind`: its serde naming.
 fn kind_name(kind: QuestionKind) -> String {
-    match serde_json::to_value(kind) {
+    match enum_to_value(QUESTION_KIND, kind.into()) {
         Ok(serde_json::Value::String(name)) => name,
         _ => format!("{kind:?}"),
     }
@@ -75,14 +80,13 @@ fn kind_cause() -> String {
     format!("a question's kind is not {listed}")
 }
 
-/// The kind a record question names, read through [`QuestionKind`]'s serde form.
+/// The kind a record question names, read through [`QuestionKind`]'s serde naming.
 fn record_kind(kind: Option<&Json>) -> Option<QuestionKind> {
     let Some(Json::String(kind)) = kind else {
         return None;
     };
-    let deserializer: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
-        kind.as_str().into_deserializer();
-    QuestionKind::deserialize(deserializer).ok()
+    let number = enum_from_value(QUESTION_KIND, &serde_json::Value::String(kind.clone())).ok()?;
+    QuestionKind::try_from(number).ok()
 }
 
 fn get<'j>(entries: &'j [(String, Json)], key: &str) -> Option<&'j Json> {
@@ -122,7 +126,7 @@ fn header_questions(document: &frontmatter::Document) -> Vec<(QuestionKind, Stri
         .header()
         .questions
         .iter()
-        .map(|question| (question.kind, question.question.clone()))
+        .map(|question| (question.kind(), question.question.clone()))
         .collect()
 }
 
@@ -201,30 +205,10 @@ fn normalise(text: &str) -> String {
         .join(" ")
 }
 
-/// What follows a list marker when `rest` is all of the line after it: `None` unless it is empty
-/// or starts with a space or tab, which `(?:[ \t]+|$)(.*)` then drops.
-fn after_marker(rest: &str) -> Option<&str> {
-    if rest.is_empty() || rest.starts_with([' ', '\t']) {
-        Some(rest.trim_start_matches([' ', '\t']))
-    } else {
-        None
-    }
-}
-
-/// The text of a criterion item on `line`, by `floor.py`'s `ITEM` and `CHECKBOX`.
+/// The text of a criterion item on `line`, by `floor.py`'s `ITEM` and `CHECKBOX`: the text of
+/// its [`list_item`].
 fn item(line: &str) -> Option<&str> {
-    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let rest = if digits > 0 {
-        line[digits..].strip_prefix(['.', ')'])?
-    } else {
-        line.strip_prefix(['-', '*', '+'])?
-    };
-    let rest = after_marker(rest)?;
-    let boxed = rest
-        .strip_prefix("[ ]")
-        .or_else(|| rest.strip_prefix("[x]"))
-        .and_then(after_marker);
-    Some(boxed.unwrap_or(rest))
+    list_item(line).map(|i| i.text)
 }
 
 /// The issue's criteria, as `issue_criteria` reads them.

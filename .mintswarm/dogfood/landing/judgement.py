@@ -11,7 +11,7 @@ own path, with that module's floor.py set, and floor.py next to this file
 (for MIN_CONFIDENCE), and sets sys.dont_write_bytecode first, so no
 __pycache__ is left behind.
 
-The landing document (.mintswarm/stages/landing.md, "## Output") carries the
+The landing document (.mintswarm/pipelines/agents/landing.md, "## Output") carries the
 same envelope as the assess stage's assessment, under `envelope` in its
 `landing` frontmatter, read by decision.py's own envelope_problems through
 `tool frontmatter show`, with the kind `landing`, the landing hard and

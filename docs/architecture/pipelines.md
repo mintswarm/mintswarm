@@ -807,9 +807,11 @@ The rules below are normative for the types, the loader and the engine.
   - At each call path, a human call whose resolved outcome routing holds `do_step`, from the call site, the action or either `default`, must be reached from an `exceeded` chain: in one, or below one through the chains of call sites, built-in calls included, and the own chains of the called actions.
   - A held sequence's call list is a frame of its own, so a human call there is not reached from the `exceeded` chain that called the sequence.
   - A human action that nothing calls has no call site at which its `do_step` could act, so its own map is not refused.
-- A `restart` that would cross an irreversible effect ([6.7](#67-effects-scopes-and-rewind)) is refused.
-  - The refusal becomes the status `failed` on the call site whose routing issued the restart.
-  - That call site's `on_status`, or the escalation, handles it.
+- A `restart` that would cross an irreversible effect ([6.7](#67-effects-scopes-and-rewind)) is refused (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)).
+  - The refusal becomes the status `failed` on the call whose routing issued the restart.
+  - That call's `on_status` handles it, unless that call has already failed. The status then goes on as one it does not catch: for a hook to the call site of the hook, for any other call out of its call list, and at the root to the engine's escalation.
+  - When the `restart` ended an `exceeded` chain, the status leaves that chain instead, and with it the call list that holds the chain's root, also when a hook issued the transfer.
+  - A refused `restart` raises no counter, applies no reset and leaves the hold in place until its status leaves the call list ([pipeline-engine.md](pipeline-engine.md#where-a-refused-restarts-status-goes)).
 - **Rematch.** A `rematch` abandons every frame of the run, ends the run with the outcome `rematched`, pins again and matches the triggers again. A match on any pipeline in the run's lineage escalates. The ended run's artefacts are available as `{ provided: previous_run }`.
 
 ### 6.4 Loops and termination
@@ -832,6 +834,7 @@ The rules below are normative for the types, the loader and the engine.
   - **`skip` accepts the loop.** Control resumes at the call site after `from`. The pass is not raised, no counter changes, the held resets are dropped, and the loop's latest revisions stay current.
   - **`do_step`** is legal only as a person's choice. It applies the held resets and runs the guarded call once more. It raises the pass, with the guarded call as the target, and raises no counter.
   - **`{ restart: <call> }`** must target another call, under its own `rounds` entry, whose counter it consumes; a `restart` of the guarded call itself is refused. The held resets are dropped. Resets written inside the `exceeded` chain are conditional on its own transfer, like any chain's.
+  - **A refused `restart`,** one that would cross a committed merge ([6.3](#63-control-expressions)), ends the chain with the status `failed`, which leaves the chain and the frame's call list. The held resets are dropped (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)).
   - **`exit` and `stop`** leave the frame, and the held resets are dropped. `rematch` leaves the frame too, and a fall-through is a forward move, like `skip`.
   - **The `exceeded` transfers form a graph** over the counters of a call list: an edge runs from a counter to the counter consumed by each guarded `restart` written in its `exceeded` chain, at any depth through the chains of the calls made there. The loader refuses a cycle in it (`exceeded_reentry`). A self-edge is a `restart` of the guarded call from its own `exceeded` chain; a longer cycle is a ring of `exceeded` chains, each restarting the next exhausted loop, which would never end without a person. An inner loop's `exceeded` chain that restarts an outer loop is legal.
 - **Every backward transfer needs a matching `rounds` entry**, whether it comes from an outcome map, `on_status`, a hook, a timeout chain or an `exceeded` chain: the `restart` target needs a `rounds` entry whose `from` is the chain's root. The loader refuses an unguarded backward transfer (`unguarded_transfer`). It consumes no counter, so it gives no follow-on error, such as a rank check of its chain's resets.
@@ -953,10 +956,11 @@ If every job's executor returns, every automatic execution reaches completion, f
 - **The measure** of a frame is the vector of remaining budgets (`max − counter`) of its counters, ordered by rank from highest to lowest and compared lexicographically.
 - **It strictly decreases on every guarded backward transfer that goes ahead.** That transfer lowers its consumed counter's budget by one, and it raises only the budgets of strictly lower-ranked counters, through the resets it applies. The vector is bounded below by zero.
 - **A cancelled transfer** only holds its chain's resets, so it changes no budget. The held resets apply only if a person's `do_step` ends the `exceeded` chain, and every other ending drops them.
-- **The `exceeded` chain ends in one of four ways**, so it never re-enters the loop automatically:
+- **The `exceeded` chain ends in one of five ways**, so it never re-enters the loop automatically:
   - a forward move (`skip` resumes after `from`);
   - leaving the frame (`exit`, `stop`);
   - another guarded transfer, which either lowers a budget or is cancelled into another `exceeded` chain; the exceeded-transfer graph is acyclic, so those hand-offs are bounded;
+  - a refused `restart`, whose status leaves the chain and the call list, and changes no budget;
   - `do_step`, which only a person issues.
 - **Forward moves** are bounded by the sequence's length.
 - **Frame depth** is bounded, because the invocation graph is acyclic.
@@ -1044,7 +1048,7 @@ If every job's executor returns, every automatic execution reaches completion, f
   - **Two readers go by the pass and not by the validity** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). For both, the latest revision is the one whose call place has the greatest pass, which is never a tie, since a call site of the call list runs at most once in a pass. They differ on what a late job made:
     - A reference in a **`rewind` chain** is a backward one, and reads the latest revision also when it is `invalidated`, as the abandonment that started the chain has made it. The output of a late job counts like any other, since the chain undoes what was really made.
     - A **`previous_run`** reference also reads an `invalidated` revision, since a `rematch` abandons every frame of the run it ends. The output of a late job does not count, since that run never went on with it; the recorded result that names the revision says that it came late. A reference to a nested call site follows, at each level, the frame that was entered in the greatest pass, and does not fall back to an earlier one.
-  - **`$in.<name>` in a `rewind` chain** gives what the undone call ran with (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). When that call finished, its recorded result names the revisions it read. When it did not, its inputs are what its parent held when the call was reached, whatever their validity now, without the output of a late job and without anything produced or redone since.
+  - **`$in.<name>` in a `rewind` chain** gives what the undone call ran with (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). When that call finished, its recorded result names the revisions it read. When it did not, its inputs are what its parent held when the call was reached, whatever their validity now, without the output of a late job and without anything produced or redone since. An `origin_run` input is the exception: the opening run can go on, so it is resolved at the time of the rewind ([pipeline-engine.md](pipeline-engine.md#the-view-and-the-bindings)).
   - A reference to another call reads only the revisions of a call site in a call list, never those of a hook or another chain call, whose output can have the same name (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)).
   - Call sites that a `skip_to` jumps over, or that an ordinary `skip` skips, produce no revision in the current pass. Forward references to them count as absent, for definite assignment and at run time.
   - At load, a backward transfer carries its source state with every current output at or below its target removed, so a stale forward reference is refused as `unassigned_input`, as one that is absent is.
@@ -1123,17 +1127,18 @@ If every job's executor returns, every automatic execution reaches completion, f
 
 - **Owners at creation:**
   - `open_draft_pr` and `file_tickets` belong to the enclosing frame;
-  - `assign` belongs to its interaction, the human call, and is released when that call ends or is cancelled.
+  - `assign` belongs to its interaction, the human call. When that call ends or is deleted, the assignment goes to the call's frame and is released.
 - **Re-found resources.** When an idempotent built-in finds a resource that already exists, the finding frame does not become its owner. The resource keeps its existing owner, for example a draft PR that a recovery run's `open_draft_pr` finds again.
 - **How ownership moves and ends:**
-  1. **Normal leave.** A frame left with `done`, or with a routed `exit`, hands its resources to its parent frame, like a move. Nothing is rewound. `implement_stage`'s draft PR therefore passes to the pipeline's root frame.
+  1. **Normal leave.** A frame left with `done`, or with a routed `exit`, hands its resources to its parent frame, like a move, except an assignment that is due for release. Nothing is rewound. `implement_stage`'s draft PR therefore passes to the pipeline's root frame.
   2. **Abandonment.** Only abandonment runs rewinds, in reverse completion order, for the resources the abandoned frames own. A frame is abandoned by:
      - a `stop` whose chain issued no `escalate`;
-     - an **exit through failure**: an uncaught `failed` or `cannot_proceed` that leaves the frame;
-     - a `restart` or `skip_to` issued in an enclosing frame that leaves this frame;
+     - a control expression that takes effect at a call site of an enclosing frame while this frame is still active below it: `skip`, `skip_to`, `restart` or `exit`;
      - a `rematch`, which abandons every frame of the run.
 
-     A `restart` inside the frame keeps its resources, and the idempotent action finds them again.
+     **A frame left by a status is abandoned only when the status is caught** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). A `failed` or `cannot_proceed` that leaves a frame settles nothing yet: the frame stays active, with its resources, while handlers run. It is abandoned when a control expression takes effect at an enclosing call site. A `restart` that its guard cancels, or that the barrier refuses ([6.3](#63-control-expressions)), has not taken effect, so the `exceeded` chain or the next handler decides. A handler that runs calls and passes the status up settles nothing, and a status that nothing catches, up to the root, abandons nothing: the escalation receives every resource of the run. The engine's rules are in [pipeline-engine.md](pipeline-engine.md#how-a-frame-ends).
+
+     A `restart` inside the frame keeps its resources, and the idempotent action finds them again. Frames of a rewind chain are never abandoned with the frame whose resources they undo.
   3. **Root exit.** A pipeline's root frame left with an outcome, for example `checks_failed`, ends the run without rewinding. The root's resources pass to the work item, and the PR stays open for the recovery triggers.
 - **`stop` after an escalation.** A `stop` whose chain issued an `escalate` rewinds nothing. It hands every resource of the run to that escalation's interaction, whether a frame owns the resource or the work item does.
   - The run's frames end, and their revisions without a successor are invalidated as usual. Then the run ends.
@@ -1249,6 +1254,7 @@ external_pr:                           # planned (#1418)
   - Each step fires once, when its duration has passed and the call is still waiting.
   - A step runs its chain, for example `escalate`, or `post_comment` to another person.
   - The wait goes on unless the chain ends in a control expression. If it does, the expression acts at the human call site as any routing chain would, and the human call's outputs are then absent ([6.5](#65-binding-and-definite-assignment)).
+  - A `restart` in the chain, written there or issued by a call in it, ends the wait as soon as it acts, also when the guard cancels it or the barrier refuses it ([6.3](#63-control-expressions); planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). No answer can then reach the call.
   - Later steps chain the escalation, each firing after its own duration.
   - Steps follow the same guard and reset rules as other chains ([6.4](#64-loops-and-termination)).
 

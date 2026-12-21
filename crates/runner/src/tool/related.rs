@@ -62,17 +62,17 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use mintswarm_config::RepoConfig;
-use mintswarm_domain::KindFrontmatter;
 use mintswarm_domain::facts::catalogue::{
     LinkKind, LinkOp, Linked, Provenance, ProvenanceKind, ProvenanceSource,
 };
 use mintswarm_domain::facts::{Fact, LogFact, kinds};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::project::TrackerRole;
-use mintswarm_domain::question::QuestionKind;
 use mintswarm_domain::source_ref::RepoLocator;
 use mintswarm_domain::tracker::Direction;
 use mintswarm_github::{Clock, ContentLimiter, GitHubReads, IssueWrites, LinkWrite, Token};
+use mintswarm_proto::frontmatter::KindFrontmatter;
+use mintswarm_proto::runner::v1::QuestionKind;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::frontmatter::read;
 use mintswarm_rules::io_phrase::{NOT_UTF8, read_phrase};
@@ -178,7 +178,7 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<String>, Unusable> {
         .header()
         .questions
         .iter()
-        .filter(|question| question.kind == QuestionKind::MustDecide)
+        .filter(|question| question.kind() == QuestionKind::MustDecide)
         .map(|question| question.question.as_str())
         .collect();
     Ok(unquestioned(rows, &must_decide))
@@ -208,7 +208,7 @@ fn related_rows<'a>(
         Unusable::new(format!(
             "{}: a {} carries no related list",
             Path::new(path).display(),
-            frontmatter.header().artefact.as_str()
+            frontmatter.kind().as_str()
         ))
     })
 }

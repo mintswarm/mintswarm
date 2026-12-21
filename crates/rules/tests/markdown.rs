@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use mintswarm_domain::records::Json;
 use mintswarm_rules::json::read;
 use mintswarm_rules::markdown::{
-    SectionError, document_lines, headings, headings_to, is_py_space, issue_body, py_rstrip,
-    py_strip, scan_fences, section,
+    ListItem, SectionError, document_lines, headings, headings_to, is_py_space, issue_body,
+    list_item, py_rstrip, py_strip, scan_fences, section,
 };
 
 fn field<'j>(value: &'j Json, key: &str) -> &'j Json {
@@ -224,4 +224,18 @@ fn headings_to_finds_deeper_levels_outside_fences() {
     assert_eq!(headings_to(&lines, 3), [(0, 1), (1, 2), (2, 3)]);
     assert_eq!(headings(&lines), [(0, 1), (1, 2)]);
     assert_eq!(headings(&lines), headings_to(&lines, 2));
+}
+
+#[test]
+fn list_item_markers() {
+    let item = |number, text| Some(ListItem { number, text });
+    assert_eq!(list_item("1. a"), item(Some("1"), "a"));
+    assert_eq!(list_item("2) b"), item(Some("2"), "b"));
+    for line in ["- a", "* a", "+ a", "- [ ] a", "- [x] a"] {
+        assert_eq!(list_item(line), item(None, "a"), "{line:?}");
+    }
+    assert_eq!(list_item("-"), item(None, ""));
+    for line in ["  - a", "   1. a", "---", "-a", "1.a", "a", "| 1. x |"] {
+        assert_eq!(list_item(line), None, "{line:?}");
+    }
 }

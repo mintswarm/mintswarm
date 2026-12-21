@@ -1,6 +1,6 @@
 //! The bodies the session posts around a plan approval, as the session's scripts render them:
 //! the TL;DR comment with its check (step 1 of `.mintswarm/dogfood/plan-approval/README.md` and
-//! rule 11 of `.mintswarm/stages/plan.md`), the shadow record with its Artifacts line, and the
+//! rule 11 of `.mintswarm/pipelines/agents/plan.md`), the shadow record with its Artifacts line, and the
 //! approval package.
 //!
 //! The session's own prose, the size lines, the Package rows, the Commands section and every URL

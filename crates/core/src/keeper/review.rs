@@ -19,7 +19,6 @@
 use std::collections::BTreeSet;
 
 use mintswarm_config::{Pins, ProjectConfigError, ReviewClear, load_project_config};
-use mintswarm_domain::KindFrontmatter;
 use mintswarm_domain::data_kinds::{IndexedText, TextsData};
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{PrNumber, RevId};
@@ -28,6 +27,7 @@ use mintswarm_domain::review::Finding;
 use mintswarm_github::{
     DiffSide, FilePatch, LineComment, Permissions, ReviewEvent, ReviewWrites, is_commit_id,
 };
+use mintswarm_proto::frontmatter::KindFrontmatter;
 use mintswarm_rules::frontmatter;
 
 use crate::keeper::pr::marker_guard;
@@ -169,10 +169,7 @@ pub fn read_findings(text: &str) -> Result<Vec<Finding>, KeeperError> {
                 })
         }
         other => Err(KeeperError::ReviewInput {
-            reason: format!(
-                "the document is a {}, not a review",
-                other.header().artefact.as_str()
-            ),
+            reason: format!("the document is a {}, not a review", other.kind().as_str()),
         }),
     }
 }

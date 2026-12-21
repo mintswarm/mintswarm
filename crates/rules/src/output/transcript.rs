@@ -41,7 +41,7 @@ impl Selected {
 }
 
 /// What [`capture_transcript`] found: the message it checked, if any, and the outcome.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TranscriptCapture {
     /// The selected message; `None` when the transcript has no assistant text.
     pub message: Option<Selected>,

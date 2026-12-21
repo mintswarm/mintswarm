@@ -14,7 +14,18 @@ bash .claude/skills/msw-new-job/new-job.sh ISSUE SLUG KIND | --refresh ISSUE SLU
 
 Checks first, before it creates anything, that the issue is eligible: it carries a trusted label (`tracker.ingest.trusted.labels`) that a trusted actor set, a person in `tracker.ingest.trusted.authors` or one of mintswarm's own Apps, whoever wrote the issue. It mints a bee token with `issues: read` for that and runs `tool intake-trust` on the config at `origin/<work branch>`. `--refresh` and `--review` work on a job that exists, so they do not check.
 
-Then creates the worktree `.mintswarm/worktrees/mintswarm-<issue>-<slug>` of the main checkout on the branch `mintswarm/<issue>-<slug>` from `origin/<work branch>`, writes the holder record `.mintswarm/job/holder.json` (the holding session's id, `CLAUDE_CODE_HOST_SESSION_ID` when set, else `CLAUDE_CODE_SESSION_ID`, with the repository, issue and branch, which the session plugin reads for the session's watch set; it goes with the worktree, and with no session id none is written), writes `inputs/issue.md` (the header with the Kind and Components, the body, the steer comments that count (the keeper's, the bee's before the cut-over, and those of persons with write access) as "Maintainer decisions" and the note comments as "Runner notes"), copies the parent's issue and artefacts, writes `inputs/vcs.json`, publishes the `Pipeline state` artefact, sets `analysing` with `tool field` and runs `tool ancestor-decisions fetch` and `assemble` (Session procedure, steps 5, 12 and 17 of `.mintswarm/dogfood/github/README.md`).
+Then creates the worktree `.mintswarm/worktrees/mintswarm-<issue>-<slug>` of the main checkout on the branch `mintswarm/<issue>-<slug>` from `origin/<work branch>`, writes the holder record `.mintswarm/job/holder.json` (the holding session's id, `CLAUDE_CODE_HOST_SESSION_ID` when set, else `CLAUDE_CODE_SESSION_ID`, with the repository, issue and branch, which the session plugin reads for the session's watch set; it goes with the worktree, and with no session id none is written), writes `inputs/issue.md` (the header with the Kind and Components, the body, the steer comments that count as "Maintainer decisions" and the note comments that count as "Runner notes"), copies the parent's issue and artefacts, writes `inputs/vcs.json`, publishes the `Pipeline state` artefact, sets `analysing` with `tool field` and runs `tool ancestor-decisions fetch` and `assemble` (Session procedure, steps 5, 12 and 17 of `.mintswarm/dogfood/github/README.md`).
+
+**Whose comments count.** A steer or a note reaches a job's inputs only when its comment opens with the marker and one of these wrote it: the keeper, the bee, or a person with write access. A steer by the bee counts only before the cut-over; a note by the bee counts at any time. An App is known by its account type and its whole login, a person by account type and write access. `marked_comments` in `new-job.sh` is the one place that holds this rule, for steers and notes alike. Each note left out is named on stderr by its author's login and its link, never by its text; `inputs/issue.md` does not mention it. A permission answered with 404 means no access; any other failed read of the comments or of a permission exits 2.
+
+**Other readers of the note marker.** None of them hands a note's text to a job, so none needs the rule; a new reader that does applies it.
+
+- `new-job.sh --review` copies the author job's `issue.md` and reads no comment.
+- `latest_key` in `crates/core/src/state_sync/report.rs` takes only notes by the plane's own login, to avoid posting one twice.
+- The closing-note lookup in `crates/core/src/keeper/close_issue.rs` takes only a note by the keeper with the same body.
+- `note_key` and `comment_key` in `crates/core/src/tracker/github.rs` take the key line of a body their caller already chose: one about to be posted, or a note `latest_key` found by its author.
+- `crates/github/src/comments.rs`: the probe for an earlier post takes only comments by the client's own login; the other checks read a body about to be posted.
+- `comment_mark` in `crates/github/src/reads.rs` takes a note only from the configured bot, and only tests call it.
 
 `--refresh ISSUE SLUG` rebuilds `inputs/issue.md` only, keeping its kind; run it after each Q&A record, before the next stage.
 
@@ -24,6 +35,6 @@ Then creates the worktree `.mintswarm/worktrees/mintswarm-<issue>-<slug>` of the
 
 After `issue-not-eligible`, a trusted actor sets the trusted label; a label that is already there must be removed and set again, since only its latest setter counts. Tell the maintainer, and never set the label to get past the refusal.
 
-Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.
+Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted `--refresh` or `--review` is run again, and so is a new job that failed before its worktree was made. After that, a new job refuses `job-exists`, so the worktree and its branch `mintswarm/<issue>-<slug>` are removed first.
 
 This skill's directory owns `common.sh`, which every session skill script sources, and `pipeline-state.py`, the Pipeline state text; the other skills call them here.

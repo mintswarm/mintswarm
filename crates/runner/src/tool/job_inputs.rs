@@ -3,7 +3,7 @@
 //!
 //! Run at the root of the new job's worktree, it copies the one document each RECORD lists into
 //! `.mintswarm/job/inputs/artefacts/`, with the record beside it, all or none. Each RECORD is a
-//! `<name>.result.json` a saver wrote, read as a [`StageOutcome`]; a relative RECORD is taken
+//! `<name>.result.json` a saver wrote, read as a `StageResult` by [`read_record`]; a relative RECORD is taken
 //! against the job's worktree. The document is found by the path its one output records: an
 //! absolute path is used as it is, and a relative one, as ship and address record, is taken
 //! against the upstream worktree root, the nearest ancestor of the record that holds
@@ -35,10 +35,10 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mintswarm_domain::work::StageOutcome;
 use mintswarm_rules::binding::digest;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::io_phrase;
+use mintswarm_rules::output::read_record;
 
 use super::atomic_write;
 use super::save_output::{normalised, record_path};
@@ -142,8 +142,7 @@ fn check_record(cwd: &Path, operand: &OsStr) -> Result<Checked, String> {
     let record_bytes = read_bytes(&record)?;
     let text = std::str::from_utf8(&record_bytes)
         .map_err(|_| format!("cannot read {shown}: {}", io_phrase::NOT_UTF8))?;
-    let outcome: StageOutcome =
-        serde_json::from_str(text).map_err(|_| format!("{shown} is not a result record"))?;
+    let outcome = read_record(text).map_err(|_| format!("{shown} is not a result record"))?;
     let [output] = outcome.outputs.as_slice() else {
         return Ok(Checked::Refused(format!(
             "{shown} lists {} outputs, not one",
