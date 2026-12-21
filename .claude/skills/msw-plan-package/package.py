@@ -293,8 +293,10 @@ def cell_count(row: str) -> int:
     return len(re.split(r"(?<!\\)\|", row))
 
 
-# A line that ends a paragraph, so that no code span runs on past the line break before it.
-PARAGRAPH_END = re.compile(r"[ \t]*(?:$|>|[-*+][ \t]|[0-9]{1,9}[.)][ \t])")
+# A line that surely goes on with a paragraph: it opens, after any spaces, with a letter, a backtick, a
+# bracket or a digit that starts no list item. A code span runs on only past such lines; any other, a
+# blank one, a heading, a break or a setext underline included, may end the paragraph.
+CONTINUES = re.compile(r"[ \t]*(?:[^\W\d_]|[`\[]|[0-9](?![0-9]*[.)](?:[ \t]|$)))")
 
 
 def blank_spans(text: str) -> str:
@@ -306,7 +308,7 @@ def blank_spans(text: str) -> str:
         opening = runs[k]
         for j in range(k + 1, len(runs)):
             inside = text[opening.end() : runs[j].start()]
-            if any(PARAGRAPH_END.match(line) for line in inside.split("\n")[1:]):
+            if not all(CONTINUES.match(line) for line in inside.split("\n")[1:]):
                 break
             if len(runs[j].group(0)) == len(opening.group(0)):
                 for i in range(opening.start(), runs[j].end()):
