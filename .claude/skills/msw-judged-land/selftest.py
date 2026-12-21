@@ -1869,9 +1869,12 @@ print(json.dumps(record))' "$STUB_LANDING" "$1" "$2"
 # or failing before it with no binding line when $MSW_STUB_ADDRESS_EARLY is set;
 # screen plan ARGS...: logs `screen plan`; plan-floor ARGS...: logs `plan-floor` and writes
 # .mintswarm/job/outputs/floor.json under the shell's directory; ancestor-decisions fetch|assemble
-# ARGS...: logs it;
-# intake-trust ARGS...: logs its arguments, then answers as $MSW_STUB_INTAKE says: 0 (the default)
-# eligible, 1 the refusal, `unnamed` exit 1 without one, anything else that failure;
+# ARGS...: logs it, and assemble refuses issue-text-not-accepted when $MSW_STUB_ANCESTORS_HELD is set;
+# intake-trust ARGS...: logs its arguments, each output file by its base name, then answers as
+# $MSW_STUB_INTAKE says: 0 (the default) eligible, writing $MSW_STUB/issue-text (else an issue titled
+# `An issue` with an empty body) and, when asked, $MSW_STUB/parent-text (else `null`) to the files;
+# 1 the refusal issue-not-eligible, `held` and `held-parent` the refusal issue-text-not-accepted of
+# the issue and of its parent, `unnamed` exit 1 without one, anything else that failure;
 # new-packages ARGS...: nothing; ship ARGS...: logs `ship`; landing-facts fetch|assemble ARGS...: logs
 # it, and assemble writes $MSW_STUB_FACTS (else facts holding one running check, so landing-pre.sh
 # waits with exit 3); landing-floor ARGS...: logs `landing-floor`;
@@ -1956,13 +1959,43 @@ msw_tool() {
     fi
     if [ "${1:-}" = ancestor-decisions ]; then
         msw_stub_log "ancestor-decisions $2"
+        if [ "$2" = assemble ] && [ -n "${MSW_STUB_ANCESTORS_HELD:-}" ]; then
+            printf 'refused: issue-text-not-accepted\n#2, the parent of #1: its body was edited by ann\n' >&2
+            return 1
+        fi
         return
     fi
     if [ "${1:-}" = intake-trust ]; then
-        msw_stub_log "$*"
+        local word previous="" issue_out="" parent_out="" words=()
+        for word in "$@"; do
+            case "$previous" in
+            --issue-text) issue_out="$word" word="${word##*/}" ;;
+            --parent-text) parent_out="$word" word="${word##*/}" ;;
+            esac
+            words+=("$word") previous="$word"
+        done
+        msw_stub_log "${words[*]}"
         case "${MSW_STUB_INTAKE:-0}" in
-        0) echo "#$3 is eligible: label \"mintswarm\" set by owner" ;;
+        0)
+            echo "#$3 is eligible: label \"mintswarm\" set by owner"
+            if [ -f "$MSW_STUB/issue-text" ]; then
+                cp "$MSW_STUB/issue-text" "$issue_out"
+            else
+                printf '{"number": %s, "title": "An issue", "body": "", "labels": ["mintswarm"]}\n' "$3" >"$issue_out"
+            fi
+            if [ -n "$parent_out" ]; then
+                if [ -f "$MSW_STUB/parent-text" ]; then cp "$MSW_STUB/parent-text" "$parent_out"; else echo null >"$parent_out"; fi
+            fi
+            ;;
         1) printf 'refused: issue-not-eligible\n#%s: set by ann, who is not trusted\n' "$3" >&2 ;;
+        held)
+            printf 'refused: issue-text-not-accepted\n#%s: its body was edited by ann\n' "$3" >&2
+            return 1
+            ;;
+        held-parent)
+            printf 'refused: issue-text-not-accepted\n#2, the parent of #%s: its title was changed by ann\n' "$3" >&2
+            return 1
+            ;;
         unnamed) echo "killed" >&2; return 1 ;;
         *) echo "intake-trust: the bee's config: missing" >&2 ;;
         esac
@@ -2088,8 +2121,6 @@ msw_gh() {
     *reviewDecision*) echo "APPROVED CLEAN draft=false" ;;
     *"--json isDraft "*) if [ -f "$MSW_STUB/draft" ]; then cat "$MSW_STUB/draft"; else echo true; fi ;;
     *"--json reviews"*) echo 2026-12-03T12:00:00Z ;;
-    "issue view "*) printf '# An issue\n\n- **Issue:** #%s\n' "$3" ;;
-    *"/parent --jq .number") cat "$MSW_STUB/parent" 2>/dev/null ;;
     "pr list"*) echo 5 ;;
     "pr ready"*) msw_stub_log "ready $3" ;;
     *"/artifacts?"*) cat "$MSW_STUB/artifacts" 2>/dev/null || true ;;
@@ -2400,6 +2431,11 @@ def test_review_job(tmp: Path):
             and json.loads((inputs / "vcs.json").read_text())["base"] == base
         )
         check(f"new-job --review {name}", ok, f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[-300:]}")
+    done, log = stub_run(f'bash "{script}" --review 1 x plan 3', stub, tmp, MSW_STUB_ANCESTORS_HELD="1")
+    check("new-job --review refuses issue-text-not-accepted for the parent before any state write",
+          done.returncode == 1 and refused(done) == "issue-text-not-accepted"
+          and log == "ancestor-decisions fetch\nancestor-decisions assemble\n",
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
     done, log = stub_run(f'bash "{script}" --review 1 y plan 1', stub, tmp)
     check("new-job --review refuses no-job-dir without the author job",
           done.returncode == 1 and refused(done) == "no-job-dir" and log == "",
@@ -2412,44 +2448,75 @@ def test_review_job(tmp: Path):
 
 
 def test_new_job_trust(tmp: Path):
-    """new-job checks the issue's intake trust before it creates anything; --refresh does not."""
+    """new-job and --refresh check the issue's intake trust, and new-job its parent's text, before they
+    create or rewrite anything, and write only the text the check accepted."""
     repo, job, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-new-job" / "new-job.sh"
     base = git(repo, "rev-parse", "origin/feat/1-x").strip()
     worktree = repo / ".mintswarm" / "worktrees" / "mintswarm-1-y"
-    asked = f"intake-trust --issue 1 --base {base} --repo example/repo\n"
+    asked = f"intake-trust --issue 1 --base {base} --repo example/repo --issue-text issue.json\n"
+    asked_both = asked.replace("\n", " --parent-text parent.json\n")
 
     def nothing_created() -> bool:
         branches = git(repo, "branch", "--list", "mintswarm/*").strip()
         return not worktree.exists() and not branches and not list(repo.rglob("holder.json"))
 
-    for name, env, code, refusal, log_ in (
-        ("refuses an issue that is not eligible", {"MSW_STUB_INTAKE": "1"}, 1, "issue-not-eligible", asked),
-        ("fails on a check without an answer", {"MSW_STUB_INTAKE": "2"}, 2, None, asked),
-        ("fails on an exit 1 that names no refusal", {"MSW_STUB_INTAKE": "unnamed"}, 2, None, asked),
-        ("fails when the token cannot be minted", {"MSW_STUB_MINT_FAIL": "1"}, 2, None, ""),
-    ):
+    held = "issue-text-not-accepted"
+    failures = (
+        ("refuses an issue that is not eligible", {"MSW_STUB_INTAKE": "1"}, 1, "issue-not-eligible", True),
+        ("refuses an issue whose text was edited", {"MSW_STUB_INTAKE": "held"}, 1, held, True),
+        ("refuses a parent whose text was edited", {"MSW_STUB_INTAKE": "held-parent"}, 1, held, True),
+        ("fails on a check without an answer", {"MSW_STUB_INTAKE": "2"}, 2, None, True),
+        ("fails on an exit 1 that names no refusal", {"MSW_STUB_INTAKE": "unnamed"}, 2, None, True),
+        ("fails when the token cannot be minted", {"MSW_STUB_MINT_FAIL": "1"}, 2, None, False),
+    )
+    for name, env, code, refusal, checked in failures:
         done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s", **env)
+        log_ = asked_both if checked else ""
         ok = done.returncode == code and refused(done) == refusal and log == log_ and nothing_created()
         check(f"new-job {name} and creates nothing", ok,
               f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
-        if refusal:
+        if refusal == "issue-not-eligible":
             check("new-job relays why the issue is not eligible", "set by ann, who is not trusted" in done.stderr,
                   done.stderr.strip()[:300])  # fmt: skip
 
-    (job / "inputs" / "issue.md").write_text("# x\n\n- **Kind:** implementation\n")
-    done, log = stub_run(f'bash "{script}" --refresh 1 x', stub, tmp, MSW_STUB_INTAKE="1")
-    check("new-job --refresh does not check the intake trust", done.returncode == 0 and "intake-trust" not in log,
-          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+    old = "# x\n\n- **Kind:** implementation\n"
+    document = job / "inputs" / "issue.md"
+    for name, env, code, refusal, checked in failures:
+        if "parent" in name:
+            continue
+        document.write_text(old)
+        done, log = stub_run(f'bash "{script}" --refresh 1 x', stub, tmp, **env)
+        ok = done.returncode == code and refused(done) == refusal and log == (asked if checked else "")
+        ok = ok and document.read_text() == old and not (job / "inputs" / "issue.md.new").exists()
+        check(f"new-job --refresh {name} and leaves issue.md as it was", ok,
+              f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
+    # the body arrives byte for byte and runs nothing, in the issue and in the parent
+    ran = tmp / "ran"
+    body = f"Line `$(touch {ran})` and ${{HOME}} \"quoted\" 'single' \\n\ttabbed — naïve\r\nlast"
+    title = f"A title with $(touch {ran}) and `ticks`"
+    labels = ["mintswarm", "component:agents"]
+    write(stub, "issue-text", {"number": 1, "title": title, "body": body, "labels": labels})
+    write(stub, "parent-text", {"number": 2, "title": title, "body": body, "labels": ["mintswarm"]})
+    write(stub, "comments.json", [[]])
     done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s")
-    ok = done.returncode == 0 and log.startswith(asked) and "publish-state 1\nstate 1 analysing\n" in log
+    inputs = worktree / ".mintswarm" / "job" / "inputs"
+    issue_md = (inputs / "issue.md").read_bytes().decode() if (inputs / "issue.md").exists() else ""
+    parent_md = inputs / "artefacts" / "parent" / "issue-2.md"
+    parent_md = parent_md.read_bytes().decode() if parent_md.exists() else ""
+    header = f"# {title}\n\n- **Issue:** #1\n- **Kind:** implementation\n- **Components:** agents\n"
+    header += "- **Labels:** mintswarm, component:agents\n\n"
+    ok = done.returncode == 0 and log.startswith(asked_both) and "publish-state 1\nstate 1 analysing\n" in log
     ok = ok and worktree.is_dir() and git(worktree, "rev-parse", "HEAD").strip() == base
     ok = ok and git(worktree, "symbolic-ref", "--short", "HEAD").strip() == "mintswarm/1-y"
-    ok = ok and json.loads((worktree / ".mintswarm" / "job" / "inputs" / "vcs.json").read_text())["base"] == base
+    ok = ok and json.loads((inputs / "vcs.json").read_text())["base"] == base
     ok = ok and (worktree / ".mintswarm" / "job" / "holder.json").is_file()
     check("new-job starts the job of an eligible issue", ok,
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    check("new-job writes the accepted text byte for byte and runs nothing in it",
+          issue_md == header + body + "\n" and parent_md == f"# #2 {title}\n\n{body}\n" and not ran.exists(),
+          f"{issue_md!r} {parent_md!r}")  # fmt: skip
     done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp)
     check("new-job refuses job-exists before it checks the intake trust",
           done.returncode == 1 and refused(done) == "job-exists" and log == "",
@@ -2550,6 +2617,8 @@ def test_new_job_authors(tmp: Path):
     stored(1, *pages)
     document.write_text(old)
     done, log = stub_run(refresh, stub, tmp)
+    base = git(repo, "rev-parse", "origin/feat/1-x").strip()
+    asked = f"intake-trust --issue 1 --base {base} --repo example/repo --issue-text issue.json\n"
     decisions = document_section(document, "Maintainer decisions")
     relayed = document_section(document, "Runner notes").partition("\n\n")[2]
     for what, case, counts in cases:
@@ -2563,8 +2632,8 @@ def test_new_job_authors(tmp: Path):
     check("new-job names each note it leaves out once, by its author's login and its link",
           done.stderr.splitlines() == out, done.stderr)  # fmt: skip
     check("new-job prints no text of a comment", "Words" not in done.stdout + done.stderr, done.stdout + done.stderr)
-    check("new-job reads each person's permission once, and no App's",
-          log == "".join(f"permission {login}\n" for login in persons), log)  # fmt: skip
+    check("new-job checks the intake trust, then reads each person's permission once, and no App's",
+          log == asked + "".join(f"permission {login}\n" for login in persons), log)  # fmt: skip
 
     for name, file, answer in (
         ("a 500 on a permission", "permission-mia.status", "500"),
@@ -2585,7 +2654,7 @@ def test_new_job_authors(tmp: Path):
     # the comments are the parent's: its steers are handed down, its notes are neither copied nor named
     stored(1, [])
     stored(2, *pages)
-    write(stub, "parent", "2\n")
+    write(stub, "parent-text", {"number": 2, "title": "The parent", "body": "", "labels": []})
     write(stub, "comments.json", [[]])
     done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s")
     inputs = repo / ".mintswarm" / "worktrees" / "mintswarm-1-y" / ".mintswarm" / "job" / "inputs"

@@ -432,12 +432,14 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Say whether an issue is eligible for work: it carries a trusted label that a trusted actor
-    /// set, by the config at the base; exits 1 with refused: issue-not-eligible when it is not
+    /// Say whether an issue is eligible for work and write the text judged: it carries a trusted
+    /// label that a trusted actor set, by the config at the base, and only trusted actors edited
+    /// its title and body since; with --parent-text, judge and write its parent's text too. Exits
+    /// 1 with refused: issue-not-eligible or refused: issue-text-not-accepted, writing nothing
     #[command(
         name = "intake-trust",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool intake-trust --worktree DIR --issue N --base COMMIT --repo OWNER/NAME"
+        override_usage = "mintswarm-runner tool intake-trust --worktree DIR --issue N --base COMMIT --repo OWNER/NAME --issue-text FILE [--parent-text FILE]"
     )]
     IntakeTrust {
         /// The tool's arguments, checked by the tool itself

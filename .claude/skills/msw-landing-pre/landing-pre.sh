@@ -13,6 +13,10 @@
 #   after the checks complete.
 # It lays out every kept return of the job again from the runner state as inputs/returns/
 #   (msw_lay_returns), so an edit in the worktree does not count.
+# The ancestor decisions refuse issue-text-not-accepted, before the landing floor, when someone who is
+#   not a trusted actor edited the parent's title or body since a trusted actor took it in, or when
+#   GitHub does not show an event after the parent was created; run it again once a trusted actor
+#   has taken the text in.
 # Refuses unsafe-verdict while a return of the landing is open, before the check, the removal of
 #   landing.md and every other step; no-plan-approval when no keeper `plan approved` record is on
 #   the issue, or the last one names no approver, as when its stable line does not read; no-job-dir;

@@ -2,7 +2,10 @@
 //! repository whose config is committed at a base, with a `HOME` of its own holding the keeper's
 //! and the bee's App configs, on responses written here that mirror the self-test's `world()`:
 //! #568 under #548 under #3. A run that exits 0 is compared byte for byte with the expected
-//! `ancestors.md` written in the test; a failure is checked by exit code and file presence only.
+//! `ancestors.md` written in the test; a failure is checked by exit code and file presence only,
+//! on responses written again for it, since a failed run removes the parent's text. Each such check
+//! also asserts that the message does not name that text, so no failure passes for want of it. What
+//! a parent's text that does not count does is tested here too, beyond the self-test.
 //!
 //! Each assemble case of `github/ancestor-decisions-selftest.py` and the test that covers it,
 //! read by `every_selftest_case_has_a_test`:
@@ -40,6 +43,8 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 const OUTPUT: &str = ".mintswarm/job/inputs/ancestors.md";
+/// The response that holds the text of #548, the parent in the fixture.
+const TEXT: &str = "text-548.json";
 const WEB: &str = "https://github.com/mintswarm/mintswarm/issues";
 const MARKER: &str = "<!-- mintswarm: steer -->";
 const REVERSAL: &str =
@@ -145,29 +150,6 @@ const S548: &str = "## #548 Approvals
 > An edited decision.
 ";
 
-/// #548 without its marker comments.
-const S548_PLAIN: &str = "## #548 Approvals
-
-- URL: https://github.com/mintswarm/mintswarm/issues/548
-- Owner: zmij, trusted (in tracker.ingest.trusted.authors)
-
-### Decision 1
-
-- Kind: comment; author: zmij; via: account
-- Time: 2026-11-27T10:00:00Z; edited: none
-- URL: https://github.com/mintswarm/mintswarm/issues/548#issuecomment-7221891856
-
-> An approval stands until the plan changes, whatever happens to the issue after it.
-
-### Decision 2
-
-- Kind: comment; author: zmij; via: account
-- Time: 2026-11-27T13:00:00Z; edited: 2026-11-28T09:00:00Z
-- URL: https://github.com/mintswarm/mintswarm/issues/548#issuecomment-104
-
-> An edited decision.
-";
-
 /// #3 in the fixture: dana, with write permission, owns it; its body section, then her comment.
 const S3: &str = "## #3 Design
 
@@ -258,6 +240,46 @@ fn permission(level: &str, role: &str) -> Value {
     json!({ "permission": level, "role_name": role, "user": { "login": "x" } })
 }
 
+/// The parent's text with its history as fetch saves it: `mintswarm` set by the bee, and no edit.
+fn parent_text(number: u64, title: &str, body: &str) -> Value {
+    json!({
+        "number": number,
+        "title": title,
+        "body": body,
+        "labels": ["mintswarm"],
+        "author": "zmij",
+        "created_at": "2026-11-01T00:00:00Z",
+        "events": [{
+            "at": "2026-11-01T00:00:01Z",
+            "change": { "label": {
+                "label": "mintswarm",
+                "added": true,
+                "actor": { "login": "acme-bee[bot]", "bot": true },
+            } },
+        }],
+        "edits": [],
+        "last_edited_at": null,
+        "title_accounted": true,
+        "body_accounted": true,
+    })
+}
+
+/// `text` with its body edited by `editor` on 2026-11-02.
+fn body_edited_by(mut text: Value, editor: &str) -> Value {
+    let time = "2026-11-02T10:00:00Z";
+    text["edits"] = json!([{ "editor": editor, "at": time }]);
+    text["last_edited_at"] = json!(time);
+    text
+}
+
+/// `reply`, an issue's, as fetch saves the parent's: without its text.
+fn textless(mut reply: Value) -> Value {
+    let fields = reply.as_object_mut().unwrap();
+    fields.remove("title");
+    fields.remove("body");
+    reply
+}
+
 fn edited(when: Option<&str>) -> Value {
     json!({ "data": { "repository": { "issue": { "lastEditedAt": when } } } })
 }
@@ -276,6 +298,8 @@ struct World {
     /// Replaces every comment of #548.
     c548: Option<Vec<Value>>,
     title548: &'static str,
+    /// Replaces the text of #548, the parent, with its history.
+    text548: Option<Value>,
     body3: String,
     edited3: Option<&'static str>,
 }
@@ -291,6 +315,7 @@ impl Default for World {
             filler548: 0,
             c548: None,
             title548: "Approvals",
+            text548: None,
             body3: BODY3.to_owned(),
             edited3: None,
         }
@@ -388,13 +413,18 @@ impl World {
         );
         files.insert(
             "issue-548.json".to_owned(),
-            issue(548, self.title548, user("zmij"), ""),
+            textless(issue(548, self.title548, user("zmij"), "")),
+        );
+        files.insert(
+            TEXT.to_owned(),
+            self.text548
+                .clone()
+                .unwrap_or_else(|| parent_text(548, self.title548, "")),
         );
         files.insert(
             "issue-3.json".to_owned(),
             issue(3, "Design", user(self.owner3), &self.body3),
         );
-        files.insert("edited-548.json".to_owned(), edited(None));
         files.insert("edited-3.json".to_owned(), edited(self.edited3));
         files.insert(
             "permission-zmij.json".to_owned(),
@@ -592,10 +622,26 @@ impl Fixture {
         fs::read_to_string(self.output()).unwrap()
     }
 
-    /// Asserts a run exited 2 and left no output.
+    /// Asserts a run exited 2 and left no output, for a reason other than the parent's text file.
     fn refused(&self, ran: &Ran, case: &str) {
+        self.refused_by_any(ran, case);
+        assert!(!ran.stderr.contains(TEXT), "{case}: {}", ran.stderr);
+    }
+
+    /// Asserts a run exited 2 and left no output because of the parent's text file.
+    fn refused_by_text_file(&self, ran: &Ran, case: &str) {
+        self.refused_by_any(ran, case);
+        assert!(ran.stderr.contains(TEXT), "{case}: {}", ran.stderr);
+    }
+
+    fn refused_by_any(&self, ran: &Ran, case: &str) {
         assert_eq!(ran.code, 2, "{case}: {}", ran.stderr);
         assert!(!self.output().exists(), "{case}: an output is left");
+    }
+
+    /// Whether the parent's text file is there.
+    fn has_text(&self) -> bool {
+        self.responses().join(TEXT).exists()
     }
 
     /// Writes a stale output.
@@ -752,7 +798,6 @@ fn keeper_marker_counts_and_late_bee_and_other_bot_do_not() {
 #[test]
 fn missing_or_malformed_keeper_config_exits_2() {
     let fixture = Fixture::new();
-    fixture.put(&World::default());
     let bad = fixture.root.path().join("bad-app.json");
     let missing = fixture.root.path().join("none.json");
     for variable in ["MSW_KEEPER_CONFIG", "MSW_APP_CONFIG"] {
@@ -768,49 +813,33 @@ fn missing_or_malformed_keeper_config_exits_2() {
                 Some(config) => fs::write(&bad, config.to_string()).unwrap(),
                 None => fs::write(&bad, "{").unwrap(),
             }
+            fixture.put(&World::default());
             fixture.stale();
             let ran = fixture.assemble_with(&[(variable, bad.clone().into_os_string())]);
             fixture.refused(&ran, &format!("{variable}: {case}"));
         }
+        fixture.put(&World::default());
         let ran = fixture.assemble_with(&[(variable, missing.clone().into_os_string())]);
         fixture.refused(&ran, &format!("{variable}: a missing config"));
     }
     // the home default is read when the variable is unset or empty
     fs::remove_file(fixture.app("keeper-app.json")).unwrap();
+    fixture.put(&World::default());
     let ran = fixture.assemble_with(&[("MSW_KEEPER_CONFIG", OsString::new())]);
     fixture.refused(&ran, "no keeper config in HOME");
 }
 
 #[test]
-fn no_app_config_needed_without_marker() {
+fn no_app_config_needed_without_ancestors() {
     let fixture = Fixture::new();
     fs::remove_file(fixture.app("keeper-app.json")).unwrap();
     fs::remove_file(fixture.app("bee-app.json")).unwrap();
-    fixture.put(&World {
-        markers: false,
-        ..World::default()
-    });
+    fixture.put_files(&rootless());
     let ran = fixture.assemble();
-    assert_eq!(fixture.written(&ran), doc(&[S548_PLAIN, S3]));
-}
-
-#[test]
-fn late_bee_marker_needs_no_bee_config() {
-    let fixture = Fixture::new();
-    fs::remove_file(fixture.app("bee-app.json")).unwrap();
-    fixture.put(&World {
-        markers: false,
-        extra548: vec![comment(
-            112,
-            548,
-            bee(),
-            &format!("{MARKER}\nThe bee relayed this after the cut-over."),
-            "2026-12-02T11:00:00Z",
-        )],
-        ..World::default()
-    });
-    let ran = fixture.assemble();
-    assert_eq!(fixture.written(&ran), doc(&[S548_PLAIN, S3]));
+    assert_eq!(
+        fixture.written(&ran),
+        "# Ancestor decisions: #568\n\n#568 has no ancestors.\n"
+    );
 }
 
 #[test]
@@ -946,7 +975,8 @@ No decisions.
 
 #[test]
 fn missing_authors_list_counts_as_empty() {
-    let fixture = Fixture::with_config(PIPELINE);
+    let trust = "tracker:\n  ingest:\n    trusted:\n      labels: [mintswarm]\n    match: any\n";
+    let fixture = Fixture::with_config(&format!("{trust}{PIPELINE}"));
     fixture.put(&World::default());
     let ran = fixture.assemble();
     let s548 = S548.replace(
@@ -975,15 +1005,16 @@ No decisions.
     assert!(!text.contains(REVERSAL));
 }
 
+/// The responses for #568 without a parent.
+fn rootless() -> BTreeMap<String, Value> {
+    let request = json!({ "issue": 568, "ancestors": [], "fetched_at": "2026-12-02T00:00:00Z" });
+    BTreeMap::from([("request.json".to_owned(), request)])
+}
+
 #[test]
 fn root_issue_has_no_ancestors() {
     let fixture = Fixture::new();
-    let mut files = BTreeMap::new();
-    files.insert(
-        "request.json".to_owned(),
-        json!({ "issue": 568, "ancestors": [], "fetched_at": "2026-12-02T00:00:00Z" }),
-    );
-    fixture.put_files(&files);
+    fixture.put_files(&rootless());
     let ran = fixture.assemble();
     assert_eq!(
         fixture.written(&ran),
@@ -1001,10 +1032,13 @@ fn body_section_author_falls_back_to_ghost() {
     );
     files.insert(
         "issue-548.json".to_owned(),
-        issue(
+        textless(issue(548, "Approvals", json!("zmij"), "")),
+    );
+    files.insert(
+        TEXT.to_owned(),
+        parent_text(
             548,
             "Approvals",
-            json!("zmij"),
             "## Decision\n\nThe parent's own decision.\n",
         ),
     );
@@ -1016,8 +1050,10 @@ fn body_section_author_falls_back_to_ghost() {
         "issue-1.json".to_owned(),
         issue(1, "Root", user("dana"), ""),
     );
-    for number in [548, 3, 1] {
+    for number in [3, 1] {
         files.insert(format!("edited-{number}.json"), edited(None));
+    }
+    for number in [548, 3, 1] {
         files.insert(format!("comments-{number}.1.json"), json!([]));
     }
     files.insert(
@@ -1253,7 +1289,7 @@ fn malformed_response_exits_2_and_leaves_no_file() {
         (
             "a boolean issue number",
             "issue-548.json",
-            issue(548, "Approvals", user("zmij"), "")
+            textless(issue(548, "Approvals", user("zmij"), ""))
                 .to_string()
                 .replace("\"number\":548", "\"number\":true"),
         ),
@@ -1307,6 +1343,7 @@ fn malformed_response_exits_2_and_leaves_no_file() {
     let ran = fixture.assemble();
     fixture.refused(&ran, "not UTF-8");
     // a missing response, and a missing responses directory
+    fixture.put_files(&good);
     fs::remove_file(fixture.responses().join("issue-3.json")).unwrap();
     let ran = fixture.assemble();
     fixture.refused(&ran, "a missing response");
@@ -1345,17 +1382,18 @@ fn malformed_config_exits_2_and_leaves_no_file() {
 #[test]
 fn stale_output_removed_even_on_bad_arguments() {
     let fixture = Fixture::new();
-    fixture.put(&World::default());
     for args in [
         &[][..],
         &["assemble"][..],
         &["assemble", "--issue", "0"][..],
     ] {
+        fixture.put(&World::default());
         fixture.stale();
         let ran = fixture.run(args);
         fixture.refused(&ran, &format!("{args:?}"));
     }
     // and after a malformed response
+    fixture.put(&World::default());
     fixture.stale();
     fs::write(fixture.responses().join("issue-3.json"), "not json\n").unwrap();
     let ran = fixture.assemble();
@@ -1408,7 +1446,6 @@ fn writes_nothing_but_ancestors_md() {
 #[test]
 fn bad_arguments_exit_2() {
     let fixture = Fixture::new();
-    fixture.put(&World::default());
     let responses = fixture.responses().display().to_string();
     let base = fixture.base.clone();
     let cases: Vec<Vec<&str>> = vec![
@@ -1465,8 +1502,10 @@ fn bad_arguments_exit_2() {
         ],
     ];
     for args in cases {
+        fixture.put(&World::default());
         let ran = fixture.run(&args);
         fixture.refused(&ran, &format!("{args:?}"));
+        assert!(fixture.has_text(), "{args:?}: the text is removed");
     }
     let ran = fixture.run(&fixture.args_at(&responses, &base));
     assert_eq!(ran.code, 0, "{}", ran.stderr);
@@ -1475,16 +1514,17 @@ fn bad_arguments_exit_2() {
 #[test]
 fn base_must_be_full_commit_id() {
     let fixture = Fixture::new();
-    fixture.put(&World::default());
     let responses = fixture.responses().display().to_string();
     let short = fixture.base[..12].to_owned();
     let unknown = "0".repeat(40);
     for base in ["HEAD", "master", &short, &unknown] {
+        fixture.put(&World::default());
         fixture.stale();
         let ran = fixture.run(&fixture.args_at(&responses, base));
         fixture.refused(&ran, base);
     }
     // outside a repository
+    fixture.put(&World::default());
     let outside = TempDir::new().unwrap();
     let output = Command::new(BIN)
         .args(["tool", "ancestor-decisions", "--worktree", "."])
@@ -1497,6 +1537,7 @@ fn base_must_be_full_commit_id() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(TEXT));
     assert!(!outside.path().join(OUTPUT).exists());
 }
 
@@ -1568,15 +1609,143 @@ fn symlinked_response_is_refused() {
     let ran = fixture.assemble();
     fixture.refused(&ran, "a linked response");
 
-    fixture.put(&World::default());
-    let moved = fixture.root.path().join("responses.real");
-    fs::rename(&responses, &moved).unwrap();
-    std::os::unix::fs::symlink(&moved, &responses).unwrap();
+    for (case, suffix) in [("as it is", ""), ("with a trailing slash", "/")] {
+        let fixture = Fixture::new();
+        fixture.put(&World::default());
+        let responses = fixture.responses();
+        let moved = fixture.root.path().join("responses.real");
+        fs::rename(&responses, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &responses).unwrap();
+        let given = format!("{}{suffix}", responses.display());
+        let ran = fixture.run(&fixture.args_at(&given, &fixture.base));
+        fixture.refused(&ran, &format!("a linked responses directory, {case}"));
+        assert!(fixture.has_text(), "{case}: the text is removed");
+    }
+}
+
+// --- the parent's text ----------------------------------------------------------------------
+
+const TITLE548: &str = "Approvals held";
+const BODY548: &str = "## Decision\n\nThe parent's held decision.\n";
+
+#[test]
+fn an_accepted_parent_gives_its_title_body_and_edit_time() {
+    let (_fixture, text) = assembled(&World {
+        text548: Some(body_edited_by(
+            parent_text(548, "Approvals", "## Decision\r\n\r\nThe parent's.\r\n"),
+            "zmij",
+        )),
+        c548: Some(Vec::new()),
+        ..World::default()
+    });
+    let s548 = "## #548 Approvals
+
+- URL: https://github.com/mintswarm/mintswarm/issues/548
+- Owner: zmij, trusted (in tracker.ingest.trusted.authors)
+
+### Decision 1
+
+- Kind: issue body section; author: zmij; via: issue body
+- Time: 2026-11-01T00:00:00Z (the issue's created_at); edited: 2026-11-02T10:00:00Z (the body's lastEditedAt)
+- URL: https://github.com/mintswarm/mintswarm/issues/548
+
+> ## Decision
+>
+> The parent's.
+";
+    assert_eq!(text, doc(&[s548, S3]));
+}
+
+#[test]
+fn an_edit_of_the_parent_that_does_not_count_is_refused_and_leaves_no_text() {
+    let fixture = Fixture::new();
+    fixture.put(&World {
+        text548: Some(body_edited_by(parent_text(548, TITLE548, BODY548), "ann")),
+        ..World::default()
+    });
+    fixture.stale();
     let ran = fixture.assemble();
-    fixture.refused(&ran, "a linked responses directory");
-    let with_slash = format!("{}/", responses.display());
-    let ran = fixture.run(&fixture.args_at(&with_slash, &fixture.base));
-    fixture.refused(&ran, "a linked responses directory with a trailing slash");
+    assert_eq!(ran.code, 1, "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr,
+        "refused: issue-text-not-accepted\n\
+         #548, the parent of #568: its body was edited by ann at 2026-11-02T10:00:00Z, after the \
+         trusted label was set, and ann is not a trusted actor; a trusted actor reads the text as \
+         it stands, then removes the label \"mintswarm\" and sets it again to take it in\n"
+    );
+    assert!(!fixture.output().exists());
+    assert!(!fixture.has_text());
+}
+
+#[test]
+fn a_parents_history_that_does_not_account_for_its_text_exits_2_and_leaves_no_text() {
+    let fixture = Fixture::new();
+    let mut text = parent_text(548, TITLE548, BODY548);
+    text["title_accounted"] = json!(false);
+    fixture.put(&World {
+        text548: Some(text),
+        ..World::default()
+    });
+    fixture.stale();
+    let ran = fixture.assemble();
+    fixture.refused(&ran, "an unaccounted title");
+    assert!(
+        ran.stderr.contains("#548, the parent of #568"),
+        "{}",
+        ran.stderr
+    );
+    assert!(!ran.stderr.contains("refused:"), "{}", ran.stderr);
+    assert!(!fixture.has_text());
+}
+
+#[test]
+fn a_missing_or_malformed_text_file_exits_2_and_is_named() {
+    let fixture = Fixture::new();
+    let mut unknown = parent_text(548, TITLE548, BODY548);
+    unknown["odd"] = json!(true);
+    for (case, text) in [
+        ("missing", None),
+        ("not JSON", Some("{".to_owned())),
+        ("an unknown field", Some(unknown.to_string())),
+        (
+            "another issue's",
+            Some(parent_text(3, TITLE548, BODY548).to_string()),
+        ),
+    ] {
+        fixture.put(&World::default());
+        let path = fixture.responses().join(TEXT);
+        match text {
+            None => fs::remove_file(path).unwrap(),
+            Some(text) => fs::write(path, text).unwrap(),
+        }
+        fixture.stale();
+        let ran = fixture.assemble();
+        fixture.refused_by_text_file(&ran, case);
+        assert!(
+            ran.stderr.contains("run fetch again"),
+            "{case}: {}",
+            ran.stderr
+        );
+        assert!(!fixture.has_text(), "{case}");
+    }
+}
+
+#[test]
+fn any_later_failure_removes_the_parents_text() {
+    let fixture = Fixture::new();
+    for name in ["issue-3.json", "comments-3.1.json"] {
+        fixture.put(&World::default());
+        fs::remove_file(fixture.responses().join(name)).unwrap();
+        let ran = fixture.assemble();
+        fixture.refused(&ran, name);
+        assert!(!fixture.has_text(), "{name}");
+    }
+    // a request that names no parent it can use removes nothing
+    fixture.put(&World::default());
+    fs::write(fixture.responses().join("request.json"), "{}").unwrap();
+    let ran = fixture.assemble();
+    fixture.refused(&ran, "an unusable request");
+    assert!(fixture.has_text());
 }
 
 fn script(path: &Path, body: &str) {
