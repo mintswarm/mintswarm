@@ -44,7 +44,6 @@ pub mod probe;
 pub mod process_log;
 pub mod project;
 pub mod projection;
-pub mod question;
 pub mod queue;
 pub mod reading;
 pub mod record_kinds;
@@ -79,10 +78,6 @@ pub use gate_report::{GateReportData, GateReportEntry, GateReportStatus, GateRep
 pub use handoff::{HandoffData, VerificationRow};
 pub use landing_kinds::{CandidateData, PrRefData, RefusalData, RefusalKind};
 pub use plan::{Assumption, Dependency, Footprint, PlanData};
-pub use question::{
-    AssumptionsData, Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation,
-    QuestionsData, Recommendation, Reference, ReferenceKind,
-};
 pub use record_kinds::{FloorHit, FloorOutcome, FloorRecordData, TicketRef, TicketRefsData};
 pub use related::{RelatedItem, Relation};
 pub use review::{

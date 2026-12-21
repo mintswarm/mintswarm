@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{AttemptId, DirectiveId, JobId, LeaseEpoch, RepoKey, RevId, RunnerId, Seq};
 use crate::records::{Bound, RecordKind};
 use crate::vcs::BranchName;
-use crate::work::{Limit, StageJob, StageOutcome, StepJob, StepKind, Usage};
+use crate::work::{Limit, StageJob, StepJob, StepKind};
 
 /// A harness a runner can drive.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,38 +311,6 @@ pub struct DirectiveReceipt {
     /// The attempt the directive was about; `None` for runner-level directives such as `Drain`.
     pub fence: Option<Fence>,
     pub disposition: DirectiveDisposition,
-}
-
-/// Whether a step succeeded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StepStatus {
-    Succeeded,
-    Failed,
-}
-
-/// How an attempt ended.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum JobOutcome {
-    Stage(StageOutcome),
-    Step {
-        step: StepKind,
-        status: StepStatus,
-        reason: String,
-    },
-}
-
-/// An event about a job, replayed until acknowledged.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct JobEvent {
-    pub job: JobId,
-    pub seq: Seq,
-    pub attempt: AttemptId,
-    pub lease_epoch: LeaseEpoch,
-    pub outcome: Option<JobOutcome>,
-    pub usage: Option<Usage>,
-    pub warnings: Vec<String>,
 }
 
 /// A self-describing record, bound by sha256 to its bytes and to the inputs it read.
