@@ -11,9 +11,9 @@ use std::collections::BTreeMap;
 
 use mintswarm_domain::engine::{
     Cause, Closing, DeletionReason, EdgeEnd, EdgeReason, EndingError, Endings, EnteredBy, Frame,
-    FrameState, FrameStatus, InteractionKind, JobRef, LiveJob, LiveWork, NewEdge, NewJob, Owner,
-    PayloadChange, Plan, PlannedWork, RecordedResult, ReportedFact, Resource, ResultEnd, Revision,
-    RevisionKey, RunEnding, RunState, Validity,
+    FrameRef, FrameState, FrameStatus, InteractionKind, JobRef, LiveJob, LiveWork, NewEdge, NewJob,
+    Owner, PayloadChange, Plan, PlannedWork, RecordedResult, ReportedFact, Resource, ResultEnd,
+    Revision, RevisionKey, RunEnding, RunState, Validity,
 };
 use mintswarm_domain::ids::{FrameId, JobId, ResourceId, RunId};
 use mintswarm_domain::pipeline::load::{
@@ -494,6 +494,35 @@ fn a_root_exit_hands_the_root_frames_resources_to_the_work_item() {
 }
 
 #[test]
+fn a_root_exit_settles_the_inner_frames_and_ends_the_roots_calls() {
+    let program = nested();
+    let mut run = run_of_nested(&program);
+    run.call("outer", "root", &at("outer"), &[])
+        .resource("draft", "open_draft_pr", Owner::Frame(frame("i")))
+        .resource("tickets", "file_tickets", Owner::Frame(frame("root")));
+
+    let closed = run.exit_root("done");
+
+    assert_eq!(run.status_of("root"), FrameStatus::Left);
+    for id in ["o", "i"] {
+        assert_eq!(run.status_of(id), FrameStatus::Abandoned, "{id}");
+    }
+    assert_eq!(run.deletions(), withdrawn(&["outer"]));
+    assert_eq!(run.owner("draft"), in_frame("i"));
+    assert_eq!(run.owner("tickets"), Owner::WorkItem);
+    // The abandoned frame's PR is still to be undone, so the run stays closing.
+    assert!(!closed);
+    assert_eq!(run.plan.closed, None);
+    assert_eq!(
+        run.plan.closing,
+        Some(Closing {
+            ending: RunEnding::Exit(outcome("done")),
+            heir: Some(Owner::WorkItem),
+        })
+    );
+}
+
+#[test]
 fn a_root_exit_awaits_an_open_draft_pr_once() {
     let program = nested();
     let mut first = Run::new(&program);
@@ -664,6 +693,20 @@ fn a_hand_over_keeps_the_running_rewinds_resource() {
         .live("escalation", false, ESCALATION, &[]);
     assert!(idle.hand_over("escalation"));
     assert_eq!(idle.owner("newer"), live_owner("escalation"));
+
+    // The rewind's job is the finished one, so no rewind is running, and both go.
+    let mut ended = run_of_nested(&program);
+    ended
+        .enter("x", "i", &at("leaf"))
+        .status("x", FrameStatus::Abandoned)
+        .resource("older", "file_tickets", Owner::Frame(frame("x")))
+        .resource("newer", "open_draft_pr", Owner::Frame(frame("x")))
+        .call("rewinding", "i", &nth(&at("undoable"), REWIND, 0), &[])
+        .live("escalation", false, ESCALATION, &[]);
+    ended.finished = Some(job("rewinding"));
+    ended.hand_over("escalation");
+    assert_eq!(ended.owner("older"), live_owner("escalation"));
+    assert_eq!(ended.owner("newer"), live_owner("escalation"));
 }
 
 #[test]
@@ -1019,6 +1062,37 @@ fn close_closes_a_stored_closing_run_with_nothing_left() {
     let closed = waiting.rules(|rules, plan| rules.close(plan)).unwrap();
     assert!(!closed);
     assert_eq!(waiting.plan, Plan::default());
+}
+
+#[test]
+fn close_waits_for_a_call_job_the_plan_inserts() {
+    let program = nested();
+    let mut run = run_of_nested(&program);
+    for id in ["root", "o", "i"] {
+        run.status(id, FrameStatus::Left);
+    }
+    run.state.closing = Some(Closing {
+        ending: RunEnding::Rematched,
+        heir: None,
+    });
+    let mut planned = run.clone();
+    // A rewind chain's call, which the same step has planned.
+    planned.plan.jobs.push(new_job(PlannedWork::Call {
+        frame: FrameRef::Stored(frame("i")),
+        place: nth(&at("undoable"), REWIND, 0),
+    }));
+    let before = planned.plan.clone();
+
+    let closed = planned.rules(|rules, plan| rules.close(plan)).unwrap();
+
+    assert!(!closed);
+    assert_eq!(planned.plan.closed, None);
+    assert_eq!(planned.plan, before);
+
+    // Without the planned call the run closes.
+    let closed = run.rules(|rules, plan| rules.close(plan)).unwrap();
+    assert!(closed);
+    assert_eq!(run.plan.closed, Some(RunEnding::Rematched));
 }
 
 #[test]
