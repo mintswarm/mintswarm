@@ -2982,3 +2982,31 @@ terms:
     see: ["control plane", "runner"]
     refs: ["crates/proto/src/link.rs"]
     symbols: ["PlaneLink"]
+
+  - term: "abandoned frame"
+    definition: >-
+      A frame of a pipeline's run that ended with its resources still to be undone, and was
+      neither left nor handed over. Its valid revisions are invalidated, and the run resources
+      it owns stay with it until rewind chains have undone them.
+    kind: "project"
+    see: ["frame", "run resource", "rewind chain"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "run resource"
+    definition: >-
+      The record of one effect of a pipeline's run that can be undone, such as a draft pull
+      request, child tickets or a person assigned to a human call. A frame, an interaction job
+      or the work item owns it.
+    kind: "project"
+    see: ["pipeline run", "frame", "interaction job", "work item"]
+    not: ["assignment"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "rewind chain"
+    definition: >-
+      The calls that undo the run resources which one call of an action made, run after the
+      frame that owns them was abandoned. Chains run in the reverse of the order in which the
+      effects were made.
+    kind: "project"
+    see: ["run resource", "abandoned frame", "backward reference"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
