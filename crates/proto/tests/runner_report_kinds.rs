@@ -1,5 +1,5 @@
 //! The frontmatter schemas of the data-only `access_request` and `gate_report` kinds and the
-//! domain `read_data` agree. Each kind is evidence and data-only, and its schema is its data
+//! frontmatter reader's `read_data` agree. Each kind is evidence and data-only, and its schema is its data
 //! message alone, with its field set, `required` list and enum values pinned. Both readers accept
 //! the same samples, `null` optional gate fields and an absent gates list included, and refuse
 //! the same mutations: an unknown key at the top level or in a gate, the header's `artefact` key,
@@ -11,7 +11,8 @@
 
 mod subset;
 
-use mintswarm_domain::{ArtefactKind, read_data};
+use mintswarm_domain::ArtefactKind;
+use mintswarm_proto::frontmatter::read_data;
 use mintswarm_proto::schema;
 use prost_reflect::{Kind, MessageDescriptor};
 use serde_json::{Value, json};
