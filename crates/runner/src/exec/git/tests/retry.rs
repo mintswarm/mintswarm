@@ -10,7 +10,7 @@ use std::time::Duration;
 use mintswarm_domain::retry::RetryPolicy;
 use mintswarm_domain::vcs::{RefOrId, Token, Vcs};
 
-use super::super::retry::{NETWORK_MARKERS, UNKNOWN_ATTEMPTS, run};
+use super::super::retry::{NETWORK_MARKERS, UNKNOWN_ATTEMPTS, redact, run};
 use super::super::{FetchFailure, GitError, GitStore};
 use super::{Fixture, script};
 use crate::exec::store::{NewUnrecognised, OutboxMode, Store, SystemClock};
@@ -262,4 +262,35 @@ fn an_exhausted_unknown_failure_is_recorded_without_secrets() {
     ] {
         assert!(!column.contains(&token), "the token is stored");
     }
+}
+
+#[test]
+fn redact_gives_the_fetch_excerpt_unchanged() {
+    let token = "msw-test-token-pinned";
+    assert_eq!(
+        redact(&own_unknown(token), Some(token)),
+        "mintswarm test failure at [url] on [id] after [n] tries"
+    );
+}
+
+#[test]
+fn redact_cuts_to_two_hundred_characters() {
+    let text = "mintswarm test wording ".repeat(20);
+    assert!(text.chars().count() > 200);
+    assert_eq!(redact(&text, None).chars().count(), 200);
+}
+
+#[test]
+fn redact_cleans_a_token_across_the_cut_before_cutting() {
+    let token = "msw-test-token-straddling";
+    let text = format!("{}{token} and more of our own words", "w".repeat(195));
+    let redacted = redact(&text, Some(token));
+    assert_eq!(redacted.chars().count(), 200);
+    for start in 1..=token.len() {
+        assert!(
+            !redacted.ends_with(&token[..start]),
+            "part of the token is left at the cut: {redacted}"
+        );
+    }
+    assert!(!redacted.contains("msw-test"));
 }

@@ -147,3 +147,5 @@ The `tracing` events of `mintswarm-runner` at warn and error are diagnostics too
 stdout never carries one. Where a command promises a line on stderr, the line meant is the command's own, and warnings may come before it. A script that reads that line skips the lines that start with `{"at":`.
 
 A failed `cargo metadata` is logged without the values Cargo repeats from a manifest or a Cargo config, since one may be a token. The event's `manifest` names the workspace's manifest, and its `stderr` is rebuilt from Cargo's known wording, line and column numbers and the paths of existing manifests and Cargo configs alone; `…` stands for everything else.
+
+A failed `git status` is logged with everything in git's stderr from its first quote to its last masked as `[quoted]`, and then with the fetch excerpt's redaction applied before the cut to 200 characters.
