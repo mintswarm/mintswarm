@@ -65,7 +65,8 @@ use std::time::SystemTime;
 
 use deadpool_postgres::PoolError;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
-use mintswarm_domain::{ArtefactKind, DataFrontmatter, Finding, Severity};
+use mintswarm_domain::{ArtefactKind, Finding, Severity};
+use mintswarm_proto::frontmatter::DataFrontmatter;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
