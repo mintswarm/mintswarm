@@ -47,6 +47,7 @@ use mintswarm_domain::vcs::{
 use mintswarm_github::{Clock, ContentLimiter, GITHUB_API, PullWrites};
 use mintswarm_glossary::changes::parse_changes;
 use mintswarm_glossary::{apply, body, decode, title};
+use mintswarm_proto::frontmatter::KindFrontmatter;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::frontmatter;
 
@@ -297,12 +298,10 @@ fn propose(
 fn artefact_changes(path: &str) -> Result<Changes, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let document = frontmatter::read(&text).map_err(|e| format!("{path}: {e}"))?;
-    let kind = document.frontmatter.header().artefact;
+    let kind = document.frontmatter.kind();
     let carries = matches!(
         document.frontmatter,
-        mintswarm_domain::KindFrontmatter::Analysis(_)
-            | mintswarm_domain::KindFrontmatter::Design(_)
-            | mintswarm_domain::KindFrontmatter::Plan(_)
+        KindFrontmatter::Analysis(_) | KindFrontmatter::Design(_) | KindFrontmatter::Plan(_)
     );
     if !carries {
         return Err(format!(

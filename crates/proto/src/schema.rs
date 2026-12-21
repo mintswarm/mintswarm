@@ -38,9 +38,9 @@
 //! for a non-default rule beside [`MULTILINE`] ([`Error::StringRuleMultiline`]),
 //! and an unknown rule number fails it too ([`Error::StringRuleUnknown`]).
 //! A message marked [`NEVER_NULL`] gives each of its repeated fields an array
-//! type without `null`, still not required. The domain reader applies the same
-//! rules from the table `crates/domain/build.rs` generates from the same
-//! options.
+//! type without `null`, still not required. The frontmatter reader applies
+//! the same rules from the table `crates/domain/build.rs` generates from the
+//! same options.
 //!
 //! One case leaves the subset: a repeated field whose message carries the
 //! [`EXTERNAL_SCHEMA`] option gets `{"$ref": <the option's value>}` as its item
@@ -722,7 +722,7 @@ fn object_schema(
 
 /// Whether `field` is `required` in [`Naming::Serde`]: a [`PRESENT`] field,
 /// or a singular field that is neither a message nor proto3 `optional`.
-fn is_required(field: &FieldDescriptor) -> bool {
+pub(crate) fn is_required(field: &FieldDescriptor) -> bool {
     flag(field, PRESENT) || !may_be_absent(field)
 }
 

@@ -477,6 +477,8 @@ fn element_path(
     None
 }
 
+pub mod frontmatter;
+
 pub mod link;
 
 pub use link::PlaneLink;
@@ -524,4 +526,25 @@ pub mod test_fixtures {
     /// frontmatter tests' answers that flip against it, resolve `$defs/Entry` and `$defs/Line`.
     pub const GLOSSARY_SCHEMA: &str =
         include_str!("../../../api/schemas/glossary/v1/glossary.schema.yaml");
+
+    use mintswarm_domain::artefact::ArtefactKind;
+    use mintswarm_domain::test_fixtures::{RulesData, fixture_rules};
+    use serde_json::Value;
+
+    use crate::frontmatter::{Frontmatter, FrontmatterError};
+
+    /// Reads `value` as a `kind` frontmatter whose data keys are the fixture message `message`
+    /// with its rules, as [`Frontmatter::from_value`] reads a kind's own data message; an unknown
+    /// `message` reads with no rules.
+    ///
+    /// # Errors
+    ///
+    /// What [`Frontmatter::from_value`] refuses.
+    pub fn read_with_fixture_rules(
+        kind: ArtefactKind,
+        value: Value,
+        message: &str,
+    ) -> Result<Frontmatter<RulesData>, FrontmatterError> {
+        crate::frontmatter::read_with_rules(kind, value, fixture_rules(message))
+    }
 }

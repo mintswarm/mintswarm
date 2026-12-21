@@ -618,7 +618,7 @@ pub(crate) fn save_checked(
     if is_saved_document(text.as_bytes()) {
         let document =
             frontmatter::read(&text).map_err(|error| Stop::Failed(format!("{shown}: {error}")))?;
-        let found = document.frontmatter.header().artefact;
+        let found = document.frontmatter.kind();
         if found != kind {
             return failed(format!(
                 "{shown} is a {} document, not a {} document",

@@ -17,7 +17,7 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::question::null_as_default;
+use crate::reading::null_as_default;
 use crate::tenets::Line;
 
 /// The glossary of a project that keeps one file, relative to the repository root.

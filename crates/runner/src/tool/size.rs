@@ -3,7 +3,7 @@
 //! its frontmatter, and prints a plan's size for the approval package.
 //!
 //! PATH is read as UTF-8, relative to the working directory, and its frontmatter with
-//! [`frontmatter::read`], which the domain reader has checked. An analysis's size is its `size`
+//! [`frontmatter::read`], which the frontmatter reader has checked. An analysis's size is its `size`
 //! key; a plan's is its `size` key beside its footprint's `production_lines`. Prose is never read.
 //!
 //! Modes:
@@ -106,7 +106,7 @@ fn analysis_size(text: &str) -> Result<Size, String> {
     let data = document.frontmatter.analysis().ok_or_else(|| {
         format!(
             "the document is a {}, not an analysis",
-            document.frontmatter.header().artefact.as_str()
+            document.frontmatter.kind().as_str()
         )
     })?;
     data.size
@@ -123,7 +123,7 @@ fn plan_size(text: &str) -> Result<(Size, u32), String> {
     let data = document.frontmatter.plan().ok_or_else(|| {
         format!(
             "the document's artefact is {}, not plan",
-            document.frontmatter.header().artefact.as_str()
+            document.frontmatter.kind().as_str()
         )
     })?;
     let footprint = data

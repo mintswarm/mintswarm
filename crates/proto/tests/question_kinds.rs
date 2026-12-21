@@ -1,5 +1,6 @@
-//! The frontmatter schemas of the data-only `questions` and `assumptions` kinds and the domain
-//! `read_data` agree. Each kind is evidence and data-only, and its data message holds one
+//! The frontmatter schemas of the data-only `questions` and `assumptions` kinds and the
+//! frontmatter reader's `read_data` agree, the reader reading them into the generated
+//! `QuestionsData` and `AssumptionsData`. Each kind is evidence and data-only, and its data message holds one
 //! repeated field of the existing `Question` message, so its schema's items are the header's
 //! `questions` items unchanged. Both readers accept the same samples, `null` inner lists and an
 //! empty or absent list included, and refuse the same mutations: an unknown key at the top level
@@ -12,7 +13,9 @@
 
 mod subset;
 
-use mintswarm_domain::{ArtefactKind, read_data};
+use mintswarm_domain::ArtefactKind;
+use mintswarm_proto::frontmatter::{DataFrontmatter, read_data};
+use mintswarm_proto::runner::v1::{QuestionKind, QuestionShape};
 use mintswarm_proto::schema;
 use prost_reflect::{Cardinality, Kind};
 use serde_json::{Value, json};
@@ -215,7 +218,7 @@ fn both_readers_accept_the_samples() {
             );
             assert!(
                 read_data(kind, sample).is_ok(),
-                "{key}: {name}: the domain refuses it"
+                "{key}: {name}: the reader refuses it"
             );
         }
     }
@@ -235,7 +238,7 @@ fn both_readers_refuse_the_mutations() {
             );
             assert!(
                 read_data(kind, mutated).is_err(),
-                "{key}: {name}: the domain accepts it"
+                "{key}: {name}: the reader accepts it"
             );
         }
     }
@@ -255,12 +258,27 @@ fn only_the_reader_refuses_an_assumption_of_another_kind() {
         );
         assert!(
             read_data(ArtefactKind::Assumptions, sample.clone()).is_err(),
-            "{kind}: the domain accepts it"
+            "{kind}: the reader accepts it"
         );
         let questions = json!({ "questions": sample["assumptions"].clone() });
         assert!(
             read_data(ArtefactKind::Questions, questions).is_ok(),
             "{kind}: a questions document refuses it"
         );
+    }
+}
+
+#[test]
+fn the_samples_read_into_the_generated_types() {
+    for (kind, key, _, _) in KINDS {
+        let (_, sample) = accepted(key).remove(0);
+        let questions = match read_data(kind, sample) {
+            Ok(DataFrontmatter::Questions(data)) => data.questions,
+            Ok(DataFrontmatter::Assumptions(data)) => data.assumptions,
+            other => panic!("{key}: {other:?}"),
+        };
+        assert_eq!(questions.len(), 1, "{key}");
+        assert_eq!(questions[0].kind(), QuestionKind::Assumption, "{key}");
+        assert_eq!(questions[0].shape(), QuestionShape::One, "{key}");
     }
 }

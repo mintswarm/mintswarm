@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::question::null_as_default;
+use crate::reading::null_as_default;
 use crate::records::{Band, Doubt};
 
 /// The judgement an assessment, a landing document or a verdict carries under `envelope`.

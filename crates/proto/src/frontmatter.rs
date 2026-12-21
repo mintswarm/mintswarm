@@ -2,8 +2,9 @@
 //! header and the kind's data keys at its top level, or, for a data-only kind, its data keys
 //! alone.
 //!
-//! The header is the proto `StageResult` without the two fields the saver fills, `outputs` and
-//! `round`: [`Header`]. A kind's data keys are the fields of the message its `artefact_data`
+//! The header is the generated [`StageResult`] without the two fields the saver fills,
+//! [`SAVER_FIELDS`], `outputs` and `round`, which a read header leaves at their defaults. A kind's
+//! data keys are the fields of the message its `artefact_data`
 //! option names, [`ArtefactKind::data_message`]; a kind without that option has the header keys
 //! only, read here with [`NoData`]. A design reads [`DesignData`], its related list and its
 //! glossary changes, into [`KindFrontmatter::Design`]; an analysis reads [`AnalysisData`], its
@@ -30,69 +31,90 @@
 //! frontmatter by the same rules: snake_case keys, lower-case enum values, no other key at any
 //! depth, the string and null rules, and the kind's own `artefact`. A header key's strings, and
 //! any string the data message's rule table does not describe, hold no line break. A data key's
-//! strings and nulls follow the generated table of its message, [`crate::artefact::message_rules`],
+//! strings and nulls follow the generated table of its message, [`mintswarm_domain::artefact::message_rules`],
 //! the rules the schema writes: a single line by default, a `line` neither empty nor holding a
 //! line feed, a `text` not empty, a `multiline` string anything; a repeated field of a
 //! `never_null` message never `null`, and a `present` field neither absent nor `null`.
 //!
-//! The keys are split between the header and the data by the field names serde derive gives the
-//! two types themselves, and the keys of each question, option, recommendation and reference are
-//! checked against the field names of [`Question`], [`QuestionOption`], [`Recommendation`] and
-//! [`Reference`] the same way, so no list of keys is written here. Those types do not refuse
-//! unknown keys themselves; this reader does.
+//! The keys are split between the header and the data by the header's keys, [`header_keys`]: the
+//! fields of the `StageResult` descriptor but the [`SAVER_FIELDS`], and the field names serde
+//! derive gives the data type. The keys of each question, option, recommendation and reference
+//! are checked against the fields of the `Question`, `QuestionOption`, `QuestionRecommendation`
+//! and `QuestionReference` descriptors, so no list of keys is written here. A header key, or a key
+//! of a question or its parts, that the schema generator's rule requires may be neither absent nor
+//! `null`. The header is then read with [`serde_naming::from_value`] and checked by
+//! [`check::stage_header`], the stage result's field rules without `round`, `outputs`, the question
+//! checks and the status rule, which the savers run.
+//!
+//! [`artefact_kind`] maps the header's wire `artefact` to the domain [`ArtefactKind`], and
+//! [`KindFrontmatter::kind`] gives a read document's kind through it.
 
 use std::fmt;
+use std::sync::LazyLock;
 
+use mintswarm_domain::analysis::AnalysisData;
+use mintswarm_domain::artefact::{ArtefactKind, FieldRules, MessageRules, NullRule, StringBreach};
+use mintswarm_domain::assessment::{
+    AssessmentData, AssessmentEnvelope, LandingData, SafetyVerdict,
+};
+use mintswarm_domain::decomposition::DecompositionData;
+use mintswarm_domain::design::DesignData;
+use mintswarm_domain::glossary::Changes;
+use mintswarm_domain::handoff::{HandoffData, VerificationRow};
+use mintswarm_domain::plan::PlanData;
+use mintswarm_domain::related::RelatedItem;
+use mintswarm_domain::review::{
+    AddressData, ExternalTriageData, Finding, FindingResponse, MergeTriageData, ReviewData,
+};
+use prost::Name;
+use prost_reflect::{Kind, MessageDescriptor};
 use serde::de::{self, DeserializeOwned, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::analysis::AnalysisData;
-use crate::artefact::{ArtefactKind, FieldRules, MessageRules, NullRule, StringBreach};
-use crate::assessment::{AssessmentData, AssessmentEnvelope, LandingData, SafetyVerdict};
-use crate::decomposition::DecompositionData;
-use crate::design::DesignData;
-use crate::glossary::Changes;
-use crate::handoff::{HandoffData, VerificationRow};
-use crate::plan::PlanData;
-use crate::question::{Question, QuestionOption, Recommendation, Reference, null_as_default};
-use crate::related::RelatedItem;
-use crate::review::{
-    AddressData, ExternalTriageData, Finding, FindingResponse, MergeTriageData, ReviewData,
-};
-use crate::work::OutcomeStatus;
+use crate::check::{self, ReceiveError};
+use crate::runner::v1::{ArtefactKind as WireKind, Question, StageResult, StageStatus};
+use crate::schema::{SAVER_FIELDS, is_required};
+use crate::serde_naming::{self, Read};
 
 mod data_only;
 
 pub use data_only::{DataFrontmatter, read_data, read_data_beside_header};
 
-/// The frontmatter header: the proto `StageResult`'s fields but `outputs` and `round`, with the
-/// serde names `StageOutcome` uses.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Header {
-    pub status: OutcomeStatus,
-    /// The kind of the artefact; the kind the frontmatter is read for.
-    pub artefact: ArtefactKind,
-    /// The stage's open questions and assumptions.
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub questions: Vec<Question>,
-    /// Non-empty for `failed`.
-    pub reason: String,
-    /// The commit message implement and address propose.
-    #[serde(default)]
-    pub commit: Option<String>,
-    /// The PR title the first implement round proposes.
-    #[serde(default)]
-    pub pr_title: Option<String>,
+/// The descriptor of the generated message `M`.
+fn descriptor<M: Name>() -> MessageDescriptor {
+    crate::json::descriptor::<M>().expect("every generated message has a descriptor")
 }
 
-impl Header {
-    /// The header's keys, as serde derive names its fields.
-    pub fn field_names() -> &'static [&'static str] {
-        // `Header` derives `Deserialize` for a plain struct, so its names are always captured.
-        struct_fields::<Self>().unwrap_or_default()
-    }
+/// The header's keys: the fields of the `StageResult` descriptor but the [`SAVER_FIELDS`], in
+/// declaration order.
+pub fn header_keys() -> &'static [String] {
+    static KEYS: LazyLock<Vec<String>> = LazyLock::new(|| {
+        descriptor::<StageResult>()
+            .fields()
+            .map(|field| field.name().to_owned())
+            .filter(|name| !SAVER_FIELDS.contains(&name.as_str()))
+            .collect()
+    });
+    &KEYS
+}
+
+/// Whether `key` is one of the [`header_keys`].
+fn is_header_key(key: &str) -> bool {
+    header_keys().iter().any(|name| name == key)
+}
+
+/// The domain kind of the wire `ArtefactKind` value `raw`, by its serde name; `None` for 0 and for
+/// a number the enum does not define.
+pub fn artefact_kind(raw: i32) -> Option<ArtefactKind> {
+    let wire = WireKind::try_from(raw).ok()?;
+    let name = wire
+        .as_str_name()
+        .strip_prefix("ARTEFACT_KIND_")?
+        .to_ascii_lowercase();
+    ArtefactKind::ALL
+        .into_iter()
+        .find(|kind| kind.as_str() == name)
 }
 
 /// The data of a kind without data keys: no field, and any key refused.
@@ -101,9 +123,11 @@ impl Header {
 pub struct NoData {}
 
 /// A kind's frontmatter: the header and the kind's data.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Frontmatter<D = NoData> {
-    pub header: Header,
+    /// The header, with `outputs` and `round` at their defaults.
+    pub header: StageResult,
+    /// The kind's data.
     pub data: D,
 }
 
@@ -133,8 +157,12 @@ pub enum FrontmatterError {
     /// of its question, option, recommendation or reference; `key` is the top-level key, or the
     /// nested key's path, such as `$.questions[0].options[1].extra`.
     UnknownKey { key: String },
-    /// The header keys do not read as a [`Header`], for example because `artefact` is missing.
+    /// The header keys do not read as a [`StageResult`], for example because `artefact` is
+    /// missing or `null`.
     Header(String),
+    /// The header reads, but breaks the field rules [`check::stage_header`] checks, such as an
+    /// empty question id.
+    HeaderRules(Vec<ReceiveError>),
     /// The data keys do not read as the data type.
     Data(String),
     /// The `artefact` is another kind than the one read for.
@@ -168,6 +196,10 @@ impl fmt::Display for FrontmatterError {
             Self::DataClash { key } => write!(f, "the data key {key} is a header key"),
             Self::UnknownKey { key } => write!(f, "unknown key {key}"),
             Self::Header(detail) => write!(f, "the header does not read: {detail}"),
+            Self::HeaderRules(errors) => {
+                let listed: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                write!(f, "the header breaks its rules: {}", listed.join("; "))
+            }
             Self::Data(detail) => write!(f, "the data does not read: {detail}"),
             Self::WrongKind { expected, found } => write!(
                 f,
@@ -218,14 +250,17 @@ impl<D: DeserializeOwned> Frontmatter<D> {
     /// keys are checked; then [`FrontmatterError::DataNotAStruct`] and
     /// [`FrontmatterError::DataClash`] for a data type that cannot split the keys,
     /// [`FrontmatterError::UnknownKey`] for the first key in neither type, then for the first
-    /// unknown key inside `questions`, [`FrontmatterError::Header`] and
-    /// [`FrontmatterError::Data`] when either part does not deserialise, and
+    /// unknown key inside `questions`, [`FrontmatterError::Header`] when a required header key, or
+    /// a required key of a question or its parts, is absent or `null`, or the header does not
+    /// read, [`FrontmatterError::HeaderRules`] when it breaks [`check::stage_header`],
+    /// [`FrontmatterError::Data`] when the data does not deserialise, and
     /// [`FrontmatterError::WrongKind`].
     pub fn from_value(kind: ArtefactKind, value: Value) -> Result<Self, FrontmatterError> {
         read_with_rules(
             kind,
             value,
-            kind.data_message().and_then(crate::artefact::message_rules),
+            kind.data_message()
+                .and_then(mintswarm_domain::artefact::message_rules),
         )
     }
 }
@@ -247,9 +282,8 @@ pub(crate) fn read_with_rules<D: DeserializeOwned>(
         return Err(FrontmatterError::NotMapping);
     };
     check_object(&object, rules, "$")?;
-    let header_names = Header::field_names();
     let data_names = struct_fields::<D>().ok_or(FrontmatterError::DataNotAStruct)?;
-    if let Some(key) = data_names.iter().find(|name| header_names.contains(name)) {
+    if let Some(key) = data_names.iter().find(|name| is_header_key(name)) {
         return Err(FrontmatterError::DataClash {
             key: (*key).to_owned(),
         });
@@ -258,7 +292,7 @@ pub(crate) fn read_with_rules<D: DeserializeOwned>(
     let mut header = Map::new();
     let mut data = Map::new();
     for (key, field) in object {
-        if header_names.contains(&key.as_str()) {
+        if is_header_key(&key) {
             header.insert(key, field);
         } else if data_names.contains(&key.as_str()) {
             data.insert(key, field);
@@ -269,21 +303,32 @@ pub(crate) fn read_with_rules<D: DeserializeOwned>(
     if let Some(questions) = header.get("questions") {
         questions_unknown_key(questions, "$.questions")?;
     }
-    let header: Header = serde_json::from_value(Value::Object(header))
+    let header = Value::Object(header);
+    required_present(&header, &descriptor::<StageResult>(), &SAVER_FIELDS, "$")
+        .map_err(FrontmatterError::Header)?;
+    let header: StageResult = serde_naming::from_value(&header, Read::Strict)
         .map_err(|error| FrontmatterError::Header(error.to_string()))?;
+    let broken = check::stage_header(&header);
+    if !broken.is_empty() {
+        return Err(FrontmatterError::HeaderRules(broken));
+    }
     let data: D = serde_json::from_value(Value::Object(data))
         .map_err(|error| FrontmatterError::Data(error.to_string()))?;
-    if header.artefact != kind {
-        return Err(FrontmatterError::WrongKind {
+    match artefact_kind(header.artefact) {
+        Some(found) if found == kind => Ok(Frontmatter { header, data }),
+        Some(found) => Err(FrontmatterError::WrongKind {
             expected: kind,
-            found: header.artefact,
-        });
+            found,
+        }),
+        None => Err(FrontmatterError::Header(format!(
+            "$.artefact has the unknown value {}",
+            header.artefact
+        ))),
     }
-    Ok(Frontmatter { header, data })
 }
 
 /// A document's frontmatter, read as the type its kind's data needs: one variant per data type.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum KindFrontmatter {
     /// A kind with the header keys only.
     Plain(Frontmatter<NoData>),
@@ -312,8 +357,18 @@ pub enum KindFrontmatter {
 }
 
 impl KindFrontmatter {
+    /// The kind the document was read for: its header's `artefact`, through [`artefact_kind`].
+    pub fn kind(&self) -> ArtefactKind {
+        artefact_kind(self.header().artefact).expect("a read header names a known kind")
+    }
+
+    /// The header's status; `Unspecified` only for a header this reader did not read.
+    pub fn status(&self) -> StageStatus {
+        self.header().status()
+    }
+
     /// The header, whatever the kind's data.
-    pub fn header(&self) -> &Header {
+    pub fn header(&self) -> &StageResult {
         match self {
             Self::Plain(frontmatter) => &frontmatter.header,
             Self::Analysis(frontmatter) => &frontmatter.header,
@@ -566,7 +621,7 @@ fn glossary_single_line(value: &Value) -> Result<(), FrontmatterError> {
 fn analysis_checks(read: &Frontmatter<AnalysisData>) -> Result<(), FrontmatterError> {
     match read
         .data
-        .problem(read.header.status == OutcomeStatus::Failed)
+        .problem(read.header.status() == StageStatus::Failed)
     {
         Some(problem) => Err(FrontmatterError::Data(problem)),
         None => Ok(()),
@@ -577,7 +632,7 @@ fn analysis_checks(read: &Frontmatter<AnalysisData>) -> Result<(), FrontmatterEr
 fn plan_checks(read: &Frontmatter<PlanData>) -> Result<(), FrontmatterError> {
     match read
         .data
-        .problem(read.header.status == OutcomeStatus::Failed)
+        .problem(read.header.status() == StageStatus::Failed)
     {
         Some(problem) => Err(FrontmatterError::Data(problem)),
         None => Ok(()),
@@ -586,10 +641,10 @@ fn plan_checks(read: &Frontmatter<PlanData>) -> Result<(), FrontmatterError> {
 
 /// Refuses the data when `problem`, given whether the reply is `failed`, names why it is unusable.
 fn data_problem(
-    header: &Header,
+    header: &StageResult,
     problem: impl FnOnce(bool) -> Option<String>,
 ) -> Result<(), FrontmatterError> {
-    match problem(header.status == OutcomeStatus::Failed) {
+    match problem(header.status() == StageStatus::Failed) {
         Some(problem) => Err(FrontmatterError::Data(problem)),
         None => Ok(()),
     }
@@ -597,10 +652,10 @@ fn data_problem(
 
 /// Refuses a `complete` reply whose envelope is absent or `null`; the schema cannot require it.
 fn envelope_present(
-    header: &Header,
+    header: &StageResult,
     envelope: Option<&AssessmentEnvelope>,
 ) -> Result<(), FrontmatterError> {
-    if header.status == OutcomeStatus::Complete && envelope.is_none() {
+    if header.status() == StageStatus::Complete && envelope.is_none() {
         return Err(FrontmatterError::Data(
             "a complete reply needs an envelope".to_owned(),
         ));
@@ -620,20 +675,6 @@ fn safety_verdicts_usable(verdicts: &[SafetyVerdict]) -> Result<(), FrontmatterE
     Ok(())
 }
 
-/// Refuses the first key of the object `value`, at path `at`, that is not in `fields`. A value
-/// that is not an object is left to deserialisation.
-fn unknown_key(value: &Value, fields: &[&str], at: &str) -> Result<(), FrontmatterError> {
-    match value
-        .as_object()
-        .and_then(|object| object.keys().find(|key| !fields.contains(&key.as_str())))
-    {
-        Some(key) => Err(FrontmatterError::UnknownKey {
-            key: format!("{at}.{key}"),
-        }),
-        None => Ok(()),
-    }
-}
-
 /// The items of `value` with their paths under `at`, when it is an array.
 fn items<'a>(value: Option<&'a Value>, at: &str) -> Vec<(String, &'a Value)> {
     value
@@ -648,25 +689,93 @@ fn items<'a>(value: Option<&'a Value>, at: &str) -> Vec<(String, &'a Value)> {
         .unwrap_or_default()
 }
 
+/// The message descriptor of `field`'s values, when they are messages.
+fn nested(field: &prost_reflect::FieldDescriptor) -> Option<MessageDescriptor> {
+    match field.kind() {
+        Kind::Message(message) if !field.is_map() => Some(message),
+        _ => None,
+    }
+}
+
+/// Refuses the first key of the object `value`, at path `at`, that is no field of `message`, then
+/// the first inside each nested message's value, in field order. A value that is not an object is
+/// left to the read.
+fn unknown_key(
+    value: &Value,
+    message: &MessageDescriptor,
+    at: &str,
+) -> Result<(), FrontmatterError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    if let Some(key) = object
+        .keys()
+        .find(|key| message.get_field_by_name(key).is_none())
+    {
+        return Err(FrontmatterError::UnknownKey {
+            key: format!("{at}.{key}"),
+        });
+    }
+    for field in message.fields() {
+        let Some(inner) = nested(&field) else {
+            continue;
+        };
+        let at = format!("{at}.{}", field.name());
+        if field.is_list() {
+            for (at, item) in items(object.get(field.name()), &at) {
+                unknown_key(item, &inner, &at)?;
+            }
+        } else if let Some(item) = object.get(field.name()) {
+            unknown_key(item, &inner, &at)?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuses the first key inside the list of questions `questions`, at path `at`, that is no
-/// field of its [`Question`], [`QuestionOption`], [`Recommendation`] or [`Reference`], as serde
-/// derive names them.
+/// field of its question, option, recommendation or reference, as their descriptors name them.
 fn questions_unknown_key(questions: &Value, at: &str) -> Result<(), FrontmatterError> {
-    // Each type derives `Deserialize` for a plain struct, so its names are always captured.
-    let question = struct_fields::<Question>().unwrap_or_default();
-    let option = struct_fields::<QuestionOption>().unwrap_or_default();
-    let recommendation = struct_fields::<Recommendation>().unwrap_or_default();
-    let reference = struct_fields::<Reference>().unwrap_or_default();
+    let question = descriptor::<Question>();
     for (at, item) in items(Some(questions), at) {
-        unknown_key(item, question, &at)?;
-        for (at, choice) in items(item.get("options"), &format!("{at}.options")) {
-            unknown_key(choice, option, &at)?;
+        unknown_key(item, &question, &at)?;
+    }
+    Ok(())
+}
+
+/// Names the first field of `message` but `skip` that the schema generator's rule requires and
+/// that the object `value`, at path `at`, holds as absent or `null`, then the first inside each
+/// nested message's value, in field order. A value that is not an object is left to the read.
+fn required_present(
+    value: &Value,
+    message: &MessageDescriptor,
+    skip: &[&str],
+    at: &str,
+) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    for field in message
+        .fields()
+        .filter(|field| !skip.contains(&field.name()))
+    {
+        let at = format!("{at}.{}", field.name());
+        match object.get(field.name()) {
+            None if is_required(&field) => return Err(format!("{at} is missing")),
+            Some(Value::Null) if is_required(&field) => return Err(format!("{at} is null")),
+            _ => {}
         }
-        if let Some(recommended) = item.get("recommendation") {
-            unknown_key(recommended, recommendation, &format!("{at}.recommendation"))?;
-        }
-        for (at, target) in items(item.get("references"), &format!("{at}.references")) {
-            unknown_key(target, reference, &at)?;
+    }
+    for field in message.fields() {
+        let Some(inner) = nested(&field) else {
+            continue;
+        };
+        let at = format!("{at}.{}", field.name());
+        if field.is_list() {
+            for (at, item) in items(object.get(field.name()), &at) {
+                required_present(item, &inner, &[], &at)?;
+            }
+        } else if let Some(item) = object.get(field.name()) {
+            required_present(item, &inner, &[], &at)?;
         }
     }
     Ok(())
@@ -717,7 +826,7 @@ fn check_field(value: &Value, field: &FieldRules, at: &str) -> Result<(), Frontm
 }
 
 /// Refuses one value of `field` at path `at` that breaks its rules: a string by its
-/// [`StringRule`](crate::artefact::StringRule), an object by its nested message's rules, and anything else, a value of
+/// [`StringRule`](mintswarm_domain::artefact::StringRule), an object by its nested message's rules, and anything else, a value of
 /// another type included, by [`line_break`].
 fn check_single(value: &Value, field: &FieldRules, at: &str) -> Result<(), FrontmatterError> {
     match (value, field.string, field.nested) {
@@ -794,22 +903,25 @@ mod tests {
     use serde::Deserialize;
     use serde_json::{Value, json};
 
-    use super::{
-        Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_kind, struct_fields,
-    };
-    use crate::analysis::SplitReason;
-    use crate::artefact::ArtefactKind;
-    use crate::assessment::{SafetyResult, SafetyVerdict};
-    use crate::decomposition::ChildKind;
-    use crate::glossary::{Changes, TermKind};
-    use crate::records::{Band, Doubt};
-    use crate::related::{RelatedItem, Relation};
-    use crate::review::{
+    use mintswarm_domain::analysis::SplitReason;
+    use mintswarm_domain::artefact::ArtefactKind;
+    use mintswarm_domain::assessment::{SafetyResult, SafetyVerdict};
+    use mintswarm_domain::decomposition::ChildKind;
+    use mintswarm_domain::glossary::{Changes, TermKind};
+    use mintswarm_domain::records::{Band, Doubt};
+    use mintswarm_domain::related::{RelatedItem, Relation};
+    use mintswarm_domain::review::{
         ExternalTriageData, ExternalTriageVerdict, MergeTriageData, MergeTriageVerdict, Response,
         Severity,
     };
-    use crate::scale::Size;
-    use crate::work::OutcomeStatus;
+    use mintswarm_domain::scale::Size;
+
+    use super::{
+        Frontmatter, FrontmatterError, KindFrontmatter, NoData, header_keys, read_kind,
+        struct_fields,
+    };
+    use crate::check::{ReceiveError, Rule};
+    use crate::runner::v1::{ArtefactKind as WireKind, StageStatus};
 
     fn minimal() -> Value {
         json!({
@@ -848,8 +960,8 @@ mod tests {
     #[test]
     fn the_minimal_frontmatter_reads() {
         let frontmatter = read(minimal()).expect("the minimal frontmatter reads");
-        assert_eq!(frontmatter.header.status, OutcomeStatus::Complete);
-        assert_eq!(frontmatter.header.artefact, ArtefactKind::Plan);
+        assert_eq!(frontmatter.header.status(), StageStatus::Complete);
+        assert_eq!(frontmatter.header.artefact(), WireKind::Plan);
         assert!(frontmatter.header.questions.is_empty());
         assert_eq!(frontmatter.header.commit, None);
         assert_eq!(
@@ -874,7 +986,7 @@ mod tests {
     #[test]
     fn the_header_names_are_its_fields() {
         assert_eq!(
-            Header::field_names(),
+            header_keys(),
             [
                 "status",
                 "artefact",
@@ -981,6 +1093,74 @@ mod tests {
         let mut value = minimal();
         value["status"] = json!("COMPLETE");
         assert!(matches!(read(value), Err(FrontmatterError::Header(_))));
+    }
+
+    #[test]
+    fn an_absent_or_null_required_key_is_refused() {
+        let question = json!({
+            "id": "q1",
+            "kind": "assumption",
+            "question": "Which?",
+            "why": "It decides.",
+            "shape": "yes_no",
+            "options": null,
+            "recommendation": { "choice": ["yes"], "answer": null, "reason": "Simpler" },
+            "references": [{ "kind": "url", "target": "https://example.com", "lines": null }]
+        });
+        let mut value = minimal();
+        value["questions"] = json!([question.clone()]);
+        read(value).expect("a question with its optional keys null reads");
+
+        for path in [
+            "reason",
+            "questions.0.why",
+            "questions.0.recommendation.reason",
+            "questions.0.references.0.target",
+        ] {
+            for absent in [true, false] {
+                let mut value = minimal();
+                value["questions"] = json!([question.clone()]);
+                let (parents, key) = path.rsplit_once('.').unwrap_or(("", path));
+                let mut target = &mut value;
+                for step in parents.split('.').filter(|step| !step.is_empty()) {
+                    target = match step.parse::<usize>() {
+                        Ok(index) => &mut target[index],
+                        Err(_) => &mut target[step],
+                    };
+                }
+                let object = target.as_object_mut().expect("an object");
+                if absent {
+                    object.remove(key);
+                } else {
+                    object.insert(key.to_owned(), Value::Null);
+                }
+                assert!(
+                    matches!(read(value), Err(FrontmatterError::Header(_))),
+                    "{path} absent: {absent}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_question_id_breaks_the_header_rules() {
+        let mut value = minimal();
+        value["questions"] = json!([{
+            "id": "",
+            "kind": "assumption",
+            "question": "Which?",
+            "why": "It decides.",
+            "shape": "yes_no",
+            "recommendation": { "choice": ["yes"], "reason": "Simpler" },
+        }]);
+        assert_eq!(
+            read(value),
+            Err(FrontmatterError::HeaderRules(vec![ReceiveError {
+                message: "mintswarm.runner.v1.StageResult".to_owned(),
+                field: "questions[0].id".to_owned(),
+                rule: Rule::EmptyId,
+            }]))
+        );
     }
 
     #[test]
@@ -1112,7 +1292,7 @@ mod tests {
             let read = read_kind(kind, minimal_of(kind));
             if kind.has_frontmatter() {
                 let frontmatter = read.expect("a minimal sample reads");
-                assert_eq!(frontmatter.header().artefact, kind);
+                assert_eq!(frontmatter.kind(), kind);
                 if kind == ArtefactKind::Decomposition {
                     assert!(
                         matches!(&frontmatter, KindFrontmatter::Decomposition(read)
@@ -2162,7 +2342,7 @@ mod tests {
                 value.as_object_mut().expect("an object").remove(key);
             })
             .expect("a failed reply reads without its list");
-            assert_eq!(failed.header().status, OutcomeStatus::Failed);
+            assert_eq!(failed.status(), StageStatus::Failed);
         }
     }
 
@@ -2419,9 +2599,10 @@ mod tests {
 mod rule_tests {
     use serde_json::{Value, json};
 
+    use mintswarm_domain::artefact::ArtefactKind;
+    use mintswarm_domain::test_fixtures::{RulesData, fixture_rules};
+
     use super::{Frontmatter, FrontmatterError, read_with_rules};
-    use crate::artefact::ArtefactKind;
-    use crate::test_fixtures::{RulesData, fixture_rules};
 
     const RULES: &str = "mintswarm.domain.fixtures.RulesData";
     const CHANGED: &str = "mintswarm.domain.fixtures.RulesDataChanged";

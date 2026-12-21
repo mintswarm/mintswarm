@@ -4,6 +4,7 @@
 use std::fmt::Debug;
 use std::path::PathBuf;
 
+use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::ids::{
     AttemptId, DirectiveId, IssueNumber, JobId, LeaseEpoch, PrNumber, RepoKey, RevId, RunnerId, Seq,
 };
@@ -11,8 +12,8 @@ use mintswarm_domain::plane::{
     Assignment, AttemptPhase, AttemptSuspended, Checkpoint, CheckpointFile, Credential,
     CredentialBinding, CredentialFence, CredentialRequest, CredentialTarget, Directive,
     DirectiveDisposition, DirectiveKind, DirectiveReceipt, Fence, HarnessInfo, Heartbeat,
-    HeldAttempt, HelloAck, JobEvent, JobOutcome, Lease, MemoryStoreLocation, ProbeSummary, Record,
-    RunnerInfo, RunnerMode, RunnerState, StepStatus, SuspendReason, Work,
+    HeldAttempt, HelloAck, Lease, MemoryStoreLocation, ProbeSummary, Record, RunnerInfo,
+    RunnerMode, RunnerState, SuspendReason, Work,
 };
 use mintswarm_domain::records::{
     AgentEntry, ApprovalInputs, ApprovalRef, BaseRef, Bound, ConfigRef, Decision, DecisionRecord,
@@ -22,14 +23,7 @@ use mintswarm_domain::records::{
     RoundRecord, Ruling,
 };
 use mintswarm_domain::vcs::BranchName;
-use mintswarm_domain::work::{
-    Cost, InputFile, Limit, OutcomeStatus, StageJob, StageOutcome, StageOutput, StepJob, StepKind,
-    Usage,
-};
-use mintswarm_domain::{
-    ArtefactKind, Question, QuestionKind, QuestionOption, QuestionShape, Recommendation, Reference,
-    ReferenceKind,
-};
+use mintswarm_domain::work::{Cost, InputFile, Limit, StageJob, StepJob, StepKind, Usage};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -567,41 +561,7 @@ fn plane_types_round_trip() {
     // Token counts travel as facts, never in `Usage`.
     let usage_json = serde_json::to_value(&usage).expect("usage serialises");
     assert!(usage_json.get("tokens").is_none(), "{usage_json}");
-    round_trip(JobEvent {
-        job: JobId("job-164".into()),
-        seq: Seq(8),
-        attempt: attempt.clone(),
-        lease_epoch: LeaseEpoch(3),
-        outcome: Some(JobOutcome::Stage(StageOutcome {
-            status: OutcomeStatus::Complete,
-            artefact: ArtefactKind::Handoff,
-            round: 2,
-            outputs: vec![StageOutput {
-                kind: ArtefactKind::Handoff,
-                path: ".mintswarm/job/outputs/handoff.md".into(),
-                sha256: "ab".repeat(32),
-            }],
-            questions: vec![],
-            reason: String::new(),
-            commit: Some("feat(domain): types".into()),
-            pr_title: Some("feat(domain): types".into()),
-        })),
-        usage: Some(usage),
-        warnings: vec!["inputs changed".into()],
-    });
-    round_trip(JobEvent {
-        job: JobId("job-164".into()),
-        seq: Seq(9),
-        attempt: attempt.clone(),
-        lease_epoch: LeaseEpoch(3),
-        outcome: Some(JobOutcome::Step {
-            step: StepKind::Gates,
-            status: StepStatus::Failed,
-            reason: "whitespace".into(),
-        }),
-        usage: None,
-        warnings: vec![],
-    });
+    round_trip(usage);
     round_trip(Record {
         job: JobId("job-164".into()),
         seq: Seq(10),
@@ -809,15 +769,10 @@ fn runner_info_defaults_new_fields() {
 
 #[test]
 fn missing_fence_is_rejected() {
-    let event = r#"{"job": "job-164", "seq": 1, "attempt": "att-1", "outcome": null,
-        "usage": null, "warnings": []}"#;
-    assert!(serde_json::from_str::<JobEvent>(event).is_err());
     let record = r#"{"job": "job-164", "seq": 2, "attempt": "att-1", "kind": "floor",
         "version": 1, "sha256": "", "bytes": [], "bound": []}"#;
     assert!(serde_json::from_str::<Record>(record).is_err());
-    // The same JSON with the epoch reads, so the failures above are the missing fence.
-    let event = event.replacen('{', r#"{"lease_epoch": 1, "#, 1);
-    assert!(serde_json::from_str::<JobEvent>(&event).is_ok());
+    // The same JSON with the epoch reads, so the failure above is the missing fence.
     let record = record.replacen('{', r#"{"lease_epoch": 1, "#, 1);
     assert!(serde_json::from_str::<Record>(&record).is_ok());
 }
@@ -905,122 +860,6 @@ fn step_job_has_the_ten_steps() {
     );
     for (i, step) in StepKind::ALL.iter().enumerate() {
         assert_eq!(index(*step), i);
-    }
-}
-
-fn option(id: &str, trade_off: Option<&str>) -> QuestionOption {
-    QuestionOption {
-        id: id.into(),
-        label: format!("option {id}"),
-        consequence: format!("choosing {id}"),
-        trade_off: trade_off.map(Into::into),
-    }
-}
-
-fn reference(kind: ReferenceKind, target: &str, lines: Option<&str>) -> Reference {
-    Reference {
-        kind,
-        target: target.into(),
-        lines: lines.map(Into::into),
-    }
-}
-
-#[test]
-fn stage_outcome_questions_round_trip() {
-    let outcome = StageOutcome {
-        status: OutcomeStatus::NeedsInput,
-        artefact: ArtefactKind::Analysis,
-        round: 1,
-        outputs: vec![StageOutput {
-            kind: ArtefactKind::Analysis,
-            path: ".mintswarm/job/outputs/analysis.md".into(),
-            sha256: "cd".repeat(32),
-        }],
-        questions: vec![
-            Question {
-                id: "q1".into(),
-                kind: QuestionKind::MustDecide,
-                question: "What should the parser be called?".into(),
-                why: "It names the module.".into(),
-                shape: QuestionShape::Open,
-                options: vec![],
-                recommendation: None,
-                references: vec![],
-            },
-            Question {
-                id: "q2".into(),
-                kind: QuestionKind::Recommended,
-                question: "Which formats are read?".into(),
-                why: "Sets the parser's scope.".into(),
-                shape: QuestionShape::Several,
-                options: vec![
-                    option("a", Some("slower")),
-                    option("b", None),
-                    option("c", None),
-                ],
-                recommendation: Some(Recommendation {
-                    choice: vec!["a".into(), "b".into()],
-                    answer: None,
-                    reason: "Both are in use.".into(),
-                }),
-                references: vec![],
-            },
-            Question {
-                id: "q3".into(),
-                kind: QuestionKind::Assumption,
-                question: "Which component owns the parser?".into(),
-                why: "Decides the reviewers.".into(),
-                shape: QuestionShape::One,
-                options: vec![option("a", None), option("b", None)],
-                recommendation: Some(Recommendation {
-                    choice: vec!["a".into()],
-                    answer: None,
-                    reason: "The types live there.".into(),
-                }),
-                references: vec![
-                    reference(
-                        ReferenceKind::File,
-                        "crates/domain/src/work.rs",
-                        Some("80-104"),
-                    ),
-                    reference(ReferenceKind::Artefact, "analysis", None),
-                    reference(ReferenceKind::Ticket, "#347", None),
-                    reference(ReferenceKind::Design, "#339 §4.1", None),
-                    reference(ReferenceKind::Answer, "s7/q1", None),
-                    reference(ReferenceKind::Url, "https://example.com/spec", None),
-                ],
-            },
-        ],
-        reason: String::new(),
-        commit: None,
-        pr_title: None,
-    };
-    outcome.check().expect("the outcome passes its checks");
-    round_trip(outcome);
-
-    let full = Question {
-        id: "q1".into(),
-        kind: QuestionKind::MustDecide,
-        question: "Proceed?".into(),
-        why: "Blocks the plan.".into(),
-        shape: QuestionShape::YesNo,
-        options: vec![],
-        recommendation: Some(Recommendation {
-            choice: vec![],
-            answer: None,
-            reason: "No preference.".into(),
-        }),
-        references: vec![],
-    };
-    let nulls = r#"{"id": "q1", "kind": "must_decide", "question": "Proceed?",
-        "why": "Blocks the plan.", "shape": "yes_no", "options": null, "references": null,
-        "recommendation": {"choice": null, "answer": null, "reason": "No preference."}}"#;
-    let absent = r#"{"id": "q1", "kind": "must_decide", "question": "Proceed?",
-        "why": "Blocks the plan.", "shape": "yes_no",
-        "recommendation": {"reason": "No preference."}}"#;
-    for text in [nulls, absent] {
-        let question: Question = serde_json::from_str(text).expect("the question deserialises");
-        assert_eq!(question, full, "{text}");
     }
 }
 

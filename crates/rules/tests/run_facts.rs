@@ -11,9 +11,10 @@ use mintswarm_domain::facts::catalogue::{
 use mintswarm_domain::facts::ids::{self, SpanKind};
 use mintswarm_domain::facts::{Fact, Item, LogFact, SpanFact, SpanRef, kinds};
 use mintswarm_domain::tracker::IssueType;
-use mintswarm_domain::work::StageOutcome;
+use mintswarm_proto::runner::v1::StageResult;
 use mintswarm_rules::activity::Rules;
 use mintswarm_rules::output::harvest::{Harvest, harvest};
+use mintswarm_rules::output::read_record;
 use mintswarm_rules::run_facts::{self, BuildError, RunInputs};
 use serde_json::{Value, json};
 
@@ -42,7 +43,7 @@ fn item() -> Item {
     )
 }
 
-fn outcome(status: &str, artefact: &str, kinds: &[&str]) -> StageOutcome {
+fn outcome(status: &str, artefact: &str, kinds: &[&str]) -> StageResult {
     let questions: Vec<Value> = kinds
         .iter()
         .enumerate()
@@ -56,7 +57,7 @@ fn outcome(status: &str, artefact: &str, kinds: &[&str]) -> StageOutcome {
             })
         })
         .collect();
-    serde_json::from_value(json!({
+    let record = json!({
         "status": status,
         "artefact": artefact,
         "round": 2,
@@ -65,8 +66,8 @@ fn outcome(status: &str, artefact: &str, kinds: &[&str]) -> StageOutcome {
         "reason": if status == "failed" { "broke" } else { "" },
         "commit": null,
         "pr_title": null,
-    }))
-    .unwrap()
+    });
+    read_record(&record.to_string()).unwrap()
 }
 
 fn started(
@@ -546,4 +547,139 @@ fn span_value_rules() {
         (T0 + 3 * SECOND, T0 + 4 * SECOND)
     );
     assert_eq!((all[0].start, all[0].end), (T0 + SECOND, T0 + 3 * SECOND));
+}
+
+/// The record the base saver wrote for a `needs_input` analysis with four questions, one an
+/// assumption and two `must_decide`, byte for byte, as `tests/output.rs` pins it.
+const BASE_NEEDS_INPUT_RECORD: &str = r##"{
+  "status": "needs_input",
+  "artefact": "analysis",
+  "round": 2,
+  "outputs": [
+    {
+      "kind": "analysis",
+      "path": ".mintswarm/job/outputs/analysis.md",
+      "sha256": "1d07c981cb76f93c68fdc07bdd920972b331b2a047a64dbbbd718b8e24f750ce"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q1",
+      "kind": "recommended",
+      "question": "Which parser?",
+      "why": "It decides the component.",
+      "shape": "one",
+      "options": [
+        {
+          "id": "a",
+          "label": "domain",
+          "consequence": "Types and parser together.",
+          "trade_off": "A wider crate."
+        },
+        {
+          "id": "b",
+          "label": "runner",
+          "consequence": "Only the runner parses.",
+          "trade_off": null
+        }
+      ],
+      "recommendation": {
+        "choice": [
+          "a"
+        ],
+        "answer": null,
+        "reason": "The types live in domain."
+      },
+      "references": [
+        {
+          "kind": "file",
+          "target": "crates/domain/src/lib.rs",
+          "lines": "1-20"
+        },
+        {
+          "kind": "artefact",
+          "target": "analysis",
+          "lines": null
+        },
+        {
+          "kind": "ticket",
+          "target": "#2147",
+          "lines": null
+        },
+        {
+          "kind": "design",
+          "target": "§4.2",
+          "lines": null
+        },
+        {
+          "kind": "answer",
+          "target": "s1/q2",
+          "lines": null
+        },
+        {
+          "kind": "url",
+          "target": "https://example.com/a",
+          "lines": null
+        }
+      ]
+    },
+    {
+      "id": "q2",
+      "kind": "must_decide",
+      "question": "What should the reader be called?",
+      "why": "The docs name it.",
+      "shape": "open",
+      "options": [],
+      "recommendation": {
+        "choice": [],
+        "answer": "The frontmatter reader",
+        "reason": "It reads the frontmatter."
+      },
+      "references": []
+    },
+    {
+      "id": "q3",
+      "kind": "assumption",
+      "question": "Does the record keep its keys?",
+      "why": "Old rounds still read.",
+      "shape": "yes_no",
+      "options": [],
+      "recommendation": {
+        "choice": [
+          "yes"
+        ],
+        "answer": null,
+        "reason": "Nothing else changes."
+      },
+      "references": []
+    },
+    {
+      "id": "q4",
+      "kind": "must_decide",
+      "question": "Who owns the reader?",
+      "why": "Its crate follows.",
+      "shape": "open",
+      "options": [],
+      "recommendation": null,
+      "references": []
+    }
+  ],
+  "reason": "",
+  "commit": null,
+  "pr_title": null
+}
+"##;
+
+#[test]
+fn a_base_saver_record_reads_and_builds_the_run() {
+    let rules = rules();
+    let mut inputs = inputs(&rules);
+    inputs.outcome = read_record(BASE_NEEDS_INPUT_RECORD).expect("the base record reads");
+    assert_eq!(inputs.outcome.round, 2);
+    let facts = build(MULTI_BLOCK, &inputs);
+    let run = &stage_run(&facts).attributes;
+    assert_eq!(run.outcome, RunOutcome::Known(OutcomeStatus::NeedsInput));
+    assert_eq!(run.result.questions, Some(4));
+    assert_eq!(run.result.must_decide, Some(2));
+    assert_eq!(run.result.assumptions, Some(1));
 }

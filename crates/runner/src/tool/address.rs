@@ -110,12 +110,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use mintswarm_domain::ArtefactKind;
-use mintswarm_domain::frontmatter::KindFrontmatter;
 use mintswarm_domain::review::Response;
 use mintswarm_domain::review_threads::{finding_of, fixed_threads, titled_round};
 use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{AppConfig, Clock, ContentLimiter, PullWrites};
+use mintswarm_proto::frontmatter::KindFrontmatter;
 use mintswarm_rules::exit::Outcome;
 use mintswarm_rules::frontmatter;
 

@@ -1,7 +1,13 @@
 //! The stage contract over [`StageResult`]: its typed artefact, stage round
 //! and outputs, and the question checks and the status rule of
-//! `.mintswarm/stages.md`, with the wording and order of
-//! `mintswarm_domain::question`.
+//! `.mintswarm/stages.md`, with the wording and order that
+//! [`QuestionViolation`]'s `Display` gives, which `tests/stage_result_checks.rs`
+//! pins.
+//!
+//! [`stage_header`] runs the field rules alone, on a header the frontmatter
+//! reader has read, which has no round or outputs yet; [`stage_questions`]
+//! runs the question checks and the status rule, which the savers report
+//! under their own rule.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -241,16 +247,7 @@ fn is_blocking(kind: i32) -> bool {
 ///    per such question in a `complete` or `failed` result.
 pub(super) fn violations(at: &At<'_>, result: &StageResult) -> Vec<ReceiveError> {
     let mut out = Vec::new();
-    let status = match enum_value::<StageStatus>(result.status) {
-        Ok(status) => Some(status),
-        Err(rule) => {
-            out.push(at.fail("status", rule));
-            None
-        }
-    };
-    if let Err(error) = at.required::<ArtefactKind>("artefact", result.artefact) {
-        out.push(error);
-    }
+    let status = status_and_artefact(at, result, &mut out);
     if let Err(error) = at.non_zero("round", u64::from(result.round)) {
         out.push(error);
     }
@@ -265,26 +262,7 @@ pub(super) fn violations(at: &At<'_>, result: &StageResult) -> Vec<ReceiveError>
     }
     for (index, question) in result.questions.iter().enumerate() {
         let at = at.item("questions", index);
-        if question.id.is_empty() {
-            out.push(at.fail("id", Rule::EmptyId));
-        }
-        let kind = enum_value::<QuestionKind>(question.kind)
-            .map_err(|rule| out.push(at.fail("kind", rule)))
-            .ok();
-        let shape = enum_value::<QuestionShape>(question.shape)
-            .map_err(|rule| out.push(at.fail("shape", rule)))
-            .ok();
-        for (option_index, option) in question.options.iter().enumerate() {
-            if option.id.is_empty() {
-                out.push(at.item("options", option_index).fail("id", Rule::EmptyId));
-            }
-        }
-        for (reference_index, reference) in question.references.iter().enumerate() {
-            if let Err(rule) = enum_value::<QuestionReferenceKind>(reference.kind) {
-                out.push(at.item("references", reference_index).fail("kind", rule));
-            }
-        }
-        if let (Some(kind), Some(shape)) = (kind, shape) {
+        if let Some((kind, shape)) = question_fields(&at, question, &mut out) {
             out.extend(
                 question_violations(question, kind, shape)
                     .into_iter()
@@ -293,44 +271,155 @@ pub(super) fn violations(at: &At<'_>, result: &StageResult) -> Vec<ReceiveError>
         }
     }
     out.extend(
-        repeated(result.questions.iter().map(|q| q.id.as_str()))
+        duplicate_ids(&result.questions)
             .into_iter()
-            .map(|id| {
-                at.fail(
-                    "questions",
-                    Rule::Question(QuestionViolation::DuplicateId { id: id.into() }),
-                )
-            }),
+            .map(|violation| at.fail("questions", Rule::Question(violation))),
     );
-    match status {
-        Some(StageStatus::NeedsInput) => {
-            if !result.questions.iter().any(|q| is_blocking(q.kind)) {
-                out.push(at.fail(
-                    "status",
-                    Rule::Question(QuestionViolation::NeedsInputWithoutBlocking),
-                ));
-            }
-        }
-        Some(status @ (StageStatus::Complete | StageStatus::Failed)) => {
-            out.extend(
-                result
-                    .questions
-                    .iter()
-                    .filter(|q| is_blocking(q.kind))
-                    .map(|q| {
-                        at.fail(
-                            "status",
-                            Rule::Question(QuestionViolation::BlockingNotNeedsInput {
-                                id: q.id.clone(),
-                                status,
-                            }),
-                        )
-                    }),
-            );
-        }
-        Some(StageStatus::Unspecified) | None => {}
+    if let Some(status) = status {
+        out.extend(
+            status_rule(status, &result.questions)
+                .into_iter()
+                .map(|violation| at.fail("status", Rule::Question(violation))),
+        );
     }
     out
+}
+
+/// The field rules of a stage result's header, the items 1, 2 and 5 of
+/// `violations` without the questions' own violations: an unspecified or
+/// unknown `status` or `artefact`, and each question's field rules (an empty
+/// `id`, an unspecified or unknown `kind` or `shape`, an empty option id, an
+/// unspecified or unknown reference kind), in that order.
+///
+/// It reads neither `round` nor `outputs`, which the saver fills after the
+/// header is read, and leaves the question checks and the status rule to
+/// [`stage_questions`]. The frontmatter reader runs it on every header.
+pub fn stage_header(result: &StageResult) -> Vec<ReceiveError> {
+    let name = full_name::<StageResult>();
+    let at = At::root(&name);
+    let mut out = Vec::new();
+    status_and_artefact(&at, result, &mut out);
+    for (index, question) in result.questions.iter().enumerate() {
+        question_fields(&at.item("questions", index), question, &mut out);
+    }
+    out
+}
+
+/// The question checks and the status rule of a stage result with `status`
+/// and `questions`, items 5 to 7 of `violations` without the field rules,
+/// in this order:
+///
+/// 1. each question's own violations, in question order (see
+///    `question_violations`), for a question whose `kind` and `shape` are
+///    known;
+/// 2. one `DuplicateId` per id that two or more questions share, in order of
+///    first use;
+/// 3. the status rule: `NeedsInputWithoutBlocking` when a `needs_input`
+///    result has no `must_decide` or `recommended` question, or one
+///    `BlockingNotNeedsInput` per such question in a `complete` or `failed`
+///    result.
+///
+/// The savers run it on a header the frontmatter reader has read.
+pub fn stage_questions(status: StageStatus, questions: &[Question]) -> Vec<QuestionViolation> {
+    let mut out: Vec<QuestionViolation> = questions.iter().flat_map(stage_question).collect();
+    out.extend(duplicate_ids(questions));
+    out.extend(status_rule(status, questions));
+    out
+}
+
+/// The violations of `question` alone, in the order `question_violations` lists them; none
+/// when its `kind` or `shape` is unspecified or unknown, which [`stage_header`] refuses. The
+/// renderer of a question's bullets runs it on each question in turn.
+pub fn stage_question(question: &Question) -> Vec<QuestionViolation> {
+    let kind = enum_value::<QuestionKind>(question.kind).ok();
+    let shape = enum_value::<QuestionShape>(question.shape).ok();
+    match (kind, shape) {
+        (Some(kind), Some(shape)) => question_violations(question, kind, shape)
+            .into_iter()
+            .map(|(_, violation)| violation)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Items 1 and 2 of [`violations`] into `out`, and the status when it keeps
+/// its rule.
+fn status_and_artefact(
+    at: &At<'_>,
+    result: &StageResult,
+    out: &mut Vec<ReceiveError>,
+) -> Option<StageStatus> {
+    let status = match enum_value::<StageStatus>(result.status) {
+        Ok(status) => Some(status),
+        Err(rule) => {
+            out.push(at.fail("status", rule));
+            None
+        }
+    };
+    if let Err(error) = at.required::<ArtefactKind>("artefact", result.artefact) {
+        out.push(error);
+    }
+    status
+}
+
+/// The field rules of `question`, at `at`, into `out`, and its kind and shape
+/// when both keep their rules.
+fn question_fields(
+    at: &At<'_>,
+    question: &Question,
+    out: &mut Vec<ReceiveError>,
+) -> Option<(QuestionKind, QuestionShape)> {
+    if question.id.is_empty() {
+        out.push(at.fail("id", Rule::EmptyId));
+    }
+    let kind = enum_value::<QuestionKind>(question.kind)
+        .map_err(|rule| out.push(at.fail("kind", rule)))
+        .ok();
+    let shape = enum_value::<QuestionShape>(question.shape)
+        .map_err(|rule| out.push(at.fail("shape", rule)))
+        .ok();
+    for (option_index, option) in question.options.iter().enumerate() {
+        if option.id.is_empty() {
+            out.push(at.item("options", option_index).fail("id", Rule::EmptyId));
+        }
+    }
+    for (reference_index, reference) in question.references.iter().enumerate() {
+        if let Err(rule) = enum_value::<QuestionReferenceKind>(reference.kind) {
+            out.push(at.item("references", reference_index).fail("kind", rule));
+        }
+    }
+    kind.zip(shape)
+}
+
+/// One `DuplicateId` per id that two or more of `questions` share, in order
+/// of first use.
+fn duplicate_ids(questions: &[Question]) -> Vec<QuestionViolation> {
+    repeated(questions.iter().map(|q| q.id.as_str()))
+        .into_iter()
+        .map(|id| QuestionViolation::DuplicateId { id: id.into() })
+        .collect()
+}
+
+/// The status rule over `status` and `questions`.
+fn status_rule(status: StageStatus, questions: &[Question]) -> Vec<QuestionViolation> {
+    match status {
+        StageStatus::NeedsInput => {
+            if questions.iter().any(|q| is_blocking(q.kind)) {
+                Vec::new()
+            } else {
+                vec![QuestionViolation::NeedsInputWithoutBlocking]
+            }
+        }
+        StageStatus::Complete | StageStatus::Failed => questions
+            .iter()
+            .filter(|q| is_blocking(q.kind))
+            .map(|q| QuestionViolation::BlockingNotNeedsInput {
+                id: q.id.clone(),
+                status,
+            })
+            .collect(),
+        StageStatus::Unspecified => Vec::new(),
+    }
 }
 
 /// The ids a recommendation may choose: the option ids, `yes` and `no` for

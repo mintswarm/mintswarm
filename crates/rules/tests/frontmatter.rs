@@ -24,8 +24,10 @@
 //! accepts, the header beside the data included, and what each refuses, a `---` line in every
 //! place the YAML parser itself takes one among it.
 
+use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::records::LayerStatus;
-use mintswarm_domain::{ArtefactKind, FrontmatterError, QuestionViolation};
+use mintswarm_proto::check::QuestionViolation;
+use mintswarm_proto::frontmatter::FrontmatterError;
 use mintswarm_rules::frontmatter::questions::QuestionRule;
 use mintswarm_rules::frontmatter::{
     DataForm, Document, ReadError, RenderError, Renderers, read, read_data_document, render,
@@ -67,7 +69,7 @@ fn a_valid_document_gives_its_frontmatter_and_body() {
         })
     );
     assert_eq!(document.body, "# Plan\n\nBody text.\n");
-    assert_eq!(document.frontmatter.header().artefact, ArtefactKind::Plan);
+    assert_eq!(document.frontmatter.kind(), ArtefactKind::Plan);
 }
 
 #[test]
@@ -1001,7 +1003,8 @@ fn a_review_without_findings_is_refused() {
 
 /// The canonical human form of the `result` `value`, read through `read_data`.
 fn result_form(value: Value) -> String {
-    let data = mintswarm_domain::read_data(ArtefactKind::Result, value).expect("the result reads");
+    let data = mintswarm_proto::frontmatter::read_data(ArtefactKind::Result, value)
+        .expect("the result reads");
     mintswarm_rules::frontmatter::human_form::render(&data).expect("the result renders")
 }
 
@@ -1040,7 +1043,7 @@ fn a_suspended_result_without_artefacts_renders_none() {
 /// The canonical human form of a `kind` document holding `questions` under `key`, read through
 /// `read_data`.
 fn question_form(kind: ArtefactKind, key: &str, questions: &Value) -> Result<String, RenderError> {
-    let data = mintswarm_domain::read_data(kind, json!({ key: questions }))
+    let data = mintswarm_proto::frontmatter::read_data(kind, json!({ key: questions }))
         .expect("the question list reads");
     mintswarm_rules::frontmatter::human_form::render(&data)
 }
@@ -1075,8 +1078,18 @@ fn the_question_forms_are_the_header_bullets() {
     ] {
         let header = bullets(list);
         assert!(!header.is_empty(), "{key}");
-        let typed: Vec<mintswarm_domain::Question> =
-            serde_json::from_value(list.clone()).expect("the questions deserialise");
+        let typed: Vec<mintswarm_proto::runner::v1::Question> = list
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|item| {
+                mintswarm_proto::serde_naming::from_value(
+                    item,
+                    mintswarm_proto::serde_naming::Read::Strict,
+                )
+                .expect("the question reads")
+            })
+            .collect();
         assert_eq!(
             question_form(kind, key, list).expect("the form renders"),
             header,
@@ -1120,7 +1133,7 @@ fn a_question_form_refuses_a_bullet_rule_by_class() {
 
 /// The canonical human form of the data-only `kind` read from `value`.
 fn data_form(kind: ArtefactKind, value: Value) -> String {
-    let data = mintswarm_domain::read_data(kind, value).expect("the document reads");
+    let data = mintswarm_proto::frontmatter::read_data(kind, value).expect("the document reads");
     mintswarm_rules::frontmatter::human_form::render(&data).expect("the document renders")
 }
 
@@ -1546,7 +1559,7 @@ fn a_review_result_without_findings_renders_none() {
 }
 
 /// The canonical human form of `data`, built without the reader's string rules.
-fn form(data: &mintswarm_domain::DataFrontmatter) -> String {
+fn form(data: &mintswarm_proto::frontmatter::DataFrontmatter) -> String {
     mintswarm_rules::frontmatter::human_form::render(data).expect("the document renders")
 }
 
@@ -1710,7 +1723,8 @@ fn a_plan_data_with_every_list_empty_renders_none() {
 
 #[test]
 fn absent_optional_keys_render_as_none_paragraphs() {
-    use mintswarm_domain::{AnalysisData, DataFrontmatter, PlanData};
+    use mintswarm_domain::{AnalysisData, PlanData};
+    use mintswarm_proto::frontmatter::DataFrontmatter;
     assert_eq!(
         form(&DataFrontmatter::AnalysisData(AnalysisData::default())),
         "**Split:** None.\n\n\
@@ -1730,7 +1744,8 @@ fn absent_optional_keys_render_as_none_paragraphs() {
 
 #[test]
 fn a_line_break_in_an_inert_string_is_flattened() {
-    use mintswarm_domain::{AnalysisData, DataFrontmatter};
+    use mintswarm_domain::AnalysisData;
+    use mintswarm_proto::frontmatter::DataFrontmatter;
     let analysis: AnalysisData = serde_json::from_value(json!({
         "short_title": "Prose\ndata",
         "related": [{ "item": "#1", "relation": "blocks", "evidence": "One\r\ntwo | three" }],
@@ -1960,7 +1975,10 @@ const HEADER_KEYS: &str = "status: complete\nartefact: review\nquestions: []\nre
 commit: 'feat: a title'\npr_title: 'feat: a title'\n";
 
 /// `text` read as a stored `review_result` in `form`.
-fn stored(form: DataForm, text: &str) -> Result<mintswarm_domain::DataFrontmatter, ReadError> {
+fn stored(
+    form: DataForm,
+    text: &str,
+) -> Result<mintswarm_proto::frontmatter::DataFrontmatter, ReadError> {
     read_data_document(ArtefactKind::ReviewResult, form, text)
 }
 
@@ -1981,8 +1999,8 @@ fn both_stored_forms_read_in_block_and_flow_style() {
         ),
         (FLOW_STYLE, json!({ "verdict": "pass", "findings": [] })),
     ] {
-        let expected =
-            mintswarm_domain::read_data(ArtefactKind::ReviewResult, value).expect("the data reads");
+        let expected = mintswarm_proto::frontmatter::read_data(ArtefactKind::ReviewResult, value)
+            .expect("the data reads");
         assert_eq!(stored(DataForm::Bare, data), Ok(expected.clone()), "{data}");
         assert_eq!(
             stored(DataForm::Frontmatter, &document(data)),
@@ -2007,7 +2025,7 @@ fn the_frontmatter_form_keeps_a_header_key_the_data_has() {
         &document(report),
     )
     .expect("the gate report reads");
-    let mintswarm_domain::DataFrontmatter::GateReport(report) = read else {
+    let mintswarm_proto::frontmatter::DataFrontmatter::GateReport(report) = read else {
         panic!("a gate_report reads as its own variant");
     };
     assert_eq!(report.commit, "abc123");

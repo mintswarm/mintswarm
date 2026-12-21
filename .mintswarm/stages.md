@@ -85,7 +85,7 @@ reason: ""
 <one line: the outcome>
 ```
 
-When the reply is saved, the saver also writes `<name>.result.json` beside the document (`analysis.md` → `analysis.result.json`): the header as a `StageOutcome` in serde JSON form, with every key present, `null` for an absent value and `[]` for an absent list. It adds `round`, the job's stage round from 1, which the header does not carry and the saver takes from its required `--round` option, and one entry in `outputs`: the document's `kind`, its `path`, the path the saver was given, and the `sha256` of exactly the saved bytes. The path stays the same in every stage round, so kind, stage round and sha256 identify an output.
+When the reply is saved, the saver also writes `<name>.result.json` beside the document (`analysis.md` → `analysis.result.json`): the header as a `StageResult` in serde naming, with every key present, `null` for an absent value and `[]` for an absent list. It adds `round`, the job's stage round from 1, which the header does not carry and the saver takes from its required `--round` option, and one entry in `outputs`: the document's `kind`, its `path`, the path the saver was given, and the `sha256` of exactly the saved bytes. The path stays the same in every stage round, so kind, stage round and sha256 identify an output.
 
 ### Questions
 

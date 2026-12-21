@@ -111,7 +111,7 @@ pub fn safety_verdicts(bytes: &[u8]) -> Vec<SafetyVerdict> {
     std::str::from_utf8(bytes)
         .ok()
         .and_then(|text| crate::frontmatter::read(text).ok())
-        .filter(|document| document.frontmatter.header().artefact == ArtefactKind::Landing)
+        .filter(|document| document.frontmatter.kind() == ArtefactKind::Landing)
         .and_then(|document| document.frontmatter.safety_verdicts().map(<[_]>::to_vec))
         .unwrap_or_default()
 }
