@@ -4,9 +4,11 @@
 //! writes for the hand-written domain types.
 //!
 //! [`to_value`] and [`from_value`] map any generated message to and from a
-//! [`serde_json::Value`] by walking its descriptor in the crate's pool, the
-//! same descriptors [`crate::schema`] walks, so the names cannot drift from
-//! the protos. The message is transcoded to a `prost_reflect::DynamicMessage`
+//! [`serde_json::Value`] by walking its descriptor in the crate's pool, and
+//! [`to_text`] writes the same value as compact JSON text whose objects keep
+//! the descriptor's declaration order, which a `Value` cannot hold. The walk
+//! reads the same descriptors [`crate::schema`] walks, so the names cannot
+//! drift from the protos. The message is transcoded to a `prost_reflect::DynamicMessage`
 //! through its binary encoding, as [`crate::json`] does.
 //!
 //! How a message is written:
@@ -57,7 +59,7 @@ use prost_reflect::{
     DynamicMessage, EnumDescriptor, FieldDescriptor, Kind, MapKey, MessageDescriptor,
     ReflectMessage as _, Value,
 };
-use serde_json::{Map, Value as Json};
+use serde_json::Value as Json;
 
 use crate::json;
 use crate::prost_types::Timestamp;
@@ -227,6 +229,30 @@ pub fn to_value<M: Message + Name>(message: &M) -> Result<Json, Error> {
     write_message(&dynamic, "")
 }
 
+/// Writes `message` in serde naming, with every `Secret` redacted, as compact
+/// JSON text: the value [`to_value`] gives, with every object's keys in the
+/// declaration order of its message's fields at every depth, and a map's keys
+/// in code-point order.
+///
+/// # Errors
+///
+/// As [`to_value`].
+pub fn to_text<M: Message + Name>(message: &M) -> Result<String, Error> {
+    let desc = json::descriptor::<M>().map_err(|reason| Error::Descriptors { reason })?;
+    let mut dynamic =
+        DynamicMessage::decode(desc, message.encode_to_vec().as_slice()).map_err(|error| {
+            Error::Decode {
+                reason: error.to_string(),
+            }
+        })?;
+    json::redact(&mut dynamic).map_err(|error| Error::Decode {
+        reason: error.to_string(),
+    })?;
+    let mut out = String::new();
+    write_ordered(&write_message_ordered(&dynamic, "")?, &mut out);
+    Ok(out)
+}
+
 /// Writes the value numbered `number` of the enum named `enum_full_name`, for
 /// example `mintswarm.runner.v1.StepKind`, as its serde name.
 ///
@@ -270,9 +296,71 @@ pub fn enum_from_value(enum_full_name: &str, value: &Json) -> Result<i32, Error>
     read_enum(&enum_descriptor(enum_full_name)?, value, "")
 }
 
+/// A written value whose objects keep their keys in the order written.
+enum Ordered {
+    /// A value with no object or array in it.
+    Leaf(Json),
+    /// An array.
+    Array(Vec<Ordered>),
+    /// An object, its keys in order.
+    Object(Vec<(String, Ordered)>),
+}
+
+impl Ordered {
+    /// The value as a [`Json`], whose objects sort their keys.
+    fn into_json(self) -> Json {
+        match self {
+            Ordered::Leaf(value) => value,
+            Ordered::Array(items) => {
+                Json::Array(items.into_iter().map(Ordered::into_json).collect())
+            }
+            Ordered::Object(entries) => Json::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, value.into_json()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// Appends `value` to `out` as compact JSON text.
+fn write_ordered(value: &Ordered, out: &mut String) {
+    match value {
+        Ordered::Leaf(value) => out.push_str(&value.to_string()),
+        Ordered::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_ordered(item, out);
+            }
+            out.push(']');
+        }
+        Ordered::Object(entries) => {
+            out.push('{');
+            for (index, (key, item)) in entries.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Json::String(key.clone()).to_string());
+                out.push(':');
+                write_ordered(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
 /// Writes every field of `message`.
 fn write_message(message: &DynamicMessage, path: &str) -> Result<Json, Error> {
-    let mut object = Map::new();
+    write_message_ordered(message, path).map(Ordered::into_json)
+}
+
+/// Writes every field of `message`, in declaration order.
+fn write_message_ordered(message: &DynamicMessage, path: &str) -> Result<Ordered, Error> {
+    let mut object = Vec::new();
     for field in message.descriptor().fields() {
         let at = key_path(path, field.name());
         let value = if field.is_map() {
@@ -280,20 +368,20 @@ fn write_message(message: &DynamicMessage, path: &str) -> Result<Json, Error> {
         } else if field.is_list() {
             write_list(&field, &message.get_field(&field), &at)?
         } else if field.supports_presence() && !message.has_field(&field) {
-            Json::Null
+            Ordered::Leaf(Json::Null)
         } else {
             match (field.kind(), message.get_field(&field).as_ref()) {
-                (Kind::Enum(_), Value::EnumNumber(0)) => Json::Null,
+                (Kind::Enum(_), Value::EnumNumber(0)) => Ordered::Leaf(Json::Null),
                 (kind, value) => write_single(&kind, value, &at)?,
             }
         };
-        object.insert(field.name().to_owned(), value);
+        object.push((field.name().to_owned(), value));
     }
-    Ok(Json::Object(object))
+    Ok(Ordered::Object(object))
 }
 
 /// Writes the repeated field `field`, holding `value`.
-fn write_list(field: &FieldDescriptor, value: &Value, path: &str) -> Result<Json, Error> {
+fn write_list(field: &FieldDescriptor, value: &Value, path: &str) -> Result<Ordered, Error> {
     let kind = field.kind();
     let items = value.as_list().unwrap_or_default();
     items
@@ -301,13 +389,14 @@ fn write_list(field: &FieldDescriptor, value: &Value, path: &str) -> Result<Json
         .enumerate()
         .map(|(index, item)| write_single(&kind, item, &index_path(path, index)))
         .collect::<Result<Vec<_>, _>>()
-        .map(Json::Array)
+        .map(Ordered::Array)
 }
 
-/// Writes the map field `field`, holding `value`.
-fn write_map(field: &FieldDescriptor, value: &Value, path: &str) -> Result<Json, Error> {
+/// Writes the map field `field`, holding `value`, its keys in code-point
+/// order.
+fn write_map(field: &FieldDescriptor, value: &Value, path: &str) -> Result<Ordered, Error> {
     let kind = map_value_kind(field)?;
-    let mut object = Map::new();
+    let mut object = Vec::new();
     for (key, item) in value.as_map().into_iter().flatten() {
         let key = match key {
             MapKey::Bool(b) => b.to_string(),
@@ -318,9 +407,10 @@ fn write_map(field: &FieldDescriptor, value: &Value, path: &str) -> Result<Json,
             MapKey::String(s) => s.clone(),
         };
         let written = write_single(&kind, item, &key_path(path, &key))?;
-        object.insert(key, written);
+        object.push((key, written));
     }
-    Ok(Json::Object(object))
+    object.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(Ordered::Object(object))
 }
 
 /// The kind of the values of the map field `field`.
@@ -345,8 +435,8 @@ fn map_key_kind(field: &FieldDescriptor) -> Result<Kind, Error> {
 
 /// Writes one value of kind `kind`; an enum's 0 is refused here, since a
 /// singular field writes it as `null` before calling this.
-fn write_single(kind: &Kind, value: &Value, path: &str) -> Result<Json, Error> {
-    Ok(match value {
+fn write_single(kind: &Kind, value: &Value, path: &str) -> Result<Ordered, Error> {
+    Ok(Ordered::Leaf(match value {
         Value::Bool(b) => Json::Bool(*b),
         Value::I32(n) => Json::from(*n),
         Value::I64(n) => Json::from(*n),
@@ -370,13 +460,13 @@ fn write_single(kind: &Kind, value: &Value, path: &str) -> Result<Json, Error> {
             })?;
             Json::String(timestamp.to_string())
         }
-        Value::Message(message) => write_message(message, path)?,
+        Value::Message(message) => return write_message_ordered(message, path),
         Value::List(_) | Value::Map(_) => {
             return Err(Error::Descriptors {
                 reason: format!("{path} nests a list or map in a list or map"),
             });
         }
-    })
+    }))
 }
 
 /// Writes the value numbered `number` of `desc`.

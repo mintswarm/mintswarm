@@ -12,7 +12,7 @@ use mintswarm_proto::runner::v1::{
     StageResult, StepJob, StepKind, VerdictData, assignment, probe_result, step_job, usage,
 };
 use mintswarm_proto::serde_naming::{
-    Error, Read, enum_from_value, enum_to_value, from_value, to_value,
+    Error, Read, enum_from_value, enum_to_value, from_value, to_text, to_value,
 };
 use serde_json::{Value, json};
 
@@ -422,6 +422,47 @@ fn a_result_record_round_trips() {
     });
     let written = round_trip::<StageResult>(&sample);
     assert_eq!(written, sample);
+}
+
+/// `to_text` writes `to_value`'s value with every object's keys in the declaration order of its
+/// message's fields, at every depth.
+#[test]
+fn to_text_keeps_the_declaration_order() {
+    let sample = json!({
+        "status": "needs_input",
+        "artefact": "review",
+        "outputs": [{"kind": "review", "path": "out/review.md", "sha256": "ab".repeat(32)}],
+        "questions": [{
+            "id": "q1",
+            "kind": "must_decide",
+            "question": "Which reader?",
+            "why": "It decides the layout.",
+            "shape": "one",
+            "options": [{"id": "a", "label": "Domain", "consequence": "One place.", "trade_off": "Más."}],
+            "recommendation": {"choice": ["a"], "answer": null, "reason": "Fewest sources."},
+            "references": [{"kind": "file", "target": "crates/proto/src/lib.rs", "lines": null}],
+        }],
+        "reason": "",
+        "commit": "feat: x",
+        "pr_title": null,
+        "round": 2,
+    });
+    let message: StageResult = from_value(&sample, Read::Strict).expect("the sample reads");
+    let text = to_text(&message).expect("the result writes");
+    let parsed: Value = serde_json::from_str(&text).expect("the text is JSON");
+    assert_eq!(parsed, to_value(&message).expect("the result writes"));
+    let sha = "ab".repeat(32);
+    let expected = format!(
+        "{{\"status\":\"needs_input\",\"artefact\":\"review\",\"outputs\":[{{\"kind\":\"review\",\
+         \"path\":\"out/review.md\",\"sha256\":\"{sha}\"}}],\"questions\":[{{\"id\":\"q1\",\
+         \"kind\":\"must_decide\",\"question\":\"Which reader?\",\"why\":\"It decides the layout.\",\
+         \"shape\":\"one\",\"options\":[{{\"id\":\"a\",\"label\":\"Domain\",\"consequence\":\
+         \"One place.\",\"trade_off\":\"Más.\"}}],\"recommendation\":{{\"choice\":[\"a\"],\
+         \"answer\":null,\"reason\":\"Fewest sources.\"}},\"references\":[{{\"kind\":\"file\",\
+         \"target\":\"crates/proto/src/lib.rs\",\"lines\":null}}]}}],\"reason\":\"\",\"commit\":\
+         \"feat: x\",\"pr_title\":null,\"round\":2}}"
+    );
+    assert_eq!(text, expected);
 }
 
 /// The `work.job` of a stored step job payload, as `crates/core/tests/assignment_pg.rs` writes
