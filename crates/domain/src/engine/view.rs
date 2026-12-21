@@ -282,10 +282,8 @@ impl<'a> RunView<'a> {
             SeenResource {
                 id: ResourceRef::Stored(resource.id.clone()),
                 effect: &resource.effect,
-                owner: changed.map_or_else(
-                    || live_owner(&resource.owner),
-                    |(_, owner)| owner.clone(),
-                ),
+                owner: changed
+                    .map_or_else(|| live_owner(&resource.owner), |(_, owner)| owner.clone()),
             }
         });
         let planned = self

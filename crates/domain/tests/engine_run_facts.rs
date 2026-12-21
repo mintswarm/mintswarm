@@ -1913,9 +1913,7 @@ fn an_output_without_a_result_is_an_error() {
 }
 
 fn refused() -> ResultEnd {
-    failed(Some(Cause::CrossesMerge {
-        restart: name("x"),
-    }))
+    failed(Some(Cause::CrossesMerge { restart: name("x") }))
 }
 
 #[test]
