@@ -293,9 +293,33 @@ def cell_count(row: str) -> int:
     return len(re.split(r"(?<!\\)\|", row))
 
 
+# A line that ends a paragraph, so that no code span runs on past the line break before it.
+PARAGRAPH_END = re.compile(r"[ \t]*(?:$|>|[-*+][ \t]|[0-9]{1,9}[.)][ \t])")
+
+
+def blank_spans(text: str) -> str:
+    """TEXT with each code span, also one that runs over lines of one paragraph, made spaces, its line
+    breaks kept, so that what it holds is read as no Markdown and the line numbers stay."""
+    runs = [run for run in re.finditer(r"`+", text) if not text[: run.start()].endswith("\\")]
+    out, k = list(text), 0
+    while k < len(runs):
+        opening = runs[k]
+        for j in range(k + 1, len(runs)):
+            inside = text[opening.end() : runs[j].start()]
+            if any(PARAGRAPH_END.match(line) for line in inside.split("\n")[1:]):
+                break
+            if len(runs[j].group(0)) == len(opening.group(0)):
+                for i in range(opening.start(), runs[j].end()):
+                    out[i] = "\n" if text[i] == "\n" else " "
+                k = j
+                break
+        k += 1
+    return "".join(out)
+
+
 def hidden_problem(masked: list):
-    """The first line outside fences that holds words Markdown does not show, or None."""
-    text = "\n".join(masked)
+    """The first line outside fences and code spans that holds words Markdown does not show, or None."""
+    text = blank_spans("\n".join(masked))
     found = DEFINITION.search(text)
     if found:
         number = text.count("\n", 0, found.start()) + 1
@@ -304,10 +328,9 @@ def hidden_problem(masked: list):
             f"a link or footnote definition, which Markdown does not show, on line {number}: {line}; "
             "write a link inline, as [text](address)"
         )
-    rest = CODE_SPAN.sub(r"\1", text)
-    found = EMPTY_LINK.search(rest)
+    found = EMPTY_LINK.search(text)
     if found:
-        number = rest.count("\n", 0, found.start()) + 1
+        number = text.count("\n", 0, found.start()) + 1
         return f"a link without text, which Markdown does not show, on line {number}"
     rows = [re.sub(r"^[ \t>]*", "", line) for line in masked]
     for k in range(1, len(masked)):
