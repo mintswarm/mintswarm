@@ -19,7 +19,6 @@ use mintswarm_core::registry::RegistryError;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
-use mintswarm_domain::plane::{Heartbeat, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::priority::{Priority, STRIDE_SCALE};
 use mintswarm_domain::queue::DEFAULT_ASSIGNMENT_TIMEOUT;
 use mintswarm_proto::job::kind::Kind;
@@ -27,6 +26,7 @@ use mintswarm_proto::job::queue::{
     AssignSettings, Holder, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings, TakeFilter,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind, WorkItemKind};
+use mintswarm_proto::runner::v1::{Heartbeat, Hello, RunnerMode, RunnerState};
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
 
@@ -270,39 +270,26 @@ async fn join(queue: &PgJobQueue, runner: &str, free: u32) {
 /// heartbeating.
 async fn join_in(queue: &PgJobQueue, project: &str, runner: &str, free: u32) {
     register(queue, project, runner).await;
-    let info = RunnerInfo {
-        runner: rid(runner),
-        version: "0.1.0".into(),
+    let hello = Hello {
+        runner_version: "0.1.0".into(),
         host: "host".into(),
-        harnesses: vec![],
-        probes: vec![],
-        account: None,
-        workers: free.max(1),
-        repository: "o/r".into(),
-        mode: RunnerMode::Worker,
-        features: vec![],
-        step_kinds: vec![],
-        protocol_minor: 0,
-        held_attempts: vec![],
+        workers_total: free.max(1),
+        mode: RunnerMode::Worker.into(),
+        ..Hello::default()
     };
     let written = queue
-        .hello_presence(&info, "i-1", LEASE)
+        .hello_presence(&rid(runner), &hello, "i-1", LEASE)
         .await
         .expect("the queue answers");
     assert!(written.is_some(), "the runner is registered");
     let heartbeat = Heartbeat {
-        runner: rid(runner),
-        state: RunnerState::Online,
+        state: RunnerState::Online.into(),
         workers_free: free,
         workers_total: free.max(1),
-        load: 0.0,
-        throttled_until: None,
-        held: vec![],
-        suspended_kept: vec![],
-        budget: vec![],
+        ..Heartbeat::default()
     };
     let written = queue
-        .heartbeat_presence(&heartbeat, "i-1", LEASE)
+        .heartbeat_presence(&rid(runner), &heartbeat, "i-1", LEASE)
         .await
         .expect("the queue answers");
     assert!(written.is_some(), "the runner said hello");

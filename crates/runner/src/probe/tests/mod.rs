@@ -12,11 +12,10 @@ use std::time::{Duration, Instant};
 use mintswarm_config::{ProbeOrigin, load_probe_definition};
 use mintswarm_domain::facts::catalogue::Harness;
 use mintswarm_domain::ids::{ProjectId, RevId, RunnerId};
-use mintswarm_domain::plane::{HarnessInfo, RunnerMode, RunnerState};
 use mintswarm_domain::probe::{Fact, ProbeValue};
 use mintswarm_proto::job::assignment::{Requirements, RunnerPresence, misfit};
 use mintswarm_proto::prost_types::Timestamp;
-use mintswarm_proto::runner::v1::{ProbeResult, probe_result};
+use mintswarm_proto::runner::v1::{ProbeResult, RunnerMode, RunnerState, probe_result};
 use tempfile::TempDir;
 use tokio::sync::watch;
 
@@ -728,15 +727,7 @@ async fn an_unknown_model_list_fits_a_model_requirement() {
         workers_total: 1,
         load: 0.0,
         suspended_kept: Vec::new(),
-        harnesses: capabilities
-            .harnesses
-            .iter()
-            .map(|harness| HarnessInfo {
-                id: harness.id.clone(),
-                version: harness.version.clone(),
-                models: harness.models.clone(),
-            })
-            .collect(),
+        harnesses: capabilities.harnesses.clone(),
         probes: Vec::new(),
         step_kinds: Vec::new(),
         throttled: false,

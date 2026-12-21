@@ -555,8 +555,8 @@ fn a_stored_budget_round_trips() {
 /// A stored presence capabilities value, as `rows::capabilities_json` in `crates/core` writes
 /// it. Its `harnesses` read as `Harness` and its `step_kinds` as `StepKind`.
 ///
-/// `probes` is left out: no generated message holds the stored `{id, passed}` summary. This is
-/// a departure recorded in the pull request; #2148 settles its stored form.
+/// `probes` is left out: no generated message holds the stored `{id, passed}` summary, which
+/// `job::assignment::ProbeSummary` reads and writes with serde.
 #[test]
 fn a_stored_capabilities_value_round_trips() {
     let sample = json!({

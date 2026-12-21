@@ -25,16 +25,15 @@ use mintswarm_core::watch::{
 };
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
-use mintswarm_domain::plane::{
-    HarnessInfo, Heartbeat, ProbeSummary, RunnerInfo, RunnerMode, RunnerState,
-};
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
-use mintswarm_domain::work::StepKind;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AssignSettings, Assigned, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind, WorkItemKind};
+use mintswarm_proto::runner::v1::{
+    Harness, Heartbeat, Hello, ProbeResult, RunnerMode, RunnerState, StepKind, probe_result,
+};
 use mintswarm_proto::watch::v1;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -259,42 +258,34 @@ async fn a_pass_that_raises_nothing_gives_no_event() {
 
 /// A worker runner with harness `claude` and the passed probe `git`, so it fits the offered
 /// job and not one requiring `gpu`.
-fn info(runner: &str) -> RunnerInfo {
-    RunnerInfo {
-        runner: RunnerId(runner.into()),
-        version: "0.1.0".into(),
+fn hello() -> Hello {
+    Hello {
+        runner_version: "0.1.0".into(),
         host: "host".into(),
-        harnesses: vec![HarnessInfo {
+        harnesses: vec![Harness {
             id: "claude".into(),
             version: "2.0".into(),
             models: vec!["opus".into()],
+            ..Harness::default()
         }],
-        probes: vec![ProbeSummary {
+        capabilities: vec![ProbeResult {
             id: "git".into(),
-            passed: true,
+            result: Some(probe_result::Result::Known(probe_result::Known::default())),
+            ..ProbeResult::default()
         }],
-        account: None,
-        workers: 1,
-        repository: "o/r".into(),
-        mode: RunnerMode::Worker,
-        features: vec![],
-        step_kinds: vec![StepKind::Gates],
-        protocol_minor: 0,
-        held_attempts: vec![],
+        workers_total: 1,
+        mode: RunnerMode::Worker.into(),
+        step_kinds: vec![StepKind::Gates.into()],
+        ..Hello::default()
     }
 }
 
-fn heartbeat(runner: &str) -> Heartbeat {
+fn heartbeat() -> Heartbeat {
     Heartbeat {
-        runner: RunnerId(runner.into()),
-        state: RunnerState::Online,
+        state: RunnerState::Online.into(),
         workers_free: 1,
         workers_total: 1,
-        load: 0.0,
-        throttled_until: None,
-        held: vec![],
-        suspended_kept: vec![],
-        budget: vec![],
+        ..Heartbeat::default()
     }
 }
 
@@ -310,12 +301,12 @@ async fn join(queue: &PgJobQueue, runner: &str) {
         Err(error) => panic!("the runner registers: {error:?}"),
     }
     let written = queue
-        .hello_presence(&info(runner), "i-1", LEASE)
+        .hello_presence(&RunnerId(runner.into()), &hello(), "i-1", LEASE)
         .await
         .expect("the queue answers");
     assert!(written.is_some(), "the runner is registered");
     let written = queue
-        .heartbeat_presence(&heartbeat(runner), "i-1", LEASE)
+        .heartbeat_presence(&RunnerId(runner.into()), &heartbeat(), "i-1", LEASE)
         .await
         .expect("the queue answers");
     assert!(written.is_some(), "the runner said hello");

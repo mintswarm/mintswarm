@@ -41,10 +41,9 @@ use mintswarm_core::watch::pending_events;
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{
-    AttemptId, ConsoleSessionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
+    AttemptId, ConsoleSessionId, Fence, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
 };
 use mintswarm_domain::interaction::{EndingRule, Extent};
-use mintswarm_domain::plane::{Fence, HarnessInfo, Heartbeat, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::job::interaction::RecordedJob;
@@ -55,6 +54,7 @@ use mintswarm_proto::job::queue::{
 };
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind, WorkItemKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
+use mintswarm_proto::runner::v1::{Harness, Heartbeat, Hello, RunnerMode, RunnerState};
 use prost::Message;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -666,43 +666,31 @@ async fn join(queue: &PgJobQueue, runner: &str, harness: &str) {
         Ok(_) | Err(RegistryError::RunnerExists(_)) => {}
         Err(error) => panic!("the runner registers: {error:?}"),
     }
-    let info = RunnerInfo {
-        runner: id.clone(),
-        version: "0.1.0".into(),
+    let hello = Hello {
+        runner_version: "0.1.0".into(),
         host: "host".into(),
-        harnesses: vec![HarnessInfo {
+        harnesses: vec![Harness {
             id: harness.to_owned(),
             version: "1".into(),
-            models: vec![],
+            ..Harness::default()
         }],
-        probes: vec![],
-        account: None,
-        workers: 1,
-        repository: "o/r".into(),
-        mode: RunnerMode::Worker,
-        features: vec![],
-        step_kinds: vec![],
-        protocol_minor: 0,
-        held_attempts: vec![],
+        workers_total: 1,
+        mode: RunnerMode::Worker.into(),
+        ..Hello::default()
     };
     let written = queue
-        .hello_presence(&info, "i-1", LEASE)
+        .hello_presence(&id, &hello, "i-1", LEASE)
         .await
         .expect("the queue answers");
     assert!(written.is_some(), "the runner is registered");
     let heartbeat = Heartbeat {
-        runner: id,
-        state: RunnerState::Online,
+        state: RunnerState::Online.into(),
         workers_free: 1,
         workers_total: 1,
-        load: 0.0,
-        throttled_until: None,
-        held: vec![],
-        suspended_kept: vec![],
-        budget: vec![],
+        ..Heartbeat::default()
     };
     let written = queue
-        .heartbeat_presence(&heartbeat, "i-1", LEASE)
+        .heartbeat_presence(&id, &heartbeat, "i-1", LEASE)
         .await
         .expect("the queue answers");
     assert!(written.is_some(), "the runner said hello");

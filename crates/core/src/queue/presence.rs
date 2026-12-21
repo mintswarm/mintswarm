@@ -8,12 +8,12 @@
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::ids::{JobId, ProjectId, RunnerId};
-use mintswarm_domain::plane::{
-    HarnessInfo, Heartbeat, ProbeSummary, RunnerInfo, RunnerMode, RunnerState,
-};
-use mintswarm_domain::work::StepKind;
+use mintswarm_proto::job::assignment::ProbeSummary;
 use mintswarm_proto::job::queue::Holder;
-use serde_json::Value;
+use mintswarm_proto::runner::v1::{
+    Harness, Heartbeat, Hello, RunnerMode, RunnerState, StepKind, usage,
+};
+use serde_json::{Value, json};
 
 use super::postgres::{PgJobQueue, PgJobQueueError, pg, seconds};
 use super::rows::{self, get, job_id, json_text};
@@ -47,7 +47,7 @@ pub struct StoredPresence {
     /// Its budget limits as its latest heartbeat gave them.
     pub budget: Value,
     /// Its harnesses with their models.
-    pub harnesses: Vec<HarnessInfo>,
+    pub harnesses: Vec<Harness>,
     /// Its probes' results.
     pub probes: Vec<ProbeSummary>,
     /// Its step kinds.
@@ -61,12 +61,30 @@ pub struct StoredPresence {
 /// What a presence write did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PresenceWritten {
-    /// The heartbeat's `throttled_until` did not read as an RFC 3339 time, so it was stored as
-    /// throttled; always false for a `Hello`.
+    /// The heartbeat's `throttled_until` lay outside 0001-01-01T00:00:00Z to
+    /// 9999-12-31T23:59:59Z, so it was stored as throttled; always false for a `Hello`.
     pub throttle_unreadable: bool,
     /// An input of `fits` changed, or the runner was not live before, so `msw_jobs` was
     /// notified.
     pub notified: bool,
+}
+
+/// The stored form of a heartbeat's budget limit: its `name` and `used_percent` as serde naming
+/// writes them, a NaN as `null`, and each of `resets_at` and `observed_at` as RFC 3339 text, or
+/// `null` when unset or outside the years 1 to 9999, so one bad time unsets only its own part.
+fn stored_limit(limit: &usage::Limit) -> Value {
+    let time = |time: Option<&mintswarm_proto::prost_types::Timestamp>| {
+        time.and_then(rows::rfc3339_within_range)
+            .map_or(Value::Null, Value::String)
+    };
+    let used_percent =
+        serde_json::Number::from_f64(limit.used_percent).map_or(Value::Null, Value::Number);
+    json!({
+        "name": limit.name,
+        "used_percent": used_percent,
+        "resets_at": time(limit.resets_at.as_ref()),
+        "observed_at": time(limit.observed_at.as_ref()),
+    })
 }
 
 /// `value` as `i32`, for an `integer` column.
@@ -75,23 +93,26 @@ fn integer(value: u32, what: &str) -> Result<i32, PgJobQueueError> {
 }
 
 impl PgJobQueue {
-    /// Writes the presence of the registered runner `info` describes on its `Hello`, held by
-    /// `instance`, without the lock. The row keeps its project, state and free workers, except
-    /// that its first `Hello` frees every worker, and takes the rest. It keeps its throttle and
-    /// budget while `info` names the account nickname the row holds; a changed nickname, an
+    /// Writes the presence of the registered `runner` on its `hello`, held by `instance`,
+    /// without the lock. The row keeps its project, state and free workers, except that its
+    /// first `Hello` frees every worker, and takes the rest. It keeps its throttle and budget
+    /// while `hello` names the account nickname the row holds; a changed nickname, an
     /// absent or empty one being none, clears both, since they belong to the previous account,
     /// and the next heartbeat fills them again. `liveness` is the window a runner must have been
     /// seen within to count as live before. Gives `None`, having written and notified nothing, for a runner that is not registered
     /// and for a revoked one.
     pub async fn hello_presence(
         &self,
-        info: &RunnerInfo,
+        runner: &RunnerId,
+        hello: &Hello,
         instance: &str,
         liveness: Duration,
     ) -> Result<Option<PresenceWritten>, PgJobQueueError> {
-        let runner = rows::holder_text(&Holder::Runner(info.runner.clone()))?;
-        let workers = integer(info.workers, "workers")?;
-        let capabilities = json_text(&rows::capabilities_json(info));
+        let runner = rows::holder_text(&Holder::Runner(runner.clone()))?;
+        let workers = integer(hello.workers_total, "workers")?;
+        let capabilities = json_text(&rows::capabilities_json(hello));
+        let mode = rows::mode_name(hello.mode());
+        let account = Some(hello.account.as_str()).filter(|account| !account.is_empty());
         let object = self.pool().get().await.map_err(PgJobQueueError::Pool)?;
         let statement = object
             .prepare_cached(sql::PRESENCE_HELLO)
@@ -103,11 +124,11 @@ impl PgJobQueue {
                 &[
                     &runner,
                     &instance,
-                    &info.mode.as_str(),
+                    &mode,
                     &workers,
                     &capabilities,
                     &seconds(liveness),
-                    &info.account,
+                    &account,
                 ],
             )
             .await
@@ -121,27 +142,35 @@ impl PgJobQueue {
         .transpose()
     }
 
-    /// Writes the presence `hb` reports, held by `instance`, without the lock, on the runner's
-    /// existing row: its state, workers, load, throttle, kept workers and budget. Gives `None`,
-    /// having written and notified nothing, for a runner with no row, a revoked one and a
-    /// registered runner that has not said hello, so a heartbeat never makes a runner live. A
-    /// `throttled_until` that does not read as an RFC 3339 time is stored as throttled until a
-    /// readable one comes.
+    /// Writes the presence `hb` of `runner` reports, held by `instance`, without the lock, on
+    /// the runner's existing row: its state, workers, its one-minute load average as its load,
+    /// its throttle, kept workers and budget. Gives `None`, having written and notified nothing,
+    /// for a runner with no row, a revoked one and a registered runner that has not said hello,
+    /// so a heartbeat never makes a runner live. Each time is written on its own as RFC 3339
+    /// text: a `throttled_until` outside 0001-01-01T00:00:00Z to 9999-12-31T23:59:59Z is stored
+    /// as throttled until a heartbeat with one inside that range comes, and a limit time outside
+    /// it is stored as `null`.
     pub async fn heartbeat_presence(
         &self,
+        runner: &RunnerId,
         hb: &Heartbeat,
         instance: &str,
         liveness: Duration,
     ) -> Result<Option<PresenceWritten>, PgJobQueueError> {
         let free = integer(hb.workers_free, "workers_free")?;
         let total = integer(hb.workers_total, "workers_total")?;
-        let load = json_text(&serde_json::json!(hb.load));
+        let state = rows::state_name(hb.state());
+        let load = json_text(&json!(hb.load.as_ref().map_or(0.0, |load| load.load_1m)));
         let kept: Vec<i64> = hb
             .suspended_kept
             .iter()
-            .filter_map(|job| job.0.parse().ok())
+            .filter_map(|job| job.parse().ok())
             .collect();
-        let budget = json_text(&serde_json::json!(hb.budget));
+        let budget = json_text(&Value::Array(hb.budget.iter().map(stored_limit).collect()));
+        // The SQL refuses this text as RFC 3339 and stores the throttle as unreadable.
+        let throttled_until = hb.throttled_until.as_ref().map(|time| {
+            rows::rfc3339_within_range(time).unwrap_or_else(|| "unreadable".to_owned())
+        });
         let object = self.pool().get().await.map_err(PgJobQueueError::Pool)?;
         let statement = object
             .prepare_cached(sql::PRESENCE_HEARTBEAT)
@@ -151,13 +180,13 @@ impl PgJobQueue {
             .query_opt(
                 &statement,
                 &[
-                    &hb.runner.0,
+                    &runner.0,
                     &instance,
-                    &hb.state.as_str(),
+                    &state,
                     &free,
                     &total,
                     &load,
-                    &hb.throttled_until,
+                    &throttled_until,
                     &kept,
                     &budget,
                     &seconds(liveness),
