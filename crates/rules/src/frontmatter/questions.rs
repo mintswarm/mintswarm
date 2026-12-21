@@ -77,7 +77,7 @@
 //! [`RenderError::Question`](super::RenderError::Question) with its id and the
 //! [`QuestionRule`] it breaks, and nothing is rendered:
 //!
-//! - any of [`Question::violations`];
+//! - any violation [`check::stage_question`](mintswarm_proto::check::stage_question) lists;
 //! - its id is not `q<n>` for the n-th question;
 //! - its text holds ` → `;
 //! - an option id that is not one or more lower-case ASCII letters;

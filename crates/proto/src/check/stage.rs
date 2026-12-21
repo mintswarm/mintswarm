@@ -285,7 +285,7 @@ pub(super) fn violations(at: &At<'_>, result: &StageResult) -> Vec<ReceiveError>
 }
 
 /// The field rules of a stage result's header, the items 1, 2 and 5 of
-/// [`violations`] without the questions' own violations: an unspecified or
+/// `violations` without the questions' own violations: an unspecified or
 /// unknown `status` or `artefact`, and each question's field rules (an empty
 /// `id`, an unspecified or unknown `kind` or `shape`, an empty option id, an
 /// unspecified or unknown reference kind), in that order.
@@ -305,11 +305,11 @@ pub fn stage_header(result: &StageResult) -> Vec<ReceiveError> {
 }
 
 /// The question checks and the status rule of a stage result with `status`
-/// and `questions`, items 5 to 7 of [`violations`] without the field rules,
+/// and `questions`, items 5 to 7 of `violations` without the field rules,
 /// in this order:
 ///
 /// 1. each question's own violations, in question order (see
-///    [`question_violations`]), for a question whose `kind` and `shape` are
+///    `question_violations`), for a question whose `kind` and `shape` are
 ///    known;
 /// 2. one `DuplicateId` per id that two or more questions share, in order of
 ///    first use;
@@ -326,7 +326,7 @@ pub fn stage_questions(status: StageStatus, questions: &[Question]) -> Vec<Quest
     out
 }
 
-/// The violations of `question` alone, in the order [`question_violations`] lists them; none
+/// The violations of `question` alone, in the order `question_violations` lists them; none
 /// when its `kind` or `shape` is unspecified or unknown, which [`stage_header`] refuses. The
 /// renderer of a question's bullets runs it on each question in turn.
 pub fn stage_question(question: &Question) -> Vec<QuestionViolation> {
