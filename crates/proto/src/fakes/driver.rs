@@ -44,6 +44,11 @@ use crate::runner::v1::{
 /// The longest the driver waits for one expectation's evidence.
 pub const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The longest step the plane clock takes in [`advance_time`]: half the
+/// protocol's default 60 s lease, so a heartbeat before each step keeps a
+/// running attempt's lease.
+pub const TIME_SLICE: Duration = Duration::from_secs(30);
+
 /// The registration token every scenario's plane seeds.
 const REGISTRATION_TOKEN: &str = "scenario-registration-token";
 
@@ -190,27 +195,36 @@ pub async fn run_scenario(scenario: &Scenario) -> Verdict {
     Verdict::Passed
 }
 
-/// Moves both clocks forward by `by`, keeping them in step.
+/// Moves both clocks forward by `by`; they read the same again when it
+/// returns.
 ///
-/// While the runner is connected, it first does a `Heartbeat` round trip:
-/// the plane handles a stream's messages in order, so its `HeartbeatAck`
-/// shows the plane has handled everything sent before, which
-/// [`RunningFakePlane::advance`] does not cover. Then the plane clock moves
-/// and the plane queues what falls due, and then the runner clock moves and
-/// the runner's due timers run, each awaiting its answer.
+/// The plane clock moves first, in steps of at most [`TIME_SLICE`]. Before
+/// each step, while the runner is connected, the runner does a `Heartbeat`
+/// round trip: the plane handles a stream's messages in order, so its
+/// `HeartbeatAck` shows the plane has handled everything sent before, which
+/// [`RunningFakePlane::advance`] does not cover, and the heartbeat renews the
+/// leases of the running attempts, so none runs out however far time moves.
+/// Each step then queues what falls due on the plane. Then the runner clock
+/// moves by the whole of `by` at once and the runner's due timers run, each
+/// awaiting its answer, so what they send follows the whole advance.
 ///
 /// # Errors
 ///
-/// Returns the failure of the round trip or of a timer.
+/// Returns the failure of a round trip or of a timer.
 pub async fn advance_time(
     runner: &FakeRunner,
     plane: &RunningFakePlane,
     by: Duration,
 ) -> Result<(), RunnerError> {
-    if runner.is_connected() {
-        runner.heartbeat().await?;
+    let mut left = by;
+    while !left.is_zero() {
+        let slice = left.min(TIME_SLICE);
+        if runner.is_connected() {
+            runner.heartbeat().await?;
+        }
+        plane.advance(slice).await;
+        left -= slice;
     }
-    plane.advance(by).await;
     runner.advance(by).await
 }
 

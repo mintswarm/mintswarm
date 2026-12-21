@@ -312,6 +312,7 @@ async fn the_token_is_refreshed_in_stream_past_the_twenty_minute_mark() {
         .unwrap();
 
     assert!(runner.access_token_expiry().unwrap() > expiry);
+    assert_eq!(runner.clock().now(), plane.now());
     assert!(runner.with_log(|log| log.iter().any(|entry| matches!(
         entry,
         LogEntry::Received(_, body)
