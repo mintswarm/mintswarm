@@ -3021,3 +3021,13 @@ terms:
     see: ["frontmatter"]
     refs: ["docs/architecture/runner-protocol.md#frontmatter"]
     symbols: ["serde_naming"]
+
+  - term: "gate word"
+    definition: >-
+      A path that a gate's command may name: a word of the command split as the plan floor
+      splits it (Python's shlex with shell punctuation in words of its own), or the part of the
+      word after its first `=`, with `.` and `..` resolved from the root and from each directory
+      that a `cd` before it may have taken the command to.
+    kind: "project"
+    see: ["gate", "gate change"]
+    refs: [".mintswarm/dogfood/plan-approval/floor.py"]
