@@ -674,3 +674,23 @@ fn the_record_is_the_base_saver_record() {
         assert_eq!(captured.record, record, "{document}");
     }
 }
+
+#[test]
+fn read_record_ignores_an_unknown_key_and_refuses_a_record_without_status_or_artefact() {
+    let mut extra: serde_json::Value = serde_json::from_str(NEEDS_INPUT_RECORD).unwrap();
+    extra["later"] = serde_json::json!({ "key": 1 });
+    let read = read_record(&extra.to_string()).expect("an unknown key is ignored");
+    assert_eq!(
+        read,
+        read_record(NEEDS_INPUT_RECORD).expect("the record reads")
+    );
+    for key in ["status", "artefact"] {
+        let mut value: serde_json::Value = serde_json::from_str(FAILED_RECORD).unwrap();
+        value.as_object_mut().unwrap().remove(key);
+        assert!(read_record(&value.to_string()).is_err(), "{key} absent");
+        value[key] = serde_json::Value::Null;
+        assert!(read_record(&value.to_string()).is_err(), "{key} null");
+    }
+    assert!(read_record("{}").is_err());
+    assert!(read_record("not json").is_err());
+}
