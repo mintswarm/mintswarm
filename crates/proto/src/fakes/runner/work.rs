@@ -96,7 +96,7 @@ fn fake_head(attempt_id: &str, previous: Option<&str>) -> String {
 
 impl Inner {
     /// The workers no running attempt takes; 0 when more attempts run than
-    /// there are workers, as [`FakeRunner::hold_attempt`] allows.
+    /// there are workers, as [`FakeRunner::claim`] allows.
     pub(super) fn workers_free(&self) -> u32 {
         let running = self
             .attempts
@@ -202,14 +202,8 @@ impl Inner {
         }
     }
 
-    /// Holds `attempt_id` and appends its `attempt_started`; returns that
-    /// event's `seq`.
-    pub(super) fn start(
-        &mut self,
-        attempt_id: &str,
-        attempt: RunnerAttempt,
-        at: SystemTime,
-    ) -> u64 {
+    /// Holds `attempt_id` and appends its `attempt_started`.
+    fn start(&mut self, attempt_id: &str, attempt: RunnerAttempt, at: SystemTime) {
         let event = fenced_event(
             &attempt.job_id,
             attempt_id,
@@ -219,7 +213,7 @@ impl Inner {
         );
         self.attempts.insert(attempt_id.to_owned(), attempt);
         self.pushes.remove(attempt_id);
-        self.append(event)
+        self.append(event);
     }
 
     /// Appends the attempt's `attempt_start_failed` and keeps the attempt as
