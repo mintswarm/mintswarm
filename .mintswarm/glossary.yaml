@@ -2982,3 +2982,39 @@ terms:
     see: ["control plane", "runner"]
     refs: ["crates/proto/src/link.rs"]
     symbols: ["PlaneLink"]
+
+  - term: "scenario"
+    definition: >-
+      A named, ordered list of actions, faults and expectations that checks one behaviour of the
+      runner protocol. It is written once as data, and each interpreter maps its steps onto the
+      components it tests.
+    kind: "project"
+    see: ["scenario driver", "fake plane", "fake runner"]
+    refs: ["crates/proto/src/fakes/scenarios.rs"]
+    symbols: ["Scenario"]
+
+  - term: "scenario driver"
+    definition: >-
+      The interpreter that runs each scenario with a fake runner against a fake plane and
+      reports whether it passed or failed.
+    kind: "project"
+    see: ["scenario", "fake plane", "fake runner"]
+    refs: ["crates/proto/src/fakes/driver.rs"]
+
+  - term: "stage job"
+    definition: >-
+      A job that runs one stage's agent for a work item. Its assignment names the stage, the
+      harness, the model and the artefact the stage returns.
+    kind: "project"
+    see: ["job", "stage", "step job", "assignment"]
+    refs: ["docs/architecture/runner-protocol.md#work"]
+    symbols: ["StageJob"]
+
+  - term: "step job"
+    definition: >-
+      A job that runs one step without an agent, such as a commit, the gates or a push. Its step
+      kind says which step it is and which parameters it takes.
+    kind: "project"
+    see: ["job", "step kind", "stage job", "assignment"]
+    refs: ["docs/architecture/runner-protocol.md#work"]
+    symbols: ["StepJob"]
