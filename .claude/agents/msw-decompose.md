@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/decompose.md and .mintswarm/stages/fragments/address-artefact.md and .mintswarm/stages/fragments/review-route.md and .mintswarm/stages/fragments/tracker.md and .mintswarm/stages/fragments/memories.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/pipelines/agents/decompose.md and .mintswarm/pipelines/fragments/address-artefact.md and .mintswarm/pipelines/fragments/review-route.md and .mintswarm/pipelines/fragments/tracker.md and .mintswarm/pipelines/fragments/memories.md and .mintswarm/pipelines/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-decompose
 description: "mintswarm decompose stage. Splits a design or plan issue into child issues — plan issues for groups of work, implementation issues for atomic chunks — with dependencies, and answers artefact review findings in address rounds. Read-only."
 tools: Read, Grep, Glob, Bash

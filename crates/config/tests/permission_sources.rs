@@ -113,8 +113,8 @@ fn policy(ceiling: Option<&CeilingFile>, files: &[(&str, &[u8])]) -> PolicyBuild
         .collect();
     let stage_file = |name: &str| {
         let text = match name {
-            "stages/plan.md" => PLAN,
-            "stages/review.md" => REVIEW,
+            "pipelines/agents/plan.md" => PLAN,
+            "pipelines/agents/review.md" => REVIEW,
             _ => return None,
         };
         Some((format!(".mintswarm/{name}"), text.as_bytes()))
@@ -258,17 +258,17 @@ fn the_policy_takes_capabilities_from_the_stage_files_and_the_ceiling_limits_the
         panic!("{:?}", build.errors);
     };
     assert_eq!(error.code(), "CapabilityBeyondCeiling");
-    assert_eq!(error.file, ".mintswarm/stages/plan.md");
+    assert_eq!(error.file, ".mintswarm/pipelines/agents/plan.md");
     assert_eq!(error.agent.as_deref(), Some("plan"));
     assert!(!error.is_tolerated());
 
     let broken = project_policy(
-        |name| (name == "stages/plan.md").then(|| (name.to_owned(), &b"# Plan\n"[..])),
+        |name| (name == "pipelines/agents/plan.md").then(|| (name.to_owned(), &b"# Plan\n"[..])),
         None,
         &BTreeMap::new(),
     )
     .expect_err("no stage definition");
-    assert_eq!(broken.path, "stages/plan.md");
+    assert_eq!(broken.path, "pipelines/agents/plan.md");
 }
 
 #[test]
@@ -277,7 +277,7 @@ fn what_stands_in_a_stage_files_place_is_found_once() {
         path: RepoPath(path.as_bytes().to_vec()),
         kind,
     };
-    let plain = entry(".mintswarm/stages/review.md", EntryKind::File);
+    let plain = entry(".mintswarm/pipelines/agents/review.md", EntryKind::File);
     let find = |odd: Entry| {
         let dir = RepoPath(b".mintswarm".to_vec());
         refused_stage_files(
@@ -286,19 +286,31 @@ fn what_stands_in_a_stage_files_place_is_found_once() {
         )
     };
     for odd in [
-        entry(".mintswarm/stages/plan.md", EntryKind::Link),
-        entry(".mintswarm/stages/plan.md", EntryKind::Submodule),
+        entry(".mintswarm/pipelines/agents/plan.md", EntryKind::Link),
+        entry(".mintswarm/pipelines/agents/plan.md", EntryKind::Submodule),
         // On the way to every stage file, and named once.
-        entry(".mintswarm/stages", EntryKind::Link),
+        entry(".mintswarm/pipelines/agents", EntryKind::Link),
         entry(".mintswarm", EntryKind::Link),
     ] {
         assert_eq!(find(odd.clone()), [odd]);
     }
-    let directory = find(entry(".mintswarm/stages/plan.md/x", EntryKind::File));
+    let directory = find(entry(
+        ".mintswarm/pipelines/agents/plan.md/x",
+        EntryKind::File,
+    ));
     assert_eq!(
         directory,
-        [entry(".mintswarm/stages/plan.md", EntryKind::Directory)]
+        [entry(
+            ".mintswarm/pipelines/agents/plan.md",
+            EntryKind::Directory
+        )]
     );
     // A link that is in no stage file's way.
-    assert!(find(entry(".mintswarm/stages/README.md", EntryKind::Link)).is_empty());
+    assert!(
+        find(entry(
+            ".mintswarm/pipelines/agents/README.md",
+            EntryKind::Link
+        ))
+        .is_empty()
+    );
 }

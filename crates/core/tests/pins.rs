@@ -163,7 +163,7 @@ fn one_repo() -> ProjectRecord {
 }
 
 /// A host serving every document of `project` with its definitions at `definitions`: the work
-/// branch heads, the settings ref's head, the documents and `stages/plan.md`.
+/// branch heads, the settings ref's head, the documents and `pipelines/agents/plan.md`.
 fn serve(project: &ProjectRecord, definitions: &str) -> FakeHost {
     let host = FakeHost::new();
     host.set_head("o/a", "main", BASE_A);
@@ -185,7 +185,12 @@ fn serve(project: &ProjectRecord, definitions: &str) -> FakeHost {
             text,
         );
     }
-    host.put_file("o/a", definitions, &defs("stages/plan.md"), PLAN_STAGE);
+    host.put_file(
+        "o/a",
+        definitions,
+        &defs("pipelines/agents/plan.md"),
+        PLAN_STAGE,
+    );
     host.put_file("o/a", SETTINGS_HEAD, "settings.yaml", SETTINGS);
     host.put_file("o/a", SETTINGS_HEAD, "mappings/default.yaml", MAPPING);
     host
@@ -260,9 +265,9 @@ async fn every_document_read_gets_a_row_with_location_path_commit_and_sha256() {
             MAPPING,
         ),
         (
-            "stages/plan.md",
+            "pipelines/agents/plan.md",
             LocationKind::Definitions,
-            ".mintswarm/stages/plan.md",
+            ".mintswarm/pipelines/agents/plan.md",
             BASE_A,
             PLAN_STAGE,
         ),
@@ -289,7 +294,10 @@ async fn an_absent_stage_file_gets_a_row_with_a_null_sha256() {
     let project = one_repo();
     let host = serve(&project, BASE_A);
     let (pins, _) = pinned(&project, &host).await;
-    for name in STAGE_FILES.iter().filter(|name| **name != "stages/plan.md") {
+    for name in STAGE_FILES
+        .iter()
+        .filter(|name| **name != "pipelines/agents/plan.md")
+    {
         let row = pins
             .rows
             .iter()
@@ -765,7 +773,7 @@ async fn valid_definitions_store_the_program_under_its_sha256() {
                 ("definitions.yaml", "{}\n"),
                 ("pipelines/p.yaml", text.as_str()),
                 ("repositories/o--a.yaml", REPOSITORY),
-                ("stages/plan.md", PLAN_STAGE),
+                ("pipelines/agents/plan.md", PLAN_STAGE),
             ]
             .into_iter()
             .map(|(path, bytes)| (path.to_owned(), sha256_hex(bytes.as_bytes())))
@@ -1046,9 +1054,13 @@ async fn a_rate_limited_listing_is_transient_with_the_hosts_wait() {
 #[tokio::test]
 async fn a_referenced_stage_file_keeps_its_one_row() {
     let project = one_repo();
-    let host = serve_program(&project, "judged", &fragment_pipeline("stages/plan.md"));
+    let host = serve_program(
+        &project,
+        "judged",
+        &fragment_pipeline("pipelines/agents/plan.md"),
+    );
     let (pins, blobs) = pinned(&project, &host).await;
-    check_file(&pins, &blobs, "stages/plan.md", PLAN_STAGE).await;
+    check_file(&pins, &blobs, "pipelines/agents/plan.md", PLAN_STAGE).await;
     // Only the pipeline document adds a row.
     assert_eq!(pins.rows.len(), 4 + 3 + 3 + STAGE_FILES.len() + 1);
 }
@@ -1279,7 +1291,10 @@ async fn the_policy_holds_the_capabilities_the_ceiling_and_the_grants_with_their
     host.put_file("o/a", BASE_A, ".mintswarm/ceiling.yaml", CEILING);
     // A stage file at the settings commit declares nothing.
     let other = PLAN_STAGE.replace("read, shell", "edit");
-    for path in ["stages/plan.md", ".mintswarm/stages/plan.md"] {
+    for path in [
+        "pipelines/agents/plan.md",
+        ".mintswarm/pipelines/agents/plan.md",
+    ] {
         host.put_file("o/a", SETTINGS_HEAD, path, &other);
     }
     let deny = grant("plan", "deny", "git push");
@@ -1400,7 +1415,7 @@ async fn an_agent_beyond_the_ceiling_and_a_deny_that_does_not_parse_fail_the_pin
     let errors = body["errors"].as_array().expect("an errors list");
     assert_eq!(errors.len(), 1, "{body}");
     assert_eq!(errors[0]["code"], "CapabilityBeyondCeiling");
-    assert_eq!(errors[0]["file"], ".mintswarm/stages/plan.md");
+    assert_eq!(errors[0]["file"], ".mintswarm/pipelines/agents/plan.md");
     assert_eq!(errors[0]["agent"], "plan");
     assert!(
         errors[0]["message"]
@@ -1510,11 +1525,11 @@ async fn a_tolerated_error_drops_its_grant_and_keeps_a_deny_that_still_guards() 
 
 #[tokio::test]
 async fn no_entry_that_may_be_a_limit_is_skipped() {
-    const STAGE: &str = ".mintswarm/stages/plan.md";
+    const STAGE: &str = ".mintswarm/pipelines/agents/plan.md";
     let project = one_repo();
     let cases = [
         (BASE_A, STAGE, "definitions"),
-        (BASE_A, ".mintswarm/stages", "definitions"),
+        (BASE_A, ".mintswarm/pipelines/agents", "definitions"),
         (SETTINGS_HEAD, "permissions", "settings"),
         (SETTINGS_HEAD, "permissions/plan/shell/x.yaml", "settings"),
         (SETTINGS_HEAD, "permissions/plan", "settings"),
@@ -1547,7 +1562,11 @@ async fn no_entry_that_may_be_a_limit_is_skipped() {
 #[tokio::test]
 async fn a_listed_file_that_reads_as_absent_fails_the_pin() {
     let project = one_repo();
-    for name in ["stages/plan.md", "tenets.yaml", "definitions.yaml"] {
+    for name in [
+        "pipelines/agents/plan.md",
+        "tenets.yaml",
+        "definitions.yaml",
+    ] {
         let host = serve(&project, BASE_A);
         // The documents to split, which the loader takes when `definitions.yaml` reads as absent.
         host.put_file("o/a", BASE_A, ".mintswarm/config.yaml", REPOSITORY);
@@ -1571,13 +1590,21 @@ async fn a_listed_file_that_reads_as_absent_fails_the_pin() {
 async fn a_stage_file_that_does_not_parse_fails_the_pin() {
     let project = one_repo();
     let host = serve(&project, BASE_A);
-    host.put_file("o/a", BASE_A, ".mintswarm/stages/plan.md", "# Plan\n");
+    host.put_file(
+        "o/a",
+        BASE_A,
+        ".mintswarm/pipelines/agents/plan.md",
+        "# Plan\n",
+    );
     let error = refused_pin(&host, &project).await;
     let body = check_retried(&error, "stage_invalid");
     assert_eq!(body["location"], "definitions");
-    assert_eq!(body["path"], ".mintswarm/stages/plan.md");
+    assert_eq!(body["path"], ".mintswarm/pipelines/agents/plan.md");
     assert_eq!(body["errors"][0]["code"], "stage_invalid");
-    assert_eq!(body["errors"][0]["file"], ".mintswarm/stages/plan.md");
+    assert_eq!(
+        body["errors"][0]["file"],
+        ".mintswarm/pipelines/agents/plan.md"
+    );
 }
 
 #[tokio::test]

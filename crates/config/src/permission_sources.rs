@@ -20,7 +20,7 @@ use mintswarm_domain::permissions::{
 use mintswarm_domain::project::Location;
 use mintswarm_domain::vcs::{Entry, Listing, RepoPath};
 
-use crate::homes::STAGE_FILES;
+use crate::homes::{STAGE_DIR, STAGE_FILES};
 use crate::{DiskError, LocationReader, StageFileError, list_disk, parse_yaml, stage_capabilities};
 
 /// The directory of the permission tree, under the settings location.
@@ -176,7 +176,7 @@ pub fn project_policy<'a>(
     let declared = stage_capabilities(&stage_file)?;
     let mut capabilities = BTreeMap::new();
     for (stage, declares) in declared {
-        let name = format!("stages/{stage}.md");
+        let name = format!("{STAGE_DIR}{stage}.md");
         let file = stage_file(&name).map_or(name, |(path, _)| path);
         let declares = DeclaredCapabilities {
             file,
