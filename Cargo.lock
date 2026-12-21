@@ -2027,6 +2027,7 @@ dependencies = [
  "mintswarm-config",
  "mintswarm-domain",
  "mintswarm-glossary",
+ "mintswarm-proto",
  "pulldown-cmark",
  "regex",
  "serde",

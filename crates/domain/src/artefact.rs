@@ -14,8 +14,8 @@
 //! by [`message_rules`], with each field's [`StringRule`] from its `string_rule` and `multiline`
 //! options and its [`NullRule`] from its `present` option and its message's `never_null` option.
 //! The rules are properties of the message: `crates/proto/src/schema.rs` writes the same rules
-//! into every serde schema, and [`crate::Frontmatter::from_value`] applies this table to a kind's
-//! data keys.
+//! into every serde schema, and the frontmatter reader, `mintswarm_proto::frontmatter`, applies
+//! this table to a kind's data keys.
 
 include!(concat!(env!("OUT_DIR"), "/artefact_kind.rs"));
 

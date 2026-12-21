@@ -151,7 +151,11 @@ export class Leases {
   private readonly held = new Map<string, Held>();
   /** The given-up fences, by key. */
   private readonly givenUp = new Map<string, Fence>();
-  /** The hold limit's releases, by fence key. */
+  /**
+   * The hold limit's releases, by fence key. Entries stay for the life of the process, since a
+   * release may ask for one after a renewal has pruned its fence. A job's lease epoch only grows,
+   * so an entry never matches a later grant.
+   */
   private readonly releases = new Map<string, Promise<HoldLimitRelease>>();
   private renewAfterSeconds: number | undefined;
   private waiters: ((outcome: RenewalOutcome) => void)[] = [];
@@ -371,7 +375,6 @@ export class Leases {
     if (pruned.length > 0) {
       for (const [key] of pruned) {
         this.givenUp.delete(key);
-        this.releases.delete(key);
       }
       this.record.setGivenUp([...this.givenUp.values()]);
     }
@@ -489,8 +492,8 @@ export class Leases {
     }
     this.rearm();
     if (due.length > 0) {
-      // A release waiting on a fence just given up reads its hold-limit release now, before a
-      // renewal can prune it.
+      // A release waiting on a fence just given up reports its hold-limit release now, and not
+      // after the next renewal.
       this.wake({ answered: false });
     }
   }

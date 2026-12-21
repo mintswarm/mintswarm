@@ -300,7 +300,7 @@ impl Repo {
     }
 }
 
-const STAGE_FILE: &str = ".mintswarm/stages/plan.md";
+const STAGE_FILE: &str = ".mintswarm/pipelines/agents/plan.md";
 
 #[test]
 fn a_worktree_change_has_no_effect() {
@@ -517,7 +517,7 @@ fn render_rejects_a_missing_fragment() {
     let error = render(&repo.store, &commit, "plan", &repository_view()).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "includes fragment `absent`, but .mintswarm/stages/fragments/absent.md does not exist"
+        "includes fragment `absent`, but .mintswarm/pipelines/fragments/absent.md does not exist"
     );
 }
 
@@ -526,17 +526,17 @@ fn check_fragments_rejects_an_orphan_and_a_bad_file_name() {
     let repo = Repo::new();
     let commit = repo.commit(&[
         (STAGE_FILE, definition(VALID).as_bytes()),
-        (".mintswarm/stages/fragments/unused.md", b"Unused.\n"),
+        (".mintswarm/pipelines/fragments/unused.md", b"Unused.\n"),
     ]);
     let error = check_fragments(&repo.store, &commit).unwrap_err();
     assert_eq!(
         error.to_string(),
-        ".mintswarm/stages/fragments/unused.md: fragment `unused` is included by no stage"
+        ".mintswarm/pipelines/fragments/unused.md: fragment `unused` is included by no stage"
     );
     let repo = Repo::new();
     let commit = repo.commit(&[
         (STAGE_FILE, definition(VALID).as_bytes()),
-        (".mintswarm/stages/fragments/Bad.md", b"Bad.\n"),
+        (".mintswarm/pipelines/fragments/Bad.md", b"Bad.\n"),
     ]);
     assert!(matches!(
         check_fragments(&repo.store, &commit),

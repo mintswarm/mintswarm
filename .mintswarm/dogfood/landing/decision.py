@@ -47,7 +47,7 @@ as they are:
    worktree, with the same --plan, --components, --base, --head and --facts
    as below;
 4. delete any earlier landing.md, then run the landing stage
-   (.mintswarm/stages/landing.md), which writes a fresh landing.md; except
+   (.mintswarm/pipelines/agents/landing.md), which writes a fresh landing.md; except
    under `dangerously-auto`, which runs no landing stage;
 5. run the landing decision as `bash <work-branch checkout>/.mintswarm/
    dogfood/runner-at-base.sh --head origin/<work branch> landing-decision

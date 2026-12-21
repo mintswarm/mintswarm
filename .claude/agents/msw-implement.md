@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/implement.md and .mintswarm/stages/fragments/memories.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/pipelines/agents/implement.md and .mintswarm/pipelines/fragments/memories.md and .mintswarm/pipelines/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-implement
 description: "mintswarm implement stage. Carries out the approved plan of one implementation issue in its worktree and commits; also answers review findings in address rounds. Never pushes."
 tools: Read, Grep, Glob, Bash, Edit, Write

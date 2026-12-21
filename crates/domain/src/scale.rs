@@ -8,7 +8,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::question::null_as_default;
+use crate::reading::null_as_default;
 
 /// A canonical ordinal scale: a fixed list of values in ascending order.
 pub trait Scale: Copy + Ord + 'static {

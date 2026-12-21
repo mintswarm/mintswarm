@@ -16,6 +16,9 @@ test-fixtures = []
 mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
 mintswarm-glossary = { path = "../glossary" }
+# The frontmatter reader, `mintswarm_proto::frontmatter`, the generated `StageResult` the savers
+# write and `run_facts` reads, its stage checks and its serde naming.
+mintswarm-proto = { path = "../proto" }
 minijinja = { workspace = true }
 # The CommonMark parser of the CLA sign-off scan, `cla::sign_off`.
 pulldown-cmark = { workspace = true }

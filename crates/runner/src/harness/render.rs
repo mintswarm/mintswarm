@@ -1,20 +1,20 @@
 //! Stage definitions rendered from the trusted store at a job's base commit, design §7.
 //!
-//! A stage's instructions are `.mintswarm/stages/<stage>.md`, read with [`Vcs::read_blob`] at a
+//! A stage's instructions are `.mintswarm/pipelines/agents/<stage>.md`, read with [`Vcs::read_blob`] at a
 //! full commit id and never from a worktree, so nothing a stage writes reaches the next one's
 //! instructions. [`parse_stage_definition`] of `mintswarm-config` reads its frontmatter and keeps
 //! the body byte for byte. [`choose_agent`] picks harness, model and effort per key from
 //! `pipeline.<stage>.agent`, then `pipeline.agent`, and the model last from the stage's tier, out
 //! of a repository config: [`render`] takes it from the repository's view of the project config
-//! ([`RepoView`]). [`render`] splices in the fragments the stage includes, read at the same commit from `.mintswarm/stages/fragments/<name>.md`, at
+//! ([`RepoView`]). [`render`] splices in the fragments the stage includes, read at the same commit from `.mintswarm/pipelines/fragments/<name>.md`, at
 //! each one's `<!-- fragment: <name> -->` marker line or else appended in `includes` order, as
 //! [`splice`] does; it binds the stage file, `.mintswarm/stages.md` and each fragment to the
 //! sha256 of the bytes read. [`check_fragments`] checks the whole tree at a commit: every
 //! fragment file is a fragment some stage includes.
 
 use mintswarm_config::{
-    RepoConfig, RepoView, StageDefinitionError, StageFrontmatter, Tier, parse_stage_definition,
-    valid_fragment_name,
+    RepoConfig, RepoView, StageDefinitionError, StageFrontmatter, Tier, opens_with_frontmatter,
+    parse_stage_definition, valid_fragment_name,
 };
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::Bound;
@@ -23,13 +23,13 @@ use mintswarm_rules::binding::bind;
 use serde_json::{Map, Value};
 
 /// The directory of the stage definitions.
-pub const STAGES_DIR: &str = ".mintswarm/stages";
+pub const STAGES_DIR: &str = ".mintswarm/pipelines/agents";
 
 /// The rules every stage follows, which the definitions refer to.
 pub const CONVENTIONS: &str = ".mintswarm/stages.md";
 
 /// The directory of the fragments, shared sections a stage includes.
-pub const FRAGMENTS_DIR: &str = ".mintswarm/stages/fragments";
+pub const FRAGMENTS_DIR: &str = ".mintswarm/pipelines/fragments";
 
 /// The path of the fragment `name`.
 pub fn fragment_path(name: &str) -> String {
@@ -366,9 +366,10 @@ pub fn render<V: Vcs>(
 }
 
 /// Check the fragments of the tree at `commit`: each file directly under
-/// `.mintswarm/stages/fragments/` ending in `.md` has a name [`valid_fragment_name`] accepts and
-/// is included by a stage, [`parse_stage_definition`] reading the `includes` of every
-/// `.mintswarm/stages/<stage>.md` but `README.md`.
+/// `.mintswarm/pipelines/fragments/` ending in `.md` has a name [`valid_fragment_name`] accepts
+/// and is included by a stage, [`parse_stage_definition`] reading the `includes` of every
+/// `.mintswarm/pipelines/agents/<stage>.md` but `README.md` and a file that does not open with
+/// the frontmatter's `---` line ([`opens_with_frontmatter`]), such as a pack agent fragment.
 pub fn check_fragments<V: Vcs>(vcs: &V, commit: &RevId) -> Result<(), RenderError> {
     let entries = vcs.list_tree(commit).map_err(|source| RenderError::Store {
         path: STAGES_DIR.to_owned(),
@@ -401,6 +402,9 @@ pub fn check_fragments<V: Vcs>(vcs: &V, commit: &RevId) -> Result<(), RenderErro
         let Some(bytes) = read(vcs, commit, path)? else {
             continue;
         };
+        if !opens_with_frontmatter(&bytes) {
+            continue;
+        }
         included.extend(parse_stage_definition(stage, &bytes)?.0.includes);
     }
     fragments.sort();

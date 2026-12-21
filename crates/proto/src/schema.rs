@@ -38,9 +38,9 @@
 //! for a non-default rule beside [`MULTILINE`] ([`Error::StringRuleMultiline`]),
 //! and an unknown rule number fails it too ([`Error::StringRuleUnknown`]).
 //! A message marked [`NEVER_NULL`] gives each of its repeated fields an array
-//! type without `null`, still not required. The domain reader applies the same
-//! rules from the table `crates/domain/build.rs` generates from the same
-//! options.
+//! type without `null`, still not required. The frontmatter reader applies
+//! the same rules from the table `crates/domain/build.rs` generates from the
+//! same options.
 //!
 //! One case leaves the subset: a repeated field whose message carries the
 //! [`EXTERNAL_SCHEMA`] option gets `{"$ref": <the option's value>}` as its item
@@ -617,7 +617,7 @@ pub enum Naming {
 
 /// The `<ENUM_NAME>_` prefix of `descriptor`'s values: its name in upper snake
 /// case, for example `QUESTION_KIND_` for `QuestionKind`.
-fn enum_prefix(descriptor: &EnumDescriptor) -> String {
+pub(crate) fn enum_prefix(descriptor: &EnumDescriptor) -> String {
     let mut prefix = String::new();
     for (index, c) in descriptor.name().chars().enumerate() {
         if c.is_ascii_uppercase() && index > 0 {
@@ -630,7 +630,7 @@ fn enum_prefix(descriptor: &EnumDescriptor) -> String {
 }
 
 /// The serde name of `value`: its name after its enum's prefix, in lower case.
-fn serde_name(value: &EnumValueDescriptor) -> Result<String, Error> {
+pub(crate) fn serde_name(value: &EnumValueDescriptor) -> Result<String, Error> {
     value
         .name()
         .strip_prefix(&enum_prefix(value.parent_enum()))
@@ -722,7 +722,7 @@ fn object_schema(
 
 /// Whether `field` is `required` in [`Naming::Serde`]: a [`PRESENT`] field,
 /// or a singular field that is neither a message nor proto3 `optional`.
-fn is_required(field: &FieldDescriptor) -> bool {
+pub(crate) fn is_required(field: &FieldDescriptor) -> bool {
     flag(field, PRESENT) || !may_be_absent(field)
 }
 

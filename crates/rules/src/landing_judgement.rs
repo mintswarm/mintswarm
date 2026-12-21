@@ -1,7 +1,7 @@
 //! The landing decision's judgement layer: the landing document's envelope and the landing
 //! threshold, as `.mintswarm/dogfood/landing/judgement.py` reads and applies them.
 //!
-//! The landing document (`.mintswarm/stages/landing.md`, "## Output") carries the assess stage's
+//! The landing document (`.mintswarm/pipelines/agents/landing.md`, "## Output") carries the assess stage's
 //! envelope under `envelope` in its `landing` frontmatter, checked by the plan's own
 //! `envelope_problems` against [`RULES`]: the landing hard and authority triggers, with the
 //! problems naming the `landing document`.
@@ -20,7 +20,8 @@ use mintswarm_domain::records::{
     Band, Decision, Doubt, JudgedSteer, LandingFloorLayer, LandingJudgementLayer, LayerStatus,
     Verdict as RuleVerdict,
 };
-use mintswarm_domain::{ArtefactKind, KindFrontmatter, SafetyVerdict, SteerResult, SteerVerdict};
+use mintswarm_domain::{ArtefactKind, SafetyVerdict, SteerResult, SteerVerdict};
+use mintswarm_proto::frontmatter::KindFrontmatter;
 
 use crate::plan_decision::envelope::{EnvelopeRules, envelope_problems};
 
@@ -52,9 +53,9 @@ pub const RULES: EnvelopeRules = EnvelopeRules {
     authority: &AUTHORITY_TRIGGERS,
 };
 
-/// The landing stage, `.mintswarm/stages/landing.md`, whose "## Bands" names the triggers
+/// The landing stage, `.mintswarm/pipelines/agents/landing.md`, whose "## Bands" names the triggers
 /// [`HARD_TRIGGERS`] and [`AUTHORITY_TRIGGERS`] are checked against.
-pub const STAGE: &str = include_str!("../../../.mintswarm/stages/landing.md");
+pub const STAGE: &str = include_str!("../../../.mintswarm/pipelines/agents/landing.md");
 
 /// The judgement layer's fields that come from the landing document, in `judgement.py`'s order.
 /// For an unusable document every field but `status` and `problems` is `None` or empty.
@@ -132,8 +133,7 @@ pub fn steer_verdicts(bytes: &[u8]) -> Vec<SteerVerdict> {
 fn landing_frontmatter(bytes: &[u8]) -> Option<KindFrontmatter> {
     let text = std::str::from_utf8(bytes).ok()?;
     let document = crate::frontmatter::read(text).ok()?;
-    Some(document.frontmatter)
-        .filter(|frontmatter| frontmatter.header().artefact == ArtefactKind::Landing)
+    Some(document.frontmatter).filter(|frontmatter| frontmatter.kind() == ArtefactKind::Landing)
 }
 
 /// The landing floor rule that hits on every steer given after the plan's approval.

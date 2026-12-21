@@ -46,8 +46,8 @@ Text a model wrote goes through `plain`, which breaks every form GitHub links; t
 Footprint paths, which the template shows in a code fence, keep their text (`literal`). The TL;DR
 bullets and the session's own Markdown, the remark and the texts of DATA_FILE, are printed raw, so
 `safe_bullet` makes a TL;DR with a doubtful bullet unusable, and `raw_problem` refuses session text
-that could end a fold early or hide the text after it. A refusal, like any unusable input, is exit 2
-with the file named.
+that could end a fold early, hide the text after it or hold words Markdown does not show, naming the
+line. A refusal, like any unusable input, is exit 2 with the file named.
 
 `check` wants one Mode line, MODE_LINE itself, or none when MODE_LINE is empty, and one binding list
 opener, on the third line, as the plane's readers in crates/rules find them; it exits 1 with the problem
@@ -202,27 +202,45 @@ HTML = re.compile(r"<(?![a-z][a-z0-9+.-]{1,31}:[^\s<>]*>)[a-z/!?][a-z0-9]*", re.
 
 
 def scan_fences(lines: list) -> tuple:
-    """The first code fence that is not closed or not at the start of its line, or None, and the
-    lines outside every fence."""
-    fence, outside = None, []
-    for line in lines:
+    """The first code fence that is not closed, not at the start of its line or with words after its
+    first on its opening line, or None, and the lines with every fenced one, its opening and closing
+    lines included, made blank, so that an index into them is a line number less one."""
+    fence, masked = None, []
+    for number, line in enumerate(lines, 1):
         if fence is not None:
+            masked.append("")
             closes = re.fullmatch(r" {0,3}(`{3,}|~{3,})[ \t]*", line)
             if closes and closes.group(1)[0] == fence[0] and len(closes.group(1)) >= len(fence):
                 fence = None
             continue
         opens = re.match(r"`{3,}(?=[^`]*$)|~{3,}", line)
         if opens:
+            if len(line[opens.end() :].split()) > 1:
+                words = "a code fence with words after its first on its opening line, which GitHub does not show"
+                return f"{words}, on line {number}", masked
             fence = opens.group(0)
+            masked.append("")
         elif FENCE_LIKE.match(line):
-            return "a code fence that is not at the start of its line", outside
+            return "a code fence that is not at the start of its line", masked
         else:
-            outside.append(line)
-    return None if fence is None else "a code fence that is not closed", outside
+            masked.append(line)
+    return None if fence is None else "a code fence that is not closed", masked
+
+
+# What may open a line before a definition or a table's header: spaces, quote and list markers and a
+# task checkbox.
+PREFIX = re.compile(r"^(?:[ \t>]|[-*+][ \t]|[0-9]{1,9}[.)][ \t]|\[[ \txX]\][ \t])*")
+# A link or footnote definition, whose label may span lines but not a blank one.
+DEFINITION = re.compile(PREFIX.pattern + r"\[(?:\\.|[^\[\]\\\n]|\n(?![ \t>]*\n))*\]:", re.M)
+# A link or an image without text.
+EMPTY_LINK = re.compile(r"\[[ \t]*\]\(")
+# A table's delimiter row.
+DELIMITER = re.compile(r"\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*")
 
 
 def raw_problem(text: str):
-    """What in the session's own Markdown could end a fold early or hide the text after it, or None.
+    """What in the session's own Markdown could end a fold early, hide the text after it or hold words
+    Markdown does not show, or None.
 
     It refuses a fence that is not closed or not at the start of its line, a `details` tag, a comment
     that does not close on the line it opens on and, outside fences, any HTML at all, closed comments
@@ -231,11 +249,20 @@ def raw_problem(text: str):
     one line may name any of these, but only in a text whose every backtick belongs to such a span
     and which holds no other `<`, since a stray backtick can pair with a span's and leave what it
     holds live. A link's address and title, a reference's label and `$` maths are read before code
-    spans and can take in one backtick, so beside one no span may hold the character that ends it."""
+    spans and can take in one backtick, so beside one no span may hold the character that ends it.
+
+    Outside fences it also refuses what Markdown keeps from the page: a link or footnote definition,
+    after any quote or list markers or task checkbox, so a reference link is written inline; a link
+    or image without text; and a table row with more cells than its header. A fence's opening line
+    with more than one word after its run is refused too. Each of these refusals names the line,
+    counted from 1 in TEXT."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    problem, outside = scan_fences(lines)
-    if problem:
-        return problem
+    problem, masked = scan_fences(lines)
+    return problem or fold_problem(lines, masked) or hidden_problem(masked)
+
+
+def fold_problem(lines: list, masked: list):
+    """The HTML, `details` tag or open comment in LINES that could end a fold early, or None."""
     text = "\n".join(lines)
     rest = CODE_SPAN.sub(r"\1", text)
     spans = "".join(span.group(0) for span in CODE_SPAN.finditer(text))
@@ -249,12 +276,86 @@ def raw_problem(text: str):
         for opener in re.finditer("<!--", line):
             if "-->" not in line[opener.end() :]:
                 return "a comment <!-- that does not close on its own line"
-    for line in outside:
+    for line in masked:
         found = HTML.search(line)
         if found:
             hint = "; check the backticks: each must belong to a `span` after a space" if "`" in rest else ""
             hint = "; beside a link or `$`, no code span may hold `)`, `]` or `$`" if taken else hint
             return f"HTML, at {found.group(0)}{hint}"
+    return None
+
+
+def cell_count(row: str) -> int:
+    """The cells of a table row, split at every pipe not after a backslash, as GFM does."""
+    row = row.strip()
+    row = row[1:] if row.startswith("|") else row
+    row = row[:-1] if row.endswith("|") and not row.endswith("\\|") else row
+    return len(re.split(r"(?<!\\)\|", row))
+
+
+# What surely opens paragraph text: a letter, a backtick, a bracket that opens no footnote, or a digit
+# that starts no list item.
+TEXT_START = r"(?:[^\W\d_]|`|\[(?!\^)|[0-9](?![0-9]*[.)](?:[ \t]|$)))"
+# A line inside a code span that surely goes on with its paragraph: after any spaces, it opens as text.
+CONTINUES = re.compile(r"[ \t]*" + TEXT_START)
+# A line that surely holds paragraph text: fewer than 4 spaces, any quote or list markers, each list
+# marker followed by one space, and a task checkbox, then text, so that it is no heading or code.
+PARAGRAPH = re.compile(r" {0,3}(?:> ?|[-*+] |[0-9]{1,9}[.)] )*(?:\[[ xX]\] )?" + TEXT_START)
+
+
+def blank_spans(text: str) -> str:
+    """TEXT with each code span made spaces, its line breaks kept, so that what it holds is read as no
+    Markdown and the line numbers stay. A span runs over lines only when its opening line and every
+    line in it are surely paragraph text; any doubt leaves its backticks unpaired, so that what
+    stands between them is checked."""
+    runs = [run for run in re.finditer(r"`+", text) if not text[: run.start()].endswith("\\")]
+    out, k = list(text), 0
+    while k < len(runs):
+        opening = runs[k]
+        first = text[text.rfind("\n", 0, opening.start()) + 1 :].split("\n", 1)[0]
+        for j in range(k + 1, len(runs)):
+            inside = text[opening.end() : runs[j].start()]
+            later = inside.split("\n")[1:]
+            if later and not (PARAGRAPH.match(first) and all(CONTINUES.match(line) for line in later)):
+                break
+            if len(runs[j].group(0)) == len(opening.group(0)):
+                for i in range(opening.start(), runs[j].end()):
+                    out[i] = "\n" if text[i] == "\n" else " "
+                k = j
+                break
+        k += 1
+    return "".join(out)
+
+
+def hidden_problem(masked: list):
+    """The first line outside fences and code spans that holds words Markdown does not show, or None."""
+    text = blank_spans("\n".join(masked))
+    found = DEFINITION.search(text)
+    if found:
+        number = text.count("\n", 0, found.start()) + 1
+        line = masked[number - 1][:60]
+        return (
+            f"a link or footnote definition, which Markdown does not show, on line {number}: {line}; "
+            "write a link inline, as [text](address)"
+        )
+    found = EMPTY_LINK.search(text)
+    if found:
+        number = text.count("\n", 0, found.start()) + 1
+        return f"a link without text, which Markdown does not show, on line {number}"
+    rows = [re.sub(r"^[ \t>]*", "", line) for line in masked]
+    for k in range(1, len(masked)):
+        header = masked[k - 1][PREFIX.match(masked[k - 1]).end() :]
+        if not header.strip() or not DELIMITER.fullmatch(rows[k]) or "|" not in header + rows[k]:
+            continue
+        width = cell_count(header)
+        if cell_count(rows[k]) != width:
+            continue
+        for number in range(k + 2, len(masked) + 1):
+            if not rows[number - 1].strip():
+                break
+            if cell_count(rows[number - 1]) > width:
+                words = "a table row with more cells than its header, which GitHub does not show"
+                return f"{words}, on line {number}"
     return None
 
 
@@ -340,10 +441,10 @@ def related_data(rows) -> list:
 
 def remark_text(remark: dict):
     """The session's remark, or None for an empty one; one that could break a fold is refused."""
-    text = remark["text"].strip("\r\n")
-    problem = raw_problem(text)
+    problem = raw_problem(remark["text"])
     if problem:
         raise DataError(f"the remark {remark['file']} holds {problem}")
+    text = remark["text"].strip("\r\n")
     return text if text.strip() else None
 
 

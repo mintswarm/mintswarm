@@ -1,6 +1,6 @@
 //! The drift test of the data-only `glossary_changes` kind: the `GlossaryEntry` message, the
 //! glossary schema's `Entry` that `mintswarm-tenets schema` renders from `domain::glossary::Entry`,
-//! and the domain `read_data` stay in step.
+//! and the frontmatter reader's `read_data` stay in step.
 //!
 //! The kind is evidence and data-only over `GlossaryChanges`, with its generated schema in its
 //! file. Three judges, the generated entry schema, the glossary `Entry` and `read_data`, give the
@@ -22,9 +22,10 @@ mod subset;
 
 use std::collections::BTreeSet;
 
+use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::glossary::{Changes, Entry, TermKind};
 use mintswarm_domain::tenets::Line;
-use mintswarm_domain::{ArtefactKind, DataFrontmatter, read_data};
+use mintswarm_proto::frontmatter::{DataFrontmatter, read_data};
 use mintswarm_proto::schema;
 use serde_json::{Map, Value, json};
 use subset::{problems, resolve};

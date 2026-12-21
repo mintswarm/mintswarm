@@ -28,6 +28,7 @@ MSW_HELPERS="common.sh msw-new-job
 pipeline-state.py msw-new-job
 deps.sh msw-ship
 fmt-review.py msw-post-review
+message.py msw-message
 keep.sh msw-post-review
 plan-record.sh msw-plan-package
 package-record.sh msw-package-request
@@ -697,6 +698,15 @@ msw_check_render() {
     msw_template_render "checks/$template" "$@"
 }
 
+# msw_message_render TEMPLATE OUT ARGS...: msw_template_render of the message template TEMPLATE, a file
+# name under pipelines/templates/messages/, into the file OUT; a failure exits 2 naming the template.
+msw_message_render() {
+    local template="messages/$1" out="$2"
+    shift 2
+    msw_template_render "$template" "$@" >"$out" ||
+        msw_fail "nothing is posted: the render of pipelines/templates/$template stopped; the template render: line above names the file to mend"
+}
+
 # msw_plan_mode ISSUE SLUG: the approval mode, pipeline.plan.approval.mode, of the config at the job
 # base; refuses unreadable-input when yq cannot read that config. Assign its output to a variable of
 # its own, so that a refusal stops the script.
@@ -735,13 +745,13 @@ msw_render_package() {
 # `--with` binding of both (every FILE a `.json`, `.yaml` or `.md`). An empty SUMMARY gives the
 # title line, and URL when there is one, as the summary. URL (the details URL), ANNOTATIONS (a
 # JSON list for --annotations-file) and TEXT (a JSON file holding the stage record) may be empty.
-# A TEXT over MSW_CHECK_TEXT_MAX characters is replaced by one line naming URL, or without one the
-# job's kept round, the part of ID after its last `/`. Prints `check posted: NAME STATE on SHA`;
+# A TEXT over MSW_CHECK_TEXT_MAX characters is replaced by the line record-too-long.md renders, which
+# names URL, or without one the job's kept round, the part of ID after its last `/`. Prints `check posted: NAME STATE on SHA`;
 # a render or a post that fails prints `check not posted: NAME STATE on SHA (exit N)` on stderr.
 # Returns 0 either way.
 msw_check_run() {
     local pr="$1" name="$2" state="$3" sha="$4" id="$5" url="$6" annotations="$7" text="$8"
-    local title_template="$9" summary_template="${10}" tmp title binding length status=0
+    local title_template="$9" summary_template="${10}" tmp title binding length long="" status=0
     local -a with=() extra=()
     shift 10
     for binding in "$@"; do
@@ -765,11 +775,10 @@ msw_check_run() {
         elif [ "$length" -le "$MSW_CHECK_TEXT_MAX" ]; then
             extra+=(--text-file "$text")
         else
-            if [ -n "$url" ]; then
-                printf 'The record is too long for a check run; see %s.\n' "$url" >"$tmp/text.txt"
-            else
-                printf "The record is too long for a check run; it is kept in the job's %s round.\n" "${id##*/}" >"$tmp/text.txt"
-            fi
+            jq -n --arg url "$url" --arg round "${id##*/}" '{url: (if $url == "" then null else $url end), $round}' \
+                >"$tmp/record.json" && long="$(msw_check_render record-too-long.md --with "record=$tmp/record.json")" ||
+                status=$?
+            printf '%s\n' "$long" >"$tmp/text.txt"
             extra+=(--text-file "$tmp/text.txt")
         fi
     fi
@@ -804,13 +813,20 @@ for pair in sys.argv[2:]:
 json.dump(data, open(sys.argv[1], "w"), indent=2)' "$file" "$@"
 }
 
-# msw_review_cap: pipeline.review.max_rounds of the work branch's .mintswarm/config.yaml, through
-# yq, or `?` when it cannot be read.
+# msw_review_cap [STAGE [COMMIT]]: pipeline.STAGE.max_rounds (STAGE `review` when absent) of the
+# .mintswarm/config.yaml at COMMIT, or of the work branch's without one, through yq, or `?` when it
+# cannot be read. A config at COMMIT without the key is older than the caps, so the work branch's counts.
 msw_review_cap() {
-    local cap=""
+    local stage="${1:-review}" at="${2:-}" config cap=""
     msw_setup
-    cap="$(git -C "$MSW_ROOT" show "origin/$MSW_WORK_BRANCH:.mintswarm/config.yaml" 2>/dev/null |
-        yq '.pipeline.review.max_rounds // ""' 2>/dev/null)" || cap=""
+    if config="$(git -C "$MSW_ROOT" show "${at:-origin/$MSW_WORK_BRANCH}:.mintswarm/config.yaml" 2>/dev/null)"; then
+        cap="$(yq ".pipeline[\"$stage\"].max_rounds // \"absent\"" <<<"$config" 2>/dev/null)" || cap=""
+    fi
+    if [ "$cap" = absent ] && [ -n "$at" ]; then
+        msw_review_cap "$stage"
+        return
+    fi
+    [ "$cap" != absent ] || cap=""
     printf '%s\n' "${cap:-?}"
 }
 

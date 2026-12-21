@@ -239,14 +239,24 @@ fn supersede(program: &CompiledProgram, state: &RunState, plan: &mut Plan, key: 
         .cloned()
         .collect();
     for old in replaced {
-        let planned = plan
-            .revisions
-            .iter_mut()
-            .find(|planned| planned.revision.key == old);
-        match planned {
-            Some(planned) => planned.revision.validity = Validity::Superseded,
-            None => plan.validities.push((old, Validity::Superseded)),
-        }
+        set_validity(plan, &old, Validity::Superseded);
+    }
+}
+
+/// Gives the revision `key` the validity `validity` in `plan`: one of the plan itself in place,
+/// and a stored one through the plan's validities, where a later change replaces an earlier one.
+pub(super) fn set_validity(plan: &mut Plan, key: &RevisionKey, validity: Validity) {
+    let planned = plan
+        .revisions
+        .iter_mut()
+        .find(|planned| planned.revision.key == *key);
+    if let Some(planned) = planned {
+        planned.revision.validity = validity;
+        return;
+    }
+    match plan.validities.iter_mut().find(|(of, _)| of == key) {
+        Some((_, changed)) => *changed = validity,
+        None => plan.validities.push((key.clone(), validity)),
     }
 }
 

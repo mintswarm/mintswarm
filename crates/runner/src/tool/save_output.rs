@@ -5,7 +5,7 @@
 //! frontmatter whose header is the stage result, and no `msw-result` block follows it. It writes
 //! OUTPUT.md in the canonical form (UTF-8, LF line endings, exactly one final newline),
 //! frontmatter included, and its result record all or none. The record is the header as a
-//! `StageOutcome`, with N, the job's stage round, and one output: the document's kind, OUTPUT as
+//! `StageResult` in serde naming, with N, the job's stage round, and one output: the document's kind, OUTPUT as
 //! given (normalised) and the sha256 of its saved bytes. `--round` is required, after `--text`
 //! when both are given; N is a decimal from 1 without a sign or leading zero that fits in a
 //! `u32`. A refused reply is reported by the rule it breaks; an unreadable INPUT or an unwritable

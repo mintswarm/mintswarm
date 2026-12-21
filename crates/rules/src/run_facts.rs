@@ -32,13 +32,12 @@
 //! starts; a message or tool use without a timestamp starts at the run's start.
 
 use mintswarm_domain::facts::catalogue::{
-    Chat, ExecuteTool, Harness, InvokeAgent, Model, Provenance, ProvenanceKind, ProvenanceSource,
-    Run, RunOutcome, Stage, StageResult, Tokens, Trigger,
+    Chat, ExecuteTool, Harness, InvokeAgent, Model, OutcomeStatus, Provenance, ProvenanceKind,
+    ProvenanceSource, Run, RunOutcome, Stage, StageResult as ResultGroup, Tokens, Trigger,
 };
 use mintswarm_domain::facts::ids::SpanKind;
 use mintswarm_domain::facts::{Fact, Item, LogFact, SpanConcerns, SpanFact, SpanRef, kinds};
-use mintswarm_domain::question::QuestionKind;
-use mintswarm_domain::work::StageOutcome;
+use mintswarm_proto::runner::v1::{ArtefactKind, QuestionKind, StageResult, StageStatus};
 
 use crate::activity::{Call, Rules, shell};
 use crate::output::harvest::{Harvest, SYNTHETIC, Usage};
@@ -65,8 +64,8 @@ pub struct RunInputs<'a> {
     pub agent_type: Option<String>,
     /// `meta.json`'s `model`.
     pub meta_model: Option<String>,
-    /// The stage's outcome, from its result record.
-    pub outcome: StageOutcome,
+    /// The stage's result, from its result record.
+    pub outcome: StageResult,
     /// The default and project activity rules.
     pub rules: &'a Rules,
 }
@@ -106,8 +105,19 @@ fn live(gaps: Option<Vec<String>>) -> Provenance {
 }
 
 /// Whether the outcome is an address round's.
-fn is_address(outcome: &StageOutcome) -> bool {
-    outcome.artefact.as_str() == "address"
+fn is_address(outcome: &StageResult) -> bool {
+    outcome.artefact() == ArtefactKind::Address
+}
+
+/// The `mintswarm.outcome.status` of a stage's `status`: `unknown` for an unspecified one, which
+/// no read result record holds.
+fn run_outcome(status: StageStatus) -> RunOutcome {
+    match status {
+        StageStatus::Complete => RunOutcome::Known(OutcomeStatus::Complete),
+        StageStatus::NeedsInput => RunOutcome::Known(OutcomeStatus::NeedsInput),
+        StageStatus::Failed => RunOutcome::Known(OutcomeStatus::Failed),
+        StageStatus::Unspecified => RunOutcome::Unknown,
+    }
 }
 
 /// The stage of `agent type` `msw-<stage>`.
@@ -149,8 +159,12 @@ fn request_model(harvest: &Harvest, meta_model: Option<&str>) -> Option<String> 
         .map(str::to_owned)
 }
 
-fn count(outcome: &StageOutcome, kind: QuestionKind) -> u32 {
-    let n = outcome.questions.iter().filter(|q| q.kind == kind).count();
+fn count(outcome: &StageResult, kind: QuestionKind) -> u32 {
+    let n = outcome
+        .questions
+        .iter()
+        .filter(|q| q.kind() == kind)
+        .count();
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
@@ -264,16 +278,16 @@ pub fn build(harvest: &Harvest, inputs: &RunInputs<'_>) -> Result<Vec<Fact>, Bui
             run,
             model: model.clone(),
             tokens: total,
-            result: StageResult {
+            result: ResultGroup {
                 questions: Some(u32::try_from(outcome.questions.len()).unwrap_or(u32::MAX)),
                 must_decide: Some(count(outcome, QuestionKind::MustDecide)),
                 assumptions: Some(count(outcome, QuestionKind::Assumption)),
-                ..StageResult::default()
+                ..ResultGroup::default()
             },
             operation: InvokeAgent::InvokeAgent,
             agent,
             queued_at,
-            outcome: RunOutcome::Known(outcome.status),
+            outcome: run_outcome(outcome.status()),
         },
     }));
     for (index, (phase, concerns)) in harvest.phases.iter().zip(&phase_refs).enumerate() {

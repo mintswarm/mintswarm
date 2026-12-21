@@ -433,12 +433,19 @@ mod tests {
     /// The `PROTECTED` entries of the retired landing check of `preconditions.py`, each with the
     /// glob that replaced it in `pipeline.landing.protected_paths`: an entry ending in `/`
     /// protected everything under it, and is now `<entry>**`.
-    const OLD_PROTECTED: [(&str, &str); 37] = [
+    const OLD_PROTECTED: [(&str, &str); 38] = [
         (".claude/skills/", ".claude/skills/**"),
         (".claude/settings.json", ".claude/settings.json"),
         (".mintswarm/config.yaml", ".mintswarm/config.yaml"),
         (".mintswarm/stages.md", ".mintswarm/stages.md"),
-        (".mintswarm/stages/", ".mintswarm/stages/**"),
+        (
+            ".mintswarm/pipelines/agents/",
+            ".mintswarm/pipelines/agents/**",
+        ),
+        (
+            ".mintswarm/pipelines/fragments/",
+            ".mintswarm/pipelines/fragments/**",
+        ),
         (".claude/agents/", ".claude/agents/**"),
         (
             ".mintswarm/dogfood/render-agents.py",

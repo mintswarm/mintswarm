@@ -94,7 +94,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "ancestor-decisions.py"
 BOT_GH = HERE / "bot-gh.sh"
 ROOT = HERE.parent.parent.parent
-STAGES = ROOT / ".mintswarm" / "stages"
+STAGES = ROOT / ".mintswarm" / "pipelines" / "agents"
 OUTPUT = Path(".mintswarm/job/inputs/ancestors.md")
 RESPONSES = Path(".mintswarm/job/ancestors/responses")
 DUMMY_TOKEN = "ghs_selftest"
@@ -788,7 +788,7 @@ def stage_text_tests() -> None:
         text = read(STAGES / f"{stage}.md")
         T.check(
             f'stages: {stage}.md takes "{shared}" from plan-review.md',
-            f'"{shared}"' in text and "`.mintswarm/stages/plan-review.md`" in text,
+            f'"{shared}"' in text and "`.mintswarm/pipelines/agents/plan-review.md`" in text,
         )
     lines = landing.split("\n")
     steer = [line for line in lines if "a steer verdict is not `followed`" in line]

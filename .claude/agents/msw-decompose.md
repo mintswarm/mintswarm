@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/decompose.md and .mintswarm/stages/fragments/address-artefact.md and .mintswarm/stages/fragments/review-route.md and .mintswarm/stages/fragments/tracker.md and .mintswarm/stages/fragments/memories.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/pipelines/agents/decompose.md and .mintswarm/pipelines/fragments/address-artefact.md and .mintswarm/pipelines/fragments/review-route.md and .mintswarm/pipelines/fragments/tracker.md and .mintswarm/pipelines/fragments/memories.md and .mintswarm/pipelines/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-decompose
 description: "mintswarm decompose stage. Splits a design or plan issue into child issues — plan issues for groups of work, implementation issues for atomic chunks — with dependencies, and answers artefact review findings in address rounds. Read-only."
 tools: Read, Grep, Glob, Bash
@@ -31,7 +31,7 @@ You split one design or plan issue into child issues the tracker will hold. Foll
 
 1. Every child names its kind; every implementation child names one or more components from the config, as a list.
 2. Cross-cutting work becomes a dependency chain: a contract change (component `api`) stays its own child, and the children implementing it depend on it.
-3. Every acceptance criterion of the issue is covered by at least one child. Show the mapping.
+3. Every acceptance criterion of the issue is covered by at least one child, shown in `## Coverage` with one row per criterion, whose first cell starts with the criterion's number (`1.`). No row's leading number is one the issue's criteria do not have, such as a number past the last criterion. A numbered list keeps its numbers. A checklist or bullet list is numbered 1, 2, 3 and so on in order, counting only items whose `-`, `*` or `+` marker starts the line, never nested ones. The decomposition floor reads them the same way, and hits on a section that holds no list item or that mixes numbered and unnumbered items, whatever the table says.
 4. Acceptance criteria of children are testable statements, not activities.
 5. Prefer fewer, meaningful children over many tiny ones. An implementation child that would produce a diff of more than a few hundred lines is probably two.
 6. Dependencies refer to siblings by their `key`; there are no cycles. An existing issue in this repository that a child is blocked by, found in the seed or with `tool tracker`, is one of its `external_waits`, by its issue number.

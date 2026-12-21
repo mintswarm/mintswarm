@@ -341,7 +341,7 @@ impl Project {
     fn new(capabilities: &str) -> Project {
         let dir = TempDir::new().expect("a temporary directory");
         let project = Project { dir };
-        project.write("definitions/stages/plan.md", &stage(capabilities));
+        project.write("definitions/pipelines/agents/plan.md", &stage(capabilities));
         project.write("settings/settings.yaml", "{}\n");
         project
     }
@@ -451,7 +451,7 @@ fn an_untolerated_error_exits_1_with_documents_or_without() {
         project.write("definitions/ceiling.yaml", "capabilities: [read]\n");
         has(
             &project.check(),
-            "stages/plan.md: CapabilityBeyondCeiling: agent `plan`: `shell`",
+            "pipelines/agents/plan.md: CapabilityBeyondCeiling: agent `plan`: `shell`",
         );
     }
 }
@@ -544,14 +544,14 @@ fn no_entry_of_the_permission_tree_is_skipped() {
 fn a_source_under_another_letter_case_is_an_error_where_the_disk_finds_it() {
     for (from, to, named) in [
         (
-            "definitions/stages",
-            "definitions/Stages",
-            "stages/plan.md: wrong_case: on disk it is `Stages/plan.md`,",
+            "definitions/pipelines/agents",
+            "definitions/pipelines/Agents",
+            "pipelines/agents/plan.md: wrong_case: on disk it is `pipelines/Agents/plan.md`,",
         ),
         (
-            "definitions/stages/plan.md",
-            "definitions/stages/Plan.md",
-            "stages/plan.md: wrong_case: on disk it is `stages/Plan.md`,",
+            "definitions/pipelines/agents/plan.md",
+            "definitions/pipelines/agents/Plan.md",
+            "pipelines/agents/plan.md: wrong_case: on disk it is `pipelines/agents/Plan.md`,",
         ),
         (
             "definitions/ceiling.yaml",
@@ -580,30 +580,41 @@ fn a_source_under_another_letter_case_is_an_error_where_the_disk_finds_it() {
             let out = stdout(&output);
             assert_eq!(output.status.code(), Some(0), "{out}{}", stderr(&output));
             let unknown = out.contains("UnknownAgent: agent `plan`");
-            assert_eq!(unknown, named.starts_with("stages/"), "{to}: {out}");
+            assert_eq!(
+                unknown,
+                named.starts_with("pipelines/agents/"),
+                "{to}: {out}"
+            );
         }
     }
 }
 
 #[test]
 fn a_stage_file_that_is_linked_or_does_not_parse_exits_1() {
-    const STAGE: &str = "definitions/stages/plan.md";
+    const STAGE: &str = "definitions/pipelines/agents/plan.md";
     let project = Project::new("read");
-    fs::rename(project.path(STAGE), project.path("definitions/plan.md")).expect("moved");
+    fs::rename(
+        project.path(STAGE),
+        project.path("definitions/pipelines/plan.md"),
+    )
+    .expect("moved");
     symlink("../plan.md", project.path(STAGE)).expect("linked");
-    let line = "stages/plan.md: not_plain_file: it is a symbolic link";
+    let line = "pipelines/agents/plan.md: not_plain_file: it is a symbolic link";
     assert_one_error(&project.check(), line);
 
     let project = Project::new("read");
-    let stages = project.path("definitions/stages");
-    fs::rename(&stages, project.path("definitions/real")).expect("moved");
-    symlink("real", &stages).expect("linked");
-    let line = "stages: not_plain_file: it is a symbolic link";
+    let agents = project.path("definitions/pipelines/agents");
+    fs::rename(&agents, project.path("definitions/pipelines/real")).expect("moved");
+    symlink("real", &agents).expect("linked");
+    let line = "pipelines/agents: not_plain_file: it is a symbolic link";
     assert_one_error(&project.check(), line);
 
     let project = Project::new("read");
     project.write(STAGE, "# Plan\n");
-    assert_one_error(&project.check(), "stages/plan.md: stage_invalid: ");
+    assert_one_error(
+        &project.check(),
+        "pipelines/agents/plan.md: stage_invalid: ",
+    );
     // Without `--settings` the stage files are not read.
     let definitions = project.path("definitions");
     let definitions = definitions.to_str().expect("a UTF-8 path");

@@ -39,10 +39,10 @@ pub const VERSION: u64 = 1;
 pub const RENDERER: &str = ".mintswarm/dogfood/render-agents.py";
 
 /// The stage sources.
-pub const STAGE_SOURCES: &str = ".mintswarm/stages/";
+pub const STAGE_SOURCES: &str = ".mintswarm/pipelines/agents/";
 
 /// The stage fragments.
-pub const STAGE_FRAGMENTS: &str = ".mintswarm/stages/fragments/";
+pub const STAGE_FRAGMENTS: &str = ".mintswarm/pipelines/fragments/";
 
 /// The rendered agents.
 pub const RENDERED_AGENTS: &str = ".claude/agents/";

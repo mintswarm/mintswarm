@@ -12,7 +12,7 @@
 !xtask/
 !api/proto/
 !api/schemas/glossary/v1/glossary.schema.yaml
-!.mintswarm/stages/landing.md
+!.mintswarm/pipelines/agents/landing.md
 **/build
 **/target
 **/node_modules

@@ -1,0 +1,10 @@
+{
+  "about": "the store for drafts",
+  "asked": { "label": "the questions of the plan", "url": "https://example.invalid/issues/1#issuecomment-41" },
+  "answers": [
+    { "question": "> Which store keeps the drafts, \"per user\" or shared?", "answer": "> Per user." },
+    { "question": "> Does the old store go?", "answer": "> Yes, but keep the reader:\n>\n> - one release longer\n> - without a setting" }
+  ],
+  "answered": { "by": "the maintainer", "url": "https://example.invalid/issues/1#issuecomment-42", "date": null },
+  "notes": ["This does not approve the plan itself."]
+}

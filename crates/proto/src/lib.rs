@@ -13,7 +13,8 @@
 //!
 //! `build.rs` compiles every `.proto` there into `OUT_DIR`; nothing generated
 //! is committed. The messages carry prost's binary encoding; their proto3 JSON
-//! mapping goes through [`json`]. The well-known types, such as
+//! mapping goes through [`json`], and their serde naming, the form stored rows
+//! and the frontmatter hold, through [`serde_naming`]. The well-known types, such as
 //! `google.protobuf.Timestamp`, are at [`prost_types`].
 
 /// The well-known types, such as `Timestamp` and `Duration`, that the
@@ -306,7 +307,7 @@ pub mod json {
     }
 
     /// The descriptor of the generated message `M`.
-    fn descriptor<M: Name>() -> Result<MessageDescriptor, String> {
+    pub(crate) fn descriptor<M: Name>() -> Result<MessageDescriptor, String> {
         let pool = pool()?;
         let name = M::full_name();
         pool.get_message_by_name(&name)
@@ -346,7 +347,7 @@ pub mod json {
     }
 
     /// Replaces the value of every `Secret` in `message`, itself included.
-    fn redact(message: &mut DynamicMessage) -> Result<(), prost::DecodeError> {
+    pub(crate) fn redact(message: &mut DynamicMessage) -> Result<(), prost::DecodeError> {
         if is_secret(message) {
             message.clear();
             return message.transcode_from(&Secret {
@@ -370,7 +371,7 @@ pub mod json {
     }
 
     /// Whether `message`, or any message inside it, is a `Secret`.
-    fn holds_secret(message: &DynamicMessage) -> bool {
+    pub(crate) fn holds_secret(message: &DynamicMessage) -> bool {
         is_secret(message) || message.fields().any(|(_, value)| value_holds_secret(value))
     }
 
@@ -476,6 +477,8 @@ fn element_path(
     None
 }
 
+pub mod frontmatter;
+
 pub mod link;
 
 pub use link::PlaneLink;
@@ -483,6 +486,8 @@ pub use link::PlaneLink;
 pub mod otlp;
 
 pub mod schema;
+
+pub mod serde_naming;
 
 /// The protocol's conformance scenarios; the fake plane, an in-memory
 /// `RunnerService` on loopback that runner-side code is tested against; the
@@ -521,4 +526,25 @@ pub mod test_fixtures {
     /// frontmatter tests' answers that flip against it, resolve `$defs/Entry` and `$defs/Line`.
     pub const GLOSSARY_SCHEMA: &str =
         include_str!("../../../api/schemas/glossary/v1/glossary.schema.yaml");
+
+    use mintswarm_domain::artefact::ArtefactKind;
+    use mintswarm_domain::test_fixtures::{RulesData, fixture_rules};
+    use serde_json::Value;
+
+    use crate::frontmatter::{Frontmatter, FrontmatterError};
+
+    /// Reads `value` as a `kind` frontmatter whose data keys are the fixture message `message`
+    /// with its rules, as [`Frontmatter::from_value`] reads a kind's own data message; an unknown
+    /// `message` reads with no rules.
+    ///
+    /// # Errors
+    ///
+    /// What [`Frontmatter::from_value`] refuses.
+    pub fn read_with_fixture_rules(
+        kind: ArtefactKind,
+        value: Value,
+        message: &str,
+    ) -> Result<Frontmatter<RulesData>, FrontmatterError> {
+        crate::frontmatter::read_with_rules(kind, value, fixture_rules(message))
+    }
 }

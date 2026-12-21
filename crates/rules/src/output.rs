@@ -4,15 +4,16 @@
 //! [`capture`] applies the rules of "Returning the output" in `.mintswarm/stages.md` without any
 //! I/O. It finds the one document block, refuses an `msw-result` block, a wrapper fence, an
 //! unclosed code fence and a data fence, reads the frontmatter with [`crate::frontmatter::read`]
-//! and runs the question checks and the status rule of [`StageOutcome::check`] on its header. It
+//! and runs the question checks and the status rule of [`check::stage_questions`] on its header. It
 //! gives either the document in the [`canonical`] form, frontmatter included, with the result
 //! record built from the header, or a [`Fault`] naming the rule broken, quoted from `stages.md`.
 //! [`capture_transcript`] first selects the reply from a Claude Code transcript.
 //!
 //! Lines are split at LF only, and a trailing CR is ignored when matching. The saved document is in
-//! the [`canonical`] form, which drops every CR that ends a line. The record holds the stage round
-//! and the output path the caller gives, and the document's kind and the sha256 of its canonical
-//! bytes. Rule texts are quoted verbatim from `.mintswarm/stages.md`.
+//! the [`canonical`] form, which drops every CR that ends a line. The record is the header as a
+//! [`StageResult`] in serde naming, with the stage round and the output path the caller gives,
+//! and the document's kind and the sha256 of its canonical bytes; [`read_record`] reads it back.
+//! Rule texts are quoted verbatim from `.mintswarm/stages.md`.
 //!
 //! A code fence is a line of three or more backticks after any leading spaces, with an info string
 //! that holds no backtick; it closes at the next line of at least as many backticks and nothing
@@ -33,7 +34,11 @@ mod pyjson;
 mod transcript;
 
 use mintswarm_domain::ArtefactKind;
-use mintswarm_domain::work::{OutcomeStatus, StageOutcome, StageOutput, check_questions};
+use mintswarm_domain::records::Json;
+use mintswarm_proto::check;
+use mintswarm_proto::frontmatter::artefact_kind;
+use mintswarm_proto::runner::v1::{StageOutput, StageResult, StageStatus};
+use mintswarm_proto::serde_naming::{self, Read};
 
 use crate::binding::digest;
 use crate::frontmatter::{self, ReadError};
@@ -183,15 +188,17 @@ impl std::fmt::Display for Fault {
 impl std::error::Error for Fault {}
 
 /// A reply that follows the rules: what a saver saves for it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Capture {
     /// The document: the lines strictly between the fences, frontmatter included, in the
     /// [`canonical`] form.
     pub document: String,
     /// The frontmatter header, with the stage round and the document's kind, path and sha256.
-    pub outcome: StageOutcome,
-    /// The result record: the outcome as `json.dumps(indent=2, ensure_ascii=False)` writes it,
-    /// with a final newline.
+    pub outcome: StageResult,
+    /// The result record: the outcome in serde naming, every key present, as
+    /// `json.dumps(indent=2, ensure_ascii=False)` writes it, with a final newline. Its keys
+    /// follow the declaration order of each message's fields, except `round`, which follows
+    /// `artefact`.
     pub record: String,
     /// The document's length in characters (code points).
     pub characters: usize,
@@ -428,32 +435,68 @@ fn extract(text: &str, round: u32, path: &str) -> Result<Capture, Fault> {
     check_fences(&lines, first, last, fence)?;
     let document = canonical(&lines[first..last].join("\n"));
     let read = frontmatter::read(&document).map_err(|e| frontmatter_fault(&e, first + 1))?;
-    let header = read.frontmatter.header().clone();
-    if let Err(found) = check_questions(header.status, &header.questions) {
+    let header = read.frontmatter.header();
+    let found = check::stage_questions(header.status(), &header.questions);
+    if !found.is_empty() {
         let listed: Vec<String> = found.iter().map(ToString::to_string).collect();
         return Err(Fault::violations(&listed, QUESTIONS, CONTENT_RULE));
     }
-    let outcome = StageOutcome {
-        status: header.status,
-        artefact: header.artefact,
+    let outcome = StageResult {
         round,
         outputs: vec![StageOutput {
             kind: header.artefact,
             path: path.to_owned(),
             sha256: digest(document.as_bytes()),
         }],
-        questions: header.questions,
-        reason: header.reason,
-        commit: header.commit,
-        pr_title: header.pr_title,
+        ..header.clone()
     };
-    let tree = json::to_json(&outcome).expect("a StageOutcome serialises to strict JSON");
     Ok(Capture {
         characters: document.chars().count(),
         document,
-        record: json::to_file_text(&tree, Style::DISK),
+        record: record(&outcome),
         outcome,
     })
+}
+
+/// The result record of `outcome`: its serde naming in declaration order, with `round` moved
+/// after `artefact`, as `json.dumps(indent=2, ensure_ascii=False)` writes it, with a final
+/// newline.
+fn record(outcome: &StageResult) -> String {
+    let text = serde_naming::to_text(outcome).expect("a read header writes in serde naming");
+    let mut tree = json::read(&text).expect("serde naming writes strict JSON");
+    if let Json::Object(entries) = &mut tree
+        && let Some(at) = entries.iter().position(|(key, _)| key == "round")
+    {
+        let round = entries.remove(at);
+        let after = entries
+            .iter()
+            .position(|(key, _)| key == "artefact")
+            .map_or(0, |at| at + 1);
+        entries.insert(after, round);
+    }
+    json::to_file_text(&tree, Style::DISK)
+}
+
+/// Reads a stored result record, `<name>.result.json`, as the [`StageResult`] it holds. A key
+/// that names no field is ignored, so a record written by an older or a newer saver still reads.
+///
+/// # Errors
+///
+/// The text is not JSON, [`serde_naming::from_value`] refuses it, such as for an unknown status
+/// or a value of the wrong type, or its `status` or `artefact` is absent or `null`, so the record
+/// says nothing of the stage.
+pub fn read_record(text: &str) -> Result<StageResult, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| format!("not JSON: {error}"))?;
+    let record: StageResult =
+        serde_naming::from_value(&value, Read::Lenient).map_err(|error| error.to_string())?;
+    if record.status == 0 {
+        return Err("status: absent or null".to_owned());
+    }
+    if record.artefact == 0 {
+        return Err("artefact: absent or null".to_owned());
+    }
+    Ok(record)
 }
 
 /// Captures the document of `reply` at stage round `round`, to be saved at `path`.
@@ -471,14 +514,15 @@ pub fn capture(reply: &str, round: u32, path: &str) -> Result<Capture, Fault> {
 ///
 /// `questions` empty under `needs_input` is not checked here: [`capture`] has already rejected it
 /// under the `needs_input` status rule, listed under [`QUESTIONS`] and quoting [`CONTENT_RULE`],
-/// with the message `needs_input needs a must_decide or recommended question` that the domain's
-/// `StageOutcome::check` gives.
-pub fn check_expected(outcome: &StageOutcome, artefact: ArtefactKind) -> Result<(), Fault> {
+/// with the message `needs_input needs a must_decide or recommended question` that
+/// [`check::stage_questions`] gives.
+pub fn check_expected(outcome: &StageResult, artefact: ArtefactKind) -> Result<(), Fault> {
     let mut found = Vec::new();
-    if outcome.artefact != artefact {
+    let kind = artefact_kind(outcome.artefact);
+    if kind != Some(artefact) {
         found.push(format!(
             "artefact: {:?} is not the stage's artefact {:?}",
-            outcome.artefact.as_str(),
+            kind.map_or("unspecified", ArtefactKind::as_str),
             artefact.as_str()
         ));
     }
@@ -490,7 +534,7 @@ pub fn check_expected(outcome: &StageOutcome, artefact: ArtefactKind) -> Result<
             paths.join(", ")
         ));
     }
-    if outcome.status == OutcomeStatus::Failed && outcome.reason.trim().is_empty() {
+    if outcome.status() == StageStatus::Failed && outcome.reason.trim().is_empty() {
         found.push("reason: a failed outcome needs a reason, in one sentence".into());
     }
     if found.is_empty() {
