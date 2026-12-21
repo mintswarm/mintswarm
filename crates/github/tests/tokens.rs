@@ -11,12 +11,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
-use mintswarm_domain::ids::{InstallationId, RevId};
-use mintswarm_domain::plane::CredentialBinding;
+use mintswarm_domain::ids::InstallationId;
 use mintswarm_github::{
     AppConfig, Clock, Permissions, RetryPolicy, TokenClient, TokenError,
     plane_installation_permissions,
 };
+use mintswarm_proto::runner::v1::credential_request::Binding;
+use mintswarm_proto::runner::v1::{FetchBinding, OpenPullRequestBinding, PushBinding};
 use serde::Deserialize;
 use support::{Capture, Fakes, Home, Responder};
 
@@ -839,27 +840,27 @@ async fn a_non_positive_installation_id_is_refused_before_any_request() {
 
 #[tokio::test]
 async fn each_binding_maps_to_exactly_its_permission_and_never_workflows() {
-    let rev = |c: char| RevId(c.to_string().repeat(40));
+    let rev = |c: char| c.to_string().repeat(40);
     let cases = [
         (
-            CredentialBinding::Fetch,
+            Binding::Fetch(FetchBinding {}),
             serde_json::json!({"contents": "read"}),
         ),
         (
-            CredentialBinding::Push {
+            Binding::Push(PushBinding {
                 branch: String::from("mintswarm/1389-token-mint"),
                 commit: rev('a'),
                 expected_remote_head: None,
                 changes_bundle_sha256: "0".repeat(64),
-            },
+            }),
             serde_json::json!({"contents": "write"}),
         ),
         (
-            CredentialBinding::OpenPullRequest {
+            Binding::OpenPullRequest(OpenPullRequestBinding {
                 head_branch: String::from("mintswarm/1389-token-mint"),
                 base_branch: String::from("master"),
                 head_commit: rev('b'),
-            },
+            }),
             serde_json::json!({"pull_requests": "write"}),
         ),
     ];
