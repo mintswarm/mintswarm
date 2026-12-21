@@ -22,7 +22,7 @@
 //! [`list_disk`] lists a path on disk with every entry's kind, links and nested repositories
 //! included.
 //!
-//! [`parse_stage_definition`] parses a stage definition, `stages/<stage>.md`, into its
+//! [`parse_stage_definition`] parses a stage definition, `pipelines/agents/<stage>.md`, into its
 //! [`StageFrontmatter`] and its body, and [`stage_capabilities`] gives the agent capabilities
 //! each stage declares.
 //!
@@ -69,9 +69,9 @@ pub use documents::{
 pub use github::{DEFAULT_GIT_HOST, DEFAULT_GITHUB_API, DEFAULT_GITHUB_WEB, GithubSettings};
 pub use homes::{
     CONFIG_FILE, DEFINITIONS_DIR, DocumentKind, GLOSSARY_FILE, HOMES, Home, HomeError,
-    LocationKind, Lookup, RECORD_HOMES, SETUP_FILE, SINGLE_FILES, STAGE_FILES, STAGES_FILE, Scope,
-    SplitActions, SplitDocuments, TENETS_FILE, TREE_HOMES, TreeHome, UnmappedApp, check_homes,
-    has_home_under, home_of, leaf_paths, normalise, split,
+    LocationKind, Lookup, RECORD_HOMES, SETUP_FILE, SINGLE_FILES, STAGE_DIR, STAGE_FILES,
+    STAGES_FILE, Scope, SplitActions, SplitDocuments, TENETS_FILE, TREE_HOMES, TreeHome,
+    UnmappedApp, check_homes, has_home_under, home_of, leaf_paths, normalise, split,
 };
 pub use mapping::TrackerMapping;
 pub use permission_sources::{
@@ -109,8 +109,8 @@ pub use schema::{
 pub use setup::load_project_setup;
 pub use shlex::{SplitError, shlex_split};
 pub use stage_definition::{
-    StageDefinitionError, StageFileError, StageFrontmatter, Tier, parse_stage_definition,
-    stage_capabilities, valid_fragment_name,
+    StageDefinitionError, StageFileError, StageFrontmatter, Tier, opens_with_frontmatter,
+    parse_stage_definition, stage_capabilities, valid_fragment_name,
 };
 pub use state::{
     AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, DONE, ESCALATED, IMPLEMENTING, IN_REVIEW, NONE,

@@ -225,7 +225,7 @@ impl<H: PinHost> LocationReader for HostedLocations<'_, H> {
 pub struct ConfigRow {
     /// The kind of location it was read from.
     pub location: LocationKind,
-    /// The document's name under its location, such as `settings.yaml`, `stages/plan.md` or
+    /// The document's name under its location, such as `settings.yaml`, `pipelines/agents/plan.md` or
     /// `pipelines/p.yaml`.
     pub document: String,
     /// The path read, from the repository's root: the document's own, or `config.yaml`'s when

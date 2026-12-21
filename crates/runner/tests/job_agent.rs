@@ -150,7 +150,7 @@ impl Fixture {
     /// A fixture whose service answers every call with `failure`, when given.
     fn with(failure: Option<Status>) -> Fixture {
         let main = TempDir::new().expect("the fixture is set up");
-        write(main.path(), ".mintswarm/stages/plan.md", PLAN);
+        write(main.path(), ".mintswarm/pipelines/agents/plan.md", PLAN);
         write(main.path(), ".claude/agents/msw-plan.md", "committed\n");
         // macOS temporary directories are long, and a socket path holds at most 103 bytes.
         let runner = tempfile::Builder::new()
@@ -255,7 +255,7 @@ fn binding_writes_the_per_job_agent_after_one_bind_stage() {
     let bundle = fixture.main.path().join("build/mcp/job-mcp/index.mjs");
     let expected = format!(
         "---\n\
-         # Generated from .mintswarm/stages/plan.md by mintswarm-runner tool job-agent; do not \
+         # Generated from .mintswarm/pipelines/agents/plan.md by mintswarm-runner tool job-agent; do not \
          edit.\n\
          name: msw-job-j--plan\n\
          description: \"The plan stage.\"\n\
@@ -359,7 +359,7 @@ fn in_any_directory_it_binds_and_writes() {
     ];
     for (name, shape) in cases {
         let dir = TempDir::new().unwrap();
-        write(dir.path(), ".mintswarm/stages/plan.md", PLAN);
+        write(dir.path(), ".mintswarm/pipelines/agents/plan.md", PLAN);
         shape(dir.path());
         let output = fixture.run_in(dir.path(), &["--job", "j", "--stage", "plan"]);
         assert_eq!(output.status.code(), Some(0), "{name}: {}", stderr(&output));

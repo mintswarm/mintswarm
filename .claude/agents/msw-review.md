@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/review.md and .mintswarm/stages/fragments/memories.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/pipelines/agents/review.md and .mintswarm/pipelines/fragments/memories.md and .mintswarm/pipelines/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-review
 description: "mintswarm review stage. Independently reviews one implementation issue's change from the issue, its acceptance criteria and the diff — never the implementer's reasoning — and returns structured findings. Read-only."
 tools: Read, Grep, Glob, Bash

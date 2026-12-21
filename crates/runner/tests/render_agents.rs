@@ -28,8 +28,8 @@ const PLAN: &str = "---\n\
 
 /// The agent `PLAN` renders to.
 const PLAN_AGENT: &str = "---\n\
-                          # Generated from .mintswarm/stages/plan.md and \
-                          .mintswarm/stages/fragments/shared.md by \
+                          # Generated from .mintswarm/pipelines/agents/plan.md and \
+                          .mintswarm/pipelines/fragments/shared.md by \
                           .mintswarm/dogfood/render-agents.py; do not edit.\n\
                           name: msw-plan\n\
                           description: \"The \\\"plan\\\" stage.\"\n\
@@ -53,7 +53,7 @@ const REVIEW: &str = "---\n\
 
 /// The agent `REVIEW` renders to.
 const REVIEW_AGENT: &str = "---\n\
-                            # Generated from .mintswarm/stages/review.md by \
+                            # Generated from .mintswarm/pipelines/agents/review.md by \
                             .mintswarm/dogfood/render-agents.py; do not edit.\n\
                             name: msw-review\n\
                             description: \"The review stage.\"\n\
@@ -65,7 +65,7 @@ const REVIEW_AGENT: &str = "---\n\
 const PLAN_PATH: &str = ".claude/agents/msw-plan.md";
 const REVIEW_PATH: &str = ".claude/agents/msw-review.md";
 
-/// A tree with two stages, a fragment and a stage README.
+/// A tree with two stages, a fragment, a stage README and a frontmatter-less pack agent fragment.
 struct Tree {
     dir: TempDir,
 }
@@ -75,10 +75,17 @@ impl Tree {
         let tree = Tree {
             dir: TempDir::new().expect("a temporary directory"),
         };
-        tree.write(".mintswarm/stages/plan.md", PLAN);
-        tree.write(".mintswarm/stages/review.md", REVIEW);
-        tree.write(".mintswarm/stages/README.md", "# Not a stage\n");
-        tree.write(".mintswarm/stages/fragments/shared.md", "Shared text.\n\n");
+        tree.write(".mintswarm/pipelines/agents/plan.md", PLAN);
+        tree.write(".mintswarm/pipelines/agents/review.md", REVIEW);
+        tree.write(".mintswarm/pipelines/agents/README.md", "# Not a stage\n");
+        tree.write(
+            ".mintswarm/pipelines/agents/triage.md",
+            "Not a stage either.\n",
+        );
+        tree.write(
+            ".mintswarm/pipelines/fragments/shared.md",
+            "Shared text.\n\n",
+        );
         tree
     }
 
@@ -158,6 +165,7 @@ fn writes_every_agent_and_removes_orphans() {
     assert!(!tree.exists(".claude/agents/msw-gone.md"));
     assert_eq!(tree.read(".claude/agents/other.md"), "not ours\n");
     assert!(!tree.exists(".claude/agents/msw-README.md"));
+    assert!(!tree.exists(".claude/agents/msw-triage.md"));
 }
 
 #[test]
@@ -180,7 +188,9 @@ fn rendered_agents_pass_check_sync() {
             "--stages",
             "conventions.md",
             "--stage-dir",
-            ".mintswarm/stages",
+            ".mintswarm/pipelines/agents",
+            "--fragment-dir",
+            ".mintswarm/pipelines/fragments",
             "--agents",
             ".claude/agents",
             "--runner-sources",
@@ -283,55 +293,56 @@ fn source_errors_exit_2_with_one_stderr_line() {
         (
             "no stage",
             |tree| {
-                fs::remove_file(tree.path(".mintswarm/stages/plan.md")).expect("removed");
-                fs::remove_file(tree.path(".mintswarm/stages/review.md")).expect("removed");
-                fs::remove_dir_all(tree.path(".mintswarm/stages/fragments")).expect("removed");
+                fs::remove_file(tree.path(".mintswarm/pipelines/agents/plan.md")).expect("removed");
+                fs::remove_file(tree.path(".mintswarm/pipelines/agents/review.md"))
+                    .expect("removed");
+                fs::remove_dir_all(tree.path(".mintswarm/pipelines/fragments")).expect("removed");
             },
-            "render-agents: no stage definitions in .mintswarm/stages",
+            "render-agents: no stage definitions in .mintswarm/pipelines/agents",
         ),
         (
             "bad frontmatter",
-            |tree| tree.write(".mintswarm/stages/review.md", "# Review\n"),
-            "render-agents: .mintswarm/stages/review.md: ",
+            |tree| tree.write(".mintswarm/pipelines/agents/review.md", "---\n# Review\n"),
+            "render-agents: .mintswarm/pipelines/agents/review.md: ",
         ),
         (
             "unknown capability",
             |tree| {
                 tree.write(
-                    ".mintswarm/stages/review.md",
+                    ".mintswarm/pipelines/agents/review.md",
                     &REVIEW.replace("[read, edit]", "[fly]"),
                 )
             },
-            "render-agents: .mintswarm/stages/review.md: unknown capabilities: fly\n",
+            "render-agents: .mintswarm/pipelines/agents/review.md: unknown capabilities: fly\n",
         ),
         (
             "missing fragment",
             |tree| {
-                fs::remove_file(tree.path(".mintswarm/stages/fragments/shared.md"))
+                fs::remove_file(tree.path(".mintswarm/pipelines/fragments/shared.md"))
                     .expect("removed")
             },
-            "render-agents: .mintswarm/stages/plan.md: fragment `shared` cannot be read",
+            "render-agents: .mintswarm/pipelines/agents/plan.md: fragment `shared` cannot be read",
         ),
         (
             "unused fragment",
-            |tree| tree.write(".mintswarm/stages/fragments/unused.md", "Unused.\n"),
-            "render-agents: .mintswarm/stages/fragments/unused.md: fragment `unused` is \
+            |tree| tree.write(".mintswarm/pipelines/fragments/unused.md", "Unused.\n"),
+            "render-agents: .mintswarm/pipelines/fragments/unused.md: fragment `unused` is \
              included by no stage",
         ),
         (
             "fragment with frontmatter",
             |tree| {
                 tree.write(
-                    ".mintswarm/stages/fragments/shared.md",
+                    ".mintswarm/pipelines/fragments/shared.md",
                     "---\nkey: v\n---\n",
                 )
             },
-            "render-agents: .mintswarm/stages/plan.md: ",
+            "render-agents: .mintswarm/pipelines/agents/plan.md: ",
         ),
         (
             "non-UTF-8 fragment",
-            |tree| tree.write_bytes(".mintswarm/stages/fragments/shared.md", b"\xff\xfe\n"),
-            "render-agents: .mintswarm/stages/plan.md: ",
+            |tree| tree.write_bytes(".mintswarm/pipelines/fragments/shared.md", b"\xff\xfe\n"),
+            "render-agents: .mintswarm/pipelines/agents/plan.md: ",
         ),
     ];
     for (name, break_tree, prefix) in cases {
@@ -368,11 +379,14 @@ fn a_stage_named_job_is_refused() {
     for args in [&[][..], &["--check"]] {
         let tree = Tree::new();
         tree.write(
-            ".mintswarm/stages/job-x.md",
+            ".mintswarm/pipelines/agents/job-x.md",
             &REVIEW.replace("review", "job-x"),
         );
         let output = tree.run(args);
-        assert_unusable(&output, "render-agents: .mintswarm/stages/job-x.md: ");
+        assert_unusable(
+            &output,
+            "render-agents: .mintswarm/pipelines/agents/job-x.md: ",
+        );
         assert!(!tree.exists(".claude"), "nothing is written");
     }
 }

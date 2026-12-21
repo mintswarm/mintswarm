@@ -627,8 +627,8 @@ enum Tool {
                           mintswarm-runner tool check pipelines --definitions DIR --packs DIR... \
                           --config FILE [--settings DIR]; \
                           mintswarm-runner tool check sync --stages FILE --stage-dir DIR \
-                          --agents DIR --runner-sources DIR --cargo-toml FILE --toolchain FILE \
-                          --dockerignore FILE"
+                          --fragment-dir DIR --agents DIR --runner-sources DIR --cargo-toml FILE \
+                          --toolchain FILE --dockerignore FILE"
     )]
     Check {
         /// The check's name and its arguments, checked by the tool itself

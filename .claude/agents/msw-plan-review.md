@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/plan-review.md and .mintswarm/stages/fragments/glossary.md and .mintswarm/stages/fragments/glossary-review.md and .mintswarm/stages/fragments/tracker-review.md and .mintswarm/stages/fragments/memories.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/pipelines/agents/plan-review.md and .mintswarm/pipelines/fragments/glossary.md and .mintswarm/pipelines/fragments/glossary-review.md and .mintswarm/pipelines/fragments/tracker-review.md and .mintswarm/pipelines/fragments/memories.md and .mintswarm/pipelines/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-plan-review
 description: "mintswarm plan-review stage. Independently reviews one implementation plan before it goes to a person, from the issue, the analysis, the plan and the repository at the base — never the planner's reasoning — and returns structured findings. Read-only."
 tools: Read, Grep, Glob
@@ -29,7 +29,7 @@ You do not get the author's reasoning, the floor's verdict or the assessment, on
 
 These rules hold for every review of a plan, a design or a decomposition.
 
-1. From `.mintswarm/stages/review.md` take only three things: "Severity", item 5 of "What to check", and the bullets on `findings` under "Output". Its inputs, its other checks and its verdict are for code and do not apply. Read `pipeline.clear` from `.mintswarm/config.yaml` in the worktree. The author's answers that item 5 judges are in the revised artefact.
+1. From `.mintswarm/pipelines/agents/review.md` take only three things: "Severity", item 5 of "What to check", and the bullets on `findings` under "Output". Its inputs, its other checks and its verdict are for code and do not apply. Read `pipeline.clear` from `.mintswarm/config.yaml` in the worktree. The author's answers that item 5 judges are in the revised artefact.
 2. Judge a criterion that an ancestor decision rereads as the nearest decision rereads it (the issue's own decisions first, then the parent's, then further ancestors, the latest winning within one issue), citing that decision's issue and URL.
 3. A review raises no question: `questions` is always `[]`, and the status is never `needs_input`. Most findings need no decision, and their `suggested_fix` simply states the fix. Where resolving a finding needs a decision, take it from the answers already given or the principle of an earlier answer, and name the one you applied in `suggested_fix`. "Route and verdict" says what to do when neither covers it.
 4. "Glossary changes" is written for the stage that wrote the artefact. You judge by it: you write no `glossary` key and coin no term.

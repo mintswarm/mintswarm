@@ -5,10 +5,11 @@ The harness-neutral source of every mintswarm stage agent: capabilities, model t
 ## What is here
 
 - `<stage>.md` is the definition of one stage, the source of truth for its agent: `analyse`, `design`, `design-review`, `decompose`, `decomposition-review`, `plan`, `plan-review`, `assess`, `assess-decomposition`, `implement`, `gates`, `merge-triage`, `review` and `landing`.
-- `fragments/<name>.md` is a fragment: a section several stages share, written once and spliced into each stage that includes it.
-- `fragments/outputs.md` states the reply contract; every stage includes it.
-- `fragments/memories.md` says when a stage agent with the job tools saves and recalls memories; the stages that read the code include it: `analyse`, `design`, `design-review`, `decompose`, `decomposition-review`, `plan`, `plan-review`, `implement` and `review`.
-- `.mintswarm/stages.md`, next to this directory, is different: it holds the rules every stage follows, and the definitions refer to it.
+- `.mintswarm/pipelines/fragments/<name>.md` is a fragment: a section several stages share, written once and spliced into each stage that includes it.
+- `.mintswarm/pipelines/fragments/outputs.md` states the reply contract; every stage includes it.
+- `.mintswarm/pipelines/fragments/memories.md` says when a stage agent with the job tools saves and recalls memories; the stages that read the code include it: `analyse`, `design`, `design-review`, `decompose`, `decomposition-review`, `plan`, `plan-review`, `implement` and `review`.
+- A `.md` here with no frontmatter, such as `triage.md`, is a pack agent fragment, not a stage; the renderers skip it.
+- `.mintswarm/stages.md` is different: it holds the rules every stage follows, and the definitions refer to it.
 - `.claude/agents/msw-<stage>.md` is generated from these files by `mintswarm-runner tool render-agents --worktree .`; its header still names `.mintswarm/dogfood/render-agents.py` as the generator. Never edit it by hand.
 - `.claude/agents/msw-job-<job id>--<step>.md` is a git-ignored per-job agent, which `mintswarm-runner tool job-agent` writes under its `--worktree` directory for one job and step; `render-agents` and its check leave it alone, so a stage name may not start with `job-`.
 
@@ -41,12 +42,12 @@ Every definition includes the `outputs` fragment, which states the reply contrac
 
 ## Fragments
 
-A fragment is `fragments/<name>.md`: plain Markdown with no frontmatter, its name lower-case letters, digits and `-`. A stage takes the fragments its `includes` lists, and the renderer inlines each, so the rendered agent is self-contained:
+A fragment is `.mintswarm/pipelines/fragments/<name>.md`: plain Markdown with no frontmatter, its name lower-case letters, digits and `-`. A stage takes the fragments its `includes` lists, and the renderer inlines each, so the rendered agent is self-contained:
 
 - at the marker line `<!-- fragment: <name> -->` in the body, which the fragment replaces, when the body has one;
 - otherwise after the end of the body, in `includes` order, each after a blank line.
 
-The fragment's trailing line ends are dropped and one newline ends it. Write the fragment's headings for the place it lands, usually a `##` section. These are source errors: an `includes` entry with no `fragments/<name>.md`, a fragment included twice, a marker for a fragment that `includes` does not list or a second marker for the same fragment, a fragment with frontmatter or not in UTF-8, and a fragment file that no stage includes. The runner applies the same rules and splices the same bytes: `crates/config/src/stage_definition.rs` checks `includes`, and `crates/runner/src/harness/render.rs` splices.
+The fragment's trailing line ends are dropped and one newline ends it. Write the fragment's headings for the place it lands, usually a `##` section. These are source errors: an `includes` entry with no `.mintswarm/pipelines/fragments/<name>.md`, a fragment included twice, a marker for a fragment that `includes` does not list or a second marker for the same fragment, a fragment with frontmatter or not in UTF-8, and a fragment file that no stage includes. The runner applies the same rules and splices the same bytes: `crates/config/src/stage_definition.rs` checks `includes`, and `crates/runner/src/harness/render.rs` splices.
 
 ## Capabilities
 
@@ -81,7 +82,7 @@ In `.mintswarm/config.yaml`, `pipeline.<stage>.agent` over `pipeline.agent`, key
 
 ## Changing a stage
 
-1. Edit `.mintswarm/stages/<stage>.md`, or the fragment in `.mintswarm/stages/fragments/`.
+1. Edit `.mintswarm/pipelines/agents/<stage>.md`, or the fragment in `.mintswarm/pipelines/fragments/`.
 2. Run `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh render-agents --worktree .` from the worktree root.
 3. Commit both the source and the regenerated `.claude/agents/msw-<stage>.md`, every stage that includes the fragment.
 

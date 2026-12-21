@@ -124,7 +124,7 @@ components:                          # system and domain: the profile tenets' ap
     system: { lang: ["typescript"], framework: ["react"] }
   agents:
     description: "stage agent definitions, stage conventions, local tenets, the glossary, prompt templates and the dogfooding glue"
-    paths: [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/stages/**", ".mintswarm/tenets.yaml", ".mintswarm/tenets/**", ".mintswarm/glossary.yaml", ".mintswarm/glossary/**", ".mintswarm/dogfood/**", "defaults/prompts/**", "defaults/packs/**", ".claude/skills/**", ".claude/settings.json"]
+    paths: [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/pipelines/agents/**", ".mintswarm/pipelines/fragments/**", ".mintswarm/tenets.yaml", ".mintswarm/tenets/**", ".mintswarm/glossary.yaml", ".mintswarm/glossary/**", ".mintswarm/dogfood/**", "defaults/prompts/**", "defaults/packs/**", ".claude/skills/**", ".claude/settings.json"]
   distribution:
     description: "container image, compose files, service units and installers"
     paths: ["docker/**", "packaging/**", "compose.yaml", ".dockerignore"]
@@ -153,7 +153,7 @@ shared:                              # any component may touch these
 
 pipeline:
   # Shared keys, owned by no stage and never the name of a stage.
-  # Chooses the model at run time; the tier in .mintswarm/stages/<stage>.md is the stage default that .claude/agents/ is rendered with.
+  # Chooses the model at run time; the tier in .mintswarm/pipelines/agents/<stage>.md is the stage default that .claude/agents/ is rendered with.
   # Each stage block's agent falls back to it key by key.
   agent: { harness: claude, model: opus, effort: high }
   # clear is read from the base ref, never the worktree, by the review, implement (address rounds) and landing stages.
@@ -170,7 +170,7 @@ pipeline:
     - "**/fixtures/**"
     - "**/Cargo.lock"
     - "**/pnpm-lock.yaml"
-    - ".claude/agents/msw-*.md"      # rendered from .mintswarm/stages/
+    - ".claude/agents/msw-*.md"      # rendered from .mintswarm/pipelines/agents/
 
   # Stage blocks, keyed by the stage's name; a null block reads as empty. A block is optional unless
   # it holds a required key: plan.approval, and the review cap, max_rounds, of plan-review,
@@ -197,7 +197,7 @@ pipeline:
       mintswarm-proto: ["api/proto/**"]
       mintswarm-domain: ["api/proto/**"]
       mintswarm-runner: ["defaults/activity/rules.yaml", "defaults/dependencies/popular-names.json", "defaults/packs/**", "packaging/systemd/mintswarm-runner.service", "packaging/launchd/mintswarm-runner.plist"]
-      mintswarm-rules: [".mintswarm/stages/landing.md"]
+      mintswarm-rules: [".mintswarm/pipelines/agents/landing.md"]
     # Each gate's paths: the globs whose change selects it, covering what its command reads that
     # Cargo cannot see; whitespace declares neither paths nor crates and runs on every change, and
     # glossary-check's include the repository paths the glossary's refs name. The Rust gates are
@@ -213,7 +213,7 @@ pipeline:
         command: "python3 -I .mintswarm/dogfood/project-setup.py diff-check"
       - name: agents-drift
         command: "python3 .mintswarm/dogfood/render-agents.py --check"
-        paths: [".mintswarm/dogfood/render-agents.py", ".mintswarm/stages/**", ".claude/agents/**"]
+        paths: [".mintswarm/dogfood/render-agents.py", ".mintswarm/pipelines/agents/**", ".mintswarm/pipelines/fragments/**", ".claude/agents/**"]
       - name: packs-check
         command: "cargo build --locked -p mintswarm-runner && python3 -I .mintswarm/dogfood/project-setup.py packs-check"
         crates: [mintswarm-runner]
@@ -229,11 +229,11 @@ pipeline:
         paths: ["**/*.sh", ".shellcheckrc", ".mintswarm/dogfood/**"]
       - name: save-output-selftest
         command: "python3 .mintswarm/dogfood/save-output-selftest.py"
-        paths: [".mintswarm/dogfood/save-output-selftest.py", ".mintswarm/dogfood/save-output.py", ".mintswarm/dogfood/errors.py", ".mintswarm/stages.md", ".mintswarm/stages/**", "crates/domain/tests/fixtures/result-blocks/**", "api/proto/mintswarm/runner/v1/artefact.proto"]
+        paths: [".mintswarm/dogfood/save-output-selftest.py", ".mintswarm/dogfood/save-output.py", ".mintswarm/dogfood/errors.py", ".mintswarm/stages.md", ".mintswarm/pipelines/agents/**", ".mintswarm/pipelines/fragments/**", "crates/domain/tests/fixtures/result-blocks/**", "api/proto/mintswarm/runner/v1/artefact.proto"]
       - name: save-output-selftest-rust
         command: "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/save-output-selftest.py"
         crates: [mintswarm-runner]
-        paths: [".mintswarm/dogfood/save-output-selftest.py", ".mintswarm/dogfood/save-output.py", ".mintswarm/dogfood/errors.py", ".mintswarm/stages.md", ".mintswarm/stages/**", "crates/domain/tests/fixtures/result-blocks/**", "api/proto/mintswarm/runner/v1/artefact.proto"]
+        paths: [".mintswarm/dogfood/save-output-selftest.py", ".mintswarm/dogfood/save-output.py", ".mintswarm/dogfood/errors.py", ".mintswarm/stages.md", ".mintswarm/pipelines/agents/**", ".mintswarm/pipelines/fragments/**", "crates/domain/tests/fixtures/result-blocks/**", "api/proto/mintswarm/runner/v1/artefact.proto"]
       - name: msw-vcs-selftest
         command: "python3 .mintswarm/dogfood/msw-vcs-selftest.py"
         paths: [".mintswarm/dogfood/msw-vcs-selftest.py", ".mintswarm/dogfood/msw-vcs", ".mintswarm/dogfood/landing/floor.py", ".mintswarm/dogfood/plan-approval/floor.py", ".mintswarm/dogfood/errors.py"]
@@ -259,7 +259,7 @@ pipeline:
         paths: [".mintswarm/dogfood/**"]
       - name: landing-judgement-selftest
         command: "python3 .mintswarm/dogfood/landing/judgement-selftest.py"
-        paths: [".mintswarm/dogfood/**", ".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md", ".mintswarm/stages/assess-decomposition.md"]
+        paths: [".mintswarm/dogfood/**", ".mintswarm/pipelines/agents/landing.md", ".mintswarm/pipelines/agents/assess.md", ".mintswarm/pipelines/agents/assess-decomposition.md"]
       - name: landing-decision-selftest
         command: "python3 .mintswarm/dogfood/landing/decision-selftest.py"
         paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml"]
@@ -272,7 +272,7 @@ pipeline:
         paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml", ".shellcheckrc", ".github/CODEOWNERS", "crates/config/tests/conformance/project-setup.json", "crates/config/tests/conformance/tracker-state.json"]
       - name: ancestor-decisions-selftest
         command: "python3 .mintswarm/dogfood/github/ancestor-decisions-selftest.py"
-        paths: [".mintswarm/dogfood/**", ".mintswarm/stages/**"]
+        paths: [".mintswarm/dogfood/**", ".mintswarm/pipelines/agents/**", ".mintswarm/pipelines/fragments/**"]
       - name: session-skills-selftest
         command: "python3 -I .claude/skills/msw-judged-land/selftest.py"
         paths: [".claude/skills/**", ".claude/settings.json", ".claude/agents/**", ".github/CODEOWNERS", ".mintswarm/dogfood/github/assign-approvers.py", ".mintswarm/dogfood/runner-at-base.sh", ".mintswarm/dogfood/github/ancestor-decisions.py", ".mintswarm/dogfood/github/msw-state.py", ".mintswarm/dogfood/github/bot-gh.sh", ".mintswarm/dogfood/project-setup.py", ".mintswarm/dogfood/project-setup.yaml", ".mintswarm/dogfood/packs/pack.py"]
@@ -282,7 +282,7 @@ pipeline:
         paths: [".claude/skills/**", ".claude/settings.json", ".claude/agents/**", ".github/CODEOWNERS", ".mintswarm/dogfood/github/assign-approvers.py", ".mintswarm/dogfood/runner-at-base.sh", ".mintswarm/dogfood/github/ancestor-decisions.py", ".mintswarm/dogfood/github/msw-state.py", ".mintswarm/dogfood/github/bot-gh.sh", ".mintswarm/dogfood/project-setup.py", ".mintswarm/dogfood/project-setup.yaml", ".mintswarm/dogfood/packs/pack.py"]
       - name: readiness-selftest
         command: "python3 .mintswarm/dogfood/readiness/selftest.py"
-        paths: [".mintswarm/dogfood/**", ".mintswarm/stages/**", ".claude/agents/**"]
+        paths: [".mintswarm/dogfood/**", ".mintswarm/pipelines/agents/**", ".mintswarm/pipelines/fragments/**", ".claude/agents/**"]
       - name: rust-format
         command: "cargo fmt --all --check"
         paths: ["**/*.rs", "rustfmt.toml"]
@@ -315,7 +315,7 @@ pipeline:
         paths: [".mintswarm/config.yaml", ".mintswarm/tenets.yaml", ".mintswarm/tenets/**"]
       - name: glossary-check
         command: "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check --glossary .mintswarm/glossary.yaml --glossary .mintswarm/glossary --root ."
-        paths: [".mintswarm/glossary.yaml", ".mintswarm/glossary/**", "crates/glossary/**", "crates/domain/**", "crates/config/**", "crates/*/Cargo.toml", "xtask/Cargo.toml", "api/proto/mintswarm/runner/v1/**", ".mintswarm/config.yaml", ".mintswarm/stages.md", ".mintswarm/stages/README.md", ".mintswarm/stages/assess.md", ".mintswarm/dogfood/README.md", ".mintswarm/dogfood/github/README.md", ".mintswarm/dogfood/landing/README.md", ".mintswarm/dogfood/plan-approval/README.md", "AGENTS.md", "LICENSE.md", "crates/core/src/state_sync/sweep.rs", "crates/rules/src/command.rs", "docs/architecture/job-queue.md", "docs/architecture/runner-protocol.md", "docs/architecture/tenets.md"]
+        paths: [".mintswarm/glossary.yaml", ".mintswarm/glossary/**", "crates/glossary/**", "crates/domain/**", "crates/config/**", "crates/*/Cargo.toml", "xtask/Cargo.toml", "api/proto/mintswarm/runner/v1/**", ".mintswarm/config.yaml", ".mintswarm/stages.md", ".mintswarm/pipelines/agents/README.md", ".mintswarm/pipelines/agents/assess.md", ".mintswarm/dogfood/README.md", ".mintswarm/dogfood/github/README.md", ".mintswarm/dogfood/landing/README.md", ".mintswarm/dogfood/plan-approval/README.md", "AGENTS.md", "LICENSE.md", "crates/core/src/state_sync/sweep.rs", "crates/rules/src/command.rs", "docs/architecture/job-queue.md", "docs/architecture/runner-protocol.md", "docs/architecture/tenets.md"]
       - name: proto-lint
         command: "bash .mintswarm/dogfood/web-install.sh && ./web/node_modules/.bin/buf lint api/proto"
         paths: ["api/**", "web/**", ".mintswarm/dogfood/web-install.sh"]
@@ -388,10 +388,10 @@ pipeline:
           'dockerignore includes api/proto'
           > build/sync-check.expected &&
           set -o pipefail &&
-          build/target/debug/mintswarm-runner tool check sync --stages .mintswarm/stages.md --stage-dir .mintswarm/stages --agents .claude/agents --runner-sources crates/runner --cargo-toml Cargo.toml --toolchain rust-toolchain.toml --dockerignore .dockerignore
+          build/target/debug/mintswarm-runner tool check sync --stages .mintswarm/stages.md --stage-dir .mintswarm/pipelines/agents --fragment-dir .mintswarm/pipelines/fragments --agents .claude/agents --runner-sources crates/runner --cargo-toml Cargo.toml --toolchain rust-toolchain.toml --dockerignore .dockerignore
           | diff -u build/sync-check.expected -
         crates: [mintswarm-runner]
-        paths: [".mintswarm/stages.md", ".mintswarm/stages/**", ".claude/agents/**", "crates/runner/**", ".dockerignore"]
+        paths: [".mintswarm/stages.md", ".mintswarm/pipelines/agents/**", ".mintswarm/pipelines/fragments/**", ".claude/agents/**", "crates/runner/**", ".dockerignore"]
       - name: plane-check
         command: "cargo build --locked -p mintswarm-server && build/target/debug/mintswarm-server check --config .mintswarm/config.yaml --keeper-manifest .mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md --stage-result-schema api/schemas/runner/v1/stage_result.schema.json --frontmatter-schemas api/schemas/runner/v1/frontmatter"
         crates: [mintswarm-server]
@@ -450,7 +450,8 @@ pipeline:
       - ".claude/settings.json"
       - ".mintswarm/config.yaml"
       - ".mintswarm/stages.md"
-      - ".mintswarm/stages/**"
+      - ".mintswarm/pipelines/agents/**"
+      - ".mintswarm/pipelines/fragments/**"
       - ".claude/agents/**"
       - ".mintswarm/dogfood/render-agents.py"
       - ".mintswarm/dogfood/landing/**"

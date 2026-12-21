@@ -5,12 +5,13 @@
 
 Each case builds a fixture tree in a temporary directory, outside the source
 tree: a copy of render-agents.py under .mintswarm/dogfood/, which renders the
-tree it sits in, stage definitions under .mintswarm/stages/ and fragments
-under .mintswarm/stages/fragments/. It runs the copy with -I, to write and
+tree it sits in, stage definitions under .mintswarm/pipelines/agents/ and fragments
+under .mintswarm/pipelines/fragments/. It runs the copy with -I, to write and
 with --check, and compares exit codes, the rendered bytes and the error text.
 The cases cover a fragment spliced at its marker, fragments appended in
 `includes` order, a mix of the two, a stage without fragments or with
-`includes: []`, byte-stable output, drift after a fragment changes, and each
+`includes: []`, byte-stable output, drift after a fragment changes, a .md in
+the stage directory without frontmatter, which renders no agent, and each
 source error: an included fragment with no file, a marker for a fragment not
 included, a fragment included twice, a second marker, a fragment file no stage
 includes, a fragment with frontmatter, one that is not UTF-8, `includes`
@@ -58,7 +59,7 @@ def stage(name: str, body: str, includes=None) -> str:
 
 def rendered(name: str, body: str, fragments=()) -> str:
     sources = " and ".join(
-        [f".mintswarm/stages/{name}.md"] + [f".mintswarm/stages/fragments/{p}.md" for p in fragments]
+        [f".mintswarm/pipelines/agents/{name}.md"] + [f".mintswarm/pipelines/fragments/{p}.md" for p in fragments]
     )
     return (
         "---\n"
@@ -79,13 +80,14 @@ class Fixture:
         dogfood.mkdir(parents=True)
         shutil.copyfile(RENDERER, dogfood / "render-agents.py")
         self.script = dogfood / "render-agents.py"
-        (root / ".mintswarm" / "stages" / "fragments").mkdir(parents=True)
+        (root / ".mintswarm" / "pipelines" / "agents").mkdir(parents=True)
+        (root / ".mintswarm" / "pipelines" / "fragments").mkdir(parents=True)
 
     def stage(self, name: str, text: str) -> None:
-        self.write(f".mintswarm/stages/{name}.md", text)
+        self.write(f".mintswarm/pipelines/agents/{name}.md", text)
 
     def fragment(self, name: str, text: str) -> None:
-        self.write(f".mintswarm/stages/fragments/{name}.md", text)
+        self.write(f".mintswarm/pipelines/fragments/{name}.md", text)
 
     def write(self, rel: str, text: str) -> None:
         with (self.root / rel).open("w", encoding="utf-8", newline="") as f:
@@ -174,57 +176,68 @@ def case_fragment_drift(f: Fixture) -> None:
 
 def case_missing_fragment(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n", "[absent]"))
-    f.refuses(".mintswarm/stages/probe.md", "`absent`", ".mintswarm/stages/fragments/absent.md does not exist")
+    f.refuses(
+        ".mintswarm/pipelines/agents/probe.md", "`absent`", ".mintswarm/pipelines/fragments/absent.md does not exist"
+    )
 
 
 def case_marker_not_included(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n<!-- fragment: stray -->\n", "[shared]"))
     f.fragment("shared", "Shared.\n")
     f.fragment("stray", "Stray.\n")
-    f.refuses(".mintswarm/stages/probe.md:9: marker for fragment `stray`, which is not in includes")
+    f.refuses(".mintswarm/pipelines/agents/probe.md:9: marker for fragment `stray`, which is not in includes")
 
 
 def case_included_twice(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n", "[shared, shared]"))
     f.fragment("shared", "Shared.\n")
-    f.refuses(".mintswarm/stages/probe.md", "fragment `shared` is included twice")
+    f.refuses(".mintswarm/pipelines/agents/probe.md", "fragment `shared` is included twice")
 
 
 def case_second_marker(f: Fixture) -> None:
     f.stage("probe", stage("probe", "<!-- fragment: shared -->\n<!-- fragment: shared -->\n", "[shared]"))
     f.fragment("shared", "Shared.\n")
-    f.refuses(".mintswarm/stages/probe.md:9: second marker for fragment `shared`")
+    f.refuses(".mintswarm/pipelines/agents/probe.md:9: second marker for fragment `shared`")
 
 
 def case_orphan_fragment(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n"))
     f.fragment("unused", "Unused.\n")
-    f.refuses(".mintswarm/stages/fragments/unused.md", "fragment `unused` is included by no stage")
+    f.refuses(".mintswarm/pipelines/fragments/unused.md", "fragment `unused` is included by no stage")
 
 
 def case_fragment_frontmatter(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n", "[shared]"))
     f.fragment("shared", "---\nname: shared\n---\nShared.\n")
-    f.refuses(".mintswarm/stages/fragments/shared.md", "a fragment must not have frontmatter")
+    f.refuses(".mintswarm/pipelines/fragments/shared.md", "a fragment must not have frontmatter")
 
 
 def case_fragment_not_utf8(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n", "[shared]"))
-    (f.root / ".mintswarm/stages/fragments/shared.md").write_bytes(b"\xff\n")
-    f.refuses(".mintswarm/stages/fragments/shared.md is not UTF-8")
+    (f.root / ".mintswarm/pipelines/fragments/shared.md").write_bytes(b"\xff\n")
+    f.refuses(".mintswarm/pipelines/fragments/shared.md is not UTF-8")
 
 
 def case_includes_not_list(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n", "shared"))
     f.fragment("shared", "Shared.\n")
-    f.refuses(".mintswarm/stages/probe.md", "includes must be a [ ] list")
+    f.refuses(".mintswarm/pipelines/agents/probe.md", "includes must be a [ ] list")
 
 
 def case_bad_name(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n", "[../escape]"))
     f.refuses(
-        ".mintswarm/stages/probe.md", "`../escape` is not a fragment name: ASCII lowercase letters, digits and `-`"
+        ".mintswarm/pipelines/agents/probe.md",
+        "`../escape` is not a fragment name: ASCII lowercase letters, digits and `-`",
     )
+
+
+def case_no_frontmatter(f: Fixture) -> None:
+    body = "# Probe\n\nBody.\n"
+    f.stage("probe", stage("probe", body))
+    f.stage("triage", "Pack agent instructions, not a stage.\n")
+    f.renders("probe", rendered("probe", body))
+    expect(f.agents() == ["msw-probe.md"], f"a .md without frontmatter rendered: {f.agents()}")
 
 
 CASES = [
@@ -243,6 +256,7 @@ CASES = [
     ("fragment-not-utf8", case_fragment_not_utf8),
     ("includes-not-list", case_includes_not_list),
     ("bad-name", case_bad_name),
+    ("no-frontmatter", case_no_frontmatter),
 ]
 
 

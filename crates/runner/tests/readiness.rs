@@ -157,9 +157,12 @@ impl Fixture {
         text("docs/architecture/x.md", "# Architecture\n");
         text("tests/run.sh", "true\n");
         text(".mintswarm/dogfood/render-agents.py", "# the renderer\n");
-        text(".mintswarm/stages/plan.md", PLAN_STAGE);
-        text(".mintswarm/stages/review.md", REVIEW_STAGE);
-        text(".mintswarm/stages/fragments/shared.md", "Shared text.\n\n");
+        text(".mintswarm/pipelines/agents/plan.md", PLAN_STAGE);
+        text(".mintswarm/pipelines/agents/review.md", REVIEW_STAGE);
+        text(
+            ".mintswarm/pipelines/fragments/shared.md",
+            "Shared text.\n\n",
+        );
         Fixture {
             files,
             config: Some(config()),
@@ -1341,7 +1344,7 @@ fn agents_drift_fails_with_the_differing_lines() {
 #[test]
 fn agents_drift_fails_on_a_source_error() {
     let repo = Fixture::new()
-        .after_render(".mintswarm/stages/fragments/orphan.md", Some("x\n"))
+        .after_render(".mintswarm/pipelines/fragments/orphan.md", Some("x\n"))
         .build();
     let (verdict, ran) = repo.verdict_with(&[], &[]);
     assert_eq!(ran.code, Some(1));
@@ -1359,15 +1362,15 @@ fn agents_drift_fails_on_a_source_error() {
 #[test]
 fn agents_drift_fails_on_a_symlink_or_directory_in_scope() {
     let verdict = Fixture::new()
-        .after_render(".mintswarm/stages/dir.md/inner.txt", Some("x\n"))
+        .after_render(".mintswarm/pipelines/agents/dir.md/inner.txt", Some("x\n"))
         .build()
         .verdict();
     assert_eq!(
         reasons(signal(&verdict, "agents-drift")),
-        vec![".mintswarm/stages/dir.md is a directory, so the renderer cannot read it"]
+        vec![".mintswarm/pipelines/agents/dir.md is a directory, so the renderer cannot read it"]
     );
     let verdict = Fixture::new()
-        .link_after_render(".mintswarm/stages/link.md", "plan.md")
+        .link_after_render(".mintswarm/pipelines/agents/link.md", "plan.md")
         .build()
         .verdict();
     let found = signal(&verdict, "agents-drift");
@@ -1375,7 +1378,7 @@ fn agents_drift_fails_on_a_symlink_or_directory_in_scope() {
     assert_eq!(
         reasons(found),
         vec![
-            ".mintswarm/stages/link.md is not a regular file (mode 120000), so the renderer \
+            ".mintswarm/pipelines/agents/link.md is not a regular file (mode 120000), so the renderer \
              cannot read it"
         ]
     );
