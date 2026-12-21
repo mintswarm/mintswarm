@@ -574,9 +574,9 @@ message AssessmentData {
 // The landing judge's verdict on one steer given after the plan's approval:
 // whether the change follows it. It stands beside the envelope, in the
 // `steer_verdicts` of a landing document. The schema reads `result` as a
-// string; the domain reader alone refuses a blank `steer` or `evidence`, two
-// entries for one steer, and any `result` but `followed`, `not_followed` and
-// `for_a_person`.
+// string; the frontmatter reader alone refuses a blank `steer` or `evidence`,
+// two entries for one steer, and any `result` but `followed`, `not_followed`
+// and `for_a_person`.
 message SteerVerdict {
   // The steer's URL, exactly as the landing facts give it.
   string steer = 1;
