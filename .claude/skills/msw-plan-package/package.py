@@ -293,22 +293,30 @@ def cell_count(row: str) -> int:
     return len(re.split(r"(?<!\\)\|", row))
 
 
-# A line that surely goes on with a paragraph: it opens, after any spaces, with a letter, a backtick, a
-# bracket or a digit that starts no list item. A code span runs on only past such lines; any other, a
-# blank one, a heading, a break or a setext underline included, may end the paragraph.
-CONTINUES = re.compile(r"[ \t]*(?:[^\W\d_]|[`\[]|[0-9](?![0-9]*[.)](?:[ \t]|$)))")
+# What surely opens paragraph text: a letter, a backtick, a bracket that opens no footnote, or a digit
+# that starts no list item.
+TEXT_START = r"(?:[^\W\d_]|`|\[(?!\^)|[0-9](?![0-9]*[.)](?:[ \t]|$)))"
+# A line inside a code span that surely goes on with its paragraph: after any spaces, it opens as text.
+CONTINUES = re.compile(r"[ \t]*" + TEXT_START)
+# A line that surely holds paragraph text: fewer than 4 spaces, any quote or list markers, each list
+# marker followed by one space, and a task checkbox, then text, so that it is no heading or code.
+PARAGRAPH = re.compile(r" {0,3}(?:> ?|[-*+] |[0-9]{1,9}[.)] )*(?:\[[ xX]\] )?" + TEXT_START)
 
 
 def blank_spans(text: str) -> str:
-    """TEXT with each code span, also one that runs over lines of one paragraph, made spaces, its line
-    breaks kept, so that what it holds is read as no Markdown and the line numbers stay."""
+    """TEXT with each code span made spaces, its line breaks kept, so that what it holds is read as no
+    Markdown and the line numbers stay. A span runs over lines only when its opening line and every
+    line in it are surely paragraph text; any doubt leaves its backticks unpaired, so that what
+    stands between them is checked."""
     runs = [run for run in re.finditer(r"`+", text) if not text[: run.start()].endswith("\\")]
     out, k = list(text), 0
     while k < len(runs):
         opening = runs[k]
+        first = text[text.rfind("\n", 0, opening.start()) + 1 :].split("\n", 1)[0]
         for j in range(k + 1, len(runs)):
             inside = text[opening.end() : runs[j].start()]
-            if not all(CONTINUES.match(line) for line in inside.split("\n")[1:]):
+            later = inside.split("\n")[1:]
+            if later and not (PARAGRAPH.match(first) and all(CONTINUES.match(line) for line in later)):
                 break
             if len(runs[j].group(0)) == len(opening.group(0)):
                 for i in range(opening.start(), runs[j].end()):
