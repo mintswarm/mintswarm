@@ -199,11 +199,11 @@ use crate::check::{Receive, ReceiveError};
 use crate::common::v1::Secret;
 use crate::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
 use crate::runner::v1::{
-    AuthenticateRequest, AuthenticateResponse, CapabilitiesUpdate, ConnectRequest, Directive,
-    GetBlobHeader, GetBlobRequest, GetBlobResponse, Heartbeat, Hello, MemoryStoreLocation,
-    PlaneAttemptState, ProjectRepository, PutBlobRequest, PutBlobResponse, REPOSITORY_MISMATCH,
-    RegisterRequest, RegisterResponse, StatBlobsRequest, StatBlobsResponse, StepJob,
-    UPGRADE_REQUIRED, assignment, directive, get_blob_response, put_blob_request,
+    ASSERTION_TYPE, AuthenticateRequest, AuthenticateResponse, CapabilitiesUpdate, ConnectRequest,
+    Directive, GetBlobHeader, GetBlobRequest, GetBlobResponse, Heartbeat, Hello,
+    MemoryStoreLocation, PlaneAttemptState, ProjectRepository, PutBlobRequest, PutBlobResponse,
+    REPOSITORY_MISMATCH, RegisterRequest, RegisterResponse, StatBlobsRequest, StatBlobsResponse,
+    StepJob, UPGRADE_REQUIRED, assignment, directive, get_blob_response, put_blob_request,
 };
 
 mod assign;
@@ -222,9 +222,6 @@ pub const DEFAULT_MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The largest chunk `GetBlob` sends: 1 MiB (design §8.2).
 pub const CHUNK_BYTES: usize = 1024 * 1024;
-
-/// The only `client_assertion_type` `Authenticate` accepts (RFC 7523).
-pub const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
 /// The longest a client assertion may live, from its `iat` to its `exp`.
 pub const MAX_ASSERTION_LIFETIME: Duration = Duration::from_secs(300);

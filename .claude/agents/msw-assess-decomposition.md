@@ -37,7 +37,7 @@ The decomposition's frontmatter `children` names each child: its `key`, `kind`, 
 
 Give each dimension a verdict, `holds`, `partly` or `fails`, with the reasons for it, in the section of the same name:
 
-- **Coverage:** check every numbered acceptance criterion of the parent and every recorded maintainer decision against the children's problems, approaches and criteria, read from their `### <key>` sections. Re-derive the Coverage table from the parent; do not trust the decomposition's.
+- **Coverage:** check every acceptance criterion of the parent, numbered as rule 3 of `.mintswarm/pipelines/agents/decompose.md` numbers them, and every recorded maintainer decision against the children's problems, approaches and criteria, read from their `### <key>` sections. Re-derive the Coverage table from the parent; do not trust the decomposition's.
 - **Fidelity:** whether the children follow the approved design and the parent's recorded decisions, judged by meaning.
 - **Scope:** whether any child does work the parent, its analysis and its design do not ask for. Work that a non-goal or a question defers is not invented work.
 - **Atomicity:** whether each implementation child is one reviewable change whose frontmatter `components` are the ones it must touch, judged from the texts, and whether plan children are used for groups too large to list now. Do not check component names against the config; that is the floor's job.

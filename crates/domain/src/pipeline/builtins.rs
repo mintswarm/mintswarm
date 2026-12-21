@@ -316,7 +316,7 @@ pub const BUILTIN_SIGNATURES: [BuiltinSignature; 29] = [
             param("mode", ParamType::Mode, true),
             param("threshold", ParamType::Threshold, true),
         ])
-        .with_outcomes(&["above_threshold", "below_threshold"])
+        .with_outcomes(&["above_threshold", "below_threshold", "unsafe"])
         .with_lifetime(Revision),
     sig("close_issue").with_lifetime(Persistent),
     sig("commit"),

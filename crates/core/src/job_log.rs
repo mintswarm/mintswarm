@@ -31,11 +31,12 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
-use deadpool_postgres::{Object, Pool, PoolError};
+use deadpool_postgres::{Pool, PoolError};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, LeaseEpoch, ProjectId, RunnerId};
 use tokio_postgres::{IsolationLevel, Statement, Transaction};
 use uuid::Uuid;
 
+use crate::queue::{LimitedClient, StatementError, TxError, Unanswered};
 use crate::watch::{WatchError, next_id};
 
 /// The channel every stored event is notified on.
@@ -185,6 +186,9 @@ pub enum PgJobLogError {
     /// too.
     #[error("the job log database failed")]
     Query(#[source] tokio_postgres::Error),
+    /// The database did not answer in time a statement of an append in a locked transaction.
+    #[error(transparent)]
+    Unanswered(Unanswered),
     /// The applying transaction does not run at READ COMMITTED; nothing was written.
     #[error("the job log needs a read committed transaction, not {found}")]
     Isolation {
@@ -207,6 +211,26 @@ pub enum PgJobLogError {
     /// The event names neither a job nor a runner. Refused before any statement runs.
     #[error("a job log event must name a job or a runner")]
     NoSubject,
+}
+
+impl From<StatementError> for PgJobLogError {
+    fn from(error: StatementError) -> Self {
+        match error {
+            StatementError::Postgres(error) => Self::Query(error),
+            StatementError::Unanswered(error) => Self::Unanswered(error),
+        }
+    }
+}
+
+impl From<PgJobLogError> for TxError {
+    /// The database's errors as a [`StatementError`]'s; any other is [`TxError::LogId`].
+    fn from(error: PgJobLogError) -> Self {
+        match error {
+            PgJobLogError::Query(error) => StatementError::Postgres(error).into(),
+            PgJobLogError::Unanswered(error) => Self::Unanswered(error),
+            error => Self::LogId(error.to_string()),
+        }
+    }
 }
 
 /// Where an event comes from.
@@ -428,18 +452,14 @@ async fn watermark(tx: &Transaction<'_>, position: &Position<'_>) -> Result<(), 
     Ok(())
 }
 
-/// Locks the head row with `lock`, [`LOCK_HEAD`] prepared on `object`, and gives the `count`
+/// Locks the head row with `lock`, [`LOCK_HEAD`] prepared on `client`, and gives the `count`
 /// `item_seq`s that follow it, ascending.
 async fn lock_and_count(
-    object: &Object,
+    client: &LimitedClient,
     lock: &Statement,
     count: usize,
 ) -> Result<Vec<Uuid>, PgJobLogError> {
-    let mut last: Option<Uuid> = object
-        .query_one(lock, &[])
-        .await
-        .map_err(PgJobLogError::Query)?
-        .get(0);
+    let mut last: Option<Uuid> = client.query_one(lock, &[]).await?.get(0);
     let mut seqs = Vec::with_capacity(count);
     for _ in 0..count {
         let item_seq = next_id(last).map_err(PgJobLogError::Id)?;
@@ -450,7 +470,7 @@ async fn lock_and_count(
 }
 
 /// Appends one plane event with no body per entry of `rows`, a job and a row kind, in order, in the
-/// transaction open on `object`. Each names its interaction's project and issue, from the record
+/// transaction open on `client`. Each names its interaction's project and issue, from the record
 /// written with the job. No rows send no statement and lock nothing.
 ///
 /// The contract is [`PgJobLog::append_in`]'s, with two differences:
@@ -464,27 +484,20 @@ async fn lock_and_count(
 /// The head lock is the last lock of the transaction: the caller takes no other one before it
 /// commits. Commit or rollback is the caller's.
 pub(crate) async fn append_interactions_in(
-    object: &Object,
+    client: &LimitedClient,
     rows: &[(i64, &'static str)],
-) -> Result<(), PgJobLogError> {
+) -> Result<(), TxError> {
     if rows.is_empty() {
         return Ok(());
     }
-    let prepare = async |text| {
-        object
-            .prepare_cached(text)
-            .await
-            .map_err(PgJobLogError::Query)
-    };
-    let lock = prepare(LOCK_HEAD).await?;
-    let append = prepare(APPEND_INTERACTIONS).await?;
-    let seqs = lock_and_count(object, &lock, rows.len()).await?;
+    let lock = client.prepare_cached(LOCK_HEAD).await?;
+    let append = client.prepare_cached(APPEND_INTERACTIONS).await?;
+    let seqs = lock_and_count(client, &lock, rows.len()).await?;
     let last = seqs.last();
     let (jobs, kinds): (Vec<i64>, Vec<&str>) = rows.iter().copied().unzip();
-    object
+    client
         .execute(&append, &[&seqs, &jobs, &kinds, &last])
-        .await
-        .map_err(PgJobLogError::Query)?;
+        .await?;
     Ok(())
 }
 
@@ -644,7 +657,7 @@ impl PgJobLog {
     }
 
     /// Appends `events`, any number of plane events about one job, in order, in the transaction
-    /// open on `object`, a connection of a locked transaction of the job queue. No events send no
+    /// open on `client`, the connection of a locked transaction of the job queue. No events send no
     /// statement and lock nothing.
     ///
     /// The contract is [`PgJobLog::append_in`]'s: READ COMMITTED only, checked; an issue or a lease
@@ -654,7 +667,10 @@ impl PgJobLog {
     /// before it commits. The rows are stored, the head moved and the notifications sent in one
     /// statement after the head lock, whatever the number of events, and both are prepared before
     /// it.
-    pub async fn append_plane_in(object: &Object, events: &JobEvents) -> Result<(), PgJobLogError> {
+    pub(crate) async fn append_plane_in(
+        client: &LimitedClient,
+        events: &JobEvents,
+    ) -> Result<(), PgJobLogError> {
         if events.events.is_empty() {
             return Ok(());
         }
@@ -666,25 +682,20 @@ impl PgJobLog {
         if attempt.is_some_and(str::is_empty) {
             return Err(PgJobLogError::OutOfRange("an empty attempt"));
         }
-        let isolation = object.query_one(ISOLATION, &[]).await;
-        let found: String = isolation.map_err(PgJobLogError::Query)?.get(0);
+        let found: String = client.query_one(ISOLATION, &[]).await?.get(0);
         if found != READ_COMMITTED {
             return Err(PgJobLogError::Isolation { found });
         }
-        let prepare = async |text| {
-            let statement = object.prepare_cached(text).await;
-            statement.map_err(PgJobLogError::Query)
-        };
-        let lock = prepare(LOCK_HEAD).await?;
-        let append = prepare(APPEND_PLANE).await?;
-        let seqs = lock_and_count(object, &lock, events.events.len()).await?;
+        let lock = client.prepare_cached(LOCK_HEAD).await?;
+        let append = client.prepare_cached(APPEND_PLANE).await?;
+        let seqs = lock_and_count(client, &lock, events.events.len()).await?;
         let (kinds, bodies): (Vec<&str>, Vec<&[u8]>) = events
             .events
             .iter()
             .map(|(kind, body)| (kind.as_str(), body.as_slice()))
             .unzip();
         let project = events.project_id.as_ref().map(|project| project.0.as_str());
-        object
+        client
             .execute(
                 &append,
                 &[
@@ -699,9 +710,26 @@ impl PgJobLog {
                     &seqs.last(),
                 ],
             )
-            .await
-            .map_err(PgJobLogError::Query)?;
+            .await?;
         Ok(())
+    }
+
+    /// Runs [`PgJobLog::append_plane_in`] of `events` on one connection, between the statements
+    /// `begin` and `end`, for the tests outside the crate, which have no locked transaction.
+    #[cfg(feature = "pg-tests")]
+    #[doc(hidden)]
+    pub async fn append_plane_between(
+        &self,
+        events: &JobEvents,
+        begin: &str,
+        end: &str,
+    ) -> Result<(), PgJobLogError> {
+        let object = self.pool.get().await.map_err(PgJobLogError::Pool)?;
+        let client = LimitedClient::unlimited(object);
+        client.batch_execute(begin).await?;
+        let result = Self::append_plane_in(&client, events).await;
+        client.batch_execute(end).await?;
+        result
     }
 
     /// Appends `event` as [`PgJobLog::append_in`] does, in a READ COMMITTED transaction of its

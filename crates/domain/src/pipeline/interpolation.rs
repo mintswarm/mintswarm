@@ -8,8 +8,9 @@ use super::FormError;
 use super::refs::{ArtefactRef, ParamRef, SequenceInput};
 use super::scalar::name_core;
 
-/// The reference a placeholder names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The reference a placeholder names, written as its text between the braces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum PlaceholderRef {
     /// `{<call>:<output>}`.
     Artefact(ArtefactRef),
@@ -20,7 +21,8 @@ pub enum PlaceholderRef {
 }
 
 impl PlaceholderRef {
-    fn parse(text: &str) -> Result<PlaceholderRef, FormError> {
+    /// Parses a placeholder's reference by its prefix.
+    pub fn parse(text: &str) -> Result<PlaceholderRef, FormError> {
         if text.starts_with("$in.") {
             SequenceInput::parse(text).map(PlaceholderRef::Input)
         } else if text.starts_with("$param.") {
@@ -40,6 +42,8 @@ impl fmt::Display for PlaceholderRef {
         }
     }
 }
+
+string_form!(PlaceholderRef, custom_schema);
 
 /// One part of an interpolated text.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The fail-closed checks the judged session skills run before they act.
 
-    preconditions.py plan --record F --plan F --analysis F --assessment F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME --protected F [--experimental F]
-    preconditions.py verdicts --record F --plan F --assessment F --base SHA --protected F [--experimental F]
+    preconditions.py plan --record F --plan F --analysis F --assessment F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME --protected F --gates F [--experimental F]
+    preconditions.py verdicts --record F --plan F --assessment F --base SHA --protected F --gates F [--experimental F]
     preconditions.py verdicts --decomposition F --assessment F
     preconditions.py verdicts --record F --landing F --head SHA --paths F --protected F --waived F [--experimental F]
     preconditions.py experimental --plan F --folders F --paths F
@@ -30,7 +30,10 @@ A protected path or a waived trigger the judge lists needs a safe verdict in the
 `unsafe` entry does. A path is protected when a glob of `pipeline.landing.protected_paths` in the base
 config, which the caller writes to the `--protected` file one per line, matches it case-insensitively
 with `matching` of `.mintswarm/dogfood/plan-approval/floor.py`; those are the files the judged
-paths run or trust. Any `unsafe` entry refuses `unsafe-verdict`, before an uncovered subject refuses
+paths run or trust. A gate change of a plan needs a safe verdict in the same way: each entry of the
+footprint's `gate_changes`, and, with or without an entry, each declared path that is the config or that
+a command of `pipeline.gates.run` names, read by `gate_words` of the same `floor.py` from the base
+config's `pipeline.gates`, which the caller writes to the `--gates` file as JSON. Any `unsafe` entry refuses `unsafe-verdict`, before an uncovered subject refuses
 `missing-verdict`. An unusable judgement gives no verdict and lists no trigger.
 No waiver covers a `duplicate` or `contradicts` row in a plan's or a decomposition's
 `related` list, whether or not a question names it: such a row goes to a person in every
@@ -44,7 +47,7 @@ judgement is ignored, an unusable one included, and so is every floor rule but `
 `external-steps` and `blocking-questions`: the floor layer must be usable and hold a result for each
 of the three, an answered `blocking-questions` hit is the only hit that passes, and every other check
 above still counts. A protected path still needs its safe verdict: for an exempt plan or PR only the
-verdicts that name a protected path count, and no waived trigger needs one. `plan` then prints `experimental exemption`, and nothing for any other plan it
+verdicts that name a protected path count, and no waived trigger or gate change needs one. `plan` then prints `experimental exemption`, and nothing for any other plan it
 passes. `experimental` refuses `plan-exemption-lost` when every footprint path of the plan lies in a
 folder of `--folders` and a path of `--paths`, the diff's, does not. A `--paths` file holds the paths
 as `git diff -z` writes them, unquoted and each ended by a NUL, as a path may hold any other character.
@@ -52,7 +55,7 @@ as `git diff -z` writes them, unquoted and each ended by a NUL, as a path may ho
 `plan` checks the plan approval
 decision record against the plan, the job base, the assessment and its verdicts, the plan's related
 list and the issue's comments. `verdicts` makes the verdict check alone and approves nothing: on a plan's
-footprint, with the decision record bound to the plan, the base and the assessment; on the waived triggers
+footprint and gate changes, with the decision record bound to the plan, the base and the assessment; on the waived triggers
 the assessment of a decomposition lists; or on the
 `--paths` a PR changes, with the landing decision record bound to the landing document and
 the landing head, and the waived triggers of the `--waived` file. `decomposition` checks
@@ -212,17 +215,39 @@ def check_verdicts(subjects: list, verdicts: list, what: str):
         refuse("missing-verdict", f"the judge gives no safety verdict for {what} on: {', '.join(missing)}")
 
 
-def check_protected(paths: list, globs: list, triggers: list, verdicts: list, what: str, exempt: bool):
+def check_protected(paths: list, globs: list, others: list, verdicts: list, what: str, exempt: bool):
     """No `unsafe` verdict, then a `safe` one on each of `paths` a glob of `globs` matches and on each
-    of `triggers`, the waived triggers the judge lists. When `exempt` by the experimental exemption,
-    only the protected paths and the verdicts that name one count."""
+    of `others`, every other subject: the waived triggers the judge lists and the gate changes of a
+    plan. When `exempt` by the experimental exemption, only the protected paths and the verdicts that
+    name one count."""
     sys.dont_write_bytecode = True  # leave no __pycache__ next to the plan floor
     matching = load("msw_plan_floor", PLAN_FLOOR).matching
     hits = [p for p in dict.fromkeys(paths) if matching(globs, p, ci=True)]
     if exempt:
-        triggers = []
+        others = []
         verdicts = [entry for entry in verdicts if set(entry["subjects"]) & set(hits)]
-    check_verdicts(hits + triggers, verdicts, what)
+    check_verdicts(list(dict.fromkeys(hits + others)), verdicts, what)
+
+
+def entry_subject(entry: str, declared: list) -> str:
+    """The subject of a `gate_changes` entry among the `declared` paths, by the rule on an entry's subject
+    under "Safety verdicts" of the assess stage."""
+    text = entry.strip(" `'\"")
+    starts = [p for p in declared if re.match(re.escape(p) + r"(?![\w./-])", text, re.IGNORECASE)]
+    if starts:
+        return max(starts, key=len)
+    return text.partition(":")[0].strip(" `'\"") or text
+
+
+def gate_changes(footprint: dict, path: str) -> list:
+    """The subjects of the footprint's gate changes: each `gate_changes` entry's, and each declared path
+    that is the config or a word of the gate commands in PATH, compared without regard to case."""
+    sys.dont_write_bytecode = True  # leave no __pycache__ next to the plan floor
+    floor = load("msw_plan_floor", PLAN_FLOOR)
+    named = {word.casefold() for word in [floor.CONFIG, *floor.gate_words(strict_json(path))]}
+    declared = declared_paths(footprint)
+    entries = [entry_subject(entry, declared) for entry in footprint.get("gate_changes") or []]
+    return entries + [p for p in declared if p.casefold() in named]
 
 
 def sha256(path: str) -> str:
@@ -243,7 +268,7 @@ def listed_waived(layer: dict, waived) -> list:
 
 def check_plan_verdicts(args: dict, rec: dict):
     """The record bound to the plan, the base and the assessment, then `check_protected` on the
-    plan's footprint."""
+    plan's footprint and its gate changes."""
     if rec["subject"]["plan"]["sha256"] != sha256(args["--plan"]):
         refuse("digest-mismatch", "the decision record was made for another plan")
     if rec["subject"]["base"]["commit"] != args["--base"]:
@@ -258,9 +283,11 @@ def check_plan_verdicts(args: dict, rec: dict):
     if usable:
         triggers = listed_waived(layer, WAIVED_TRIGGERS)
         verdicts = usable_verdicts(shown_frontmatter(args["--assessment"]).get("safety_verdicts"))
-    files = footprint_files(footprint_of(args["--plan"]))
+    footprint = footprint_of(args["--plan"])
+    others = triggers + gate_changes(footprint, args["--gates"])
     exempt = exempt_plan(args["--plan"], experimental_folders(args))
-    check_protected(files, protected_globs(args["--protected"]), triggers, verdicts, "the plan", exempt)
+    globs = protected_globs(args["--protected"])
+    check_protected(footprint_files(footprint), globs, others, verdicts, "the plan", exempt)
 
 
 def check_landing_verdicts(args: dict, rec: dict):
@@ -486,10 +513,14 @@ def footprint_files(footprint: dict) -> list:
     return list(footprint.get("files") or []) + list(footprint.get("new_files") or [])
 
 
-def plan_paths(path: str) -> list:
-    """Every path the plan's footprint names: its files and the manifests of its new dependencies."""
-    footprint = footprint_of(path)
+def declared_paths(footprint: dict) -> list:
+    """Every path the footprint names: its files and the manifests of its new dependencies."""
     return footprint_files(footprint) + [dep["manifest"] for dep in footprint.get("new_dependencies") or []]
+
+
+def plan_paths(path: str) -> list:
+    """The declared paths of the plan in PATH."""
+    return declared_paths(footprint_of(path))
 
 
 def exempt_plan(path: str, folders: list) -> bool:
@@ -577,13 +608,14 @@ FORMS = {
                 "--bee",
                 "--cutover",
                 "--protected",
+                "--gates",
             ),
             ("--experimental",),
             (),
         ),
     ],
     "verdicts": [
-        (("--record", "--plan", "--assessment", "--base", "--protected"), ("--experimental",), ()),
+        (("--record", "--plan", "--assessment", "--base", "--protected", "--gates"), ("--experimental",), ()),
         (("--decomposition", "--assessment"), (), ()),
         (("--record", "--landing", "--head", "--paths", "--protected", "--waived"), ("--experimental",), ()),
     ],

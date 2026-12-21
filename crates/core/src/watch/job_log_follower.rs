@@ -18,7 +18,8 @@
 //!   kind and its issue or pull request, whether or not the job is live, and the item also when
 //!   this plane does not know the kind's name. Of any other job, a live one gives its kind and,
 //!   through its work item, its item. One already gone gives those of its newest attempt, an item
-//!   only for a kind that always has one. A kind name this plane does not know gives no kind: a
+//!   only for a kind that always has one and for an `effect`, which has an issue with a work item
+//!   or without. A kind name this plane does not know gives no kind: a
 //!   live job still gives its item, and a job already gone gives none. A job found in none of the
 //!   three gives no kind and no item. So no row's content makes a pass fail.
 //!
@@ -31,6 +32,7 @@ use std::time::{Duration, SystemTime};
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{IssueNumber, JobId, PrNumber};
 use mintswarm_proto::job::kind::Kind;
+use mintswarm_proto::job::v1::JobKind;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_postgres::{Config, Row};
@@ -84,6 +86,13 @@ const ROWS_AFTER: &str = concat!(
      ORDER BY l.item_seq"
 );
 
+/// Whether the number of the newest attempt of a job of `kind` is its item's, once the job has gone.
+/// A `reconcile`'s may be of another repository and a `reconcile_pull`'s is a pull request's, while
+/// an `effect` always runs for an issue of the tracker.
+fn attempt_names_item(kind: Kind) -> bool {
+    kind == Kind::Job(JobKind::Effect) || !kind.may_lack_work_item()
+}
+
 /// The change a row of [`ROWS_AFTER`] tells of, or `None` when it names no plane job.
 fn change(row: &Row) -> Result<Option<Change>, PgWatchLogError> {
     let Some(job) = get::<Option<i64>>(row, 1)? else {
@@ -96,7 +105,7 @@ fn change(row: &Row) -> Result<Option<Change>, PgWatchLogError> {
     let is_pull: bool = get(row, 8)?;
     let item = get::<Option<i64>>(row, 5)?
         .and_then(|number| u64::try_from(number).ok())
-        .filter(|_| recorded || live || job_kind.is_some_and(|kind| !kind.may_lack_work_item()))
+        .filter(|_| recorded || live || job_kind.is_some_and(attempt_names_item))
         .map(|number| {
             let number = if is_pull {
                 ItemNumber::PullRequest(PrNumber(number))
@@ -151,7 +160,7 @@ impl PgWatchLog {
         }
         for PlaneEvent { event, delivery } in events {
             append_locked(
-                tx.object(),
+                tx.client(),
                 event,
                 Vec::new(),
                 Some(delivery),

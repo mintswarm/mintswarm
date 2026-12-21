@@ -116,13 +116,16 @@ terms:
     see: ["steer", "question set"]
 
   - term: "floor"
-    aliases: ["plan floor", "landing floor"]
+    aliases: ["plan floor", "decomposition floor", "landing floor"]
     definition: >-
       The deterministic layer of an approval: rules checked by code alone, against a plan (the
-      plan floor) or a change (the landing floor). Any hit sends the item to a person.
+      plan floor), a decomposition (the decomposition floor) or a change (the landing floor). A
+      hit sends the item to a person, except that a decomposition floor hit first reruns
+      decompose once, and a hit of the landing floor's steers rule does not when every steer it
+      names has a followed steer verdict.
     kind: "project"
-    see: ["assessment", "footprint"]
-    refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/landing/README.md"]
+    see: ["assessment", "footprint", "steer verdict"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/landing/README.md", "crates/rules/src/decomposition_floor.rs"]
 
   - term: "footprint"
     definition: >-
@@ -184,12 +187,12 @@ terms:
   - term: "judged"
     aliases: ["judged mode"]
     definition: >-
-      An approval mode in which an artefact is approved without a person when the floor is
-      clean, the assessment names no unwaived hard trigger, its confidence reaches the threshold
-      and each protected path, each gate change of a plan and each waived hard trigger has a
-      safe safety verdict.
+      An approval mode in which an artefact is approved without a person when the floor has no
+      hit but one of steers that all have a followed steer verdict, the assessment names no
+      unwaived hard trigger, its confidence reaches the threshold and each protected path, each
+      gate change of a plan and each waived hard trigger has a safe safety verdict.
     kind: "project"
-    see: ["approval mode", "safety verdict"]
+    see: ["approval mode", "safety verdict", "steer verdict"]
     not: ["shadow"]
     refs: [".mintswarm/dogfood/plan-approval/README.md"]
 
@@ -885,13 +888,14 @@ terms:
   - term: "address round"
     aliases: ["address mode"]
     definition: >-
-      An author stage's answer to a review round, a failed gate round, a human review or a
-      judge's unsafe safety verdict: the implement stage gives each open finding or unsafe entry
-      a response (fixed, disputed with its reasoning, or, for a finding, left with a reason) and
-      fixes the gate failures, and the plan, design and decompose stages return the full revised
-      artefact, with a section that gives each point of the round its response.
+      An author stage's answer to a review round, a failed gate round, a human review, a judge's
+      unsafe safety verdict or a steer verdict of not followed: the implement stage gives each
+      open finding or returned entry a response (fixed, disputed with its reasoning, or, for a
+      finding, left with a reason) and fixes the gate failures, and the plan, design and
+      decompose stages return the full revised artefact, with a section that gives each point of
+      the round its response.
     kind: "project"
-    see: ["review round", "finding", "gate round", "artefact review", "safety verdict"]
+    see: ["review round", "finding", "gate round", "artefact review", "safety verdict", "steer verdict"]
     refs: [".mintswarm/pipelines/agents/implement.md", ".mintswarm/pipelines/agents/plan.md", ".mintswarm/pipelines/agents/design.md", ".mintswarm/pipelines/agents/decompose.md"]
 
   - term: "handoff"
@@ -2637,10 +2641,12 @@ terms:
 
   - term: "intake trust"
     definition: >-
-      The rule that says which issues may enter work: an issue is eligible when it carries a
-      trusted label whose label setter is a trusted actor, whoever wrote the issue.
+      The rule that says which issues may enter work and which text a job works from: an issue
+      is eligible when it carries a trusted label whose label setter is a trusted actor, whoever
+      wrote the issue, and a job works from the title and body of its issue and of the parent
+      only while they are accepted text.
     kind: "project"
-    see: ["label setter", "trusted actor", "admission"]
+    see: ["label setter", "trusted actor", "admission", "accepted text"]
     refs: ["docs/architecture/project-trackers.md#intake-trust"]
 
   - term: "label setter"
@@ -2653,11 +2659,11 @@ terms:
 
   - term: "trusted actor"
     definition: >-
-      Someone whose setting of a trusted label takes an issue into work: an account the
-      project's intake trust lists, or one of the Apps mintswarm itself works as, which are
-      never listed.
+      Someone whose setting of a trusted label takes an issue into work, and whose later edits
+      of its title and body count: an account the project's intake trust lists, or one of the
+      Apps mintswarm itself works as, which are never listed.
     kind: "project"
-    see: ["intake trust", "label setter", "bee", "keeper"]
+    see: ["intake trust", "label setter", "accepted text", "bee", "keeper"]
 
   - term: "interaction ending"
     aliases: ["ending"]
@@ -2899,3 +2905,70 @@ terms:
     see: ["runner", "fake plane"]
     refs: ["crates/proto/src/fakes/runner.rs"]
     symbols: ["FakeRunner"]
+
+  - term: "steer verdict"
+    definition: >-
+      The landing judge's stated result on one steer given after the plan's approval, with its
+      evidence: followed, not followed, or for a person. The judged landing approves nothing
+      while such a steer has no followed verdict, and one that is not followed returns the work
+      to the implement stage.
+    kind: "project"
+    see: ["steer", "safety verdict", "address round"]
+    refs: [".mintswarm/pipelines/agents/landing.md"]
+
+  - term: "client assertion"
+    definition: >-
+      A JWT a runner signs with its own Ed25519 key to prove its identity to the plane's
+      Authenticate call. It names the runner id as issuer and subject and the plane's audience,
+      lives at most 5 minutes and is accepted once.
+    kind: "domain"
+    see: ["access token", "runner directory"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "access token"
+    definition: >-
+      The opaque, short-lived bearer token the plane's Authenticate call gives a runner for a
+      client assertion, and which the runner sends with Connect and every blob call.
+    kind: "project"
+    see: ["client assertion", "registration token"]
+    not: ["installation token", "user token"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "runner note"
+    aliases: ["note comment"]
+    definition: >-
+      A comment on an issue that opens with the marker `<!-- mintswarm: note -->` and gives the
+      issue's jobs information or a question. It counts only when one of mintswarm's own Apps or
+      a person with write access wrote it, and it is never a maintainer's decision.
+    kind: "project"
+    see: ["steer", "bee", "keeper", "review cap"]
+    refs: [".claude/skills/msw-new-job/new-job.sh", ".claude/skills/msw-new-job/SKILL.md"]
+
+  - term: "hold limit"
+    definition: >-
+      The longest a console session may hold a directive: the wall-clock limit of the job's
+      stage, or the default limit for a job of no stage, counted from when the console MCP takes
+      the directive. Past it, the console MCP gives the fence up and releases the directive
+      timed_out.
+    kind: "project"
+    see: ["directive", "fence", "lease", "console MCP"]
+    refs: ["docs/architecture/console-mcp.md#hold-limit"]
+
+  - term: "accepted text"
+    definition: >-
+      The title and body of an issue that a trusted actor took in by setting the trusted label,
+      or wrote, with no later edit by anyone who is not a trusted actor.
+    kind: "project"
+    see: ["intake trust", "trusted actor", "label setter"]
+    refs: ["docs/architecture/project-trackers.md#intake-trust"]
+
+  - term: "Coverage table"
+    definition: >-
+      The table under a decomposition's `## Coverage` heading that names each acceptance
+      criterion of the parent by its number, the top-level items of a checklist or bullet list
+      counted 1, 2, 3 in order, and the children that cover it; the decomposition floor's
+      coverage rule checks it against the parent's criteria.
+    kind: "project"
+    see: ["floor"]
+    not: ["coverage"]
+    refs: [".mintswarm/pipelines/agents/decompose.md"]

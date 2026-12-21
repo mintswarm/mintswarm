@@ -12,7 +12,8 @@
 //! embeds the default activity rules, [`activity`], and the typosquat reference list,
 //! [`popular_names`]. The runner directory, the directory the runner is started in, is joined,
 //! opened and given a service file by [`runner_dir`]; `join` with a connection string registers
-//! it with a plane through [`join`], over the TLS or loopback channel of [`plane_channel`]. The gate
+//! it with a plane through [`join`], over the TLS or loopback channel of [`plane_channel`]. The
+//! access tokens a joined runner calls the plane with come from [`plane_auth`]. The gate
 //! result cache's store, which `tool gate-select` reads and `tool run-gates`, the gate runner,
 //! reads, records to and evicts, is [`gate_cache`]. The fact journal's one writer, which
 //! `tool fact append`, `end`, `request`, `decision` and `root`, `tool field state set` and `tool
@@ -55,6 +56,8 @@ pub mod memory;
 pub mod popular_names;
 
 pub mod probe;
+
+pub mod plane_auth;
 
 pub mod plane_channel;
 
