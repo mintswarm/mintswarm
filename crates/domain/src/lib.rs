@@ -23,7 +23,6 @@ pub mod engine;
 pub mod facts;
 pub mod feedback_kinds;
 pub mod field;
-pub mod frontmatter;
 pub mod gate_report;
 pub mod glossary;
 pub mod handoff;
@@ -76,10 +75,6 @@ pub use assessment::{
 pub use decomposition::{ChildKind, DecompositionChild, DecompositionData};
 pub use design::DesignData;
 pub use feedback_kinds::{ReviewResultData, SteerData, SteerSource};
-pub use frontmatter::{
-    DataFrontmatter, Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_data,
-    read_data_beside_header, read_kind,
-};
 pub use gate_report::{GateReportData, GateReportEntry, GateReportStatus, GateReportVerdict};
 pub use handoff::{HandoffData, VerificationRow};
 pub use landing_kinds::{CandidateData, PrRefData, RefusalData, RefusalKind};
@@ -102,10 +97,8 @@ pub use scale::SizeJudgement;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_fixtures {
     use serde::Deserialize;
-    use serde_json::Value;
 
-    use crate::artefact::{ArtefactKind, MessageRules};
-    use crate::frontmatter::{Frontmatter, FrontmatterError};
+    use crate::artefact::MessageRules;
 
     /// The fact id fixture `tests/facts.rs` checks: items with their trace, root and span ids,
     /// and one or more example facts per kind with their span and fact ids, computed
@@ -150,21 +143,6 @@ pub mod test_fixtures {
     #[serde(deny_unknown_fields)]
     pub struct RulesItem {
         pub text: String,
-    }
-
-    /// Reads `value` as a `kind` frontmatter whose data keys are the fixture message `message`
-    /// with its rules, as [`Frontmatter::from_value`] reads a kind's own data message; an unknown
-    /// `message` reads with no rules.
-    ///
-    /// # Errors
-    ///
-    /// What [`Frontmatter::from_value`] refuses.
-    pub fn read_with_fixture_rules(
-        kind: ArtefactKind,
-        value: Value,
-        message: &str,
-    ) -> Result<Frontmatter<RulesData>, FrontmatterError> {
-        crate::frontmatter::read_with_rules(kind, value, fixture_rules(message))
     }
 }
 

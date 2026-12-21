@@ -140,7 +140,7 @@ pub struct QuestionsData {
 
 /// The data of an `assumptions` document, the data-only kind that holds the assumptions a stage
 /// went ahead with. The proto `AssumptionsData` is the source of its generated schema;
-/// [`read_data`](crate::frontmatter::read_data) also refuses an item whose kind is not
+/// `mintswarm_proto::frontmatter::read_data` also refuses an item whose kind is not
 /// `assumption`, which the schema cannot express.
 ///
 /// An absent list reads as empty; the rule table refuses `null` for it.
