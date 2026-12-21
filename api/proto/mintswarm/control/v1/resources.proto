@@ -264,8 +264,8 @@ message Pull {
   // When the plane last read the pull request.
   google.protobuf.Timestamp reconciled_at = 23;
   // The availability of each action a person can take on the pull request
-  // (design #634, §13), in both views. An empty list means availability was
-  // not evaluated. `mintswarm.watch.v1` never carries it.
+  // (design #634, §13). An empty list means availability was not evaluated.
+  // `mintswarm.watch.v1` never carries it.
   repeated mintswarm.auth.v1.ActionAvailability availability = 24;
 }
 
