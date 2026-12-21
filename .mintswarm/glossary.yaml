@@ -2972,3 +2972,13 @@ terms:
     see: ["floor"]
     not: ["coverage"]
     refs: [".mintswarm/stages/decompose.md"]
+
+  - term: "plane link"
+    definition: >-
+      The runner's interface to whoever owns its job loop, over the generated runner/v1
+      messages: the PlaneLink trait in crates/proto, implemented standalone by a local plane and
+      remotely over the Connect stream.
+    kind: "project"
+    see: ["control plane", "runner"]
+    refs: ["crates/proto/src/link.rs"]
+    symbols: ["PlaneLink"]
