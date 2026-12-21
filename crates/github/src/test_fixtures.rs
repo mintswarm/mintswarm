@@ -35,6 +35,9 @@ pub mod reads {
     pub const PARENT_NONE: &str = include_str!("../tests/fixtures/reads/parent-none.json");
     /// One issue artifact.
     pub const ARTIFACT: &str = include_str!("../tests/fixtures/reads/artifact.json");
+    /// An issue's text with its label events, title change and body edits, the text at creation
+    /// among them.
+    pub const ISSUE_TEXT: &str = include_str!("../tests/fixtures/reads/issue-text.json");
 }
 
 /// Keyed comment records, under `tests/fixtures/comments/`.

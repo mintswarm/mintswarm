@@ -28,6 +28,8 @@
 //! [`GitHubReads::list_issue_blockers`] reads the blockers of the open issues that carry a
 //! label, with who set that label, a hundred issues a page (a read-only GraphQL query), and
 //! [`GitHubReads::read_label_setters`] who set the labels of one issue, from its label events.
+//! [`GitHubReads::read_issue_text`] reads an issue's title, body and labels with the label events,
+//! title changes and body edits that say who made them what they are, in the same query.
 //! [`comment_mark`] tells steers and notes from other comments. For the tracker corpus, [`GitHubReads::list_corpus_items`] lists issues
 //! and pull requests since a time, [`GitHubReads::list_corpus_comments`] the repository's
 //! comments since a time, both on every page and outside the ETag cache, and
@@ -161,6 +163,7 @@ mod git_data;
 mod identity;
 mod installations;
 mod issue_blockers;
+mod issue_text;
 mod jwt;
 mod key_store;
 mod label_events;

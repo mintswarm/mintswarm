@@ -94,7 +94,7 @@ impl Events {
 
 /// One label event; a `null` one, and one whose label has no name, is a change of an unnamed
 /// label.
-fn change_of(event: &Value, endpoint: &str) -> Result<LabelChange, ReadError> {
+pub(crate) fn change_of(event: &Value, endpoint: &str) -> Result<LabelChange, ReadError> {
     let Some(label) = event.pointer("/label/name").and_then(Value::as_str) else {
         return Ok(LabelChange::default());
     };
@@ -115,7 +115,7 @@ fn change_of(event: &Value, endpoint: &str) -> Result<LabelChange, ReadError> {
 }
 
 /// The account of an event's `actor`.
-fn setter_of(actor: &Value, endpoint: &str) -> Result<LabelSetter, ReadError> {
+pub(crate) fn setter_of(actor: &Value, endpoint: &str) -> Result<LabelSetter, ReadError> {
     let login = str_at(actor, "login", endpoint)?;
     let kind = actor.get("__typename").and_then(Value::as_str);
     let login = if kind == Some("Bot") && !is_bot(&login, None) {
@@ -129,9 +129,9 @@ fn setter_of(actor: &Value, endpoint: &str) -> Result<LabelSetter, ReadError> {
     })
 }
 
-/// The index of the event `error` lies inside, when it lies inside one of the single-issue
-/// query's events.
-fn refused_event(error: &Value) -> Option<u64> {
+/// The index of the event `error` lies inside, when it lies inside one of the events of a
+/// single-issue query: this module's or the `issue_text` module's.
+pub(crate) fn refused_event(error: &Value) -> Option<u64> {
     let path = error.get("path").and_then(Value::as_array)?;
     let inside = path
         .iter()
