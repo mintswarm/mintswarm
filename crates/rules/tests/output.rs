@@ -4,12 +4,14 @@
 #![cfg(test)]
 
 use mintswarm_domain::ArtefactKind;
-use mintswarm_domain::question::QuestionViolation;
-use mintswarm_domain::work::{OutcomeStatus, StageOutcome, StageOutput};
+use mintswarm_proto::check::QuestionViolation;
+use mintswarm_proto::runner::v1::{
+    ArtefactKind as WireKind, QuestionKind, StageOutput, StageResult, StageStatus,
+};
 use mintswarm_rules::binding::digest;
 use mintswarm_rules::output::{
     CONTENT_RULE, EXPECTED, EXPECTED_RULE, QUESTIONS, RULES, canonical, capture,
-    capture_transcript, check_expected,
+    capture_transcript, check_expected, read_record,
 };
 
 const PATH: &str = ".mintswarm/job/outputs/review.md";
@@ -45,20 +47,15 @@ fn refused(reply: &str) -> &'static str {
     }
 }
 
-fn outcome(
-    status: OutcomeStatus,
-    artefact: ArtefactKind,
-    outputs: &[&str],
-    reason: &str,
-) -> StageOutcome {
-    StageOutcome {
-        status,
-        artefact,
+fn outcome(status: StageStatus, artefact: WireKind, outputs: &[&str], reason: &str) -> StageResult {
+    StageResult {
+        status: status.into(),
+        artefact: artefact.into(),
         round: 1,
         outputs: outputs
             .iter()
             .map(|path| StageOutput {
-                kind: artefact,
+                kind: artefact.into(),
                 path: path.to_string(),
                 sha256: "ab".repeat(32),
             })
@@ -83,12 +80,12 @@ fn a_valid_reply_gives_its_document_and_record() {
     let captured = capture(&reply(), 1, PATH).expect("the reply is saved");
     assert_eq!(captured.document, DOCUMENT);
     assert_eq!(captured.characters, DOCUMENT.chars().count());
-    let expected = StageOutcome {
-        status: OutcomeStatus::Complete,
-        artefact: ArtefactKind::Review,
+    let expected = StageResult {
+        status: StageStatus::Complete.into(),
+        artefact: WireKind::Review.into(),
         round: 1,
         outputs: vec![StageOutput {
-            kind: ArtefactKind::Review,
+            kind: WireKind::Review.into(),
             path: PATH.into(),
             sha256: digest(DOCUMENT.as_bytes()),
         }],
@@ -98,7 +95,7 @@ fn a_valid_reply_gives_its_document_and_record() {
         pr_title: None,
     };
     assert_eq!(captured.outcome, expected);
-    let record: StageOutcome = serde_json::from_str(&captured.record).unwrap();
+    let record = read_record(&captured.record).expect("the record reads");
     assert_eq!(record, expected);
 }
 
@@ -112,11 +109,12 @@ reason: The types live in domain.}\nreason: \"\"\ncommit: \"feat(domain): add th
 pr_title: \"feat(domain): a parser\"\nverification: []\n---\n# Handoff: a parser\n\nDone.\n";
     let captured = capture(&reply_of(document), 3, "out/handoff.md").expect("saved");
     let outcome = &captured.outcome;
-    assert_eq!(outcome.status, OutcomeStatus::NeedsInput);
-    assert_eq!(outcome.artefact, ArtefactKind::Handoff);
+    assert_eq!(outcome.status(), StageStatus::NeedsInput);
+    assert_eq!(outcome.artefact(), WireKind::Handoff);
     assert_eq!(outcome.round, 3);
     assert_eq!(outcome.questions.len(), 1);
     assert_eq!(outcome.questions[0].id, "q1");
+    assert_eq!(outcome.questions[0].kind(), QuestionKind::Recommended);
     assert_eq!(
         outcome.commit.as_deref(),
         Some("feat(domain): add the parser")
@@ -125,7 +123,7 @@ pr_title: \"feat(domain): a parser\"\nverification: []\n---\n# Handoff: a parser
     assert_eq!(
         outcome.outputs,
         [StageOutput {
-            kind: ArtefactKind::Handoff,
+            kind: WireKind::Handoff.into(),
             path: "out/handoff.md".into(),
             sha256: digest(captured.document.as_bytes()),
         }]
@@ -277,14 +275,14 @@ fn check_expected_accepts_the_stage_outcome() {
     let outputs = [".mintswarm/job/outputs/plan.md"];
     assert!(
         check_expected(
-            &outcome(OutcomeStatus::Complete, ArtefactKind::Plan, &outputs, ""),
+            &outcome(StageStatus::Complete, WireKind::Plan, &outputs, ""),
             ArtefactKind::Plan
         )
         .is_ok()
     );
     let failed = outcome(
-        OutcomeStatus::Failed,
-        ArtefactKind::Plan,
+        StageStatus::Failed,
+        WireKind::Plan,
         &outputs,
         "the gates never pass",
     );
@@ -296,18 +294,13 @@ fn check_expected_names_each_field() {
     let outputs = [".mintswarm/job/outputs/plan.md"];
     let cases = [
         (
-            outcome(
-                OutcomeStatus::Complete,
-                ArtefactKind::Analysis,
-                &outputs,
-                "",
-            ),
+            outcome(StageStatus::Complete, WireKind::Analysis, &outputs, ""),
             "artefact:",
         ),
         (
             outcome(
-                OutcomeStatus::Complete,
-                ArtefactKind::Plan,
+                StageStatus::Complete,
+                WireKind::Plan,
                 &[".mintswarm/job/outputs/analysis.md"],
                 "",
             ),
@@ -315,28 +308,23 @@ fn check_expected_names_each_field() {
         ),
         (
             outcome(
-                OutcomeStatus::Complete,
-                ArtefactKind::Plan,
+                StageStatus::Complete,
+                WireKind::Plan,
                 &[".mintswarm/job/outputs/plan.md", "extra.md"],
                 "",
             ),
             "outputs:",
         ),
         (
-            outcome(OutcomeStatus::Complete, ArtefactKind::Plan, &[], ""),
+            outcome(StageStatus::Complete, WireKind::Plan, &[], ""),
             "outputs:",
         ),
         (
-            outcome(OutcomeStatus::Failed, ArtefactKind::Plan, &outputs, ""),
+            outcome(StageStatus::Failed, WireKind::Plan, &outputs, ""),
             "reason:",
         ),
         (
-            outcome(
-                OutcomeStatus::Failed,
-                ArtefactKind::Plan,
-                &outputs,
-                " \t\u{3000}",
-            ),
+            outcome(StageStatus::Failed, WireKind::Plan, &outputs, " \t\u{3000}"),
             "reason:",
         ),
     ];
@@ -348,7 +336,7 @@ fn check_expected_names_each_field() {
         assert_eq!(found.len(), 1, "{}", fault.fault);
         assert!(found[0].starts_with(field), "{}", fault.fault);
     }
-    let all = outcome(OutcomeStatus::Failed, ArtefactKind::Review, &["x.md"], "");
+    let all = outcome(StageStatus::Failed, WireKind::Review, &["x.md"], "");
     let fault = check_expected(&all, ArtefactKind::Plan).expect_err("three mismatches");
     let fields: Vec<&str> = listed(&fault.fault)
         .iter()

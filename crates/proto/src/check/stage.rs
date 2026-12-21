@@ -320,21 +320,25 @@ pub fn stage_header(result: &StageResult) -> Vec<ReceiveError> {
 ///
 /// The savers run it on a header the frontmatter reader has read.
 pub fn stage_questions(status: StageStatus, questions: &[Question]) -> Vec<QuestionViolation> {
-    let mut out = Vec::new();
-    for question in questions {
-        let kind = enum_value::<QuestionKind>(question.kind).ok();
-        let shape = enum_value::<QuestionShape>(question.shape).ok();
-        if let (Some(kind), Some(shape)) = (kind, shape) {
-            out.extend(
-                question_violations(question, kind, shape)
-                    .into_iter()
-                    .map(|(_, violation)| violation),
-            );
-        }
-    }
+    let mut out: Vec<QuestionViolation> = questions.iter().flat_map(stage_question).collect();
     out.extend(duplicate_ids(questions));
     out.extend(status_rule(status, questions));
     out
+}
+
+/// The violations of `question` alone, in the order [`question_violations`] lists them; none
+/// when its `kind` or `shape` is unspecified or unknown, which [`stage_header`] refuses. The
+/// renderer of a question's bullets runs it on each question in turn.
+pub fn stage_question(question: &Question) -> Vec<QuestionViolation> {
+    let kind = enum_value::<QuestionKind>(question.kind).ok();
+    let shape = enum_value::<QuestionShape>(question.shape).ok();
+    match (kind, shape) {
+        (Some(kind), Some(shape)) => question_violations(question, kind, shape)
+            .into_iter()
+            .map(|(_, violation)| violation)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Items 1 and 2 of [`violations`] into `out`, and the status when it keeps

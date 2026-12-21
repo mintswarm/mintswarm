@@ -37,11 +37,10 @@
 //! belong to the caller.
 
 use mintswarm_config::parse_yaml;
-use mintswarm_domain::question::QuestionKind;
 use mintswarm_domain::records::{BaseRef, Json, RuleResult, Verdict as RuleVerdict};
-use mintswarm_domain::{
-    ChildKind, DecompositionChild, DecompositionData, Frontmatter, KindFrontmatter,
-};
+use mintswarm_domain::{ChildKind, DecompositionChild, DecompositionData};
+use mintswarm_proto::frontmatter::{Frontmatter, KindFrontmatter};
+use mintswarm_proto::runner::v1::QuestionKind;
 use serde_json::Value;
 
 use crate::binding::digest;
@@ -349,7 +348,7 @@ fn related_reasons(read: Option<&Frontmatter<DecompositionData>>) -> Vec<String>
         .header
         .questions
         .iter()
-        .filter(|question| question.kind == QuestionKind::MustDecide)
+        .filter(|question| question.kind() == QuestionKind::MustDecide)
         .map(|question| question.question.as_str())
         .collect();
     related::unquestioned(&read.data.related, &must_decide)
