@@ -1912,6 +1912,38 @@ fn an_output_without_a_result_is_an_error() {
     );
 }
 
+fn refused() -> ResultEnd {
+    failed(Some(Cause::CrossesMerge {
+        restart: name("x"),
+    }))
+}
+
+#[test]
+fn a_refusal_that_names_no_revision_does_not_count() {
+    let program = handled(json!({ "provided": "previous_run", "ref": "w:plan" }));
+    let cause = absent("previous_run", None, "w:plan");
+    let mut run = Run::new(&program, "p");
+    run.made("root", &at("x", 1), "plan", "v1")
+        .ended("root", &at("m", 1), failed(Some(cause.clone())), &[])
+        .ended("root", &at("m", 1), refused(), &[]);
+    assert_eq!(run.reads("root", &below(&at("m", 1), own_failed())), "b=v1");
+    let same = nth(&at("m", 1), own_failed(), 1);
+    assert_eq!(run.cause("root", &same), cause);
+}
+
+#[test]
+fn a_refusal_as_the_only_result_gives_what_it_names() {
+    let program = handled(json!("x:plan"));
+    let mut run = Run::new(&program, "p");
+    run.made("root", &at("x", 1), "plan", "v1")
+        .ended("root", &at("m", 1), refused(), &["v1"])
+        .passes("root", &[0])
+        .made("root", &at("x", 2), "plan", "v2");
+    let same = nth(&at("m", 1), own_failed(), 1);
+    assert_eq!(run.reads("root", &same), "a=v1");
+    assert_eq!(run.reads("root", &below(&at("m", 1), own_failed())), "b=v1");
+}
+
 // ── Recording and the review facts ───────────────────────────────────────────────────────────
 
 /// The facts of a produced revision.
