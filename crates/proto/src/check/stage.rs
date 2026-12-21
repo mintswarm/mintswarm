@@ -1,7 +1,8 @@
 //! The stage contract over [`StageResult`]: its typed artefact, stage round
 //! and outputs, and the question checks and the status rule of
-//! `.mintswarm/stages.md`, with the wording and order of the base domain
-//! question checks.
+//! `.mintswarm/stages.md`, with the wording and order that
+//! [`QuestionViolation`]'s `Display` gives, which `tests/stage_result_checks.rs`
+//! pins.
 //!
 //! [`stage_header`] runs the field rules alone, on a header the frontmatter
 //! reader has read, which has no round or outputs yet; [`stage_questions`]

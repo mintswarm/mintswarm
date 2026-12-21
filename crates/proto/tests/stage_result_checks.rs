@@ -1,7 +1,7 @@
 //! The stage contract over the generated `StageResult`: each question check,
 //! field rule and the status rule of `.mintswarm/stages.md` gives its typed
-//! error, with the base domain question checks' wording, and a valid result
-//! is accepted. [`stage_header`] runs the field rules alone and
+//! error, with the wording `QuestionViolation`'s `Display` gives, and a
+//! valid result is accepted. [`stage_header`] runs the field rules alone and
 //! [`stage_questions`] the question checks and the status rule.
 
 #![cfg(test)]
