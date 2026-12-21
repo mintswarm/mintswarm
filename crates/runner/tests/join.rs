@@ -21,10 +21,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use mintswarm_config::load_runner_config;
 use mintswarm_proto::common::v1::Secret;
-use mintswarm_proto::fakes::plane::{ASSERTION_TYPE, FakePlane, RunningFakePlane};
+use mintswarm_proto::fakes::plane::{FakePlane, RunningFakePlane};
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::{
-    AuthenticateRequest, ProjectRepository, RegisterRequest, Repository,
+    ASSERTION_TYPE, AuthenticateRequest, ProjectRepository, RegisterRequest, Repository,
 };
 use mintswarm_runner::join::{self, JoinError};
 use mintswarm_runner::plane_channel::{self, ChannelError, Fingerprint, Trust};

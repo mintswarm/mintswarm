@@ -27,8 +27,11 @@ export PYTHONDONTWRITEBYTECODE=1
 MSW_HELPERS="common.sh msw-new-job
 pipeline-state.py msw-new-job
 deps.sh msw-ship
+fmt-review.py msw-post-review
 keep.sh msw-post-review
 plan-record.sh msw-plan-package
+package-record.sh msw-package-request
+package-request.sh msw-package-request
 package.py msw-plan-package
 finish.sh msw-land
 preconditions.py msw-judged-land"
@@ -694,6 +697,17 @@ msw_check_render() {
     msw_template_render "checks/$template" "$@"
 }
 
+# msw_plan_mode ISSUE SLUG: the approval mode, pipeline.plan.approval.mode, of the config at the job
+# base; refuses unreadable-input when yq cannot read that config. Assign its output to a variable of
+# its own, so that a refusal stops the script.
+msw_plan_mode() {
+    local base config
+    base="$(msw_job_base "$(msw_job_dir "$1" "$2")")" || exit "$?"
+    config="$(git -C "$(msw_worktree "$1" "$2")" show "$base:.mintswarm/config.yaml")" || msw_fail "no config at the job base"
+    yq '.pipeline.plan.approval.mode // ""' <<<"$config" ||
+        msw_refuse unreadable-input "cannot read the plan approval mode of the config at the job base $base"
+}
+
 # msw_render_package KIND DATA BINDING...: the approval package of KIND (plan, design or
 # decomposition) on stdout: the marker, the digest line of the first BINDING, which is the binding
 # line of the artefact to approve, and the binding list of them all, then a blank line and
@@ -1111,8 +1125,9 @@ msw_route_verdict() {
     esac
 }
 
-# msw_plan_policy ISSUE SLUG BASE DIR: writes the policy a plan's safety verdicts are checked against,
-# one entry per line: DIR/experimental, the experimental folders at the job base BASE, and
+# msw_plan_policy ISSUE SLUG BASE DIR: writes the policy a plan's safety verdicts are checked against:
+# DIR/gates, the gates at the job base BASE as JSON, which name the files whose edits are gate changes;
+# and, one entry per line, DIR/experimental, the experimental folders at BASE, and
 # DIR/protected, the protected globs at BASE. A base from before the key
 # pipeline.landing.protected_paths has no such globs, so those of the work branch's config count
 # then. Only an absent key falls back: a config that does not read, or whose sections or list have
@@ -1127,6 +1142,8 @@ msw_plan_policy() {
     config="$(git -C "$(msw_worktree "$1" "$2")" show "$3:.mintswarm/config.yaml")" || msw_fail "no config at the job base"
     yq '.pipeline.experimental_folders // [] | .[]' <<<"$config" >"$4/experimental" ||
         msw_refuse unreadable-input "cannot read the experimental folders of the config at $at"
+    yq -o=json '.pipeline.gates // {}' <<<"$config" >"$4/gates" ||
+        msw_refuse unreadable-input "cannot read the gates of the config at $at"
     if [ "$(yq "$absent" <<<"$config" || true)" = true ]; then
         msw_setup
         at="origin/$MSW_WORK_BRANCH"
@@ -1149,7 +1166,8 @@ msw_plan_verdicts() {
     msw_plan_policy "$1" "$2" "$base" "$MSW_VERDICT_TMP"
     msw_route_verdict "$1" "$2" plan "$job/outputs/assessment.md" "$(msw_sha256 "$plan")" \
         --record "$job/outputs/decision.json" --plan "$plan" --assessment "$job/outputs/assessment.md" \
-        --base "$base" --protected "$MSW_VERDICT_TMP/protected" --experimental "$MSW_VERDICT_TMP/experimental"
+        --base "$base" --protected "$MSW_VERDICT_TMP/protected" --gates "$MSW_VERDICT_TMP/gates" \
+        --experimental "$MSW_VERDICT_TMP/experimental"
 }
 
 # msw_decomposition_verdicts ISSUE SLUG: msw_route_verdict on the decomposition, with the assessment

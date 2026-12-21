@@ -1,0 +1,8 @@
+{
+  "review": "https://github.com/o/r/pull/9#pullrequestreview-70",
+  "summary": "One point is fixed and one is disputed.",
+  "responses": [
+    { "finding": "R1", "response": "fixed", "commit": "0123abc", "detail": "The `store` crate checks the length." },
+    { "finding": "R2", "response": "disputed", "commit": null, "detail": "The plan keeps the old name." }
+  ]
+}

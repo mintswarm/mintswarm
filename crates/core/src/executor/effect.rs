@@ -1,0 +1,267 @@
+//! The `effect` handler: runs the one action a project's effect jobs have, `sync_assignment`, the
+//! assignment job, which brings an issue's assignees in line with its interactions.
+//!
+//! The queue plans the job in each transaction that opens or ends an interaction that assigns
+//! someone (`queue/assignees.rs`). The payload names the interactions the job acts for, and a
+//! run reads who they list and which are open when it starts, so a merge or a late run never acts
+//! on old facts:
+//!
+//! 1. The issue's open interactions and the ones the payload names are compared with
+//!    [`mintswarm_domain::assignees::changes`]: the people of an open one are assigned, and those
+//!    that only ended ones list are removed.
+//! 2. In a project with `tracker.state`, a run with people to remove or to restore reads the
+//!    issue's `msw-state`. While it is `awaiting approval`, the approver is assigned with no
+//!    interaction to show for it, so nobody is removed. A failed read removes nobody either.
+//! 3. The people to assign are assigned, and then those to remove are removed, as far as the
+//!    plane made their assignment. A failure is kept to the end, so a login the tracker does not
+//!    accept never keeps somebody else assigned.
+//!
+//! **Removals are recorded first.** An approval may begin while the job removes its approver. In a
+//! project with `tracker.state` the run therefore writes whom it is about to remove into its own
+//! job, and removes them only when the answer is [`Coalesced::Rerun`]: the job is still leased,
+//! and runs once more. That run reads `msw-state` after the removal, and assigns the recorded
+//! people again when an approval is awaited. The records stay in the payload until a run
+//! completes, so a partial removal, a failure or a crash loses nobody.
+//!
+//! Every failure may be retried, and an exhausted job is re-opened [`PENDING_RETRY`] later. A job
+//! with an action the handler does not know fails before any read or tracker call, so it waits
+//! for a plane that knows it.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use mintswarm_config::{AWAITING_APPROVAL, StateSettings};
+use mintswarm_domain::assignees::{Changes, ListedInteraction, changes, contains};
+use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead};
+use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::tracker::{AssignmentReason, Assignments, Fields, Login};
+use mintswarm_proto::job::queue::{
+    AttemptFailure, Carry, Coalesced, Job, JobScope, ServiceScope, Successors,
+};
+use serde_json::Value;
+
+use super::{Done, HandlerFuture, PlaneJobHandler};
+use crate::queue::{Asked, PgJobQueue, PgJobQueueError, SYNC_ASSIGNMENT, action, idle_payload};
+use crate::state_sync::Served;
+use crate::state_sync::queue::PENDING_RETRY;
+
+/// What the `effect` handler acts on for one project.
+#[derive(Debug)]
+pub struct EffectProject<T> {
+    /// The tracker of the project's repository.
+    pub tracker: Arc<T>,
+    /// The project's `tracker.state`; without it the project awaits no approval on the tracker.
+    pub state: Option<StateSettings>,
+}
+
+/// Runs `effect` jobs with the [`EffectProject`] of each project it serves.
+#[derive(Debug)]
+pub struct EffectHandler<T> {
+    queue: PgJobQueue,
+    projects: Served<EffectProject<T>>,
+}
+
+impl<T> EffectHandler<T> {
+    /// The handler of the projects `projects` holds when each job runs, a table its builder keeps
+    /// setting entries in, reading and recording on `queue`.
+    pub fn shared(queue: PgJobQueue, projects: Served<EffectProject<T>>) -> Self {
+        Self { queue, projects }
+    }
+}
+
+/// Why a step of a run failed.
+#[derive(Debug, thiserror::Error)]
+enum SyncError<E: std::error::Error + 'static> {
+    /// A queue call failed.
+    #[error("the job queue failed")]
+    Queue(#[from] PgJobQueueError),
+    /// The issue's `msw-state` was not read.
+    #[error("msw-state was not read")]
+    State(#[source] FieldError),
+    /// The tracker did not read or change the assignees.
+    #[error("the tracker failed")]
+    Tracker(#[source] E),
+    /// The job took no record of the removal while leased: this attempt has lost its lease.
+    #[error("the removal was not recorded: {0:?}")]
+    NotRecorded(Coalesced),
+}
+
+/// One run of the assignment job of an issue.
+struct AssignmentRun<T> {
+    queue: PgJobQueue,
+    project: ProjectId,
+    issue: IssueNumber,
+    entry: Arc<EffectProject<T>>,
+}
+
+impl<T> AssignmentRun<T>
+where
+    T: Fields + Assignments + Send + Sync + 'static,
+{
+    /// Does what `asked` asks for, as the module says, and gives whether every step succeeded.
+    async fn sync(&self, asked: &Asked) -> bool {
+        let mut wanted = match self.changes(asked).await {
+            Ok(wanted) => wanted,
+            Err(error) => {
+                self.warn(&error);
+                return false;
+            }
+        };
+        let mut done = true;
+        let mut awaited = false;
+        if let Some(state) = &self.entry.state
+            && !(wanted.remove.is_empty() && asked.restore.is_empty())
+        {
+            match self.awaits_approval(state).await {
+                Ok(read) => awaited = read,
+                Err(error) => {
+                    self.warn(&error);
+                    done = false;
+                    wanted.remove.clear();
+                }
+            }
+        }
+        let wanted = wanted.under_approval(awaited, &asked.restore);
+        for step in [
+            self.assign(wanted.assign).await,
+            self.remove(&wanted.remove).await,
+        ] {
+            if let Err(error) = step {
+                self.warn(&error);
+                done = false;
+            }
+        }
+        done
+    }
+
+    /// The changes the issue's interactions ask for now.
+    async fn changes(&self, asked: &Asked) -> Result<Changes, SyncError<T::Error>> {
+        let listed: Vec<ListedInteraction> = self
+            .queue
+            .assigning_interactions(&self.project, &self.issue, &asked.interactions)
+            .await?
+            .into_iter()
+            .map(|interaction| ListedInteraction {
+                acted_for: asked.interactions.contains(&interaction.id),
+                logins: interaction.logins,
+                open: interaction.open,
+            })
+            .collect();
+        Ok(changes(&listed))
+    }
+
+    /// Whether the issue's `msw-state` is `awaiting approval`, or has it among conflicting
+    /// labels. An unset state and one `state` does not configure are not.
+    async fn awaits_approval(&self, state: &StateSettings) -> Result<bool, SyncError<T::Error>> {
+        let read = self
+            .entry
+            .tracker
+            .read_field(self.issue.clone(), &state.field_ref())
+            .await;
+        match read {
+            Ok(FieldRead::Unset) | Err(FieldError::Field(FieldFinding::OptionUnmapped)) => {
+                Ok(false)
+            }
+            Ok(FieldRead::Value(value)) => Ok(value.name == AWAITING_APPROVAL),
+            Ok(FieldRead::Conflict(values)) => {
+                Ok(values.iter().any(|value| value.name == AWAITING_APPROVAL))
+            }
+            Err(error) => Err(SyncError::State(error)),
+        }
+    }
+
+    /// Assigns `people`, with no call for nobody.
+    async fn assign(&self, people: Vec<Login>) -> Result<(), SyncError<T::Error>> {
+        if people.is_empty() {
+            return Ok(());
+        }
+        self.entry
+            .tracker
+            .assign(self.issue.clone(), people, AssignmentReason::NeedsInput)
+            .await
+            .map_err(SyncError::Tracker)
+    }
+
+    /// Removes those of `people` whose assignment the plane made, recorded first in a project
+    /// with `tracker.state`.
+    async fn remove(&self, people: &[Login]) -> Result<(), SyncError<T::Error>> {
+        if people.is_empty() {
+            return Ok(());
+        }
+        let tracker = &self.entry.tracker;
+        let mut going = tracker
+            .own_assignees(self.issue.clone())
+            .await
+            .map_err(SyncError::Tracker)?;
+        going.retain(|login| contains(people, login));
+        if going.is_empty() {
+            return Ok(());
+        }
+        if self.entry.state.is_some() {
+            let recorded = self
+                .queue
+                .record_removal(&self.project, &self.issue, &going)
+                .await?;
+            if !matches!(recorded, Coalesced::Rerun(_)) {
+                return Err(SyncError::NotRecorded(recorded));
+            }
+        }
+        tracker
+            .release_named(self.issue.clone(), going)
+            .await
+            .map_err(SyncError::Tracker)
+    }
+
+    /// Logs a step's failure.
+    fn warn(&self, error: &SyncError<T::Error>) {
+        tracing::warn!(target: "effect", project = %self.project.0, issue = self.issue.0,
+            %error, source = std::error::Error::source(error).map(tracing::field::display),
+            "the assignment job failed");
+    }
+}
+
+impl<T> PlaneJobHandler for EffectHandler<T>
+where
+    T: Fields + Assignments + Send + Sync + 'static,
+{
+    /// Runs the job's action. The attempt fails for an action the handler does not know, for a job
+    /// of a project it does not serve, and when any step of the run failed; otherwise the job
+    /// completes, carrying only what was written into it during the run.
+    fn run(&self, job: Job) -> HandlerFuture {
+        let known = action(&job.payload) == Some(SYNC_ASSIGNMENT);
+        let run = match &job.scope {
+            JobScope::Service(ServiceScope {
+                project,
+                issue: Some(issue),
+            }) if known => self.projects.get(project).map(|entry| AssignmentRun {
+                queue: self.queue.clone(),
+                project: project.clone(),
+                issue: issue.clone(),
+                entry,
+            }),
+            _ => None,
+        };
+        Box::pin(async move {
+            let Some(run) = run else {
+                return Err(AttemptFailure::failed());
+            };
+            if !run.sync(&Asked::of(&job.payload)).await {
+                return Err(AttemptFailure::failed());
+            }
+            Ok(Done {
+                usage: Value::Null,
+                successors: Successors {
+                    carry: Some(Carry {
+                        taken: job.payload,
+                        base: idle_payload(),
+                    }),
+                    ..Successors::default()
+                },
+            })
+        })
+    }
+
+    fn reopen_exhausted(&self) -> Option<Duration> {
+        Some(PENDING_RETRY)
+    }
+}

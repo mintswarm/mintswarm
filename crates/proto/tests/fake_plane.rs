@@ -19,15 +19,15 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use mintswarm_proto::check::Receive;
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::fakes::plane::{
-    ASSERTION_TYPE, CHUNK_BYTES, CLOCK_SKEW, DEV_RUNNER_ID, DevCalls, FakePlane, RunningFakePlane,
+    CHUNK_BYTES, CLOCK_SKEW, DEV_RUNNER_ID, DevCalls, FakePlane, RunningFakePlane,
 };
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::{
-    AuthenticateRequest, AuthenticateResponse, BlobPurpose, ConnectRequest, ConnectResponse,
-    GetBlobRequest, Hello, HelloAccepted, MemoryStoreLocation, ProjectRepository, PutBlobHeader,
-    PutBlobRequest, PutBlobResponse, REPOSITORY_MISMATCH, RegisterRequest, RegisterResponse,
-    Repository, RunnerMode, StatBlobsRequest, UPGRADE_REQUIRED, connect_request, connect_response,
-    get_blob_response, hello_ack, put_blob_request,
+    ASSERTION_TYPE, AuthenticateRequest, AuthenticateResponse, BlobPurpose, ConnectRequest,
+    ConnectResponse, GetBlobRequest, Hello, HelloAccepted, MemoryStoreLocation, ProjectRepository,
+    PutBlobHeader, PutBlobRequest, PutBlobResponse, REPOSITORY_MISMATCH, RegisterRequest,
+    RegisterResponse, Repository, RunnerMode, StatBlobsRequest, UPGRADE_REQUIRED, connect_request,
+    connect_response, get_blob_response, hello_ack, put_blob_request,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};

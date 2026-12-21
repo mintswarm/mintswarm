@@ -2,15 +2,15 @@
 //! hands every ingested delivery to them off the ingest path, the sweeps, and the core of the
 //! one-shot `state-sync` subcommand.
 //!
-//! - [`Tables`] holds what the `evaluate`, `sweep` and `sweep_commit` handlers and the relay
-//!   serve, by project, which projects are swept, and the appender of the keeper's plane events
-//!   once the watch log opens. [`Tables::register`] puts the three
+//! - [`Tables`] holds what the `evaluate`, `effect`, `sweep` and `sweep_commit` handlers and the
+//!   relay serve, by project, which projects are swept, and the appender of the keeper's plane events
+//!   once the watch log opens. [`Tables::register`] puts the four
 //!   handlers on an executor's table before any project has loaded, the sweep's over the
 //!   work-item DAG, the code repositories' pull listing and the projects' admission settings; a
 //!   job of a project not loaded yet fails its attempt and is retried.
 //! - [`load_projects`] reads the id of each project whose trust loop has loaded its settings,
 //!   builds the project's tracker, blobs and checkpoints with a [`ProjectBuilder`], sets its
-//!   sweep and commit entries in the tables, and, with `tracker.state`, its evaluators and
+//!   effect, sweep and commit entries in the tables, and, with `tracker.state`, its evaluators and
 //!   hand-off, says so with a `loaded` line, and plans its start sweep. A project whose settings
 //!   hold no `tracker.state` gets one `off` line and a reconcile-only hand-off
 //!   ([`StateSync::reconcile_only`]), with no evaluator: its deliveries plan `reconcile` and
@@ -59,6 +59,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use mintswarm_core::blob::{BlobStore, PgBlobs};
+use mintswarm_core::executor::effect::{EffectHandler, EffectProject};
 use mintswarm_core::executor::priority_read::{PriorityProject, plan_priority_read};
 use mintswarm_core::executor::{Handlers, PlaneJobHandler};
 use mintswarm_core::item_dag::ItemDag;
@@ -113,6 +114,8 @@ pub const SWEEP_RETRY: Duration = Duration::from_secs(30);
 pub struct Tables<T, B, C> {
     /// Each project's evaluators, which the `evaluate` handler runs.
     pub evaluators: Served<Evaluator<T, B>>,
+    /// Each project's tracker and `tracker.state`, which the `effect` handler acts on.
+    pub effects: Served<EffectProject<T>>,
     /// Each project's sweep, which the `sweep` handler runs.
     pub sweeps: Served<SweepProject<T, C>>,
     /// Each project's repository and checkpoint store, which the `sweep_commit` handler writes.
@@ -131,6 +134,7 @@ impl<T, B, C> Clone for Tables<T, B, C> {
     fn clone(&self) -> Self {
         Self {
             evaluators: self.evaluators.clone(),
+            effects: self.effects.clone(),
             sweeps: self.sweeps.clone(),
             commits: self.commits.clone(),
             hand_offs: self.hand_offs.clone(),
@@ -144,6 +148,7 @@ impl<T, B, C> Default for Tables<T, B, C> {
     fn default() -> Self {
         Self {
             evaluators: Served::default(),
+            effects: Served::default(),
             sweeps: Served::default(),
             commits: Served::default(),
             hand_offs: Served::default(),
@@ -185,7 +190,7 @@ where
     B: BlobStore + 'static,
     C: CheckpointStore + 'static,
 {
-    /// Puts the `evaluate`, `sweep` and `sweep_commit` handlers over these tables in
+    /// Puts the `evaluate`, `effect`, `sweep` and `sweep_commit` handlers over these tables in
     /// `handlers`, planning on `queue`; the sweep reads the work-item DAG `dag` and lists the
     /// code repositories' pull requests with `pulls`, under each project's settings in
     /// `admission`, classes issues' authors with `senders`, and gives its lines to `sink`.
@@ -212,6 +217,10 @@ where
                 queue.clone(),
                 self.evaluators.clone(),
             )) as Arc<dyn PlaneJobHandler>,
+        );
+        handlers.insert(
+            Kind::Job(JobKind::Effect),
+            Arc::new(EffectHandler::shared(queue.clone(), self.effects.clone())),
         );
         handlers.insert(
             Kind::Job(JobKind::Sweep),
@@ -579,8 +588,8 @@ pub async fn load_projects_after<P, S>(
 /// Builds the state-sync of each project whose id `loaded` gives, until the channel closes.
 ///
 /// For each it reads the project's loaded settings, builds its tracker and stores with the
-/// builder, and sets its sweep (over its code repositories), commit entry and swept entry in the
-/// tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on, the
+/// builder, and sets its effect entry, sweep (over its code repositories), commit entry and swept
+/// entry in the tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on, the
 /// keeper's skipped poster with the built bee logins, and a `skipped_poster_off` line when there
 /// are none, and the keeper's plane events appended through [`Tables::plane_events`] when it is
 /// set) and hand-off (approvals on), and reports a `loaded` [`Report::StateSync`] line; without it, it
@@ -590,7 +599,7 @@ pub async fn load_projects_after<P, S>(
 /// marking the project on the relay when that fails, with a `sweep_failed` line. With
 /// [`LoadSetup::priority`], it also sets the project's priority entry over its built tracker
 /// and plans its `priority_read`, with `tracker.state` or without. A project whose builder
-/// fails gets one `off` line and a reconcile-only hand-off, with no evaluator, sweep, commit
+/// fails gets one `off` line and a reconcile-only hand-off, with no evaluator, effect entry, sweep, commit
 /// entry, start sweep or priority read. A project with no tracked GitHub repository, or whose
 /// settings have not loaded, gets one `off` line and nothing else.
 pub async fn load_projects<P>(
@@ -660,6 +669,13 @@ pub async fn load_projects<P>(
             }
         };
         let tables = &setup.tables;
+        tables.effects.set(
+            &project,
+            EffectProject {
+                tracker: Arc::clone(&built.tracker),
+                state: settings.state.clone(),
+            },
+        );
         tables.sweeps.set(
             &project,
             SweepProject {

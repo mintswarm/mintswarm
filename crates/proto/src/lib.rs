@@ -75,6 +75,11 @@ mod mintswarm {
             /// `Register` when the runner's protocol minor is below the lowest
             /// the plane accepts (design §9.1, §10).
             pub const UPGRADE_REQUIRED: &str = "upgrade_required";
+
+            /// The only `client_assertion_type` `Authenticate` accepts (RFC 7523; design
+            /// §9.2).
+            pub const ASSERTION_TYPE: &str =
+                "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
         }
 
         /// The `mintswarm.runner.local.v1` package.

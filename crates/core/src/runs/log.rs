@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use super::{
     JudgedRevision, PgRuns, PgRunsError, RevisionId, RunId, bigint, data_kind, get, json_value,
-    out_of_range, sql, unsigned,
+    out_of_range, pg, sql, unsigned,
 };
 use crate::blob::{BlobStore, PgBlobError, PgBlobs};
 use crate::item_dag::micros;
@@ -360,7 +360,7 @@ impl PgRuns {
             let known = client
                 .query_one(sql::LOG_PROJECT, &[&query.project.0])
                 .await
-                .map_err(PgRunsError::Postgres)?;
+                .map_err(pg)?;
             if !get::<bool>(&known, 0)? {
                 return Ok(LogPage::default());
             }
@@ -379,7 +379,7 @@ impl PgRuns {
                     ],
                 )
                 .await
-                .map_err(PgRunsError::Postgres)?;
+                .map_err(pg)?;
             let mut entries = rows.iter().map(log_entry).collect::<Result<Vec<_>, _>>()?;
             let more = entries.len() > query.limit;
             entries.truncate(query.limit);

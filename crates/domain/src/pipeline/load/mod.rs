@@ -54,7 +54,8 @@
 //! [`CompiledProgram::occurrence`] an occurrence by its path, site, reach and limit level. Neither
 //! names one call, since calls of different chains share an occurrence: a [`CallPlace`] does, and
 //! [`CompiledProgram::resolve_place`] follows one to its call, its occurrence, the entries that
-//! follow it and the frame it expands to.
+//! follow it and the frame it expands to. [`CompiledProgram::read_scope`] says which call list and
+//! inputs the references of that call read, and from where, as phase 7 decides it.
 
 mod assignment;
 mod capabilities;
@@ -91,7 +92,7 @@ pub use driver::{
 pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
 pub use kind_schemas::KindSchema;
-pub use place::{CallPlace, PlaceChain, PlaceError, PlaceStep, PlacedCall};
+pub use place::{CallPlace, Holder, PlaceChain, PlaceError, PlaceStep, PlacedCall, ReadScope};
 pub use program::{
     CompiledProgram, DataMessage, FileOrigin, FrontmatterCheck, KindCheck, ProgramCall,
     ProgramEntry, ProgramFile, ProgramFrame, ProgramFrameKey, ProgramGuard, ProgramPipeline,

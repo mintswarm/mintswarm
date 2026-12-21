@@ -23,7 +23,8 @@ import "mintswarm/watch/v1/github.proto";
 // otherwise the draft. A replay is answered before the `etag` and the draft's
 // state are checked, so a write whose answer was lost can be sent again as it
 // was. A call that fails stores no answer, so sending it again evaluates it
-// again.
+// again, except a write whose commit the database did not answer: it fails
+// `UNAVAILABLE`, and if it was made, its answer is stored and replayed.
 //
 // Paging (§11): `page_size` defaults to 50 and is at most 200; `page_token`
 // is the `next_page_token` of the previous page, an opaque cursor. The last
@@ -74,8 +75,10 @@ import "mintswarm/watch/v1/github.proto";
 // `PROJECT_SETTINGS_UNAVAILABLE`, `UNAVAILABLE`: the project's settings have
 // not loaded yet. A search needs them only with a `components` filter.
 //
-// `DATABASE_UNAVAILABLE`, `UNAVAILABLE`: the database could not be reached,
-// or a lock wait ran out.
+// `DATABASE_UNAVAILABLE`, `UNAVAILABLE`: the database could not be reached or
+// did not answer in time, or a lock wait ran out. After a missing answer a
+// write may have been made and its answer stored, so it is sent again with the
+// same `session` and `request_id`.
 //
 // `DATABASE_FAILED`, `INTERNAL`: any other database failure. Sending the call
 // again does not help until the cause is fixed.
