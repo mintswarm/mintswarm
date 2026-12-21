@@ -2982,3 +2982,14 @@ terms:
     see: ["control plane", "runner"]
     refs: ["crates/proto/src/link.rs"]
     symbols: ["PlaneLink"]
+
+  - term: "serde naming"
+    definition: >-
+      The JSON and YAML form of a message that stored rows, the frontmatter and result records
+      use: keys are the proto field names, an enum value is its name after the enum's prefix in
+      lower case, and a timestamp is an RFC 3339 string; mintswarm_proto::serde_naming maps any
+      generated message to and from it, writing every key.
+    kind: "project"
+    see: ["frontmatter"]
+    refs: ["docs/architecture/runner-protocol.md#frontmatter"]
+    symbols: ["serde_naming"]
