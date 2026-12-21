@@ -1,19 +1,29 @@
 //! The scenario driver: runs each scenario of the scenario list
 //! ([`SCENARIOS`](super::scenarios::SCENARIOS)) against a fake runner and a
-//! fake plane, fake against fake, and reports it passed, failed or pending.
+//! fake plane, fake against fake, and reports whether it passed or failed.
 //!
-//! A scenario is pending at the first step that needs an `Assignment` or
-//! credential message, which the fakes cannot send yet; [`pending_step`]
-//! finds it without running anything. Every other scenario runs on a fresh
-//! [`FakePlane`] with a frozen clock and one registered [`FakeRunner`] whose
-//! [`ScenarioClock`] starts at the plane's time. Each step is applied in
-//! order, and each expectation waits for its evidence for at most
-//! [`WAIT_TIMEOUT`]; a timeout fails the scenario at that step.
+//! Every scenario runs on a fresh [`FakePlane`] with a frozen clock and one
+//! registered [`FakeRunner`] with two workers and automatic claiming on,
+//! whose [`ScenarioClock`] starts at the plane's time. Each step is applied
+//! in order, and a step that causes a message returns only once the driver
+//! has seen that message's effect, so no later step overtakes it. Each wait
+//! lasts at most [`WAIT_TIMEOUT`]; a timeout fails the scenario at that
+//! step. After the last step, every attempt the runner started must have
+//! arrived in a `ClaimResult` before its `attempt_started` was sent.
 //!
 //! The steps map onto the fakes as follows:
 //!
-//! - a first `PlaneSendsAssignment` of an attempt seeds the plane's lease
-//!   and has the runner hold the attempt and report `attempt_started`;
+//! - an assignment, first, repeated or a second attempt of a job, goes
+//!   through the plane's queue to the runner's open claim, as a `StepJob` of
+//!   the step the attempt's next `RunnerStartsStep` names, or a `StageJob`
+//!   when none follows;
+//! - a `RunnerStartsStep` waits until the runner is in that step, and a
+//!   commit's head is recorded for the outcome to carry;
+//! - a push credential grant waits until the runner holds the credential,
+//!   and a push rejection is injected into the attempt whose step is the
+//!   push;
+//! - a revoked lease reaches the runner in the `HeartbeatAck` of a heartbeat
+//!   the driver sends;
 //! - every time step goes through [`advance_time`];
 //! - the runner holds its replay after each connect, and the driver releases
 //!   it at the first later step that is not a plane-side fault, so a fault
@@ -35,11 +45,12 @@ use super::runner::{
     UploadPause, sha256_hex,
 };
 use super::scenarios::{Action, Attempt, Expectation, Fault, Outcome, Scenario, Step, WorkStep};
-use crate::fakes::plane::AttemptState;
+use crate::fakes::plane::{AttemptState, StoredEvent};
 use crate::runner::v1::{
-    Assignment, AttemptOutcomeKind, CommitParameters, GateCommand, GatesParameters, GoAwayReason,
-    HelloRejectionStatus, PlaneAttemptState, ProjectRepository, PushParameters, StepJob, StepKind,
-    assignment, connect_request, connect_response, directive, hello_ack, runner_event, step_job,
+    Assignment, AttemptOutcomeKind, AttemptStartFailedReason, CommitParameters, CredentialRequest,
+    GateCommand, GatesParameters, GoAwayReason, HelloRejectionStatus, PlaneAttemptState,
+    ProjectRepository, PushParameters, StepJob, StepKind, assignment, connect_request,
+    connect_response, credential_request, directive, hello_ack, runner_event, step_job,
 };
 
 /// The longest the driver waits for one expectation's evidence.
@@ -66,24 +77,13 @@ const WORKERS: u32 = 2;
 /// How often a wait on the plane's state looks again.
 const POLL: Duration = Duration::from_millis(2);
 
-/// A scenario that was not run, with the step that needs a message the
-/// fakes cannot send yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Pending {
-    /// The scenario's name.
-    pub name: &'static str,
-    /// The index of the blocking step.
-    pub step_index: usize,
-    /// The blocking step.
-    pub step: Step,
-}
-
 /// A scenario that failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     /// The scenario's name.
     pub name: &'static str,
-    /// The index of the failing step; `None` when the setup failed.
+    /// The index of the failing step; `None` when the run failed outside
+    /// its steps: in its setup, or in the check after its last step.
     pub step_index: Option<usize>,
     /// What went wrong.
     pub message: String,
@@ -93,7 +93,11 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.step_index {
             Some(index) => write!(f, "{} failed at step {index}: {}", self.name, self.message),
-            None => write!(f, "{} failed in its setup: {}", self.name, self.message),
+            None => write!(
+                f,
+                "{} failed outside its steps: {}",
+                self.name, self.message
+            ),
         }
     }
 }
@@ -103,8 +107,6 @@ impl fmt::Display for Failure {
 pub enum Verdict {
     /// Every step was applied and every expectation met.
     Passed,
-    /// The scenario needs a message the fakes cannot send yet.
-    Pending(Pending),
     /// A step failed.
     Failed(Failure),
 }
@@ -114,47 +116,8 @@ pub enum Verdict {
 pub struct Report {
     /// The names of the scenarios that passed.
     pub passed: Vec<&'static str>,
-    /// The scenarios that were not run.
-    pub pending: Vec<Pending>,
     /// The scenarios that failed.
     pub failed: Vec<Failure>,
-}
-
-/// The first step of `scenario` that needs an `Assignment` or credential
-/// message, with its index, or `None` when the fakes can run it all.
-///
-/// Those steps are a repeated assignment of the same attempt, a second
-/// attempt of a running job, a work step, a push credential and what
-/// follows from it, and an outcome's head commit.
-pub fn pending_step(scenario: &Scenario) -> Option<(usize, Step)> {
-    let mut assigned: Vec<Attempt> = Vec::new();
-    scenario
-        .steps
-        .iter()
-        .enumerate()
-        .find_map(|(index, &step)| {
-            let pending = match step {
-                Step::Action(Action::PlaneSendsAssignment { attempt, .. }) => {
-                    let repeated = assigned.contains(&attempt);
-                    assigned.push(attempt);
-                    repeated
-                }
-                Step::Action(
-                    Action::PlaneSendsSecondAttempt { .. }
-                    | Action::RunnerStartsStep { .. }
-                    | Action::PlaneGrantsPushCredential { .. },
-                )
-                | Step::Fault(Fault::PushRejectedForAuthentication)
-                | Step::Expect(
-                    Expectation::RunnerRequestsPushCredential { .. }
-                    | Expectation::RunnerIgnoresDuplicate { .. }
-                    | Expectation::StartFailedDuplicate { .. }
-                    | Expectation::OutcomeCarriesHead { .. },
-                ) => true,
-                _ => false,
-            };
-            pending.then_some((index, step))
-        })
 }
 
 /// Runs every scenario of `scenarios` in order and reports each.
@@ -163,7 +126,6 @@ pub async fn run_all(scenarios: &[Scenario]) -> Report {
     for scenario in scenarios {
         match run_scenario(scenario).await {
             Verdict::Passed => report.passed.push(scenario.name),
-            Verdict::Pending(pending) => report.pending.push(pending),
             Verdict::Failed(failure) => report.failed.push(failure),
         }
     }
@@ -171,15 +133,9 @@ pub async fn run_all(scenarios: &[Scenario]) -> Report {
 }
 
 /// Runs `scenario` on a fresh frozen-clock fake plane with one registered
-/// fake runner, unless it is pending.
+/// fake runner, then checks that every attempt the runner started arrived
+/// in a `ClaimResult` first.
 pub async fn run_scenario(scenario: &Scenario) -> Verdict {
-    if let Some((step_index, step)) = pending_step(scenario) {
-        return Verdict::Pending(Pending {
-            name: scenario.name,
-            step_index,
-            step,
-        });
-    }
     let failure = |step_index, message| {
         Verdict::Failed(Failure {
             name: scenario.name,
@@ -198,7 +154,14 @@ pub async fn run_scenario(scenario: &Scenario) -> Verdict {
         }
     }
     run.finish().await;
-    Verdict::Passed
+    // The runner's log survives its stop, so it holds every stream's.
+    match run.runner.with_log(undelivered) {
+        Some(attempt) => failure(
+            None,
+            format!("the runner started {attempt} without a ClaimResult that carries it"),
+        ),
+        None => Verdict::Passed,
+    }
 }
 
 /// Moves both clocks forward by `by`; they read the same again when it
@@ -373,6 +336,66 @@ fn deliveries(log: &[LogEntry], attempt_id: &str) -> usize {
         .sum()
 }
 
+/// The first attempt whose `attempt_started` `log` shows sent with no
+/// earlier `ClaimResult` carrying the attempt at that lease epoch.
+fn undelivered(log: &[LogEntry]) -> Option<String> {
+    let mut delivered: Vec<(&str, u64)> = Vec::new();
+    for entry in log {
+        match entry {
+            LogEntry::Received(_, body) => {
+                if let connect_response::Body::ClaimResult(result) = body.as_ref() {
+                    delivered.extend(result.assignments.iter().filter_map(|assignment| {
+                        let epoch = assignment.lease.as_ref()?.epoch;
+                        Some((assigned_attempt(assignment)?, epoch))
+                    }));
+                }
+            }
+            LogEntry::Sent(_, body) => {
+                if let connect_request::Body::Events(batch) = body.as_ref()
+                    && let Some(started) = batch.events.iter().find(|event| {
+                        matches!(event.body, Some(runner_event::Body::Started(_)))
+                            && !delivered.contains(&(event.attempt_id.as_str(), event.lease_epoch))
+                    })
+                {
+                    return Some(started.attempt_id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The push `CredentialRequest`s `log` shows sent, each with its index.
+fn push_requests(log: &[LogEntry]) -> Vec<(usize, CredentialRequest)> {
+    log.iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            LogEntry::Sent(_, body) => match body.as_ref() {
+                connect_request::Body::CredentialRequest(request)
+                    if matches!(request.binding, Some(credential_request::Binding::Push(_))) =>
+                {
+                    Some((index, request.clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_started(stored: &StoredEvent) -> bool {
+    matches!(stored.event.body, Some(runner_event::Body::Started(_)))
+}
+
+/// The reason of a stored `attempt_start_failed`.
+fn start_failure(stored: &StoredEvent) -> Option<AttemptStartFailedReason> {
+    match &stored.event.body {
+        Some(runner_event::Body::StartFailed(failed)) => Some(failed.reason()),
+        _ => None,
+    }
+}
+
 /// An upload the driver started and did not await.
 struct OpenUpload {
     pause: UploadPause,
@@ -400,6 +423,14 @@ struct Run<'s> {
     /// The `seq` of the last progress or record event the driver had the
     /// runner append for each attempt.
     last_events: HashMap<&'static str, u64>,
+    /// The head each attempt's commit step reached.
+    heads: HashMap<&'static str, String>,
+    /// How many push credentials the driver had the plane grant each
+    /// attempt.
+    grants: HashMap<&'static str, usize>,
+    /// The first log index at which the next push credential request is due:
+    /// after the last heartbeat of a time step, or from a rejection on.
+    request_from: Option<usize>,
     /// The sha256 of each attempt's uploaded blob.
     digests: HashMap<&'static str, String>,
     /// Whether the runner holds a replay the driver has not released.
@@ -452,6 +483,9 @@ impl<'s> Run<'s> {
             epochs: HashMap::new(),
             assignments: HashMap::new(),
             last_events: HashMap::new(),
+            heads: HashMap::new(),
+            grants: HashMap::new(),
+            request_from: None,
             digests: HashMap::new(),
             replay_held: false,
             replay_last: 0,
@@ -591,12 +625,48 @@ impl<'s> Run<'s> {
                 self.last_events.insert(attempt.0, seq);
                 Ok(())
             }
-            Action::PlaneRevokesLease { attempt } => {
-                if self.plane.revoke_lease(&attempt_id(attempt)) {
-                    Ok(())
-                } else {
-                    Err("the plane does not know the attempt".to_owned())
+            Action::PlaneSendsSecondAttempt {
+                attempt,
+                running,
+                epoch,
+            } => self.assign(index, attempt, &job_id(running), epoch).await,
+            Action::RunnerStartsStep { attempt, step } => {
+                let id = attempt_id(attempt);
+                let held = eventually("the runner to begin the step", || {
+                    self.runner
+                        .attempt(&id)
+                        .filter(|held| held.step == Some(step))
+                })
+                .await?;
+                if step == WorkStep::Commit {
+                    let head = held.head.ok_or("the commit reached no head")?;
+                    self.heads.insert(attempt.0, head);
                 }
+                Ok(())
+            }
+            Action::PlaneGrantsPushCredential {
+                attempt,
+                expires_in_seconds,
+            } => {
+                let id = attempt_id(attempt);
+                let lifetime = Duration::from_secs(expires_in_seconds);
+                self.plane.grant_push_credential(&id, lifetime);
+                *self.grants.entry(attempt.0).or_default() += 1;
+                // The plane counts from its frozen clock whether the grant
+                // answers a held request or waits armed for the next.
+                let expires_at = self.plane.now() + lifetime;
+                eventually("the runner to hold the push credential", || {
+                    (self.runner.push_credential_expiry(&id) == Some(expires_at)).then_some(())
+                })
+                .await
+            }
+            Action::PlaneRevokesLease { attempt } => {
+                if !self.plane.revoke_lease(&attempt_id(attempt)) {
+                    return Err("the plane does not know the attempt".to_owned());
+                }
+                // Only a `HeartbeatAck` tells the runner, which ends the
+                // attempt before it counts the ack.
+                self.runner.heartbeat().await.map(drop).map_err(error)
             }
             Action::PlaneRegrantsLease { attempt, epoch } => {
                 self.plane.seed_lease(SeededLease {
@@ -636,12 +706,17 @@ impl<'s> Run<'s> {
             Action::TimePasses { seconds } => {
                 advance_time(&self.runner, &self.plane, Duration::from_secs(seconds))
                     .await
-                    .map_err(error)
-            }
-            Action::PlaneSendsSecondAttempt { .. }
-            | Action::RunnerStartsStep { .. }
-            | Action::PlaneGrantsPushCredential { .. } => {
-                Err("the step needs an assignment message".to_owned())
+                    .map_err(error)?;
+                // The runner's last heartbeat closes the advance.
+                self.request_from = self
+                    .last_index(|entry| match entry {
+                        LogEntry::Sent(_, body) => {
+                            matches!(body.as_ref(), connect_request::Body::Heartbeat(_))
+                        }
+                        _ => false,
+                    })
+                    .map(|index| index + 1);
+                Ok(())
             }
         }
     }
@@ -721,7 +796,18 @@ impl<'s> Run<'s> {
                 Ok(())
             }
             Fault::PushRejectedForAuthentication => {
-                Err("the step needs an assignment message".to_owned())
+                let pushing = self
+                    .epochs
+                    .keys()
+                    .map(|label| attempt_id(Attempt(*label)))
+                    .find(|id| {
+                        self.runner
+                            .attempt(id)
+                            .is_some_and(|held| held.step == Some(WorkStep::Push))
+                    })
+                    .ok_or("no attempt is in its push")?;
+                self.request_from = Some(self.runner.with_log(<[LogEntry]>::len));
+                self.runner.reject_push(&pushing).map_err(error)
             }
         }
     }
@@ -1097,12 +1183,153 @@ impl<'s> Run<'s> {
             Expectation::DirectiveActedOnBeforeHeartbeat { attempt } => {
                 self.acted_on_before_heartbeat(attempt).await
             }
-            Expectation::RunnerIgnoresDuplicate { .. }
-            | Expectation::StartFailedDuplicate { .. }
-            | Expectation::OutcomeCarriesHead { .. }
-            | Expectation::RunnerRequestsPushCredential { .. } => {
-                Err("the step needs an assignment message".to_owned())
+            Expectation::RunnerIgnoresDuplicate { attempt } => {
+                self.ignores_duplicate(attempt).await
             }
+            Expectation::StartFailedDuplicate { attempt } => {
+                self.start_failed_duplicate(attempt).await
+            }
+            Expectation::OutcomeCarriesHead { attempt } => self.outcome_carries_head(attempt).await,
+            Expectation::RunnerRequestsPushCredential { attempt } => {
+                self.requests_push_credential(attempt)
+            }
+        }
+    }
+
+    /// The attempt's events the plane stored, fenced ones included.
+    fn attempt_events(&self, attempt: Attempt) -> Vec<StoredEvent> {
+        let id = attempt_id(attempt);
+        let mut events = self.plane.events(&self.runner_id);
+        events.retain(|stored| stored.event.attempt_id == id);
+        events
+    }
+
+    /// The runner received the attempt at least twice and runs it on, and,
+    /// once a heartbeat shows the plane has handled what the runner sent, the
+    /// plane holds one `attempt_started` and no `attempt_start_failed` of it.
+    async fn ignores_duplicate(&self, attempt: Attempt) -> Result<(), String> {
+        let id = attempt_id(attempt);
+        let received = self.runner.with_log(|log| deliveries(log, &id));
+        if received < 2 {
+            return Err(format!("the runner received the attempt {received} times"));
+        }
+        if !self
+            .runner
+            .attempt(&id)
+            .is_some_and(|held| held.status == AttemptStatus::Running)
+        {
+            return Err("the attempt no longer runs".to_owned());
+        }
+        self.runner.heartbeat().await.map_err(error)?;
+        let events = self.attempt_events(attempt);
+        let started = events.iter().filter(|stored| is_started(stored)).count();
+        let failed = events
+            .iter()
+            .filter(|stored| start_failure(stored).is_some())
+            .count();
+        if started == 1 && failed == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "the plane holds {started} attempt_started and {failed} attempt_start_failed"
+            ))
+        }
+    }
+
+    /// The plane stores an `attempt_start_failed` of the attempt, and, once
+    /// a heartbeat shows it has handled what the runner sent, exactly one,
+    /// with reason `duplicate`, and no `attempt_started`.
+    async fn start_failed_duplicate(&self, attempt: Attempt) -> Result<(), String> {
+        eventually("the plane to store attempt_start_failed", || {
+            self.attempt_events(attempt)
+                .iter()
+                .any(|stored| start_failure(stored).is_some())
+                .then_some(())
+        })
+        .await?;
+        self.runner.heartbeat().await.map_err(error)?;
+        let events = self.attempt_events(attempt);
+        let failures: Vec<AttemptStartFailedReason> =
+            events.iter().filter_map(start_failure).collect();
+        let started = events.iter().filter(|stored| is_started(stored)).count();
+        if failures == [AttemptStartFailedReason::Duplicate] && started == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "the plane holds the start failures {failures:?} and {started} attempt_started"
+            ))
+        }
+    }
+
+    /// The stored outcome of the attempt carries the head its commit step
+    /// reached.
+    async fn outcome_carries_head(&self, attempt: Attempt) -> Result<(), String> {
+        let head = self
+            .heads
+            .get(attempt.0)
+            .ok_or("the attempt reached no head at a commit step")?;
+        let found = eventually("the plane to store the outcome", || {
+            self.attempt_events(attempt)
+                .into_iter()
+                .find_map(|stored| match stored.event.body {
+                    Some(runner_event::Body::Outcome(outcome)) => Some(outcome.head),
+                    _ => None,
+                })
+        })
+        .await?;
+        if found.as_ref() == Some(head) {
+            Ok(())
+        } else {
+            Err(format!("the outcome carries head {found:?}, not {head}"))
+        }
+    }
+
+    /// The runner sent one push credential request more than the plane
+    /// granted, each fenced to the attempt at its epoch under its own id, and
+    /// the last after what made it due.
+    fn requests_push_credential(&self, attempt: Attempt) -> Result<(), String> {
+        let id = attempt_id(attempt);
+        let epoch = *self
+            .epochs
+            .get(attempt.0)
+            .ok_or("the plane never granted the attempt")?;
+        let grants = self.grants.get(attempt.0).copied().unwrap_or(0);
+        let requests = self.runner.with_log(push_requests);
+        if requests.len() != grants + 1 {
+            return Err(format!(
+                "the runner sent {} push credential requests after {grants} grants",
+                requests.len()
+            ));
+        }
+        let fenced = requests.iter().all(|(_, request)| {
+            request.fence.as_ref().is_some_and(|fence| {
+                fence.attempt_id == id
+                    && fence.lease_epoch == epoch
+                    && fence.job_id == job_id(attempt)
+            })
+        });
+        if !fenced {
+            return Err(format!(
+                "a push credential request is not fenced to {id} at {epoch}"
+            ));
+        }
+        let mut ids: Vec<&str> = requests
+            .iter()
+            .map(|(_, request)| request.request_id.as_str())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() != requests.len() {
+            return Err("two push credential requests share a request id".to_owned());
+        }
+        let from = self
+            .request_from
+            .ok_or("nothing made a push credential request due")?;
+        match requests.last() {
+            Some((last, _)) if *last >= from => Ok(()),
+            _ => Err(format!(
+                "the last push credential request precedes log entry {from}, what made it due"
+            )),
         }
     }
 
