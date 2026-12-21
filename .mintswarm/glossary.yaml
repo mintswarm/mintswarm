@@ -3041,3 +3041,50 @@ terms:
     kind: "project"
     see: ["frontmatter", "question set"]
     refs: ["api/proto/mintswarm/runner/v1/events.proto"]
+
+  - term: "escalation"
+    definition: >-
+      An interaction job that asks a person how a pipeline run goes on, raised by an `escalate`
+      call or by the engine itself, such as for a status nothing catches, for a hand-over whose
+      escalation was already answered, or for a rewind chain that fails.
+    kind: "project"
+    see: ["interaction job", "pipeline run", "hand-over"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "hand-over"
+    definition: >-
+      The end of a pipeline run by a `stop` after an `escalate`, or by a status nothing catches,
+      in which its frames end without a rewind and the latest open escalation of the chain, or a
+      new one, receives every run resource of the run and of its work item, except an assignment
+      that is due for release.
+    kind: "project"
+    see: ["escalation", "run resource", "root exit"]
+    not: ["handoff"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "root exit"
+    definition: >-
+      The end of a pipeline run in which its root frame is left with an outcome, `done` when it
+      falls off its end; nothing is undone, and the work item receives the root frame's run
+      resources, except an assignment that is due for release.
+    kind: "project"
+    see: ["pipeline run", "frame", "hand-over"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "closing value"
+    definition: >-
+      The ending a pipeline run will end with, set by the step that settles it, together with
+      who receives what its late jobs still make; the run stays active with it until nothing is
+      left to undo or await.
+    kind: "project"
+    see: ["pipeline run", "root exit", "hand-over"]
+    refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
+    symbols: ["Closing", "RunEnding"]
+
+  - term: "rematch"
+    definition: >-
+      Ending a pipeline run with the outcome `rematched`, abandoning every frame, then pinning
+      again and evaluating the triggers again for its work item.
+    kind: "project"
+    see: ["pipeline run", "trigger", "pin", "abandoned frame"]
+    refs: ["docs/architecture/pipelines.md#63-control-expressions"]
