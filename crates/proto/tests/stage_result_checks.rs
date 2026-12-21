@@ -7,7 +7,7 @@
 #![cfg(test)]
 
 use mintswarm_proto::check::{
-    QuestionViolation, Receive, ReceiveError, Rule, stage_header, stage_questions,
+    QuestionViolation, Receive, ReceiveError, Rule, stage_header, stage_question, stage_questions,
 };
 use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
@@ -633,4 +633,22 @@ fn stage_questions_lists_the_question_violations_in_order() {
         stage_questions(StageStatus::NeedsInput, &[must_decide("q1")]),
         []
     );
+}
+
+#[test]
+fn stage_question_lists_one_question_s_own_violations() {
+    let mut question = assumption("q1");
+    question.shape = QuestionShape::Open.into();
+    question.options = Vec::new();
+    question.recommendation = None;
+    assert_eq!(
+        stage_question(&question),
+        [
+            QuestionViolation::MissingRecommendation { id: id() },
+            QuestionViolation::AssumptionOpen { id: id() },
+        ]
+    );
+    assert_eq!(stage_question(&must_decide("q1")), []);
+    question.kind = 0;
+    assert_eq!(stage_question(&question), []);
 }
