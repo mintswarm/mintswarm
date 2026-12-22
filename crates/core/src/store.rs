@@ -49,6 +49,8 @@ use mintswarm_domain::priority::{ClassState, Priority, ShareState};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
+use crate::limited::{StatementError, Unanswered};
+
 pub use memory::{MemoryStore, MemoryTransaction};
 pub use postgres::{PgStore, PgTransaction};
 
@@ -156,6 +158,26 @@ pub enum StoreError {
     /// No connection could be taken from the pool.
     #[error("no database connection could be taken from the pool")]
     Pool(#[source] deadpool_postgres::PoolError),
+    /// Postgres did not answer in time, and the connection is closed. A commit with no answer
+    /// may have happened.
+    #[error(transparent)]
+    Unanswered(Unanswered),
+}
+
+impl StoreError {
+    /// Whether a commit that failed this way may have happened all the same.
+    pub fn may_have_committed(&self) -> bool {
+        matches!(self, Self::Unanswered(error) if error.may_have_committed())
+    }
+}
+
+impl From<StatementError> for StoreError {
+    fn from(error: StatementError) -> Self {
+        match error {
+            StatementError::Postgres(error) => Self::Postgres(error),
+            StatementError::Unanswered(error) => Self::Unanswered(error),
+        }
+    }
 }
 
 /// A store: the source of [`Transaction`]s.
