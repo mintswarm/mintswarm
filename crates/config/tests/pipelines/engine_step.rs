@@ -1161,6 +1161,76 @@ fn every_finished_invocation_records_one_result() {
     assert!(steps > 500, "{steps} steps");
 }
 
+#[test]
+fn an_unknown_outcome_keeps_what_the_job_made_and_reported() {
+    let program = program_of("sequence.yaml", SEQUENCE);
+    let mut drive = Drive::start(&program, "p", Script::default());
+    let a = drive.ready().unwrap();
+    drive.end(&a);
+    let w = drive.ready().unwrap();
+    let inner = drive.frame_at("p/s");
+    let escalation = JobId("j-unknown-escalation".to_owned());
+    drive.state.jobs.push(LiveJob {
+        id: escalation.clone(),
+        leased: false,
+        work: LiveWork::Interaction(Some(mintswarm_domain::engine::InteractionKind::Escalation)),
+        blocks: Vec::new(),
+    });
+    let facts = vec![ReportedFact::Escalated(escalation.clone())];
+    let result = JobResult::Outcome {
+        outcome: outcome("bogus"),
+        outputs: Vec::new(),
+        facts: facts.clone(),
+        made: vec![NewResource {
+            effect: "open_draft_pr".to_owned(),
+            resource: json!({}),
+            owner: Owner::WorkItem,
+        }],
+    };
+    drive.end_with(&w, result);
+    let plan = &drive.history.last().unwrap().plan;
+    let at: Vec<_> = plan
+        .results
+        .iter()
+        .filter(|result| result.frame == FrameRef::Stored(inner.clone()))
+        .collect();
+    assert_eq!(at.len(), 1, "{:#?}", plan.results);
+    assert_eq!(
+        at[0].end,
+        ResultEnd::Status {
+            status: StatusKey::Failed,
+            cause: None,
+        }
+    );
+    assert_eq!(at[0].facts, facts);
+    assert_eq!(at[0].made.len(), 1);
+    // The failure passes up to the root, whose ending escalation takes what the run still owns,
+    // the resource made with the unknown outcome included.
+    let made = &plan.resources[at[0].made[0]];
+    assert_eq!(made.effect, "open_draft_pr");
+    let Owner::Interaction(JobRef::New(holder)) = made.owner else {
+        panic!("{:?}", made.owner);
+    };
+    assert!(matches!(
+        plan.jobs[holder].work,
+        PlannedWork::Escalation { .. }
+    ));
+    let edge = NewEdge {
+        blocked: EdgeEnd::Release,
+        blocker: EdgeEnd::Job(JobRef::Live(escalation)),
+        reason: EdgeReason::Interaction,
+    };
+    assert_eq!(
+        plan.edges
+            .iter()
+            .filter(|planned| **planned == edge)
+            .count(),
+        1,
+        "{:#?}",
+        plan.edges
+    );
+}
+
 // ── Criterion 8 ──────────────────────────────────────────────────────────────────────────────
 
 fn failing_handler() -> (CompiledProgram, Script) {

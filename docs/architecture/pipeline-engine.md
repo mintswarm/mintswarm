@@ -334,7 +334,7 @@ It resumes at the stop once the jobs before it have ended. When nothing could be
 
 ### Routing
 
-An own job's outcome routes by its call's routing: the site's chain for it, else the action's, else the `default` chain. An outcome the call does not declare is the status `failed`. An outcome with no chain, or an empty one, goes on from the place.
+An own job's outcome routes by its call's routing: the site's chain for it, else the action's, else the `default` chain. An outcome the call does not declare is the status `failed`; the resources and facts the job reported with it are kept, the resources owned as for any outcome and the escalations blocking `release`. An outcome with no chain, or an empty one, goes on from the place.
 
 ### Going on from a place
 

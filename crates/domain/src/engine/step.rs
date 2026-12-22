@@ -210,6 +210,14 @@ pub fn step(
     Ok(Planned::Plan(plan))
 }
 
+/// What a job reported with an outcome its call does not declare, kept for its `failed` result.
+struct Unknown {
+    /// The indices of the resources it made, in the plan.
+    made: Vec<usize>,
+    /// The facts its built-in reported.
+    facts: Vec<ReportedFact>,
+}
+
 /// What every step reads.
 #[derive(Clone, Copy)]
 struct Inputs<'a> {
@@ -259,39 +267,69 @@ impl<'a> Inputs<'a> {
         let mut end = end.clone();
         let walk = self.walk(Some(&live.id));
         let stored = FrameRef::Stored(frame.clone());
+        let mut unknown = None;
         if !assessment {
-            self.unknown_outcome(&walk, plan, &mut end, &stored, place)?;
             self.give_owners(&walk, plan, &mut end, frame, place)?;
+            unknown = self.unknown_outcome(&walk, plan, &mut end, &stored, place)?;
         }
+        let first_result = plan.results.len();
         let advanced = walk.invocations().advance(plan, &end)?;
         let ended = matches!(end.result, JobResult::Outcome { .. } | JobResult::Status(_));
         if ended && !assessment && walk.is_human(plan, &stored, place)? {
             walk.endings().end_interaction(plan, &end.job, frame)?;
         }
-        self.escalated(plan, &end);
+        match unknown {
+            Some(unknown) => {
+                if let Some(result) = plan.results.get_mut(first_result) {
+                    result.made = unknown.made.clone();
+                    result.facts = unknown.facts.clone();
+                }
+                self.escalated(plan, &unknown.facts);
+            }
+            None => {
+                if let JobResult::Outcome { facts, .. } = &end.result {
+                    self.escalated(plan, facts);
+                }
+            }
+        }
         walk.run(plan, Item::Advanced(advanced))?;
         self.link_successors(plan, live);
         Ok(())
     }
 
     /// An outcome that the program does not resolve for the job's call is the status `failed`,
-    /// with the same bindings.
+    /// with the same bindings. What the job reported with it still happened: the resources it
+    /// made go into the plan, with the owners [`Self::give_owners`] gave them, before the status
+    /// routes, and their indices and the facts come back for the job's result.
     fn unknown_outcome(
         &self,
         walk: &Walk<'_>,
-        plan: &Plan,
+        plan: &mut Plan,
         end: &mut JobEnd,
         frame: &FrameRef,
         place: &CallPlace,
-    ) -> Result<(), StepError> {
-        let JobResult::Outcome { outcome, .. } = &end.result else {
-            return Ok(());
+    ) -> Result<Option<Unknown>, StepError> {
+        let JobResult::Outcome {
+            outcome,
+            facts,
+            made,
+            ..
+        } = &end.result
+        else {
+            return Ok(None);
         };
         let placed = walk.placed(plan, frame, place)?;
-        if !placed.occurrence.routing.outcomes.contains_key(outcome) {
-            end.result = JobResult::Status(StatusKey::Failed);
+        if placed.occurrence.routing.outcomes.contains_key(outcome) {
+            return Ok(None);
         }
-        Ok(())
+        let first = plan.resources.len();
+        plan.resources.extend(made.iter().cloned());
+        let unknown = Unknown {
+            made: (first..plan.resources.len()).collect(),
+            facts: facts.clone(),
+        };
+        end.result = JobResult::Status(StatusKey::Failed);
+        Ok(Some(unknown))
     }
 
     /// Gives each resource the job made its owner: an assignment its human call's own job, as an
@@ -352,12 +390,9 @@ impl<'a> Inputs<'a> {
         Ok(own.map(|job| job.id.clone()))
     }
 
-    /// Each escalation that the job's result names blocks the item's `release` through an
+    /// Each escalation that the facts a job reported name blocks the item's `release` through an
     /// `interaction` edge, unless it does already.
-    fn escalated(&self, plan: &mut Plan, end: &JobEnd) {
-        let JobResult::Outcome { facts, .. } = &end.result else {
-            return;
-        };
+    fn escalated(&self, plan: &mut Plan, facts: &[ReportedFact]) {
         let releases: Vec<&JobId> = self
             .state
             .jobs
@@ -504,11 +539,12 @@ impl<'a> Inputs<'a> {
                 return Ok(());
             }
         }
+        let facts = result.facts.clone();
         plan.results.push(result);
         if walk.is_human(plan, &stored, place)? {
             endings.end_interaction(plan, &end.job, frame)?;
         }
-        self.escalated(plan, end);
+        self.escalated(plan, &facts);
         Ok(())
     }
 
