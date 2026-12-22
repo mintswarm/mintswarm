@@ -14,13 +14,18 @@
 //! Migration 3 renames `jobs.component` to `components`, beyond design §12: an issue carries one
 //! or more components, held as a JSON array of names in `TEXT`; a name already there becomes a
 //! one-name array.
+//!
+//! Migration 4 adds the link outbox, beyond design §12: `link_outbox_position`, one row holding
+//! the runner's outbox epoch, the last seq given out and the last seq acknowledged, and
+//! `link_outbox`, one row per link event, keyed by its seq, with its job, if any, and its
+//! encoded payload in the row.
 
 use rusqlite::{Connection, TransactionBehavior};
 
 use super::{StoreError, sql};
 
 /// The migrations, in order; migration `n` is `MIGRATIONS[n - 1]`. Only ever append to it.
-pub(super) const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3];
+pub(super) const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4];
 
 /// The schema version a fully migrated database has.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -206,6 +211,25 @@ CREATE TABLE unrecognised_failures (
 const MIGRATION_3: &str = r#"
 ALTER TABLE jobs RENAME COLUMN component TO components;
 UPDATE jobs SET components = json_array(components) WHERE components IS NOT NULL;
+"#;
+
+/// The link outbox: its one position row, and its events by seq. `acked_at` is unset until the
+/// event is acknowledged.
+const MIGRATION_4: &str = r#"
+CREATE TABLE link_outbox_position (
+    id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+    outbox_epoch TEXT NOT NULL,
+    last_seq INTEGER NOT NULL,
+    acked_seq INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE link_outbox (
+    seq INTEGER NOT NULL PRIMARY KEY,
+    job_id TEXT,
+    payload BLOB NOT NULL,
+    appended_at INTEGER NOT NULL,
+    acked_at INTEGER
+) STRICT;
 "#;
 
 /// Apply the migrations `conn` has not had, in one transaction, and set its `user_version`.

@@ -2054,6 +2054,7 @@ dependencies = [
  "mintswarm-glossary",
  "mintswarm-proto",
  "mintswarm-rules",
+ "prost",
  "regex",
  "reqwest 0.12.28",
  "ring",
