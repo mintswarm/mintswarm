@@ -275,8 +275,9 @@ pub enum ExecutorReport<'a> {
         /// The error.
         error: &'a PgJobQueueError,
     },
-    /// The notification connection failed; the take loop polls until it is open again.
-    ListenFailed(&'a tokio_postgres::Error),
+    /// The notification connection failed or got no answer;
+    /// the take loop polls until it is open again.
+    ListenFailed(&'a listen::ListenError),
     /// A queue call did not answer in time and was given up; the step is tried again on its
     /// next pass.
     TimedOut(Step),
@@ -397,7 +398,7 @@ impl PlaneExecutor {
             timings.poll,
             {
                 let report = Arc::clone(&shared.report);
-                move |error: &tokio_postgres::Error| report(&ExecutorReport::ListenFailed(error))
+                move |error: &listen::ListenError| report(&ExecutorReport::ListenFailed(error))
             },
         ));
         tasks.spawn(take_loop(Arc::clone(&shared), Arc::clone(&notify)));

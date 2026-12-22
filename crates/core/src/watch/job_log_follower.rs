@@ -178,8 +178,9 @@ impl PgWatchLog {
 pub enum JobLogReport<'a> {
     /// A pass failed; the next notification or tick tries the same rows again.
     PassFailed(&'a PgWatchLogError),
-    /// The notification connection failed; the tick runs the passes until it is open again.
-    ListenFailed(&'a tokio_postgres::Error),
+    /// The notification connection failed or got no answer;
+    /// the tick runs the passes until it is open again.
+    ListenFailed(&'a listen::ListenError),
 }
 
 /// A running job-log follower. Dropping it aborts its tasks.
@@ -217,7 +218,7 @@ impl JobLogFollower {
             tick,
             {
                 let report = Arc::clone(&report);
-                move |error: &tokio_postgres::Error| report(&JobLogReport::ListenFailed(error))
+                move |error: &listen::ListenError| report(&JobLogReport::ListenFailed(error))
             },
         ));
         tasks.spawn(async move {

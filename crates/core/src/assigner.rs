@@ -43,8 +43,9 @@ pub const ASSIGN_TICK: Duration = Duration::from_secs(10);
 pub enum AssignerReport<'a> {
     /// A pass failed; the next notification or tick tries again.
     QueueFailed(&'a PgJobQueueError),
-    /// The notification connection failed; the tick runs the passes until it is open again.
-    ListenFailed(&'a tokio_postgres::Error),
+    /// The notification connection failed or got no answer;
+    /// the tick runs the passes until it is open again.
+    ListenFailed(&'a listen::ListenError),
     /// A pass changed something.
     Assigned(&'a Assigned),
     /// A pass's directive events failed: reading the raised jobs back when `delivery` is
@@ -120,7 +121,7 @@ impl Assigner {
             tick,
             {
                 let report = Arc::clone(&report);
-                move |error: &tokio_postgres::Error| report(&AssignerReport::ListenFailed(error))
+                move |error: &listen::ListenError| report(&AssignerReport::ListenFailed(error))
             },
         ));
         let sink = events.map(|DirectiveEvents { open, git }| {
