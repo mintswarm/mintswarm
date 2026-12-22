@@ -189,6 +189,11 @@ impl Tally {
         false
     }
 
+    /// Whether a limit was passed.
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
     /// The limit passed, when one was.
     pub(super) fn into_error(self) -> Option<LoadError> {
         self.error
