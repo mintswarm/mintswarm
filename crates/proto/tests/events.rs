@@ -496,6 +496,7 @@ fn directive_dispositions() {
         DirectiveDisposition::Cancelled,
         DirectiveDisposition::NotApplicable,
         DirectiveDisposition::Unsupported,
+        DirectiveDisposition::Delivered,
     ];
     for disposition in all {
         // Wildcard-free: a value added to the enum fails compilation here.
@@ -505,7 +506,8 @@ fn directive_dispositions() {
             | DirectiveDisposition::AppliedAtBoundary
             | DirectiveDisposition::Cancelled
             | DirectiveDisposition::NotApplicable
-            | DirectiveDisposition::Unsupported => {}
+            | DirectiveDisposition::Unsupported
+            | DirectiveDisposition::Delivered => {}
         }
     }
     let names: Vec<&str> = all.iter().map(|value| value.as_str_name()).collect();
@@ -518,6 +520,7 @@ fn directive_dispositions() {
             "DIRECTIVE_DISPOSITION_CANCELLED",
             "DIRECTIVE_DISPOSITION_NOT_APPLICABLE",
             "DIRECTIVE_DISPOSITION_UNSUPPORTED",
+            "DIRECTIVE_DISPOSITION_DELIVERED",
         ]
     );
 }
