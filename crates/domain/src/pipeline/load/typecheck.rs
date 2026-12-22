@@ -28,11 +28,19 @@
 //! action, input or output and offending value, naming each call path. The error sits at the first
 //! call path, and `related` lists the others, so an override that breaks every call site of a pack
 //! action is one error that lists them all.
+//!
+//! Each occurrence, built-ins included, pays from the load's budget before anything is kept for
+//! it: a step, the size of its call site, and the size of each namespace definition it reads, the
+//! called action's and that of any action a parameter names, each worked out once. Each cross-run
+//! ref pays a step per candidate origin before the candidates are copied. Past the budget the
+//! phase gives one `expansion_too_large` at the occurrence. Findings are kept while the phase's
+//! text has room.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::driver::{Ir, Namespace};
 use super::kinds::{KindResolver, Source, Wanted, data_only, sources_text};
+use super::limits::{Budget, Findings, STEP, Work, size};
 use super::origins::Origins;
 use super::outcomes;
 use super::params;
@@ -54,7 +62,9 @@ use crate::pipeline::trigger::{CommentSubject, PrEventClass, TriggerOn};
 
 /// Phase 4: returns every error the type check finds, folded.
 pub(super) fn typecheck(ir: &mut Ir, context: &LoadContext) -> Vec<LoadError> {
-    let (findings, verdicts) = {
+    let budget = std::mem::take(&mut ir.budget);
+    let cap = std::mem::take(&mut ir.findings);
+    let (findings, verdicts, mut budget, cap, limit) = {
         let ir = &*ir;
         let found = walk::occurrences(ir);
         let mut checker = Checker {
@@ -66,13 +76,35 @@ pub(super) fn typecheck(ir: &mut Ir, context: &LoadContext) -> Vec<LoadError> {
             findings: Vec::new(),
             verdicts: Vec::new(),
             reach: params::builtin_reach(&ir.namespace),
+            budget,
+            cap,
+            sizes: BTreeMap::new(),
+            limit: None,
         };
         checker.definitions(&found);
         for occurrence in &found {
+            if !checker.pay(occurrence) {
+                break;
+            }
             checker.occurrence(occurrence);
+            if checker.budget.is_spent() {
+                break;
+            }
         }
-        (checker.findings, checker.verdicts)
+        (
+            checker.findings,
+            checker.verdicts,
+            checker.budget,
+            checker.cap,
+            checker.limit,
+        )
     };
+    let spent = budget.is_spent();
+    ir.budget = std::mem::take(&mut budget);
+    ir.findings = cap;
+    if spent {
+        return limit.into_iter().collect();
+    }
     ir.verdicts = verdicts;
     let mut errors = fold(findings);
     errors.extend(outcomes::check(ir, &KindResolver::new(&ir.namespace)));
@@ -262,9 +294,67 @@ struct Checker<'a> {
     verdicts: Vec<VerdictCall>,
     /// The built-in parameter types each namespace action parameter reaches.
     reach: BTreeMap<Name, BTreeMap<Name, Vec<ParamType>>>,
+    /// What the load has spent.
+    budget: Budget,
+    /// The text of the findings kept.
+    cap: Findings,
+    /// The size of each namespace definition read, worked out once.
+    sizes: BTreeMap<Name, u64>,
+    /// The `expansion_too_large` of the occurrence whose payment did not fit.
+    limit: Option<LoadError>,
 }
 
 impl Checker<'_> {
+    /// The size of the namespace action `name`'s definition, worked out once; 0 for any other
+    /// name.
+    fn definition_size(&mut self, name: &Name) -> u64 {
+        if let Some(size) = self.sizes.get(name) {
+            return *size;
+        }
+        let Some(defined) = self.namespace.actions.get(name) else {
+            return 0;
+        };
+        let units = size(&defined.value);
+        self.sizes.insert(name.clone(), units);
+        units
+    }
+
+    /// Pays `units` for the occurrence `o`; `false`, with the refusal recorded, when they do not
+    /// fit.
+    fn spend(&mut self, o: &Occurrence<'_>, units: u64) -> bool {
+        if self.budget.spend(units) {
+            return true;
+        }
+        if self.limit.is_none() {
+            self.limit = self
+                .budget
+                .refusal(Work::CheckingTypes, o.file, Some(&o.entry), &o.path);
+        }
+        false
+    }
+
+    /// Pays for the occurrence `o` before anything is kept for it: a step, the size of its call
+    /// site, and the size of the definition of the action it calls and of each action a literal
+    /// parameter value names.
+    fn pay(&mut self, o: &Occurrence<'_>) -> bool {
+        let mut units = STEP.saturating_add(size(o.site));
+        units = units.saturating_add(self.definition_size(&o.site.call));
+        for value in o.site.params.values() {
+            if let ParamArg::Text(ParamValue::Value(text)) = value
+                && let Ok(named) = Name::parse(text)
+            {
+                units = units.saturating_add(self.definition_size(&named));
+            }
+        }
+        self.spend(o, units)
+    }
+
+    /// Whether the findings have room for one more of `message` at `path`.
+    fn room(&mut self, message: &str, path: &CallPath) -> bool {
+        let path: usize = path.0.iter().map(|name| name.as_str().len() + 1).sum();
+        self.cap.room(message.len() + path)
+    }
+
     /// Adds a finding of the occurrence `o`.
     fn at(
         &mut self,
@@ -274,6 +364,9 @@ impl Checker<'_> {
         message: String,
         bound: Option<String>,
     ) {
+        if !self.room(&message, &o.path) {
+            return;
+        }
         self.findings.push(Finding {
             code,
             key: key.iter().map(|part| (*part).to_owned()).collect(),
@@ -294,6 +387,9 @@ impl Checker<'_> {
         key: &[&str],
         message: String,
     ) {
+        if !self.room(&message, &CallPath(Vec::new())) {
+            return;
+        }
         let mut parts = vec![entry.to_string()];
         parts.extend(key.iter().map(|part| (*part).to_owned()));
         self.findings.push(Finding {
@@ -873,6 +969,10 @@ impl Checker<'_> {
         reference: &CrossRunRef,
     ) {
         let text = reference.to_string();
+        let count = self.origins.candidates(provider).len() as u64;
+        if !self.spend(o, STEP.saturating_mul(count)) {
+            return;
+        }
         let candidates = self.origins.candidates(provider).to_vec();
         if candidates.is_empty() {
             self.at(
