@@ -183,7 +183,7 @@ secret_store:                   # required: the settings the SecretStore is open
     account: plane              # required: the same rule
 ```
 
-`apps` and `secret_store` are checked when the file loads and nothing reads them yet: minting from the App entries and opening the store from `secret_store` are planned. [App roles and the SecretStore settings](../../docs/architecture/authentication.md#app-roles-and-the-secretstore-settings) describes them.
+`apps` and `secret_store` are checked when the file loads and nothing reads them yet: minting from the App entries and opening the store from `secret_store` are planned. [App roles and the secret_store settings](../../docs/architecture/authentication.md#app-roles-and-the-secret_store-settings) describes them.
 
 `github.api` is the base every REST client of the plane uses: the keeper's trust reads, `reconcile` reads and `pin` host, and the development runner's bee mints. `github.git` is the host of every remote the plane derives, `https://<git>/<owner/name>.git`, and the host the runner registry reads runners' remotes on. It is checked when the file loads: DNS labels of ASCII letters, digits and inner hyphens, 1 to 63 bytes each and at most 253 in all, separated by dots, with an optional port from 1 to 65535 written without a leading zero; anything else, such as `https://git.example.test`, `git.example.test/x`, `user@git.example.test` or `git.example.test:0`, is refused with an error at `github.git`. It is kept and compared in ASCII lower case, with a `:443` port dropped. `ca_file` is the runner's key alone, and refused here. See [GitHub host settings](../../docs/architecture/runner-protocol.md#github-host-settings).
 

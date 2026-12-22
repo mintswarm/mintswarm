@@ -1,6 +1,6 @@
 # Authentication
 
-Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, the GitHub write calls in `crates/github` that a person's actions use, the installation permissions of each operation family and the plane's limit on them, the per-action endpoint table in `crates/core`, the envoy's user-token client in `crates/github`, `UserTokenClient`, and the settings that name the installation's Apps by role and open the SecretStore. Planned: the plane side behind the contracts, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
+Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, the GitHub write calls in `crates/github` that a person's actions use, the installation permissions of each operation family and the plane's limit on them, the per-action endpoint table in `crates/core`, the envoy's user-token client in `crates/github`, `UserTokenClient`, and the settings that name the installation's Apps by role and give the key source of the planned store of secrets (`secret_store`). Planned: the plane side behind the contracts, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
 
 ## Packages
 
@@ -164,7 +164,7 @@ Refreshing the read on these events is planned ([#670](https://github.com/mintsw
 | `issue_fields` | the organisation's issue field endpoints, no GitHub page cited | `OrgAdmin::permissions()` | yes, unverified | yes |
 | `merge` | `PUT /repos/{owner}/{repo}/pulls/{number}/merge`, [merge a pull request](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request) | `MergeClient::permissions()` | yes | no (N2) |
 
-## App roles and the SecretStore settings
+## App roles and the secret_store settings
 
 An installation has three GitHub Apps, each named in the plane's settings, `mintswarm.yaml`, by the part it plays rather than by its slug. `APP_ROLE_SUFFIXES` in `crates/config/src/plane.rs` is the one list of those roles, `AppRole` in `crates/domain`, each with the suffix its App's name takes after the installation's base name:
 
@@ -176,7 +176,7 @@ An installation has three GitHub Apps, each named in the plane's settings, `mint
 
 `app_name(base, role)` builds a name from it, and the keys of `apps` are its roles, so a role renamed there renames both.
 
-`apps` holds one optional entry per role. Each entry gives the App's `slug` and numeric `id`, and names its secrets by SecretStore reference (`SecretRef`), the name of an entry in the store, never the secret itself:
+`apps` holds one optional entry per role. Each entry gives the App's `slug` and numeric `id`, and names its secrets by reference (`SecretRef`), the name of an entry in the plane's planned store of secrets ([#656](https://github.com/mintswarm/mintswarm/issues/656)), never the secret itself:
 
 - `private_key`: required for the bee and the keeper, which mint installation tokens. It is refused for the sign-in App, which is key-less and acts only through user tokens.
 - `client_secret`: the sign-in App's client secret, for the code exchange and grant revocation of [GitHub user tokens](#github-user-tokens). Only the sign-in App has one.
@@ -184,9 +184,9 @@ An installation has three GitHub Apps, each named in the plane's settings, `mint
 
 A missing `slug`, `id` or required `private_key`, a key a role does not take, and an entry under any key that is not a role are refused at load at their own path.
 
-`secret_store` holds the settings the SecretStore is opened with: `key`, the source of the key the store encrypts its entries under. The file names a key-store entry, `{ store, service, account }`, with `store` one of the key stores `KeyStore` in `crates/domain` lists (`keychain`, `secret-service`, `pass`, `systemd-creds`, `file`) and `service` and `account` names those stores accept. `MINTSWARM_SECRET_STORE_KEY`, or its `_FILE` form, gives the key itself instead and wins over the entry; the loaded settings hold it as a `Secret`, and neither they nor any error show it. Without either, the settings are refused at `secret_store.key`. The keys and their variable are listed in [the server's settings](../../crates/server/README.md#the-settings).
+`secret_store` holds the settings the planned store of secrets is to be opened with: `key`, the source of the key it is to encrypt its entries under. The file names a key-store entry, `{ store, service, account }`, with `store` one of the key stores `KeyStore` in `crates/domain` lists (`keychain`, `secret-service`, `pass`, `systemd-creds`, `file`) and `service` and `account` names those stores accept. `MINTSWARM_SECRET_STORE_KEY`, or its `_FILE` form, gives the key itself instead and wins over the entry; the loaded settings hold it as a `Secret`, and neither they nor any error show it. Without either, the settings are refused at `secret_store.key`. The keys and their variable are listed in [the server's settings](../../crates/server/README.md#the-settings).
 
-The plane checks both sections when it loads its settings and reads neither yet. Planned: minting the bee's and the keeper's tokens from the keys their entries reference ([#246](https://github.com/mintswarm/mintswarm/issues/246)), and the SecretStore itself, opened from `secret_store` ([#656](https://github.com/mintswarm/mintswarm/issues/656)).
+The plane checks both sections when it loads its settings and reads neither yet. Planned: minting the bee's and the keeper's tokens from the keys their entries reference ([#246](https://github.com/mintswarm/mintswarm/issues/246)), and the store of secrets itself, opened from `secret_store` ([#656](https://github.com/mintswarm/mintswarm/issues/656)).
 
 ## GitHub user tokens
 
