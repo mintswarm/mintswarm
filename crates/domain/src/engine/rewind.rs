@@ -7,8 +7,8 @@
 //! the live jobs, through the view, so what a plan has already added counts.
 
 use super::ending::ASSIGN;
-use super::plan::{FrameRef, PlannedWork};
-use super::state::{FrameStatus, InteractionKind, LiveWork, Owner};
+use super::plan::{FrameRef, JobRef, PlannedWork};
+use super::state::{FrameStatus, InteractionKind, LiveWork, Owner, ReportedFact};
 use super::view::{ResourceRef, RunView, SeenResource, ViewError};
 use crate::ids::JobId;
 use crate::pipeline::load::{CallPlace, PlaceChain, PlaceStep};
@@ -306,8 +306,13 @@ pub(super) fn next_run(view: &RunView<'_>, chain: &Chain) -> Result<u32, ViewErr
 }
 
 /// The chain or release whose failure the live escalation `escalation` stands for: the one whose
-/// job, the rerun's first, it blocks. `None` for any other escalation: no other escalation blocks
-/// a job of a rewind chain.
+/// job, the rerun's first, it blocks. No other escalation blocks a job of a rewind chain.
+///
+/// A rerun whose first entry fails at once leaves no job to block. The escalation is then the
+/// failed rewind's when no call raised it, it owns nothing, it blocks the item's `release` and
+/// nothing else but call jobs of no rewind chain, and no rewind chain runs while one that has run
+/// is still owed: that chain, which nothing else would start, is the one it stands for. `None` for
+/// any other escalation.
 pub(super) fn failed_by(
     view: &RunView<'_>,
     escalation: &JobId,
@@ -318,18 +323,56 @@ pub(super) fn failed_by(
     if live.work != LiveWork::Interaction(Some(InteractionKind::Escalation)) {
         return Ok(None);
     }
+    let (mut release, mut other) = (false, false);
     for blocked in &live.blocks {
         let Some(job) = view.state.jobs.iter().find(|job| job.id == *blocked) else {
             continue;
         };
-        let LiveWork::Call { frame, place, .. } = &job.work else {
-            continue;
-        };
-        if let Some((chain, _)) = root(view, &FrameRef::Stored(frame.clone()), place)? {
+        match &job.work {
+            LiveWork::Release => release = true,
+            LiveWork::Call { frame, place, .. } => {
+                if let Some((chain, _)) = root(view, &FrameRef::Stored(frame.clone()), place)? {
+                    return Ok(Some(chain));
+                }
+            }
+            _ => other = true,
+        }
+    }
+    if !release || other || owns(view, escalation) || raised(view, escalation) {
+        return Ok(None);
+    }
+    if running(view, None)?.is_some() {
+        return Ok(None);
+    }
+    let chain = match next(view) {
+        Ok(Some(chain)) => chain,
+        Ok(None) | Err(Unmade::Resource(_)) => return Ok(None),
+        Err(Unmade::View(error)) => return Err(error),
+    };
+    for result in view.results() {
+        if let Some((of, _)) = root(view, &result.frame, result.place)?
+            && of == chain
+        {
             return Ok(Some(chain));
         }
     }
     Ok(None)
+}
+
+/// Whether the interaction `interaction` owns a resource.
+fn owns(view: &RunView<'_>, interaction: &JobId) -> bool {
+    view.resources().any(|resource| {
+        matches!(&resource.owner, Owner::Interaction(JobRef::Live(owner)) if owner == interaction)
+    })
+}
+
+/// Whether a call's result names `escalation` as one it raised.
+fn raised(view: &RunView<'_>, escalation: &JobId) -> bool {
+    view.state.results.iter().any(|result| {
+        result
+            .facts
+            .contains(&ReportedFact::Escalated(escalation.clone()))
+    })
 }
 
 /// A resource that is still to be undone, yet no result names it as made.

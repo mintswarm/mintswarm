@@ -268,6 +268,50 @@ pipelines:
     )
 }
 
+/// `undoable`'s `rewind` chain starts with `need`, which reads `w`'s plan of the run a rematch
+/// ended: in a run that no rematch started it cannot bind, so the chain fails at once in each
+/// run. `last` can fail, which restarts the run at `a`, or `rematch`.
+pub(super) const UNBOUND: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+    outcomes: [done, again]
+  m:
+    impl: { kind: agent, agent: coder }
+  u:
+    impl: { kind: agent, agent: coder }
+  w:
+    impl: { kind: agent, agent: coder }
+    outputs: { plan: plan }
+  need:
+    impl: { kind: agent, agent: coder }
+    inputs: { plan: plan }
+  undoable:
+    impl: { kind: sequence, calls: [{ call: m }] }
+    rewind:
+      - call: need
+        with: { plan: { provided: previous_run, ref: "w:plan" } }
+      - u
+  body:
+    impl:
+      kind: sequence
+      calls:
+        - call: undoable
+        - call: a
+          as: last
+          outcome: { again: [rematch] }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: w
+      - call: a
+        rounds: [{ from: body, max: 3, exceeded: [stop] }]
+      - call: body
+        on_status: { failed: [{ restart: a }] }
+"#;
+
 /// A human call `{human}`, with its `assign` hook, as a `before` hook of `y`, in a frame that a
 /// failure of `last` or of `y` abandons. `hum` has no `release_assignments` hook, `hum_r` has
 /// one, and `hum_f` has a second `before` hook, `chk`.
@@ -351,6 +395,7 @@ pub(super) fn programs() -> Vec<CompiledProgram> {
         program_of("skip.yaml", &control("skip")),
         program_of("nested-stop.yaml", &nested_control("stop")),
         program_of("nested-rematch.yaml", &nested_control("rematch")),
+        program_of("unbound.yaml", UNBOUND),
     ];
     for human in ["hum", "hum_r", "hum_f"] {
         programs.push(program_of("assigns.yaml", &assigns(human)));
@@ -1064,6 +1109,102 @@ fn answering_another_escalation_does_not_rerun_a_failed_chain() {
             .map(|(_, _, run)| run)
             .collect();
         assert_eq!(runs, [1, 2], "closing: {closing}");
+    }
+}
+
+/// The escalations `plan` inserts, by index.
+fn planned_escalations(plan: &Plan) -> Vec<usize> {
+    plan.jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| job.work == PlannedWork::Escalation { cause: None })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The runs of `undoable`'s chain that a status left at once, by the status results recorded at
+/// its first entry.
+fn failed_runs(drive: &Drive<'_>) -> Vec<u32> {
+    drive
+        .state
+        .results
+        .iter()
+        .filter(|result| in_rewind(&result.place))
+        .filter(|result| {
+            matches!(&result.end, ResultEnd::Status { status, .. } if *status == StatusKey::Failed)
+        })
+        .map(|result| run_of(&result.place))
+        .collect()
+}
+
+#[test]
+fn a_chain_whose_first_call_cannot_bind_escalates_and_reruns_on_continue() {
+    let program = program_of("unbound.yaml", UNBOUND);
+    for closing in [false, true] {
+        let script = Script::default().makes("p/body/undoable/m", "ticket");
+        let script = if closing {
+            script.outcome("p/body/last", "again")
+        } else {
+            script.status("p/body/last", 1, StatusKey::Failed)
+        };
+        let mut drive = Drive::start(&program, "p", script);
+        drive.past_closing = true;
+        let last = drive.run_until("p/body/last");
+        drive.end(&last);
+
+        // The chain and its rerun both fail at once: no rewind job, one escalation, which blocks
+        // `release` and, while running, the restarted call.
+        let plan = last_plan(&drive).clone();
+        assert!(rewind_jobs(&plan).is_empty(), "{plan:#?}");
+        let escalations = planned_escalations(&plan);
+        assert_eq!(escalations.len(), 1, "{plan:#?}");
+        assert!(plan.edges.contains(&NewEdge {
+            blocked: EdgeEnd::Release,
+            blocker: EdgeEnd::Job(JobRef::New(escalations[0])),
+            reason: EdgeReason::Interaction,
+        }));
+        assert_eq!(failed_runs(&drive), [1, 2], "closing: {closing}");
+        let escalation = drive.escalations().pop().unwrap();
+        let waiting = drive.job_at("p/a");
+        if closing {
+            assert_eq!(
+                drive.state.closing.as_ref().map(|closing| &closing.ending),
+                Some(&RunEnding::Rematched)
+            );
+            assert_eq!(waiting, None);
+        } else {
+            assert_eq!(drive.state.closing, None);
+            let waiting = waiting.expect("the restarted call");
+            assert!(blocks(&drive, &escalation, &waiting));
+            assert_eq!(drive.ready(), None);
+        }
+
+        // `continue` is taken, also while the run is closing: it ends the escalation and runs the
+        // chain again, which fails at once again behind a new escalation that holds back the same
+        // call.
+        let Planned::Plan(plan) = drive.answer(&escalation, EscalationAnswer::Continue) else {
+            panic!("the answer is refused, closing: {closing}");
+        };
+        assert_eq!(plan.finished, Some(Fate::Ended));
+        assert!(plan.reopened.is_empty());
+        assert!(plan.retired.is_empty());
+        assert_eq!(planned_escalations(&plan).len(), 1, "{plan:#?}");
+        assert_eq!(failed_runs(&drive), [1, 2, 3, 4], "closing: {closing}");
+        let again = drive.escalations();
+        assert_eq!(again.len(), 1);
+        assert_ne!(again[0], escalation);
+        if let Some(waiting) = drive.job_at("p/a") {
+            assert!(!closing);
+            assert!(blocks(&drive, &again[0], &waiting));
+            assert_eq!(drive.ready(), None);
+        }
+        assert_eq!(drive.closed, None);
+
+        // The new escalation is a failed rewind's too.
+        let Planned::Plan(_) = drive.answer(&again[0], EscalationAnswer::Continue) else {
+            panic!("the second answer is refused, closing: {closing}");
+        };
+        assert_eq!(failed_runs(&drive).len(), 6, "closing: {closing}");
     }
 }
 
