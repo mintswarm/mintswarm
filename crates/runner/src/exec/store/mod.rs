@@ -398,8 +398,8 @@ impl Store {
     }
 
     /// Replace the probe results with `results`, in one transaction: each with its id, its
-    /// source, its result in the domain `ProbeValue` JSON form and `observed_at` in unix
-    /// milliseconds. True exactly when an id was added or dropped or a source or result differs;
+    /// source, its result in the JSON form of the generated `ProbeResult`'s result
+    /// ([`crate::probe::value_json`]) and `observed_at` in unix milliseconds. True exactly when an id was added or dropped or a source or result differs;
     /// a new `observed_at` alone is no change.
     pub fn record_probes(&mut self, results: &[ProbeResult]) -> Result<bool, StoreError> {
         self.transaction(|tx| probes::record(tx.connection(), results))

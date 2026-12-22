@@ -23,10 +23,12 @@
 //!
 //! A command or script runs as the usage poll's CLIs run ([`crate::harness::usage::run`]): with only the
 //! setup's few variables, in `/`, in a process group of its own that is ended at the deadline.
-//! A script prints the domain [`ProbeValue`] JSON form, which is also the form the store keeps.
+//! A script prints a result in its JSON form, `"unknown"` or `{"known": {"version": …, "facts":
+//! {…}}}`, which is also the form the store keeps ([`value_json`], [`result_of`]).
 
 mod detect;
 pub mod harness;
+mod json;
 #[cfg(test)]
 mod tests;
 
@@ -42,7 +44,7 @@ use mintswarm_config::{
 };
 use mintswarm_domain::facts::catalogue::Harness;
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::probe::{Fact, ProbeKind, ProbeValue};
+use mintswarm_domain::probe::ProbeKind;
 use mintswarm_domain::vcs::Vcs;
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::runner::v1::{self as wire, ProbeResult, probe_result};
@@ -297,12 +299,12 @@ pub async fn run(merged: &Merged, setup: &Setup, log: &mut (dyn Write + Send)) -
 }
 
 /// The result `id` from `source` with `value`, observed now.
-fn stamped(id: String, source: String, value: ProbeValue) -> ProbeResult {
+fn stamped(id: String, source: String, value: probe_result::Result) -> ProbeResult {
     ProbeResult {
         id,
         source,
         observed_at: Some(Timestamp::from(SystemTime::now())),
-        result: Some(result_of(value)),
+        result: Some(value),
     }
 }
 
@@ -334,7 +336,11 @@ fn settled(
         log,
         format_args!("the probe {id} {how}; it reports unknown"),
     );
-    Some(stamped(id.clone(), source.clone(), ProbeValue::Unknown))
+    Some(stamped(
+        id.clone(),
+        source.clone(),
+        probe_result::Result::Unknown(probe_result::Unknown {}),
+    ))
 }
 
 /// Runs `merged` and adds the harnesses' facts and model probes; the harnesses listed are those
@@ -369,55 +375,19 @@ pub fn digest(results: &[ProbeResult]) -> String {
         .collect()
 }
 
-/// The result of `result` as the domain [`ProbeValue`]; a result with none is `unknown`, and a
-/// fact with no value is left out.
-pub fn value_of(result: &ProbeResult) -> ProbeValue {
-    let Some(probe_result::Result::Known(known)) = &result.result else {
-        return ProbeValue::Unknown;
-    };
-    let facts = known
-        .facts
-        .iter()
-        .filter_map(|(name, fact)| {
-            let fact = match fact.value.as_ref()? {
-                probe_result::fact::Value::Flag(flag) => Fact::Bool(*flag),
-                probe_result::fact::Value::Integer(integer) => Fact::Integer(*integer),
-                probe_result::fact::Value::Text(text) => Fact::Text(text.clone()),
-            };
-            Some((name.clone(), fact))
-        })
-        .collect();
-    ProbeValue::Known {
-        version: known.version.clone(),
-        facts,
-    }
+/// The result `text` holds in the JSON form a script prints and the store keeps.
+///
+/// # Errors
+///
+/// The JSON error when `text` is not that form.
+pub fn result_of(text: &str) -> Result<probe_result::Result, serde_json::Error> {
+    json::read(text)
 }
 
-/// The wire result of the domain `value`.
-pub fn result_of(value: ProbeValue) -> probe_result::Result {
-    match value {
-        ProbeValue::Unknown => probe_result::Result::Unknown(probe_result::Unknown {}),
-        ProbeValue::Known { version, facts } => probe_result::Result::Known(probe_result::Known {
-            version,
-            facts: facts
-                .into_iter()
-                .map(|(name, fact)| {
-                    let value = match fact {
-                        Fact::Bool(flag) => probe_result::fact::Value::Flag(flag),
-                        Fact::Integer(integer) => probe_result::fact::Value::Integer(integer),
-                        Fact::Text(text) => probe_result::fact::Value::Text(text),
-                    };
-                    (name, probe_result::Fact { value: Some(value) })
-                })
-                .collect(),
-        }),
-    }
-}
-
-/// The result of `result` in the domain [`ProbeValue`] JSON form.
+/// The result of `result` in the JSON form a script prints and the store keeps; a result with
+/// none is `unknown`, and a fact with no value is left out.
 pub fn value_json(result: &ProbeResult) -> String {
-    // A ProbeValue always serialises: its keys are strings and its values plain.
-    serde_json::to_string(&value_of(result)).unwrap_or_default()
+    json::write(result.result.as_ref())
 }
 
 /// One scheduled run: probes the built-in and machine definitions of `runner_dir`, records the
