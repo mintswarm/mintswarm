@@ -22,6 +22,9 @@ pub enum AppendOutcome {
 pub enum StoreFailure {
     /// The same call may succeed later, such as after a lost connection or a lock wait.
     Retry,
+    /// The store gave no answer within its limit, so the call may or may not have happened. A
+    /// caller that retries gives it one further try past its retry window.
+    Unanswered,
     /// The store was recreated under the caller, whose epoch is now stale.
     Recreated,
     /// Retrying the call as it is will not help.

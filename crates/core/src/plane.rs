@@ -30,7 +30,7 @@ pub use tokio_postgres::Config;
 
 use crate::migrations::{self, ApplyError, Outcome, plan_database, validate};
 use crate::projects::{self, ReconcileError};
-use crate::queue::{PgJobQueue, PgJobQueueError};
+use crate::queue::{LockBounds, PgJobQueue, PgJobQueueError};
 use crate::watch::{PgWatchLog, PgWatchLogError, WatchLog};
 
 /// The session advisory lock key the leader holds: the ASCII bytes `mswmlead`, apart from
@@ -398,12 +398,13 @@ pub async fn migrate(config: &Config) -> Result<Outcome, ApplyError> {
 /// Opens the watch log on the database of `config`, on a pool of its own, from any instance.
 ///
 /// The returned future tries [`PgWatchLog::new`] every `interval` until the store's tables exist,
-/// and calls `report` with the error whenever its class changes, not on every try. It never
-/// fails, so its caller races it against its stop. Fails only when the pool cannot be built.
+/// and calls `report` with the error whenever its class changes, not on every try. A try that
+/// got no answer is one more failure. It never fails, so its caller races it against its stop.
+/// Fails only when the pool cannot be built.
 pub fn open_watch_log(
     config: &Config,
     interval: Duration,
-    mut report: impl FnMut(&PgWatchLogError) + Send + 'static,
+    report: impl FnMut(&PgWatchLogError) + Send + 'static,
 ) -> Result<impl Future<Output = PgWatchLog> + Send + 'static, StartError> {
     let pool = Pool::builder(Manager::new(config.clone(), NoTls))
         .max_size(WATCH_POOL_SIZE)
@@ -412,22 +413,38 @@ pub fn open_watch_log(
         .runtime(Runtime::Tokio1)
         .build()
         .map_err(|_| StartError::Pool)?;
-    Ok(async move {
-        let mut reported = None;
-        loop {
-            match PgWatchLog::new(pool.clone()).await {
-                Ok(store) => return store,
-                Err(error) => {
-                    let class = PgWatchLog::failure(&error);
-                    if reported != Some(class) {
-                        reported = Some(class);
-                        report(&error);
-                    }
+    Ok(wait_for_watch_log(
+        pool,
+        PgWatchLog::default_bounds(),
+        interval,
+        report,
+    ))
+}
+
+/// Gives the watch log on `pool` under `bounds` once its epoch read succeeds, trying every
+/// `interval` and calling `report` with the error whenever its class changes, as
+/// [`open_watch_log`] describes. A try that got no answer is one more failure, and the next try
+/// takes a fresh connection.
+pub(crate) async fn wait_for_watch_log(
+    pool: Pool,
+    bounds: LockBounds,
+    interval: Duration,
+    mut report: impl FnMut(&PgWatchLogError) + Send + 'static,
+) -> PgWatchLog {
+    let mut reported = None;
+    loop {
+        match PgWatchLog::open(pool.clone(), bounds.clone()).await {
+            Ok(store) => return store,
+            Err(error) => {
+                let class = PgWatchLog::failure(&error);
+                if reported != Some(class) {
+                    reported = Some(class);
+                    report(&error);
                 }
             }
-            tokio::time::sleep(interval).await;
         }
-    })
+        tokio::time::sleep(interval).await;
+    }
 }
 
 /// Opens the job queue on the database of `config`, on a pool of its own, from any instance.

@@ -7,9 +7,11 @@
 //! no event, and one appended twice is a duplicate.
 //!
 //! [`appender`] makes the [`PlaneEvents`] the keeper's evaluation appends through, over a
-//! [`WatchLog`]. It appends with no payload, retrying a [`StoreFailure::Retry`] error every
-//! [`APPEND_RETRY_INTERVAL`] for up to [`APPEND_RETRY_FOR`], as ingest does. It does not move a
-//! head watch: each instance's [`follow_head`](super::follow_head) picks up the append.
+//! [`WatchLog`]. It appends with no payload, retrying a [`StoreFailure::Retry`] or
+//! [`StoreFailure::Unanswered`] error every [`APPEND_RETRY_INTERVAL`] for up to
+//! [`APPEND_RETRY_FOR`](super::APPEND_RETRY_FOR), and an append that got no answer once more past that, as ingest does,
+//! with no stop deadline. It does not move a head watch: each instance's
+//! [`follow_head`](super::follow_head) picks up the append, a repeated one being a duplicate.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -17,14 +19,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use super::APPEND_RETRY_INTERVAL;
+use super::github::{branch_form, identifier, sha40, untrusted};
+use super::ingest::Retries;
+use super::store::{AppendOutcome, WatchLog};
+use crate::keeper::merge::Refusal;
 use mintswarm_domain::tracker::Login;
 use mintswarm_proto::watch::v1;
-use tokio::time::Instant;
-
-use super::github::{branch_form, identifier, sha40, untrusted};
-use super::store::{AppendOutcome, StoreFailure, WatchLog};
-use super::{APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL};
-use crate::keeper::merge::Refusal;
 
 /// The kind of a merge refusal's plane event.
 pub const MERGE_REFUSED_KIND: &str = "plane.merge_refused";
@@ -126,7 +127,7 @@ pub fn appender<S: WatchLog + 'static>(store: Arc<S>) -> PlaneEvents {
 
 /// Appends `event` to `store` at the wall-clock now, retrying as the module doc describes.
 async fn append<S: WatchLog>(store: &S, event: PlaneEvent) -> Result<AppendOutcome, String> {
-    let give_up = Instant::now() + APPEND_RETRY_FOR;
+    let mut retries = Retries::new();
     loop {
         let error = match store
             .append(
@@ -140,11 +141,8 @@ async fn append<S: WatchLog>(store: &S, event: PlaneEvent) -> Result<AppendOutco
             Ok(outcome) => return Ok(outcome),
             Err(error) => error,
         };
-        match S::failure(&error) {
-            StoreFailure::Retry if Instant::now() + APPEND_RETRY_INTERVAL <= give_up => {}
-            StoreFailure::Retry | StoreFailure::Recreated | StoreFailure::Permanent => {
-                return Err(error.to_string());
-            }
+        if !retries.again(S::failure(&error)) {
+            return Err(error.to_string());
         }
         tokio::time::sleep(APPEND_RETRY_INTERVAL).await;
     }
