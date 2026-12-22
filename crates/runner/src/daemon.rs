@@ -17,7 +17,8 @@
 //! hanging CLI delays no heartbeat, and the probe [`probe::Timer`], which probes again every
 //! [`probe::PROBE_INTERVAL`] and publishes the capabilities when the store reports a change. It
 //! spawns the [`session::Session`], which registers once, then authenticates and opens a
-//! `Connect` stream with an observer `Hello` carrying the latest capabilities on every cycle,
+//! `Connect` stream with an observer `Hello` carrying the latest capabilities and the store's
+//! outbox position on every cycle,
 //! heartbeats with the latest limits the polls read and the capabilities' digest, sends a
 //! `CapabilitiesUpdate` when they change, answers credential requests by their `request_id` and
 //! reconnects with backoff, and last serves [`JobTools`] on the socket. The probes and the polls
@@ -238,6 +239,7 @@ pub fn start_with(
     let mut session_config = SessionConfig::new(config.plane_address().unwrap_or_default());
     session_config.workers_total = u32::try_from(config.workers()).unwrap_or(u32::MAX);
     session_config.backoff = backoff;
+    session_config.store = Some(Arc::clone(&held));
     // A log that cannot be written leaves the daemon running.
     let _ = writeln!(log, "mintswarm-runner: running in {}", dir.display());
     let _ = log.flush();
