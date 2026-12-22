@@ -1,6 +1,7 @@
 //! `Ingest` and `follow_head` over `MemoryWatchLog` and a scripted store, under paused tokio
 //! time: sender classes, routing by repository, the head that only moves forward, append
-//! retries, the drain deadline and a recreated store.
+//! retries, the further try after an unanswered append, the drain deadline and a recreated
+//! store, and the plane event appender's retries.
 
 #![cfg(test)]
 
@@ -13,8 +14,8 @@ use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::watch::{
     APPEND_RETRY_FOR, AppendOutcome, Cursor, Filter, Ingest, IngestError, MemoryWatchLog,
-    Normalised, Page, ProjectSenders, Pruned, Retention, Senders, StoreFailure, WEBHOOK_KIND,
-    WatchLog, follow_head,
+    Normalised, Page, PlaneEvent, ProjectSenders, Pruned, Retention, Senders, StoreFailure,
+    WEBHOOK_KIND, WatchLog, appender, follow_head,
 };
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::Login;
@@ -29,12 +30,14 @@ use uuid::Uuid;
 #[error("a scripted store error")]
 struct Scripted(StoreFailure);
 
-/// A [`MemoryWatchLog`] whose appends and head reads first fail with the scripted classes, and
-/// whose appends never complete when `hangs` is set.
+/// A [`MemoryWatchLog`] whose appends and head reads first fail with the scripted classes, each
+/// scripted append failure after the time scripted with it, and whose appends never complete
+/// when `hangs` is set.
 #[derive(Default)]
 struct ScriptedLog {
     inner: MemoryWatchLog,
     append_failures: Mutex<VecDeque<StoreFailure>>,
+    append_takes: Mutex<VecDeque<Duration>>,
     head_failures: Mutex<VecDeque<StoreFailure>>,
     hangs: bool,
 }
@@ -45,6 +48,24 @@ impl ScriptedLog {
             append_failures: Mutex::new(failures.into_iter().collect()),
             ..Self::default()
         }
+    }
+
+    /// Appends that fail with each class after its time.
+    fn slow_failing_appends(failures: impl IntoIterator<Item = (Duration, StoreFailure)>) -> Self {
+        let (takes, failures): (VecDeque<_>, VecDeque<_>) = failures.into_iter().unzip();
+        Self {
+            append_failures: Mutex::new(failures),
+            append_takes: Mutex::new(takes),
+            ..Self::default()
+        }
+    }
+
+    /// How many scripted append failures are left.
+    fn appends_left(&self) -> usize {
+        self.append_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     fn failing_heads(failures: impl IntoIterator<Item = StoreFailure>) -> Self {
@@ -84,6 +105,14 @@ impl WatchLog for ScriptedLog {
             std::future::pending::<()>().await;
         }
         if let Some(failure) = next(&self.append_failures) {
+            let takes = self
+                .append_takes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front();
+            if let Some(takes) = takes {
+                tokio::time::sleep(takes).await;
+            }
             return Err(Scripted(failure));
         }
         inner(self.inner.append(event, payload, delivery, at).await)
@@ -280,6 +309,90 @@ async fn retries_stop_after_thirty_seconds() {
     let outcome = deliver(&ingest, "d-1", None).await;
     assert!(matches!(outcome, Err(IngestError::Store(_))), "{outcome:?}");
     assert_eq!(started.elapsed(), APPEND_RETRY_FOR);
+}
+
+/// A first try that got no answer after `took`, longer than the retry window, and then none.
+fn one_slow_unanswered(took: Duration) -> ScriptedLog {
+    ScriptedLog::slow_failing_appends([(took, StoreFailure::Unanswered)])
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_append_is_tried_again_after_the_window() {
+    let store = Arc::new(one_slow_unanswered(Duration::from_secs(40)));
+    let (ingest, watched) = ingest(&store);
+    let started = Instant::now();
+    let outcome = deliver(&ingest, "d-1", None).await;
+    assert!(
+        matches!(outcome, Ok(AppendOutcome::Appended(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(41));
+    assert!(watched.borrow().is_some(), "the head moved");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_appends_get_one_try_past_the_window() {
+    let store = Arc::new(ScriptedLog::failing_appends(
+        [StoreFailure::Unanswered; 100],
+    ));
+    let (ingest, _head) = ingest(&store);
+    let started = Instant::now();
+    let outcome = deliver(&ingest, "d-1", None).await;
+    assert!(matches!(outcome, Err(IngestError::Store(_))), "{outcome:?}");
+    assert_eq!(started.elapsed(), APPEND_RETRY_FOR + Duration::from_secs(1));
+    // One try a second within the window, its last at its end, and one try past it.
+    let tries = APPEND_RETRY_FOR.as_secs() + 2;
+    assert_eq!(
+        store.appends_left(),
+        100 - usize::try_from(tries).expect("small")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deadline_ends_the_further_try() {
+    let store = Arc::new(one_slow_unanswered(Duration::from_secs(40)));
+    let (ingest, _head) = ingest(&store);
+    let deadline = Instant::now() + Duration::from_millis(40_500);
+    let outcome = deliver(&ingest, "d-1", Some(deadline)).await;
+    assert!(
+        matches!(outcome, Err(IngestError::Undrained)),
+        "{outcome:?}"
+    );
+    assert_eq!(Instant::now(), deadline);
+    assert_eq!(store.appends_left(), 0);
+    assert_eq!(store.inner.head().await.expect("the store reads"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_plane_event_appender_tries_an_unanswered_append_again() {
+    let event = || PlaneEvent {
+        event: WatchEvent {
+            kind: "plane.test".to_owned(),
+            ..WatchEvent::default()
+        },
+        delivery: "plane.test:1".to_owned(),
+    };
+    let slow = Arc::new(one_slow_unanswered(Duration::from_secs(40)));
+    let started = Instant::now();
+    let outcome = appender(Arc::clone(&slow))(event()).await;
+    assert!(
+        matches!(outcome, Ok(AppendOutcome::Appended(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(41));
+
+    let silent = Arc::new(ScriptedLog::failing_appends(
+        [StoreFailure::Unanswered; 100],
+    ));
+    let started = Instant::now();
+    let outcome = appender(Arc::clone(&silent))(event()).await;
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(started.elapsed(), APPEND_RETRY_FOR + Duration::from_secs(1));
+    let tries = APPEND_RETRY_FOR.as_secs() + 2;
+    assert_eq!(
+        silent.appends_left(),
+        100 - usize::try_from(tries).expect("small")
+    );
 }
 
 #[tokio::test(start_paused = true)]
