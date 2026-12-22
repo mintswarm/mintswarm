@@ -38,7 +38,7 @@ mod tx;
 #[cfg(all(test, feature = "pg-tests"))]
 mod tx_test;
 
-pub(crate) use tx::{LimitedTx, TxLimits};
+pub(crate) use tx::{Ending, LimitedTx, SessionFailure, TxLimits};
 
 /// `duration` in whole milliseconds, rounded up, at least 1 (Postgres reads 0 as no limit) and
 /// at most `i32::MAX`, the settings' range, as the settings' text.
