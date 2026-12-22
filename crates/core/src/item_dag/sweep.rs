@@ -1152,7 +1152,9 @@ impl<C> SweepCommitHandler<C> {
 
 impl<C: CheckpointStore + 'static> PlaneJobHandler for SweepCommitHandler<C> {
     /// Advances the project's checkpoint to the job's `since`. A job of a project it does not
-    /// serve, a payload with no `since` and a store error each fail the attempt.
+    /// serve, a payload with no `since` and a store error each fail the attempt; a store error
+    /// warns whether the checkpoint may be stored all the same, which the next attempt repeats
+    /// safely.
     fn run(&self, job: Job) -> HandlerFuture {
         let scope = match &job.scope {
             JobScope::Service(ServiceScope { project, .. }) => {
@@ -1169,8 +1171,8 @@ impl<C: CheckpointStore + 'static> PlaneJobHandler for SweepCommitHandler<C> {
                 return Err(AttemptFailure::failed());
             };
             store.advance(&repository, &since).await.map_err(|error| {
-                tracing::warn!(target: "state_sync", repository, %error,
-                        "the sweep's checkpoint cannot be stored");
+                let warning = checkpoint_warning(C::may_have_committed(&error));
+                tracing::warn!(target: "state_sync", repository, %error, "{warning}");
                 AttemptFailure::failed()
             })?;
             Ok(Done {
@@ -1182,5 +1184,32 @@ impl<C: CheckpointStore + 'static> PlaneJobHandler for SweepCommitHandler<C> {
 
     fn reopen_exhausted(&self) -> Option<Duration> {
         Some(PENDING_RETRY)
+    }
+}
+
+/// The warning of a checkpoint that failed to advance: one whose write got no answer may be
+/// stored all the same.
+fn checkpoint_warning(may_have_committed: bool) -> &'static str {
+    if may_have_committed {
+        "the sweep's checkpoint may be stored; its commit got no answer"
+    } else {
+        "the sweep's checkpoint cannot be stored"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checkpoint_warning;
+
+    #[test]
+    fn the_warning_says_whether_the_checkpoint_may_be_stored() {
+        assert_eq!(
+            checkpoint_warning(true),
+            "the sweep's checkpoint may be stored; its commit got no answer"
+        );
+        assert_eq!(
+            checkpoint_warning(false),
+            "the sweep's checkpoint cannot be stored"
+        );
     }
 }

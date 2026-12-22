@@ -1,8 +1,13 @@
 //! [`PgPins::insert_with`] when Postgres stops answering at the events' append or at the commit:
 //! the pins and their events are stored together or not at all, and the next call repeats neither.
+//!
+//! The reads, [`PgPins::project_of`] and [`PgPins::get`], against a server that never answers:
+//! each ends with [`PgPinsError::Unanswered`] at the queue's statement limit, 300 ms from a lock
+//! wait of 100 ms and a margin of 200 ms on the real timer, and closes its connection, as does a
+//! `get` dropped while it waits.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mintswarm_config::Pins;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId, WorkItemId};
@@ -15,9 +20,18 @@ use tokio_postgres::NoTls;
 use super::{ItemPins, PgPins, PgPinsError, sql};
 use crate::job_log::JobEvents;
 use crate::migrations;
-use crate::queue::PgJobQueue;
+use crate::queue::{LOCK_IDLE_DEFAULT, PgJobQueue};
 use crate::testing::pg;
-use crate::testing::pg::silent::{Last, Relay, bounded, pool};
+use crate::testing::pg::silent::{GREETING, Last, Relay, bounded, pool, silent_server};
+
+/// The queue's lock wait against the server that never answers.
+const LOCK_WAIT: Duration = Duration::from_millis(100);
+
+/// Its statement limit: the lock wait and a margin of 200 ms.
+const STATEMENT_LIMIT: Duration = Duration::from_millis(300);
+
+/// How much later than its limit a call may end.
+const SLACK: Duration = Duration::from_secs(1);
 
 /// Part of the one statement that stores a job's plane events, and of no other.
 const APPEND: &str = "AS a(item_seq, kind, body)";
@@ -121,4 +135,51 @@ async fn unanswered_pins_and_their_events_are_stored_together_or_not_at_all() {
         })
         .await;
     }
+}
+
+/// A queue against a server that never answers, with the short limits.
+fn short_queue(config: &tokio_postgres::Config) -> PgJobQueue {
+    PgJobQueue::new(pool(config))
+        .with_lock_bounds(LOCK_WAIT, LOCK_IDLE_DEFAULT)
+        .with_answer_margin(STATEMENT_LIMIT - LOCK_WAIT)
+}
+
+#[tokio::test]
+async fn an_unanswered_read_ends_at_the_limit() {
+    for read in ["project_of", "get"] {
+        let server = silent_server(GREETING).await;
+        let queue = short_queue(server.config());
+        let store = PgPins::new(queue.clone());
+        let item = WorkItemId("1".to_owned());
+        let sent = Instant::now();
+        let ended = bounded(async {
+            match read {
+                "project_of" => store.project_of(&item).await.map(drop),
+                _ => store.get(&item).await.map(drop),
+            }
+        })
+        .await;
+        let took = sent.elapsed();
+        let Err(PgPinsError::Unanswered(error)) = ended else {
+            panic!("{read}: {ended:?}");
+        };
+        assert!(!error.may_have_committed(), "{read}");
+        assert!(took >= STATEMENT_LIMIT, "{read}: {took:?}");
+        assert!(took <= STATEMENT_LIMIT + SLACK, "{read}: {took:?}");
+        assert_eq!(queue.pool().status().size, 0, "{read}");
+    }
+}
+
+#[tokio::test]
+async fn a_read_dropped_while_it_waits_closes_its_connection() {
+    let server = silent_server(GREETING).await;
+    let queue = short_queue(server.config());
+    let store = PgPins::new(queue.clone());
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(50),
+        store.get(&WorkItemId("1".to_owned())),
+    )
+    .await;
+    assert!(dropped.is_err(), "{dropped:?}");
+    assert_eq!(queue.pool().status().size, 0);
 }
