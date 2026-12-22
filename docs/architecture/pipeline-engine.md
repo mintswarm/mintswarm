@@ -364,7 +364,7 @@ Calling a sequence pushes a frame, entered at pass 1 with no counters, and plans
 
 ### Endings left to other children
 
-Some endings leave the run active with no live job but `release`: a `stop` with no `escalate` before it waits for the cancel path ([#1943](https://github.com/mintswarm/mintswarm/issues/1943)), and a `rematch` or a root exit with resources to undo, and a hand-over that waits for an assignment's release, wait for the rewinds ([#1939](https://github.com/mintswarm/mintswarm/issues/1939)).
+Some endings leave the run active with no live job but `release`: a `stop` with no `escalate` before it waits for the cancel path ([#1943](https://github.com/mintswarm/mintswarm/issues/1943)), and a `rematch` or a root exit with resources to undo waits for the rewinds ([#1939](https://github.com/mintswarm/mintswarm/issues/1939)).
 
 ## How a plan meets the queue
 

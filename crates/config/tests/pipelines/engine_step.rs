@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use mintswarm_domain::engine::{
     Bound, BoundInput, Cause, Closing, CounterKey, EdgeEnd, EdgeReason, EscalationAnswer, Fate,
     Finished, FrameRef, FrameState, FrameStatus, JobRef, JobResult, LiveJob, LiveWork, NewEdge,
-    NewJob, NewResource, Owner, Plan, Planned, PlannedWork, PreviousRun, ResultEnd, RevisionSource,
-    RunEnding, RunState, step,
+    NewJob, NewResource, Owner, Plan, Planned, PlannedWork, PreviousRun, ReportedFact, ResultEnd,
+    RevisionSource, RunEnding, RunState, step,
 };
 use mintswarm_domain::ids::{FrameId, JobId};
 use mintswarm_domain::pipeline::load::{
@@ -965,17 +965,18 @@ fn a_sequence_call_pushes_a_frame_and_exits_at_its_entering_place() {
 // ── Criterion 6 ──────────────────────────────────────────────────────────────────────────────
 
 /// The child that supplies the live job of a run that a step leaves open without one: the cancel
-/// path for a `stop` without an `escalate` (#1943), and the rewinds and assignment releases for
-/// the other endings (#1939).
+/// path for a `stop` without an `escalate` (#1943), and the rewinds for a `rematch` or a root exit
+/// (#1939). A hand-over has its heir escalation live, so it is not left out.
 fn left_to(stepped: &Stepped) -> Option<&'static str> {
     let closing = stepped.after.closing.as_ref()?;
     if stepped.closed || stepped.closed_before {
         return None;
     }
-    Some(match closing.ending {
-        RunEnding::Stopped => "#1943",
-        RunEnding::Rematched | RunEnding::Exit(_) | RunEnding::Failed => "#1939",
-    })
+    match closing.ending {
+        RunEnding::Stopped => Some("#1943"),
+        RunEnding::Rematched | RunEnding::Exit(_) => Some("#1939"),
+        RunEnding::Failed => None,
+    }
 }
 
 /// Checks criterion 6 on one step.
@@ -990,15 +991,23 @@ fn check_criterion_6(stepped: &Stepped) {
             stepped.plan
         );
     }
-    if stepped.closed || stepped.closed_before || left_to(stepped).is_some() {
+    if stepped.closed || stepped.closed_before || has_live_job(stepped) {
         return;
     }
-    let live = stepped
+    assert!(
+        left_to(stepped).is_some(),
+        "no job is live after {:#?}",
+        stepped.plan
+    );
+}
+
+/// Whether a job other than `release` is live after the step.
+fn has_live_job(stepped: &Stepped) -> bool {
+    stepped
         .after
         .jobs
         .iter()
-        .any(|job| job.work != LiveWork::Release);
-    assert!(live, "no job is live after {:#?}", stepped.plan);
+        .any(|job| job.work != LiveWork::Release)
 }
 
 #[test]
@@ -1020,6 +1029,7 @@ fn left_out(file: &str, body: &str, script: Script, expected: &str) {
     let mut drive = Drive::start(&program, "p", script);
     drive.run_to_wait(DRIVE_LIMIT);
     let stepped = drive.history.last().unwrap();
+    assert!(!has_live_job(stepped), "{file}: {:#?}", stepped.after.jobs);
     assert_eq!(left_to(stepped), Some(expected), "{file}");
     assert!(drive.closed.is_none(), "{file}");
 }
@@ -1043,16 +1053,6 @@ fn criterion_6_leaves_out_a_rematch_with_resources_to_undo_for_1939() {
 fn criterion_6_leaves_out_a_root_exit_with_inner_resources_to_undo_for_1939() {
     let script = Script::default().status("p/inner/w", 1, StatusKey::Failed);
     left_out("exit.yaml", EXIT_WITH_INNER_PR, script, "#1939");
-}
-
-#[test]
-fn criterion_6_leaves_out_a_hand_over_waiting_for_an_assignment_release_for_1939() {
-    left_out(
-        "hand-over.yaml",
-        HAND_OVER_WITH_ASSIGNMENT,
-        Script::default(),
-        "#1939",
-    );
 }
 
 // ── Criterion 7 ──────────────────────────────────────────────────────────────────────────────
@@ -1228,10 +1228,9 @@ fn no_frame_is_abandoned_before_a_control_expression_takes_effect() {
 
 // ── Criterion 9 ──────────────────────────────────────────────────────────────────────────────
 
-#[test]
-fn a_late_job_records_its_result_and_plans_no_call() {
-    let program = program_of("sequence.yaml", SEQUENCE);
-    let mut drive = Drive::start(&program, "p", Script::default());
+/// Drives `sequence.yaml` to its inner `w`, leaves the inner frame and gives `w`'s job, leased
+/// and late.
+fn late_w(drive: &mut Drive<'_>) -> JobId {
     let a = drive.ready().unwrap();
     drive.end(&a);
     let w = drive.ready().unwrap();
@@ -1249,6 +1248,14 @@ fn a_late_job_records_its_result_and_plans_no_call() {
             }
         }
     }
+    w
+}
+
+#[test]
+fn a_late_job_records_its_result_and_plans_no_call() {
+    let program = program_of("sequence.yaml", SEQUENCE);
+    let mut drive = Drive::start(&program, "p", Script::default());
+    let w = late_w(&mut drive);
     let result = JobResult::Outcome {
         outcome: outcome("done"),
         outputs: vec![(name("plan"), Sha256("late".to_owned()))],
@@ -1273,6 +1280,44 @@ fn a_late_job_records_its_result_and_plans_no_call() {
     assert!(plan.jobs.is_empty());
     assert!(plan.frames.is_empty());
     assert!(plan.frame_states.is_empty());
+}
+
+#[test]
+fn an_escalation_a_late_job_names_blocks_release() {
+    let program = program_of("sequence.yaml", SEQUENCE);
+    let mut drive = Drive::start(&program, "p", Script::default());
+    let w = late_w(&mut drive);
+    let escalation = JobId("j-late-escalation".to_owned());
+    drive.state.jobs.push(LiveJob {
+        id: escalation.clone(),
+        leased: false,
+        work: LiveWork::Interaction(Some(mintswarm_domain::engine::InteractionKind::Escalation)),
+        blocks: Vec::new(),
+    });
+    let result = JobResult::Outcome {
+        outcome: outcome("done"),
+        outputs: vec![(name("plan"), Sha256("late".to_owned()))],
+        facts: vec![ReportedFact::Escalated(escalation.clone())],
+        made: Vec::new(),
+    };
+    drive.end_with(&w, result);
+    let plan = &drive.history.last().unwrap().plan;
+    assert!(plan.results[0].late);
+    let edge = NewEdge {
+        blocked: EdgeEnd::Release,
+        blocker: EdgeEnd::Job(JobRef::Live(escalation)),
+        reason: EdgeReason::Interaction,
+    };
+    assert_eq!(
+        plan.edges
+            .iter()
+            .filter(|planned| **planned == edge)
+            .count(),
+        1,
+        "{:#?}",
+        plan.edges
+    );
+    assert!(plan.jobs.is_empty());
 }
 
 // ── Criteria 10 and 11 ───────────────────────────────────────────────────────────────────────
