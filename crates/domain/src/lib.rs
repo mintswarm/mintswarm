@@ -32,6 +32,7 @@ pub mod interaction;
 pub mod issue_text;
 pub mod item_dag;
 pub mod item_graph;
+pub mod key_store;
 pub mod landing_kinds;
 pub mod markup;
 pub mod names;
