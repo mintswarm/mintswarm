@@ -445,6 +445,14 @@ async fn a_call_through_the_client_carries_the_bearer_token() {
 }
 
 #[tokio::test]
+async fn the_bearer_is_marked_sensitive() {
+    let fixture = Fixture::holding(minutes(60)).await;
+    let token = fixture.source.token().await.unwrap();
+    assert!(token.bearer().is_sensitive());
+    assert_eq!(token.bearer(), "Bearer one");
+}
+
+#[tokio::test]
 async fn a_token_is_refreshed_below_twenty_minutes_and_not_before() {
     let plane = fake_plane().frozen_clock().start().await.unwrap();
     let (_tmp, dir) = joined(plane.url()).await;

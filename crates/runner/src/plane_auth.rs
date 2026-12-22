@@ -21,6 +21,7 @@
 //! could repeat what it was sent.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -69,6 +70,16 @@ pub trait Clock: Send + Sync + 'static {
 
     /// The monotonic time, which never goes back and may not count a suspension.
     fn monotonic(&self) -> Instant;
+}
+
+impl<C: Clock + ?Sized> Clock for Arc<C> {
+    fn wall(&self) -> SystemTime {
+        (**self).wall()
+    }
+
+    fn monotonic(&self) -> Instant {
+        (**self).monotonic()
+    }
 }
 
 /// The machine's own clocks.
@@ -230,6 +241,11 @@ impl AccessToken {
     pub fn secret(&self) -> &Secret {
         &self.secret
     }
+
+    /// `Bearer <token>`, as the `authorization` metadata carries it, marked sensitive.
+    pub fn bearer(&self) -> &MetadataValue<Ascii> {
+        &self.bearer
+    }
 }
 
 /// One reading of both clocks.
@@ -338,7 +354,7 @@ impl State {
 /// Serves a joined runner's access token, calling `Authenticate` when a new one is due; the
 /// module docs give the rules. Its `Debug` shows the identity's and never a token.
 pub struct TokenSource {
-    identity: RunnerIdentity,
+    identity: Arc<RunnerIdentity>,
     channel: Channel,
     clock: Box<dyn Clock>,
     timeout: Duration,
@@ -361,9 +377,13 @@ impl TokenSource {
     /// A source that holds no token yet. `channel` leads to the plane `identity` is registered
     /// with, and `clock` measures what remains of a token; assertions are always stamped with the
     /// machine's wall time.
-    pub fn new(identity: RunnerIdentity, channel: Channel, clock: impl Clock) -> TokenSource {
+    pub fn new(
+        identity: impl Into<Arc<RunnerIdentity>>,
+        channel: Channel,
+        clock: impl Clock,
+    ) -> TokenSource {
         TokenSource {
-            identity,
+            identity: identity.into(),
             channel,
             clock: Box::new(clock),
             timeout: AUTHENTICATE_TIMEOUT,
