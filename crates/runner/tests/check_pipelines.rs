@@ -1,7 +1,8 @@
 //! `mintswarm-runner tool check pipelines` on the fixture sets under `fixtures/check-pipelines/`:
 //! the valid set and an empty document set exit 0 with nothing printed; each invalid set exits 1
-//! with an error line naming the file, the entry and the call path; a set whose compiled program
-//! does not read back exits 1 with one line saying so; a human action's `who` is
+//! with an error line naming the file, the entry and the call path; a set whose calls nest past
+//! the loader's depth exits 1 with one `nested_too_deep` line, and one nested past what the YAML
+//! reader takes exits 2; a human action's `who` is
 //! checked against the config's `tracker.actions`, and a `check_verdict` `$setting` reference
 //! against the config's settings, or against the `--settings` directory's when it is given; an
 //! agent's capabilities are checked against the definitions directory's `ceiling.yaml`, and one that
@@ -268,7 +269,7 @@ fn a_linked_ceiling_exits_1_with_documents_or_without() {
 }
 
 #[test]
-fn a_program_that_does_not_read_back_exits_1_with_one_line() {
+fn a_set_nested_past_the_limits_is_refused() {
     let set = |depth: usize| {
         let chain = (0..depth).fold(String::new(), |below, _| {
             format!("{{ call: escalate, on_status: {{ failed: [{below}] }} }}")
@@ -291,16 +292,19 @@ fn a_program_that_does_not_read_back_exits_1_with_one_line() {
         fs::write(pipelines.join("main.yaml"), set(depth)).expect("the set is written");
         check_alone(dir.path().to_str().expect("a UTF-8 path"), "config", &[])
     };
-    assert_clean(&check(5));
+    // 23 calls below `a` are 24 deep, the expansion's limit.
+    assert_clean(&check(23));
 
-    let output = check(60);
+    let output = check(24);
     let out = stdout(&output);
     assert_eq!(output.status.code(), Some(1), "{out}{}", stderr(&output));
     assert_eq!(out.lines().count(), 1, "{out}");
-    let why = out
-        .strip_prefix("the compiled program does not read back: ")
-        .unwrap_or_else(|| panic!("the line says that it does not read back: {out}"));
-    assert!(!why.trim().is_empty(), "the line says why: {out}");
+    let path = format!("p/a/{}", vec!["escalate"; 24].join("/"));
+    let line = format!("pipelines/main.yaml: pipeline p: at {path}: nested_too_deep: ");
+    assert!(out.starts_with(&line), "{out}");
+
+    // 60 calls nest the file past what the YAML reader takes.
+    assert_unusable(&check(60));
 }
 
 #[test]
