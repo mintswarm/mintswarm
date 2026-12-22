@@ -369,6 +369,12 @@ impl PgJobQueue {
         &self.pool
     }
 
+    /// The queue's lock wait and answer limits, for the stores whose transactions on its
+    /// database take the same ones.
+    pub(crate) fn bounds(&self) -> &LockBounds {
+        &self.bounds
+    }
+
     /// The queue with a lock wait of `lock_wait` and an idle limit of `idle`, each rounded up to
     /// whole milliseconds, at least 1 and at most `i32::MAX`, keeping any lock report. The answer
     /// limit is that lock wait and [`ANSWER_MARGIN`](super::ANSWER_MARGIN).

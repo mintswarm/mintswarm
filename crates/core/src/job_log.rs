@@ -26,6 +26,16 @@
 //!   Runner-level events are never folded.
 //! - **Reading.** [`PgJobLog::events`] reads a job's events of one kind back, in `item_seq`
 //!   order.
+//! - **Answer limit.** Every call of the log waits for each answer no longer than its lock wait
+//!   and the queue's answer margin; the prune waits the longer limit. A missing answer is
+//!   [`PgJobLogError::Unanswered`] and closes the connection. A commit of
+//!   [`PgJobLog::append`], or the prune, that got no answer may have happened
+//!   ([`PgJobLogError::may_have_committed`]).
+
+#[cfg(all(test, feature = "pg-tests"))]
+mod in_tx_test;
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
 
 use std::fmt;
 use std::str::FromStr;
@@ -33,10 +43,13 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, LeaseEpoch, ProjectId, RunnerId};
-use tokio_postgres::{IsolationLevel, Statement, Transaction};
+use tokio_postgres::Statement;
 use uuid::Uuid;
 
-use crate::queue::{LimitedClient, StatementError, TxError, Unanswered};
+use crate::limited::{AnswerLimit, Ending, LimitedTx, SessionFailure};
+use crate::queue::{
+    LOCK_IDLE_DEFAULT, LimitedClient, LockBounds, StatementError, TxError, Unanswered,
+};
 use crate::watch::{WatchError, next_id};
 
 /// The channel every stored event is notified on.
@@ -50,9 +63,6 @@ const ISOLATION: &str = "SELECT current_setting('transaction_isolation')";
 
 /// The isolation level every applying transaction must run at.
 const READ_COMMITTED: &str = "read committed";
-
-/// The transaction's local lock wait, in milliseconds, as `$1`.
-const LOCK_WAIT: &str = "SELECT set_config('lock_timeout', $1, true)";
 
 /// Locks the head row and reads the newest `item_seq` ever given.
 const LOCK_HEAD: &str = "SELECT item_seq FROM mintswarm.job_log_head FOR UPDATE";
@@ -186,7 +196,8 @@ pub enum PgJobLogError {
     /// too.
     #[error("the job log database failed")]
     Query(#[source] tokio_postgres::Error),
-    /// The database did not answer in time a statement of an append in a locked transaction.
+    /// The database did not answer in time, and the connection is closed. A commit, or the
+    /// prune, may have happened all the same ([`PgJobLogError::may_have_committed`]).
     #[error(transparent)]
     Unanswered(Unanswered),
     /// The applying transaction does not run at READ COMMITTED; nothing was written.
@@ -211,6 +222,24 @@ pub enum PgJobLogError {
     /// The event names neither a job nor a runner. Refused before any statement runs.
     #[error("a job log event must name a job or a runner")]
     NoSubject,
+}
+
+impl PgJobLogError {
+    /// Whether what the call sent may have been committed all the same: true only for a commit,
+    /// or a write outside a transaction, that got no answer.
+    pub fn may_have_committed(&self) -> bool {
+        matches!(self, Self::Unanswered(error) if error.may_have_committed())
+    }
+}
+
+impl SessionFailure for PgJobLogError {
+    fn keeps_session(&self) -> bool {
+        match self {
+            Self::Query(error) => error.code().is_some(),
+            Self::Pool(_) | Self::Unanswered(_) => false,
+            _ => true,
+        }
+    }
 }
 
 impl From<StatementError> for PgJobLogError {
@@ -415,12 +444,8 @@ impl<'a> Position<'a> {
 }
 
 /// Fails with [`PgJobLogError::Isolation`] unless `tx` runs at READ COMMITTED.
-async fn check_isolation(tx: &Transaction<'_>) -> Result<(), PgJobLogError> {
-    let found: String = tx
-        .query_one(ISOLATION, &[])
-        .await
-        .map_err(PgJobLogError::Query)?
-        .get(0);
+async fn check_isolation(tx: &LimitedTx) -> Result<(), PgJobLogError> {
+    let found: String = tx.query_one(ISOLATION, &[]).await?.get(0);
     if found == READ_COMMITTED {
         Ok(())
     } else {
@@ -429,16 +454,12 @@ async fn check_isolation(tx: &Transaction<'_>) -> Result<(), PgJobLogError> {
 }
 
 /// Locks the head row and gives the newest `item_seq` ever given.
-async fn lock_head(tx: &Transaction<'_>) -> Result<Option<Uuid>, PgJobLogError> {
-    Ok(tx
-        .query_one(LOCK_HEAD, &[])
-        .await
-        .map_err(PgJobLogError::Query)?
-        .get(0))
+async fn lock_head(tx: &LimitedTx) -> Result<Option<Uuid>, PgJobLogError> {
+    Ok(tx.query_one(LOCK_HEAD, &[]).await?.get(0))
 }
 
 /// Moves the watermark of `position` to its seq when that is the next one.
-async fn watermark(tx: &Transaction<'_>, position: &Position<'_>) -> Result<(), PgJobLogError> {
+async fn watermark(tx: &LimitedTx, position: &Position<'_>) -> Result<(), PgJobLogError> {
     tx.execute(
         WATERMARK,
         &[
@@ -447,8 +468,7 @@ async fn watermark(tx: &Transaction<'_>, position: &Position<'_>) -> Result<(), 
             &position.runner_seq,
         ],
     )
-    .await
-    .map_err(PgJobLogError::Query)?;
+    .await?;
     Ok(())
 }
 
@@ -505,24 +525,35 @@ pub(crate) async fn append_interactions_in(
 #[derive(Clone, Debug)]
 pub struct PgJobLog {
     pool: Pool,
-    lock_wait: Duration,
+    /// The lock wait of [`PgJobLog::append`], and every answer limit of the log.
+    bounds: LockBounds,
 }
 
 impl PgJobLog {
     /// The log over `pool`'s database, whose own-transaction appends wait at most
-    /// [`DEFAULT_LOCK_WAIT`] for the head lock.
+    /// [`DEFAULT_LOCK_WAIT`] for the head lock. Each answer is waited for no longer than that
+    /// lock wait and the queue's answer margin, and the prune's no longer than the longer limit.
     pub fn new(pool: Pool) -> Self {
         Self {
             pool,
-            lock_wait: DEFAULT_LOCK_WAIT,
+            bounds: LockBounds::new(DEFAULT_LOCK_WAIT, LOCK_IDLE_DEFAULT),
         }
     }
 
     /// The log whose own-transaction appends wait at most `lock_wait`, rounded up to whole
-    /// milliseconds and at least 1, for the head lock.
+    /// milliseconds and at least 1, for the head lock, with the answer limits that follow.
     #[must_use]
     pub fn with_lock_wait(self, lock_wait: Duration) -> Self {
-        Self { lock_wait, ..self }
+        Self {
+            bounds: self.bounds.with_limits(lock_wait, LOCK_IDLE_DEFAULT),
+            ..self
+        }
+    }
+
+    /// The log under `bounds`, for the tests that shorten its limits or end its waits early.
+    #[cfg(all(test, feature = "pg-tests"))]
+    pub(crate) fn with_bounds(self, bounds: LockBounds) -> Self {
+        Self { bounds, ..self }
     }
 
     /// Appends `event` in the caller's transaction `tx`.
@@ -549,8 +580,8 @@ impl PgJobLog {
     ///    the next one.
     /// 5. Commit or rollback is the caller's: nothing is visible, notified or acknowledged
     ///    before the commit, and a rollback leaves no trace.
-    pub async fn append_in(
-        tx: &Transaction<'_>,
+    pub(crate) async fn append_in(
+        tx: &LimitedTx,
         event: NewEvent,
     ) -> Result<Appended, PgJobLogError> {
         let position = match &event.source {
@@ -616,8 +647,7 @@ impl PgJobLog {
                         &event.runner_job,
                     ],
                 )
-                .await
-                .map_err(PgJobLogError::Query)?;
+                .await?;
             if inserted.is_some() {
                 appended = Some(Appended::Stored { item_seq });
                 break;
@@ -625,8 +655,7 @@ impl PgJobLog {
             let Some(p) = &position else { break };
             let stored = tx
                 .query_opt(STORED, &[&p.runner_id, &p.outbox_epoch, &p.runner_seq])
-                .await
-                .map_err(PgJobLogError::Query)?;
+                .await?;
             if let Some(row) = stored {
                 appended = Some(Appended::Duplicate {
                     item_seq: row.get(0),
@@ -638,17 +667,13 @@ impl PgJobLog {
             return Err(PgJobLogError::Conflict);
         };
         if let Appended::Stored { item_seq } = appended {
-            tx.execute(ADVANCE_HEAD, &[&item_seq])
-                .await
-                .map_err(PgJobLogError::Query)?;
+            tx.execute(ADVANCE_HEAD, &[&item_seq]).await?;
             let payload = Notification {
                 job_id: event.job_id,
                 item_seq,
             }
             .to_string();
-            tx.execute(NOTIFY, &[&payload])
-                .await
-                .map_err(PgJobLogError::Query)?;
+            tx.execute(NOTIFY, &[&payload]).await?;
         }
         if let Some(p) = &position {
             watermark(tx, p).await?;
@@ -726,8 +751,7 @@ impl PgJobLog {
         end: &str,
     ) -> Result<(), PgJobLogError> {
         let object = self.pool.get().await.map_err(PgJobLogError::Pool)?;
-        let limit = crate::limited::answer_limit(self.lock_wait);
-        let client = LimitedClient::new(object, crate::limited::AnswerLimit::new(limit));
+        let client = LimitedClient::new(object, self.bounds.statement_limit());
         client.batch_execute(begin).await?;
         let result = Self::append_plane_in(&client, events).await;
         client.batch_execute(end).await?;
@@ -735,22 +759,15 @@ impl PgJobLog {
     }
 
     /// Appends `event` as [`PgJobLog::append_in`] does, in a READ COMMITTED transaction of its
-    /// own that waits at most the log's lock wait for the head lock, and commits it.
+    /// own that waits at most the log's lock wait for the head lock, and commits it. Each answer
+    /// is waited for no longer than that lock wait and the queue's answer margin. A commit that
+    /// got no answer is [`PgJobLogError::Unanswered`] for which
+    /// [`PgJobLogError::may_have_committed`] is true: the event may be stored.
     pub async fn append(&self, event: NewEvent) -> Result<Appended, PgJobLogError> {
-        let mut client = self.pool.get().await.map_err(PgJobLogError::Pool)?;
-        let tx = client
-            .build_transaction()
-            .isolation_level(IsolationLevel::ReadCommitted)
-            .start()
-            .await
-            .map_err(PgJobLogError::Query)?;
-        let millis = self.lock_wait.as_nanos().div_ceil(1_000_000).max(1);
-        tx.query_one(LOCK_WAIT, &[&format!("{millis}ms")])
-            .await
-            .map_err(PgJobLogError::Query)?;
-        let appended = Self::append_in(&tx, event).await?;
-        tx.commit().await.map_err(PgJobLogError::Query)?;
-        Ok(appended)
+        let object = self.pool.get().await.map_err(PgJobLogError::Pool)?;
+        let tx = LimitedTx::begin(object, &self.bounds.tx_limits(false)).await?;
+        let appended = Self::append_in(&tx, event).await.map(Ending::Commit);
+        tx.end(appended).await
     }
 
     /// Records that the runner's event at `runner_seq` was handled without a row: fenced or
@@ -758,8 +775,15 @@ impl PgJobLog {
     /// `runner_seq` above `i64::MAX` refused; the head lock taken last, after the queue's
     /// advisory lock, with no lock after it; commit left to the caller. Under the head lock it
     /// only moves the watermark to `runner_seq` if that is the next seq.
-    pub async fn mark_handled_in(
-        tx: &Transaction<'_>,
+    #[cfg_attr(
+        not(all(test, feature = "pg-tests")),
+        expect(
+            dead_code,
+            reason = "only the tests call it until serve-mode ingest does"
+        )
+    )]
+    pub(crate) async fn mark_handled_in(
+        tx: &LimitedTx,
         runner_id: &RunnerId,
         outbox_epoch: &str,
         runner_seq: u64,
@@ -777,21 +801,17 @@ impl PgJobLog {
         runner_id: &RunnerId,
         outbox_epoch: &str,
     ) -> Result<Option<u64>, PgJobLogError> {
-        let client = self.pool.get().await.map_err(PgJobLogError::Pool)?;
+        let client = self.client(self.bounds.statement_limit()).await?;
         let row = client
             .query_opt(ACKED, &[&runner_id.0, &outbox_epoch])
-            .await
-            .map_err(PgJobLogError::Query)?;
+            .await?;
         Ok(row.and_then(|row| u64::try_from(row.get::<_, i64>(0)).ok()))
     }
 
     /// Every committed event of job `job_id` of kind `kind`, in `item_seq` order.
     pub async fn events(&self, job_id: i64, kind: &str) -> Result<Vec<LoggedEvent>, PgJobLogError> {
-        let client = self.pool.get().await.map_err(PgJobLogError::Pool)?;
-        let rows = client
-            .query(EVENTS, &[&job_id, &kind])
-            .await
-            .map_err(PgJobLogError::Query)?;
+        let client = self.client(self.bounds.statement_limit()).await?;
+        let rows = client.query(EVENTS, &[&job_id, &kind]).await?;
         rows.iter()
             .map(|row| {
                 let issue = row
@@ -820,7 +840,9 @@ impl PgJobLog {
     /// Folds each (job, attempt) whose newest event was recorded more than `retention` before
     /// `now` into its `job_log_summaries` row, new or merged, and deletes those events, in one
     /// statement: nothing is deleted without being counted. An event committed after the
-    /// statement's snapshot is left for a later run, which merges it into the same row.
+    /// statement's snapshot is left for a later run, which merges it into the same row. The
+    /// statement's answer is waited for no longer than the longer limit; with no answer it may
+    /// have committed.
     pub async fn prune(
         &self,
         now: SystemTime,
@@ -829,16 +851,19 @@ impl PgJobLog {
         let cut = now
             .checked_sub(retention)
             .ok_or(PgJobLogError::OutOfRange("a cut before the epoch"))?;
-        let client = self.pool.get().await.map_err(PgJobLogError::Pool)?;
-        let row = client
-            .query_one(PRUNE, &[&cut])
-            .await
-            .map_err(PgJobLogError::Query)?;
+        let client = self.client(self.bounds.long_limit()).await?;
+        let row = client.autocommit(client.query_one(PRUNE, &[&cut])).await?;
         let count = |index: usize| u64::try_from(row.get::<_, i64>(index)).unwrap_or_default();
         Ok(Pruned {
             deleted: count(0),
             summaries: count(1),
         })
+    }
+
+    /// A pooled connection that waits for each answer no longer than `limit`.
+    async fn client(&self, limit: AnswerLimit) -> Result<LimitedClient, PgJobLogError> {
+        let object = self.pool.get().await.map_err(PgJobLogError::Pool)?;
+        Ok(LimitedClient::new(object, limit))
     }
 }
 
@@ -848,13 +873,11 @@ mod tests {
 
     use super::{
         ACKED, ADVANCE_HEAD, APPEND_INTERACTIONS, APPEND_PLANE, EVENTS, INSERT, ISOLATION,
-        LOCK_HEAD, LOCK_WAIT, NOTIFY, Notification, PRUNE, PgJobLogError, STORED, WATERMARK,
-        to_bigint,
+        LOCK_HEAD, NOTIFY, Notification, PRUNE, PgJobLogError, STORED, WATERMARK, to_bigint,
     };
 
     const ALL: &[&str] = &[
         ISOLATION,
-        LOCK_WAIT,
         LOCK_HEAD,
         INSERT,
         STORED,

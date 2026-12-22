@@ -200,6 +200,19 @@ pub enum RunnerLinkError {
     Blob(#[source] PgBlobError),
 }
 
+impl RunnerLinkError {
+    /// Whether what the call sent may have been committed all the same: a commit, or a write
+    /// outside a transaction, of the queue, the registry or the job log that got no answer.
+    pub fn may_have_committed(&self) -> bool {
+        match self {
+            Self::Queue(PgJobQueueError::Unanswered(error)) => error.may_have_committed(),
+            Self::Registry(error) => error.may_have_committed(),
+            Self::Log(error) => error.may_have_committed(),
+            _ => false,
+        }
+    }
+}
+
 /// What a runner link reports.
 #[derive(Debug)]
 pub enum LinkReport<'a> {
@@ -281,7 +294,7 @@ impl RunnerLink {
             }
         });
         Self {
-            registry: PgRegistry::new(queue.pool().clone()),
+            registry: PgRegistry::new(queue.pool().clone()).with_bounds(queue.bounds().clone()),
             log: PgJobLog::new(queue.pool().clone()),
             blobs: PgBlobs::new(queue.pool().clone()),
             queue,
