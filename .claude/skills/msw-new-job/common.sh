@@ -365,21 +365,23 @@ msw_binding_list() {
     printf -- '-->\n'
 }
 
-# msw_decided_line RULING BY AT POLICY: the stable line of an approval record, which its readers take
-# in place of the sentence under it (docs/architecture/approvals.md, "Stable lines"). POLICY `null`
-# writes JSON null, a person's own decision; any other value names the delegated policy. All four are
-# required, so no caller leaves the policy out. `<`, `>` and `@` are escaped, so no value closes the
-# comment or mentions anyone.
-msw_decided_line() {
-    local json
-    if [ "$#" -ne 4 ] || [ -z "$1" ] || [ -z "$2" ] || [ -z "$3" ] || [ -z "$4" ]; then
-        msw_fail "usage: msw_decided_line RULING BY AT POLICY"
-    fi
-    json="$(jq -cn --arg ruling "$1" --arg by "$2" --arg at "$3" --arg policy "$4" \
-        '{$ruling, $by, $at, policy: (if $policy == "null" then null else $policy end)}' |
-        sed -e 's/</\\u003c/g' -e 's/>/\\u003e/g' -e 's/@/\\u0040/g')" ||
-        msw_fail "cannot write the decided line"
-    printf '<!-- mintswarm: decided %s -->\n' "$json"
+# msw_judged_record DATA: the keeper's judged-80 record of the JSON file DATA, which the judged scripts
+# write, printed by `tool approval-record --policy judged-80` built at the work branch's tip, with
+# the message templates of this checkout's .mintswarm (docs/architecture/approvals.md, "Templates"),
+# never those of a job worktree. An edited template that is broken gives the default, named on stderr.
+msw_judged_record() {
+    local data
+    msw_setup
+    data="$(msw_abs "$1")"
+    (cd "$MSW_ROOT" && msw_tool --head "origin/$MSW_WORK_BRANCH" approval-record --policy judged-80 --data "$data" \
+        --definitions "$MSW_ROOT/.mintswarm")
+}
+
+# msw_commands KIND: the Commands section of a KIND package, printed by `mintswarm-server approvals
+# commands` with the message templates of this checkout's .mintswarm, never those of a job worktree.
+msw_commands() {
+    msw_setup
+    msw_server approvals commands "$1" --definitions "$MSW_ROOT/.mintswarm"
 }
 
 # msw_artefact_name KIND ISSUE ROUND: the name a KIND artefact of ISSUE carries at ROUND, from tool
