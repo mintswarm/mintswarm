@@ -1,6 +1,10 @@
 //! [`reconcile`]: the project records of `mintswarm.yaml` written into `projects`,
 //! `installations`, `project_repositories`, `project_trackers` and `project_locations`, in one
 //! transaction, writing only what differs.
+//!
+//! The transaction is a [`LimitedTx`] with the job queue's lock wait, 10 s, and answer limit,
+//! 30 s: a lock wait that runs out, or a missing answer, fails the reconciliation and closes its
+//! connection. A commit that got no answer may have happened; a reconciliation is safe to repeat.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -10,10 +14,17 @@ use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{InstallationId, ProjectId};
 use mintswarm_domain::project::{AppRole, ProjectMode, ProjectRecord};
 use mintswarm_domain::tracker::Login;
-use tokio_postgres::Transaction;
 use tokio_postgres::types::ToSql;
 
 use super::{ProjectRoutes, SharedRepository};
+use crate::limited::{
+    AnswerLimit, Ending, LimitedTx, SessionFailure, StatementError, TxLimits, Unanswered,
+    answer_limit,
+};
+use crate::queue::LOCK_WAIT_DEFAULT;
+
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
 
 /// What a reconciliation changed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -87,9 +98,41 @@ pub enum ReconcileError {
     /// No connection could be taken from the pool.
     #[error("the projects of mintswarm.yaml could not be reconciled: no database connection")]
     Pool(#[source] deadpool_postgres::PoolError),
-    /// Postgres or its client failed.
+    /// Postgres or its client failed; a lock wait that ran out (SQLSTATE `55P03`) too.
     #[error("the projects of mintswarm.yaml could not be reconciled: the database failed")]
     Postgres(#[source] tokio_postgres::Error),
+    /// The database did not answer in time, and the connection is closed. A commit with no
+    /// answer may have written the projects all the same.
+    #[error("the projects of mintswarm.yaml could not be reconciled: {0}")]
+    Unanswered(#[source] Unanswered),
+}
+
+impl ReconcileError {
+    /// Whether a reconciliation that failed this way may have been committed all the same.
+    pub fn may_have_committed(&self) -> bool {
+        matches!(self, Self::Unanswered(error) if error.may_have_committed())
+    }
+}
+
+impl From<StatementError> for ReconcileError {
+    fn from(error: StatementError) -> Self {
+        match error {
+            StatementError::Postgres(error) => Self::Postgres(error),
+            StatementError::Unanswered(error) => Self::Unanswered(error),
+        }
+    }
+}
+
+impl SessionFailure for ReconcileError {
+    fn keeps_session(&self) -> bool {
+        match self {
+            Self::Postgres(error) => error.code().is_some(),
+            Self::Pool(_) | Self::Unanswered(_) => false,
+            Self::Shared(_) | Self::InstallationAccount { .. } | Self::InstallationRole { .. } => {
+                true
+            }
+        }
+    }
 }
 
 /// An installation's role as [`ReconcileError::InstallationRole`] names it.
@@ -121,16 +164,43 @@ impl From<tokio_postgres::Error> for ReconcileError {
 /// every project's deletions, so a repository may move between keys or projects in one run. A
 /// stored project's `row_version` rises by one when anything of it changed. Projects the file does
 /// not name are left as they are.
+///
+/// The transaction waits at most 10 s for a row lock and 30 s for each answer; either failure
+/// closes its connection, and a commit with no answer may have happened.
 pub async fn reconcile(
     pool: &Pool,
     records: &[ProjectRecord],
 ) -> Result<Reconciled, ReconcileError> {
+    let limits = TxLimits::new(
+        LOCK_WAIT_DEFAULT,
+        AnswerLimit::new(answer_limit(LOCK_WAIT_DEFAULT)),
+    );
+    reconcile_within(pool, records, &limits).await
+}
+
+/// [`reconcile`], in a transaction under `limits`.
+pub(crate) async fn reconcile_within(
+    pool: &Pool,
+    records: &[ProjectRecord],
+    limits: &TxLimits,
+) -> Result<Reconciled, ReconcileError> {
     let routes = ProjectRoutes::new(records).map_err(ReconcileError::Shared)?;
     let installations = installations(records)?;
-    let mut client = pool.get().await.map_err(ReconcileError::Pool)?;
-    let transaction = client.transaction().await?;
-    refuse_stored(&transaction, records, &routes).await?;
-    for ((host, id), (account, role, _)) in &installations {
+    let object = pool.get().await.map_err(ReconcileError::Pool)?;
+    let tx = LimitedTx::begin(object, limits).await?;
+    let outcome = write(&tx, records, &routes, &installations).await;
+    tx.end(outcome).await
+}
+
+/// The statements of [`reconcile`] in `transaction`.
+async fn write(
+    transaction: &LimitedTx,
+    records: &[ProjectRecord],
+    routes: &ProjectRoutes,
+    installations: &Installations,
+) -> Result<Ending<Reconciled>, ReconcileError> {
+    refuse_stored(transaction, records, routes).await?;
+    for ((host, id), (account, role, _)) in installations {
         let role = role.map(AppRole::as_str);
         transaction
             .execute(
@@ -146,21 +216,21 @@ pub async fn reconcile(
     }
     let mut states = Vec::with_capacity(records.len());
     for record in records {
-        states.push(project(&transaction, record).await?);
+        states.push(project(transaction, record).await?);
     }
     // Every removed or changed child row of every project goes before any is written, so a
     // repository moving between keys or projects never meets itself in a unique index.
     let mut plans = Vec::with_capacity(records.len());
     for record in records {
         let plan = Children::wanted(record)
-            .against(&transaction, record.id())
+            .against(transaction, record.id())
             .await?;
-        plan.delete(&transaction, record.id()).await?;
+        plan.delete(transaction, record.id()).await?;
         plans.push(plan);
     }
     let mut reconciled = Reconciled::default();
     for ((record, state), plan) in records.iter().zip(states).zip(plans) {
-        plan.write(&transaction, record.id()).await?;
+        plan.write(transaction, record.id()).await?;
         match state {
             State::Inserted => reconciled.inserted += 1,
             State::Stored { changed } if changed || plan.changes() => {
@@ -185,8 +255,7 @@ pub async fn reconcile(
             State::Stored { .. } => {}
         }
     }
-    transaction.commit().await?;
-    Ok(reconciled)
+    Ok(Ending::Commit(reconciled))
 }
 
 /// Installations by host name and id, each with its account, its App role and the project that
@@ -239,7 +308,7 @@ fn installations(records: &[ProjectRecord]) -> Result<Installations, ReconcileEr
 /// Refuses a repository that a stored project outside `records` names in any role and that
 /// `routes` maps to one of the records.
 async fn refuse_stored(
-    transaction: &Transaction<'_>,
+    transaction: &LimitedTx,
     records: &[ProjectRecord],
     routes: &ProjectRoutes,
 ) -> Result<(), ReconcileError> {
@@ -319,10 +388,7 @@ impl ProjectRow {
 
 /// Inserts `record`'s `projects` row when it has none, and otherwise says whether a reconciled
 /// column differs.
-async fn project(
-    transaction: &Transaction<'_>,
-    record: &ProjectRecord,
-) -> Result<State, ReconcileError> {
+async fn project(transaction: &LimitedTx, record: &ProjectRecord) -> Result<State, ReconcileError> {
     let row = ProjectRow::of(record);
     let found = transaction
         .query_opt(
@@ -447,7 +513,7 @@ impl Table {
     /// The project's stored rows.
     async fn stored(
         &self,
-        transaction: &Transaction<'_>,
+        transaction: &LimitedTx,
         project: &ProjectId,
     ) -> Result<Rows, ReconcileError> {
         let query = format!(
@@ -475,7 +541,7 @@ impl Table {
 
     async fn delete(
         &self,
-        transaction: &Transaction<'_>,
+        transaction: &LimitedTx,
         project: &ProjectId,
         keys: &[&String],
     ) -> Result<(), ReconcileError> {
@@ -493,7 +559,7 @@ impl Table {
 
     async fn insert(
         &self,
-        transaction: &Transaction<'_>,
+        transaction: &LimitedTx,
         project: &ProjectId,
         key: &String,
         values: &[Value],
@@ -592,7 +658,7 @@ impl Children {
     /// The plan that turns the project's stored rows into these.
     async fn against(
         self,
-        transaction: &Transaction<'_>,
+        transaction: &LimitedTx,
         project: &ProjectId,
     ) -> Result<Plan, ReconcileError> {
         let mut stored = Vec::with_capacity(TABLES.len());
@@ -636,7 +702,7 @@ impl Plan {
 
     async fn delete(
         &self,
-        transaction: &Transaction<'_>,
+        transaction: &LimitedTx,
         project: &ProjectId,
     ) -> Result<(), ReconcileError> {
         for (table, plan) in TABLES.iter().zip(&self.0) {
@@ -648,7 +714,7 @@ impl Plan {
 
     async fn write(
         &self,
-        transaction: &Transaction<'_>,
+        transaction: &LimitedTx,
         project: &ProjectId,
     ) -> Result<(), ReconcileError> {
         for (table, plan) in TABLES.iter().zip(&self.0) {
