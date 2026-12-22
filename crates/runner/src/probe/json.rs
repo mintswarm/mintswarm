@@ -21,7 +21,7 @@ use serde::ser::{SerializeMap, SerializeStructVariant, Serializer};
 use serde::{Deserialize, Serialize};
 
 /// The enum's name, as serde's protocol passes it.
-const NAME: &str = "ProbeValue";
+const NAME: &str = "ProbeResult";
 
 /// The variants, in their order.
 const VARIANTS: &[&str] = &["unknown", "known"];
@@ -160,7 +160,7 @@ impl<'de> Visitor<'de> for ResultVisitor {
     type Value = probe_result::Result;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("enum ProbeValue")
+        f.write_str("enum ProbeResult")
     }
 
     fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
@@ -181,7 +181,7 @@ impl<'de> Visitor<'de> for KnownVisitor {
     type Value = probe_result::Result;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("struct variant ProbeValue::Known")
+        f.write_str("struct variant ProbeResult::Known")
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {

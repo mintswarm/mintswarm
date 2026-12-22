@@ -19,7 +19,6 @@
 use std::time::Instant;
 
 use mintswarm_domain::facts::catalogue::Harness;
-use mintswarm_domain::probe::{Fact, ProbeValue};
 use mintswarm_proto::runner::v1::{self as wire, ProbeResult, probe_result};
 
 use crate::harness::usage::{self, LoginClass, Setup};
@@ -40,14 +39,14 @@ pub fn models_id(id: &str) -> String {
 /// value.
 pub(super) async fn add_login(
     name: &str,
-    value: &mut ProbeValue,
+    value: &mut probe_result::Result,
     deadline: Instant,
     setup: &Setup,
 ) {
     let Some(harness) = Harness::ALL.iter().copied().find(|h| h.name() == name) else {
         return;
     };
-    let ProbeValue::Known { facts, .. } = value else {
+    let probe_result::Result::Known(probe_result::Known { facts, .. }) = value else {
         return;
     };
     let left = deadline.saturating_duration_since(Instant::now());
@@ -59,8 +58,15 @@ pub(super) async fn add_login(
         ..setup.clone()
     };
     if let Some((logged_in, mode)) = login_facts(usage::login(harness, &setup).await.class) {
-        facts.insert(LOGGED_IN.to_owned(), Fact::Bool(logged_in));
-        facts.insert(CREDENTIAL_MODE.to_owned(), Fact::Text(mode.to_owned()));
+        let fact = |value| probe_result::Fact { value: Some(value) };
+        facts.insert(
+            LOGGED_IN.to_owned(),
+            fact(probe_result::fact::Value::Flag(logged_in)),
+        );
+        facts.insert(
+            CREDENTIAL_MODE.to_owned(),
+            fact(probe_result::fact::Value::Text(mode.to_owned())),
+        );
     }
 }
 

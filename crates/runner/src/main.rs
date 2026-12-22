@@ -866,27 +866,31 @@ fn probe_command(dir: &Path) -> Result<Verdict, Unusable> {
 
 /// One result as `probe` prints it.
 fn probe_line(result: &mintswarm_proto::runner::v1::ProbeResult) -> String {
-    use mintswarm_domain::probe::{Fact, ProbeValue};
+    use mintswarm_proto::runner::v1::probe_result::{self, fact};
 
     let mut line = format!("{} {}", result.id, result.source);
-    match probe::value_of(result) {
-        ProbeValue::Unknown => line.push_str(" unknown"),
-        ProbeValue::Known { version, facts } => {
-            if version.is_none() && facts.is_empty() {
-                line.push_str(" known");
-            }
-            if let Some(version) = version {
-                line.push_str(&format!(" {version}"));
-            }
-            for (name, fact) in facts {
-                let value = match fact {
-                    Fact::Bool(flag) => flag.to_string(),
-                    Fact::Integer(integer) => integer.to_string(),
-                    Fact::Text(text) => text,
-                };
-                line.push_str(&format!(" {name}={value}"));
-            }
-        }
+    let Some(probe_result::Result::Known(known)) = &result.result else {
+        line.push_str(" unknown");
+        return line;
+    };
+    let facts: Vec<(&String, &fact::Value)> = known
+        .facts
+        .iter()
+        .filter_map(|(name, fact)| Some((name, fact.value.as_ref()?)))
+        .collect();
+    if known.version.is_none() && facts.is_empty() {
+        line.push_str(" known");
+    }
+    if let Some(version) = &known.version {
+        line.push_str(&format!(" {version}"));
+    }
+    for (name, value) in facts {
+        let value = match value {
+            fact::Value::Flag(flag) => flag.to_string(),
+            fact::Value::Integer(integer) => integer.to_string(),
+            fact::Value::Text(text) => text.clone(),
+        };
+        line.push_str(&format!(" {name}={value}"));
     }
     line
 }
