@@ -85,7 +85,6 @@ fn cancel(directive_id: &str) -> wire::Directive {
             attempt_id: "attempt-1".to_owned(),
             lease_epoch: 1,
         })),
-        ..wire::Directive::default()
     }
 }
 

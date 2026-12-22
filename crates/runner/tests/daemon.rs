@@ -1,5 +1,5 @@
-//! The runner daemon against a seeded `FakePlane` in development mode: the handshake and the
-//! facts it keeps, the binary's `run`, reconnecting after the plane restarts on the same address,
+//! The runner daemon against a seeded `FakePlane` in development mode: the handshake, its observer
+//! `Hello` from the store's outbox position and the facts it keeps, the binary's `run`, reconnecting after the plane restarts on the same address,
 //! credential answers matched by `request_id`, and no credential token in the log, in a returned
 //! value's or error's `Debug`, or in any file under the runner directory. A credential answer
 //! that fails its receive check fails its request as malformed, and while no stream is open, as
@@ -46,6 +46,7 @@ use mintswarm_runner::daemon::session::{
     Backoff, CredentialError, Session, SessionConfig, SessionState, Status,
 };
 use mintswarm_runner::daemon::{self, Daemon, DaemonError, SharedLog};
+use mintswarm_runner::exec::store::{OutboxMode, Store, SystemClock};
 use mintswarm_runner::probe::{self, Capabilities};
 use mintswarm_runner::runner_dir::{self, claim};
 use rustix::process::{Pid, Signal};
@@ -228,6 +229,32 @@ impl Drop for Running {
             let _ = child.wait();
         }
     }
+}
+
+#[tokio::test]
+async fn the_daemon_sends_an_observer_hello_from_its_store() {
+    let (plane, _tmp, dir, daemon, _log) = connected().await;
+
+    let hello = plane.last_hello(DEV_RUNNER_ID).unwrap();
+    assert_eq!(hello.mode, wire::RunnerMode::Observer as i32);
+    assert_eq!((hello.first_unacked_seq, hello.last_seq), (1, 0));
+
+    // The session's tasks hold the store until they are dropped, just after the daemon.
+    drop(daemon);
+    let reopened = tokio::time::timeout(BOUND, async {
+        loop {
+            match Store::open(&dir, SystemClock, OutboxMode::Suppressed) {
+                Ok(store) => break store,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("the store is free within the bound");
+    assert_eq!(
+        hello.outbox_epoch,
+        reopened.link_position().unwrap().outbox_epoch
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

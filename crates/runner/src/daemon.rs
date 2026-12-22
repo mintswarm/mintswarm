@@ -35,7 +35,7 @@
 //! them, and the runner needs no change when authentication becomes real.
 //!
 //! The daemon's [`Store`], whose lock owns the runner directory, is shared: the daemon, the
-//! service, the job records and every blocking task they start, a save's commit and bundle task
+//! session, the service, the job records and every blocking task they start, a save's commit and bundle task
 //! and its push task included, hold a clone, so the lock outlives every handler and every
 //! blocking task except a memory store fetch, which runs in the clone's own blocking task; the
 //! clone's fetch lock and git's own lock files guard that fetch.
