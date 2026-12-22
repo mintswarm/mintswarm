@@ -22,7 +22,7 @@ use super::assignment::Direction;
 use super::program::{CompiledProgram, ProgramCall, ProgramFrame, ProgramFrameKey, ProgramPlace};
 use super::resolve::{child_path, site_name};
 use super::walk::{LimitLevel, Reach, Slot, action_slots, site_slots};
-use crate::pipeline::action::{ActionImpl, StatusKey};
+use crate::pipeline::action::{Action, ActionImpl, StatusKey};
 use crate::pipeline::call::{CallSite, ChainEntry};
 use crate::pipeline::refs::CallPath;
 use crate::pipeline::scalar::{Name, Outcome};
@@ -322,6 +322,16 @@ impl fmt::Display for PlaceError {
 
 impl std::error::Error for PlaceError {}
 
+/// Whether `step`, the last of its place when `last` holds, is a default rewind's: a `rewind` step
+/// at index 0 below a call whose action, `own`, has no `rewind` chain, as a built-in never has.
+/// Such a place stands for the built-in's own undo of what that call made, so it leads to the call
+/// itself.
+fn is_default_rewind(step: &PlaceStep, last: bool, own: Option<&Action>) -> bool {
+    last && step.index == 0
+        && matches!(step.chain, PlaceChain::Rewind { .. })
+        && own.is_none_or(|action| action.rewind.0.is_empty())
+}
+
 /// The site of `frame`'s call list named `name`.
 fn named<'p>(frame: &'p ProgramFrame, name: &Name) -> Option<&'p CallSite> {
     frame.sites.iter().find(|site| site_name(site) == name)
@@ -331,6 +341,10 @@ impl CompiledProgram {
     /// The call at `place` in the frame `key`, with its occurrence, the entries that follow it
     /// and, for a sequence, the frame it expands to. The place's pass, the outcome of an `after`
     /// step and the run of a `rewind` step are the run's, so they are not checked.
+    ///
+    /// A place whose last step is a `rewind` step at index 0, below a call whose action has no
+    /// `rewind` chain, is that call's default rewind, and leads to the call itself: a built-in
+    /// undoes what it made with no chain of the program.
     pub fn resolve_place(
         &self,
         key: &ProgramFrameKey,
@@ -353,6 +367,9 @@ impl CompiledProgram {
             }
             let slot = step.chain.slot();
             let own = at.occurrence.action.as_ref();
+            if is_default_rewind(step, number + 1 == place.steps.len(), own) {
+                return Ok(at);
+            }
             let (_, chain) = site_slots(at.site)
                 .chain(own.into_iter().flat_map(action_slots))
                 .find(|(found, _)| *found == slot)
