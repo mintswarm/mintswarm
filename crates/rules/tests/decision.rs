@@ -338,7 +338,7 @@ fn record_fields_follow_the_markers() {
         "line one\r\nline two",
     );
     assert!(
-        noted.ends_with("\n\nNote:\n\n```\nline one\nline two\n```\n"),
+        noted.ends_with("\n```\nline one\nline two\n```\n"),
         "{noted}"
     );
 }
@@ -761,11 +761,14 @@ fn help_and_hint_embed_the_commands_section() {
     let mut bodies = vec![help(1, None)];
     bodies.extend(hints.iter().map(|h| hint(1, h, None)));
     for body in bodies {
-        assert!(!body.contains("<summary>Commands</summary>"), "{body}");
-        assert!(body.contains("no command applies now"), "{body}");
+        for kind in PackageKind::ALL {
+            assert!(!body.contains(&commands(kind)), "{body}");
+        }
+        assert!(!body.contains("`approve`"), "{body}");
+        assert_eq!(read(&body), Some(Marker::Answer(1)));
     }
-    assert!(hint(1, &hints[0], None).contains("\nDid you mean `reject`?\n"));
-    assert!(hint(1, &hints[1], None).contains("\n`/approve` is not a command.\n"));
+    assert!(hint(1, &hints[0], None).contains("`reject`"));
+    assert!(hint(1, &hints[1], None).contains("`/approve`"));
 }
 
 #[test]
@@ -789,35 +792,33 @@ fn pr_bodies_carry_no_steer_line() {
 #[test]
 fn merge_records_list_reviews_checks_and_reasons() {
     let head = RevId(HEAD40.to_owned());
-    assert_eq!(
-        merge_ready(
-            &head,
-            &[review("zmij")],
-            &[check("gates-matrix", Some("success")), check("ci", None)]
-        ),
-        Some(format!(
-            "<!-- mintswarm: merge ready -->\n\nHead: `{HEAD40}`\n\n\
-             - Approved by `zmij` ([review](https://github.com/o/r/pull/9#pullrequestreview-1))\n\n\
-             <details><summary>Checks (2)</summary>\n\n\
-             - Check `gates-matrix`: `success`\n- Check `ci`: `pending`\n\n</details>\n"
-        ))
-    );
-    assert_eq!(
-        merge_ready(&head, &[review("zmij")], &[]),
-        Some(format!(
-            "<!-- mintswarm: merge ready -->\n\nHead: `{HEAD40}`\n\n\
-             - Approved by `zmij` ([review](https://github.com/o/r/pull/9#pullrequestreview-1))\n"
-        ))
-    );
+    let review_url = "https://github.com/o/r/pull/9#pullrequestreview-1";
+    let full = merge_ready(
+        &head,
+        &[review("zmij")],
+        &[check("gates-matrix", Some("success")), check("ci", None)],
+    )
+    .expect("a head");
+    let reviews_only = merge_ready(&head, &[review("zmij")], &[]).expect("a head");
     let checks_only = merge_ready(&head, &[], &[check("ci", None)]).expect("a head");
-    assert_eq!(
-        checks_only,
-        format!(
-            "<!-- mintswarm: merge ready -->\n\nHead: `{HEAD40}`\n\n\
-             <details><summary>Checks (1)</summary>\n\n- Check `ci`: `pending`\n\n</details>\n"
-        )
-    );
-    assert_eq!(merge_ready_head(&checks_only), Some(head.clone()));
+    for body in [&full, &reviews_only, &checks_only] {
+        assert_eq!(read(body), Some(Marker::MergeReady), "{body}");
+        assert_eq!(merge_ready_head(body), Some(head.clone()), "{body}");
+    }
+    for value in [
+        "`zmij`",
+        review_url,
+        "`gates-matrix`",
+        "`success`",
+        "`ci`",
+        "`pending`",
+    ] {
+        assert!(full.contains(value), "{value} in {full}");
+    }
+    assert!(reviews_only.contains("`zmij`") && reviews_only.contains(review_url));
+    assert!(!reviews_only.contains("`ci`"), "{reviews_only}");
+    assert!(checks_only.contains("`ci`") && checks_only.contains("`pending`"));
+    assert!(!checks_only.contains("`zmij`"), "{checks_only}");
     let line = refused_for(&["Draft", "UnresolvedThreads"], &[]);
     let refused =
         merge_refused(&head, &line, &["dirty", "a review thread is unresolved"]).expect("a head");

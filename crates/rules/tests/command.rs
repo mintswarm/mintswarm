@@ -311,15 +311,6 @@ fn section(kind: PackageKind) -> String {
 fn commands_section_lists_only_parsable_commands() {
     for kind in PackageKind::ALL {
         let section = section(kind);
-        assert!(section.starts_with("<details><summary>Commands</summary>\n\n"));
-        assert!(section.ends_with("\n\n</details>\n"));
-        assert!(
-            section.contains(&format!(
-                "the {} in the latest approval package",
-                kind.noun()
-            )),
-            "{kind:?}"
-        );
         let words = listed_words(&section);
         let parsed: Vec<Command> = words
             .iter()
@@ -327,25 +318,6 @@ fn commands_section_lists_only_parsable_commands() {
             .collect();
         assert_eq!(parsed, Command::ALL, "{kind:?}");
     }
-}
-
-#[test]
-fn the_plan_commands_section_reads_in_full() {
-    assert_eq!(
-        section(PackageKind::Plan),
-        "<details><summary>Commands</summary>\n\
-         \n\
-         - `approve`: approve the plan in the latest approval package; the comment's other lines \
-         are a note.\n\
-         - `reject`: reject the plan in the latest approval package; the comment's other lines are \
-         a note.\n\
-         - `help`: reply with the commands valid on this issue now.\n\
-         \n\
-         A command counts only when it stands alone on its own line, outside quotes and code; only \
-         the first one in a comment counts.\n\
-         \n\
-         </details>\n"
-    );
 }
 
 #[test]

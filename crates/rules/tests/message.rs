@@ -1,253 +1,118 @@
-//! The whole texts of the keeper's messages, pinned as the renderers write them: the person
-//! record of every kind and ruling, each command refusal and set-back reason, help, hints, the
-//! pull request hint, the merge records and the repeated review request.
+//! The keeper's messages as their readers take them: every message rendered with the default
+//! templates reads back as its data says, with each value code writes in it; an edited template
+//! changes the messages it words and nothing a reader takes; and an edited template that does not
+//! parse, does not render, or drops or moves a line code reads back gives the default, naming the
+//! template. No test here compares a message's whole text: the wording is the templates'.
+
+use std::collections::BTreeMap;
 
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::tracker::{CheckState, Login, Review};
 use mintswarm_rules::command::{BindingEntry, Command, Hint, PackageKind};
+use mintswarm_rules::render;
 use mintswarm_rules::render::decision::{
-    JudgedRecord, Record, RefusalLine, Ruling, help, hint, judged_record, merge_ready,
-    merge_refused, named_refusal, pr_hint, record, refusal, review_again, set_back,
+    Bound, Decided, DecisionLine, JudgedRecord, Marker, Record, RefusalLine, Ruling, answer_of,
+    bound, decision_line, help, hint, judged_record, merge_ready, merge_ready_head, merge_refused,
+    named_refusal, pr_hint, read, record, refusal, refusal_line, review_again, set_back,
 };
-use mintswarm_rules::render::message::{Messages, Reason, Rendered};
+use mintswarm_rules::render::message::{self, Messages, Reason, Rendered};
+use mintswarm_rules::template::RenderFault;
 use serde_json::{Value, json};
 
 const SHA256: &str = "9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8";
 const HEAD40: &str = "0123456789abcdef0123456789abcdef01234567";
 const FILES_URL: &str = "https://github.com/o/r/pull/9/files";
 const PACKAGE_URL: &str = "https://github.com/o/r/issues/5#issuecomment-77";
+const TIME: &str = "2026-11-26T10:00:00Z";
 
-/// The merge refusal reasons by name, in guard order, with the sentence each is listed by.
-const MERGE_REASONS: &[(&str, &str)] = &[
-    ("NoLinkedIssue", "the branch links no issue"),
-    ("IssueUntrusted", "the linked issue is not trusted"),
-    (
-        "IssueNotAwaitingMerge",
-        "the linked issue is not awaiting merge",
-    ),
-    ("NotOpen", "the pull request is not open"),
-    ("Draft", "the pull request is a draft"),
-    ("WrongBase", "the pull request targets another base"),
-    (
-        "NotFactoryBranch",
-        "the head branch is not a factory branch",
-    ),
-    ("ForkHead", "the head branch is not in this repository"),
-    ("Hold", "the pull request carries the hold label"),
-    (
-        "MergeabilityUnknown",
-        "GitHub has not worked out whether the pull request is mergeable",
-    ),
-    (
-        "NotMergeable",
-        "GitHub reports the pull request not mergeable",
-    ),
-    ("Conflict", "the pull request conflicts with its base"),
-    (
-        "ChecksNotAtHead",
-        "the checks were read at another commit than the head",
-    ),
-    ("NoRequiredCiCheck", "a required CI check is missing"),
-    (
-        "RequiredCiSuiteMissing",
-        "a required CI check's suite is missing",
-    ),
-    (
-        "ForeignRequiredCiRun",
-        "a run in a required CI check's suite is by another App",
-    ),
-    ("SuiteNotSucceeded", "a check suite has not succeeded"),
-    ("RunNotSucceeded", "a check run has not succeeded"),
-    ("NoGlossaryCheck", "the glossary check has not succeeded"),
-    (
-        "TooManyStatuses",
-        "there are more statuses than one page shows",
-    ),
-    ("StatusNotSucceeded", "a commit status has not succeeded"),
-    ("UnresolvedThreads", "a review thread is unresolved"),
-    ("ReviewRerequested", "a review was requested again"),
-    ("ApprovalsNotTrusted", "no approval is trusted"),
-    (
-        "NotCovered",
-        "the approvals do not cover every approval group",
-    ),
-    (
-        "ShapeChanged",
-        "an approval was not shown to keep the approved shape",
-    ),
-    ("HeadNotApproved", "the head moved since it was checked"),
-    ("ForeignIssue", "the head branch names another issue"),
-    ("NoApprovalSteer", "no approval steer names the head"),
-    ("ApprovalWithdrawn", "a later steer withdraws the approval"),
-    (
-        "NotOpenedByBee",
-        "the glossary pull request was not opened by the bee",
-    ),
-    (
-        "NoChangedFiles",
-        "the glossary pull request changes no file",
-    ),
-    (
-        "NonGlossaryFile",
-        "the glossary pull request changes a file outside the glossary",
-    ),
-    (
-        "NoGlossaryMarker",
-        "the glossary pull request's body has no glossary marker",
-    ),
-    (
-        "SourceNotSingle",
-        "the glossary pull request does not cite exactly one source comment",
-    ),
-    (
-        "SourceUnreadable",
-        "the glossary pull request's source comment cannot be read",
-    ),
-    (
-        "SourceNotRecord",
-        "the glossary pull request's source is not an approval record",
-    ),
-    (
-        "SourceByBot",
-        "the glossary pull request's source was written by another bot",
-    ),
-    (
-        "SourceNotPermitted",
-        "the glossary pull request's source author may not approve it",
-    ),
-    (
-        "SourceNotBefore",
-        "the glossary pull request's source was not written before it",
-    ),
-    (
-        "SteerOnGlossaryPr",
-        "a steer is on the glossary pull request",
-    ),
-    ("SteerOnJudgedPr", "a steer is on the pull request"),
-    (
-        "RecordTool",
-        "the landing decision record does not read as one",
-    ),
-    (
-        "RecordHead",
-        "the landing decision record judged another pull request or head",
-    ),
-    ("FloorFailed", "the landing floor is not usable"),
-    ("FloorHit", "a landing floor rule hit"),
-    ("HardTrigger", "the landing judgement holds a hard trigger"),
-    (
-        "LowConfidence",
-        "the landing judgement's confidence is too low",
-    ),
-    ("NoChanges", "the pull request changes no file"),
-    (
-        "SafetyVerdict",
-        "the judgement gives no safe verdict on a protected path or a waived hard trigger",
-    ),
-    (
-        "ChangedDuringChecks",
-        "the pull request changed during the checks",
-    ),
-    (
-        "LandingCheckNotPosted",
-        "the keeper could not set mintswarm/landing to success",
-    ),
+/// The merge refusal reasons by name, in guard order.
+const MERGE_REASONS: &[&str] = &[
+    "NoLinkedIssue",
+    "IssueUntrusted",
+    "IssueNotAwaitingMerge",
+    "NotOpen",
+    "Draft",
+    "WrongBase",
+    "NotFactoryBranch",
+    "ForkHead",
+    "Hold",
+    "MergeabilityUnknown",
+    "NotMergeable",
+    "Conflict",
+    "ChecksNotAtHead",
+    "NoRequiredCiCheck",
+    "RequiredCiSuiteMissing",
+    "ForeignRequiredCiRun",
+    "SuiteNotSucceeded",
+    "RunNotSucceeded",
+    "NoGlossaryCheck",
+    "TooManyStatuses",
+    "StatusNotSucceeded",
+    "UnresolvedThreads",
+    "ReviewRerequested",
+    "ApprovalsNotTrusted",
+    "NotCovered",
+    "ShapeChanged",
+    "HeadNotApproved",
+    "ForeignIssue",
+    "NoApprovalSteer",
+    "ApprovalWithdrawn",
+    "NotOpenedByBee",
+    "NoChangedFiles",
+    "NonGlossaryFile",
+    "NoGlossaryMarker",
+    "SourceNotSingle",
+    "SourceUnreadable",
+    "SourceNotRecord",
+    "SourceByBot",
+    "SourceNotPermitted",
+    "SourceNotBefore",
+    "SteerOnGlossaryPr",
+    "SteerOnJudgedPr",
+    "RecordTool",
+    "RecordHead",
+    "FloorFailed",
+    "FloorHit",
+    "HardTrigger",
+    "LowConfidence",
+    "NoChanges",
+    "SafetyVerdict",
+    "ChangedDuringChecks",
+    "LandingCheckNotPosted",
 ];
 
-/// The command refusal reasons and set-back reasons by name, with their values and the sentence
-/// each gives.
-fn reasons() -> Vec<(&'static str, Value, &'static str)> {
+/// The command refusal reasons and set-back reasons by name, with their values.
+fn reasons() -> Vec<(&'static str, Value)> {
     vec![
-        ("Bot", json!({}), "the sender is a bot"),
-        (
-            "Untrusted",
-            json!({}),
-            "the issue is not trusted: a trusted actor must set its trusted label, and a label \
-             that is already there must be removed and set again",
-        ),
-        (
-            "NotTrustedWith",
-            json!({"action": "approve"}),
-            "`tracker.actions.approve` does not trust the issue's owner",
-        ),
-        (
-            "NoOwner",
-            json!({}),
-            "the issue has no owner who filed it or an ancestor",
-        ),
-        ("NotOwner", json!({}), "the sender is not the issue's owner"),
-        (
-            "NoWriteAccess",
-            json!({}),
-            "the sender has no write access to the repository",
-        ),
-        (
-            "NotAwaiting",
-            json!({"state": "planning"}),
-            "the issue is not awaiting approval (msw-state planning)",
-        ),
-        (
-            "NoPackage",
-            json!({}),
-            "the issue has no current approval package",
-        ),
-        (
-            "Predates",
-            json!({}),
-            "it predates the current approval package",
-        ),
-        ("Edited", json!({}), "it was edited after it was posted"),
-        (
-            "AlreadyDecided",
-            json!({}),
-            "the current approval package is already decided",
-        ),
-        (
-            "TargetNotActedOn",
-            json!({"target": "decompose"}),
-            "it names the target `decompose`, which the plane does not act on yet; nothing \
-             changed",
-        ),
-        (
-            "NoBindingList",
-            json!({}),
-            "the approval package has no binding list of the artefacts it binds; a new package \
-             must list them",
-        ),
+        ("Bot", json!({})),
+        ("Untrusted", json!({})),
+        ("NotTrustedWith", json!({"action": "approve"})),
+        ("NoOwner", json!({})),
+        ("NotOwner", json!({})),
+        ("NoWriteAccess", json!({})),
+        ("NotAwaiting", json!({"state": "planning"})),
+        ("NoPackage", json!({})),
+        ("Predates", json!({})),
+        ("Edited", json!({})),
+        ("AlreadyDecided", json!({})),
+        ("TargetNotActedOn", json!({"target": "decompose"})),
+        ("NoBindingList", json!({})),
         (
             "BadBindingList",
             json!({"error": "the binding list is not closed"}),
-            "the approval package's binding list does not read: the binding list is not closed",
         ),
-        (
-            "ArtefactMissing",
-            json!({"kind": "analysis", "number": 4}),
-            "the binding list's `analysis` entry names artefact 4, which the issue does not have",
-        ),
+        ("ArtefactMissing", json!({"kind": "analysis", "number": 4})),
         (
             "DigestMismatch",
             json!({"kind": "plan", "number": 2, "actual": "1".repeat(64), "listed": SHA256}),
-            "the `plan` artefact 2 has sha256 \
-             1111111111111111111111111111111111111111111111111111111111111111, not the \
-             9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8 its binding entry \
-             lists",
         ),
         (
             "StoreRefused",
             json!({"kind": "decision", "number": 3, "refusal": "the blob is too large"}),
-            "the blob store refused the `decision` artefact 3: the blob is too large",
         ),
-        (
-            "UnreadSender",
-            json!({}),
-            "`plan approved` was set by hand, and who set it cannot be read",
-        ),
-        (
-            "CommandFirst",
-            json!({}),
-            "`plan approved` was set by hand after an `approve` or `reject` that decides first",
-        ),
+        ("UnreadSender", json!({})),
+        ("CommandFirst", json!({})),
     ]
 }
 
@@ -292,13 +157,6 @@ fn check(name: &str, conclusion: Option<&str>) -> CheckState {
     }
 }
 
-/// The text of a message rendered with the default templates, which no fault stands in for.
-fn text(rendered: Result<Rendered, impl std::fmt::Debug>) -> String {
-    let rendered = rendered.expect("the default renders");
-    assert_eq!(rendered.fault, None);
-    rendered.text
-}
-
 /// The reason `name` with `values`.
 fn reason(name: &str, values: &Value) -> Reason {
     let mut reason = Reason::new(name);
@@ -308,134 +166,253 @@ fn reason(name: &str, values: &Value) -> Reason {
     reason
 }
 
+/// The values of `values` as they are written: strings as they are, numbers in decimal.
+fn written(values: &Value) -> Vec<String> {
+    values
+        .as_object()
+        .expect("an object")
+        .values()
+        .map(|value| {
+            value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned)
+        })
+        .collect()
+}
+
+/// What the readers take from a message.
+#[derive(Debug, PartialEq, Eq)]
+struct Read {
+    marker: Option<Marker>,
+    answer: Option<u64>,
+    decided: Decided,
+    refused: Option<RefusalLine>,
+    bound: Option<Bound>,
+    head: Option<RevId>,
+}
+
+impl Read {
+    fn of(text: &str) -> Read {
+        Read {
+            marker: read(text),
+            answer: answer_of(text),
+            decided: decision_line(text),
+            refused: refusal_line(text),
+            bound: bound(text),
+            head: merge_ready_head(text),
+        }
+    }
+
+    /// What a message opening with `marker`, and with no other line a reader takes, gives.
+    fn marked(marker: Option<Marker>) -> Read {
+        let answer = match marker {
+            Some(Marker::Answer(id)) => Some(id),
+            _ => None,
+        };
+        Read {
+            marker,
+            answer,
+            decided: Decided::Absent,
+            refused: None,
+            bound: None,
+            head: None,
+        }
+    }
+}
+
+type Render = Box<dyn Fn(&Messages) -> Result<Rendered, RenderFault>>;
+
+/// A message: its name, how it is rendered, what its readers take and the values code writes in
+/// it.
+struct Message {
+    name: String,
+    render: Render,
+    read: Read,
+    values: Vec<String>,
+}
+
+fn message(name: impl Into<String>, render: Render, read: Read, values: Vec<String>) -> Message {
+    Message {
+        name: name.into(),
+        render,
+        read,
+        values,
+    }
+}
+
 /// The person record of `kind` ruled `ruling`, answering `answer`, with `note` and `entries`.
-fn render_record(
+fn person_record(
     kind: PackageKind,
     ruling: Ruling,
     answer: Option<u64>,
-    note: &str,
-    entries: &[BindingEntry],
-) -> String {
-    let approver = login("zmij");
-    text(record(
-        &Messages::builtin(),
-        &Record {
-            kind,
-            ruling,
-            answer,
-            approver: &approver,
-            time: "2026-11-26T10:00:00Z",
-            package_url: PACKAGE_URL,
-            sha256: SHA256,
-            entries,
-            note,
-        },
-    ))
-}
-
-/// The answer refusing command 71 for the reason `name` with `values`, worded `sentence`.
-fn render_refusal(name: &str, values: &Value, _sentence: &str) -> String {
-    text(refusal(&Messages::builtin(), 71, &reason(name, values)))
-}
-
-/// The no-owner refusal of command 71, which carries its stable line.
-fn render_named_refusal(_sentence: &str) -> String {
-    text(named_refusal(
-        &Messages::builtin(),
-        71,
-        &Reason::new("NoOwner"),
-    ))
-}
-
-/// The set-back of package 70 for the reason `name` with `values`, worded `sentence`.
-fn render_set_back(name: &str, values: &Value, _sentence: &str) -> String {
-    text(set_back(&Messages::builtin(), 70, &reason(name, values)))
-}
-
-/// The merge refusal at [`HEAD40`] for `names`, with the missing checks `missing`.
-fn render_merge_refused(names: &[&str], missing: &[&str]) -> String {
-    let line = RefusalLine {
-        reasons: names.iter().map(|name| (*name).to_owned()).collect(),
-        missing: missing.iter().map(|name| (*name).to_owned()).collect(),
-    };
-    text(merge_refused(&Messages::builtin(), &RevId(HEAD40.to_owned()), &line).expect("a head"))
-}
-
-/// The merge-ready record at [`HEAD40`].
-fn render_merge_ready(reviews: &[Review], checks: &[CheckState]) -> String {
-    text(
-        merge_ready(
-            &Messages::builtin(),
-            &RevId(HEAD40.to_owned()),
-            reviews,
-            checks,
+    note: &'static str,
+    entries: Vec<BindingEntry>,
+) -> Message {
+    let listed = entries.clone();
+    let render: Render = Box::new(move |messages| {
+        record(
+            messages,
+            &Record {
+                kind,
+                ruling,
+                answer,
+                approver: &login("zmij"),
+                time: TIME,
+                package_url: PACKAGE_URL,
+                sha256: SHA256,
+                entries: &listed,
+                note,
+            },
         )
-        .expect("a head"),
+    });
+    let count = entries.len();
+    let bound = if entries.is_empty() {
+        Bound::DigestOnly {
+            kind: kind.artefact_kind(),
+            sha256: SHA256.to_owned(),
+        }
+    } else {
+        Bound::Listed(entries)
+    };
+    let mut values = vec![
+        "`zmij`".to_owned(),
+        format!("`{TIME}`"),
+        PACKAGE_URL.to_owned(),
+        SHA256.to_owned(),
+    ];
+    if !note.trim().is_empty() {
+        values.push(format!("\n{note}\n"));
+    }
+    message(
+        format!(
+            "record {} {} {answer:?} blank {} entries {}",
+            kind.noun(),
+            ruling.word(),
+            note.trim().is_empty(),
+            count
+        ),
+        render,
+        Read {
+            marker: Some(Marker::Decision {
+                kind,
+                ruling,
+                answer,
+            }),
+            answer,
+            decided: Decided::Read(DecisionLine {
+                ruling,
+                by: "zmij".to_owned(),
+                at: TIME.to_owned(),
+                policy: None,
+            }),
+            refused: None,
+            bound: Some(bound),
+            head: None,
+        },
+        values,
     )
 }
 
-fn render_help(kind: Option<PackageKind>) -> String {
-    text(help(&Messages::builtin(), 72, kind))
+/// The judged-80 record of `record`.
+fn judged(record: JudgedRecord<'static>) -> Message {
+    let mut values = vec![
+        format!("`{}`", record.keeper),
+        format!("`{}`", record.time),
+        record.package_url.to_owned(),
+        record.sha256.to_owned(),
+        record.confidence.to_owned(),
+        record.assessment_url.to_owned(),
+    ];
+    values.extend(record.shadow_url.map(str::to_owned));
+    let read = Read {
+        marker: Some(Marker::Decision {
+            kind: record.kind,
+            ruling: Ruling::Approved,
+            answer: None,
+        }),
+        answer: None,
+        decided: Decided::Read(DecisionLine {
+            ruling: Ruling::Approved,
+            by: record.keeper.to_owned(),
+            at: record.time.to_owned(),
+            policy: Some("judged-80".to_owned()),
+        }),
+        refused: None,
+        bound: Some(Bound::DigestOnly {
+            kind: record.kind.artefact_kind(),
+            sha256: record.sha256.to_owned(),
+        }),
+        head: None,
+    };
+    message(
+        format!("judged {} {}", record.kind.noun(), record.exemption),
+        Box::new(move |messages| judged_record(messages, &record)),
+        read,
+        values,
+    )
 }
 
-fn render_hint(said: &Hint, kind: Option<PackageKind>) -> String {
-    text(hint(&Messages::builtin(), 72, said, kind))
+/// The command words of the Commands section of `kind`, in code spans.
+fn words(kind: Option<PackageKind>) -> Vec<String> {
+    kind.map_or_else(Vec::new, |_| {
+        ["`approve`", "`reject`", "`help`"]
+            .map(str::to_owned)
+            .to_vec()
+    })
 }
 
-fn render_pr_hint() -> String {
-    text(pr_hint(&Messages::builtin(), 73, FILES_URL))
-}
-
-fn render_review_again(approved: Option<&RevId>, dismissing: Option<&RevId>) -> String {
-    text(review_again(
-        &Messages::builtin(),
-        74,
-        &login("zmij"),
-        approved,
-        dismissing,
-    ))
-}
-
-/// Every message and its name.
-fn messages() -> Vec<(String, String)> {
+/// Every message, by the default templates' data.
+fn messages() -> Vec<Message> {
     let mut out = Vec::new();
-    let note = "The plan is sound.\n\nA second ``line`` with ```` a fence.";
     for kind in PackageKind::ALL {
         for ruling in Ruling::ALL {
-            let name = format!("record {} {}", kind.noun(), ruling.word());
-            out.push((
-                format!("{name} answer note"),
-                render_record(kind, ruling, Some(71), note, &[]),
+            out.push(person_record(
+                kind,
+                ruling,
+                Some(71),
+                "The plan is sound.\n\nA second ``line`` with ```` a fence.",
+                Vec::new(),
             ));
-            out.push((
-                format!("{name} blank"),
-                render_record(kind, ruling, None, " \n\t", &[]),
-            ));
+            out.push(person_record(kind, ruling, None, " \n\t", Vec::new()));
         }
     }
-    out.push((
-        "record plan approved entries".to_owned(),
-        render_record(
-            PackageKind::Plan,
-            Ruling::Approved,
-            Some(71),
-            "fine",
-            &entries(),
-        ),
+    out.push(person_record(
+        PackageKind::Plan,
+        Ruling::Approved,
+        Some(71),
+        "fine",
+        entries(),
     ));
-    for (name, values, sentence) in reasons() {
-        out.push((
+    out.push(judged(judged_plan(true)));
+    out.push(judged(judged_plan(false)));
+    out.push(judged(judged_decomposition()));
+    for (name, values) in reasons() {
+        let given = reason(name, &values);
+        out.push(message(
             format!("refusal {name}"),
-            render_refusal(name, &values, sentence),
+            Box::new(move |messages| refusal(messages, 71, &given)),
+            Read::marked(Some(Marker::Answer(71))),
+            written(&values),
         ));
-        out.push((
+        let given = reason(name, &values);
+        out.push(message(
             format!("set-back {name}"),
-            render_set_back(name, &values, sentence),
+            Box::new(move |messages| set_back(messages, 70, &given)),
+            Read::marked(Some(Marker::SetBack(70))),
+            written(&values),
         ));
     }
-    out.push((
-        "named refusal NoOwner".to_owned(),
-        render_named_refusal("the issue has no owner who filed it or an ancestor"),
+    out.push(message(
+        "named refusal NoOwner",
+        Box::new(|messages| named_refusal(messages, 71, &Reason::new("NoOwner"))),
+        Read {
+            refused: Some(RefusalLine {
+                reasons: vec!["NoOwner".to_owned()],
+                missing: Vec::new(),
+            }),
+            ..Read::marked(Some(Marker::Answer(71)))
+        },
+        Vec::new(),
     ));
     let contexts = [
         None,
@@ -445,407 +422,125 @@ fn messages() -> Vec<(String, String)> {
     ];
     for kind in contexts {
         let context = kind.map_or("none", PackageKind::noun);
-        out.push((format!("help {context}"), render_help(kind)));
-        for (said, hinted) in [
-            ("slash", Hint::NotACommand("/approve".to_owned())),
-            ("approve", Hint::DidYouMean(Command::Approve)),
-            ("reject", Hint::DidYouMean(Command::Reject)),
-            ("help", Hint::DidYouMean(Command::Help)),
+        out.push(message(
+            format!("help {context}"),
+            Box::new(move |messages| help(messages, 72, kind)),
+            Read::marked(Some(Marker::Answer(72))),
+            words(kind),
+        ));
+        for (said, hinted, value) in [
+            (
+                "slash",
+                Hint::NotACommand("/approve".to_owned()),
+                "`/approve`",
+            ),
+            ("approve", Hint::DidYouMean(Command::Approve), "`approve`"),
+            ("reject", Hint::DidYouMean(Command::Reject), "`reject`"),
+            ("help", Hint::DidYouMean(Command::Help), "`help`"),
         ] {
-            out.push((format!("hint {said} {context}"), render_hint(&hinted, kind)));
+            let mut values = words(kind);
+            values.push(value.to_owned());
+            out.push(message(
+                format!("hint {said} {context}"),
+                Box::new(move |messages| hint(messages, 72, &hinted, kind)),
+                Read::marked(Some(Marker::Answer(72))),
+                values,
+            ));
         }
     }
-    out.push(("pr hint".to_owned(), render_pr_hint()));
-    out.push((
-        "merge ready reviews checks".to_owned(),
-        render_merge_ready(
-            &[review("zmij", 1), review("other", 2)],
-            &[
-                check("gates-matrix", Some("success")),
-                check("ci", None),
-                check("lint", Some("failure")),
-            ],
-        ),
-    ));
-    out.push((
-        "merge ready reviews".to_owned(),
-        render_merge_ready(&[review("zmij", 1)], &[]),
-    ));
-    out.push((
-        "merge ready checks".to_owned(),
-        render_merge_ready(&[], &[check("ci", None)]),
-    ));
-    out.push(("merge ready bare".to_owned(), render_merge_ready(&[], &[])));
-    let names: Vec<&str> = MERGE_REASONS.iter().map(|(name, _)| *name).collect();
-    out.push((
-        "merge refused every reason".to_owned(),
-        render_merge_refused(&names, &["gates", "lint"]),
-    ));
-    out.push((
-        "merge refused no missing".to_owned(),
-        render_merge_refused(&["NoRequiredCiCheck", "Draft"], &[]),
-    ));
-    let approved = RevId(HEAD40.to_owned());
-    let dismissing = RevId(format!("{HEAD40}{}", &SHA256[..24]));
-    out.push((
-        "review again pushed".to_owned(),
-        render_review_again(Some(&approved), Some(&dismissing)),
-    ));
-    out.push((
-        "review again by hand".to_owned(),
-        render_review_again(Some(&approved), None),
-    ));
-    out.push((
-        "review again bare".to_owned(),
-        render_review_again(None, None),
-    ));
-    out
-}
-
-/// The texts the renderers wrote before their wording moved to templates, by message.
-const PINS: &[(&str, &str)] = &[
-    (
-        "record plan approved answer note",
-        "<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: answer 71 -->\n<!-- mintswarm: decided {\"ruling\":\"approved\",\"by\":\"zmij\",\"at\":\"2026-11-26T10:00:00Z\",\"policy\":null} -->\n\n**Plan approved** by `zmij` at `2026-11-26T10:00:00Z`.\n\n- Package: https://github.com/o/r/issues/5#issuecomment-77\n- Plan sha256: 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8\n\nNote:\n\n`````\nThe plan is sound.\n\nA second ``line`` with ```` a fence.\n`````\n",
-    ),
-    (
-        "record plan approved blank",
-        "<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: decided {\"ruling\":\"approved\",\"by\":\"zmij\",\"at\":\"2026-11-26T10:00:00Z\",\"policy\":null} -->\n\n**Plan approved** by `zmij` at `2026-11-26T10:00:00Z`.\n\n- Package: https://github.com/o/r/issues/5#issuecomment-77\n- Plan sha256: 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8\n\nNote: none.\n",
-    ),
-    (
-        "record plan rejected answer note",
-        "<!-- mintswarm: plan rejected -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: answer 71 -->\n<!-- mintswarm: decided {\"ruling\":\"rejected\",\"by\":\"zmij\",\"at\":\"2026-11-26T10:00:00Z\",\"policy\":null} -->\n\n**Plan rejected** by `zmij` at `2026-11-26T10:00:00Z`.\n\n- Package: https://github.com/o/r/issues/5#issuecomment-77\n- Plan sha256: 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8\n\nNote:\n\n`````\nThe plan is sound.\n\nA second ``line`` with ```` a fence.\n`````\n",
-    ),
-    (
-        "record plan rejected blank",
-        "<!-- mintswarm: plan rejected -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: decided {\"ruling\":\"rejected\",\"by\":\"zmij\",\"at\":\"2026-11-26T10:00:00Z\",\"policy\":null} -->\n\n**Plan rejected** by `zmij` at `2026-11-26T10:00:00Z`.\n\n- Package: https://github.com/o/r/issues/5#issuecomment-77\n- Plan sha256: 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8\n\nNote: none.\n",
-    ),
-    (
-        "record design approved answer note",
-        "<!-- mintswarm: design approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: answer 71 -->\n<!-- mintswarm: decided {\"ruling\":\"approved\",\"by\":\"zmij\",\"at\":\"2026-11-26T10:00:00Z\",\"policy\":null} -->\n\n**Design approved** by `zmij` at `2026-11-26T10:00:00Z`.\n\n- Package: https://github.com/o/r/issues/5#issuecomment-77\n- Design sha256: 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8\n\nNote:\n\n`````\nThe plan is sound.\n\nA second ``line`` with ```` a fence.\n`````\n",
-    ),
-    (
-        "record design approved blank",
-        "<!-- mintswarm: design approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: decided {\"ruling\":\"approved\",\"by\":\"zmij\",\"at\":\"2026-11-26T10:00:00Z\",\"policy\":null} -->\n\n**Design approved** by `zmij` at `2026-11-26T10:00:00Z`.\n\n- Package: https://github.com/o/r/issues/5#issuecomment-77\n- Design sha256: 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8\n\nNote: none.\n",
-    ),
-    (
-        "record design rejected answer note",
-        "<!-- mintswarm: design rejected -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: answer 71 -->\n<!-- mintswarm: decided {\"ruling\":\"rejected\",\"by\":\"zmij\",\"at\":\"2026-11-26T10:00:00Z\",\"policy\":null} -->\n\n**Design rejected** by `zmij` at `2026-11-26T10:00:00Z`.\n\n- Package: https://github.com/o/r/issues/5#issuecomment-77\n- Design sha256: 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8\n\nNote:\n\n`````\nThe plan is sound.\n\nA second ``line`` with ```` a fence.\n`````\n",
-    ),
-    (
-        "record design rejected blank",
-        "<!-- mintswarm: design rejected -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: decided {\"ruling\":\"rejected\",\"by\":\"zmij\",\"at\":\"2026-11-26T10:00:00Z\",\"policy\":null} -->\n\n**Design rejected** by `zmij` at `2026-11-26T10:00:00Z`.\n\n- Package: https://github.com/o/r/issues/5#issuecomment-77\n- Design sha256: 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8\n\nNote: none.\n",
-    ),
-    (
-        "record decomposition approved answer note",
-        "<!-- mintswarm: decomposition approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: answer 71 -->\n<!-- mintswarm: decided {\"ruling\":\"approved\",\"by\":\"zmij\",\"at\":\"2026-11-26T10:00:00Z\",\"policy\":null} -->\n\n**Decomposition approved** by `zmij` at `2026-11-26T10:00:00Z`.\n\n- Package: https://github.com/o/r/issues/5#issuecomment-77\n- Decomposition sha256: 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8\n\nNote:\n\n`````\nThe plan is sound.\n\nA second ``line`` with ```` a fence.\n`````\n",
-    ),
-    (
-        "record decomposition approved blank",
-        "<!-- mintswarm: decomposition approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: decided {\"ruling\":\"approved\",\"by\":\"zmij\",\"at\":\"2026-11-26T10:00:00Z\",\"policy\":null} -->\n\n**Decomposition approved** by `zmij` at `2026-11-26T10:00:00Z`.\n\n- Package: https://github.com/o/r/issues/5#issuecomment-77\n- Decomposition sha256: 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8\n\nNote: none.\n",
-    ),
-    (
-        "record decomposition rejected answer note",
-        "<!-- mintswarm: decomposition rejected -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: answer 71 -->\n<!-- mintswarm: decided {\"ruling\":\"rejected\",\"by\":\"zmij\",\"at\":\"2026-11-26T10:00:00Z\",\"policy\":null} -->\n\n**Decomposition rejected** by `zmij` at `2026-11-26T10:00:00Z`.\n\n- Package: https://github.com/o/r/issues/5#issuecomment-77\n- Decomposition sha256: 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8\n\nNote:\n\n`````\nThe plan is sound.\n\nA second ``line`` with ```` a fence.\n`````\n",
-    ),
-    (
-        "record decomposition rejected blank",
-        "<!-- mintswarm: decomposition rejected -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: decided {\"ruling\":\"rejected\",\"by\":\"zmij\",\"at\":\"2026-11-26T10:00:00Z\",\"policy\":null} -->\n\n**Decomposition rejected** by `zmij` at `2026-11-26T10:00:00Z`.\n\n- Package: https://github.com/o/r/issues/5#issuecomment-77\n- Decomposition sha256: 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8\n\nNote: none.\n",
-    ),
-    (
-        "record plan approved entries",
-        "<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: answer 71 -->\n<!-- mintswarm: decided {\"ruling\":\"approved\",\"by\":\"zmij\",\"at\":\"2026-11-26T10:00:00Z\",\"policy\":null} -->\n\n**Plan approved** by `zmij` at `2026-11-26T10:00:00Z`.\n\n- Package: https://github.com/o/r/issues/5#issuecomment-77\n- Plan sha256: 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8\n<!-- mintswarm: bindings\nplan 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8 2\nanalysis 1111111111111111111111111111111111111111111111111111111111111111 1\n-->\n\nNote:\n\n```\nfine\n```\n",
-    ),
-    (
-        "refusal Bot",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `the sender is a bot`\n",
-    ),
-    (
-        "set-back Bot",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `the sender is a bot`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal Untrusted",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `the issue is not trusted: a trusted actor must set its trusted label, and a label that is already there must be removed and set again`\n",
-    ),
-    (
-        "set-back Untrusted",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `the issue is not trusted: a trusted actor must set its trusted label, and a label that is already there must be removed and set again`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal NotTrustedWith",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `'tracker.actions.approve' does not trust the issue's owner`\n",
-    ),
-    (
-        "set-back NotTrustedWith",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `'tracker.actions.approve' does not trust the issue's owner`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal NoOwner",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `the issue has no owner who filed it or an ancestor`\n",
-    ),
-    (
-        "set-back NoOwner",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `the issue has no owner who filed it or an ancestor`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal NotOwner",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `the sender is not the issue's owner`\n",
-    ),
-    (
-        "set-back NotOwner",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `the sender is not the issue's owner`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal NoWriteAccess",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `the sender has no write access to the repository`\n",
-    ),
-    (
-        "set-back NoWriteAccess",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `the sender has no write access to the repository`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal NotAwaiting",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `the issue is not awaiting approval (msw-state planning)`\n",
-    ),
-    (
-        "set-back NotAwaiting",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `the issue is not awaiting approval (msw-state planning)`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal NoPackage",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `the issue has no current approval package`\n",
-    ),
-    (
-        "set-back NoPackage",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `the issue has no current approval package`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal Predates",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `it predates the current approval package`\n",
-    ),
-    (
-        "set-back Predates",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `it predates the current approval package`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal Edited",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `it was edited after it was posted`\n",
-    ),
-    (
-        "set-back Edited",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `it was edited after it was posted`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal AlreadyDecided",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `the current approval package is already decided`\n",
-    ),
-    (
-        "set-back AlreadyDecided",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `the current approval package is already decided`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal TargetNotActedOn",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `it names the target 'decompose', which the plane does not act on yet; nothing changed`\n",
-    ),
-    (
-        "set-back TargetNotActedOn",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `it names the target 'decompose', which the plane does not act on yet; nothing changed`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal NoBindingList",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `the approval package has no binding list of the artefacts it binds; a new package must list them`\n",
-    ),
-    (
-        "set-back NoBindingList",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `the approval package has no binding list of the artefacts it binds; a new package must list them`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal BadBindingList",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `the approval package's binding list does not read: the binding list is not closed`\n",
-    ),
-    (
-        "set-back BadBindingList",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `the approval package's binding list does not read: the binding list is not closed`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal ArtefactMissing",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `the binding list's 'analysis' entry names artefact 4, which the issue does not have`\n",
-    ),
-    (
-        "set-back ArtefactMissing",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `the binding list's 'analysis' entry names artefact 4, which the issue does not have`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal DigestMismatch",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `the 'plan' artefact 2 has sha256 1111111111111111111111111111111111111111111111111111111111111111, not the 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8 its binding entry lists`\n",
-    ),
-    (
-        "set-back DigestMismatch",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `the 'plan' artefact 2 has sha256 1111111111111111111111111111111111111111111111111111111111111111, not the 9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8 its binding entry lists`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal StoreRefused",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `the blob store refused the 'decision' artefact 3: the blob is too large`\n",
-    ),
-    (
-        "set-back StoreRefused",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `the blob store refused the 'decision' artefact 3: the blob is too large`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal UnreadSender",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `'plan approved' was set by hand, and who set it cannot be read`\n",
-    ),
-    (
-        "set-back UnreadSender",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `'plan approved' was set by hand, and who set it cannot be read`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "refusal CommandFirst",
-        "<!-- mintswarm: answer 71 -->\n\nNot done: `'plan approved' was set by hand after an 'approve' or 'reject' that decides first`\n",
-    ),
-    (
-        "set-back CommandFirst",
-        "<!-- mintswarm: set-back 70 -->\n\n`msw-state` went back to `awaiting approval`: `'plan approved' was set by hand after an 'approve' or 'reject' that decides first`.\n\nTo approve, comment `approve` on a line of its own.\n",
-    ),
-    (
-        "named refusal NoOwner",
-        "<!-- mintswarm: answer 71 -->\n<!-- mintswarm: refused {\"reasons\":[\"NoOwner\"],\"missing\":[]} -->\n\nNot done: `the issue has no owner who filed it or an ancestor`\n",
-    ),
-    (
-        "help none",
-        "<!-- mintswarm: answer 72 -->\n\nNo approval is awaited on this issue, so no command applies now.\n",
-    ),
-    (
-        "hint slash none",
-        "<!-- mintswarm: answer 72 -->\n\n`/approve` is not a command.\n\nNo approval is awaited on this issue, so no command applies now.\n",
-    ),
-    (
-        "hint approve none",
-        "<!-- mintswarm: answer 72 -->\n\nDid you mean `approve`?\n\nNo approval is awaited on this issue, so no command applies now.\n",
-    ),
-    (
-        "hint reject none",
-        "<!-- mintswarm: answer 72 -->\n\nDid you mean `reject`?\n\nNo approval is awaited on this issue, so no command applies now.\n",
-    ),
-    (
-        "hint help none",
-        "<!-- mintswarm: answer 72 -->\n\nDid you mean `help`?\n\nNo approval is awaited on this issue, so no command applies now.\n",
-    ),
-    (
-        "help plan",
-        "<!-- mintswarm: answer 72 -->\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the plan in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the plan in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "hint slash plan",
-        "<!-- mintswarm: answer 72 -->\n\n`/approve` is not a command.\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the plan in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the plan in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "hint approve plan",
-        "<!-- mintswarm: answer 72 -->\n\nDid you mean `approve`?\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the plan in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the plan in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "hint reject plan",
-        "<!-- mintswarm: answer 72 -->\n\nDid you mean `reject`?\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the plan in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the plan in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "hint help plan",
-        "<!-- mintswarm: answer 72 -->\n\nDid you mean `help`?\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the plan in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the plan in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "help design",
-        "<!-- mintswarm: answer 72 -->\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the design in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the design in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "hint slash design",
-        "<!-- mintswarm: answer 72 -->\n\n`/approve` is not a command.\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the design in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the design in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "hint approve design",
-        "<!-- mintswarm: answer 72 -->\n\nDid you mean `approve`?\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the design in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the design in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "hint reject design",
-        "<!-- mintswarm: answer 72 -->\n\nDid you mean `reject`?\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the design in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the design in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "hint help design",
-        "<!-- mintswarm: answer 72 -->\n\nDid you mean `help`?\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the design in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the design in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "help decomposition",
-        "<!-- mintswarm: answer 72 -->\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the decomposition in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the decomposition in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "hint slash decomposition",
-        "<!-- mintswarm: answer 72 -->\n\n`/approve` is not a command.\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the decomposition in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the decomposition in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "hint approve decomposition",
-        "<!-- mintswarm: answer 72 -->\n\nDid you mean `approve`?\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the decomposition in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the decomposition in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "hint reject decomposition",
-        "<!-- mintswarm: answer 72 -->\n\nDid you mean `reject`?\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the decomposition in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the decomposition in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "hint help decomposition",
-        "<!-- mintswarm: answer 72 -->\n\nDid you mean `help`?\n\n<details><summary>Commands</summary>\n\n- `approve`: approve the decomposition in the latest approval package; the comment's other lines are a note.\n- `reject`: reject the decomposition in the latest approval package; the comment's other lines are a note.\n- `help`: reply with the commands valid on this issue now.\n\nA command counts only when it stands alone on its own line, outside quotes and code; only the first one in a comment counts.\n\n</details>\n",
-    ),
-    (
-        "pr hint",
-        "<!-- mintswarm: answer 73 -->\n\nA pull request is approved by a GitHub review of its head commit; an `approve` comment is no approval.\n\nGive the [review](https://github.com/o/r/pull/9/files).\n",
-    ),
-    (
-        "merge ready reviews checks",
-        "<!-- mintswarm: merge ready -->\n\nHead: `0123456789abcdef0123456789abcdef01234567`\n\n- Approved by `zmij` ([review](https://github.com/o/r/pull/9#pullrequestreview-1))\n- Approved by `other` ([review](https://github.com/o/r/pull/9#pullrequestreview-2))\n\n<details><summary>Checks (3)</summary>\n\n- Check `gates-matrix`: `success`\n- Check `ci`: `pending`\n- Check `lint`: `failure`\n\n</details>\n",
-    ),
-    (
-        "merge ready reviews",
-        "<!-- mintswarm: merge ready -->\n\nHead: `0123456789abcdef0123456789abcdef01234567`\n\n- Approved by `zmij` ([review](https://github.com/o/r/pull/9#pullrequestreview-1))\n",
-    ),
-    (
-        "merge ready checks",
-        "<!-- mintswarm: merge ready -->\n\nHead: `0123456789abcdef0123456789abcdef01234567`\n\n<details><summary>Checks (1)</summary>\n\n- Check `ci`: `pending`\n\n</details>\n",
-    ),
-    (
-        "merge ready bare",
-        "<!-- mintswarm: merge ready -->\n\nHead: `0123456789abcdef0123456789abcdef01234567`\n",
-    ),
-    (
-        "merge refused every reason",
-        "<!-- mintswarm: merge refused 0123456789abcdef0123456789abcdef01234567 -->\n<!-- mintswarm: refused {\"reasons\":[\"NoLinkedIssue\",\"IssueUntrusted\",\"IssueNotAwaitingMerge\",\"NotOpen\",\"Draft\",\"WrongBase\",\"NotFactoryBranch\",\"ForkHead\",\"Hold\",\"MergeabilityUnknown\",\"NotMergeable\",\"Conflict\",\"ChecksNotAtHead\",\"NoRequiredCiCheck\",\"RequiredCiSuiteMissing\",\"ForeignRequiredCiRun\",\"SuiteNotSucceeded\",\"RunNotSucceeded\",\"NoGlossaryCheck\",\"TooManyStatuses\",\"StatusNotSucceeded\",\"UnresolvedThreads\",\"ReviewRerequested\",\"ApprovalsNotTrusted\",\"NotCovered\",\"ShapeChanged\",\"HeadNotApproved\",\"ForeignIssue\",\"NoApprovalSteer\",\"ApprovalWithdrawn\",\"NotOpenedByBee\",\"NoChangedFiles\",\"NonGlossaryFile\",\"NoGlossaryMarker\",\"SourceNotSingle\",\"SourceUnreadable\",\"SourceNotRecord\",\"SourceByBot\",\"SourceNotPermitted\",\"SourceNotBefore\",\"SteerOnGlossaryPr\",\"SteerOnJudgedPr\",\"RecordTool\",\"RecordHead\",\"FloorFailed\",\"FloorHit\",\"HardTrigger\",\"LowConfidence\",\"NoChanges\",\"SafetyVerdict\",\"ChangedDuringChecks\",\"LandingCheckNotPosted\"],\"missing\":[\"gates\",\"lint\"]} -->\n\nNot merged at head `0123456789abcdef0123456789abcdef01234567`:\n\n- `the branch links no issue`\n- `the linked issue is not trusted: a trusted actor must set its trusted label, and a label that is already there must be removed and set again`\n- `the linked issue is not awaiting merge`\n- `the pull request is not open`\n- `the pull request is a draft`\n- `the pull request targets another base`\n- `the head branch is not a factory branch`\n- `the head branch is not in this repository`\n- `the pull request carries the hold label`\n- `GitHub has not worked out whether the pull request is mergeable`\n- `GitHub reports the pull request not mergeable`\n- `the pull request conflicts with its base`\n- `the checks were read at another commit than the head`\n- `a required CI check is missing: gates, lint`\n- `a required CI check's suite is missing`\n- `a run in a required CI check's suite is by another App`\n- `a check suite has not succeeded`\n- `a check run has not succeeded`\n- `the glossary check has not succeeded`\n- `there are more statuses than one page shows`\n- `a commit status has not succeeded`\n- `a review thread is unresolved`\n- `a review was requested again`\n- `no approval is trusted`\n- `the approvals do not cover every approval group`\n- `an approval was not shown to keep the approved shape`\n- `the head moved since it was checked`\n- `the head branch names another issue`\n- `no approval steer names the head`\n- `a later steer withdraws the approval`\n- `the glossary pull request was not opened by the bee`\n- `the glossary pull request changes no file`\n- `the glossary pull request changes a file outside the glossary`\n- `the glossary pull request's body has no glossary marker`\n- `the glossary pull request does not cite exactly one source comment`\n- `the glossary pull request's source comment cannot be read`\n- `the glossary pull request's source is not an approval record`\n- `the glossary pull request's source was written by another bot`\n- `the glossary pull request's source author may not approve it`\n- `the glossary pull request's source was not written before it`\n- `a steer is on the glossary pull request`\n- `a steer is on the pull request`\n- `the landing decision record does not read as one`\n- `the landing decision record judged another pull request or head`\n- `the landing floor is not usable`\n- `a landing floor rule hit`\n- `the landing judgement holds a hard trigger`\n- `the landing judgement's confidence is too low`\n- `the pull request changes no file`\n- `the judgement gives no safe verdict on a protected path or a waived hard trigger`\n- `the pull request changed during the checks`\n- `the keeper could not set mintswarm/landing to success`\n",
-    ),
-    (
-        "merge refused no missing",
-        "<!-- mintswarm: merge refused 0123456789abcdef0123456789abcdef01234567 -->\n<!-- mintswarm: refused {\"reasons\":[\"NoRequiredCiCheck\",\"Draft\"],\"missing\":[]} -->\n\nNot merged at head `0123456789abcdef0123456789abcdef01234567`:\n\n- `a required CI check is missing`\n- `the pull request is a draft`\n",
-    ),
-    (
-        "review again pushed",
-        "<!-- mintswarm: review again 74 -->\n\nReview requested again from `zmij`: their approval of commit `0123456789abcdef0123456789abcdef01234567` was dismissed when commit `0123456789abcdef0123456789abcdef012345679f86d081884c7d659a2feb1b` was pushed.\n",
-    ),
-    (
-        "review again by hand",
-        "<!-- mintswarm: review again 74 -->\n\nReview requested again from `zmij`: their approval of commit `0123456789abcdef0123456789abcdef01234567` was dismissed.\n",
-    ),
-    (
-        "review again bare",
-        "<!-- mintswarm: review again 74 -->\n\nReview requested again from `zmij`: their approval was dismissed.\n",
-    ),
-];
-
-#[test]
-fn every_message_says_what_it_said_before() {
-    let messages = messages();
-    assert_eq!(messages.len(), PINS.len());
-    for (name, body) in messages {
-        let pinned = PINS
-            .iter()
-            .find(|(pin, _)| *pin == name)
-            .map(|(_, text)| *text)
-            .unwrap_or_else(|| panic!("no pin for {name}"));
-        assert_eq!(body, pinned, "{name}");
+    for kind in PackageKind::ALL {
+        out.push(message(
+            format!("commands {}", kind.noun()),
+            Box::new(move |messages| render::commands(messages, kind)),
+            Read::marked(None),
+            words(Some(kind)),
+        ));
     }
+    out.push(message(
+        "pr hint",
+        Box::new(|messages| pr_hint(messages, 73, FILES_URL)),
+        Read::marked(Some(Marker::Answer(73))),
+        vec![FILES_URL.to_owned(), "`approve`".to_owned()],
+    ));
+    let ready = |name: &str, reviews: Vec<Review>, checks: Vec<CheckState>| {
+        let mut values: Vec<String> = reviews
+            .iter()
+            .flat_map(|review| [format!("`{}`", review.author.0), review.url.clone()])
+            .collect();
+        values.extend(checks.iter().map(|check| format!("`{}`", check.name)));
+        message(
+            format!("merge ready {name}"),
+            Box::new(move |messages| {
+                merge_ready(messages, &RevId(HEAD40.to_owned()), &reviews, &checks).expect("a head")
+            }),
+            Read {
+                head: Some(RevId(HEAD40.to_owned())),
+                ..Read::marked(Some(Marker::MergeReady))
+            },
+            values,
+        )
+    };
+    out.push(ready(
+        "reviews checks",
+        vec![review("zmij", 1), review("other", 2)],
+        vec![
+            check("gates-matrix", Some("success")),
+            check("ci", None),
+            check("lint", Some("failure")),
+        ],
+    ));
+    out.push(ready("reviews", vec![review("zmij", 1)], Vec::new()));
+    out.push(ready("checks", Vec::new(), vec![check("ci", None)]));
+    out.push(ready("bare", Vec::new(), Vec::new()));
+    let refused = |name: &str, reasons: &[&str], missing: &[&str]| {
+        let line = RefusalLine {
+            reasons: reasons.iter().map(|name| (*name).to_owned()).collect(),
+            missing: missing.iter().map(|name| (*name).to_owned()).collect(),
+        };
+        let mut values = vec![format!("`{HEAD40}`")];
+        values.extend(missing.iter().map(|name| (*name).to_owned()));
+        let given = line.clone();
+        message(
+            format!("merge refused {name}"),
+            Box::new(move |messages| {
+                merge_refused(messages, &RevId(HEAD40.to_owned()), &given).expect("a head")
+            }),
+            Read {
+                refused: Some(line),
+                ..Read::marked(Some(Marker::MergeRefused(RevId(HEAD40.to_owned()))))
+            },
+            values,
+        )
+    };
+    out.push(refused("every reason", MERGE_REASONS, &["gates", "lint"]));
+    out.push(refused("no missing", &["NoRequiredCiCheck", "Draft"], &[]));
+    let dismissing = format!("{HEAD40}{}", &SHA256[..24]);
+    for (name, approved, pushed) in [
+        ("pushed", Some(HEAD40), Some(dismissing.clone())),
+        ("by hand", Some(HEAD40), None),
+        ("bare", None, None),
+    ] {
+        let mut values = vec!["`zmij`".to_owned()];
+        values.extend(approved.map(|head| format!("`{head}`")));
+        values.extend(pushed.iter().map(|head| format!("`{head}`")));
+        let approved = approved.map(|head| RevId(head.to_owned()));
+        let pushed = pushed.map(RevId);
+        out.push(message(
+            format!("review again {name}"),
+            Box::new(move |messages| {
+                review_again(
+                    messages,
+                    74,
+                    &login("zmij"),
+                    approved.as_ref(),
+                    pushed.as_ref(),
+                )
+            }),
+            Read::marked(Some(Marker::ReviewAgain(74))),
+            values,
+        ));
+    }
+    out
 }
 
 /// The judged-80 plan record of `judged-plan.md`, with the experimental exemption.
@@ -878,21 +573,240 @@ fn judged_decomposition() -> JudgedRecord<'static> {
     }
 }
 
+/// The default source of the message template `name`.
+fn default_source(name: &str) -> &'static str {
+    match name {
+        "record" => include_str!("../templates/messages/record.md"),
+        "judged-record" => include_str!("../templates/messages/judged-record.md"),
+        "refusal" => include_str!("../templates/messages/refusal.md"),
+        "reason" => include_str!("../templates/messages/reason.md"),
+        "set-back" => include_str!("../templates/messages/set-back.md"),
+        "help" => include_str!("../templates/messages/help.md"),
+        "hint" => include_str!("../templates/messages/hint.md"),
+        "commands" => include_str!("../templates/messages/commands.md"),
+        "commands-or-none" => include_str!("../templates/messages/commands-or-none.md"),
+        "pr-hint" => include_str!("../templates/messages/pr-hint.md"),
+        "merge-ready" => include_str!("../templates/messages/merge-ready.md"),
+        "merge-refused" => include_str!("../templates/messages/merge-refused.md"),
+        "merge-reason" => include_str!("../templates/messages/merge-reason.md"),
+        "review-again" => include_str!("../templates/messages/review-again.md"),
+        _ => panic!("no message template {name}"),
+    }
+}
+
+/// The messages with the template `name` overridden by `source`.
+fn overridden(name: &str, source: &str) -> Messages {
+    Messages::with_overrides(BTreeMap::from([(name.to_owned(), source.to_owned())]))
+}
+
+/// An edit of the template `name` that keeps every line code reads back: a line of its own after
+/// a message, or other words for one placed inside a line.
+fn edit(name: &str) -> String {
+    match name {
+        "reason" | "merge-reason" => "edited {{ reason.name }}".to_owned(),
+        "commands" | "commands-or-none" => format!("Edited {name}.\n"),
+        _ => format!("{}\nEdited {name}.\n", default_source(name)),
+    }
+}
+
+/// Each message with its default text, which no fault stands in for.
+fn defaults() -> Vec<(Message, String)> {
+    messages()
+        .into_iter()
+        .map(|message| {
+            let rendered = (message.render)(&Messages::builtin()).expect("the default renders");
+            assert_eq!(rendered.fault, None, "{}", message.name);
+            let text = rendered.text;
+            (message, text)
+        })
+        .collect()
+}
+
+/// The messages whose text an edit of the template `name` changes, with their default texts.
+fn users(name: &str) -> Vec<(Message, String)> {
+    let edited = overridden(name, &edit(name));
+    defaults()
+        .into_iter()
+        .filter(|(message, default)| {
+            (message.render)(&edited).expect("the edit renders").text != *default
+        })
+        .collect()
+}
+
 #[test]
-fn the_judged_records_are_what_the_judged_scripts_printed() {
+fn every_message_reads_back_as_its_data_says() {
+    for (message, text) in defaults() {
+        assert_eq!(Read::of(&text), message.read, "{}: {text}", message.name);
+        for value in &message.values {
+            assert!(
+                text.contains(value.as_str()),
+                "{}: {value} in {text}",
+                message.name
+            );
+        }
+    }
+}
+
+#[test]
+fn an_edited_template_changes_the_messages_it_words_and_nothing_a_reader_takes() {
+    for name in message::NAMES {
+        let edited = overridden(name, &edit(name));
+        assert!(edited.faults().is_empty(), "{name}: {:?}", edited.faults());
+        let users = users(name);
+        assert!(!users.is_empty(), "{name} words no message");
+        for (message, default) in users {
+            let rendered = (message.render)(&edited).expect("the edit renders");
+            assert_eq!(rendered.fault, None, "{name}: {}", message.name);
+            assert!(
+                rendered.text.to_lowercase().contains("edited"),
+                "{name}: {}",
+                rendered.text
+            );
+            assert_eq!(Read::of(&rendered.text), Read::of(&default), "{name}");
+        }
+    }
+}
+
+/// That every message the template `name` words gives its default text under `messages`, with
+/// the template named as the fault, when it was loaded or rendered.
+fn falls_back(name: &str, messages: &Messages, case: &str) {
+    falls_back_for(name, messages, case, |_| true);
+}
+
+/// [`falls_back`] for the messages `which` picks.
+fn falls_back_for(name: &str, messages: &Messages, case: &str, which: impl Fn(&Message) -> bool) {
+    let template = message::key(name);
+    let at_load = messages
+        .faults()
+        .iter()
+        .any(|fault| fault.template == template);
+    let users: Vec<_> = users(name)
+        .into_iter()
+        .filter(|(message, _)| which(message))
+        .collect();
+    assert!(!users.is_empty(), "{name} {case}: no message");
+    for (message, default) in users {
+        let rendered = (message.render)(messages).expect("the default renders");
+        assert_eq!(rendered.text, default, "{name} {case}: {}", message.name);
+        let at_render = rendered
+            .fault
+            .as_ref()
+            .is_some_and(|fault| fault.template == template);
+        assert!(
+            at_load || at_render,
+            "{name} {case}: {} names no fault: {:?}",
+            message.name,
+            rendered.fault
+        );
+        assert!(
+            rendered
+                .fault
+                .iter()
+                .chain(messages.faults())
+                .all(|fault| fault.to_string().contains(&template)),
+            "{name} {case}"
+        );
+    }
+}
+
+#[test]
+fn a_template_that_does_not_parse_or_render_gives_the_default_naming_it() {
+    for name in message::NAMES {
+        falls_back(name, &overridden(name, "{% if %}"), "unparsable");
+        falls_back(
+            name,
+            &overridden(name, "{{ nothing.here }}"),
+            "unrenderable",
+        );
+    }
+}
+
+#[test]
+fn a_template_that_drops_or_moves_a_line_code_reads_gives_the_default_naming_it() {
+    let mut cases = 0;
+    for name in message::NAMES {
+        let source = default_source(name);
+        for block in [
+            "{{ marker | raw }}",
+            "{{ markers | raw }}",
+            "{{ head_line | raw }}",
+            "{{ package | raw }}",
+        ] {
+            if !source.contains(block) {
+                continue;
+            }
+            cases += 1;
+            falls_back(
+                name,
+                &overridden(name, &source.replace(block, "")),
+                "dropped",
+            );
+            if block != "{{ package | raw }}" {
+                let last = format!("{}\n{block}\n", source.replace(block, "Moved."));
+                falls_back(name, &overridden(name, &last), "moved last");
+            }
+        }
+        if source.contains("{{ package | raw }}") {
+            let digest = source.replace("{{ package | raw }}", "- Package: elsewhere");
+            falls_back(name, &overridden(name, &digest), "no digest line");
+        }
+        if name == "record" {
+            let list = source.replace(
+                "{{ package | raw }}",
+                "{{ package | raw | replace(\"<!-- mintswarm: bindings\", \"\\n<!-- mintswarm: \
+                 bindings\") }}",
+            );
+            falls_back_for(
+                name,
+                &overridden(name, &list),
+                "binding list moved",
+                |message| matches!(message.read.bound, Some(Bound::Listed(_))),
+            );
+        }
+    }
+    assert!(
+        cases >= 10,
+        "{cases} lines code reads are placed by templates"
+    );
+}
+
+#[test]
+fn a_default_that_cannot_render_is_an_error() {
+    let note = "x".repeat(70_000);
+    let approver = login("zmij");
+    let rendered = record(
+        &Messages::builtin(),
+        &Record {
+            kind: PackageKind::Plan,
+            ruling: Ruling::Approved,
+            answer: Some(71),
+            approver: &approver,
+            time: TIME,
+            package_url: PACKAGE_URL,
+            sha256: SHA256,
+            entries: &[],
+            note: &note,
+        },
+    );
+    assert!(rendered.is_err());
+}
+
+#[test]
+fn the_judged_records_read_back_as_the_judged_fixtures() {
     let plan = include_str!("fixtures/approval-record/judged-plan.md");
     let decomposition = include_str!("fixtures/approval-record/judged-decomposition.md");
-    let messages = Messages::builtin();
-    assert_eq!(text(judged_record(&messages, &judged_plan(true))), plan);
-    let exemption = "- Experimental exemption: every path of the plan lies in an experimental \
-                     folder, so its confidence, its hard triggers and the other floor rules do \
-                     not count.\n";
-    assert_eq!(
-        text(judged_record(&messages, &judged_plan(false))),
-        plan.replace(exemption, "")
-    );
-    assert_eq!(
-        text(judged_record(&messages, &judged_decomposition())),
-        decomposition
-    );
+    for (record, fixture) in [
+        (judged_plan(true), plan),
+        (judged_plan(false), plan),
+        (judged_decomposition(), decomposition),
+    ] {
+        let text = judged_record(&Messages::builtin(), &record)
+            .expect("the default renders")
+            .text;
+        assert_eq!(Read::of(&text), Read::of(fixture));
+        assert_eq!(
+            text.contains("- Experimental exemption: "),
+            record.exemption
+        );
+    }
 }

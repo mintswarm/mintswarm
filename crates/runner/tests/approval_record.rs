@@ -2,7 +2,7 @@
 //! approval of `mintswarm_rules::test_fixtures::approval_record`: the tool prints the fixture's
 //! record in everything code reads back, as the plane's own test checks, and refuses a changed
 //! artefact, a listed number with no artefact and a package without a list; its judged-80 form
-//! prints the judged fixtures from their data. An edited `record.md` or `judged-record.md`
+//! prints records that read back as the judged fixtures do. An edited `record.md` or `judged-record.md`
 //! written to a temporary definitions directory at run time changes the record with no rebuild,
 //! exactly as the renderer the plane posts with gives it, and a missing directory, a template that
 //! does not parse and one that drops a line code reads back give the default, named on stderr.
@@ -244,7 +244,7 @@ async fn a_record_without_an_answer_answers_no_command() {
             answer: None,
         })
     );
-    assert!(ran.stdout.ends_with("Note: none.\n"), "{}", ran.stdout);
+    assert!(!ran.stdout.contains("```"), "{}", ran.stdout);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -261,7 +261,7 @@ async fn a_note_is_taken_as_given() {
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert!(
         ran.stdout
-            .ends_with("Note:\n\n```\nApproved in the session.\n```\n"),
+            .ends_with("\n```\nApproved in the session.\n```\n"),
         "{}",
         ran.stdout
     );
@@ -529,7 +529,7 @@ fn judged_record(messages: &Messages, data: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_judged_form_prints_the_judged_fixtures() {
+async fn the_judged_form_reads_back_as_the_judged_fixtures() {
     for (data, record) in [
         (fixture::JUDGED_PLAN_DATA, fixture::JUDGED_PLAN),
         (
@@ -540,7 +540,18 @@ async fn the_judged_form_prints_the_judged_fixtures() {
         let ran = judged(data, None).await;
         assert_eq!(ran.code, 0, "{}", ran.stderr);
         assert!(ran.stderr.is_empty(), "{}", ran.stderr);
-        assert_eq!(ran.stdout, record);
+        assert_eq!(decision::read(&ran.stdout), decision::read(record));
+        assert!(
+            matches!(decision::decision_line(&ran.stdout), Decided::Read(_)),
+            "{}",
+            ran.stdout
+        );
+        assert_eq!(
+            decision::decision_line(&ran.stdout),
+            decision::decision_line(record)
+        );
+        assert_eq!(decision::bound(&ran.stdout), decision::bound(record));
+        assert_eq!(ran.stdout, judged_record(&Messages::builtin(), data));
     }
 }
 
