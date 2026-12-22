@@ -14,15 +14,96 @@ use mintswarm_rules::binding::digest;
 use mintswarm_rules::command::{self, BindingEntry, Command, Hint, PackageKind};
 use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::markdown::scan_fences;
-use mintswarm_rules::render::commands;
 use mintswarm_rules::render::decision::{
-    ArtifactDecision, Bound, Decided, DecisionLine, JUDGED_POLICY, Marker, PENDING_DECISION,
-    Record, RefusalLine, Ruling, agrees, answer_of, bound, decide_artifact, decide_shadow,
-    decided_by, decision_line, help, hint, merge_ready, merge_ready_head, merge_refused,
-    named_refusal, old_merge_refusal, old_refusal, pr_hint, read, record, refusal, refusal_line,
-    review_again, set_back, shadow_line,
+    self as render, ArtifactDecision, Bound, Decided, DecisionLine, JUDGED_POLICY, Marker,
+    PENDING_DECISION, Record, RefusalLine, Ruling, agrees, answer_of, bound, decide_artifact,
+    decide_shadow, decided_by, decision_line, merge_ready_head, old_merge_refusal, old_refusal,
+    read, refusal_line, shadow_line,
 };
+use mintswarm_rules::render::message::{Messages, Reason, Rendered};
+use mintswarm_rules::template::RenderFault;
 use serde_json::Value;
+
+/// The text of a message rendered with the default templates.
+fn text(rendered: Result<Rendered, RenderFault>) -> String {
+    let rendered = rendered.expect("the default renders");
+    assert_eq!(rendered.fault, None);
+    rendered.text
+}
+
+fn record(record: &Record<'_>) -> String {
+    text(render::record(&Messages::builtin(), record))
+}
+
+/// The refusal of `answer` for the reason named `reason`.
+fn refusal(answer: u64, reason: &str) -> String {
+    text(render::refusal(
+        &Messages::builtin(),
+        answer,
+        &Reason::new(reason),
+    ))
+}
+
+/// The named refusal of `answer` for the reason named `name`.
+fn named_refusal(answer: u64, name: &str, _reason: &str) -> String {
+    text(render::named_refusal(
+        &Messages::builtin(),
+        answer,
+        &Reason::new(name),
+    ))
+}
+
+fn help(answer: u64, kind: Option<PackageKind>) -> String {
+    text(render::help(&Messages::builtin(), answer, kind))
+}
+
+fn hint(answer: u64, said: &Hint, kind: Option<PackageKind>) -> String {
+    text(render::hint(&Messages::builtin(), answer, said, kind))
+}
+
+fn pr_hint(answer: u64, review_url: &str) -> String {
+    text(render::pr_hint(&Messages::builtin(), answer, review_url))
+}
+
+/// The set-back of `package` for the reason named `reason`.
+fn set_back(package: u64, reason: &str) -> String {
+    text(render::set_back(
+        &Messages::builtin(),
+        package,
+        &Reason::new(reason),
+    ))
+}
+
+fn merge_ready(head: &RevId, reviews: &[Review], checks: &[CheckState]) -> Option<String> {
+    render::merge_ready(&Messages::builtin(), head, reviews, checks).map(text)
+}
+
+/// The merge refusal at `head` for the reasons `line` names; `_reasons` was their wording.
+fn merge_refused(head: &RevId, line: &RefusalLine, _reasons: &[&str]) -> Option<String> {
+    render::merge_refused(&Messages::builtin(), head, line).map(text)
+}
+
+fn review_again(
+    review: u64,
+    login: &Login,
+    approved: Option<&RevId>,
+    dismissing: Option<&RevId>,
+) -> String {
+    text(render::review_again(
+        &Messages::builtin(),
+        review,
+        login,
+        approved,
+        dismissing,
+    ))
+}
+
+fn commands(kind: PackageKind) -> String {
+    text(mintswarm_rules::render::commands(
+        &Messages::builtin(),
+        kind,
+    ))
+}
 
 const SHA256: &str = "9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8";
 const HEAD40: &str = "0123456789abcdef0123456789abcdef01234567";

@@ -6,10 +6,11 @@
 //!   `mintswarm_domain::corpus::KNOWN_MARKERS` lists the decision-record lines, and a test
 //!   checks them against [`Marker`];
 //! - [`record`]: the approval and rejection record of a plan, design or decomposition, which
-//!   repeats the package's binding list right after its digest line, and [`bound`], which reads
-//!   what a record binds back: its binding list, or the one digest of a record without one;
+//!   repeats the package's binding list right after its digest line, [`judged_record`]: the
+//!   record of an approval under the maintainer's standing judged-80 policy, and [`bound`], which
+//!   reads what a record binds back: its binding list, or the one digest of a record without one;
 //! - the stable lines, which code reads back in place of the wording around them:
-//!   [`DecisionLine`], which [`record`] writes and [`decision_line`] reads, and [`RefusalLine`],
+//!   [`DecisionLine`], which [`record`] and [`judged_record`] write and [`decision_line`] reads, and [`RefusalLine`],
 //!   which [`named_refusal`] and [`merge_refused`] write and [`refusal_line`] reads. Each is one
 //!   JSON object in an HTML comment, with `<`, `>` and `@` escaped, so no value can close the
 //!   comment or mention anyone;
@@ -28,9 +29,19 @@
 //! - [`decide_artifact`]: the maintainer's decision appended to the `Plan approval decision`
 //!   record, every other byte kept.
 //!
+//! Each message's wording lives in its default template under `crates/rules/templates/messages/`,
+//! which a project may replace with an edited one ([`message`](super::message)); the functions
+//! here build each message's data and render it. Code writes every line the readers take (the
+//! markers, the stable lines, the `- Package:` block, the `Head:` line) and every code span, and
+//! the template places them. A reason reaches its template by name, with its values, and the
+//! sentence the template writes is put in a [`span`] by code. Only the reader copies,
+//! [`old_refusal`], [`old_merge_refusal`] and the sentence [`decided_by`] reads in a record
+//! without a stable line, keep wording here.
+//!
 //! User text (a note, a reason, a login, a check name, a hint's token, a head) goes in a
 //! [`span`] or, for the note, in a fence longer than any backtick run it holds, so it carries no
-//! live mention and no marker the readers take. The readers look at the opening lines only, so text further down never counts.
+//! live mention and no marker the readers take. The readers look at the opening lines only, so
+//! text further down never counts.
 //! [`bound`] reads the lines right after the record's `- Package:` line, which come before the
 //! note, so a binding list in a note never counts either.
 //!
@@ -43,15 +54,17 @@ use mintswarm_domain::ids::RevId;
 pub use mintswarm_domain::records::Ruling;
 use mintswarm_domain::records::{Decision, Json, MaintainerDecision};
 use mintswarm_domain::tracker::{CheckState, Login, Review};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::{commands, span};
+use super::message::{Messages, Reason, Rendered, render_data, sentence};
+use super::span;
 use crate::command::{
     BINDINGS_CLOSE, BINDINGS_OPEN, BindingEntry, Command, Hint, PackageKind, binding_entry,
     binding_list,
 };
 use crate::json::{self, Style};
 use crate::markdown::py_strip;
+use crate::template::RenderFault;
 
 /// The start of the shadow record's maintainer decision row, before its value.
 macro_rules! decision_label {
@@ -435,26 +448,45 @@ fn longest_backtick_run(text: &str) -> usize {
     text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
 }
 
-/// The note as a `Note:` paragraph: `Note: none.` when blank, else `Note:`, a blank line and the
-/// note, CRLF made LF, in a backtick fence one longer than its longest backtick run and at least
-/// [`MIN_FENCE`] long.
-fn note_block(note: &str) -> String {
+/// The note in its fence, as a record's data holds it, without a line end: the note, CRLF made
+/// LF, in a backtick fence one longer than its longest backtick run and at least [`MIN_FENCE`]
+/// long; `None` for a blank note.
+fn note_fence(note: &str) -> Option<String> {
     if py_strip(note).is_empty() {
-        return "Note: none.\n".to_owned();
+        return None;
     }
     let note = note.replace("\r\n", "\n");
     let fence = "`".repeat((longest_backtick_run(&note) + 1).max(MIN_FENCE));
     let newline = if note.ends_with('\n') { "" } else { "\n" };
-    format!("Note:\n\n{fence}\n{note}{newline}{fence}\n")
+    Some(format!("{fence}\n{note}{newline}{fence}"))
 }
 
 /// What opens the line that names the package in a decision record.
 const PACKAGE_LINE: &str = "- Package: ";
 
-/// The approval or rejection record: the [`Marker::Decision`] lines, the [`DecisionLine`] of a
-/// person's decision, the ruling with the approver and time in a sentence, the package's URL and digest line, the binding list right after the digest
-/// line as [`binding_list`] renders it, nothing for none, and the note.
-pub fn record(record: &Record<'_>) -> String {
+/// `text` without its one trailing LF, as a block of a message's data.
+fn block(mut text: String) -> String {
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    text
+}
+
+/// The `- Package:` line, the digest line of `kind` binding `sha256`, and the binding list of
+/// `entries` right after it, nothing for none: the block [`bound`] reads.
+fn package_block(kind: PackageKind, url: &str, sha256: &str, entries: &[BindingEntry]) -> String {
+    block(format!(
+        "{PACKAGE_LINE}{url}\n- {}\n{}",
+        kind.digest_line(sha256),
+        binding_list(entries)
+    ))
+}
+
+/// The approval or rejection record, rendered by `record.md`: the [`Marker::Decision`] lines
+/// and the [`DecisionLine`] of a person's decision, the ruling with the approver and time, the
+/// package's URL and digest line with the binding list right after it as [`binding_list`]
+/// renders it, nothing for none, and the note.
+pub fn record(messages: &Messages, record: &Record<'_>) -> Result<Rendered, RenderFault> {
     let marker = Marker::Decision {
         kind: record.kind,
         ruling: record.ruling,
@@ -466,19 +498,75 @@ pub fn record(record: &Record<'_>) -> String {
         at: record.time.to_owned(),
         policy: None,
     };
-    format!(
-        "{}{}\n**{} {}** by {} at {}.\n\n{PACKAGE_LINE}{}\n- {}\n{}\n{}",
-        marker.lines(),
-        line.line(),
-        record.kind.label(),
-        record.ruling.word(),
-        span(&record.approver.0),
-        span(record.time),
-        record.package_url,
-        record.kind.digest_line(record.sha256),
-        binding_list(record.entries),
-        note_block(record.note)
-    )
+    let data = json!({
+        "markers": block(format!("{}{}", marker.lines(), line.line())),
+        "label": record.kind.label(),
+        "ruling": record.ruling.word(),
+        "approver": span(&record.approver.0),
+        "time": span(record.time),
+        "package": package_block(record.kind, record.package_url, record.sha256, record.entries),
+        "note": note_fence(record.note),
+    });
+    messages.render("record", |set| render_data(set, "record", data.clone()))
+}
+
+/// What a record of an approval under the maintainer's standing judged-80 policy is made of.
+#[derive(Clone, Copy, Debug)]
+pub struct JudgedRecord<'a> {
+    /// What was approved: a plan or a decomposition.
+    pub kind: PackageKind,
+    /// The keeper's login, which records the approval.
+    pub keeper: &'a str,
+    /// When, in RFC 3339.
+    pub time: &'a str,
+    /// The URL of what the record names as its package.
+    pub package_url: &'a str,
+    /// The digest it binds, as 64 lowercase hexadecimal characters.
+    pub sha256: &'a str,
+    /// The assessment's band and confidence, as the judged skills show them.
+    pub confidence: &'a str,
+    /// The assessment's URL.
+    pub assessment_url: &'a str,
+    /// The shadow record's URL, for a plan.
+    pub shadow_url: Option<&'a str>,
+    /// Whether the plan's experimental exemption applies.
+    pub exemption: bool,
+}
+
+/// The record of an approval under the maintainer's standing judged-80 policy, rendered by
+/// `judged-record.md`: the [`Marker::Decision`] lines with no answer, the [`DecisionLine`] of the
+/// keeper under [`JUDGED_POLICY`], the sentence, the package's URL and digest line, which binds
+/// only its digest, the experimental exemption when it applies, and the judgement's line.
+pub fn judged_record(
+    messages: &Messages,
+    record: &JudgedRecord<'_>,
+) -> Result<Rendered, RenderFault> {
+    let marker = Marker::Decision {
+        kind: record.kind,
+        ruling: Ruling::Approved,
+        answer: None,
+    };
+    let line = DecisionLine {
+        ruling: Ruling::Approved,
+        by: record.keeper.to_owned(),
+        at: record.time.to_owned(),
+        policy: Some(JUDGED_POLICY.to_owned()),
+    };
+    let data = json!({
+        "markers": block(format!("{}{}", marker.lines(), line.line())),
+        "kind": record.kind.noun(),
+        "label": record.kind.label(),
+        "keeper": span(record.keeper),
+        "time": span(record.time),
+        "package": package_block(record.kind, record.package_url, record.sha256, &[]),
+        "confidence": record.confidence,
+        "assessment_url": record.assessment_url,
+        "shadow_url": record.shadow_url,
+        "exemption": record.exemption,
+    });
+    messages.render("judged-record", |set| {
+        render_data(set, "judged-record", data.clone())
+    })
 }
 
 /// The person who decided the decision record `body` and when; nothing when it is no decision
@@ -584,33 +672,49 @@ pub fn bound(body: &str) -> Option<Bound> {
         .then_some(Bound::Listed(entries))
 }
 
-/// The answer to a command that is not carried out: `Not done: ` and the reason.
-pub fn refusal(answer: u64, reason: &str) -> String {
-    format!(
-        "{}\nNot done: {}\n",
-        Marker::Answer(answer).lines(),
-        span(reason)
-    )
+/// The answer `marker` with the reason's sentence, as `reason.md` writes it, in a [`span`],
+/// rendered by `refusal.md`.
+fn refusal_with(
+    messages: &Messages,
+    marker: String,
+    reason: &Reason,
+) -> Result<Rendered, RenderFault> {
+    messages.render("refusal", |set| {
+        let said = sentence(set, "reason", reason.data())?;
+        render_data(
+            set,
+            "refusal",
+            json!({ "marker": block(marker.clone()), "reason": span(&said) }),
+        )
+    })
 }
 
-/// The [`refusal`] of a reason that code reads back, with the [`RefusalLine`] holding the reason's
-/// `name` right after the marker.
-pub fn named_refusal(answer: u64, name: &str, reason: &str) -> String {
+/// The answer to a command that is not carried out for `reason`, rendered by `refusal.md`.
+pub fn refusal(messages: &Messages, answer: u64, reason: &Reason) -> Result<Rendered, RenderFault> {
+    refusal_with(messages, Marker::Answer(answer).lines(), reason)
+}
+
+/// The [`refusal`] of a reason that code reads back, with the [`RefusalLine`] holding the
+/// reason's name right after the marker.
+pub fn named_refusal(
+    messages: &Messages,
+    answer: u64,
+    reason: &Reason,
+) -> Result<Rendered, RenderFault> {
     let line = RefusalLine {
-        reasons: vec![name.to_owned()],
+        reasons: vec![reason.name().to_owned()],
         missing: Vec::new(),
     };
-    format!(
-        "{}{}\nNot done: {}\n",
-        Marker::Answer(answer).lines(),
-        line.line(),
-        span(reason)
+    refusal_with(
+        messages,
+        format!("{}{}", Marker::Answer(answer).lines(), line.line()),
+        reason,
     )
 }
 
-/// The text of a [`named_refusal`] posted before it carried a [`RefusalLine`]. It is a fixed copy
+/// The text of a named refusal posted before it carried a [`RefusalLine`]. It is a fixed copy
 /// of comments that exist, not of what is posted now: a change of wording belongs in
-/// [`named_refusal`], never here.
+/// `refusal.md`, never here.
 pub fn old_refusal(answer: u64, reason: &str) -> String {
     format!(
         "{}\nNot done: {}\n",
@@ -619,75 +723,99 @@ pub fn old_refusal(answer: u64, reason: &str) -> String {
     )
 }
 
-/// What a help answer says after its marker: the Commands section of `kind`, or, when the issue
-/// awaits no approval, that no command applies now.
-fn commands_or_none(kind: Option<PackageKind>) -> String {
-    match kind {
-        Some(kind) => commands(kind),
-        None => "No approval is awaited on this issue, so no command applies now.\n".to_owned(),
+/// The data `commands-or-none.md` and `commands.md` take: `kind`, the noun of the approval
+/// awaited, null for none, and `commands`, each [`Command`] by its name and word.
+pub(crate) fn commands_data(kind: Option<PackageKind>) -> Value {
+    json!({
+        "kind": kind.map(PackageKind::noun),
+        "commands": Command::ALL
+            .iter()
+            .map(|command| json!({ "name": format!("{command:?}"), "word": command.word() }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// `data`, an object, with `more`'s keys added.
+fn with(mut data: Value, more: Value) -> Value {
+    if let (Value::Object(data), Value::Object(more)) = (&mut data, more) {
+        data.extend(more);
     }
+    data
 }
 
-/// The answer to `help`: the Commands section of the approval the issue awaits, if any.
-pub fn help(answer: u64, kind: Option<PackageKind>) -> String {
-    format!(
-        "{}\n{}",
-        Marker::Answer(answer).lines(),
-        commands_or_none(kind)
-    )
+/// The answer to `help`, rendered by `help.md`: the Commands section of the approval the issue
+/// awaits, if any.
+pub fn help(
+    messages: &Messages,
+    answer: u64,
+    kind: Option<PackageKind>,
+) -> Result<Rendered, RenderFault> {
+    let data = with(
+        commands_data(kind),
+        json!({ "marker": block(Marker::Answer(answer).lines()) }),
+    );
+    messages.render("help", |set| render_data(set, "help", data.clone()))
 }
 
-/// `text` as a sentence: its first letter in upper case, and a full stop unless it ends in one
-/// or a question mark.
-fn sentence(text: &str) -> String {
-    let mut chars = text.chars();
-    let mut out: String = chars
-        .next()
-        .map(|c| c.to_uppercase().chain(chars).collect())
-        .unwrap_or_default();
-    if !out.ends_with(['.', '?']) {
-        out.push('.');
-    }
-    out
-}
-
-/// The answer to a near miss: the hint as a sentence, with a token that is not a command in a
-/// [`span`], then what [`help`] writes for `kind`.
-pub fn hint(answer: u64, hint: &Hint, kind: Option<PackageKind>) -> String {
+/// The answer to a near miss, rendered by `hint.md`: the hint, with a token that is not a
+/// command in a [`span`], then what [`help`] writes for `kind`.
+pub fn hint(
+    messages: &Messages,
+    answer: u64,
+    hint: &Hint,
+    kind: Option<PackageKind>,
+) -> Result<Rendered, RenderFault> {
     let said = match hint {
-        Hint::NotACommand(token) => format!("{} is not a command.", span(token)),
-        Hint::DidYouMean(_) => sentence(&hint.to_string()),
+        Hint::NotACommand(token) => {
+            json!({ "name": "NotACommand", "token": span(token), "command": null })
+        }
+        Hint::DidYouMean(command) => {
+            json!({ "name": "DidYouMean", "token": null, "command": command.word() })
+        }
     };
-    format!(
-        "{}\n{said}\n\n{}",
-        Marker::Answer(answer).lines(),
-        commands_or_none(kind)
-    )
+    let data = with(
+        commands_data(kind),
+        json!({ "marker": block(Marker::Answer(answer).lines()), "hint": said }),
+    );
+    messages.render("hint", |set| render_data(set, "hint", data.clone()))
 }
 
-/// The answer to an approve command on a pull request: a pull request is approved by a review,
-/// given on `review_url`, the pull request's files page.
-pub fn pr_hint(answer: u64, review_url: &str) -> String {
-    format!(
-        "{}\nA pull request is approved by a GitHub review of its head commit; an `{}` comment is \
-         no approval.\n\nGive the [review]({review_url}).\n",
-        Marker::Answer(answer).lines(),
-        Command::Approve.word()
-    )
+/// The answer to an approve command on a pull request, rendered by `pr-hint.md`: a pull request
+/// is approved by a review, given on `review_url`, the pull request's files page.
+pub fn pr_hint(
+    messages: &Messages,
+    answer: u64,
+    review_url: &str,
+) -> Result<Rendered, RenderFault> {
+    let data = json!({
+        "marker": block(Marker::Answer(answer).lines()),
+        "approve": Command::Approve.word(),
+        "review_url": review_url,
+    });
+    messages.render("pr-hint", |set| render_data(set, "pr-hint", data.clone()))
 }
 
 /// The reply when a hand-set approval of the package in comment `package_comment_id` is set
-/// back to [`AWAITING_APPROVAL`](mintswarm_config::AWAITING_APPROVAL), with the reason and how to
-/// approve.
-pub fn set_back(package_comment_id: u64, reason: &str) -> String {
-    format!(
-        "{}\n`msw-state` went back to `{}`: {}.\n\nTo approve, comment `{}` on a line of its \
-         own.\n",
-        Marker::SetBack(package_comment_id).lines(),
-        mintswarm_config::AWAITING_APPROVAL,
-        span(reason),
-        Command::Approve.word()
-    )
+/// back to [`AWAITING_APPROVAL`](mintswarm_config::AWAITING_APPROVAL), rendered by `set-back.md`
+/// with the sentence `reason.md` writes for `reason` and how to approve.
+pub fn set_back(
+    messages: &Messages,
+    package_comment_id: u64,
+    reason: &Reason,
+) -> Result<Rendered, RenderFault> {
+    messages.render("set-back", |set| {
+        let said = sentence(set, "reason", reason.data())?;
+        render_data(
+            set,
+            "set-back",
+            json!({
+                "marker": block(Marker::SetBack(package_comment_id).lines()),
+                "state": mintswarm_config::AWAITING_APPROVAL,
+                "reason": span(&said),
+                "approve": Command::Approve.word(),
+            }),
+        )
+    })
 }
 
 /// Whether `head` is 40 or 64 lowercase hexadecimal characters, the heads [`read`] takes back.
@@ -695,40 +823,37 @@ fn is_head(head: &RevId) -> bool {
     head_of(&head.0).is_some()
 }
 
-/// The merge-ready record at `head`: the head, one line per approving review, then the checks,
-/// one line each, in a `<details>` block summarised as `Checks (N)`, with no block when there are
-/// no checks; nothing when `head` is not 40 or 64 lowercase hexadecimal characters.
-pub fn merge_ready(head: &RevId, reviews: &[Review], checks: &[CheckState]) -> Option<String> {
+/// The merge-ready record at `head`, rendered by `merge-ready.md`: the head, one line per
+/// approving review, then the checks, one line each, in a `<details>` block summarised as
+/// `Checks (N)`, with no block when there are no checks; nothing when `head` is not 40 or 64
+/// lowercase hexadecimal characters.
+pub fn merge_ready(
+    messages: &Messages,
+    head: &RevId,
+    reviews: &[Review],
+    checks: &[CheckState],
+) -> Option<Result<Rendered, RenderFault>> {
     if !is_head(head) {
         return None;
     }
-    let mut out = Marker::MergeReady.lines();
-    out.push_str(&format!("\n{HEAD_LINE}{}\n", span(&head.0)));
-    if !reviews.is_empty() {
-        out.push('\n');
-        for review in reviews {
-            out.push_str(&format!(
-                "- Approved by {} ([review]({}))\n",
-                span(&review.author.0),
-                review.url
-            ));
-        }
-    }
-    if !checks.is_empty() {
-        out.push_str(&format!(
-            "\n<details><summary>Checks ({})</summary>\n\n",
-            checks.len()
-        ));
-        for check in checks {
-            out.push_str(&format!(
-                "- Check {}: {}\n",
-                span(&check.name),
-                span(check.conclusion.as_deref().unwrap_or("pending"))
-            ));
-        }
-        out.push_str("\n</details>\n");
-    }
-    Some(out)
+    let data = json!({
+        "marker": block(Marker::MergeReady.lines()),
+        "head_line": format!("{HEAD_LINE}{}", span(&head.0)),
+        "reviews": reviews
+            .iter()
+            .map(|review| json!({ "author": span(&review.author.0), "url": review.url }))
+            .collect::<Vec<_>>(),
+        "checks": checks
+            .iter()
+            .map(|check| json!({
+                "name": span(&check.name),
+                "conclusion": span(check.conclusion.as_deref().unwrap_or("pending")),
+            }))
+            .collect::<Vec<_>>(),
+    });
+    Some(messages.render("merge-ready", |set| {
+        render_data(set, "merge-ready", data.clone())
+    }))
 }
 
 /// What opens the head line of a merge-ready record, before the head's span.
@@ -755,25 +880,47 @@ pub fn merge_ready_head(body: &str) -> Option<RevId> {
     )
 }
 
-/// The merge refusal at `head`: the `line` that code compares, then one line per reason of
-/// `reasons`, for people; nothing when `head` is not 40 or 64 lowercase hexadecimal characters, so
-/// the marker line carries no text but the head.
-pub fn merge_refused(head: &RevId, line: &RefusalLine, reasons: &[&str]) -> Option<String> {
+/// The merge refusal at `head`, rendered by `merge-refused.md`: the `line` that code compares,
+/// then one line per reason of `line`, the sentence `merge-reason.md` writes for its name in a
+/// [`span`], the missing check names after a missing required CI check; nothing when `head` is not
+/// 40 or 64 lowercase hexadecimal characters, so the marker line carries no text but the head.
+pub fn merge_refused(
+    messages: &Messages,
+    head: &RevId,
+    line: &RefusalLine,
+) -> Option<Result<Rendered, RenderFault>> {
     if !is_head(head) {
         return None;
     }
-    let mut out = Marker::MergeRefused(head.clone()).lines();
-    out.push_str(&line.line());
-    out.push_str(&format!("\nNot merged at head {}:\n\n", span(&head.0)));
-    for reason in reasons {
-        out.push_str(&format!("- {}\n", span(reason)));
-    }
-    Some(out)
+    let marker = block(format!(
+        "{}{}",
+        Marker::MergeRefused(head.clone()).lines(),
+        line.line()
+    ));
+    Some(messages.render("merge-refused", |set| {
+        let reasons = line
+            .reasons
+            .iter()
+            .map(|name| {
+                sentence(
+                    set,
+                    "merge-reason",
+                    json!({ "name": name, "missing": line.missing }),
+                )
+                .map(|said| span(&said))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        render_data(
+            set,
+            "merge-refused",
+            json!({ "marker": marker, "head": span(&head.0), "reasons": reasons }),
+        )
+    }))
 }
 
-/// The text of a [`merge_refused`] posted before it carried a [`RefusalLine`]; nothing for a head
+/// The text of a merge refusal posted before it carried a [`RefusalLine`]; nothing for a head
 /// it refuses. Like [`old_refusal`], it is a fixed copy of comments that exist: a change of
-/// wording belongs in [`merge_refused`], never here.
+/// wording belongs in `merge-refused.md` and `merge-reason.md`, never here.
 pub fn old_merge_refusal(head: &RevId, reasons: &[&str]) -> Option<String> {
     if !is_head(head) {
         return None;
@@ -786,26 +933,25 @@ pub fn old_merge_refusal(head: &RevId, reasons: &[&str]) -> Option<String> {
     Some(out)
 }
 
-/// The comment that says why the review of `login` was requested again: their approval, the review
-/// of id `review`, given at the commit `approved`, was dismissed, by the push of the commit
-/// `dismissing` when a push dismissed it.
+/// The comment that says why the review of `login` was requested again, rendered by
+/// `review-again.md`: their approval, the review of id `review`, given at the commit `approved`,
+/// was dismissed, by the push of the commit `dismissing` when a push dismissed it.
 pub fn review_again(
+    messages: &Messages,
     review: u64,
     login: &Login,
     approved: Option<&RevId>,
     dismissing: Option<&RevId>,
-) -> String {
-    let given = approved.map_or_else(String::new, |commit| {
-        format!(" of commit {}", span(&commit.0))
+) -> Result<Rendered, RenderFault> {
+    let data = json!({
+        "marker": block(Marker::ReviewAgain(review).lines()),
+        "login": span(&login.0),
+        "approved": approved.map(|commit| span(&commit.0)),
+        "dismissing": dismissing.map(|commit| span(&commit.0)),
     });
-    let by = dismissing.map_or_else(String::new, |commit| {
-        format!(" when commit {} was pushed", span(&commit.0))
-    });
-    format!(
-        "{}\nReview requested again from {}: their approval{given} was dismissed{by}.\n",
-        Marker::ReviewAgain(review).lines(),
-        span(&login.0)
-    )
+    messages.render("review-again", |set| {
+        render_data(set, "review-again", data.clone())
+    })
 }
 
 /// Whether the maintainer's ruling agrees with the judged decision: an approval with `auto`, a
@@ -1017,17 +1163,11 @@ mod tests {
     fn the_fence_outruns_every_backtick_run() {
         assert_eq!(longest_backtick_run("a ``b`` ````` c"), 5);
         assert_eq!(longest_backtick_run("none"), 0);
-        assert!(note_block("x").contains("\n```\nx\n```\n"));
-        assert!(note_block("a ````b").contains("\n`````\na ````b\n`````\n"));
-        assert_eq!(note_block(" \r\n\t"), "Note: none.\n");
-    }
-
-    #[test]
-    fn sentences_start_upper_and_end_stopped() {
+        assert_eq!(note_fence("x").as_deref(), Some("```\nx\n```"));
         assert_eq!(
-            sentence("did you mean `approve`?"),
-            "Did you mean `approve`?"
+            note_fence("a ````b").as_deref(),
+            Some("`````\na ````b\n`````")
         );
-        assert_eq!(sentence("`/x` is not a command"), "`/x` is not a command.");
+        assert_eq!(note_fence(" \r\n\t"), None);
     }
 }

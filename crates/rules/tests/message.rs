@@ -7,9 +7,10 @@ use mintswarm_domain::ids::RevId;
 use mintswarm_domain::tracker::{CheckState, Login, Review};
 use mintswarm_rules::command::{BindingEntry, Command, Hint, PackageKind};
 use mintswarm_rules::render::decision::{
-    Record, RefusalLine, Ruling, help, hint, merge_ready, merge_refused, named_refusal, pr_hint,
-    record, refusal, review_again, set_back,
+    JudgedRecord, Record, RefusalLine, Ruling, help, hint, judged_record, merge_ready,
+    merge_refused, named_refusal, pr_hint, record, refusal, review_again, set_back,
 };
+use mintswarm_rules::render::message::{Messages, Reason, Rendered};
 use serde_json::{Value, json};
 
 const SHA256: &str = "9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8";
@@ -291,6 +292,22 @@ fn check(name: &str, conclusion: Option<&str>) -> CheckState {
     }
 }
 
+/// The text of a message rendered with the default templates, which no fault stands in for.
+fn text(rendered: Result<Rendered, impl std::fmt::Debug>) -> String {
+    let rendered = rendered.expect("the default renders");
+    assert_eq!(rendered.fault, None);
+    rendered.text
+}
+
+/// The reason `name` with `values`.
+fn reason(name: &str, values: &Value) -> Reason {
+    let mut reason = Reason::new(name);
+    for (key, value) in values.as_object().expect("an object") {
+        reason = reason.with(key, value.clone());
+    }
+    reason
+}
+
 /// The person record of `kind` ruled `ruling`, answering `answer`, with `note` and `entries`.
 fn render_record(
     kind: PackageKind,
@@ -300,83 +317,83 @@ fn render_record(
     entries: &[BindingEntry],
 ) -> String {
     let approver = login("zmij");
-    record(&Record {
-        kind,
-        ruling,
-        answer,
-        approver: &approver,
-        time: "2026-11-26T10:00:00Z",
-        package_url: PACKAGE_URL,
-        sha256: SHA256,
-        entries,
-        note,
-    })
+    text(record(
+        &Messages::builtin(),
+        &Record {
+            kind,
+            ruling,
+            answer,
+            approver: &approver,
+            time: "2026-11-26T10:00:00Z",
+            package_url: PACKAGE_URL,
+            sha256: SHA256,
+            entries,
+            note,
+        },
+    ))
 }
 
 /// The answer refusing command 71 for the reason `name` with `values`, worded `sentence`.
-fn render_refusal(_name: &str, _values: &Value, sentence: &str) -> String {
-    refusal(71, sentence)
+fn render_refusal(name: &str, values: &Value, _sentence: &str) -> String {
+    text(refusal(&Messages::builtin(), 71, &reason(name, values)))
 }
 
 /// The no-owner refusal of command 71, which carries its stable line.
-fn render_named_refusal(sentence: &str) -> String {
-    named_refusal(71, "NoOwner", sentence)
+fn render_named_refusal(_sentence: &str) -> String {
+    text(named_refusal(
+        &Messages::builtin(),
+        71,
+        &Reason::new("NoOwner"),
+    ))
 }
 
 /// The set-back of package 70 for the reason `name` with `values`, worded `sentence`.
-fn render_set_back(_name: &str, _values: &Value, sentence: &str) -> String {
-    set_back(70, sentence)
+fn render_set_back(name: &str, values: &Value, _sentence: &str) -> String {
+    text(set_back(&Messages::builtin(), 70, &reason(name, values)))
 }
 
 /// The merge refusal at [`HEAD40`] for `names`, with the missing checks `missing`.
 fn render_merge_refused(names: &[&str], missing: &[&str]) -> String {
-    let texts: Vec<String> = names
-        .iter()
-        .map(|name| {
-            let summary = MERGE_REASONS
-                .iter()
-                .find(|(known, _)| known == name)
-                .map(|(_, summary)| *summary)
-                .expect("a known reason");
-            match *name {
-                "NoRequiredCiCheck" if !missing.is_empty() => {
-                    format!("{summary}: {}", missing.join(", "))
-                }
-                "IssueUntrusted" => format!(
-                    "{summary}: a trusted actor must set its trusted label, and a label that is \
-                     already there must be removed and set again"
-                ),
-                _ => summary.to_owned(),
-            }
-        })
-        .collect();
-    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
     let line = RefusalLine {
         reasons: names.iter().map(|name| (*name).to_owned()).collect(),
         missing: missing.iter().map(|name| (*name).to_owned()).collect(),
     };
-    merge_refused(&RevId(HEAD40.to_owned()), &line, &texts).expect("a head")
+    text(merge_refused(&Messages::builtin(), &RevId(HEAD40.to_owned()), &line).expect("a head"))
 }
 
 /// The merge-ready record at [`HEAD40`].
 fn render_merge_ready(reviews: &[Review], checks: &[CheckState]) -> String {
-    merge_ready(&RevId(HEAD40.to_owned()), reviews, checks).expect("a head")
+    text(
+        merge_ready(
+            &Messages::builtin(),
+            &RevId(HEAD40.to_owned()),
+            reviews,
+            checks,
+        )
+        .expect("a head"),
+    )
 }
 
 fn render_help(kind: Option<PackageKind>) -> String {
-    help(72, kind)
+    text(help(&Messages::builtin(), 72, kind))
 }
 
 fn render_hint(said: &Hint, kind: Option<PackageKind>) -> String {
-    hint(72, said, kind)
+    text(hint(&Messages::builtin(), 72, said, kind))
 }
 
 fn render_pr_hint() -> String {
-    pr_hint(73, FILES_URL)
+    text(pr_hint(&Messages::builtin(), 73, FILES_URL))
 }
 
 fn render_review_again(approved: Option<&RevId>, dismissing: Option<&RevId>) -> String {
-    review_again(74, &login("zmij"), approved, dismissing)
+    text(review_again(
+        &Messages::builtin(),
+        74,
+        &login("zmij"),
+        approved,
+        dismissing,
+    ))
 }
 
 /// Every message and its name.
@@ -829,4 +846,53 @@ fn every_message_says_what_it_said_before() {
             .unwrap_or_else(|| panic!("no pin for {name}"));
         assert_eq!(body, pinned, "{name}");
     }
+}
+
+/// The judged-80 plan record of `judged-plan.md`, with the experimental exemption.
+fn judged_plan(exemption: bool) -> JudgedRecord<'static> {
+    JudgedRecord {
+        kind: PackageKind::Plan,
+        keeper: "mintswarm-dev-keeper[bot]",
+        time: "2026-12-08T11:00:00Z",
+        package_url: "https://github.com/o/r/issues/7/artifacts/3",
+        sha256: "21c9ac2594aab6153830248c432fe10ba1118825b4fc57ae409926989e043c58",
+        confidence: "Confident · 92",
+        assessment_url: "https://github.com/o/r/issues/7/artifacts/4",
+        shadow_url: Some("https://github.com/o/r/issues/7#issuecomment-69"),
+        exemption,
+    }
+}
+
+/// The judged-80 decomposition record of `judged-decomposition.md`.
+fn judged_decomposition() -> JudgedRecord<'static> {
+    JudgedRecord {
+        kind: PackageKind::Decomposition,
+        keeper: "mintswarm-dev-keeper[bot]",
+        time: "2026-12-08T11:00:00Z",
+        package_url: "https://github.com/o/r/issues/8#issuecomment-80",
+        sha256: "70277dc08e7f0f5e25192a9294bfa7b8119dc187a7be941de4465a17e2ad1257",
+        confidence: "Confident · 88",
+        assessment_url: "https://github.com/o/r/issues/8/artifacts/10",
+        shadow_url: None,
+        exemption: false,
+    }
+}
+
+#[test]
+fn the_judged_records_are_what_the_judged_scripts_printed() {
+    let plan = include_str!("fixtures/approval-record/judged-plan.md");
+    let decomposition = include_str!("fixtures/approval-record/judged-decomposition.md");
+    let messages = Messages::builtin();
+    assert_eq!(text(judged_record(&messages, &judged_plan(true))), plan);
+    let exemption = "- Experimental exemption: every path of the plan lies in an experimental \
+                     folder, so its confidence, its hard triggers and the other floor rules do \
+                     not count.\n";
+    assert_eq!(
+        text(judged_record(&messages, &judged_plan(false))),
+        plan.replace(exemption, "")
+    );
+    assert_eq!(
+        text(judged_record(&messages, &judged_decomposition())),
+        decomposition
+    );
 }
