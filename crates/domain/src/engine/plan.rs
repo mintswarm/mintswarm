@@ -7,11 +7,13 @@
 
 use serde_json::Value;
 
+use super::bind::Bound;
 use super::revision::{PlannedRevision, RevisionKey, Validity};
 use super::state::{Cause, Closing, EnteredBy, FrameState, Owner, RecordedResult, RunEnding};
 use crate::ids::{FrameId, JobId, ResourceId, RunId};
 use crate::pipeline::CallPath;
-use crate::pipeline::load::CallPlace;
+use crate::pipeline::builtins::Executor;
+use crate::pipeline::load::{CallPlace, Sha256};
 
 /// What one step changes.
 ///
@@ -61,8 +63,9 @@ pub struct Plan {
 pub enum Fate {
     /// It ends and is deleted.
     Ended,
-    /// It stays, blocked by an interaction edge of the same plan: a suspended invocation, or a
-    /// job outside any call that has spent its retries.
+    /// It stays: a suspended invocation, blocked by the interactions still open on it, which
+    /// their opener links and which leave it ready at once when there are none, or a job outside
+    /// any call that has spent its retries, blocked by an interaction edge of the same plan.
     Kept,
 }
 
@@ -129,12 +132,23 @@ pub struct NewJob {
 /// What a planned job does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlannedWork {
-    /// A call of the run.
+    /// A call of the run, or the assessment of a `check_verdict` call, which is part of that
+    /// call and stands at its place.
     Call {
         /// Its frame.
         frame: FrameRef,
         /// Its place there.
         place: CallPlace,
+        /// What it runs with: the call's binding at its place. An assessment's job carries the
+        /// call's, whose inputs are the assessment's.
+        bindings: Bound,
+        /// Who takes it: the runner for an agent or a command, a person for a human call, and
+        /// for a built-in what its signature names.
+        executor: Executor,
+        /// Whether it needs the run's worktree.
+        worktree: bool,
+        /// Whether it is the assessment of a `check_verdict` call.
+        assessment: bool,
     },
     /// An `answer` interaction.
     Answer,
@@ -167,10 +181,12 @@ pub struct PayloadUpdate {
 }
 
 /// A change to a payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PayloadChange {
     /// The job's call is no longer wanted: it runs to its end, which is recorded as late.
     Late,
+    /// The assessment of the job's `check_verdict` call has ended with a verdict, by its sha256.
+    Verdict(Sha256),
 }
 
 /// A kept job the plan re-opens.

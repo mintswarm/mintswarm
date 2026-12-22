@@ -18,7 +18,7 @@ use super::agent::{Agent, CustomKind};
 use super::call::CallSite;
 use super::refs::{PACK_WORD, SEGMENT, check_path};
 use super::reserved::CONTROL_WORDS;
-use super::scalar::{NOT_NAMES, Name};
+use super::scalar::{MAX_NAME_LENGTH, NOT_NAMES, Name};
 use super::trigger::Trigger;
 
 /// The format version of a definitions document, a `pack.yaml` and the permission documents:
@@ -147,8 +147,15 @@ fn pack_word_core() -> String {
 pub struct PackWord(String);
 
 impl PackWord {
-    /// Parses a pack word.
+    /// Parses a pack word, refusing one longer than [`MAX_NAME_LENGTH`] characters.
     pub fn parse(text: &str) -> Result<PackWord, FormError> {
+        if text.len() > MAX_NAME_LENGTH {
+            return Err(FormError::new(
+                "pack word",
+                text,
+                format!("it holds more than {MAX_NAME_LENGTH} characters"),
+            ));
+        }
         if !PACK_WORD.matches(text) {
             return Err(FormError::new(
                 "pack word",
@@ -176,10 +183,22 @@ impl fmt::Display for PackWord {
     }
 }
 
-string_form!(
-    PackWord,
-    "A pipeline pack's owner or name: lower-case letters and digits, then also `.`, `_` and `-`."
-);
+string_form!(PackWord, custom_schema);
+
+impl JsonSchema for PackWord {
+    fn schema_name() -> Cow<'static, str> {
+        "PackWord".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": PackWord::pattern(),
+            "maxLength": MAX_NAME_LENGTH,
+            "description": "A pipeline pack's owner or name: lower-case letters and digits, then also `.`, `_` and `-`, of at most 100 characters.",
+        })
+    }
+}
 
 /// `@<owner>/<pack>`: an imported pipeline pack, as pack references name it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -435,4 +454,20 @@ pub struct PackManifest {
     /// The other files it holds, such as fragments and templates; empty when absent.
     #[serde(default)]
     pub files: Vec<PackPath>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pack_word_holds_at_most_100_characters() {
+        let word = format!("a{}", "b".repeat(MAX_NAME_LENGTH - 1));
+        assert!(PackWord::parse(&word).is_ok());
+        assert!(PackWord::parse(&format!("{word}c")).is_err());
+        let name = format!("@{word}/{word}");
+        assert!(PackName::parse(&name).is_ok(), "{name}");
+        assert!(PackName::parse(&format!("@{word}c/{word}")).is_err());
+        assert!(PackName::parse(&format!("@{word}/{word}c")).is_err());
+    }
 }

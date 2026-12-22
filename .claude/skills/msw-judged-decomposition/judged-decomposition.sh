@@ -86,14 +86,12 @@ else
 fi
 ids="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
 keeper="$(sed -n 2p <<<"$ids")" decided_at="$(date -u +%FT%TZ)"
-{
-    printf '<!-- mintswarm: decomposition approved -->\n<!-- mintswarm: steer -->\n'
-    msw_decided_line approved "$keeper" "$decided_at" judged-80
-    printf "**Decomposition approved** by \`%s\` at \`%s\` under the maintainer's standing judged-80 policy.\n\n" \
-        "$keeper" "$decided_at"
-    printf -- '- Package: %s\n- Decomposition sha256: %s\n\n> Judged: %s, floor clean ([assessment](%s)).\n' \
-        "$package" "$(awk '{ print $2 }' <<<"$DECOMPOSITION_BINDING")" "$CONFIDENCE" "$ASSESSMENT_URL"
-} >"$tmp/record.md"
+jq -n --arg keeper "$keeper" --arg time "$decided_at" --arg package_url "$package" \
+    --arg sha256 "$(awk '{ print $2 }' <<<"$DECOMPOSITION_BINDING")" --arg confidence "$CONFIDENCE" \
+    --arg assessment_url "$ASSESSMENT_URL" \
+    '{kind: "decomposition", $keeper, $time, $package_url, $sha256, $confidence, $assessment_url, exemption: false}' \
+    >"$tmp/record.json" || msw_fail "cannot write the record's data"
+msw_judged_record "$tmp/record.json" >"$tmp/record.md" || msw_fail "the judged-80 record did not render"
 if read -r record record_at < <(sed -n 2p "$posted") && [[ -n "$record_at" ]]; then
     echo "record $record (posted before)"
 else

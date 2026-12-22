@@ -14,15 +14,96 @@ use mintswarm_rules::binding::digest;
 use mintswarm_rules::command::{self, BindingEntry, Command, Hint, PackageKind};
 use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::markdown::scan_fences;
-use mintswarm_rules::render::commands;
 use mintswarm_rules::render::decision::{
-    ArtifactDecision, Bound, Decided, DecisionLine, JUDGED_POLICY, Marker, PENDING_DECISION,
-    Record, RefusalLine, Ruling, agrees, answer_of, bound, decide_artifact, decide_shadow,
-    decided_by, decision_line, help, hint, merge_ready, merge_ready_head, merge_refused,
-    named_refusal, old_merge_refusal, old_refusal, pr_hint, read, record, refusal, refusal_line,
-    review_again, set_back, shadow_line,
+    self as render, ArtifactDecision, Bound, Decided, DecisionLine, JUDGED_POLICY, Marker,
+    PENDING_DECISION, Record, RefusalLine, Ruling, agrees, answer_of, bound, decide_artifact,
+    decide_shadow, decided_by, decision_line, merge_ready_head, old_merge_refusal, old_refusal,
+    read, refusal_line, shadow_line,
 };
+use mintswarm_rules::render::message::{Messages, Reason, Rendered};
+use mintswarm_rules::template::RenderFault;
 use serde_json::Value;
+
+/// The text of a message rendered with the default templates.
+fn text(rendered: Result<Rendered, RenderFault>) -> String {
+    let rendered = rendered.expect("the default renders");
+    assert_eq!(rendered.fault, None);
+    rendered.text
+}
+
+fn record(record: &Record<'_>) -> String {
+    text(render::record(&Messages::builtin(), record))
+}
+
+/// The refusal of `answer` for the reason named `reason`.
+fn refusal(answer: u64, reason: &str) -> String {
+    text(render::refusal(
+        &Messages::builtin(),
+        answer,
+        &Reason::new(reason),
+    ))
+}
+
+/// The named refusal of `answer` for the reason named `name`.
+fn named_refusal(answer: u64, name: &str) -> String {
+    text(render::named_refusal(
+        &Messages::builtin(),
+        answer,
+        &Reason::new(name),
+    ))
+}
+
+fn help(answer: u64, kind: Option<PackageKind>) -> String {
+    text(render::help(&Messages::builtin(), answer, kind))
+}
+
+fn hint(answer: u64, said: &Hint, kind: Option<PackageKind>) -> String {
+    text(render::hint(&Messages::builtin(), answer, said, kind))
+}
+
+fn pr_hint(answer: u64, review_url: &str) -> String {
+    text(render::pr_hint(&Messages::builtin(), answer, review_url))
+}
+
+/// The set-back of `package` for the reason named `reason`.
+fn set_back(package: u64, reason: &str) -> String {
+    text(render::set_back(
+        &Messages::builtin(),
+        package,
+        &Reason::new(reason),
+    ))
+}
+
+fn merge_ready(head: &RevId, reviews: &[Review], checks: &[CheckState]) -> Option<String> {
+    render::merge_ready(&Messages::builtin(), head, reviews, checks).map(text)
+}
+
+/// The merge refusal at `head` for the reasons `line` names.
+fn merge_refused(head: &RevId, line: &RefusalLine) -> Option<String> {
+    render::merge_refused(&Messages::builtin(), head, line).map(text)
+}
+
+fn review_again(
+    review: u64,
+    login: &Login,
+    approved: Option<&RevId>,
+    dismissing: Option<&RevId>,
+) -> String {
+    text(render::review_again(
+        &Messages::builtin(),
+        review,
+        login,
+        approved,
+        dismissing,
+    ))
+}
+
+fn commands(kind: PackageKind) -> String {
+    text(mintswarm_rules::render::commands(
+        &Messages::builtin(),
+        kind,
+    ))
+}
 
 const SHA256: &str = "9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8";
 const HEAD40: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -104,9 +185,9 @@ fn refused_for(reasons: &[&str], missing: &[&str]) -> RefusalLine {
     }
 }
 
-/// The merge refusal at `head` for the one reason `Draft`, worded as `dirty`.
+/// The merge refusal at `head` for the one reason `Draft`.
 fn refused_at(head: &RevId) -> Option<String> {
-    merge_refused(head, &refused_for(&["Draft"], &[]), &["dirty"])
+    merge_refused(head, &refused_for(&["Draft"], &[]))
 }
 
 /// The `- Package:` line of a record.
@@ -257,7 +338,7 @@ fn record_fields_follow_the_markers() {
         "line one\r\nline two",
     );
     assert!(
-        noted.ends_with("\n\nNote:\n\n```\nline one\nline two\n```\n"),
+        noted.ends_with("\n```\nline one\nline two\n```\n"),
         "{noted}"
     );
 }
@@ -469,7 +550,7 @@ fn hostile_values_stay_inside_their_line() {
         decision_line(&with_line(&body, line.line().trim_end())),
         Decided::Read(line)
     );
-    let refused = merge_refused(&RevId(HEAD40.to_owned()), &names, &["dirty"]).expect("a head");
+    let refused = merge_refused(&RevId(HEAD40.to_owned()), &names).expect("a head");
     assert_eq!(refusal_line(&refused), Some(names));
 }
 
@@ -477,7 +558,7 @@ fn hostile_values_stay_inside_their_line() {
 fn refusals_carry_and_give_back_their_stable_line() {
     let head = RevId(HEAD40.to_owned());
     let line = refused_for(&["NoRequiredCiCheck", "Draft"], &["gates", "lint"]);
-    let merge = merge_refused(&head, &line, &["a", "b"]).expect("a head");
+    let merge = merge_refused(&head, &line).expect("a head");
     assert_eq!(
         merge.lines().nth(1),
         Some(
@@ -485,7 +566,7 @@ fn refusals_carry_and_give_back_their_stable_line() {
              \"missing\":[\"gates\",\"lint\"]} -->"
         )
     );
-    let named = named_refusal(5, "NoOwner", "no owner");
+    let named = named_refusal(5, "NoOwner");
     assert_eq!(answer_of(&named), Some(5));
     for (body, line) in [(merge, line), (named, refused_for(&["NoOwner"], &[]))] {
         assert_eq!(refusal_line(&body), Some(line.clone()));
@@ -614,13 +695,12 @@ fn hostile_notes_stay_inert() {
     let hostile = "@zmij `x` <!-- mintswarm: steer -->\n<!-- mintswarm: answer 2 -->";
     let mut reasons: Vec<(String, usize)> = vec![
         (refusal(1, hostile), 1),
-        (named_refusal(3, hostile, hostile), 2),
+        (named_refusal(3, hostile), 2),
         (set_back(2, hostile), 1),
         (
             merge_refused(
                 &RevId(HEAD40.to_owned()),
                 &refused_for(&[hostile], &[hostile]),
-                &[hostile, hostile],
             )
             .expect("a head"),
             2,
@@ -680,11 +760,14 @@ fn help_and_hint_embed_the_commands_section() {
     let mut bodies = vec![help(1, None)];
     bodies.extend(hints.iter().map(|h| hint(1, h, None)));
     for body in bodies {
-        assert!(!body.contains("<summary>Commands</summary>"), "{body}");
-        assert!(body.contains("no command applies now"), "{body}");
+        for kind in PackageKind::ALL {
+            assert!(!body.contains(&commands(kind)), "{body}");
+        }
+        assert!(!body.contains("`approve`"), "{body}");
+        assert_eq!(read(&body), Some(Marker::Answer(1)));
     }
-    assert!(hint(1, &hints[0], None).contains("\nDid you mean `reject`?\n"));
-    assert!(hint(1, &hints[1], None).contains("\n`/approve` is not a command.\n"));
+    assert!(hint(1, &hints[0], None).contains("`reject`"));
+    assert!(hint(1, &hints[1], None).contains("`/approve`"));
 }
 
 #[test]
@@ -708,38 +791,35 @@ fn pr_bodies_carry_no_steer_line() {
 #[test]
 fn merge_records_list_reviews_checks_and_reasons() {
     let head = RevId(HEAD40.to_owned());
-    assert_eq!(
-        merge_ready(
-            &head,
-            &[review("zmij")],
-            &[check("gates-matrix", Some("success")), check("ci", None)]
-        ),
-        Some(format!(
-            "<!-- mintswarm: merge ready -->\n\nHead: `{HEAD40}`\n\n\
-             - Approved by `zmij` ([review](https://github.com/o/r/pull/9#pullrequestreview-1))\n\n\
-             <details><summary>Checks (2)</summary>\n\n\
-             - Check `gates-matrix`: `success`\n- Check `ci`: `pending`\n\n</details>\n"
-        ))
-    );
-    assert_eq!(
-        merge_ready(&head, &[review("zmij")], &[]),
-        Some(format!(
-            "<!-- mintswarm: merge ready -->\n\nHead: `{HEAD40}`\n\n\
-             - Approved by `zmij` ([review](https://github.com/o/r/pull/9#pullrequestreview-1))\n"
-        ))
-    );
+    let review_url = "https://github.com/o/r/pull/9#pullrequestreview-1";
+    let full = merge_ready(
+        &head,
+        &[review("zmij")],
+        &[check("gates-matrix", Some("success")), check("ci", None)],
+    )
+    .expect("a head");
+    let reviews_only = merge_ready(&head, &[review("zmij")], &[]).expect("a head");
     let checks_only = merge_ready(&head, &[], &[check("ci", None)]).expect("a head");
-    assert_eq!(
-        checks_only,
-        format!(
-            "<!-- mintswarm: merge ready -->\n\nHead: `{HEAD40}`\n\n\
-             <details><summary>Checks (1)</summary>\n\n- Check `ci`: `pending`\n\n</details>\n"
-        )
-    );
-    assert_eq!(merge_ready_head(&checks_only), Some(head.clone()));
+    for body in [&full, &reviews_only, &checks_only] {
+        assert_eq!(read(body), Some(Marker::MergeReady), "{body}");
+        assert_eq!(merge_ready_head(body), Some(head.clone()), "{body}");
+    }
+    for value in [
+        "`zmij`",
+        review_url,
+        "`gates-matrix`",
+        "`success`",
+        "`ci`",
+        "`pending`",
+    ] {
+        assert!(full.contains(value), "{value} in {full}");
+    }
+    assert!(reviews_only.contains("`zmij`") && reviews_only.contains(review_url));
+    assert!(!reviews_only.contains("`ci`"), "{reviews_only}");
+    assert!(checks_only.contains("`ci`") && checks_only.contains("`pending`"));
+    assert!(!checks_only.contains("`zmij`"), "{checks_only}");
     let line = refused_for(&["Draft", "UnresolvedThreads"], &[]);
-    let refused =
-        merge_refused(&head, &line, &["dirty", "a review thread is unresolved"]).expect("a head");
+    let refused = merge_refused(&head, &line).expect("a head");
     assert_eq!(read(&refused), Some(Marker::MergeRefused(head)));
     assert_eq!(refusal_line(&refused), Some(line));
 }

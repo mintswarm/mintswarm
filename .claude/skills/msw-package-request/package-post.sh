@@ -69,7 +69,7 @@ if [ "$kind" = design ]; then
     analysis="$(msw_publish "$issue" "$job/inputs/artefacts/analysis.result.json")" ||
         msw_fail "the analysis artefact was not published"
     analysis_url="$(msw_binding_url "$analysis")" || msw_fail "the publish helper printed no binding: $analysis"
-    commands="$(msw_server approvals commands design)" || msw_fail "mintswarm-server approvals commands design failed"
+    commands="$(msw_commands design)" || msw_fail "mintswarm-server approvals commands design failed"
     jq -n --arg design "$design_url" --arg analysis "$analysis_url" --arg commands "$commands" \
         '{urls: {$design, $analysis}, $commands}' >"$tmp/values.json" || msw_fail "cannot write the package's values"
     python3 -I "$(msw_helper package.py)" design "$job" "$(msw_job_base "$job")" "$tmp/values.json" "$file" >"$tmp/data.json" ||

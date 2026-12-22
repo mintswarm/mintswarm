@@ -2,6 +2,7 @@
 
 mod blobs;
 mod leases;
+mod link_outbox;
 mod outbox;
 mod probes;
 mod schema;

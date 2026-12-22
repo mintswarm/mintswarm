@@ -5,6 +5,7 @@
 //! built-in parameter types each parameter reaches.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use super::driver::Namespace;
 use super::resolve::child_path;
@@ -35,11 +36,12 @@ pub(super) enum Position {
 }
 
 /// One `$param.<name>`: the call path of the site that holds it, relative to its holder (empty
-/// in the holder's own fields), where it stands, and the reference.
+/// in the holder's own fields), where it stands, and the reference. The uses of one site share
+/// its path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ParamUse {
     /// The holding site's path below the holder; empty in the holder's own fields.
-    pub path: CallPath,
+    pub path: Rc<CallPath>,
     /// Where it stands.
     pub position: Position,
     /// The reference.
@@ -64,8 +66,8 @@ enum Slot<'s> {
 
 /// Calls `visit` with every slot of `action`: its human `who` and `prompt`, and every call site
 /// of its call list and its chains, each with its path below the action.
-fn walk_action(action: &mut Action, visit: &mut impl FnMut(&CallPath, Slot<'_>)) {
-    let root = CallPath(Vec::new());
+fn walk_action(action: &mut Action, visit: &mut impl FnMut(&Rc<CallPath>, Slot<'_>)) {
+    let root = Rc::new(CallPath(Vec::new()));
     match &mut action.impl_ {
         ActionImpl::Human { who, prompt, .. } => {
             visit(&root, Slot::Who(&mut who.action));
@@ -90,8 +92,8 @@ fn walk_action(action: &mut Action, visit: &mut impl FnMut(&CallPath, Slot<'_>))
 
 /// Calls `visit` with every slot of `pipeline`'s call sites, in its call list and in its
 /// trigger's `limit.exceeded` chain.
-fn walk_pipeline(pipeline: &mut Pipeline, visit: &mut impl FnMut(&CallPath, Slot<'_>)) {
-    let root = CallPath(Vec::new());
+fn walk_pipeline(pipeline: &mut Pipeline, visit: &mut impl FnMut(&Rc<CallPath>, Slot<'_>)) {
+    let root = Rc::new(CallPath(Vec::new()));
     for site in &mut pipeline.calls {
         walk_site(&root, site, visit);
     }
@@ -100,7 +102,11 @@ fn walk_pipeline(pipeline: &mut Pipeline, visit: &mut impl FnMut(&CallPath, Slot
     }
 }
 
-fn walk_chain(prefix: &CallPath, chain: &mut Chain, visit: &mut impl FnMut(&CallPath, Slot<'_>)) {
+fn walk_chain(
+    prefix: &CallPath,
+    chain: &mut Chain,
+    visit: &mut impl FnMut(&Rc<CallPath>, Slot<'_>),
+) {
     for link in &mut chain.0 {
         if let ChainEntry::Call(site) = link {
             walk_site(prefix, site, visit);
@@ -108,8 +114,12 @@ fn walk_chain(prefix: &CallPath, chain: &mut Chain, visit: &mut impl FnMut(&Call
     }
 }
 
-fn walk_site(prefix: &CallPath, site: &mut CallSite, visit: &mut impl FnMut(&CallPath, Slot<'_>)) {
-    let path = child_path(prefix, site);
+fn walk_site(
+    prefix: &CallPath,
+    site: &mut CallSite,
+    visit: &mut impl FnMut(&Rc<CallPath>, Slot<'_>),
+) {
+    let path = Rc::new(child_path(prefix, site));
     let call = &site.call;
     for (param, value) in &mut site.params {
         visit(&path, Slot::Arg { call, param, value });
@@ -129,14 +139,22 @@ fn walk_site(prefix: &CallPath, site: &mut CallSite, visit: &mut impl FnMut(&Cal
     }
 }
 
-/// The `$param.<name>` references of a slot, each with where it stands.
-fn slot_refs(path: &CallPath, slot: Slot<'_>, uses: &mut Vec<ParamUse>) {
+/// The `$param.<name>` references of a slot, each with where it stands, each kept only when
+/// `pay` accepts it.
+fn slot_refs(
+    path: &Rc<CallPath>,
+    slot: Slot<'_>,
+    uses: &mut Vec<ParamUse>,
+    pay: &mut impl FnMut() -> bool,
+) {
     let mut add = |position: Position, reference: &ParamRef| {
-        uses.push(ParamUse {
-            path: path.clone(),
-            position,
-            reference: reference.clone(),
-        });
+        if pay() {
+            uses.push(ParamUse {
+                path: Rc::clone(path),
+                position,
+                reference: reference.clone(),
+            });
+        }
     };
     match slot {
         Slot::Arg {
@@ -163,37 +181,34 @@ fn slot_refs(path: &CallPath, slot: Slot<'_>, uses: &mut Vec<ParamUse>) {
     }
 }
 
-/// Every `$param.<name>` of `action`, in its own fields and its call sites.
-pub(super) fn action_refs(action: &Action) -> Vec<ParamUse> {
+/// Every `$param.<name>` of `action`, in its own fields and its call sites, each kept only when
+/// `pay` accepts it.
+pub(super) fn action_refs(action: &Action, pay: &mut impl FnMut() -> bool) -> Vec<ParamUse> {
     let mut uses = Vec::new();
     walk_action(&mut action.clone(), &mut |path, slot| {
-        slot_refs(path, slot, &mut uses);
+        slot_refs(path, slot, &mut uses, pay);
     });
     uses
 }
 
-/// Every `$param.<name>` of `pipeline`'s call sites.
-pub(super) fn pipeline_refs(pipeline: &Pipeline) -> Vec<ParamUse> {
+/// Every `$param.<name>` of `pipeline`'s call sites, each kept only when `pay` accepts it.
+pub(super) fn pipeline_refs(pipeline: &Pipeline, pay: &mut impl FnMut() -> bool) -> Vec<ParamUse> {
     let mut uses = Vec::new();
     walk_pipeline(&mut pipeline.clone(), &mut |path, slot| {
-        slot_refs(path, slot, &mut uses);
+        slot_refs(path, slot, &mut uses, pay);
     });
     uses
 }
 
 /// The parameters of each namespace action through which a value reaches a text slot: a `who`,
 /// a placeholder or a `with` binding, where it stands directly or where it is given to a
-/// namespace action's parameter that reaches one, followed to a fixed point.
-pub(super) fn text_params(namespace: &Namespace) -> BTreeMap<Name, BTreeSet<Name>> {
-    let uses: BTreeMap<&Name, Vec<ParamUse>> = namespace
-        .actions
-        .iter()
-        .map(|(name, defined)| (name, action_refs(&defined.value)))
-        .collect();
+/// namespace action's parameter that reaches one, followed to a fixed point, over the `uses` of
+/// each action ([`action_refs`]).
+pub(super) fn text_params(uses: &BTreeMap<&Name, Vec<ParamUse>>) -> BTreeMap<Name, BTreeSet<Name>> {
     let mut found: BTreeMap<Name, BTreeSet<Name>> = BTreeMap::new();
     loop {
         let mut added = false;
-        for (name, refs) in &uses {
+        for (name, refs) in uses {
             for one in refs {
                 let reaches = match &one.position {
                     Position::Who | Position::Placeholder | Position::Binding => true,
@@ -224,7 +239,7 @@ pub(super) fn builtin_reach(
     let uses: BTreeMap<&Name, Vec<ParamUse>> = namespace
         .actions
         .iter()
-        .map(|(name, defined)| (name, action_refs(&defined.value)))
+        .map(|(name, defined)| (name, action_refs(&defined.value, &mut || true)))
         .collect();
     let mut found: BTreeMap<Name, BTreeMap<Name, Vec<ParamType>>> = BTreeMap::new();
     loop {
@@ -274,16 +289,16 @@ pub(super) fn builtin_reach(
 /// the value as given, `$setting.<path>` included, `who.action` by the value, a placeholder by
 /// literal text, and a `with` binding by the value read as a string binding. A `$setting` given
 /// for a `$param` in `who`, a placeholder or a binding is an error. Each error is the path below
-/// the action of the site that holds it, and what is wrong.
+/// the action of the site that holds it, shared by the errors of one site, and what is wrong.
 pub(super) fn substitute(
     action: &Action,
     values: &BTreeMap<Name, ParamArg>,
-) -> Result<Action, Vec<(CallPath, String)>> {
+) -> Result<Action, Vec<(Rc<CallPath>, String)>> {
     let mut instance = action.clone();
     let mut errors = Vec::new();
     walk_action(&mut instance, &mut |path, slot| {
         if let Err(message) = substitute_slot(slot, values) {
-            errors.push((path.clone(), message));
+            errors.push((Rc::clone(path), message));
         }
     });
     if errors.is_empty() {

@@ -37,6 +37,14 @@
 //! that resolves to none, and records each pipeline's [`LoadReport`]: the safeguards it leaves
 //! out, its `dangerously-auto` call sites and its states by call path.
 //!
+//! A load is held inside fixed limits, whatever the definitions hold: an entry nests
+//! at most [`MAX_ENTRY_NESTING`] mappings and lists, and a document's path holds at most
+//! [`MAX_DOCUMENT_PATH`] characters (phase 1); the expansion makes at most [`MAX_CALLS`] calls,
+//! nested at most [`MAX_CALL_DEPTH`] deep (phase 3); everything phases 2 to 10 follow or copy
+//! that can multiply pays from one budget of [`MAX_WORK`] units, before it is made; and a phase
+//! keeps errors until their text passes [`MAX_FINDINGS_TEXT`] bytes. Past a limit the load stops
+//! with one `too_many_calls`, `nested_too_deep` or `expansion_too_large` that names the place.
+//!
 //! [`compile`] runs the standard load and builds the [`CompiledProgram`] from the IR. It holds:
 //! one entry per call path, with each occurrence's site, routing, action instance and resolved
 //! `check_verdict` arguments, and its guards and state once per call list it runs in
@@ -64,6 +72,7 @@ mod expand;
 mod graph;
 mod kind_schemas;
 mod kinds;
+mod limits;
 mod origins;
 mod outcomes;
 mod params;
@@ -92,6 +101,9 @@ pub use driver::{
 pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
 pub use kind_schemas::KindSchema;
+pub use limits::{
+    MAX_CALL_DEPTH, MAX_CALLS, MAX_DOCUMENT_PATH, MAX_ENTRY_NESTING, MAX_FINDINGS_TEXT, MAX_WORK,
+};
 pub use place::{CallPlace, Holder, PlaceChain, PlaceError, PlaceStep, PlacedCall, ReadScope};
 pub use program::{
     CompiledProgram, DataMessage, FileOrigin, FrontmatterCheck, KindCheck, ProgramCall,
@@ -444,6 +456,13 @@ pub enum LoadErrorCode {
     ApprovesAll,
     /// An action output of a provided kind, which the plane supplies and no action writes.
     ProvidedOutput,
+    /// Definitions that expand to more than [`MAX_CALLS`] calls in one load.
+    TooManyCalls,
+    /// An entry that nests more than [`MAX_ENTRY_NESTING`] mappings and lists, or calls nested,
+    /// or held open together in phase 7, more than [`MAX_CALL_DEPTH`] deep.
+    NestedTooDeep,
+    /// Definitions whose load spends more than [`MAX_WORK`] units.
+    ExpansionTooLarge,
 }
 
 impl LoadErrorCode {
@@ -521,6 +540,9 @@ impl LoadErrorCode {
             LoadErrorCode::ApprovesOutcome => "approves_outcome",
             LoadErrorCode::ApprovesAll => "approves_all",
             LoadErrorCode::ProvidedOutput => "provided_output",
+            LoadErrorCode::TooManyCalls => "too_many_calls",
+            LoadErrorCode::NestedTooDeep => "nested_too_deep",
+            LoadErrorCode::ExpansionTooLarge => "expansion_too_large",
         }
     }
 }
@@ -595,7 +617,7 @@ impl fmt::Display for EntryRef {
 }
 
 /// One error a phase found: its code, the file, the entry and the call path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct LoadError {
     /// Its stable code.

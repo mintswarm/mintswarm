@@ -1,6 +1,6 @@
 # Authentication
 
-Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, the GitHub write calls in `crates/github` that a person's actions use, the installation permissions of each operation family and the plane's limit on them, the envoy's user-token client there, `UserTokenClient`, and the settings that name the installation's Apps by role and open the SecretStore. Planned: the plane side behind the contracts, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
+Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, the GitHub write calls in `crates/github` that a person's actions use, the installation permissions of each operation family and the plane's limit on them, the per-action endpoint table in `crates/core`, the envoy's user-token client in `crates/github`, `UserTokenClient`, and the settings that name the installation's Apps by role and open the SecretStore. Planned: the plane side behind the contracts, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
 
 ## Packages
 
@@ -138,6 +138,31 @@ GitHub announces changes to an installation's permissions and repositories with 
 | [`installation_repositories`](https://docs.github.com/en/webhooks/webhook-events-and-payloads#installation_repositories) | `added`, `removed` | repositories added to or removed from the installation |
 
 Refreshing the read on these events is planned ([#670](https://github.com/mintswarm/mintswarm/issues/670)).
+
+## Endpoints per action (R11)
+
+`mintswarm_core::action_endpoints::endpoint` maps each `ActionKind` value except unspecified to the `permissions()` function of its operation family, so no permission is listed twice. It also says whether GitHub accepts a user token on the endpoint, and whether the action is offered to a person. GitHub lists the [endpoints available for GitHub App user access tokens](https://docs.github.com/en/rest/authentication/endpoints-available-for-github-app-user-access-tokens). An unverified row is one that no GitHub page cited here covers. It is recorded as accepted: if GitHub refuses the write made as the person, the refusal answers with `github_refused` and the fallback URL (§9).
+
+| Action | Endpoint | Permissions | User token (R11) | Offered to a person |
+| --- | --- | --- | --- | --- |
+| `comment` | `POST /repos/{owner}/{repo}/issues/{number}/comments`, [create an issue comment](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment) | `CommentClient::permissions()` | yes | yes |
+| `edit_comment` | `PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}`, [update an issue comment](https://docs.github.com/en/rest/issues/comments#update-an-issue-comment) | `IssueWrites::permissions()` | yes | yes |
+| `react` | `POST /repos/{owner}/{repo}/issues/comments/{comment_id}/reactions`, [create reaction for an issue comment](https://docs.github.com/en/rest/reactions/reactions#create-reaction-for-an-issue-comment) | `IssueWrites::permissions()` | yes | yes |
+| `update_artefact` | `PATCH /repos/{owner}/{repo}/issues/{number}/artifacts/{artifact}`, no GitHub page cited | `IssueWrites::permissions()` | yes, unverified | yes |
+| `add_label` | `POST /repos/{owner}/{repo}/issues/{number}/labels`, [add labels to an issue](https://docs.github.com/en/rest/issues/labels#add-labels-to-an-issue) | `LabelWrites::permissions()` | yes | yes |
+| `remove_label` | `DELETE /repos/{owner}/{repo}/issues/{number}/labels/{name}`, [remove a label from an issue](https://docs.github.com/en/rest/issues/labels#remove-a-label-from-an-issue) | `LabelWrites::permissions()` | yes | yes |
+| `set_field` | the `issue-field-values` `POST` and `DELETE` of [GitHub writes for a person](#github-writes-for-a-person), no GitHub page cited | `FieldClient::permissions()` | yes, unverified | yes |
+| `review` | `POST /repos/{owner}/{repo}/pulls/{number}/reviews`, [create a review for a pull request](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request) | `ReviewWrites::permissions()` | yes | yes |
+| `approve_design` | `POST /repos/{owner}/{repo}/issues/{number}/comments`, [create an issue comment](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment) | `CommentClient::permissions()` | yes | yes |
+| `approve_plan` | `POST /repos/{owner}/{repo}/issues/{number}/comments`, [create an issue comment](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment) | `CommentClient::permissions()` | yes | yes |
+| `approve_decomposition` | `POST /repos/{owner}/{repo}/issues/{number}/comments`, [create an issue comment](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment) | `CommentClient::permissions()` | yes | yes |
+| `settings_write` | a git push over HTTPS, [acting on behalf of a user](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-with-a-github-app-on-behalf-of-a-user), and `POST /repos/{owner}/{repo}/pulls`, [create a pull request](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request) | `SettingsWrites::permissions()` | yes | yes |
+| `branch_protection` | `PUT /repos/{owner}/{repo}/branches/{branch}/protection`, [update branch protection](https://docs.github.com/en/rest/branches/branch-protection#update-branch-protection) | `RepoAdmin::permissions()` | yes | yes |
+| `rulesets` | `POST /repos/{owner}/{repo}/rulesets`, [create a repository ruleset](https://docs.github.com/en/rest/repos/rules#create-a-repository-ruleset) | `RepoAdmin::permissions()` | yes | yes |
+| `repository_settings` | `PATCH /repos/{owner}/{repo}`, [update a repository](https://docs.github.com/en/rest/repos/repos#update-a-repository) | `RepoAdmin::permissions()` | yes | yes |
+| `issue_types` | `POST /orgs/{org}/issue-types`, [issue types](https://docs.github.com/en/rest/orgs/issue-types) | `OrgAdmin::permissions()` | yes | yes |
+| `issue_fields` | the organisation's issue field endpoints, no GitHub page cited | `OrgAdmin::permissions()` | yes, unverified | yes |
+| `merge` | `PUT /repos/{owner}/{repo}/pulls/{number}/merge`, [merge a pull request](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request) | `MergeClient::permissions()` | yes | no (N2) |
 
 ## App roles and the SecretStore settings
 

@@ -1,6 +1,7 @@
 //! Tests of the migrations: every table of design §12 with its columns, the
-//! `unrecognised_failures` table of migration 2 and the `jobs.components` rename of migration 3
-//! beyond §12, re-running them, and migrating a database at version 2 that holds a job.
+//! `unrecognised_failures` table of migration 2, the `jobs.components` rename of migration 3 and
+//! the `link_outbox` and `link_outbox_position` tables of migration 4 beyond §12, re-running
+//! them, and migrating a database at version 2 that holds a job.
 
 use rusqlite::Connection;
 
@@ -8,7 +9,8 @@ use super::super::schema::{MIGRATIONS, migrate};
 use super::super::{OutboxMode, SCHEMA_VERSION, StoreError};
 use super::{fresh_runner_dir, open};
 
-/// The tables of design §12 and `unrecognised_failures`, beyond it, and their columns, in order.
+/// The tables of design §12 and, beyond it, `unrecognised_failures`, `link_outbox` and
+/// `link_outbox_position`, and their columns, in order.
 const TABLES: &[(&str, &[&str])] = &[
     (
         "artefacts",
@@ -65,6 +67,14 @@ const TABLES: &[(&str, &[&str])] = &[
         ],
     ),
     ("leases", &["resource", "holder", "expires_at"]),
+    (
+        "link_outbox",
+        &["seq", "job_id", "payload", "appended_at", "acked_at"],
+    ),
+    (
+        "link_outbox_position",
+        &["id", "outbox_epoch", "last_seq", "acked_seq"],
+    ),
     (
         "outbox",
         &[

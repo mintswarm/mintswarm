@@ -31,6 +31,7 @@ use mintswarm_github::{
     AssignedEvent, IssueList, IssueQuery, IssueState, Kinds, NOTE_MARKER, Token,
 };
 use mintswarm_rules::render::decision::refusal;
+use mintswarm_rules::render::message::{Messages, Reason};
 
 const BOT: &str = "mintswarm-dev-keeper[bot]";
 const ISSUE: IssueNumber = IssueNumber(7);
@@ -1134,7 +1135,9 @@ async fn a_keyed_body_without_the_note_marker_posts() {
 #[tokio::test]
 async fn an_answer_is_posted_keyed_by_its_answer_line() {
     let fake = fake();
-    let body = refusal(8800, "no package awaits approval");
+    let body = refusal(&Messages::builtin(), 8800, &Reason::new("NoPackage"))
+        .expect("the default renders")
+        .text;
     assert!(
         body.starts_with("<!-- mintswarm: answer 8800 -->\n"),
         "{body}"

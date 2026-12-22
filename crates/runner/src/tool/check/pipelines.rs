@@ -48,8 +48,9 @@
 //!
 //! A program that compiles is read back from its canonical bytes and compared with the compiled
 //! one, its bytes and its sha256 included. When it does not read back equal, stdout has one line
-//! instead, `the compiled program does not read back: ` and why, which names no file or entry: a
-//! set whose chains nest deeper than the JSON reader allows gives it.
+//! instead, `the compiled program does not read back: ` and why, which names no file or entry.
+//! The line guards the program's form: the loader refuses a set whose calls nest deeper than
+//! the program's reader allows, with `nested_too_deep` at its place.
 //!
 //! With `--settings` there follows one line for each refused source, `<path>: not_plain_file: ` and
 //! what it is, or `<path>: wrong_case: ` and its spelling on disk; one for the first stage file
@@ -406,7 +407,12 @@ fn unusable(error: PipelinesReadError) -> Unusable {
 mod tests {
     use std::convert::Infallible;
 
-    use super::held_path;
+    use mintswarm_domain::pipeline::load::{
+        DocumentSet, LoadContext, LoadInput, ResolvedSettings, compile,
+    };
+    use serde_json::json;
+
+    use super::{held_path, read_back};
 
     /// The path `path` in directories that hold the paths `files`, matched by their exact case.
     fn held(path: &str, files: &[&str]) -> String {
@@ -447,5 +453,37 @@ mod tests {
         ] {
             assert_eq!(held(path, files), expected, "{path} in {files:?}");
         }
+    }
+
+    #[test]
+    fn a_program_that_does_not_read_back_gives_its_line() {
+        let document = json!({
+            "version": 1,
+            "agents": { "w": {} },
+            "actions": { "a": { "impl": { "kind": "agent", "agent": "w" } } },
+            "pipelines": { "p": {
+                "trigger": { "issue": { "type": "Task" } },
+                "state": "implementing",
+                "calls": [{ "call": "a" }],
+            } },
+        });
+        let input = LoadInput {
+            project: DocumentSet {
+                documents: vec![("pipelines/main.yaml".to_owned(), document)],
+                listing: [("pipelines/main.yaml".to_owned(), "0".repeat(64))].into(),
+                contents: Default::default(),
+            },
+            packs: Vec::new(),
+        };
+        let nested = (0..130).fold(json!([]), |below, _| json!([below]));
+        let mut resolved = ResolvedSettings::default();
+        resolved.agent = Some(nested);
+        let context = LoadContext::default().with_resolved_settings(resolved);
+        let program = compile(input, &context).unwrap_or_else(|errors| panic!("{errors:#?}"));
+        let line = read_back(&program).expect_err("the program does not read back");
+        let why = line
+            .strip_prefix("the compiled program does not read back: ")
+            .unwrap_or_else(|| panic!("{line}"));
+        assert!(!why.trim().is_empty(), "{line}");
     }
 }

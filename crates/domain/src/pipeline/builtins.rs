@@ -3,7 +3,8 @@
 //!
 //! [`BUILTIN_SIGNATURES`] gives each built-in of the closed catalogue its inputs, outputs,
 //! load-time parameters, outcomes, fixed lifecycle state and effect lifetime, as the loader's type
-//! check, well-formedness and lifecycle phases read them. [`PROVIDER_TABLE`] gives each provider
+//! check, well-formedness and lifecycle phases read them, and the executor of its job with whether
+//! that job needs the run's worktree, as the engine plans it. [`PROVIDER_TABLE`] gives each provider
 //! the kind it supplies and whether it bears a credential. Both are static data in
 //! [`BUILTIN_ACTIONS`](super::reserved::BUILTIN_ACTIONS) and
 //! [`PROVIDERS`](super::reserved::PROVIDERS) order.
@@ -123,6 +124,19 @@ pub enum Lifetime {
     IrreversibleOnSuccess,
 }
 
+/// Who takes the job of a call: the executor that `docs/architecture/job-queue.md` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Executor {
+    /// Any plane instance.
+    Plane,
+    /// A runner the plane assigns it to.
+    Runner,
+    /// A person, through the UI, an MCP session or a tracker command.
+    Interactive,
+    /// An observed fact.
+    External,
+}
+
 /// A built-in action's typed signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinSignature {
@@ -140,6 +154,10 @@ pub struct BuiltinSignature {
     pub fixed_state: Option<LifecycleState>,
     /// Its effect's lifetime.
     pub lifetime: Lifetime,
+    /// The executor of its job. No built-in is interactive.
+    pub executor: Executor,
+    /// Whether its job needs the run's worktree.
+    pub worktree: bool,
 }
 
 /// The kind a provider supplies.
@@ -174,6 +192,8 @@ const fn sig(name: &'static str) -> BuiltinSignature {
         outcomes: DONE,
         fixed_state: None,
         lifetime: Lifetime::NoEffect,
+        executor: Executor::Plane,
+        worktree: false,
     }
 }
 
@@ -213,6 +233,33 @@ impl BuiltinSignature {
 
     const fn with_lifetime(self, lifetime: Lifetime) -> Self {
         BuiltinSignature { lifetime, ..self }
+    }
+
+    /// Its job runs on the runner, in the run's worktree.
+    const fn on_runner_worktree(self) -> Self {
+        BuiltinSignature {
+            executor: Executor::Runner,
+            worktree: true,
+            ..self
+        }
+    }
+
+    /// Its job runs on the runner, outside any job's worktree.
+    const fn on_runner(self) -> Self {
+        BuiltinSignature {
+            executor: Executor::Runner,
+            worktree: false,
+            ..self
+        }
+    }
+
+    /// Its job is an observed fact.
+    const fn observed(self) -> Self {
+        BuiltinSignature {
+            executor: Executor::External,
+            worktree: false,
+            ..self
+        }
     }
 }
 
@@ -284,7 +331,9 @@ pub const BUILTIN_SIGNATURES: [BuiltinSignature; 30] = [
     sig("assign")
         .with_params(&[REASON])
         .with_lifetime(Resource(Interaction)),
-    sig("await_children").with_state(LifecycleState::Implementing),
+    sig("await_children")
+        .with_state(LifecycleState::Implementing)
+        .observed(),
     sig("build_package")
         .with_inputs(&[
             input("subject", ANY),
@@ -322,7 +371,7 @@ pub const BUILTIN_SIGNATURES: [BuiltinSignature; 30] = [
         .with_outcomes(&["above_threshold", "below_threshold", "unsafe"])
         .with_lifetime(Revision),
     sig("close_issue").with_lifetime(Persistent),
-    sig("commit"),
+    sig("commit").on_runner_worktree(),
     sig("decomposition_floor")
         .with_inputs(&[DECOMPOSITION])
         .with_outputs(&[RECORD])
@@ -336,7 +385,8 @@ pub const BUILTIN_SIGNATURES: [BuiltinSignature; 30] = [
         .with_outputs(&[output("tickets", K::TicketRefs)])
         .with_outcomes(&["done", "partial"])
         .with_lifetime(Resource(EnclosingFrame)),
-    sig("index_corpus"),
+    // It syncs the runner's own corpus, which is no job's checkout.
+    sig("index_corpus").on_runner(),
     sig("land_glossary")
         .with_inputs(&[input("pr", &[kind(K::PrRef)])])
         .with_lifetime(Persistent),
@@ -355,7 +405,8 @@ pub const BUILTIN_SIGNATURES: [BuiltinSignature; 30] = [
         .with_lifetime(IrreversibleOnSuccess),
     sig("merge_work_branch")
         .with_outputs(&[output("conflicts", K::Refusal)])
-        .with_outcomes(&["clean", "conflicts"]),
+        .with_outcomes(&["clean", "conflicts"])
+        .on_runner_worktree(),
     sig("open_draft_pr")
         .with_inputs(&[input("body", ANY)])
         .with_outputs(&[PR])
@@ -378,7 +429,7 @@ pub const BUILTIN_SIGNATURES: [BuiltinSignature; 30] = [
     sig("publish")
         .with_inputs(&[input("artefact", ANY)])
         .with_lifetime(Revision),
-    sig("push"),
+    sig("push").on_runner_worktree(),
     sig("record_decisions")
         .with_inputs(&[
             input("record", &[kind(K::ApprovalRecord)]),

@@ -39,6 +39,13 @@
 //!
 //! Phase 8 searches the same graph from the same entries for reachability ([`reached`]).
 //!
+//! **Limits.** One occurrence is wired once per copy, and an `after` hook gives each outcome it
+//! runs for a copy of its own, so a call below nested `after` hooks is wired once per outcome of
+//! every call above it. Each wired call therefore pays one step from the load's budget, and one
+//! for each of its outcomes, timeout steps and `rounds` entries, once it is known not to be
+//! wired yet. Past the budget the graph stops, and phase 8 or 10 gives one
+//! `expansion_too_large` at that call, in place of its other errors.
+//!
 //! **Safeguards.** A rule fires when a search from the entries reaches the run of a target
 //! without passing the completion of a guard: a guard counts only when its run completes with an
 //! outcome, so a guard that fails, cannot proceed or times out does not, and neither does a
@@ -53,6 +60,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use super::driver::Ir;
+use super::limits::{Budget, Refusal, STEP, Work, refusal_errors};
 use super::resolve::site_name;
 use super::routing::RouteSource;
 use super::walk::{self, Called, LimitLevel, Occurrence, Reach, Slot};
@@ -139,22 +147,30 @@ pub struct LoadReport {
 /// Phase 10: fills `ir.reports` when every occurrence resolves to a state, and returns a
 /// `no_state` error per call path that does not.
 pub(super) fn report(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
+    let mut budget = std::mem::take(&mut ir.budget);
     let (reports, errors) = {
         let ir = &*ir;
         let found = walk::occurrences(ir);
         let resolved: Vec<Resolution> = found.iter().map(resolve).collect();
-        let errors = refusals(&found, &resolved);
-        let reports = if errors.is_empty() {
-            ir.namespace
-                .pipelines
-                .keys()
-                .map(|name| (name.clone(), pipeline_report(ir, name, &found, &resolved)))
-                .collect()
-        } else {
-            BTreeMap::new()
-        };
+        let mut errors = refusals(&found, &resolved);
+        let mut reports = BTreeMap::new();
+        if errors.is_empty() {
+            for name in ir.namespace.pipelines.keys() {
+                match pipeline_report(ir, name, &found, &resolved, &mut budget) {
+                    Ok(report) => {
+                        reports.insert(name.clone(), report);
+                    }
+                    Err(refusal) => {
+                        reports.clear();
+                        errors = refusal_errors(refusal);
+                        break;
+                    }
+                }
+            }
+        }
         (reports, errors)
     };
+    ir.budget = budget;
     if errors.is_empty() {
         ir.reports = reports;
     }
@@ -229,13 +245,15 @@ fn refusals(found: &[Occurrence<'_>], resolved: &[Resolution]) -> Vec<LoadError>
         .collect()
 }
 
-/// The report of pipeline `name`.
+/// The report of pipeline `name`; `Err` once its flow graph passes the budget, with the
+/// refusal the first time it is given.
 fn pipeline_report(
     ir: &Ir,
     name: &Name,
     found: &[Occurrence<'_>],
     resolved: &[Resolution],
-) -> LoadReport {
+    budget: &mut Budget,
+) -> Result<LoadReport, Refusal> {
     let mine: Vec<usize> = (0..found.len())
         .filter(|&o| found[o].pipeline == name)
         .collect();
@@ -280,7 +298,7 @@ fn pipeline_report(
     }
     dangerously_auto.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let flow = Flow::build(ir, name, found, &mine);
+    let flow = Flow::build(ir, name, found, &mine, budget)?;
     let builtin = |o: usize, names: &[&str]| matches!(found[o].called, Called::Builtin(signature) if names.contains(&signature.name));
     let human_approval = |o: usize| {
         matches!(
@@ -319,26 +337,30 @@ fn pipeline_report(
         })
         .collect();
 
-    LoadReport {
+    Ok(LoadReport {
         left_out,
         dangerously_auto,
         states,
-    }
+    })
 }
 
 /// The occurrences of `found`, by index, whose run a search from their pipeline's entries
-/// reaches in its flow graph.
-pub(super) fn reached(ir: &Ir, found: &[Occurrence<'_>]) -> BTreeSet<usize> {
-    ir.namespace
-        .pipelines
-        .keys()
-        .flat_map(|name| {
-            let mine: Vec<usize> = (0..found.len())
-                .filter(|&o| found[o].pipeline == name)
-                .collect();
-            Flow::build(ir, name, found, &mine).search(&|_| false, &|_| true)
-        })
-        .collect()
+/// reaches in its flow graph; `Err` once a graph passes the budget, with the refusal the first
+/// time it is given.
+pub(super) fn reached(
+    ir: &Ir,
+    found: &[Occurrence<'_>],
+    budget: &mut Budget,
+) -> Result<BTreeSet<usize>, Refusal> {
+    let mut reached = BTreeSet::new();
+    for name in ir.namespace.pipelines.keys() {
+        let mine: Vec<usize> = (0..found.len())
+            .filter(|&o| found[o].pipeline == name)
+            .collect();
+        let flow = Flow::build(ir, name, found, &mine, budget)?;
+        reached.extend(flow.search(&|_| false, &|_| true));
+    }
+    Ok(reached)
 }
 
 /// A node of the flow graph.
@@ -435,11 +457,47 @@ struct Flow<'r, 'a> {
     chains: HashMap<(Layer, Option<usize>, Slot), Node>,
     copies: BTreeMap<(Layer, usize, Outcome), Layer>,
     entries: Vec<Node>,
+    /// What the load has spent, while the graph is built.
+    budget: Budget,
+    /// The occurrence whose wiring the budget refused.
+    refused: Option<usize>,
 }
 
 impl<'r, 'a> Flow<'r, 'a> {
-    /// The flow graph of pipeline `name`, whose occurrences are `mine`.
-    fn build(ir: &'r Ir, name: &Name, found: &'r [Occurrence<'a>], mine: &[usize]) -> Flow<'r, 'a> {
+    /// The flow graph of pipeline `name`, whose occurrences are `mine`, paid for from `budget`;
+    /// `Err` once it passes the budget, with the refusal the first time it is given.
+    fn build(
+        ir: &'r Ir,
+        name: &Name,
+        found: &'r [Occurrence<'a>],
+        mine: &[usize],
+        budget: &mut Budget,
+    ) -> Result<Flow<'r, 'a>, Refusal> {
+        let mut flow = Flow::wired(ir, name, found, mine, std::mem::take(budget));
+        *budget = std::mem::take(&mut flow.budget);
+        match flow.refused {
+            None => Ok(flow),
+            Some(o) => {
+                let occurrence = &found[o];
+                Err(budget.refused(
+                    Work::BuildingTheFlow,
+                    occurrence.file,
+                    Some(&occurrence.entry),
+                    &occurrence.path,
+                ))
+            }
+        }
+    }
+
+    /// The flow graph of pipeline `name`, whose occurrences are `mine`, wired until `budget`
+    /// refuses a call.
+    fn wired(
+        ir: &'r Ir,
+        name: &Name,
+        found: &'r [Occurrence<'a>],
+        mine: &[usize],
+        budget: Budget,
+    ) -> Flow<'r, 'a> {
         let index = mine
             .iter()
             .map(|&o| ((found[o].holder, found[o].slot.clone(), found[o].link), o))
@@ -456,6 +514,8 @@ impl<'r, 'a> Flow<'r, 'a> {
             chains: HashMap::new(),
             copies: BTreeMap::new(),
             entries: Vec::new(),
+            budget,
+            refused: None,
         };
         let Some(defined) = ir.namespace.pipelines.get(name) else {
             return flow;
@@ -603,12 +663,22 @@ impl<'r, 'a> Flow<'r, 'a> {
     /// Wires the occurrence `o` in `copy`, which falls through to `next`, in `cx`, its uncaught
     /// statuses going `up`.
     fn wire(&mut self, copy: Layer, o: usize, next: Node, cx: Cx, up: Up) {
-        if !self.wired.insert((copy, o)) {
+        if self.refused.is_some() || !self.wired.insert((copy, o)) {
             return;
         }
         let found = self.found;
         let occurrence = &found[o];
         let site = occurrence.site;
+        let outcomes = self
+            .ir
+            .routing
+            .get(&occurrence.path, site, occurrence.reach, occurrence.limit)
+            .map_or(0, |call| call.routing.outcomes.len());
+        let steps = 1 + outcomes + site.timeouts.len() + site.rounds.len();
+        if !self.budget.spend(STEP.saturating_mul(steps as u64)) {
+            self.refused = Some(o);
+            return;
+        }
         let action = occurrence.called.action();
         let enter = self.node(copy, Key::Enter(o));
         let ready = self.node(copy, Key::Ready(o));

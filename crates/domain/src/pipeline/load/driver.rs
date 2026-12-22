@@ -6,6 +6,7 @@ use std::fmt;
 use super::assignment::AssignmentTable;
 use super::expand::{self, CallTable};
 use super::kind_schemas::KindSchema;
+use super::limits::{Budget, Findings};
 use super::program::ProgramFile;
 use super::report::LoadReport;
 use super::routing::RoutingTable;
@@ -129,7 +130,9 @@ impl Driver {
     }
 
     /// Runs the phases in number order, the report phase last, running every check of a phase,
-    /// and stops after the first phase whose checks returned errors, with all of them.
+    /// and stops after the first phase whose checks returned errors, with all of them, up to the
+    /// text one phase keeps ([`super::MAX_FINDINGS_TEXT`]). A phase whose checks returned none
+    /// while the load's budget is spent stops it too, with one `expansion_too_large`.
     pub fn run(&self, input: LoadInput, context: &LoadContext) -> Result<Ir, LoadFailure> {
         let mut ir = Ir::new(input);
         let ordered = self
@@ -138,10 +141,17 @@ impl Driver {
             .filter(|(phase, _)| **phase != Phase::REPORT)
             .chain(self.phases.get_key_value(&Phase::REPORT));
         for (phase, checks) in ordered {
-            let errors: Vec<LoadError> = checks
-                .iter()
-                .flat_map(|check| check(&mut ir, context))
-                .collect();
+            ir.findings = Findings::default();
+            let mut kept = Findings::default();
+            let mut errors: Vec<LoadError> = Vec::new();
+            for check in checks {
+                for error in check(&mut ir, context) {
+                    kept.push(&mut errors, error);
+                }
+            }
+            if errors.is_empty() {
+                errors.extend(ir.budget.unreported(phase.0));
+            }
             if !errors.is_empty() {
                 return Err(LoadFailure {
                     phase: *phase,
@@ -205,6 +215,10 @@ pub struct Ir {
     /// Each namespace kind whose `frontmatter.schema` compiled, by kind name, with the schema
     /// file and its parsed value; filled by phase 2.
     pub schemas: BTreeMap<Name, KindSchema>,
+    /// What the load has spent of its budget, phases 2 to 10 together.
+    pub(crate) budget: Budget,
+    /// The text of the errors the running phase has kept.
+    pub(crate) findings: Findings,
 }
 
 impl Ir {
@@ -224,6 +238,8 @@ impl Ir {
             reports: BTreeMap::new(),
             files: BTreeMap::new(),
             schemas: BTreeMap::new(),
+            budget: Budget::default(),
+            findings: Findings::default(),
         }
     }
 }
@@ -325,4 +341,68 @@ pub struct ResolvedCall {
     pub call: Name,
     /// What that resolved to.
     pub target: Target,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{LoadErrorCode, MAX_WORK};
+    use super::*;
+
+    #[test]
+    fn a_phase_that_spends_the_budget_without_reporting_it_fails_the_load() {
+        let ran_after = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut driver = Driver::new();
+        driver.add_check(
+            Phase::TYPECHECK,
+            Box::new(|ir: &mut Ir, _: &LoadContext| {
+                assert!(!ir.budget.spend(MAX_WORK + 1));
+                Vec::new()
+            }),
+        );
+        let flag = ran_after.clone();
+        driver.add_check(
+            Phase::ROUTING,
+            Box::new(move |_: &mut Ir, _: &LoadContext| {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Vec::new()
+            }),
+        );
+        let failure = driver
+            .run(LoadInput::default(), &LoadContext::default())
+            .expect_err("a spent budget fails the load");
+        assert_eq!(failure.phase, Phase::TYPECHECK);
+        assert_eq!(failure.errors.len(), 1);
+        assert_eq!(failure.errors[0].code, LoadErrorCode::ExpansionTooLarge);
+        assert!(!ran_after.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_reported_refusal_is_not_given_twice() {
+        let mut driver = Driver::new();
+        driver.add_check(
+            Phase::TYPECHECK,
+            Box::new(|ir: &mut Ir, _: &LoadContext| {
+                assert!(!ir.budget.spend(MAX_WORK + 1));
+                let file = SourceFile::project("pipelines/a.yaml");
+                let path = CallPath(Vec::new());
+                ir.budget
+                    .refusal(
+                        super::super::limits::Work::CheckingTypes,
+                        &file,
+                        None,
+                        &path,
+                    )
+                    .into_iter()
+                    .collect()
+            }),
+        );
+        let failure = driver
+            .run(LoadInput::default(), &LoadContext::default())
+            .expect_err("the refusal fails the load");
+        assert_eq!(failure.errors.len(), 1);
+        assert_eq!(
+            failure.errors[0].file,
+            SourceFile::project("pipelines/a.yaml")
+        );
+    }
 }

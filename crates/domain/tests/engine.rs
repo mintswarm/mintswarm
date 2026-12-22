@@ -566,6 +566,7 @@ fn whole_state() -> RunState {
                     frame: frame_id("f-root"),
                     place: place("push", 2),
                     late: true,
+                    assessment: false,
                 },
                 blocks: vec![JobId("j-release".into())],
             },
@@ -668,6 +669,25 @@ fn a_suspended_result_that_is_not_late_is_refused() {
     assert!(serde_json::from_value::<RunState>(refused).is_err());
     let refused = edited(value, "/previous/results/0/late");
     assert!(serde_json::from_value::<RunState>(refused).is_err());
+}
+
+#[test]
+fn a_call_job_without_its_late_or_assessment_mark_is_refused() {
+    let value = serde_json::to_value(whole_state()).unwrap();
+    let call = &value["jobs"][0]["work"]["call"];
+    assert_eq!(call["late"], json!(true));
+    assert_eq!(call["assessment"], json!(false));
+    for key in ["late", "assessment"] {
+        let mut refused = value.clone();
+        refused["jobs"][0]["work"]["call"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        assert!(
+            serde_json::from_value::<RunState>(refused).is_err(),
+            "{key}"
+        );
+    }
 }
 
 #[test]

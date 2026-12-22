@@ -70,7 +70,8 @@
 //! [`artefact_name`] prints the name an artefact of a kind, issue and round carries, from the one
 //! renderer [`artefact`] names by. [`approval_record`] prints the keeper's approval or rejection
 //! record from a package and the approval's facts, through the plane's own record renderer, after
-//! checking each listed artefact's canonical sha256 on the issue for an approval.
+//! checking each listed artefact's canonical sha256 on the issue for an approval, or a judged-80
+//! record from its data, each with the edited message templates of a definitions directory.
 //! [`tracker`] holds the helpers [`artefact`], [`pr`], [`field`], [`intake_trust`] and [`glossary`] share: the token
 //! read, the repository split, the runtime and the reads client.
 //!

@@ -27,7 +27,7 @@
 //! probe engine, which the daemon and `mintswarm-runner probe` run and whose results `Hello`
 //! carries, is [`probe`].
 
-/// What stays on the runner whoever owns the job loop.
+/// The runner's execution side: git, its local store, the gate slots and the stage tools.
 pub mod exec {
     pub mod gate_slots;
     pub mod git;

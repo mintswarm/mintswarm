@@ -5,11 +5,18 @@
 //! Last, every served kind schema is compiled ([`kind_schemas`]) into [`Ir::schemas`]. A file
 //! reference absent from its listing is `missing_file` on the referencing document, with the
 //! missing file as a related place.
+//!
+//! Each definition copied into the namespace and each resolved call record, one for a call and
+//! one for each action-valued parameter it gives, pays from the load's budget before it is kept,
+//! as each kind's schema file and its patterns do before they are checked ([`kind_schemas`]);
+//! past the budget the phase gives one `expansion_too_large`, naming the definition, the call as
+//! written or the kind.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::driver::{Defined, Ir, Namespace, ParsedDocument, ResolvedCall, Target};
 use super::kind_schemas;
+use super::limits::{Budget, Findings, Refusal, STEP, Work, refusal_errors, size};
 use super::program::{FileOrigin, ProgramFile};
 use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, Origin, SourceFile};
 use crate::pipeline::action::{Action, ActionImpl, ParamDecl};
@@ -24,6 +31,39 @@ use crate::pipeline::scalar::Name;
 /// project's documents and those of the packs its imports match are checked: a given pack that
 /// no import matches is ignored.
 pub(super) fn resolve(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
+    let mut budget = std::mem::take(&mut ir.budget);
+    let mut findings = std::mem::take(&mut ir.findings);
+    let resolved = resolve_within(ir, &mut budget, &mut findings);
+    ir.budget = budget;
+    ir.findings = findings;
+    match resolved {
+        Ok((namespace, calls, files, schemas, errors)) => {
+            ir.namespace = namespace;
+            ir.calls = calls;
+            ir.files = files;
+            ir.schemas = schemas;
+            errors
+        }
+        Err(refused) => refusal_errors(refused),
+    }
+}
+
+/// What phase 2 fills: the namespace, the resolved calls, the referenced files and the compiled
+/// kind schemas, with every error found.
+type Resolved = (
+    Namespace,
+    Vec<ResolvedCall>,
+    BTreeMap<String, ProgramFile>,
+    BTreeMap<Name, kind_schemas::KindSchema>,
+    Vec<LoadError>,
+);
+
+/// Phase 2 within the budget: `Err` with the one `expansion_too_large` once it is spent.
+fn resolve_within(
+    ir: &Ir,
+    budget: &mut Budget,
+    findings: &mut Findings,
+) -> Result<Resolved, Refusal> {
     let mut errors = Vec::new();
     let imported = match_imports(ir, &mut errors);
     check_manifests(ir, &imported, &mut errors);
@@ -36,21 +76,18 @@ pub(super) fn resolve(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
         refuse_reserved(document, &mut errors);
         refuse_pack_imports(document, &mut errors);
     }
-    let mut namespace = merge(&scope, &mut errors);
+    let mut namespace = merge(&scope, budget, findings, &mut errors)?;
     let files = qualify_and_list(ir, &mut namespace, &imported);
     let mut calls = Vec::new();
     for document in &scope {
         resolve_agents(document, &namespace, &mut errors);
         resolve_files(ir, document, &imported, &mut errors);
-        resolve_calls(document, &namespace, &mut calls, &mut errors);
+        resolve_calls(document, &namespace, budget, &mut calls, &mut errors)?;
     }
-    let (schemas, schema_errors) = kind_schemas::check(ir, &namespace, &files, &imported);
+    let (schemas, schema_errors) =
+        kind_schemas::check(ir, &namespace, &files, &imported, budget, findings)?;
     errors.extend(schema_errors);
-    ir.namespace = namespace;
-    ir.calls = calls;
-    ir.files = files;
-    ir.schemas = schemas;
-    errors
+    Ok((namespace, calls, files, schemas, errors))
 }
 
 /// The file positions of an agent: its fragments.
@@ -365,13 +402,17 @@ fn check_manifests(ir: &Ir, imported: &BTreeSet<usize>, errors: &mut Vec<LoadErr
 type Definitions<'a, T> = BTreeMap<&'a Name, Vec<(&'a SourceFile, &'a T)>>;
 
 /// Merges one category: two definitions in the project, or two across the imported packs, are a
-/// `duplicate_name` per definition; a project entry replaces a pack entry whole.
+/// `duplicate_name` per definition, each with the others as related places while the phase's
+/// findings have room; a project entry replaces a pack entry whole. Each definition pays a step
+/// and the length of its file's path before it is copied.
 fn merge_category<'a, T: Clone + 'a>(
     scope: &[&'a ParsedDocument],
     category: EntryCategory,
     entries: impl Fn(&'a ParsedDocument) -> &'a BTreeMap<Name, T>,
+    budget: &mut Budget,
+    findings: &mut Findings,
     errors: &mut Vec<LoadError>,
-) -> BTreeMap<Name, Defined<T>> {
+) -> Result<BTreeMap<Name, Defined<T>>, Refusal> {
     let mut project: Definitions<'a, T> = BTreeMap::new();
     let mut packs: Definitions<'a, T> = BTreeMap::new();
     for document in scope {
@@ -390,13 +431,22 @@ fn merge_category<'a, T: Clone + 'a>(
                 continue;
             }
             for (index, (file, _)) in places.iter().enumerate() {
-                let related = places
+                if findings.is_full() {
+                    break;
+                }
+                let mut related = Vec::new();
+                for (_, (other, _)) in places
                     .iter()
                     .enumerate()
                     .filter(|(other, _)| *other != index)
-                    .map(|(_, (other, _))| ((*other).clone(), CallPath(Vec::new())))
-                    .collect();
-                errors.push(
+                {
+                    if !findings.room(other.path.len()) {
+                        break;
+                    }
+                    related.push(((*other).clone(), CallPath(Vec::new())));
+                }
+                findings.push(
+                    errors,
                     LoadError::new(
                         LoadErrorCode::DuplicateName,
                         (*file).clone(),
@@ -411,6 +461,11 @@ fn merge_category<'a, T: Clone + 'a>(
     let mut merged = BTreeMap::new();
     for (name, places) in packs.into_iter().chain(project) {
         let (file, value) = places[0];
+        if !budget.spend(STEP + file.path.len() as u64) {
+            let entry = EntryRef::new(category, name.as_str());
+            let at = CallPath(Vec::new());
+            return Err(budget.refused(Work::Resolving, file, Some(&entry), &at));
+        }
         merged.insert(
             name.clone(),
             Defined {
@@ -419,16 +474,49 @@ fn merge_category<'a, T: Clone + 'a>(
             },
         );
     }
-    merged
+    Ok(merged)
 }
 
-fn merge(scope: &[&ParsedDocument], errors: &mut Vec<LoadError>) -> Namespace {
-    Namespace {
-        agents: merge_category(scope, EntryCategory::Agent, |d| &d.agents, errors),
-        kinds: merge_category(scope, EntryCategory::Kind, |d| &d.kinds, errors),
-        actions: merge_category(scope, EntryCategory::Action, |d| &d.actions, errors),
-        pipelines: merge_category(scope, EntryCategory::Pipeline, |d| &d.pipelines, errors),
-    }
+fn merge(
+    scope: &[&ParsedDocument],
+    budget: &mut Budget,
+    findings: &mut Findings,
+    errors: &mut Vec<LoadError>,
+) -> Result<Namespace, Refusal> {
+    Ok(Namespace {
+        agents: merge_category(
+            scope,
+            EntryCategory::Agent,
+            |d| &d.agents,
+            budget,
+            findings,
+            errors,
+        )?,
+        kinds: merge_category(
+            scope,
+            EntryCategory::Kind,
+            |d| &d.kinds,
+            budget,
+            findings,
+            errors,
+        )?,
+        actions: merge_category(
+            scope,
+            EntryCategory::Action,
+            |d| &d.actions,
+            budget,
+            findings,
+            errors,
+        )?,
+        pipelines: merge_category(
+            scope,
+            EntryCategory::Pipeline,
+            |d| &d.pipelines,
+            budget,
+            findings,
+            errors,
+        )?,
+    })
 }
 
 /// Resolves each agent action's `impl.agent` against the namespace's agents.
@@ -650,16 +738,22 @@ fn target(namespace: &Namespace, name: &str) -> Option<Target> {
 }
 
 /// Resolves every call site's call, and each literal value of a `{ type: action }` parameter of
-/// a namespace action it calls.
+/// a namespace action it calls. Each record pays a step, the size of its call path and the
+/// lengths of the file paths it holds before it is kept.
 fn resolve_calls(
     document: &ParsedDocument,
     namespace: &Namespace,
+    budget: &mut Budget,
     calls: &mut Vec<ResolvedCall>,
     errors: &mut Vec<LoadError>,
-) {
+) -> Result<(), Refusal> {
     let file = &document.file;
     let (pipelines, actions) = holders(document);
+    let mut refused = None;
     visit_sites(pipelines, actions, &mut |_, entry, path, site| {
+        if budget.is_spent() {
+            return;
+        }
         let mut called = vec![site.call.to_string()];
         if let Some(defined) = namespace.actions.get(&site.call) {
             for (param, value) in &site.params {
@@ -673,13 +767,24 @@ fn resolve_calls(
         for name in called {
             let resolved = target(namespace, &name).zip(Name::parse(&name).ok());
             match resolved {
-                Some((target, call)) => calls.push(ResolvedCall {
-                    file: file.clone(),
-                    entry: entry.clone(),
-                    call_path: path.clone(),
-                    call,
-                    target,
-                }),
+                Some((target, call)) => {
+                    let held = match &target {
+                        Target::Defined(defined) => defined.path.len(),
+                        Target::Builtin => 0,
+                    };
+                    let price = STEP + size(path) + (file.path.len() + held) as u64;
+                    if !budget.spend(price) {
+                        refused = budget.refused(Work::Resolving, file, Some(entry), path);
+                        return;
+                    }
+                    calls.push(ResolvedCall {
+                        file: file.clone(),
+                        entry: entry.clone(),
+                        call_path: path.clone(),
+                        call,
+                        target,
+                    })
+                }
                 None => errors.push(
                     LoadError::new(
                         LoadErrorCode::MissingName,
@@ -692,4 +797,8 @@ fn resolve_calls(
             }
         }
     });
+    if budget.is_spent() {
+        return Err(refused);
+    }
+    Ok(())
 }

@@ -312,10 +312,10 @@ mintswarm-server approvals --config mintswarm.yaml --repo OWNER/NAME 523 524 --p
 It finds the project that names the repository and plans, on the plane's job queue at the priority of triggered evaluations, each issue's pair, a `reconcile` and the `evaluate` it blocks, with the sweep's state-sync cause and the approvals cause, and each `--pr` pull request's `evaluate` alone, which the keeper runs. It prints `planned reconcile:<project>:<repository>#<n> <job id>`, then `planned evaluate:<project>:<n> <job id>`, per issue, then `planned evaluate:<project>:<n> <job id>` per pull request. It evaluates nothing itself: a running `serve` that has loaded the project runs them. It needs at least one issue or `--pr`, and exits 0 once they are planned, 2 for a bad argument, settings that do not load, a repository no project names or a project that tracks no GitHub repository, and 1 when the database fails.
 
 ```sh
-mintswarm-server approvals commands plan
+mintswarm-server approvals commands plan --definitions .mintswarm
 ```
 
-`approvals commands plan|design|decomposition` prints the Commands section of an approval package of that context, as the plane renders it (`render::commands` in `crates/rules`), and reads nothing: the session ends its packages with it. Any other context exits 2.
+`approvals commands plan|design|decomposition` prints the Commands section of an approval package of that context, rendered by the message template `commands.md` (`render::commands` in `crates/rules`): the default built into the binary, the one the plane renders, or, with `--definitions DIR`, the edited one at `pipelines/templates/messages/commands.md` under DIR, read at each call. The session passes its own checkout's `.mintswarm` and ends its packages with the section. A missing edited template gives the default; one that cannot be read, does not parse, does not render or drops or moves a line code reads back, and a DIR that is no directory, give the default with one `mintswarm-server approvals: ` line on stderr naming it, and still exit 0. It reads nothing else. Any other context exits 2.
 
 ## Checking the plane's live files
 

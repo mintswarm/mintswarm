@@ -7,6 +7,8 @@ use std::net::TcpStream;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use mintswarm_rules::render::message::Messages;
+
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-server");
 
 /// clap's exit code for a usage error, which it gives before a subcommand runs.
@@ -896,9 +898,12 @@ fn approvals_commands_prints_render_commands() {
         assert!(output.status.success(), "{context}: {:?}", output.status);
         assert_eq!(
             String::from_utf8(output.stdout).expect("UTF-8"),
-            mintswarm_rules::render::commands(kind),
+            mintswarm_rules::render::commands(&Messages::builtin(), kind)
+                .expect("the default renders")
+                .text,
             "{context}"
         );
+        assert!(output.stderr.is_empty(), "{context}");
     }
     for context in ["none", "triage", ""] {
         let output = Command::new(BIN)
@@ -908,6 +913,67 @@ fn approvals_commands_prints_render_commands() {
         assert_eq!(code(output.status), Some(USAGE), "{context:?}");
         assert!(output.stdout.is_empty(), "{context:?}");
     }
+}
+
+/// `approvals commands plan --definitions DIR`: its stdout and stderr, after it exited 0.
+fn commands_with(definitions: &std::path::Path) -> (String, String) {
+    let output = Command::new(BIN)
+        .args(["approvals", "commands", "plan", "--definitions"])
+        .arg(definitions)
+        .output()
+        .expect("approvals commands runs");
+    assert!(output.status.success(), "{:?}", output.status);
+    (
+        String::from_utf8(output.stdout).expect("UTF-8"),
+        String::from_utf8(output.stderr).expect("UTF-8"),
+    )
+}
+
+/// The Commands section of a plan with the default templates.
+fn default_commands() -> String {
+    mintswarm_rules::render::commands(
+        &Messages::builtin(),
+        mintswarm_rules::command::PackageKind::Plan,
+    )
+    .expect("the default renders")
+    .text
+}
+
+#[test]
+fn approvals_commands_reads_an_edited_template_at_each_call() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    // No messages directory: the default, silently.
+    assert_eq!(
+        commands_with(dir.path()),
+        (default_commands(), String::new())
+    );
+    let messages = dir.path().join("pipelines/templates/messages");
+    std::fs::create_dir_all(&messages).expect("the directory");
+    let edited = messages.join("commands.md");
+    std::fs::write(
+        &edited,
+        "{% for command in commands %}* {{ command.word | raw }} ({{ kind }})\n{% endfor %}",
+    )
+    .expect("written");
+    let (stdout, stderr) = commands_with(dir.path());
+    assert_eq!(stdout, "* approve (plan)\n* reject (plan)\n* help (plan)\n");
+    assert!(stderr.is_empty(), "{stderr}");
+    // A template that does not parse, and one that does not render: the default, named.
+    for broken in ["{% for %}", "{{ missing.value }}"] {
+        std::fs::write(&edited, broken).expect("written");
+        let (stdout, stderr) = commands_with(dir.path());
+        assert_eq!(stdout, default_commands(), "{broken}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(
+            stderr.starts_with("mintswarm-server approvals: ")
+                && stderr.contains("pipelines/templates/messages/commands.md"),
+            "{stderr}"
+        );
+    }
+    // A definitions directory that is missing: the default, named.
+    let (stdout, stderr) = commands_with(&dir.path().join("missing"));
+    assert_eq!(stdout, default_commands());
+    assert!(stderr.contains("missing"), "{stderr}");
 }
 
 #[test]

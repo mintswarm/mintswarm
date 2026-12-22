@@ -1,9 +1,8 @@
-//! The plane link: the runner's interface to whoever owns its job loop, over
-//! the generated `runner/v1` messages (the runner protocol design on #156,
-//! §12.2).
+//! The plane link: the runner's interface to the control plane, over the
+//! generated `runner/v1` messages (the runner protocol design on #156, §12.2).
 //!
-//! `LocalPlane` implements it standalone, and the remote link over the
-//! `Connect` stream. The semantics are #152 §5's. With `fakes`, the
+//! The remote link implements it over the `Connect` stream. The semantics are
+//! #152 §5's. With `fakes`, the
 //! conformance suite in `fakes::conformance` runs the scenario list's link-level cases
 //! against any implementation.
 //!
@@ -19,7 +18,7 @@ use mintswarm_domain::ids::Seq;
 use crate::check::Rule;
 use crate::runner::v1 as wire;
 
-/// The runner's interface to whoever owns its job loop.
+/// The runner's interface to the control plane.
 ///
 /// Every call is made by the runner; the futures are `Send`, so a link can be
 /// driven from any task.
@@ -83,8 +82,8 @@ pub trait PlaneLink: Send + Sync {
 
     /// A handle the link notifies when the plane issues a directive, so the
     /// runner calls [`heartbeat`](Self::heartbeat) at once instead of waiting
-    /// for the next interval. `LocalPlane` never fires it: its directives
-    /// wait for the next heartbeat.
+    /// for the next interval. The link fires it for every directive the plane
+    /// pushes.
     fn directive_notify(&self) -> Arc<tokio::sync::Notify>;
 }
 

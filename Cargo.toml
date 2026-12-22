@@ -104,6 +104,9 @@ hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"
 # The kind schemas of custom artefact kinds. No default features: no HTTP or file resolver, so no
 # reference is ever retrieved; the loader also builds it with a retriever that refuses every URI.
 jsonschema = { version = "=0.66.1", default-features = false }
+# The split of a pattern's leading lookaheads, which the kind schema check takes from the library
+# itself; it moves with `jsonschema`, at the same pinned version.
+jsonschema-regex = "=0.66.1"
 jsonwebtoken = "9.3.1" # first user: hold simple_asn1 0.6.3 and time 0.3.41 in Cargo.lock, or move the toolchain to 1.88
 minijinja = { version = "3.1", features = ["fuel", "loop_controls"] }
 lzma-rust2 = { version = "0.15.8", default-features = false, features = ["std"] }

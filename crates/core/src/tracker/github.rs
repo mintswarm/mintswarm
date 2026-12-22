@@ -1316,6 +1316,7 @@ mod tests {
     use mintswarm_domain::retry::{Exhausted, Failure};
     use mintswarm_github::{CommentError, ReadError, StatusError, TokenError, WriteError};
     use mintswarm_rules::render::decision::refusal;
+    use mintswarm_rules::render::message::{Messages, Reason};
 
     use mintswarm_domain::tracker::{IssueType, Kinds};
 
@@ -1486,7 +1487,12 @@ mod tests {
             Some("<!-- mintswarm: answer 42 -->")
         );
         assert_eq!(
-            comment_key(&refusal(43, "no package")).as_deref(),
+            comment_key(
+                &refusal(&Messages::builtin(), 43, &Reason::new("NoPackage"))
+                    .expect("the default renders")
+                    .text
+            )
+            .as_deref(),
             Some("<!-- mintswarm: answer 43 -->")
         );
     }

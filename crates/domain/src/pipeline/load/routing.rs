@@ -34,18 +34,25 @@
 //!   called action's own chains, and at [`LimitLevel::Sequence`], a top-level `stop` or `rematch`
 //!   there (`limit_control`). A call at [`LimitLevel::Chain`] gets no `misplaced_do_step`.
 //!
-//! Findings fold as phase 4's do.
+//! Findings fold as phase 4's do, kept while the phase's text has room.
+//!
+//! Each occurrence pays from the load's budget before its routes are copied: the size of its call
+//! site; for each route its outcome or status, [`ROUTE_BYTES`] and the size of its whole chain;
+//! and, for a call in a sequence's call list, the size of that sequence's call site, which the
+//! program repeats in the call's place. Past the budget the phase gives one
+//! `expansion_too_large` at the occurrence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
 use super::driver::{Ir, Namespace};
+use super::limits::{Budget, Findings, ROUTE_BYTES, Refusal, Work, refusal_errors, size};
 use super::resolve::site_name;
 use super::typecheck::{Finding, fold, known_outcomes};
 use super::walk::{self, Called, LimitLevel, Occurrence, Reach};
 use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, SourceFile};
-use crate::pipeline::action::{Action, ActionImpl, OutcomeMap, StatusKey, StatusMap};
+use crate::pipeline::action::{Action, ActionImpl, StatusKey};
 use crate::pipeline::call::{CallSite, Chain, ChainEntry};
 use crate::pipeline::refs::CallPath;
 use crate::pipeline::scalar::{Name, Outcome};
@@ -155,45 +162,124 @@ impl RoutingTable {
 
 /// Phase 5: fills `ir.routing`, and returns every error the routing checks find, folded.
 pub(super) fn routing(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
-    let (table, findings) = {
+    let mut budget = std::mem::take(&mut ir.budget);
+    let cap = std::mem::take(&mut ir.findings);
+    let (resolved, findings, cap) = {
         let ir = &*ir;
         let found = walk::occurrences(ir);
-        let table = resolve(&found);
-        let mut checker = Checker {
-            namespace: &ir.namespace,
-            findings: Vec::new(),
-        };
-        checker.definitions();
-        for occurrence in &found {
-            checker.occurrence(occurrence, &table);
+        match resolve(&found, &mut budget) {
+            Err(limit) => (Err(limit), Vec::new(), cap),
+            Ok(table) => {
+                let mut checker = Checker {
+                    namespace: &ir.namespace,
+                    findings: Vec::new(),
+                    cap,
+                };
+                checker.definitions();
+                for occurrence in &found {
+                    checker.occurrence(occurrence, &table);
+                }
+                (Ok(table), checker.findings, checker.cap)
+            }
         }
-        (table, checker.findings)
     };
-    ir.routing = table;
-    fold(findings)
-}
-
-/// The routing table of `found`.
-fn resolve(found: &[Occurrence<'_>]) -> RoutingTable {
-    let mut table = RoutingTable::default();
-    for o in found {
-        if let Some(routing) = routing_of(o) {
-            let call = RoutedCall {
-                site: o.site.clone(),
-                reach: o.reach,
-                limit: o.limit,
-                routing,
-            };
-            table.insert(o.path.clone(), call);
+    ir.budget = budget;
+    ir.findings = cap;
+    match resolved {
+        Ok(table) => {
+            ir.routing = table;
+            fold(findings)
         }
+        Err(limit) => refusal_errors(limit),
     }
-    table
 }
 
-/// `o`'s routing: each outcome by the outcome-map switch, each status by the site's handler,
-/// then the action's. `None` for a call of an unknown name.
-fn routing_of(o: &Occurrence<'_>) -> Option<Routing> {
-    let (outcomes, action): (Vec<Outcome>, Option<&Action>) = match o.called {
+/// The routing table of `found`, each occurrence paying before its routes are copied; `Err` with
+/// the one `expansion_too_large` once the budget is spent.
+fn resolve(found: &[Occurrence<'_>], budget: &mut Budget) -> Result<RoutingTable, Refusal> {
+    let mut table = RoutingTable::default();
+    let mut chains: HashMap<*const Chain, u64> = HashMap::new();
+    let mut holders: HashMap<usize, u64> = HashMap::new();
+    for o in found {
+        if table.get(&o.path, o.site, o.reach, o.limit).is_some() {
+            continue;
+        }
+        let Some(routes) = routes_of(o) else {
+            continue;
+        };
+        let mut units = size(o.site);
+        for (key, _, chain) in routes.outcomes.iter().chain(&routes.statuses) {
+            let chain = chain.map_or(0, |chain| {
+                *chains
+                    .entry(std::ptr::from_ref(chain))
+                    .or_insert_with(|| size(chain))
+            });
+            units = units
+                .saturating_add(*key as u64)
+                .saturating_add(ROUTE_BYTES)
+                .saturating_add(chain);
+        }
+        if let (Some(holder), walk::Slot::CallList) = (o.holder, &o.slot) {
+            let site = *holders
+                .entry(holder)
+                .or_insert_with(|| size(found[holder].site));
+            units = units.saturating_add(site);
+        }
+        if !budget.spend(units) {
+            let at = &o.path;
+            return Err(budget.refused(Work::ResolvingRoutes, o.file, Some(&o.entry), at));
+        }
+        let call = RoutedCall {
+            site: o.site.clone(),
+            reach: o.reach,
+            limit: o.limit,
+            routing: routes.into_routing(),
+        };
+        table.insert(o.path.clone(), call);
+    }
+    Ok(table)
+}
+
+/// `o`'s routes found by reference, before any chain is copied: each outcome and status with the
+/// length of its name, where its route comes from and its chain, `None` when unrouted.
+struct Routes<'a> {
+    outcomes: Vec<(usize, (Key, RouteSource), Option<&'a Chain>)>,
+    statuses: Vec<(usize, (Key, RouteSource), Option<&'a Chain>)>,
+}
+
+/// An outcome or a status a route is kept under.
+#[derive(Debug, Clone)]
+enum Key {
+    Outcome(Outcome),
+    Status(StatusKey),
+}
+
+impl Routes<'_> {
+    /// The routing, each chain copied.
+    fn into_routing(self) -> Routing {
+        let mut routing = Routing::default();
+        for (_, (key, source), chain) in self.outcomes.into_iter().chain(self.statuses) {
+            let route = match chain {
+                Some(chain) => route(source, chain),
+                None => unrouted(),
+            };
+            match key {
+                Key::Outcome(outcome) => {
+                    routing.outcomes.insert(outcome, route);
+                }
+                Key::Status(status) => {
+                    routing.statuses.insert(status, route);
+                }
+            }
+        }
+        routing
+    }
+}
+
+/// `o`'s routes, found by reference: each outcome by the outcome-map switch, each status by the
+/// site's handler, then the action's. `None` for a call of an unknown name.
+fn routes_of<'a>(o: &Occurrence<'a>) -> Option<Routes<'a>> {
+    let (outcomes, action): (Vec<Outcome>, Option<&'a Action>) = match o.called {
         Called::Builtin(signature) => (
             signature
                 .outcomes
@@ -211,39 +297,45 @@ fn routing_of(o: &Occurrence<'_>) -> Option<Routing> {
         ),
         Called::Unknown => return None,
     };
-    let none_outcomes = OutcomeMap::new();
-    let none_statuses = StatusMap::new();
-    let action_outcomes = action.map_or(&none_outcomes, |action| &action.outcome);
-    let action_statuses = action.map_or(&none_statuses, |action| &action.on_status);
+    let action_outcomes = action.map(|action| &action.outcome);
+    let action_statuses = action.map(|action| &action.on_status);
     let default = Name::parse("default").expect("`default` is a name");
     let outcomes = outcomes
         .into_iter()
         .map(|outcome| {
             let key = outcome.name();
-            let route = [
+            let (source, chain) = [
                 (RouteSource::Site, o.site.outcome.get(key)),
-                (RouteSource::Action, action_outcomes.get(key)),
+                (
+                    RouteSource::Action,
+                    action_outcomes.and_then(|map| map.get(key)),
+                ),
                 (RouteSource::SiteDefault, o.site.outcome.get(&default)),
-                (RouteSource::ActionDefault, action_outcomes.get(&default)),
+                (
+                    RouteSource::ActionDefault,
+                    action_outcomes.and_then(|map| map.get(&default)),
+                ),
             ]
             .into_iter()
-            .find_map(|(source, chain)| chain.map(|chain| route(source, chain)))
-            .unwrap_or_else(unrouted);
-            (outcome, route)
+            .find_map(|(source, chain)| chain.map(|chain| (source, Some(chain))))
+            .unwrap_or((RouteSource::Unrouted, None));
+            let length = outcome.as_str().len();
+            (length, (Key::Outcome(outcome), source), chain)
         })
         .collect();
     let statuses = [StatusKey::Failed, StatusKey::CannotProceed]
         .into_iter()
         .map(|status| {
-            let route = match (o.site.on_status.get(&status), action_statuses.get(&status)) {
-                (Some(chain), _) => route(RouteSource::Site, chain),
-                (None, Some(chain)) => route(RouteSource::Action, chain),
-                (None, None) => unrouted(),
+            let own = action_statuses.and_then(|map| map.get(&status));
+            let (source, chain) = match (o.site.on_status.get(&status), own) {
+                (Some(chain), _) => (RouteSource::Site, Some(chain)),
+                (None, Some(chain)) => (RouteSource::Action, Some(chain)),
+                (None, None) => (RouteSource::Unrouted, None),
             };
-            (status, route)
+            (size(&status) as usize, (Key::Status(status), source), chain)
         })
         .collect();
-    Some(Routing { outcomes, statuses })
+    Some(Routes { outcomes, statuses })
 }
 
 fn route(source: RouteSource, chain: &Chain) -> Route {
@@ -334,15 +426,25 @@ enum Slot {
     Other,
 }
 
-/// The checker: the namespace, and the findings so far.
+/// The checker: the namespace, and the findings so far with the text they hold.
 struct Checker<'a> {
     namespace: &'a Namespace,
     findings: Vec<Finding>,
+    cap: Findings,
 }
 
 impl Checker<'_> {
+    /// Whether the findings have room for one more of `message` at `path`.
+    fn room(&mut self, message: &str, path: &CallPath) -> bool {
+        let path: usize = path.0.iter().map(|name| name.as_str().len() + 1).sum();
+        self.cap.room(message.len() + path)
+    }
+
     /// Adds a finding of the definition pass, folding only on its place and `detail`.
     fn written(&mut self, scope: &Scope<'_>, code: LoadErrorCode, detail: &str, message: String) {
+        if !self.room(&message, &scope.path) {
+            return;
+        }
         self.findings.push(Finding {
             code,
             key: vec![
@@ -619,6 +721,9 @@ impl Checker<'_> {
         key: Vec<String>,
         message: String,
     ) {
+        if !self.room(&message, &o.path) {
+            return;
+        }
         self.findings.push(Finding {
             code,
             key,
