@@ -161,7 +161,29 @@ github:                         # optional: where the plane reaches GitHub, each
   api: https://api.github.com   # optional: the REST base, an absolute http or https URL, any trailing / trimmed
   web: https://github.com       # optional: the base of the sign-in pages, an absolute http or https URL
   git: github.com               # optional: the git host remotes are on, hostname[:port]
+apps:                           # optional: the installation's GitHub Apps by role, checked at load and not read yet; each role optional
+  bee:                          # the roles are bee, keeper and sign-in, from APP_ROLE_SUFFIXES; any other key is refused
+    slug: acme-bee              # required: the App's slug
+    id: 101                     # required: the App's numeric id, a positive integer
+    private_key: bee-key        # required for bee and keeper: the SecretStore entry holding the App's private key
+    webhook_secret: hooks       # optional on every role: the SecretStore entry holding the App's webhook secret
+  keeper:
+    slug: acme-keeper
+    id: 102
+    private_key: keeper-key
+  sign-in:                      # the envoy, the App people sign in with
+    slug: acme
+    id: 103
+    client_secret: envoy-client # optional, sign-in only: the SecretStore entry holding its client secret
+                                # private_key is refused here: the sign-in App holds no private key
+secret_store:                   # required: the settings the SecretStore is opened with, checked at load and not read yet
+  key:                          # required unless MINTSWARM_SECRET_STORE_KEY gives the key: the key-store entry holding the store's key
+    store: file                 # required: keychain, secret-service, pass, systemd-creds or file
+    service: mintswarm-secret-store   # required: [A-Za-z0-9][A-Za-z0-9._-]*
+    account: plane              # required: the same rule
 ```
+
+`apps` and `secret_store` are checked when the file loads and nothing reads them yet: minting from the App entries and opening the store from `secret_store` are planned. [App roles and the SecretStore settings](../../docs/architecture/authentication.md#app-roles-and-the-secretstore-settings) describes them.
 
 `github.api` is the base every REST client of the plane uses: the keeper's trust reads, `reconcile` reads and `pin` host, and the development runner's bee mints. `github.git` is the host of every remote the plane derives, `https://<git>/<owner/name>.git`, and the host the runner registry reads runners' remotes on. It is checked when the file loads: DNS labels of ASCII letters, digits and inner hyphens, 1 to 63 bytes each and at most 253 in all, separated by dots, with an optional port from 1 to 65535 written without a leading zero; anything else, such as `https://git.example.test`, `git.example.test/x`, `user@git.example.test` or `git.example.test:0`, is refused with an error at `github.git`. It is kept and compared in ASCII lower case, with a `:443` port dropped. `ca_file` is the runner's key alone, and refused here. See [GitHub host settings](../../docs/architecture/runner-protocol.md#github-host-settings).
 
@@ -176,8 +198,9 @@ These variables override keys of the file, and a key given only by its variable 
 | `MINTSWARM_LISTEN` | `listen` |
 | `MINTSWARM_DATABASE_URL` | `database.url` |
 | `MINTSWARM_DATABASE_PASSWORD` | `database.password` |
+| `MINTSWARM_SECRET_STORE_KEY` | `secret_store.key` |
 
-Each also has a `_FILE` form, such as `MINTSWARM_DATABASE_PASSWORD_FILE`, that names a file holding the value, for secrets mounted as files. One trailing newline is removed from the file's text. Setting both forms of one variable, an empty value, or a file that cannot be read or is empty is an error that names the variable. The database URL and password are never printed, in errors either.
+Each also has a `_FILE` form, such as `MINTSWARM_DATABASE_PASSWORD_FILE`, that names a file holding the value, for secrets mounted as files. One trailing newline is removed from the file's text. Setting both forms of one variable, an empty value, or a file that cannot be read or is empty is an error that names the variable. `MINTSWARM_SECRET_STORE_KEY` gives the SecretStore's key itself, not a key-store entry, and wins over `secret_store.key`. The database URL and password and the SecretStore key are never printed, in errors either.
 
 ### Running it with compose
 
@@ -212,10 +235,12 @@ Set `~/.config/mintswarm/compose/` up once:
 
 - `keeper-app.json` and `bee-app.json`: copies of the keeper's and the bee's App configs that name the `file` key store, such as `jq '.key_store = "file"' ~/.config/mintswarm/keeper-app.json > ~/.config/mintswarm/compose/keeper-app.json`. Compose sets neither `MSW_KEEPER_CONFIG` nor `MSW_APP_CONFIG`, so `serve` reads them at their default paths: the keeper's for the trust read, the bee's for the development runner, the pipeline pull request rule and intake trust.
 - `keys/<keychain_service>@<client_id>`: each App's private key, PEM, named by its App config's `keychain_service` and `client_id`, written with `.mintswarm/dogfood/github/key-store.sh get <keychain_service> <client_id> > keys/<keychain_service>@<client_id>`.
-- `serve.yaml`, the settings, with no `listen` or `database`, which compose sets:
+- `serve.yaml`, the settings, with no `listen` or `database`, which compose sets, and with `secret_store.key`, unless `MINTSWARM_SECRET_STORE_KEY` or its `_FILE` form is set in `serve`'s environment:
 
   ```yaml
   # listen and database come from compose: MINTSWARM_LISTEN and MINTSWARM_DATABASE_URL.
+  secret_store:
+    key: { store: file, service: mintswarm-secret-store, account: plane }
   projects:
     - project_id: acme
       installations:

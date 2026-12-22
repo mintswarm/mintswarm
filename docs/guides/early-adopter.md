@@ -672,6 +672,8 @@ development_runner:
 
 Replace `12345678` with the bee's installation id: in the organisation's settings, GitHub Apps, the bee's **Configure** page, whose URL ends in `/installations/<id>`. `serve` mints bee tokens from that installation for the code repository and the memory store, with the bee's App config from `MSW_APP_CONFIG` in the unit below.
 
+From the first pre-release after `v0.1.0-rc.1`, `serve.yaml` also needs `secret_store.key`, the key-store entry the SecretStore's key is kept in, with `store`, `service` and `account`, such as `secret_store: { key: { store: secret-service, service: mintswarm-secret-store, account: acme-widgets } }`; or set `MINTSWARM_SECRET_STORE_KEY`, or its `_FILE` form, in the unit below, which gives the key itself. Without either, that `serve` refuses to start, naming `secret_store.key`. With `v0.1.0-rc.1` itself, leave `secret_store` out, since its loader refuses it as an unknown key. [App roles and the SecretStore settings](../architecture/authentication.md#app-roles-and-the-secretstore-settings) describes it.
+
 Keep `listen`, `--api-listen` (from the first pre-release after `v0.1.0-rc.1`; see the note under the unit) and `development_runner.listen` on loopback: nothing checks who calls them, and anyone who reaches the development runner can mint the project's tokens. The database password comes from `MINTSWARM_DATABASE_PASSWORD_FILE` in the unit below, so it is not in the file. [The settings](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#the-settings) in `crates/server/README.md` lists every key.
 
 ### The systemd user unit
