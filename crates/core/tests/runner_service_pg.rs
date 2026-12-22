@@ -93,7 +93,7 @@ async fn setup() -> (TestDatabase, RunnerLink, Pool, Client) {
     (db, link, pool, admin)
 }
 
-/// A runner of the local plane in observe mode, with its outbox and the blobs its items name.
+/// An observer runner, with its outbox and the blobs its items name.
 struct FakeObserver {
     runner: RunnerId,
     epoch: String,

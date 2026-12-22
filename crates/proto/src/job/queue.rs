@@ -887,7 +887,7 @@ impl Assigned {
 }
 
 /// A store of the job queue: the storage primitives, the assigner pass, `suspend` and `answer`,
-/// which both the plane's Postgres store and the standalone runner's store implement.
+/// which the plane's Postgres store implements.
 ///
 /// **The lock rule.** Every primitive that inserts, updates or deletes work items, jobs or edges
 /// runs in one transaction under the queue's one transaction-scoped lock, taken first. `renew` and
