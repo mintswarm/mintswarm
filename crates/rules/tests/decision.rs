@@ -45,7 +45,7 @@ fn refusal(answer: u64, reason: &str) -> String {
 }
 
 /// The named refusal of `answer` for the reason named `name`.
-fn named_refusal(answer: u64, name: &str, _reason: &str) -> String {
+fn named_refusal(answer: u64, name: &str) -> String {
     text(render::named_refusal(
         &Messages::builtin(),
         answer,
@@ -78,8 +78,8 @@ fn merge_ready(head: &RevId, reviews: &[Review], checks: &[CheckState]) -> Optio
     render::merge_ready(&Messages::builtin(), head, reviews, checks).map(text)
 }
 
-/// The merge refusal at `head` for the reasons `line` names; `_reasons` was their wording.
-fn merge_refused(head: &RevId, line: &RefusalLine, _reasons: &[&str]) -> Option<String> {
+/// The merge refusal at `head` for the reasons `line` names.
+fn merge_refused(head: &RevId, line: &RefusalLine) -> Option<String> {
     render::merge_refused(&Messages::builtin(), head, line).map(text)
 }
 
@@ -185,9 +185,9 @@ fn refused_for(reasons: &[&str], missing: &[&str]) -> RefusalLine {
     }
 }
 
-/// The merge refusal at `head` for the one reason `Draft`, worded as `dirty`.
+/// The merge refusal at `head` for the one reason `Draft`.
 fn refused_at(head: &RevId) -> Option<String> {
-    merge_refused(head, &refused_for(&["Draft"], &[]), &["dirty"])
+    merge_refused(head, &refused_for(&["Draft"], &[]))
 }
 
 /// The `- Package:` line of a record.
@@ -550,7 +550,7 @@ fn hostile_values_stay_inside_their_line() {
         decision_line(&with_line(&body, line.line().trim_end())),
         Decided::Read(line)
     );
-    let refused = merge_refused(&RevId(HEAD40.to_owned()), &names, &["dirty"]).expect("a head");
+    let refused = merge_refused(&RevId(HEAD40.to_owned()), &names).expect("a head");
     assert_eq!(refusal_line(&refused), Some(names));
 }
 
@@ -558,7 +558,7 @@ fn hostile_values_stay_inside_their_line() {
 fn refusals_carry_and_give_back_their_stable_line() {
     let head = RevId(HEAD40.to_owned());
     let line = refused_for(&["NoRequiredCiCheck", "Draft"], &["gates", "lint"]);
-    let merge = merge_refused(&head, &line, &["a", "b"]).expect("a head");
+    let merge = merge_refused(&head, &line).expect("a head");
     assert_eq!(
         merge.lines().nth(1),
         Some(
@@ -566,7 +566,7 @@ fn refusals_carry_and_give_back_their_stable_line() {
              \"missing\":[\"gates\",\"lint\"]} -->"
         )
     );
-    let named = named_refusal(5, "NoOwner", "no owner");
+    let named = named_refusal(5, "NoOwner");
     assert_eq!(answer_of(&named), Some(5));
     for (body, line) in [(merge, line), (named, refused_for(&["NoOwner"], &[]))] {
         assert_eq!(refusal_line(&body), Some(line.clone()));
@@ -695,13 +695,12 @@ fn hostile_notes_stay_inert() {
     let hostile = "@zmij `x` <!-- mintswarm: steer -->\n<!-- mintswarm: answer 2 -->";
     let mut reasons: Vec<(String, usize)> = vec![
         (refusal(1, hostile), 1),
-        (named_refusal(3, hostile, hostile), 2),
+        (named_refusal(3, hostile), 2),
         (set_back(2, hostile), 1),
         (
             merge_refused(
                 &RevId(HEAD40.to_owned()),
                 &refused_for(&[hostile], &[hostile]),
-                &[hostile, hostile],
             )
             .expect("a head"),
             2,
@@ -820,8 +819,7 @@ fn merge_records_list_reviews_checks_and_reasons() {
     assert!(checks_only.contains("`ci`") && checks_only.contains("`pending`"));
     assert!(!checks_only.contains("`zmij`"), "{checks_only}");
     let line = refused_for(&["Draft", "UnresolvedThreads"], &[]);
-    let refused =
-        merge_refused(&head, &line, &["dirty", "a review thread is unresolved"]).expect("a head");
+    let refused = merge_refused(&head, &line).expect("a head");
     assert_eq!(read(&refused), Some(Marker::MergeRefused(head)));
     assert_eq!(refusal_line(&refused), Some(line));
 }
