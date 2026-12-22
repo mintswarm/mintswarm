@@ -2485,7 +2485,7 @@ mod tests {
     /// A minimal `mintswarm.yaml` with `extra` appended.
     fn plane_config(extra: &str) -> mintswarm_config::PlaneConfig {
         mintswarm_config::load_plane_config(
-            &format!("listen: 127.0.0.1:8080\ndatabase:\n  url: postgres://db/m\n{extra}"),
+            &format!("listen: 127.0.0.1:8080\ndatabase:\n  url: postgres://db/m\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n{extra}"),
             |_| None,
         )
         .expect("the config loads")
@@ -2893,7 +2893,7 @@ mod tests {
             .expect("a free port")
             .port();
         let config = mintswarm_config::load_plane_config(
-            &format!("listen: 127.0.0.1:{port}\ndatabase:\n  url: postgres://127.0.0.1:1/m\n"),
+            &format!("listen: 127.0.0.1:{port}\ndatabase:\n  url: postgres://127.0.0.1:1/m\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n"),
             |_| None,
         )
         .expect("the config loads");

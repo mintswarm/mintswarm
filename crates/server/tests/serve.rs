@@ -145,7 +145,7 @@ const WIDGETS: &str = "projects:
 fn widgets_config(extra: &str) -> mintswarm_config::PlaneConfig {
     load_plane_config(
         &format!(
-            "listen: 127.0.0.1:0\ndatabase:\n  url: postgres://127.0.0.1:1/mintswarm\n{WIDGETS}{extra}"
+            "listen: 127.0.0.1:0\ndatabase:\n  url: postgres://127.0.0.1:1/mintswarm\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n{WIDGETS}{extra}"
         ),
         |_| None,
     )
@@ -1014,7 +1014,7 @@ async fn run_refuses_projects_that_share_a_repository_before_binding() {
         )
     };
     let text = format!(
-        "listen: 127.0.0.1:0\ndatabase:\n  url: postgres://127.0.0.1:1/mintswarm\nprojects:\n{}{}",
+        "listen: 127.0.0.1:0\ndatabase:\n  url: postgres://127.0.0.1:1/mintswarm\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\nprojects:\n{}{}",
         entry("widgets"),
         entry("gadgets")
     );
@@ -1190,6 +1190,11 @@ mod pg_tests {
             "listen: {listen}
 database:
   url: \"{url}\"
+secret_store:
+  key:
+    store: file
+    service: mintswarm-secret-store
+    account: plane
 github_status:
   endpoint: http://127.0.0.1:{closed}/components.json
 github:
@@ -1298,6 +1303,11 @@ projects:
             "listen: {listen}
 database:
   url: \"{url}\"
+secret_store:
+  key:
+    store: file
+    service: mintswarm-secret-store
+    account: plane
 github_status:
   endpoint: http://127.0.0.1:{closed}/components.json
 github:
@@ -1518,7 +1528,7 @@ github:
         let config = dir.path().join("mintswarm.yaml");
         std::fs::write(
             &config,
-            format!("listen: 127.0.0.1:0\ndatabase:\n  url: \"{url}\"\n"),
+            format!("listen: 127.0.0.1:0\ndatabase:\n  url: \"{url}\"\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n"),
         )
         .expect("the settings are written");
         let migrate = || {

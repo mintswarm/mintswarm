@@ -2819,18 +2819,18 @@ terms:
   - term: "answer limit"
     definition: >-
       The longest the control plane waits for the database's answer to one statement, commit or
-      rollback of a locked transaction or a lock-free read; past it the call fails and the
-      connection is closed. The control plane keeps it itself, so it holds when the server has
-      gone silent.
+      rollback on a pooled connection; past it the call fails and the connection is closed. The
+      control plane keeps it itself, so it holds when the server has gone silent.
     kind: "project"
     see: ["locked transaction", "lock-free read", "unanswered commit"]
     refs: ["docs/architecture/job-queue.md#the-postgres-store"]
 
   - term: "unanswered commit"
     definition: >-
-      A commit the control plane sent and got no answer to, because the answer limit ran out or
-      the connection broke. It may have happened, so its caller neither reports it as rolled
-      back nor assumes that it succeeded.
+      A commit, or a write that commits by itself outside a transaction, that the control plane
+      sent and got no answer to, because the answer limit ran out or the connection broke. It
+      may have happened, so its caller neither reports it as rolled back nor assumes that it
+      succeeded.
     kind: "project"
     see: ["locked transaction", "answer limit"]
     refs: ["docs/architecture/job-queue.md#the-postgres-store"]
@@ -3304,7 +3304,7 @@ terms:
       reference.
     kind: "project"
     see: ["control plane", "key store"]
-    refs: ["docs/architecture/authentication.md"]
+    refs: ["crates/server/README.md"]
 
   - term: "key store"
     definition: >-
@@ -3315,3 +3315,48 @@ terms:
     see: ["SecretStore", "role config"]
     refs: [".mintswarm/dogfood/github/README.md#key-store"]
     symbols: ["KeyStore"]
+
+  - term: "run lineage"
+    aliases: ["lineage"]
+    definition: >-
+      The pipeline runs that a pipeline run was rematched from, oldest first, ending with the
+      run whose rematch started it. A match on the pipeline of any of them escalates instead of
+      starting a run.
+    kind: "project"
+    see: ["pipeline run", "rematch", "escalation"]
+    refs: ["docs/architecture/pipelines.md#63-control-expressions"]
+
+  - term: "run entry"
+    definition: >-
+      The pure function that turns a pinned work item into a pipeline run of the pipeline its
+      issue triggers select, with the run's root frame and first jobs; into an escalation when
+      that pipeline is in the run lineage, or when nothing matches while the item still owns
+      something; or into no run.
+    kind: "project"
+    see: ["engine step", "trigger", "run lineage", "pin"]
+    refs: ["docs/architecture/pipeline-engine.md"]
+
+  - term: "default rewind"
+    definition: >-
+      The undo that a built-in brings for a run resource it makes, run in place of a rewind
+      chain when the action whose call made the resource has none.
+    kind: "project"
+    see: ["rewind chain", "run resource", "built-in"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "assignment release"
+    definition: >-
+      The default rewind of an `assign` run resource, which takes off the person that a human
+      call assigned once its interaction has ended or been deleted.
+    kind: "project"
+    see: ["default rewind", "run resource", "human call"]
+    not: ["assignment"]
+    refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
+
+  - term: "event window"
+    definition: >-
+      The link events a runner has sent on its stream and the plane has not yet acknowledged,
+      bounded by the stream's max_in_flight_events and max_in_flight_bytes.
+    kind: "project"
+    see: ["link event", "plane link", "outbox"]
+    refs: ["docs/architecture/runner-protocol.md"]

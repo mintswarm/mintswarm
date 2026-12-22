@@ -4,38 +4,10 @@
 
 use std::path::{Path, PathBuf};
 
+pub use mintswarm_domain::key_store::KeyStore;
+pub(crate) use mintswarm_domain::key_store::valid_key_name as valid_name;
 use mintswarm_domain::tracker::Login;
 use serde::Deserialize;
-
-/// The key store that holds an App's private key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum KeyStore {
-    /// The macOS login Keychain, through `security`.
-    Keychain,
-    /// The freedesktop Secret Service, through `secret-tool`.
-    SecretService,
-    /// The `pass` password store.
-    Pass,
-    /// A systemd credential, passed in `$CREDENTIALS_DIRECTORY` or decrypted with
-    /// `systemd-creds`.
-    SystemdCreds,
-    /// An unencrypted file under `~/.config/mintswarm/keys`.
-    File,
-}
-
-impl KeyStore {
-    /// The name the configuration and `MSW_KEY_STORE` use for this store.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Keychain => "keychain",
-            Self::SecretService => "secret-service",
-            Self::Pass => "pass",
-            Self::SystemdCreds => "systemd-creds",
-            Self::File => "file",
-        }
-    }
-}
 
 /// An App's identifiers and where its private key is kept. Unknown fields, such as a
 /// `key_confirm` an older `key-store.sh` recorded, are ignored: the runner runs unattended, so a
@@ -172,13 +144,6 @@ enum ParseError {
     Config(ConfigError),
 }
 
-/// Whether `value` matches `[A-Za-z0-9][A-Za-z0-9._-]*`, the names key stores accept.
-pub(crate) fn valid_name(value: &str) -> bool {
-    let mut chars = value.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -235,13 +200,7 @@ mod tests {
 
     #[test]
     fn reads_every_store_name() {
-        for store in [
-            KeyStore::Keychain,
-            KeyStore::SecretService,
-            KeyStore::Pass,
-            KeyStore::SystemdCreds,
-            KeyStore::File,
-        ] {
+        for &store in KeyStore::ALL {
             let text = FULL.replace("secret-service", store.name());
             assert_eq!(parse(&text).ok().unwrap().key_store, Some(store));
         }

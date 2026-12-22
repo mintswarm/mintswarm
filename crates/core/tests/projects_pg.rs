@@ -129,6 +129,11 @@ const ONE_PROJECT: &str = "\
 listen: 127.0.0.1:8080
 database:
   url: postgres://unused/mintswarm
+secret_store:
+  key:
+    store: file
+    service: mintswarm-secret-store
+    account: plane
 projects:
   - project_id: widgets
     weight: 2
@@ -390,6 +395,11 @@ fn targeted(target: &str) -> String {
 listen: 127.0.0.1:8080
 database:
   url: postgres://unused/mintswarm
+secret_store:
+  key:
+    store: file
+    service: mintswarm-secret-store
+    account: plane
 projects:
   - project_id: widgets
     installations:

@@ -1,59 +1,63 @@
-//! The daemon's session with the plane: one supervisor task that owns the `Connect` stream.
+//! The daemon's session with the plane: a supervisor task that drives the runner's [`Link`],
+//! which owns the one `Connect` stream of the process.
 //!
-//! [`Session::spawn`] starts the task, which opens a lazy channel to the plane's address, with
-//! HTTP/2 keep-alive pings so that a dead connection ends its stream, and then:
+//! [`Session::spawn`] makes the link over a lazy channel to the plane's address, with HTTP/2
+//! keep-alive pings so that a dead connection ends its stream, and starts the supervisor, which:
 //!
 //! 1. sends `Register`, once per process, with only `runner_version` set, retrying with backoff
 //!    until the call succeeds; its repositories and memory store become the facts when the
 //!    answer passes its receive check;
-//! 2. on every cycle, sends `Authenticate` at its defaults; the access token becomes the bearer
-//!    only when it is present and the answer passes its receive check, and otherwise `Connect`
-//!    carries no `authorization` header;
-//! 3. opens `Connect` with an observer `Hello` carrying the latest probe results and harnesses
-//!    that [`SessionConfig::capabilities`] holds, and on a `HelloAccepted` that passes its check
-//!    replaces the facts with the ones it carries and counts the connection;
-//! 4. sends a `Heartbeat` every `heartbeat_seconds` the `HelloAccepted` names, with the latest
-//!    usage limits that [`SessionConfig::limits`] hold and the [`probe::digest`] of the latest
-//!    probe results;
+//! 2. opens a stream through the link with its own `Hello`, in the [`SessionConfig::mode`],
+//!    observer by default, carrying the latest probe results and harnesses that
+//!    [`SessionConfig::capabilities`] holds; the link sends `Authenticate` at its defaults
+//!    first, and takes the `Hello`'s outbox position from [`SessionConfig::store`];
+//! 3. watches the link's stream generations and adopts any generation at or above the one it
+//!    serves, a caller's included: on `Open` it replaces the facts with the ones the
+//!    `HelloAccepted` carries, counts the connection and serves the stream; on any `Ended` it
+//!    pauses for the backoff, or the `GoAway`'s `reconnect_after` when it names one, then
+//!    reopens with its own `Hello` only when that generation is still the newest, so it never
+//!    replaces a caller's stream; on `upgrade_required`, from any generation, it ends in
+//!    [`SessionState::UpgradeRequired`];
+//! 4. while serving a stream, sends a `Heartbeat` every `heartbeat_seconds` the `HelloAccepted`
+//!    names, with the latest usage limits that [`SessionConfig::limits`] hold and the
+//!    [`probe::digest`] of the latest probe results, leaving the link's directive queue alone;
 //! 5. sends one `CapabilitiesUpdate` with every result and harness each time the capabilities
-//!    change while a stream is open; a closed sender means they change no more;
-//! 6. sends each [`Session::credential`] request numbered by a fresh `request_id`, and hands each
-//!    `CredentialResponse` to the request with that id, an answer that fails its receive check
-//!    as [`CredentialError::Malformed`];
-//! 7. sends each [`Session::report_head`] as a `HeadPushed` numbered by a fresh `request_id`,
-//!    and hands each `HeadRecorded` to the report with that id;
-//! 8. when the stream ends, fails every request still waiting with
-//!    [`CredentialError::Disconnected`] or [`ReportError::Disconnected`], and reconnects after the backoff, or after the
-//!    `GoAway`'s `reconnect_after` when it names one; a `HelloRejected{upgrade_required}` ends
-//!    the task in [`SessionState::UpgradeRequired`].
+//!    change while a stream is open; a closed sender means they change no more.
 //!
-//! `Register`, `Authenticate` and opening `Connect` are each bounded by
-//! [`SessionConfig::call_timeout`]; a call that runs out is retried after the backoff. While no
-//! stream is open, during those calls and the backoff alike, every credential request and every
-//! head report fails at once as disconnected.
+//! [`Session::credential`] and [`Session::report_head`] go through the link, which numbers each
+//! by a fresh `request_id` and hands each answer to the request with that id. `Register` is
+//! bounded by [`SessionConfig::call_timeout`], and so are the link's `Authenticate`, `Connect`
+//! and `HelloAck`; a call that runs out is retried after the backoff. While no stream is open,
+//! every credential request and every head report fails at once as disconnected.
+//! [`Session::link`] hands out the link for the other calls: `hello`, `claim`, `heartbeat` and
+//! `directive_notify`.
 //!
 //! While authentication is relaxed the plane ignores `Register` and `Authenticate` and returns
 //! defaults, and nothing here changes when they become real. The log names only states, the
 //! plane's URL, counts, request ids and error classes: never a token or another secret value.
 
-use std::collections::HashMap;
+pub mod link;
+
 use std::future::Future;
 use std::io::Write;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mintswarm_proto::check::Receive;
-use mintswarm_proto::link::{self, FromWireError};
+use mintswarm_proto::link::FromWireError;
 use mintswarm_proto::runner::v1 as wire;
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::usage::Limit;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::{Channel, Endpoint};
-use tonic::{Request, Streaming};
 use uuid::Uuid;
-use wire::{connect_request, connect_response, credential_response, hello_ack};
 
+use link::{Generation, LinkSettings, Phase, StreamEnd};
+pub use link::{Link, LinkError};
+
+use crate::daemon::SharedLog;
+use crate::exec::store::Store;
 use crate::probe::{self, Capabilities};
 
 /// The backoff's first delay unless the config says otherwise.
@@ -79,6 +83,10 @@ pub const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 /// config says otherwise.
 pub const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long after the last `HeartbeatAck` a push credential request fenced by an attempt is
+/// still sent unless the config says otherwise: 40 s.
+pub const DEFAULT_PUSH_GUARD: Duration = Duration::from_secs(40);
+
 /// What the session needs to know.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -90,7 +98,7 @@ pub struct SessionConfig {
     pub workers_total: u32,
     /// The reconnect backoff.
     pub backoff: Backoff,
-    /// How long `Register`, `Authenticate` or opening `Connect` may take.
+    /// How long `Register`, `Authenticate`, opening `Connect` or the `HelloAck` may take.
     pub call_timeout: Duration,
     /// How often an HTTP/2 keep-alive ping goes to the plane, idle or not.
     pub keep_alive_interval: Duration,
@@ -102,11 +110,20 @@ pub struct SessionConfig {
     /// The latest probe results and harnesses, which `Hello` carries and whose changes go to
     /// the plane as `CapabilitiesUpdate`s; none, never changing, by default.
     pub capabilities: watch::Receiver<Capabilities>,
+    /// The mode of the session's own `Hello`; observer by default.
+    pub mode: wire::RunnerMode,
+    /// How long after the last `HeartbeatAck` a push credential request fenced by an attempt is
+    /// still sent; [`DEFAULT_PUSH_GUARD`] by default.
+    pub push_guard: Duration,
+    /// The runner store, whose outbox position every `Hello` carries; none by default, when
+    /// `Hello` carries a per-process epoch and an empty outbox.
+    pub store: Option<Arc<Mutex<Store>>>,
 }
 
 impl SessionConfig {
     /// A config for the plane at `plane_address`, with this build's version, one worker, and the
-    /// default backoff, call timeout and keep-alive, no usage limits and no capabilities.
+    /// default backoff, call timeout, keep-alive and push guard, observer mode, no usage limits,
+    /// no capabilities and no store.
     pub fn new(plane_address: impl Into<String>) -> Self {
         SessionConfig {
             plane_address: plane_address.into(),
@@ -118,6 +135,9 @@ impl SessionConfig {
             keep_alive_timeout: DEFAULT_KEEP_ALIVE_TIMEOUT,
             limits: Vec::new(),
             capabilities: watch::channel(Capabilities::default()).1,
+            mode: wire::RunnerMode::Observer,
+            push_guard: DEFAULT_PUSH_GUARD,
+            store: None,
         }
     }
 }
@@ -188,7 +208,7 @@ pub struct Status {
     pub state: SessionState,
     /// The latest facts, `None` before any arrive.
     pub facts: Option<Facts>,
-    /// How many `HelloAccepted`s the session has received.
+    /// How many accepted streams the session has served.
     pub connections: u64,
 }
 
@@ -210,6 +230,26 @@ pub enum CredentialError {
     /// value; the error names the field and the rule, never a value.
     #[error("the plane's credential answer is malformed: {0}")]
     Malformed(FromWireError),
+    /// A push fenced by an attempt was refused locally: no `HeartbeatAck` confirmed the lease
+    /// within the push guard's limit.
+    #[error("the lease is unconfirmed: no heartbeat was acknowledged within the push guard")]
+    LeaseUnconfirmed,
+}
+
+impl From<LinkError> for CredentialError {
+    fn from(error: LinkError) -> Self {
+        match error {
+            LinkError::Denied { reason, detail } => CredentialError::Denied { reason, detail },
+            LinkError::Malformed(error) => CredentialError::Malformed(error),
+            LinkError::LeaseUnconfirmed => CredentialError::LeaseUnconfirmed,
+            // A credential call gives none of the others.
+            LinkError::Disconnected
+            | LinkError::Rejected(_)
+            | LinkError::Failed(_)
+            | LinkError::TimedOut
+            | LinkError::Position(_) => CredentialError::Disconnected,
+        }
+    }
 }
 
 /// Why a head report was not recorded.
@@ -238,73 +278,40 @@ pub struct PushedHead {
     pub shape_kept: bool,
 }
 
-/// The reply of a waiting credential request.
-type CredentialReply = oneshot::Sender<Result<wire::Credential, CredentialError>>;
-
-/// The reply of a waiting head report.
-type ReportReply = oneshot::Sender<Result<(), ReportError>>;
-
-/// What the handle asks the supervisor task.
-enum Command {
-    Credential {
-        request: wire::CredentialRequest,
-        reply: CredentialReply,
-    },
-    HeadPushed {
-        report: wire::HeadPushed,
-        reply: ReportReply,
-    },
-}
-
-impl Command {
-    /// Answers the command as disconnected.
-    fn disconnected(self) {
-        // The waiting caller may be gone, which leaves nothing to tell.
-        match self {
-            Command::Credential { reply, .. } => {
-                let _ = reply.send(Err(CredentialError::Disconnected));
-            }
-            Command::HeadPushed { reply, .. } => {
-                let _ = reply.send(Err(ReportError::Disconnected));
-            }
-        }
-    }
-}
-
-/// The requests waiting for the plane's answer on one stream, by `request_id`.
-#[derive(Default)]
-struct Pending {
-    credentials: HashMap<String, CredentialReply>,
-    reports: HashMap<String, ReportReply>,
-}
-
-/// A handle on the running session; dropping it ends the task.
+/// A handle on the running session; dropping it ends the task and closes the link.
 #[derive(Debug)]
 pub struct Session {
-    commands: mpsc::UnboundedSender<Command>,
+    link: Arc<Link>,
     status: watch::Receiver<Status>,
     task: JoinHandle<()>,
-}
-
-impl std::fmt::Debug for Command {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Command::Credential { request, .. } => f
-                .debug_struct("Credential")
-                .field("request_id", &request.request_id)
-                .finish_non_exhaustive(),
-            Command::HeadPushed { report, .. } => f
-                .debug_struct("HeadPushed")
-                .field("request_id", &report.request_id)
-                .finish_non_exhaustive(),
-        }
-    }
 }
 
 impl Session {
     /// Starts the supervisor task on the current tokio runtime, logging to `log`.
     pub fn spawn(config: SessionConfig, log: impl Write + Send + 'static) -> Session {
-        let (commands, received) = mpsc::unbounded_channel();
+        let log = SharedLog::new(log);
+        let client = Endpoint::from_shared(config.plane_address.clone())
+            .ok()
+            .map(|endpoint| {
+                RunnerServiceClient::new(
+                    endpoint
+                        .connect_timeout(CONNECT_TIMEOUT)
+                        .http2_keep_alive_interval(config.keep_alive_interval)
+                        .keep_alive_timeout(config.keep_alive_timeout)
+                        .keep_alive_while_idle(true)
+                        .connect_lazy(),
+                )
+            });
+        let link = Arc::new(Link::new(
+            LinkSettings {
+                plane_address: config.plane_address.clone(),
+                call_timeout: config.call_timeout,
+                push_guard: config.push_guard,
+                store: config.store.clone(),
+            },
+            client.clone(),
+            log.clone(),
+        ));
         let (status, watched) = watch::channel(Status {
             state: SessionState::Connecting,
             facts: None,
@@ -313,17 +320,22 @@ impl Session {
         let supervisor = Supervisor {
             backoff: config.backoff.clone(),
             config,
-            log: Box::new(log),
-            commands: received,
+            log,
+            link: Arc::clone(&link),
+            client,
             status,
-            outbox_epoch: Uuid::now_v7().to_string(),
         };
         let task = tokio::spawn(supervisor.run());
         Session {
-            commands,
+            link,
             status: watched,
             task,
         }
+    }
+
+    /// The session's link with the plane.
+    pub fn link(&self) -> Arc<Link> {
+        Arc::clone(&self.link)
     }
 
     /// The latest facts, `None` before any arrive.
@@ -331,7 +343,7 @@ impl Session {
         self.status.borrow().facts.clone()
     }
 
-    /// How many streams the plane has accepted.
+    /// How many accepted streams the session has served.
     pub fn connections(&self) -> u64 {
         self.status.borrow().connections
     }
@@ -369,14 +381,16 @@ impl Session {
         }
     }
 
-    /// Asks the plane for a credential for `request`, under a fresh `request_id` in place of its own, at
-    /// once; the returned future waits for the answer with that id.
+    /// Asks the plane for a credential for `request`, under a fresh `request_id` in place of its
+    /// own, at once; the returned future waits for the answer with that id.
     ///
     /// # Errors
     ///
     /// [`CredentialError::Disconnected`] at once when no stream is open, while the session
     /// registers, authenticates, opens `Connect` or waits to retry, or when the stream ends
     /// before the answer; the caller may answer it by asking again.
+    /// [`CredentialError::LeaseUnconfirmed`] at once for a push fenced by an attempt when more
+    /// than [`SessionConfig::push_guard`] has passed since the last `HeartbeatAck`.
     /// [`CredentialError::Denied`] with the plane's refusal. [`CredentialError::Malformed`] for
     /// an answer that fails its receive check, such as a credential without its token or
     /// expiry.
@@ -384,19 +398,8 @@ impl Session {
         &self,
         request: &wire::CredentialRequest,
     ) -> impl Future<Output = Result<wire::Credential, CredentialError>> + Send + 'static {
-        let request = wire::CredentialRequest {
-            request_id: Uuid::now_v7().to_string(),
-            ..request.clone()
-        };
-        let (reply, answer) = oneshot::channel();
-        let command = Command::Credential { request, reply };
-        let sent = self.commands.send(command).is_ok();
-        async move {
-            if !sent {
-                return Err(CredentialError::Disconnected);
-            }
-            answer.await.unwrap_or(Err(CredentialError::Disconnected))
-        }
+        let answer = self.link.credential(request.clone());
+        async move { answer.await.map_err(CredentialError::from) }
     }
 
     /// Reports `pushed` to the plane as a `HeadPushed` numbered by a fresh `request_id`, at
@@ -411,147 +414,179 @@ impl Session {
         &self,
         pushed: PushedHead,
     ) -> impl Future<Output = Result<(), ReportError>> + Send + 'static {
-        let (reply, answer) = oneshot::channel();
-        let command = Command::HeadPushed {
-            report: wire::HeadPushed {
-                request_id: Uuid::now_v7().to_string(),
-                repo_key: pushed.repo_key,
-                branch: pushed.branch,
-                previous_head: pushed.previous_head,
-                head: pushed.head,
-                shape_kept: pushed.shape_kept,
-            },
-            reply,
-        };
-        let sent = self.commands.send(command).is_ok();
-        async move {
-            if !sent {
-                return Err(ReportError::Disconnected);
-            }
-            answer.await.unwrap_or(Err(ReportError::Disconnected))
-        }
+        self.link.report_head(wire::HeadPushed {
+            request_id: Uuid::now_v7().to_string(),
+            repo_key: pushed.repo_key,
+            branch: pushed.branch,
+            previous_head: pushed.previous_head,
+            head: pushed.head,
+            shape_kept: pushed.shape_kept,
+        })
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.task.abort();
+        self.link.close();
     }
 }
 
-/// How a call bounded by [`Supervisor::guarded`] ended.
-enum Guarded<T> {
-    /// The call finished.
-    Done(T),
+/// Why `Register` failed.
+enum CallFailure {
+    /// It failed with this code.
+    Failed(tonic::Code),
     /// It ran past the call timeout.
     TimedOut,
-    /// The handle is gone.
-    Closed,
-}
-
-/// Why a cycle opened no stream.
-enum NoStream {
-    /// A call failed with this code.
-    Failed(tonic::Code),
-    /// A call ran past the call timeout.
-    TimedOut,
-    /// The handle is gone.
-    Closed,
-}
-
-/// How a stream ended.
-enum Ended {
-    /// It closed or broke; reconnect after the backoff.
-    Lost,
-    /// The plane sent `GoAway`; reconnect after its delay, or the backoff without one.
-    GoAway(Option<Duration>),
-    /// The plane rejected the `Hello` with `upgrade_required`.
-    UpgradeRequired,
-    /// The handle is gone.
-    Closed,
 }
 
 /// The supervisor task's state.
 struct Supervisor {
     config: SessionConfig,
     backoff: Backoff,
-    log: Box<dyn Write + Send>,
-    commands: mpsc::UnboundedReceiver<Command>,
+    log: SharedLog,
+    link: Arc<Link>,
+    /// The plane's client; `None` when its address is not a URL.
+    client: Option<RunnerServiceClient<Channel>>,
     status: watch::Sender<Status>,
-    outbox_epoch: String,
 }
 
 impl Supervisor {
     /// Writes one log line.
-    fn log(&mut self, line: std::fmt::Arguments<'_>) {
+    fn log(&self, line: std::fmt::Arguments<'_>) {
+        let mut log = self.log.clone();
         // A log that cannot be written leaves the session running.
-        let _ = writeln!(self.log, "mintswarm-runner: {line}");
-        let _ = self.log.flush();
+        let _ = writeln!(log, "mintswarm-runner: {line}");
+        let _ = log.flush();
     }
 
     fn set_state(&self, state: SessionState) {
-        self.status.send_modify(|status| status.state = state);
+        self.status.send_if_modified(|status| {
+            let changed = status.state != state;
+            status.state = state;
+            changed
+        });
     }
 
     async fn run(mut self) {
         let url = self.config.plane_address.clone();
-        let endpoint = match Endpoint::from_shared(url.clone()) {
-            Ok(endpoint) => endpoint
-                .connect_timeout(CONNECT_TIMEOUT)
-                .http2_keep_alive_interval(self.config.keep_alive_interval)
-                .keep_alive_timeout(self.config.keep_alive_timeout)
-                .keep_alive_while_idle(true),
-            Err(_) => {
-                self.log(format_args!("the plane address {url} is not a valid URL"));
-                self.set_state(SessionState::Stopped);
+        let Some(mut client) = self.client.clone() else {
+            self.log(format_args!("the plane address {url} is not a valid URL"));
+            self.set_state(SessionState::Stopped);
+            return;
+        };
+        self.log(format_args!("connecting to {url}"));
+        while let Err(failure) = self.register(&mut client).await {
+            let text = match failure {
+                CallFailure::Failed(code) => format!("failed: {code:?}"),
+                CallFailure::TimedOut => "timed out".to_owned(),
+            };
+            self.log(format_args!("Register {text}"));
+            self.pause(None).await;
+        }
+        let mut generations = self.link.generation();
+        let mut own = generations.borrow().number;
+        let hello = self.hello();
+        self.link.reopen(hello, own).await;
+        // The generation whose `Open` was counted, and its heartbeat timer.
+        let mut served: Option<u64> = None;
+        let mut heartbeat: Option<tokio::time::Interval> = None;
+        // Whether the capabilities' sender is alive, so that they may still change.
+        let mut capabilities_open = true;
+        loop {
+            let current: Generation = generations.borrow_and_update().clone();
+            if self.link.upgrade_required() {
+                self.log(format_args!(
+                    "the plane requires a newer runner; not reconnecting"
+                ));
+                self.set_state(SessionState::UpgradeRequired);
                 return;
             }
-        };
-        let mut client = RunnerServiceClient::new(endpoint.connect_lazy());
-        self.log(format_args!("connecting to {url}"));
-        let mut registered = false;
-        loop {
-            if !registered {
-                match self.register(&mut client).await {
-                    Ok(()) => registered = true,
-                    Err(NoStream::Closed) => return,
-                    Err(failure) => {
-                        self.log(format_args!("Register {}", failure_text(&failure)));
-                        if self.pause(None).await.is_err() {
-                            return;
-                        }
-                        continue;
-                    }
-                }
-            }
-            let ended = match self.cycle(&mut client).await {
-                Ok(ended) => ended,
-                Err(NoStream::Closed) => Ended::Closed,
-                Err(failure) => {
-                    self.set_state(SessionState::Connecting);
-                    self.log(format_args!(
-                        "cannot open a session: {}",
-                        failure_text(&failure)
-                    ));
-                    Ended::Lost
-                }
-            };
-            self.set_state(SessionState::Connecting);
-            let delay = match ended {
-                Ended::Closed => return,
-                Ended::UpgradeRequired => {
-                    self.log(format_args!(
-                        "the plane requires a newer runner; not reconnecting"
-                    ));
-                    self.set_state(SessionState::UpgradeRequired);
-                    self.drain_disconnected().await;
+            if current.number < own {
+                // Phases only move forward, so this never happens; wait for the next one.
+                if generations.changed().await.is_err() {
                     return;
                 }
-                Ended::GoAway(delay) => delay,
-                Ended::Lost => None,
-            };
-            if self.pause(delay).await.is_err() {
-                return;
+                continue;
+            }
+            own = current.number;
+            match current.phase {
+                Phase::Opening => {
+                    heartbeat = None;
+                    self.set_state(SessionState::Connecting);
+                    if generations.changed().await.is_err() {
+                        return;
+                    }
+                }
+                Phase::Open(accepted) => {
+                    if served != Some(own) {
+                        served = Some(own);
+                        heartbeat = Some(heartbeat_timer(&accepted));
+                        self.adopt(&accepted);
+                    }
+                    let Some(timer) = heartbeat.as_mut() else {
+                        continue;
+                    };
+                    if !self
+                        .serve(&mut generations, timer, &mut capabilities_open)
+                        .await
+                    {
+                        return;
+                    }
+                }
+                Phase::Ended(end) => {
+                    heartbeat = None;
+                    self.set_state(SessionState::Connecting);
+                    let delay = match end {
+                        StreamEnd::GoAway(delay) => delay,
+                        _ => None,
+                    };
+                    self.pause(delay).await;
+                    let hello = self.hello();
+                    self.link.reopen(hello, own).await;
+                }
+            }
+        }
+    }
+
+    /// Takes an accepted stream's facts, counts the connection and resets the backoff.
+    fn adopt(&mut self, accepted: &wire::HelloAccepted) {
+        self.backoff.reset();
+        self.status.send_modify(|status| {
+            status.state = SessionState::Connected;
+            status.connections += 1;
+            status.facts = Some(Facts {
+                session_id: Some(accepted.session_id.clone()),
+                repositories: accepted.repositories.clone(),
+                memory_store: accepted.memory_store.clone(),
+            });
+        });
+    }
+
+    /// Serves the open stream until the generation channel changes: the timer heartbeat and
+    /// the capabilities updates. `false` when the link is gone.
+    async fn serve(
+        &mut self,
+        generations: &mut watch::Receiver<Generation>,
+        heartbeat: &mut tokio::time::Interval,
+        capabilities_open: &mut bool,
+    ) -> bool {
+        loop {
+            tokio::select! {
+                changed = generations.changed() => return changed.is_ok(),
+                _ = heartbeat.tick() => self.link.send_timer_heartbeat(self.heartbeat()),
+                changed = self.config.capabilities.changed(), if *capabilities_open => {
+                    if changed.is_err() {
+                        *capabilities_open = false;
+                        continue;
+                    }
+                    let capabilities = self.config.capabilities.borrow_and_update().clone();
+                    self.link.send_capabilities(wire::CapabilitiesUpdate {
+                        capabilities: capabilities.results,
+                        harnesses: capabilities.harnesses,
+                    });
+                    self.log(format_args!("the capabilities changed; sent them to the plane"));
+                }
             }
         }
     }
@@ -561,12 +596,17 @@ impl Supervisor {
     async fn register(
         &mut self,
         client: &mut RunnerServiceClient<Channel>,
-    ) -> Result<(), NoStream> {
+    ) -> Result<(), CallFailure> {
         let request = wire::RegisterRequest {
             runner_version: self.config.runner_version.clone(),
             ..wire::RegisterRequest::default()
         };
-        let response = self.guarded(client.register(request)).await?.into_inner();
+        let response =
+            match tokio::time::timeout(self.config.call_timeout, client.register(request)).await {
+                Ok(Ok(response)) => response.into_inner(),
+                Ok(Err(status)) => return Err(CallFailure::Failed(status.code())),
+                Err(_) => return Err(CallFailure::TimedOut),
+            };
         match response.receive() {
             Ok(response) => {
                 self.status.send_modify(|status| {
@@ -587,79 +627,14 @@ impl Supervisor {
         Ok(())
     }
 
-    /// One connection cycle: `Authenticate`, `Connect` with a `Hello`, and the stream until it
-    /// ends.
-    async fn cycle(
-        &mut self,
-        client: &mut RunnerServiceClient<Channel>,
-    ) -> Result<Ended, NoStream> {
-        let bearer = self
-            .guarded(client.authenticate(wire::AuthenticateRequest::default()))
-            .await?
-            .into_inner()
-            .receive()
-            .ok()
-            .and_then(|response| response.access_token)
-            .map(|token| token.value);
-        let (outbound, queued) = mpsc::unbounded_channel();
-        // The receiver is alive: it is moved into the request below.
-        let _ = outbound.send(wire::ConnectRequest {
-            body: Some(connect_request::Body::Hello(self.hello())),
-        });
-        let mut request = Request::new(UnboundedReceiverStream::new(queued));
-        if let Some(token) = bearer {
-            match format!("Bearer {token}").parse() {
-                Ok(value) => {
-                    request.metadata_mut().insert("authorization", value);
-                }
-                Err(_) => self.log(format_args!(
-                    "the access token is not a valid header value; connecting without it"
-                )),
-            }
-        }
-        let inbound = self.guarded(client.connect(request)).await?.into_inner();
-        Ok(self.stream(inbound, outbound).await)
-    }
-
-    /// Awaits `call` for at most the call timeout, failing every credential request and head
-    /// report meanwhile as disconnected, as no stream is open.
-    async fn guarded<T>(
-        &mut self,
-        call: impl Future<Output = Result<T, tonic::Status>>,
-    ) -> Result<T, NoStream> {
-        let outcome = {
-            let bounded = tokio::time::timeout(self.config.call_timeout, call);
-            tokio::pin!(bounded);
-            loop {
-                tokio::select! {
-                    result = &mut bounded => break match result {
-                        Ok(result) => Guarded::Done(result),
-                        Err(_) => Guarded::TimedOut,
-                    },
-                    command = self.commands.recv() => match command {
-                        Some(command) => command.disconnected(),
-                        None => break Guarded::Closed,
-                    },
-                }
-            }
-        };
-        match outcome {
-            Guarded::Done(Ok(response)) => Ok(response),
-            Guarded::Done(Err(status)) => Err(NoStream::Failed(status.code())),
-            Guarded::TimedOut => Err(NoStream::TimedOut),
-            Guarded::Closed => Err(NoStream::Closed),
-        }
-    }
-
-    /// The observer `Hello` this runner opens every stream with, with the latest capabilities,
-    /// which are then seen.
+    /// The session's own `Hello`, in the configured mode, with the latest capabilities, which
+    /// are then seen; the link sets its outbox position.
     fn hello(&mut self) -> wire::Hello {
         let capabilities = self.config.capabilities.borrow_and_update().clone();
         wire::Hello {
             runner_version: self.config.runner_version.clone(),
             protocol_minor: 0,
-            outbox_epoch: self.outbox_epoch.clone(),
-            mode: wire::RunnerMode::Observer.into(),
+            mode: self.config.mode.into(),
             workers_total: self.config.workers_total,
             host: rustix::system::uname()
                 .nodename()
@@ -676,308 +651,42 @@ impl Supervisor {
     /// The periodic `Heartbeat`: online, every worker free, no load, no held attempts, the usage
     /// limits as they were last read, each with its own time, and the digest of the latest probe
     /// results.
-    fn heartbeat(&self) -> wire::ConnectRequest {
-        wire::ConnectRequest {
-            body: Some(connect_request::Body::Heartbeat(wire::Heartbeat {
-                state: wire::RunnerState::Online.into(),
-                workers_free: self.config.workers_total,
-                workers_total: self.config.workers_total,
-                load: Some(wire::LoadSummary::default()),
-                capabilities_digest: probe::digest(&self.config.capabilities.borrow().results),
-                budget: self
-                    .config
-                    .limits
-                    .iter()
-                    .flat_map(|limits| limits.borrow().clone())
-                    .collect(),
-                ..wire::Heartbeat::default()
-            })),
+    fn heartbeat(&self) -> wire::Heartbeat {
+        wire::Heartbeat {
+            state: wire::RunnerState::Online.into(),
+            workers_free: self.config.workers_total,
+            workers_total: self.config.workers_total,
+            load: Some(wire::LoadSummary::default()),
+            capabilities_digest: probe::digest(&self.config.capabilities.borrow().results),
+            budget: self
+                .config
+                .limits
+                .iter()
+                .flat_map(|limits| limits.borrow().clone())
+                .collect(),
+            ..wire::Heartbeat::default()
         }
     }
 
-    /// Serves one open stream until it ends.
-    async fn stream(
-        &mut self,
-        mut inbound: Streaming<wire::ConnectResponse>,
-        outbound: mpsc::UnboundedSender<wire::ConnectRequest>,
-    ) -> Ended {
-        let mut pending = Pending::default();
-        let mut heartbeat: Option<tokio::time::Interval> = None;
-        // Whether the capabilities' sender is alive, so that they may still change.
-        let mut capabilities_open = true;
-        let ended = loop {
-            let tick = async {
-                match heartbeat.as_mut() {
-                    Some(interval) => interval.tick().await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                message = inbound.message() => match message {
-                    Ok(Some(response)) => {
-                        if let Some(ended) = self.on_response(response, &mut pending, &mut heartbeat) {
-                            break ended;
-                        }
-                    }
-                    Ok(None) => {
-                        self.log(format_args!("the stream closed"));
-                        break Ended::Lost;
-                    }
-                    Err(status) => {
-                        self.log(format_args!("the stream ended: {:?}", status.code()));
-                        break Ended::Lost;
-                    }
-                },
-                command = self.commands.recv() => match command {
-                    Some(Command::Credential { request, reply }) => {
-                        let request_id = request.request_id.clone();
-                        let sent = outbound.send(wire::ConnectRequest {
-                            body: Some(connect_request::Body::CredentialRequest(request)),
-                        });
-                        if sent.is_ok() {
-                            self.log(format_args!("credential request {request_id} sent"));
-                            pending.credentials.insert(request_id, reply);
-                        } else {
-                            // The waiting caller may be gone, which leaves nothing to tell.
-                            let _ = reply.send(Err(CredentialError::Disconnected));
-                        }
-                    }
-                    Some(Command::HeadPushed { report, reply }) => {
-                        let request_id = report.request_id.clone();
-                        let sent = outbound.send(wire::ConnectRequest {
-                            body: Some(connect_request::Body::HeadPushed(report)),
-                        });
-                        if sent.is_ok() {
-                            self.log(format_args!("head report {request_id} sent"));
-                            pending.reports.insert(request_id, reply);
-                        } else {
-                            // The waiting caller may be gone, which leaves nothing to tell.
-                            let _ = reply.send(Err(ReportError::Disconnected));
-                        }
-                    }
-                    None => break Ended::Closed,
-                },
-                _ = tick => {
-                    // A closed stream shows on the inbound side.
-                    let _ = outbound.send(self.heartbeat());
-                }
-                changed = self.config.capabilities.changed(), if capabilities_open => {
-                    if changed.is_err() {
-                        capabilities_open = false;
-                        continue;
-                    }
-                    let capabilities = self.config.capabilities.borrow_and_update().clone();
-                    // A closed stream shows on the inbound side.
-                    let _ = outbound.send(wire::ConnectRequest {
-                        body: Some(connect_request::Body::Capabilities(wire::CapabilitiesUpdate {
-                            capabilities: capabilities.results,
-                            harnesses: capabilities.harnesses,
-                        })),
-                    });
-                    self.log(format_args!("the capabilities changed; sent them to the plane"));
-                }
-            }
-        };
-        if !pending.credentials.is_empty() {
-            self.log(format_args!(
-                "{} credential requests failed: disconnected",
-                pending.credentials.len()
-            ));
-        }
-        for (_, reply) in pending.credentials.drain() {
-            // The waiting caller may be gone, which leaves nothing to tell.
-            let _ = reply.send(Err(CredentialError::Disconnected));
-        }
-        if !pending.reports.is_empty() {
-            self.log(format_args!(
-                "{} head reports failed: disconnected",
-                pending.reports.len()
-            ));
-        }
-        for (_, reply) in pending.reports.drain() {
-            // The waiting caller may be gone, which leaves nothing to tell.
-            let _ = reply.send(Err(ReportError::Disconnected));
-        }
-        ended
-    }
-
-    /// Handles one message from the plane; `Some` when the stream ends with it.
-    fn on_response(
-        &mut self,
-        response: wire::ConnectResponse,
-        pending: &mut Pending,
-        heartbeat: &mut Option<tokio::time::Interval>,
-    ) -> Option<Ended> {
-        use connect_response::Body;
-        // An answer to a waiting request that fails its receive check still answers it.
-        if let Some(Body::CredentialResponse(answer)) = &response.body
-            && pending.credentials.contains_key(&answer.request_id)
-            && let Err(error) = response.clone().receive()
-        {
-            let request_id = answer.request_id.clone();
-            self.log(format_args!(
-                "credential request {request_id} answered: malformed ({error})"
-            ));
-            if let Some(reply) = pending.credentials.remove(&request_id) {
-                // The waiting caller may be gone, which leaves nothing to tell.
-                let _ = reply.send(Err(CredentialError::Malformed(FromWireError {
-                    field: error.field,
-                    rule: error.rule,
-                })));
-            }
-            return None;
-        }
-        let response = match response.receive() {
-            Ok(response) => response,
-            Err(error) => {
-                self.log(format_args!("ignored a message from the plane: {error}"));
-                return None;
-            }
-        };
-        match response.body? {
-            Body::HelloAck(ack) => match ack.result? {
-                hello_ack::Result::Accepted(accepted) => {
-                    let seconds = accepted
-                        .timings
-                        .as_ref()
-                        .map_or(0, |timings| timings.heartbeat_seconds);
-                    let period = heartbeat_period(seconds);
-                    let mut interval =
-                        tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    *heartbeat = Some(interval);
-                    self.backoff.reset();
-                    self.status.send_modify(|status| {
-                        status.state = SessionState::Connected;
-                        status.connections += 1;
-                        status.facts = Some(Facts {
-                            session_id: Some(accepted.session_id),
-                            repositories: accepted.repositories,
-                            memory_store: accepted.memory_store,
-                        });
-                    });
-                    let url = self.config.plane_address.clone();
-                    self.log(format_args!("connected to {url}"));
-                    None
-                }
-                hello_ack::Result::Rejected(rejected) => {
-                    let status = wire::HelloRejectionStatus::try_from(rejected.status)
-                        .unwrap_or(wire::HelloRejectionStatus::Unspecified);
-                    self.log(format_args!(
-                        "the plane rejected the Hello: {}",
-                        status.as_str_name()
-                    ));
-                    Some(match status {
-                        wire::HelloRejectionStatus::UpgradeRequired => Ended::UpgradeRequired,
-                        _ => Ended::Lost,
-                    })
-                }
-            },
-            Body::CredentialResponse(answer) => {
-                let Some(reply) = pending.credentials.remove(&answer.request_id) else {
-                    self.log(format_args!(
-                        "a credential answer for an unknown request {}",
-                        answer.request_id
-                    ));
-                    return None;
-                };
-                let result = match answer.result? {
-                    credential_response::Result::Credential(granted) => {
-                        link::granted(granted).map_err(CredentialError::Malformed)
-                    }
-                    credential_response::Result::Denied(denied) => Err(CredentialError::Denied {
-                        reason: wire::CredentialDenialReason::try_from(denied.reason)
-                            .unwrap_or(wire::CredentialDenialReason::Unspecified)
-                            .as_str_name()
-                            .to_owned(),
-                        detail: denied.detail,
-                    }),
-                };
-                self.log(format_args!(
-                    "credential request {} answered: {}",
-                    answer.request_id,
-                    if result.is_ok() { "granted" } else { "refused" }
-                ));
-                // The waiting caller may be gone, which leaves nothing to tell.
-                let _ = reply.send(result);
-                None
-            }
-            Body::HeadRecorded(answer) => {
-                let Some(reply) = pending.reports.remove(&answer.request_id) else {
-                    self.log(format_args!(
-                        "a head report answer for an unknown request {}",
-                        answer.request_id
-                    ));
-                    return None;
-                };
-                self.log(format_args!(
-                    "head report {} answered: {}",
-                    answer.request_id,
-                    if answer.recorded {
-                        "recorded"
-                    } else {
-                        "not recorded"
-                    }
-                ));
-                let result = if answer.recorded {
-                    Ok(())
-                } else {
-                    Err(ReportError::NotRecorded(answer.detail))
-                };
-                // The waiting caller may be gone, which leaves nothing to tell.
-                let _ = reply.send(result);
-                None
-            }
-            Body::GoAway(go_away) => {
-                let reason = wire::GoAwayReason::try_from(go_away.reason)
-                    .unwrap_or(wire::GoAwayReason::Unspecified);
-                self.log(format_args!(
-                    "the plane said GoAway: {}",
-                    reason.as_str_name()
-                ));
-                Some(Ended::GoAway(
-                    go_away
-                        .reconnect_after
-                        .and_then(|after| Duration::try_from(after).ok()),
-                ))
-            }
-            _ => None,
-        }
-    }
-
-    /// Waits `delay`, or the next backoff delay when `None`, answering credential requests and
-    /// head reports as disconnected meanwhile. `Err` when the handle is gone.
-    async fn pause(&mut self, delay: Option<Duration>) -> Result<(), ()> {
+    /// Waits `delay`, or the next backoff delay when `None`.
+    async fn pause(&mut self, delay: Option<Duration>) {
         let delay = delay.unwrap_or_else(|| self.backoff.next_delay());
         self.log(format_args!("reconnecting in {} ms", delay.as_millis()));
-        let sleep = tokio::time::sleep(delay);
-        tokio::pin!(sleep);
-        loop {
-            tokio::select! {
-                () = &mut sleep => return Ok(()),
-                command = self.commands.recv() => match command {
-                    Some(command) => command.disconnected(),
-                    None => return Err(()),
-                },
-            }
-        }
-    }
-
-    /// Answers every request as disconnected until the handle is gone.
-    async fn drain_disconnected(&mut self) {
-        while let Some(command) = self.commands.recv().await {
-            command.disconnected();
-        }
+        tokio::time::sleep(delay).await;
     }
 }
 
-/// A failed call's error class, for the log.
-fn failure_text(failure: &NoStream) -> String {
-    match failure {
-        NoStream::Failed(code) => format!("failed: {code:?}"),
-        NoStream::TimedOut => "timed out".to_owned(),
-        NoStream::Closed => "ended: the session closed".to_owned(),
-    }
+/// The heartbeat timer of an accepted stream: every `heartbeat_seconds` its timings name, the
+/// first one period from now.
+fn heartbeat_timer(accepted: &wire::HelloAccepted) -> tokio::time::Interval {
+    let seconds = accepted
+        .timings
+        .as_ref()
+        .map_or(0, |timings| timings.heartbeat_seconds);
+    let period = heartbeat_period(seconds);
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
 }
 
 /// The heartbeat interval for a `HelloAccepted`'s `heartbeat_seconds`, the default for 0.
@@ -991,9 +700,39 @@ fn heartbeat_period(seconds: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use mintswarm_proto::runner::v1::connect_request;
+
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    /// A supervisor for `config` whose link has opened nothing.
+    fn supervisor(config: SessionConfig, backoff: Backoff) -> Supervisor {
+        let log = SharedLog::new(std::io::sink());
+        let link = Arc::new(Link::new(
+            LinkSettings {
+                plane_address: config.plane_address.clone(),
+                call_timeout: config.call_timeout,
+                push_guard: config.push_guard,
+                store: None,
+            },
+            None,
+            log.clone(),
+        ));
+        let (status, _watched) = watch::channel(Status {
+            state: SessionState::Connecting,
+            facts: None,
+            connections: 0,
+        });
+        Supervisor {
+            config,
+            backoff,
+            log,
+            link,
+            client: None,
+            status,
+        }
+    }
 
     #[test]
     fn the_backoff_doubles_up_to_its_cap() {
@@ -1025,92 +764,25 @@ mod tests {
         assert_eq!(backoff.next_delay(), 10 * MS);
     }
 
-    #[tokio::test]
-    async fn reconnect_after_overrides_the_backoff() {
-        let (_commands, received) = mpsc::unbounded_channel();
-        let (status, _watched) = watch::channel(Status {
-            state: SessionState::Connecting,
-            facts: None,
-            connections: 0,
-        });
-        let mut supervisor = Supervisor {
-            config: SessionConfig::new("http://127.0.0.1:9"),
-            backoff: Backoff::new(Duration::from_secs(3600), Duration::from_secs(3600)),
-            log: Box::new(std::io::sink()),
-            commands: received,
-            status,
-            outbox_epoch: "epoch".to_owned(),
-        };
-        let go_away = wire::ConnectResponse {
-            body: Some(connect_response::Body::GoAway(wire::GoAway {
-                reason: wire::GoAwayReason::Shutdown.into(),
-                reconnect_after: Some(mintswarm_proto::prost_types::Duration {
-                    seconds: 0,
-                    nanos: 5_000_000,
-                }),
-            })),
-        };
-        let ended = supervisor.on_response(go_away, &mut Pending::default(), &mut None);
-        let Some(Ended::GoAway(Some(delay))) = ended else {
-            panic!("a GoAway with reconnect_after ends the stream with its delay");
-        };
-        assert_eq!(delay, 5 * MS);
-        // The pause takes the GoAway's delay, not the hour of the backoff.
-        tokio::time::timeout(Duration::from_secs(5), supervisor.pause(Some(delay)))
-            .await
-            .expect("the pause ends after the GoAway's delay")
-            .expect("the handle is alive");
-        assert_eq!(supervisor.backoff.last, None);
+    #[test]
+    fn the_default_config_is_an_observer_with_a_40_s_push_guard_and_no_store() {
+        let config = SessionConfig::new("http://127.0.0.1:9");
+        assert_eq!(config.mode, wire::RunnerMode::Observer);
+        assert_eq!(config.push_guard, Duration::from_secs(40));
+        assert!(config.store.is_none());
     }
 
-    #[test]
-    fn a_head_recorded_answers_its_report() {
-        let (_commands, received) = mpsc::unbounded_channel();
-        let (status, _watched) = watch::channel(Status {
-            state: SessionState::Connecting,
-            facts: None,
-            connections: 0,
-        });
-        let mut supervisor = Supervisor {
-            config: SessionConfig::new("http://127.0.0.1:9"),
-            backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(1)),
-            log: Box::new(std::io::sink()),
-            commands: received,
-            status,
-            outbox_epoch: "epoch".to_owned(),
-        };
-        let mut pending = Pending::default();
-        let (kept, mut kept_answer) = oneshot::channel();
-        let (refused, mut refused_answer) = oneshot::channel();
-        pending.reports.insert("h-1".to_owned(), kept);
-        pending.reports.insert("h-2".to_owned(), refused);
-        let recorded = |request_id: &str, recorded: bool, detail: &str| wire::ConnectResponse {
-            body: Some(connect_response::Body::HeadRecorded(wire::HeadRecorded {
-                request_id: request_id.to_owned(),
-                recorded,
-                detail: detail.to_owned(),
-            })),
-        };
-        assert!(
-            supervisor
-                .on_response(recorded("h-1", true, ""), &mut pending, &mut None)
-                .is_none()
+    #[tokio::test]
+    async fn a_pause_takes_the_given_delay_over_the_backoff() {
+        let mut supervisor = supervisor(
+            SessionConfig::new("http://127.0.0.1:9"),
+            Backoff::new(Duration::from_secs(3600), Duration::from_secs(3600)),
         );
-        assert!(
-            supervisor
-                .on_response(
-                    recorded("h-2", false, "no such key"),
-                    &mut pending,
-                    &mut None
-                )
-                .is_none()
-        );
-        assert!(matches!(kept_answer.try_recv(), Ok(Ok(()))));
-        assert!(matches!(
-            refused_answer.try_recv(),
-            Ok(Err(ReportError::NotRecorded(detail))) if detail == "no such key"
-        ));
-        assert!(pending.reports.is_empty());
+        // The pause takes the given delay, not the hour of the backoff.
+        tokio::time::timeout(Duration::from_secs(5), supervisor.pause(Some(5 * MS)))
+            .await
+            .expect("the pause ends after the given delay");
+        assert_eq!(supervisor.backoff.last, None);
     }
 
     #[test]
@@ -1119,35 +791,29 @@ mod tests {
         assert_eq!(heartbeat_period(3), Duration::from_secs(3));
     }
 
-    #[test]
-    fn the_heartbeat_passes_the_receive_check() {
-        let (_commands, received) = mpsc::unbounded_channel();
-        let (status, _watched) = watch::channel(Status {
-            state: SessionState::Connecting,
-            facts: None,
-            connections: 0,
-        });
+    #[tokio::test]
+    async fn the_heartbeat_and_the_hello_pass_the_receive_check() {
         let limit = |name: &str| Limit {
             name: name.to_owned(),
             used_percent: 1.0,
             ..Limit::default()
         };
         let budget = |supervisor: &Supervisor| {
-            let Some(connect_request::Body::Heartbeat(heartbeat)) =
-                supervisor.heartbeat().receive().unwrap().body
+            let Some(connect_request::Body::Heartbeat(heartbeat)) = wire::ConnectRequest {
+                body: Some(connect_request::Body::Heartbeat(supervisor.heartbeat())),
+            }
+            .receive()
+            .unwrap()
+            .body
             else {
                 panic!("a heartbeat");
             };
             heartbeat.budget
         };
-        let mut supervisor = Supervisor {
-            config: SessionConfig::new("http://127.0.0.1:9"),
-            backoff: Backoff::new(MS, MS),
-            log: Box::new(std::io::sink()),
-            commands: received,
-            status,
-            outbox_epoch: Uuid::now_v7().to_string(),
-        };
+        let mut supervisor = supervisor(
+            SessionConfig::new("http://127.0.0.1:9"),
+            Backoff::new(MS, MS),
+        );
         assert!(budget(&supervisor).is_empty(), "no limits by default");
         let (first, watched) = watch::channel(vec![limit("a")]);
         let (_second, also_watched) = watch::channel(vec![limit("b")]);
@@ -1155,8 +821,13 @@ mod tests {
         assert_eq!(budget(&supervisor), [limit("a"), limit("b")]);
         first.send_replace(Vec::new());
         assert_eq!(budget(&supervisor), [limit("b")]);
+        // The link sets the outbox epoch before the Hello is sent.
+        let hello = wire::Hello {
+            outbox_epoch: Uuid::now_v7().to_string(),
+            ..supervisor.hello()
+        };
         wire::ConnectRequest {
-            body: Some(connect_request::Body::Hello(supervisor.hello())),
+            body: Some(connect_request::Body::Hello(hello)),
         }
         .receive()
         .unwrap();
