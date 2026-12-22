@@ -953,6 +953,11 @@ async fn state_sync_subcommand_blocks_a_queued_issue_and_leaves_an_unchanged_one
             "listen: 127.0.0.1:0
 database:
   url: \"{url}\"
+secret_store:
+  key:
+    store: file
+    service: mintswarm-secret-store
+    account: plane
 projects:
   - project_id: {PROJECT}
     repositories:

@@ -1,9 +1,10 @@
 //! Loaders for mintswarm's YAML configuration: the repository config `.mintswarm/config.yaml`,
-//! the runner config, the control plane's `mintswarm.yaml`, the capability probe definitions, the
-//! activity rules, which share one schema between the runner's defaults and `metrics.activity` in
-//! the repository config, the GitHub host settings both the plane and the runner read
-//! ([`GithubSettings`]), and the project setup file ([`load_project_setup`]), the dogfood
-//! stand-in for the project record.
+//! the runner config, the control plane's `mintswarm.yaml` ([`load_plane_config`], with the
+//! Apps by role through [`APP_ROLE_SUFFIXES`] and the SecretStore settings), the capability
+//! probe definitions, the activity rules, which share one schema between the runner's defaults
+//! and `metrics.activity` in the repository config, the GitHub host settings both the plane and
+//! the runner read ([`GithubSettings`]), and the project setup file ([`load_project_setup`]), the
+//! dogfood stand-in for the project record.
 //!
 //! The project's factory definitions and factory settings, split into the documents of design
 //! #892 §5.1 and design #900 §7–§8 ([`DefinitionsDocument`], [`RepositoryDocument`],
@@ -83,11 +84,12 @@ pub use pipelines::{
     read_packs,
 };
 pub use plane::{
-    ApprovalsSettings, DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
-    DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL, DEFAULT_PHASE2_GUARD,
-    DEFAULT_PRIORITY_KNEE, DatabaseSettings, DevelopmentRunner, FILE_SUFFIX, GithubStatusSettings,
-    Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL, MAX_PHASE2_GUARD,
-    MAX_PRIORITY_KNEE, PlaneConfig, PrioritySettings, QueueSettings, Secret, load_plane_config,
+    APP_ROLE_SUFFIXES, AppSettings, ApprovalsSettings, DATABASE_PASSWORD_ENV, DATABASE_URL_ENV,
+    DEFAULT_ASSIGNMENT_TIMEOUT, DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL,
+    DEFAULT_PHASE2_GUARD, DEFAULT_PRIORITY_KNEE, DatabaseSettings, DevelopmentRunner, FILE_SUFFIX,
+    GithubStatusSettings, Host, KeyEntry, KeySource, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT,
+    MAX_GITHUB_STATUS_INTERVAL, MAX_PHASE2_GUARD, MAX_PRIORITY_KNEE, PlaneConfig, PrioritySettings,
+    QueueSettings, SECRET_STORE_KEY_ENV, Secret, SecretStoreSettings, app_name, load_plane_config,
 };
 pub use probes::{
     DEFAULT_PROBE_TIMEOUT, DetectMethod, ProbeDefinition, ProbeOrigin, load_probe_definition,

@@ -1,6 +1,7 @@
 //! The control plane's `mintswarm.yaml`: its keys and defaults, the project entries parsed into
-//! records, the environment overrides and their `_FILE` forms, and that neither the database URL
-//! nor the password is ever shown.
+//! records, the Apps by role and the SecretStore settings, the environment overrides and their
+//! `_FILE` forms, and that neither the database URL, the password nor the SecretStore key is ever
+//! shown.
 
 #![cfg(test)]
 
@@ -10,6 +11,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use mintswarm_config::{APP_ROLE_SUFFIXES, AppSettings, KeyEntry, KeySource};
 use mintswarm_config::{
     ApprovalsSettings, DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
     DEFAULT_GIT_HOST, DEFAULT_GITHUB_API, DEFAULT_GITHUB_STATUS_ENDPOINT,
@@ -17,12 +19,14 @@ use mintswarm_config::{
     DEFAULT_PHASE2_GUARD, DEFAULT_PRIORITY_KNEE, DevelopmentRunner, Error, GithubSettings,
     GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL,
     MAX_PHASE2_GUARD, MAX_PRIORITY_KNEE, PlaneConfig, PrioritySettings, QueueSettings,
-    load_plane_config,
+    SECRET_STORE_KEY_ENV, Secret, app_name, load_plane_config,
 };
+use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{
     GitHubUserId, InstallationId, MappingName, ProjectId, RepoKey, TrackerKey,
 };
+use mintswarm_domain::key_store::KeyStore;
 use mintswarm_domain::priority::{Priority, ShareState};
 use mintswarm_domain::project::{
     AppRole, CodeRepository, Installation, Location, MemoryBackend, MemoryStore, Owner, OwnerKind,
@@ -39,6 +43,26 @@ listen: 127.0.0.1:8080
 database:
   url: postgres://mintswarm@db:5432/mintswarm
   password: from-the-file
+apps:
+  bee:
+    slug: acme-bee
+    id: 101
+    private_key: bee-key
+    webhook_secret: hooks
+  keeper:
+    slug: acme-keeper
+    id: 102
+    private_key: keeper-key
+  sign-in:
+    slug: acme
+    id: 103
+    client_secret: envoy-client
+    webhook_secret: hooks
+secret_store:
+  key:
+    store: file
+    service: mintswarm-secret-store
+    account: plane
 projects:
   - project_id: mintswarm
     name: Mintswarm
@@ -115,6 +139,14 @@ const MINIMAL: &str = "\
 listen: 127.0.0.1:8080
 database:
   url: postgres://db/mintswarm
+secret_store:
+  key: { store: file, service: mintswarm-secret-store, account: plane }
+";
+
+/// A `secret_store` block naming a key-store entry, for the inline documents that load.
+const SECRET_STORE: &str = "\
+secret_store:
+  key: { store: file, service: mintswarm-secret-store, account: plane }
 ";
 
 /// The keys of a minimal valid project entry after `project_id: a`, indented as an entry's.
@@ -838,6 +870,7 @@ fn required_keys_given_only_by_overrides_are_enough() {
         env(&[
             (LISTEN_ENV, "[::1]:9000"),
             (DATABASE_URL_ENV, "postgres://env/mintswarm"),
+            (SECRET_STORE_KEY_ENV, "key-from-the-env"),
         ]),
     )
     .expect("loads from the overrides alone");
@@ -955,13 +988,16 @@ fn assert_hidden(result: &Result<PlaneConfig, Error>, case: &str) {
 
 #[test]
 fn the_url_and_password_are_never_shown() {
-    let in_url = format!("listen: 127.0.0.1:1\ndatabase:\n  url: postgres://u:{PLANTED}@db/x\n");
+    let in_url = format!(
+        "listen: 127.0.0.1:1\ndatabase:\n  url: postgres://u:{PLANTED}@db/x\n{SECRET_STORE}"
+    );
     let result = load(&in_url);
     assert!(result.is_ok());
     assert_hidden(&result, "in the URL");
 
-    let in_password =
-        format!("listen: 127.0.0.1:1\ndatabase:\n  url: postgres://db/x\n  password: {PLANTED}\n");
+    let in_password = format!(
+        "listen: 127.0.0.1:1\ndatabase:\n  url: postgres://db/x\n  password: {PLANTED}\n{SECRET_STORE}"
+    );
     let result = load(&in_password);
     assert!(result.is_ok());
     assert_hidden(&result, "in database.password");
@@ -1319,4 +1355,362 @@ fn a_phase2_guard_that_is_not_whole_seconds_is_refused() {
     assert_eq!(settings.scores, PrioritySettings::default().scores);
     let day = priority_of(&entry("    phase2_guard: 86400\n"));
     assert_eq!(day.phase2_guard, MAX_PHASE2_GUARD);
+}
+
+/// `listen` and `database` alone, without `secret_store`.
+const BARE: &str = "\
+listen: 127.0.0.1:8080
+database:
+  url: postgres://db/mintswarm
+";
+
+/// [`MINIMAL`] with `apps` holding `entries`, each line indented under `apps:`.
+fn with_apps(entries: &str) -> String {
+    format!("{MINIMAL}apps:\n{entries}")
+}
+
+/// The keys of a complete entry for `role`, as `key: value` pairs.
+fn app_keys(role: AppRole) -> Vec<(&'static str, &'static str)> {
+    match role {
+        AppRole::SignIn => vec![
+            ("slug", "acme"),
+            ("id", "103"),
+            ("client_secret", "envoy-client"),
+            ("webhook_secret", "hooks"),
+        ],
+        _ => vec![("slug", "acme-x"), ("id", "101"), ("private_key", "x-key")],
+    }
+}
+
+/// One `apps` entry for `role` as a flow mapping of `keys`.
+fn app_entry(role: AppRole, keys: &[(&str, &str)]) -> String {
+    let pairs: Vec<String> = keys.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+    format!("  {}: {{ {} }}\n", role.as_str(), pairs.join(", "))
+}
+
+fn sref(name: &str) -> Option<SecretRef> {
+    Some(SecretRef(name.to_owned()))
+}
+
+#[test]
+fn full_document_loads_the_apps_and_the_secret_store() {
+    let config = load(FULL).expect("loads");
+    let expected = BTreeMap::from([
+        (
+            AppRole::Bee,
+            AppSettings {
+                slug: "acme-bee".to_owned(),
+                id: 101,
+                private_key: sref("bee-key"),
+                client_secret: None,
+                webhook_secret: sref("hooks"),
+            },
+        ),
+        (
+            AppRole::Keeper,
+            AppSettings {
+                slug: "acme-keeper".to_owned(),
+                id: 102,
+                private_key: sref("keeper-key"),
+                client_secret: None,
+                webhook_secret: None,
+            },
+        ),
+        (
+            AppRole::SignIn,
+            AppSettings {
+                slug: "acme".to_owned(),
+                id: 103,
+                private_key: None,
+                client_secret: sref("envoy-client"),
+                webhook_secret: sref("hooks"),
+            },
+        ),
+    ]);
+    assert_eq!(config.apps, expected);
+    assert_eq!(
+        config.secret_store.key,
+        KeySource::Entry(KeyEntry {
+            store: KeyStore::File,
+            service: "mintswarm-secret-store".to_owned(),
+            account: "plane".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn apps_are_empty_when_absent_and_a_role_may_be_absent() {
+    assert!(load(MINIMAL).expect("loads").apps.is_empty());
+    assert!(
+        load(&format!("{MINIMAL}apps:\n"))
+            .expect("loads")
+            .apps
+            .is_empty()
+    );
+    let only_bee = with_apps(&app_entry(AppRole::Bee, &app_keys(AppRole::Bee)));
+    let apps = load(&only_bee).expect("loads").apps;
+    assert_eq!(apps.keys().copied().collect::<Vec<_>>(), [AppRole::Bee]);
+}
+
+#[test]
+fn app_role_keys_come_from_the_suffix_constant() {
+    for role in AppRole::ALL {
+        let held = APP_ROLE_SUFFIXES
+            .iter()
+            .filter(|(known, _)| known == role)
+            .count();
+        assert_eq!(held, 1, "{role:?} is in the constant once");
+    }
+    assert_eq!(APP_ROLE_SUFFIXES.len(), AppRole::ALL.len());
+
+    let entries: String = APP_ROLE_SUFFIXES
+        .iter()
+        .map(|(role, _)| app_entry(*role, &app_keys(*role)))
+        .collect();
+    let config = load(&with_apps(&entries)).expect("every role of the constant loads");
+    let roles: Vec<AppRole> = APP_ROLE_SUFFIXES.iter().map(|(role, _)| *role).collect();
+    assert_eq!(config.apps.keys().copied().collect::<Vec<_>>(), roles);
+
+    for key in ["steward", "envoy", "runner"] {
+        let text = with_apps(&format!("  {key}: {{ slug: s, id: 1, private_key: k }}\n"));
+        let error = schema_error_at(load(&text), &format!("apps.{key}"));
+        assert!(error.message().starts_with("unknown key"), "{error}");
+    }
+
+    assert_eq!(app_name("acme", AppRole::Bee), "acme-bee");
+    assert_eq!(app_name("acme", AppRole::Keeper), "acme-keeper");
+    assert_eq!(app_name("acme", AppRole::SignIn), "acme");
+}
+
+#[test]
+fn app_entry_missing_key_is_refused_at_its_path() {
+    for role in [AppRole::Bee, AppRole::Keeper] {
+        for missing in ["slug", "id", "private_key"] {
+            let keys: Vec<_> = app_keys(role)
+                .into_iter()
+                .filter(|(key, _)| *key != missing)
+                .collect();
+            let path = format!("apps.{}.{missing}", role.as_str());
+            let error = schema_error_at(load(&with_apps(&app_entry(role, &keys))), &path);
+            assert_eq!(error.message(), "is missing", "{error}");
+        }
+    }
+    for missing in ["slug", "id"] {
+        let keys: Vec<_> = app_keys(AppRole::SignIn)
+            .into_iter()
+            .filter(|(key, _)| *key != missing)
+            .collect();
+        let path = format!("apps.sign-in.{missing}");
+        let error = schema_error_at(load(&with_apps(&app_entry(AppRole::SignIn, &keys))), &path);
+        assert_eq!(error.message(), "is missing", "{error}");
+    }
+    let sign_in = load(&with_apps(&app_entry(
+        AppRole::SignIn,
+        &[("slug", "acme"), ("id", "103")],
+    )))
+    .expect("a sign-in entry without private_key loads");
+    assert_eq!(sign_in.apps[&AppRole::SignIn].private_key, None);
+
+    let mut keys = app_keys(AppRole::SignIn);
+    keys.push(("private_key", "envoy-key"));
+    schema_error_at(
+        load(&with_apps(&app_entry(AppRole::SignIn, &keys))),
+        "apps.sign-in.private_key",
+    );
+}
+
+#[test]
+fn app_entry_values_are_checked() {
+    let cases = [
+        (
+            vec![("slug", "''"), ("id", "1"), ("private_key", "k")],
+            "slug",
+        ),
+        (vec![("slug", "s"), ("id", "0"), ("private_key", "k")], "id"),
+        (vec![("slug", "s"), ("id", "x"), ("private_key", "k")], "id"),
+        (
+            vec![("slug", "s"), ("id", "1"), ("private_key", "''")],
+            "private_key",
+        ),
+        (
+            vec![
+                ("slug", "s"),
+                ("id", "1"),
+                ("private_key", "k"),
+                ("webhook_secret", "[]"),
+            ],
+            "webhook_secret",
+        ),
+    ];
+    for (keys, key) in cases {
+        schema_error_at(
+            load(&with_apps(&app_entry(AppRole::Bee, &keys))),
+            &format!("apps.bee.{key}"),
+        );
+    }
+    schema_error_at(load(&format!("{MINIMAL}apps: []\n")), "apps");
+    schema_error_at(load(&with_apps("  bee: acme-bee\n")), "apps.bee");
+}
+
+#[test]
+fn secret_store_key_is_required() {
+    for text in [
+        BARE.to_owned(),
+        format!("{BARE}secret_store: {{}}\n"),
+        format!("{BARE}secret_store:\n"),
+    ] {
+        let error = schema_error_at(load(&text), "secret_store.key");
+        assert_eq!(error.message(), "is missing", "{error}");
+    }
+    let with_key = |key: &str| format!("{BARE}secret_store:\n  key: {key}\n");
+    let cases = [
+        (
+            "{ store: vault, service: s, account: a }",
+            "secret_store.key.store",
+        ),
+        ("{ service: s, account: a }", "secret_store.key.store"),
+        (
+            "{ store: file, service: '-s', account: a }",
+            "secret_store.key.service",
+        ),
+        ("{ store: file, account: a }", "secret_store.key.service"),
+        (
+            "{ store: file, service: s, account: 'a b' }",
+            "secret_store.key.account",
+        ),
+        ("{ store: file, service: s }", "secret_store.key.account"),
+        ("plane-key", "secret_store.key"),
+    ];
+    for (key, path) in cases {
+        schema_error_at(load(&with_key(key)), path);
+    }
+    for store in KeyStore::ALL {
+        let text = with_key(&format!(
+            "{{ store: {}, service: s, account: a }}",
+            store.name()
+        ));
+        match load(&text)
+            .expect("every store name loads")
+            .secret_store
+            .key
+        {
+            KeySource::Entry(entry) => assert_eq!(entry.store, *store),
+            KeySource::Given(_) => panic!("no variable was set"),
+        }
+    }
+    schema_error_at(load(&format!("{BARE}secret_store: []\n")), "secret_store");
+}
+
+#[test]
+fn secret_store_key_override() {
+    let given = |config: PlaneConfig| match config.secret_store.key {
+        KeySource::Given(secret) => secret,
+        KeySource::Entry(entry) => panic!("the file's entry won: {entry:?}"),
+    };
+    let config = load_plane_config(FULL, env(&[(SECRET_STORE_KEY_ENV, PLANTED)])).expect("loads");
+    assert_eq!(given(config), Secret::new(PLANTED));
+    let config = load_plane_config(BARE, env(&[(SECRET_STORE_KEY_ENV, PLANTED)])).expect("loads");
+    assert_eq!(given(config), Secret::new(PLANTED));
+
+    let dir = dir("secret_store_key");
+    let file = dir.join("key");
+    std::fs::write(&file, format!("{PLANTED}\n")).expect("written");
+    let file = file.display().to_string();
+    let file_env = format!("{SECRET_STORE_KEY_ENV}_FILE");
+    let config = load_plane_config(FULL, env(&[(&file_env, &file)])).expect("loads");
+    assert_eq!(given(config), Secret::new(PLANTED));
+    let config = load_plane_config(BARE, env(&[(&file_env, &file)])).expect("loads");
+    assert_eq!(given(config), Secret::new(PLANTED));
+}
+
+#[test]
+fn secret_store_key_is_never_shown() {
+    let dir = dir("secret_store_hidden");
+    let file = dir.join("key");
+    std::fs::write(&file, format!("{PLANTED}\n")).expect("written");
+    let file = file.display().to_string();
+    let empty = dir.join("empty");
+    std::fs::write(&empty, "\n").expect("written");
+    let empty = empty.display().to_string();
+    let missing = dir.join("missing").display().to_string();
+    let file_env = format!("{SECRET_STORE_KEY_ENV}_FILE");
+
+    let result = load_plane_config(FULL, env(&[(SECRET_STORE_KEY_ENV, PLANTED)]));
+    assert!(result.is_ok());
+    assert_hidden(&result, "given by the variable");
+    let result = load_plane_config(FULL, env(&[(&file_env, &file)]));
+    assert!(result.is_ok());
+    assert_hidden(&result, "given by the _FILE form");
+
+    let both = [
+        (SECRET_STORE_KEY_ENV, PLANTED),
+        (file_env.as_str(), file.as_str()),
+    ];
+    let result = load_plane_config(FULL, env(&both));
+    assert_hidden(&result, "with both forms set");
+    schema_error_at(result, SECRET_STORE_KEY_ENV);
+
+    schema_error_at(
+        load_plane_config(FULL, env(&[(SECRET_STORE_KEY_ENV, "")])),
+        SECRET_STORE_KEY_ENV,
+    );
+    for (value, case) in [
+        (empty.as_str(), "an empty file"),
+        (missing.as_str(), "an unreadable file"),
+        ("", "an empty name"),
+    ] {
+        let result = load_plane_config(FULL, env(&[(&file_env, value)]));
+        assert_hidden(&result, case);
+        schema_error_at(result, &file_env);
+    }
+
+    let planted_service = format!(
+        "{BARE}secret_store:\n  key: {{ store: file, service: '-{PLANTED}', account: a }}\n"
+    );
+    let result = load(&planted_service);
+    assert_hidden(&result, "in an invalid service");
+    schema_error_at(result, "secret_store.key.service");
+}
+
+#[test]
+fn unknown_keys_under_apps_and_secret_store_are_refused() {
+    let mut bee = app_keys(AppRole::Bee);
+    bee.push(("extra", "1"));
+    let mut sign_in = app_keys(AppRole::SignIn);
+    sign_in.push(("extra", "1"));
+    let mut keeper = app_keys(AppRole::Keeper);
+    keeper.push(("client_secret", "c"));
+    let cases = [
+        (with_apps(&app_entry(AppRole::Bee, &bee)), "apps.bee.extra"),
+        (
+            with_apps(&app_entry(AppRole::SignIn, &sign_in)),
+            "apps.sign-in.extra",
+        ),
+        (
+            with_apps(&app_entry(AppRole::Keeper, &keeper)),
+            "apps.keeper.client_secret",
+        ),
+        (
+            MINIMAL.replace("secret_store:\n", "secret_store:\n  extra: 1\n"),
+            "secret_store.extra",
+        ),
+        (
+            format!(
+                "{BARE}secret_store:\n  key: {{ store: file, service: s, account: a, extra: 1 }}\n"
+            ),
+            "secret_store.key.extra",
+        ),
+    ];
+    for (text, path) in cases {
+        let error = schema_error_at(load(&text), path);
+        assert_eq!(error.message(), "unknown key", "{error}");
+    }
+    let error = schema_error_at(
+        load_plane_config(
+            &format!("{BARE}secret_store:\n  extra: 1\n"),
+            env(&[(SECRET_STORE_KEY_ENV, PLANTED)]),
+        ),
+        "secret_store.extra",
+    );
+    assert_eq!(error.message(), "unknown key", "{error}");
 }
