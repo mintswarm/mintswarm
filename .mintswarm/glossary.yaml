@@ -3237,3 +3237,31 @@ terms:
     see: ["outbox", "outbox epoch", "plane link"]
     refs: ["api/proto/mintswarm/runner/v1/events.proto"]
     symbols: ["RunnerEvent"]
+
+  - term: "receive check"
+    definition: >-
+      The check that a message received over the runner protocol must pass before its reader
+      uses it. A message that fails is refused with the field and the rule it breaks.
+    kind: "project"
+    see: ["plane link"]
+    refs: ["docs/architecture/runner-protocol.md#receive-checks", "crates/proto/src/check/mod.rs"]
+    symbols: ["Receive", "FromWireError"]
+
+  - term: "push guard"
+    definition: >-
+      The runner's local refusal of a push credential request fenced by an attempt when, on the
+      runner's monotonic clock, more than 40 s by default have passed since the last
+      HeartbeatAck, or since HelloAccepted before the first.
+    kind: "project"
+    see: ["fence", "lease", "plane link"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "runner mode"
+    aliases: ["worker mode", "observer mode"]
+    definition: >-
+      Whether a runner's Connect stream claims work. A worker claims assignments, and an
+      observer never claims and only reports.
+    kind: "project"
+    see: ["runner", "plane link"]
+    refs: ["docs/architecture/runner-protocol.md"]
+    symbols: ["RunnerMode"]
