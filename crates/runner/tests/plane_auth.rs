@@ -742,11 +742,7 @@ async fn unusable_answers_are_refused() {
 
     // The development plane's answer.
     fixture.plane.answer(Ok(AuthenticateResponse::default()));
-    let error = refusal().await;
-    assert!(
-        matches!(&error, AuthError::Malformed(why) if why.contains("access_token")),
-        "{error:?}"
-    );
+    assert_eq!(refusal().await, AuthError::NoToken);
 
     fixture.script_token("not\na header value", minutes(60));
     let error = refusal().await;

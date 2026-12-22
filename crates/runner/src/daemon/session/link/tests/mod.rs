@@ -25,6 +25,7 @@ fn link() -> Link {
             call_timeout: Duration::from_secs(1),
             push_guard: Duration::from_secs(40),
             store: None,
+            tokens: None,
         },
         None,
         SharedLog::new(std::io::sink()),
@@ -55,6 +56,7 @@ fn opening(link: &Link, number: u64) -> Sent {
         events: Some(events),
         signals: None,
         open: false,
+        presented: None,
         pending: Pending::default(),
         reader: None,
     });
@@ -505,7 +507,7 @@ async fn an_accept_for_a_stream_no_longer_current_does_not_open_it() {
     let link = link();
     let _sent = opening(&link, 1);
     // the open abandoned the stream, which takes it and ends the generation as failed
-    link.shared.abandon(1);
+    link.shared.abandon(1, StreamEnd::Failed);
     let (ack, acked) = oneshot::channel();
     let mut ack = Some(ack);
     link.shared.dispatch(
@@ -519,4 +521,103 @@ async fn an_accept_for_a_stream_no_longer_current_does_not_open_it() {
     assert!(ack.is_some(), "the open is not answered");
     drop(ack);
     assert!(acked.await.is_err(), "the open sees its reply dropped");
+}
+
+#[test]
+fn reauthenticated_keeps_the_generation_open() {
+    let link = link();
+    let _sent = open(&link, 1);
+    let reauthenticated = connect_response::Body::Reauthenticated(wire::Reauthenticated {
+        expires_at: Some(prost_types::Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        }),
+    });
+    assert_eq!(dispatch(&link, 1, reauthenticated), None);
+    let current = current(&link);
+    assert_eq!(current.number, 1);
+    assert!(matches!(current.phase, Phase::Open(_)), "{current:?}");
+    assert!(link.shared.lock().open_stream().is_some());
+}
+
+/// How long a test waits for something that must happen.
+const BOUND: Duration = Duration::from_secs(10);
+
+fn secret(value: &str) -> Secret {
+    Secret {
+        value: value.to_owned(),
+    }
+}
+
+/// Spawns generation `number`'s refresher at a 10 ms period, starting from the token `one`,
+/// with a fetch that gives `one` at its first call and `two` at every later one.
+fn refresher(link: &Link, number: u64) -> JoinHandle<()> {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fetch = move || {
+        let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move { Ok(secret(if call == 0 { "one" } else { "two" })) }
+    };
+    tokio::spawn(refresh::run(
+        Arc::clone(&link.shared),
+        number,
+        Some(secret("one")),
+        10 * MS,
+        fetch,
+    ))
+}
+
+/// The token of the next `Reauthenticate` sent, within [`BOUND`].
+async fn reauthenticated_with(sent: &mut Sent) -> String {
+    let request = tokio::time::timeout(BOUND, sent.control.recv())
+        .await
+        .expect("a message within the bound")
+        .expect("the control lane is open");
+    match request.body {
+        Some(connect_request::Body::Reauthenticate(reauthenticate)) => {
+            reauthenticate.access_token.expect("a token").value
+        }
+        other => panic!("a Reauthenticate, not {other:?}"),
+    }
+}
+
+/// Waits, at most [`BOUND`], for `task` to finish.
+async fn finishes(task: JoinHandle<()>) {
+    tokio::time::timeout(BOUND, task)
+        .await
+        .expect("the refresher stops within the bound")
+        .expect("the refresher does not panic");
+}
+
+#[tokio::test]
+async fn the_refresher_ends_with_its_generation_and_sends_only_on_a_change() {
+    let link = link();
+    let mut sent = open(&link, 1);
+    let task = refresher(&link, 1);
+    assert_eq!(reauthenticated_with(&mut sent).await, "two");
+    // the same token again is not presented again
+    tokio::time::sleep(5 * QUIET).await;
+    assert!(
+        sent.try_recv().is_err(),
+        "one Reauthenticate for one change"
+    );
+    link.shared.end(1, StreamEnd::Lost);
+    finishes(task).await;
+
+    let link = self::link();
+    let mut sent = open(&link, 1);
+    let task = refresher(&link, 1);
+    assert_eq!(reauthenticated_with(&mut sent).await, "two");
+    link.close();
+    finishes(task).await;
+
+    // a newer generation stops the older one's refresher before it sends anything
+    let link = self::link();
+    let mut first = open(&link, 1);
+    let task = refresher(&link, 1);
+    let _second = open(&link, 2);
+    finishes(task).await;
+    assert!(
+        first.try_recv().is_err(),
+        "nothing went to a replaced stream"
+    );
 }

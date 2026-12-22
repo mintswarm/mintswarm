@@ -189,7 +189,7 @@ async fn run_connects_and_holds_the_facts_hello_accepted_carries() {
 
     let calls = plane.dev_calls();
     assert_eq!(calls.register, 1);
-    assert!(calls.authenticate >= 1, "{calls:?}");
+    assert_eq!(calls.authenticate, 0, "{calls:?}");
     let session = daemon.session();
     assert_eq!(session.connections(), 1);
     assert_eq!(session.state(), SessionState::Connected);
@@ -292,7 +292,7 @@ async fn the_binary_run_connects_to_the_plane_in_runner_yaml() {
     assert!(found, "run did not report its connection");
     let calls = plane.dev_calls();
     assert_eq!(calls.register, 1);
-    assert!(calls.authenticate >= 1, "{calls:?}");
+    assert_eq!(calls.authenticate, 0, "{calls:?}");
 }
 
 /// A destination that records each write by itself.
@@ -422,7 +422,7 @@ async fn the_daemon_reconnects_after_the_plane_restarts_on_the_same_address() {
     assert_eq!(session.connections(), 2);
     let calls = restarted.dev_calls();
     assert_eq!(calls.register, 0, "Register is sent once per process");
-    assert!(calls.authenticate >= 1, "{calls:?}");
+    assert_eq!(calls.authenticate, 0, "{calls:?}");
     let facts = session.facts().unwrap();
     assert_eq!(facts.repositories, repositories());
     assert_eq!(facts.memory_store, Some(memory_store()));
@@ -825,6 +825,27 @@ async fn a_stale_socket_from_a_killed_daemon_does_not_stop_the_next_start() {
         .await
         .expect("Status answers within the bound")
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_registered_directory_without_its_key_refuses_to_start() {
+    let plane = seeded().start().await.unwrap();
+    let (_tmp, dir) = runner_dir(plane.url());
+    std::fs::write(
+        dir.join(runner_dir::RUNNER_YAML),
+        format!(
+            "plane_address: '{}'\nharnesses: {{}}\nrunner_id: runner-1\naudience: acme\n",
+            plane.url()
+        ),
+    )
+    .unwrap();
+
+    let log = Log::default();
+    let error = daemon::start_with(&dir, fast(), environment(NO_PATH), log.clone()).unwrap_err();
+    assert!(matches!(error, DaemonError::Identity(_)), "{error:?}");
+    assert!(!log.text().contains("running in"), "{}", log.text());
+    assert!(!dir.join(runner_dir::TOOLS_SOCKET).exists());
+    assert_eq!(plane.dev_calls().register, 0);
 }
 
 #[tokio::test]

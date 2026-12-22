@@ -139,6 +139,12 @@ pub enum AuthError {
     /// `Authenticate` failed with another status.
     #[error("Authenticate failed with {0:?}")]
     Failed(Code),
+    /// The answer holds no access token, as a development plane's does.
+    #[error(
+        "the plane's answer to Authenticate holds no access token: a development plane gives \
+         none, so connect to one from a bare runner directory, not a joined one"
+    )]
+    NoToken,
     /// The answer fails its receive check, or holds a value the runner cannot use.
     #[error("the plane's answer to Authenticate is malformed: {0}")]
     Malformed(String),
@@ -287,6 +293,13 @@ impl Held {
         before: Reading,
         after: Reading,
     ) -> Result<Held, AuthError> {
+        if answer
+            .access_token
+            .as_ref()
+            .is_none_or(|token| token.value.is_empty())
+        {
+            return Err(AuthError::NoToken);
+        }
         let answer = answer
             .receive()
             .map_err(|error| AuthError::Malformed(error.to_string()))?;

@@ -10,7 +10,9 @@
 //! events and [`BATCH_BYTES`] bytes, and never more than `max_message_bytes`.
 //!
 //! It stops when its generation's stream is dropped, which closes its signal channel, or when the
-//! stream's request side is gone, which closes its event lane.
+//! stream's request side is gone, which closes its event lane. A sender that cannot read the store,
+//! when it starts or for its next frame, stops too, and ends its generation as lost, dropping its
+//! stream, so that the session reconnects and a new sender reads the store again.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -18,9 +20,9 @@ use std::sync::{Arc, Mutex};
 use mintswarm_proto::runner::v1 as wire;
 use tokio::sync::mpsc;
 
-use super::Shared;
 use super::codec::{EventFrame, event_size};
 use super::outbox::blocking;
+use super::{Shared, StreamEnd};
 use crate::exec::store::{Store, StoreError};
 
 /// The most events one frame holds.
@@ -162,8 +164,9 @@ pub(super) async fn run(
         }
         Err(error) => {
             shared.log(format_args!(
-                "generation {number}: cannot start sending the outbox: {error}"
+                "generation {number}: cannot start sending the outbox: {error}; ending it"
             ));
+            shared.abandon(number, StreamEnd::Lost);
             return;
         }
     };
@@ -195,8 +198,9 @@ pub(super) async fn run(
                     Ok(None) => {}
                     Err(error) => {
                         shared.log(format_args!(
-                            "generation {number}: cannot read the outbox: {error}"
+                            "generation {number}: cannot read the outbox: {error}; ending it"
                         ));
+                        shared.abandon(number, StreamEnd::Lost);
                         return;
                     }
                 }

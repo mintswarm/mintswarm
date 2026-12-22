@@ -4,42 +4,54 @@
 //! [`Session::spawn`] makes the link over a lazy channel to the plane's address, with HTTP/2
 //! keep-alive pings so that a dead connection ends its stream, and starts the supervisor, which:
 //!
-//! 1. sends `Register`, once per process, with only `runner_version` set, retrying with backoff
-//!    until the call succeeds; its repositories and memory store become the facts when the
-//!    answer passes its receive check;
+//! 1. without [`SessionConfig::credentials`], sends the relaxed `Register`, once per process,
+//!    with only `runner_version` set, retrying with backoff until the call succeeds; its
+//!    repositories and memory store become the facts when the answer passes its receive check.
+//!    A joined runner, with credentials, registered when it joined and skips it: its facts come
+//!    with its first `HelloAccepted`;
 //! 2. opens a stream through the link with its own `Hello`, in the [`SessionConfig::mode`],
 //!    observer by default, carrying the latest probe results and harnesses that
-//!    [`SessionConfig::capabilities`] holds; the link sends `Authenticate` at its defaults
-//!    first, and takes the `Hello`'s outbox position from [`SessionConfig::store`];
+//!    [`SessionConfig::capabilities`] holds; the link takes the `Hello`'s outbox position from
+//!    [`SessionConfig::store`], and with credentials opens `Connect` with a bearer from the
+//!    access-token client ([`TokenSource`]) and sends `Reauthenticate` on the open stream when
+//!    the client's token changes, checked every heartbeat period; without them it connects
+//!    without a bearer, as a development plane allows;
 //! 3. watches the link's stream generations and adopts any generation at or above the one it
 //!    serves, a caller's included: on `Open` it replaces the facts with the ones the
-//!    `HelloAccepted` carries, counts the connection and serves the stream; on any `Ended` it
-//!    pauses for the backoff, or the `GoAway`'s `reconnect_after` when it names one, then
-//!    reopens with its own `Hello` only when that generation is still the newest, so it never
-//!    replaces a caller's stream; on `upgrade_required`, from any generation, it ends in
-//!    [`SessionState::UpgradeRequired`];
+//!    `HelloAccepted` carries, counts the connection, resets the backoff and serves the stream;
+//!    on any `Ended` it pauses for the `GoAway`'s `reconnect_after`, as is, when it names one,
+//!    or else for the backoff's next delay, then reopens with its own `Hello` only when that
+//!    generation is still the newest, so it never replaces a caller's stream; on
+//!    `upgrade_required`, from any generation, it ends in [`SessionState::UpgradeRequired`] and
+//!    reconnects no more;
 //! 4. while serving a stream, sends a `Heartbeat` every `heartbeat_seconds` the `HelloAccepted`
 //!    names, with the latest usage limits that [`SessionConfig::limits`] hold and the
 //!    [`probe::digest`] of the latest probe results, leaving the link's directive queue alone;
 //! 5. sends one `CapabilitiesUpdate` with every result and harness each time the capabilities
 //!    change while a stream is open; a closed sender means they change no more.
 //!
+//! The backoff runs from [`DEFAULT_BACKOFF_BASE`], 1 s, doubling to [`DEFAULT_BACKOFF_CAP`],
+//! 60 s, and each delay is drawn with full jitter, uniformly between zero and that bound. The
+//! channel's HTTP/2 keep-alive, a ping every 20 s answered within 10 s by default, drops a
+//! half-open connection, which ends its stream, and the next open connects afresh.
+//!
 //! [`Session::credential`] and [`Session::report_head`] go through the link, which numbers each
 //! by a fresh `request_id` and hands each answer to the request with that id. `Register` is
-//! bounded by [`SessionConfig::call_timeout`], and so are the link's `Authenticate`, `Connect`
-//! and `HelloAck`; a call that runs out is retried after the backoff. While no stream is open,
+//! bounded by [`SessionConfig::call_timeout`], and so are the access-token client's
+//! `Authenticate` and the link's `Connect` and `HelloAck`; a call that runs out is retried after
+//! the backoff. While no stream is open,
 //! every credential request and every head report fails at once as disconnected.
 //! [`Session::link`] hands out the link for the other calls, the `PlaneLink` calls among them:
 //! `hello`, `claim`, `heartbeat`, `report`, `put_record`, `acked` and `directive_notify`. With
 //! [`SessionConfig::store`], the link sends the store's link outbox on every accepted stream and
 //! receipts each directive `heartbeat` hands over; see the [`link`] module.
 //!
-//! While authentication is relaxed the plane ignores `Register` and `Authenticate` and returns
-//! defaults, and nothing here changes when they become real. The log names only states, the
-//! plane's URL, counts, request ids and error classes: never a token or another secret value.
+//! The log names only states, the plane's URL, counts, request ids, error classes and token
+//! expiries: never a token or another secret value.
 
 pub mod link;
 
+use std::fmt;
 use std::future::Future;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -61,6 +73,7 @@ pub use link::{Link, LinkError};
 
 use crate::daemon::SharedLog;
 use crate::exec::store::Store;
+use crate::plane_auth::{Clock, RunnerIdentity, SystemClock, TokenSource};
 use crate::probe::{self, Capabilities};
 
 /// The backoff's first delay unless the config says otherwise.
@@ -122,12 +135,48 @@ pub struct SessionConfig {
     /// link sends; none by default, when `Hello` carries a per-process epoch and an empty outbox,
     /// and the link has no outbox.
     pub store: Option<Arc<Mutex<Store>>>,
+    /// The joined runner's identity, with which the link takes its access tokens and the
+    /// session skips `Register`; none by default, when the runner connects without a token.
+    pub credentials: Option<Credentials>,
+}
+
+/// A joined runner's identity and the clock that measures what remains of its access tokens.
+/// Its `Debug` shows only the identity's, which never shows the key.
+#[derive(Clone)]
+pub struct Credentials {
+    identity: Arc<RunnerIdentity>,
+    clock: Arc<dyn Clock>,
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Credentials {
+    /// `identity`'s credentials, on the machine's own clocks.
+    pub fn new(identity: impl Into<Arc<RunnerIdentity>>) -> Self {
+        Credentials {
+            identity: identity.into(),
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// The same credentials, measuring tokens on `clock`.
+    #[must_use]
+    pub fn with_clock(mut self, clock: impl Clock) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
 }
 
 impl SessionConfig {
     /// A config for the plane at `plane_address`, with this build's version, one worker, and the
     /// default backoff, call timeout, keep-alive and push guard, observer mode, no usage limits,
-    /// no capabilities and no store.
+    /// no capabilities, no store and no credentials.
     pub fn new(plane_address: impl Into<String>) -> Self {
         SessionConfig {
             plane_address: plane_address.into(),
@@ -142,6 +191,7 @@ impl SessionConfig {
             mode: wire::RunnerMode::Observer,
             push_guard: DEFAULT_PUSH_GUARD,
             store: None,
+            credentials: None,
         }
     }
 }
@@ -286,6 +336,7 @@ impl From<LinkError> for CredentialError {
             | LinkError::Rejected(_)
             | LinkError::Failed(_)
             | LinkError::TimedOut
+            | LinkError::Unauthenticated(_)
             | LinkError::Position(_)
             | LinkError::Outbox(_) => CredentialError::Disconnected,
         }
@@ -341,12 +392,28 @@ impl Session {
                     .connect_lazy()
             });
         let client = channel.clone().map(RunnerServiceClient::new);
+        let tokens =
+            config
+                .credentials
+                .as_ref()
+                .zip(channel.clone())
+                .map(|(credentials, channel)| {
+                    Arc::new(
+                        TokenSource::new(
+                            Arc::clone(&credentials.identity),
+                            channel,
+                            Arc::clone(&credentials.clock),
+                        )
+                        .with_timeout(config.call_timeout),
+                    )
+                });
         let link = Arc::new(Link::new(
             LinkSettings {
                 plane_address: config.plane_address.clone(),
                 call_timeout: config.call_timeout,
                 push_guard: config.push_guard,
                 store: config.store.clone(),
+                tokens,
             },
             channel,
             log.clone(),
@@ -515,7 +582,9 @@ impl Supervisor {
             return;
         };
         self.log(format_args!("connecting to {url}"));
-        while let Err(failure) = self.register(&mut client).await {
+        while self.config.credentials.is_none()
+            && let Err(failure) = self.register(&mut client).await
+        {
             let text = match failure {
                 CallFailure::Failed(code) => format!("failed: {code:?}"),
                 CallFailure::TimedOut => "timed out".to_owned(),
@@ -750,6 +819,7 @@ mod tests {
                 call_timeout: config.call_timeout,
                 push_guard: config.push_guard,
                 store: None,
+                tokens: None,
             },
             None,
             log.clone(),
@@ -852,6 +922,7 @@ mod tests {
         assert_eq!(config.mode, wire::RunnerMode::Observer);
         assert_eq!(config.push_guard, Duration::from_secs(40));
         assert!(config.store.is_none());
+        assert!(config.credentials.is_none());
     }
 
     #[tokio::test]
