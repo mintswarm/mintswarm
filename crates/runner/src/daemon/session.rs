@@ -247,7 +247,8 @@ impl From<LinkError> for CredentialError {
             | LinkError::Rejected(_)
             | LinkError::Failed(_)
             | LinkError::TimedOut
-            | LinkError::Position(_) => CredentialError::Disconnected,
+            | LinkError::Position(_)
+            | LinkError::Outbox(_) => CredentialError::Disconnected,
         }
     }
 }
@@ -290,18 +291,17 @@ impl Session {
     /// Starts the supervisor task on the current tokio runtime, logging to `log`.
     pub fn spawn(config: SessionConfig, log: impl Write + Send + 'static) -> Session {
         let log = SharedLog::new(log);
-        let client = Endpoint::from_shared(config.plane_address.clone())
+        let channel = Endpoint::from_shared(config.plane_address.clone())
             .ok()
             .map(|endpoint| {
-                RunnerServiceClient::new(
-                    endpoint
-                        .connect_timeout(CONNECT_TIMEOUT)
-                        .http2_keep_alive_interval(config.keep_alive_interval)
-                        .keep_alive_timeout(config.keep_alive_timeout)
-                        .keep_alive_while_idle(true)
-                        .connect_lazy(),
-                )
+                endpoint
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .http2_keep_alive_interval(config.keep_alive_interval)
+                    .keep_alive_timeout(config.keep_alive_timeout)
+                    .keep_alive_while_idle(true)
+                    .connect_lazy()
             });
+        let client = channel.clone().map(RunnerServiceClient::new);
         let link = Arc::new(Link::new(
             LinkSettings {
                 plane_address: config.plane_address.clone(),
@@ -309,7 +309,7 @@ impl Session {
                 push_guard: config.push_guard,
                 store: config.store.clone(),
             },
-            client.clone(),
+            channel,
             log.clone(),
         ));
         let (status, watched) = watch::channel(Status {
