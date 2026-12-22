@@ -3352,3 +3352,11 @@ terms:
     see: ["default rewind", "run resource", "human call"]
     not: ["assignment"]
     refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
+
+  - term: "event window"
+    definition: >-
+      The link events a runner has sent on its stream and the plane has not yet acknowledged,
+      bounded by the stream's max_in_flight_events and max_in_flight_bytes.
+    kind: "project"
+    see: ["link event", "plane link", "outbox"]
+    refs: ["docs/architecture/runner-protocol.md"]
