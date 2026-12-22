@@ -3145,3 +3145,13 @@ terms:
     kind: "project"
     see: ["pipeline run", "trigger", "pin", "abandoned frame"]
     refs: ["docs/architecture/pipelines.md#63-control-expressions"]
+
+  - term: "action endpoint table"
+    aliases: ["endpoint table"]
+    definition: >-
+      The static table that gives, for each ActionKind value, the permissions() function its
+      GitHub endpoint needs, whether that endpoint accepts a user token, and whether the action
+      is ever offered to a person.
+    kind: "project"
+    see: ["action availability", "user token"]
+    refs: ["docs/architecture/authentication.md"]
