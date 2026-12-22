@@ -17,7 +17,8 @@
 //! hanging CLI delays no heartbeat, and the probe [`probe::Timer`], which probes again every
 //! [`probe::PROBE_INTERVAL`] and publishes the capabilities when the store reports a change. It
 //! spawns the [`session::Session`], which registers once, then authenticates and opens a
-//! `Connect` stream with an observer `Hello` carrying the latest capabilities on every cycle,
+//! `Connect` stream with an observer `Hello` carrying the latest capabilities and the store's
+//! outbox position on every cycle,
 //! heartbeats with the latest limits the polls read and the capabilities' digest, sends a
 //! `CapabilitiesUpdate` when they change, answers credential requests by their `request_id` and
 //! reconnects with backoff, and last serves [`JobTools`] on the socket. The probes and the polls
@@ -34,7 +35,7 @@
 //! them, and the runner needs no change when authentication becomes real.
 //!
 //! The daemon's [`Store`], whose lock owns the runner directory, is shared: the daemon, the
-//! service, the job records and every blocking task they start, a save's commit and bundle task
+//! session, the service, the job records and every blocking task they start, a save's commit and bundle task
 //! and its push task included, hold a clone, so the lock outlives every handler and every
 //! blocking task except a memory store fetch, which runs in the clone's own blocking task; the
 //! clone's fetch lock and git's own lock files guard that fetch.
@@ -238,6 +239,7 @@ pub fn start_with(
     let mut session_config = SessionConfig::new(config.plane_address().unwrap_or_default());
     session_config.workers_total = u32::try_from(config.workers()).unwrap_or(u32::MAX);
     session_config.backoff = backoff;
+    session_config.store = Some(Arc::clone(&held));
     // A log that cannot be written leaves the daemon running.
     let _ = writeln!(log, "mintswarm-runner: running in {}", dir.display());
     let _ = log.flush();
