@@ -131,10 +131,7 @@ async fn notified(link: &Link) -> bool {
 }
 
 /// The `request_id` of the next message sent, which must be the one `id` picks.
-fn sent_id(
-    sent: &mut Sent,
-    id: impl Fn(connect_request::Body) -> Option<String>,
-) -> String {
+fn sent_id(sent: &mut Sent, id: impl Fn(connect_request::Body) -> Option<String>) -> String {
     let request = sent.try_recv().expect("a message was sent");
     id(request.body.expect("a body")).expect("the expected message")
 }

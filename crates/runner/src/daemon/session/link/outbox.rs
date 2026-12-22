@@ -95,9 +95,7 @@ impl Shared {
             match task {
                 Ok(task) => match task.await {
                     Ok(result) => result.map_err(LinkError::Outbox),
-                    Err(error) if error.is_panic() => {
-                        std::panic::resume_unwind(error.into_panic())
-                    }
+                    Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
                     Err(_) => Err(LinkError::Outbox(OutboxError::Cancelled)),
                 },
                 Err(error) => Err(LinkError::Outbox(error)),

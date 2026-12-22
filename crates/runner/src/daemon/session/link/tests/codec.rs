@@ -85,7 +85,11 @@ fn the_control_lane_goes_ahead_of_a_full_event_lane() {
     events
         .try_send(EventFrame::new([(1, payload.as_slice())]))
         .unwrap();
-    assert!(events.try_send(EventFrame::new([(2, payload.as_slice())])).is_err());
+    assert!(
+        events
+            .try_send(EventFrame::new([(2, payload.as_slice())]))
+            .is_err()
+    );
     let hb = wire::ConnectRequest {
         body: Some(connect_request::Body::Heartbeat(heartbeat())),
     };
@@ -96,12 +100,15 @@ fn the_control_lane_goes_ahead_of_a_full_event_lane() {
     let Poll::Ready(Some(Outgoing::Message(first))) = lanes.as_mut().poll_next(&mut cx) else {
         panic!("the heartbeat comes first");
     };
-    assert_eq!(first, hb);
+    assert_eq!(*first, hb);
     let Poll::Ready(Some(Outgoing::Events(second))) = lanes.as_mut().poll_next(&mut cx) else {
         panic!("then the frame");
     };
     assert_eq!(second.seqs(), [1]);
     assert!(lanes.as_mut().poll_next(&mut cx).is_pending());
     drop(control);
-    assert!(matches!(lanes.as_mut().poll_next(&mut cx), Poll::Ready(None)));
+    assert!(matches!(
+        lanes.as_mut().poll_next(&mut cx),
+        Poll::Ready(None)
+    ));
 }

@@ -26,8 +26,12 @@ const BOUND: Duration = Duration::from_secs(10);
 
 /// A link with a store in a fresh directory under `tmp`, and the store.
 fn stored_link(tmp: &TempDir) -> (Link, Arc<Mutex<Store>>) {
-    let store = Store::open(&tmp.path().join("runner"), SystemClock, OutboxMode::Suppressed)
-        .expect("the store opens");
+    let store = Store::open(
+        &tmp.path().join("runner"),
+        SystemClock,
+        OutboxMode::Suppressed,
+    )
+    .expect("the store opens");
     let store = Arc::new(Mutex::new(store));
     let link = Link::new(
         LinkSettings {
@@ -98,7 +102,9 @@ fn warning(message: &str) -> wire::RunnerEvent {
 /// Reports a warning for each of `messages`, in order, and waits for every append.
 async fn report_all(link: &Link, messages: impl IntoIterator<Item = String>) {
     for message in messages {
-        link.report(warning(&message)).await.expect("the event is appended");
+        link.report(warning(&message))
+            .await
+            .expect("the event is appended");
     }
 }
 
@@ -121,12 +127,18 @@ async fn seqs_of(sent: &mut Sent, count: usize) -> Vec<u64> {
 
 /// Whether no frame comes within [`QUIET`].
 async fn no_frame(sent: &mut Sent) -> bool {
-    tokio::time::timeout(QUIET, sent.events.recv()).await.is_err()
+    tokio::time::timeout(QUIET, sent.events.recv())
+        .await
+        .is_err()
 }
 
 /// The store's unacknowledged rows, as events with their seqs.
 fn unacked(store: &Arc<Mutex<Store>>) -> Vec<wire::RunnerEvent> {
-    let rows = store.lock().unwrap().unacked_link_events(1, 10_000).unwrap();
+    let rows = store
+        .lock()
+        .unwrap()
+        .unacked_link_events(1, 10_000)
+        .unwrap();
     rows.into_iter()
         .map(|row| wire::RunnerEvent {
             seq: row.seq,
@@ -140,10 +152,9 @@ fn receipts(store: &Arc<Mutex<Store>>) -> Vec<(String, wire::DirectiveDispositio
     unacked(store)
         .into_iter()
         .filter_map(|event| match event.body {
-            Some(wire::runner_event::Body::Receipt(receipt)) => Some((
-                receipt.directive_id.clone(),
-                receipt.disposition(),
-            )),
+            Some(wire::runner_event::Body::Receipt(receipt)) => {
+                Some((receipt.directive_id.clone(), receipt.disposition()))
+            }
             _ => None,
         })
         .collect()
@@ -201,7 +212,10 @@ async fn the_byte_limit_bounds_the_window() {
     let mut sent = accept(&link, 1, limits(100, two + 1), 0);
 
     assert_eq!(seqs_of(&mut sent, 2).await, [1, 2]);
-    assert!(no_frame(&mut sent).await, "a third event would pass the bytes");
+    assert!(
+        no_frame(&mut sent).await,
+        "a third event would pass the bytes"
+    );
     dispatch(&link, 1, connect_response::Body::Ack(wire::Ack { seq: 1 }));
     assert_eq!(seqs_of(&mut sent, 1).await, [3]);
     assert!(no_frame(&mut sent).await);
@@ -223,7 +237,10 @@ fn zero_limits_mean_the_protocol_defaults() {
     );
     assert_eq!(DEFAULT_IN_FLIGHT_EVENTS, 1024);
     assert_eq!(DEFAULT_IN_FLIGHT_BYTES, 4 * 1024 * 1024);
-    assert_eq!(Limits::of(&wire::HelloAccepted::default()), Limits::of(&accepted));
+    assert_eq!(
+        Limits::of(&wire::HelloAccepted::default()),
+        Limits::of(&accepted)
+    );
 }
 
 #[tokio::test]
@@ -316,7 +333,10 @@ async fn replay_sends_the_stored_bytes_with_the_original_seqs() {
         })
         .collect();
     assert_eq!(batch.events, expected);
-    assert!(first.events.recv().await.is_none(), "the replaced sender stopped");
+    assert!(
+        first.events.recv().await.is_none(),
+        "the replaced sender stopped"
+    );
 }
 
 #[tokio::test]
@@ -381,7 +401,11 @@ async fn a_heartbeat_receipts_its_directives_as_delivered_in_order() {
         [("d-1".to_owned(), delivered), ("d-2".to_owned(), delivered)]
     );
     let every = unacked(&store);
-    assert!(every.iter().all(|event| event.job_id.is_empty() && event.at.is_some()));
+    assert!(
+        every
+            .iter()
+            .all(|event| event.job_id.is_empty() && event.at.is_some())
+    );
 }
 
 #[tokio::test]
@@ -480,13 +504,19 @@ async fn a_failed_receipt_queues_the_directives_again_without_the_notify() {
         .unwrap();
 
     let failed = link.heartbeat(heartbeat()).await;
-    assert!(matches!(failed, Err(LinkError::Outbox(OutboxError::Store(_)))), "{failed:?}");
+    assert!(
+        matches!(failed, Err(LinkError::Outbox(OutboxError::Store(_)))),
+        "{failed:?}"
+    );
     {
         let state = link.shared.lock();
         assert_eq!(state.directives, [cancel("d-1")]);
         assert!(state.handed.is_empty());
     }
-    assert!(!notified(&link).await, "a lasting store error does not loop heartbeat");
+    assert!(
+        !notified(&link).await,
+        "a lasting store error does not loop heartbeat"
+    );
 }
 
 #[tokio::test]
@@ -565,9 +595,15 @@ async fn put_record_refuses_a_mismatched_event() {
 async fn a_storeless_link_has_no_outbox() {
     let link = link();
     let refused = link.report(warning("w")).await;
-    assert!(matches!(refused, Err(LinkError::Outbox(OutboxError::NoStore))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(LinkError::Outbox(OutboxError::NoStore))),
+        "{refused:?}"
+    );
     let refused = link.acked().await;
-    assert!(matches!(refused, Err(LinkError::Outbox(OutboxError::NoStore))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(LinkError::Outbox(OutboxError::NoStore))),
+        "{refused:?}"
+    );
 
     // its heartbeat still hands directives over, without receipts
     let _sent = open(&link, 1);
@@ -598,7 +634,10 @@ async fn a_heartbeat_goes_ahead_of_a_full_window() {
     let Poll::Ready(Some(Outgoing::Message(first))) = lanes.as_mut().poll_next(&mut cx) else {
         panic!("the heartbeat comes first");
     };
-    assert!(matches!(first.body, Some(connect_request::Body::Heartbeat(_))));
+    assert!(matches!(
+        first.body,
+        Some(connect_request::Body::Heartbeat(_))
+    ));
     let Poll::Ready(Some(Outgoing::Events(frame))) = lanes.as_mut().poll_next(&mut cx) else {
         panic!("then the frame");
     };

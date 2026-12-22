@@ -58,7 +58,7 @@ pub(super) struct Limits {
 impl Limits {
     /// The limits `accepted` names, a zero meaning the protocol default.
     pub(super) fn of(accepted: &wire::HelloAccepted) -> Limits {
-        let limits = accepted.limits.clone().unwrap_or_default();
+        let limits = accepted.limits.unwrap_or_default();
         let events = match usize::try_from(limits.max_in_flight_events) {
             Ok(0) | Err(_) => DEFAULT_IN_FLIGHT_EVENTS,
             Ok(events) => events,
@@ -180,7 +180,8 @@ pub(super) async fn run(
     };
     let mut appended = shared.appended.subscribe();
     loop {
-        let ready = sender.has_room() && !sender.drained && sender.cursor <= *appended.borrow_and_update();
+        let ready =
+            sender.has_room() && !sender.drained && sender.cursor <= *appended.borrow_and_update();
         tokio::select! {
             biased;
             signal = signals.recv() => match signal {

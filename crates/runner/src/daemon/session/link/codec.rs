@@ -34,7 +34,7 @@ const SEQ_FIELD: u32 = 1;
 #[derive(Debug)]
 pub(super) enum Outgoing {
     /// A message encoded as it is sent.
-    Message(wire::ConnectRequest),
+    Message(Box<wire::ConnectRequest>),
     /// A batch of stored events, encoded already.
     Events(EventFrame),
 }
@@ -172,7 +172,9 @@ impl tokio_stream::Stream for Lanes {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Outgoing>> {
         match self.control.poll_recv(cx) {
-            Poll::Ready(Some(message)) => return Poll::Ready(Some(Outgoing::Message(message))),
+            Poll::Ready(Some(message)) => {
+                return Poll::Ready(Some(Outgoing::Message(Box::new(message))));
+            }
             Poll::Ready(None) => return Poll::Ready(None),
             Poll::Pending => {}
         }
