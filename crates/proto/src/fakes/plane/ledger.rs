@@ -168,6 +168,8 @@ pub(super) struct RunnerLedger {
     pub(super) last_hello: Option<Hello>,
     /// Every `CapabilitiesUpdate` received on an accepted session, in order.
     pub(super) capabilities_updates: Vec<CapabilitiesUpdate>,
+    /// How many of the runner's registered sessions an accepted `Hello` superseded.
+    pub(super) superseded: u64,
 }
 
 /// One outbox epoch's cursors.
@@ -652,6 +654,7 @@ impl Plane {
             commands: commands.clone(),
         };
         if let Some(older) = ledger.registry.insert(runner_id.to_owned(), registered) {
+            ledger.runner(runner_id).superseded += 1;
             ledger.credentials.drop_session(&older.key);
             ledger
                 .end_reasons
