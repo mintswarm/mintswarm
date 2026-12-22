@@ -1,14 +1,16 @@
 //! The criteria of `engine::step`, driven over the worked example's pipelines, the four-call
 //! construction and small programs compiled here, through the test applier and driver of
-//! [`super::engine_drive`].
+//! [`super::engine_drive`]. The scan of the step's sources for a clock, an id source or I/O
+//! stands in the domain crate's own `tests/engine_step.rs`, since a crate's tests read only
+//! inside their crate.
 
 use std::collections::BTreeMap;
 
 use mintswarm_domain::engine::{
     Bound, BoundInput, Cause, Closing, CounterKey, EdgeEnd, EdgeReason, EscalationAnswer, Fate,
     Finished, FrameRef, FrameState, FrameStatus, JobRef, JobResult, LiveJob, LiveWork, NewEdge,
-    NewJob, NewResource, Owner, Plan, Planned, PlannedWork, PreviousRun, ReportedFact, ResultEnd,
-    RevisionSource, RunEnding, RunState, step,
+    NewJob, NewResource, Owner, Plan, Planned, PlannedWork, ReportedFact, ResultEnd,
+    RevisionSource, RunEnding,
 };
 use mintswarm_domain::ids::{FrameId, JobId};
 use mintswarm_domain::pipeline::load::{
@@ -357,39 +359,6 @@ fn the_step_is_pure_over_generated_runs() {
     let mut steps = 0;
     generated_drives(true, |drive| steps += drive.history.len());
     assert!(steps > 500, "{steps} steps");
-}
-
-#[test]
-fn the_step_reads_no_clock_id_source_or_io() {
-    let _: fn(&CompiledProgram, &RunState, Option<&PreviousRun>, &Finished) -> Result<Planned, _> =
-        step;
-    let sources = [
-        include_str!("../../../domain/src/engine/step.rs"),
-        include_str!("../../../domain/src/engine/walk.rs"),
-        include_str!("../../../domain/src/engine/control.rs"),
-    ];
-    let tokens = [
-        "std::time",
-        "SystemTime::",
-        "Instant::",
-        "std::fs",
-        "std::io",
-        "std::net",
-        "std::env",
-        "rand::",
-        "uuid::",
-        "tracing::",
-    ];
-    for source in sources {
-        for line in source.lines() {
-            if line.trim_start().starts_with("//") {
-                continue;
-            }
-            for token in tokens {
-                assert!(!line.contains(token), "{line}");
-            }
-        }
-    }
 }
 
 // ── Criterion 2 ──────────────────────────────────────────────────────────────────────────────
