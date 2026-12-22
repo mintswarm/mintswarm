@@ -3387,3 +3387,19 @@ terms:
     see: ["answer limit"]
     refs: ["docs/architecture/job-queue.md#the-postgres-store"]
     symbols: ["LONG_ANSWER_LIMIT"]
+
+  - term: "stream generation"
+    definition: >-
+      One numbered Connect stream that the runner's link opens. Its phase moves only forward,
+      from opening to open to ended, and a newer generation replaces an older one.
+    kind: "project"
+    see: ["plane link"]
+    refs: ["crates/runner/src/daemon/session/link.rs"]
+    symbols: ["Generation"]
+
+  - term: "full jitter"
+    definition: >-
+      A reconnect backoff in which every delay is drawn uniformly between zero and the current
+      bound, and the bound doubles from its base up to its cap.
+    kind: "domain"
+    refs: ["docs/architecture/runner-protocol.md"]
