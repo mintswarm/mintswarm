@@ -64,7 +64,6 @@
 
 mod assignees;
 mod interactions;
-mod limited;
 #[cfg(all(test, feature = "pg-tests"))]
 mod limited_test;
 mod locked;
@@ -99,9 +98,9 @@ use mintswarm_proto::job::v1::{InteractionKind, JobKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 
+pub use crate::limited::Unanswered;
+pub(crate) use crate::limited::{LimitedClient, StatementError};
 pub(crate) use assignees::{Asked, SYNC_ASSIGNMENT, action, idle_payload};
-pub use limited::Unanswered;
-pub(crate) use limited::{LimitedClient, StatementError};
 pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure, pg as tx_error};
 pub use locked::{LockReport, LockWait};
 pub use postgres::{JobRefusal, PgJobQueue, PgJobQueueError};

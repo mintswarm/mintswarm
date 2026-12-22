@@ -1,7 +1,8 @@
 //! Every SQL text [`PgJobQueue`](super::PgJobQueue), [`LockedTx`](super::LockedTx) and
-//! [`Snapshot`](super::locked::Snapshot) send, the transaction control included, and nowhere
-//! else. The lock-free reads of the work-item DAG and of the ticket drafts run in the same
-//! `Snapshot`, so its [`SNAPSHOT_BEGIN`] and [`ROLLBACK`] are here too.
+//! [`Snapshot`](super::locked::Snapshot) send, and nowhere else. The transaction control `BEGIN`,
+//! `COMMIT` and `ROLLBACK` is the shared client's, in `limited/sql.rs`, re-exported here and
+//! listed in `ALL` with the rest. The lock-free reads of the work-item DAG and of the ticket
+//! drafts run in the same `Snapshot`, so its [`SNAPSHOT_BEGIN`] and [`ROLLBACK`] are here too.
 //!
 //! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
 //! `assigned_at`, `lease_granted_at`, `refused_at`, `phase2_ready_at`, `last_seen`, `opened_at`,
@@ -262,8 +263,12 @@ macro_rules! assignment_stale {
     };
 }
 
-/// Opens a locking transaction.
-pub(super) const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+/// `BEGIN`, which opens a locking transaction, and `COMMIT` and `ROLLBACK`, which end one, are
+/// the shared client's (`limited/sql.rs`), and listed in `ALL` here. Only the client itself
+/// sends `COMMIT`, so outside the tests no statement here names it.
+#[cfg(test)]
+pub(super) use crate::limited::sql::COMMIT;
+pub(super) use crate::limited::sql::{BEGIN, ROLLBACK};
 
 /// Opens a lock-free read, a [`Snapshot`](super::locked::Snapshot): one read-only snapshot, so
 /// the read's statements see one committed state. [`ROLLBACK`] ends it.
@@ -288,12 +293,6 @@ pub(super) const CLOCK: &str = "SELECT set_config('mintswarm.clock', \
 
 /// Wakes every listener once the transaction commits.
 pub(super) const NOTIFY: &str = "NOTIFY msw_jobs";
-
-/// Ends a transaction.
-pub(super) const COMMIT: &str = "COMMIT";
-
-/// Abandons a transaction, or ends a snapshot.
-pub(super) const ROLLBACK: &str = "ROLLBACK";
 
 /// The plane's clock. It runs as a statement on its own, so `now()` here is that statement's
 /// time, the same reading `statement_timestamp()` gives.

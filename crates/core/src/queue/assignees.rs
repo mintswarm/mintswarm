@@ -29,11 +29,11 @@ use serde_json::{Map, Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use super::limited::LimitedClient;
 use super::locked::LockedTx;
 use super::postgres::{PgJobQueue, PgJobQueueError, insert_job_in, merge_held_in, pg};
 use super::rows::{self, from_bigint, get, to_bigint};
 use super::sql;
+use crate::limited::LimitedClient;
 
 /// The kinds whose interactions assign the people they list to their issue.
 const ASSIGNING: [InteractionKind; 4] = [

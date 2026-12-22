@@ -49,7 +49,6 @@ use crate::item_dag::PgItemDag;
 use super::interactions::{
     Deleted, Named, RecordWriter, check_record, check_records, delete_in, refresh_open_since_in,
 };
-use super::limited::{LimitedClient, StatementError, Unanswered};
 use super::locked::{LockBounds, LockReport, LockedTx, Snapshot, TxError, TxFailure};
 use super::rows::{self, from_bigint, get, job_id, job_key, json_text, to_bigint};
 use super::{
@@ -57,6 +56,7 @@ use super::{
     JobReads, JobSelect, ListedBudget, ListedDirectives, ListedInteraction, ListedInteractions,
     ListedJobs, ListedRuns, OfferedTake, RunQuery, sql,
 };
+use crate::limited::{LimitedClient, StatementError, Unanswered};
 
 /// Why an operation in a caller's locked transaction refused a job or a fence that is in the
 /// wrong state for it. Each is found before the operation's own first write.

@@ -17,9 +17,10 @@
 //! never takes it.
 //!
 //! Both transactions send everything through a [`LimitedClient`], which waits for each answer no
-//! longer than the answer limit of their [`LockBounds`]: the lock wait and [`ANSWER_MARGIN`]. A
-//! missing answer is [`TxError::Unanswered`], after which nothing more is sent. A commit with no
-//! answer may have happened, and its error says so ([`Unanswered::Commit`]).
+//! longer than the answer limit of their [`LockBounds`]: the lock wait and
+//! [`ANSWER_MARGIN`](super::ANSWER_MARGIN). A missing answer is [`TxError::Unanswered`], after
+//! which nothing more is sent. A commit with no answer may have happened, and its error says so
+//! ([`Unanswered::Commit`]).
 //!
 //! An error that leaves the session healthy rolls back and returns the connection to the pool;
 //! a transport error, a missing answer, a failed `ROLLBACK` or a transaction dropped while open
@@ -41,9 +42,11 @@ use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
-use super::limited::{AnswerLimit, LimitedClient, StatementError, Unanswered};
-use super::{ANSWER_MARGIN, JOB_QUEUE_LOCK_KEY, LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, sql};
+use super::{JOB_QUEUE_LOCK_KEY, LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, sql};
 use crate::job_log::append_interactions_in;
+use crate::limited::{
+    AnswerLimit, LimitedClient, StatementError, Unanswered, answer_limit, millis,
+};
 
 /// The job-log row kind of an interaction that opened.
 pub(crate) const INTERACTION_OPENED: &str = "interaction_opened";
@@ -129,26 +132,6 @@ impl TxFailure for TxError {
     }
 }
 
-/// `duration` in whole milliseconds, rounded up, at least 1 (Postgres reads 0 as no limit) and
-/// at most `i32::MAX`, the settings' range, as the settings' text.
-fn millis(duration: Duration) -> String {
-    whole_millis(duration).to_string()
-}
-
-/// `duration` in whole milliseconds, as [`millis`] gives it.
-fn whole_millis(duration: Duration) -> u32 {
-    let ms = duration.as_nanos().div_ceil(1_000_000);
-    u32::try_from(ms)
-        .unwrap_or(u32::MAX)
-        .clamp(1, i32::MAX as u32)
-}
-
-/// How long a transaction whose lock wait is `lock_wait` waits for each answer: the lock wait as
-/// the server applies it and [`ANSWER_MARGIN`], so the server's own lock error always comes first.
-fn answer_limit(lock_wait: Duration) -> Duration {
-    Duration::from_millis(whole_millis(lock_wait).into()) + ANSWER_MARGIN
-}
-
 /// How long one locked transaction waited for [`JOB_QUEUE_LOCK_KEY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LockWait {
@@ -204,7 +187,7 @@ impl Default for LockBounds {
 impl LockBounds {
     /// A lock wait of `lock_wait` and an idle limit of `idle`, each rounded up to whole
     /// milliseconds, at least 1 and at most `i32::MAX`, with no report. The answer limit is that
-    /// lock wait and [`ANSWER_MARGIN`].
+    /// lock wait and [`ANSWER_MARGIN`](super::ANSWER_MARGIN).
     pub(crate) fn new(lock_wait: Duration, idle: Duration) -> Self {
         Self {
             lock_wait: millis(lock_wait),
@@ -234,11 +217,11 @@ impl LockBounds {
         }
     }
 
-    /// These bounds with `margin` in place of [`ANSWER_MARGIN`].
+    /// These bounds with `margin` in place of [`ANSWER_MARGIN`](super::ANSWER_MARGIN).
     #[cfg(all(test, feature = "pg-tests"))]
     #[must_use]
     pub(crate) fn with_answer_margin(self, margin: Duration) -> Self {
-        let limit = self.answer.duration() - ANSWER_MARGIN + margin;
+        let limit = self.answer.duration() - super::ANSWER_MARGIN + margin;
         Self {
             answer: self.answer.at(limit),
             ..self
@@ -570,16 +553,7 @@ mod tests {
 
     use super::{
         AnswerLimit, LOCK_WAIT_DEFAULT, LockBounds, LockReport, LockWait, TxError, Unanswered,
-        millis,
     };
-
-    #[test]
-    fn bounds_round_up_and_clamp() {
-        assert_eq!(millis(Duration::from_nanos(1)), "1");
-        assert_eq!(millis(Duration::from_micros(1500)), "2");
-        assert_eq!(millis(Duration::MAX), i32::MAX.to_string());
-        assert_eq!(millis(Duration::ZERO), "1");
-    }
 
     #[test]
     fn bounds_keep_both_limits() {

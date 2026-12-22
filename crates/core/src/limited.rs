@@ -1,5 +1,6 @@
-//! [`LimitedClient`], the pooled connection of a [`LockedTx`](super::LockedTx) or a
-//! [`Snapshot`](super::Snapshot), which waits only so long for each of the server's answers.
+//! [`LimitedClient`], a pooled connection that waits only so long for each of the server's
+//! answers: that of a [`LockedTx`](crate::queue::LockedTx), a [`Snapshot`](crate::queue::Snapshot)
+//! or a single statement of a store.
 //!
 //! The server enforces the lock wait and the idle limit, so a server that has gone silent
 //! enforces neither. The client therefore keeps an [`AnswerLimit`] itself, for each call. Once an
@@ -18,8 +19,30 @@ use deadpool_postgres::Object;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Row, Statement, ToStatement};
 
-use super::sql;
 use crate::migrations::commit_rolled_back;
+use crate::queue::ANSWER_MARGIN;
+
+pub(crate) mod sql;
+
+/// `duration` in whole milliseconds, rounded up, at least 1 (Postgres reads 0 as no limit) and
+/// at most `i32::MAX`, the settings' range, as the settings' text.
+pub(crate) fn millis(duration: Duration) -> String {
+    whole_millis(duration).to_string()
+}
+
+/// `duration` in whole milliseconds, as [`millis`] gives it.
+pub(crate) fn whole_millis(duration: Duration) -> u32 {
+    let ms = duration.as_nanos().div_ceil(1_000_000);
+    u32::try_from(ms)
+        .unwrap_or(u32::MAX)
+        .clamp(1, i32::MAX as u32)
+}
+
+/// How long a call whose lock wait is `lock_wait` waits for each answer: the lock wait as the
+/// server applies it and [`ANSWER_MARGIN`], so the server's own lock error always comes first.
+pub(crate) fn answer_limit(lock_wait: Duration) -> Duration {
+    Duration::from_millis(whole_millis(lock_wait).into()) + ANSWER_MARGIN
+}
 
 /// The database gave no answer to what a transaction sent, whose connection is closed.
 #[derive(Debug, thiserror::Error)]
@@ -244,5 +267,20 @@ impl LimitedClient {
         if let Some(object) = self.object.take() {
             drop(Object::take(object));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::millis;
+
+    #[test]
+    fn bounds_round_up_and_clamp() {
+        assert_eq!(millis(Duration::from_nanos(1)), "1");
+        assert_eq!(millis(Duration::from_micros(1500)), "2");
+        assert_eq!(millis(Duration::MAX), i32::MAX.to_string());
+        assert_eq!(millis(Duration::ZERO), "1");
     }
 }
