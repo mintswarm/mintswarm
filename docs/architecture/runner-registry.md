@@ -10,7 +10,7 @@ The runner registry is the control plane's record of the runners registered to i
 - [`crates/core/src/executor/prune.rs`](../../crates/core/src/executor/prune.rs): the `prune_runners` handler and `RUNNER_OFFLINE_RETENTION`.
 - [`crates/core/src/testing/registry.rs`](../../crates/core/src/testing/registry.rs): `register_runner`, which registers a runner for test fixtures.
 - The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203221632_runner_registry.up.sql`; `runners.revoked_at` from `20261204014144_runner_service.up.sql`, and `runners.account_nickname` from `20261216115108_runner_account_nickname.up.sql`.
-- [`crates/core/tests/registry_pg.rs`](../../crates/core/tests/registry_pg.rs): the Postgres tests.
+- [`crates/core/tests/registry_pg.rs`](../../crates/core/tests/registry_pg.rs): the Postgres tests, and [`crates/core/src/registry/unanswered_test.rs`](../../crates/core/src/registry/unanswered_test.rs) those of the [limits](#limits).
 
 ## The tables
 
@@ -28,7 +28,7 @@ A registration token is a high-entropy secret the operator hands a new runner. T
 
 - `PgRegistry::create_token(project, plaintext, ttl, max_uses, tags)` stores a token expiring `ttl` after the plane's clock. A use limit of 0 is refused.
 - `PgRegistry::revoke_token(token)` sets `revoked_at`, true when the token was not revoked before.
-- `PgRegistry::use_token_in(tx, plaintext)` uses the token once in the caller's transaction with one conditional `UPDATE`: it raises `uses` only while the token is not revoked, not expired and below `max_uses`, and gives its id, project and tags. Two uses racing for a token's last use never both succeed. A missing, expired, revoked or used-up token is one error class, `RegistryError::InvalidToken`. A rollback gives the use back.
+- `PgRegistry::use_token_in(tx, plaintext)`, crate-internal, uses the token once in the caller's transaction, a [`LimitedTx`](job-queue.md#the-postgres-store), with one conditional `UPDATE`: it raises `uses` only while the token is not revoked, not expired and below `max_uses`, and gives its id, project and tags. Two uses racing for a token's last use never both succeed. A missing, expired, revoked or used-up token is one error class, `RegistryError::InvalidToken`. A rollback gives the use back.
 
 ## Registration
 
@@ -41,6 +41,8 @@ A registration token is a high-entropy secret the operator hands a new runner. T
 5. It appends a `runner_registered` event about the runner to the [job log](job-log.md#subjects), the last lock it takes.
 
 Any refusal rolls the transaction back, so a refused registration uses up no token and stores no runner. A registered runner is not live until its first `Hello`.
+
+A commit that got no answer may have registered the runner. The same registration tried again blindly is then refused with `RegistryError::RunnerExists`: the first try registered it.
 
 ## The remote rule
 
@@ -71,6 +73,15 @@ A runner is revoked for good: its row stays, and its id is never registered agai
 The plane-wide `prune_runners` job runs every `PRUNE_INTERVAL` (one day), as a repeating job of the [plane executor](job-queue.md#the-plane-executor). Its handler calls `PgRegistry::prune_offline(RUNNER_OFFLINE_RETENTION)`, 14 days, and completes with a usage of `{"deleted": …}`.
 
 `prune_offline` runs in one transaction. One `DELETE` removes every runner whose `last_seen` is older than the plane's clock less the retention, that is not revoked and that no job's `assigned_runner` names; the delete takes the capability history with it. Then it appends one `runner_removed` event per removed runner, so the job log's head lock comes after every row lock. The job log's acknowledgement watermarks are left as they are. A runner a job is still assigned to is kept; the assigner moves the assignment once the runner is unseen, and a later run removes it. A revoked runner is always kept, so the cleanup never undoes a revocation: its `Hello` keeps answering `Revoked`, and `register` keeps refusing its id as taken.
+
+## Limits
+
+Every transaction of the registry is a [`LimitedTx`](job-queue.md#the-postgres-store) with the job queue's lock wait, 10 s, and an answer limit of that lock wait and the answer margin, 30 s, for each statement and the commit: `register`, `revoke_runner` and `record_capabilities`. `prune_offline` waits the [longer limit](job-queue.md#the-postgres-store) for each answer instead. `PgRegistry::new` takes the queue's default bounds, which are those of the queue `serve` builds, and the runner link gives its registry its queue's bounds.
+
+- **Row locks.** A transaction that waits longer than the lock wait for a runner's row fails with the server's lock error, `RegistryError::Query` with SQLSTATE `55P03`, not with a missing answer.
+- **Missing answers.** A missing answer is `RegistryError::Unanswered`, and the connection is closed, never returned to the pool. A commit that got none may have happened: `RegistryError::may_have_committed()` is true, and so is that of a `RunnerLinkError::Registry` wrapping it.
+- **Single calls.** `create_token`, `revoke_token`, `check_remotes` and `runner_registration` are single statements under the same answer limit, with no lock wait of their own. A write among them, `create_token` or `revoke_token`, commits by itself, so its missing answer may have committed, and its long wait for a row reads as a missing answer.
+- **Refusals.** A refusal, an unknown or revoked runner, unchanged capabilities and a runner revoked already roll the transaction back and return the connection to the pool, having written nothing.
 
 ## Decisions
 

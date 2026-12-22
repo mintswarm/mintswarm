@@ -10,7 +10,7 @@ The job log is the control plane's single append-only history log: every event a
 - The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203193607_plane.up.sql`, whose `jobs_service_kind` and `jobs_scope` CHECKs on `jobs` admit `JOB_KIND_PRUNE_JOB_LOG`, as `20261205104047_job_kind_names` names it, a job with neither a work item nor a project. The migration `20261203221632_runner_registry` makes `job_id` optional and adds the subject CHECK. The migration `20261204014144_runner_service` adds `runner_job` with its index, and the `records` table. The migration `20261216104722_job_log_follower` adds the follower's checkpoint.
 - [`crates/core/src/runner_link/ingest.rs`](../../crates/core/src/runner_link/ingest.rs): observe-mode ingest, which appends an observer's events and writes its records ([runner-protocol.md](runner-protocol.md#events-and-acknowledgement)).
 - [`crates/core/src/registry.rs`](../../crates/core/src/registry.rs): the runner registry, which appends the plane's runner events ([runner-registry.md](runner-registry.md)).
-- [`crates/core/tests/job_log_pg.rs`](../../crates/core/tests/job_log_pg.rs): the Postgres tests, including the `priority_changed` read-back by job and kind.
+- [`crates/core/tests/job_log_pg.rs`](../../crates/core/tests/job_log_pg.rs): the Postgres tests, including the `priority_changed` read-back by job and kind. The tests of an append in the caller's transaction are inside the crate, in [`crates/core/src/job_log/in_tx_test.rs`](../../crates/core/src/job_log/in_tx_test.rs), and those of the answer limit in [`crates/core/src/job_log/unanswered_test.rs`](../../crates/core/src/job_log/unanswered_test.rs).
 
 ## The tables
 
@@ -53,16 +53,23 @@ The one row serialises every append in the plane: the price of one commit-ordere
 
 ## The `append_in` contract
 
-`PgJobLog::append_in(tx, event)` appends in the caller's transaction:
+`PgJobLog::append_in(tx, event)` is crate-internal and appends in the caller's transaction, a [`LimitedTx`](job-queue.md#the-postgres-store):
 
 1. `tx` must be READ COMMITTED. The first statement reads `transaction_isolation` and returns `PgJobLogError::Isolation` for any other level, without writing: under REPEATABLE READ the head lock would fail whenever another append committed first, and the duplicate check would read a stale snapshot.
 2. A `runner_seq`, `issue` or `lease_epoch` above `i64::MAX`, and an empty attempt or `runner_job`, return `PgJobLogError::OutOfRange`, and an event with neither a job nor a runner `PgJobLogError::NoSubject`, before any statement runs.
 3. The head lock is the last lock `tx` takes. A caller that also takes the job queue's advisory lock takes that one first, then calls `append_in`, and takes no further lock before it commits. The lock order is therefore always queue lock, then head row, and neither can deadlock against the other. Only the isolation level is enforced in code.
 4. Commit or rollback is the caller's.
 
-`PgJobLog::append` runs `append_in` in a READ COMMITTED transaction of its own, with a local `lock_timeout` (5 s by default), and commits it.
+`PgJobLog::append` runs `append_in` in a READ COMMITTED transaction of its own, a `LimitedTx` with a local `lock_timeout` (5 s by default), and commits it.
 
-`PgJobLog::mark_handled_in(tx, runner_id, outbox_epoch, runner_seq)` records a runner's event that gets no row (fenced or ignored). It has the same isolation check, conversion and lock rule, takes the head lock, and only moves the watermark.
+`PgJobLog::mark_handled_in(tx, runner_id, outbox_epoch, runner_seq)`, crate-internal too and on a `LimitedTx`, records a runner's event that gets no row (fenced or ignored). It has the same isolation check, conversion and lock rule, takes the head lock, and only moves the watermark.
+
+### The answer limit
+
+Every call of `PgJobLog` waits for each of the server's answers no longer than its lock wait and the queue's [answer margin](job-queue.md#the-postgres-store), 25 s by default: each statement and the commit of `append`, and the single statements of `acked_seq` and `events`. A missing answer is `PgJobLogError::Unanswered`, and the connection is closed, never returned to the pool.
+
+- **An unanswered commit.** When the commit of `append` gets no answer, the error's `may_have_committed()` is true: the event may be stored. A caller that appends again stores a runner's event once, deduplicated by its outbox position; a plane event has no position, so it would be stored twice. The [priority pass](job-queue.md#the-postgres-store) and the `pin` handler's `pin_failed` event say so in their warnings, and the priority pass appends no more events after an append with no answer.
+- **The prune.** `prune` waits the [longer limit](job-queue.md#the-postgres-store) for its one statement. It commits by itself, so its missing answer may have committed.
 
 ### The batch append
 
