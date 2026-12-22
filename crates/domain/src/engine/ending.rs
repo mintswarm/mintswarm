@@ -23,6 +23,7 @@ use super::revision::{RevisionRef, Validity};
 use super::state::{
     Cause, FrameState, FrameStatus, InteractionKind, LiveJob, LiveWork, Owner, ResultEnd, RunState,
 };
+use super::timeout;
 use super::view::{ResourceRef, RunView, ViewError};
 use crate::ids::{FrameId, JobId};
 use crate::pipeline::action::ActionImpl;
@@ -227,7 +228,9 @@ impl<'a> Endings<'a> {
     /// owns to its call's frame ([`Endings::end_interaction`]).
     ///
     /// An escalation, a `cancelled` interaction and a human call of a rewind chain that block it
-    /// stay. A job deleted twice keeps one deletion, and `deadline` wins over `withdrawn`.
+    /// stay. A job deleted twice keeps one deletion, and `deadline` wins over `withdrawn`. A human
+    /// call that a status has left a timeout chain of, as its live job or the plan marks it, is
+    /// deleted as `deadline` whatever `reason` says, and so is one deleted as what blocks it.
     pub fn end_job(
         &self,
         plan: &mut Plan,
@@ -578,6 +581,11 @@ impl<'a> Endings<'a> {
             }
             return Ok(());
         }
+        let reason = if timeout::timed_out(live, plan) {
+            DeletionReason::Deadline
+        } else {
+            reason
+        };
         delete(plan, job, reason);
         if self.is_human(&self.view(plan), frame, place)? {
             self.give_to_frame(plan, job, frame);
@@ -624,7 +632,12 @@ impl<'a> Endings<'a> {
                     continue;
                 }
             };
-            delete(plan, &blocker.id, DeletionReason::Withdrawn);
+            let reason = if timeout::timed_out(blocker, plan) {
+                DeletionReason::Deadline
+            } else {
+                DeletionReason::Withdrawn
+            };
+            delete(plan, &blocker.id, reason);
             self.give_to_frame(plan, &blocker.id, &owner);
             self.withdraw(plan, &blocker.id, &owner, seen)?;
         }

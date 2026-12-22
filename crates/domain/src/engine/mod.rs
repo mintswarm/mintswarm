@@ -16,7 +16,8 @@
 //! The engine step ([`step()`]) composes them: from what has just finished ([`Finished`]) it walks
 //! the run to its next wait, and gives one plan ([`Planned`]). The run entry ([`entry()`]) plans
 //! a run's start over the same walk: from a pinned work item and its issue's triggers it gives a
-//! run with its root frame and first jobs, an escalation, or no run ([`Entered`]).
+//! run with its root frame and first jobs, an escalation, or no run ([`Entered`]). The due rule of
+//! a human call's timeouts ([`due`]) says which timeout step the step fires next.
 //!
 //! `docs/architecture/pipeline-engine.md` describes the model, and how a plan meets the queue.
 //!
@@ -24,7 +25,8 @@
 //! jobs that exist are named by the ids the plane minted for them, as text ([`crate::ids`]);
 //! what a plan adds is named by its index in the plan ([`FrameRef`], [`JobRef`]), and the plane
 //! mints its id when it writes the plan. A revision is named by its key, and a recorded result
-//! by its place in commit order, so neither needs an id. No type holds a time.
+//! by its place in commit order, so neither needs an id. No state or plan holds a time: the due
+//! rule takes its two times from the caller, as [`PlaneTime`] values.
 //!
 //! Calls are named by their [`CallPlace`](crate::pipeline::load::CallPlace), the one place type,
 //! and the program's call paths, names and outcomes are the types of [`crate::pipeline`].
@@ -43,6 +45,7 @@ mod rewind;
 pub mod run_end;
 pub mod state;
 pub mod step;
+pub mod timeout;
 pub mod view;
 mod walk;
 
@@ -64,7 +67,8 @@ pub use revision::{
 pub use state::{
     Cause, Closing, CounterKey, Counters, CountersError, EnteredBy, Frame, FrameState, FrameStatus,
     Hold, InteractionKind, LiveJob, LiveWork, Owner, PreviousRun, RecordedResult, ReportedFact,
-    Resource, ResultEnd, RunEnding, RunState,
+    Resource, ResultEnd, RunEnding, RunState, TimeoutClock,
 };
 pub use step::{EscalationAnswer, Finished, Planned, StepError, step};
+pub use timeout::{PlaneTime, due};
 pub use view::{ResultView, RunView, ViewError};

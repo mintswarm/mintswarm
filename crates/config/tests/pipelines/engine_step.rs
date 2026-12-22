@@ -293,7 +293,7 @@ fn views(program: &CompiledProgram) -> Vec<(FrameView, ProgramFrame)> {
 }
 
 /// The outcomes the generator seeded with `seed` gives every call of every call list.
-fn generated_visits(program: &CompiledProgram, seed: u64) -> Visits {
+pub(super) fn generated_visits(program: &CompiledProgram, seed: u64) -> Visits {
     let mut visits = Visits::default();
     for (view, _) in views(program) {
         let more = generated(&view, seed);
@@ -337,7 +337,9 @@ fn generated_programs() -> Vec<(CompiledProgram, Vec<String>)> {
 const ANSWER_ROUNDS: usize = 16;
 
 /// Runs every generated drive past `closing`, its scripts mixing outcomes, statuses, unknown
-/// outcomes and escalation answers when `chaos` holds, and gives each finished drive to `check`.
+/// outcomes, escalation answers and fired timeout steps when `chaos` holds, and gives each
+/// finished drive to `check`. Without `chaos` no timeout step fires, since the simulation does not
+/// model timeouts.
 ///
 /// With chaos, each round answers every live escalation, `continue` on even seeds and `steer` on
 /// odd ones, but those whose answer the step refused as closing, which it refuses for good, and
@@ -353,6 +355,7 @@ fn generated_drives(chaos: bool, mut check: impl FnMut(&Drive<'_>)) {
                     visits,
                     chaos: chaos.then_some(seed + 1),
                     makes,
+                    timeouts: chaos.then_some(seed + 1),
                     ..Script::default()
                 };
                 let mut drive = Drive::start(&program, pipeline, script);
@@ -436,13 +439,16 @@ fn check_retirements(drive: &Drive<'_>) {
 #[test]
 fn the_step_is_pure_over_generated_runs() {
     // The driver runs every step on the state, a clone and the state read back, and asserts
-    // that the three agree. The drives run past `closing`, so the rewinds, their failures, their
-    // reruns after an answer and the closing steps are among them.
+    // that the three agree, and so does the due rule of each ready human call with timeout steps.
+    // The drives run past `closing`, so the rewinds, their failures, their reruns after an
+    // answer, the fired timeout steps and the closing steps are among them.
     let mut steps = 0;
     let mut retired = 0;
     let mut reruns = 0;
+    let mut fired = 0;
     generated_drives(true, |drive| {
         steps += drive.history.len();
+        fired += drive.fired;
         check_retirements(drive);
         retired += drive.retired().len();
         reruns += drive
@@ -461,6 +467,7 @@ fn the_step_is_pure_over_generated_runs() {
     assert!(steps > 500, "{steps} steps");
     assert!(retired > 0, "no drive retires a resource");
     assert!(reruns > 0, "no drive runs a rewind again");
+    assert!(fired > 0, "no drive fires a timeout step");
 }
 
 // ── Criterion 2 ──────────────────────────────────────────────────────────────────────────────
