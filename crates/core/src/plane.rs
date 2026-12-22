@@ -199,7 +199,7 @@ impl Leader {
                     publish(true, true);
                     let (lost_tx, lost) = watch::channel(false);
                     let heartbeat = tokio::spawn(heartbeat(
-                        client,
+                        *client,
                         closed,
                         interval,
                         lost_tx,
@@ -233,7 +233,7 @@ impl Leader {
 /// The result of one try for the leader lock.
 enum Attempt {
     /// The lock is held on this client; `closed` resolves when its connection ends.
-    Held(LimitedClient, tokio::sync::oneshot::Receiver<()>),
+    Held(Box<LimitedClient>, tokio::sync::oneshot::Receiver<()>),
     /// The database answered, and another session holds the lock.
     Taken,
     /// No connection could be made, or it failed during the try.
@@ -261,7 +261,7 @@ async fn try_lock(config: &Config, interval: Duration) -> Attempt {
         .await
     {
         Ok(row) => match row.try_get::<_, bool>(0) {
-            Ok(true) => Attempt::Held(client, closed),
+            Ok(true) => Attempt::Held(Box::new(client), closed),
             Ok(false) => Attempt::Taken,
             Err(_) => Attempt::Unreachable,
         },
