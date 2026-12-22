@@ -27,6 +27,7 @@ use mintswarm_rules::output::canonical;
 use mintswarm_rules::render::decision::{
     self, Bound, Decided, Marker, PENDING_DECISION, Record, Ruling,
 };
+use mintswarm_rules::render::message::Messages;
 use mintswarm_rules::test_fixtures::approval_record as fixture;
 use serde_json::Value;
 
@@ -686,17 +687,22 @@ async fn round_two_binds_its_own_decision_artefact() {
 /// answering the command, binding `entries`.
 fn left_record(sha256: &str, entries: &[BindingEntry]) -> Comment {
     let approver = Login(MAINTAINER.to_owned());
-    let body = decision::record(&Record {
-        kind: PackageKind::Plan,
-        ruling: Ruling::Approved,
-        answer: Some(COMMAND),
-        approver: &approver,
-        time: &time(5),
-        package_url: &comment_url(PACKAGE),
-        sha256,
-        entries,
-        note: "",
-    });
+    let body = decision::record(
+        &Messages::builtin(),
+        &Record {
+            kind: PackageKind::Plan,
+            ruling: Ruling::Approved,
+            answer: Some(COMMAND),
+            approver: &approver,
+            time: &time(5),
+            package_url: &comment_url(PACKAGE),
+            sha256,
+            entries,
+            note: "",
+        },
+    )
+    .expect("the default renders")
+    .text;
     comment_on(RECORD, KEEPER, 6, &body)
 }
 

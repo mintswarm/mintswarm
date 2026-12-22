@@ -19,6 +19,7 @@ use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{Comment, Issue, IssueType, Login, RepoRole};
 use mintswarm_rules::command::{BindingEntry, Command, Hint, PackageKind, binding_list};
 use mintswarm_rules::render::decision::{self, Marker, Ruling};
+use mintswarm_rules::render::message::{Messages, Reason};
 
 const BOT: &str = "mintswarm-dev-keeper[bot]";
 const OWNER: &str = "zmij";
@@ -1113,9 +1114,17 @@ fn unowned(entries: &[(&str, RepoRole)]) -> Approver<'static> {
     }
 }
 
+/// The answer the plane posts for `refusal` of `command`.
+fn refusal_answer(refusal: &Refusal, command: u64) -> String {
+    refusal
+        .answer(&Messages::builtin(), command)
+        .expect("the default renders")
+        .text
+}
+
 /// The plane's no-owner refusal of `command`, as it posts it.
 fn no_owner_refusal(id: u64, minute: u32, command: u64) -> Comment {
-    bot_comment(id, BOT, minute, &Refusal::NoOwner.answer(command))
+    bot_comment(id, BOT, minute, &refusal_answer(&Refusal::NoOwner, command))
 }
 
 #[test]
@@ -1181,7 +1190,7 @@ fn a_no_owner_refusal_with_crlf_line_ends_is_judged_again() {
 
 #[test]
 fn a_no_owner_refusal_is_known_by_its_stable_line_or_its_old_text() {
-    let posted = Refusal::NoOwner.answer(11);
+    let posted = refusal_answer(&Refusal::NoOwner, 11);
     let marker_lines: Vec<&str> = posted.lines().take(2).collect();
     let reworded = format!("{}\n\nNobody owns this yet.\n", marker_lines.join("\n"));
     // As the plane posted it before the refusal carried a line.
@@ -1200,7 +1209,9 @@ fn a_no_owner_refusal_is_known_by_its_stable_line_or_its_old_text() {
 
 #[test]
 fn a_refusal_whose_line_names_another_reason_is_an_answer() {
-    let body = decision::named_refusal(11, "NotOwner", &Refusal::NoOwner.reason());
+    let body = decision::named_refusal(&Messages::builtin(), 11, &Reason::new("NotOwner"))
+        .expect("the default renders")
+        .text;
     let mut case = case(vec![
         package(10, 0),
         comment(11, OWNER, 5, "approve"),
@@ -1259,7 +1270,7 @@ fn a_no_owner_refused_command_before_the_latest_package_stays_answered() {
 
 #[test]
 fn a_command_answered_by_any_other_refusal_stays_answered() {
-    let other = bot_comment(12, BOT, 6, &Refusal::NotOwner.answer(11));
+    let other = bot_comment(12, BOT, 6, &refusal_answer(&Refusal::NotOwner, 11));
     let mut case = case(vec![
         package(10, 0),
         comment(11, "colleague", 5, "approve"),

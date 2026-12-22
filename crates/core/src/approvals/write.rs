@@ -74,6 +74,8 @@ use mintswarm_rules::render::approval::{judged_decision, shadow_record_link};
 use mintswarm_rules::render::decision::{
     self, ArtifactDecision, Marker, Record, Ruling, agrees, decide_artifact, decide_shadow,
 };
+use mintswarm_rules::render::message::{Messages, Reason};
+use mintswarm_rules::template::RenderFault;
 
 use super::judge::{Binding, Verdict, latest_package};
 use crate::blob::{BlobStore, PutError};
@@ -108,6 +110,15 @@ pub(crate) struct Failed {
 }
 
 impl Failed {
+    /// The failure of the default template of the message `step` posts, which fails the step
+    /// as a post that fails for good does.
+    pub(crate) fn render(step: &str, fault: &RenderFault) -> Self {
+        Self {
+            detail: format!("{step} render: {fault}"),
+            retry: false,
+        }
+    }
+
     /// The failure of the tracker call `step`, tried again when `error` may clear.
     pub(crate) fn tracker<E: ReadFailure + fmt::Display>(step: &str, error: &E) -> Self {
         Self {
@@ -244,13 +255,105 @@ pub(crate) fn recorded<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Op
     })
 }
 
+/// Why check 12 refuses a listed artefact: a lasting fault, which names the entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreRefusal {
+    /// The entry names an artefact number the issue does not have.
+    ArtefactMissing {
+        /// The entry's kind.
+        kind: String,
+        /// The number it names.
+        number: u64,
+    },
+    /// The artefact's canonical bytes do not have the sha256 the entry lists.
+    DigestMismatch {
+        /// The entry's kind.
+        kind: String,
+        /// The artefact's number.
+        number: u64,
+        /// The sha256 of the artefact's canonical bytes.
+        actual: String,
+        /// The sha256 the entry lists.
+        listed: String,
+    },
+    /// The blob store refused the artefact.
+    StoreRefused {
+        /// The entry's kind.
+        kind: String,
+        /// The artefact's number.
+        number: u64,
+        /// The store's refusal.
+        refusal: String,
+    },
+}
+
+impl StoreRefusal {
+    /// The refusal by its name, with the values its sentence names, as `reason.md` takes it.
+    pub fn named(&self) -> Reason {
+        match self {
+            Self::ArtefactMissing { kind, number } => Reason::new("ArtefactMissing")
+                .with("kind", kind.as_str())
+                .with("number", *number),
+            Self::DigestMismatch {
+                kind,
+                number,
+                actual,
+                listed,
+            } => Reason::new("DigestMismatch")
+                .with("kind", kind.as_str())
+                .with("number", *number)
+                .with("actual", actual.as_str())
+                .with("listed", listed.as_str()),
+            Self::StoreRefused {
+                kind,
+                number,
+                refusal,
+            } => Reason::new("StoreRefused")
+                .with("kind", kind.as_str())
+                .with("number", *number)
+                .with("refusal", refusal.as_str()),
+        }
+    }
+}
+
+/// The reason as the evaluation report and the logs give it.
+impl fmt::Display for StoreRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ArtefactMissing { kind, number } => write!(
+                f,
+                "the binding list's `{kind}` entry names artefact {number}, which the issue does \
+                 not have"
+            ),
+            Self::DigestMismatch {
+                kind,
+                number,
+                actual,
+                listed,
+            } => write!(
+                f,
+                "the `{kind}` artefact {number} has sha256 {actual}, not the {listed} its binding \
+                 entry lists"
+            ),
+            Self::StoreRefused {
+                kind,
+                number,
+                refusal,
+            } => write!(
+                f,
+                "the blob store refused the `{kind}` artefact {number}: {refusal}"
+            ),
+        }
+    }
+}
+
 /// What [`check_and_store`] found.
 #[derive(Debug)]
 pub(crate) enum Checked {
     /// Every listed artefact matched its entry and is stored.
     Stored,
     /// A lasting fault, answered with this reason, which names the entry.
-    Refused(String),
+    Refused(StoreRefusal),
     /// A read or a store that failed, which fails the evaluation.
     Failed(Failed),
 }
@@ -277,10 +380,10 @@ where
         match tracker.read_artifact(issue.clone(), number).await {
             Ok(artifact) => bodies.push(canonical(&artifact.body)),
             Err(error) if error.read_failure() == ReadFailureKind::NotFound => {
-                return Checked::Refused(format!(
-                    "the binding list's `{kind}` entry names artefact {number}, which the issue \
-                     does not have"
-                ));
+                return Checked::Refused(StoreRefusal::ArtefactMissing {
+                    kind: kind.to_owned(),
+                    number,
+                });
             }
             Err(error) => {
                 return Checked::Failed(Failed::tracker(
@@ -293,23 +396,23 @@ where
     for (entry, body) in entries.iter().zip(&bodies) {
         let actual = digest(body.as_bytes());
         if actual != entry.sha256 {
-            return Checked::Refused(format!(
-                "the `{}` artefact {} has sha256 {actual}, not the {} its binding entry lists",
-                entry.kind.as_str(),
-                entry.number,
-                entry.sha256
-            ));
+            return Checked::Refused(StoreRefusal::DigestMismatch {
+                kind: entry.kind.as_str().to_owned(),
+                number: entry.number,
+                actual,
+                listed: entry.sha256.clone(),
+            });
         }
     }
     for (entry, body) in entries.iter().zip(&bodies) {
         match blobs.put(&entry.sha256, body.as_bytes()).await {
             Ok(()) => {}
             Err(PutError::Refused(refusal)) => {
-                return Checked::Refused(format!(
-                    "the blob store refused the `{}` artefact {}: {refusal}",
-                    entry.kind.as_str(),
-                    entry.number
-                ));
+                return Checked::Refused(StoreRefusal::StoreRefused {
+                    kind: entry.kind.as_str().to_owned(),
+                    number: entry.number,
+                    refusal: refusal.to_string(),
+                });
             }
             Err(PutError::Store(error)) => {
                 return Checked::Failed(Failed {
@@ -359,17 +462,22 @@ pub(crate) async fn post_record<T: Comments<Error: ReadFailure>>(
     note: &str,
     effects: &mut Effects,
 ) -> Result<Comment, Failed> {
-    let body = decision::record(&Record {
-        kind: binding.kind,
-        ruling,
-        answer,
-        approver,
-        time,
-        package_url: &binding.package_url,
-        sha256: &binding.sha256,
-        entries: &binding.entries,
-        note,
-    });
+    let body = decision::record(
+        &Messages::builtin(),
+        &Record {
+            kind: binding.kind,
+            ruling,
+            answer,
+            approver,
+            time,
+            package_url: &binding.package_url,
+            sha256: &binding.sha256,
+            entries: &binding.entries,
+            note,
+        },
+    )
+    .map_err(|fault| Failed::render("record", &fault))?
+    .text;
     let record = tracker
         .post_comment(issue.clone(), body)
         .await
@@ -386,12 +494,15 @@ pub(crate) async fn answer<T: Comments<Error: ReadFailure>>(
     verdict: &Verdict,
     effects: &mut Effects,
 ) -> Result<(), Failed> {
+    let messages = Messages::builtin();
     let body = match verdict {
-        Verdict::Refused(refusal) => refusal.answer(comment),
-        Verdict::Help { context } => decision::help(comment, *context),
-        Verdict::Hint { hint, context } => decision::hint(comment, hint, *context),
+        Verdict::Refused(refusal) => refusal.answer(&messages, comment),
+        Verdict::Help { context } => decision::help(&messages, comment, *context),
+        Verdict::Hint { hint, context } => decision::hint(&messages, comment, hint, *context),
         Verdict::Approve { .. } | Verdict::Reject { .. } => return Ok(()),
-    };
+    }
+    .map_err(|fault| Failed::render("answer", &fault))?
+    .text;
     tracker
         .post_comment(issue.clone(), body)
         .await
@@ -562,7 +673,7 @@ where
 }
 
 /// A `plan approved` no record lets stand, put back: with a current `package`, its one
-/// set-back answer with `reason`, unless a comment by one of the plane's own logins already
+/// set-back answer for `reason`, unless a comment by one of the plane's own logins already
 /// is one, then `msw-state` back to `awaiting approval` while it is still `plan approved`.
 /// Gives whether the evaluation goes on, as [`set_value`] does.
 pub(crate) async fn set_back<T>(
@@ -571,7 +682,7 @@ pub(crate) async fn set_back<T>(
     issue: &IssueNumber,
     comments: &[Comment],
     package: Option<&Comment>,
-    reason: &str,
+    reason: &Reason,
     effects: &mut Effects,
 ) -> Result<bool, Failed>
 where
@@ -585,8 +696,11 @@ where
                 && decision::read(&comment.body) == Some(Marker::SetBack(package.id))
         });
         if !answered {
+            let body = decision::set_back(&Messages::builtin(), package.id, reason)
+                .map_err(|fault| Failed::render("set-back", &fault))?
+                .text;
             tracker
-                .post_comment(issue.clone(), decision::set_back(package.id, reason))
+                .post_comment(issue.clone(), body)
                 .await
                 .map_err(|error| Failed::tracker("set-back post", &error))?;
             effects.wrote("set_back", None);

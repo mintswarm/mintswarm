@@ -196,10 +196,14 @@ fn with_review_again(mut evaluation: Evaluation, asked: Asked) -> Evaluation {
 }
 
 /// The line of a merge that could not finish: tried again for every error but a head no record
-/// can name, which no later attempt changes.
+/// can name and a message whose default template does not render, which no later attempt
+/// changes.
 fn failed<E: std::error::Error + 'static>(pr: &PrNumber, error: &MergeError<E>) -> Evaluation {
     Evaluation {
-        retry: !matches!(error, MergeError::UnrecordableHead { .. }),
+        retry: !matches!(
+            error,
+            MergeError::UnrecordableHead { .. } | MergeError::Render { .. }
+        ),
         refusal: None,
         line: json!({
             "evaluator": "keeper-merge",

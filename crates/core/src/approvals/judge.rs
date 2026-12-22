@@ -56,8 +56,11 @@ use mintswarm_rules::command::{
     self, BindingEntry, BindingsError, Command, Hint, PackageKind, PackageRead, Reading, TARGETS,
 };
 use mintswarm_rules::render::decision::{self, Marker, Ruling};
+use mintswarm_rules::render::message::{Messages, Reason, Rendered};
+use mintswarm_rules::template::RenderFault;
 
 use super::trigger::Sender;
+use super::write::StoreRefusal;
 use crate::tracker::UNTRUSTED_ISSUE;
 
 /// Who approves the issue, as the caller read it.
@@ -204,8 +207,8 @@ pub enum Refusal {
     BadBindingList(BindingsError),
     /// Check 12, applied after judging by
     /// [`write::check_and_store`](super::write::check_and_store): a listed artefact cannot be
-    /// approved as listed; the reason names the entry.
-    Bytes(String),
+    /// approved as listed, for this reason, which names the entry.
+    Bytes(StoreRefusal),
 }
 
 impl Refusal {
@@ -227,7 +230,8 @@ impl Refusal {
         }
     }
 
-    /// The reason, as a refusal's answer gives it.
+    /// The reason as the evaluation report and the logs give it. The answer's sentence is the
+    /// one `reason.md` writes for [`Refusal::named`].
     pub fn reason(&self) -> String {
         match self {
             Self::Bot => "the sender is a bot".to_owned(),
@@ -262,16 +266,52 @@ impl Refusal {
             Self::BadBindingList(error) => {
                 format!("the approval package's binding list does not read: {error}")
             }
-            Self::Bytes(reason) => reason.clone(),
+            Self::Bytes(reason) => reason.to_string(),
         }
     }
 
-    /// The answer to `command` that gives this reason. The no-owner refusal carries its name in a
-    /// stable line, since [`judge`] reads it back; no other refusal is read back.
-    pub fn answer(&self, command: u64) -> String {
+    /// The reason by its name, with the values its sentence names, as `reason.md` takes it.
+    pub fn named(&self) -> Reason {
         match self {
-            Self::NoOwner => decision::named_refusal(command, NO_OWNER, &self.reason()),
-            _ => decision::refusal(command, &self.reason()),
+            Self::Bot => Reason::new("Bot"),
+            Self::Untrusted => Reason::new("Untrusted"),
+            Self::NotTrustedWith(action) => {
+                Reason::new("NotTrustedWith").with("action", action.as_str())
+            }
+            Self::NoOwner => Reason::new(NO_OWNER),
+            Self::NotOwner => Reason::new("NotOwner"),
+            Self::NoWriteAccess(_) => Reason::new("NoWriteAccess"),
+            Self::NotAwaiting(state) => Reason::new("NotAwaiting").with("state", state.as_str()),
+            Self::NoPackage => Reason::new("NoPackage"),
+            Self::Predates => Reason::new("Predates"),
+            Self::Edited => Reason::new("Edited"),
+            Self::AlreadyDecided => Reason::new("AlreadyDecided"),
+            Self::TargetNotActedOn(stage) => {
+                let word = TARGETS
+                    .into_iter()
+                    .find(|(_, target)| target == stage)
+                    .map_or_else(|| stage.name(), |(word, _)| word);
+                Reason::new("TargetNotActedOn").with("target", word)
+            }
+            Self::NoBindingList => Reason::new("NoBindingList"),
+            Self::BadBindingList(error) => {
+                Reason::new("BadBindingList").with("error", error.to_string())
+            }
+            Self::Bytes(reason) => reason.named(),
+        }
+    }
+
+    /// The answer to `command` that gives this reason, rendered by `messages`. The no-owner
+    /// refusal carries its name in a stable line, since [`judge`] reads it back; no other refusal
+    /// is read back.
+    ///
+    /// # Errors
+    ///
+    /// When the default template does not render.
+    pub fn answer(&self, messages: &Messages, command: u64) -> Result<Rendered, RenderFault> {
+        match self {
+            Self::NoOwner => decision::named_refusal(messages, command, &self.named()),
+            _ => decision::refusal(messages, command, &self.named()),
         }
     }
 }
@@ -279,8 +319,8 @@ impl Refusal {
 /// The name of [`Refusal::NoOwner`] in the stable line of its answer.
 const NO_OWNER: &str = "NoOwner";
 
-/// The reason of a no-owner refusal posted before refusals carried a stable line: a fixed copy of
-/// comments that exist, which a change to [`Refusal::reason`] leaves alone.
+/// The reason of a no-owner refusal posted before refusals carried a stable line: a reader copy
+/// of comments that exist, which a change to `reason.md` leaves alone.
 const OLD_NO_OWNER_REASON: &str = "the issue has no owner who filed it or an ancestor";
 
 impl fmt::Display for Refusal {

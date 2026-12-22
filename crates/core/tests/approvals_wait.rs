@@ -31,6 +31,7 @@ use mintswarm_rules::command::{BindingEntry, PackageKind, binding_list};
 use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::output::canonical;
 use mintswarm_rules::render::decision::{self, Marker, PENDING_DECISION, Record, Ruling};
+use mintswarm_rules::render::message::{Messages, Reason};
 use serde_json::Value;
 
 const REPO: &str = "mintswarm/mintswarm";
@@ -44,9 +45,10 @@ const MAIN_BODY: &str = "# Main\n";
 const SHA: &str = "3f81d490fecff0e6614b0e887b18b80cca52a9c51b6ddbb8557d4d416fabc909";
 const IN_PROGRESS: &str = "In progress";
 const IN_REVIEW: &str = "In review";
-const UNREAD_SENDER: &str = "`plan approved` was set by hand, and who set it cannot be read";
-const COMMAND_FIRST: &str =
-    "`plan approved` was set by hand after an `approve` or `reject` that decides first";
+/// The name of the set-back reason when who set `plan approved` cannot be read.
+const UNREAD_SENDER: &str = "UnreadSender";
+/// The name of the set-back reason when a command decides before the label.
+const COMMAND_FIRST: &str = "CommandFirst";
 
 /// The main artefact's number on every issue: the plan, design or decomposition.
 const MAIN_ARTIFACT: u64 = 2;
@@ -347,17 +349,36 @@ fn record_body(
     minute: u32,
 ) -> String {
     let approver = Login(MAINTAINER.to_owned());
-    decision::record(&Record {
-        kind,
-        ruling,
-        answer,
-        approver: &approver,
-        time: &time(minute),
-        package_url: &comment_url(number, PACKAGE),
-        sha256: SHA,
-        entries: &entries(kind),
-        note: "",
-    })
+    decision::record(
+        &Messages::builtin(),
+        &Record {
+            kind,
+            ruling,
+            answer,
+            approver: &approver,
+            time: &time(minute),
+            package_url: &comment_url(number, PACKAGE),
+            sha256: SHA,
+            entries: &entries(kind),
+            note: "",
+        },
+    )
+    .expect("the default renders")
+    .text
+}
+
+/// The set-back of `package` for the reason named `reason`, as the plane posts it.
+fn set_back_body(package: u64, reason: &str) -> String {
+    decision::set_back(&Messages::builtin(), package, &Reason::new(reason))
+        .expect("the default renders")
+        .text
+}
+
+/// The refusal of command `answer` for the reason named `reason`, as the plane posts it.
+fn refusal_body(answer: u64, reason: &str) -> String {
+    decision::refusal(&Messages::builtin(), answer, &Reason::new(reason))
+        .expect("the default renders")
+        .text
 }
 
 /// The plane's record of a `kind` decision ruled `ruling`, with no answer line, at minute 6.
@@ -437,7 +458,7 @@ fn assign(number: u64, reason: AssignmentReason) -> FakeWrite {
 fn set_back_post(number: u64, package: u64, reason: &str) -> FakeWrite {
     FakeWrite::PostComment {
         issue: IssueNumber(number),
-        body: decision::set_back(package, reason),
+        body: set_back_body(package, reason),
     }
 }
 
@@ -824,7 +845,7 @@ async fn field_mode_judges_an_approve_after_a_hand_set_value() {
     assert_eq!(
         posts(&writes),
         [
-            decision::set_back(PACKAGE, UNREAD_SENDER),
+            set_back_body(PACKAGE, UNREAD_SENDER),
             record_body(33, PackageKind::Plan, Ruling::Approved, Some(COMMAND), 5),
         ],
         "{line}"
@@ -961,28 +982,12 @@ async fn labels_mode_resolves_both_labels() {
 async fn labels_mode_sets_back_anyone_elses_label() {
     let source = labels_source();
     let cases: Vec<(Sender, bool, &str)> = vec![
-        (
-            sender(COLLEAGUE, 5),
-            false,
-            "the sender is not the issue's owner",
-        ),
-        (sender("helper[bot]", 5), false, "the sender is a bot"),
-        (sender(KEEPER, 5), false, "the sender is a bot"),
-        (
-            sender(MAINTAINER, 5),
-            true,
-            "the sender has no write access to the repository",
-        ),
-        (
-            sender(MAINTAINER, 0),
-            false,
-            "it predates the current approval package",
-        ),
-        (
-            sender(MAINTAINER, 1),
-            false,
-            "it predates the current approval package",
-        ),
+        (sender(COLLEAGUE, 5), false, "NotOwner"),
+        (sender("helper[bot]", 5), false, "Bot"),
+        (sender(KEEPER, 5), false, "Bot"),
+        (sender(MAINTAINER, 5), true, "NoWriteAccess"),
+        (sender(MAINTAINER, 0), false, "Predates"),
+        (sender(MAINTAINER, 1), false, "Predates"),
     ];
     // The flag marks the owner who can only read the repository.
     for (label, read_only, reason) in cases {
@@ -994,7 +999,7 @@ async fn labels_mode_sets_back_anyone_elses_label() {
         let writes = fake.writes();
         assert_eq!(
             set_backs(&writes),
-            [(PACKAGE, decision::set_back(PACKAGE, reason))],
+            [(PACKAGE, set_back_body(PACKAGE, reason))],
             "{label:?}: {line}"
         );
         assert!(
@@ -1053,7 +1058,7 @@ async fn labels_mode_judges_a_command_after_a_refused_label() {
     assert_eq!(
         posts(&writes),
         [
-            decision::set_back(PACKAGE, "the sender is not the issue's owner"),
+            set_back_body(PACKAGE, "NotOwner"),
             record_body(45, PackageKind::Plan, Ruling::Rejected, Some(COMMAND), 6),
         ],
         "{line}"
@@ -1081,7 +1086,7 @@ async fn labels_mode_an_earlier_reject_wins_over_the_owners_label() {
     assert_eq!(
         posts(&writes),
         [
-            decision::set_back(PACKAGE, COMMAND_FIRST),
+            set_back_body(PACKAGE, COMMAND_FIRST),
             record_body(49, PackageKind::Plan, Ruling::Rejected, Some(COMMAND), 5),
         ],
         "{line}"
@@ -1110,7 +1115,7 @@ async fn labels_mode_a_later_approve_is_already_decided() {
         posts(&writes),
         [
             record_body(50, PackageKind::Plan, Ruling::Approved, None, 5),
-            decision::refusal(COMMAND, "the current approval package is already decided"),
+            refusal_body(COMMAND, "AlreadyDecided"),
         ],
         "{line}"
     );
@@ -1141,7 +1146,7 @@ async fn labels_mode_an_earlier_colleagues_approve_does_not_hold_the_label_back(
         posts(&writes),
         [
             record_body(51, PackageKind::Plan, Ruling::Approved, None, 6),
-            decision::refusal(COMMAND, "the sender is not the issue's owner"),
+            refusal_body(COMMAND, "NotOwner"),
         ],
         "{line}"
     );
@@ -1181,10 +1186,7 @@ async fn labels_mode_sets_back_a_label_on_a_design_package() {
     let writes = fake.writes();
     assert_eq!(
         set_backs(&writes),
-        [(
-            PACKAGE,
-            decision::set_back(PACKAGE, "the issue has no current approval package")
-        )],
+        [(PACKAGE, set_back_body(PACKAGE, "NoPackage"))],
         "{line}"
     );
     assert!(records(&writes).is_empty(), "{line}");
@@ -1353,7 +1355,10 @@ fn add_no_owner_refusal(fake: &FakeTracker, number: u64) {
         RECORD + 1,
         KEEPER,
         6,
-        &Refusal::NoOwner.answer(COMMAND),
+        &Refusal::NoOwner
+            .answer(&Messages::builtin(), COMMAND)
+            .expect("the default renders")
+            .text,
     );
 }
 

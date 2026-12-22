@@ -53,6 +53,7 @@ use mintswarm_github::{
     plane_installation_permissions,
 };
 use mintswarm_rules::render::decision::refusal;
+use mintswarm_rules::render::message::{Messages, Reason};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -2042,7 +2043,12 @@ async fn an_answer_whose_post_was_lost_is_found_by_its_answer_line() {
     // The landed own comment carries the answer line the refusal is keyed by.
     responder.reply(200, SINCE_RECORD);
     let comment = probing_tracker(&responder)
-        .post_comment(ISSUE, refusal(ANSWERED, "no package awaits approval"))
+        .post_comment(
+            ISSUE,
+            refusal(&Messages::builtin(), ANSWERED, &Reason::new("NoPackage"))
+                .expect("the default renders")
+                .text,
+        )
         .await
         .unwrap();
     assert_eq!(comment.id, 9102);
