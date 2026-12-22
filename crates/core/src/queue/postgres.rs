@@ -49,7 +49,6 @@ use crate::item_dag::PgItemDag;
 use super::interactions::{
     Deleted, Named, RecordWriter, check_record, check_records, delete_in, refresh_open_since_in,
 };
-use super::limited::{LimitedClient, StatementError, Unanswered};
 use super::locked::{LockBounds, LockReport, LockedTx, Snapshot, TxError, TxFailure};
 use super::rows::{self, from_bigint, get, job_id, job_key, json_text, to_bigint};
 use super::{
@@ -57,6 +56,7 @@ use super::{
     JobReads, JobSelect, ListedBudget, ListedDirectives, ListedInteraction, ListedInteractions,
     ListedJobs, ListedRuns, OfferedTake, RunQuery, sql,
 };
+use crate::limited::{LimitedClient, LimitedTx, StatementError, Unanswered};
 
 /// Why an operation in a caller's locked transaction refused a job or a fence that is in the
 /// wrong state for it. Each is found before the operation's own first write.
@@ -105,8 +105,8 @@ pub enum PgJobQueueError {
     /// the call can be retried.
     #[error("the job queue's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
-    /// The database did not answer a locked transaction or a lock-free read in time, or did not
-    /// answer its commit, which may have happened.
+    /// The database did not answer in time; a commit, or a write outside a transaction, may have
+    /// happened.
     #[error(transparent)]
     Unanswered(Unanswered),
     /// The edge would close a cycle; nothing changed.
@@ -399,6 +399,38 @@ impl PgJobQueue {
         }
     }
 
+    /// The queue with `margin` in place of [`ANSWER_MARGIN`](super::ANSWER_MARGIN), for every
+    /// limit its calls take; applied before [`PgJobQueue::with_long_answer_limit`].
+    #[cfg(all(test, feature = "pg-tests"))]
+    pub(crate) fn with_answer_margin(self, margin: Duration) -> Self {
+        Self {
+            bounds: self.bounds.with_answer_margin(margin),
+            ..self
+        }
+    }
+
+    /// The queue with a longer limit of `long`, or its statement limit when that is longer.
+    #[cfg(all(test, feature = "pg-tests"))]
+    pub(crate) fn with_long_answer_limit(self, long: Duration) -> Self {
+        Self {
+            bounds: self.bounds.with_long_answer_limit(long),
+            ..self
+        }
+    }
+
+    /// A pooled connection for a single statement, under the statement limit.
+    pub(super) async fn single(&self) -> Result<LimitedClient, PgJobQueueError> {
+        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
+        Ok(LimitedClient::new(object, self.bounds.statement_limit()))
+    }
+
+    /// A pooled connection for a single statement whose work grows with the data, under the
+    /// longer limit, [`LONG_ANSWER_LIMIT`](super::LONG_ANSWER_LIMIT).
+    async fn single_long(&self) -> Result<LimitedClient, PgJobQueueError> {
+        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
+        Ok(LimitedClient::new(object, self.bounds.long_limit()))
+    }
+
     /// The work-item DAG on the queue's pool, under the queue's lock wait, idle limit and lock
     /// report.
     #[must_use]
@@ -436,19 +468,19 @@ impl PgJobQueue {
         let Ok(id) = uuid::Uuid::parse_str(&id.0) else {
             return Ok(None);
         };
-        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
-        let statement = object
+        let client = self.single().await?;
+        let statement = client
             .prepare_cached(sql::INTERACTION_ONE)
             .await
             .map_err(pg)?;
-        let row = object.query_opt(&statement, &[&id]).await.map_err(pg)?;
+        let row = client.query_opt(&statement, &[&id]).await.map_err(pg)?;
         row.map_or(Ok(None), |row| rows::interaction(&row, 0))
     }
 
     /// The plane's clock, Postgres `now()`: the time `HeartbeatAck.plane_time` reports.
     pub async fn plane_time(&self) -> Result<SystemTime, PgJobQueueError> {
-        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
-        let row = object.query_one(sql::PLANE_TIME, &[]).await.map_err(pg)?;
+        let client = self.single().await?;
+        let row = client.query_one(sql::PLANE_TIME, &[]).await.map_err(pg)?;
         get(&row, 0)
     }
 
@@ -474,8 +506,8 @@ impl PgJobQueue {
     /// `20261205134030_assign_reason_names`, which change data only. Fails with
     /// [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.
     pub async fn schema_ready(&self) -> Result<(), PgJobQueueError> {
-        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
-        let row = object.query_one(sql::SCHEMA_READY, &[]).await.map_err(pg)?;
+        let client = self.single().await?;
+        let row = client.query_one(sql::SCHEMA_READY, &[]).await.map_err(pg)?;
         if get::<bool>(&row, 0)? {
             Ok(())
         } else {
@@ -489,13 +521,13 @@ impl PgJobQueue {
     pub async fn prune_attempts(&self, retention: Duration) -> Result<u64, PgJobQueueError> {
         let whole_seconds = i64::try_from(retention.min(DELAY_MAX).as_secs())
             .map_err(|_| PgJobQueueError::OutOfRange(format!("retention {retention:?}")))?;
-        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
-        let statement = object
+        let client = self.single_long().await?;
+        let statement = client
             .prepare_cached(sql::PRUNE_ATTEMPTS)
             .await
             .map_err(pg)?;
-        let row = object
-            .query_one(&statement, &[&whole_seconds])
+        let row = client
+            .autocommit(client.query_one(&statement, &[&whole_seconds]))
             .await
             .map_err(pg)?;
         from_bigint(get(&row, 0)?, "pruned rows")
@@ -1181,12 +1213,12 @@ impl PgJobQueue {
             .map(|kind| rows::kind_name(*kind).map(str::to_owned))
             .collect::<Result<Vec<String>, _>>()?;
         let (overridden, maxima, default) = overrides(retries)?;
-        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
-        let statement = object
+        let client = self.single().await?;
+        let statement = client
             .prepare_cached(sql::NEXT_PLANE_DUE)
             .await
             .map_err(pg)?;
-        let row = object
+        let row = client
             .query_one(&statement, &[&default, &overridden, &maxima, &selected])
             .await
             .map_err(pg)?;
@@ -1306,32 +1338,49 @@ impl PgJobQueue {
         lease: Duration,
     ) -> Result<Option<Vec<Fence>>, PgJobQueueError> {
         let (attempts, epochs) = fence_arrays(&fences);
-        let mut object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
-        let tx = object
-            .build_transaction()
-            .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
-            .start()
+        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
+        let tx = LimitedTx::begin(object, &self.bounds.tx_limits(false))
             .await
             .map_err(pg)?;
-        let revoked = tx
-            .query_opt(sql::SHARE_RUNNER, &[&runner.0])
-            .await
-            .map_err(pg)?
-            .map(|row| get::<bool>(&row, 0))
-            .transpose()?;
-        if revoked == Some(true) {
-            return Ok(None);
-        }
-        let mut renewed = HashSet::new();
-        if !attempts.is_empty() {
-            let rows = tx
-                .query(sql::RENEW, &[&attempts, &epochs, &seconds(lease)])
+        let renewal = async {
+            let revoked = tx
+                .query_opt(sql::SHARE_RUNNER, &[&runner.0])
                 .await
-                .map_err(pg)?;
-            renewed = renewed_fences(&rows)?;
+                .map_err(pg)?
+                .map(|row| get::<bool>(&row, 0))
+                .transpose()?;
+            if revoked == Some(true) {
+                return Ok(None);
+            }
+            let mut renewed = HashSet::new();
+            if !attempts.is_empty() {
+                let rows = tx
+                    .query(sql::RENEW, &[&attempts, &epochs, &seconds(lease)])
+                    .await
+                    .map_err(pg)?;
+                renewed = renewed_fences(&rows)?;
+            }
+            Ok::<_, PgJobQueueError>(Some(renewed))
         }
-        tx.commit().await.map_err(pg)?;
-        Ok(Some(unrenewed(fences, &renewed)))
+        .await;
+        match renewal {
+            // Revoked: nothing to commit, so the connection goes back to the pool.
+            Ok(None) => {
+                tx.rollback().await.map_err(pg)?;
+                Ok(None)
+            }
+            Ok(Some(renewed)) => {
+                tx.commit().await.map_err(pg)?;
+                Ok(Some(unrenewed(fences, &renewed)))
+            }
+            Err(error) => {
+                // A failed rollback leaves the transaction open, and its drop closes it.
+                if error.keeps_session() {
+                    let _ = tx.rollback().await;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Runs `body` in one [`LockedTx`]: the prologue, the lock as the first statement that
@@ -2212,10 +2261,10 @@ impl JobQueue for PgJobQueue {
         let (attempts, epochs) = fence_arrays(&fences);
         let mut renewed = HashSet::new();
         if !attempts.is_empty() {
-            let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
-            let statement = object.prepare_cached(sql::RENEW).await.map_err(pg)?;
-            let rows = object
-                .query(&statement, &[&attempts, &epochs, &seconds(lease)])
+            let client = self.single().await?;
+            let statement = client.prepare_cached(sql::RENEW).await.map_err(pg)?;
+            let rows = client
+                .autocommit(client.query(&statement, &[&attempts, &epochs, &seconds(lease)]))
                 .await
                 .map_err(pg)?;
             renewed = renewed_fences(&rows)?;
@@ -2270,13 +2319,13 @@ impl JobQueue for PgJobQueue {
             attempts.push(attempt.clone());
             epochs.push(*epoch);
         }
-        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
-        let statement = object.prepare_cached(sql::RENEW_HELD).await.map_err(pg)?;
-        let rows = object
-            .query(
+        let client = self.single().await?;
+        let statement = client.prepare_cached(sql::RENEW_HELD).await.map_err(pg)?;
+        let rows = client
+            .autocommit(client.query(
                 &statement,
                 &[&jobs, &attempts, &epochs, &seconds(lease), &holder],
-            )
+            ))
             .await
             .map_err(pg)?;
         let mut renewed = HashMap::new();
@@ -2321,8 +2370,8 @@ impl JobQueue for PgJobQueue {
 
     async fn expire(&self, retries: RetrySettings) -> Result<Vec<Expired>, PgJobQueueError> {
         {
-            let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
-            let row = object.query_one(sql::ANY_EXPIRED, &[]).await.map_err(pg)?;
+            let client = self.single().await?;
+            let row = client.query_one(sql::ANY_EXPIRED, &[]).await.map_err(pg)?;
             if !get::<bool>(&row, 0)? {
                 return Ok(Vec::new());
             }
@@ -2399,12 +2448,12 @@ impl JobQueue for PgJobQueue {
     async fn assign(&self, settings: AssignSettings) -> Result<Assigned, PgJobQueueError> {
         let params = AssignParams::new(&settings)?;
         {
-            let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
-            let statement = object
+            let client = self.single().await?;
+            let statement = client
                 .prepare_cached(sql::ANY_TO_ASSIGN)
                 .await
                 .map_err(pg)?;
-            let row = object
+            let row = client
                 .query_one(
                     &statement,
                     &[

@@ -715,7 +715,8 @@ impl PgJobLog {
     }
 
     /// Runs [`PgJobLog::append_plane_in`] of `events` on one connection, between the statements
-    /// `begin` and `end`, for the tests outside the crate, which have no locked transaction.
+    /// `begin` and `end`, for the tests outside the crate, which have no locked transaction. Each
+    /// answer is waited for no longer than the log's lock wait and the queue's answer margin.
     #[cfg(feature = "pg-tests")]
     #[doc(hidden)]
     pub async fn append_plane_between(
@@ -725,7 +726,8 @@ impl PgJobLog {
         end: &str,
     ) -> Result<(), PgJobLogError> {
         let object = self.pool.get().await.map_err(PgJobLogError::Pool)?;
-        let client = LimitedClient::unlimited(object);
+        let limit = crate::limited::answer_limit(self.lock_wait);
+        let client = LimitedClient::new(object, crate::limited::AnswerLimit::new(limit));
         client.batch_execute(begin).await?;
         let result = Self::append_plane_in(&client, events).await;
         client.batch_execute(end).await?;

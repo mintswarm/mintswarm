@@ -17,9 +17,10 @@
 //! never takes it.
 //!
 //! Both transactions send everything through a [`LimitedClient`], which waits for each answer no
-//! longer than the answer limit of their [`LockBounds`]: the lock wait and [`ANSWER_MARGIN`]. A
-//! missing answer is [`TxError::Unanswered`], after which nothing more is sent. A commit with no
-//! answer may have happened, and its error says so ([`Unanswered::Commit`]).
+//! longer than the answer limit of their [`LockBounds`]: the lock wait and
+//! [`ANSWER_MARGIN`](super::ANSWER_MARGIN). A missing answer is [`TxError::Unanswered`], after
+//! which nothing more is sent. A commit with no answer may have happened, and its error says so
+//! ([`Unanswered::Commit`]).
 //!
 //! An error that leaves the session healthy rolls back and returns the connection to the pool;
 //! a transport error, a missing answer, a failed `ROLLBACK` or a transaction dropped while open
@@ -41,9 +42,12 @@ use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
-use super::limited::{AnswerLimit, LimitedClient, StatementError, Unanswered};
-use super::{ANSWER_MARGIN, JOB_QUEUE_LOCK_KEY, LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, sql};
+use super::{JOB_QUEUE_LOCK_KEY, LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, LONG_ANSWER_LIMIT, sql};
 use crate::job_log::append_interactions_in;
+use crate::limited::{
+    AnswerLimit, LimitedClient, StatementError, TxLimits, Unanswered, answer_limit, millis,
+    whole_millis,
+};
 
 /// The job-log row kind of an interaction that opened.
 pub(crate) const INTERACTION_OPENED: &str = "interaction_opened";
@@ -129,26 +133,6 @@ impl TxFailure for TxError {
     }
 }
 
-/// `duration` in whole milliseconds, rounded up, at least 1 (Postgres reads 0 as no limit) and
-/// at most `i32::MAX`, the settings' range, as the settings' text.
-fn millis(duration: Duration) -> String {
-    whole_millis(duration).to_string()
-}
-
-/// `duration` in whole milliseconds, as [`millis`] gives it.
-fn whole_millis(duration: Duration) -> u32 {
-    let ms = duration.as_nanos().div_ceil(1_000_000);
-    u32::try_from(ms)
-        .unwrap_or(u32::MAX)
-        .clamp(1, i32::MAX as u32)
-}
-
-/// How long a transaction whose lock wait is `lock_wait` waits for each answer: the lock wait as
-/// the server applies it and [`ANSWER_MARGIN`], so the server's own lock error always comes first.
-fn answer_limit(lock_wait: Duration) -> Duration {
-    Duration::from_millis(whole_millis(lock_wait).into()) + ANSWER_MARGIN
-}
-
 /// How long one locked transaction waited for [`JOB_QUEUE_LOCK_KEY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LockWait {
@@ -186,12 +170,18 @@ impl std::fmt::Debug for LockReport {
 }
 
 /// A locked transaction's lock wait and idle limit, as the settings' text, the report its lock
-/// wait goes to, and how long it, or a snapshot, waits for each answer.
+/// wait goes to, and how long it, or a snapshot, waits for each answer. Every limit the queue
+/// sets on a call comes from here: the statement limit, the longer limit of
+/// [`LONG_ANSWER_LIMIT`] and the limits of a [`LimitedTx`](crate::limited::LimitedTx).
 #[derive(Clone, Debug)]
 pub(crate) struct LockBounds {
     lock_wait: String,
+    /// The lock wait as the server applies it.
+    lock_wait_applied: Duration,
     idle: String,
     answer: AnswerLimit,
+    /// The longer limit, never below `answer`.
+    long: AnswerLimit,
     report: Option<LockReport>,
 }
 
@@ -204,23 +194,29 @@ impl Default for LockBounds {
 impl LockBounds {
     /// A lock wait of `lock_wait` and an idle limit of `idle`, each rounded up to whole
     /// milliseconds, at least 1 and at most `i32::MAX`, with no report. The answer limit is that
-    /// lock wait and [`ANSWER_MARGIN`].
+    /// lock wait and [`ANSWER_MARGIN`](super::ANSWER_MARGIN), and the longer limit
+    /// [`LONG_ANSWER_LIMIT`], or the answer limit when that is longer.
     pub(crate) fn new(lock_wait: Duration, idle: Duration) -> Self {
+        let answer = answer_limit(lock_wait);
         Self {
             lock_wait: millis(lock_wait),
+            lock_wait_applied: Duration::from_millis(whole_millis(lock_wait).into()),
             idle: millis(idle),
-            answer: AnswerLimit::new(answer_limit(lock_wait)),
+            answer: AnswerLimit::new(answer),
+            long: AnswerLimit::new(LONG_ANSWER_LIMIT.max(answer)),
             report: None,
         }
     }
 
     /// These bounds with a lock wait of `lock_wait` and an idle limit of `idle`, rounded as
-    /// [`LockBounds::new`] rounds them, with the answer limit that follows, keeping the report.
+    /// [`LockBounds::new`] rounds them, with the answer limits that follow, keeping the report.
     #[must_use]
     pub(crate) fn with_limits(self, lock_wait: Duration, idle: Duration) -> Self {
+        let answer = answer_limit(lock_wait);
         Self {
             report: self.report,
-            answer: self.answer.at(answer_limit(lock_wait)),
+            answer: self.answer.at(answer),
+            long: self.long.at(LONG_ANSWER_LIMIT.max(answer)),
             ..Self::new(lock_wait, idle)
         }
     }
@@ -234,25 +230,58 @@ impl LockBounds {
         }
     }
 
-    /// These bounds with `margin` in place of [`ANSWER_MARGIN`].
-    #[cfg(all(test, feature = "pg-tests"))]
+    /// These bounds with `margin` in place of [`ANSWER_MARGIN`](super::ANSWER_MARGIN), and a
+    /// longer limit raised to the new answer limit when it is below it.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn with_answer_margin(self, margin: Duration) -> Self {
-        let limit = self.answer.duration() - ANSWER_MARGIN + margin;
+        let limit = self.answer.duration() - super::ANSWER_MARGIN + margin;
+        let long = self.long.duration().max(limit);
         Self {
             answer: self.answer.at(limit),
+            long: self.long.at(long),
             ..self
         }
     }
 
-    /// These bounds, where `silence` also ends the waits in flight when it is given.
+    /// These bounds with a longer limit of `long`, or the answer limit when that is longer.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_long_answer_limit(self, long: Duration) -> Self {
+        let long = long.max(self.answer.duration());
+        Self {
+            long: self.long.at(long),
+            ..self
+        }
+    }
+
+    /// These bounds, where `silence` also ends the waits in flight when it is given, under every
+    /// limit.
     #[cfg(all(test, feature = "pg-tests"))]
     #[must_use]
     pub(crate) fn with_silence(self, silence: Arc<tokio::sync::Notify>) -> Self {
         Self {
-            answer: self.answer.with_silence(silence),
+            answer: self.answer.with_silence(Arc::clone(&silence)),
+            long: self.long.with_silence(silence),
             ..self
         }
+    }
+
+    /// The limit of a single statement: the answer limit.
+    pub(crate) fn statement_limit(&self) -> AnswerLimit {
+        self.answer.clone()
+    }
+
+    /// The limit of a statement whose work grows with the data: the longer limit.
+    pub(crate) fn long_limit(&self) -> AnswerLimit {
+        self.long.clone()
+    }
+
+    /// The limits of a [`LimitedTx`](crate::limited::LimitedTx): this lock wait, and the longer limit when `long` is true,
+    /// the answer limit otherwise.
+    pub(crate) fn tx_limits(&self, long: bool) -> TxLimits {
+        let limit = if long { &self.long } else { &self.answer };
+        TxLimits::new(self.lock_wait_applied, limit.clone())
     }
 
     /// The lock wait in milliseconds, as text.
@@ -569,17 +598,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        AnswerLimit, LOCK_WAIT_DEFAULT, LockBounds, LockReport, LockWait, TxError, Unanswered,
-        millis,
+        AnswerLimit, LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, LONG_ANSWER_LIMIT, LockBounds,
+        LockReport, LockWait, TxError, Unanswered,
     };
 
-    #[test]
-    fn bounds_round_up_and_clamp() {
-        assert_eq!(millis(Duration::from_nanos(1)), "1");
-        assert_eq!(millis(Duration::from_micros(1500)), "2");
-        assert_eq!(millis(Duration::MAX), i32::MAX.to_string());
-        assert_eq!(millis(Duration::ZERO), "1");
-    }
+    const MS: fn(u64) -> Duration = Duration::from_millis;
 
     #[test]
     fn bounds_keep_both_limits() {
@@ -602,6 +625,74 @@ mod tests {
             let bounds = LockBounds::default().with_limits(wait, Duration::from_secs(5));
             let applied = Duration::from_millis(bounds.lock_wait().parse().unwrap());
             assert_eq!(limit(&bounds), applied + Duration::from_secs(20));
+        }
+    }
+
+    #[test]
+    fn the_statement_and_long_limits_follow_the_lock_wait() {
+        let bounds = LockBounds::default();
+        assert_eq!(bounds.statement_limit().duration(), Duration::from_secs(30));
+        assert_eq!(bounds.long_limit().duration(), Duration::from_secs(300));
+        assert_eq!(LONG_ANSWER_LIMIT, Duration::from_secs(300));
+        for wait in [
+            Duration::ZERO,
+            Duration::from_micros(1500),
+            LOCK_WAIT_DEFAULT,
+            Duration::from_secs(600),
+            Duration::MAX,
+        ] {
+            let bounds = LockBounds::default().with_limits(wait, Duration::from_secs(5));
+            let statement = bounds.statement_limit().duration();
+            let long = bounds.long_limit().duration();
+            assert!(long >= statement, "{wait:?}");
+            assert!(long >= LONG_ANSWER_LIMIT, "{wait:?}");
+        }
+    }
+
+    #[test]
+    fn a_shorter_margin_and_long_limit_reach_every_limit() {
+        let short = LockBounds::new(MS(100), LOCK_IDLE_DEFAULT).with_answer_margin(MS(200));
+        assert_eq!(short.statement_limit().duration(), MS(300));
+        assert_eq!(short.long_limit().duration(), LONG_ANSWER_LIMIT);
+        let limits = short.tx_limits(false);
+        assert_eq!(limits.lock_wait(), MS(100));
+        assert_eq!(limits.answer(), MS(300));
+        let short = short.with_long_answer_limit(Duration::from_secs(1));
+        assert_eq!(short.statement_limit().duration(), MS(300));
+        assert_eq!(short.long_limit().duration(), Duration::from_secs(1));
+        let limits = short.tx_limits(true);
+        assert_eq!(limits.lock_wait(), MS(100));
+        assert_eq!(limits.answer(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_long_limit_is_never_below_the_statement_limit() {
+        let bounds = LockBounds::default()
+            .with_answer_margin(MS(200))
+            .with_long_answer_limit(Duration::from_secs(1));
+        assert_eq!(bounds.statement_limit().duration(), MS(10_200));
+        assert_eq!(bounds.long_limit().duration(), MS(10_200));
+        assert_eq!(bounds.tx_limits(true).answer(), MS(10_200));
+    }
+
+    #[test]
+    fn the_transaction_limits_stay_above_the_lock_wait() {
+        for wait in [
+            Duration::ZERO,
+            Duration::from_micros(1500),
+            LOCK_WAIT_DEFAULT,
+            Duration::from_secs(600),
+            Duration::MAX,
+        ] {
+            let bounds = LockBounds::default().with_limits(wait, LOCK_IDLE_DEFAULT);
+            let applied = Duration::from_millis(bounds.lock_wait().parse().unwrap());
+            let statement = bounds.tx_limits(false);
+            assert_eq!(statement.lock_wait(), applied, "{wait:?}");
+            assert!(statement.answer() > applied, "{wait:?}");
+            let long = bounds.tx_limits(true);
+            assert_eq!(long.lock_wait(), applied, "{wait:?}");
+            assert!(long.answer() > applied, "{wait:?}");
+            assert!(long.answer() >= LONG_ANSWER_LIMIT, "{wait:?}");
         }
     }
 
