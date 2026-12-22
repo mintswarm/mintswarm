@@ -382,7 +382,9 @@ pub enum ResultEnd {
 
 /// Why the engine gave a call a status, or raised an escalation for one. It also says why the
 /// engine raised an escalation at a run's end, which then holds the run's resources
-/// ([`Cause::Uncaught`], [`Cause::HandedOver`]).
+/// ([`Cause::Uncaught`], [`Cause::HandedOver`]), and why the entry raised one at a run's entry
+/// in place of a run, which then holds what the work item owns ([`Cause::Lineage`],
+/// [`Cause::Unmatched`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Cause {
@@ -420,6 +422,19 @@ pub enum Cause {
         /// The answered escalation.
         answered: JobId,
     },
+    /// After a rematch, the issue's triggers select a pipeline that a run of the run lineage
+    /// ran, so no run starts. It stands only on the escalation the entry raises for it
+    /// ([`super::entry()`]).
+    Lineage {
+        /// The selected pipeline.
+        pipeline: Name,
+        /// The newest run of the lineage that ran it.
+        run: RunId,
+    },
+    /// The issue matches no trigger while the work item still owns something, so no run starts
+    /// and the item stays. It stands only on the escalation the entry raises for it
+    /// ([`super::entry()`]).
+    Unmatched,
 }
 
 /// A fact a built-in reported with its result.
