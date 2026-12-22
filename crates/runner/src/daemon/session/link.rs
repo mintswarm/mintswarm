@@ -541,12 +541,14 @@ impl Link {
             .send(connect_request::Body::Capabilities(update));
     }
 
-    /// Closes the link: the current stream is dropped, its waiting requests fail as
-    /// disconnected, and no stream is opened again.
+    /// Closes the link: the current generation ends as lost, its stream is dropped, its waiting
+    /// requests fail as disconnected, and no stream is opened again.
     pub(super) fn close(&self) {
         let stream = {
             let mut state = self.shared.lock();
             state.closed = true;
+            let number = self.shared.generation.borrow().number;
+            self.shared.publish(number, Phase::Ended(StreamEnd::Lost));
             state.stream.take()
         };
         if let Some(stream) = stream {
@@ -1104,24 +1106,32 @@ impl Shared {
         ack: &mut Option<HelloReply>,
     ) {
         let pending = std::mem::take(&mut accepted.pending_directives);
-        self.log(format_args!("connected to {}", self.settings.plane_address));
-        let queued = {
+        let (current, queued) = {
             let mut state = self.lock();
-            if let Some(stream) = state.stream_of(number) {
-                stream.open = true;
-                state.confirmed = Some(Instant::now());
-            }
+            let current = match state.stream_of(number) {
+                Some(stream) => {
+                    stream.open = true;
+                    true
+                }
+                None => false,
+            };
             let queued = pending
                 .into_iter()
                 .filter(|directive| state.queue(directive.clone()))
                 .count();
-            self.publish(number, Phase::Open(Arc::new(accepted.clone())));
-            queued
+            if current {
+                self.log(format_args!("connected to {}", self.settings.plane_address));
+                state.confirmed = Some(Instant::now());
+                self.publish(number, Phase::Open(Arc::new(accepted.clone())));
+            }
+            (current, queued)
         };
         for _ in 0..queued {
             self.notify.notify_one();
         }
-        if let Some(ack) = ack.take() {
+        // A stream no longer current, abandoned by its open or dropped by `close`, is never
+        // opened: its open sees the reply dropped and answers disconnected.
+        if current && let Some(ack) = ack.take() {
             // The open may have stopped waiting, which leaves nothing to tell.
             let _ = ack.send(Ok(accepted));
         }

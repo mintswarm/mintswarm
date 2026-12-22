@@ -451,3 +451,53 @@ async fn the_end_fails_every_waiting_request_as_disconnected() {
     assert!(matches!(claim.await, Err(LinkError::Disconnected)));
     assert!(matches!(credential.await, Err(LinkError::Disconnected)));
 }
+
+#[tokio::test]
+async fn a_closed_link_ends_its_generation_and_a_late_accept_does_not_open_it() {
+    let link = link();
+    let _sent = open(&link, 1);
+    let claim = link.claim(1);
+    link.close();
+    assert_eq!(current(&link).phase, Phase::Ended(StreamEnd::Lost));
+    assert!(matches!(claim.await, Err(LinkError::Disconnected)));
+
+    // a reader that reads its HelloAccepted after the close neither opens nor answers the open
+    let (ack, acked) = oneshot::channel();
+    let mut ack = Some(ack);
+    link.shared.dispatch(
+        1,
+        wire::ConnectResponse {
+            body: Some(hello_accepted(Vec::new())),
+        },
+        &mut ack,
+    );
+    assert_eq!(current(&link).phase, Phase::Ended(StreamEnd::Lost));
+    assert!(ack.is_some(), "the open is not answered");
+    drop(ack);
+    assert!(acked.await.is_err(), "the open sees its reply dropped");
+    assert!(matches!(
+        link.heartbeat(heartbeat()).await,
+        Err(LinkError::Disconnected)
+    ));
+}
+
+#[tokio::test]
+async fn an_accept_for_a_stream_no_longer_current_does_not_open_it() {
+    let link = link();
+    let _sent = opening(&link, 1);
+    // the open abandoned the stream, which takes it and ends the generation as failed
+    link.shared.abandon(1);
+    let (ack, acked) = oneshot::channel();
+    let mut ack = Some(ack);
+    link.shared.dispatch(
+        1,
+        wire::ConnectResponse {
+            body: Some(hello_accepted(Vec::new())),
+        },
+        &mut ack,
+    );
+    assert_eq!(current(&link).phase, Phase::Ended(StreamEnd::Failed));
+    assert!(ack.is_some(), "the open is not answered");
+    drop(ack);
+    assert!(acked.await.is_err(), "the open sees its reply dropped");
+}
