@@ -1,110 +1,23 @@
-//! Probe results: their serde shape, namespaces and the three-valued version check.
+//! Probe namespaces, their serde shape, and the three-valued version check.
 
 #![cfg(test)]
 
-use std::collections::BTreeMap;
-
-use mintswarm_domain::probe::{
-    Check, Fact, Namespace, ProbeKind, ProbeResult, ProbeValue, Version, VersionRequirement,
-};
+use mintswarm_domain::probe::{Check, Namespace, ProbeKind, Version, VersionRequirement};
 use serde_json::json;
 
-fn known(version: &str) -> ProbeValue {
-    ProbeValue::Known {
-        version: Some(version.to_owned()),
-        facts: BTreeMap::new(),
+#[test]
+fn namespaces_round_trip_as_their_string() {
+    for (kind, id, text) in [
+        (ProbeKind::Tool, "git", "tool.git"),
+        (ProbeKind::Harness, "claude", "harness.claude"),
+        (ProbeKind::Toolchain, "rust", "toolchain.rust"),
+    ] {
+        let namespace = Namespace::new(kind, id).unwrap();
+        let written = serde_json::to_value(&namespace).unwrap();
+        assert_eq!(written, json!(text));
+        let read: Namespace = serde_json::from_value(written).unwrap();
+        assert_eq!(read, namespace);
     }
-}
-
-fn round_trip(result: &ProbeResult, expected: serde_json::Value) {
-    let written = serde_json::to_value(result).unwrap();
-    assert_eq!(written, expected);
-    let read: ProbeResult = serde_json::from_value(written).unwrap();
-    assert_eq!(&read, result);
-}
-
-#[test]
-fn tool_result_round_trips() {
-    let result = ProbeResult {
-        namespace: Namespace::new(ProbeKind::Tool, "git").unwrap(),
-        value: known("2.47.1"),
-        observed_at: "2026-11-25T10:00:00Z".to_owned(),
-    };
-    round_trip(
-        &result,
-        json!({
-            "namespace": "tool.git",
-            "value": {"known": {"version": "2.47.1"}},
-            "observed_at": "2026-11-25T10:00:00Z",
-        }),
-    );
-}
-
-#[test]
-fn harness_result_round_trips_with_facts() {
-    let facts = BTreeMap::from([
-        ("logged_in".to_owned(), Fact::Bool(true)),
-        (
-            "credential_mode".to_owned(),
-            Fact::Text("subscription".to_owned()),
-        ),
-        ("accounts".to_owned(), Fact::Integer(2)),
-    ]);
-    let result = ProbeResult {
-        namespace: Namespace::new(ProbeKind::Harness, "claude").unwrap(),
-        value: ProbeValue::Known {
-            version: Some("2.1.3".to_owned()),
-            facts,
-        },
-        observed_at: "2026-11-25T10:00:00Z".to_owned(),
-    };
-    round_trip(
-        &result,
-        json!({
-            "namespace": "harness.claude",
-            "value": {"known": {
-                "version": "2.1.3",
-                "facts": {"logged_in": true, "credential_mode": "subscription", "accounts": 2},
-            }},
-            "observed_at": "2026-11-25T10:00:00Z",
-        }),
-    );
-}
-
-#[test]
-fn unknown_is_a_value_not_an_error() {
-    let result = ProbeResult {
-        namespace: Namespace::new(ProbeKind::Toolchain, "rust").unwrap(),
-        value: ProbeValue::Unknown,
-        observed_at: "2026-11-25T10:00:00Z".to_owned(),
-    };
-    round_trip(
-        &result,
-        json!({
-            "namespace": "toolchain.rust",
-            "value": "unknown",
-            "observed_at": "2026-11-25T10:00:00Z",
-        }),
-    );
-    let read: ProbeResult = serde_json::from_str(
-        r#"{"namespace": "toolchain.rust", "value": "unknown", "observed_at": "t"}"#,
-    )
-    .expect("unknown reads as a value");
-    assert_eq!(read.value, ProbeValue::Unknown);
-    assert_ne!(read.value, known("1.87.0"));
-}
-
-#[test]
-fn known_without_version_or_facts_reads() {
-    let value: ProbeValue = serde_json::from_value(json!({"known": {}})).unwrap();
-    assert_eq!(
-        value,
-        ProbeValue::Known {
-            version: None,
-            facts: BTreeMap::new(),
-        }
-    );
-    assert_eq!(serde_json::to_value(&value).unwrap(), json!({"known": {}}));
 }
 
 #[test]
@@ -120,10 +33,8 @@ fn namespace_parsing() {
     for text in ["git", "bogus.git", "tool.", ".git", ""] {
         assert!(text.parse::<Namespace>().is_err(), "{text}");
     }
-    let error = serde_json::from_value::<ProbeResult>(json!({
-        "namespace": "bogus.git", "value": "unknown", "observed_at": "t",
-    }))
-    .expect_err("an unknown kind");
+    let error =
+        serde_json::from_value::<Namespace>(json!("bogus.git")).expect_err("an unknown kind");
     assert!(error.to_string().contains("bogus.git"), "{error}");
 }
 
@@ -137,48 +48,34 @@ fn namespace_rejects_an_empty_id() {
 }
 
 #[test]
-fn misspelt_keys_are_rejected() {
-    let error = serde_json::from_value::<ProbeValue>(json!({"known": {"versoin": "2.47.1"}}))
-        .expect_err("a misspelt key in known");
-    assert!(error.to_string().contains("versoin"), "{error}");
-    let error = serde_json::from_value::<ProbeResult>(json!({
-        "namespace": "tool.git", "value": "unknown", "observed_at": "t", "observed": "t",
-    }))
-    .expect_err("an unknown key in the result");
-    assert!(error.to_string().contains("observed"), "{error}");
-}
-
-#[test]
 fn version_check_at_least_2_45() {
     let requirement = VersionRequirement::parse(">= 2.45").unwrap();
-    assert_eq!(requirement.check(&known("2.45.0")), Check::Satisfied);
-    assert_eq!(requirement.check(&known("2.47.1")), Check::Satisfied);
-    assert_eq!(requirement.check(&known("2.44.2")), Check::Unsatisfied);
-    assert_eq!(requirement.check(&ProbeValue::Unknown), Check::Unknown);
+    assert_eq!(requirement.check(Some("2.45.0")), Check::Satisfied);
+    assert_eq!(requirement.check(Some("2.47.1")), Check::Satisfied);
+    assert_eq!(requirement.check(Some("2.44.2")), Check::Unsatisfied);
+    // `unknown`.
+    assert_eq!(requirement.check(None), Check::Unknown);
 }
 
 #[test]
 fn version_check_without_a_version_is_unknown() {
     let requirement = VersionRequirement::parse(">=2.45").unwrap();
-    let no_version = ProbeValue::Known {
-        version: None,
-        facts: BTreeMap::new(),
-    };
-    assert_eq!(requirement.check(&no_version), Check::Unknown);
-    assert_eq!(requirement.check(&known("unreleased")), Check::Unknown);
+    // A known result with no version.
+    assert_eq!(requirement.check(None), Check::Unknown);
+    assert_eq!(requirement.check(Some("unreleased")), Check::Unknown);
 }
 
 #[test]
 fn version_check_reads_the_numeric_prefix() {
     let requirement = VersionRequirement::parse(">= 2.45").unwrap();
     assert_eq!(
-        requirement.check(&known("2.39.5 (Apple Git-154)")),
+        requirement.check(Some("2.39.5 (Apple Git-154)")),
         Check::Unsatisfied
     );
-    assert_eq!(requirement.check(&known("2.45")), Check::Satisfied);
-    assert_eq!(requirement.check(&known("2.45.0-rc1")), Check::Satisfied);
+    assert_eq!(requirement.check(Some("2.45")), Check::Satisfied);
+    assert_eq!(requirement.check(Some("2.45.0-rc1")), Check::Satisfied);
     let rust = VersionRequirement::parse(">= 1.87").unwrap();
-    assert_eq!(rust.check(&known("1.87.0-nightly")), Check::Satisfied);
+    assert_eq!(rust.check(Some("1.87.0-nightly")), Check::Satisfied);
 }
 
 #[test]
