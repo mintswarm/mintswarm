@@ -48,7 +48,7 @@ fn runner_job() -> NewJob {
 }
 
 #[tokio::test]
-async fn a_pass_whose_probe_got_no_answer_fails_and_a_later_one_assigns() {
+async fn a_pass_whose_probe_got_no_answer_fails_and_a_later_one_raises_capacity() {
     let (db, _) = pg::migrated_database(migrations::embedded())
         .await
         .expect("the test database is migrated");
