@@ -76,7 +76,8 @@
 //! each followed call its steps (the call, each of its outcomes, timeout steps, `rounds` entries,
 //! checked bindings and placeholders and declared outputs) and the bytes of its cross-run refs,
 //! before its bindings are checked; each followed restart a step; each state copied or joined a
-//! unit and a unit per four outputs it holds, which [`State`] takes no copy without; each exit of
+//! unit and a unit per four outputs it holds, which [`State`] takes no copy without; each entry
+//! of a chain walked a unit; each exit of
 //! a sequence's frame paired with each declared output a step; and each cross-run ref a step per
 //! candidate origin it is judged in and per frame visited for it. Past the budget the phase gives
 //! one `expansion_too_large` at the innermost followed call, or at the sequence's path. Calls and
@@ -1543,7 +1544,7 @@ impl<'a> Analyser<'a> {
     /// Runs `chain` in `cx`; whether it falls through.
     fn chain(&mut self, fx: &mut FrameCx<'a>, cx: &Cx<'_, 'a>, chain: &'a Chain) -> bool {
         for link in &chain.0 {
-            if self.halted {
+            if !self.spend(1, cx.place.file, cx.place.entry, cx.place.prefix) {
                 return false;
             }
             match link {
