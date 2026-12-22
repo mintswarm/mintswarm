@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::engine::{
-    Bound, Closing, CounterKey, DeletionReason, EndingError, Endings, EnteredBy, ExceededEnd, Frame,
-    FrameRef, FrameState, FrameStatus, GuardError, Hold, InteractionKind, JobRef, LiveJob,
+    Bound, Closing, CounterKey, DeletionReason, EndingError, Endings, EnteredBy, ExceededEnd,
+    Frame, FrameRef, FrameState, FrameStatus, GuardError, Hold, InteractionKind, JobRef, LiveJob,
     LiveWork, NewFrame, NewJob, NewResource, Owner, PayloadChange, Plan, PlannedResult,
     PlannedRevision, PlannedWork, RecordedResult, RefusedTo, ReportedFact, Resource, Restarted,
     ResultEnd, Revision, RevisionKey, RevisionRef, RevisionSource, RunEnding, RunState, Transfer,

@@ -8,7 +8,8 @@
 //! the review log reads ([`record_outputs`], [`record_copies`]), and that find the last push, the
 //! committed merges and the attempts charged to a call ([`last_push`], [`committed_merges`],
 //! [`charged_attempts`]). The rules by which a frame ends, leaves, is abandoned or restarts, and
-//! what goes with its jobs, stand over the view too ([`Endings`]).
+//! what goes with its jobs, stand over the view too ([`Endings`]), and so do the rules that plan
+//! an invocation's jobs and advance it as each of them ends ([`Invocations`]).
 //!
 //! `docs/architecture/pipeline-engine.md` describes the model, and how a plan meets the queue.
 //!
@@ -24,6 +25,7 @@
 pub mod bind;
 pub mod ending;
 pub mod guard;
+pub mod invocation;
 pub mod plan;
 pub mod record;
 pub mod results;
@@ -34,6 +36,7 @@ pub mod view;
 pub use bind::{BindError, Binding, Bound, BoundInput, BoundRevision, bind};
 pub use ending::{EndingError, Endings, RefusedTo, Restarted};
 pub use guard::{ExceededEnd, GuardError, Guarded, Transfer};
+pub use invocation::{Advanced, InvocationError, Invocations, JobEnd, JobResult};
 pub use plan::{
     Attempts, Deletion, DeletionReason, EdgeEnd, EdgeReason, Fate, FrameRef, JobRef, NewEdge,
     NewFrame, NewJob, NewResource, PayloadChange, PayloadUpdate, Plan, PlannedResult, PlannedWork,
