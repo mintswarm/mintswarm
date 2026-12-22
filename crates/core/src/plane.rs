@@ -23,11 +23,12 @@ use mintswarm_config::DatabaseSettings;
 use mintswarm_domain::project::ProjectRecord;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::NoTls;
 
 /// A database's connection config, as [`database_config`] gives it.
 pub use tokio_postgres::Config;
 
+use crate::limited::{AnswerLimit, LimitedClient};
 use crate::migrations::{self, ApplyError, Outcome, plan_database, validate};
 use crate::projects::{self, ReconcileError};
 use crate::queue::{LockBounds, PgJobQueue, PgJobQueueError};
@@ -156,11 +157,13 @@ impl Leader {
     /// `readiness` whether the database answers and, while it waits, that it is not the leader.
     ///
     /// The lock is held on a dedicated connection with TCP keepalives on, apart from any pool.
-    /// A connection that fails or is lost while waiting is made again at the next interval, so
-    /// this never fails; it ends only once the lock is held. Once held, the session is checked
-    /// with `SELECT 1` every `interval`. The lock counts as lost when its connection ends, a
-    /// check fails, or a check has not answered within three intervals; a slower answer that
-    /// comes in time keeps the lead.
+    /// Its connect, the startup exchange included, waits at most `interval` or 2 seconds,
+    /// whichever is longer, and the try and the read of the session's process id one `interval`
+    /// each. A connection that fails, or gets no answer in time, is closed and made again at the
+    /// next interval, so this never fails; it ends only once the lock is held. Once held, the
+    /// session is checked with `SELECT 1` every `interval`. The lock counts as lost when its
+    /// connection ends, a check fails, or a check has not answered within three intervals; a
+    /// slower answer that comes in time keeps the lead.
     pub async fn acquire(
         config: &Config,
         interval: Duration,
@@ -179,19 +182,20 @@ impl Leader {
         };
         loop {
             match try_lock(&config, interval).await {
-                Attempt::Held(client, closed) => {
-                    let Ok(Ok(row)) = tokio::time::timeout(
-                        interval,
-                        client.query_one("SELECT pg_backend_pid()", &[]),
-                    )
-                    .await
-                    else {
-                        // The session went before it could be named; the lock goes with it.
+                Attempt::Held(mut client, closed) => {
+                    let named = client
+                        .query_one("SELECT pg_backend_pid()", &[])
+                        .await
+                        .and_then(|row| Ok(row.try_get::<_, i32>(0)?));
+                    let Ok(backend_pid) = named else {
+                        // The session went before it could be named; dropping the client
+                        // closes it, and the lock goes with it.
+                        drop(client);
                         publish(false, false);
                         tokio::time::sleep(interval).await;
                         continue;
                     };
-                    let backend_pid: i32 = row.get(0);
+                    client.limit_to(AnswerLimit::new(interval * CHECK_INTERVALS));
                     publish(true, true);
                     let (lost_tx, lost) = watch::channel(false);
                     let heartbeat = tokio::spawn(heartbeat(
@@ -229,44 +233,47 @@ impl Leader {
 /// The result of one try for the leader lock.
 enum Attempt {
     /// The lock is held on this client; `closed` resolves when its connection ends.
-    Held(Client, tokio::sync::oneshot::Receiver<()>),
+    Held(LimitedClient, tokio::sync::oneshot::Receiver<()>),
     /// The database answered, and another session holds the lock.
     Taken,
     /// No connection could be made, or it failed during the try.
     Unreachable,
 }
 
-/// Connects and tries the lock once, each step bounded by `interval` or the connect timeout.
+/// Connects and tries the lock once: the connect, its startup exchange included, bounded by
+/// `interval` or [`PROBE_TIMEOUT`], whichever is longer, and the try by `interval`. A try that
+/// fails or gets no answer drops its client, which closes the connection and ends its task.
 async fn try_lock(config: &Config, interval: Duration) -> Attempt {
-    let Ok((client, connection)) = config.connect(NoTls).await else {
-        return Attempt::Unreachable;
-    };
-    let (closed_tx, closed) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        // The connection's error has no one to go to; its end is what matters.
-        let _ = connection.await;
-        let _ = closed_tx.send(());
-    });
-    match tokio::time::timeout(
-        interval,
-        client.query_one("SELECT pg_try_advisory_lock($1)", &[&LEADER_LOCK_KEY]),
+    let Ok(mut client) = LimitedClient::connect(
+        config,
+        interval.max(PROBE_TIMEOUT),
+        AnswerLimit::new(interval),
     )
     .await
+    else {
+        return Attempt::Unreachable;
+    };
+    let Some(closed) = client.take_closed() else {
+        return Attempt::Unreachable;
+    };
+    match client
+        .query_one("SELECT pg_try_advisory_lock($1)", &[&LEADER_LOCK_KEY])
+        .await
     {
-        Ok(Ok(row)) => match row.try_get::<_, bool>(0) {
+        Ok(row) => match row.try_get::<_, bool>(0) {
             Ok(true) => Attempt::Held(client, closed),
             Ok(false) => Attempt::Taken,
             Err(_) => Attempt::Unreachable,
         },
-        // Dropping the client ends the connection, and with it anything the try left behind.
-        _ => Attempt::Unreachable,
+        Err(_) => Attempt::Unreachable,
     }
 }
 
 /// Watches the lock's session until it is lost, then reports the loss on `lost` and in
-/// `readiness`. It owns the client, so the session lasts as long as it runs.
+/// `readiness`. It owns the client, so the session lasts as long as it runs; a check left without
+/// an answer leaves the client lost, so its end closes the connection.
 async fn heartbeat(
-    client: Client,
+    client: LimitedClient,
     closed: tokio::sync::oneshot::Receiver<()>,
     interval: Duration,
     lost: watch::Sender<bool>,
@@ -274,11 +281,7 @@ async fn heartbeat(
 ) {
     let client = &client;
     watch_session(closed, interval, || async move {
-        client
-            .simple_query("SELECT 1")
-            .await
-            .map(drop)
-            .map_err(drop)
+        client.batch_execute("SELECT 1").await.map_err(drop)
     })
     .await;
     readiness.send_modify(|state| state.leader = false);
