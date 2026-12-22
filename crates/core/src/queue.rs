@@ -70,6 +70,8 @@ mod locked;
 mod postgres;
 mod presence;
 mod rows;
+#[cfg(all(test, feature = "pg-tests"))]
+mod single_test;
 mod sql;
 #[cfg_attr(
     not(all(test, feature = "pg-tests")),

@@ -53,10 +53,7 @@ async fn a_call_dropped_while_it_waits_closes_the_connection() {
             assert_eq!(pool.status().size, 0, "limited {limited}");
             let heard = server.heard().await;
             assert_eq!(heard.closed, 1, "limited {limited}: {heard:?}");
-            let _again = pool
-                .get()
-                .await
-                .expect("the pool opens another connection");
+            let _again = pool.get().await.expect("the pool opens another connection");
         })
         .await;
     }
