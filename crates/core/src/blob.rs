@@ -9,6 +9,9 @@
 //! callers and plane instances. Blobs are never changed once stored.
 //!
 //! [`MemoryBlobs`] keeps them in memory, for tests; [`PgBlobs`] keeps them in the `blobs` table.
+//! Its put and its read carry up to the size limit, so each waits for its answer as long as the
+//! longer limit; its presence check waits the statement limit. A put whose answer is missing
+//! may have stored the bytes ([`PgBlobError::may_have_committed`]); putting them again is safe.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -17,6 +20,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_rules::binding::digest;
+
+use crate::limited::{AnswerLimit, LimitedClient, StatementError, Unanswered};
+use crate::queue::LockBounds;
+
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
 
 /// The size limit of a store made with `new`: 64 MiB.
 pub const DEFAULT_MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
@@ -190,6 +199,26 @@ pub enum PgBlobError {
     /// The database refused a statement, or the connection failed.
     #[error("the blobs' database failed")]
     Query(#[source] tokio_postgres::Error),
+    /// The database did not answer in time, and the connection is closed. A put may have stored
+    /// the bytes all the same.
+    #[error(transparent)]
+    Unanswered(Unanswered),
+}
+
+impl PgBlobError {
+    /// Whether a put that failed this way may have stored its bytes all the same.
+    pub fn may_have_committed(&self) -> bool {
+        matches!(self, Self::Unanswered(error) if error.may_have_committed())
+    }
+}
+
+impl From<StatementError> for PgBlobError {
+    fn from(error: StatementError) -> Self {
+        match error {
+            StatementError::Postgres(error) => Self::Query(error),
+            StatementError::Unanswered(error) => Self::Unanswered(error),
+        }
+    }
 }
 
 /// Blobs in the `blobs` table, which the embedded migration tree creates.
@@ -197,6 +226,7 @@ pub enum PgBlobError {
 pub struct PgBlobs {
     pool: Pool,
     limit: u64,
+    bounds: LockBounds,
 }
 
 impl PgBlobs {
@@ -207,7 +237,24 @@ impl PgBlobs {
 
     /// The store over `pool`'s database that refuses bytes longer than `limit`.
     pub fn with_limit(pool: Pool, limit: u64) -> Self {
-        Self { pool, limit }
+        Self {
+            pool,
+            limit,
+            bounds: LockBounds::default(),
+        }
+    }
+
+    /// The store waiting for each answer as `bounds` say: the longer limit for a put and a read,
+    /// the statement limit for a presence check.
+    #[must_use]
+    pub(crate) fn with_bounds(self, bounds: LockBounds) -> Self {
+        Self { bounds, ..self }
+    }
+
+    /// A pooled connection that waits for each answer no longer than `limit`.
+    async fn client(&self, limit: AnswerLimit) -> Result<LimitedClient, PgBlobError> {
+        let object = self.pool.get().await.map_err(PgBlobError::Pool)?;
+        Ok(LimitedClient::new(object, limit))
     }
 
     /// The store's size limit in bytes.
@@ -222,14 +269,16 @@ impl BlobStore for PgBlobs {
     async fn put(&self, sha256: &str, bytes: &[u8]) -> Result<(), PutError<Self::Error>> {
         check(sha256, bytes, self.limit).map_err(PutError::Refused)?;
         let client = self
-            .pool
-            .get()
+            .client(self.bounds.long_limit())
             .await
-            .map_err(|error| PutError::Store(PgBlobError::Pool(error)))?;
+            .map_err(PutError::Store)?;
         client
-            .execute(PUT, &[&sha256, &bytes])
+            .autocommit(async {
+                let statement = client.prepare_cached(PUT).await?;
+                client.execute(&statement, &[&sha256, &bytes]).await
+            })
             .await
-            .map_err(|error| PutError::Store(PgBlobError::Query(error)))?;
+            .map_err(|error| PutError::Store(error.into()))?;
         Ok(())
     }
 
@@ -237,11 +286,9 @@ impl BlobStore for PgBlobs {
         if !well_formed(sha256) {
             return Ok(None);
         }
-        let client = self.pool.get().await.map_err(PgBlobError::Pool)?;
-        let row = client
-            .query_opt(GET, &[&sha256])
-            .await
-            .map_err(PgBlobError::Query)?;
+        let client = self.client(self.bounds.long_limit()).await?;
+        let statement = client.prepare_cached(GET).await?;
+        let row = client.query_opt(&statement, &[&sha256]).await?;
         Ok(row.map(|row| row.get(0)))
     }
 
@@ -249,11 +296,9 @@ impl BlobStore for PgBlobs {
         if !well_formed(sha256) {
             return Ok(false);
         }
-        let client = self.pool.get().await.map_err(PgBlobError::Pool)?;
-        let row = client
-            .query_one(CONTAINS, &[&sha256])
-            .await
-            .map_err(PgBlobError::Query)?;
+        let client = self.client(self.bounds.statement_limit()).await?;
+        let statement = client.prepare_cached(CONTAINS).await?;
+        let row = client.query_one(&statement, &[&sha256]).await?;
         Ok(row.get(0))
     }
 }
@@ -358,6 +403,15 @@ mod tests {
             .build()
             .expect("the pool settings are valid");
         assert_eq!(PgBlobs::with_limit(pool, 16).max_bytes(), 16);
+    }
+
+    #[test]
+    fn a_put_with_no_answer_may_have_happened() {
+        let error = PgBlobError::Unanswered(Unanswered::Commit(None));
+        assert!(error.may_have_committed());
+        assert!(error.to_string().contains("may have happened"), "{error}");
+        let error = PgBlobError::Unanswered(Unanswered::Statement(std::time::Duration::ZERO));
+        assert!(!error.may_have_committed());
     }
 
     #[tokio::test]
