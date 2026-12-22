@@ -772,6 +772,8 @@ fn default_job(body: &FrameId, run: u32) -> NewJob {
             executor: Executor::Plane,
             worktree: false,
             assessment: false,
+            timeouts: Vec::new(),
+            timeout: None,
         },
         attempts: 0,
     }
@@ -1659,6 +1661,8 @@ fn released_once(drive: &Drive<'_>, what: &str) {
                     executor: Executor::Plane,
                     worktree: false,
                     assessment: false,
+                    timeouts: Vec::new(),
+                    timeout: None,
                 },
                 "{what}"
             );

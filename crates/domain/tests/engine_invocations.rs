@@ -333,6 +333,8 @@ impl<'p> Run<'p> {
             place: place.clone(),
             late: false,
             assessment,
+            timeouts: Vec::new(),
+            timed_out: false,
         };
         self.live(id, work, blocks)
     }
@@ -878,6 +880,8 @@ fn a_late_job_is_refused() {
         place: at("w"),
         late: true,
         assessment: false,
+        timeouts: Vec::new(),
+        timed_out: false,
     };
     run.live("jw", work, &["rel"]);
     let refused = run.advance("jw", Bound::default(), done(Vec::new()));

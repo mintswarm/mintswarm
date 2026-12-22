@@ -279,6 +279,7 @@ impl<'a> Inputs<'a> {
             place,
             late,
             assessment,
+            ..
         } = &live.work
         else {
             return Err(StepError::UnknownJob(end.job.clone()));
@@ -1259,6 +1260,8 @@ fn insert_default(plan: &mut Plan, chain: &Chain, run: u32) -> usize {
             executor: Executor::Plane,
             worktree: false,
             assessment: false,
+            timeouts: Vec::new(),
+            timeout: None,
         },
         attempts: 0,
     });

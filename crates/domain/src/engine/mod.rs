@@ -64,7 +64,7 @@ pub use revision::{
 pub use state::{
     Cause, Closing, CounterKey, Counters, CountersError, EnteredBy, Frame, FrameState, FrameStatus,
     Hold, InteractionKind, LiveJob, LiveWork, Owner, PreviousRun, RecordedResult, ReportedFact,
-    Resource, ResultEnd, RunEnding, RunState,
+    Resource, ResultEnd, RunEnding, RunState, TimeoutClock,
 };
 pub use step::{EscalationAnswer, Finished, Planned, StepError, step};
 pub use view::{ResultView, RunView, ViewError};

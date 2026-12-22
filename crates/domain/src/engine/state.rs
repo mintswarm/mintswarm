@@ -15,7 +15,7 @@ use serde_json::Value;
 use super::revision::{Revision, RevisionKey, RevisionRef};
 use crate::ids::{FrameId, JobId, ResourceId, RevId, RunId};
 use crate::pipeline::load::CallPlace;
-use crate::pipeline::{CallPath, CrossRunRef, Name, Outcome, StatusKey};
+use crate::pipeline::{CallPath, CrossRunRef, Duration, Name, Outcome, StatusKey};
 
 /// What the engine reads of one run.
 ///
@@ -491,6 +491,14 @@ pub enum LiveWork {
         /// Whether it is the assessment of a `check_verdict` call, which stands at the call's
         /// place and blocks the call's own job.
         assessment: bool,
+        /// The clocks of a human call's timeout steps, in the order of its call site's
+        /// `timeouts`; empty for any other call.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        timeouts: Vec<TimeoutClock>,
+        /// Whether a status has left a timeout chain of this human call, so that whatever
+        /// deletes the call deletes it as `deadline`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        timed_out: bool,
     },
     /// An open interaction, with its kind where the engine knows one, whoever opened it.
     Interaction(Option<InteractionKind>),
@@ -516,4 +524,20 @@ pub enum InteractionKind {
     Capacity,
     /// The `cancelled` interaction of a stopped run.
     Cancelled,
+}
+
+/// The clock of one timeout step of a waiting human call: its duration, counted from when the
+/// call's interaction job became unblocked, and whether the step has fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeoutClock {
+    /// How long after the unblock the step falls due.
+    pub after: Duration,
+    /// Whether the step has fired, which it does once.
+    pub fired: bool,
+}
+
+/// Whether `value` is false, for a flag that is left out of the JSON while it is.
+fn is_false(value: &bool) -> bool {
+    !*value
 }

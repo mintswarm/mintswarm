@@ -418,6 +418,7 @@ impl<'a> Invocations<'a> {
             place,
             late,
             assessment,
+            ..
         } = &live.work
         else {
             return Err(InvocationError::UnknownJob(end.job.clone()));
@@ -769,6 +770,8 @@ impl<'a> Invocations<'a> {
                             executor,
                             worktree,
                             assessment: true,
+                            timeouts: Vec::new(),
+                            timeout: None,
                         };
                         last = Some(self.insert(plan, work, attempts, last));
                     }
@@ -780,6 +783,8 @@ impl<'a> Invocations<'a> {
                         executor,
                         worktree,
                         assessment: false,
+                        timeouts: Vec::new(),
+                        timeout: None,
                     };
                     last = Some(self.insert(plan, work, attempts, last));
                     match self.next(plan, frame, &place)? {

@@ -14,7 +14,7 @@ use mintswarm_domain::engine::{
     FrameRef, FrameState, InteractionKind, Invocations, JobEnd, JobRef, JobResult, LiveJob,
     LiveWork, NewFrame, NewResource, Owner, PayloadChange, Plan, Planned, PlannedWork, PreviousRun,
     RecordedResult, ReportedFact, Resource, Revision, RevisionKey, RunEnding, RunState, StepError,
-    Validity, step,
+    TimeoutClock, Validity, step,
 };
 use mintswarm_domain::ids::{FrameId, JobId, ResourceId, RunId};
 use mintswarm_domain::pipeline::builtins;
@@ -798,6 +798,7 @@ impl<'p> Drive<'p> {
                     place,
                     bindings,
                     assessment,
+                    timeouts,
                     ..
                 } => {
                     self.bindings.insert(jobs[index].clone(), bindings.clone());
@@ -806,6 +807,14 @@ impl<'p> Drive<'p> {
                         place: place.clone(),
                         late: false,
                         assessment: *assessment,
+                        timeouts: timeouts
+                            .iter()
+                            .map(|after| TimeoutClock {
+                                after: *after,
+                                fired: false,
+                            })
+                            .collect(),
+                        timed_out: false,
                     }
                 }
                 PlannedWork::Answer => LiveWork::Interaction(Some(InteractionKind::Answer)),
@@ -842,16 +851,27 @@ impl<'p> Drive<'p> {
             }
         }
         for update in &plan.payloads {
-            if update.change == PayloadChange::Late {
-                let live = self
-                    .state
-                    .jobs
-                    .iter_mut()
-                    .find(|job| job.id == update.job)
-                    .unwrap();
-                if let LiveWork::Call { late, .. } = &mut live.work {
-                    *late = true;
-                }
+            let Some(live) = self.state.jobs.iter_mut().find(|job| job.id == update.job) else {
+                assert!(
+                    matches!(update.change, PayloadChange::Verdict(_)),
+                    "{update:?} names no live job"
+                );
+                continue;
+            };
+            let LiveWork::Call {
+                late,
+                timeouts,
+                timed_out,
+                ..
+            } = &mut live.work
+            else {
+                continue;
+            };
+            match update.change {
+                PayloadChange::Late => *late = true,
+                PayloadChange::Fired(step) => timeouts[step].fired = true,
+                PayloadChange::TimedOut => *timed_out = true,
+                PayloadChange::Verdict(_) => {}
             }
         }
         for reopened in &plan.reopened {
