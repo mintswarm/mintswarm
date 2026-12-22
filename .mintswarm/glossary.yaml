@@ -3209,3 +3209,31 @@ terms:
     see: ["keeper", "approval package"]
     refs: ["crates/rules/src/render/decision.rs"]
     symbols: ["set_back"]
+
+  - term: "outbox"
+    definition: >-
+      A durable store of the messages or effects a system has committed to send, written in the
+      same transaction as the change that causes them and kept until the receiver acknowledges
+      each one, so a crash neither loses nor doubles one.
+    kind: "domain"
+    see: ["outbox epoch", "link event"]
+    refs: ["crates/runner/src/exec/store/outbox.rs"]
+
+  - term: "outbox epoch"
+    definition: >-
+      The id of one runner's outbox numbering. It is a UUIDv7 stored in the runner's store when
+      the store is first opened and kept afterwards. Under it the runner's seq counts from 1,
+      and the plane deduplicates and acknowledges the runner's events per epoch.
+    kind: "project"
+    see: ["outbox", "link event", "runner"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "link event"
+    definition: >-
+      An event or record notice that a runner owes the control plane. It is stored in the
+      runner's outbox as the encoded RunnerEvent without its seq and is numbered with the
+      runner's single seq under its outbox epoch.
+    kind: "project"
+    see: ["outbox", "outbox epoch", "plane link"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto"]
+    symbols: ["RunnerEvent"]
