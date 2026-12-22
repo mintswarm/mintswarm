@@ -439,7 +439,7 @@ pub fn open_watch_log(
 pub fn open_job_queue(
     config: &Config,
     interval: Duration,
-    mut report: impl FnMut(&PgJobQueueError) + Send + 'static,
+    report: impl FnMut(&PgJobQueueError) + Send + 'static,
 ) -> Result<impl Future<Output = PgJobQueue> + Send + 'static, StartError> {
     let pool = Pool::builder(Manager::new(config.clone(), NoTls))
         .max_size(QUEUE_POOL_SIZE)
@@ -448,23 +448,31 @@ pub fn open_job_queue(
         .runtime(Runtime::Tokio1)
         .build()
         .map_err(|_| StartError::Pool)?;
-    Ok(async move {
-        let queue = PgJobQueue::new(pool);
-        let mut reported = None;
-        loop {
-            match queue.schema_ready().await {
-                Ok(()) => return queue,
-                Err(error) => {
-                    let kind = std::mem::discriminant(&error);
-                    if reported != Some(kind) {
-                        reported = Some(kind);
-                        report(&error);
-                    }
+    Ok(wait_for_schema(PgJobQueue::new(pool), interval, report))
+}
+
+/// Gives `queue` once [`PgJobQueue::schema_ready`] succeeds, trying every `interval` and calling
+/// `report` with the error whenever its kind changes, as [`open_job_queue`] describes. A try
+/// that got no answer is one more failure, and the next try takes a fresh connection.
+pub(crate) async fn wait_for_schema(
+    queue: PgJobQueue,
+    interval: Duration,
+    mut report: impl FnMut(&PgJobQueueError) + Send + 'static,
+) -> PgJobQueue {
+    let mut reported = None;
+    loop {
+        match queue.schema_ready().await {
+            Ok(()) => return queue,
+            Err(error) => {
+                let kind = std::mem::discriminant(&error);
+                if reported != Some(kind) {
+                    reported = Some(kind);
+                    report(&error);
                 }
             }
-            tokio::time::sleep(interval).await;
         }
-    })
+        tokio::time::sleep(interval).await;
+    }
 }
 
 /// Why [`start`] stopped after the lock was held.
@@ -511,6 +519,9 @@ pub async fn start(
     ));
     Ok(leader)
 }
+
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
 
 #[cfg(test)]
 mod tests {
