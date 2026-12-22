@@ -3304,7 +3304,7 @@ terms:
       reference.
     kind: "project"
     see: ["control plane", "key store"]
-    refs: ["docs/architecture/authentication.md"]
+    refs: ["crates/server/README.md"]
 
   - term: "key store"
     definition: >-
