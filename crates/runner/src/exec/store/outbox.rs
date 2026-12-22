@@ -34,7 +34,8 @@ pub enum EffectKind {
     FileChild,
     /// Pushing a branch.
     Push,
-    /// An event or record awaiting `PlaneLink::acked`.
+    /// An event or record awaiting `PlaneLink::acked`. The per-job outbox does not write this
+    /// kind: link events are kept by the link outbox, `link_outbox.rs`.
     LinkEvent,
 }
 
