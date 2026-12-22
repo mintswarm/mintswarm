@@ -4,9 +4,9 @@
 //! and moves the head watch forward (design 6.2, 6.3).
 //!
 //! An append that got no answer, [`StoreFailure::Unanswered`], may or may not have happened, and
-//! one try of it can use the whole retry window: a pool wait and the store's answer limit. So it
-//! gets one further try even once the window has passed, unless a stop's deadline passes first.
-//! A repeated append of a delivery that was stored is a duplicate.
+//! one try of it can outlast the whole retry window: a pool wait and the store's answer limit for
+//! each of its statements. So it gets one further try even once the window has passed, unless a
+//! stop's deadline passes first. A repeated append of a delivery that was stored is a duplicate.
 //!
 //! A delivery whose repository no project names is dropped, never stored, and returned as
 //! [`IngestError::Unrouted`] for its caller to log; one that names no repository, such as a
