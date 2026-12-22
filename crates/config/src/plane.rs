@@ -3,11 +3,14 @@
 //! status page, the job queue's assignment timeout, the development runner setting, which
 //! names the address and the project of the relaxed development `RunnerService`, each
 //! project's priority scores, priority knee and phase-2 guard, and the GitHub host settings: the REST base, the sign-in pages and the git host, and the time
-//! from which the plane judges approval commands.
+//! from which the plane judges approval commands. It also names the installation's GitHub Apps
+//! by their role, as [`APP_ROLE_SUFFIXES`] lists them, each with its SecretStore references
+//! (`apps`), and the settings the SecretStore is opened with, its key source among them
+//! (`secret_store`). Both are checked at load; nothing reads them yet.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
-//! that names a file holding the value. The database URL and password are secrets: neither the
-//! loaded settings nor any error shows them.
+//! that names a file holding the value. The database URL and password, and the SecretStore key a
+//! variable gives, are secrets: neither the loaded settings nor any error shows them.
 //!
 //! The caller finds and reads the file; this module parses its text.
 
@@ -17,14 +20,16 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use mintswarm_domain::auth::SecretRef;
 pub use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{GitHubUserId, InstallationId, ProjectId};
+use mintswarm_domain::key_store::{KeyStore, valid_key_name};
 use mintswarm_domain::priority::{
     DEFAULT_KNEE, MAX_SCORE, MIN_SCORE, Priority, ShareError, ShareState,
 };
 use mintswarm_domain::project::{
-    CodeRepository, Installation, MemoryBackend, MemoryStore, Owner, OwnerKind, ProjectMode,
-    ProjectParts, ProjectRecord, Tracker,
+    AppRole, CodeRepository, Installation, MemoryBackend, MemoryStore, Owner, OwnerKind,
+    ProjectMode, ProjectParts, ProjectRecord, Tracker,
 };
 pub use mintswarm_domain::queue::DEFAULT_ASSIGNMENT_TIMEOUT;
 use mintswarm_domain::scale::Scale;
@@ -48,6 +53,8 @@ pub const LISTEN_ENV: &str = "MINTSWARM_LISTEN";
 pub const DATABASE_URL_ENV: &str = "MINTSWARM_DATABASE_URL";
 /// The variable that overrides `database.password`.
 pub const DATABASE_PASSWORD_ENV: &str = "MINTSWARM_DATABASE_PASSWORD";
+/// The variable that gives the SecretStore's key itself, overriding `secret_store.key`.
+pub const SECRET_STORE_KEY_ENV: &str = "MINTSWARM_SECRET_STORE_KEY";
 /// The suffix of the form of an override variable that names a file holding the value.
 pub const FILE_SUFFIX: &str = "_FILE";
 /// `github_status.interval` when absent: one poll a minute.
@@ -67,6 +74,25 @@ pub const MAX_PRIORITY_KNEE: u32 = 1024;
 /// `github_status.endpoint` when absent: GitHub's status page components.
 pub const DEFAULT_GITHUB_STATUS_ENDPOINT: &str =
     "https://www.githubstatus.com/api/v2/components.json";
+
+/// Each App role and the suffix its App's name takes after the installation's base name: the
+/// one list the keys of `apps` and the App names are built from. The sign-in App, the one people
+/// see, has no suffix and takes the base name itself.
+pub const APP_ROLE_SUFFIXES: [(AppRole, &str); 3] = [
+    (AppRole::Bee, "-bee"),
+    (AppRole::Keeper, "-keeper"),
+    (AppRole::SignIn, ""),
+];
+
+/// The name of the App that plays `role` in an installation whose Apps share the base name
+/// `base`: `base` followed by the role's suffix in [`APP_ROLE_SUFFIXES`].
+pub fn app_name(base: &str, role: AppRole) -> String {
+    let suffix = APP_ROLE_SUFFIXES
+        .iter()
+        .find(|(known, _)| *known == role)
+        .map_or("", |(_, suffix)| suffix);
+    format!("{base}{suffix}")
+}
 
 /// A text that is never shown: its `Debug` gives `Secret(<redacted>)`, and it has no `Display`.
 #[derive(Clone, PartialEq, Eq)]
@@ -115,6 +141,58 @@ pub struct PlaneConfig {
     pub github: GithubSettings,
     /// `approvals`: the plane's approval settings, the defaults when absent.
     pub approvals: ApprovalsSettings,
+    /// `apps`: the installation's GitHub Apps by role, empty when absent; a role may be absent.
+    /// Checked at load and not read yet.
+    pub apps: BTreeMap<AppRole, AppSettings>,
+    /// `secret_store`: the settings the SecretStore is opened with. Checked at load and not read
+    /// yet.
+    pub secret_store: SecretStoreSettings,
+}
+
+/// One entry of `apps`: an App's identifiers and the SecretStore references to its secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSettings {
+    /// `slug`: the App's slug.
+    pub slug: String,
+    /// `id`: the App's numeric id.
+    pub id: u64,
+    /// `private_key`: the entry holding the App's private key; required for the bee and the
+    /// keeper, and refused for the sign-in App, which mints nothing.
+    pub private_key: Option<SecretRef>,
+    /// `client_secret`: the entry holding the sign-in App's client secret; only the sign-in App
+    /// has one.
+    pub client_secret: Option<SecretRef>,
+    /// `webhook_secret`: the entry holding the App's webhook secret, when it has one.
+    pub webhook_secret: Option<SecretRef>,
+}
+
+/// `secret_store`: the settings the SecretStore is opened with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretStoreSettings {
+    /// `secret_store.key`, or [`SECRET_STORE_KEY_ENV`]: where the key the store encrypts under
+    /// comes from.
+    pub key: KeySource,
+}
+
+/// Where the SecretStore's key comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySource {
+    /// `secret_store.key`: an entry in a key store, read when the store is opened.
+    Entry(KeyEntry),
+    /// The key itself, given by [`SECRET_STORE_KEY_ENV`] or its [`FILE_SUFFIX`] form, which wins
+    /// over the file's entry. Its `Debug` output never shows it.
+    Given(Secret),
+}
+
+/// An entry in a key store, found by its service and account names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyEntry {
+    /// `store`: the key store that holds the entry.
+    pub store: KeyStore,
+    /// `service`: the entry's service name.
+    pub service: String,
+    /// `account`: the entry's account name.
+    pub account: String,
 }
 
 /// A project entry's priority settings: the scores and knee of its phase-2 stride schedule
@@ -246,8 +324,18 @@ struct Override {
 /// by default, and `github`, a mapping of `api` and `web` (absolute `http` or `https` URLs,
 /// any trailing `/` trimmed, default [`DEFAULT_GITHUB_API`] and [`DEFAULT_GITHUB_WEB`]) and
 /// `git` (`hostname[:port]` as [`GitHost::parse`] reads it, default [`DEFAULT_GIT_HOST`]), and
-/// `approvals`, a mapping of `since` (a UTC time `YYYY-MM-DDTHH:MM:SSZ`, absent by default). Any
-/// other key is rejected. An empty text holds no keys.
+/// `approvals`, a mapping of `since` (a UTC time `YYYY-MM-DDTHH:MM:SSZ`, absent by default),
+/// `apps`, a mapping keyed by the roles of [`APP_ROLE_SUFFIXES`], each role optional, and
+/// `secret_store`, a mapping of `key`. Any other key is rejected. An empty text holds no keys.
+///
+/// An `apps` entry is a mapping of `slug` (a non-empty string) and `id` (a positive integer),
+/// both required, and SecretStore references, each a non-empty string: `private_key`, required
+/// for `bee` and `keeper` and refused for `sign-in`, `client_secret`, allowed only for
+/// `sign-in`, and `webhook_secret`, optional for every role. `secret_store.key` is a key-store
+/// entry, a mapping of `store` (one of the [`KeyStore`] names), `service` and `account` (names
+/// key stores accept), all required; it is required itself unless [`SECRET_STORE_KEY_ENV`] gives
+/// the key, which then wins over it. The file's `secret_store` is checked for unknown keys even
+/// when the variable is set.
 ///
 /// [`DEFAULT_GITHUB_API`]: crate::DEFAULT_GITHUB_API
 /// [`DEFAULT_GITHUB_WEB`]: crate::DEFAULT_GITHUB_WEB
@@ -264,15 +352,17 @@ struct Override {
 /// is not a key. A record that breaks one of [`ProjectRecord::new`]'s invariants is refused at
 /// the entry's path. The three priority keys go into [`PlaneConfig::priority`], not the record.
 ///
-/// [`LISTEN_ENV`], [`DATABASE_URL_ENV`] and [`DATABASE_PASSWORD_ENV`] override `listen`,
-/// `database.url` and `database.password`. Each may instead be given with [`FILE_SUFFIX`], as
+/// [`LISTEN_ENV`], [`DATABASE_URL_ENV`], [`DATABASE_PASSWORD_ENV`] and
+/// [`SECRET_STORE_KEY_ENV`] override `listen`, `database.url`, `database.password` and
+/// `secret_store.key`. Each may instead be given with [`FILE_SUFFIX`], as
 /// the path of a file that holds the value, with one trailing newline removed. Required keys
 /// are checked after the overrides, so a value given only by an override is enough.
 ///
 /// An override that cannot be used is [`Error::Schema`] with the variable's name as its path:
 /// both forms of one variable set, an empty or non-UTF-8 value, a file that cannot be read or is
 /// empty, and a [`LISTEN_ENV`] value that is not an address. No error quotes a value, only key
-/// and variable names, so neither the database URL nor the password can appear in one. The
+/// and variable names, so neither the database URL, the password nor the SecretStore key can
+/// appear in one. The
 /// exceptions are under `projects`: an invalid `work_branch`, refused with [`SetupError`]'s own
 /// text, and a record refused with [`ProjectRecordError`]'s, which quote branch names, keys and
 /// repositories, none of them secret.
@@ -306,6 +396,8 @@ pub fn load_plane_config(
             "development_runner",
             GITHUB,
             "approvals",
+            "apps",
+            "secret_store",
         ]
         .contains(&key.as_str())
     }) {
@@ -389,6 +481,11 @@ pub fn load_plane_config(
         None | Some(Value::Null) => ApprovalsSettings::default(),
         Some(value) => approvals(value, &root.key("approvals"))?,
     };
+    let apps = match map.get("apps") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(value) => apps(value, &root.key("apps"))?,
+    };
+    let secret_store = secret_store(map.get("secret_store"), &root.key("secret_store"), &lookup)?;
     Ok(PlaneConfig {
         listen,
         database: DatabaseSettings { url, password },
@@ -399,6 +496,142 @@ pub fn load_plane_config(
         development_runner,
         github,
         approvals,
+        apps,
+        secret_store,
+    })
+}
+
+/// The `apps` mapping at `path`, keyed by the roles of [`APP_ROLE_SUFFIXES`].
+fn apps(value: &Value, path: &Path) -> Result<BTreeMap<AppRole, AppSettings>, Error> {
+    let map = mapping(value, path)?;
+    let mut apps = BTreeMap::new();
+    for (key, entry) in map {
+        let Some(role) = APP_ROLE_SUFFIXES
+            .iter()
+            .map(|(role, _)| *role)
+            .find(|role| role.as_str() == key)
+        else {
+            let roles: Vec<&str> = APP_ROLE_SUFFIXES
+                .iter()
+                .map(|(role, _)| role.as_str())
+                .collect();
+            return Err(Error::schema(
+                &path.key(key),
+                format!("unknown key; the App roles are {}", roles.join(", ")),
+            ));
+        };
+        apps.insert(role, app(entry, &path.key(key), role)?);
+    }
+    Ok(apps)
+}
+
+/// One `apps` entry at `path`, for the App that plays `role`.
+fn app(value: &Value, path: &Path, role: AppRole) -> Result<AppSettings, Error> {
+    let map = mapping(value, path)?;
+    let signs_in = role == AppRole::SignIn;
+    if signs_in && map.contains_key("private_key") {
+        return Err(Error::schema(
+            &path.key("private_key"),
+            "is refused: the sign-in App holds no private key",
+        ));
+    }
+    let keys: &[&str] = if signs_in {
+        &["slug", "id", "client_secret", "webhook_secret"]
+    } else {
+        &["slug", "id", "private_key", "webhook_secret"]
+    };
+    only_keys(map, path, keys)?;
+    let slug_path = path.key("slug");
+    let slug = match field(map, path, "slug")? {
+        Value::String(slug) if !slug.is_empty() => slug.clone(),
+        _ => return Err(Error::schema(&slug_path, "must be a non-empty string")),
+    };
+    let id = positive(field(map, path, "id")?, &path.key("id"))?
+        .try_into()
+        .expect("a positive i64 fits in u64");
+    let private_key = if signs_in {
+        None
+    } else {
+        Some(secret_ref(
+            field(map, path, "private_key")?,
+            &path.key("private_key"),
+        )?)
+    };
+    let optional = |key: &str| {
+        map.get(key)
+            .map(|value| secret_ref(value, &path.key(key)))
+            .transpose()
+    };
+    Ok(AppSettings {
+        slug,
+        id,
+        private_key,
+        client_secret: optional("client_secret")?,
+        webhook_secret: optional("webhook_secret")?,
+    })
+}
+
+/// A SecretStore reference at `path`: a non-empty string.
+fn secret_ref(value: &Value, path: &Path) -> Result<SecretRef, Error> {
+    match value {
+        Value::String(name) if !name.is_empty() => Ok(SecretRef(name.clone())),
+        _ => Err(Error::schema(path, "must be a non-empty string")),
+    }
+}
+
+/// `secret_store` at `path`, `value` when the file has it, with [`SECRET_STORE_KEY_ENV`] from
+/// `lookup` winning over its `key`.
+fn secret_store(
+    value: Option<&Value>,
+    path: &Path,
+    lookup: &impl Fn(&str) -> Option<OsString>,
+) -> Result<SecretStoreSettings, Error> {
+    let empty = Map::new();
+    let map = match value {
+        None | Some(Value::Null) => &empty,
+        Some(value) => mapping(value, path)?,
+    };
+    only_keys(map, path, &["key"])?;
+    let key_path = path.key("key");
+    let entry = match map.get("key") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(key_entry(value, &key_path)?),
+    };
+    let key = match (read_override(SECRET_STORE_KEY_ENV, lookup)?, entry) {
+        (Some(given), _) => KeySource::Given(Secret(given.value)),
+        (None, Some(entry)) => KeySource::Entry(entry),
+        (None, None) => return Err(Error::schema(&key_path, "is missing")),
+    };
+    Ok(SecretStoreSettings { key })
+}
+
+/// `secret_store.key` at `path`: a key-store entry.
+fn key_entry(value: &Value, path: &Path) -> Result<KeyEntry, Error> {
+    let map = mapping(value, path)?;
+    only_keys(map, path, &["store", "service", "account"])?;
+    let store_path = path.key("store");
+    let given = field(map, path, "store")?.as_str();
+    let store = KeyStore::ALL
+        .iter()
+        .copied()
+        .find(|store| Some(store.name()) == given)
+        .ok_or_else(|| {
+            let names: Vec<&str> = KeyStore::ALL.iter().map(|store| store.name()).collect();
+            Error::schema(&store_path, format!("must be one of {}", names.join(", ")))
+        })?;
+    let name = |key: &str| -> Result<String, Error> {
+        match field(map, path, key)? {
+            Value::String(name) if valid_key_name(name) => Ok(name.clone()),
+            _ => Err(Error::schema(
+                &path.key(key),
+                "must be a name key stores accept: [A-Za-z0-9][A-Za-z0-9._-]*",
+            )),
+        }
+    };
+    Ok(KeyEntry {
+        store,
+        service: name("service")?,
+        account: name("account")?,
     })
 }
 
