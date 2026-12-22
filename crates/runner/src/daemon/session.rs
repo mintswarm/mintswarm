@@ -50,6 +50,7 @@ use mintswarm_proto::link::FromWireError;
 use mintswarm_proto::runner::v1 as wire;
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::usage::Limit;
+use ring::rand::{SecureRandom as _, SystemRandom};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tonic::transport::{Channel, Endpoint};
@@ -66,7 +67,7 @@ use crate::probe::{self, Capabilities};
 pub const DEFAULT_BACKOFF_BASE: Duration = Duration::from_secs(1);
 
 /// The backoff's longest delay unless the config says otherwise.
-pub const DEFAULT_BACKOFF_CAP: Duration = Duration::from_secs(30);
+pub const DEFAULT_BACKOFF_CAP: Duration = Duration::from_secs(60);
 
 /// The heartbeat interval when a `HelloAccepted` names none.
 const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(10);
@@ -145,12 +146,14 @@ impl SessionConfig {
     }
 }
 
-/// An exponential backoff: `base`, then twice the last delay, never above `cap`, until reset.
+/// An exponential backoff with full jitter: each delay is drawn uniformly between zero and a
+/// bound that is `base` at first, then twice the last bound, never above `cap`, until reset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backoff {
     base: Duration,
     cap: Duration,
-    last: Option<Duration>,
+    /// The bound of the last delay; `None` before the first or after a reset.
+    bound: Option<Duration>,
 }
 
 impl Backoff {
@@ -159,23 +162,56 @@ impl Backoff {
         Backoff {
             base,
             cap: cap.max(base),
-            last: None,
+            bound: None,
         }
     }
 
-    /// The next delay.
+    /// The next delay, drawn between zero and the next bound; the bound itself when the system
+    /// gives no random bytes.
     pub fn next_delay(&mut self) -> Duration {
-        let delay = match self.last {
+        let bound = self.next_bound();
+        let mut bytes = [0; 8];
+        match SystemRandom::new().fill(&mut bytes) {
+            Ok(()) => full_jitter(bound, u64::from_le_bytes(bytes)),
+            Err(_) => bound,
+        }
+    }
+
+    /// Takes the next bound: `base`, then twice the last, never above `cap`.
+    fn next_bound(&mut self) -> Duration {
+        let bound = match self.bound {
             None => self.base,
             Some(last) => last.saturating_mul(2).min(self.cap),
         };
-        self.last = Some(delay);
-        delay
+        self.bound = Some(bound);
+        bound
     }
 
     /// Starts again from `base`.
     pub fn reset(&mut self) {
-        self.last = None;
+        self.bound = None;
+    }
+}
+
+/// `bound` scaled by `random / 2^64`: a delay between zero and `bound`, spread evenly when
+/// `random` is.
+fn full_jitter(bound: Duration, random: u64) -> Duration {
+    const NANOS: u128 = 1_000_000_000;
+    let Some(product) = bound.as_nanos().checked_mul(u128::from(random)) else {
+        return bound;
+    };
+    let scaled = product >> 64;
+    let seconds = u64::try_from(scaled / NANOS).unwrap_or(u64::MAX);
+    let nanos = u32::try_from(scaled % NANOS).unwrap_or(0);
+    Duration::new(seconds, nanos).min(bound)
+}
+
+/// The delay a stream's end names for the next reconnect: a `GoAway`'s `reconnect_after`, as
+/// is; `None` leaves it to the backoff.
+fn reconnect_delay(end: StreamEnd) -> Option<Duration> {
+    match end {
+        StreamEnd::GoAway(delay) => delay,
+        _ => None,
     }
 }
 
@@ -540,11 +576,7 @@ impl Supervisor {
                 Phase::Ended(end) => {
                     heartbeat = None;
                     self.set_state(SessionState::Connecting);
-                    let delay = match end {
-                        StreamEnd::GoAway(delay) => delay,
-                        _ => None,
-                    };
-                    self.pause(delay).await;
+                    self.pause(reconnect_delay(end)).await;
                     let hello = self.hello();
                     self.link.reopen(hello, own).await;
                 }
@@ -737,34 +769,81 @@ mod tests {
         }
     }
 
+    /// Takes the next delay and checks that it lies within its bound, which it returns.
+    #[track_caller]
+    fn next_within(backoff: &mut Backoff) -> Duration {
+        let delay = backoff.next_delay();
+        let bound = backoff.bound.expect("a delay sets the bound");
+        assert!(delay <= bound, "{delay:?} above {bound:?}");
+        bound
+    }
+
     #[test]
-    fn the_backoff_doubles_up_to_its_cap() {
-        let mut backoff = Backoff::new(10 * MS, 50 * MS);
-        let delays: Vec<_> = (0..5).map(|_| backoff.next_delay()).collect();
-        assert_eq!(delays, [10 * MS, 20 * MS, 40 * MS, 50 * MS, 50 * MS]);
+    fn the_default_backoff_bound_runs_from_one_to_sixty_seconds() {
+        let mut backoff = SessionConfig::new("http://127.0.0.1:9").backoff;
+        let bounds: Vec<_> = (0..8)
+            .map(|_| next_within(&mut backoff).as_secs())
+            .collect();
+        assert_eq!(bounds, [1, 2, 4, 8, 16, 32, 60, 60]);
     }
 
     #[test]
     fn a_reset_starts_the_backoff_again() {
-        let mut backoff = Backoff::new(10 * MS, 50 * MS);
-        backoff.next_delay();
-        backoff.next_delay();
-        backoff.reset();
-        assert_eq!(backoff.next_delay(), 10 * MS);
-    }
-
-    #[test]
-    fn the_default_backoff_runs_from_one_to_thirty_seconds() {
         let mut backoff = SessionConfig::new("http://127.0.0.1:9").backoff;
-        let delays: Vec<_> = (0..7).map(|_| backoff.next_delay().as_secs()).collect();
-        assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30]);
+        for _ in 0..4 {
+            next_within(&mut backoff);
+        }
+        backoff.reset();
+        assert_eq!(backoff.bound, None);
+        assert_eq!(next_within(&mut backoff), Duration::from_secs(1));
     }
 
     #[test]
     fn a_cap_below_the_base_is_the_base() {
         let mut backoff = Backoff::new(10 * MS, MS);
-        assert_eq!(backoff.next_delay(), 10 * MS);
-        assert_eq!(backoff.next_delay(), 10 * MS);
+        assert_eq!(next_within(&mut backoff), 10 * MS);
+        assert_eq!(next_within(&mut backoff), 10 * MS);
+    }
+
+    #[test]
+    fn full_jitter_spans_zero_to_the_bound() {
+        let bound = Duration::from_secs(60);
+        assert_eq!(full_jitter(bound, 0), Duration::ZERO);
+        let top = full_jitter(bound, u64::MAX);
+        assert!(top <= bound, "{top:?}");
+        assert!(bound - top < MS, "{top:?}");
+        assert_eq!(full_jitter(bound, 1 << 63), Duration::from_secs(30));
+        assert_eq!(full_jitter(Duration::MAX, u64::MAX), Duration::MAX);
+    }
+
+    #[test]
+    fn every_default_delay_lies_within_its_bound() {
+        let mut backoff = SessionConfig::new("http://127.0.0.1:9").backoff;
+        let mut below_half = 0;
+        for round in 0..1000 {
+            if round % 10 == 0 {
+                backoff.reset();
+            }
+            let delay = backoff.next_delay();
+            let bound = backoff.bound.unwrap();
+            assert!(delay <= bound, "{delay:?} above {bound:?}");
+            if delay < bound / 2 {
+                below_half += 1;
+            }
+        }
+        // Drawn evenly, about half of the delays lie below half their bound.
+        assert!((300..=700).contains(&below_half), "{below_half}");
+    }
+
+    #[test]
+    fn a_go_aways_delay_is_taken_as_is() {
+        assert_eq!(
+            reconnect_delay(StreamEnd::GoAway(Some(Duration::from_secs(90)))),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(reconnect_delay(StreamEnd::GoAway(None)), None);
+        assert_eq!(reconnect_delay(StreamEnd::Lost), None);
+        assert_eq!(reconnect_delay(StreamEnd::Failed), None);
     }
 
     #[test]
@@ -785,7 +864,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), supervisor.pause(Some(5 * MS)))
             .await
             .expect("the pause ends after the given delay");
-        assert_eq!(supervisor.backoff.last, None);
+        assert_eq!(supervisor.backoff.bound, None, "no backoff step was taken");
     }
 
     #[test]
