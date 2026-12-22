@@ -13,12 +13,12 @@
 //! [`evaluate`] is pure: the caller reads every fact from the tracker and passes it in
 //! [`Facts`]; nothing here reads, posts or merges. The [`Outcome`] carries every failing guard
 //! as a [`Reason`] class, each at most once and in guard order, so a reply keyed on the reason
-//! set does not depend on how the guards are written. [`Reason::summary`] is the reason set's
-//! rendered key: the text a merge refusal lists for each reason, with
-//! [`Outcome::missing_ci`] naming the missing required CI checks, and with what makes the issue
-//! pass after that of [`Reason::IssueUntrusted`]: a trusted actor sets its trusted label, and a
-//! label that is already there is removed and set again. The approvals are collected by the
-//! private `approvals` module, which states when an approval stands.
+//! set does not depend on how the guards are written. A merge refusal names each reason, with
+//! [`Outcome::missing_ci`] naming the missing required CI checks, in its stable line, and its
+//! default template `merge-reason.md` gives each name its sentence. [`Reason::summary`] is a
+//! reader copy: the text a refusal posted before refusals carried a stable line listed for each
+//! reason. The approvals are collected by the private `approvals` module, which states when an
+//! approval stands.
 
 use std::collections::BTreeMap;
 
@@ -234,13 +234,12 @@ pub enum Reason {
 
 impl Reason {
     /// The reason as one short sentence without a closing full stop: the text a merge refusal
-    /// lists (followed by the missing names for [`Reason::NoRequiredCiCheck`], and for
-    /// [`Reason::IssueUntrusted`] by what makes the issue pass: a trusted actor sets its trusted
-    /// label, and a label that is already there is removed and set again).
+    /// listed before refusals carried a stable line (followed by the missing names for
+    /// [`Reason::NoRequiredCiCheck`]).
     ///
-    /// These texts are fixed. A refusal posted before refusals carried a stable line is recognised
-    /// by them, so an edit here would make it count as another refusal. Change what a refusal says
-    /// where it is rendered, keyed by the reason's name.
+    /// It is a reader copy: a refusal posted before refusals carried a stable line is recognised
+    /// by these texts, so an edit here would make it count as another refusal. What a refusal
+    /// says now is the template `merge-reason.md`, keyed by the reason's name.
     pub fn summary(self) -> &'static str {
         match self {
             Reason::NoLinkedIssue => "the branch links no issue",

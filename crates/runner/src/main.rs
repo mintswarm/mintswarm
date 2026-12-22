@@ -375,11 +375,12 @@ enum Tool {
         operands: Vec<OsString>,
     },
     /// Print the keeper's approval or rejection record of a package, as the plane posts it,
-    /// after checking each listed artefact for an approval
+    /// after checking each listed artefact for an approval, or a judged-80 record from its data,
+    /// with the edited message templates of --definitions
     #[command(
         name = "approval-record",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool approval-record --repo OWNER/NAME --issue N --package PATH --package-url URL --ruling approved|rejected --approver LOGIN --time TIME [--answer ID] [--command PATH | --note TEXT]"
+        override_usage = "mintswarm-runner tool approval-record --repo OWNER/NAME --issue N --package PATH --package-url URL --ruling approved|rejected --approver LOGIN --time TIME [--answer ID] [--command PATH | --note TEXT] [--definitions DIR]\n       mintswarm-runner tool approval-record --policy judged-80 --data PATH [--definitions DIR]"
     )]
     ApprovalRecord {
         /// The tool's arguments, checked by the tool itself

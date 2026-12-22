@@ -9,7 +9,8 @@
 #   optional remark in Markdown, shown folded: an empty argument or file means none, a named file
 #   that does not exist fails before anything is published. Code writes what the plane reads back:
 #   the lines down to the end of the binding list, the Mode line and the Commands section, which
-#   `mintswarm-server approvals commands plan` prints; `package.py check` reads the finished package
+#   `mintswarm-server approvals commands plan` prints with the template commands.md of this
+#   checkout's .mintswarm (msw_commands); `package.py check` reads the finished package
 #   before it is posted. A remark that could break a fold, a failed render and a failed check exit 2,
 #   naming the remark's file or the template, with no package posted, nobody assigned and no
 #   `awaiting approval`; the shadow record and the TL;DR comment are posted before that.
@@ -83,7 +84,7 @@ else
     bindings=("$PLAN_BINDING" "$ANALYSIS_BINDING" "$DECISION_BINDING")
     summary="Plan; floor run once; assess $confidence; decision $decision ($mode); TL;DR comment, shadow record and approval package posted; assigned"
 fi
-commands="$(msw_server approvals commands plan)" || msw_fail "mintswarm-server approvals commands plan failed"
+commands="$(msw_commands plan)" || msw_fail "mintswarm-server approvals commands plan failed"
 size="$(cd "$MSW_ROOT" && msw_tool size plan "$job/inputs/artefacts/plan.md")" || size=""
 jq -n --rawfile remark "${note:-/dev/null}" --arg file "$note" --arg mode_line "$mode_line" --arg commands "$commands" \
     --arg size "$size" --arg plan "$PLAN_URL" --arg tldr "$TLDR_URL" --arg assessment "$ASSESSMENT_URL" \

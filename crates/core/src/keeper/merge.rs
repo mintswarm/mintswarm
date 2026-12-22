@@ -67,13 +67,15 @@
 //! same reasons and the same missing required CI checks. Both are compared by the refusal's
 //! stable line ([`RefusalLine`]), which holds the reasons' names and the whole check names, so the
 //! wording is never read. A refusal posted before refusals carried the line is compared with the
-//! text it would have had then ([`old_merge_refusal`]), with CRLF read as LF and trailing
-//! whitespace trimmed. The one exception is the repeat after a lifted loop bound (step 4), posted
-//! again with the same line. For people, each reason is
-//! listed as its [`Reason::summary`]; a missing required CI check's summary is followed by the
-//! missing names, `a required CI check is missing: <name>, <name>`, and the summary of
-//! [`Reason::IssueUntrusted`] by what makes the issue pass: a trusted actor sets its trusted
-//! label, and a label that is already there is removed and set again. Each posted refusal is
+//! text it would have had then ([`old_merge_refusal`] of each reason's [`Reason::summary`], a
+//! reader copy), with CRLF read as LF and trailing whitespace trimmed. The one exception is the
+//! repeat after a lifted loop bound (step 4), posted again with the same line. For people, the
+//! default templates `merge-refused.md` and `merge-reason.md` list each reason by its name, the
+//! missing required CI check names after a missing required CI check, and after an untrusted
+//! issue what makes it pass: a trusted actor sets its trusted label, and a label that is already
+//! there is removed and set again. A default template that does not render fails the run as a
+//! post that fails does ([`MergeError::Render`]), the same for the merge-ready record and the
+//! pull request hint. Each posted refusal is
 //! reported as the [`Report::refusal`] ([`Refusal`]), with the posted comment's id, and a skipped
 //! one is not, so a caller that streams refusals streams each post once.
 //!
@@ -116,6 +118,7 @@ use mintswarm_rules::render::decision::{
     Marker, RefusalLine, answer_of, merge_ready, merge_ready_head, merge_refused,
     old_merge_refusal, pr_hint, read as read_marker, refusal_line,
 };
+use mintswarm_rules::render::message::Messages;
 use serde_json::{Value, json};
 
 use super::checks::{self, Facts, LinkedIssue, Reason, evaluate};
@@ -367,6 +370,15 @@ pub enum MergeError<E: std::error::Error + 'static> {
     /// may clear; nothing was merged.
     #[error("mintswarm/landing could not be set to success; nothing was merged: {0}")]
     LandingCheck(String),
+    /// A message's default template did not render, so it was not posted; what it would have
+    /// come before was not done.
+    #[error("the {message} cannot be rendered: {fault}")]
+    Render {
+        /// The message.
+        message: &'static str,
+        /// The render's fault.
+        fault: String,
+    },
 }
 
 impl<E: std::error::Error + 'static> From<LandError<E>> for MergeError<E> {
@@ -401,9 +413,9 @@ fn line_of(reasons: &[Reason], missing_ci: &[String]) -> RefusalLine {
     }
 }
 
-/// The fixed texts of `reasons`, which [`posted_texts`] adds to and a refusal without a stable line
-/// is compared with: each one's [`Reason::summary`], with the names `missing_ci` after that of
-/// [`Reason::NoRequiredCiCheck`].
+/// The texts a refusal of `reasons` had before refusals carried a stable line, which such a
+/// refusal is compared with: each one's [`Reason::summary`], with the names `missing_ci` after
+/// that of [`Reason::NoRequiredCiCheck`].
 fn texts_of(reasons: &[Reason], missing_ci: &[String]) -> Vec<String> {
     reasons
         .iter()
@@ -412,23 +424,6 @@ fn texts_of(reasons: &[Reason], missing_ci: &[String]) -> Vec<String> {
                 format!("{}: {}", reason.summary(), missing_ci.join(", "))
             }
             _ => reason.summary().to_owned(),
-        })
-        .collect()
-}
-
-/// `reasons` as a refusal posted now lists them: [`texts_of`], with the way out after that of
-/// [`Reason::IssueUntrusted`].
-fn posted_texts(reasons: &[Reason], missing_ci: &[String]) -> Vec<String> {
-    let texts = texts_of(reasons, missing_ci);
-    reasons
-        .iter()
-        .zip(texts)
-        .map(|(reason, text)| match reason {
-            Reason::IssueUntrusted => format!(
-                "{text}: a trusted actor must set its trusted label, and a label that is already \
-                 there must be removed and set again"
-            ),
-            _ => text,
         })
         .collect()
 }
@@ -479,11 +474,16 @@ impl<T: MergeTracker> Writer<'_, T> {
         missing_ci: &[String],
         force: bool,
     ) -> Result<bool, MergeError<T::Error>> {
-        let texts = posted_texts(reasons, missing_ci);
-        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let Some(body) = merge_refused(head, &line_of(reasons, missing_ci), &texts) else {
+        let Some(body) = merge_refused(&Messages::builtin(), head, &line_of(reasons, missing_ci))
+        else {
             return Ok(false);
         };
+        let body = body
+            .map_err(|fault| MergeError::Render {
+                message: "merge refusal",
+                fault: fault.to_string(),
+            })?
+            .text;
         let repeat = latest_refusal(own, head)
             .is_some_and(|latest| refused_for(&latest.body, head, reasons, missing_ci));
         if repeat && !force {
@@ -776,12 +776,13 @@ where
         {
             continue;
         }
-        writer
-            .post(
-                pr_hint(hint.comment, &hint.review_url),
-                Posted::Hint(hint.comment),
-            )
-            .await?;
+        let body = pr_hint(&Messages::builtin(), hint.comment, &hint.review_url)
+            .map_err(|fault| MergeError::Render {
+                message: "pull request hint",
+                fault: fault.to_string(),
+            })?
+            .text;
+        writer.post(body, Posted::Hint(hint.comment)).await?;
         hints.push(hint.comment);
     }
     let mut landing = None;
@@ -881,7 +882,7 @@ where
             refused,
         });
     }
-    if merge_ready(head, &[], &[]).is_none() {
+    if merge_ready(&Messages::builtin(), head, &[], &[]).is_none() {
         return Err(MergeError::UnrecordableHead { head: head.clone() });
     }
 
@@ -978,8 +979,13 @@ where
                 app: run.app.clone(),
             })
             .collect();
-        let record = merge_ready(head, &again.approvals, &judged)
-            .ok_or_else(|| MergeError::UnrecordableHead { head: head.clone() })?;
+        let record = merge_ready(&Messages::builtin(), head, &again.approvals, &judged)
+            .ok_or_else(|| MergeError::UnrecordableHead { head: head.clone() })?
+            .map_err(|fault| MergeError::Render {
+                message: "merge-ready record",
+                fault: fault.to_string(),
+            })?
+            .text;
         writer.post(record, Posted::Record).await?;
     }
 

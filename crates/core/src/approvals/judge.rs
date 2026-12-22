@@ -56,9 +56,11 @@ use mintswarm_rules::command::{
     self, BindingEntry, BindingsError, Command, Hint, PackageKind, PackageRead, Reading, TARGETS,
 };
 use mintswarm_rules::render::decision::{self, Marker, Ruling};
+use mintswarm_rules::render::message::{Messages, Reason, Rendered};
+use mintswarm_rules::template::RenderFault;
 
 use super::trigger::Sender;
-use crate::tracker::UNTRUSTED_ISSUE;
+use super::write::StoreRefusal;
 
 /// Who approves the issue, as the caller read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,8 +206,8 @@ pub enum Refusal {
     BadBindingList(BindingsError),
     /// Check 12, applied after judging by
     /// [`write::check_and_store`](super::write::check_and_store): a listed artefact cannot be
-    /// approved as listed; the reason names the entry.
-    Bytes(String),
+    /// approved as listed, for this reason, which names the entry.
+    Bytes(StoreRefusal),
 }
 
 impl Refusal {
@@ -227,60 +229,74 @@ impl Refusal {
         }
     }
 
-    /// The reason, as a refusal's answer gives it.
+    /// The reason as the evaluation report and the logs give it: the sentence the default
+    /// `reason.md` writes for [`Refusal::named`].
     pub fn reason(&self) -> String {
+        said(&self.named())
+    }
+
+    /// The reason by its name, with the values its sentence names, as `reason.md` takes it.
+    pub fn named(&self) -> Reason {
         match self {
-            Self::Bot => "the sender is a bot".to_owned(),
-            Self::Untrusted => UNTRUSTED_ISSUE.to_owned(),
-            Self::NotTrustedWith(action) => format!(
-                "`tracker.actions.{}` does not trust the issue's owner",
-                action.as_str()
-            ),
-            Self::NoOwner => "the issue has no owner who filed it or an ancestor".to_owned(),
-            Self::NotOwner => "the sender is not the issue's owner".to_owned(),
-            Self::NoWriteAccess(_) => "the sender has no write access to the repository".to_owned(),
-            Self::NotAwaiting(state) => {
-                format!("the issue is not awaiting approval (msw-state {state})")
+            Self::Bot => Reason::new("Bot"),
+            Self::Untrusted => Reason::new("Untrusted"),
+            Self::NotTrustedWith(action) => {
+                Reason::new("NotTrustedWith").with("action", action.as_str())
             }
-            Self::NoPackage => "the issue has no current approval package".to_owned(),
-            Self::Predates => "it predates the current approval package".to_owned(),
-            Self::Edited => "it was edited after it was posted".to_owned(),
-            Self::AlreadyDecided => "the current approval package is already decided".to_owned(),
+            Self::NoOwner => Reason::new(NO_OWNER),
+            Self::NotOwner => Reason::new("NotOwner"),
+            Self::NoWriteAccess(_) => Reason::new("NoWriteAccess"),
+            Self::NotAwaiting(state) => Reason::new("NotAwaiting").with("state", state.as_str()),
+            Self::NoPackage => Reason::new("NoPackage"),
+            Self::Predates => Reason::new("Predates"),
+            Self::Edited => Reason::new("Edited"),
+            Self::AlreadyDecided => Reason::new("AlreadyDecided"),
             Self::TargetNotActedOn(stage) => {
-                let word = TARGETS
-                    .into_iter()
-                    .find(|(_, target)| target == stage)
-                    .map_or_else(|| stage.name(), |(word, _)| word);
-                format!(
-                    "it names the target `{word}`, which the plane does not act on yet; \
-                     nothing changed"
-                )
+                Reason::new("TargetNotActedOn").with("target", target_word(*stage))
             }
-            Self::NoBindingList => "the approval package has no binding list of the artefacts \
-                 it binds; a new package must list them"
-                .to_owned(),
+            Self::NoBindingList => Reason::new("NoBindingList"),
             Self::BadBindingList(error) => {
-                format!("the approval package's binding list does not read: {error}")
+                Reason::new("BadBindingList").with("error", error.to_string())
             }
-            Self::Bytes(reason) => reason.clone(),
+            Self::Bytes(reason) => reason.named(),
         }
     }
 
-    /// The answer to `command` that gives this reason. The no-owner refusal carries its name in a
-    /// stable line, since [`judge`] reads it back; no other refusal is read back.
-    pub fn answer(&self, command: u64) -> String {
+    /// The answer to `command` that gives this reason, rendered by `messages`. The no-owner
+    /// refusal carries its name in a stable line, since [`judge`] reads it back; no other refusal
+    /// is read back.
+    ///
+    /// # Errors
+    ///
+    /// When the default template does not render.
+    pub fn answer(&self, messages: &Messages, command: u64) -> Result<Rendered, RenderFault> {
         match self {
-            Self::NoOwner => decision::named_refusal(command, NO_OWNER, &self.reason()),
-            _ => decision::refusal(command, &self.reason()),
+            Self::NoOwner => decision::named_refusal(messages, command, &self.named()),
+            _ => decision::refusal(messages, command, &self.named()),
         }
     }
+}
+
+/// The word a `reject` names `stage` by, or the stage's name when no word names it.
+fn target_word(stage: Stage) -> &'static str {
+    TARGETS
+        .into_iter()
+        .find(|(_, target)| *target == stage)
+        .map_or_else(|| stage.name(), |(word, _)| word)
+}
+
+/// The sentence the default `reason.md` writes for `reason`, or the reason's name when the
+/// default does not render.
+pub(crate) fn said(reason: &Reason) -> String {
+    decision::reason_sentence(&Messages::builtin(), reason)
+        .map_or_else(|_| reason.name().to_owned(), |rendered| rendered.text)
 }
 
 /// The name of [`Refusal::NoOwner`] in the stable line of its answer.
 const NO_OWNER: &str = "NoOwner";
 
-/// The reason of a no-owner refusal posted before refusals carried a stable line: a fixed copy of
-/// comments that exist, which a change to [`Refusal::reason`] leaves alone.
+/// The reason of a no-owner refusal posted before refusals carried a stable line: a reader copy
+/// of comments that exist, which a change to `reason.md` leaves alone.
 const OLD_NO_OWNER_REASON: &str = "the issue has no owner who filed it or an ancestor";
 
 impl fmt::Display for Refusal {

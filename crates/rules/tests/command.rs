@@ -7,14 +7,12 @@ use std::path::Path;
 
 use mintswarm_config::Stage;
 use mintswarm_domain::artefact::ArtefactKind;
-use mintswarm_domain::records::{DecisionRecord, FloorRecord};
-use mintswarm_rules::binding::digest;
 use mintswarm_rules::command::{
     BINDINGS_CLOSE, BINDINGS_OPEN, BindingEntry, BindingsError, Command, Hint, PackageKind,
     PackageRead, Reading, binding_list, bindings, package, read,
 };
-use mintswarm_rules::render::approval::{Assessed, Package, approval_package};
 use mintswarm_rules::render::commands;
+use mintswarm_rules::render::message::Messages;
 use serde_json::Value;
 
 fn command(body: &str) -> Option<(Command, String)> {
@@ -159,13 +157,8 @@ fn a_command_line_beats_a_hint_line() {
 fn near_misses_get_hints() {
     let not_a_command = hint("/approve-plan").expect("a hint");
     assert_eq!(not_a_command, Hint::NotACommand("/approve-plan".to_owned()));
-    assert_eq!(
-        not_a_command.to_string(),
-        "`/approve-plan` is not a command"
-    );
     let approved = hint("approved").expect("a hint");
     assert_eq!(approved, Hint::DidYouMean(Command::Approve));
-    assert_eq!(approved.to_string(), "did you mean `approve`?");
     assert_eq!(hint("rejct"), Some(Hint::DidYouMean(Command::Reject)));
     assert_eq!(hint("Aprove"), Some(Hint::DidYouMean(Command::Approve)));
     assert_eq!(
@@ -307,19 +300,17 @@ fn listed_words(section: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The Commands section of `kind`, with the default templates.
+fn section(kind: PackageKind) -> String {
+    commands(&Messages::builtin(), kind)
+        .expect("the default renders")
+        .text
+}
+
 #[test]
 fn commands_section_lists_only_parsable_commands() {
     for kind in PackageKind::ALL {
-        let section = commands(kind);
-        assert!(section.starts_with("<details><summary>Commands</summary>\n\n"));
-        assert!(section.ends_with("\n\n</details>\n"));
-        assert!(
-            section.contains(&format!(
-                "the {} in the latest approval package",
-                kind.noun()
-            )),
-            "{kind:?}"
-        );
+        let section = section(kind);
         let words = listed_words(&section);
         let parsed: Vec<Command> = words
             .iter()
@@ -327,25 +318,6 @@ fn commands_section_lists_only_parsable_commands() {
             .collect();
         assert_eq!(parsed, Command::ALL, "{kind:?}");
     }
-}
-
-#[test]
-fn the_plan_commands_section_reads_in_full() {
-    assert_eq!(
-        commands(PackageKind::Plan),
-        "<details><summary>Commands</summary>\n\
-         \n\
-         - `approve`: approve the plan in the latest approval package; the comment's other lines \
-         are a note.\n\
-         - `reject`: reject the plan in the latest approval package; the comment's other lines are \
-         a note.\n\
-         - `help`: reply with the commands valid on this issue now.\n\
-         \n\
-         A command counts only when it stands alone on its own line, outside quotes and code; only \
-         the first one in a comment counts.\n\
-         \n\
-         </details>\n"
-    );
 }
 
 #[test]
@@ -401,44 +373,6 @@ fn package_reader() {
     assert_eq!(package(""), None);
 }
 
-#[test]
-fn approval_package_round_trips() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plan_session.jsonl");
-    let fixture = fs::read_to_string(path).expect("the fixture");
-    let job: Value =
-        serde_json::from_str(fixture.lines().next().expect("a job")).expect("a JSON job");
-    let text = |key: &str| job[key].as_str().expect("a string");
-    let record: DecisionRecord = serde_json::from_str(text("decision")).expect("a decision");
-    let floor: FloorRecord = serde_json::from_str(text("floor")).expect("a floor record");
-    let plan = text("plan");
-    let section = commands(PackageKind::Plan);
-    let body = approval_package(&Package {
-        plan: plan.as_bytes(),
-        tldr_url: "https://example.invalid/tldr",
-        plan_url: "https://example.invalid/plan",
-        note: "",
-        size: &[],
-        packages: &[],
-        assessed: Some(Assessed {
-            floor: &floor,
-            decision: &record,
-            assessment_url: Some("https://example.invalid/assessment"),
-            decision_url: "https://example.invalid/decision",
-            shadow_url: None,
-        }),
-        commands: Some(&section),
-        bindings: &[],
-    });
-    assert_eq!(
-        package(&body),
-        Some(PackageRead::Current {
-            kind: PackageKind::Plan,
-            sha256: digest(plan.as_bytes())
-        })
-    );
-    assert_eq!(read(&body), None, "a package gives no command");
-}
-
 /// A sha256 made of `c` repeated.
 fn sha_of(c: char) -> String {
     c.to_string().repeat(64)
@@ -452,43 +386,29 @@ fn entry(kind: ArtefactKind, sha256: &str, number: u64) -> BindingEntry {
     }
 }
 
-/// The plan session fixture's first job.
-fn session_job() -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plan_session.jsonl");
-    let fixture = fs::read_to_string(path).expect("the fixture");
-    serde_json::from_str(fixture.lines().next().expect("a job")).expect("a JSON job")
+/// The plan package the session's scripts render from the templates, `tests/fixtures/packages/plan.md`.
+fn plan_package() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packages/plan.md");
+    fs::read_to_string(path).expect("the fixture")
 }
 
 #[test]
 fn a_plan_package_round_trips_its_binding_list() {
-    let job = session_job();
-    let text = |key: &str| job[key].as_str().expect("a string");
-    let record: DecisionRecord = serde_json::from_str(text("decision")).expect("a decision");
-    let floor: FloorRecord = serde_json::from_str(text("floor")).expect("a floor record");
-    let plan = text("plan");
+    let body = plan_package();
+    let plan = "21c9ac2594aab6153830248c432fe10ba1118825b4fc57ae409926989e043c58";
     let entries = [
-        entry(ArtefactKind::Plan, &digest(plan.as_bytes()), 12),
-        entry(ArtefactKind::Analysis, &sha_of('a'), 3),
-        entry(ArtefactKind::Decision, &sha_of('d'), 14),
+        entry(ArtefactKind::Plan, plan, 2),
+        entry(
+            ArtefactKind::Analysis,
+            "6061b14dc376dbe51ff9d0a6b2b7fd2ad7ffa9e79957386f516af8d2703197e9",
+            1,
+        ),
+        entry(
+            ArtefactKind::Decision,
+            "6785a953b06b17eed2e45cc48fb0dd6df3a428e0b16d96b15bbd7967c44a97e6",
+            3,
+        ),
     ];
-    let section = commands(PackageKind::Plan);
-    let body = approval_package(&Package {
-        plan: plan.as_bytes(),
-        tldr_url: "https://example.invalid/tldr",
-        plan_url: "https://example.invalid/plan",
-        note: "",
-        size: &[],
-        packages: &[],
-        assessed: Some(Assessed {
-            floor: &floor,
-            decision: &record,
-            assessment_url: Some("https://example.invalid/assessment"),
-            decision_url: "https://example.invalid/decision",
-            shadow_url: None,
-        }),
-        commands: Some(&section),
-        bindings: &entries,
-    });
     let third = body.split('\n').nth(2).expect("a third line");
     assert_eq!(third, BINDINGS_OPEN);
     assert_eq!(bindings(&body), Ok(entries.to_vec()));
@@ -496,7 +416,7 @@ fn a_plan_package_round_trips_its_binding_list() {
         package(&body),
         Some(PackageRead::Current {
             kind: PackageKind::Plan,
-            sha256: digest(plan.as_bytes())
+            sha256: plan.to_owned()
         })
     );
     assert_eq!(read(&body), None, "a package gives no command");

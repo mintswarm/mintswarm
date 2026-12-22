@@ -82,9 +82,10 @@ It checks, with no network and no credential:
 - `msw_parent_artefacts`, which hands a child job the artefacts its parent's keeper approval
   records bind, read by number, on the rules crate's approval-record fixture, and ignores a record
   by anyone else;
-- the stable line of an approval record (`<!-- mintswarm: decided {...} -->`): `msw_decided_line`
-  writes the line the rules crate's fixture record holds, escapes its values and fails without a
-  policy; `judged-plan.sh` and `judged-decomposition.sh` post it right after the steer line; and
+- the stable line of an approval record (`<!-- mintswarm: decided {...} -->`): `judged-plan.sh` and
+  `judged-decomposition.sh` post the record `tool approval-record --policy judged-80` prints, with it
+  right after the steer line, passing the session checkout's `.mintswarm` as `--definitions`, never
+  the job worktree's, as the package scripts pass it to `mintswarm-server approvals commands`; and
   `record-approval.sh` and `landing-pre.sh`'s own filter read it under any sentence, take a record
   posted before records carried it by its sentence (two stored ones), and take no bad line, which
   the rules crate's test runs through the Rust reader too;
@@ -172,7 +173,10 @@ template alone, with a missing value and a syntax fault in each, and on a round 
 another wording; the message template cases: each template under
 `.mintswarm/pipelines/templates/messages/` over its example data, for what is visible, and `message.sh` with
 that render, for the steer marker without a sentence of the template, hostile words kept, a posted Q&A record that
-`preconditions.py plan` reads, and an edit of and a fault in each template alone; and the package template cases:
+`preconditions.py plan` reads, and an edit of and a fault in each template alone; the judged-80 record cases:
+`judged-plan.sh` with the real `tool approval-record`, where an edited `judged-record.md` placed only in the job
+worktree leaves the posted record the default, one in the session checkout changes it, and a broken one leaves the
+default while the plan is still approved; and the package template cases:
 the plan and PR templates under `.mintswarm/pipelines/templates/packages/` over their example data and over
 variants, for what is visible, its order and what each block holds; `plan-package.sh` and
 `pr-ready.sh` with that render, on hostile doubts and reasons and after an edit of the template
@@ -1945,6 +1949,9 @@ print(json.dumps(record))' "$STUB_LANDING" "$1" "$2" "${MSW_STUB_STEERS:-[]}"
 # it, and assemble writes $MSW_STUB_FACTS (else facts holding one running check, so landing-pre.sh
 # waits with exit 3); landing-floor ARGS...: logs `landing-floor`;
 # template render ARGS...: msw_stub_template;
+# approval-record ARGS...: logs `approval-record ARGS`; with $MSW_STUB_REAL that binary's tool,
+# else a stand-in judged record of the --data file, its markers, its `decided` line, its digest line
+# and, for an exemption, a `- Experimental exemption: ` line, as the real one has them;
 # landing-decision --worktree DIR ARGS...: logs `landing-decision` and its arguments, --worktree
 # included, writes $MSW_STUB_LANDING as landing.json, else msw_stub_record, and prints a comment;
 # fact [--worktree DIR] ARGS...: one JSON line in $MSW_STUB/facts.jsonl, ARGS with DIR beside them;
@@ -1960,7 +1967,7 @@ msw_tool() {
     # as the binary: a worker tool needs --worktree right after its name, a path-only tool refuses
     # it; then it goes, but for fact, which keeps its own for the fact log to check
     case "${1:-}" in
-    save-output | artefact | artefact-name | size | frontmatter | check | prefetch | screen | template)
+    save-output | artefact | artefact-name | approval-record | size | frontmatter | check | prefetch | screen | template)
         [ "${2:-}" != --worktree ] || msw_fail "path-only tool $1 given --worktree: $*"
         ;;
     fact | corpus | related | tracker) ;;
@@ -1970,6 +1977,21 @@ msw_tool() {
     esac
     if [ "${1:-}" = template ]; then
         msw_stub_template "$@"
+        return
+    fi
+    if [ "${1:-}" = approval-record ]; then
+        msw_stub_log "$*"
+        if [ -n "${MSW_STUB_REAL:-}" ]; then
+            "$MSW_STUB_REAL" tool "$@"
+            return
+        fi
+        local data="$*"
+        data="${data##* --data }"
+        jq -r '"<!-- mintswarm: \(.kind) approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: decided "
+            + ({ruling: "approved", by: .keeper, at: .time, policy: "judged-80"} | tojson
+                | gsub("<"; "\\u003c") | gsub(">"; "\\u003e") | gsub("@"; "\\u0040"))
+            + " -->\nStand-in judged record.\n\n- Package: \(.package_url)\n- \((.kind[:1] | ascii_upcase) + .kind[1:]) sha256: \(.sha256)"
+            + (if .exemption then "\n- Experimental exemption: stand-in." else "" end)' "${data%% *}"
         return
     fi
     if [ "${1:-}" = landing-decision ]; then
@@ -3724,36 +3746,10 @@ def test_record_approval(tmp: Path):
           f"exit {done.returncode}, {done.stderr.strip()[:200]}")  # fmt: skip
 
 
-def test_decided_line(tmp: Path):
-    """msw_decided_line writes the line the fixture record holds, and needs all four arguments."""
-    common = repository(tmp / "decided") / ".claude" / "skills" / "msw-new-job" / "common.sh"
-
-    def line(*args: str) -> subprocess.CompletedProcess:
-        script = f'set -euo pipefail; source "{common}"; msw_decided_line "$@"'
-        return subprocess.run(["bash", "-c", script, "line", *args], cwd=tmp, capture_output=True, text=True,
-                              env=HERMETIC)  # fmt: skip
-
-    done = line("approved", "maintainer", "2026-12-08T10:00:00Z", "null")
-    want = next(text for text in RECORD.read_text().splitlines() if text.startswith(DECIDED_OPEN))
-    check("msw_decided_line writes the line of the record tool approval-record prints",
-          done.returncode == 0 and done.stdout == f"{want}\n", f"{done.stdout!r}, {done.stderr.strip()[:300]}")  # fmt: skip
-    done = line("approved", "keeper", "2026-12-08T10:00:00Z", "judged-80")
-    check("msw_decided_line writes a policy as a string",
-          done.stdout == decided_line("approved", "keeper", "judged-80") + "\n", repr(done.stdout))  # fmt: skip
-    for name, args in (
-        ("without a policy", ("approved", "keeper", "2026-12-08T10:00:00Z")),
-        ("with an empty policy", ("approved", "keeper", "2026-12-08T10:00:00Z", "")),
-        ("with an empty approver", ("approved", "", "2026-12-08T10:00:00Z", "null")),
-    ):
-        done = line(*args)
-        check(f"msw_decided_line fails {name}", done.returncode == 2 and done.stdout == "", f"exit {done.returncode}")
-    hostile = '@x --> <!-- "q" \\ `y`'
-    done = line("approved", hostile, "2026-12-08T10:00:00Z", "null")
-    text = done.stdout.strip()
-    inner = text[len(DECIDED_OPEN) : -len(" -->")]
-    ok = done.returncode == 0 and text.startswith(DECIDED_OPEN) and not set("<>@") & set(inner)
-    check("msw_decided_line escapes <, > and @, and the value reads back",
-          ok and json.loads(inner)["by"] == hostile, repr(done.stdout))  # fmt: skip
+def record_definitions(log: str) -> list:
+    """The --definitions of each `tool approval-record` call in a stub log."""
+    calls = [line for line in log.splitlines() if line.startswith("approval-record ")]
+    return [call.split(" --definitions ", 1)[1] if " --definitions " in call else None for call in calls]
 
 
 def posted_judged(log: str) -> bool:
@@ -4495,7 +4491,7 @@ def test_plan_package_facts(tmp: Path):
         package = (stub / "comments.md").read_text()
         head = package_head("plan", ("plan", "analysis", "decision"))
         check(f"plan-package with {name} posts the binding list from the third line, the remark, the exact Mode line and the Commands last",
-              package == f"{head}title of plan.md\n\n{remark}{mode}\n{commands}" and "server approvals commands plan\n" in log,
+              package == f"{head}title of plan.md\n\n{remark}{mode}\n{commands}" and f"server approvals commands plan --definitions {repo.resolve()}/.mintswarm\n" in log,
               package)  # fmt: skip
         bound = bound_package(stub)
         check(f"plan-package with {name} binds the related rows, the size and the records' URLs",
@@ -5499,7 +5495,7 @@ def test_judged_plan_facts(tmp: Path):
         want += ["--url", "https://example.invalid/record", "--time", "2026-12-03T11:00:00Z"]
         want += ["--actor-kind", "delegated", "--actor", "keeper", "--verdict", "approved"]
         ok = facts(stub) == [want] and log.endswith("state 1 plan approved\nstate 1 implementing\n")
-        ok = ok and posted_judged(log)
+        ok = ok and posted_judged(log) and record_definitions(log) == [f"{repo.resolve()}/.mintswarm"]
         if fail == "0":
             ok = ok and done.returncode == 0
         else:
@@ -5606,6 +5602,46 @@ def test_experimental_exemption(tmp: Path):
     landing("goes on once the revised plan is approved")
 
 
+def test_judged_record_templates_real(tmp: Path):
+    """judged-plan.sh posts the record the real `tool approval-record` renders with the session
+    checkout's message templates: an edited `judged-record.md` only in the job worktree leaves the
+    default, one in the session checkout changes the record, and a broken one leaves the default,
+    named on stderr, while the plan is still approved."""
+    repo, job, stub, assessment = plan_job(tmp)
+    script = repo / ".claude" / "skills" / "msw-judged-plan" / "judged-plan.sh"
+    edited = "{{ markers | raw }}\nEdited judged record of the {{ kind }}.\n\n{{ package | raw }}\n"
+    session = repo / ".mintswarm" / "pipelines" / "templates" / "messages" / "judged-record.md"
+    worktree = job.parent / "pipelines" / "templates" / "messages" / "judged-record.md"
+
+    seed(tmp / "journal", "plan", "plan")
+    env = {"MINTSWARM_JOURNAL": str(tmp / "journal"), "MSW_RUST_BIN": show_binary(tmp)}
+
+    def approve(name: str) -> str:
+        done, log = stub_run(f'bash "{script}" 1 x "{assessment}"', stub, tmp, **env)
+        approved = done.returncode == 0 and log.endswith("state 1 plan approved\nstate 1 implementing\n")
+        check(f"judged-plan with {name} posts a judged-80 record and approves the plan", approved and posted_judged(log),
+              f"exit {done.returncode}, log {log[-600:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+        return log, done.stderr
+
+    log, _ = approve("the default template")
+    default = "Plan approved** by" in log and "Edited judged record" not in log
+    check("judged-plan posts the default judged-80 record", default, log[-600:])
+    worktree.parent.mkdir(parents=True)
+    worktree.write_text(edited)
+    log, _ = approve("an edited template in the job worktree only")
+    check("an edited judged-record.md only in the job worktree leaves the default",
+          "Plan approved** by" in log and "Edited judged record" not in log, log[-600:])  # fmt: skip
+    session.write_text(edited)
+    log, _ = approve("an edited template in the session checkout")
+    check("an edited judged-record.md in the session checkout changes the posted record",
+          "Edited judged record of the plan." in log and "Plan approved** by" not in log, log[-600:])  # fmt: skip
+    session.write_text("{{ package | raw }}\n")
+    log, stderr = approve("a broken template in the session checkout")
+    check("a broken judged-record.md leaves the default, named on stderr",
+          "Plan approved** by" in log and "approval-record: " in stderr and "judged-record.md" in stderr,
+          f"{log[-600:]!r}, {stderr[-300:]}")  # fmt: skip
+
+
 def test_judged_decomposition_facts(tmp: Path):
     """judged-decomposition.sh files through `mintswarm-server tool file-tickets`, records each `fact`
     line, runs a partial round again up to three rounds, and escalates any other exit."""
@@ -5666,7 +5702,8 @@ def test_judged_decomposition_facts(tmp: Path):
             commands = "<details><summary>Commands</summary>\n\ndecomposition commands\n\n</details>\n"
             head = package_head("decomposition", ("decomposition", "analysis"))
             ok = ok and posted == f"{head}title of decomposition.md\n\n{commands}"
-            ok = ok and "server approvals commands decomposition\n" in log
+            ok = ok and f"server approvals commands decomposition --definitions {repo.resolve()}/.mintswarm\n" in log
+            ok = ok and record_definitions(log) == [f"{repo.resolve()}/.mintswarm"]
             bound = bound_package(stub)
             ok = ok and (bound["judged"], bound["assessment"]["confidence"], bound["floor"]["verdict"]) == (
                 True,
@@ -8241,6 +8278,7 @@ def main() -> int:
                 test_other_packages_real,
                 test_message_templates,
                 test_messages_real,
+                test_judged_record_templates_real,
             ):
                 sub = tmp / test.__name__
                 sub.mkdir()
@@ -8281,7 +8319,6 @@ def main() -> int:
             test_record_approval_facts,
             test_landing_post_verdict,
             test_keeper_helpers,
-            test_decided_line,
             test_landing_pre_reads_the_record,
             test_landing_pre_waits,
             test_package_request,

@@ -36,7 +36,7 @@ Everything else is folded, one `<details>` block for each:
 - the glossary changes the approval commits ("Glossary changes in a package" in `.mintswarm/dogfood/plan-approval/README.md`);
 - the related items: each overlaps, depends_on, blocks, supersedes, duplicate and contradicts row with its evidence, or `None.`;
 - the records: the analysis artifact's full URL and the statement that a person always approves a design, with no floor, assessment or decision;
-- the Commands section `mintswarm-server approvals commands design` prints, listing `approve`, `reject` and `help`, last.
+- the Commands section `mintswarm-server approvals commands design` prints, listing `approve`, `reject` and `help`, last, worded by the template `commands.md` under `.mintswarm/pipelines/templates/messages/` of the session's checkout, or the default built into the binary without one.
 
 ## Records
 

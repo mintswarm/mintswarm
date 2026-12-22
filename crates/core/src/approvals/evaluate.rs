@@ -71,6 +71,7 @@ use mintswarm_domain::vcs::BranchName;
 use mintswarm_rules::approver::IssueOwner;
 use mintswarm_rules::command::PackageKind;
 use mintswarm_rules::render::decision::Ruling;
+use mintswarm_rules::render::message::Reason;
 use serde_json::{Value, json};
 
 use super::approver::{self, ApproverError, issue_owner};
@@ -84,12 +85,11 @@ use crate::state_sync::Settings;
 use crate::state_sync::evaluate::CLOSED;
 use crate::tracker::{ReadFailure, is_eligible};
 
-/// The set-back reason when no one judged who set `plan approved`.
-const UNREAD_SENDER: &str = "`plan approved` was set by hand, and who set it cannot be read";
+/// The name of the set-back reason when no one judged who set `plan approved`.
+const UNREAD_SENDER: &str = "UnreadSender";
 
-/// The set-back reason when a command posted before the label decides instead.
-const COMMAND_FIRST: &str =
-    "`plan approved` was set by hand after an `approve` or `reject` that decides first";
+/// The name of the set-back reason when a command posted before the label decides instead.
+const COMMAND_FIRST: &str = "CommandFirst";
 
 /// Evaluates `issue`'s approvals for `cause`, with the sender of a `plan approved` label when
 /// its delivery carried one, carries out its verdicts, and gives its JSON line:
@@ -476,7 +476,7 @@ where
             target.clone_into(&mut state);
         } else {
             let reason = match label {
-                None => Some(UNREAD_SENDER.to_owned()),
+                None => Some(Reason::new(UNREAD_SENDER)),
                 Some(sender) => {
                     let mut people = judge::deciders(comments, &self_logins);
                     if !sender.is_bot
@@ -500,8 +500,8 @@ where
                     let first =
                         judge::decision_before(comments, &self_logins, &approver, &sender.at);
                     match judge::judge_label(&facts, sender).map_err(|error| error.to_string())? {
-                        _ if first => Some(COMMAND_FIRST.to_owned()),
-                        Err(refusal) => Some(refusal.reason()),
+                        _ if first => Some(Reason::new(COMMAND_FIRST)),
+                        Err(refusal) => Some(refusal.named()),
                         Ok(binding) => match write::check_and_store(
                             tracker,
                             blobs,
@@ -511,7 +511,7 @@ where
                         )
                         .await
                         {
-                            Checked::Refused(reason) => Some(reason),
+                            Checked::Refused(reason) => Some(reason.named()),
                             Checked::Failed(failed) => return Err(failed),
                             Checked::Stored => {
                                 let package = comments
