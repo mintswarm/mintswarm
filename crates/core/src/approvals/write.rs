@@ -316,34 +316,11 @@ impl StoreRefusal {
     }
 }
 
-/// The reason as the evaluation report and the logs give it.
+/// The reason as the evaluation report and the logs give it: the sentence the default
+/// `reason.md` writes for [`StoreRefusal::named`].
 impl fmt::Display for StoreRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ArtefactMissing { kind, number } => write!(
-                f,
-                "the binding list's `{kind}` entry names artefact {number}, which the issue does \
-                 not have"
-            ),
-            Self::DigestMismatch {
-                kind,
-                number,
-                actual,
-                listed,
-            } => write!(
-                f,
-                "the `{kind}` artefact {number} has sha256 {actual}, not the {listed} its binding \
-                 entry lists"
-            ),
-            Self::StoreRefused {
-                kind,
-                number,
-                refusal,
-            } => write!(
-                f,
-                "the blob store refused the `{kind}` artefact {number}: {refusal}"
-            ),
-        }
+        f.write_str(&super::judge::said(&self.named()))
     }
 }
 

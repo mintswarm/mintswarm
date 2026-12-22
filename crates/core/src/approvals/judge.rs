@@ -61,7 +61,6 @@ use mintswarm_rules::template::RenderFault;
 
 use super::trigger::Sender;
 use super::write::StoreRefusal;
-use crate::tracker::UNTRUSTED_ISSUE;
 
 /// Who approves the issue, as the caller read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,44 +229,10 @@ impl Refusal {
         }
     }
 
-    /// The reason as the evaluation report and the logs give it. The answer's sentence is the
-    /// one `reason.md` writes for [`Refusal::named`].
+    /// The reason as the evaluation report and the logs give it: the sentence the default
+    /// `reason.md` writes for [`Refusal::named`].
     pub fn reason(&self) -> String {
-        match self {
-            Self::Bot => "the sender is a bot".to_owned(),
-            Self::Untrusted => UNTRUSTED_ISSUE.to_owned(),
-            Self::NotTrustedWith(action) => format!(
-                "`tracker.actions.{}` does not trust the issue's owner",
-                action.as_str()
-            ),
-            Self::NoOwner => "the issue has no owner who filed it or an ancestor".to_owned(),
-            Self::NotOwner => "the sender is not the issue's owner".to_owned(),
-            Self::NoWriteAccess(_) => "the sender has no write access to the repository".to_owned(),
-            Self::NotAwaiting(state) => {
-                format!("the issue is not awaiting approval (msw-state {state})")
-            }
-            Self::NoPackage => "the issue has no current approval package".to_owned(),
-            Self::Predates => "it predates the current approval package".to_owned(),
-            Self::Edited => "it was edited after it was posted".to_owned(),
-            Self::AlreadyDecided => "the current approval package is already decided".to_owned(),
-            Self::TargetNotActedOn(stage) => {
-                let word = TARGETS
-                    .into_iter()
-                    .find(|(_, target)| target == stage)
-                    .map_or_else(|| stage.name(), |(word, _)| word);
-                format!(
-                    "it names the target `{word}`, which the plane does not act on yet; \
-                     nothing changed"
-                )
-            }
-            Self::NoBindingList => "the approval package has no binding list of the artefacts \
-                 it binds; a new package must list them"
-                .to_owned(),
-            Self::BadBindingList(error) => {
-                format!("the approval package's binding list does not read: {error}")
-            }
-            Self::Bytes(reason) => reason.to_string(),
-        }
+        said(&self.named())
     }
 
     /// The reason by its name, with the values its sentence names, as `reason.md` takes it.
@@ -287,11 +252,7 @@ impl Refusal {
             Self::Edited => Reason::new("Edited"),
             Self::AlreadyDecided => Reason::new("AlreadyDecided"),
             Self::TargetNotActedOn(stage) => {
-                let word = TARGETS
-                    .into_iter()
-                    .find(|(_, target)| target == stage)
-                    .map_or_else(|| stage.name(), |(word, _)| word);
-                Reason::new("TargetNotActedOn").with("target", word)
+                Reason::new("TargetNotActedOn").with("target", target_word(*stage))
             }
             Self::NoBindingList => Reason::new("NoBindingList"),
             Self::BadBindingList(error) => {
@@ -314,6 +275,21 @@ impl Refusal {
             _ => decision::refusal(messages, command, &self.named()),
         }
     }
+}
+
+/// The word a `reject` names `stage` by, or the stage's name when no word names it.
+fn target_word(stage: Stage) -> &'static str {
+    TARGETS
+        .into_iter()
+        .find(|(_, target)| *target == stage)
+        .map_or_else(|| stage.name(), |(word, _)| word)
+}
+
+/// The sentence the default `reason.md` writes for `reason`, or the reason's name when the
+/// default does not render.
+pub(crate) fn said(reason: &Reason) -> String {
+    decision::reason_sentence(&Messages::builtin(), reason)
+        .map_or_else(|_| reason.name().to_owned(), |rendered| rendered.text)
 }
 
 /// The name of [`Refusal::NoOwner`] in the stable line of its answer.

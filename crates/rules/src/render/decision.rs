@@ -689,6 +689,18 @@ fn refusal_with(
     })
 }
 
+/// The sentence `reason.md` writes for `reason`, decoded and trimmed, as the evaluation report
+/// and the logs give it.
+///
+/// # Errors
+///
+/// When the default template does not render.
+pub fn reason_sentence(messages: &Messages, reason: &Reason) -> Result<Rendered, RenderFault> {
+    messages.render("reason", |set| {
+        sentence(set, "reason", reason.data()).map(|said| said.trim().to_owned())
+    })
+}
+
 /// The answer to a command that is not carried out for `reason`, rendered by `refusal.md`.
 pub fn refusal(messages: &Messages, answer: u64, reason: &Reason) -> Result<Rendered, RenderFault> {
     refusal_with(messages, Marker::Answer(answer).lines(), reason)

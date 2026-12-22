@@ -1305,3 +1305,59 @@ fn on_an_unowned_issue_a_writers_command_comes_before_a_label() {
         &at(9)
     ));
 }
+
+// The report's reason is the sentence the default `reason.md` writes, so the sentence has one copy.
+
+#[test]
+fn a_refusals_report_reason_is_the_default_reason_template_sentence() {
+    use mintswarm_core::approvals::write::StoreRefusal;
+    use mintswarm_core::tracker::UNTRUSTED_ISSUE;
+
+    let refusals = [
+        Refusal::Bot,
+        Refusal::Untrusted,
+        Refusal::NotTrustedWith(Action::ApprovePlan),
+        Refusal::NoOwner,
+        Refusal::NotOwner,
+        Refusal::NoWriteAccess(RepoRole::Read),
+        Refusal::NotAwaiting("planning".to_owned()),
+        Refusal::NoPackage,
+        Refusal::Predates,
+        Refusal::Edited,
+        Refusal::AlreadyDecided,
+        Refusal::TargetNotActedOn(Stage::Analyse),
+        Refusal::NoBindingList,
+        Refusal::Bytes(StoreRefusal::ArtefactMissing {
+            kind: "plan".to_owned(),
+            number: 7,
+        }),
+        Refusal::Bytes(StoreRefusal::DigestMismatch {
+            kind: "plan".to_owned(),
+            number: 7,
+            actual: SHA.to_owned(),
+            listed: SHA_B.to_owned(),
+        }),
+        Refusal::Bytes(StoreRefusal::StoreRefused {
+            kind: "plan".to_owned(),
+            number: 7,
+            refusal: "too large".to_owned(),
+        }),
+    ];
+    for refusal in refusals {
+        let sentence = decision::reason_sentence(&Messages::builtin(), &refusal.named())
+            .unwrap()
+            .text;
+        assert_eq!(refusal.reason(), sentence, "{:?}", refusal.named());
+        assert_eq!(refusal.to_string(), sentence);
+        assert_ne!(sentence, refusal.named().name(), "{sentence}");
+        if let Refusal::Bytes(store) = &refusal {
+            assert_eq!(store.to_string(), sentence);
+        }
+    }
+    assert_eq!(Refusal::Untrusted.reason(), UNTRUSTED_ISSUE);
+    assert!(
+        Refusal::TargetNotActedOn(Stage::Analyse)
+            .reason()
+            .contains("`analysis`")
+    );
+}
