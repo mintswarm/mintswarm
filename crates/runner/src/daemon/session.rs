@@ -29,8 +29,10 @@
 //! bounded by [`SessionConfig::call_timeout`], and so are the link's `Authenticate`, `Connect`
 //! and `HelloAck`; a call that runs out is retried after the backoff. While no stream is open,
 //! every credential request and every head report fails at once as disconnected.
-//! [`Session::link`] hands out the link for the other calls: `hello`, `claim`, `heartbeat` and
-//! `directive_notify`.
+//! [`Session::link`] hands out the link for the other calls, the `PlaneLink` calls among them:
+//! `hello`, `claim`, `heartbeat`, `report`, `put_record`, `acked` and `directive_notify`. With
+//! [`SessionConfig::store`], the link sends the store's link outbox on every accepted stream and
+//! receipts each directive `heartbeat` hands over; see the [`link`] module.
 //!
 //! While authentication is relaxed the plane ignores `Register` and `Authenticate` and returns
 //! defaults, and nothing here changes when they become real. The log names only states, the
@@ -115,8 +117,9 @@ pub struct SessionConfig {
     /// How long after the last `HeartbeatAck` a push credential request fenced by an attempt is
     /// still sent; [`DEFAULT_PUSH_GUARD`] by default.
     pub push_guard: Duration,
-    /// The runner store, whose outbox position every `Hello` carries; none by default, when
-    /// `Hello` carries a per-process epoch and an empty outbox.
+    /// The runner store, whose outbox position every `Hello` carries and whose link outbox the
+    /// link sends; none by default, when `Hello` carries a per-process epoch and an empty outbox,
+    /// and the link has no outbox.
     pub store: Option<Arc<Mutex<Store>>>,
 }
 

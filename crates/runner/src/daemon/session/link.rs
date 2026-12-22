@@ -47,6 +47,35 @@
 //! queued and fires the notify handle, unless its `directive_id` was already handed over or is
 //! already queued. A `GoAway` and the stream's end fail every waiting request as disconnected.
 //!
+//! # The outbox
+//!
+//! [`Link::report`] appends an event to the runner store's link outbox under the next seq, and
+//! [`Link::put_record`] stores a record's bytes in the blob store under their sha256 and appends
+//! its `RecordPut`, in one blocking call; each append is spawned when the call is made, so
+//! dropping the returned future does not stop it. [`Link::acked`] reads the highest seq the
+//! store has acknowledged. Every store call runs in `spawn_blocking`, holding the store's mutex
+//! only inside, so no guard lives across an `.await`. A link without a store has no outbox: these
+//! calls fail with [`OutboxError::NoStore`].
+//!
+//! Each generation the plane accepts gets a sender, on a link with a store, which stops when the
+//! generation's stream is dropped. It acknowledges the store forward to the `HelloAccepted`'s
+//! `acked_seq`, sends every row from the first unacknowledged seq as stored bytes with its
+//! original seq, keeps at most `max_in_flight_events` events and `max_in_flight_bytes` bytes
+//! unacknowledged, acknowledges the store on `Ack` and sends again from a `Resend`'s seq. The
+//! request stream takes an event batch only when no other message waits, and holds at most one
+//! batch ahead of the wire, so a heartbeat never waits behind the event window.
+//!
+//! # Receipts
+//!
+//! [`Link::heartbeat`] writes a `DirectiveReceipt{DELIVERED}` for each directive it hands over, in
+//! order, before its future returns them. A future dropped before it returns gives them back:
+//! they go to the head of the queue, out of the handed set, and the notify fires; the next
+//! heartbeat hands them over again with a second receipt, which the plane settles idempotently. A
+//! directive has a receipt and no caller holding it only when the caller drops it after the
+//! future returned it. A failed receipt write queues the directives again without firing the
+//! notify. Before `Connect`, every directive whose receipt is still unacknowledged in the outbox
+//! counts as handed over, so a `HelloAccepted` listing it does not queue it again.
+//!
 //! # The push guard
 //!
 //! A push credential request fenced by an attempt is refused locally, as
@@ -197,8 +226,9 @@ pub(super) struct LinkSettings {
     pub(super) call_timeout: Duration,
     /// How long after the last `HeartbeatAck` a fenced push credential request is still sent.
     pub(super) push_guard: Duration,
-    /// The runner store, whose outbox position `Hello` carries; without one, `Hello` carries
-    /// a per-process epoch and an empty outbox.
+    /// The runner store, whose outbox position `Hello` carries and whose link outbox the link
+    /// sends; without one, `Hello` carries a per-process epoch and an empty outbox, and the link
+    /// has no outbox.
     pub(super) store: Option<Arc<Mutex<Store>>>,
 }
 
