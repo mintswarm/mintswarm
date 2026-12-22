@@ -34,7 +34,7 @@ use crate::pipeline::call::ChainEntry;
 use crate::pipeline::load::{
     CallPlace, CompiledProgram, PlaceChain, PlaceError, PlaceStep, PlacedCall, RouteSource, Sha256,
 };
-use crate::pipeline::{CallPath, Name, Outcome, ParamArg, ParamValue, StatusKey};
+use crate::pipeline::{CallPath, Duration, Name, Outcome, ParamArg, ParamValue, StatusKey};
 use crate::records::Mode;
 
 /// The built-in whose call may have an assessment.
@@ -776,6 +776,7 @@ impl<'a> Invocations<'a> {
                         last = Some(self.insert(plan, work, attempts, last));
                     }
                     let (executor, worktree) = executor_of(&placed)?;
+                    let (timeouts, timeout) = timeouts_of(&placed);
                     let work = PlannedWork::Call {
                         frame: frame.clone(),
                         place: place.clone(),
@@ -783,8 +784,8 @@ impl<'a> Invocations<'a> {
                         executor,
                         worktree,
                         assessment: false,
-                        timeouts: Vec::new(),
-                        timeout: None,
+                        timeouts,
+                        timeout,
                     };
                     last = Some(self.insert(plan, work, attempts, last));
                     match self.next(plan, frame, &place)? {
@@ -1053,6 +1054,27 @@ fn executor_of(placed: &PlacedCall<'_>) -> Result<(Executor, bool), InvocationEr
         None => builtins::signature(placed.site.call.as_str())
             .map(|signature| (signature.executor, signature.worktree))
             .ok_or_else(|| InvocationError::UnknownBuiltin(placed.site.call.clone())),
+    }
+}
+
+/// What the own job of `placed` carries of its call site's timeouts: for a human call the
+/// durations of its timeout steps, in order, and for an agent or a command call its attempt
+/// timeout. A built-in carries neither.
+fn timeouts_of(placed: &PlacedCall<'_>) -> (Vec<Duration>, Option<Duration>) {
+    match placed
+        .occurrence
+        .action
+        .as_ref()
+        .map(|action| &action.impl_)
+    {
+        Some(ActionImpl::Human { .. }) => {
+            let steps = placed.site.timeouts.iter().map(|step| step.after).collect();
+            (steps, None)
+        }
+        Some(ActionImpl::Agent { .. } | ActionImpl::Command { .. }) => {
+            (Vec::new(), placed.site.timeout)
+        }
+        Some(ActionImpl::Sequence { .. }) | None => (Vec::new(), None),
     }
 }
 
