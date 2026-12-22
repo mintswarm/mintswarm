@@ -24,6 +24,8 @@ mintswarm-glossary = { path = "../glossary" }
 # `tool fact append` encodes journal lines with `proto::otlp`.
 mintswarm-proto = { path = "../proto" }
 mintswarm-rules = { path = "../rules" }
+# `src/exec/store/link_outbox.rs` encodes each link event's `RunnerEvent` with `prost::Message`.
+prost = { workspace = true }
 # The version regexes of the capability probes in `src/probe`.
 regex = { workspace = true }
 reqwest = { workspace = true }
