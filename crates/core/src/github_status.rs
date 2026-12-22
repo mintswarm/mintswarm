@@ -16,11 +16,27 @@
 //! `unreachable_since` set. The flag never moves `status` or `since` and never opens or closes
 //! an outage; the next good reading clears it. A flagged component's status is only the last
 //! known one, and `ListWarnings` keeps its open outage listed with `unreachable_since` set.
+//!
+//! A write is a [`LimitedTx`] with the job queue's default lock wait, so a long wait for another
+//! poll's rows ends with the server's lock error, and every answer waits no longer than the
+//! statement limit. An error that leaves the session healthy rolls back; a missing answer closes
+//! the connection. A commit with no answer may have recorded the reading
+//! ([`PgGithubStatusError::may_have_committed`]). Recording the reading again is safe: it sees the
+//! stored status under the lock, so it leaves one open outage, not two. The reads wait the
+//! statement limit too.
 
 use std::time::SystemTime;
 
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_github::status_page::{ComponentReading, WatchedComponent};
+
+use crate::limited::{
+    Ending, LimitedClient, LimitedTx, SessionFailure, StatementError, Unanswered,
+};
+use crate::queue::LockBounds;
+
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
 
 /// The status a component reports when it works.
 pub const OPERATIONAL: &str = "operational";
@@ -80,9 +96,39 @@ pub enum PgGithubStatusError {
     /// No connection could be taken from the pool.
     #[error("no connection to the GitHub status database")]
     Pool(#[source] PoolError),
-    /// The database refused a statement, or the connection failed.
+    /// The database refused a statement, or the connection failed; a lock wait that ran out
+    /// (SQLSTATE `55P03`) too.
     #[error("the GitHub status database failed")]
     Query(#[source] tokio_postgres::Error),
+    /// The database did not answer in time, and the connection is closed. A commit with no
+    /// answer may have recorded the reading all the same.
+    #[error(transparent)]
+    Unanswered(Unanswered),
+}
+
+impl PgGithubStatusError {
+    /// Whether a write that failed this way may have recorded its reading all the same.
+    pub fn may_have_committed(&self) -> bool {
+        matches!(self, Self::Unanswered(error) if error.may_have_committed())
+    }
+}
+
+impl From<StatementError> for PgGithubStatusError {
+    fn from(error: StatementError) -> Self {
+        match error {
+            StatementError::Postgres(error) => Self::Query(error),
+            StatementError::Unanswered(error) => Self::Unanswered(error),
+        }
+    }
+}
+
+impl SessionFailure for PgGithubStatusError {
+    fn keeps_session(&self) -> bool {
+        match self {
+            Self::Query(error) => error.code().is_some(),
+            Self::Pool(_) | Self::Unanswered(_) => false,
+        }
+    }
 }
 
 /// One stored component row.
@@ -119,6 +165,7 @@ pub struct Outage {
 #[derive(Clone, Debug)]
 pub struct PgGithubStatus {
     pool: Pool,
+    bounds: LockBounds,
 }
 
 /// The watched components' names, sorted bytewise: the one order every write takes the rows in.
@@ -134,40 +181,50 @@ fn is_outage(status: Option<&str>) -> bool {
 }
 
 impl PgGithubStatus {
-    /// The store over `pool`'s database.
+    /// The store over `pool`'s database, with the job queue's default lock wait and limits.
     pub fn new(pool: Pool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            bounds: LockBounds::default(),
+        }
+    }
+
+    /// The store waiting as `bounds` say.
+    #[cfg(all(test, feature = "pg-tests"))]
+    #[must_use]
+    pub(crate) fn with_bounds(self, bounds: LockBounds) -> Self {
+        Self { bounds, ..self }
     }
 
     /// Records one good read of the status page, one reading per watched component, in one
     /// transaction stamped by one clock reading taken after the rows are locked. A watched
     /// component without a reading in `readings` is flagged unreachable.
     pub async fn record(&self, readings: &[ComponentReading]) -> Result<(), PgGithubStatusError> {
+        let object = self.pool.get().await.map_err(PgGithubStatusError::Pool)?;
+        let tx = LimitedTx::begin(object, &self.bounds.tx_limits(false)).await?;
+        let outcome = Self::write(&tx, readings).await;
+        tx.end(outcome).await
+    }
+
+    /// The statements of [`PgGithubStatus::record`] in `tx`.
+    async fn write(
+        tx: &LimitedTx,
+        readings: &[ComponentReading],
+    ) -> Result<Ending<()>, PgGithubStatusError> {
         let names = watched_names();
-        let mut client = self.pool.get().await.map_err(PgGithubStatusError::Pool)?;
-        let tx = client
-            .transaction()
-            .await
-            .map_err(PgGithubStatusError::Query)?;
         let seeded: Vec<String> = tx
             .query(SEED, &[&names])
-            .await
-            .map_err(PgGithubStatusError::Query)?
+            .await?
             .iter()
             .map(|row| row.get(0))
             .collect();
         let stored: Vec<(String, Option<String>)> = tx
             .query(LOCK, &[&names])
-            .await
-            .map_err(PgGithubStatusError::Query)?
+            .await?
             .iter()
             .map(|row| (row.get(0), row.get(1)))
             .collect();
-        let now: SystemTime = tx
-            .query_one(CLOCK, &[])
-            .await
-            .map_err(PgGithubStatusError::Query)?
-            .get(0);
+        let now: SystemTime = tx.query_one(CLOCK, &[]).await?.get(0);
         for (name, before) in &stored {
             let reading = readings
                 .iter()
@@ -175,30 +232,23 @@ impl PgGithubStatus {
                 .and_then(|reading| reading.status.as_deref());
             let Some(status) = reading else {
                 let fresh = seeded.contains(name);
-                tx.execute(READ_MISSING, &[name, &now, &fresh])
-                    .await
-                    .map_err(PgGithubStatusError::Query)?;
+                tx.execute(READ_MISSING, &[name, &now, &fresh]).await?;
                 continue;
             };
             let changed = before.as_deref() != Some(status);
             tx.execute(READ_OK, &[name, &now, &status, &changed])
-                .await
-                .map_err(PgGithubStatusError::Query)?;
+                .await?;
             match (is_outage(before.as_deref()), is_outage(Some(status))) {
                 (false, true) => {
-                    tx.execute(OPEN, &[name, &now])
-                        .await
-                        .map_err(PgGithubStatusError::Query)?;
+                    tx.execute(OPEN, &[name, &now]).await?;
                 }
                 (true, false) => {
-                    tx.execute(CLOSE, &[name, &now])
-                        .await
-                        .map_err(PgGithubStatusError::Query)?;
+                    tx.execute(CLOSE, &[name, &now]).await?;
                 }
                 _ => {}
             }
         }
-        tx.commit().await.map_err(PgGithubStatusError::Query)
+        Ok(Ending::Commit(()))
     }
 
     /// Flags every watched component as unreachable: the status page could not be read, or its
@@ -211,11 +261,7 @@ impl PgGithubStatus {
 
     /// Every stored component row, in bytewise order of the name.
     pub async fn components(&self) -> Result<Vec<ComponentState>, PgGithubStatusError> {
-        let client = self.pool.get().await.map_err(PgGithubStatusError::Pool)?;
-        let rows = client
-            .query(COMPONENTS, &[])
-            .await
-            .map_err(PgGithubStatusError::Query)?;
+        let rows = self.read(COMPONENTS).await?;
         Ok(rows
             .iter()
             .map(|row| ComponentState {
@@ -229,13 +275,17 @@ impl PgGithubStatus {
             .collect())
     }
 
+    /// The rows of `text`, a read with no parameters, under the statement limit.
+    async fn read(&self, text: &str) -> Result<Vec<tokio_postgres::Row>, PgGithubStatusError> {
+        let object = self.pool.get().await.map_err(PgGithubStatusError::Pool)?;
+        let client = LimitedClient::new(object, self.bounds.statement_limit());
+        let statement = client.prepare_cached(text).await?;
+        Ok(client.query(&statement, &[]).await?)
+    }
+
     /// Every stored outage, oldest first.
     pub async fn outages(&self) -> Result<Vec<Outage>, PgGithubStatusError> {
-        let client = self.pool.get().await.map_err(PgGithubStatusError::Pool)?;
-        let rows = client
-            .query(OUTAGES, &[])
-            .await
-            .map_err(PgGithubStatusError::Query)?;
+        let rows = self.read(OUTAGES).await?;
         Ok(rows
             .iter()
             .map(|row| Outage {
