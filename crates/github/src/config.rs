@@ -200,13 +200,7 @@ mod tests {
 
     #[test]
     fn reads_every_store_name() {
-        for store in [
-            KeyStore::Keychain,
-            KeyStore::SecretService,
-            KeyStore::Pass,
-            KeyStore::SystemdCreds,
-            KeyStore::File,
-        ] {
+        for &store in KeyStore::ALL {
             let text = FULL.replace("secret-service", store.name());
             assert_eq!(parse(&text).ok().unwrap().key_store, Some(store));
         }

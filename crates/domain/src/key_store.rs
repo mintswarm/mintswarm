@@ -54,6 +54,30 @@ pub fn valid_key_name(value: &str) -> bool {
 mod tests {
     use super::KeyStore;
 
+    /// Each store's place in [`KeyStore::ALL`]. The match is exhaustive, so a new variant does
+    /// not compile until it is given a place here, and the test below then fails until `ALL`
+    /// holds it there.
+    fn place(store: KeyStore) -> usize {
+        match store {
+            KeyStore::Keychain => 0,
+            KeyStore::SecretService => 1,
+            KeyStore::Pass => 2,
+            KeyStore::SystemdCreds => 3,
+            KeyStore::File => 4,
+        }
+    }
+
+    /// The number of arms of [`place`].
+    const VARIANTS: usize = 5;
+
+    #[test]
+    fn all_holds_every_variant_in_its_place() {
+        assert_eq!(KeyStore::ALL.len(), VARIANTS);
+        for (index, store) in KeyStore::ALL.iter().enumerate() {
+            assert_eq!(place(*store), index, "{store:?}");
+        }
+    }
+
     #[test]
     fn all_holds_every_store_once() {
         let names: Vec<&str> = KeyStore::ALL.iter().map(|store| store.name()).collect();
