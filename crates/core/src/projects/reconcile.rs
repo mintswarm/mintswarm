@@ -103,7 +103,7 @@ pub enum ReconcileError {
     Postgres(#[source] tokio_postgres::Error),
     /// The database did not answer in time, and the connection is closed. A commit with no
     /// answer may have written the projects all the same.
-    #[error("the projects of mintswarm.yaml could not be reconciled: {0}")]
+    #[error("the projects of mintswarm.yaml could not be reconciled: the database did not answer")]
     Unanswered(#[source] Unanswered),
 }
 
