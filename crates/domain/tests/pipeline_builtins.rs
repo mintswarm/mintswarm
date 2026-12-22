@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 
 use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::pipeline::builtins::{
-    BUILTIN_SIGNATURES, BuiltinSignature, InputSig, InputType, Inputs, KindRef, Lifetime, Owner,
-    PROVIDER_TABLE, ParamSig, ParamType, ProviderKind, provided_kinds, provider, signature,
+    BUILTIN_SIGNATURES, BuiltinSignature, Executor, InputSig, InputType, Inputs, KindRef, Lifetime,
+    Owner, PROVIDER_TABLE, ParamSig, ParamType, ProviderKind, provided_kinds, provider, signature,
 };
 use mintswarm_domain::pipeline::reserved::{
     self, BUILTIN_ACTIONS, PROVIDERS, Reserved, reserved_words,
@@ -129,6 +129,21 @@ fn every_entry_is_complete() {
             ("merge", LifecycleState::AwaitingMerge),
         ]
     );
+}
+
+#[test]
+fn builtin_executors_and_worktree_needs() {
+    let on_runner_worktree = ["commit", "merge_work_branch", "push"];
+    for entry in &BUILTIN_SIGNATURES {
+        let expected = match entry.name {
+            name if on_runner_worktree.contains(&name) => (Executor::Runner, true),
+            "index_corpus" => (Executor::Runner, false),
+            "await_children" => (Executor::External, false),
+            _ => (Executor::Plane, false),
+        };
+        assert_eq!((entry.executor, entry.worktree), expected, "{}", entry.name);
+        assert_ne!(entry.executor, Executor::Interactive, "{}", entry.name);
+    }
 }
 
 fn render_type(ty: &InputType) -> String {

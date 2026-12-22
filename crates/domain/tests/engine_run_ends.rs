@@ -10,12 +10,13 @@
 use std::collections::BTreeMap;
 
 use mintswarm_domain::engine::{
-    Cause, Closing, DeletionReason, EdgeEnd, EdgeReason, EndingError, Endings, EnteredBy, Frame,
-    FrameRef, FrameState, FrameStatus, InteractionKind, JobRef, LiveJob, LiveWork, NewEdge, NewJob,
-    Owner, PayloadChange, Plan, PlannedWork, RecordedResult, ReportedFact, Resource, ResultEnd,
-    Revision, RevisionKey, RunEnding, RunState, Validity,
+    Bound, Cause, Closing, DeletionReason, EdgeEnd, EdgeReason, EndingError, Endings, EnteredBy,
+    Frame, FrameRef, FrameState, FrameStatus, InteractionKind, JobRef, LiveJob, LiveWork, NewEdge,
+    NewJob, Owner, PayloadChange, Plan, PlannedWork, RecordedResult, ReportedFact, Resource,
+    ResultEnd, Revision, RevisionKey, RunEnding, RunState, Validity,
 };
 use mintswarm_domain::ids::{FrameId, JobId, ResourceId, RunId};
+use mintswarm_domain::pipeline::builtins::Executor;
 use mintswarm_domain::pipeline::load::{
     CallPlace, CompiledProgram, DocumentSet, LoadContext, LoadInput, PlaceChain, PlaceStep,
     ProgramFrameKey, Sha256, compile,
@@ -337,6 +338,7 @@ impl<'p> Run<'p> {
             frame: frame(of),
             place: place.clone(),
             late: false,
+            assessment: false,
         };
         self.live(id, false, work, blocks)
     }
@@ -717,6 +719,7 @@ fn a_hand_over_deletes_only_unleased_call_jobs() {
         frame: frame("f"),
         place: at("l"),
         late: false,
+        assessment: false,
     };
     run.enter("f", "root", &at("body"))
         .call("agent", "f", &at("a"), &[])
@@ -1055,6 +1058,7 @@ fn close_closes_a_stored_closing_run_with_nothing_left() {
         frame: frame("i"),
         place: at("w"),
         late: true,
+        assessment: false,
     };
     let mut waiting = run_of_nested(&program);
     waiting.state.closing = run.state.closing.clone();
@@ -1080,6 +1084,10 @@ fn close_waits_for_a_call_job_the_plan_inserts() {
     planned.plan.jobs.push(new_job(PlannedWork::Call {
         frame: FrameRef::Stored(frame("i")),
         place: nth(&at("undoable"), REWIND, 0),
+        bindings: Bound::default(),
+        executor: Executor::Runner,
+        worktree: true,
+        assessment: false,
     }));
     let before = planned.plan.clone();
 
