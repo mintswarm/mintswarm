@@ -289,6 +289,25 @@ impl Budget {
     }
 }
 
+impl Budget {
+    /// The `expansion_too_large` error the driver gives in `phase` when the budget is spent and
+    /// the phase's checks returned no error: a check that stopped at a refused payment without
+    /// reporting it never lets the load pass on work it did not finish. `None` while every
+    /// payment fitted.
+    pub(super) fn unreported(&self, phase: u32) -> Option<LoadError> {
+        self.refused.then(|| {
+            LoadError::new(
+                LoadErrorCode::ExpansionTooLarge,
+                SourceFile::project(""),
+                format!(
+                    "the definitions take more than the {MAX_WORK} units one load may spend, \
+                     here in phase {phase}"
+                ),
+            )
+        })
+    }
+}
+
 /// The text a phase's errors have kept, counted against [`MAX_FINDINGS_TEXT`]. The first error is
 /// always kept.
 #[derive(Debug, Clone, Default)]
