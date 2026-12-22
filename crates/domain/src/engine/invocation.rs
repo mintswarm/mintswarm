@@ -150,6 +150,9 @@ pub enum InvocationError {
     UnknownBuiltin(Name),
     /// The `check_verdict` call at this path names no assessment by a literal.
     NoAssessment(CallPath),
+    /// The assessment job ended with an outcome but no `verdict` output to hand to its call's
+    /// waiting job.
+    NoVerdict(JobId),
 }
 
 impl fmt::Display for InvocationError {
@@ -172,6 +175,9 @@ impl fmt::Display for InvocationError {
             }
             InvocationError::NoAssessment(path) => {
                 write!(f, "the `check_verdict` call {path} names no assessment")
+            }
+            InvocationError::NoVerdict(job) => {
+                write!(f, "the assessment {job:?} ended with no `verdict` output")
             }
         }
     }
@@ -303,7 +309,7 @@ impl<'a> Invocations<'a> {
     ///   `after` batch, whose last job blocks each live job that the finished job blocked but the
     ///   item's `release`. With no `after` hook, the outcome is dispatched at once.
     /// - **An outcome of an assessment** records nothing, and hands the verdict's sha256 to the
-    ///   call's waiting job.
+    ///   call's waiting job. One without a `verdict` output is refused.
     /// - **A status** is recorded at the job's place. An assessment's waiting job is deleted
     ///   first, since the status is its call's. The call's routing then applies: its handler when
     ///   it catches the status, else, for a hook, [`Invocations::fail_batch`] of its holder.
@@ -359,8 +365,8 @@ impl<'a> Invocations<'a> {
     }
 
     /// The `answer` interaction `interaction`, the finished job, has been answered: it ends, what
-    /// it owns goes to its call's frame, and each unleased call job it blocks is re-opened with
-    /// its attempts kept. The same job, with its payload and bindings, is then ready again once
+    /// it owns goes to its call's frame, the frame of any call job it blocks, leased or not, and
+    /// each unleased call job it blocks is re-opened with its attempts kept. The same job, with its payload and bindings, is then ready again once
     /// nothing else blocks it. Nothing is recorded, and no attempt is charged.
     pub fn answered(&self, plan: &mut Plan, interaction: &JobId) -> Result<(), InvocationError> {
         atomically(plan, |plan| self.answered_in(plan, interaction))
@@ -429,13 +435,14 @@ impl<'a> Invocations<'a> {
             JobResult::Outcome { outputs, .. } if *assessment => {
                 plan.finished = Some(Fate::Ended);
                 let verdict = outputs.iter().find(|(name, _)| name.as_str() == VERDICT);
-                if let Some((_, sha256)) = verdict {
-                    for job in self.waiting(plan, live, &frame, place) {
-                        plan.payloads.push(PayloadUpdate {
-                            job,
-                            change: PayloadChange::Verdict(sha256.clone()),
-                        });
-                    }
+                let Some((_, sha256)) = verdict else {
+                    return Err(InvocationError::NoVerdict(end.job.clone()));
+                };
+                for job in self.waiting(plan, live, &frame, place) {
+                    plan.payloads.push(PayloadUpdate {
+                        job,
+                        change: PayloadChange::Verdict(sha256.clone()),
+                    });
                 }
                 Ok(Advanced::Goes)
             }
@@ -954,12 +961,15 @@ impl<'a> Invocations<'a> {
         ) {
             return Err(unknown());
         }
+        if self.finished != Some(interaction) {
+            return Err(InvocationError::NotFinished(interaction.clone()));
+        }
         plan.finished = Some(Fate::Ended);
         let mut owner = None;
         for blocked in &live.blocks {
             let call = self.state.jobs.iter().find(|job| job.id == *blocked);
             let Some(LiveJob {
-                leased: false,
+                leased,
                 work: LiveWork::Call { frame, .. },
                 ..
             }) = call
@@ -967,6 +977,9 @@ impl<'a> Invocations<'a> {
                 continue;
             };
             owner.get_or_insert(frame);
+            if *leased {
+                continue;
+            }
             plan.reopened.push(Reopening {
                 job: blocked.clone(),
                 attempts: Attempts::Keep,

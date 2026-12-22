@@ -257,7 +257,7 @@ It resumes at the stop once the jobs before it have ended. When nothing could be
 
 **The assessment** ([point 15](#how-a-plan-meets-the-queue)). In the mode `judged` or `shadow`, a `check_verdict` call's own work is two jobs at its place: the assessment's, with the executor and worktree need of the action its `assessment` param names and the call's bindings, whose inputs are the assessment's, and, blocked by it, the call's plane job. Both start with the call's charged attempts. In any other mode, and without one, the own work is the plane job alone.
 
-- **The assessment ends with an outcome.** Nothing is recorded, and the waiting plane job gets the verdict's sha256 in its payload. The plane job's own end records the call's one result and its one `verdict` revision.
+- **The assessment ends with an outcome.** Nothing is recorded, and the waiting plane job gets the verdict's sha256 in its payload. An outcome without a `verdict` output is refused. The plane job's own end records the call's one result and its one `verdict` revision.
 - **It ends with a status.** The status is the call's: the waiting plane job is deleted as `withdrawn`, the status is recorded once at the call's place with the call's bindings as its `read`, and the call's routing applies.
 - **It is not expanded yet.** An assessment that is a sequence, has hooks or load-time params, or that the program does not define, fails the call with the cause `unexpanded_assessment` before any of its hooks, until [#1249](https://github.com/mintswarm/mintswarm/issues/1249) has the loader expand it.
 

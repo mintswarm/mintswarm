@@ -996,6 +996,15 @@ fn the_assessment_hands_its_verdict_to_the_waiting_job() {
     );
 }
 
+#[test]
+fn an_assessment_without_a_verdict_is_refused() {
+    let program = verdict(Some("judged"), false);
+    let mut run = run_of_verdict(&program);
+    let refused = run.advance("ja", Bound::default(), done(Vec::new()));
+    assert_eq!(refused, Err(InvocationError::NoVerdict(job("ja"))));
+    assert_eq!(run.plan, Plan::default());
+}
+
 /// The call's bindings: its plan, `v1`.
 fn verdict_bindings(run: &Run<'_>) -> Bound {
     let view = RunView {
@@ -1245,4 +1254,40 @@ fn an_answer_reopens_the_same_job_with_its_attempts() {
     assert_eq!(advanced, Advanced::Kept);
     assert!(run.plan.jobs.is_empty());
     assert_eq!(run.plan.edges, [edge(EdgeEnd::Release, live("q2"))]);
+}
+
+#[test]
+fn an_answer_is_refused_unless_it_is_the_finished_job() {
+    let program = program(json!({}), json!([{ "call": "w" }]));
+    let mut run = Run::new(&program);
+    run.call("jw", &at("w"), &["rel"])
+        .interaction("q", &["jw", "rel"]);
+    let refused = run.rules(|rules, plan| rules.answered(plan, &job("q")));
+    assert_eq!(refused, Err(InvocationError::NotFinished(job("q"))));
+    run.finished = Some(job("jw"));
+    let refused = run.rules(|rules, plan| rules.answered(plan, &job("q")));
+    assert_eq!(refused, Err(InvocationError::NotFinished(job("q"))));
+    assert_eq!(run.plan, Plan::default());
+}
+
+#[test]
+fn an_answer_before_the_suspension_gives_what_it_owns_to_the_frame() {
+    let program = program(json!({}), json!([{ "call": "w" }]));
+    let mut run = Run::new(&program);
+    run.call("jw", &at("w"), &["rel"])
+        .interaction("q", &["jw", "rel"]);
+    run.state.jobs[1].leased = true;
+    run.state.resources.push(Resource {
+        id: ResourceId("assignment".to_owned()),
+        effect: "assign".to_owned(),
+        resource: json!(["someone"]),
+        owner: Owner::Interaction(job("q")),
+    });
+    run.finished = Some(job("q"));
+    run.rules(|rules, plan| rules.answered(plan, &job("q")))
+        .unwrap();
+    assert_eq!(run.plan.finished, Some(Fate::Ended));
+    // The leased job is not re-opened: its attempt goes on.
+    assert!(run.plan.reopened.is_empty());
+    assert_eq!(run.owner("assignment"), Owner::Frame(frame("root")));
 }
