@@ -35,7 +35,10 @@
 //!
 //! The canonical bytes of the worked example, of the four-call construction and of programs with
 //! an empty parameter value or long floats in their settings read back as equal programs, and
-//! those of a program nested too deeply give a typed error. Where one path expands two call lists,
+//! those of a program whose settings nest too deeply give a typed error; the worked example
+//! compiles to the length and sha256 pinned in its test. Calls nested in a file are refused
+//! by the guard they reach first: the expansion's depth, the entry's nesting, or the YAML
+//! reader's own limit. Where one path expands two call lists,
 //! each frame and each occurrence's place in it is found by its key. For every call of a run that
 //! the loader's walk finds in the worked example, the four-call construction and the fixtures of
 //! two sequences, of chains, of a call of an action in a chain of its own call, and of two calls
@@ -1321,13 +1324,14 @@ fn compile_worked_example(definitions: &str) -> CompiledProgram {
 #[test]
 fn the_worked_example_compiles() {
     let program = compile_worked_example(DEFINITIONS);
-    let sha256 = program.sha256();
-    assert_eq!(sha256.len(), 64, "{sha256}");
-    assert!(
-        sha256
-            .chars()
-            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
-        "{sha256}"
+    // A deliberate change of the program's form updates these two values.
+    assert_eq!(
+        (program.canonical_bytes().len(), program.sha256()),
+        (
+            316_064,
+            "10fd71500eb74480f0d587997aa3e90374dfa875dd40dd391ed1928aa7c79d64".to_owned()
+        ),
+        "the worked example compiles to the same bytes"
     );
     assert_eq!(program.pipelines.len(), 7);
 }
@@ -2431,29 +2435,79 @@ fn a_float_of_17_digits_in_the_settings_reads_back() {
 
 #[test]
 fn a_program_nested_deeper_than_the_json_reader_allows_gives_a_typed_error() {
-    let nested = |depth: usize| {
-        let chain = (0..depth).fold(
-            serde_json::json!([]),
-            |below, _| serde_json::json!([{ "call": "escalate", "on_status": { "failed": below } }]),
-        );
-        let mut input = fixture_input("nested.yaml", FOUR_CALL);
-        input.project.documents[0].1 = serde_json::json!({
-            "version": 1,
-            "agents": { "w": {} },
-            "actions": { "a": { "impl": { "kind": "agent", "agent": "w" } } },
-            "pipelines": { "p": {
-                "trigger": { "issue": { "type": "Task" } },
-                "state": "implementing",
-                "calls": [{ "call": "a", "after": chain }],
-            } },
-        });
-        compile(input, &LoadContext::default()).unwrap_or_else(|errors| panic!("{errors:#?}"))
-    };
-    read_back(&nested(20));
+    // No chain nests this deep any more; a settings value still can.
+    let nested = (0..130).fold(serde_json::json!([]), |below, _| serde_json::json!([below]));
+    let mut resolved = ResolvedSettings::default();
+    resolved.agent = Some(nested);
+    let context = LoadContext::default().with_resolved_settings(resolved);
+    let program = compile(fixture_input("four-call.yaml", FOUR_CALL), &context)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
     assert!(matches!(
-        CompiledProgram::from_canonical_bytes(&nested(60).canonical_bytes()),
+        CompiledProgram::from_canonical_bytes(&program.canonical_bytes()),
         Err(ProgramReadError::Json(_))
     ));
+}
+
+/// Runs `test` on a thread with a stack of 2 MB.
+fn on_small_stack<T: Send + 'static>(test: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(test)
+        .expect("the thread starts")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// A definitions file whose pipeline `p` calls `a` with `hooks` built-in `commit` calls nested
+/// in one another's `after` hook below it, written as YAML.
+fn nested_hooks(hooks: usize) -> String {
+    let mut chain = String::from("{ call: commit }");
+    for _ in 1..hooks {
+        chain = format!("{{ call: commit, after: [{chain}] }}");
+    }
+    format!(
+        "version: 1\n\
+         agents: {{ w: {{}} }}\n\
+         actions: {{ a: {{ impl: {{ kind: agent, agent: w }} }} }}\n\
+         pipelines:\n  p:\n    trigger: {{ issue: {{ type: Task }} }}\n    \
+         state: implementing\n    calls: [{{ call: a, after: [{chain}] }}]\n"
+    )
+}
+
+#[test]
+fn nesting_in_a_file_is_refused_by_the_guard_it_reaches_first() {
+    let refused = |hooks: usize| -> LoadFailure {
+        let text = nested_hooks(hooks);
+        on_small_stack(move || {
+            load(fixture_input("nested.yaml", &text), &LoadContext::default())
+                .expect_err("the load fails")
+        })
+    };
+    let at = |failure: &LoadFailure, phase: Phase, path: String| {
+        assert_eq!(failure.phase, phase, "{failure}");
+        assert_eq!(failure.errors.len(), 1, "{failure}");
+        let error = &failure.errors[0];
+        assert_eq!(error.code, LoadErrorCode::NestedTooDeep, "{error}");
+        assert_eq!(error.file, SourceFile::project("pipelines/nested.yaml"));
+        assert_eq!(
+            error.entry,
+            Some(EntryRef::new(EntryCategory::Pipeline, "p"))
+        );
+        assert_eq!(error.call_path.to_string(), path, "{error}");
+    };
+    // 24 hooks below `a` are 25 calls deep: the expansion's limit.
+    let failure = refused(24);
+    let path = format!("p/a/{}", vec!["commit"; 24].join("/"));
+    at(&failure, Phase::EXPAND, path);
+    // 54 hooks nest the entry past 110 levels.
+    let failure = refused(54);
+    // The path ends at the mapping that holds the 111th level.
+    let path = format!("p/a/{}", vec!["commit"; 53].join("/"));
+    at(&failure, Phase::PARSE, path);
+    // 800 hooks, 1,600 levels, are past the YAML reader's own limit.
+    let text = nested_hooks(800);
+    let result = on_small_stack(move || parse_yaml(&text).map(|_| ()).map_err(|e| e.to_string()));
+    assert!(result.is_err());
 }
 
 /// Every list of the program `program`, as JSON, that the program writes in an order of its own:
