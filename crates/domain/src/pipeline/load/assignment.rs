@@ -944,14 +944,23 @@ impl<'a> Analyser<'a> {
         self.frames.len() - 1
     }
 
-    /// Joins `state` into the one state at `target` of `fx`, or stops the analysis at the frame
-    /// when the budget refuses it.
-    fn goto(&mut self, fx: &mut FrameCx<'a>, target: usize, state: &State) {
+    /// Joins `state` into the one state at `target` of `fx`, or stops the analysis at `at`, the
+    /// call that transfers there or the frame, when the budget refuses it.
+    fn goto(
+        &mut self,
+        fx: &mut FrameCx<'a>,
+        target: usize,
+        state: &State,
+        at: Option<Place<'_, 'a>>,
+    ) {
         if self.halted {
             return;
         }
         if join_at(&mut fx.gotos, target, state, &mut self.budget).is_none() {
-            self.halt(fx.file, &fx.entry, &fx.path);
+            match at {
+                Some(place) => self.halt(place.file, place.entry, place.prefix),
+                None => self.halt(fx.file, &fx.entry, &fx.path.clone()),
+            }
         }
     }
 
@@ -960,7 +969,7 @@ impl<'a> Analyser<'a> {
         let calls = fx.calls;
         let site = &calls[index];
         let Some(expanded) = fx.sites[index] else {
-            self.goto(fx, index + 1, entry);
+            self.goto(fx, index + 1, entry, None);
             return;
         };
         let frame = fx.path.clone();
@@ -989,7 +998,11 @@ impl<'a> Analyser<'a> {
         if let Some(state) =
             self.invoke(fx, &cx, site, &expanded.path, Some(expanded), callee, true)
         {
-            self.goto(fx, index + 1, &state);
+            let at = Place {
+                prefix: &expanded.path,
+                ..cx.place
+            };
+            self.goto(fx, index + 1, &state, Some(at));
         }
     }
 
@@ -1103,13 +1116,19 @@ impl<'a> Analyser<'a> {
     }
 
     /// The steps a followed call pays: the call, each of its outcomes, its timeout steps and
-    /// `rounds` entries, each binding and placeholder checked, and each output it declares; and
-    /// the bytes of each cross-run ref it binds.
-    fn call_units(&self, site: &CallSite, routing: Option<&Routing>, callee: Callee<'a>) -> u64 {
+    /// `rounds` entries, and each output it declares; and, when its bindings are `checking`,
+    /// each binding and placeholder and the bytes of each cross-run ref it binds.
+    fn call_units(
+        &self,
+        site: &CallSite,
+        routing: Option<&Routing>,
+        callee: Callee<'a>,
+        checking: bool,
+    ) -> u64 {
         let outcomes = routing.map_or(0, |routing| routing.outcomes.len());
         let mut checked = 0usize;
         let mut cross: u64 = 0;
-        for binding in site.with.values() {
+        for binding in site.with.values().filter(|_| checking) {
             checked += 1;
             match binding {
                 InputBinding::Template(template) => {
@@ -1167,7 +1186,7 @@ impl<'a> Analyser<'a> {
             .entries(path, site)
             .next()
             .map(|call| &call.routing);
-        let units = self.call_units(site, routing, callee);
+        let units = self.call_units(site, routing, callee, fx.checking);
         if !self.spend(units, place.file, place.entry, path) {
             return None;
         }
@@ -1573,19 +1592,21 @@ impl<'a> Analyser<'a> {
     fn control(&mut self, fx: &mut FrameCx<'a>, cx: &Cx<'_, 'a>, control: &'a ChainEntry) {
         let root = cx.root;
         match control {
-            ChainEntry::Skip if cx.guarded.is_some() => self.goto(fx, root + 1, cx.flow),
+            ChainEntry::Skip if cx.guarded.is_some() => {
+                self.goto(fx, root + 1, cx.flow, Some(cx.place));
+            }
             ChainEntry::Skip => {
                 if let Some(site) = fx.calls.get(root) {
                     let sites = BTreeSet::from([site_name(site)]);
                     match cx.flow.without(&fx.path, &sites, &mut self.budget) {
-                        Some(state) => self.goto(fx, root + 1, &state),
+                        Some(state) => self.goto(fx, root + 1, &state, Some(cx.place)),
                         None => self.halt(cx.place.file, cx.place.entry, cx.place.prefix),
                     }
                 }
             }
             ChainEntry::SkipTo(target) => {
                 if let Some(target) = position(fx.calls, target) {
-                    self.goto(fx, target, cx.flow);
+                    self.goto(fx, target, cx.flow, Some(cx.place));
                 }
             }
             ChainEntry::Restart(target) => {
@@ -1661,7 +1682,7 @@ impl<'a> Analyser<'a> {
         }
         fx.restarts.push((target, root));
         if self.chain(fx, &exceeded, &rounds.exceeded) {
-            self.goto(fx, root + 1, cx.flow);
+            self.goto(fx, root + 1, cx.flow, Some(cx.place));
         }
         fx.restarts.pop();
         self.open -= 1;
@@ -1672,7 +1693,7 @@ impl<'a> Analyser<'a> {
     fn backward(&mut self, fx: &mut FrameCx<'a>, cx: &Cx<'_, 'a>, target: usize) {
         let stale: BTreeSet<&Name> = fx.calls[target..].iter().map(site_name).collect();
         match cx.flow.without(&fx.path, &stale, &mut self.budget) {
-            Some(state) => self.goto(fx, target, &state),
+            Some(state) => self.goto(fx, target, &state, Some(cx.place)),
             None => self.halt(cx.place.file, cx.place.entry, cx.place.prefix),
         }
     }

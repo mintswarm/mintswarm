@@ -279,13 +279,13 @@ pub(crate) struct Findings {
 
 impl Findings {
     /// Counts `text` bytes of a related place or a listed path, and [`FINDING_TEXT`] more;
-    /// `false`, counting nothing, once they pass the limit.
+    /// `false`, counting nothing, once they pass the limit, also while the first error is built.
     pub(super) fn room(&mut self, text: usize) -> bool {
         if self.full {
             return false;
         }
         let text = self.text.saturating_add(text).saturating_add(FINDING_TEXT);
-        if text > MAX_FINDINGS_TEXT && self.kept > 0 {
+        if text > MAX_FINDINGS_TEXT {
             self.full = true;
             return false;
         }
@@ -296,7 +296,7 @@ impl Findings {
     /// Whether `error` is kept: its texts and [`FINDING_TEXT`] for it and for each related place
     /// are counted, and it is kept while they fit, the first error always.
     pub(super) fn admit(&mut self, error: &LoadError) -> bool {
-        if self.full {
+        if self.full && self.kept > 0 {
             return false;
         }
         let mut text = error.message.len() + error.file.path.len();
@@ -468,6 +468,21 @@ mod tests {
         findings.push(&mut errors, long);
         assert_eq!(errors.len(), 1);
         assert!(findings.is_full());
+    }
+
+    #[test]
+    fn the_places_of_the_first_error_are_bounded_and_it_is_kept() {
+        let (file, ..) = place();
+        let mut findings = Findings::default();
+        let places = (0..).take_while(|_| findings.room(1_000_000)).count();
+        assert_eq!(places, MAX_FINDINGS_TEXT / (1_000_000 + FINDING_TEXT));
+        assert!(!findings.room(1));
+        let mut errors = Vec::new();
+        findings.push(
+            &mut errors,
+            LoadError::new(LoadErrorCode::SequenceCycle, file, "a cycle"),
+        );
+        assert_eq!(errors.len(), 1);
     }
 
     #[test]
