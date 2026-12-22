@@ -60,7 +60,7 @@ Checks, by exit code and error class only, never gh's wording:
   implement, design-review and decomposition-review list
   .mintswarm/job/inputs/ancestors.md under `## Inputs`; landing.md's "What
   to judge" holds the nearest-decision rule with its citation, its
-  needs-review steer line and likely-safe no-steer condition name ancestor
+  needs-review steer line and likely-safe followed-steers condition name ancestor
   decisions after `approval.approved_at`, the Process bullet dates a body
   section by its issue's created_at and its last edit, and no line counts an undated decision
   as late, and its `inconsistent-inputs` line names ancestors.md; the
@@ -791,17 +791,17 @@ def stage_text_tests() -> None:
             f'"{shared}"' in text and "`.mintswarm/pipelines/agents/plan-review.md`" in text,
         )
     lines = landing.split("\n")
-    steer = [line for line in lines if "a steer is listed" in line]
+    steer = [line for line in lines if "a steer verdict is not `followed`" in line]
     T.check(
         "stages: landing.md's needs-review steer line counts late ancestor decisions",
         len(steer) == 1 and "ancestors.md" in steer[0] and "approval.approved_at" in steer[0],
         str(steer),
     )
-    no_steer = [line for line in lines if line.startswith("- there is no steer")]
+    followed = [line for line in lines if line.startswith("- every steer of `steers` has a `followed` verdict")]
     T.check(
-        "stages: landing.md's likely-safe no-steer condition counts late ancestor decisions",
-        len(no_steer) == 1 and "ancestors.md" in no_steer[0] and "approval.approved_at" in no_steer[0],
-        str(no_steer),
+        "stages: landing.md's likely-safe followed-steers condition counts late ancestor decisions",
+        len(followed) == 1 and "ancestors.md" in followed[0] and "approval.approved_at" in followed[0],
+        str(followed),
     )
     T.check(
         "stages: landing.md dates a body section by its issue's created_at and has no undated rule",

@@ -5,7 +5,9 @@ package mintswarm.auth.v1;
 // The availability types: the one source of what a person may do with an
 // action on an item (design #634, §5 and §13). The plane computes an
 // `ActionAvailability` for each action on each item and returns it in
-// Control API responses; `watch.v1` does not carry it.
+// Control API responses; `watch.v1` does not carry it. A write the plane or
+// GitHub refuses answers with an `ActionRefusal` detail that names the
+// fallback URL (§9, A4).
 //
 // This file imports nothing and defines no service, so Control API messages
 // can import it without `AuthService`. Adding actions, states or reasons is
@@ -92,6 +94,9 @@ enum AvailabilityReason {
   AVAILABILITY_REASON_NON_INTERACTIVE_SESSION = 7;
   // Acting as the user is switched off on the plane (§5).
   AVAILABILITY_REASON_ACTING_DISABLED = 8;
+  // GitHub refused the write made as the person, and its answer did not say
+  // why (§9).
+  AVAILABILITY_REASON_GITHUB_REFUSED = 9;
 }
 
 // The availability of one action on one item (§5, §13).
@@ -104,4 +109,18 @@ message ActionAvailability {
   string url = 3;
   // Why the state is not `act`; unspecified for `act`.
   AvailabilityReason reason = 4;
+}
+
+// The detail of a refused write (§9, A4). A `google.rpc.Status` with code
+// `PERMISSION_DENIED` carries it beside an `ErrorInfo` whose reason is
+// `ACTION_REFUSED`, in the domain `mintswarm.dev`, whether the plane or
+// GitHub refused the write.
+message ActionRefusal {
+  // The action refused.
+  ActionKind action = 1;
+  // Why it was refused.
+  AvailabilityReason reason = 2;
+  // The fallback URL: the GitHub page where the person performs the action
+  // themselves.
+  string url = 3;
 }

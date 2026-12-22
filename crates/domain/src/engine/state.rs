@@ -380,7 +380,9 @@ pub enum ResultEnd {
     Suspended,
 }
 
-/// Why the engine gave a call a status, or raised an escalation for one.
+/// Why the engine gave a call a status, or raised an escalation for one. It also says why the
+/// engine raised an escalation at a run's end, which then holds the run's resources
+/// ([`Cause::Uncaught`], [`Cause::HandedOver`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Cause {
@@ -405,6 +407,18 @@ pub enum Cause {
     UnexpandedAssessment {
         /// The assessment action.
         action: Name,
+    },
+    /// A status that nothing caught up to the root, which ends the run as `[escalate, stop]`
+    /// would. It stands only on the escalation the engine raises for it.
+    Uncaught {
+        /// The status.
+        status: StatusKey,
+    },
+    /// A `stop` after an `escalate` whose escalation a person had already answered. It stands
+    /// only on the escalation the engine raises in its place, which receives the run's resources.
+    HandedOver {
+        /// The answered escalation.
+        answered: JobId,
     },
 }
 

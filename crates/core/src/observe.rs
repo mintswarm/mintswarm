@@ -859,6 +859,8 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             closed_at: tracker.and_then(|tracker| tracker.closed_at).map(timestamp),
             reconciled_at: Some(timestamp(stored.reconciled_at)),
             issue_type: row.issue_type.clone().unwrap_or_default(),
+            // Not evaluated: the availability evaluator (#670) fills it.
+            availability: Vec::new(),
         }
     }
 
@@ -902,6 +904,8 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             merged_at: facts.merged_at.map(timestamp),
             closed_at: facts.closed_at.map(timestamp),
             reconciled_at: Some(timestamp(stored.reconciled_at)),
+            // Not evaluated: the availability evaluator (#670) fills it.
+            availability: Vec::new(),
         }
     }
 

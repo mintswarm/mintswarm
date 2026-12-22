@@ -27,7 +27,7 @@ test-fixtures = ["mintswarm-domain/test-fixtures"]
 [dependencies]
 # `otlp` encodes and decodes the facts of `domain::facts` and `tracker::IssueType`; the
 # receive checks use `vcs::BranchName` and `ids::RepoKey`; the job modules build on the
-# domain's ids, plane types and `work::StepKind`, the retry rule (`queue::{Retries,
+# domain's ids, the fence `ids::Fence` among them, the retry rule (`queue::{Retries,
 # RetryClass, RetryDecision, DEFAULT_ASSIGNMENT_TIMEOUT, ATTEMPT_CAP}`), `records::Mode`,
 # `names::named_enum` and the `msw-state` constants of `projection` (`NONE` to `DONE`,
 # and `VALUES` in `tests/job_loop.rs`); also serves `tests/artefact_kind.rs` and

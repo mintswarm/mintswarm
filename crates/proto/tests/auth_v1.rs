@@ -401,8 +401,51 @@ fn availability_reason_values() {
             "endpoint_refuses_user_token",
             "non_interactive_session",
             "acting_disabled",
+            "github_refused",
         ],
     );
+}
+
+/// The detail of a refused write (design #634, §9, A4) holds exactly the
+/// action, the reason and the fallback URL.
+#[test]
+fn action_refusal_has_its_fields() {
+    use mintswarm_proto::prost_types::field_descriptor_proto::{Label, Type};
+
+    let fields: Vec<(String, i32, Type, Label, String)> = message("ActionRefusal")
+        .field
+        .iter()
+        .map(|field| {
+            (
+                field.name().to_owned(),
+                field.number(),
+                field.r#type(),
+                field.label(),
+                field.type_name().to_owned(),
+            )
+        })
+        .collect();
+    let expected = [
+        (
+            "action",
+            1,
+            Type::Enum,
+            Label::Optional,
+            ".mintswarm.auth.v1.ActionKind",
+        ),
+        (
+            "reason",
+            2,
+            Type::Enum,
+            Label::Optional,
+            ".mintswarm.auth.v1.AvailabilityReason",
+        ),
+        ("url", 3, Type::String, Label::Optional, ""),
+    ]
+    .map(|(name, number, kind, label, type_name)| {
+        (name.to_owned(), number, kind, label, type_name.to_owned())
+    });
+    assert_eq!(fields, expected);
 }
 
 #[test]

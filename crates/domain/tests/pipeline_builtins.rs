@@ -1,5 +1,5 @@
 //! The built-in actions' signatures and the provider table: their keys against the reserved
-//! words, the kinds they name, and every row against design §11.
+//! words, the kinds they name, and every row against design §11, or the decision that departs from it.
 
 #![cfg(test)]
 
@@ -228,7 +228,9 @@ fn render(entry: &BuiltinSignature) -> String {
 /// Design §11's table, one row per built-in in `BUILTIN_ACTIONS` order: name, inputs, outputs,
 /// params, outcomes, fixed state and lifetime. `check_verdict`'s `mode` and `threshold` follow the
 /// #1242 decision that makes them call-site arguments, and its outcome `unsafe` is #2055's.
-const DESIGN_11: [&str; 29] = [
+/// `add_label` is not in that table: its signature is the one `pipelines.md` plans with #1418.
+const DESIGN_11: [&str; 30] = [
+    "add_label | - | - | label | done | - | persistent",
     "assign | - | - | reason | done | - | resource, its interaction",
     "await_children | - | - | - | done | implementing | none",
     "build_package | subject: any, floor: floor_record?, verdict: verdict? | package: approval_package | - | done | - | revision",

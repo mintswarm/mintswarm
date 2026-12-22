@@ -6,7 +6,9 @@
 //! ([`mintswarm_core::keeper::judged`]) instead: it checks the landing decision record, artefact
 //! `N` of `--issue`, and the pull request against the judged landing policy, and only when every
 //! check holds resolves the answered threads, posts the keeper's approving review and the
-//! approval steer, and lands through the same land operation. The approving review is the one
+//! approval steer, and lands through the same land operation. A steer given after the plan's
+//! approval stops it unless the record lists it as it stands with a followed verdict, right up to
+//! the merge. The approving review is the one
 //! call that mints a token with the reviews permission set, `pull_requests` write and `metadata`
 //! read, and only after every check passed on a run that is not a dry run.
 //!

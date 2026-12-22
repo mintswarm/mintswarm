@@ -20,7 +20,7 @@ pub mod verdict;
 
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::records::{
-    AgentEntry, BaseRef, ConfigRef, Decision, FactsInput, Json, LandingAgents,
+    AgentEntry, BaseRef, ConfigRef, Decision, FactsInput, Json, JudgedSteer, LandingAgents,
     LandingDecisionRecord, LandingFloorLayer, LandingInputs, LandingJudgementLayer, LandingLayers,
     LandingSubject, LayerStatus, Mode, Verdict as RuleVerdict,
 };
@@ -198,6 +198,7 @@ fn not_run_layer() -> LandingJudgementLayer {
         doubts: Vec::new(),
         reasons: Vec::new(),
         safety_verdicts: Vec::new(),
+        steer_verdicts: Vec::new(),
     }
 }
 
@@ -237,6 +238,7 @@ fn judgement_layer(document: &LandingDocument<'_>) -> LandingJudgementLayer {
         doubts: judged.doubts,
         reasons: judged.reasons,
         safety_verdicts,
+        steer_verdicts: landing_judgement::steer_verdicts(bytes),
         ..layer
     }
 }
@@ -254,24 +256,48 @@ fn judgement_of(layer: &LandingJudgementLayer) -> LandingJudgement {
     }
 }
 
+/// The `unsettled` reasons of a steer check to show: none when there is neither a recorded steer
+/// nor a steer verdict, since the floor's hit then says it all.
+pub(crate) fn unsettled_steers(
+    judged: &LandingJudgementLayer,
+    steers: &[JudgedSteer],
+    unsettled: Vec<String>,
+) -> Vec<String> {
+    if judged.steer_verdicts.is_empty() && steers.is_empty() {
+        return Vec::new();
+    }
+    unsettled
+}
+
 /// `would_be`, `effective` and the reasons, as `decide` gives them.
 fn judge(
     mode: Mode,
     min_confidence: u64,
     floor: &LandingFloorLayer,
     judged: &LandingJudgementLayer,
+    steers: &[JudgedSteer],
 ) -> (Decision, Decision, Vec<String>) {
     let verdict = floor_verdict(floor);
+    let check = landing_judgement::steer_check(floor, judged, steers);
+    // A hit whose steers all have a followed verdict counts as clean; a steer that is not settled
+    // counts as a hit even on a clean floor.
+    let counted = verdict.map(|_| {
+        if check.open_hits.is_empty() && check.unsettled.is_empty() {
+            RuleVerdict::Clean
+        } else {
+            RuleVerdict::Hit
+        }
+    });
     let not_run = judged.status == LayerStatus::NotRun;
     let would_be = if not_run {
         // With no judgement, the floor is the only layer, so its decision is the would-be one.
-        if verdict == Some(RuleVerdict::Clean) {
+        if counted == Some(RuleVerdict::Clean) {
             Decision::Auto
         } else {
             Decision::Human
         }
     } else {
-        landing_judgement::judged_decision(verdict, &judgement_of(judged), min_confidence)
+        landing_judgement::judged_decision(counted, &judgement_of(judged), min_confidence)
     };
     let effective = match mode {
         Mode::Judged | Mode::DangerouslyAuto => would_be,
@@ -340,6 +366,19 @@ fn judge(
         reasons.push("judgement: unusable".to_owned());
         reasons.extend(judged.problems.iter().map(|p| format!("judgement: {p}")));
     }
+    for verdict in &judged.steer_verdicts {
+        reasons.push(format!(
+            "steer verdict: {} on {}: {}",
+            verdict.result.name(),
+            verdict.steer,
+            verdict.evidence
+        ));
+    }
+    reasons.extend(
+        unsettled_steers(judged, steers, check.unsettled)
+            .into_iter()
+            .map(|reason| format!("steers: {reason}")),
+    );
     reasons.push(format!("would_be: {}", decision_name(would_be)));
     reasons.push(format!("effective: {}", decision_name(effective)));
     (would_be, effective, reasons)
@@ -405,6 +444,9 @@ fn issue_of(facts: Option<&Json>) -> Option<IssueNumber> {
 /// `min_confidence` that does not fit the record. A missing or mismatched verdict, facts file or
 /// landing document makes that layer unusable instead.
 ///
+/// A floor hit on the steers alone counts as clean when [`landing_judgement::steer_check`] finds
+/// every steer settled, and a steer that is not settled gives `human` whatever the floor.
+///
 /// Under `dangerously-auto` the judgement layer is `not-run`, and `would_be` and `effective` are
 /// `auto` exactly on a usable clean floor. `acts` is always false.
 pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
@@ -450,7 +492,14 @@ pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
     let judgement = document
         .as_ref()
         .map_or_else(not_run_layer, judgement_layer);
-    let (would_be, effective, reasons) = judge(mode, landing.min_confidence, &floor, &judgement);
+    // only a usable floor is bound to these facts
+    let steers = if floor.status == LayerStatus::Usable {
+        verdict::judged_steers(facts.tree.as_ref())
+    } else {
+        Vec::new()
+    };
+    let (would_be, effective, reasons) =
+        judge(mode, landing.min_confidence, &floor, &judgement, &steers);
     let record = LandingDecisionRecord {
         tool: LandingDecisionRecord::TOOL.to_owned(),
         version: LandingDecisionRecord::VERSION,
@@ -480,6 +529,7 @@ pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
                 sha256: facts.sha256.clone(),
             },
             approval: verdict::approval_inputs(facts.tree.as_ref()),
+            steers,
         },
         agents: agents(config.value(), document.and_then(|d| d.model)),
     };

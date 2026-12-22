@@ -41,8 +41,8 @@
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::hosting::GitHost;
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::{AttemptId, ConsoleSessionId, JobId, LeaseEpoch};
-use mintswarm_domain::plane::Fence;
 use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::job::assignment::Requirements;
 use mintswarm_proto::job::queue::{

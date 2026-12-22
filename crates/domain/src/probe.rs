@@ -1,13 +1,11 @@
-//! Capability probe results: what a runner found out about its machine, and the version check
-//! over it.
+//! Capability probes: their kinds, the namespace `<kind>.<id>` (`tool.git`, `harness.claude`)
+//! that names a probe, and the version check over what a probe found.
 //!
-//! A result is namespaced by the probe's kind and id (`tool.git`, `harness.claude`), carries
-//! either `unknown` or what was found, and says when it was observed. A probe that fails or times
-//! out reports `unknown`, which is a value, not an error, and a version check over it is neither a
+//! A probe's result is the generated `runner::v1::ProbeResult`. A probe that fails or times out
+//! reports `unknown`, which is a value, not an error, and a version check over it is neither a
 //! pass nor a failure.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -152,55 +150,6 @@ impl From<Namespace> for String {
     fn from(namespace: Namespace) -> Self {
         namespace.to_string()
     }
-}
-
-/// One fact a probe reports beyond its version, such as `logged_in` or `credential_mode`.
-///
-/// It is written as the plain JSON value, and read by the JSON type: a boolean, an integer or a
-/// string. A float, `null`, a list or a mapping is not a fact, so the probe engine must turn such
-/// output into one of these, or into `unknown`, when it builds a result.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Fact {
-    /// A boolean, such as `logged_in: true`.
-    Bool(bool),
-    /// An integer.
-    Integer(i64),
-    /// A string, such as `credential_mode: subscription`.
-    Text(String),
-}
-
-/// What a probe found: `unknown`, or what is known.
-///
-/// `unknown` is written as the plain string `"unknown"`, and a known value as
-/// `{"known": {"version": …, "facts": {…}}}`, with each part left out when it is empty.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum ProbeValue {
-    /// The probe failed, timed out or found nothing it could report.
-    Unknown,
-    /// The probe found the capability.
-    Known {
-        /// The version as the probe extracted it, such as `2.47.1`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        version: Option<String>,
-        /// Further facts, by name.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        facts: BTreeMap<String, Fact>,
-    },
-}
-
-/// A probe's result, as the runner keeps and reports it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProbeResult {
-    /// Which probe it is.
-    pub namespace: Namespace,
-    /// What it found.
-    pub value: ProbeValue,
-    /// When it was observed, as an RFC 3339 timestamp. The shape is not checked when it is
-    /// read; the producer of the result is responsible for it.
-    pub observed_at: String,
 }
 
 /// A dotted numeric version, such as `2.45` or `2.47.1`.
@@ -354,7 +303,7 @@ pub enum Check {
     Satisfied,
     /// The version does not meet the requirement.
     Unsatisfied,
-    /// There is no version to check: the result is `unknown`, has no version, or its version
+    /// There is no version to check: the result is `unknown` or has no version, or its version
     /// does not start with a number.
     Unknown,
 }
@@ -431,14 +380,11 @@ impl VersionRequirement {
             .all(|comparison| comparison.operator.holds(version.cmp(&comparison.version)))
     }
 
-    /// Check a probe's value: [`Check::Unknown`] when it is `unknown`, has no version, or has a
-    /// version that does not start with a number; otherwise whether its version matches.
-    pub fn check(&self, value: &ProbeValue) -> Check {
-        let ProbeValue::Known {
-            version: Some(version),
-            ..
-        } = value
-        else {
+    /// Check the version a probe found: [`Check::Unknown`] when there is none (the result is
+    /// `unknown` or has no version) or it does not start with a number; otherwise whether it
+    /// matches.
+    pub fn check(&self, version: Option<&str>) -> Check {
+        let Some(version) = version else {
             return Check::Unknown;
         };
         match Version::extract(version) {

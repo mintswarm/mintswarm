@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::hosting::GitHost;
-use mintswarm_domain::plane::CredentialRequest as DomainCredentialRequest;
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_proto::check::Receive as _;
 use mintswarm_proto::runner::v1::runner_service_server::RunnerService;
@@ -267,7 +266,7 @@ impl Session {
                 true
             }
             Body::Goodbye(_) => false,
-            Body::CredentialRequest(request) => self.on_credential(&request),
+            Body::CredentialRequest(request) => self.on_credential(request),
             Body::HeadPushed(pushed) => self.on_head_pushed(pushed),
             Body::Events(_)
             | Body::Capabilities(_)
@@ -279,18 +278,13 @@ impl Session {
 
     /// Answers `request` from its own task, so a slow mint holds up no other message; a stop
     /// drops the mint unanswered.
-    fn on_credential(&self, request: &CredentialRequest) -> bool {
-        let checked = match DomainCredentialRequest::try_from(request) {
-            Ok(checked) => checked,
-            Err(error) => return self.refuse(error.to_string()),
-        };
+    fn on_credential(&self, request: CredentialRequest) -> bool {
         let inner = Arc::clone(&self.inner);
         let out = self.out.clone();
-        let request_id = request.request_id.clone();
         let stop = stopped(inner.stop.clone());
         tokio::spawn(async move {
             let response = tokio::select! {
-                response = answer(&inner.record, &request_id, &checked, &inner.tokens) => response,
+                response = answer(&inner.record, &request, &inner.tokens) => response,
                 () = stop => return,
             };
             let body = connect_response::Body::CredentialResponse(response);

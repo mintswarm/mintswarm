@@ -2975,9 +2975,8 @@ terms:
 
   - term: "plane link"
     definition: >-
-      The runner's interface to whoever owns its job loop, over the generated runner/v1
-      messages: the PlaneLink trait in crates/proto, implemented standalone by a local plane and
-      remotely over the Connect stream.
+      The runner's interface to the control plane, over the generated runner/v1 messages: the
+      PlaneLink trait in crates/proto, implemented over the Connect stream.
     kind: "project"
     see: ["control plane", "runner"]
     refs: ["crates/proto/src/link.rs"]
@@ -3070,3 +3069,171 @@ terms:
     see: ["action record", "Control API"]
     refs: ["docs/architecture/control-api.md#the-watch-stream"]
     symbols: ["ActionRef"]
+
+  - term: "call-path table"
+    definition: >-
+      The loader's expansion of a project's pipelines: one row per call site of a pipeline's
+      call list and of every sequence it calls, by absolute call path, each with the called
+      action's substituted definition and the calls its chains hold.
+    kind: "project"
+    see: ["call path", "call site", "compiled program"]
+    refs: ["docs/architecture/pipelines.md#load-time-parameters"]
+
+  - term: "expansion limit"
+    definition: >-
+      One of the loader's two fixed bounds on a project's pipeline definitions, on how many
+      calls they may expand to in one load and on how deep those calls may nest, past which it
+      refuses the definitions.
+    kind: "project"
+    see: ["call-path table", "call path", "load budget"]
+    refs: ["docs/architecture/pipelines.md#the-check-tool"]
+
+  - term: "load budget"
+    definition: >-
+      The fixed amount of work one load of a project's pipeline definitions may spend, counted
+      in units for each step it follows and each piece of data it copies, past which the loader
+      refuses the definitions.
+    kind: "project"
+    see: ["expansion limit", "call-path table"]
+    not: ["account budget"]
+    refs: ["docs/architecture/pipelines.md#the-check-tool"]
+
+  - term: "escalation"
+    definition: >-
+      An interaction job that asks a person how a pipeline run goes on, raised by an `escalate`
+      call or by the engine itself, such as for a status nothing catches, for a hand-over whose
+      escalation was already answered, or for a rewind chain that fails.
+    kind: "project"
+    see: ["interaction job", "pipeline run", "hand-over"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "hand-over"
+    definition: >-
+      The end of a pipeline run by a `stop` after an `escalate`, or by a status nothing catches,
+      in which its frames end without a rewind and the latest open escalation of the chain, or a
+      new one, receives every run resource of the run and of its work item, except an assignment
+      that is due for release.
+    kind: "project"
+    see: ["escalation", "run resource", "root exit"]
+    not: ["handoff"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "root exit"
+    definition: >-
+      The end of a pipeline run in which its root frame is left with an outcome, `done` when it
+      falls off its end; nothing is undone, and the work item receives the root frame's run
+      resources, except an assignment that is due for release.
+    kind: "project"
+    see: ["pipeline run", "frame", "hand-over"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "closing value"
+    definition: >-
+      The ending a pipeline run will end with, set by the step that settles it, together with
+      who receives what its late jobs still make; the run stays active with it until nothing is
+      left to undo or await.
+    kind: "project"
+    see: ["pipeline run", "root exit", "hand-over"]
+    refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
+    symbols: ["Closing", "RunEnding"]
+
+  - term: "rematch"
+    definition: >-
+      Ending a pipeline run with the outcome `rematched`, abandoning every frame, then pinning
+      again and evaluating the triggers again for its work item.
+    kind: "project"
+    see: ["pipeline run", "trigger", "pin", "abandoned frame"]
+    refs: ["docs/architecture/pipelines.md#63-control-expressions"]
+
+  - term: "action endpoint table"
+    aliases: ["endpoint table"]
+    definition: >-
+      The static table that gives, for each ActionKind value, the permissions() function its
+      GitHub endpoint needs, whether that endpoint accepts a user token, and whether the action
+      is ever offered to a person.
+    kind: "project"
+    see: ["action availability", "user token"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "invocation"
+    definition: >-
+      One call of an action at one call place in one frame: its hooks and its own work, which
+      for a check_verdict call in judged or shadow mode is its assessment's job and then its
+      own. Its own work ends with its recorded result; each hook records its own.
+    kind: "project"
+    see: ["call place", "recorded result", "hook batch"]
+    not: ["call occurrence"]
+    refs: ["docs/architecture/pipeline-engine.md"]
+
+  - term: "hook batch"
+    definition: >-
+      The hooks of one invocation that the engine plans together as jobs, each blocked by the
+      one before it through a pipeline edge: the before hooks with the call's own work, or the
+      after hooks once that work has ended.
+    kind: "project"
+    see: ["invocation", "blocking edge"]
+    refs: ["docs/architecture/pipelines.md#62-routing"]
+
+  - term: "message template"
+    definition: >-
+      A template at `.mintswarm/pipelines/templates/messages/<name>.md` of a project's
+      definitions that gives one of the keeper's messages its wording in place of its default
+      template.
+    kind: "project"
+    see: ["default template", "stable line", "keeper"]
+    refs: ["docs/architecture/approvals.md"]
+
+  - term: "default template"
+    definition: >-
+      The template built into the binary that renders one of the keeper's messages from its data
+      when no message template is given, or when the given one does not parse, does not render
+      or drops a line that code reads back.
+    kind: "project"
+    see: ["message template"]
+    refs: ["crates/rules/src/template.rs"]
+
+  - term: "Commands section"
+    definition: >-
+      The folded block that ends an approval package and the keeper's answers to help and to a
+      near miss, listing each command valid on the issue and where a command counts.
+    kind: "project"
+    see: ["approval package", "keeper"]
+    refs: ["crates/rules/src/render.rs"]
+    symbols: ["commands"]
+
+  - term: "set-back"
+    definition: >-
+      The keeper's reply when an approval value set by hand in `msw-state` is set back to
+      awaiting approval, naming the reason and how to approve.
+    kind: "project"
+    see: ["keeper", "approval package"]
+    refs: ["crates/rules/src/render/decision.rs"]
+    symbols: ["set_back"]
+
+  - term: "outbox"
+    definition: >-
+      A durable store of the messages or effects a system has committed to send, written in the
+      same transaction as the change that causes them and kept until the receiver acknowledges
+      each one, so a crash neither loses nor doubles one.
+    kind: "domain"
+    see: ["outbox epoch", "link event"]
+    refs: ["crates/runner/src/exec/store/outbox.rs"]
+
+  - term: "outbox epoch"
+    definition: >-
+      The id of one runner's outbox numbering. It is a UUIDv7 stored in the runner's store when
+      the store is first opened and kept afterwards. Under it the runner's seq counts from 1,
+      and the plane deduplicates and acknowledges the runner's events per epoch.
+    kind: "project"
+    see: ["outbox", "link event", "runner"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "link event"
+    definition: >-
+      An event or record notice that a runner owes the control plane. It is stored in the
+      runner's outbox as the encoded RunnerEvent without its seq and is numbered with the
+      runner's single seq under its outbox epoch.
+    kind: "project"
+    see: ["outbox", "outbox epoch", "plane link"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto"]
+    symbols: ["RunnerEvent"]

@@ -107,7 +107,7 @@ pub use schema::{
     check_report, check_review, load_repo_config, load_repo_config_with_roles,
 };
 pub use setup::load_project_setup;
-pub use shlex::{SplitError, shlex_split};
+pub use shlex::{SplitError, is_shell_punctuation, shell_words, shlex_split};
 pub use stage_definition::{
     StageDefinitionError, StageFileError, StageFrontmatter, Tier, opens_with_frontmatter,
     parse_stage_definition, stage_capabilities, valid_fragment_name,
@@ -118,8 +118,9 @@ pub use state::{
     StateSettings, StatusMode, TrackerField,
 };
 pub use trust::{
-    Action, ActionTable, ActionTrust, Eligibility, IntakeTrust, People, RoleActionTable,
-    RoleActionTrust, Trust, TrustPermission,
+    Acceptance, Action, ActionTable, ActionTrust, Eligibility, IntakeTrust, People,
+    RoleActionTable, RoleActionTrust, StartedAt, TextEdit, TextPart, TextStart, Trust,
+    TrustPermission,
 };
 pub use yaml::parse_yaml;
 

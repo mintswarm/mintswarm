@@ -1,5 +1,6 @@
 //! The capability probes' latest results, design §12: one row per probe id, with its source, its
-//! result in the domain `ProbeValue` JSON form and `observed_at` in unix milliseconds.
+//! result in the JSON form of the generated `ProbeResult`'s result ([`value_json`]) and
+//! `observed_at` in unix milliseconds.
 //!
 //! A record replaces every row, and tells whether anything but `observed_at` changed: an id
 //! added or dropped, or another source or result.
@@ -7,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use mintswarm_proto::prost_types::Timestamp;
-use mintswarm_proto::runner::v1::ProbeResult;
+use mintswarm_proto::runner::v1::{ProbeResult, probe_result};
 use rusqlite::{Connection, params};
 
 use super::{StoreError, sql};
@@ -64,8 +65,8 @@ pub(super) fn list(conn: &Connection) -> Result<Vec<ProbeResult>, StoreError> {
         let (id, result, source, observed_at) =
             row.map_err(sql("cannot read the probe results"))?;
         let value = match result {
-            None => mintswarm_domain::probe::ProbeValue::Unknown,
-            Some(text) => serde_json::from_str(&text).map_err(|_| StoreError::Value {
+            None => probe_result::Result::Unknown(probe_result::Unknown {}),
+            Some(text) => result_of(&text).map_err(|_| StoreError::Value {
                 column: "probes.result",
                 value: text,
             })?,
@@ -74,7 +75,7 @@ pub(super) fn list(conn: &Connection) -> Result<Vec<ProbeResult>, StoreError> {
             id,
             source: source.unwrap_or_default(),
             observed_at: observed_at.map(timestamp),
-            result: Some(result_of(value)),
+            result: Some(value),
         });
     }
     Ok(results)

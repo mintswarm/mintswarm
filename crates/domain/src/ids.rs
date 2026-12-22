@@ -174,6 +174,13 @@ fn path_component_problem(key: &str) -> Option<&'static str> {
     }
 }
 
+/// The attempt and lease epoch a write is fenced by.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fence {
+    pub attempt: AttemptId,
+    pub lease_epoch: LeaseEpoch,
+}
+
 /// The key a runner names a repository's store, snapshots and job refs by, such as
 /// `mintswarm--mintswarm`.
 ///

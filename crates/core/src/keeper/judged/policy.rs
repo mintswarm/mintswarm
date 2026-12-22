@@ -13,12 +13,17 @@
 //! 1. the record's tool and version ([`Reason::RecordTool`]), then its pull request and head
 //!    ([`Reason::RecordHead`]);
 //! 2. the floor layer: usable, every rule evaluated and at least one rule
-//!    ([`Reason::FloorFailed`]), and no hit ([`Reason::FloorHit`]);
-//! 3. the judgement: usable with a confidence at or above the threshold
+//!    ([`Reason::FloorFailed`]), and no hit but one of `steers` whose steers are all settled
+//!    ([`Reason::FloorHit`]);
+//! 3. the steers given after the plan's approval, with or without a hit: each reason they are not
+//!    settled, as the landing decision's own rule finds them
+//!    ([`steer_check`](mintswarm_rules::landing_judgement::steer_check),
+//!    [`Reason::SteerOnJudgedPr`]);
+//! 4. the judgement: usable with a confidence at or above the threshold
 //!    ([`Reason::LowConfidence`]), no unwaived hard trigger ([`Reason::HardTrigger`]), no unsafe
 //!    safety verdict, and a safe one on each waived hard trigger it lists
 //!    ([`Reason::SafetyVerdict`]);
-//! 4. the changed files: at least one ([`Reason::NoChanges`]), and a safe verdict on each whose
+//! 5. the changed files: at least one ([`Reason::NoChanges`]), and a safe verdict on each whose
 //!    path, or whose path before a rename, a protected glob matches, compared case-insensitively
 //!    ([`Reason::SafetyVerdict`]).
 //!
@@ -31,18 +36,20 @@
 //! # The experimental exemption
 //!
 //! A pull request whose every changed path lies in an experimental folder ([`only_experimental`])
-//! needs no person's approval. For it [`check_record`] ignores the judgement, an unusable one
-//! included, and every floor rule but [`EXEMPT_FLOOR_RULES`]: the floor layer must be usable, and
-//! each of those rules evaluated ([`Reason::FloorFailed`]) without a hit
-//! ([`Reason::FloorHit`]). The record's tool, version, pull request and head, and the changed
-//! files, are checked as for any other, so a protected path still needs its safe verdict.
+//! needs no person's approval. For it [`check_record`] ignores the judgement but its steer
+//! verdicts, an unusable one included, and every floor rule but [`EXEMPT_FLOOR_RULES`]: the floor
+//! layer must be usable, and each of those rules evaluated ([`Reason::FloorFailed`]) without an
+//! open hit ([`Reason::FloorHit`]), and the steers must be settled as for any other. The record's
+//! tool, version, pull request and head, and the changed files, are checked as for any other, so a
+//! protected path still needs its safe verdict.
 
 use mintswarm_config::{Mode, RepoConfig};
 use mintswarm_domain::ids::{PrNumber, RevId};
-use mintswarm_domain::records::{LandingDecisionRecord, LayerStatus, Verdict};
+use mintswarm_domain::records::{LandingDecisionRecord, LayerStatus};
 use mintswarm_domain::tracker::ChangedFile;
 use mintswarm_domain::{SafetyResult, SafetyVerdict};
 use mintswarm_rules::glob::matching;
+use mintswarm_rules::landing_judgement::steer_check;
 
 use crate::keeper::checks::{Reason, Refusal};
 
@@ -210,16 +217,33 @@ pub fn check_record(
             ),
         ));
     }
-    check_floor(record, exempt, &mut refusals);
+    let steers = steer_check(
+        &record.layers.floor,
+        &record.layers.judgement,
+        &record.inputs.steers,
+    );
+    check_floor(record, &steers.open_hits, exempt, &mut refusals);
+    refusals.extend(
+        steers
+            .unsettled
+            .into_iter()
+            .map(|reason| refusal(Reason::SteerOnJudgedPr, reason)),
+    );
     if !exempt {
         check_judgement(record, policy, &mut refusals);
     }
     refusals
 }
 
-/// The floor layer: usable, every rule evaluated, at least one rule, and no hit. For an
-/// `exempt` change only [`EXEMPT_FLOOR_RULES`] count, and each must have a result.
-fn check_floor(record: &LandingDecisionRecord, exempt: bool, refusals: &mut Vec<Refusal>) {
+/// The floor layer: usable, every rule evaluated, at least one rule, and no rule of `open_hits`,
+/// the hits followed steers do not clear. For an `exempt` change only [`EXEMPT_FLOOR_RULES`]
+/// count, and each must have a result.
+fn check_floor(
+    record: &LandingDecisionRecord,
+    open_hits: &[&str],
+    exempt: bool,
+    refusals: &mut Vec<Refusal>,
+) {
     let floor = &record.layers.floor;
     if floor.status != LayerStatus::Usable {
         refusals.push(refusal(
@@ -255,11 +279,9 @@ fn check_floor(record: &LandingDecisionRecord, exempt: bool, refusals: &mut Vec<
             "the landing floor layer has no rules",
         ));
     }
-    let hits: Vec<&str> = floor
-        .rules
+    let hits: Vec<&str> = open_hits
         .iter()
-        .filter(|rule| rule.result == Verdict::Hit)
-        .map(|rule| rule.rule.as_str())
+        .copied()
         .filter(|rule| !exempt || EXEMPT_FLOOR_RULES.contains(rule))
         .collect();
     if !hits.is_empty() {

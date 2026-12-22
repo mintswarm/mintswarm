@@ -5,7 +5,8 @@
 //!
 //! `fetch --repo OWNER/NAME --issue N [--out DIR]` reads GitHub through
 //! [`mintswarm_github::GitHubReads`] and only reads: GETs, and one read-only GraphQL query per
-//! ancestor for the time of the body's last edit. DIR defaults to
+//! ancestor: of the parent, the nearest, its title and body with the history intake trust judges
+//! them by, and of each further one the time of the body's last edit. DIR defaults to
 //! `.mintswarm/job/ancestors/responses` under the job's worktree, the directory assemble is
 //! given as `--responses`, and one whose last component is empty, `.` or `..` is refused. The
 //! arguments are checked first, then the token is read from `MSW_TOKEN`; an empty one is no
@@ -13,17 +14,19 @@
 //! these pass. It follows the sub-issue parent chain from N, where a 404 ends it; a parent
 //! without a positive integer `number`, a loop (an issue seen before, N included) or more than 10
 //! ancestors is a failure. Per ancestor, nearest first, it saves the issue, whose `number` must be
-//! the ancestor's, the body's `lastEditedAt` reply, and the comment pages from 1, stopping after
+//! the ancestor's, the answer to that query, and the comment pages from 1, stopping after
 //! the first page with fewer than 100 comments; needing a 31st page is a failure. Each issue's
 //! author, read back from the saved text, is a person by assemble's rule and must be a login of
 //! `[A-Za-z0-9-]`; each distinct author's permission is read in sorted lower-case order, and a
 //! 404 is saved as `null`. The files are those assemble reads: `parent-of-<n>.json`,
-//! `issue-<a>.json`, `edited-<a>.json`, `comments-<a>.<K>.json`, `permission-<login>.json` (in
-//! lower case) and, last, `request.json` holding `issue`, `ancestors` (nearest first) and
+//! `issue-<a>.json`, `text-<parent>.json` for the parent and `edited-<a>.json` for the others,
+//! `comments-<a>.<K>.json`, `permission-<login>.json` (in lower case) and, last, `request.json` holding `issue`, `ancestors` (nearest first) and
 //! `fetched_at`, in that order. Everything goes to a temporary directory `<name>.tmp-*` beside
 //! DIR, renamed onto DIR only when every read succeeded; an existing DIR is moved aside first and
 //! restored if the rename fails, and one that is a symbolic link or not a directory is a failure,
-//! so a failure leaves DIR as it was and nothing beside it. It prints
+//! so a failure leaves DIR as it was and nothing beside it. `text-<parent>.json` is the one copy of
+//! the parent's title and body: its two replies, `issue-<parent>.json` and
+//! `parent-of-<issue>.json`, are saved without them. Fetch judges nothing. It prints
 //! `fetched the ancestors of #N into DIR`, exit 0; any failure exits 2 with one
 //! `ancestor-decisions: ` line on stderr. Fetch never touches
 //! `.mintswarm/job/inputs/ancestors.md`.
@@ -33,6 +36,7 @@
 //!   Rust tools keep 1 for a failing verdict, and fetch has none;
 //! - each reply is saved as `serde_json` writes the JSON it parsed, plus a final newline, not
 //!   byte for byte: assemble reads strict JSON by key, never bytes;
+//! - the parent's text is one read with its history, where the Python saves it with the issue;
 //! - the repository is `--repo`, where the Python takes gh's current repository.
 //!
 //! `assemble --responses DIR --issue N --base COMMIT` first removes any stale output, before it
@@ -40,10 +44,19 @@
 //! and whose `ancestors` must be at most 10 distinct positive integers without N; the trusted
 //! authors of the project config's intake trust at the base commit (none when the block is
 //! absent); and, per ancestor, nearest first, `issue-<a>.json`, `permission-<login>.json` of its
-//! owner when it is needed, `edited-<a>.json` when its body has a decision section, and its
-//! comment pages `comments-<a>.<K>.json`, numbered 1 to k, each but the last holding exactly 100
+//! owner when it is needed, `edited-<a>.json` when its body has a decision section, the parent's
+//! title, body and edit time coming from `text-<parent>.json` instead, and its comment pages `comments-<a>.<K>.json`, numbered 1 to k, each but the last holding exactly 100
 //! comments and the last fewer. Every response is strict JSON in UTF-8, and neither DIR nor a
 //! response may be a symbolic link.
+//!
+//! The parent's text is judged first, by the rule `tool intake-trust --parent-text` applies
+//! ([`Trust::accepts`]), with the intake trust at the base commit: a text that does not count is
+//! `refused: issue-text-not-accepted` and one line on stderr, exit 1, naming the parent, the editor
+//! and the time for an edit that does not count, and the parent and the remedy for an event GitHub
+//! does not show after the parent was created; a history that does not account for it exits 2.
+//! Further ancestors are not judged. Once the responses directory and the parent are known, every run that does not exit 0
+//! removes `text-<parent>.json`, so no text that was not accepted is left under
+//! `.mintswarm/job/`; every caller runs fetch before assemble.
 //!
 //! An ancestor's owner is the nearest person, from that ancestor up the chain, who filed one: a
 //! user that is not of type `Bot` and whose login does not end in `[bot]`. The owner is trusted
@@ -56,14 +69,15 @@
 //! whose text starts with `Decision`, outside fenced blocks (`via: issue body`). The keeper's and
 //! the bee's logins, `<slug>[bot]`, come from their App configs, the first of `MSW_KEEPER_CONFIG`
 //! and `$HOME/.config/mintswarm/keeper-app.json` for the keeper, and of `MSW_APP_CONFIG` and
-//! `$HOME/.config/mintswarm/bee-app.json` for the bee; each is read only when a marker comment
-//! needs it.
+//! `$HOME/.config/mintswarm/bee-app.json` for the bee; both are read whenever there is an ancestor.
 //!
 //! The file is written atomically with mode 0644 and the run prints
 //! `ancestor decisions of #N from K ancestors in .mintswarm/job/inputs/ancestors.md`, exit 0.
-//! Any refusal exits 2 with one `ancestor-decisions: ` line on stderr and leaves no file.
+//! Anything else that stops it exits 2 with one `ancestor-decisions: ` line on stderr; neither
+//! that nor a refusal leaves a file.
 //!
 //! Intended differences of assemble from the Python:
+//! - the parent's text is judged, where the Python uses it as it stands;
 //! - `--base` must be a full commit id of the repository, where the Python takes any revision;
 //! - a marker comment's time must be in GitHub's form `YYYY-MM-DDTHH:MM:SSZ`, zero-padded with an
 //!   upper-case `T` and `Z`, where `strptime` also takes unpadded fields and a lower-case `t` and
@@ -85,11 +99,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mintswarm_config::{IntakeTrust, Trust};
 use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::issue_text::IssueText;
 use mintswarm_domain::records::Json;
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::{AppConfig, GitHubReads, ReadError, Token};
+use mintswarm_github::{GitHubReads, ReadError, Token};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::markdown::{is_py_space, py_rstrip, py_strip};
@@ -97,11 +113,12 @@ use mintswarm_rules::py::{lower, repr_str};
 
 use super::atomic_write;
 use super::changed::{failure, setup_error};
+use super::intake_trust::{Answer, Refusal, judge_parent, own_logins};
 use super::msw_vcs::checked_base;
 use super::plan_args::{self, Spec};
 use super::project_setup::{ConfigAt, config_at};
 use super::run_gates::Env;
-use super::tracker::{app_login, read_token, reads, runtime, split_repo};
+use super::tracker::{read_token, reads, runtime, split_repo};
 use crate::exec::git::{GitError, GitStore};
 
 /// The usage lines, one per subcommand.
@@ -176,7 +193,11 @@ pub fn run(
         };
     }
     let output = worktree.join(OUTPUT);
-    match remove(&output).and_then(|()| assemble(argv, worktree, env, &output)) {
+    let assembled = match remove(&output) {
+        Ok(()) => assemble(argv, worktree, env, &output),
+        Err(stop) => Err(stop.into()),
+    };
+    match assembled {
         Ok((issue, count)) => {
             let _ = writeln!(
                 stdout,
@@ -184,7 +205,11 @@ pub fn run(
             );
             Ok(Verdict::Clean)
         }
-        Err(stop) => {
+        Err(Stop::Refused(refusal)) => {
+            refusal.write(stderr);
+            Ok(Verdict::Hit)
+        }
+        Err(Stop::Unusable(stop)) => {
             let stop = match remove(&output) {
                 Ok(()) => stop,
                 Err(removal) => unusable(format!("{stop}; {removal}")),
@@ -193,6 +218,24 @@ pub fn run(
             Err(stop)
         }
     }
+}
+
+/// What ends assemble before the file is written.
+enum Stop {
+    /// The parent's text may not be handed to a job.
+    Refused(Refusal),
+    Unusable(Unusable),
+}
+
+impl From<Unusable> for Stop {
+    fn from(stop: Unusable) -> Self {
+        Self::Unusable(stop)
+    }
+}
+
+/// The name of the response that holds the text of `parent` with its history.
+fn text_name(parent: u64) -> String {
+    format!("text-{parent}.json")
 }
 
 // --- fetch ------------------------------------------------------------------
@@ -283,7 +326,7 @@ async fn fetch_into(
     let mut chain = Vec::new();
     let mut seen = HashSet::from([issue]);
     let mut current = issue;
-    while let Some(parent) = reads
+    while let Some(mut parent) = reads
         .read_parent_reply(token, IssueNumber(current))
         .await
         .map_err(|error| read_failed(&format!("the parent of #{current}"), &error))?
@@ -303,14 +346,18 @@ async fn fetch_into(
                 "#{issue} has more than {MAX_ANCESTORS} ancestors"
             )));
         }
+        if chain.is_empty() {
+            strip_text(&mut parent);
+        }
         store.save(&format!("parent-of-{current}.json"), &parent)?;
         seen.insert(number);
         chain.push(number);
         current = number;
     }
     let mut authors = BTreeMap::new();
-    for &number in &chain {
-        let data = reads
+    for (index, &number) in chain.iter().enumerate() {
+        let is_parent = index == 0;
+        let mut data = reads
             .read_issue_reply(token, IssueNumber(number))
             .await
             .map_err(|error| read_failed(&format!("issue #{number}"), &error))?;
@@ -319,12 +366,25 @@ async fn fetch_into(
                 "the reply for issue #{number} is not issue #{number}"
             )));
         }
+        if is_parent {
+            strip_text(&mut data);
+        }
         let saved = store.save(&format!("issue-{number}.json"), &data)?;
-        let edited = reads
-            .read_body_edited_reply(token, IssueNumber(number))
-            .await
-            .map_err(|error| read_failed(&format!("the lastEditedAt of #{number}"), &error))?;
-        store.save(&format!("edited-{number}.json"), &edited)?;
+        if is_parent {
+            let text = reads
+                .read_issue_text(token, IssueNumber(number))
+                .await
+                .map_err(|error| read_failed(&format!("the text of #{number}"), &error))?;
+            let text = serde_json::to_value(&text)
+                .map_err(|error| unusable(format!("cannot save the text of #{number}: {error}")))?;
+            store.save(&text_name(number), &text)?;
+        } else {
+            let edited = reads
+                .read_body_edited_reply(token, IssueNumber(number))
+                .await
+                .map_err(|error| read_failed(&format!("the lastEditedAt of #{number}"), &error))?;
+            store.save(&format!("edited-{number}.json"), &edited)?;
+        }
         let read_back = json::read(&saved)
             .map_err(|error| unusable(format!("issue-{number}.json is not JSON: {error}")))?;
         if let Some(login) = person(get(&read_back, "user")) {
@@ -360,6 +420,14 @@ async fn fetch_into(
         ("fetched_at".to_owned(), Json::String(now_utc())),
     ]);
     store.save_text("request.json", &json::to_file_text(&request, Style::DISK))
+}
+
+/// Takes the title and body out of an issue's `reply`.
+fn strip_text(reply: &mut serde_json::Value) {
+    if let Some(fields) = reply.as_object_mut() {
+        fields.remove("title");
+        fields.remove("body");
+    }
 }
 
 /// Saves the comment pages of `number` from 1, up to the first with fewer than a full page.
@@ -452,10 +520,15 @@ fn remove(path: &Path) -> Result<()> {
 }
 
 /// `assemble` with its arguments: the issue and the number of its ancestors once written.
-fn assemble(argv: &[OsString], cwd: &Path, env: Env<'_>, output: &Path) -> Result<(u64, usize)> {
+fn assemble(
+    argv: &[OsString],
+    cwd: &Path,
+    env: Env<'_>,
+    output: &Path,
+) -> std::result::Result<(u64, usize), Stop> {
     let rest = match argv.split_first() {
         Some((command, rest)) if command == "assemble" => rest,
-        _ => return Err(unusable(USAGE)),
+        _ => return Err(unusable(USAGE).into()),
     };
     let flags = plan_args::parse(rest, &SPEC)?;
     let issue = flags
@@ -464,15 +537,21 @@ fn assemble(argv: &[OsString], cwd: &Path, env: Env<'_>, output: &Path) -> Resul
         .map_err(|_| unusable(format!("--issue is out of range; {USAGE}")))?;
     let responses = Responses::open(&cwd.join(flags.required("--responses")))?;
     let chain = checked_chain(&responses.load("request.json")?, issue)?;
-    let authors = trusted_authors(cwd, flags.required("--base"))?;
-    let mut apps = Apps {
-        env,
-        keeper: None,
-        bee: None,
-    };
-    let text = render(issue, &chain, &responses, &authors, &mut apps)?;
-    write_output(output, &text)?;
-    Ok((issue, chain.len()))
+    let written = intake_trust(cwd, flags.required("--base"))
+        .map_err(Stop::from)
+        .and_then(|ingest| {
+            let text = render(issue, &chain, &responses, ingest, env)?;
+            Ok(write_output(output, &text)?)
+        });
+    match (written, chain.first()) {
+        (Ok(()), _) => Ok((issue, chain.len())),
+        (Err(stop), None) => Err(stop),
+        (Err(stop), Some(&parent)) => Err(match (responses.remove_text(parent), stop) {
+            (Ok(()), stop) => stop,
+            (Err(removal), Stop::Refused(_)) => removal.into(),
+            (Err(removal), Stop::Unusable(stop)) => unusable(format!("{stop}; {removal}")).into(),
+        }),
+    }
 }
 
 /// The ancestors `request` names for `issue`, nearest first.
@@ -533,11 +612,16 @@ fn positive(value: Option<&Json>) -> Option<u64> {
     }
 }
 
+/// `text` with CRLF and CR read as LF.
+fn newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// `value` as text with CRLF and CR read as LF; absent or `null` is empty.
 fn text_of(value: Option<&Json>, place: &str) -> Result<String> {
     match value {
         None | Some(Json::Null) => Ok(String::new()),
-        Some(Json::String(text)) => Ok(text.replace("\r\n", "\n").replace('\r', "\n")),
+        Some(Json::String(text)) => Ok(newlines(text)),
         Some(_) => Err(unusable(format!("{place} is not a string"))),
     }
 }
@@ -578,6 +662,40 @@ impl Responses {
 
     /// The strict JSON of the response `name`.
     fn load(&self, name: &str) -> Result<Json> {
+        let (path, text) = self.read(name)?;
+        json::read(&text)
+            .map_err(|error| unusable(format!("{} is not JSON: {error}", path.display())))
+    }
+
+    /// The text of `parent` with its history.
+    fn load_text(&self, parent: u64) -> Result<IssueText> {
+        let again = |stop: &dyn std::fmt::Display| {
+            unusable(format!(
+                "{stop}; run fetch again before assemble, which removes {} when it fails",
+                text_name(parent)
+            ))
+        };
+        let (path, text) = self.read(&text_name(parent)).map_err(|stop| again(&stop))?;
+        serde_json::from_str::<IssueText>(&text)
+            .ok()
+            .filter(|text| text.number.0 == parent)
+            .ok_or_else(|| again(&format!("{} is not the text of #{parent}", path.display())))
+    }
+
+    /// Removes the text of `parent`; a missing one is fine.
+    fn remove_text(&self, parent: u64) -> Result<()> {
+        let path = self.dir.join(text_name(parent));
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(unusable(format!(
+                "cannot remove {}: {error}",
+                path.display()
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// The path of the response `name` and what it holds.
+    fn read(&self, name: &str) -> Result<(PathBuf, String)> {
         let path = self.dir.join(name);
         let linked = fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink());
         if !self.entries.contains(OsStr::new(name)) || linked {
@@ -590,8 +708,7 @@ impl Responses {
             .map_err(|error| unusable(format!("cannot read {}: {error}", path.display())))?;
         let text = String::from_utf8(bytes)
             .map_err(|_| unusable(format!("{} is not JSON: not UTF-8", path.display())))?;
-        json::read(&text)
-            .map_err(|error| unusable(format!("{} is not JSON: {error}", path.display())))
+        Ok((path, text))
     }
 
     /// The comments of `number`, from its pages numbered 1 to k.
@@ -649,8 +766,8 @@ fn is_page(text: &str) -> bool {
 
 // --- trust --------------------------------------------------------------------
 
-/// The trusted authors of the project config's intake trust at the base commit, in lower case.
-fn trusted_authors(cwd: &Path, base: &str) -> Result<HashSet<String>> {
+/// The project config's intake trust at the base commit.
+fn intake_trust(cwd: &Path, base: &str) -> Result<IntakeTrust> {
     let checkout = match GitStore::open_checkout(cwd) {
         Ok(checkout) => checkout,
         Err(GitError::NotInRepository(_)) => return Err(unusable("not in a repository")),
@@ -659,12 +776,7 @@ fn trusted_authors(cwd: &Path, base: &str) -> Result<HashSet<String>> {
     let store = checkout.store;
     let base = checked_base(&store, base).map_err(|setup| setup_error(&setup, "--base"))?;
     match config_at(&store, &base).map_err(unusable)? {
-        ConfigAt::Loaded { config, .. } => Ok(config
-            .intake_trust()
-            .authors
-            .iter()
-            .map(|login| lower(&login.0))
-            .collect()),
+        ConfigAt::Loaded { config, .. } => Ok(config.intake_trust().clone()),
         ConfigAt::Unloaded { path, bytes, error } => {
             let bytes = bytes.ok_or_else(|| unusable(format!("no {path} at the base")))?;
             if String::from_utf8(bytes).is_err() {
@@ -733,40 +845,12 @@ fn owner_trust(
     })
 }
 
-// --- App logins ---------------------------------------------------------------
+// --- marker comments ----------------------------------------------------------
 
-/// The keeper's and the bee's logins, each read at the first comparison that needs it.
-struct Apps<'a> {
-    env: Env<'a>,
-    keeper: Option<String>,
-    bee: Option<String>,
-}
-
-impl Apps<'_> {
-    fn keeper(&mut self) -> Result<&str> {
-        if self.keeper.is_none() {
-            self.keeper = Some(
-                app_login(
-                    self.env,
-                    "keeper",
-                    "MSW_KEEPER_CONFIG",
-                    AppConfig::keeper_path,
-                )
-                .map_err(unusable)?,
-            );
-        }
-        Ok(self.keeper.as_deref().unwrap_or_default())
-    }
-
-    fn bee(&mut self) -> Result<&str> {
-        if self.bee.is_none() {
-            self.bee = Some(
-                app_login(self.env, "bee", "MSW_APP_CONFIG", AppConfig::default_path)
-                    .map_err(unusable)?,
-            );
-        }
-        Ok(self.bee.as_deref().unwrap_or_default())
-    }
+/// The keeper's and the bee's logins.
+struct Apps {
+    keeper: String,
+    bee: String,
 }
 
 /// Whether `created`, a time in GitHub's form, is before [`BEE_CUTOVER`].
@@ -937,15 +1021,21 @@ fn body_edited(responses: &Responses, number: u64) -> Result<String> {
     .ok_or_else(|| unusable(format!("{name} is not a lastEditedAt response")))?;
     match edited {
         Json::Null => Ok("none".to_owned()),
-        Json::String(time)
-            if !time.is_empty()
-                && time
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || b"T:Z.+-".contains(&byte)) =>
-        {
-            Ok(time.clone())
-        }
+        Json::String(time) => edit_time(time, &name),
         _ => Err(unusable(format!("{name} holds no time"))),
+    }
+}
+
+/// `time`, read from the response `name`, when it is written as a time.
+fn edit_time(time: &str, name: &str) -> Result<String> {
+    let written = !time.is_empty()
+        && time
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || b"T:Z.+-".contains(&byte));
+    if written {
+        Ok(time.to_owned())
+    } else {
+        Err(unusable(format!("{name} holds no time")))
     }
 }
 
@@ -969,7 +1059,7 @@ fn comment_decisions(
     owner: Option<&str>,
     trusted: bool,
     authors: &HashSet<String>,
-    apps: &mut Apps<'_>,
+    apps: &Apps,
 ) -> Result<Vec<Comment>> {
     let mut found = Vec::new();
     for item in comments {
@@ -1030,32 +1120,37 @@ fn comment_decisions(
 }
 
 /// Whether a marker comment by `login` counts: the keeper's, or the bee's before the cut-over.
-fn marker_steer(apps: &mut Apps<'_>, login: &str, created: &str, url: &str) -> Result<bool> {
-    if login == apps.keeper()? {
+fn marker_steer(apps: &Apps, login: &str, created: &str, url: &str) -> Result<bool> {
+    if login == apps.keeper {
         return Ok(true);
     }
-    Ok(before_cutover(created, url)? && login == apps.bee()?)
+    Ok(before_cutover(created, url)? && login == apps.bee)
 }
 
 // --- render -----------------------------------------------------------------------
 
-/// The ancestors' issues, each checked.
+/// The ancestors' issues, each checked. The parent's, the first, has no title here: its text is a
+/// response of its own.
 fn load_issues(chain: &[u64], responses: &Responses) -> Result<Vec<Json>> {
     chain
         .iter()
-        .map(|&number| {
+        .enumerate()
+        .map(|(index, &number)| {
             let data = responses.load(&format!("issue-{number}.json"))?;
             if !matches!(data, Json::Object(_)) || positive(get(&data, "number")) != Some(number) {
                 return Err(unusable(format!(
                     "issue-{number}.json is not issue #{number}"
                 )));
             }
-            let named = ["title", "html_url", "created_at"]
-                .iter()
-                .all(|key| as_str(get(&data, key)).is_some());
-            if !named {
+            let required: &[&str] = if index == 0 {
+                &["html_url", "created_at"]
+            } else {
+                &["title", "html_url", "created_at"]
+            };
+            if !required.iter().all(|key| as_str(get(&data, key)).is_some()) {
                 return Err(unusable(format!(
-                    "issue #{number} has no title, html_url or created_at"
+                    "issue #{number} has no {}",
+                    required.join(" or no ")
                 )));
             }
             Ok(data)
@@ -1063,20 +1158,37 @@ fn load_issues(chain: &[u64], responses: &Responses) -> Result<Vec<Json>> {
         .collect()
 }
 
-/// The text of `ancestors.md` for `issue` and its `chain`.
+/// The text of `ancestors.md` for `issue` and its `chain`, by the intake trust `ingest`, which
+/// also judges the parent's text.
 fn render(
     issue: u64,
     chain: &[u64],
     responses: &Responses,
-    authors: &HashSet<String>,
-    apps: &mut Apps<'_>,
-) -> Result<String> {
-    let issues = load_issues(chain, responses)?;
+    ingest: IntakeTrust,
+    env: Env<'_>,
+) -> std::result::Result<String, Stop> {
     let mut lines: Vec<String> = vec![format!("# Ancestor decisions: #{issue}"), String::new()];
-    if chain.is_empty() {
+    let Some(&parent) = chain.first() else {
         lines.push(format!("#{issue} has no ancestors."));
         return Ok(lines.join("\n") + "\n");
+    };
+    let [keeper, bee] = own_logins(env).map_err(unusable)?;
+    let apps = Apps {
+        keeper: keeper.0.clone(),
+        bee: bee.0.clone(),
+    };
+    let trust = Trust {
+        labels: ingest.labels,
+        authors: ingest.authors,
+        own: vec![keeper, bee],
+    };
+    let parent_text = responses.load_text(parent)?;
+    if let Answer::Refused(refusal) = judge_parent(&trust, &parent_text, issue)? {
+        return Err(Stop::Refused(refusal));
     }
+    let authors: HashSet<String> = trust.authors.iter().map(|login| lower(&login.0)).collect();
+    let authors = &authors;
+    let issues = load_issues(chain, responses)?;
     let names: Vec<String> = chain.iter().map(|number| format!("#{number}")).collect();
     lines.push(format!(
         "The ancestors of #{issue}, nearest first: {}.",
@@ -1087,10 +1199,12 @@ fn render(
         let owner = owner_of(&issues[index..]);
         let (trusted, why) = owner_trust(owner, authors, responses)?;
         let text = |key: &str| as_str(get(data, key)).unwrap_or_default();
+        let judged = (number == parent).then_some(&parent_text);
+        let title = judged.map_or_else(|| text("title"), |judged| judged.title.as_str());
         let url = text("html_url");
         let author = as_str(field(get(data, "user"), "login")).unwrap_or("ghost");
         lines.extend([
-            format!("## #{number} {}", one_line(text("title"))),
+            format!("## #{number} {}", one_line(title)),
             String::new(),
             format!("- URL: {url}"),
             format!(
@@ -1102,10 +1216,17 @@ fn render(
         ]);
         let mut count = 0;
         if trusted {
-            let body = text_of(get(data, "body"), &format!("the body of #{number}"))?;
+            let body = match judged {
+                Some(judged) => newlines(&judged.body),
+                None => text_of(get(data, "body"), &format!("the body of #{number}"))?,
+            };
             for section in decision_sections(&body) {
                 count += 1;
-                let edited = body_edited(responses, number)?;
+                let edited = match judged.map(|judged| judged.last_edited_at.as_deref()) {
+                    Some(None) => "none".to_owned(),
+                    Some(Some(time)) => edit_time(time, &text_name(number))?,
+                    None => body_edited(responses, number)?,
+                };
                 lines.extend([
                     format!("### Decision {count}"),
                     String::new(),
@@ -1122,7 +1243,7 @@ fn render(
             }
         }
         let comments = responses.comments(number)?;
-        for comment in comment_decisions(number, &comments, owner, trusted, authors, apps)? {
+        for comment in comment_decisions(number, &comments, owner, trusted, authors, &apps)? {
             count += 1;
             lines.extend([
                 format!("### Decision {count}"),

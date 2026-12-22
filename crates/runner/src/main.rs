@@ -375,11 +375,12 @@ enum Tool {
         operands: Vec<OsString>,
     },
     /// Print the keeper's approval or rejection record of a package, as the plane posts it,
-    /// after checking each listed artefact for an approval
+    /// after checking each listed artefact for an approval, or a judged-80 record from its data,
+    /// with the edited message templates of --definitions
     #[command(
         name = "approval-record",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool approval-record --repo OWNER/NAME --issue N --package PATH --package-url URL --ruling approved|rejected --approver LOGIN --time TIME [--answer ID] [--command PATH | --note TEXT]"
+        override_usage = "mintswarm-runner tool approval-record --repo OWNER/NAME --issue N --package PATH --package-url URL --ruling approved|rejected --approver LOGIN --time TIME [--answer ID] [--command PATH | --note TEXT] [--definitions DIR]\n       mintswarm-runner tool approval-record --policy judged-80 --data PATH [--definitions DIR]"
     )]
     ApprovalRecord {
         /// The tool's arguments, checked by the tool itself
@@ -432,12 +433,14 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Say whether an issue is eligible for work: it carries a trusted label that a trusted actor
-    /// set, by the config at the base; exits 1 with refused: issue-not-eligible when it is not
+    /// Say whether an issue is eligible for work and write the text judged: it carries a trusted
+    /// label that a trusted actor set, by the config at the base, and only trusted actors edited
+    /// its title and body since; with --parent-text, judge and write its parent's text too. Exits
+    /// 1 with refused: issue-not-eligible or refused: issue-text-not-accepted, writing nothing
     #[command(
         name = "intake-trust",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool intake-trust --worktree DIR --issue N --base COMMIT --repo OWNER/NAME"
+        override_usage = "mintswarm-runner tool intake-trust --worktree DIR --issue N --base COMMIT --repo OWNER/NAME --issue-text FILE [--parent-text FILE]"
     )]
     IntakeTrust {
         /// The tool's arguments, checked by the tool itself
@@ -864,27 +867,31 @@ fn probe_command(dir: &Path) -> Result<Verdict, Unusable> {
 
 /// One result as `probe` prints it.
 fn probe_line(result: &mintswarm_proto::runner::v1::ProbeResult) -> String {
-    use mintswarm_domain::probe::{Fact, ProbeValue};
+    use mintswarm_proto::runner::v1::probe_result::{self, fact};
 
     let mut line = format!("{} {}", result.id, result.source);
-    match probe::value_of(result) {
-        ProbeValue::Unknown => line.push_str(" unknown"),
-        ProbeValue::Known { version, facts } => {
-            if version.is_none() && facts.is_empty() {
-                line.push_str(" known");
-            }
-            if let Some(version) = version {
-                line.push_str(&format!(" {version}"));
-            }
-            for (name, fact) in facts {
-                let value = match fact {
-                    Fact::Bool(flag) => flag.to_string(),
-                    Fact::Integer(integer) => integer.to_string(),
-                    Fact::Text(text) => text,
-                };
-                line.push_str(&format!(" {name}={value}"));
-            }
-        }
+    let Some(probe_result::Result::Known(known)) = &result.result else {
+        line.push_str(" unknown");
+        return line;
+    };
+    let facts: Vec<(&String, &fact::Value)> = known
+        .facts
+        .iter()
+        .filter_map(|(name, fact)| Some((name, fact.value.as_ref()?)))
+        .collect();
+    if known.version.is_none() && facts.is_empty() {
+        line.push_str(" known");
+    }
+    if let Some(version) = &known.version {
+        line.push_str(&format!(" {version}"));
+    }
+    for (name, value) in facts {
+        let value = match value {
+            fact::Value::Flag(flag) => flag.to_string(),
+            fact::Value::Integer(integer) => integer.to_string(),
+            fact::Value::Text(text) => text.clone(),
+        };
+        line.push_str(&format!(" {name}={value}"));
     }
     line
 }

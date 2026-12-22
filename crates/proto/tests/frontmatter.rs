@@ -61,7 +61,7 @@ mod subset;
 use std::collections::BTreeSet;
 
 use mintswarm_domain::artefact::{NullRule, StringRule, message_rules};
-use mintswarm_domain::{ArtefactKind, FindingRoute, SafetyResult};
+use mintswarm_domain::{ArtefactKind, FindingRoute, SafetyResult, SteerResult};
 use mintswarm_proto::check::Rule;
 use mintswarm_proto::frontmatter::{
     FrontmatterError, KindFrontmatter, header_keys, read_data, read_kind,
@@ -971,6 +971,127 @@ fn only_the_domain_refuses_the_safety_verdict_divergences() {
                 "{kind:?}: {name}"
             );
         }
+    }
+}
+
+/// The schema of `kind`.
+fn schema_of(kind: ArtefactKind) -> Value {
+    kinds()
+        .into_iter()
+        .find_map(|(of, schema)| (of == kind).then_some(schema))
+        .expect("a schema of the kind")
+}
+
+/// The minimal landing sample with one steer verdict of each result.
+fn with_steer_verdicts() -> Value {
+    yaml(
+        &(minimal(ArtefactKind::Landing)
+            + "steer_verdicts:\n\
+               \x20 - { steer: 'https://x/1', result: followed, evidence: Nothing is asked. }\n\
+               \x20 - { steer: 'https://x/2', result: not_followed, evidence: No test of it. }\n\
+               \x20 - { steer: 'https://x/3', result: for_a_person, evidence: It says to wait. }\n"),
+    )
+}
+
+#[test]
+fn both_readers_accept_the_steer_verdicts() {
+    let kind = ArtefactKind::Landing;
+    let schema = schema_of(kind);
+    let value = with_steer_verdicts();
+    assert_eq!(problems(&value, &schema), Vec::<String>::new());
+    let read = domain(kind, &value).expect("the steer verdicts read");
+    assert_eq!(
+        read.steer_verdicts()
+            .expect("a landing document")
+            .iter()
+            .map(|verdict| (verdict.steer.as_str(), verdict.result))
+            .collect::<Vec<_>>(),
+        [
+            ("https://x/1", SteerResult::Followed),
+            ("https://x/2", SteerResult::NotFollowed),
+            ("https://x/3", SteerResult::ForAPerson),
+        ]
+    );
+    let mut null = value;
+    null["steer_verdicts"] = Value::Null;
+    for value in [null, yaml(&minimal(kind))] {
+        assert_eq!(problems(&value, &schema), Vec::<String>::new());
+        let read = domain(kind, &value).expect("an absent or null list reads");
+        assert_eq!(read.steer_verdicts(), Some(&[][..]));
+    }
+}
+
+#[test]
+fn both_readers_refuse_the_steer_verdict_mutations() {
+    let mutations: [EnvelopeMutation; 5] = [
+        ("an unknown key", |verdict| {
+            verdict["extra"] = Value::Bool(true);
+        }),
+        ("no steer", |verdict| {
+            verdict.as_object_mut().expect("a verdict").remove("steer");
+        }),
+        ("no result", |verdict| {
+            verdict.as_object_mut().expect("a verdict").remove("result");
+        }),
+        ("no evidence", |verdict| {
+            verdict
+                .as_object_mut()
+                .expect("a verdict")
+                .remove("evidence");
+        }),
+        ("a line break in the evidence", |verdict| {
+            verdict["evidence"] = Value::from("one\ntwo");
+        }),
+    ];
+    let kind = ArtefactKind::Landing;
+    let schema = schema_of(kind);
+    for (name, mutate) in mutations {
+        let mut value = with_steer_verdicts();
+        mutate(&mut value["steer_verdicts"][0]);
+        assert!(
+            !problems(&value, &schema).is_empty(),
+            "the schema accepts {name}"
+        );
+        domain(kind, &value).expect_err(name);
+    }
+    // an assessment carries none
+    let mut value = yaml(&minimal(ArtefactKind::Assessment));
+    value["steer_verdicts"] = with_steer_verdicts()["steer_verdicts"].clone();
+    assert!(!problems(&value, &schema_of(ArtefactKind::Assessment)).is_empty());
+    domain(ArtefactKind::Assessment, &value).expect_err("an assessment with steer verdicts");
+}
+
+/// A divergence between the two readers: the schema reads a steer verdict's result as any
+/// single-line string and cannot refuse a blank value or a repeated steer.
+#[test]
+fn only_the_domain_refuses_the_steer_verdict_divergences() {
+    let mutations: [EnvelopeMutation; 5] = [
+        ("an unknown result", |verdict| {
+            verdict["result"] = Value::from("unknown");
+        }),
+        ("a hyphenated result", |verdict| {
+            verdict["result"] = Value::from("not-followed");
+        }),
+        ("a blank steer", |verdict| {
+            verdict["steer"] = Value::from(" ");
+        }),
+        ("blank evidence", |verdict| {
+            verdict["evidence"] = Value::from(" ");
+        }),
+        ("a repeated steer", |verdict| {
+            verdict["steer"] = Value::from("https://x/2");
+        }),
+    ];
+    let kind = ArtefactKind::Landing;
+    let schema = schema_of(kind);
+    for (name, mutate) in mutations {
+        let mut value = with_steer_verdicts();
+        mutate(&mut value["steer_verdicts"][0]);
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        assert!(
+            matches!(domain(kind, &value), Err(FrontmatterError::Data(_))),
+            "{name}"
+        );
     }
 }
 

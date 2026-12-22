@@ -35,6 +35,12 @@ footprint's `gate_changes`, and, with or without an entry, each declared path th
 a command of `pipeline.gates.run` names, read by `gate_words` of the same `floor.py` from the base
 config's `pipeline.gates`, which the caller writes to the `--gates` file as JSON. Any `unsafe` entry refuses `unsafe-verdict`, before an uncovered subject refuses
 `missing-verdict`. An unusable judgement gives no verdict and lists no trigger.
+A landing document also holds the judge's `steer_verdicts`, one on each steer the landing record lists under
+`inputs.steers`, and its codes come in this order: `missing-verdict` when a `not_followed` names a steer that is
+not `trusted` or a URL the record does not list, so that such a request never returns the work; `unsafe-verdict`
+for an `unsafe` safety verdict or a `not_followed` on a trusted person's steer; and `missing-verdict` for a steer
+without a verdict, any other verdict on a URL the record does not list, and an uncovered path or trigger. A
+`for_a_person` on a listed steer refuses nothing here: the keeper refuses the landing on it.
 No waiver covers a `duplicate` or `contradicts` row in a plan's or a decomposition's
 `related` list, whether or not a question names it: such a row goes to a person in every
 mode, and refuses `related-stop`.
@@ -47,7 +53,8 @@ judgement is ignored, an unusable one included, and so is every floor rule but `
 `external-steps` and `blocking-questions`: the floor layer must be usable and hold a result for each
 of the three, an answered `blocking-questions` hit is the only hit that passes, and every other check
 above still counts. A protected path still needs its safe verdict: for an exempt plan or PR only the
-verdicts that name a protected path count, and no waived trigger or gate change needs one. `plan` then prints `experimental exemption`, and nothing for any other plan it
+safety verdicts that name a protected path count, and no waived trigger or gate change needs one; every
+steer verdict still counts. `plan` then prints `experimental exemption`, and nothing for any other plan it
 passes. `experimental` refuses `plan-exemption-lost` when every footprint path of the plan lies in a
 folder of `--folders` and a path of `--paths`, the diff's, does not. A `--paths` file holds the paths
 as `git diff -z` writes them, unquoted and each ended by a NUL, as a path may hold any other character.
@@ -76,6 +83,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[3]
 ASSIGN_APPROVERS = ROOT / ".mintswarm/dogfood/github/assign-approvers.py"
@@ -203,30 +211,91 @@ def usable_verdicts(verdicts) -> list:
     return verdicts
 
 
-def check_verdicts(subjects: list, verdicts: list, what: str):
-    """No `unsafe` verdict, then a `safe` one on each of `subjects`."""
-    unsafe = [entry for entry in verdicts if entry["result"] == "unsafe"]
-    if unsafe:
-        found = "; ".join(f"{', '.join(entry['subjects'])}: {entry.get('reason')}" for entry in unsafe)
-        refuse("unsafe-verdict", f"the judge finds {what} unsafe: {found}")
+class Steers(NamedTuple):
+    """What a landing judge's steer verdicts leave open, each list of texts."""
+
+    # A `not_followed` that may return no work: on an untrusted author's steer or an unlisted URL.
+    barred: list = []
+    # A `not_followed` on a trusted person's steer, which returns the work.
+    unfollowed: list = []
+    # The URL of each listed steer without a verdict, and of each other verdict on an unlisted URL.
+    missing: list = []
+
+
+def check_steers(steers, verdicts, usable: bool) -> Steers:
+    """What `verdicts`, the judge's `steer_verdicts`, leave open of `steers`, the record's `inputs.steers`.
+    Each is none when absent or null; any other shape raises ValueError, which refuses
+    `unreadable-input`. With an unusable judgement each URL either list names is missing."""
+    steers = [] if steers is None else steers
+    verdicts = [] if verdicts is None else verdicts
+    for entry in steers if isinstance(steers, list) else [None]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("url"), str):
+            raise ValueError(f"a steer of the landing record is not usable: {entry!r}")
+    for entry in verdicts if isinstance(verdicts, list) else [None]:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("steer"), str)
+            or entry.get("result") not in ("followed", "not_followed", "for_a_person")
+        ):
+            raise ValueError(f"a steer verdict is not usable: {entry!r}")
+    trusted = {entry["url"]: entry.get("trusted") is True for entry in steers}
+    if not usable:
+        return Steers(missing=list(dict.fromkeys([*trusted, *(entry["steer"] for entry in verdicts)])))
+    refused = [entry for entry in verdicts if entry["result"] == "not_followed"]
+    answered = {entry["steer"] for entry in verdicts}
+    unlisted = [e["steer"] for e in verdicts if e["steer"] not in trusted and e["result"] != "not_followed"]
+    return Steers(
+        barred=[entry["steer"] for entry in refused if not trusted.get(entry["steer"])],
+        unfollowed=[f"{e['steer']}: {e.get('evidence')}" for e in refused if trusted.get(e["steer"])],
+        missing=[url for url in trusted if url not in answered] + unlisted,
+    )
+
+
+def check_verdicts(subjects: list, verdicts: list, what: str, steers: Steers = Steers()):
+    """No `unsafe` verdict, then a `safe` one on each of `subjects`; with the `steers` of a landing, in the
+    order of the docstring. A `missing-verdict` names all that is missing, as the judge runs only once more."""
     safe = {subject for entry in verdicts for subject in entry["subjects"]}
     missing = [subject for subject in subjects if subject not in safe]
+    lacking = []
+    if steers.barred:
+        lacking.append(
+            f"the judge answers not_followed on: {', '.join(steers.barred)}, which no listed steer of a trusted "
+            "person has: an untrusted person's steer gets for_a_person, and a URL that is not listed no entry"
+        )
     if missing:
-        refuse("missing-verdict", f"the judge gives no safety verdict for {what} on: {', '.join(missing)}")
+        lacking.append(f"the judge gives no safety verdict for {what} on: {', '.join(missing)}")
+    if steers.missing:
+        lacking.append(
+            f"the judge gives no usable steer verdict on: {', '.join(steers.missing)}; each listed steer needs one, "
+            "and any other URL none"
+        )
+    if steers.barred:
+        refuse("missing-verdict", "; ".join(lacking))
+    unsafe = [entry for entry in verdicts if entry["result"] == "unsafe"]
+    found = [f"{', '.join(entry['subjects'])}: {entry.get('reason')}" for entry in unsafe]
+    returned = [f"the judge finds {what} unsafe: {'; '.join(found)}"] if found else []
+    if steers.unfollowed:
+        returned.append(f"the judge finds steers {what} does not follow: {'; '.join(steers.unfollowed)}")
+    if returned:
+        refuse("unsafe-verdict", "; ".join(returned))
+    if lacking:
+        refuse("missing-verdict", "; ".join(lacking))
 
 
-def check_protected(paths: list, globs: list, others: list, verdicts: list, what: str, exempt: bool):
+def check_protected(
+    paths: list, globs: list, others: list, verdicts: list, what: str, exempt: bool, steers: Steers = Steers()
+):
     """No `unsafe` verdict, then a `safe` one on each of `paths` a glob of `globs` matches and on each
     of `others`, every other subject: the waived triggers the judge lists and the gate changes of a
-    plan. When `exempt` by the experimental exemption, only the protected paths and the verdicts that
-    name one count."""
+    plan. When `exempt` by the experimental exemption, only the protected paths and the safety verdicts
+    that name one count, beside `steers`."""
     sys.dont_write_bytecode = True  # leave no __pycache__ next to the plan floor
     matching = load("msw_plan_floor", PLAN_FLOOR).matching
     hits = [p for p in dict.fromkeys(paths) if matching(globs, p, ci=True)]
     if exempt:
         others = []
         verdicts = [entry for entry in verdicts if set(entry["subjects"]) & set(hits)]
-    check_verdicts(list(dict.fromkeys(hits + others)), verdicts, what)
+    check_verdicts(list(dict.fromkeys(hits + others)), verdicts, what, steers)
 
 
 def entry_subject(entry: str, declared: list) -> str:
@@ -292,7 +361,7 @@ def check_plan_verdicts(args: dict, rec: dict):
 
 def check_landing_verdicts(args: dict, rec: dict):
     """The record bound to the landing document and the head, then `check_protected` on the changed
-    paths, with the verdicts the record carries."""
+    paths and `check_steers` on the recorded steers, with the verdicts the record carries."""
     layer = judge_layer(rec)
     if layer.get("sha256") != sha256(args["--landing"]) or rec["subject"]["head"]["commit"] != args["--head"]:
         refuse(
@@ -300,12 +369,14 @@ def check_landing_verdicts(args: dict, rec: dict):
             "the landing record was made from another landing document or at another head: run msw-landing-post",
         )
     triggers, verdicts = [], []
-    if layer.get("status") == "usable":
+    usable = layer.get("status") == "usable"
+    if usable:
         triggers = listed_waived(layer, lines(args["--waived"]))
         verdicts = usable_verdicts(layer.get("safety_verdicts"))
+    steers = check_steers((rec.get("inputs") or {}).get("steers"), layer.get("steer_verdicts"), usable)
     paths = changed_paths(args["--paths"])
     exempt = only_experimental(experimental_folders(args), paths)
-    check_protected(paths, protected_globs(args["--protected"]), triggers, verdicts, "the change", exempt)
+    check_protected(paths, protected_globs(args["--protected"]), triggers, verdicts, "the change", exempt, steers)
 
 
 def check_decomposition_verdicts(shown: dict):

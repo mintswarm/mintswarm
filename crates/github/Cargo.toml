@@ -24,6 +24,9 @@ base64 = { workspace = true, optional = true }
 hmac = { workspace = true }
 jsonwebtoken = { workspace = true }
 mintswarm-domain = { path = "../domain" }
+# The generated `runner/v1` credential intention, `credential_request::Binding`, that
+# `Permissions::for_binding` maps to the permissions a token is granted.
+mintswarm-proto = { path = "../proto" }
 reqwest = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process"] }
 serde = { workspace = true, features = ["derive"] }

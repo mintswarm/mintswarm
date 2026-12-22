@@ -12,8 +12,8 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 
 use mintswarm_domain::ids::InstallationId;
-use mintswarm_domain::plane::CredentialBinding;
 use mintswarm_domain::retry::{Exhausted, RetryPolicy};
+use mintswarm_proto::runner::v1::credential_request::Binding;
 
 use crate::config::{AppConfig, ConfigError};
 use crate::jwt::{JwtError, app_jwt, sign_jwt};
@@ -125,11 +125,11 @@ impl Permissions {
     /// What a credential intention is granted on its repository, as GitHub names it: reading
     /// contents to fetch, writing contents to push, and writing pull requests to open one. GitHub
     /// adds `metadata: read` itself, and no binding is granted `workflows`.
-    pub fn for_binding(binding: &CredentialBinding) -> Self {
+    pub fn for_binding(binding: &Binding) -> Self {
         match binding {
-            CredentialBinding::Fetch => Self::read(["contents"]),
-            CredentialBinding::Push { .. } => Self::write(["contents"]),
-            CredentialBinding::OpenPullRequest { .. } => Self::write(["pull_requests"]),
+            Binding::Fetch(_) => Self::read(["contents"]),
+            Binding::Push(_) => Self::write(["contents"]),
+            Binding::OpenPullRequest(_) => Self::write(["pull_requests"]),
         }
     }
 

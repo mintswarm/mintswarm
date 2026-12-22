@@ -1,15 +1,21 @@
 //! `tracker.ingest` loads into a [`Trust`], and [`Trust::eligible`] judges an issue by who set
 //! its trusted label. `tracker.actions` loads into an [`ActionTable`] with a row for every
 //! [`Action`], and the loader refuses a table that is not one. [`IntakeTrust::eligible`] adds the
-//! permission rule.
+//! permission rule. [`Trust::accepts`] judges an issue's title and body by who edited them: the
+//! one full table of every kind of actor, before, in the second of and after the starting point,
+//! for an issue, a labelled parent and a parent judged from its creation.
 
 #![cfg(test)]
 
 use mintswarm_config::{
-    Action, ActionTable, ActionTrust, Eligibility, IntakeTrust, People, Trust, TrustPermission,
-    load_repo_config,
+    Acceptance, Action, ActionTable, ActionTrust, Eligibility, IntakeTrust, People, StartedAt,
+    TextEdit, TextPart, TextStart, Trust, TrustPermission, load_repo_config,
 };
-use mintswarm_domain::tracker::{LabelSetter, LabelSetters, Login, RepoRole, SetBy, is_bot};
+use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::issue_text::{BodyEdit, IssueText, TextChange, TextEvent};
+use mintswarm_domain::tracker::{
+    LabelChange, LabelSetter, LabelSetters, Login, RepoRole, SetBy, is_bot,
+};
 use serde_json::{Value, json};
 
 const REPO_JSON: &str = include_str!("conformance/repo-config.json");
@@ -549,6 +555,409 @@ fn an_issue_is_eligible_by_who_set_its_trusted_label() {
     };
     for trust in [no_labels, no_authors, Trust::default()] {
         assert_eq!(trust.eligible(&labels, &set), Untrusted, "{trust:?}");
+    }
+}
+
+/// The trust the text tests judge by: `zmij` listed, with the keeper and the bee its own Apps.
+fn text_trust() -> Trust {
+    Trust {
+        labels: strings(&["mintswarm", "factory"]),
+        authors: logins(&["zmij"]),
+        own: logins(&["acme-keeper[bot]", "acme-bee[bot]"]),
+    }
+}
+
+/// Every kind of actor, and whether it is trusted.
+const ACTORS: [(&str, Option<&str>, bool); 8] = [
+    ("a listed person", Some("zmij"), true),
+    ("the same in another letter case", Some("ZMIJ"), true),
+    ("the keeper", Some("acme-keeper[bot]"), true),
+    ("the bee", Some("acme-bee[bot]"), true),
+    ("a person named like an App's slug", Some("acme-bee"), false),
+    ("another App", Some("other[bot]"), false),
+    ("an unlisted person", Some("ann"), false),
+    ("no named editor", None, false),
+];
+
+/// A time on the day of the tests.
+fn at(time: &str) -> String {
+    format!("2026-12-18T{time}:00Z")
+}
+
+fn account(login: &str) -> LabelSetter {
+    LabelSetter {
+        login: Login(login.to_owned()),
+        bot: is_bot(login, None),
+    }
+}
+
+/// `actor` set `label`, or removed it.
+fn label_event(time: &str, label: &str, added: bool, actor: Option<&str>) -> TextEvent {
+    TextEvent {
+        at: Some(at(time)),
+        change: TextChange::Label(LabelChange {
+            label: Some(label.to_owned()),
+            added,
+            actor: actor.map(account),
+        }),
+    }
+}
+
+fn title_event(time: &str, actor: Option<&str>) -> TextEvent {
+    TextEvent {
+        at: Some(at(time)),
+        change: TextChange::Title(actor.map(account)),
+    }
+}
+
+fn body_edit(time: &str, editor: Option<&str>) -> BodyEdit {
+    BodyEdit {
+        editor: editor.map(|login| Login(login.to_owned())),
+        at: at(time),
+    }
+}
+
+/// Issue 7, which `author` wrote at 08:00, carrying `labels`, with `events` and `edits` newest
+/// first and a history that accounts for its text.
+fn text(author: &str, labels: &[&str], events: Vec<TextEvent>, edits: Vec<BodyEdit>) -> IssueText {
+    IssueText {
+        number: IssueNumber(7),
+        title: "An issue".to_owned(),
+        body: "Its body".to_owned(),
+        labels: strings(labels),
+        author: Some(Login(author.to_owned())),
+        created_at: at("08:00"),
+        last_edited_at: edits.first().map(|edit| edit.at.clone()),
+        events,
+        edits,
+        title_accounted: true,
+        body_accounted: true,
+    }
+}
+
+fn labelled(label: &str, setter: &str) -> StartedAt {
+    StartedAt::Label {
+        label: label.to_owned(),
+        setter: Login(setter.to_owned()),
+    }
+}
+
+fn edited(part: TextPart, editor: Option<&str>, time: &str, from: StartedAt) -> Acceptance {
+    Acceptance::Edited {
+        edit: TextEdit {
+            part,
+            editor: editor.map(|login| Login(login.to_owned())),
+            at: at(time),
+        },
+        from,
+    }
+}
+
+#[test]
+fn an_edit_after_the_trusted_label_counts_only_when_a_trusted_actor_made_it() {
+    let trust = text_trust();
+    let set = || label_event("09:00", "mintswarm", true, Some("zmij"));
+    let from = || labelled("mintswarm", "zmij");
+    // For an issue, and for a parent that carries the label, whoever wrote either.
+    for start in [TextStart::Label, TextStart::LabelOrAuthor] {
+        for (case, actor, trusted) in ACTORS {
+            for (time, after) in [("08:30", false), ("09:00", true), ("10:00", true)] {
+                let expected = |part| {
+                    if trusted || !after {
+                        Acceptance::Accepted(from())
+                    } else {
+                        edited(part, actor, time, from())
+                    }
+                };
+                let case = format!("{start:?}: {case} at {time}");
+                let body = text(
+                    "ann",
+                    &["mintswarm"],
+                    vec![set()],
+                    vec![body_edit(time, actor)],
+                );
+                assert_eq!(
+                    trust.accepts(&body, start),
+                    expected(TextPart::Body),
+                    "{case}: body"
+                );
+
+                // In the label's own second the title change counts as after it wherever the
+                // timeline lists it.
+                let change = || title_event(time, actor);
+                let orders = match time {
+                    "08:30" => vec![vec![set(), change()]],
+                    "09:00" => vec![vec![set(), change()], vec![change(), set()]],
+                    _ => vec![vec![change(), set()]],
+                };
+                for events in orders {
+                    let title = text("ann", &["mintswarm"], events, Vec::new());
+                    assert_eq!(
+                        trust.accepts(&title, start),
+                        expected(TextPart::Title),
+                        "{case}: title, {:?}",
+                        title.events
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_parent_without_a_trusted_label_starts_at_its_creation_by_a_trusted_actor() {
+    let trust = text_trust();
+    let from = || StartedAt::Creation(Login("acme-bee[bot]".to_owned()));
+    for (case, actor, trusted) in ACTORS {
+        // The creation's own second is after it too.
+        for time in ["08:00", "10:00"] {
+            let expected = |part| {
+                if trusted {
+                    Acceptance::Accepted(from())
+                } else {
+                    edited(part, actor, time, from())
+                }
+            };
+            let bee = "acme-bee[bot]";
+            let body = text(bee, &["bug"], Vec::new(), vec![body_edit(time, actor)]);
+            let title = text(bee, &[], vec![title_event(time, actor)], Vec::new());
+            for (text, part) in [(body, TextPart::Body), (title, TextPart::Title)] {
+                assert_eq!(
+                    trust.accepts(&text, TextStart::LabelOrAuthor),
+                    expected(part),
+                    "{case} at {time}: {part:?}"
+                );
+                // An issue entering work needs the label, whoever wrote it.
+                assert_eq!(
+                    trust.accepts(&text, TextStart::Label),
+                    Acceptance::NotTakenIn,
+                    "{case} at {time}: {part:?}"
+                );
+            }
+        }
+        // Who wrote the parent decides as who edits it does.
+        if let Some(author) = actor {
+            let untouched = text(author, &[], Vec::new(), Vec::new());
+            let expected = if trusted {
+                Acceptance::Accepted(StartedAt::Creation(Login(author.to_owned())))
+            } else {
+                Acceptance::NotTakenIn
+            };
+            assert_eq!(
+                trust.accepts(&untouched, TextStart::LabelOrAuthor),
+                expected,
+                "written by {case}"
+            );
+        }
+    }
+    let nobodys = IssueText {
+        author: None,
+        ..text("zmij", &[], Vec::new(), Vec::new())
+    };
+    assert_eq!(
+        trust.accepts(&nobodys, TextStart::LabelOrAuthor),
+        Acceptance::NotTakenIn
+    );
+    // A label an untrusted actor set is no starting point, and the author still is one.
+    let set_badly = text(
+        "zmij",
+        &["mintswarm"],
+        vec![label_event("09:00", "mintswarm", true, Some("ann"))],
+        Vec::new(),
+    );
+    assert_eq!(
+        trust.accepts(&set_badly, TextStart::LabelOrAuthor),
+        Acceptance::Accepted(StartedAt::Creation(Login("zmij".to_owned())))
+    );
+    assert_eq!(
+        trust.accepts(&set_badly, TextStart::Label),
+        Acceptance::NotTakenIn
+    );
+}
+
+#[test]
+fn every_edit_since_the_newest_trusted_label_event_counts() {
+    let trust = text_trust();
+    let accepts = |labels: &[&str], events, edits| {
+        trust.accepts(&text("ann", labels, events, edits), TextStart::Label)
+    };
+    let set = |time| label_event(time, "mintswarm", true, Some("zmij"));
+    let from = || labelled("mintswarm", "zmij");
+
+    // A trusted edit after one that does not count does not take the text in, and the oldest
+    // that does not count is the one named, whichever part it changed.
+    let later = || {
+        vec![
+            body_edit("12:00", Some("zmij")),
+            body_edit("11:00", Some("bob")),
+        ]
+    };
+    assert_eq!(
+        accepts(&["mintswarm"], vec![set("09:00")], later()),
+        edited(TextPart::Body, Some("bob"), "11:00", from())
+    );
+    assert_eq!(
+        accepts(
+            &["mintswarm"],
+            vec![title_event("10:00", Some("ann")), set("09:00")],
+            later()
+        ),
+        edited(TextPart::Title, Some("ann"), "10:00", from())
+    );
+
+    // The label set again after them takes the text in.
+    let removed = || label_event("12:30", "mintswarm", false, Some("zmij"));
+    assert_eq!(
+        accepts(
+            &["mintswarm"],
+            vec![set("13:00"), removed(), set("09:00")],
+            later()
+        ),
+        Acceptance::Accepted(from())
+    );
+    // Set again by someone who is not trusted, the label has no trusted setter left.
+    let by_ann = label_event("13:00", "mintswarm", true, Some("ann"));
+    assert_eq!(
+        accepts(
+            &["mintswarm"],
+            vec![by_ann, removed(), set("09:00")],
+            later()
+        ),
+        Acceptance::NotTakenIn
+    );
+
+    // Of two trusted labels the one set last is the start, when a trusted actor set it and the
+    // issue still carries it.
+    let factory = |actor| label_event("13:00", "factory", true, Some(actor));
+    let both = &["mintswarm", "factory"][..];
+    assert_eq!(
+        accepts(both, vec![factory("acme-bee[bot]"), set("09:00")], later()),
+        Acceptance::Accepted(labelled("factory", "acme-bee[bot]"))
+    );
+    for (labels, actor) in [(both, "ann"), (&["mintswarm"][..], "zmij")] {
+        assert_eq!(
+            accepts(labels, vec![factory(actor), set("09:00")], later()),
+            edited(TextPart::Body, Some("bob"), "11:00", from()),
+            "{labels:?} {actor}"
+        );
+    }
+}
+
+#[test]
+fn a_history_that_does_not_account_for_the_text_is_no_answer() {
+    let trust = text_trust();
+    let base = |edits| {
+        let set = label_event("09:00", "mintswarm", true, Some("zmij"));
+        text("zmij", &["mintswarm"], vec![set], edits)
+    };
+    let accepted = || Acceptance::Accepted(labelled("mintswarm", "zmij"));
+    let untitled = |text| IssueText {
+        title_accounted: false,
+        ..text
+    };
+    let unbodied = |text, last: Option<&str>| IssueText {
+        body_accounted: false,
+        last_edited_at: last.map(at),
+        ..text
+    };
+    let early = || vec![body_edit("08:30", Some("ann"))];
+    for (case, text, expected) in [
+        ("the title", untitled(base(Vec::new())), Acceptance::Unread),
+        (
+            "an edit not listed",
+            unbodied(base(early()), Some("10:00")),
+            Acceptance::Unread,
+        ),
+        (
+            "an edit not listed in the label's second",
+            unbodied(base(early()), Some("09:00")),
+            Acceptance::Unread,
+        ),
+        (
+            "no known edit time",
+            unbodied(base(Vec::new()), None),
+            Acceptance::Unread,
+        ),
+        (
+            "a listed edit after the label",
+            unbodied(base(vec![body_edit("10:00", Some("zmij"))]), None),
+            Acceptance::Unread,
+        ),
+        // Every known edit precedes the label, so none of them can matter.
+        (
+            "a late history",
+            unbodied(base(early()), Some("08:40")),
+            accepted(),
+        ),
+        // An edit that is listed and does not count needs no more of the history.
+        (
+            "an untrusted edit",
+            untitled(unbodied(base(vec![body_edit("10:00", Some("ann"))]), None)),
+            edited(
+                TextPart::Body,
+                Some("ann"),
+                "10:00",
+                labelled("mintswarm", "zmij"),
+            ),
+        ),
+    ] {
+        assert_eq!(trust.accepts(&text, TextStart::Label), expected, "{case}");
+    }
+
+    // From a creation every edit matters.
+    let parent = |events, edits| text("zmij", &[], events, edits);
+    for (case, text) in [
+        ("a title", untitled(parent(Vec::new(), Vec::new()))),
+        (
+            "a body",
+            unbodied(
+                parent(Vec::new(), vec![body_edit("08:30", Some("zmij"))]),
+                Some("08:30"),
+            ),
+        ),
+    ] {
+        assert_eq!(
+            trust.accepts(&text, TextStart::LabelOrAuthor),
+            Acceptance::Unread,
+            "{case}"
+        );
+    }
+    // An event not shown may be a title change, and no later read shows it: a parent judged from
+    // its creation is held. That holds for a labelled parent too, when the event not shown is newer
+    // than its label event and so may decide the label.
+    let set = || label_event("09:00", "mintswarm", true, Some("zmij"));
+    let written = || StartedAt::Creation(Login("zmij".to_owned()));
+    for (case, labels, events) in [
+        ("an unlabelled parent", &[][..], vec![TextEvent::unnamed()]),
+        (
+            "a labelled parent",
+            &["mintswarm"][..],
+            vec![TextEvent::unnamed(), set()],
+        ),
+    ] {
+        let text = text("zmij", labels, events, Vec::new());
+        assert_eq!(
+            trust.accepts(&text, TextStart::LabelOrAuthor),
+            Acceptance::Hidden(written()),
+            "{case}"
+        );
+    }
+    // A trusted label set again after it starts after it, and the text is taken in.
+    let again = text(
+        "zmij",
+        &["mintswarm"],
+        vec![set(), TextEvent::unnamed()],
+        Vec::new(),
+    );
+    assert_eq!(trust.accepts(&again, TextStart::LabelOrAuthor), accepted());
+
+    // For an issue, newer than the label event it may be the label's; older, it changes nothing.
+    for (events, expected) in [
+        (vec![TextEvent::unnamed(), set()], Acceptance::NotTakenIn),
+        (vec![set(), TextEvent::unnamed()], accepted()),
+    ] {
+        let text = text("ann", &["mintswarm"], events, Vec::new());
+        assert_eq!(trust.accepts(&text, TextStart::Label), expected);
     }
 }
 

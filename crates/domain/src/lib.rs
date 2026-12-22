@@ -29,6 +29,7 @@ pub mod handoff;
 pub mod hosting;
 pub mod ids;
 pub mod interaction;
+pub mod issue_text;
 pub mod item_dag;
 pub mod item_graph;
 pub mod landing_kinds;
@@ -38,7 +39,6 @@ pub mod ownership;
 pub mod permissions;
 pub mod pipeline;
 pub mod plan;
-pub mod plane;
 pub mod priority;
 pub mod probe;
 pub mod process_log;
@@ -61,7 +61,6 @@ pub mod tenets;
 pub mod time;
 pub mod tracker;
 pub mod vcs;
-pub mod work;
 
 pub use access_request::AccessRequestData;
 pub use action_result::{ResultArtefact, ResultData, ResultStatus};
@@ -69,7 +68,8 @@ pub use analysis::{AnalysisData, AnalysisSplit, SplitReason};
 pub use approval_data::{ApprovalBinding, ApprovalPackageData, ApprovalRecordData};
 pub use artefact::ArtefactKind;
 pub use assessment::{
-    AssessmentData, AssessmentEnvelope, LandingData, SafetyResult, SafetyVerdict, VerdictData,
+    AssessmentData, AssessmentEnvelope, LandingData, SafetyResult, SafetyVerdict, SteerResult,
+    SteerVerdict, VerdictData,
 };
 pub use decomposition::{ChildKind, DecompositionChild, DecompositionData};
 pub use design::DesignData;

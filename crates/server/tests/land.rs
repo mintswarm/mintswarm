@@ -1357,10 +1357,21 @@ fn judged_request(home: &Home, repository: &Repository) -> land::Request {
     }
 }
 
+/// Scripts the read of the issue's comments, which a judged check pass makes last.
+fn script_issue_comments(server: &Responder) {
+    server.reply(200, issue());
+    server.reply(200, "[]");
+}
+
 /// Scripts the judged checks: the record read with the issues-read mint, the changed files with
 /// the read mint, and the check pass: the pull request, the resolution's thread read and the
-/// checks, with no approval steer.
+/// checks, with no approval steer, and the issue's comments.
 fn script_judged_checks(server: &Responder, record: &str) {
+    script_judged_checks_with(server, record, "[]");
+}
+
+/// [`script_judged_checks`] with the pull request's comments `conversation`.
+fn script_judged_checks_with(server: &Responder, record: &str, conversation: &str) {
     script_mint(server, ISSUES_TOKEN);
     server.reply(
         200,
@@ -1378,9 +1389,10 @@ fn script_judged_checks(server: &Responder, record: &str) {
     server.reply(200, STATUSES);
     server.reply(200, NO_THREADS);
     server.reply(200, issue());
+    server.reply(200, conversation);
     server.reply(200, "[]");
     server.reply(200, "[]");
-    server.reply(200, "[]");
+    script_issue_comments(server);
 }
 
 fn judged_check_requests() -> Vec<String> {
@@ -1394,6 +1406,7 @@ fn judged_check_requests() -> Vec<String> {
     expected.push("POST /graphql".to_owned());
     expected.extend(check_reads());
     expected.extend(steer_reads());
+    expected.extend(steer_reads().into_iter().take(2));
     expected
 }
 
@@ -1422,7 +1435,32 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
     home.put_keeper();
     let repository = repository();
     let server = Responder::start().await;
-    script_judged_checks(&server, &landing_record(&[], 85, &["credentials"]));
+    // A person asked for something after the plan's approval, and the judge found it followed.
+    let asked = serde_json::json!({
+        "id": 550, "user": {"login": "maintainer", "type": "User"}, "body": "Log it once.",
+        "created_at": "2026-12-01T12:00:00Z", "updated_at": "2026-12-01T12:00:00Z",
+        "html_url": format!("https://github.com/{REPO}/pull/{PR}#issuecomment-550"),
+    });
+    let mut record: serde_json::Value =
+        serde_json::from_str(&landing_record(&["steers"], 85, &["credentials"])).unwrap();
+    for rule in record["layers"]["floor"]["rules"].as_array_mut().unwrap() {
+        if rule["rule"] == "steers" {
+            rule["reasons"] = serde_json::json!([asked["html_url"]]);
+        }
+    }
+    record["inputs"]["steers"] = serde_json::json!([{
+        "url": asked["html_url"], "author": "maintainer", "time": asked["created_at"],
+        "edited_at": null, "trusted": true,
+        "sha256": mintswarm_rules::binding::digest(b"Log it once."),
+    }]);
+    record["layers"]["judgement"]["steer_verdicts"] = serde_json::json!([{
+        "steer": asked["html_url"], "result": "followed", "evidence": "lib.rs:3 logs it once",
+    }]);
+    script_judged_checks_with(
+        &server,
+        &record.to_string(),
+        &serde_json::json!([asked]).to_string(),
+    );
     // The resolution after the checks: no answered thread.
     server.reply(200, NO_THREADS);
     script_mint(&server, REVIEW_TOKEN);
@@ -1458,9 +1496,10 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
         server.reply(200, STATUSES);
         server.reply(200, NO_THREADS);
         server.reply(200, issue());
-        server.reply(200, serde_json::json!([steer]).to_string());
+        server.reply(200, serde_json::json!([asked, steer]).to_string());
         server.reply(200, "[]");
         server.reply(200, "[]");
+        script_issue_comments(&server);
     }
     script_mint(&server, MERGE_TOKEN);
     script_success_post(&server, None);
@@ -1589,11 +1628,12 @@ async fn a_judged_refusal_prints_its_refusals_and_writes_nothing() {
     assert_eq!(outcome.code, FAILED, "stderr {:?}", outcome.stderr);
     assert_eq!(outcome.stdout, "");
     let lines: Vec<&str> = outcome.stderr.lines().collect();
-    assert_eq!(lines.len(), 4, "{lines:?}");
-    for line in &lines[..3] {
+    // the hit, the steer it stands for, the confidence and the trigger
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    for line in &lines[..4] {
         assert!(line.starts_with(&format!("{PREFIX}refused: ")), "{lines:?}");
     }
-    assert_eq!(lines[3], format!("{PREFIX}#{PR} was not merged"));
+    assert_eq!(lines[4], format!("{PREFIX}#{PR} was not merged"));
     assert_eq!(writes(&outcome), Vec::<String>::new());
     assert_eq!(outcome.summary(), judged_check_requests());
 }

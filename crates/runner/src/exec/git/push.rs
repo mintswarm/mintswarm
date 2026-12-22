@@ -24,7 +24,6 @@
 //! user or system git config changes its bytes: the same store gives the same hash.
 
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::plane::Credential;
 use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, Remote, RemoteHead, Token};
 use sha2::{Digest as _, Sha256};
 
@@ -203,9 +202,8 @@ impl GitStore {
         rev: &RevId,
         lease: Option<&RevId>,
         to: &Remote,
-        cred: &Credential,
+        cred: Token<'_>,
     ) -> Result<BranchPush, GitError> {
-        let cred = Token::new(&cred.token);
         let lease = lease.map(|id| RemoteHead::At(id.clone()));
         match push_core(self, branch, rev, lease.as_ref(), to, cred)? {
             Pushed::Done(id) => Ok(BranchPush::Pushed(id)),
@@ -228,14 +226,14 @@ impl GitStore {
         &self,
         branch: &BranchName,
         to: &Remote,
-        cred: &Credential,
+        cred: Token<'_>,
     ) -> Result<RemoteHead, GitError> {
         check_url(&to.url, self.allow_file)?;
         check_remote_name(&to.name)?;
         if !BranchName::is_valid(&branch.0) {
             return Err(GitError::RefName(branch.0.clone()));
         }
-        remote_head(self, to, &target(branch), Token::new(&cred.token))
+        remote_head(self, to, &target(branch), cred)
     }
 
     /// The commit `refname` is at, or `None` when it names none. Only a `refs/heads/` or

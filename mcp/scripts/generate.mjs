@@ -8,9 +8,9 @@
 // into build/gen/es/:
 // - mintswarm.watch.v1 and the runner's local mintswarm.runner.local.v1;
 // - the Control API's mintswarm.control.v1 and its import closure: mintswarm.job.v1, the
-//   runner's events.proto and the artefact.proto it imports, and the vendored opentelemetry
-//   collector logs and trace services with the logs, trace, common and resource protos
-//   beneath them;
+//   auth.v1 availability.proto, the runner's events.proto and the artefact.proto it imports,
+//   and the vendored opentelemetry collector logs and trace services with the logs, trace,
+//   common and resource protos beneath them;
 // - the vendored google.api files that the HTTP annotations import, annotations.proto and the
 //   http.proto it imports, and google/rpc/error_details.proto, whose ErrorInfo carries a
 //   Control API error's reason.
@@ -54,6 +54,8 @@ const result = spawnSync(
     "api/proto/mintswarm/control/v1",
     "--path",
     "api/proto/mintswarm/job/v1",
+    "--path",
+    "api/proto/mintswarm/auth/v1/availability.proto",
     "--path",
     "api/proto/mintswarm/runner/v1/events.proto",
     "--path",

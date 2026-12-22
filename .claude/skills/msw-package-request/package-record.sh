@@ -65,7 +65,7 @@ decomposition_publish() {
 decomposition_package() {
     local job="$1" judged="$2" note="$3" out="$4" commands tmp
     tmp="$(dirname "$out")"
-    commands="$(msw_server approvals commands decomposition)" ||
+    commands="$(msw_commands decomposition)" ||
         msw_fail "mintswarm-server approvals commands decomposition failed"
     jq -n --rawfile remark "${note:-/dev/null}" --arg file "$note" --arg commands "$commands" --argjson judged "$judged" \
         --arg decomposition "$DECOMPOSITION_URL" --arg assessment "$ASSESSMENT_URL" \

@@ -5,21 +5,12 @@
 use std::process::Command;
 
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::plane::Credential;
 use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, RemoteHead, Token, Vcs};
 
 use super::{Fixture, fixture_git, script, text};
 use crate::exec::git::{BranchPush, GitError};
 
-fn credential() -> Credential {
-    Credential {
-        token: "unused-by-file-remotes".to_owned(),
-        expires_at: "2099-01-01T00:00:00Z".to_owned(),
-        permissions: vec!["contents:write".to_owned()],
-    }
-}
-
-/// The token of [`credential`], for `Vcs::push`.
+/// The token every push and remote read passes; `file://` remotes never use it.
 fn token() -> Token<'static> {
     Token::new("unused-by-file-remotes")
 }
@@ -154,7 +145,7 @@ fn push_branch_without_a_lease_refuses_a_non_fast_forward() {
             &fixture.side,
             None,
             &fixture.remote(),
-            &credential(),
+            token(),
         )
         .unwrap();
     assert_eq!(
@@ -178,7 +169,7 @@ fn push_branch_without_a_lease_fast_forwards_and_a_retry_counts_as_done() {
                 &fixture.merged,
                 None,
                 &fixture.remote(),
-                &credential(),
+                token(),
             )
             .unwrap();
         assert_eq!(pushed, BranchPush::Pushed(fixture.merged.clone()));
@@ -200,7 +191,7 @@ fn push_branch_with_a_lease_replaces_only_the_expected_head() {
                 &fixture.side,
                 Some(lease),
                 &fixture.remote(),
-                &credential(),
+                token(),
             )
             .unwrap()
     };
@@ -231,7 +222,7 @@ fn push_branch_reports_a_remote_refusal() {
             &fixture.side,
             None,
             &fixture.remote(),
-            &credential(),
+            token(),
         )
         .unwrap();
     assert!(matches!(pushed, BranchPush::Refused(_)), "{pushed:?}");
@@ -260,7 +251,7 @@ fn a_planted_pushurl_redirect_fails_without_running_ssh() {
             &fixture.side,
             None,
             &to,
-            &credential(),
+            token(),
         );
         assert!(pushed.is_err(), "{redirect}: {pushed:?}");
         assert!(!marker.exists(), "{redirect}: ssh ran");

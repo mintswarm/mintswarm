@@ -5,6 +5,9 @@
 //!
 //! Each rule appends to the step's plan and reads the run through a [`RunView`], so it sees what
 //! the same plan has already added. A rule that refuses leaves the plan as it was.
+//!
+//! How a run ends, by a root exit, a hand-over to an escalation, a `stop` or a `rematch`, and how
+//! it closes, is in [`super::run_end`], over the helpers this module shares with it.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -28,7 +31,7 @@ use crate::pipeline::{Name, StatusKey};
 
 /// The effect of an assignment, which belongs to its interaction and, once its interaction has
 /// ended, to its call's frame, where it is due for release.
-const ASSIGN: &str = "assign";
+pub(super) const ASSIGN: &str = "assign";
 
 /// The rules by which frames end, over one run.
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +97,12 @@ pub enum EndingError {
     UnknownJob(JobId),
     /// The plan has a call job in a frame that ends: jobs are planned after the endings.
     PlannedCall(FrameRef),
+    /// The run is closing already, in the state or in the plan, so it cannot end again.
+    Closing,
+    /// The run is not closing, in the state or in the plan, so there is nothing to close.
+    NotClosing,
+    /// The run has no root frame.
+    NoRoot,
 }
 
 impl fmt::Display for EndingError {
@@ -116,6 +125,9 @@ impl fmt::Display for EndingError {
             EndingError::PlannedCall(frame) => {
                 write!(f, "the plan has a call job in the ending frame {frame:?}")
             }
+            EndingError::Closing => write!(f, "the run is closing already"),
+            EndingError::NotClosing => write!(f, "the run is not closing"),
+            EndingError::NoRoot => write!(f, "the run has no root frame"),
         }
     }
 }
@@ -318,7 +330,7 @@ impl<'a> Endings<'a> {
         Ok(false)
     }
 
-    fn view<'p>(&self, plan: &'p Plan) -> RunView<'p>
+    pub(super) fn view<'p>(&self, plan: &'p Plan) -> RunView<'p>
     where
         'a: 'p,
     {
@@ -334,7 +346,7 @@ impl<'a> Endings<'a> {
         let view = self.view(plan);
         self.active(&view, frame)?;
         let below = self.below(&view, frame);
-        self.end_frames(plan, &below)
+        self.end_frames(plan, &below, FrameStatus::Abandoned)
     }
 
     fn clear_in(&self, plan: &mut Plan, frame: &FrameRef) -> Result<(), EndingError> {
@@ -489,17 +501,24 @@ impl<'a> Endings<'a> {
         self.active(&view, frame)?;
         let mut frames = vec![frame.clone()];
         frames.extend(self.below(&view, frame));
-        self.end_frames(plan, &frames)
+        self.end_frames(plan, &frames, FrameStatus::Abandoned)
     }
 
-    /// Abandons each of `frames`, which are active.
-    fn end_frames(&self, plan: &mut Plan, frames: &[FrameRef]) -> Result<(), EndingError> {
+    /// Ends each of `frames`, which are active, with `status`: `abandoned` for an abandonment,
+    /// `left` for a hand-over. Either way each drops its hold, its valid revisions are
+    /// invalidated and its call jobs end as [`Endings::end_job`] ends them.
+    pub(super) fn end_frames(
+        &self,
+        plan: &mut Plan,
+        frames: &[FrameRef],
+        status: FrameStatus,
+    ) -> Result<(), EndingError> {
         for frame in frames {
             self.no_planned_call(plan, frame)?;
         }
         for frame in frames {
             let view = self.view(plan);
-            let state = self.ended_state(&view, frame, FrameStatus::Abandoned)?;
+            let state = self.ended_state(&view, frame, status)?;
             let valid: Vec<_> = match frame {
                 FrameRef::Stored(id) => view
                     .revisions()
@@ -521,7 +540,7 @@ impl<'a> Endings<'a> {
     }
 
     /// The state of `frame` once it has ended with `status`, its hold dropped.
-    fn ended_state(
+    pub(super) fn ended_state(
         &self,
         view: &RunView<'_>,
         frame: &FrameRef,
@@ -536,7 +555,7 @@ impl<'a> Endings<'a> {
         Ok(state)
     }
 
-    fn end_job_in(
+    pub(super) fn end_job_in(
         &self,
         plan: &mut Plan,
         job: &JobId,
@@ -641,7 +660,7 @@ impl<'a> Endings<'a> {
 
     /// The live call jobs of `frame`, but the finished job and one whose place holds a `rewind`
     /// step.
-    fn jobs_of(&self, frame: &FrameRef) -> Vec<JobId> {
+    pub(super) fn jobs_of(&self, frame: &FrameRef) -> Vec<JobId> {
         self.state
             .jobs
             .iter()
@@ -674,25 +693,12 @@ impl<'a> Endings<'a> {
     /// Whether the call at `place` in `frame` belongs to a rewind chain: its place, or the place
     /// that entered its frame or a frame above it, holds a `rewind` step.
     fn is_rewind(&self, view: &RunView<'_>, frame: &FrameRef, place: &CallPlace) -> bool {
-        if in_rewind(place) {
-            return true;
-        }
-        let mut at = frame.clone();
-        for _ in 0..=view.frames().count() {
-            let Some((parent, place)) = view.frame(&at).and_then(|seen| seen.entered_by) else {
-                return false;
-            };
-            if in_rewind(place) {
-                return true;
-            }
-            at = parent;
-        }
-        false
+        in_rewind(place) || in_rewind_chain(view, frame)
     }
 
     /// The active frames below `frame`, from the top down. A frame entered through a `rewind`
     /// step is left out with everything below it, and so is one that has ended.
-    fn below(&self, view: &RunView<'_>, frame: &FrameRef) -> Vec<FrameRef> {
+    pub(super) fn below(&self, view: &RunView<'_>, frame: &FrameRef) -> Vec<FrameRef> {
         let mut found = Vec::new();
         let mut next = vec![frame.clone()];
         while let Some(at) = next.pop() {
@@ -718,7 +724,7 @@ impl<'a> Endings<'a> {
     }
 
     /// The state of `frame`, which must be active.
-    fn active<'v>(
+    pub(super) fn active<'v>(
         &self,
         view: &RunView<'v>,
         frame: &FrameRef,
@@ -739,7 +745,7 @@ impl<'a> Endings<'a> {
     }
 
     /// Refuses a call job that the plan has already planned in `frame`.
-    fn no_planned_call(&self, plan: &Plan, frame: &FrameRef) -> Result<(), EndingError> {
+    pub(super) fn no_planned_call(&self, plan: &Plan, frame: &FrameRef) -> Result<(), EndingError> {
         let planned = plan
             .jobs
             .iter()
@@ -794,16 +800,32 @@ impl<'a> Endings<'a> {
 }
 
 /// Whether `place` holds a `rewind` step.
-fn in_rewind(place: &CallPlace) -> bool {
+pub(super) fn in_rewind(place: &CallPlace) -> bool {
     place
         .steps
         .iter()
         .any(|step| matches!(step.chain, PlaceChain::Rewind { .. }))
 }
 
+/// Whether `frame` belongs to a rewind chain: the place that entered it, or a frame above it,
+/// holds a `rewind` step.
+pub(super) fn in_rewind_chain(view: &RunView<'_>, frame: &FrameRef) -> bool {
+    let mut at = frame.clone();
+    for _ in 0..=view.frames().count() {
+        let Some((parent, place)) = view.frame(&at).and_then(|seen| seen.entered_by) else {
+            return false;
+        };
+        if in_rewind(place) {
+            return true;
+        }
+        at = parent;
+    }
+    false
+}
+
 /// Puts the new state of `frame` into `plan`: in place for a frame the plan enters or has
 /// changed already.
-fn set_state(plan: &mut Plan, frame: &FrameRef, state: FrameState) {
+pub(super) fn set_state(plan: &mut Plan, frame: &FrameRef, state: FrameState) {
     match frame {
         FrameRef::Stored(id) => match plan.frame_states.iter_mut().find(|(of, _)| of == id) {
             Some((_, changed)) => *changed = state,
@@ -819,7 +841,7 @@ fn set_state(plan: &mut Plan, frame: &FrameRef, state: FrameState) {
 
 /// Gives `resource` the owner `owner` in `plan`: in place for one the plan records or has moved
 /// already.
-fn set_owner(plan: &mut Plan, resource: ResourceRef, owner: Owner<FrameId, JobRef>) {
+pub(super) fn set_owner(plan: &mut Plan, resource: ResourceRef, owner: Owner<FrameId, JobRef>) {
     match resource {
         ResourceRef::Stored(id) => match plan.moved.iter_mut().find(|(of, _)| *of == id) {
             Some((_, changed)) => *changed = owner,
@@ -834,7 +856,7 @@ fn set_owner(plan: &mut Plan, resource: ResourceRef, owner: Owner<FrameId, JobRe
 }
 
 /// Deletes `job` for `reason`, once: `deadline` wins over `withdrawn`.
-fn delete(plan: &mut Plan, job: &JobId, reason: DeletionReason) {
+pub(super) fn delete(plan: &mut Plan, job: &JobId, reason: DeletionReason) {
     match plan
         .deletions
         .iter_mut()

@@ -197,6 +197,8 @@ actions:
     outputs:
       handoff: handoff                             # the PR body, refreshed every round
       address: { kind: address, required_when: findings }
+    # agents_component_missing: the work needs a path of `agents`, whose label the issue lacks
+    outcomes: [done, agents_component_missing]
     before: [index_corpus]
     after: [commit]                                # footprint check, formatters, commit as the bee
 
@@ -414,10 +416,17 @@ actions:
             - from: review_code
               max: 4
               exceeded: [{ call: review_cap, with: { findings: review_code:findings } }]
+            - from: write_code
+              max: 1
+              exceeded: [{ call: escalate, params: { reason: "The implement stage still misses the agents component after its label was added" } }, stop]
+          outcome:
+            agents_component_missing:             # the second run reads the issue afresh
+              - { call: add_label, params: { label: "component:agents" } }
+              - restart: write_code
           check:                                  # posted only on a restart from review_code
             name: mintswarm/address
             title: "pipelines/templates/checks/address-title.md"
-            conclusions: { done: success }
+            conclusions: { done: success, agents_component_missing: neutral }
             from: review_code
         - call: run_gates
           timeout: 30m

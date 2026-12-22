@@ -32,6 +32,7 @@ use mintswarm_domain::tracker::{
     Login, PullDetail, RepoRole, RequestedReviewers, Review, ReviewTimelineEvent, is_bot,
 };
 use mintswarm_rules::render::decision::review_again;
+use mintswarm_rules::render::message::Messages;
 use serde_json::{Value, json};
 
 use super::checks::deciding;
@@ -182,22 +183,25 @@ pub async fn run<T: MergeTracker>(
             continue;
         }
         let body = review_again(
+            &Messages::builtin(),
             review.id,
             &login,
             review.commit.as_ref(),
             dismissing.as_ref(),
         );
         asked.requested.push(login);
-        asked.entries.push(
-            match tracker.post_comment(IssueNumber(pull.number.0), body).await {
-                Ok(_) => entry(Some(review), "requested", None),
-                Err(error) => entry(
-                    Some(review),
-                    "comment_failed",
-                    Some(format!("comment: {error}")),
-                ),
-            },
-        );
+        let posted = match body {
+            Ok(body) => tracker
+                .post_comment(IssueNumber(pull.number.0), body.text)
+                .await
+                .map(drop)
+                .map_err(|error| format!("comment: {error}")),
+            Err(fault) => Err(format!("comment render: {fault}")),
+        };
+        asked.entries.push(match posted {
+            Ok(()) => entry(Some(review), "requested", None),
+            Err(detail) => entry(Some(review), "comment_failed", Some(detail)),
+        });
     }
     asked
 }

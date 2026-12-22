@@ -56,7 +56,11 @@ pub const LANDING_PAGES: &[(&str, &str)] = &[
 /// record: the plane's test, `tool approval-record`'s test and the session's selftests
 /// all approve [`PACKAGE`](approval_record::PACKAGE) with [`COMMAND`](approval_record::COMMAND)
 /// and compare what code reads back from their record, its markers, its decision line and what it
-/// binds, with [`RECORD`](approval_record::RECORD)'s, never its wording.
+/// binds, with [`RECORD`](approval_record::RECORD)'s, never its wording. Beside it, the two
+/// judged-80 records, [`JUDGED_PLAN`](approval_record::JUDGED_PLAN) and
+/// [`JUDGED_DECOMPOSITION`](approval_record::JUDGED_DECOMPOSITION), with the data `tool
+/// approval-record --policy judged-80` renders them from: every test compares what code reads
+/// back from them, never their wording.
 pub mod approval_record {
     /// The repository, `owner/name`.
     pub const REPO: &str = "o/r";
@@ -94,4 +98,14 @@ pub mod approval_record {
     pub const TIME: &str = "2026-12-08T10:00:00Z";
     /// The record the plane posts and `tool approval-record` prints for this approval.
     pub const RECORD: &str = include_str!("../tests/fixtures/approval-record/record.md");
+    /// A judged-80 plan record, with the experimental exemption, as the judged skills post it.
+    pub const JUDGED_PLAN: &str = include_str!("../tests/fixtures/approval-record/judged-plan.md");
+    /// The data of [`JUDGED_PLAN`], as the judged skills write it for `tool approval-record
+    /// --policy judged-80 --data`.
+    pub const JUDGED_PLAN_DATA: &str = r#"{"kind":"plan","keeper":"mintswarm-dev-keeper[bot]","time":"2026-12-08T11:00:00Z","package_url":"https://github.com/o/r/issues/7/artifacts/3","sha256":"21c9ac2594aab6153830248c432fe10ba1118825b4fc57ae409926989e043c58","confidence":"Confident · 92","assessment_url":"https://github.com/o/r/issues/7/artifacts/4","shadow_url":"https://github.com/o/r/issues/7#issuecomment-69","exemption":true}"#;
+    /// A judged-80 decomposition record, as the judged skills post it.
+    pub const JUDGED_DECOMPOSITION: &str =
+        include_str!("../tests/fixtures/approval-record/judged-decomposition.md");
+    /// The data of [`JUDGED_DECOMPOSITION`].
+    pub const JUDGED_DECOMPOSITION_DATA: &str = r#"{"kind":"decomposition","keeper":"mintswarm-dev-keeper[bot]","time":"2026-12-08T11:00:00Z","package_url":"https://github.com/o/r/issues/8#issuecomment-80","sha256":"70277dc08e7f0f5e25192a9294bfa7b8119dc187a7be941de4465a17e2ad1257","confidence":"Confident · 88","assessment_url":"https://github.com/o/r/issues/8/artifacts/10","exemption":false}"#;
 }

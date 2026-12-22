@@ -296,7 +296,8 @@ pub struct SubItem {
 }
 
 /// Who set a label on an item.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LabelSetter {
     /// The account, as the tracker's other reads name it: on GitHub a bot's login ends in
     /// `[bot]`.
@@ -306,7 +307,8 @@ pub struct LabelSetter {
 }
 
 /// One event that added a label to an item or removed one from it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LabelChange {
     /// The label's name; `None` when the tracker does not name it, so the event may be about any
     /// label.

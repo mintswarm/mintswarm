@@ -1,6 +1,6 @@
 # Pipeline engine
 
-**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The engine that runs a [compiled program](pipelines.md#the-check-tool) is planned. Its pure model is in `domain::engine`: the run state, the plan, the rules of one frame, the rules that bind a call, record its revisions and read the recorded results, the rules by which a frame ends ([How a frame ends](#how-a-frame-ends)), and the rules that plan an invocation's jobs and advance it as each ends ([How an invocation runs](#how-an-invocation-runs)). Nothing calls it yet. The step that walks a call list, how runs end, and the writer that loads a run and writes a plan are planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). The language it interprets is [pipelines.md](pipelines.md), and the queue a plan is written to is [job-queue.md](job-queue.md).
+**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The engine that runs a [compiled program](pipelines.md#the-check-tool) is planned. Its pure model is in `domain::engine`: the run state, the plan, the rules of one frame, the rules that bind a call, record its revisions and read the recorded results, the rules by which a frame ends ([How a frame ends](#how-a-frame-ends)), the rules that plan an invocation's jobs and advance it as each ends ([How an invocation runs](#how-an-invocation-runs)), and the rules by which a run ends and closes ([How a run ends](#how-a-run-ends)). Nothing calls it yet. The step that walks a call list, and the writer that loads a run and writes a plan, are planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). The language it interprets is [pipelines.md](pipelines.md), and the queue a plan is written to is [job-queue.md](job-queue.md).
 
 The engine is a pure function. A step takes a run's state, the compiled program and the job that has just finished, and gives a plan: everything the queue and the run's tables have to change. It makes no id, reads no clock and draws no random value, so the same state always gives the same plan. The plane loads the state and writes the plan in one transaction.
 
@@ -15,6 +15,7 @@ The engine is a pure function. A step takes a run's state, the compiled program 
 - [`crates/domain/src/engine/record.rs`](../../crates/domain/src/engine/record.rs): `record_outputs` and `record_copies`, which build every planned revision.
 - [`crates/domain/src/engine/results.rs`](../../crates/domain/src/engine/results.rs): `last_push`, `committed_merges` and `charged_attempts`.
 - [`crates/domain/src/engine/ending.rs`](../../crates/domain/src/engine/ending.rs): `Endings`, the rules by which a frame leaves, is abandoned or restarts, and what goes with its jobs.
+- [`crates/domain/src/engine/run_end.rs`](../../crates/domain/src/engine/run_end.rs): the rules of `Endings` by which a run ends, by a root exit, a hand-over, a `stop` or a `rematch`, and closes.
 - [`crates/domain/src/engine/invocation.rs`](../../crates/domain/src/engine/invocation.rs): `Invocations`, the rules that plan an invocation's hook batches and own work, and advance it as each of its jobs ends.
 - Ids are text in the engine: `RunId`, `FrameId`, `ResourceId` and `JobId` of [`crates/domain/src/ids.rs`](../../crates/domain/src/ids.rs). The plane mints them, and the writer converts them to its own.
 
@@ -44,7 +45,8 @@ A `Plan` says, for one step:
 - the kept jobs it re-opens, with their attempts kept or reset;
 - the live jobs it deletes, each with its reason ([point 5](#how-a-plan-meets-the-queue));
 - the frames it enters, the new state of frames that exist, the revisions it records, the new validity of revisions that exist, the resources it records, moves and retires, and the results it records;
-- how the run is closing, and the ending it closes with.
+- how the run is closing, and the ending it closes with;
+- whether it clears the work item's pins. A `pin` it inserts may name the run that a rematch ended, from whose lineage and artefacts the entry that follows goes on.
 
 Whatever a plan adds, jobs, frames and resources, it names by their index in its own lists, and the plane mints their ids. Revisions, resources and results are inserted in the plan's order. A revision is recorded with where it comes from: a job produced it, with whether the call was made because a review's loop ran out, what it judged (nothing, an artefact by its kind and sha256, `pr_diff` or `pr_delta` by name, to which the writer adds the head commit, or what the review it refers to judged) and the review it responds to; or it is a copy, a sequence's declared output that repeats another revision. A reference names its revision by run and key, never by an id, so an original stands before its copies.
 
@@ -115,7 +117,7 @@ A push and a merge of a late job count, since they changed the branch. The posit
 
 ## How a frame ends
 
-**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The rules are in `engine::ending`, and nothing calls them yet. The steps that call them, the walk of a call list, how runs end and the rewinds, are planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). [pipelines.md §6.3](pipelines.md#63-control-expressions), [§6.4](pipelines.md#64-loops-and-termination) and [§6.7](pipelines.md#67-effects-scopes-and-rewind) are the language's rules.
+**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The rules are in `engine::ending`, and those by which a run ends in `engine::run_end` ([How a run ends](#how-a-run-ends)); nothing calls them yet. The steps that call them, the walk of a call list and the rewinds, are planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). [pipelines.md §6.3](pipelines.md#63-control-expressions), [§6.4](pipelines.md#64-loops-and-termination) and [§6.7](pipelines.md#67-effects-scopes-and-rewind) are the language's rules.
 
 `Endings` holds the compiled program, the stored state and the job whose end the step handles. Each rule appends to the step's plan and reads the run through the view, so it sees what the same plan has already added. The finished job may still stand among the live jobs, and no rule deletes it or marks it late.
 
@@ -144,7 +146,7 @@ Each deleted interaction gives what it owns to its call's frame (`end_interactio
 
 **Ownership.** A normal leave hands every resource of the frame to its parent frame, except an `assign` resource, which the frame owns once its interaction has ended and which is then due for release ([point 10](#how-a-plan-meets-the-queue)). A resource that the same plan recorded changes its owner in place, and each moved resource has one entry in the plan. A resource that an idempotent built-in finds again keeps its owner.
 
-**What a late job made** (`late_owner`). An assignment goes to the job's own frame, where it is due for release. Anything else goes up from the job's frame while the frame has left: the first frame that is active or abandoned owns it, so an abandoned frame has it undone. Above a root frame that has left, the heir of the closing value owns it, the plan's before the state's, and without one the rule gives an error. A frame whose resources were handed over is therefore marked left, never abandoned ([#1936](https://github.com/mintswarm/mintswarm/issues/1936)).
+**What a late job made** (`late_owner`). An assignment goes to the job's own frame, where it is due for release. Anything else goes up from the job's frame while the frame has left: the first frame that is active or abandoned owns it, so an abandoned frame has it undone. Above a root frame that has left, the heir of the closing value owns it, the plan's before the state's, and without one the rule gives an error. A frame whose resources were handed over is therefore marked left, never abandoned ([How a run ends](#how-a-run-ends)).
 
 **The barrier** (`crosses_merge`). A merge counts when a result in the restarted frame, or in any frame below it whatever that frame's status, reports a committed merge, late or not, in the state or in the plan. Following the entering calls up gives its call site in the restarted frame. The restart crosses the merge when that site stands at or after the target, in whatever pass. A refused merge reports no fact, so it sets no barrier, and a merge still leased is no barrier until its result is recorded. Only a `restart` is refused here; the check stays callable for the other transfers that go backwards.
 
@@ -212,12 +214,46 @@ A sequence call that receives the status of its frame treats it as its own: its 
 | --- | --- | --- | --- |
 | A frame leaves with `done` or an `exit` | The sequence call's outcome, with the keys of its copies as `produced` | The sequence call bound again | The step that ends the frame ([#1938](https://github.com/mintswarm/mintswarm/issues/1938)), in the order of contract 1 |
 | A status leaves a frame | The sequence call's status | The sequence call bound again | The same step, before the handler starts (contract 2) |
-| A status leaves the root frame uncaught | None here | | How runs end ([#1936](https://github.com/mintswarm/mintswarm/issues/1936)) |
+| A status leaves the root frame uncaught | None; the escalation's cause names the status | | [How a run ends](#how-a-run-ends) |
 | A frame is abandoned or settled | None | | |
 | A `restart` goes ahead or is cancelled | None | | |
 | A `restart` is refused | `failed` with `crosses_merge` at the issuing call | Contract 4 | `restart` itself |
 | An unleased call job is deleted | None | | |
 | A late job ends or suspends | Its own, marked late | What its job carried | The step that handles its end |
+
+## How a run ends
+
+**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The rules are in `engine::run_end`, as rules of `Endings` over the helpers of `engine::ending`, and nothing calls them yet. The step that decides which one applies, by walking the chains, is planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). [pipelines.md §6.3](pipelines.md#63-control-expressions) and [§6.7](pipelines.md#67-effects-scopes-and-rewind) are the language's rules.
+
+| Rule | What it does |
+| --- | --- |
+| `exit_root` | The active frames below the root are settled, the root's own call jobs end as `end_job` ends them, and the root is marked left with its revisions as they are. Its resources but an assignment go to the work item. The closing value is `Exit` with the outcome and the work item as heir. Then the `await_merged` below, and `close` |
+| `hand_over` | A `stop` after an `escalate`, given the escalation of the chain's latest `escalate` call. The root and every active frame below it, those of a rewind chain excepted, are marked left: their holds drop, their valid revisions are invalidated and their call jobs end as `end_job` ends them, as in an abandonment, but nothing is rewound. The heir is that escalation while it is open, else a new escalation of the engine's with the cause `handed_over`, which blocks `release` |
+| `escalate_uncaught` | A status that nothing caught up to the root: as `hand_over`, to a new escalation with the cause `uncaught`, which names the status |
+| `stop` | A `stop` without an `escalate`: the root and every active frame below it are abandoned, and the closing value is `Stopped` with no heir. It never closes the run, since the cancel path follows the rewinds ([#1943](https://github.com/mintswarm/mintswarm/issues/1943)) |
+| `rematch` | The root and every active frame below it are abandoned, the work item keeps its own resources, and the closing value is `Rematched` with no heir. Then `close` |
+| `close` | Closes the run when nothing is left to undo or await, and says whether it did |
+
+Each of the five endings refuses a run that is closing already, in the state or in the plan, and a run without a root frame, and a refusing rule leaves the plan as it was. `close` refuses a run with no closing value, the plan's before the state's, so a later step can close a run whose closing value is stored ([#1939](https://github.com/mintswarm/mintswarm/issues/1939)).
+
+**What a hand-over gives the escalation.** The frames and their jobs end first, so a deleted human call's assignment has gone to its own frame. Then the heir receives every resource of the run and of the work item, including those of frames that an earlier restart abandoned, except an assignment that a frame owns, which is due for release ([point 10](#how-a-plan-meets-the-queue)), a resource that an interaction owns, a resource of a rewind chain's frame, and the resource whose rewind is running. While a live job of a rewind chain exists, that is the newest resource that an abandoned frame owns, an assignment excepted, since rewinds run one at a time, the newest first ([point 9](#how-a-plan-meets-the-queue)). The closing value is `Failed` with the heir.
+
+**A PR left for recovery.** After a root exit, when the work item owns a PR of `open_draft_pr`, the run's results report no committed merge, and no `await_merged` of the item is live or planned, the plan inserts one, blocking `release`. One wait covers the item, so a second exit for the same PR plans none. The PR of `propose_glossary` carries a glossary change, never the work item's own, so nothing waits for it. The engine does not know whether the PR is still open; whoever ends the wait judges its state, also when it was closed without a merge ([#1253](https://github.com/mintswarm/mintswarm/issues/1253)).
+
+**The closing rule** (`close`). A run closing as `Stopped` stays open for the cancel path. Something is left to undo or await while an abandoned frame owns a resource, a frame owns an assignment, a live call job of the run other than the finished one is not deleted by the plan, such as a late job or a rewind job, the plan inserts a call job, or a live `prepare` is leased. Otherwise the plan closes the run with its ending, which stores the outcome and releases the ownership ([point 11](#how-a-plan-meets-the-queue)), and deletes an unleased live `prepare` as `withdrawn`. After `Rematched` the same plan clears the item's pins and inserts a `pin` that names the ended run and a `prepare` that waits for it through a `pipeline` edge, as at a first entry, both blocking `release`.
+
+| Ending | Closing value | Outcome stored | Recorded by core as | Frames | Resources | What blocks `release` | What ends that |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Root exit | `Exit` | The outcome, `done` when the root falls off its end | `EndedBy::Exit` | Inner active frames abandoned, the root left | The root's to the work item, but an assignment | The `await_merged` for a PR of `open_draft_pr` without a committed merge; none without one | The PR's merge or close ([#1253](https://github.com/mintswarm/mintswarm/issues/1253)) |
+| `stop` after an `escalate` | `Failed` | `failed` | `EndedBy::Engine` | Every frame left, none abandoned | Everything of the run and the item to the open escalation, but a due assignment | That escalation, live and undeleted | A person's answer ([#1253](https://github.com/mintswarm/mintswarm/issues/1253)) |
+| The same, the escalation answered | `Failed` | `failed` | `EndedBy::Engine` | The same | Everything to a new escalation | The new escalation, by an `interaction` edge | A person's answer |
+| A status uncaught at the root | `Failed` | `failed` | `EndedBy::Engine` | The same | Everything to a new escalation, whose cause names the status | The new escalation, by an `interaction` edge | A person's answer |
+| `stop` without an `escalate` | `Stopped` | `stopped` | `EndedBy::Engine` | Every frame abandoned | Kept, to be undone; the item's by the cancel path | The rewinds and the cancel path's job ([#1943](https://github.com/mintswarm/mintswarm/issues/1943)) | The cancel path's end |
+| `rematch` | `Rematched` | `rematched` | `EndedBy::Engine` | Every frame abandoned | Kept, to be undone; the item keeps its own | The new `pin` and `prepare`, by `pipeline` edges. While the run stays open, the rewind jobs that [#1939](https://github.com/mintswarm/mintswarm/issues/1939)'s rules add to the same plan, until the plan that closes it inserts the `pin` and `prepare` | The new entry |
+
+Every job a plan inserts blocks `release` ([point 6](#how-a-plan-meets-the-queue)): an escalation by an `interaction` edge, an `await_merged`, a `pin` and a `prepare` by a `pipeline` edge. A root exit that settles inner frames, and a hand-over that waits for an assignment's release, leave the run closing; the rewinds and releases that the same step plans block `release` until the run closes.
+
+**Telling a root exit from the engine's ending.** A root exit's outcome is a name from the definitions, so it can be `failed`, `stopped` or `rematched` too. The closing value tells them apart: a root exit is `Exit` with its outcome, whatever the outcome's name, and the engine's endings are `Failed`, `Stopped` and `Rematched`. Core stores the difference as `EndedBy::Exit` against `EndedBy::Engine`, and the `pin` after a rematch names the run it ended, so an exit named `rematched` never reads as a rematch.
 
 ## How an invocation runs
 
@@ -310,4 +346,4 @@ Every step follows this model. It says how a pure plan acts on jobs that are alr
 14. **A call is known by its place,** never by its call path or its occurrence. A `CallPlace` holds the frame's pass, the call-list site and one step per chain between that site and the call. Together with its frame, a place names one invocation, and a planned job, a recorded result, a revision and an entered frame each carry one. The pass in a place is the pass of the frame.
 15. **An assessment is part of its `check_verdict` call,** not an invocation of its own. In the modes `judged` and `shadow` the call has two jobs, the assessment's and behind it the call's plane job, both at the call's place; otherwise it has the plane job alone. The end of the plane job records the call's one result.
 
-How each ending of a run closes it, and what blocks `release` after it, is planned with how runs end ([#1936](https://github.com/mintswarm/mintswarm/issues/1936)).
+How each ending of a run closes it, and what blocks `release` after it, is in [How a run ends](#how-a-run-ends).

@@ -6,8 +6,8 @@
 //! a fixed string that quotes neither file.
 
 use mintswarm_domain::records::{
-    ApprovalInputs, ApprovalRef, Json, KickoffRecord, LandingFloorLayer, LayerStatus, RuleResult,
-    Verdict,
+    ApprovalInputs, ApprovalRef, Json, JudgedSteer, KickoffRecord, LandingFloorLayer, LayerStatus,
+    RuleResult, Verdict,
 };
 
 use crate::binding::digest;
@@ -155,6 +155,30 @@ pub fn approval_inputs(facts: Option<&Json>) -> ApprovalInputs {
         approval_ref,
         kickoff_records,
     }
+}
+
+/// The steers of the usable `facts`, each bound to its text by its sha256; none when any entry has
+/// no text, as in facts captured before they held it, or is not a whole steer.
+pub fn judged_steers(facts: Option<&Json>) -> Vec<JudgedSteer> {
+    let Some(Json::Array(steers)) = facts.and_then(|facts| get(facts, "steers")) else {
+        return Vec::new();
+    };
+    steers
+        .iter()
+        .map(|steer| {
+            let body = text(get(steer, "body"))?;
+            Some(JudgedSteer {
+                url: text(get(steer, "url"))?,
+                author: text(get(steer, "author"))?,
+                time: text(get(steer, "time"))?,
+                edited_at: text(get(steer, "edited_at")),
+                trusted: matches!(get(steer, "trusted"), Some(Json::Bool(true))),
+                state: text(get(steer, "state")),
+                sha256: digest(body.as_bytes()),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 /// What the verdict is held to: the digests of the plan and the facts file, the resolved commits

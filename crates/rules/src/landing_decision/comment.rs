@@ -8,9 +8,9 @@ use mintswarm_domain::records::{
     AgentEntry, LandingDecisionRecord, LandingFloorLayer, LayerStatus, Mode, Verdict,
 };
 
-use super::{UNCHANGED, decision_name, floor_verdict, hit_rules};
+use super::{UNCHANGED, decision_name, floor_verdict, hit_rules, unsettled_steers};
 use crate::landing_floor::RULES;
-use crate::landing_judgement::AUTHORITY_TRIGGERS;
+use crate::landing_judgement::{AUTHORITY_TRIGGERS, steer_check};
 use crate::render::comment::judgement_rows;
 use crate::render::span;
 
@@ -92,6 +92,31 @@ fn judgement_part(record: &LandingDecisionRecord) -> Vec<String> {
     )
 }
 
+/// One row per steer verdict, and one per reason the steers are not settled.
+fn steer_rows(record: &LandingDecisionRecord) -> Vec<String> {
+    let (floor, judged) = (&record.layers.floor, &record.layers.judgement);
+    let steers = &record.inputs.steers;
+    let mut rows: Vec<String> = judged
+        .steer_verdicts
+        .iter()
+        .map(|verdict| {
+            format!(
+                "- **Steer verdict `{}`:** {}: {}",
+                verdict.result.name(),
+                span(&verdict.steer),
+                span(&verdict.evidence)
+            )
+        })
+        .collect();
+    let unsettled = steer_check(floor, judged, steers).unsettled;
+    rows.extend(
+        unsettled_steers(judged, steers, unsettled)
+            .iter()
+            .map(|reason| format!("- **Steer not settled:** {}", span(reason))),
+    );
+    rows
+}
+
 /// `agent_row`: the harness, the model that ran (with the configured one after it when they
 /// differ) and the effort.
 fn agent_row(entry: &AgentEntry) -> String {
@@ -139,6 +164,7 @@ pub fn comment(record: &LandingDecisionRecord) -> String {
     ];
     lines.extend(floor_rows(&record.layers.floor));
     lines.extend(judgement_part(record));
+    lines.extend(steer_rows(record));
     lines.push(format!(
         "- **Would-be decision:** `{}`",
         decision_name(record.would_be)

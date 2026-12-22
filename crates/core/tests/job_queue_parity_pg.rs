@@ -21,7 +21,6 @@ use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
 use mintswarm_domain::interaction::{EndingRule, Extent};
-use mintswarm_domain::plane::{Heartbeat, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{Requirements, RunnerPresence, misfit, seen_within};
 use mintswarm_proto::job::kind::Kind;
@@ -35,6 +34,7 @@ use mintswarm_proto::job::v1::{
     BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
 };
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
+use mintswarm_proto::runner::v1::{Heartbeat, Hello, RunnerMode, RunnerState};
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
@@ -516,35 +516,22 @@ fn runner_job(issue: u64) -> NewJob {
     }
 }
 
-fn runner_info(runner: &str) -> RunnerInfo {
-    RunnerInfo {
-        runner: RunnerId(runner.into()),
-        version: "0.1.0".into(),
+fn hello() -> Hello {
+    Hello {
+        runner_version: "0.1.0".into(),
         host: "host".into(),
-        harnesses: vec![],
-        probes: vec![],
-        account: None,
-        workers: 2,
-        repository: "o/r".into(),
-        mode: RunnerMode::Worker,
-        features: vec![],
-        step_kinds: vec![],
-        protocol_minor: 0,
-        held_attempts: vec![],
+        workers_total: 2,
+        mode: RunnerMode::Worker.into(),
+        ..Hello::default()
     }
 }
 
-fn heartbeat(runner: &str, state: RunnerState) -> Heartbeat {
+fn heartbeat(state: RunnerState) -> Heartbeat {
     Heartbeat {
-        runner: RunnerId(runner.into()),
-        state,
+        state: state.into(),
         workers_free: 2,
         workers_total: 2,
-        load: 0.0,
-        throttled_until: None,
-        held: vec![],
-        suspended_kept: vec![],
-        budget: vec![],
+        ..Heartbeat::default()
     }
 }
 
@@ -586,14 +573,15 @@ async fn assign_candidates_match_the_domain_rules() {
             .await
             .expect("the runner registers");
         queue
-            .hello_presence(&runner_info(runner), "i-1", liveness)
+            .hello_presence(&RunnerId(runner.into()), &hello(), "i-1", liveness)
             .await
             .unwrap()
             .expect("the runner is registered");
     }
     queue
         .heartbeat_presence(
-            &heartbeat("draining", RunnerState::Draining),
+            &RunnerId("draining".into()),
+            &heartbeat(RunnerState::Draining),
             "i-1",
             liveness,
         )

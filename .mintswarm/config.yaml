@@ -584,8 +584,9 @@ pipeline:
 # The approval knobs (#1576): each holds an approval mode and a confidence threshold, which
 # check_verdict call sites read through $setting.approval.<knob>. The keeper's judged landing
 # (mintswarm-server tool land --judged) reads approval.landing from the base ref; its waived
-# triggers and protected paths are under pipeline.landing. Every floor hit counts; a file on
-# protected_paths needs the judge's safe verdict.
+# triggers and protected paths are under pipeline.landing. Every floor hit counts, except one of
+# steers when the judge gives each steer a followed verdict; a file on protected_paths needs the
+# judge's safe verdict.
 approval:
   landing:
     mode: judged

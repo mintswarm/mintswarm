@@ -39,6 +39,11 @@ It checks, with no network and no credential:
   the same three returns and the route to a person when the judge finds only `not-revertible` or
   `weakens-safeguard` unsafe; and the returns of a decomposition through `judged-decomposition.sh` and
   `save-output.sh`, with the one rerun for a missing verdict;
+- the steer verdicts of a landing: each code of `preconditions.py verdicts` and their order; a trusted
+  person's steer that is not followed, which returns a draft and a ready PR in the same count as an
+  unsafe verdict, with the `S` ids numbered through both lists; the one rerun for a missing one, an
+  unlisted URL and an untrusted person's `not_followed`; `mintswarm/landing` at `success` on a hit of
+  `steers` alone; and `landing-pre.sh`, which leaves no `landing.md` once the facts are written;
 - a changed path that git would quote or that holds U+2028, read as it is; and a plan of a job base
   without `protected_paths`, checked with the work branch's globs, where a malformed config refuses;
 - `package.py band` and `preconditions.py decomposition` on assessments whose envelope is in their
@@ -77,9 +82,10 @@ It checks, with no network and no credential:
 - `msw_parent_artefacts`, which hands a child job the artefacts its parent's keeper approval
   records bind, read by number, on the rules crate's approval-record fixture, and ignores a record
   by anyone else;
-- the stable line of an approval record (`<!-- mintswarm: decided {...} -->`): `msw_decided_line`
-  writes the line the rules crate's fixture record holds, escapes its values and fails without a
-  policy; `judged-plan.sh` and `judged-decomposition.sh` post it right after the steer line; and
+- the stable line of an approval record (`<!-- mintswarm: decided {...} -->`): `judged-plan.sh` and
+  `judged-decomposition.sh` post the record `tool approval-record --policy judged-80` prints, with it
+  right after the steer line, passing the session checkout's `.mintswarm` as `--definitions`, never
+  the job worktree's, as the package scripts pass it to `mintswarm-server approvals commands`; and
   `record-approval.sh` and `landing-pre.sh`'s own filter read it under any sentence, take a record
   posted before records carried it by its sentence (two stored ones), and take no bad line, which
   the rules crate's test runs through the Rust reader too;
@@ -167,7 +173,10 @@ template alone, with a missing value and a syntax fault in each, and on a round 
 another wording; the message template cases: each template under
 `.mintswarm/pipelines/templates/messages/` over its example data, for what is visible, and `message.sh` with
 that render, for the steer marker without a sentence of the template, hostile words kept, a posted Q&A record that
-`preconditions.py plan` reads, and an edit of and a fault in each template alone; and the package template cases:
+`preconditions.py plan` reads, and an edit of and a fault in each template alone; the judged-80 record cases:
+`judged-plan.sh` with the real `tool approval-record`, where an edited `judged-record.md` placed only in the job
+worktree leaves the posted record the default, one in the session checkout changes it, and a broken one leaves the
+default while the plan is still approved; and the package template cases:
 the plan and PR templates under `.mintswarm/pipelines/templates/packages/` over their example data and over
 variants, for what is visible, its order and what each block holds; `plan-package.sh` and
 `pr-ready.sh` with that render, on hostile doubts and reasons and after an edit of the template
@@ -495,14 +504,30 @@ def verdict(result: str, *subjects: str) -> dict:
     return {"subjects": list(subjects), "result": result, "reason": f"The change is {result}."}
 
 
-def judged_document(kind: str, verdicts, confidence: int = 92, triggers=(), body: str = "The judgement.") -> str:
+STEERS_PAGE = "https://example.invalid/pull/5#issuecomment-"
+
+
+def steer(n: int, trusted: bool = True) -> dict:
+    """Steer `n` as the landing record lists it under `inputs.steers`."""
+    listed = {"url": f"{STEERS_PAGE}{n}", "author": "someone", "sha256": "0" * 64}
+    return {**listed, "trusted": True} if trusted else listed
+
+
+def steer_verdict(result: str, n: int) -> dict:
+    return {"steer": f"{STEERS_PAGE}{n}", "result": result, "evidence": f"Steer {n} is {result}."}
+
+
+def judged_document(kind: str, verdicts, confidence: int = 92, triggers=(), body: str = "The judgement.",
+                    steers=()) -> str:  # fmt: skip
     """An assessment or a landing document whose frontmatter, one JSON object, holds an envelope and, when
-    `verdicts` is not None, its safety verdicts."""
+    `verdicts` is not None, its safety verdicts, and the steer verdicts `steers` when there are any."""
     band = "safe" if confidence >= 95 else "likely-safe" if confidence >= 80 else "needs-review"
     envelope = {"confidence": confidence, "band": band, "reason": "r", "hard_triggers": list(triggers)}
     head = {"status": "complete", "artefact": kind, "questions": [], "reason": "", "envelope": envelope}
     if verdicts is not None:
         head["safety_verdicts"] = verdicts
+    if steers:
+        head["steer_verdicts"] = list(steers)
     return f"---\n{json.dumps(head)}\n---\n# Judgement\n\n{body}\n"
 
 
@@ -959,12 +984,16 @@ def test_landing_verdicts(tmp: Path):
     waived = write(tmp, "waived", "".join(f"{trigger}\n" for trigger in WAIVED))
 
     def case(name, refusal=None, paths=("AGENTS.md", "README.md"), verdicts=(), triggers=(), status="usable",
-             judged=None, head=HEAD, folders=None):  # fmt: skip
+             judged=None, head=HEAD, folders=None, steers=(), answers=None):  # fmt: skip
         document = write(tmp, "landing.md", judged_document("landing", list(verdicts), 90, triggers))
         layer = {"status": status, "sha256": judged or digest_of(document), "hard_triggers": list(triggers)}
         if verdicts:
             layer["safety_verdicts"] = list(verdicts)
+        if answers is not None:
+            layer["steer_verdicts"] = answers
         rec = {"subject": {"head": {"commit": head}}, "layers": {"judgement": layer}}
+        if steers:
+            rec["inputs"] = {"steers": list(steers)}
         argv = ["verdicts", "--record", write(tmp, "landing.json", rec), "--landing", document, "--head", HEAD]
         argv += ["--paths", path_list(tmp, paths), "--protected", protected]
         if folders is not None:
@@ -1009,6 +1038,41 @@ def test_landing_verdicts(tmp: Path):
          **dict(trigger, paths=(*inside, "README.md")))  # fmt: skip
     case("no folder, no exemption", "unsafe-verdict", verdicts=[covered, other], **dict(trigger, folders=""))
     case("a verdict of an unknown result", "unreadable-input", verdicts=[dict(safe, result="unknown")])
+    listed, plain = (steer(1), steer(2, trusted=False)), dict(paths=("README.md",))
+    followed = [steer_verdict("followed", 1), steer_verdict("followed", 2)]
+    unmet, outside = steer_verdict("not_followed", 1), steer_verdict("not_followed", 2)
+    stray = {result: steer_verdict(result, 3) for result in ("followed", "not_followed", "for_a_person")}
+    for name, refusal, answers, more in (
+        ("each steer followed", None, followed, {}),
+        ("a steer for a person, which the keeper refuses", None, [followed[0], steer_verdict("for_a_person", 2)], {}),
+        ("no steer verdict", "missing-verdict", None, {}),
+        ("one steer without a verdict", "missing-verdict", followed[:1], {}),
+        ("a trusted person's unmet steer", "unsafe-verdict", [unmet, followed[1]], {}),
+        ("a trusted person's unmet steer and one without a verdict", "unsafe-verdict", [unmet], {}),
+        ("an untrusted person's unmet steer", "missing-verdict", [followed[0], outside], {}),
+        ("both persons' unmet steers", "missing-verdict", [unmet, outside], {}),
+        ("an untrusted person's unmet steer and an unsafe verdict", "missing-verdict", [followed[0], outside],
+         {"paths": ("AGENTS.md",), "verdicts": [unsafe]}),
+        ("an unmet URL that is not listed", "missing-verdict", [*followed, stray["not_followed"]], {}),
+        ("an unmet URL that is not listed and an unsafe verdict", "missing-verdict",
+         [*followed, stray["not_followed"]], {"paths": ("AGENTS.md",), "verdicts": [unsafe]}),
+        ("a followed URL that is not listed", "missing-verdict", [*followed, stray["followed"]], {}),
+        ("a URL for a person that is not listed", "missing-verdict", [*followed, stray["for_a_person"]], {}),
+        ("a URL that is not listed and no steer", "missing-verdict", [stray["followed"]], {"steers": ()}),
+        ("a missing steer verdict and an unsafe verdict", "unsafe-verdict", None,
+         {"paths": ("AGENTS.md",), "verdicts": [unsafe]}),
+        ("followed steers and no safety verdict", "missing-verdict", followed, {"paths": ("AGENTS.md",)}),
+        ("followed steers and an unusable judgement", "missing-verdict", followed, {"status": "unusable"}),
+        ("an unmet steer and an unusable judgement", "missing-verdict", [unmet], {"status": "unusable"}),
+        ("an unmet steer of an experimental change", "unsafe-verdict", [unmet, followed[1]],
+         {"paths": ("lab/a.rs",), "folders": "lab\n"}),
+        ("a missing steer verdict of an experimental change", "missing-verdict", [],
+         {"paths": ("lab/a.rs",), "folders": "lab\n"}),
+        ("an unknown result", "unreadable-input", [dict(unmet, result="unknown")], {}),
+        ("steer verdicts that are no list", "unreadable-input", {"steer": "x"}, {}),
+        ("a listed steer without a URL", "unreadable-input", followed, {"steers": ({"author": "x"},)}),
+    ):  # fmt: skip
+        case(name, refusal, **{**plain, "steers": listed, "answers": answers, **more})
     for what, other in (("another document", {"judged": "0" * 64}), ("another head", {"head": BASE})):
         for name, verdicts in (("safe", [safe]), ("unsafe", [unsafe]), ("missing", [])):
             case(f"a record of {what} with a {name} verdict", "digest-mismatch", verdicts=verdicts, **other)
@@ -1837,8 +1901,9 @@ msw_stub_template() {
     printf 'title of %s' "$(basename "$template")"
 }
 # msw_stub_record DOCUMENT HEAD: the landing record of DOCUMENT at HEAD: STUB_LANDING, a clean floor and
-# the judgement band likely-safe, bound to both, with the triggers and the safety verdicts of
-# DOCUMENT's frontmatter when it is one JSON object.
+# the judgement band likely-safe, bound to both, with the triggers, the safety verdicts and the steer
+# verdicts of DOCUMENT's frontmatter when it is one JSON object. With the JSON list $MSW_STUB_STEERS it
+# lists those steers under inputs, and the floor's rule `steers` hits.
 msw_stub_record() {
     python3 -I -c 'import hashlib, json, sys
 record, data = json.loads(sys.argv[1]), open(sys.argv[2], "rb").read()
@@ -1850,9 +1915,14 @@ try:
     layer["hard_triggers"] = shown["envelope"]["hard_triggers"]
     layer["status"] = "usable"
     layer["safety_verdicts"] = shown.get("safety_verdicts") or []
+    layer["steer_verdicts"] = shown.get("steer_verdicts") or []
 except (ValueError, IndexError):
     pass
-print(json.dumps(record))' "$STUB_LANDING" "$1" "$2"
+steers = json.loads(sys.argv[4])
+if steers:
+    record["inputs"] = {"steers": steers}
+    record["layers"]["floor"]["rules"].append({"rule": "steers", "result": "hit", "reasons": ["a steer"]})
+print(json.dumps(record))' "$STUB_LANDING" "$1" "$2" "${MSW_STUB_STEERS:-[]}"
 }
 # msw_tool --head REF TOOL [--worktree DIR] ARGS...: a worker tool without --worktree or a
 # path-only tool with one fails the case; the --worktree is then dropped but for fact:
@@ -1869,13 +1939,19 @@ print(json.dumps(record))' "$STUB_LANDING" "$1" "$2"
 # or failing before it with no binding line when $MSW_STUB_ADDRESS_EARLY is set;
 # screen plan ARGS...: logs `screen plan`; plan-floor ARGS...: logs `plan-floor` and writes
 # .mintswarm/job/outputs/floor.json under the shell's directory; ancestor-decisions fetch|assemble
-# ARGS...: logs it;
-# intake-trust ARGS...: logs its arguments, then answers as $MSW_STUB_INTAKE says: 0 (the default)
-# eligible, 1 the refusal, `unnamed` exit 1 without one, anything else that failure;
+# ARGS...: logs it, and assemble refuses issue-text-not-accepted when $MSW_STUB_ANCESTORS_HELD is set;
+# intake-trust ARGS...: logs its arguments, each output file by its base name, then answers as
+# $MSW_STUB_INTAKE says: 0 (the default) eligible, writing $MSW_STUB/issue-text (else an issue titled
+# `An issue` with an empty body) and, when asked, $MSW_STUB/parent-text (else `null`) to the files;
+# 1 the refusal issue-not-eligible, `held` and `held-parent` the refusal issue-text-not-accepted of
+# the issue and of its parent, `unnamed` exit 1 without one, anything else that failure;
 # new-packages ARGS...: nothing; ship ARGS...: logs `ship`; landing-facts fetch|assemble ARGS...: logs
 # it, and assemble writes $MSW_STUB_FACTS (else facts holding one running check, so landing-pre.sh
 # waits with exit 3); landing-floor ARGS...: logs `landing-floor`;
 # template render ARGS...: msw_stub_template;
+# approval-record ARGS...: logs `approval-record ARGS`; with $MSW_STUB_REAL that binary's tool,
+# else a stand-in judged record of the --data file, its markers, its `decided` line, its digest line
+# and, for an exemption, a `- Experimental exemption: ` line, as the real one has them;
 # landing-decision --worktree DIR ARGS...: logs `landing-decision` and its arguments, --worktree
 # included, writes $MSW_STUB_LANDING as landing.json, else msw_stub_record, and prints a comment;
 # fact [--worktree DIR] ARGS...: one JSON line in $MSW_STUB/facts.jsonl, ARGS with DIR beside them;
@@ -1891,7 +1967,7 @@ msw_tool() {
     # as the binary: a worker tool needs --worktree right after its name, a path-only tool refuses
     # it; then it goes, but for fact, which keeps its own for the fact log to check
     case "${1:-}" in
-    save-output | artefact | artefact-name | size | frontmatter | check | prefetch | screen | template)
+    save-output | artefact | artefact-name | approval-record | size | frontmatter | check | prefetch | screen | template)
         [ "${2:-}" != --worktree ] || msw_fail "path-only tool $1 given --worktree: $*"
         ;;
     fact | corpus | related | tracker) ;;
@@ -1901,6 +1977,21 @@ msw_tool() {
     esac
     if [ "${1:-}" = template ]; then
         msw_stub_template "$@"
+        return
+    fi
+    if [ "${1:-}" = approval-record ]; then
+        msw_stub_log "$*"
+        if [ -n "${MSW_STUB_REAL:-}" ]; then
+            "$MSW_STUB_REAL" tool "$@"
+            return
+        fi
+        local data="$*"
+        data="${data##* --data }"
+        jq -r '"<!-- mintswarm: \(.kind) approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: decided "
+            + ({ruling: "approved", by: .keeper, at: .time, policy: "judged-80"} | tojson
+                | gsub("<"; "\\u003c") | gsub(">"; "\\u003e") | gsub("@"; "\\u0040"))
+            + " -->\nStand-in judged record.\n\n- Package: \(.package_url)\n- \((.kind[:1] | ascii_upcase) + .kind[1:]) sha256: \(.sha256)"
+            + (if .exemption then "\n- Experimental exemption: stand-in." else "" end)' "${data%% *}"
         return
     fi
     if [ "${1:-}" = landing-decision ]; then
@@ -1956,13 +2047,43 @@ msw_tool() {
     fi
     if [ "${1:-}" = ancestor-decisions ]; then
         msw_stub_log "ancestor-decisions $2"
+        if [ "$2" = assemble ] && [ -n "${MSW_STUB_ANCESTORS_HELD:-}" ]; then
+            printf 'refused: issue-text-not-accepted\n#2, the parent of #1: its body was edited by ann\n' >&2
+            return 1
+        fi
         return
     fi
     if [ "${1:-}" = intake-trust ]; then
-        msw_stub_log "$*"
+        local word previous="" issue_out="" parent_out="" words=()
+        for word in "$@"; do
+            case "$previous" in
+            --issue-text) issue_out="$word" word="${word##*/}" ;;
+            --parent-text) parent_out="$word" word="${word##*/}" ;;
+            esac
+            words+=("$word") previous="$word"
+        done
+        msw_stub_log "${words[*]}"
         case "${MSW_STUB_INTAKE:-0}" in
-        0) echo "#$3 is eligible: label \"mintswarm\" set by owner" ;;
+        0)
+            echo "#$3 is eligible: label \"mintswarm\" set by owner"
+            if [ -f "$MSW_STUB/issue-text" ]; then
+                cp "$MSW_STUB/issue-text" "$issue_out"
+            else
+                printf '{"number": %s, "title": "An issue", "body": "", "labels": ["mintswarm"]}\n' "$3" >"$issue_out"
+            fi
+            if [ -n "$parent_out" ]; then
+                if [ -f "$MSW_STUB/parent-text" ]; then cp "$MSW_STUB/parent-text" "$parent_out"; else echo null >"$parent_out"; fi
+            fi
+            ;;
         1) printf 'refused: issue-not-eligible\n#%s: set by ann, who is not trusted\n' "$3" >&2 ;;
+        held)
+            printf 'refused: issue-text-not-accepted\n#%s: its body was edited by ann\n' "$3" >&2
+            return 1
+            ;;
+        held-parent)
+            printf 'refused: issue-text-not-accepted\n#2, the parent of #%s: its title was changed by ann\n' "$3" >&2
+            return 1
+            ;;
         unnamed) echo "killed" >&2; return 1 ;;
         *) echo "intake-trust: the bee's config: missing" >&2 ;;
         esac
@@ -2088,8 +2209,6 @@ msw_gh() {
     *reviewDecision*) echo "APPROVED CLEAN draft=false" ;;
     *"--json isDraft "*) if [ -f "$MSW_STUB/draft" ]; then cat "$MSW_STUB/draft"; else echo true; fi ;;
     *"--json reviews"*) echo 2026-12-03T12:00:00Z ;;
-    "issue view "*) printf '# An issue\n\n- **Issue:** #%s\n' "$3" ;;
-    *"/parent --jq .number") cat "$MSW_STUB/parent" 2>/dev/null ;;
     "pr list"*) echo 5 ;;
     "pr ready"*) msw_stub_log "ready $3" ;;
     *"/artifacts?"*) cat "$MSW_STUB/artifacts" 2>/dev/null || true ;;
@@ -2400,6 +2519,11 @@ def test_review_job(tmp: Path):
             and json.loads((inputs / "vcs.json").read_text())["base"] == base
         )
         check(f"new-job --review {name}", ok, f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[-300:]}")
+    done, log = stub_run(f'bash "{script}" --review 1 x plan 3', stub, tmp, MSW_STUB_ANCESTORS_HELD="1")
+    check("new-job --review refuses issue-text-not-accepted for the parent before any state write",
+          done.returncode == 1 and refused(done) == "issue-text-not-accepted"
+          and log == "ancestor-decisions fetch\nancestor-decisions assemble\n",
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
     done, log = stub_run(f'bash "{script}" --review 1 y plan 1', stub, tmp)
     check("new-job --review refuses no-job-dir without the author job",
           done.returncode == 1 and refused(done) == "no-job-dir" and log == "",
@@ -2412,44 +2536,75 @@ def test_review_job(tmp: Path):
 
 
 def test_new_job_trust(tmp: Path):
-    """new-job checks the issue's intake trust before it creates anything; --refresh does not."""
+    """new-job and --refresh check the issue's intake trust, and new-job its parent's text, before they
+    create or rewrite anything, and write only the text the check accepted."""
     repo, job, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-new-job" / "new-job.sh"
     base = git(repo, "rev-parse", "origin/feat/1-x").strip()
     worktree = repo / ".mintswarm" / "worktrees" / "mintswarm-1-y"
-    asked = f"intake-trust --issue 1 --base {base} --repo example/repo\n"
+    asked = f"intake-trust --issue 1 --base {base} --repo example/repo --issue-text issue.json\n"
+    asked_both = asked.replace("\n", " --parent-text parent.json\n")
 
     def nothing_created() -> bool:
         branches = git(repo, "branch", "--list", "mintswarm/*").strip()
         return not worktree.exists() and not branches and not list(repo.rglob("holder.json"))
 
-    for name, env, code, refusal, log_ in (
-        ("refuses an issue that is not eligible", {"MSW_STUB_INTAKE": "1"}, 1, "issue-not-eligible", asked),
-        ("fails on a check without an answer", {"MSW_STUB_INTAKE": "2"}, 2, None, asked),
-        ("fails on an exit 1 that names no refusal", {"MSW_STUB_INTAKE": "unnamed"}, 2, None, asked),
-        ("fails when the token cannot be minted", {"MSW_STUB_MINT_FAIL": "1"}, 2, None, ""),
-    ):
+    held = "issue-text-not-accepted"
+    failures = (
+        ("refuses an issue that is not eligible", {"MSW_STUB_INTAKE": "1"}, 1, "issue-not-eligible", True),
+        ("refuses an issue whose text was edited", {"MSW_STUB_INTAKE": "held"}, 1, held, True),
+        ("refuses a parent whose text was edited", {"MSW_STUB_INTAKE": "held-parent"}, 1, held, True),
+        ("fails on a check without an answer", {"MSW_STUB_INTAKE": "2"}, 2, None, True),
+        ("fails on an exit 1 that names no refusal", {"MSW_STUB_INTAKE": "unnamed"}, 2, None, True),
+        ("fails when the token cannot be minted", {"MSW_STUB_MINT_FAIL": "1"}, 2, None, False),
+    )
+    for name, env, code, refusal, checked in failures:
         done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s", **env)
+        log_ = asked_both if checked else ""
         ok = done.returncode == code and refused(done) == refusal and log == log_ and nothing_created()
         check(f"new-job {name} and creates nothing", ok,
               f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
-        if refusal:
+        if refusal == "issue-not-eligible":
             check("new-job relays why the issue is not eligible", "set by ann, who is not trusted" in done.stderr,
                   done.stderr.strip()[:300])  # fmt: skip
 
-    (job / "inputs" / "issue.md").write_text("# x\n\n- **Kind:** implementation\n")
-    done, log = stub_run(f'bash "{script}" --refresh 1 x', stub, tmp, MSW_STUB_INTAKE="1")
-    check("new-job --refresh does not check the intake trust", done.returncode == 0 and "intake-trust" not in log,
-          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+    old = "# x\n\n- **Kind:** implementation\n"
+    document = job / "inputs" / "issue.md"
+    for name, env, code, refusal, checked in failures:
+        if "parent" in name:
+            continue
+        document.write_text(old)
+        done, log = stub_run(f'bash "{script}" --refresh 1 x', stub, tmp, **env)
+        ok = done.returncode == code and refused(done) == refusal and log == (asked if checked else "")
+        ok = ok and document.read_text() == old and not (job / "inputs" / "issue.md.new").exists()
+        check(f"new-job --refresh {name} and leaves issue.md as it was", ok,
+              f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
+    # the body arrives byte for byte and runs nothing, in the issue and in the parent
+    ran = tmp / "ran"
+    body = f"Line `$(touch {ran})` and ${{HOME}} \"quoted\" 'single' \\n\ttabbed — naïve\r\nlast"
+    title = f"A title with $(touch {ran}) and `ticks`"
+    labels = ["mintswarm", "component:agents"]
+    write(stub, "issue-text", {"number": 1, "title": title, "body": body, "labels": labels})
+    write(stub, "parent-text", {"number": 2, "title": title, "body": body, "labels": ["mintswarm"]})
+    write(stub, "comments.json", [[]])
     done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s")
-    ok = done.returncode == 0 and log.startswith(asked) and "publish-state 1\nstate 1 analysing\n" in log
+    inputs = worktree / ".mintswarm" / "job" / "inputs"
+    issue_md = (inputs / "issue.md").read_bytes().decode() if (inputs / "issue.md").exists() else ""
+    parent_md = inputs / "artefacts" / "parent" / "issue-2.md"
+    parent_md = parent_md.read_bytes().decode() if parent_md.exists() else ""
+    header = f"# {title}\n\n- **Issue:** #1\n- **Kind:** implementation\n- **Components:** agents\n"
+    header += "- **Labels:** mintswarm, component:agents\n\n"
+    ok = done.returncode == 0 and log.startswith(asked_both) and "publish-state 1\nstate 1 analysing\n" in log
     ok = ok and worktree.is_dir() and git(worktree, "rev-parse", "HEAD").strip() == base
     ok = ok and git(worktree, "symbolic-ref", "--short", "HEAD").strip() == "mintswarm/1-y"
-    ok = ok and json.loads((worktree / ".mintswarm" / "job" / "inputs" / "vcs.json").read_text())["base"] == base
+    ok = ok and json.loads((inputs / "vcs.json").read_text())["base"] == base
     ok = ok and (worktree / ".mintswarm" / "job" / "holder.json").is_file()
     check("new-job starts the job of an eligible issue", ok,
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    check("new-job writes the accepted text byte for byte and runs nothing in it",
+          issue_md == header + body + "\n" and parent_md == f"# #2 {title}\n\n{body}\n" and not ran.exists(),
+          f"{issue_md!r} {parent_md!r}")  # fmt: skip
     done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp)
     check("new-job refuses job-exists before it checks the intake trust",
           done.returncode == 1 and refused(done) == "job-exists" and log == "",
@@ -2550,6 +2705,8 @@ def test_new_job_authors(tmp: Path):
     stored(1, *pages)
     document.write_text(old)
     done, log = stub_run(refresh, stub, tmp)
+    base = git(repo, "rev-parse", "origin/feat/1-x").strip()
+    asked = f"intake-trust --issue 1 --base {base} --repo example/repo --issue-text issue.json\n"
     decisions = document_section(document, "Maintainer decisions")
     relayed = document_section(document, "Runner notes").partition("\n\n")[2]
     for what, case, counts in cases:
@@ -2563,8 +2720,8 @@ def test_new_job_authors(tmp: Path):
     check("new-job names each note it leaves out once, by its author's login and its link",
           done.stderr.splitlines() == out, done.stderr)  # fmt: skip
     check("new-job prints no text of a comment", "Words" not in done.stdout + done.stderr, done.stdout + done.stderr)
-    check("new-job reads each person's permission once, and no App's",
-          log == "".join(f"permission {login}\n" for login in persons), log)  # fmt: skip
+    check("new-job checks the intake trust, then reads each person's permission once, and no App's",
+          log == asked + "".join(f"permission {login}\n" for login in persons), log)  # fmt: skip
 
     for name, file, answer in (
         ("a 500 on a permission", "permission-mia.status", "500"),
@@ -2585,7 +2742,7 @@ def test_new_job_authors(tmp: Path):
     # the comments are the parent's: its steers are handed down, its notes are neither copied nor named
     stored(1, [])
     stored(2, *pages)
-    write(stub, "parent", "2\n")
+    write(stub, "parent-text", {"number": 2, "title": "The parent", "body": "", "labels": []})
     write(stub, "comments.json", [[]])
     done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s")
     inputs = repo / ".mintswarm" / "worktrees" / "mintswarm-1-y" / ".mintswarm" / "job" / "inputs"
@@ -3589,36 +3746,10 @@ def test_record_approval(tmp: Path):
           f"exit {done.returncode}, {done.stderr.strip()[:200]}")  # fmt: skip
 
 
-def test_decided_line(tmp: Path):
-    """msw_decided_line writes the line the fixture record holds, and needs all four arguments."""
-    common = repository(tmp / "decided") / ".claude" / "skills" / "msw-new-job" / "common.sh"
-
-    def line(*args: str) -> subprocess.CompletedProcess:
-        script = f'set -euo pipefail; source "{common}"; msw_decided_line "$@"'
-        return subprocess.run(["bash", "-c", script, "line", *args], cwd=tmp, capture_output=True, text=True,
-                              env=HERMETIC)  # fmt: skip
-
-    done = line("approved", "maintainer", "2026-12-08T10:00:00Z", "null")
-    want = next(text for text in RECORD.read_text().splitlines() if text.startswith(DECIDED_OPEN))
-    check("msw_decided_line writes the line of the record tool approval-record prints",
-          done.returncode == 0 and done.stdout == f"{want}\n", f"{done.stdout!r}, {done.stderr.strip()[:300]}")  # fmt: skip
-    done = line("approved", "keeper", "2026-12-08T10:00:00Z", "judged-80")
-    check("msw_decided_line writes a policy as a string",
-          done.stdout == decided_line("approved", "keeper", "judged-80") + "\n", repr(done.stdout))  # fmt: skip
-    for name, args in (
-        ("without a policy", ("approved", "keeper", "2026-12-08T10:00:00Z")),
-        ("with an empty policy", ("approved", "keeper", "2026-12-08T10:00:00Z", "")),
-        ("with an empty approver", ("approved", "", "2026-12-08T10:00:00Z", "null")),
-    ):
-        done = line(*args)
-        check(f"msw_decided_line fails {name}", done.returncode == 2 and done.stdout == "", f"exit {done.returncode}")
-    hostile = '@x --> <!-- "q" \\ `y`'
-    done = line("approved", hostile, "2026-12-08T10:00:00Z", "null")
-    text = done.stdout.strip()
-    inner = text[len(DECIDED_OPEN) : -len(" -->")]
-    ok = done.returncode == 0 and text.startswith(DECIDED_OPEN) and not set("<>@") & set(inner)
-    check("msw_decided_line escapes <, > and @, and the value reads back",
-          ok and json.loads(inner)["by"] == hostile, repr(done.stdout))  # fmt: skip
+def record_definitions(log: str) -> list:
+    """The --definitions of each `tool approval-record` call in a stub log."""
+    calls = [line for line in log.splitlines() if line.startswith("approval-record ")]
+    return [call.split(" --definitions ", 1)[1] if " --definitions " in call else None for call in calls]
 
 
 def posted_judged(log: str) -> bool:
@@ -4360,7 +4491,7 @@ def test_plan_package_facts(tmp: Path):
         package = (stub / "comments.md").read_text()
         head = package_head("plan", ("plan", "analysis", "decision"))
         check(f"plan-package with {name} posts the binding list from the third line, the remark, the exact Mode line and the Commands last",
-              package == f"{head}title of plan.md\n\n{remark}{mode}\n{commands}" and "server approvals commands plan\n" in log,
+              package == f"{head}title of plan.md\n\n{remark}{mode}\n{commands}" and f"server approvals commands plan --definitions {repo.resolve()}/.mintswarm\n" in log,
               package)  # fmt: skip
         bound = bound_package(stub)
         check(f"plan-package with {name} binds the related rows, the size and the records' URLs",
@@ -5364,7 +5495,7 @@ def test_judged_plan_facts(tmp: Path):
         want += ["--url", "https://example.invalid/record", "--time", "2026-12-03T11:00:00Z"]
         want += ["--actor-kind", "delegated", "--actor", "keeper", "--verdict", "approved"]
         ok = facts(stub) == [want] and log.endswith("state 1 plan approved\nstate 1 implementing\n")
-        ok = ok and posted_judged(log)
+        ok = ok and posted_judged(log) and record_definitions(log) == [f"{repo.resolve()}/.mintswarm"]
         if fail == "0":
             ok = ok and done.returncode == 0
         else:
@@ -5471,6 +5602,46 @@ def test_experimental_exemption(tmp: Path):
     landing("goes on once the revised plan is approved")
 
 
+def test_judged_record_templates_real(tmp: Path):
+    """judged-plan.sh posts the record the real `tool approval-record` renders with the session
+    checkout's message templates: an edited `judged-record.md` only in the job worktree leaves the
+    default, one in the session checkout changes the record, and a broken one leaves the default,
+    named on stderr, while the plan is still approved."""
+    repo, job, stub, assessment = plan_job(tmp)
+    script = repo / ".claude" / "skills" / "msw-judged-plan" / "judged-plan.sh"
+    edited = "{{ markers | raw }}\nEdited judged record of the {{ kind }}.\n\n{{ package | raw }}\n"
+    session = repo / ".mintswarm" / "pipelines" / "templates" / "messages" / "judged-record.md"
+    worktree = job.parent / "pipelines" / "templates" / "messages" / "judged-record.md"
+
+    seed(tmp / "journal", "plan", "plan")
+    env = {"MINTSWARM_JOURNAL": str(tmp / "journal"), "MSW_RUST_BIN": show_binary(tmp)}
+
+    def approve(name: str) -> str:
+        done, log = stub_run(f'bash "{script}" 1 x "{assessment}"', stub, tmp, **env)
+        approved = done.returncode == 0 and log.endswith("state 1 plan approved\nstate 1 implementing\n")
+        check(f"judged-plan with {name} posts a judged-80 record and approves the plan", approved and posted_judged(log),
+              f"exit {done.returncode}, log {log[-600:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+        return log, done.stderr
+
+    log, _ = approve("the default template")
+    default = "Plan approved** by" in log and "Edited judged record" not in log
+    check("judged-plan posts the default judged-80 record", default, log[-600:])
+    worktree.parent.mkdir(parents=True)
+    worktree.write_text(edited)
+    log, _ = approve("an edited template in the job worktree only")
+    check("an edited judged-record.md only in the job worktree leaves the default",
+          "Plan approved** by" in log and "Edited judged record" not in log, log[-600:])  # fmt: skip
+    session.write_text(edited)
+    log, _ = approve("an edited template in the session checkout")
+    check("an edited judged-record.md in the session checkout changes the posted record",
+          "Edited judged record of the plan." in log and "Plan approved** by" not in log, log[-600:])  # fmt: skip
+    session.write_text("{{ package | raw }}\n")
+    log, stderr = approve("a broken template in the session checkout")
+    check("a broken judged-record.md leaves the default, named on stderr",
+          "Plan approved** by" in log and "approval-record: " in stderr and "judged-record.md" in stderr,
+          f"{log[-600:]!r}, {stderr[-300:]}")  # fmt: skip
+
+
 def test_judged_decomposition_facts(tmp: Path):
     """judged-decomposition.sh files through `mintswarm-server tool file-tickets`, records each `fact`
     line, runs a partial round again up to three rounds, and escalates any other exit."""
@@ -5531,7 +5702,8 @@ def test_judged_decomposition_facts(tmp: Path):
             commands = "<details><summary>Commands</summary>\n\ndecomposition commands\n\n</details>\n"
             head = package_head("decomposition", ("decomposition", "analysis"))
             ok = ok and posted == f"{head}title of decomposition.md\n\n{commands}"
-            ok = ok and "server approvals commands decomposition\n" in log
+            ok = ok and f"server approvals commands decomposition --definitions {repo.resolve()}/.mintswarm\n" in log
+            ok = ok and record_definitions(log) == [f"{repo.resolve()}/.mintswarm"]
             bound = bound_package(stub)
             ok = ok and (bound["judged"], bound["assessment"]["confidence"], bound["floor"]["verdict"]) == (
                 True,
@@ -6351,7 +6523,7 @@ def test_plan_returns(tmp: Path):
         # the second return is made by plan-package.sh, the others by judged-plan.sh
         done, log = case.package(document) if n == 2 else case.judged(document)
         ok = returned(done, n) and returns_kept(case.env, "plan") == [f"plan-{k}" for k in range(1, n + 1)]
-        ok = ok and log == f"plan-decide 1\npipeline-state 1 Plan returned, unsafe verdict {n} of 3\n"
+        ok = ok and log == f"plan-decide 1\npipeline-state 1 Plan returned by the judge, {n} of 3\n"
         ok = ok and answer.read_text() == Path(document).read_text() and not case.review.exists()
         check(f"plan return {n} goes to the plan stage and to no person", ok, shown(done, log))
         before = case.files()
@@ -6500,7 +6672,7 @@ def test_plan_gate_change(tmp: Path):
     done, log = case.judged(case.assessment("Unsafe.", verdict("unsafe", GATE_FILE)))
     check("judged-plan returns a gate change judged unsafe to the plan stage",
           returned(done, 1) and returns_kept(case.env, "plan") == ["plan-1"]
-          and log == "plan-decide 1\npipeline-state 1 Plan returned, unsafe verdict 1 of 3\n", shown(done, log))  # fmt: skip
+          and log == "plan-decide 1\npipeline-state 1 Plan returned by the judge, 1 of 3\n", shown(done, log))  # fmt: skip
 
 
 def test_plan_base_without_globs(tmp: Path):
@@ -6622,8 +6794,13 @@ class LandingCase:
     def pre(self, **env: str) -> tuple:
         return self.run("msw-landing-pre/landing-pre.sh 1 x", **env)
 
-    def judge(self, body: str, *verdicts):
-        self.landing.write_text(judged_document("landing", list(verdicts), triggers=self.triggers, body=body))
+    def steer(self, *steers):
+        """The steers the landing record lists from now on, with a floor hit of `steers`."""
+        self.env["MSW_STUB_STEERS"] = json.dumps(list(steers))
+
+    def judge(self, body: str, *verdicts, steers=()):
+        text = judged_document("landing", list(verdicts), triggers=self.triggers, body=body, steers=steers)
+        self.landing.write_text(text)
 
     def post(self, **env: str) -> tuple:
         return self.run("msw-landing-post/landing-post.sh 1 x", **env)
@@ -6670,7 +6847,7 @@ def test_landing_returns(tmp: Path):
             ok = returned(done, n) and quiet(case, done, log) and case.answer.is_file()
             ok = ok and case.answer.read_text() == document
             ok = ok and returns_kept(case.env, "landing") == [f"landing-{k}" for k in range(1, n + 1)]
-            ok = ok and log.endswith(f"pipeline-state 1 Landing returned, unsafe verdict {n} of 3\n")
+            ok = ok and log.endswith(f"pipeline-state 1 Landing returned by the judge, {n} of 3\n")
             kept = case.returns / f"landing-{n}" / "return.json"
             record = json.loads(kept.read_text()) if kept.is_file() else None
             ok = ok and record == {"document": "landing.md", "sha256": digest_of(case.landing), "review_round": 2}
@@ -6809,7 +6986,7 @@ def test_decomposition_returns(tmp: Path):
         review.write_text("Round: 2\n")
         done, log = judged(f"Unsafe {n}.", unsafe)
         check(f"decomposition return {n} goes to the decompose stage and to no person",
-              returned(done, n) and log == f"pipeline-state 1 Decomposition returned, unsafe verdict {n} of 3\n"
+              returned(done, n) and log == f"pipeline-state 1 Decomposition returned by the judge, {n} of 3\n"
               and returns_kept(env, "decomposition") == [f"decomposition-{k}" for k in range(1, n + 1)]
               and answer.is_file() and not review.exists(), shown(done, log))  # fmt: skip
         done, log = judged("Safe.", safe)
@@ -6859,7 +7036,7 @@ def test_landing_return_resumed(tmp: Path):
                 shutil.rmtree(laid)
             done, log = run()
             check(f"{name} completes a landing return stopped after write {written}",
-                  returned(done, 1) and log == "pipeline-state 1 Landing returned, unsafe verdict 1 of 3\n"
+                  returned(done, 1) and log == "pipeline-state 1 Landing returned by the judge, 1 of 3\n"
                   and case.files() == want, shown(done, log))  # fmt: skip
     # An answer whose run stopped before the inputs were laid out again.
     (case.returns / "landing-1" / "address.md").write_text("x\n")
@@ -6888,6 +7065,122 @@ def test_landing_missing_verdict(tmp: Path):
     done, log = case.post()
     check("after a return and a dispute at the same head a missing verdict asks for a rerun again",
           refused(done) == "missing-verdict" and "once more" in done.stderr, shown(done, log))  # fmt: skip
+
+
+def test_steer_returns(tmp: Path):
+    """A trusted person's steer that a PR does not follow returns it, in one count with the unsafe verdicts;
+    the returned entries are numbered through both lists; and the fourth return goes to a person."""
+    unmet, met = steer_verdict("not_followed", 1), steer_verdict("followed", 2)
+    second = dict(FIXED, finding="S2")
+    for draft in (True, False):
+        what = "a draft PR" if draft else "a ready PR"
+        sub = tmp / ("draft" if draft else "ready")
+        sub.mkdir()
+        case = LandingCase(sub, draft)
+        case.steer(steer(1), steer(2, trusted=False))
+        for n, name, safety, steers in (
+            (1, "an unmet steer", SAFE_PR, (unmet, met)),
+            (2, "an unsafe verdict", UNSAFE_PR, (steer_verdict("followed", 1), met)),
+            (3, "both", UNSAFE_PR, (met, unmet)),
+        ):
+            case.pre()
+            case.judge(f"Returned {n}.", safety, steers=steers)
+            document = case.landing.read_text()
+            done, log = case.post()
+            ok = returned(done, n) and quiet(case, done, log) and case.answer.read_text() == document
+            ok = ok and "judge returned the work" in done.stderr
+            check(f"{name} on {what} makes return {n} and goes to no person",
+                  ok and log.endswith(f"pipeline-state 1 Landing returned by the judge, {n} of 3\n"),
+                  shown(done, log))  # fmt: skip
+            case.change(n + 1)
+            if name == "both":
+                for part, left in ((FIXED, "S2"), (second, "S1")):
+                    done, log = case.address(part)
+                    check(f"an answer to {part['finding']} alone leaves the return of both lists on {what} open",
+                          case.answer.exists() and f"returned entries ({left})" in done.stdout,
+                          shown(done, log) + done.stdout)  # fmt: skip
+                done, log = case.address(FIXED, second)
+            else:
+                done, log = case.address(FIXED)
+            check(f"the answers to return {n} of {what} close it",
+                  done.returncode == 0 and not case.answer.exists()
+                  and (case.returns / f"landing-{n}" / "address.md").is_file(), shown(done, log))  # fmt: skip
+        case.pre()
+        case.judge("Returned 4.", SAFE_PR, steers=(unmet, met))
+        done, log = case.post()
+        states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
+        check(f"the fourth return of {what}, for a steer, takes the route to a person",
+              done.returncode == 0 and "returned by the judge 3 times already" in done.stdout
+              and len(returns_kept(case.env, "landing")) == 3
+              and states == ([] if draft else ["action_required"]), shown(done, log) + str(states))  # fmt: skip
+
+
+def test_steer_reruns(tmp: Path):
+    """A missing steer verdict, a verdict on an unlisted URL and an untrusted person's `not_followed` ask for one
+    rerun and return nothing, not even beside an entry that would; then the PR goes to a person."""
+    followed, outside = steer_verdict("followed", 1), steer_verdict("not_followed", 2)
+    unmet, stray = steer_verdict("not_followed", 1), steer_verdict("not_followed", 3)
+    both = [followed, steer_verdict("followed", 2)]
+    for draft in (True, False):
+        what = "a draft PR" if draft else "a ready PR"
+        for k, (name, named, safety, steers) in enumerate((
+            ("a missing steer verdict", 2, SAFE_PR, [followed]),
+            ("a followed URL that is not listed", 3, SAFE_PR, [*both, steer_verdict("followed", 3)]),
+            ("an unmet URL that is not listed", 3, SAFE_PR, [*both, stray]),
+            ("an untrusted person's unmet steer", 2, SAFE_PR, [followed, outside]),
+            ("an untrusted person's unmet steer beside a trusted one's", 2, SAFE_PR, [unmet, outside]),
+            ("an untrusted person's unmet steer beside an unsafe verdict", 2, UNSAFE_PR, [followed, outside]),
+        )):  # fmt: skip
+            sub = tmp / f"{'draft' if draft else 'ready'}-{k}"
+            sub.mkdir()
+            case = LandingCase(sub, draft)
+            case.steer(steer(1), steer(2, trusted=False))
+            case.pre()
+            case.judge("First.", safety, steers=steers)
+            done, log = case.post()
+            check(f"{name} on {what} asks for a rerun and returns nothing",
+                  refused(done) == "missing-verdict" and f"{STEERS_PAGE}{named}" in done.stderr
+                  and quiet(case, done, log) and not returns_kept(case.env, "landing"), shown(done, log))  # fmt: skip
+            case.judge("Second.", safety, steers=steers)
+            done, log = case.post()
+            states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
+            check(f"{name} on {what} goes to a person after the rerun",
+                  done.returncode == 0 and "goes to a person" in done.stdout
+                  and not returns_kept(case.env, "landing")
+                  and states == ([] if draft else ["action_required"]), shown(done, log) + str(states))  # fmt: skip
+    case = LandingCase(tmp)
+    case.steer(steer(1))
+    case.pre()
+    case.judge("Nothing.")
+    done, log = case.post()
+    check("the one rerun names the path and the steer that both lack a verdict",
+          refused(done) == "missing-verdict" and " on: AGENTS.md;" in done.stderr
+          and f"{STEERS_PAGE}1;" in done.stderr, shown(done, log))  # fmt: skip
+
+
+def test_followed_steers_land(tmp: Path):
+    """A hit of `steers` alone leaves mintswarm/landing to the judged dry run, on a draft and on a ready PR; and
+    landing-pre.sh removes landing.md once it assembles the facts."""
+    for draft in (True, False):
+        what = "a draft PR" if draft else "a ready PR"
+        sub = tmp / ("draft" if draft else "ready")
+        sub.mkdir()
+        case = LandingCase(sub, draft)
+        case.steer(steer(1))
+        case.pre()
+        case.judge("Followed.", SAFE_PR, steers=[steer_verdict("followed", 1)])
+        for code, want in (("0", "success"), ("1", "action_required")):
+            done, log = case.post(MSW_STUB_LAND=code)
+            states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
+            check(f"landing-post on {what} with followed steers and a dry run that exits {code}",
+                  done.returncode == 0 and states == ([] if draft else [want]), shown(done, log) + str(states))  # fmt: skip
+            done, log = case.ready(MSW_STUB_LAND=code)
+            states = [call["state"] for call in posts(case.stub, "mintswarm/landing")]
+            check(f"pr-ready on {what} with followed steers posts {want} when the dry run exits {code}",
+                  done.returncode == 0 and states == [want], shown(done, log) + str(states))  # fmt: skip
+        done, log = case.pre(MSW_STUB_FACTS="")
+        check(f"landing-pre on {what} that stops after the facts leaves no landing.md",
+              done.returncode == 3 and not case.landing.exists(), shown(done, log))  # fmt: skip
 
 
 def test_landing_odd_names(tmp: Path):
@@ -7985,6 +8278,7 @@ def main() -> int:
                 test_other_packages_real,
                 test_message_templates,
                 test_messages_real,
+                test_judged_record_templates_real,
             ):
                 sub = tmp / test.__name__
                 sub.mkdir()
@@ -8025,7 +8319,6 @@ def main() -> int:
             test_record_approval_facts,
             test_landing_post_verdict,
             test_keeper_helpers,
-            test_decided_line,
             test_landing_pre_reads_the_record,
             test_landing_pre_waits,
             test_package_request,
@@ -8067,6 +8360,9 @@ def main() -> int:
             test_decomposition_returns,
             test_landing_return_resumed,
             test_landing_missing_verdict,
+            test_steer_returns,
+            test_steer_reruns,
+            test_followed_steers_land,
             test_landing_odd_names,
             test_returns_counted_apart,
             test_pr_ready_verdicts,

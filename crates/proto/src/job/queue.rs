@@ -23,12 +23,12 @@ use crate::job::interaction::{Answer, Answered, EndedInteraction, RecordedJob};
 use crate::job::kind::Kind;
 use crate::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkItemKind};
 use crate::runner::v1::AttemptOutcomeKind;
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::{
     AttemptId, ConsoleSessionId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId,
     RunnerId, WorkItemId,
 };
 use mintswarm_domain::interaction::EndingRule;
-use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use serde_json::Value;
 
@@ -887,7 +887,7 @@ impl Assigned {
 }
 
 /// A store of the job queue: the storage primitives, the assigner pass, `suspend` and `answer`,
-/// which both the plane's Postgres store and the standalone runner's store implement.
+/// which the plane's Postgres store implements.
 ///
 /// **The lock rule.** Every primitive that inserts, updates or deletes work items, jobs or edges
 /// runs in one transaction under the queue's one transaction-scoped lock, taken first. `renew` and

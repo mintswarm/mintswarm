@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::bind::Bound;
 use super::revision::{PlannedRevision, RevisionKey, Validity};
 use super::state::{Cause, Closing, EnteredBy, FrameState, Owner, RecordedResult, RunEnding};
-use crate::ids::{FrameId, JobId, ResourceId};
+use crate::ids::{FrameId, JobId, ResourceId, RunId};
 use crate::pipeline::CallPath;
 use crate::pipeline::builtins::Executor;
 use crate::pipeline::load::{CallPlace, Sha256};
@@ -54,6 +54,8 @@ pub struct Plan {
     pub closing: Option<Closing<JobRef>>,
     /// The ending the run closes with, when this step closes it.
     pub closed: Option<RunEnding>,
+    /// The plan clears the work item's pins, as the plan that closes a rematched run does.
+    pub clear_pins: bool,
 }
 
 /// What happens to the finished job.
@@ -160,7 +162,11 @@ pub enum PlannedWork {
     /// A `prepare` of the run's worktree.
     Prepare,
     /// A `pin`.
-    Pin,
+    Pin {
+        /// The run a rematch ended, from whose lineage and artefacts the entry that follows the
+        /// pin goes on; `None` for a pin that no rematch planned.
+        rematched: Option<RunId>,
+    },
     /// An `await_merged`.
     AwaitMerged,
 }

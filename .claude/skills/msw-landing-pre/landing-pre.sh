@@ -13,8 +13,14 @@
 #   after the checks complete.
 # It lays out every kept return of the job again from the runner state as inputs/returns/
 #   (msw_lay_returns), so an edit in the worktree does not count.
-# Refuses unsafe-verdict while a return of the landing is open, before the check, the removal of
-#   landing.md and every other step; no-plan-approval when no keeper `plan approved` record is on
+# It removes outputs/landing.md right before it assembles the facts, so no verdict is ever paired with
+#   the text of a steer its judge did not read.
+# The ancestor decisions refuse issue-text-not-accepted, before the landing floor, when someone who is
+#   not a trusted actor edited the parent's title or body since a trusted actor took it in, or when
+#   GitHub does not show an event after the parent was created; run it again once a trusted actor
+#   has taken the text in.
+# Refuses unsafe-verdict while a return of the landing is open, for an unsafe safety verdict or a
+#   steer verdict of `not_followed`, before the check, the removal of landing.md and every other step; no-plan-approval when no keeper `plan approved` record is on
 #   the issue, or the last one names no approver, as when its stable line does not read; no-job-dir;
 #   pr-not-found; plan-exemption-lost, before the landing floor, when every path of the approved plan
 #   lies in an experimental folder and a path of the diff does not: the plan was approved under the
@@ -80,6 +86,7 @@ for pair in decision:decision.json kickoff-floor:floor.json assessment:assessmen
         extra+=("--${pair%%:*}" ".mintswarm/job/outputs/${pair#*:}")
     fi
 done
+rm -f .mintswarm/job/outputs/landing.md
 msw_tool --head "origin/$MSW_WORK_BRANCH" landing-facts --worktree . assemble --responses "$responses" --pr "$pr" --issue "$issue" \
     --head "$head" --base "$base" --approver "$approver" --approved-at "$approved_at" \
     ${extra[@]+"${extra[@]}"} --rounds "$rounds"
@@ -113,6 +120,5 @@ cp -R "$rounds" .mintswarm/job/inputs/rounds
 chmod -R a-w .mintswarm/job/inputs/rounds
 mkdir -p .mintswarm/job/inputs/artefacts
 [ "$plan" = .mintswarm/job/inputs/artefacts/plan.md ] || cp "$plan" .mintswarm/job/inputs/artefacts/plan.md
-rm -f .mintswarm/job/outputs/landing.md
 printf '%s\n' "$head" >.mintswarm/job/landing-head
 echo "#$issue landing inputs laid out at ${head:0:7}; run the landing stage, then msw-landing-post"
