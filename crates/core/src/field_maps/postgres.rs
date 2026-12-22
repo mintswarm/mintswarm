@@ -157,8 +157,9 @@ pub enum Recorded {
     Written,
     /// Recording failed; nothing was recorded.
     Failed,
-    /// The locked path's commit got no answer, so the row's change and its `field_map_drift`
-    /// events may be recorded, or not. No finding is reported and no operator warning raised.
+    /// The observation's commit got no answer, so what it wrote may be recorded, or not: on the
+    /// locked path the row's change and its `field_map_drift` events, on the clean path its
+    /// `checked_at` stamp. No finding is reported and no operator warning raised.
     Unconfirmed,
 }
 
@@ -301,8 +302,9 @@ impl PgFieldMaps {
     ///
     /// A failure records nothing and gives [`Recorded::Failed`] with the reading evaluated
     /// against the unlocked row, logged. The exception is a commit that got no answer, which may
-    /// have recorded the observation and its events: it gives [`Recorded::Unconfirmed`], with
-    /// that reading and no finding reported, logged too.
+    /// have recorded the observation: the locked path's row change and its events, or the clean
+    /// path's `checked_at` stamp. It gives [`Recorded::Unconfirmed`], with that reading and no
+    /// finding reported, logged too.
     #[allow(clippy::too_many_arguments)]
     pub async fn observe<S: Scale>(
         &self,

@@ -1,10 +1,10 @@
 //! The field maps under the answer limit: each call ends with
 //! [`PgFieldMapsError::Unanswered`] at its limit against a server that never answers, and an
 //! observation with [`Recorded::Failed`]; an unanswered commit may have happened, and an
-//! observation whose commit got no answer is [`Recorded::Unconfirmed`]; a long wait for the row
-//! is the server's lock error; and every transaction that now rolls back, because it records or
-//! changes nothing or finds its row gone or under another sha256, writes no row and returns its
-//! connection.
+//! observation whose commit got no answer, on the locked path or the clean one, is
+//! [`Recorded::Unconfirmed`]; a long wait for the row is the server's lock error; and every
+//! transaction that now rolls back, because it records or changes nothing or finds its row gone
+//! or under another sha256, writes no row and returns its connection.
 //!
 //! Against the server that never answers, the store has a lock wait of 100 ms and a margin of
 //! 200 ms, so a limit of 300 ms, on the real timer. Through a relay it has the default limits,
@@ -252,6 +252,32 @@ async fn an_observation_whose_commit_got_no_answer_is_unconfirmed() {
         .expect("the test database answers")
         .get(0);
     assert_eq!(events, 1);
+}
+
+#[tokio::test]
+async fn a_clean_observation_whose_commit_got_no_answer_is_unconfirmed() {
+    let (db, admin) = setup().await;
+    let revision = track(&direct(&db), &key("t"), SHA, "1")
+        .await
+        .expect("the row is tracked")
+        .expect("a new row");
+    let relay = Relay::start(db.config(), sql::CHECKED, "COMMIT", Last::Passed).await;
+    let maps = relayed(&relay);
+    let observed =
+        bounded(maps.observe(&key("t"), SHA, revision, &job(), &clean(), &map(), None)).await;
+    assert_eq!(observed.recorded, Recorded::Unconfirmed);
+    assert!(observed.reported.is_empty(), "{:?}", observed.reported);
+    assert_eq!(maps.pool.status().size, 0);
+    // The relay passed the commit on, so the stamp is recorded.
+    let stamped: Option<SystemTime> = admin
+        .query_one(
+            "SELECT checked_at FROM mintswarm.field_maps WHERE project_id = $1",
+            &[&PROJECT],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0);
+    assert!(stamped.is_some());
 }
 
 #[tokio::test]
