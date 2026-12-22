@@ -23,8 +23,8 @@
 //! its files are vendored so that the Control API's error contract can name
 //! `google.rpc.Status` and `ErrorInfo`.
 //!
-//! `ProbeResult.Known.facts` is generated as a `BTreeMap`, the map type of
-//! `domain::probe`.
+//! `ProbeResult.Known.facts` is generated as a `BTreeMap`, so the facts keep
+//! the sorted order in which the runner's stored form writes them.
 //!
 //! The transport helpers are not generated: tonic's `connect(dst)` constructor
 //! on `RunnerServiceClient<Channel>` would clash with the client method of the
@@ -87,8 +87,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         // RPC's `connect` method; see the module doc.
         .build_transport(false)
         .skip_debug([".mintswarm.common.v1.Secret"])
-        // A `BTreeMap`, the map type of `domain::probe`, so the keys keep the
-        // same order.
+        // A `BTreeMap`, so the facts keep the sorted order in which the
+        // runner's stored form writes them.
         .btree_map(".mintswarm.runner.v1.ProbeResult.Known.facts")
         // `Hello` is far larger than the other cases; it is sent once per
         // stream, so it stays unboxed.
