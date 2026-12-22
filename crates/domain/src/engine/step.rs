@@ -785,7 +785,7 @@ impl<'a> Inputs<'a> {
 
     /// The end phase, after the walk, a late job's end or an escalation's answer, in this order:
     /// the escalation of a failed rewind, with its rerun planned behind it; the next rewind chain,
-    /// when none is running; the edges by which the running chain holds back what waits for it;
+    /// when none is running and no unanswered escalation of a failed run names it; the edges by which the running chain holds back what waits for it;
     /// the releases of the `assign` resources that are due; the edges into each `assign` job the
     /// plan inserts; and, while the run is closing, [`super::Endings::close`].
     ///
@@ -818,6 +818,7 @@ impl<'a> Inputs<'a> {
             started.push(failed.chain.clone());
             self.escalate_rewind(plan, walk, finished, waiting, failed)?;
         }
+        let mut awaited = None;
         loop {
             let view = walk.view(plan);
             if rewind::running(&view, walk.finished)?.is_some() {
@@ -826,6 +827,12 @@ impl<'a> Inputs<'a> {
             let Some(chain) = rewind::next(&view)? else {
                 break;
             };
+            // A chain whose failed run's escalation is still unanswered runs again only on its
+            // answer, and the older chains wait behind it.
+            if let Some(escalation) = rewind::awaiting(&view, &chain, walk.finished) {
+                awaited = Some(escalation);
+                break;
+            }
             // A chain that ended at once without retiring, such as one whose resources the same
             // plan records, is not started again.
             if started.contains(&chain) {
@@ -837,7 +844,7 @@ impl<'a> Inputs<'a> {
                 self.escalate_rewind(plan, walk, finished, waiting, failed)?;
             }
         }
-        self.hold_back(plan, walk, waiting)?;
+        self.hold_back(plan, walk, waiting, awaited.as_ref())?;
         let due = rewind::due_releases(&walk.view(plan), walk.finished)?;
         for chain in due {
             let run = rewind::next_run(&walk.view(plan), &chain)?;
@@ -966,8 +973,8 @@ impl<'a> Inputs<'a> {
         let first = plan.jobs.len();
         // A rerun whose first entry fails again at once raises no further escalation: the first
         // one stands, blocking no job of the chain but what waits for the rewinds. Its cause names
-        // the chain, so `rewind::failed_by` still knows it, and its answer's end phase plans the
-        // chain again, also while the run is closing.
+        // the chain, so `rewind::failed_by` still knows it, and its answer's end phase, and no
+        // other, plans the chain again, also while the run is closing.
         self.start(plan, walk, &chain, run)?;
         let heads = heads(plan, first);
         for head in &heads {
@@ -1016,22 +1023,29 @@ impl<'a> Inputs<'a> {
 
     /// Every job of the running rewind chain blocks each job that waits for the rewinds: the live
     /// jobs in `waiting`, and the first call job of each batch the plan inserts outside a rewind
-    /// chain.
+    /// chain. When no chain runs because the next one waits for the answer to its failed run's
+    /// escalation, `awaited`, that escalation blocks them instead.
     fn hold_back(
         &self,
         plan: &mut Plan,
         walk: &Walk<'_>,
         waiting: &[JobId],
+        awaited: Option<&JobId>,
     ) -> Result<(), StepError> {
         let view = walk.view(plan);
-        let Some(running) = rewind::running(&view, walk.finished)? else {
-            return Ok(());
-        };
         let mut blockers = Vec::new();
-        for (job, chain, _) in rewind::jobs(&view, walk.finished)? {
-            if chain == running {
-                blockers.push(job);
+        let mut reason = EdgeReason::Pipeline;
+        if let Some(running) = rewind::running(&view, walk.finished)? {
+            for (job, chain, _) in rewind::jobs(&view, walk.finished)? {
+                if chain == running {
+                    blockers.push(job);
+                }
             }
+        } else if let Some(escalation) = awaited {
+            blockers.push(RewindJob::Live(escalation.clone()));
+            reason = EdgeReason::Interaction;
+        } else {
+            return Ok(());
         }
         let blocked = self.held_back(plan, walk, waiting)?;
         for blocker in blockers {
@@ -1049,7 +1063,7 @@ impl<'a> Inputs<'a> {
                     _ => false,
                 };
                 if !linked {
-                    add_edge(plan, waits.clone(), blocker, EdgeReason::Pipeline);
+                    add_edge(plan, waits.clone(), blocker, reason);
                 }
             }
         }

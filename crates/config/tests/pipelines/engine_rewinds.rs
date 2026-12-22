@@ -1360,8 +1360,8 @@ fn a_late_job_that_ends_after_a_rerun_failed_at_once_keeps_the_call_behind_the_f
     assert!(blocks(&drive, &undo[0], &a));
     assert_eq!(drive.ready(), Some(undo[0].clone()));
 
-    // That chain ends; the failed one runs next, fails at once again, and its new escalation
-    // holds `a` back still.
+    // That chain ends; the failed one, whose escalation has been answered, runs next, fails at
+    // once again, and its new escalation holds `a` back still.
     drive.end(&undo[0]);
     assert_eq!(drive.retired(), made);
     assert_eq!(failed_runs(&drive), [1, 2, 3, 4]);
@@ -1370,6 +1370,77 @@ fn a_late_job_that_ends_after_a_rerun_failed_at_once_keeps_the_call_behind_the_f
     assert_ne!(again, failed);
     assert!(blocks(&drive, &again[0], &a));
     assert_eq!(drive.ready(), None);
+}
+
+#[test]
+fn a_chain_whose_rerun_failed_at_once_waits_for_its_answer_whatever_ends_before() {
+    let program = program_of("unbound.yaml", UNBOUND);
+    for late_makes in [false, true] {
+        let mut script = Script::default()
+            .makes("p/body/undoable/m", "ticket")
+            .status("p/body/last", 1, StatusKey::Failed);
+        if late_makes {
+            script = script.makes("p/body/last/l", "ticket");
+        }
+        let mut drive = Drive::start(&program, "p", script);
+        let l = ready_at(&mut drive, "p/body/last/l");
+        for job in &mut drive.state.jobs {
+            if job.id == l {
+                job.leased = true;
+            }
+        }
+        // The chain and its rerun fail at once behind one escalation, which holds back the
+        // restarted `a`.
+        let last = drive.job_at("p/body/last").unwrap();
+        drive.end(&last);
+        assert!(live_rewinds(&drive).is_empty());
+        assert_eq!(failed_runs(&drive), [1, 2], "late makes: {late_makes}");
+        let failed = failed_escalations(&drive);
+        assert_eq!(failed.len(), 1);
+        let a = drive.job_at("p/a").expect("the restarted call");
+        assert!(blocks(&drive, &failed[0], &a));
+
+        // The late hook ends before the answer. When it makes nothing, the failed chain is the
+        // next one owed, and waits for its answer. When it makes a resource, the newer chain that
+        // undoes it runs and ends, and the failed chain waits all the same.
+        drive.end(&l);
+        if late_makes {
+            let undo = live_rewinds(&drive);
+            assert_eq!(undo.len(), 1);
+            assert!(blocks(&drive, &failed[0], &a));
+            let made = made_at(&drive, "p/body/last/l");
+            drive.end(&undo[0]);
+            assert_eq!(drive.retired(), made);
+        }
+        assert!(live_rewinds(&drive).is_empty(), "late makes: {late_makes}");
+        assert_eq!(failed_runs(&drive), [1, 2], "late makes: {late_makes}");
+        assert_eq!(
+            failed_escalations(&drive),
+            failed,
+            "late makes: {late_makes}"
+        );
+        assert!(blocks(&drive, &failed[0], &a));
+        assert_eq!(drive.ready(), None);
+
+        // The answer alone runs the chain again: it fails at once again, behind one new
+        // escalation that holds `a` back still.
+        let Planned::Plan(plan) = drive.answer(&failed[0], EscalationAnswer::Continue) else {
+            panic!("the failed rewind's answer is refused, late makes: {late_makes}");
+        };
+        assert_eq!(plan.finished, Some(Fate::Ended));
+        assert!(plan.reopened.is_empty(), "{plan:#?}");
+        assert_eq!(planned_escalations(&plan).len(), 1, "{plan:#?}");
+        assert_eq!(
+            failed_runs(&drive),
+            [1, 2, 3, 4],
+            "late makes: {late_makes}"
+        );
+        let again = failed_escalations(&drive);
+        assert_eq!(again.len(), 1);
+        assert_ne!(again, failed);
+        assert!(blocks(&drive, &again[0], &a));
+        assert_eq!(drive.ready(), None);
+    }
 }
 
 // ── Criterion 6 ──────────────────────────────────────────────────────────────────────────────

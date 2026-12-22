@@ -1,7 +1,8 @@
 //! What the rewinds of a run read from its state, as the subsection "Rewinds" of
 //! `docs/architecture/pipeline-engine.md` states it: which rewind chain undoes a resource, which
-//! chain is running and which runs next, which escalation is a failed rewind's, which `assign`
-//! resources are due for release, and the next run number of a chain.
+//! chain is running and which runs next, which escalation is a failed rewind's and which chain
+//! waits for its answer, which `assign` resources are due for release, and the next run number of
+//! a chain.
 //!
 //! Nothing here is stored: every answer is read from the frames, the resources, the results and
 //! the live jobs, through the view, so what a plan has already added counts.
@@ -323,6 +324,27 @@ pub(super) fn failed_by(
         return Ok(None);
     };
     chain_at(view, &FrameRef::Stored(frame.clone()), holder.clone()).map(Some)
+}
+
+/// The live escalation of a failed rewind that names `chain` and still waits for its answer: one
+/// whose cause is the chain's [`failure_cause`], other than `finished`, the escalation the step
+/// answers, and not deleted by the plan. `None` when there is none, so that the chain may run.
+pub(super) fn awaiting(
+    view: &RunView<'_>,
+    chain: &Chain,
+    finished: Option<&JobId>,
+) -> Option<JobId> {
+    let cause = failure_cause(chain)?;
+    view.state
+        .jobs
+        .iter()
+        .find(|job| {
+            job.work == LiveWork::Interaction(Some(InteractionKind::Escalation))
+                && job.cause.as_ref() == Some(&cause)
+                && finished != Some(&job.id)
+                && !view.plan.deletions.iter().any(|gone| gone.job == job.id)
+        })
+        .map(|job| job.id.clone())
 }
 
 /// The cause of the escalation the engine raises when a status leaves `chain`; `None` when the
