@@ -268,6 +268,25 @@ async fn a_note_is_taken_as_given() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn only_a_first_policy_flag_chooses_the_judged_form() {
+    let responder = Responder::start().await;
+    serve(&responder, fixture::ANALYSIS);
+    let files = files(fixture::PACKAGE);
+    let ran = run(
+        args(&files, "approved", &["--note", "--policy"]),
+        Some(TOKEN),
+        &responder.base,
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(
+        ran.stdout.ends_with("\n```\n--policy\n```\n"),
+        "{}",
+        ran.stdout
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_reject_reads_nothing_and_needs_no_token() {
     let responder = Responder::start().await;
     let files = files(fixture::PACKAGE);

@@ -23,7 +23,8 @@
 //! number with no artefact on the issue, exits 1 with one `approval-record: ` line on stderr and
 //! nothing on stdout. A `rejected` ruling reads nothing and needs no token.
 //!
-//! A judged-80 record, `--policy judged-80 --data PATH`: the JSON object at PATH gives `kind`
+//! A judged-80 record, `--policy judged-80 --data PATH`, `--policy` first, since the first
+//! argument chooses the form: the JSON object at PATH gives `kind`
 //! (`plan` or `decomposition`), `keeper`, the keeper's login, `time`, `package_url`, `sha256`,
 //! `confidence`, `assessment_url`, `shadow_url` for a plan, and `exemption`, whether the plan's
 //! experimental exemption applies. The record names the policy in its `decided` line and binds
@@ -110,7 +111,7 @@ pub fn run(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    let judged = argv.iter().any(|arg| arg == "--policy");
+    let judged = argv.first().is_some_and(|arg| arg == "--policy");
     let printed = if judged {
         judged_command(argv)
     } else {
