@@ -183,10 +183,22 @@ impl fmt::Display for PackWord {
     }
 }
 
-string_form!(
-    PackWord,
-    "A pipeline pack's owner or name: lower-case letters and digits, then also `.`, `_` and `-`."
-);
+string_form!(PackWord, custom_schema);
+
+impl JsonSchema for PackWord {
+    fn schema_name() -> Cow<'static, str> {
+        "PackWord".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": PackWord::pattern(),
+            "maxLength": MAX_NAME_LENGTH,
+            "description": "A pipeline pack's owner or name: lower-case letters and digits, then also `.`, `_` and `-`, of at most 100 characters.",
+        })
+    }
+}
 
 /// `@<owner>/<pack>`: an imported pipeline pack, as pack references name it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

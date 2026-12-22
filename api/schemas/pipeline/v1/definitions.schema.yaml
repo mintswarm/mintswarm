@@ -786,7 +786,8 @@ $defs:
         description: Per PR.
         type: string
   Name:
-    description: "A name: lower-case letters, digits and `_`, starting with a letter, and none of `true`, `false` and `null`."
+    description: "A name: lower-case letters, digits and `_`, starting with a letter, none of `true`, `false` and `null`, and at most 100 characters."
+    maxLength: 100
     not:
       enum:
         - "true"
@@ -799,7 +800,8 @@ $defs:
     minLength: 1
     type: string
   Outcome:
-    description: "An outcome: a name other than `default`, which is a routing key."
+    description: "An outcome: a name other than `default`, which is a routing key, of at most 100 characters."
+    maxLength: 100
     not:
       enum:
         - "true"

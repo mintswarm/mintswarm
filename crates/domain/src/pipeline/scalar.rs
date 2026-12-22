@@ -91,8 +91,9 @@ impl JsonSchema for Name {
         json_schema!({
             "type": "string",
             "pattern": Name::pattern(),
+            "maxLength": MAX_NAME_LENGTH,
             "not": { "enum": NOT_NAMES },
-            "description": "A name: lower-case letters, digits and `_`, starting with a letter, and none of `true`, `false` and `null`.",
+            "description": "A name: lower-case letters, digits and `_`, starting with a letter, none of `true`, `false` and `null`, and at most 100 characters.",
         })
     }
 }
@@ -150,8 +151,9 @@ impl JsonSchema for Outcome {
         json_schema!({
             "type": "string",
             "pattern": Outcome::pattern(),
+            "maxLength": MAX_NAME_LENGTH,
             "not": { "enum": not_outcomes },
-            "description": "An outcome: a name other than `default`, which is a routing key.",
+            "description": "An outcome: a name other than `default`, which is a routing key, of at most 100 characters.",
         })
     }
 }
