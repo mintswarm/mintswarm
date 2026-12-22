@@ -334,8 +334,8 @@ struct Override {
 /// `sign-in`, and `webhook_secret`, optional for every role. `secret_store.key` is a key-store
 /// entry, a mapping of `store` (one of the [`KeyStore`] names), `service` and `account` (names
 /// key stores accept), all required; it is required itself unless [`SECRET_STORE_KEY_ENV`] gives
-/// the key, which then wins over it. The file's `secret_store` is checked for unknown keys even
-/// when the variable is set.
+/// the key, which then wins over it. The file's `secret_store`, its `key` entry included, is
+/// checked in full even when the variable is set.
 ///
 /// [`DEFAULT_GITHUB_API`]: crate::DEFAULT_GITHUB_API
 /// [`DEFAULT_GITHUB_WEB`]: crate::DEFAULT_GITHUB_WEB
