@@ -3335,3 +3335,20 @@ terms:
     kind: "project"
     see: ["engine step", "trigger", "run lineage", "pin"]
     refs: ["docs/architecture/pipeline-engine.md"]
+
+  - term: "default rewind"
+    definition: >-
+      The undo that a built-in brings for a run resource it makes, run in place of a rewind
+      chain when the action whose call made the resource has none.
+    kind: "project"
+    see: ["rewind chain", "run resource", "built-in"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "assignment release"
+    definition: >-
+      The default rewind of an `assign` run resource, which takes off the person that a human
+      call assigned once its interaction has ended or been deleted.
+    kind: "project"
+    see: ["default rewind", "run resource", "human call"]
+    not: ["assignment"]
+    refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
