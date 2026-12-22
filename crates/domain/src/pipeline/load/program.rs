@@ -335,8 +335,9 @@ pub struct ProgramPipeline {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ProgramReadError {
-    /// They are no JSON of a program. A program whose chains nest deeper than the JSON reader's
-    /// limit of 128 levels is refused here too.
+    /// They are no JSON of a program. A program that nests deeper than the JSON reader's limit of
+    /// 128 levels is refused here too: the loader keeps the calls of definitions that load within
+    /// it, but a settings value it copies can still nest that deep.
     Json(serde_json::Error),
     /// They read as a program, whose canonical bytes differ from them.
     NotCanonical,
@@ -571,8 +572,8 @@ impl CompiledProgram {
     /// Reads a program from its canonical bytes, the inverse of
     /// [`CompiledProgram::canonical_bytes`]. Bytes in any other form of the same program, such as
     /// with another spacing, an unknown key, or a sorted list in another order or with a repeated
-    /// item, are refused, and so is a program whose chains nest deeper than the JSON reader's
-    /// limit of 128 levels.
+    /// item, are refused, and so is a program that nests deeper than the JSON reader's limit of 128
+    /// levels, which the calls of definitions that load never do.
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<CompiledProgram, ProgramReadError> {
         let program: CompiledProgram =
             serde_json::from_slice(bytes).map_err(ProgramReadError::Json)?;
