@@ -1305,6 +1305,7 @@ fn an_unknown_outcome_keeps_what_the_job_made_and_reported() {
         id: escalation.clone(),
         leased: false,
         work: LiveWork::Interaction(Some(mintswarm_domain::engine::InteractionKind::Escalation)),
+        cause: None,
         blocks: Vec::new(),
     });
     let facts = vec![ReportedFact::Escalated(escalation.clone())];
@@ -1493,6 +1494,7 @@ fn an_escalation_a_late_job_names_blocks_release() {
         id: escalation.clone(),
         leased: false,
         work: LiveWork::Interaction(Some(mintswarm_domain::engine::InteractionKind::Escalation)),
+        cause: None,
         blocks: Vec::new(),
     });
     let result = JobResult::Outcome {
@@ -1530,6 +1532,7 @@ fn add_escalation(drive: &mut Drive<'_>, id: &str) -> JobId {
         id: escalation.clone(),
         leased: false,
         work: LiveWork::Interaction(Some(mintswarm_domain::engine::InteractionKind::Escalation)),
+        cause: None,
         blocks: vec![JobId("j-0".to_owned())],
     });
     escalation
@@ -1581,6 +1584,7 @@ fn continue_and_steer_reopen_a_kept_job_while_closing() {
             id: prepare.clone(),
             leased: false,
             work: LiveWork::Prepare,
+            cause: None,
             blocks: Vec::new(),
         });
         let Ok(Planned::Plan(plan)) = drive.step(Finished::Spent {

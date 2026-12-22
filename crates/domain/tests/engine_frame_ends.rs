@@ -308,6 +308,7 @@ impl<'p> Run<'p> {
             id: job(id),
             leased,
             work,
+            cause: None,
             blocks: blocks.iter().map(|blocked| job(blocked)).collect(),
         });
         self

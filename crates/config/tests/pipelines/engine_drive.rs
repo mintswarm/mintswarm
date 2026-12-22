@@ -181,6 +181,7 @@ fn empty_state(pipeline: &str) -> RunState {
             id: JobId("j-0".to_owned()),
             leased: false,
             work: LiveWork::Release,
+            cause: None,
             blocks: Vec::new(),
         }],
         previous: None,
@@ -603,6 +604,7 @@ impl<'p> Drive<'p> {
                 id: escalation.clone(),
                 leased: false,
                 work: LiveWork::Interaction(Some(InteractionKind::Escalation)),
+                cause: None,
                 blocks: Vec::new(),
             });
             facts.push(ReportedFact::Escalated(escalation));
@@ -786,6 +788,10 @@ impl<'p> Drive<'p> {
             });
         }
         for (index, new) in plan.jobs.iter().enumerate() {
+            let cause = match &new.work {
+                PlannedWork::Escalation { cause } => cause.clone(),
+                _ => None,
+            };
             let work = match &new.work {
                 PlannedWork::Call {
                     frame,
@@ -815,6 +821,7 @@ impl<'p> Drive<'p> {
                 id: jobs[index].clone(),
                 leased: false,
                 work,
+                cause,
                 blocks: Vec::new(),
             });
         }

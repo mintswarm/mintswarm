@@ -721,15 +721,16 @@ impl<'a> Inputs<'a> {
     /// A person has answered the escalation `escalation`, and gives whether the answer is refused
     /// because the run is closing.
     ///
-    /// A failed rewind's escalation, as [`rewind::failed_by`] finds it, ends, also while the run
-    /// is closing, and re-opens nothing: the jobs it blocks have never run, and its chain's rerun,
-    /// planned behind it, becomes ready as its edges go. When no rerun could be planned, the end
-    /// phase plans the chain again, and it holds back the call jobs the escalation blocked. Any other escalation is
-    /// waited for when it blocks a job other than the item's `release`: each such job is re-opened
-    /// with its attempts reset, whether or not the run is closing. One that nothing waits for
-    /// ends, and what it owns goes to the frame of the `escalate` call that raised it; while the
-    /// run is closing it may hold the run's resources, so its answer is refused instead. The end
-    /// phase follows a taken answer.
+    /// A failed rewind's escalation, the one whose cause names its chain ([`rewind::failed_by`]),
+    /// ends, also while the run is closing, and re-opens nothing: the jobs it blocks have never
+    /// run, and its chain's rerun, planned behind it, becomes ready as its edges go. When no rerun
+    /// could be planned, the end phase plans the chain again once no newer chain runs or is owed,
+    /// and the chain that runs holds back the call jobs the escalation blocked. Any other
+    /// escalation is waited for when it blocks a job other than the item's `release`: each such
+    /// job is re-opened with its attempts reset, whether or not the run is closing. One that
+    /// nothing waits for ends, and what it owns goes to the frame of the `escalate` call that
+    /// raised it; while the run is closing it may hold the run's resources, so its answer is
+    /// refused instead. The end phase follows a taken answer.
     fn escalation(
         &self,
         plan: &mut Plan,
@@ -810,10 +811,13 @@ impl<'a> Inputs<'a> {
         failed: Option<Failed>,
         waiting: &[JobId],
     ) -> Result<(), StepError> {
+        let mut started: Vec<Chain> = Vec::new();
         if let Some(failed) = failed {
+            // Its rerun is planned with its escalation; when that fails at once too, the loop
+            // does not start it a third time.
+            started.push(failed.chain.clone());
             self.escalate_rewind(plan, walk, finished, waiting, failed)?;
         }
-        let mut started: Vec<Chain> = Vec::new();
         loop {
             let view = walk.view(plan);
             if rewind::running(&view, walk.finished)?.is_some() {
@@ -925,14 +929,14 @@ impl<'a> Inputs<'a> {
         walk.run(plan, item)
     }
 
-    /// A status has left the rewind chain of `failed`: the plan inserts an escalation, which
-    /// blocks `release`, and plans the chain's run again from its start under the next run
-    /// number, behind that escalation. For a chain other than an assignment release, the
-    /// escalation also blocks the jobs that wait for the rewinds, and, when the rerun's first
-    /// entry fails at once too, so that no rerun is planned, the first call jobs the plan inserts
-    /// outside a rewind chain; for a release, the rerun takes
-    /// over the failed release's edges into the `assign` jobs that waited for it, and the
-    /// escalation blocks them too.
+    /// A status has left the rewind chain of `failed`: the plan inserts an escalation whose cause
+    /// names the chain, which blocks `release`, and plans the chain's run again from its start
+    /// under the next run number, behind that escalation. For a chain other than an assignment
+    /// release, the escalation also blocks the jobs that wait for the rewinds, and, when the
+    /// rerun's first entry fails at once too, so that no rerun is planned, the first call jobs the
+    /// plan inserts outside a rewind chain; for a release, the rerun takes over the failed
+    /// release's edges into the `assign` jobs that waited for it, and the escalation blocks them
+    /// too.
     fn escalate_rewind(
         &self,
         plan: &mut Plan,
@@ -947,7 +951,9 @@ impl<'a> Inputs<'a> {
         let run = rewind::next_run(&view, &chain)?;
         let escalation = plan.jobs.len();
         plan.jobs.push(NewJob {
-            work: PlannedWork::Escalation { cause: None },
+            work: PlannedWork::Escalation {
+                cause: rewind::failure_cause(&chain),
+            },
             attempts: 0,
         });
         let blocker = EdgeEnd::Job(JobRef::New(escalation));
@@ -959,10 +965,9 @@ impl<'a> Inputs<'a> {
         );
         let first = plan.jobs.len();
         // A rerun whose first entry fails again at once raises no further escalation: the first
-        // one stands, blocking no job of the chain but what waits for the rewinds.
-        // `rewind::failed_by` still knows it as the failed rewind's, since no chain runs while
-        // this one is owed, and its answer's end phase plans the chain again, also while the run
-        // is closing.
+        // one stands, blocking no job of the chain but what waits for the rewinds. Its cause names
+        // the chain, so `rewind::failed_by` still knows it, and its answer's end phase plans the
+        // chain again, also while the run is closing.
         self.start(plan, walk, &chain, run)?;
         let heads = heads(plan, first);
         for head in &heads {

@@ -382,7 +382,8 @@ pub enum ResultEnd {
 
 /// Why the engine gave a call a status, or raised an escalation for one. It also says why the
 /// engine raised an escalation at a run's end, which then holds the run's resources
-/// ([`Cause::Uncaught`], [`Cause::HandedOver`]).
+/// ([`Cause::Uncaught`], [`Cause::HandedOver`]), or for a failed rewind
+/// ([`Cause::RewindFailed`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Cause {
@@ -420,6 +421,15 @@ pub enum Cause {
         /// The answered escalation.
         answered: JobId,
     },
+    /// A status left a rewind chain, which is a failed rewind. It stands only on the escalation
+    /// the engine raises for it, and names the chain by the call that holds it.
+    RewindFailed {
+        /// The frame of the call that holds the chain.
+        frame: FrameId,
+        /// The place of that call: the action's call, or, for a default rewind, the built-in's
+        /// call that made the resources.
+        holder: CallPlace,
+    },
 }
 
 /// A fact a built-in reported with its result.
@@ -445,6 +455,9 @@ pub struct LiveJob {
     pub leased: bool,
     /// What it does.
     pub work: LiveWork,
+    /// Why the engine raised it, for an escalation the engine raised with a cause, as its
+    /// payload holds it; `None` for any other job.
+    pub cause: Option<Cause>,
     /// The jobs it blocks.
     pub blocks: Vec<JobId>,
 }

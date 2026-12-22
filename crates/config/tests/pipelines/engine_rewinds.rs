@@ -7,15 +7,16 @@
 //! many as it needs.
 
 use mintswarm_domain::engine::{
-    Bound, EdgeEnd, EdgeReason, EscalationAnswer, Fate, FrameRef, FrameStatus, JobRef, JobResult,
-    LiveWork, NewEdge, NewJob, Plan, Planned, PlannedWork, ResultEnd, RunEnding,
+    Bound, Cause, EdgeEnd, EdgeReason, EscalationAnswer, Fate, FrameRef, FrameStatus, JobRef,
+    JobResult, LiveWork, NewEdge, NewJob, Owner, Plan, Planned, PlannedWork, PreviousRun,
+    ResultEnd, RunEnding,
 };
 use mintswarm_domain::ids::{FrameId, JobId, ResourceId};
-use mintswarm_domain::pipeline::StatusKey;
 use mintswarm_domain::pipeline::builtins::Executor;
 use mintswarm_domain::pipeline::load::{CallPlace, CompiledProgram, PlaceChain, PlaceStep};
+use mintswarm_domain::pipeline::{CallPath, StatusKey};
 
-use super::engine_drive::{DRIVE_LIMIT, Drive, Halt, Script, in_rewind, name};
+use super::engine_drive::{DRIVE_LIMIT, Drive, Halt, Script, in_rewind, name, opening_run};
 use super::engine_step::program_of;
 use super::{outcome, path};
 
@@ -270,7 +271,7 @@ pipelines:
 
 /// `undoable`'s `rewind` chain starts with `need`, which reads `w`'s plan of the run a rematch
 /// ended: in a run that no rematch started it cannot bind, so the chain fails at once in each
-/// run. `last` can fail, which restarts the run at `a`, or `rematch`.
+/// run. `last`, after its hook `l`, can fail, which restarts the run at `a`, or `rematch`.
 pub(super) const UNBOUND: &str = r#"
 actions:
   a:
@@ -279,6 +280,8 @@ actions:
   m:
     impl: { kind: agent, agent: coder }
   u:
+    impl: { kind: agent, agent: coder }
+  l:
     impl: { kind: agent, agent: coder }
   w:
     impl: { kind: agent, agent: coder }
@@ -299,6 +302,7 @@ actions:
         - call: undoable
         - call: a
           as: last
+          before: [l]
           outcome: { again: [rematch] }
 pipelines:
   p:
@@ -540,13 +544,24 @@ fn last_plan<'d>(drive: &'d Drive<'_>) -> &'d Plan {
     &drive.history.last().unwrap().plan
 }
 
-/// The live escalations that block a job at a rewind place.
+/// Whether `work` is a failed rewind's escalation, whose cause names its chain.
+fn is_rewind_failure(work: &PlannedWork) -> bool {
+    matches!(
+        work,
+        PlannedWork::Escalation {
+            cause: Some(Cause::RewindFailed { .. })
+        }
+    )
+}
+
+/// The live escalations of failed rewinds, by their cause.
 fn failed_escalations(drive: &Drive<'_>) -> Vec<JobId> {
-    let rewinds = live_rewinds(drive);
     drive
-        .escalations()
-        .into_iter()
-        .filter(|escalation| rewinds.iter().any(|job| blocks(drive, escalation, job)))
+        .state
+        .jobs
+        .iter()
+        .filter(|job| matches!(job.cause, Some(Cause::RewindFailed { .. })))
+        .map(|job| job.id.clone())
         .collect()
 }
 
@@ -936,11 +951,20 @@ fn check_failure(drive: &Drive<'_>) {
     let escalation = plan
         .jobs
         .iter()
-        .position(|job| job.work == PlannedWork::Escalation { cause: None })
+        .position(|job| is_rewind_failure(&job.work))
         .expect("the failed rewind's escalation");
     let rerun = rewind_jobs(plan);
     assert!(!rerun.is_empty(), "{plan:#?}");
     assert!(rerun.iter().all(|(_, _, place)| run_of(place) == 2));
+    // Its cause names the chain that reruns.
+    let PlannedWork::Escalation {
+        cause: Some(Cause::RewindFailed { frame, holder: at }),
+    } = &plan.jobs[escalation].work
+    else {
+        unreachable!()
+    };
+    assert_eq!(&FrameRef::Stored(frame.clone()), rerun[0].1);
+    assert_eq!(*at, holder(rerun[0].2));
     let blocker = EdgeEnd::Job(JobRef::New(escalation));
     assert!(plan.edges.contains(&NewEdge {
         blocked: EdgeEnd::Release,
@@ -1078,6 +1102,7 @@ fn answering_another_escalation_does_not_rerun_a_failed_chain() {
             work: LiveWork::Interaction(Some(
                 mintswarm_domain::engine::InteractionKind::Escalation,
             )),
+            cause: None,
             blocks: vec![JobId("j-0".to_owned())],
         });
         let answered = drive.answer(&other, EscalationAnswer::Continue);
@@ -1117,7 +1142,7 @@ fn planned_escalations(plan: &Plan) -> Vec<usize> {
     plan.jobs
         .iter()
         .enumerate()
-        .filter(|(_, job)| job.work == PlannedWork::Escalation { cause: None })
+        .filter(|(_, job)| is_rewind_failure(&job.work))
         .map(|(index, _)| index)
         .collect()
 }
@@ -1206,6 +1231,145 @@ fn a_chain_whose_first_call_cannot_bind_escalates_and_reruns_on_continue() {
         };
         assert_eq!(failed_runs(&drive).len(), 6, "closing: {closing}");
     }
+}
+
+/// The run a rematch ended, whose root frame of `p` has `w`'s plan, so that `UNBOUND`'s `need`
+/// binds.
+fn previous_with_plan() -> PreviousRun {
+    let mut previous = opening_run();
+    previous.frames[0].path = CallPath(vec![name("p")]);
+    let key = &mut previous.revisions[0].key;
+    key.place.site = name("w");
+    key.path = path("p/w");
+    previous
+}
+
+#[test]
+fn a_hand_over_heir_is_never_taken_for_a_failed_rewinds_escalation() {
+    let program = program_of("unbound.yaml", UNBOUND);
+    let script = Script::default()
+        .makes("p/body/undoable/m", "ticket")
+        .status("p/body/last", 1, StatusKey::Failed);
+    let mut drive = Drive::start(&program, "p", script);
+    drive.past_closing = true;
+    drive.state.previous = Some(previous_with_plan());
+    let last = drive.run_until("p/body/last");
+    drive.end(&last);
+    let made = made_at(&drive, "p/body/undoable/m");
+
+    // The chain runs: `need` binds, and holds back the restarted `a`.
+    let need = live_rewinds(&drive);
+    assert_eq!(need.len(), 1);
+    let a = drive.job_at("p/a").expect("the restarted call");
+    assert!(blocks(&drive, &need[0], &a));
+
+    // A hand-over while the chain runs: `a` fails uncaught, as a job that the rewinds did not
+    // hold back would. Its heir owns nothing, since the running chain keeps its resources.
+    drive.end_with(&a, JobResult::Status(StatusKey::Failed));
+    let closing = drive.state.closing.clone().expect("the run is closing");
+    assert_eq!(closing.ending, RunEnding::Failed);
+    let Some(Owner::Interaction(heir)) = closing.heir else {
+        panic!("the hand-over has no escalation for its heir: {closing:?}");
+    };
+    assert!(matches!(
+        drive
+            .state
+            .jobs
+            .iter()
+            .find(|job| job.id == heir)
+            .unwrap()
+            .cause,
+        Some(Cause::Uncaught { .. })
+    ));
+    let owner = Owner::Interaction(heir.clone());
+    assert!(drive.state.resources.iter().all(|r| r.owner != owner));
+    assert_eq!(live_rewinds(&drive), need);
+
+    // The chain fails, and its rerun fails at once. Dropping the run a rematch ended stands for
+    // whatever lets a rerun's first entry fail where the first run's bound.
+    drive.state.previous = None;
+    drive.end_with(&need[0], JobResult::Status(StatusKey::Failed));
+    assert!(live_rewinds(&drive).is_empty());
+    assert_eq!(failed_runs(&drive), [1, 2]);
+    let failed = failed_escalations(&drive);
+    assert_eq!(failed.len(), 1);
+    assert_ne!(failed[0], heir);
+
+    // The heir's answer is still refused while the run is closing, and reruns nothing.
+    for answer in [EscalationAnswer::Continue, EscalationAnswer::Steer] {
+        assert_eq!(drive.answer(&heir, answer), Planned::Closing);
+    }
+    assert!(live_rewinds(&drive).is_empty());
+    assert_eq!(failed_escalations(&drive), failed);
+    assert_eq!(failed_runs(&drive), [1, 2]);
+
+    // The failed rewind's own escalation runs the chain again, which binds now, and the run
+    // closes after it.
+    drive.state.previous = Some(previous_with_plan());
+    let Planned::Plan(plan) = drive.answer(&failed[0], EscalationAnswer::Continue) else {
+        panic!("the failed rewind's answer is refused");
+    };
+    assert_eq!(plan.finished, Some(Fate::Ended));
+    let rerun = rewind_jobs(&plan);
+    assert_eq!(rerun.len(), 1, "{plan:#?}");
+    assert_eq!(run_of(rerun[0].2), 3);
+    assert_eq!(drive.run_to_wait(DRIVE_LIMIT), Halt::Ended);
+    assert_eq!(drive.retired(), made);
+    assert_eq!(drive.closed, Some(RunEnding::Failed));
+}
+
+#[test]
+fn a_late_job_that_ends_after_a_rerun_failed_at_once_keeps_the_call_behind_the_failed_chain() {
+    let program = program_of("unbound.yaml", UNBOUND);
+    let script = Script::default()
+        .makes("p/body/undoable/m", "ticket")
+        .makes("p/body/last/l", "ticket")
+        .status("p/body/last", 1, StatusKey::Failed);
+    let mut drive = Drive::start(&program, "p", script);
+    let l = ready_at(&mut drive, "p/body/last/l");
+    for job in &mut drive.state.jobs {
+        if job.id == l {
+            job.leased = true;
+        }
+    }
+    // `last` fails while its hook is leased, as a job that the hook did not hold back would: the
+    // restart abandons `body`'s frame, whose chain and rerun fail at once behind one escalation.
+    let last = drive.job_at("p/body/last").unwrap();
+    drive.end(&last);
+    assert!(live_rewinds(&drive).is_empty());
+    assert_eq!(failed_runs(&drive), [1, 2]);
+    let failed = failed_escalations(&drive);
+    assert_eq!(failed.len(), 1);
+    let a = drive.job_at("p/a").expect("the restarted call");
+    assert!(blocks(&drive, &failed[0], &a));
+
+    // The late hook ends and makes a resource in the abandoned frame: its default rewind, the
+    // newest owed chain, runs at once.
+    drive.end(&l);
+    let undo = live_rewinds(&drive);
+    assert_eq!(undo.len(), 1);
+    let made = made_at(&drive, "p/body/last/l");
+    assert_eq!(made.len(), 1);
+
+    // The answer re-opens nothing: `a` waits behind the chain that runs.
+    let Planned::Plan(plan) = drive.answer(&failed[0], EscalationAnswer::Continue) else {
+        panic!("the failed rewind's answer is refused");
+    };
+    assert_eq!(plan.finished, Some(Fate::Ended));
+    assert!(plan.reopened.is_empty(), "{plan:#?}");
+    assert!(blocks(&drive, &undo[0], &a));
+    assert_eq!(drive.ready(), Some(undo[0].clone()));
+
+    // That chain ends; the failed one runs next, fails at once again, and its new escalation
+    // holds `a` back still.
+    drive.end(&undo[0]);
+    assert_eq!(drive.retired(), made);
+    assert_eq!(failed_runs(&drive), [1, 2, 3, 4]);
+    let again = failed_escalations(&drive);
+    assert_eq!(again.len(), 1);
+    assert_ne!(again, failed);
+    assert!(blocks(&drive, &again[0], &a));
+    assert_eq!(drive.ready(), None);
 }
 
 // ── Criterion 6 ──────────────────────────────────────────────────────────────────────────────
