@@ -1,7 +1,8 @@
 //! The pipeline loader's phase 9: no credential-bearing provider reaches a `command` action,
 //! directly, through a sequence's `$in.<name>`, or through `check_verdict`'s flat `with` into its
 //! assessment, every chain of a sequence assessment included, a template placeholder there among
-//! them, and assessments that call each other followed.
+//! them, and assessments that call each other followed, however long their chain, within the
+//! load's budget.
 //!
 //! No provider of the real provider table bears a credential, so these tests load through
 //! [`Driver::standard`] with its phase 9 check swapped for one over a copy of the table that
@@ -321,4 +322,81 @@ fn a_template_into_a_command_is_refused_before_phase_9() {
     let failure = run_flagging(&["issue"], actions, pipelines).expect_err("the load fails");
     assert_eq!(failure.phase, Phase::TYPECHECK, "{failure}");
     assert_eq!(failure.errors[0].code, LoadErrorCode::KindMismatch);
+}
+
+/// Runs `test` on a thread with a stack of 2 MB, the size of a spawned thread's by default.
+fn on_small_stack<T: Send + 'static>(test: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(test)
+        .expect("the thread starts")
+        .join()
+        .expect("the test passes")
+}
+
+/// A chain of `length` assessments `a0`, `a1` and so on, each a sequence whose one call is a
+/// `check_verdict` of the next, passing on its input `x`; the last is `last`.
+fn chain_of_assessments(length: usize, last: Value) -> Value {
+    let mut actions = serde_json::Map::new();
+    for at in 0..length - 1 {
+        let next = format!("a{}", at + 1);
+        let mut action = taking_x(json!([{
+            "call": "check_verdict",
+            "as": "v",
+            "params": { "assessment": next, "mode": "$setting.approval.x.mode" },
+            "with": { "x": "$in.x" },
+            "outcome": { "default": [] },
+        }]));
+        action["outputs"] = json!({ "verdict": { "kind": "verdict", "from": "v:verdict" } });
+        actions.insert(format!("a{at}"), action);
+    }
+    actions.insert(format!("a{}", length - 1), last);
+    Value::Object(actions)
+}
+
+#[test]
+fn a_long_chain_of_assessments_is_followed() {
+    let errors = on_small_stack(|| {
+        let mut leaf = base_actions()["cmd"].clone();
+        leaf["outputs"] = json!({ "verdict": "verdict" });
+        let actions = chain_of_assessments(1_000, leaf);
+        fails_flagging(&["issue"], actions, only(json!([verdict("a0")])))
+    });
+    assert_eq!(paths(&errors), ["p/check_verdict"], "{errors:#?}");
+}
+
+/// A pipeline `p` of `calls` `check_verdict` calls `v0`, `v1` and so on, each of `a0`.
+fn verdicts_of_a0(calls: usize) -> Value {
+    let sites: Vec<Value> = (0..calls)
+        .map(|at| {
+            let mut site = verdict("a0");
+            site["as"] = json!(format!("v{at}"));
+            site
+        })
+        .collect();
+    only(Value::Array(sites))
+}
+
+#[test]
+fn the_budget_covers_the_assessments_of_all_check_verdict_calls() {
+    on_small_stack(|| {
+        let last = base_actions()["assess"].clone();
+        let actions = chain_of_assessments(101, last);
+        run_flagging(&["issue"], actions.clone(), verdicts_of_a0(50))
+            .unwrap_or_else(|failure| panic!("50 calls load: {failure}"));
+        let failure = run_flagging(&["issue"], actions, verdicts_of_a0(100))
+            .expect_err("100 calls are refused");
+        assert_eq!(failure.phase, Phase::SECURITY, "{failure}");
+        assert_eq!(failure.errors.len(), 1, "{failure}");
+        let error = &failure.errors[0];
+        assert_eq!(error.code, LoadErrorCode::ExpansionTooLarge, "{error}");
+        assert_eq!(error.file.path, FILE);
+        assert_eq!(
+            error.entry.as_ref().map(|entry| entry.name.as_str()),
+            Some("p")
+        );
+        // Each call pays 101 entries of 1,000 units; with what the phases before spent, the
+        // budget ends while the 96th call is followed.
+        assert_eq!(error.call_path.to_string(), "p/v95");
+    });
 }
