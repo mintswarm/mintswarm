@@ -125,6 +125,10 @@ pub const LOCK_IDLE_DEFAULT: Duration = Duration::from_secs(5);
 /// it cannot renew.
 pub const ANSWER_MARGIN: Duration = Duration::from_secs(20);
 
+/// How long the job queue waits for the database's answer to a statement whose work grows with the
+/// data, such as a prune: five minutes, or the answer limit of its lock wait when that is longer.
+pub const LONG_ANSWER_LIMIT: Duration = Duration::from_secs(5 * 60);
+
 /// The longest delay the store writes: a longer retry backoff or start delay is written as this,
 /// about 31,700 years, within the range of a Postgres timestamp.
 pub const DELAY_MAX: Duration = Duration::from_secs(1_000_000_000_000);

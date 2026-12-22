@@ -113,13 +113,13 @@ impl PgJobQueue {
         let capabilities = json_text(&rows::capabilities_json(hello));
         let mode = rows::mode_name(hello.mode());
         let account = Some(hello.account.as_str()).filter(|account| !account.is_empty());
-        let object = self.pool().get().await.map_err(PgJobQueueError::Pool)?;
-        let statement = object
+        let client = self.single().await?;
+        let statement = client
             .prepare_cached(sql::PRESENCE_HELLO)
             .await
             .map_err(pg)?;
-        let row = object
-            .query_opt(
+        let row = client
+            .autocommit(client.query_opt(
                 &statement,
                 &[
                     &runner,
@@ -130,7 +130,7 @@ impl PgJobQueue {
                     &seconds(liveness),
                     &account,
                 ],
-            )
+            ))
             .await
             .map_err(pg)?;
         row.map(|row| {
@@ -171,13 +171,13 @@ impl PgJobQueue {
         let throttled_until = hb.throttled_until.as_ref().map(|time| {
             rows::rfc3339_within_range(time).unwrap_or_else(|| "unreadable".to_owned())
         });
-        let object = self.pool().get().await.map_err(PgJobQueueError::Pool)?;
-        let statement = object
+        let client = self.single().await?;
+        let statement = client
             .prepare_cached(sql::PRESENCE_HEARTBEAT)
             .await
             .map_err(pg)?;
-        let row = object
-            .query_opt(
+        let row = client
+            .autocommit(client.query_opt(
                 &statement,
                 &[
                     &runner.0,
@@ -191,7 +191,7 @@ impl PgJobQueue {
                     &budget,
                     &seconds(liveness),
                 ],
-            )
+            ))
             .await
             .map_err(pg)?;
         row.map(|row| {
@@ -208,9 +208,9 @@ impl PgJobQueue {
         &self,
         runner: &RunnerId,
     ) -> Result<Option<StoredPresence>, PgJobQueueError> {
-        let object = self.pool().get().await.map_err(PgJobQueueError::Pool)?;
-        let statement = object.prepare_cached(sql::RUNNER_ROW).await.map_err(pg)?;
-        let Some(row) = object
+        let client = self.single().await?;
+        let statement = client.prepare_cached(sql::RUNNER_ROW).await.map_err(pg)?;
+        let Some(row) = client
             .query_opt(&statement, &[&runner.0])
             .await
             .map_err(pg)?
