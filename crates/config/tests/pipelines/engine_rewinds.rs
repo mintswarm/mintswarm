@@ -7,7 +7,7 @@
 //! many as it needs.
 
 use mintswarm_domain::engine::{
-    Bound, Cause, DeletionReason, EdgeEnd, EdgeReason, EscalationAnswer, Fate, FrameRef,
+    Bound, Cause, DeletionReason, EdgeEnd, EdgeReason, EscalationAnswer, Fate, Finished, FrameRef,
     FrameStatus, JobRef, JobResult, LiveWork, NewEdge, NewJob, Owner, PayloadChange, Plan, Planned,
     PlannedWork, PreviousRun, ResultEnd, RunEnding,
 };
@@ -1799,6 +1799,65 @@ fn assignments_are_released_once() {
             released_once(&drive, &what);
         }
     }
+}
+
+#[test]
+fn a_late_answer_to_a_timed_out_hook_ends_what_it_held_back() {
+    let program = program_of(
+        "assigns-timed.yaml",
+        &assigns_timed("hum", "[tc]", "[k, { restart: a }]"),
+    );
+    let script = Script::default().status("p/body/y/hum/tc", 1, StatusKey::Failed);
+    let mut drive = Drive::start(&program, "p", script);
+    drive.past_closing = true;
+    let assign = ready_at(&mut drive, "p/body/y/hum/assign");
+    drive.end(&assign);
+    let hum = drive.job_at("p/body/y/hum").unwrap();
+    let y = drive.job_at("p/body/y").unwrap();
+    drive.held.insert(hum.clone());
+    let fired = drive.fire(&hum, 0);
+    assert!(matches!(fired, Ok(Planned::Plan(_))), "{fired:?}");
+    // The chain's call fails: the status leaves the chain, `hum` is marked timed out and the
+    // handler's `k` waits.
+    let tc = drive.job_at("p/body/y/hum/tc").unwrap();
+    drive.end(&tc);
+    let marked = last_plan(&drive)
+        .payloads
+        .iter()
+        .any(|update| update.job == hum && update.change == PayloadChange::TimedOut);
+    assert!(marked, "{:#?}", last_plan(&drive));
+    let k = drive.job_at("p/body/k").expect("the handler's call waits");
+    assert!(drive.state.jobs.iter().any(|job| job.id == y));
+    // The person answers `hum` while `k` waits: the answer is late, and `y`, which `hum` held
+    // back in the frame the status left, is deleted as withdrawn and never becomes ready.
+    drive.held.remove(&hum);
+    drive.end(&hum);
+    let plan = last_plan(&drive);
+    assert!(
+        plan.results
+            .iter()
+            .any(|result| result.late && result.place.steps.len() == 1),
+        "{plan:#?}"
+    );
+    let deleted: Vec<DeletionReason> = plan
+        .deletions
+        .iter()
+        .filter(|deletion| deletion.job == y)
+        .map(|deletion| deletion.reason)
+        .collect();
+    assert_eq!(deleted, vec![DeletionReason::Withdrawn], "{plan:#?}");
+    assert!(!plan.deletions.iter().any(|deletion| deletion.job == hum));
+    assert!(!drive.state.jobs.iter().any(|job| job.id == y));
+    assert_ne!(drive.ready(), Some(y.clone()));
+    // The handler goes on, and the assignment is released once.
+    drive.end(&k);
+    drive.run_to_wait(DRIVE_LIMIT);
+    let ended_y = drive
+        .history
+        .iter()
+        .any(|stepped| matches!(&stepped.finished, Finished::Job(end) if end.job == y));
+    assert!(!ended_y, "`y` ran");
+    released_once(&drive, "hum answered late");
 }
 
 #[test]
