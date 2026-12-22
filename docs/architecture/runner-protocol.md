@@ -164,7 +164,7 @@ The runner's link sends its outbox from the runner store, and implements `PlaneL
 
 The session reconnects on its own:
 
-- **Backoff.** After a stream ends, it waits before it opens the next: the `GoAway`'s `reconnect_after`, as is, when it names one, and otherwise a delay drawn with full jitter, uniformly between zero and a bound that starts at 1 s and doubles with each failed attempt up to 60 s. A stream the plane accepts resets the bound to 1 s.
+- **Backoff.** After a stream ends, it waits before it opens the next: the `GoAway`'s `reconnect_after`, as is, when it names one, and otherwise a delay drawn with full jitter, uniformly between zero and a bound that starts at 1 s and doubles with each failed attempt up to 60 s. A stream that stays open for one heartbeat period resets the bound to 1 s, so a stream that ends sooner, however often the plane accepts it, keeps the bound growing.
 - **Upgrade.** A `HelloRejected` with `upgrade_required` is final: the session stops reconnecting.
 - **Half-open connections.** The channel sends an HTTP/2 keep-alive ping every 20 s, idle or not, and drops the connection when one goes unanswered for 10 s. That ends the stream, and the next open connects afresh; a plane that still holds the old stream supersedes it when it accepts the new `Hello`.
 - **Store errors.** A sender that cannot read the runner store ends its stream as lost, and the session reconnects after the backoff.

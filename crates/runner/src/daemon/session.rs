@@ -18,7 +18,8 @@
 //!    without a bearer, as a development plane allows;
 //! 3. watches the link's stream generations and adopts any generation at or above the one it
 //!    serves, a caller's included: on `Open` it replaces the facts with the ones the
-//!    `HelloAccepted` carries, counts the connection, resets the backoff and serves the stream;
+//!    `HelloAccepted` carries, counts the connection and serves the stream, resetting the
+//!    backoff at its first timer heartbeat, once it has stayed open for a heartbeat period;
 //!    on any `Ended` it pauses for the `GoAway`'s `reconnect_after`, as is, when it names one,
 //!    or else for the backoff's next delay, then reopens with its own `Hello` only when that
 //!    generation is still the newest, so it never replaces a caller's stream; on
@@ -653,9 +654,10 @@ impl Supervisor {
         }
     }
 
-    /// Takes an accepted stream's facts, counts the connection and resets the backoff.
+    /// Takes an accepted stream's facts and counts the connection. The backoff is left alone:
+    /// a stream that ends before its first heartbeat, as when its sender cannot read the store,
+    /// does not reset it.
     fn adopt(&mut self, accepted: &wire::HelloAccepted) {
-        self.backoff.reset();
         self.status.send_modify(|status| {
             status.state = SessionState::Connected;
             status.connections += 1;
@@ -678,7 +680,7 @@ impl Supervisor {
         loop {
             tokio::select! {
                 changed = generations.changed() => return changed.is_ok(),
-                _ = heartbeat.tick() => self.link.send_timer_heartbeat(self.heartbeat()),
+                _ = heartbeat.tick() => self.timer_heartbeat(),
                 changed = self.config.capabilities.changed(), if *capabilities_open => {
                     if changed.is_err() {
                         *capabilities_open = false;
@@ -693,6 +695,13 @@ impl Supervisor {
                 }
             }
         }
+    }
+
+    /// Sends the timer heartbeat on the open stream, which has then stayed open for a heartbeat
+    /// period, so the backoff starts again from its base.
+    fn timer_heartbeat(&mut self) {
+        self.backoff.reset();
+        self.link.send_timer_heartbeat(self.heartbeat());
     }
 
     /// Sends `Register` with only `runner_version`; keeps its facts when the answer passes its
@@ -936,6 +945,29 @@ mod tests {
             .await
             .expect("the pause ends after the given delay");
         assert_eq!(supervisor.backoff.bound, None, "no backoff step was taken");
+    }
+
+    #[tokio::test]
+    async fn a_stream_ending_before_its_first_heartbeat_keeps_the_backoff_growing() {
+        let mut supervisor = supervisor(
+            SessionConfig::new("http://127.0.0.1:9"),
+            Backoff::new(MS, 50 * MS),
+        );
+        let accepted = wire::HelloAccepted::default();
+        // Two cycles of an accepted stream that its sender ends at once on a store error.
+        for bound in [MS, 2 * MS] {
+            supervisor.adopt(&accepted);
+            tokio::time::timeout(Duration::from_secs(5), supervisor.pause(None))
+                .await
+                .expect("the pause ends within its bound");
+            assert_eq!(supervisor.backoff.bound, Some(bound));
+        }
+        assert_eq!(supervisor.status.borrow().connections, 2);
+
+        // A stream that stays open for a heartbeat period starts the backoff again.
+        supervisor.adopt(&accepted);
+        supervisor.timer_heartbeat();
+        assert_eq!(supervisor.backoff.bound, None);
     }
 
     #[test]
