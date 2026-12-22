@@ -11,13 +11,14 @@ use super::guard::{ExceededEnd, Transfer};
 use super::plan::{FrameRef, Plan};
 use super::record::set_validity;
 use super::revision::Validity;
+use super::rewind;
 use super::state::{CounterKey, ReportedFact, ResultEnd};
 use super::step::StepError;
 use super::walk::{Item, Walk};
 use crate::ids::JobId;
 use crate::pipeline::StatusKey;
 use crate::pipeline::call::ChainEntry;
-use crate::pipeline::load::{CallPlace, PlaceChain, PlaceStep};
+use crate::pipeline::load::{CallPlace, PlaceChain, PlaceError, PlaceStep};
 
 /// The built-in that raises an escalation.
 const ESCALATE: &str = "escalate";
@@ -41,6 +42,12 @@ impl At<'_> {
     fn in_exceeded(&self) -> bool {
         let exceeded = |chain: &PlaceChain| matches!(chain, PlaceChain::Exceeded { .. });
         exceeded(&self.chain) || self.holder.steps.iter().any(|step| exceeded(&step.chain))
+    }
+
+    /// Whether the chain is a rewind chain, itself or below one of its calls.
+    fn in_rewind(&self) -> bool {
+        let rewind = |chain: &PlaceChain| matches!(chain, PlaceChain::Rewind { .. });
+        rewind(&self.chain) || self.holder.steps.iter().any(|step| rewind(&step.chain))
     }
 
     /// Whether the chain's root call site ends through its status: the chain, or one that holds
@@ -76,6 +83,26 @@ impl Walk<'_> {
         let Some(entry) = at.entries.get(at.index) else {
             return Ok(None);
         };
+        let in_rewind = at.in_rewind();
+        if in_rewind || matches!(entry, ChainEntry::Stop | ChainEntry::Rematch) {
+            // A control expression adds no path in a rewind chain: it ends that chain, as running
+            // out does, and changes no frame, hold or run. In a sequence frame that a rewind
+            // chain's call entered, `stop` and `rematch`, which would end the run, end that chain
+            // the same way; the frame's other expressions act on that frame.
+            let mut place = at.holder.clone();
+            place.steps.push(PlaceStep {
+                chain: at.chain.clone(),
+                index: at.index,
+            });
+            match rewind::root(&self.view(plan), &at.frame, &place)? {
+                Some((chain, _)) => {
+                    self.retire(plan, &chain)?;
+                    return Ok(None);
+                }
+                None if in_rewind => return Err(PlaceError::UnknownStep(place.steps.len()).into()),
+                None => {}
+            }
+        }
         let exceeded = at.in_exceeded();
         let frame = at.frame.clone();
         match entry {

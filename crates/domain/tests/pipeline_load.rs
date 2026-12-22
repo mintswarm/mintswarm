@@ -1713,12 +1713,14 @@ fn a_place_that_leads_to_no_call_is_an_error() {
     past_the_end.steps[0].index = 2;
     let mut wrong_from = place(vec![exceeded("a", 0)]);
     wrong_from.site = name("a");
+    let mut past_a_default_rewind = place(vec![PlaceChain::Rewind { run: 1 }]);
+    past_a_default_rewind.steps[0].index = 1;
     for first in [
         control,
         past_the_end,
         wrong_from,
         place(vec![PlaceChain::SiteOutcome(name("done"))]),
-        place(vec![PlaceChain::Rewind { run: 1 }]),
+        past_a_default_rewind,
         place(vec![exceeded("c", 0)]),
         place(vec![exceeded("a", 1)]),
     ] {
@@ -1730,10 +1732,70 @@ fn a_place_that_leads_to_no_call_is_an_error() {
     }
     let second = place(vec![again(), PlaceChain::SiteBefore]);
     assert_eq!(error(&root, &second), PlaceError::UnknownStep(1));
+    let below_a_default_rewind = place(vec![PlaceChain::Rewind { run: 1 }, again()]);
+    assert_eq!(
+        error(&root, &below_a_default_rewind),
+        PlaceError::UnknownStep(0)
+    );
 
     program.calls.remove(&path("p/b/fix"));
     assert_eq!(
         program.resolve_place(&root, &place(vec![again()])),
         Err(PlaceError::NoOccurrence(path("p/b/fix")))
+    );
+}
+
+#[test]
+fn a_default_rewind_place_leads_to_its_built_in() {
+    let mut undone = worker();
+    undone["rewind"] = json!([{ "call": "fix" }]);
+    let document = json!({
+        "version": 1,
+        "agents": { "g": {} },
+        "actions": { "undone": undone, "fix": worker() },
+        "pipelines": { "p": {
+            "trigger": trigger(),
+            "state": "implementing",
+            "calls": [
+                { "call": "open_draft_pr", "as": "b", "with": { "body": { "template": "A change" } } },
+                { "call": "undone" },
+            ],
+        } },
+    });
+    let input = LoadInput {
+        project: project(vec![(FILE, document)], &[]),
+        packs: vec![],
+    };
+    let program = compile(input, &LoadContext::default()).unwrap_or_else(|e| panic!("{e:#?}"));
+    let root = program.root_frame(&name("p")).unwrap();
+    let rewind = |site: &str, run: u32, index: usize| CallPlace {
+        pass: 1,
+        site: name(site),
+        steps: vec![PlaceStep {
+            chain: PlaceChain::Rewind { run },
+            index,
+        }],
+    };
+
+    // The built-in's default rewind, in whatever run, leads to the built-in itself.
+    for run in [1, 2] {
+        let found = program.resolve_place(&root, &rewind("b", run, 0)).unwrap();
+        assert_eq!(found.path, path("p/b"));
+        assert!(found.occurrence.action.is_none());
+        assert_eq!(found.site.call, name("open_draft_pr"));
+    }
+    // A default rewind has one entry only.
+    assert_eq!(
+        program.resolve_place(&root, &rewind("b", 1, 1)),
+        Err(PlaceError::UnknownStep(0))
+    );
+    // An action with a `rewind` chain leads to the chain's entry, and past its end nowhere.
+    let entry = program
+        .resolve_place(&root, &rewind("undone", 1, 0))
+        .unwrap();
+    assert_eq!(entry.path, path("p/undone/fix"));
+    assert_eq!(
+        program.resolve_place(&root, &rewind("undone", 1, 1)),
+        Err(PlaceError::UnknownStep(0))
     );
 }

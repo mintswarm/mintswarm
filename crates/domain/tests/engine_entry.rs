@@ -147,6 +147,7 @@ fn live(id: &str, work: LiveWork, blocks: &[&str]) -> LiveJob {
         id: job_id(id),
         leased: false,
         work,
+        cause: None,
         blocks: blocks.iter().map(|blocked| job_id(blocked)).collect(),
     }
 }

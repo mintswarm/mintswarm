@@ -568,24 +568,28 @@ fn whole_state() -> RunState {
                     late: true,
                     assessment: false,
                 },
+                cause: None,
                 blocks: vec![JobId("j-release".into())],
             },
             LiveJob {
                 id: JobId("j-unknown".into()),
                 leased: false,
                 work: LiveWork::Interaction(None),
+                cause: None,
                 blocks: vec![JobId("j-call".into())],
             },
             LiveJob {
                 id: JobId("j-esc".into()),
                 leased: false,
                 work: LiveWork::Interaction(Some(InteractionKind::Escalation)),
+                cause: None,
                 blocks: vec![JobId("j-release".into())],
             },
             LiveJob {
                 id: JobId("j-release".into()),
                 leased: false,
                 work: LiveWork::Release,
+                cause: None,
                 blocks: Vec::new(),
             },
         ],
@@ -712,6 +716,7 @@ fn an_unknown_interaction_keeps_the_job_it_blocks() {
         id: JobId("j-question".into()),
         leased: false,
         work: LiveWork::Interaction(None),
+        cause: None,
         blocks: vec![JobId("j-call".into())],
     };
     let value = serde_json::to_value(&job).unwrap();

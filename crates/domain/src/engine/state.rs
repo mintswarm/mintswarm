@@ -382,9 +382,9 @@ pub enum ResultEnd {
 
 /// Why the engine gave a call a status, or raised an escalation for one. It also says why the
 /// engine raised an escalation at a run's end, which then holds the run's resources
-/// ([`Cause::Uncaught`], [`Cause::HandedOver`]), and why the entry raised one at a run's entry
-/// in place of a run, which then holds what the work item owns ([`Cause::Lineage`],
-/// [`Cause::Unmatched`]).
+/// ([`Cause::Uncaught`], [`Cause::HandedOver`]), or for a failed rewind
+/// ([`Cause::RewindFailed`]), and why the entry raised one at a run's entry in place of a run,
+/// which then holds what the work item owns ([`Cause::Lineage`], [`Cause::Unmatched`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Cause {
@@ -421,6 +421,15 @@ pub enum Cause {
     HandedOver {
         /// The answered escalation.
         answered: JobId,
+    },
+    /// A status left a rewind chain, which is a failed rewind. It stands only on the escalation
+    /// the engine raises for it, and names the chain by the call that holds it.
+    RewindFailed {
+        /// The frame of the call that holds the chain.
+        frame: FrameId,
+        /// The place of that call: the action's call, or, for a default rewind, the built-in's
+        /// call that made the resources.
+        holder: CallPlace,
     },
     /// After a rematch, the issue's triggers select a pipeline that a run of the run lineage
     /// ran, so no run starts. It stands only on the escalation the entry raises for it
@@ -460,6 +469,9 @@ pub struct LiveJob {
     pub leased: bool,
     /// What it does.
     pub work: LiveWork,
+    /// Why the engine raised it, for an escalation the engine raised with a cause, as its
+    /// payload holds it; `None` for any other job.
+    pub cause: Option<Cause>,
     /// The jobs it blocks.
     pub blocks: Vec<JobId>,
 }

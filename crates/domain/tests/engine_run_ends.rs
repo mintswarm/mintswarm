@@ -327,6 +327,7 @@ impl<'p> Run<'p> {
             id: job(id),
             leased,
             work,
+            cause: None,
             blocks: blocks.iter().map(|blocked| job(blocked)).collect(),
         });
         self
@@ -380,6 +381,27 @@ impl<'p> Run<'p> {
             produced: Vec::new(),
             made: Vec::new(),
             facts,
+            late: false,
+        });
+        self
+    }
+
+    /// The call at `place` in the frame `id` ended with `done`, having made the stored resources
+    /// `made`.
+    fn made_by(&mut self, id: &str, place: &CallPlace, made: &[&str]) -> &mut Self {
+        let path = self.path(id, place);
+        self.state.results.push(RecordedResult {
+            frame: frame(id),
+            place: place.clone(),
+            path,
+            end: ResultEnd::Outcome(outcome("done")),
+            read: Vec::new(),
+            produced: Vec::new(),
+            made: made
+                .iter()
+                .map(|made| ResourceId((*made).to_owned()))
+                .collect(),
+            facts: Vec::new(),
             late: false,
         });
         self
@@ -668,47 +690,79 @@ fn a_stop_after_an_escalate_hands_everything_over_and_fails() {
     assert_eq!(run.plan.closed, None);
 }
 
-#[test]
-fn a_hand_over_keeps_the_running_rewinds_resource() {
-    let program = nested();
-    let mut run = run_of_nested(&program);
-    run.enter("x", "i", &at("leaf"))
-        .status("x", FrameStatus::Abandoned)
-        .resource("older", "file_tickets", Owner::Frame(frame("x")))
-        .resource("newer", "open_draft_pr", Owner::Frame(frame("x")))
-        .call("rewinding", "i", &nth(&at("undoable"), REWIND, 0), &[])
+/// `body` calls `undoable`, whose rewind calls `w`, then `w` as `other` and an `assign`.
+fn undo() -> CompiledProgram {
+    program(
+        json!({
+            "undoable": agent(json!({ "rewind": [{ "call": "w" }] })),
+            "body": sequence(json!([
+                { "call": "undoable" },
+                { "call": "w", "as": "other" },
+                { "call": "assign", "params": { "reason": "review" } },
+            ])),
+        }),
+        json!([{ "call": "body" }]),
+    )
+}
+
+/// A run of `undo` whose `body` frame, `b`, is abandoned. One invocation of `undoable` made
+/// `older` and `newer`, `other` made `third`, and the `assign` made `assigned`; the frame owns
+/// them all.
+fn run_of_undo(program: &CompiledProgram) -> Run<'_> {
+    let mut run = Run::new(program);
+    run.enter("b", "root", &at("body"))
+        .status("b", FrameStatus::Abandoned)
+        .resource("older", "file_tickets", Owner::Frame(frame("b")))
+        .resource("newer", "open_draft_pr", Owner::Frame(frame("b")))
+        .resource("third", "open_draft_pr", Owner::Frame(frame("b")))
+        .resource("assigned", "assign", Owner::Frame(frame("b")))
+        .made_by("b", &at("undoable"), &["older", "newer"])
+        .made_by("b", &at("other"), &["third"])
+        .made_by("b", &at("assign"), &["assigned"])
         .live("escalation", false, ESCALATION, &[]);
+    run
+}
 
+#[test]
+fn a_hand_over_keeps_the_running_rewinds_resources() {
+    let program = undo();
+
+    // Both resources of the invocation whose chain runs stay with it.
+    let mut run = run_of_undo(&program);
+    run.call("rewinding", "b", &nth(&at("undoable"), REWIND, 0), &[]);
     let closed = run.hand_over("escalation");
-
-    assert_eq!(run.owner("older"), live_owner("escalation"));
-    assert_eq!(run.owner("newer"), in_frame("x"));
+    assert_eq!(run.owner("older"), in_frame("b"));
+    assert_eq!(run.owner("newer"), in_frame("b"));
+    assert_eq!(run.owner("third"), live_owner("escalation"));
+    assert_eq!(run.owner("assigned"), in_frame("b"));
     assert!(run.plan.deletions.is_empty());
     assert!(!closed);
 
-    // Without a running rewind, both go.
-    let mut idle = run_of_nested(&program);
-    idle.enter("x", "i", &at("leaf"))
-        .status("x", FrameStatus::Abandoned)
-        .resource("older", "file_tickets", Owner::Frame(frame("x")))
-        .resource("newer", "open_draft_pr", Owner::Frame(frame("x")))
-        .live("escalation", false, ESCALATION, &[]);
-    assert!(idle.hand_over("escalation"));
-    assert_eq!(idle.owner("newer"), live_owner("escalation"));
+    // A live assignment release is no running rewind, and withholds nothing.
+    let mut releasing = run_of_undo(&program);
+    releasing.call("release", "b", &nth(&at("assign"), REWIND, 0), &[]);
+    releasing.hand_over("escalation");
+    for id in ["older", "newer", "third"] {
+        assert_eq!(releasing.owner(id), live_owner("escalation"), "{id}");
+    }
+    assert_eq!(releasing.owner("assigned"), in_frame("b"));
 
-    // The rewind's job is the finished one, so no rewind is running, and both go.
-    let mut ended = run_of_nested(&program);
-    ended
-        .enter("x", "i", &at("leaf"))
-        .status("x", FrameStatus::Abandoned)
-        .resource("older", "file_tickets", Owner::Frame(frame("x")))
-        .resource("newer", "open_draft_pr", Owner::Frame(frame("x")))
-        .call("rewinding", "i", &nth(&at("undoable"), REWIND, 0), &[])
-        .live("escalation", false, ESCALATION, &[]);
+    // Without a running rewind, all but the assignment go.
+    let mut idle = run_of_undo(&program);
+    idle.hand_over("escalation");
+    for id in ["older", "newer", "third"] {
+        assert_eq!(idle.owner(id), live_owner("escalation"), "{id}");
+    }
+
+    // The rewind's job is the finished one, so no rewind is running, and all but the assignment
+    // go.
+    let mut ended = run_of_undo(&program);
+    ended.call("rewinding", "b", &nth(&at("undoable"), REWIND, 0), &[]);
     ended.finished = Some(job("rewinding"));
     ended.hand_over("escalation");
-    assert_eq!(ended.owner("older"), live_owner("escalation"));
-    assert_eq!(ended.owner("newer"), live_owner("escalation"));
+    for id in ["older", "newer", "third"] {
+        assert_eq!(ended.owner(id), live_owner("escalation"), "{id}");
+    }
 }
 
 #[test]
@@ -920,7 +974,8 @@ fn each_ending_settles_the_table_outcome_and_leaves_a_release_blocker() {
     assert!(blocks_release(&rematched), "rematch");
 
     // A `stop` without an `escalate` leaves its blocker to the cancel path (#1943), and a rematch
-    // that stays open to the rewinds of the same plan (#1939); only their outcome is checked.
+    // with resources to undo stays open until the step's end phase has run their rewinds; only
+    // their outcome is checked.
     let mut stopped = base.clone();
     stopped.resource("draft", "open_draft_pr", Owner::Frame(frame("i")));
     stopped.rules(|rules, plan| rules.stop(plan)).unwrap();

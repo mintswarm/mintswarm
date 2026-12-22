@@ -4,7 +4,7 @@
 //! stands in the domain crate's own `tests/engine_step.rs`, since a crate's tests read only
 //! inside their crate.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::engine::{
     Bound, BoundInput, Cause, Closing, CounterKey, EdgeEnd, EdgeReason, EscalationAnswer, Fate,
@@ -12,7 +12,7 @@ use mintswarm_domain::engine::{
     NewJob, NewResource, Owner, Plan, Planned, PlannedWork, ReportedFact, ResultEnd,
     RevisionSource, RunEnding,
 };
-use mintswarm_domain::ids::{FrameId, JobId};
+use mintswarm_domain::ids::{FrameId, JobId, ResourceId};
 use mintswarm_domain::pipeline::load::{
     CallPlace, CompiledProgram, LoadContext, PlaceChain, ProgramFrame, Sha256, compile,
 };
@@ -23,7 +23,7 @@ use mintswarm_domain::pipeline::{CallPath, Outcome, StatusKey};
 use serde_json::json;
 
 use super::against_the_simulation::{Visits, generated};
-use super::engine_drive::{DRIVE_LIMIT, Drive, Halt, Script, Stepped, name};
+use super::engine_drive::{DRIVE_LIMIT, Drive, Halt, Script, Stepped, in_rewind, name};
 use super::{
     DEFINITIONS, FOUR_CALL, compile_fixture, compile_worked_example, fixture_input, outcome, path,
 };
@@ -249,7 +249,7 @@ pipelines:
         outcome: { done: [escalate, stop] }
 "#;
 
-fn program_of(file: &str, body: &str) -> CompiledProgram {
+pub(super) fn program_of(file: &str, body: &str) -> CompiledProgram {
     small(file, &format!("{HEAD}{body}"))
 }
 
@@ -303,11 +303,27 @@ fn generated_visits(program: &CompiledProgram, seed: u64) -> Visits {
     visits
 }
 
+/// The calls of the rewind programs that make a resource in a generated drive: every call whose
+/// last path segment names one of their makers.
+fn generated_makes(visits: &Visits) -> BTreeMap<CallPath, String> {
+    const MAKERS: [&str; 6] = ["m", "m1", "m2", "mi", "first", "own"];
+    visits
+        .defaults
+        .keys()
+        .filter(|path| {
+            let text = path.to_string();
+            MAKERS.contains(&text.rsplit('/').next().unwrap_or_default())
+        })
+        .map(|path| (path.clone(), "ticket".to_owned()))
+        .collect()
+}
+
 /// Every program and pipeline the generated drives run.
 fn generated_programs() -> Vec<(CompiledProgram, Vec<String>)> {
     let mut programs = vec![compile_worked_example(DEFINITIONS)];
     programs.extend((1..=4).map(four_call));
     programs.extend(synthetic());
+    programs.extend(super::engine_rewinds::programs());
     programs
         .into_iter()
         .map(|program| {
@@ -317,35 +333,100 @@ fn generated_programs() -> Vec<(CompiledProgram, Vec<String>)> {
         .collect()
 }
 
-/// Runs every generated drive, its scripts mixing outcomes, statuses, unknown outcomes and
-/// escalation answers when `chaos` holds, and gives each finished drive to `check`.
+/// The rounds of escalation answers after which a generated drive stops.
+const ANSWER_ROUNDS: usize = 16;
+
+/// Runs every generated drive past `closing`, its scripts mixing outcomes, statuses, unknown
+/// outcomes and escalation answers when `chaos` holds, and gives each finished drive to `check`.
+///
+/// With chaos, each round answers every live escalation, `continue` on even seeds and `steer` on
+/// odd ones, but those whose answer the step refused as closing, which it refuses for good, and
+/// runs the drive again when an answer planned something. The rounds end after one that plans
+/// nothing, once the run is closed, or after [`ANSWER_ROUNDS`].
 fn generated_drives(chaos: bool, mut check: impl FnMut(&Drive<'_>)) {
     for (program, pipelines) in generated_programs() {
         for pipeline in &pipelines {
             for seed in 0..SEEDS {
+                let visits = generated_visits(&program, seed);
+                let makes = generated_makes(&visits);
                 let script = Script {
-                    visits: generated_visits(&program, seed),
+                    visits,
                     chaos: chaos.then_some(seed + 1),
+                    makes,
                     ..Script::default()
                 };
                 let mut drive = Drive::start(&program, pipeline, script);
                 drive.read_back = seed % 2 == 0;
-                let halt = drive.run_to_wait(DRIVE_LIMIT);
+                drive.past_closing = true;
+                drive.run_to_wait(DRIVE_LIMIT);
                 if chaos {
-                    for escalation in drive.escalations() {
-                        let answer = if seed % 2 == 0 {
-                            EscalationAnswer::Continue
-                        } else {
-                            EscalationAnswer::Steer
-                        };
-                        drive.answer(&escalation, answer);
-                    }
-                    if halt == Halt::Waiting {
-                        drive.run_to_wait(DRIVE_LIMIT);
-                    }
+                    answer_in_rounds(&mut drive, seed);
                 }
                 check(&drive);
             }
+        }
+    }
+}
+
+/// Answers the live escalations of `drive` in rounds, as [`generated_drives`] says.
+fn answer_in_rounds(drive: &mut Drive<'_>, seed: u64) {
+    let answer = if seed.is_multiple_of(2) {
+        EscalationAnswer::Continue
+    } else {
+        EscalationAnswer::Steer
+    };
+    let mut refused: BTreeSet<JobId> = BTreeSet::new();
+    for _ in 0..ANSWER_ROUNDS {
+        if drive.closed.is_some() {
+            return;
+        }
+        let mut planned = false;
+        for escalation in drive.escalations() {
+            let live = drive.state.jobs.iter().any(|job| job.id == escalation);
+            if !live || refused.contains(&escalation) {
+                continue;
+            }
+            match drive.answer(&escalation, answer) {
+                Planned::Closing => {
+                    refused.insert(escalation);
+                }
+                Planned::Plan(_) => planned = true,
+            }
+        }
+        if !planned {
+            return;
+        }
+        drive.run_to_wait(DRIVE_LIMIT);
+    }
+}
+
+/// Checks that no plan of `drive` retires a resource twice, that each resource a plan retires
+/// was stored before its step, and that each job a plan inserts at a rewind place blocks
+/// `release`.
+fn check_retirements(drive: &Drive<'_>) {
+    let mut retired: BTreeSet<ResourceId> = BTreeSet::new();
+    for stepped in &drive.history {
+        for (index, job) in stepped.plan.jobs.iter().enumerate() {
+            if let PlannedWork::Call { place, .. } = &job.work
+                && in_rewind(place)
+            {
+                assert!(
+                    stepped
+                        .plan
+                        .edges
+                        .iter()
+                        .any(|edge| edge.blocked == EdgeEnd::Release
+                            && edge.blocker == EdgeEnd::Job(JobRef::New(index))),
+                    "the rewind job {index} does not block release"
+                );
+            }
+        }
+        for id in &stepped.plan.retired {
+            assert!(
+                stepped.before.resources.iter().any(|r| r.id == *id),
+                "{id:?} is retired before it is stored"
+            );
+            assert!(retired.insert(id.clone()), "{id:?} is retired twice");
         }
     }
 }
@@ -355,10 +436,31 @@ fn generated_drives(chaos: bool, mut check: impl FnMut(&Drive<'_>)) {
 #[test]
 fn the_step_is_pure_over_generated_runs() {
     // The driver runs every step on the state, a clone and the state read back, and asserts
-    // that the three agree.
+    // that the three agree. The drives run past `closing`, so the rewinds, their failures, their
+    // reruns after an answer and the closing steps are among them.
     let mut steps = 0;
-    generated_drives(true, |drive| steps += drive.history.len());
+    let mut retired = 0;
+    let mut reruns = 0;
+    generated_drives(true, |drive| {
+        steps += drive.history.len();
+        check_retirements(drive);
+        retired += drive.retired().len();
+        reruns += drive
+            .history
+            .iter()
+            .flat_map(|stepped| &stepped.plan.jobs)
+            .filter(|job| match &job.work {
+                PlannedWork::Call { place, .. } => place
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step.chain, PlaceChain::Rewind { run } if run > 1)),
+                _ => false,
+            })
+            .count();
+    });
     assert!(steps > 500, "{steps} steps");
+    assert!(retired > 0, "no drive retires a resource");
+    assert!(reruns > 0, "no drive runs a rewind again");
 }
 
 // ── Criterion 2 ──────────────────────────────────────────────────────────────────────────────
@@ -848,16 +950,21 @@ fn cannot_proceed_at_the_cap_of_plan_hands_the_draft_pr_to_the_escalation() {
         frames.push(frame.clone());
         until_implement_cannot_proceed(&mut drive);
     }
-    for frame in &frames {
-        let owned: Vec<_> = drive
+    // The draft PRs of the two frames that the restarts abandoned have been undone by their
+    // default rewinds, before the next call ran; the third frame's is still its own.
+    let owned = |frame: &FrameId| {
+        drive
             .state
             .resources
             .iter()
             .filter(|resource| resource.effect == "open_draft_pr")
             .filter(|resource| resource.owner == Owner::Frame(frame.clone()))
-            .collect();
-        assert_eq!(owned.len(), 1, "{frame:?}");
-    }
+            .count()
+    };
+    assert_eq!(owned(&frames[0]), 0);
+    assert_eq!(owned(&frames[1]), 0);
+    assert_eq!(owned(&frames[2]), 1);
+    assert_eq!(drive.retired().len(), 2);
     let current = drive
         .state
         .resources
@@ -934,8 +1041,9 @@ fn a_sequence_call_pushes_a_frame_and_exits_at_its_entering_place() {
 // ── Criterion 6 ──────────────────────────────────────────────────────────────────────────────
 
 /// The child that supplies the live job of a run that a step leaves open without one: the cancel
-/// path for a `stop` without an `escalate` (#1943), and the rewinds for a `rematch` or a root exit
-/// (#1939). A hand-over has its heir escalation live, so it is not left out.
+/// path for a `stop` without an `escalate` (#1943). After a `rematch` or a root exit, every step
+/// leaves a live rewind, release or late job, or closes the run, and a hand-over has its heir
+/// escalation live, so neither is left out.
 fn left_to(stepped: &Stepped) -> Option<&'static str> {
     let closing = stepped.after.closing.as_ref()?;
     if stepped.closed || stepped.closed_before {
@@ -943,8 +1051,7 @@ fn left_to(stepped: &Stepped) -> Option<&'static str> {
     }
     match closing.ending {
         RunEnding::Stopped => Some("#1943"),
-        RunEnding::Rematched | RunEnding::Exit(_) => Some("#1939"),
-        RunEnding::Failed => None,
+        RunEnding::Rematched | RunEnding::Exit(_) | RunEnding::Failed => None,
     }
 }
 
@@ -981,8 +1088,12 @@ fn has_live_job(stepped: &Stepped) -> bool {
 
 #[test]
 fn every_plan_that_leaves_the_run_active_has_a_live_job() {
+    // Over drives that run past `closing`: every planned job, a rewind job, a rerun and a release
+    // included, blocks `release`, and a closing step that does not close leaves a live job or
+    // stops a `Stopped` run. No resource is retired twice.
     let mut steps = 0;
     generated_drives(true, |drive| {
+        check_retirements(drive);
         for stepped in &drive.history {
             check_criterion_6(stepped);
             steps += 1;
@@ -991,37 +1102,73 @@ fn every_plan_that_leaves_the_run_active_has_a_live_job() {
     assert!(steps > 500, "{steps} steps");
 }
 
-/// Drives `body` of `file` under `script` until it waits or ends, and gives the drive's last
-/// step with no live job but `release`.
-fn left_out(file: &str, body: &str, script: Script, expected: &str) {
-    let program = program_of(file, body);
-    let mut drive = Drive::start(&program, "p", script);
+#[test]
+fn criterion_6_leaves_out_a_stop_without_an_escalate_for_1943() {
+    let program = program_of("fix.yaml", FIX);
+    let mut drive = Drive::start(&program, "p", Script::default().outcome("p/c", "y"));
+    drive.past_closing = true;
     drive.run_to_wait(DRIVE_LIMIT);
     let stepped = drive.history.last().unwrap();
-    assert!(!has_live_job(stepped), "{file}: {:#?}", stepped.after.jobs);
-    assert_eq!(left_to(stepped), Some(expected), "{file}");
-    assert!(drive.closed.is_none(), "{file}");
+    assert!(!has_live_job(stepped), "{:#?}", stepped.after.jobs);
+    assert_eq!(left_to(stepped), Some("#1943"));
+    assert!(drive.closed.is_none());
+}
+
+/// Drives `body` of `file` under `script` past `closing`, and checks that the rewinds of what
+/// the ending abandoned run, one job each, and that the plan which ends the last of them closes
+/// the run with `ending`.
+fn closes_after_its_rewinds(file: &str, body: &str, script: Script, ending: RunEnding) {
+    let program = program_of(file, body);
+    let mut drive = Drive::start(&program, "p", script);
+    drive.past_closing = true;
+    assert_eq!(drive.run_to_wait(DRIVE_LIMIT), Halt::Ended, "{file}");
+    assert_eq!(drive.closed, Some(ending.clone()), "{file}");
+    let closing = drive
+        .history
+        .iter()
+        .position(|stepped| stepped.plan.closing.is_some())
+        .unwrap();
+    let after: Vec<&Stepped> = drive.history[closing..].iter().collect();
+    assert!(!after[0].closed, "{file}: the ending step does not close");
+    for stepped in &after[..after.len() - 1] {
+        assert!(has_live_job(stepped), "{file}");
+        assert!(!stepped.closed, "{file}");
+    }
+    let last = after.last().unwrap();
+    assert!(last.closed, "{file}");
+    assert_eq!(drive.retired().len(), 1, "{file}");
+    assert_eq!(last.plan.retired.len(), 1, "{file}");
+    assert!(drive.state.resources.is_empty(), "{file}");
+    if ending == RunEnding::Rematched {
+        let pins = last
+            .plan
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.work, PlannedWork::Pin { .. } | PlannedWork::Prepare))
+            .count();
+        assert_eq!(pins, 2, "{file}");
+    }
 }
 
 #[test]
-fn criterion_6_leaves_out_a_stop_without_an_escalate_for_1943() {
-    left_out(
-        "fix.yaml",
-        FIX,
-        Script::default().outcome("p/c", "y"),
-        "#1943",
+fn a_rematch_with_resources_to_undo_closes_after_its_rewind() {
+    closes_after_its_rewinds(
+        "rematch.yaml",
+        REMATCH_WITH_PR,
+        Script::default(),
+        RunEnding::Rematched,
     );
 }
 
 #[test]
-fn criterion_6_leaves_out_a_rematch_with_resources_to_undo_for_1939() {
-    left_out("rematch.yaml", REMATCH_WITH_PR, Script::default(), "#1939");
-}
-
-#[test]
-fn criterion_6_leaves_out_a_root_exit_with_inner_resources_to_undo_for_1939() {
+fn a_root_exit_with_inner_resources_to_undo_closes_after_its_rewind() {
     let script = Script::default().status("p/inner/w", 1, StatusKey::Failed);
-    left_out("exit.yaml", EXIT_WITH_INNER_PR, script, "#1939");
+    closes_after_its_rewinds(
+        "exit.yaml",
+        EXIT_WITH_INNER_PR,
+        script,
+        RunEnding::Exit(outcome("out")),
+    );
 }
 
 // ── Criterion 7 ──────────────────────────────────────────────────────────────────────────────
@@ -1055,6 +1202,21 @@ fn check_criterion_7(drive: &Drive<'_>, stepped: &Stepped) {
         match &end.result {
             JobResult::Outcome { .. } if *assessment => assert!(at.is_empty()),
             JobResult::Suspended => {}
+            // A default rewind declares only `done`; it never reads the routing of the call it
+            // undoes.
+            JobResult::Outcome { outcome, .. } if drive.is_default_rewind(frame, place) => {
+                assert_eq!(at.len(), 1, "{place:?}");
+                let expected = if *outcome == super::outcome("done") {
+                    ResultEnd::Outcome(outcome.clone())
+                } else {
+                    ResultEnd::Status {
+                        status: StatusKey::Failed,
+                        cause: None,
+                    }
+                };
+                assert_eq!(at[0].end, expected);
+                assert!(at[0].produced.is_empty());
+            }
             JobResult::Outcome { outcome, .. } => {
                 assert_eq!(at.len(), 1, "{place:?}");
                 let known = drive
@@ -1143,6 +1305,7 @@ fn an_unknown_outcome_keeps_what_the_job_made_and_reported() {
         id: escalation.clone(),
         leased: false,
         work: LiveWork::Interaction(Some(mintswarm_domain::engine::InteractionKind::Escalation)),
+        cause: None,
         blocks: Vec::new(),
     });
     let facts = vec![ReportedFact::Escalated(escalation.clone())];
@@ -1331,6 +1494,7 @@ fn an_escalation_a_late_job_names_blocks_release() {
         id: escalation.clone(),
         leased: false,
         work: LiveWork::Interaction(Some(mintswarm_domain::engine::InteractionKind::Escalation)),
+        cause: None,
         blocks: Vec::new(),
     });
     let result = JobResult::Outcome {
@@ -1368,6 +1532,7 @@ fn add_escalation(drive: &mut Drive<'_>, id: &str) -> JobId {
         id: escalation.clone(),
         leased: false,
         work: LiveWork::Interaction(Some(mintswarm_domain::engine::InteractionKind::Escalation)),
+        cause: None,
         blocks: vec![JobId("j-0".to_owned())],
     });
     escalation
@@ -1419,6 +1584,7 @@ fn continue_and_steer_reopen_a_kept_job_while_closing() {
             id: prepare.clone(),
             leased: false,
             work: LiveWork::Prepare,
+            cause: None,
             blocks: Vec::new(),
         });
         let Ok(Planned::Plan(plan)) = drive.step(Finished::Spent {
