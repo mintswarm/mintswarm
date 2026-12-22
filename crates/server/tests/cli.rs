@@ -66,7 +66,7 @@ fn closed_port() -> u16 {
 fn write_config(dir: &std::path::Path, listen: &str) -> std::path::PathBuf {
     let path = dir.join("mintswarm.yaml");
     let text = format!(
-        "listen: {listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\n",
+        "listen: {listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n",
         closed_port()
     );
     std::fs::write(&path, text).expect("the settings are written");
@@ -236,7 +236,7 @@ fn serve_listens_on_any_address() {
         &config,
         format!(
             "listen: 0.0.0.0:{listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\n\
-             {}{WIDGETS}development_runner:\n  listen: 0.0.0.0:{runner}\n  project_id: widgets\n",
+             secret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n{}{WIDGETS}development_runner:\n  listen: 0.0.0.0:{runner}\n  project_id: widgets\n",
             closed_port(),
             loopback_github()
         ),
@@ -270,7 +270,7 @@ fn serve_listens_on_any_address() {
 fn write_project_config(dir: &std::path::Path, listen: &str) -> std::path::PathBuf {
     let path = dir.join("mintswarm.yaml");
     let text = format!(
-        "listen: {listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\n{}{WIDGETS}",
+        "listen: {listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n{}{WIDGETS}",
         closed_port(),
         loopback_github()
     );

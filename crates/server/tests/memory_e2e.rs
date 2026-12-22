@@ -841,6 +841,11 @@ fn the_memory_store_works_end_to_end_from_nothing() {
         "listen: 127.0.0.1:0
 database:
   url: \"{url}\"
+secret_store:
+  key:
+    store: file
+    service: mintswarm-secret-store
+    account: plane
 github_status:
   endpoint: http://127.0.0.1:{closed}/components.json
 github:

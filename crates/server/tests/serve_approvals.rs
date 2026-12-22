@@ -1207,6 +1207,11 @@ async fn the_approvals_subcommand_plans_an_issues_pair_and_a_pull_requests_evalu
             "listen: 127.0.0.1:0
 database:
   url: \"{url}\"
+secret_store:
+  key:
+    store: file
+    service: mintswarm-secret-store
+    account: plane
 projects:
   - project_id: {PROJECT}
     repositories:
