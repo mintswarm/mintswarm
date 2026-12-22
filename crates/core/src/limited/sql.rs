@@ -1,6 +1,6 @@
 //! The transaction control a [`LimitedClient`](super::LimitedClient) and its transactions send:
 //! the READ COMMITTED `BEGIN`, `COMMIT`, `ROLLBACK` and the local lock wait. The job queue's
-//! `sql.rs` re-exports the first three, so its list of every text it sends still holds them.
+//! `sql.rs` re-exports all four, so its list of every text it sends still holds them.
 
 /// Opens a READ COMMITTED transaction: a locking one, or a [`LimitedTx`](super::LimitedTx).
 pub(crate) const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";

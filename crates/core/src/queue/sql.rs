@@ -1,6 +1,7 @@
 //! Every SQL text [`PgJobQueue`](super::PgJobQueue), [`LockedTx`](super::LockedTx) and
 //! [`Snapshot`](super::locked::Snapshot) send, and nowhere else. The transaction control `BEGIN`,
-//! `COMMIT` and `ROLLBACK` is the shared client's, in `limited/sql.rs`, re-exported here and
+//! `COMMIT` and `ROLLBACK`, and the local lock wait `LOCK_TIMEOUT` that `renew_unless_revoked`
+//! sends through `LimitedTx`, are the shared client's, in `limited/sql.rs`, re-exported here and
 //! listed in `ALL` with the rest. The lock-free reads of the work-item DAG and of the ticket
 //! drafts run in the same `Snapshot`, so its [`SNAPSHOT_BEGIN`] and [`ROLLBACK`] are here too.
 //!
@@ -264,11 +265,12 @@ macro_rules! assignment_stale {
 }
 
 /// `BEGIN`, which opens a locking transaction, and `COMMIT` and `ROLLBACK`, which end one, are
-/// the shared client's (`limited/sql.rs`), and listed in `ALL` here. Only the client itself
-/// sends `COMMIT`, so outside the tests no statement here names it.
-#[cfg(test)]
-pub(super) use crate::limited::sql::COMMIT;
+/// the shared client's (`limited/sql.rs`), and listed in `ALL` here, with `LOCK_TIMEOUT`, the
+/// local lock wait `LimitedTx` sets for `renew_unless_revoked`. Only the client itself sends
+/// `COMMIT` and `LOCK_TIMEOUT`, so outside the tests no statement here names them.
 pub(super) use crate::limited::sql::{BEGIN, ROLLBACK};
+#[cfg(test)]
+pub(super) use crate::limited::sql::{COMMIT, LOCK_TIMEOUT};
 
 /// Opens a lock-free read, a [`Snapshot`](super::locked::Snapshot): one read-only snapshot, so
 /// the read's statements see one committed state. [`ROLLBACK`] ends it.
@@ -1475,6 +1477,7 @@ pub(super) const ALL: &[&str] = &[
     NOTIFY,
     COMMIT,
     ROLLBACK,
+    LOCK_TIMEOUT,
     PLANE_TIME,
     UPSERT_WORK_ITEM,
     INSERT_JOB,
