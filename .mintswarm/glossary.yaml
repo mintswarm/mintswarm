@@ -2819,7 +2819,7 @@ terms:
   - term: "answer limit"
     definition: >-
       The longest the control plane waits for the database's answer to one statement, commit or
-      rollback on a pooled connection; past it the call fails and the connection is closed. The
+      rollback, or to a whole connect; past it the call fails and the connection is closed. The
       control plane keeps it itself, so it holds when the server has gone silent.
     kind: "project"
     see: ["locked transaction", "lock-free read", "unanswered commit"]
@@ -3423,3 +3423,13 @@ terms:
     see: ["watch log", "answer limit", "unanswered commit"]
     refs: ["crates/server/README.md"]
     symbols: ["APPEND_RETRY_FOR"]
+
+  - term: "leader lock"
+    definition: >-
+      The Postgres session advisory lock that one control-plane instance holds on a connection
+      of its own while it leads; the leader applies the migrations and reconciles the projects
+      at start, and every other instance is a standby that polls for the lock.
+    kind: "project"
+    see: ["answer limit"]
+    refs: ["crates/core/src/plane.rs"]
+    symbols: ["LEADER_LOCK_KEY", "Leader"]
