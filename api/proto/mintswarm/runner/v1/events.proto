@@ -325,6 +325,9 @@ enum DirectiveDisposition {
   DIRECTIVE_DISPOSITION_NOT_APPLICABLE = 4;
   // The runner or its harness cannot carry the directive out.
   DIRECTIVE_DISPOSITION_UNSUPPORTED = 5;
+  // Handed to the runner's work by its link; says nothing of what the runner
+  // did with it.
+  DIRECTIVE_DISPOSITION_DELIVERED = 6;
 }
 
 // The stage's result: the frontmatter header of its document, plus the outputs

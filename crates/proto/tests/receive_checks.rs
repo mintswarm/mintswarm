@@ -323,6 +323,11 @@ fn every_event() -> Vec<RunnerEvent> {
             disposition: DirectiveDisposition::AppliedInSession.into(),
             detail: String::new(),
         })),
+        runner_level(runner_event::Body::Receipt(DirectiveReceipt {
+            directive_id: "d2".to_owned(),
+            disposition: DirectiveDisposition::Delivered.into(),
+            detail: String::new(),
+        })),
         job_event(runner_event::Body::StageResult(stage_result())),
         job_event(runner_event::Body::Suspended(suspended())),
         job_event(runner_event::Body::Facts(Facts {

@@ -47,6 +47,35 @@
 //! queued and fires the notify handle, unless its `directive_id` was already handed over or is
 //! already queued. A `GoAway` and the stream's end fail every waiting request as disconnected.
 //!
+//! # The outbox
+//!
+//! [`Link::report`] appends an event to the runner store's link outbox under the next seq, and
+//! [`Link::put_record`] stores a record's bytes in the blob store under their sha256 and appends
+//! its `RecordPut`, in one blocking call; each append is spawned when the call is made, so
+//! dropping the returned future does not stop it. [`Link::acked`] reads the highest seq the
+//! store has acknowledged. Every store call runs in `spawn_blocking`, holding the store's mutex
+//! only inside, so no guard lives across an `.await`. A link without a store has no outbox: these
+//! calls fail with [`OutboxError::NoStore`].
+//!
+//! Each generation the plane accepts gets a sender, on a link with a store, which stops when the
+//! generation's stream is dropped. It acknowledges the store forward to the `HelloAccepted`'s
+//! `acked_seq`, sends every row from the first unacknowledged seq as stored bytes with its
+//! original seq, keeps at most `max_in_flight_events` events and `max_in_flight_bytes` bytes
+//! unacknowledged, acknowledges the store on `Ack` and sends again from a `Resend`'s seq. The
+//! request stream takes an event batch only when no other message waits, and holds at most one
+//! batch ahead of the wire, so a heartbeat never waits behind the event window.
+//!
+//! # Receipts
+//!
+//! [`Link::heartbeat`] writes a `DirectiveReceipt{DELIVERED}` for each directive it hands over, in
+//! order, before its future returns them. A future dropped before it returns gives them back:
+//! they go to the head of the queue, out of the handed set, and the notify fires; the next
+//! heartbeat hands them over again with a second receipt, which the plane settles idempotently. A
+//! directive has a receipt and no caller holding it only when the caller drops it after the
+//! future returned it. A failed receipt write queues the directives again without firing the
+//! notify. The handed set lives only in the process: after a restart, a directive the plane
+//! still lists is handed over again with a second receipt, which the plane settles idempotently.
+//!
 //! # The push guard
 //!
 //! A push credential request fenced by an attempt is refused locally, as
@@ -57,28 +86,40 @@
 //! The log names only states, the plane's URL, counts, request ids and error classes: never a
 //! token or another secret value.
 
+mod codec;
+mod outbox;
+mod sender;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::Write;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use mintswarm_domain::ids::Seq;
 use mintswarm_proto::check::Receive;
-use mintswarm_proto::link::{self as plane_link, FromWireError};
+use mintswarm_proto::link::{self as plane_link, FromWireError, PlaneLink};
 use mintswarm_proto::runner::v1 as wire;
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Channel;
 use tonic::{Request, Streaming};
 use uuid::Uuid;
 use wire::{connect_request, connect_response, credential_request, credential_response, hello_ack};
 
+use codec::{ConnectCodec, EventFrame, Lanes};
+pub use outbox::{HeartbeatFuture, OutboxError};
+use sender::Signal;
+
 use super::ReportError;
 use crate::daemon::SharedLog;
 use crate::exec::store::{LinkPosition, Store, StoreError};
+
+/// The path of the `Connect` call.
+const CONNECT_PATH: &str = "/mintswarm.runner.v1.RunnerService/Connect";
 
 /// Why a link call failed.
 #[derive(Debug, thiserror::Error)]
@@ -114,6 +155,10 @@ pub enum LinkError {
     /// The runner store's outbox position cannot be read.
     #[error("cannot read the outbox position: {0}")]
     Position(#[source] StoreError),
+    /// The link outbox cannot be written or read: the link has no store, the store failed, or
+    /// `put_record` was given an event that does not name its bytes.
+    #[error("the link outbox failed: {0}")]
+    Outbox(#[source] OutboxError),
 }
 
 /// The proto name of a rejection's status.
@@ -181,8 +226,9 @@ pub(super) struct LinkSettings {
     pub(super) call_timeout: Duration,
     /// How long after the last `HeartbeatAck` a fenced push credential request is still sent.
     pub(super) push_guard: Duration,
-    /// The runner store, whose outbox position `Hello` carries; without one, `Hello` carries
-    /// a per-process epoch and an empty outbox.
+    /// The runner store, whose outbox position `Hello` carries and whose link outbox the link
+    /// sends; without one, `Hello` carries a per-process epoch and an empty outbox, and the link
+    /// has no outbox.
     pub(super) store: Option<Arc<Mutex<Store>>>,
 }
 
@@ -210,8 +256,12 @@ struct Pending {
 struct Stream {
     /// Its generation's number.
     number: u64,
-    /// Its request side; dropping it half-closes the stream.
+    /// Its control lane; dropping it half-closes the stream.
     outbound: mpsc::UnboundedSender<wire::ConnectRequest>,
+    /// Its event lane, until its sender takes it.
+    events: Option<mpsc::Sender<EventFrame>>,
+    /// Its sender's signals, once the plane accepted it; dropping them stops the sender.
+    signals: Option<mpsc::UnboundedSender<Signal>>,
     /// Whether the plane accepted its `Hello`; calls are sent only then.
     open: bool,
     /// The requests waiting on it.
@@ -268,8 +318,8 @@ impl State {
 /// What the link's tasks share.
 struct Shared {
     settings: LinkSettings,
-    /// The plane's client; `None` when its address is not a URL.
-    client: Option<RunnerServiceClient<Channel>>,
+    /// The channel to the plane; `None` when its address is not a URL.
+    channel: Option<Channel>,
     log: SharedLog,
     state: Mutex<State>,
     generation: watch::Sender<Generation>,
@@ -278,6 +328,8 @@ struct Shared {
     notify: Arc<Notify>,
     /// The outbox epoch of a link without a store.
     fallback_epoch: String,
+    /// The last seq appended to the link outbox; it only rises.
+    appended: watch::Sender<u64>,
 }
 
 /// The runner's link with the plane; see the module docs.
@@ -295,27 +347,26 @@ impl std::fmt::Debug for Link {
 }
 
 impl Link {
-    /// A link over `client` that has opened no stream; `None` when the plane's address is not a
-    /// URL, which leaves every open disconnected.
-    pub(super) fn new(
-        settings: LinkSettings,
-        client: Option<RunnerServiceClient<Channel>>,
-        log: SharedLog,
-    ) -> Link {
+    /// A link over `channel` that has opened no stream; `None` when the plane's address is not
+    /// a URL, which leaves every open disconnected. The last appended seq starts at 0, and each
+    /// sender raises it from the position it reads, so the constructor never touches the store.
+    pub(super) fn new(settings: LinkSettings, channel: Option<Channel>, log: SharedLog) -> Link {
         let (generation, _) = watch::channel(Generation {
             number: 0,
             phase: Phase::Ended(StreamEnd::Lost),
         });
+        let (appended, _) = watch::channel(0);
         Link {
             shared: Arc::new(Shared {
                 settings,
-                client,
+                channel,
                 log,
                 state: Mutex::new(State::default()),
                 generation,
                 opening: Arc::new(tokio::sync::Mutex::new(())),
                 notify: Arc::new(Notify::new()),
                 fallback_epoch: Uuid::now_v7().to_string(),
+                appended,
             }),
         }
     }
@@ -409,14 +460,17 @@ impl Link {
     /// Sends `hb`, which renews the lease of every attempt `hb.held` lists, and returns the
     /// directives queued since the last call, each handed over once in this process.
     ///
+    /// With a store, a `DirectiveReceipt{DELIVERED}` for each directive, in hand-over order, is
+    /// in the outbox before the future returns them. Dropped before it returns, the future gives
+    /// them back: they are queued again at the head and the notify fires.
+    ///
     /// # Errors
     ///
     /// [`LinkError::Disconnected`] when no stream is open; the directives stay queued.
-    pub fn heartbeat(
-        &self,
-        hb: wire::Heartbeat,
-    ) -> impl Future<Output = Result<Vec<wire::Directive>, LinkError>> + Send + 'static {
-        let result = {
+    /// [`LinkError::Outbox`] when the receipts cannot be appended; the directives are queued
+    /// again at the head, without firing the notify, for the next call.
+    pub fn heartbeat(&self, hb: wire::Heartbeat) -> HeartbeatFuture {
+        let taken = {
             let mut state = self.shared.lock();
             let sent = state.open_stream().is_some_and(|stream| {
                 stream
@@ -439,7 +493,71 @@ impl Link {
                 Err(LinkError::Disconnected)
             }
         };
-        std::future::ready(result)
+        match taken {
+            Ok(directives) if !directives.is_empty() => {
+                let (reply, answer) = oneshot::channel();
+                tokio::spawn(outbox::hand_over(
+                    Arc::clone(&self.shared),
+                    directives,
+                    reply,
+                ));
+                HeartbeatFuture::waiting(answer, Arc::clone(&self.shared))
+            }
+            taken => HeartbeatFuture::ready(taken),
+        }
+    }
+
+    /// Appends `ev` to the runner store's link outbox, at once, under the next seq, for the
+    /// stream's sender; the returned future waits for the append. Dropping it does not stop the
+    /// append.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkError::Outbox`] when the link has no store or the append fails.
+    pub fn report(
+        &self,
+        ev: wire::RunnerEvent,
+    ) -> impl Future<Output = Result<(), LinkError>> + Send + 'static {
+        self.shared.append(move |tx| tx.append_link_event(&ev))
+    }
+
+    /// Stores `bytes` in the runner store's blob store under their sha256 and appends `ev`, the
+    /// `RecordPut` naming them, to the link outbox, in one blocking call started at once.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkError::Outbox`] when `ev` is not a `RecordPut` naming the sha256 of `bytes`, which
+    /// writes nothing, when the link has no store, or when the store fails.
+    pub fn put_record(
+        &self,
+        ev: wire::RunnerEvent,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<(), LinkError>> + Send + 'static {
+        let checked = outbox::names_record(&ev, &bytes)
+            .then(|| {
+                self.shared.append(move |tx| {
+                    tx.put_blob(&bytes)?;
+                    tx.append_link_event(&ev)
+                })
+            })
+            .ok_or(LinkError::Outbox(OutboxError::RecordMismatch));
+        async move { checked?.await }
+    }
+
+    /// The highest seq the plane has acknowledged, cumulatively, as the store records it.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkError::Outbox`] when the link has no store or the store cannot be read.
+    pub fn acked(&self) -> impl Future<Output = Result<Seq, LinkError>> + Send + 'static {
+        let store = self.shared.store();
+        async move {
+            let store = store.map_err(LinkError::Outbox)?;
+            let position = outbox::blocking(store, |store| store.link_position())
+                .await
+                .map_err(LinkError::Outbox)?;
+            Ok(Seq(position.first_unacked_seq.saturating_sub(1)))
+        }
     }
 
     /// Asks the plane for a credential for `request`, under a fresh `request_id` in place of its
@@ -717,18 +835,24 @@ impl Shared {
         })
     }
 
-    /// The outbox position `Hello` carries.
-    fn position(&self) -> Result<LinkPosition, StoreError> {
-        match &self.settings.store {
-            Some(store) => store
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .link_position(),
-            None => Ok(LinkPosition {
-                outbox_epoch: self.fallback_epoch.clone(),
-                first_unacked_seq: 1,
-                last_seq: 0,
-            }),
+    /// The outbox position `Hello` carries on a link without a store.
+    fn fallback_position(&self) -> LinkPosition {
+        LinkPosition {
+            outbox_epoch: self.fallback_epoch.clone(),
+            first_unacked_seq: 1,
+            last_seq: 0,
+        }
+    }
+
+    /// Sends `signal` to generation `number`'s sender when it is current and has one.
+    fn signal(&self, number: u64, signal: Signal) {
+        if let Some(signals) = self
+            .lock()
+            .stream_of(number)
+            .and_then(|stream| stream.signals.as_ref())
+        {
+            // A sender that stopped shows on its stream's end.
+            let _ = signals.send(signal);
         }
     }
 
@@ -830,9 +954,10 @@ impl Shared {
         number: u64,
         mut hello: wire::Hello,
     ) -> Result<wire::HelloAccepted, LinkError> {
-        let Some(mut client) = self.client.clone() else {
+        let Some(channel) = self.channel.clone() else {
             return self.failed(number, LinkError::Disconnected);
         };
+        let mut client = RunnerServiceClient::new(channel.clone());
         let call_timeout = self.settings.call_timeout;
         let authenticated = tokio::time::timeout(
             call_timeout,
@@ -849,19 +974,23 @@ impl Shared {
             Ok(Err(status)) => return self.failed(number, LinkError::Failed(status.code())),
             Err(_) => return self.failed(number, LinkError::TimedOut),
         };
-        let position = match self.position() {
+        let position = match self.outbox_position().await {
             Ok(position) => position,
-            Err(error) => return self.failed(number, LinkError::Position(error)),
+            Err(OutboxError::Store(error)) => {
+                return self.failed(number, LinkError::Position(error));
+            }
+            Err(error) => return self.failed(number, LinkError::Outbox(error)),
         };
         hello.outbox_epoch = position.outbox_epoch;
         hello.first_unacked_seq = position.first_unacked_seq;
         hello.last_seq = position.last_seq;
-        let (outbound, queued) = mpsc::unbounded_channel();
+        let (outbound, control) = mpsc::unbounded_channel();
+        let (events, event_lane) = mpsc::channel(1);
         // The receiver is alive: it is moved into the request below.
         let _ = outbound.send(wire::ConnectRequest {
             body: Some(connect_request::Body::Hello(hello)),
         });
-        let mut request = Request::new(UnboundedReceiverStream::new(queued));
+        let mut request = Request::new(Lanes::new(control, event_lane));
         if let Some(token) = bearer {
             match format!("Bearer {token}").parse() {
                 Ok(value) => {
@@ -872,7 +1001,20 @@ impl Shared {
                 )),
             }
         }
-        let inbound = match tokio::time::timeout(call_timeout, client.connect(request)).await {
+        let mut grpc = tonic::client::Grpc::new(channel);
+        let connected = tokio::time::timeout(call_timeout, async {
+            grpc.ready()
+                .await
+                .map_err(|_| tonic::Status::unavailable("the channel is not ready"))?;
+            grpc.streaming(
+                request,
+                PathAndQuery::from_static(CONNECT_PATH),
+                ConnectCodec,
+            )
+            .await
+        })
+        .await;
+        let inbound = match connected {
             Ok(Ok(response)) => response.into_inner(),
             Ok(Err(status)) => return self.failed(number, LinkError::Failed(status.code())),
             Err(_) => return self.failed(number, LinkError::TimedOut),
@@ -889,6 +1031,8 @@ impl Shared {
             state.stream = Some(Stream {
                 number,
                 outbound,
+                events: Some(events),
+                signals: None,
                 open: false,
                 pending: Pending::default(),
                 reader: Some(reader),
@@ -927,7 +1071,7 @@ impl Shared {
     /// Handles one message from generation `number`'s stream; `Some` when the stream ends with
     /// it. `ack` takes the `HelloAck`'s outcome.
     fn dispatch(
-        &self,
+        self: &Arc<Self>,
         number: u64,
         response: wire::ConnectResponse,
         ack: &mut Option<HelloReply>,
@@ -1050,6 +1194,14 @@ impl Shared {
                 let _ = reply.send(result);
                 None
             }
+            Body::Ack(ack) => {
+                self.signal(number, Signal::Ack(ack.seq));
+                None
+            }
+            Body::Resend(resend) => {
+                self.signal(number, Signal::Resend(resend.from));
+                None
+            }
             Body::GoAway(go_away) => {
                 let reason = wire::GoAwayReason::try_from(go_away.reason)
                     .unwrap_or(wire::GoAwayReason::Unspecified);
@@ -1098,9 +1250,10 @@ impl Shared {
     }
 
     /// Opens generation `number` with its `HelloAccepted`: queues its pending directives,
-    /// starts the push guard's clock, publishes `Open` and answers the open.
+    /// starts the push guard's clock, publishes `Open`, starts the generation's sender on a
+    /// link with a store, and answers the open.
     fn accepted(
-        &self,
+        self: &Arc<Self>,
         number: u64,
         mut accepted: wire::HelloAccepted,
         ack: &mut Option<HelloReply>,
@@ -1122,7 +1275,9 @@ impl Shared {
             if current {
                 self.log(format_args!("connected to {}", self.settings.plane_address));
                 state.confirmed = Some(Instant::now());
-                self.publish(number, Phase::Open(Arc::new(accepted.clone())));
+                let published = Arc::new(accepted.clone());
+                self.publish(number, Phase::Open(Arc::clone(&published)));
+                self.start_sender(&mut state, number, published);
             }
             (current, queued)
         };
@@ -1135,6 +1290,35 @@ impl Shared {
             // The open may have stopped waiting, which leaves nothing to tell.
             let _ = ack.send(Ok(accepted));
         }
+    }
+
+    /// Starts generation `number`'s sender with its event lane, when the link has a store and
+    /// the generation is current.
+    fn start_sender(
+        self: &Arc<Self>,
+        state: &mut State,
+        number: u64,
+        accepted: Arc<wire::HelloAccepted>,
+    ) {
+        let Some(store) = self.settings.store.clone() else {
+            return;
+        };
+        let Some(stream) = state.stream_of(number) else {
+            return;
+        };
+        let Some(lane) = stream.events.take() else {
+            return;
+        };
+        let (signals, signalled) = mpsc::unbounded_channel();
+        stream.signals = Some(signals);
+        tokio::spawn(sender::run(
+            Arc::clone(self),
+            store,
+            number,
+            accepted,
+            lane,
+            signalled,
+        ));
     }
 
     /// Ends generation `number` with the plane's rejection, keeping an `upgrade_required` one
@@ -1199,6 +1383,58 @@ impl Shared {
         ));
         // The waiting caller may be gone, which leaves nothing to tell.
         let _ = reply.send(result);
+    }
+}
+
+impl PlaneLink for Link {
+    type Error = LinkError;
+
+    fn hello(
+        &self,
+        hello: wire::Hello,
+    ) -> impl Future<Output = Result<wire::HelloAccepted, LinkError>> + Send {
+        Link::hello(self, hello)
+    }
+
+    fn claim(
+        &self,
+        slots: u32,
+    ) -> impl Future<Output = Result<Vec<wire::Assignment>, LinkError>> + Send {
+        Link::claim(self, slots)
+    }
+
+    fn heartbeat(
+        &self,
+        hb: wire::Heartbeat,
+    ) -> impl Future<Output = Result<Vec<wire::Directive>, LinkError>> + Send {
+        Link::heartbeat(self, hb)
+    }
+
+    fn report(&self, ev: wire::RunnerEvent) -> impl Future<Output = Result<(), LinkError>> + Send {
+        Link::report(self, ev)
+    }
+
+    fn put_record(
+        &self,
+        ev: wire::RunnerEvent,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<(), LinkError>> + Send {
+        Link::put_record(self, ev, bytes)
+    }
+
+    fn credential(
+        &self,
+        req: wire::CredentialRequest,
+    ) -> impl Future<Output = Result<wire::Credential, LinkError>> + Send {
+        Link::credential(self, req)
+    }
+
+    fn acked(&self) -> impl Future<Output = Result<Seq, LinkError>> + Send {
+        Link::acked(self)
+    }
+
+    fn directive_notify(&self) -> Arc<Notify> {
+        Link::directive_notify(self)
     }
 }
 

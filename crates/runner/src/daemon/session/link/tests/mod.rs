@@ -9,6 +9,9 @@ use mintswarm_proto::runner::v1::{directive, hello_ack};
 
 use super::*;
 
+mod codec;
+mod outbox;
+
 const MS: Duration = Duration::from_millis(1);
 
 /// How long a test waits for something that must not happen.
@@ -28,23 +31,42 @@ fn link() -> Link {
     )
 }
 
+/// What is sent on an installed stream: its control lane and its event lane.
+struct Sent {
+    control: mpsc::UnboundedReceiver<wire::ConnectRequest>,
+    events: mpsc::Receiver<EventFrame>,
+}
+
+impl Sent {
+    /// The next message sent on the control lane.
+    fn try_recv(&mut self) -> Result<wire::ConnectRequest, mpsc::error::TryRecvError> {
+        self.control.try_recv()
+    }
+}
+
 /// Installs a stream as generation `number`, `Opening`, and returns what is sent on it.
-fn opening(link: &Link, number: u64) -> mpsc::UnboundedReceiver<wire::ConnectRequest> {
-    let (outbound, sent) = mpsc::unbounded_channel();
+fn opening(link: &Link, number: u64) -> Sent {
+    let (outbound, control) = mpsc::unbounded_channel();
+    let (events, event_lane) = mpsc::channel(1);
     assert!(link.shared.publish(number, Phase::Opening));
     link.shared.lock().stream = Some(Stream {
         number,
         outbound,
+        events: Some(events),
+        signals: None,
         open: false,
         pending: Pending::default(),
         reader: None,
     });
-    sent
+    Sent {
+        control,
+        events: event_lane,
+    }
 }
 
 /// Installs a stream as generation `number` and opens it with a `HelloAccepted`, as its reader
 /// would, and returns what is sent on it.
-fn open(link: &Link, number: u64) -> mpsc::UnboundedReceiver<wire::ConnectRequest> {
+fn open(link: &Link, number: u64) -> Sent {
     let sent = opening(link, number);
     assert_eq!(dispatch(link, number, hello_accepted(Vec::new())), None);
     assert!(matches!(current(link).phase, Phase::Open(_)));
@@ -109,10 +131,7 @@ async fn notified(link: &Link) -> bool {
 }
 
 /// The `request_id` of the next message sent, which must be the one `id` picks.
-fn sent_id(
-    sent: &mut mpsc::UnboundedReceiver<wire::ConnectRequest>,
-    id: impl Fn(connect_request::Body) -> Option<String>,
-) -> String {
+fn sent_id(sent: &mut Sent, id: impl Fn(connect_request::Body) -> Option<String>) -> String {
     let request = sent.try_recv().expect("a message was sent");
     id(request.body.expect("a body")).expect("the expected message")
 }

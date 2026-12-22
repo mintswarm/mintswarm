@@ -150,6 +150,17 @@ On the plane, `RunnerLink::hello(runner, hello, remotes, outbox_epoch)` in `crat
 
 On the runner, the link is the daemon's session (`crates/runner/src/daemon/session.rs` and its `link` module), which holds one `Connect` stream per process. Its `Hello` takes `outbox_epoch`, `first_unacked_seq` and `last_seq` from the runner store's persistent outbox position, so they survive a restart. A second `hello` half-closes the old stream and reads it to its end before it opens the new one, so the plane never supersedes the runner's own stream. Directives reach the caller only through heartbeats, those a stream pushes and those `HelloAccepted.pending_directives` lists alike, and each `directive_id` is handed over once within a process. A push credential request fenced by an attempt is refused locally when more than 40 s have passed since the last `HeartbeatAck`, or since `HelloAccepted` before the first, so a runner that may have lost the lease never asks to push.
 
+The runner's link sends its outbox from the runner store, and implements `PlaneLink`:
+
+- `report` appends an event to the store's link outbox under the next `seq`, and `put_record` stores the record's bytes in the runner's blob store under their sha256 and appends its `RecordPut`; both are written once the call returns, and the plane learns of them only from the outbox.
+- Each accepted stream has a sender of its own, which sends the outbox as stored: each event is the bytes the store keeps with its original `seq`, never encoded again.
+- Heartbeats and every other message go ahead of events: the request stream takes an event batch only when no other message waits, and holds at most one batch, of at most 256 events and 64 KiB, ahead of the wire.
+- The sender keeps at most `max_in_flight_events` events and `max_in_flight_bytes` bytes unacknowledged, a zero meaning 1024 events or 4 MiB; an event bigger than the byte limit goes out alone.
+- An `Ack` acknowledges the store up to its `seq`, and `acked` reads that seq back. A `Resend` sends again from its `seq`, or from just after the acknowledged seq when it asks for less.
+- On accept, the store is acknowledged forward to `HelloAccepted.acked_seq`, and every row from the store's first unacknowledged `seq` is sent again.
+- When `heartbeat` hands directives over, it writes a `DirectiveReceipt` with the disposition `delivered` for each, in order, before it returns them. A `heartbeat` future dropped before it returns gives its directives back to the head of the queue, and they are handed over again with a second receipt. A failed receipt write queues them again for the next heartbeat.
+- Each `directive_id` is handed over once within a process; after a restart, a directive the plane still lists is handed over again with a second `delivered` receipt, which the plane settles idempotently.
+
 During the session:
 
 - The runner refreshes its access token with `Reauthenticate`, and the plane answers `Reauthenticated` with the new `expires_at` (design §9.4).
@@ -212,7 +223,7 @@ Directives (design §7.6):
   - `drain` (`Drain`) makes the runner stop claiming, finish or cancel its attempts by an optional `deadline`, then send `Goodbye` with reason `drained`;
   - `upgrade` (`UpgradeRequired`) says the plane refuses the runner's protocol minor version from now on, with `min_protocol_minor`; the runner drains and stops reconnecting until it is upgraded.
 - The attempt-scoped kinds name the attempt by `attempt_id` and `lease_epoch`.
-- The plane delivers a directive at least once, until the runner's `DirectiveReceipt` event for it arrives; the runner deduplicates by `directive_id`. The receipt's `DirectiveDisposition` says what the runner did with it.
+- The plane delivers a directive at least once, until the runner's `DirectiveReceipt` event for it arrives; the runner deduplicates by `directive_id`. The receipt's `DirectiveDisposition` is `delivered` when the runner's link writes it at hand-over, which says nothing of what the runner did with the directive. A later receipt may say what it did, and the plane settles a second receipt idempotently.
 
 ### The usage poll
 
