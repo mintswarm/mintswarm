@@ -1,12 +1,12 @@
-//! Tests of the probes table: the rows a record leaves, `observed_at` in milliseconds, and the
-//! change flag, which ignores `observed_at`.
+//! Tests of the probes table: the rows a record leaves, `observed_at` in milliseconds, the
+//! change flag, which ignores `observed_at`, and the rows an earlier runner stored.
 
 use std::collections::BTreeMap;
 
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::runner::v1::{ProbeResult, probe_result};
 
-use super::super::{OutboxMode, Store};
+use super::super::{OutboxMode, Store, StoreError};
 use super::{ManualClock, fresh_runner_dir};
 
 /// A result `id` from `source`, observed at `millis`: `version` when given, else `unknown`.
@@ -118,4 +118,122 @@ fn a_changed_value_or_a_dropped_probe_is_a_change() {
         "an added probe"
     );
     assert_eq!(store.probes().unwrap().len(), 2);
+}
+
+/// Inserts the row `id` with the stored `result` text, as an earlier runner left it.
+fn insert(store: &Store, id: &str, result: Option<&str>) {
+    store
+        .conn
+        .execute(
+            "INSERT INTO probes (id, result, source, observed_at) VALUES (?1, ?2, 'builtin', 1000)",
+            rusqlite::params![id, result],
+        )
+        .unwrap();
+}
+
+/// A result `id` from `builtin` at 1000 ms with `result`.
+fn stored(id: &str, result: probe_result::Result) -> ProbeResult {
+    ProbeResult {
+        id: id.to_owned(),
+        source: "builtin".to_owned(),
+        observed_at: Some(Timestamp {
+            seconds: 1,
+            nanos: 0,
+        }),
+        result: Some(result),
+    }
+}
+
+#[test]
+fn rows_stored_by_an_earlier_runner_read_back_and_record_unchanged() {
+    let (_tmp, mut store) = store();
+    let texts = [
+        ("tool.a", r#""unknown""#),
+        ("tool.b", r#"{"known":{}}"#),
+        ("tool.c", r#"{"known":{"version":"2.47.1"}}"#),
+        (
+            "tool.d",
+            r#"{"known":{"version":"2.1.3","facts":{"accounts":2,"credential_mode":"subscription","logged_in":true}}}"#,
+        ),
+    ];
+    for (id, text) in texts {
+        insert(&store, id, Some(text));
+    }
+    let fact = |value| probe_result::Fact { value: Some(value) };
+    let known = |version: Option<&str>, facts| {
+        probe_result::Result::Known(probe_result::Known {
+            version: version.map(str::to_owned),
+            facts,
+        })
+    };
+    let expected = vec![
+        stored(
+            "tool.a",
+            probe_result::Result::Unknown(probe_result::Unknown {}),
+        ),
+        stored("tool.b", known(None, BTreeMap::new())),
+        stored("tool.c", known(Some("2.47.1"), BTreeMap::new())),
+        stored(
+            "tool.d",
+            known(
+                Some("2.1.3"),
+                BTreeMap::from([
+                    (
+                        "accounts".to_owned(),
+                        fact(probe_result::fact::Value::Integer(2)),
+                    ),
+                    (
+                        "credential_mode".to_owned(),
+                        fact(probe_result::fact::Value::Text("subscription".to_owned())),
+                    ),
+                    (
+                        "logged_in".to_owned(),
+                        fact(probe_result::fact::Value::Flag(true)),
+                    ),
+                ]),
+            ),
+        ),
+    ];
+    let read = store.probes().unwrap();
+    assert_eq!(read, expected);
+    assert!(!store.record_probes(&read).unwrap(), "no change");
+    for (id, text) in texts {
+        let written: String = store
+            .conn
+            .query_row("SELECT result FROM probes WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(written, text, "{id}");
+    }
+}
+
+#[test]
+fn a_null_row_reads_as_unknown() {
+    let (_tmp, store) = store();
+    insert(&store, "tool.git", None);
+    assert_eq!(
+        store.probes().unwrap(),
+        [stored(
+            "tool.git",
+            probe_result::Result::Unknown(probe_result::Unknown {})
+        )]
+    );
+}
+
+#[test]
+fn a_row_not_in_the_form_is_a_value_error() {
+    let (_tmp, store) = store();
+    insert(&store, "tool.git", Some(r#"{"known":{"versoin":"1"}}"#));
+    let error = store.probes().expect_err("a misspelt key");
+    assert!(
+        matches!(
+            error,
+            StoreError::Value {
+                column: "probes.result",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
 }
