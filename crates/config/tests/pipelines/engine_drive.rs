@@ -4,7 +4,8 @@
 //! mints `f-N`, `j-N` and `r-N` in order, and applies jobs, edges, deletions, the finished job's
 //! fate, frames, revisions, resources and results. The driver ends the first job that nothing
 //! blocks from a script, by call path and visit, and checks at every step that the step gives
-//! the same result twice and for the state read back from its JSON.
+//! the same result twice and for the state read back from its JSON. A default rewind's job is
+//! ended by its own script, by the call path of the call it undoes and its run, and makes nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,7 +19,7 @@ use mintswarm_domain::engine::{
 use mintswarm_domain::ids::{FrameId, JobId, ResourceId, RunId};
 use mintswarm_domain::pipeline::builtins;
 use mintswarm_domain::pipeline::load::{
-    CallPlace, CompiledProgram, PlacedCall, ProgramFrameKey, Sha256,
+    CallPlace, CompiledProgram, PlaceChain, PlacedCall, ProgramFrameKey, Sha256,
 };
 use mintswarm_domain::pipeline::{CallPath, Name, Outcome, StatusKey};
 use serde_json::json;
@@ -54,6 +55,12 @@ pub(super) struct Script {
     pub(super) statuses: BTreeMap<(CallPath, u32), StatusKey>,
     /// A generator that, when present, ends some visits with a status or an unknown outcome.
     pub(super) chaos: Option<u64>,
+    /// The runs of default rewinds that end with a status instead of `done`, by the call path of
+    /// the call they undo and the run.
+    pub(super) undo_statuses: BTreeMap<(CallPath, u32), StatusKey>,
+    /// The calls each of whose visits that end with an outcome makes one resource of the effect
+    /// named, by call path.
+    pub(super) makes: BTreeMap<CallPath, String>,
 }
 
 impl Script {
@@ -74,6 +81,37 @@ impl Script {
     pub(super) fn status(mut self, path: &str, visit: u32, status: StatusKey) -> Script {
         self.statuses.insert((super::path(path), visit), status);
         self
+    }
+
+    /// Each visit of the call at `path` that ends with an outcome makes a resource of `effect`.
+    pub(super) fn makes(mut self, path: &str, effect: &str) -> Script {
+        self.makes.insert(super::path(path), effect.to_owned());
+        self
+    }
+
+    /// The run `run` of the default rewind of the call at `path` ends with `status`.
+    pub(super) fn undo_status(mut self, path: &str, run: u32, status: StatusKey) -> Script {
+        self.undo_statuses.insert((super::path(path), run), status);
+        self
+    }
+}
+
+/// Whether `place` holds a `rewind` step.
+pub(super) fn in_rewind(place: &CallPlace) -> bool {
+    place
+        .steps
+        .iter()
+        .any(|step| matches!(step.chain, PlaceChain::Rewind { .. }))
+}
+
+/// The run of the last step of `place` when it is a `rewind` step at `index`.
+fn rewind_run(place: &CallPlace, index: usize) -> Option<u32> {
+    match place.steps.last() {
+        Some(step) if step.index == index => match step.chain {
+            PlaceChain::Rewind { run } => Some(run),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -109,6 +147,9 @@ pub(super) struct Drive<'p> {
     pub(super) ends: usize,
     /// Whether to write and read back the state after every step.
     pub(super) read_back: bool,
+    /// Whether [`Drive::run`] goes on ending ready jobs while the run is closing, until a plan
+    /// closes it.
+    pub(super) past_closing: bool,
     minted: usize,
     drafts: BTreeSet<FrameId>,
     chaos: Option<Lcg>,
@@ -194,6 +235,7 @@ impl<'p> Drive<'p> {
             script,
             ends: 0,
             read_back: false,
+            past_closing: false,
             minted: 1,
             drafts: BTreeSet::new(),
             chaos,
@@ -291,7 +333,8 @@ impl<'p> Drive<'p> {
         id
     }
 
-    /// The live call job whose call path is `path`, the newest first.
+    /// The live call job whose call path is `path`, the newest first. A job at a rewind place is
+    /// left out, so a default rewind is never taken for the call it undoes.
     pub(super) fn job_at(&self, path: &str) -> Option<JobId> {
         let path = super::path(path);
         self.state
@@ -304,9 +347,77 @@ impl<'p> Drive<'p> {
                     place,
                     assessment: false,
                     ..
-                } if self.path(frame, place) == path => Some(job.id.clone()),
+                } if !in_rewind(place) && self.path(frame, place) == path => Some(job.id.clone()),
                 _ => None,
             })
+    }
+
+    /// Whether the call at `place` in `frame` is a default rewind's: its last step is a `rewind`
+    /// step at index 0, below a call whose action has no `rewind` chain.
+    pub(super) fn is_default_rewind(&self, frame: &FrameId, place: &CallPlace) -> bool {
+        if rewind_run(place, 0).is_none() {
+            return false;
+        }
+        let holder = CallPlace {
+            steps: place.steps[..place.steps.len() - 1].to_vec(),
+            ..place.clone()
+        };
+        let placed = self.placed(frame, &holder);
+        placed
+            .occurrence
+            .action
+            .as_ref()
+            .is_none_or(|action| action.rewind.0.is_empty())
+    }
+
+    /// The live job of the entry `entry` of the run `run` of the rewind chain that the call at
+    /// `holder` holds, a default rewind's at entry 0 included.
+    pub(super) fn rewind_job(&self, holder: &str, run: u32, entry: usize) -> Option<JobId> {
+        let holder = super::path(holder);
+        self.state.jobs.iter().find_map(|job| match &job.work {
+            LiveWork::Call {
+                frame,
+                place,
+                assessment: false,
+                ..
+            } if rewind_run(place, entry) == Some(run) => {
+                let at = CallPlace {
+                    steps: place.steps[..place.steps.len() - 1].to_vec(),
+                    ..place.clone()
+                };
+                (self.path(frame, &at) == holder).then(|| job.id.clone())
+            }
+            _ => None,
+        })
+    }
+
+    /// The live default rewind job of the resource `resource`, in whatever run.
+    pub(super) fn default_rewind_of(&self, resource: &ResourceId) -> Option<JobId> {
+        let maker = self
+            .state
+            .results
+            .iter()
+            .find(|result| result.made.contains(resource))?;
+        self.state.jobs.iter().find_map(|job| match &job.work {
+            LiveWork::Call { frame, place, .. }
+                if *frame == maker.frame
+                    && rewind_run(place, 0).is_some()
+                    && place.steps[..place.steps.len() - 1] == maker.place.steps[..]
+                    && place.site == maker.place.site
+                    && place.pass == maker.place.pass =>
+            {
+                Some(job.id.clone())
+            }
+            _ => None,
+        })
+    }
+
+    /// The resources the drive's plans retired, in order.
+    pub(super) fn retired(&self) -> Vec<ResourceId> {
+        self.history
+            .iter()
+            .flat_map(|stepped| stepped.plan.retired.iter().cloned())
+            .collect()
     }
 
     /// The first live call job that is unleased, not kept and blocked by no live job.
@@ -413,6 +524,9 @@ impl<'p> Drive<'p> {
             panic!("{job:?} is no call job");
         };
         let bindings = self.bindings.get(job).cloned().unwrap_or_default();
+        if self.is_default_rewind(&frame, &place) {
+            return self.undo_end(job, bindings, &frame, &place);
+        }
         let placed = self.placed(&frame, &place);
         let path = placed.path.clone();
         let builtin = placed.occurrence.action.is_none();
@@ -496,7 +610,7 @@ impl<'p> Drive<'p> {
         let effect = match call.as_str() {
             "open_draft_pr" if builtin && self.drafts.insert(frame.clone()) => Some(call.clone()),
             "assign" if builtin => Some(call.clone()),
-            _ => None,
+            _ => self.script.makes.get(&path).cloned(),
         };
         if let Some(effect) = effect {
             made.push(NewResource {
@@ -517,10 +631,40 @@ impl<'p> Drive<'p> {
         }
     }
 
-    /// Ends ready jobs until the run ends, waits or `limit` job ends are reached.
+    /// The end of the default rewind job `job` at `place` in `frame`: the script's status for its
+    /// run, else the chaos status or an undeclared outcome, else `done`. It produces nothing, makes
+    /// no resource, raises no escalation and counts no visit of the call it undoes.
+    fn undo_end(
+        &mut self,
+        job: &JobId,
+        bindings: Bound,
+        frame: &FrameId,
+        place: &CallPlace,
+    ) -> JobEnd {
+        let run = rewind_run(place, 0).unwrap();
+        let path = self.path(frame, place);
+        let chaos = self.chaos.as_mut().map(|lcg| lcg.next(24));
+        let status = self.script.undo_statuses.get(&(path, run)).copied();
+        let result = match (status, chaos) {
+            (Some(status), _) => JobResult::Status(status),
+            (None, Some(0)) => JobResult::Status(StatusKey::Failed),
+            (None, Some(1)) => JobResult::Status(StatusKey::CannotProceed),
+            (None, Some(2)) => outcome_only(UNKNOWN),
+            _ => outcome_only("done"),
+        };
+        JobEnd {
+            job: job.clone(),
+            bindings,
+            result,
+        }
+    }
+
+    /// Ends ready jobs until the run ends, waits or `limit` job ends are reached. Without
+    /// `past_closing` the run ends when it is closing; with it, only once a plan has closed it.
     pub(super) fn run(&mut self, limit: usize) -> Halt {
         loop {
-            if self.state.closing.is_some() || self.closed.is_some() {
+            let closing = self.state.closing.is_some() && !self.past_closing;
+            if closing || self.closed.is_some() {
                 return Halt::Ended;
             }
             if self.ends >= limit {
@@ -558,12 +702,16 @@ impl<'p> Drive<'p> {
                 assessment: false,
                 ..
             } = &live.work
+                && !in_rewind(place)
                 && self.path(frame, place) == path
             {
                 return job;
             }
             self.end(&job);
-            assert!(self.state.closing.is_none(), "the run ended before {path}");
+            assert!(
+                self.past_closing || self.state.closing.is_none(),
+                "the run ended before {path}"
+            );
         }
         panic!("the drive reached its bound before {path}");
     }
@@ -794,6 +942,16 @@ impl<'p> Drive<'p> {
     /// The state of `frame`.
     pub(super) fn frame(&self, frame: &FrameId) -> &Frame {
         self.state.frames.iter().find(|f| f.id == *frame).unwrap()
+    }
+}
+
+/// An outcome with no output, fact or resource.
+fn outcome_only(outcome: &str) -> JobResult {
+    JobResult::Outcome {
+        outcome: super::outcome(outcome),
+        outputs: Vec::new(),
+        facts: Vec::new(),
+        made: Vec::new(),
     }
 }
 

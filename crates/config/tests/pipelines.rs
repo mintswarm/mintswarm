@@ -4801,5 +4801,7 @@ pipelines:
 
 #[path = "pipelines/engine_drive.rs"]
 mod engine_drive;
+#[path = "pipelines/engine_rewinds.rs"]
+mod engine_rewinds;
 #[path = "pipelines/engine_step.rs"]
 mod engine_step;
