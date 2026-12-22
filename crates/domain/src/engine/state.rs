@@ -400,6 +400,12 @@ pub enum Cause {
         /// The `restart` target.
         restart: Name,
     },
+    /// A `check_verdict` call whose assessment the loader does not expand yet: a sequence, an
+    /// action with hooks or load-time parameters, or one the program does not define.
+    UnexpandedAssessment {
+        /// The assessment action.
+        action: Name,
+    },
 }
 
 /// A fact a built-in reported with its result.
@@ -441,6 +447,9 @@ pub enum LiveWork {
         place: CallPlace,
         /// Whether it is late.
         late: bool,
+        /// Whether it is the assessment of a `check_verdict` call, which stands at the call's
+        /// place and blocks the call's own job.
+        assessment: bool,
     },
     /// An open interaction, with its kind where the engine knows one, whoever opened it.
     Interaction(Option<InteractionKind>),

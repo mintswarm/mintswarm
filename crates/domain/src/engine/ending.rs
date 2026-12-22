@@ -149,10 +149,10 @@ impl From<GuardError> for EndingError {
 }
 
 /// Runs `rule` on a copy of `plan`, which replaces the plan only when the rule succeeds.
-fn atomically<T>(
+pub(super) fn atomically<T, E>(
     plan: &mut Plan,
-    rule: impl FnOnce(&mut Plan) -> Result<T, EndingError>,
-) -> Result<T, EndingError> {
+    rule: impl FnOnce(&mut Plan) -> Result<T, E>,
+) -> Result<T, E> {
     let mut draft = plan.clone();
     let done = rule(&mut draft)?;
     *plan = draft;

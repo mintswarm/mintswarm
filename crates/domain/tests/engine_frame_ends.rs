@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::engine::{
-    Closing, CounterKey, DeletionReason, EndingError, Endings, EnteredBy, ExceededEnd, Frame,
+    Bound, Closing, CounterKey, DeletionReason, EndingError, Endings, EnteredBy, ExceededEnd, Frame,
     FrameRef, FrameState, FrameStatus, GuardError, Hold, InteractionKind, JobRef, LiveJob,
     LiveWork, NewFrame, NewJob, NewResource, Owner, PayloadChange, Plan, PlannedResult,
     PlannedRevision, PlannedWork, RecordedResult, RefusedTo, ReportedFact, Resource, Restarted,
@@ -18,6 +18,7 @@ use mintswarm_domain::engine::{
     Validity,
 };
 use mintswarm_domain::ids::{FrameId, JobId, ResourceId, RunId};
+use mintswarm_domain::pipeline::builtins::Executor;
 use mintswarm_domain::pipeline::load::{
     CallPlace, CompiledProgram, DocumentSet, LoadContext, LoadInput, PlaceChain, PlaceStep,
     ProgramFrameKey, Sha256, compile,
@@ -318,6 +319,7 @@ impl<'p> Run<'p> {
             frame: frame(of),
             place: place.clone(),
             late: false,
+            assessment: false,
         };
         self.live(id, false, work, blocks)
     }
@@ -784,6 +786,7 @@ fn run_of_jobs(program: &CompiledProgram) -> Run<'_> {
         frame: frame("f"),
         place: at("l"),
         late: false,
+        assessment: false,
     };
     run.enter("f", "root", &at("body"))
         .call("agent", "f", &at("a"), &[])
@@ -868,6 +871,7 @@ fn a_late_job_that_suspends_withdraws_what_blocks_it() {
         frame: frame("f"),
         place: at("l"),
         late: true,
+        assessment: false,
     };
     run.enter("f", "root", &at("body"))
         .live("late", true, leased, &[])
@@ -1616,6 +1620,10 @@ fn a_refusing_rule_changes_nothing() {
         work: PlannedWork::Call {
             frame: stored("f"),
             place: CallPlace { pass: 2, ..at("a") },
+            bindings: Bound::default(),
+            executor: Executor::Runner,
+            worktree: true,
+            assessment: false,
         },
         attempts: 0,
     });
