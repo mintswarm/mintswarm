@@ -32,7 +32,7 @@ What a text or a remark may not hold is what `msw-plan-package` lists for its re
 
 **Run it for a decomposition** only after `msw-judged-decomposition`: that skill saves the assessment, runs the floor and binds both to the laid-out decomposition. The package shows that assessment's confidence and doubts, and the floor's result from `outputs/floor.json`, or says that the floor gave none.
 
-**Wording:** the packages' text and order are the templates `design.md` and `decomposition.md` under `.mintswarm/pipelines/templates/packages/` of this checkout, with the shared blocks in `parts.md`; edit them to change the next package. The script writes the lines the plane reads: those down to the end of the binding list, and the Commands section `mintswarm-server approvals commands` prints.
+**Wording:** the packages' text and order are the templates `design.md` and `decomposition.md` under `.mintswarm/pipelines/templates/packages/` of this checkout, with the shared blocks in `parts.md`; edit them to change the next package. The script writes the lines the plane reads: those down to the end of the binding list, and the Commands section `mintswarm-server approvals commands` prints, whose wording is the template `commands.md` under `.mintswarm/pipelines/templates/messages/` of this checkout, or the default built into the binary without one.
 
 **When no package is posted:** a missing file fails before anything is published. A refused text, a template that does not render and a package the plane could not read exit 2, naming the file or the template. Fix it and run the skill again.
 
