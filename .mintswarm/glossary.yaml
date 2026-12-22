@@ -3285,3 +3285,33 @@ terms:
     not: ["step kind"]
     refs: ["docs/architecture/pipeline-engine.md"]
     symbols: ["engine::step"]
+
+  - term: "App role"
+    definition: >-
+      The part one of an installation's GitHub Apps plays, bee, keeper or sign-in (the envoy),
+      by which settings name the App instead of by its slug; the App's name is a base name
+      followed by the role's suffix.
+    kind: "project"
+    see: ["bee", "keeper", "envoy"]
+    refs: ["crates/domain/src/project.rs"]
+    symbols: ["AppRole"]
+
+  - term: "SecretStore"
+    aliases: ["secret store"]
+    definition: >-
+      The control plane's transactional store of secret entries in Postgres, encrypted under a
+      key from its key source; settings and records point at an entry by a SecretStore
+      reference.
+    kind: "project"
+    see: ["control plane", "key store"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "key store"
+    definition: >-
+      The backend that holds a key outside any repository (macOS Keychain, Secret Service, pass,
+      systemd-creds or a plain file), named with a service and an account by a role config or by
+      the plane's secret_store settings.
+    kind: "project"
+    see: ["SecretStore", "role config"]
+    refs: [".mintswarm/dogfood/github/README.md#key-store"]
+    symbols: ["KeyStore"]
