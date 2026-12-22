@@ -1,7 +1,12 @@
 //! [`Ingest`], which brings one verified GitHub delivery into the watch log: it normalises the
 //! delivery, resolves its repository to the project that names it, appends it in one store call,
-//! retrying a [`StoreFailure::Retry`] error for a bounded time, and moves the head watch forward
-//! (design 6.2, 6.3).
+//! retrying a [`StoreFailure::Retry`] or [`StoreFailure::Unanswered`] error for a bounded time,
+//! and moves the head watch forward (design 6.2, 6.3).
+//!
+//! An append that got no answer, [`StoreFailure::Unanswered`], may or may not have happened, and
+//! one try of it can outlast the whole retry window: a pool wait and the store's answer limit for
+//! each of its statements. So it gets one further try even once the window has passed, unless a
+//! stop's deadline passes first. A repeated append of a delivery that was stored is a duplicate.
 //!
 //! A delivery whose repository no project names is dropped, never stored, and returned as
 //! [`IngestError::Unrouted`] for its caller to log; one that names no repository, such as a
@@ -26,11 +31,54 @@ use super::{Cursor, Normalised, ProjectSenders, WatchError, normalise};
 use crate::projects::Route;
 
 /// How long [`Ingest::ingest`] waits between two tries of an append that failed with a
-/// [`StoreFailure::Retry`] error.
+/// [`StoreFailure::Retry`] or a [`StoreFailure::Unanswered`] error.
 pub const APPEND_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long [`Ingest::ingest`] keeps retrying an append, from its first try.
+/// How long [`Ingest::ingest`] keeps retrying an append, from its first try: the window for
+/// every try except the one further try after an unanswered append.
 pub const APPEND_RETRY_FOR: Duration = Duration::from_secs(30);
+
+/// When an append that failed is tried again: within the retry window, and once past it after
+/// an unanswered append.
+#[derive(Debug)]
+pub(super) struct Retries {
+    /// The end of the retry window.
+    give_up: Instant,
+    /// Whether the one further try past the window has been taken.
+    further_used: bool,
+}
+
+impl Retries {
+    /// The retries of an append whose first try begins now.
+    pub(super) fn new() -> Self {
+        Self {
+            give_up: Instant::now() + APPEND_RETRY_FOR,
+            further_used: false,
+        }
+    }
+
+    /// Whether an append that failed as `failure` is tried again after
+    /// [`APPEND_RETRY_INTERVAL`]: a [`StoreFailure::Retry`] or [`StoreFailure::Unanswered`]
+    /// failure while that try begins within the window, and an unanswered one once past it, if
+    /// the further try is still unused, which this marks used. Nothing else is tried again.
+    pub(super) fn again(&mut self, failure: StoreFailure) -> bool {
+        match failure {
+            StoreFailure::Retry | StoreFailure::Unanswered
+                if Instant::now() + APPEND_RETRY_INTERVAL <= self.give_up =>
+            {
+                true
+            }
+            StoreFailure::Unanswered if !self.further_used => {
+                self.further_used = true;
+                true
+            }
+            StoreFailure::Retry
+            | StoreFailure::Unanswered
+            | StoreFailure::Recreated
+            | StoreFailure::Permanent => false,
+        }
+    }
+}
 
 /// Why a delivery was not stored.
 #[derive(Debug, thiserror::Error)]
@@ -109,8 +157,9 @@ impl<S: WatchLog> Ingest<S> {
     ///
     /// It normalises once, then resolves the event's repository through the senders' routes: an
     /// unknown one gives [`IngestError::Unrouted`] and stores nothing, and an empty or resolved
-    /// one goes on to the append. It appends, retrying a [`StoreFailure::Retry`] error every
-    /// [`APPEND_RETRY_INTERVAL`] for up to [`APPEND_RETRY_FOR`]. `deadline` is the drain
+    /// one goes on to the append. It appends, retrying a [`StoreFailure::Retry`] or
+    /// [`StoreFailure::Unanswered`] error every [`APPEND_RETRY_INTERVAL`] for up to
+    /// [`APPEND_RETRY_FOR`], and an unanswered append once more past that. `deadline` is the drain
     /// deadline of a stop, `None` before it: each try and each wait races it, and when it wins
     /// the result is [`IngestError::Undrained`]. A dropped append either never committed, and
     /// its connection is closed, or committed, and a redelivery is then a duplicate. On
@@ -140,7 +189,7 @@ impl<S: WatchLog> Ingest<S> {
             Route::NoRepository => None,
             Route::Project(project) => Some(project.clone()),
         };
-        let give_up = Instant::now() + APPEND_RETRY_FOR;
+        let mut retries = Retries::new();
         loop {
             let attempt = self.store.append(
                 normalised.event.clone(),
@@ -165,10 +214,8 @@ impl<S: WatchLog> Ingest<S> {
             };
             match S::failure(&error) {
                 StoreFailure::Recreated => return Err(IngestError::Recreated(error)),
-                StoreFailure::Retry if Instant::now() + APPEND_RETRY_INTERVAL <= give_up => {}
-                StoreFailure::Retry | StoreFailure::Permanent => {
-                    return Err(IngestError::Store(error));
-                }
+                failure if retries.again(failure) => {}
+                _ => return Err(IngestError::Store(error)),
             }
             if until(deadline, tokio::time::sleep(APPEND_RETRY_INTERVAL))
                 .await

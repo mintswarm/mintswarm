@@ -1,5 +1,5 @@
-//! The [`LimitedClient`] on its own: a call dropped while it waits closes the connection, for a
-//! limited and an unlimited client alike, a client dropped at rest returns it to the pool, and a
+//! The [`LimitedClient`] on its own: a call dropped while it waits closes the connection, a
+//! client dropped at rest returns it to the pool, and a
 //! write sent through [`LimitedClient::autocommit`] that gets no answer may have happened.
 
 use std::time::Duration;
@@ -27,36 +27,22 @@ async fn migrated() -> TestDatabase {
 
 #[tokio::test]
 async fn a_call_dropped_while_it_waits_closes_the_connection() {
-    for limited in [true, false] {
-        let server = silent_server(GREETING).await;
-        let pool = pool(server.config());
-        bounded(async {
-            let object = pool.get().await.expect("the server accepts connections");
-            let client = if limited {
-                LimitedClient::new(object, AnswerLimit::new(Duration::from_secs(30)))
-            } else {
-                LimitedClient::unlimited(object)
-            };
-            let dropped =
-                tokio::time::timeout(Duration::from_millis(200), client.query("SELECT 1", &[]))
-                    .await;
-            assert!(
-                dropped.is_err(),
-                "limited {limited}: the server never answers"
-            );
-            assert_eq!(
-                pool.status().size,
-                1,
-                "limited {limited}: the client holds it"
-            );
-            drop(client);
-            assert_eq!(pool.status().size, 0, "limited {limited}");
-            let heard = server.heard().await;
-            assert_eq!(heard.closed, 1, "limited {limited}: {heard:?}");
-            let _again = pool.get().await.expect("the pool opens another connection");
-        })
-        .await;
-    }
+    let server = silent_server(GREETING).await;
+    let pool = pool(server.config());
+    bounded(async {
+        let object = pool.get().await.expect("the server accepts connections");
+        let client = LimitedClient::new(object, AnswerLimit::new(Duration::from_secs(30)));
+        let dropped =
+            tokio::time::timeout(Duration::from_millis(200), client.query("SELECT 1", &[])).await;
+        assert!(dropped.is_err(), "the server never answers");
+        assert_eq!(pool.status().size, 1, "the client holds it");
+        drop(client);
+        assert_eq!(pool.status().size, 0);
+        let heard = server.heard().await;
+        assert_eq!(heard.closed, 1, "{heard:?}");
+        let _again = pool.get().await.expect("the pool opens another connection");
+    })
+    .await;
 }
 
 #[tokio::test]

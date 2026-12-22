@@ -21,17 +21,24 @@
 //!   still a valid prefix. The rows up to the cut are deleted in chunks, each one short locked
 //!   transaction that also raises `pruned_through`, so a large prune never holds the lock long.
 //!   A prune is not atomic: on an error, the chunks already committed stay removed.
+//! - **Answer limit:** every call waits for each answer of the database no longer than its lock
+//!   wait and [`ANSWER_MARGIN`](crate::queue::ANSWER_MARGIN), 30 s at the defaults, whatever the
+//!   server does: the epoch read of [`PgWatchLog::new`], every statement of its transactions, the
+//!   prune's included, their commits, and the single reads behind `head` and `oldest`. A missing
+//!   answer is [`PgWatchLogError::Unanswered`], and the connection is closed. A commit that got
+//!   no answer may have happened ([`PgWatchLogError::may_have_committed`]).
 //!
 //! A transaction owns its pooled connection and sends `BEGIN`, `COMMIT` and `ROLLBACK`
 //! itself. An error that leaves the session healthy rolls back and returns the connection to the
-//! pool; a transport error, a failed `ROLLBACK` or a future dropped while the transaction is
-//! open takes the connection out of the pool and closes it, so the server rolls back and
-//! releases the lock.
+//! pool; a transport error, a missing answer, a failed `ROLLBACK` or a future dropped while the
+//! transaction is open takes the connection out of the pool and closes it, so the server rolls
+//! back and releases the lock.
 //!
 //! [`WatchLog::failure`] classes a lock wait that ran out, a pool wait that timed out, a lost
 //! connection and the SQLSTATEs of class `08`, `57P01`, `57P02`, `57P03`, `53300`, `40001` and
-//! `40P01` as [`StoreFailure::Retry`], a changed epoch as [`StoreFailure::Recreated`], and
-//! anything else as [`StoreFailure::Permanent`].
+//! `40P01` as [`StoreFailure::Retry`], a missing answer, to a statement or to a commit, as
+//! [`StoreFailure::Unanswered`], a changed epoch as [`StoreFailure::Recreated`], and anything
+//! else as [`StoreFailure::Permanent`].
 //!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
 
@@ -50,7 +57,8 @@ use uuid::Uuid;
 
 use super::store::{AppendOutcome, Gap, Page, Pruned, StoreFailure, WatchLog};
 use super::{Cursor, Filter, Retention, WatchError, next_id};
-use crate::queue::{LimitedClient, StatementError, Unanswered};
+use crate::limited::{AnswerLimit, sql};
+use crate::queue::{LimitedClient, LockBounds, StatementError, Unanswered};
 
 /// The transaction-level advisory lock appends and prune chunks take: `b"mswmwatc"`, distinct
 /// from the migration and leader locks.
@@ -145,7 +153,8 @@ pub enum PgWatchLogError {
     /// The lock wait ran out (SQLSTATE `55P03`); the call can be retried.
     #[error("the watch log's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
-    /// The database did not answer in time an append in a transaction that has an answer limit.
+    /// The database did not answer a statement or a commit within the answer limit, and the
+    /// connection is closed. An unanswered commit may have happened.
     #[error(transparent)]
     Unanswered(Unanswered),
     /// The stored epoch is not the one read at construction: the store was recreated under a
@@ -163,6 +172,12 @@ impl PgWatchLogError {
     /// Whether the call may succeed when retried as it is: true for [`Self::Lock`] only.
     pub fn is_retryable(&self) -> bool {
         matches!(self, Self::Lock(_))
+    }
+
+    /// Whether what the call sent may have been committed all the same: true for a commit that
+    /// got no answer.
+    pub fn may_have_committed(&self) -> bool {
+        matches!(self, Self::Unanswered(missing) if missing.may_have_committed())
     }
 
     /// Whether the session is still healthy after this error, so a `ROLLBACK` can return the
@@ -247,13 +262,6 @@ pub(super) fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, P
     row.try_get(index).map_err(pg)
 }
 
-/// `duration` in whole milliseconds, rounded up, at least 1 (Postgres reads 0 as no limit) and
-/// at most `i32::MAX`, the settings' range.
-fn millis(duration: Duration) -> i32 {
-    let ms = duration.as_nanos().div_ceil(1_000_000);
-    i32::try_from(ms).unwrap_or(i32::MAX).max(1)
-}
-
 /// A [`WatchLog`] in Postgres, taking a connection from its pool for each call. Any number of
 /// instances can share one store: appends and prune chunks are serialised by
 /// [`WATCH_LOG_LOCK_KEY`] in the database.
@@ -261,8 +269,7 @@ fn millis(duration: Duration) -> i32 {
 pub struct PgWatchLog {
     pub(super) pool: Pool,
     epoch: Uuid,
-    lock_wait_ms: i32,
-    idle_ms: i32,
+    bounds: LockBounds,
     prune_chunk: u32,
 }
 
@@ -271,8 +278,7 @@ impl std::fmt::Debug for PgWatchLog {
         f.debug_struct("PgWatchLog")
             .field("pool", &self.pool.status())
             .field("epoch", &self.epoch)
-            .field("lock_wait_ms", &self.lock_wait_ms)
-            .field("idle_ms", &self.idle_ms)
+            .field("bounds", &self.bounds)
             .field("prune_chunk", &self.prune_chunk)
             .finish()
     }
@@ -280,31 +286,53 @@ impl std::fmt::Debug for PgWatchLog {
 
 impl PgWatchLog {
     /// A store on `pool`, whose database holds the watch log tables, with the default lock
-    /// timeouts and prune chunk. Reads the store epoch once.
+    /// timeouts and prune chunk. Reads the store epoch once, waiting for its answer no longer
+    /// than the answer limit of [`LOCK_WAIT_DEFAULT`].
     pub async fn new(pool: Pool) -> Result<Self, PgWatchLogError> {
+        Self::open(pool, Self::default_bounds()).await
+    }
+
+    /// The watch log's own lock wait and idle limit, with the answer limit that follows.
+    pub(crate) fn default_bounds() -> LockBounds {
+        LockBounds::new(LOCK_WAIT_DEFAULT, LOCK_IDLE_DEFAULT)
+    }
+
+    /// A store on `pool` under `bounds`, with the default prune chunk. Reads the store epoch
+    /// once, under the statement limit of `bounds`.
+    pub(crate) async fn open(pool: Pool, bounds: LockBounds) -> Result<Self, PgWatchLogError> {
         let epoch = {
             let object = pool.get().await.map_err(PgWatchLogError::Pool)?;
-            let row = object.query_one(EPOCH_SQL, &[]).await.map_err(pg)?;
+            let client = LimitedClient::new(object, bounds.statement_limit());
+            let statement = client.prepare_cached(EPOCH_SQL).await.map_err(pg)?;
+            let row = client.query_one(&statement, &[]).await.map_err(pg)?;
             get(&row, 0)?
         };
-        Ok(Self {
+        Ok(Self::at_epoch(pool, epoch, bounds))
+    }
+
+    /// A store on `pool` with the epoch `epoch`, under `bounds`, without reading the database.
+    fn at_epoch(pool: Pool, epoch: Uuid, bounds: LockBounds) -> Self {
+        Self {
             pool,
             epoch,
-            lock_wait_ms: millis(LOCK_WAIT_DEFAULT),
-            idle_ms: millis(LOCK_IDLE_DEFAULT),
+            bounds,
             prune_chunk: PRUNE_CHUNK_DEFAULT,
-        })
+        }
     }
 
     /// The store with a lock wait of `lock_wait` and an idle limit of `idle`, each rounded up to
-    /// whole milliseconds, at least 1 and at most `i32::MAX`.
+    /// whole milliseconds, at least 1 and at most `i32::MAX`, and the answer limit that follows.
     #[must_use]
     pub fn with_lock_timeouts(self, lock_wait: Duration, idle: Duration) -> Self {
         Self {
-            lock_wait_ms: millis(lock_wait),
-            idle_ms: millis(idle),
+            bounds: self.bounds.with_limits(lock_wait, idle),
             ..self
         }
+    }
+
+    /// The limit each call waits for one answer.
+    pub(super) fn limit(&self) -> AnswerLimit {
+        self.bounds.statement_limit()
     }
 
     /// The store with prune chunks of at most `rows` rows, at least 1.
@@ -320,7 +348,8 @@ impl PgWatchLog {
         format!(
             "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = {}; \
              SET LOCAL idle_in_transaction_session_timeout = {}",
-            self.lock_wait_ms, self.idle_ms
+            self.bounds.lock_wait(),
+            self.bounds.idle()
         )
     }
 
@@ -328,7 +357,7 @@ impl PgWatchLog {
         format!(
             "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
              SET LOCAL idle_in_transaction_session_timeout = {}",
-            self.idle_ms
+            self.bounds.idle()
         )
     }
 
@@ -434,8 +463,9 @@ impl PgWatchLog {
     /// The cursor of the newest or oldest stored event.
     async fn end_cursor(&self, sql: &str) -> Result<Option<Cursor>, PgWatchLogError> {
         let object = self.pool.get().await.map_err(PgWatchLogError::Pool)?;
-        let statement = object.prepare_cached(sql).await.map_err(pg)?;
-        let row = object.query_one(&statement, &[]).await.map_err(pg)?;
+        let client = LimitedClient::new(object, self.limit());
+        let statement = client.prepare_cached(sql).await.map_err(pg)?;
+        let row = client.query_one(&statement, &[]).await.map_err(pg)?;
         self.check_epoch(get(&row, 0)?)?;
         let id: Option<Uuid> = get(&row, 1)?;
         Ok(id.map(|id| Cursor::new(self.epoch, id)).transpose()?)
@@ -582,7 +612,7 @@ impl WatchLog for PgWatchLog {
     fn failure(error: &PgWatchLogError) -> StoreFailure {
         match error {
             error if error.is_retryable() => StoreFailure::Retry,
-            PgWatchLogError::Unanswered(_) => StoreFailure::Retry,
+            PgWatchLogError::Unanswered(_) => StoreFailure::Unanswered,
             PgWatchLogError::StoreRecreated { .. } => StoreFailure::Recreated,
             PgWatchLogError::Postgres(error) | PgWatchLogError::Pool(PoolError::Backend(error)) => {
                 class(&reading(error))
@@ -600,7 +630,7 @@ impl WatchLog for PgWatchLog {
         delivery: Option<String>,
         at: SystemTime,
     ) -> Result<AppendOutcome, PgWatchLogError> {
-        let tx = Tx::new(&self.pool).await?;
+        let tx = Tx::new(&self.pool, self.limit()).await?;
         let result = self.append_in(&tx, event, payload, delivery, at).await;
         tx.finish(result).await
     }
@@ -616,7 +646,7 @@ impl WatchLog for PgWatchLog {
         limit: usize,
         include_payload: bool,
     ) -> Result<Page, PgWatchLogError> {
-        let tx = Tx::new(&self.pool).await?;
+        let tx = Tx::new(&self.pool, self.limit()).await?;
         let result = self
             .read_in(&tx, after, filter, limit, include_payload)
             .await;
@@ -636,7 +666,7 @@ impl WatchLog for PgWatchLog {
         retention: &Retention,
         now: SystemTime,
     ) -> Result<Pruned, PgWatchLogError> {
-        let tx = Tx::new(&self.pool).await?;
+        let tx = Tx::new(&self.pool, self.limit()).await?;
         let result = self.cut_in(&tx, retention, now).await;
         let (mut pruned_through, cut) = tx.finish(result).await?;
         let mut removed = 0;
@@ -650,7 +680,7 @@ impl WatchLog for PgWatchLog {
         // index entries earlier chunks and prunes left.
         let mut lower = pruned_through.unwrap_or_else(Uuid::nil);
         loop {
-            let tx = Tx::new(&self.pool).await?;
+            let tx = Tx::new(&self.pool, self.limit()).await?;
             let result = self.chunk_in(&tx, lower, cut).await;
             let (through, count, top) = tx.finish(result).await?;
             removed += count;
@@ -668,7 +698,8 @@ impl WatchLog for PgWatchLog {
     }
 }
 
-/// A transaction of a [`PgWatchLog`], owning its pooled connection, which has no answer limit.
+/// A transaction of a [`PgWatchLog`], owning its pooled connection, which waits for each answer
+/// no longer than its answer limit.
 pub(super) struct Tx {
     client: LimitedClient,
     /// Set from before `BEGIN` is sent until `COMMIT` or `ROLLBACK` succeeds.
@@ -684,11 +715,12 @@ impl Drop for Tx {
 }
 
 impl Tx {
-    /// A connection from `pool`, counted as open before anything is sent on it.
-    pub(super) async fn new(pool: &Pool) -> Result<Self, PgWatchLogError> {
+    /// A connection from `pool`, waiting at most `limit` for each answer, counted as open before
+    /// anything is sent on it.
+    pub(super) async fn new(pool: &Pool, limit: AnswerLimit) -> Result<Self, PgWatchLogError> {
         let object = pool.get().await.map_err(PgWatchLogError::Pool)?;
         Ok(Self {
-            client: LimitedClient::unlimited(object),
+            client: LimitedClient::new(object, limit),
             open: true,
         })
     }
@@ -740,19 +772,20 @@ impl Tx {
 
     /// Ends the transaction after `result`: `COMMIT` on success, `ROLLBACK` on an error that
     /// leaves the session healthy. Any other error, or a failed `COMMIT` or `ROLLBACK`, leaves
-    /// it open, so the drop takes the connection out of the pool.
+    /// it open, so the drop takes the connection out of the pool. A `COMMIT` that got no answer
+    /// is [`Unanswered::Commit`], since it may have happened.
     pub(super) async fn finish<T>(
         mut self,
         result: Result<T, PgWatchLogError>,
     ) -> Result<T, PgWatchLogError> {
         match result {
             Ok(value) => {
-                self.batch("COMMIT").await?;
+                self.client.commit().await.map_err(pg)?;
                 self.open = false;
                 Ok(value)
             }
             Err(error) => {
-                if error.keeps_session() && self.batch("ROLLBACK").await.is_ok() {
+                if error.keeps_session() && self.batch(sql::ROLLBACK).await.is_ok() {
                     self.open = false;
                 }
                 Err(error)
@@ -761,21 +794,26 @@ impl Tx {
     }
 }
 
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use tokio_postgres::error::SqlState;
 
-    use super::{
-        PgWatchLog, PgWatchLogError, Reading, StoreFailure, Unanswered, WatchLog, class, millis,
-    };
+    use super::{PgWatchLog, PgWatchLogError, Reading, StoreFailure, Unanswered, WatchLog, class};
 
     #[test]
-    fn a_missing_answer_loses_the_session_and_is_retried() {
-        let error = PgWatchLogError::Unanswered(Unanswered::Statement(Duration::from_secs(30)));
-        assert!(!error.keeps_session());
-        assert_eq!(PgWatchLog::failure(&error), StoreFailure::Retry);
+    fn a_missing_answer_loses_the_session_and_is_unanswered() {
+        let statement = PgWatchLogError::Unanswered(Unanswered::Statement(Duration::from_secs(30)));
+        let commit = PgWatchLogError::Unanswered(Unanswered::Commit(None));
+        for (error, may_have_committed) in [(statement, false), (commit, true)] {
+            assert!(!error.keeps_session(), "{error:?}");
+            assert_eq!(PgWatchLog::failure(&error), StoreFailure::Unanswered);
+            assert_eq!(error.may_have_committed(), may_have_committed, "{error:?}");
+        }
     }
 
     #[test]
@@ -809,13 +847,5 @@ mod tests {
         ] {
             assert_eq!(class(&reading), StoreFailure::Permanent, "{reading:?}");
         }
-    }
-
-    #[test]
-    fn timeouts_round_up_and_clamp() {
-        assert_eq!(millis(Duration::from_nanos(1)), 1);
-        assert_eq!(millis(Duration::from_micros(1500)), 2);
-        assert_eq!(millis(Duration::MAX), i32::MAX);
-        assert_eq!(millis(Duration::ZERO), 1);
     }
 }

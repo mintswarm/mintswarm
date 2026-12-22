@@ -134,7 +134,7 @@ impl PgWatchLog {
         git: &GitHost,
         limit: u32,
     ) -> Result<usize, PgWatchLogError> {
-        let tx = Tx::new(&self.pool).await?;
+        let tx = Tx::new(&self.pool, self.limit()).await?;
         let result = self.follow_in(&tx, git, limit).await;
         tx.finish(result).await
     }

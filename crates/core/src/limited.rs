@@ -161,10 +161,9 @@ impl AnswerLimit {
 pub(crate) struct LimitedClient {
     /// Always `Some` until [`LimitedClient::close`].
     object: Option<Object>,
-    /// `None` for no limit.
-    limit: Option<AnswerLimit>,
+    limit: AnswerLimit,
     /// Set once a request is in flight with no answer: its answer was overdue, or its call was
-    /// dropped while it waited. A limited client sends nothing from then on.
+    /// dropped while it waited. The client sends nothing from then on.
     lost: AtomicBool,
 }
 
@@ -196,17 +195,7 @@ impl LimitedClient {
     pub(crate) fn new(object: Object, limit: AnswerLimit) -> Self {
         Self {
             object: Some(object),
-            limit: Some(limit),
-            lost: AtomicBool::new(false),
-        }
-    }
-
-    /// `object` with no limit, for the watch log's own transactions until #2203 limits them. It
-    /// still closes its connection when a call is dropped while it waits.
-    pub(crate) fn unlimited(object: Object) -> Self {
-        Self {
-            object: Some(object),
-            limit: None,
+            limit,
             lost: AtomicBool::new(false),
         }
     }
@@ -223,34 +212,29 @@ impl LimitedClient {
         self.object()
     }
 
-    /// The answer of `call`, or [`Unanswered::Statement`] once it is overdue. A lost limited
-    /// client never polls `call`, so it sends nothing. A call dropped before its answer leaves the
+    /// The answer of `call`, or [`Unanswered::Statement`] once it is overdue. A lost client
+    /// never polls `call`, so it sends nothing. A call dropped before its answer leaves the
     /// client lost.
     async fn answer<T>(
         &self,
         call: impl Future<Output = Result<T, tokio_postgres::Error>>,
     ) -> Result<T, StatementError> {
-        if let Some(limit) = &self.limit
-            && self.lost.load(Ordering::Relaxed)
-        {
-            return Err(Unanswered::Statement(limit.duration()).into());
+        if self.lost.load(Ordering::Relaxed) {
+            return Err(Unanswered::Statement(self.limit.duration()).into());
         }
         // Made before `call` sends anything.
-        let overdue = self.limit.as_ref().map(AnswerLimit::overdue);
+        let overdue = self.limit.overdue();
         let mut in_flight = InFlight {
             lost: &self.lost,
             armed: true,
         };
-        let answered = match (overdue, &self.limit) {
-            (Some(overdue), Some(limit)) => tokio::select! {
-                biased;
-                answer = call => answer.map_err(StatementError::from),
-                () = overdue => {
-                    self.lost.store(true, Ordering::Relaxed);
-                    Err(Unanswered::Statement(limit.duration()).into())
-                }
-            },
-            _ => call.await.map_err(StatementError::from),
+        let answered = tokio::select! {
+            biased;
+            answer = call => answer.map_err(StatementError::from),
+            () = overdue => {
+                self.lost.store(true, Ordering::Relaxed);
+                Err(Unanswered::Statement(self.limit.duration()).into())
+            }
         };
         in_flight.armed = false;
         answered

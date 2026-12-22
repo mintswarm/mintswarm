@@ -17,8 +17,8 @@
 //!   answer is [`PgJobQueueError::Unanswered`], and the connection is closed, as it is when a
 //!   call is dropped while it waits. A commit with no answer, or a single write with none, may
 //!   have happened ([`Unanswered::may_have_committed`]): the caller neither takes it for rolled
-//!   back nor for done. The plane's other stores, the watch log's own transactions and the
-//!   plane's start and dedicated connections have no such limit yet (#2201 to #2204).
+//!   back nor for done. The plane's start and its dedicated connections have no such limit yet
+//!   (#2204).
 //! - **One clock.** The Postgres clock is the only clock for leases, retry backoff and the open
 //!   list. Every stamp of `lease_granted_at`, `lease_expires_at`, `not_before`, `open_since`,
 //!   `assigned_at` and `last_seen`, and every comparison with them, is computed in SQL; the store
