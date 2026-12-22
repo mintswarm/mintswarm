@@ -3378,3 +3378,12 @@ terms:
     kind: "project"
     see: ["attempt"]
     refs: ["docs/architecture/pipelines.md#69-timeouts-and-interpolation"]
+
+  - term: "longer limit"
+    definition: >-
+      The answer limit of a statement whose work grows with the data, such as a prune: five
+      minutes, or the ordinary answer limit when that is longer.
+    kind: "project"
+    see: ["answer limit"]
+    refs: ["docs/architecture/job-queue.md#the-postgres-store"]
+    symbols: ["LONG_ANSWER_LIMIT"]
