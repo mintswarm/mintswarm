@@ -361,9 +361,11 @@ async fn rows_in_the_store_before_the_link_are_sent_on_accept() {
         None,
         SharedLog::new(std::io::sink()),
     );
-    assert_eq!(*link.shared.appended.borrow(), 3);
+    // the constructor reads nothing; the sender raises the last seq from the store's position
+    assert_eq!(*link.shared.appended.borrow(), 0);
     let mut sent = accept(&link, 1, limits(100, 1024 * 1024), 0);
     assert_eq!(seqs_of(&mut sent, 3).await, [1, 2, 3]);
+    assert_eq!(*link.shared.appended.borrow(), 3);
 }
 
 #[tokio::test]
@@ -520,9 +522,10 @@ async fn a_failed_receipt_queues_the_directives_again_without_the_notify() {
 }
 
 #[tokio::test]
-async fn a_pending_directive_with_an_unacknowledged_receipt_is_not_queued() {
+async fn a_fresh_process_hands_a_receipted_pending_directive_over_again() {
     let tmp = TempDir::new().unwrap();
     let (link, store) = stored_link(&tmp);
+    // a receipt the last process wrote, not yet acknowledged
     store
         .lock()
         .unwrap()
@@ -533,7 +536,12 @@ async fn a_pending_directive_with_an_unacknowledged_receipt_is_not_queued() {
     assert_eq!(position.last_seq, 1);
     let _sent = opening(&link, 1);
     dispatch(&link, 1, hello_accepted(vec![cancel("d-1"), cancel("d-2")]));
-    assert_eq!(link.heartbeat(heartbeat()).await.unwrap(), [cancel("d-2")]);
+    assert_eq!(
+        link.heartbeat(heartbeat()).await.unwrap(),
+        [cancel("d-1"), cancel("d-2")]
+    );
+    let ids: Vec<_> = receipts(&store).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["d-1", "d-1", "d-2"], "a second receipt for d-1");
 }
 
 /// The `DELIVERED` receipt of directive `id`.

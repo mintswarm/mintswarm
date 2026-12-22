@@ -159,7 +159,7 @@ The runner's link sends its outbox from the runner store, and implements `PlaneL
 - An `Ack` acknowledges the store up to its `seq`, and `acked` reads that seq back. A `Resend` sends again from its `seq`, or from just after the acknowledged seq when it asks for less.
 - On accept, the store is acknowledged forward to `HelloAccepted.acked_seq`, and every row from the store's first unacknowledged `seq` is sent again.
 - When `heartbeat` hands directives over, it writes a `DirectiveReceipt` with the disposition `delivered` for each, in order, before it returns them. A `heartbeat` future dropped before it returns gives its directives back to the head of the queue, and they are handed over again with a second receipt. A failed receipt write queues them again for the next heartbeat.
-- On connect, a pending directive whose receipt is still unacknowledged in the outbox is not queued again.
+- Each `directive_id` is handed over once within a process; after a restart, a directive the plane still lists is handed over again with a second `delivered` receipt, which the plane settles idempotently.
 
 During the session:
 

@@ -14,14 +14,10 @@ use std::time::SystemTime;
 
 use mintswarm_proto::prost_types;
 use mintswarm_proto::runner::v1 as wire;
-use prost::Message;
 use tokio::sync::oneshot;
 
 use super::{LinkError, Shared};
 use crate::exec::store::{BlobId, LinkPosition, Store, StoreError, StoreTx};
-
-/// How many rows a read of the unacknowledged events takes at once.
-const PAGE: u32 = 256;
 
 /// Why a call on the link outbox failed.
 #[derive(Debug, thiserror::Error)]
@@ -130,38 +126,12 @@ impl Shared {
         count
     }
 
-    /// The outbox position `Hello` carries. With a store, the unacknowledged rows are read in
-    /// the same blocking call, and every directive whose receipt is among them counts as handed
-    /// over, so that a `HelloAccepted` listing it does not queue it again.
+    /// The outbox position `Hello` carries, read in one blocking call.
     pub(super) async fn outbox_position(&self) -> Result<LinkPosition, OutboxError> {
         let Some(store) = self.settings.store.clone() else {
             return Ok(self.fallback_position());
         };
-        let (position, receipted) = blocking(store, |store| {
-            let position = store.link_position()?;
-            let mut receipted = Vec::new();
-            let mut from = position.first_unacked_seq;
-            loop {
-                let page = store.unacked_link_events(from, PAGE)?;
-                let Some(last) = page.last() else { break };
-                from = last.seq + 1;
-                receipted.extend(page.iter().filter_map(|row| receipt_id(&row.payload)));
-            }
-            Ok((position, receipted))
-        })
-        .await?;
-        if !receipted.is_empty() {
-            self.lock().handed.extend(receipted);
-        }
-        Ok(position)
-    }
-}
-
-/// The directive id of a stored payload that is a directive receipt.
-fn receipt_id(payload: &[u8]) -> Option<String> {
-    match wire::RunnerEvent::decode(payload).ok()?.body? {
-        wire::runner_event::Body::Receipt(receipt) => Some(receipt.directive_id),
-        _ => None,
+        blocking(store, |store| store.link_position()).await
     }
 }
 

@@ -73,8 +73,8 @@
 //! heartbeat hands them over again with a second receipt, which the plane settles idempotently. A
 //! directive has a receipt and no caller holding it only when the caller drops it after the
 //! future returned it. A failed receipt write queues the directives again without firing the
-//! notify. Before `Connect`, every directive whose receipt is still unacknowledged in the outbox
-//! counts as handed over, so a `HelloAccepted` listing it does not queue it again.
+//! notify. The handed set lives only in the process: after a restart, a directive the plane
+//! still lists is handed over again with a second receipt, which the plane settles idempotently.
 //!
 //! # The push guard
 //!
@@ -348,22 +348,14 @@ impl std::fmt::Debug for Link {
 
 impl Link {
     /// A link over `channel` that has opened no stream; `None` when the plane's address is not
-    /// a URL, which leaves every open disconnected. The last appended seq starts at the store's
-    /// `last_seq`, read once here; a store that cannot be read starts it at 0, and each sender
-    /// raises it from the position it reads.
+    /// a URL, which leaves every open disconnected. The last appended seq starts at 0, and each
+    /// sender raises it from the position it reads, so the constructor never touches the store.
     pub(super) fn new(settings: LinkSettings, channel: Option<Channel>, log: SharedLog) -> Link {
         let (generation, _) = watch::channel(Generation {
             number: 0,
             phase: Phase::Ended(StreamEnd::Lost),
         });
-        let last_seq = settings.store.as_ref().map_or(0, |store| {
-            store
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .link_position()
-                .map_or(0, |position| position.last_seq)
-        });
-        let (appended, _) = watch::channel(last_seq);
+        let (appended, _) = watch::channel(0);
         Link {
             shared: Arc::new(Shared {
                 settings,
