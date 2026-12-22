@@ -488,12 +488,21 @@ pub enum StartError {
     /// The projects could not be reconciled.
     #[error(transparent)]
     Reconcile(ReconcileError),
+    /// The leader lock was lost while the plane started: while the migrations or the
+    /// reconciliation ran, which were stopped and their connections closed.
+    #[error("the leader lock was lost while the plane started")]
+    LeaderLost,
 }
 
 /// Starts the plane on the database of `config`: waits for the leader lock as
 /// [`Leader::acquire`] does, applies the embedded migrations, reconciles `projects` with
 /// [`projects::reconcile`] on a pool of its own, and starts the readiness probe, which runs until
 /// the returned [`Leader`] is dropped.
+///
+/// The migrations and the reconciliation race the loss of the leader lock: when it is lost
+/// first, they are dropped, which closes their connections, and the start ends with
+/// [`StartError::LeaderLost`]. That is what ends a migration file's statement, which has no
+/// answer limit, on a server that has gone silent.
 pub async fn start(
     config: &Config,
     projects: &[ProjectRecord],
@@ -501,17 +510,25 @@ pub async fn start(
     intervals: Intervals,
 ) -> Result<Leader, StartError> {
     let mut leader = Leader::acquire(config, intervals.lock, readiness).await;
-    migrate(config).await.map_err(StartError::Migrate)?;
-    let pool = Pool::builder(Manager::new(config.clone(), NoTls))
-        .max_size(POOL_SIZE)
-        .wait_timeout(Some(PROBE_TIMEOUT))
-        .create_timeout(Some(PROBE_TIMEOUT))
-        .runtime(Runtime::Tokio1)
-        .build()
-        .map_err(|_| StartError::Pool)?;
-    projects::reconcile(&pool, projects)
-        .await
-        .map_err(StartError::Reconcile)?;
+    let work = async {
+        migrate(config).await.map_err(StartError::Migrate)?;
+        let pool = Pool::builder(Manager::new(config.clone(), NoTls))
+            .max_size(POOL_SIZE)
+            .wait_timeout(Some(PROBE_TIMEOUT))
+            .create_timeout(Some(PROBE_TIMEOUT))
+            .runtime(Runtime::Tokio1)
+            .build()
+            .map_err(|_| StartError::Pool)?;
+        projects::reconcile(&pool, projects)
+            .await
+            .map_err(StartError::Reconcile)?;
+        Ok(pool)
+    };
+    let pool = tokio::select! {
+        biased;
+        () = leader.lost() => return Err(StartError::LeaderLost),
+        done = work => done?,
+    };
     leader.tasks.push(spawn_probe(
         pool,
         migrations::embedded(),
@@ -521,6 +538,8 @@ pub async fn start(
     Ok(leader)
 }
 
+#[cfg(all(test, feature = "pg-tests"))]
+mod start_test;
 #[cfg(all(test, feature = "pg-tests"))]
 mod unanswered_test;
 
