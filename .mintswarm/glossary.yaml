@@ -3315,3 +3315,23 @@ terms:
     see: ["SecretStore", "role config"]
     refs: [".mintswarm/dogfood/github/README.md#key-store"]
     symbols: ["KeyStore"]
+
+  - term: "run lineage"
+    aliases: ["lineage"]
+    definition: >-
+      The pipeline runs that a pipeline run was rematched from, oldest first, ending with the
+      run whose rematch started it. A match on the pipeline of any of them escalates instead of
+      starting a run.
+    kind: "project"
+    see: ["pipeline run", "rematch", "escalation"]
+    refs: ["docs/architecture/pipelines.md#63-control-expressions"]
+
+  - term: "run entry"
+    definition: >-
+      The pure function that turns a pinned work item into a pipeline run of the pipeline its
+      issue triggers select, with the run's root frame and first jobs; into an escalation when
+      that pipeline is in the run lineage, or when nothing matches while the item still owns
+      something; or into no run.
+    kind: "project"
+    see: ["engine step", "trigger", "run lineage", "pin"]
+    refs: ["docs/architecture/pipeline-engine.md"]
