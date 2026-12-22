@@ -279,15 +279,8 @@ impl Routes<'_> {
     }
 }
 
-/// `o`'s routing: each outcome by the outcome-map switch, each status by the site's handler,
-/// then the action's. `None` for a call of an unknown name.
-#[cfg(test)]
-fn routing_of(o: &Occurrence<'_>) -> Option<Routing> {
-    routes_of(o).map(Routes::into_routing)
-}
-
-/// `o`'s routes, found by reference as [`routing_of`] resolves them. `None` for a call of an
-/// unknown name.
+/// `o`'s routes, found by reference: each outcome by the outcome-map switch, each status by the
+/// site's handler, then the action's. `None` for a call of an unknown name.
 fn routes_of<'a>(o: &Occurrence<'a>) -> Option<Routes<'a>> {
     let (outcomes, action): (Vec<Outcome>, Option<&'a Action>) = match o.called {
         Called::Builtin(signature) => (

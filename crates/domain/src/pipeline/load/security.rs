@@ -25,10 +25,19 @@
 //!
 //! One error is raised per call path and provider: an occurrence-walk finding at the command's
 //! call path, a definition-walk finding at the `check_verdict` call path.
+//!
+//! **Limits.** Assessments can name one another in a chain as long as the namespace's actions,
+//! and each `check_verdict` occurrence walks it afresh, so the definition walk keeps the actions
+//! it is to enter on a list rather than recursing into them, in the order a depth-first walk
+//! enters them. Before it builds the mapping of an action it would enter, it pays the load's
+//! budget 1,000 units, or 1,000 per input bound for it when there are more. Past the budget the
+//! check gives one `expansion_too_large` at the `check_verdict` call path being followed, in
+//! place of its other errors.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::driver::{Check, Ir};
+use super::limits::{ASSESSMENT_ENTRY, Budget, Work};
 use super::walk::{self, Called, Occurrence};
 use super::{LoadContext, LoadError, LoadErrorCode};
 use crate::pipeline::action::{Action, ActionImpl};
@@ -56,17 +65,41 @@ pub fn credentials_under_command(providers: &'static [ProviderEntry]) -> Check {
         if flagged.is_empty() {
             return Vec::new();
         }
-        let found = walk::occurrences(ir);
-        let mut security = Security {
-            ir,
-            found: &found,
-            flagged: &flagged,
-            seen: BTreeSet::new(),
-            errors: Vec::new(),
+        let budget = std::mem::take(&mut ir.budget);
+        let (budget, errors) = {
+            let ir = &*ir;
+            let found = walk::occurrences(ir);
+            let mut security = Security {
+                ir,
+                found: &found,
+                flagged: &flagged,
+                seen: BTreeSet::new(),
+                errors: Vec::new(),
+                budget,
+            };
+            let refused = security.occurrences();
+            let errors = match refused {
+                Some(o) => {
+                    let o = &found[o];
+                    security
+                        .budget
+                        .refusal(Work::CheckingCredentials, &o.file, Some(&o.entry), &o.path)
+                        .into_iter()
+                        .collect()
+                }
+                None => security.errors,
+            };
+            (security.budget, errors)
         };
-        security.occurrences();
-        security.errors
+        ir.budget = budget;
+        errors
     })
+}
+
+/// What one action entered by the definition walk costs: [`ASSESSMENT_ENTRY`], or that for each
+/// input bound for it when there are more.
+fn entry_price(site: &CallSite) -> u64 {
+    ASSESSMENT_ENTRY.saturating_mul(site.with.len().max(1) as u64)
 }
 
 /// The flagged providers of `flagged` that `binding` carries, `frame` mapping each input.
@@ -140,14 +173,19 @@ fn own_chains(action: &Action) -> impl Iterator<Item = &Chain> {
         .chain([&action.before, &action.after, &action.rewind])
 }
 
-/// The phase 9 walk: the IR, its occurrences, the flagged providers and what it found.
+/// The phase 9 walk: the IR, its occurrences, the flagged providers, what it found, and what the
+/// load has spent.
 struct Security<'r, 'a> {
     ir: &'r Ir,
     found: &'r [Occurrence<'a>],
     flagged: &'r Carried,
     seen: BTreeSet<(CallPath, &'static str)>,
     errors: Vec<LoadError>,
+    budget: Budget,
 }
+
+/// An action the definition walk is to enter, by its name, with its mapping.
+type Pending = (String, Mapping);
 
 impl Security<'_, '_> {
     /// Raises a `credential_under_command` at the occurrence `o` for `provider`, once per call
@@ -190,8 +228,9 @@ impl Security<'_, '_> {
         Carried::new()
     }
 
-    /// The occurrence walk, and the definition walk from every `check_verdict`-like occurrence.
-    fn occurrences(&mut self) {
+    /// The occurrence walk, and the definition walk from every `check_verdict`-like occurrence;
+    /// the occurrence being followed when the budget refused the walk.
+    fn occurrences(&mut self) -> Option<usize> {
         let found = self.found;
         for (index, o) in found.iter().enumerate() {
             if let Some(action) = o.called.action()
@@ -215,6 +254,9 @@ impl Security<'_, '_> {
             let Some(name) = assessment(o.site) else {
                 continue;
             };
+            if !self.budget.spend(entry_price(o.site)) {
+                return Some(index);
+            }
             let mapping: Mapping = o
                 .site
                 .with
@@ -226,32 +268,51 @@ impl Security<'_, '_> {
                 .collect();
             let mut memo = BTreeSet::new();
             let mut findings = Vec::new();
-            self.enter(name, mapping, &mut memo, &mut findings, name);
+            let mut pending: Vec<Pending> = vec![(name.to_owned(), mapping)];
+            while let Some((action, mapping)) = pending.pop() {
+                let mut entered = Vec::new();
+                if !self.enter(
+                    &action,
+                    mapping,
+                    &mut memo,
+                    &mut findings,
+                    &mut entered,
+                    name,
+                ) {
+                    return Some(index);
+                }
+                pending.extend(entered.into_iter().rev());
+            }
             for (provider, message) in findings {
                 self.error(o, provider, message);
             }
         }
+        None
     }
 
     /// Enters the namespace action `name` with `mapping`, once per action and mapping, in the
-    /// definition walk from the assessment `verdict`.
+    /// definition walk from the assessment `verdict`, adding the actions it would enter to
+    /// `entered` in order; `false` once the budget refuses one.
     fn enter(
-        &self,
+        &mut self,
         name: &str,
         mapping: Mapping,
         memo: &mut BTreeSet<(String, Mapping)>,
         findings: &mut Vec<(&'static str, String)>,
+        entered: &mut Vec<Pending>,
         verdict: &str,
-    ) {
+    ) -> bool {
+        let ir = self.ir;
         let Some(defined) = Name::parse(name)
             .ok()
-            .and_then(|name| self.ir.namespace.actions.get(&name))
+            .and_then(|name| ir.namespace.actions.get(&name))
         else {
-            return;
+            return true;
         };
-        if !memo.insert((name.to_owned(), mapping.clone())) {
-            return;
+        if memo.contains(&(name.to_owned(), mapping.clone())) {
+            return true;
         }
+        memo.insert((name.to_owned(), mapping.clone()));
         let action = &defined.value;
         if command(action) {
             for (input, providers) in &mapping {
@@ -269,42 +330,50 @@ impl Security<'_, '_> {
         }
         for chain in own_chains(action) {
             for site in calls(chain) {
-                self.visit(site, &mapping, memo, findings, verdict);
+                if !self.visit(site, &mapping, entered) {
+                    return false;
+                }
             }
         }
         if let ActionImpl::Sequence { calls } = &action.impl_ {
             for site in calls {
-                self.visit(site, &mapping, memo, findings, verdict);
+                if !self.visit(site, &mapping, entered) {
+                    return false;
+                }
             }
         }
+        true
     }
 
     /// Visits the call `site` of a definition read under `mapping`: its callee, a namespace
-    /// action or an assessment its built-in names, entered with the mapping its `with` gives,
-    /// then every call of its chains.
-    fn visit(
-        &self,
-        site: &CallSite,
-        mapping: &Mapping,
-        memo: &mut BTreeSet<(String, Mapping)>,
-        findings: &mut Vec<(&'static str, String)>,
-        verdict: &str,
-    ) {
-        let frame = |x: &Name| mapping.get(x).cloned().unwrap_or_default();
-        let callee: Mapping = site
-            .with
-            .iter()
-            .map(|(input, binding)| (input.clone(), carried(self.flagged, binding, &frame)))
-            .collect();
-        if self.ir.namespace.actions.contains_key(&site.call) {
-            self.enter(site.call.as_str(), callee, memo, findings, verdict);
-        } else if let Some(assessment) = assessment(site) {
-            self.enter(assessment, callee, memo, findings, verdict);
+    /// action or an assessment its built-in names, to be entered with the mapping its `with`
+    /// gives, paid for before the mapping is built, then every call of its chains, which nest
+    /// as written. `false` once the budget refuses an entry.
+    fn visit(&mut self, site: &CallSite, mapping: &Mapping, entered: &mut Vec<Pending>) -> bool {
+        let callee = if self.ir.namespace.actions.contains_key(&site.call) {
+            Some(site.call.as_str())
+        } else {
+            assessment(site)
+        };
+        if let Some(callee) = callee {
+            if !self.budget.spend(entry_price(site)) {
+                return false;
+            }
+            let frame = |x: &Name| mapping.get(x).cloned().unwrap_or_default();
+            let bound: Mapping = site
+                .with
+                .iter()
+                .map(|(input, binding)| (input.clone(), carried(self.flagged, binding, &frame)))
+                .collect();
+            entered.push((callee.to_owned(), bound));
         }
         for chain in site_chains(site) {
             for call in calls(chain) {
-                self.visit(call, mapping, memo, findings, verdict);
+                if !self.visit(call, mapping, entered) {
+                    return false;
+                }
             }
         }
+        true
     }
 }

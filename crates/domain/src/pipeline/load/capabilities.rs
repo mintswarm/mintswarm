@@ -14,10 +14,17 @@
 //!   agent is not named.
 //!
 //! An agent that nothing calls is refused too, with no call path.
+//!
+//! **Limits.** Each of up to 2,000 occurrences may name an assessment that reaches every action,
+//! so what an assessment reaches is worked out once, by its name, and each action visited, each
+//! edge followed from it and each place kept pays a step from the load's budget. Past the budget
+//! the check gives one `expansion_too_large` at the occurrence being followed, in place of its
+//! other errors. Places stop being kept once the phase's findings have no room for them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::driver::{Ir, Namespace};
+use super::limits::{Budget, Findings, STEP, Work, path_len};
 use super::params;
 use super::resolve::visit_sites;
 use super::security::assessment;
@@ -56,13 +63,20 @@ pub(super) fn within_the_ceiling(ir: &mut Ir, context: &LoadContext) -> Vec<Load
     if beyond.is_empty() {
         return Vec::new();
     }
-    let mut uses = uses(ir);
-    beyond
-        .into_iter()
-        .map(|(name, file, beyond)| {
-            error(name, file, &beyond, uses.remove(name).unwrap_or_default())
-        })
-        .collect()
+    let mut budget = std::mem::take(&mut ir.budget);
+    let mut cap = std::mem::take(&mut ir.findings);
+    let errors = match uses(ir, &mut budget, &mut cap) {
+        Ok(mut uses) => beyond
+            .into_iter()
+            .map(|(name, file, beyond)| {
+                error(name, file, &beyond, uses.remove(name).unwrap_or_default())
+            })
+            .collect(),
+        Err(refusal) => refusal.into_iter().collect(),
+    };
+    ir.budget = budget;
+    ir.findings = cap;
+    errors
 }
 
 /// The error of the agent `name`, defined in `file`, whose capabilities `beyond` are outside the
@@ -96,29 +110,50 @@ fn error(
     }
 }
 
-/// The calls that use each agent of `ir`.
-fn uses(ir: &Ir) -> Uses<'_> {
+/// The calls that use each agent of `ir`, each place paid for from `budget` and kept while `cap`
+/// has room; `Err` once the budget refuses, with the refusal the first time it is given.
+fn uses<'a>(
+    ir: &'a Ir,
+    budget: &mut Budget,
+    cap: &mut Findings,
+) -> Result<Uses<'a>, Option<LoadError>> {
     let namespace = &ir.namespace;
     let graph = runs_of(namespace);
+    let mut reached: BTreeMap<&str, BTreeSet<&Name>> = BTreeMap::new();
     let mut uses = Uses::new();
     for o in walk::occurrences(ir) {
+        let refusal = |budget: &mut Budget| {
+            budget.refusal(Work::CheckingCredentials, o.file, Some(&o.entry), &o.path)
+        };
         let agents = match (o.called.action(), assessment(o.site)) {
             (Some(action), _) => runs(action).into_iter().collect(),
-            (None, Some(assessment)) => reachable(namespace, &graph, assessment),
+            (None, Some(assessment)) => match reached.get(assessment) {
+                Some(agents) => agents.clone(),
+                None => {
+                    let Some(agents) = reachable(namespace, &graph, assessment, budget) else {
+                        return Err(refusal(budget));
+                    };
+                    reached.insert(assessment, agents.clone());
+                    agents
+                }
+            },
             (None, None) => BTreeSet::new(),
         };
         for agent in agents {
             let Some((agent, _)) = namespace.agents.get_key_value(agent) else {
                 continue;
             };
+            if !budget.spend(STEP) {
+                return Err(refusal(budget));
+            }
             let at = (o.file.clone(), o.path.clone());
             let places = uses.entry(agent).or_default();
-            if !places.contains(&at) {
+            if !places.contains(&at) && cap.room(at.0.path.len() + path_len(&at.1)) {
                 places.push(at);
             }
         }
     }
-    uses
+    Ok(uses)
 }
 
 /// The agent `action` runs, when it is an agent action.
@@ -171,25 +206,32 @@ fn runs_of(namespace: &Namespace) -> BTreeMap<&Name, BTreeSet<Name>> {
     graph
 }
 
-/// The agents run by the action `from` and by every action reachable from it over `graph`.
+/// The agents run by the action `from` and by every action reachable from it over `graph`, each
+/// action visited and each edge followed paying a step from `budget`; `None` once it refuses.
 fn reachable<'a>(
     namespace: &'a Namespace,
     graph: &BTreeMap<&Name, BTreeSet<Name>>,
     from: &str,
-) -> BTreeSet<&'a Name> {
+    budget: &mut Budget,
+) -> Option<BTreeSet<&'a Name>> {
     let mut agents = BTreeSet::new();
     let mut visited = BTreeSet::new();
     let mut pending: Vec<Name> = Name::parse(from).into_iter().collect();
     while let Some(name) = pending.pop() {
+        if !budget.spend(STEP) {
+            return None;
+        }
         if let Some(defined) = namespace.actions.get(&name) {
             agents.extend(runs(&defined.value));
         }
-        let targets = graph.get(&name).into_iter().flatten();
-        pending.extend(
-            targets
-                .filter(|target| visited.insert((*target).clone()))
-                .cloned(),
-        );
+        for target in graph.get(&name).into_iter().flatten() {
+            if !budget.spend(STEP) {
+                return None;
+            }
+            if visited.insert(target.clone()) {
+                pending.push(target.clone());
+            }
+        }
     }
-    agents
+    Some(agents)
 }

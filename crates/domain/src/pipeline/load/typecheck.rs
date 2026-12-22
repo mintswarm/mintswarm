@@ -101,13 +101,19 @@ pub(super) fn typecheck(ir: &mut Ir, context: &LoadContext) -> Vec<LoadError> {
     };
     let spent = budget.is_spent();
     ir.budget = std::mem::take(&mut budget);
-    ir.findings = cap;
     if spent {
+        ir.findings = cap;
         return limit.into_iter().collect();
     }
     ir.verdicts = verdicts;
     let mut errors = fold(findings);
-    errors.extend(outcomes::check(ir, &KindResolver::new(&ir.namespace)));
+    let mut cap = cap;
+    errors.extend(outcomes::check(
+        ir,
+        &KindResolver::new(&ir.namespace),
+        &mut cap,
+    ));
+    ir.findings = cap;
     errors
 }
 

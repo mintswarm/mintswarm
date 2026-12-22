@@ -334,7 +334,7 @@ impl Findings {
 }
 
 /// The length of `path` as written.
-fn path_len(path: &CallPath) -> usize {
+pub(super) fn path_len(path: &CallPath) -> usize {
     path.0.iter().map(|name| name.as_str().len() + 1).sum()
 }
 

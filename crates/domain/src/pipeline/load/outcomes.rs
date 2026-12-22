@@ -30,6 +30,7 @@ use serde_json::Value;
 
 use super::driver::Ir;
 use super::kinds::{KindResolver, ResolvedKind};
+use super::limits::Findings;
 use super::typecheck::known_outcomes;
 use super::{EntryCategory, EntryRef, LoadError, LoadErrorCode, SourceFile};
 use crate::pipeline::action::{Action, ActionImpl, EvidenceDecl, EvidenceSubject, Kinds};
@@ -62,11 +63,37 @@ fn enum_of(schema: &Value, field: &Name) -> Option<Vec<String>> {
     strings.filter(|strings| !strings.is_empty())
 }
 
-/// Every error the outcome-field, evidence and `approves` rules find in `ir`'s namespace.
-pub(super) fn check(ir: &Ir, kinds: &KindResolver) -> Vec<LoadError> {
-    let mut errors = Vec::new();
+/// The errors the rules find, kept while the phase's findings have room.
+struct Sink<'c> {
+    errors: Vec<LoadError>,
+    cap: &'c mut Findings,
+}
+
+impl Sink<'_> {
+    /// Keeps `error` while the findings have room.
+    fn push(&mut self, error: LoadError) {
+        self.cap.push(&mut self.errors, error);
+    }
+
+    /// Whether the findings have no room left.
+    fn is_full(&self) -> bool {
+        self.cap.is_full()
+    }
+}
+
+/// Every error the outcome-field, evidence and `approves` rules find in `ir`'s namespace, while
+/// `cap` has room for them: the outcome values of a kind are checked against every action that
+/// outputs it, so the errors grow as the two by each other.
+pub(super) fn check(ir: &Ir, kinds: &KindResolver, cap: &mut Findings) -> Vec<LoadError> {
+    let mut errors = Sink {
+        errors: Vec::new(),
+        cap,
+    };
     let enums = outcome_enums(ir, &mut errors);
     for (name, defined) in &ir.namespace.actions {
+        if errors.is_full() {
+            break;
+        }
         let action = &defined.value;
         let rules = ActionRules {
             ir,
@@ -86,15 +113,12 @@ pub(super) fn check(ir: &Ir, kinds: &KindResolver) -> Vec<LoadError> {
             rules.approves(approves, &mut errors);
         }
     }
-    errors
+    errors.errors
 }
 
 /// The outcome enum of every kind with an outcome field that has one, by kind name; reports
 /// `outcome_enum` for every other kind with an outcome field.
-fn outcome_enums<'a>(
-    ir: &'a Ir,
-    errors: &mut Vec<LoadError>,
-) -> BTreeMap<&'a Name, OutcomeEnum<'a>> {
+fn outcome_enums<'a>(ir: &'a Ir, errors: &mut Sink<'_>) -> BTreeMap<&'a Name, OutcomeEnum<'a>> {
     let mut enums = BTreeMap::new();
     for (name, defined) in &ir.namespace.kinds {
         let Some(field) = &defined.value.outcome else {
@@ -161,7 +185,7 @@ impl ActionRules<'_> {
     }
 
     /// Refuses every output of a provided kind.
-    fn provided_outputs(&self, errors: &mut Vec<LoadError>) {
+    fn provided_outputs(&self, errors: &mut Sink<'_>) {
         for (output, decl) in &self.action.outputs {
             if self.kinds.resolve(decl.kind.as_str()) == Some(ResolvedKind::Provided) {
                 errors.push(self.error(
@@ -178,11 +202,7 @@ impl ActionRules<'_> {
 
     /// Refuses, for any action but a sequence, every enum value of an output kind's outcome
     /// field that is not one of its outcomes.
-    fn undeclared_outcomes(
-        &self,
-        enums: &BTreeMap<&Name, OutcomeEnum<'_>>,
-        errors: &mut Vec<LoadError>,
-    ) {
+    fn undeclared_outcomes(&self, enums: &BTreeMap<&Name, OutcomeEnum<'_>>, errors: &mut Sink<'_>) {
         if matches!(self.action.impl_, ActionImpl::Sequence { .. }) {
             return;
         }
@@ -197,6 +217,9 @@ impl ActionRules<'_> {
                 continue;
             };
             for value in &outcome_enum.values {
+                if errors.is_full() {
+                    return;
+                }
                 if !self.known.contains(value) {
                     errors.push(
                         self.error(
@@ -214,7 +237,7 @@ impl ActionRules<'_> {
     }
 
     /// Refuses more than one required output whose kind has an outcome field.
-    fn outcome_outputs(&self, errors: &mut Vec<LoadError>) {
+    fn outcome_outputs(&self, errors: &mut Sink<'_>) {
         let carrying: Vec<&Name> = self
             .action
             .outputs
@@ -254,7 +277,7 @@ impl ActionRules<'_> {
     }
 
     /// Checks the evidence declaration's subject and `pass` outcomes.
-    fn evidence(&self, evidence: &EvidenceDecl, errors: &mut Vec<LoadError>) {
+    fn evidence(&self, evidence: &EvidenceDecl, errors: &mut Sink<'_>) {
         match &evidence.subject {
             EvidenceSubject::Input(input) => match self.action.inputs.get(input) {
                 None => errors.push(self.error(
@@ -312,7 +335,7 @@ impl ActionRules<'_> {
 
     /// Refuses every `approves` entry that is not a known outcome, and a list that holds every
     /// known outcome.
-    fn approves(&self, approves: &[Outcome], errors: &mut Vec<LoadError>) {
+    fn approves(&self, approves: &[Outcome], errors: &mut Sink<'_>) {
         for outcome in approves {
             if !self.known.contains(outcome.as_str()) {
                 errors.push(self.error(
