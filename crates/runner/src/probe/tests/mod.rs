@@ -2,6 +2,8 @@
 //! `PATH` of their own, the three sources and their merge, the digest, a timer cycle over a real
 //! store, and the harness enrichment with the plane's `misfit` over it.
 
+mod json;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;

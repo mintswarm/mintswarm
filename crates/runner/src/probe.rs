@@ -27,6 +27,7 @@
 
 mod detect;
 pub mod harness;
+mod json;
 #[cfg(test)]
 mod tests;
 
